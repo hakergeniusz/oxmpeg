@@ -62,6 +62,7 @@ use wedeo_core::rational::Rational;
 use wedeo_core::sample_format::SampleFormat;
 use wedeo_core::{MediaType, Packet};
 use wedeo_format::context::InputContext;
+use wedeo_format::demuxer::SeekFlags;
 use wedeo_resample::{Quality, Resampler};
 
 // ---------------------------------------------------------------------------
@@ -198,6 +199,71 @@ fn wall_time() -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// Seek serials (ffplay-style generation counters)
+// ---------------------------------------------------------------------------
+
+/// A frame or audio chunk is obsolete when its serial does not match the
+/// current generation. ffplay uses the same comparison in `audio_decode_frame`
+/// (`af->serial != is->audioq.serial`) and `video_refresh` (`vp_duration`
+/// returns zero across a serial change). Using `!=` rather than `<` also
+/// discards data stamped with a generation from a future seek, which can be
+/// in flight when seeks are requested in quick succession.
+fn is_obsolete(serial: u64, generation: u64) -> bool {
+    serial != generation
+}
+
+/// Drop decoded entries from a superseded generation.
+/// Mirrors ffplay's `frame_queue_flush` / `packet_queue_flush` (the serial
+/// bump), but for the decoded frame queue owned by the display thread.
+fn discard_obsolete_deque<T>(
+    queue: &mut VecDeque<T>,
+    generation: u64,
+    serial_of: impl Fn(&T) -> u64,
+) -> usize {
+    let before = queue.len();
+    queue.retain(|item| !is_obsolete(serial_of(item), generation));
+    before - queue.len()
+}
+
+/// Drain everything currently available from `rx`, retaining only entries
+/// from `generation` (up to `limit`) and returning the number discarded.
+/// Used when performing a seek: frames decoded before the seek are already
+/// in the channel and must never reach the display/audio callback.
+fn drain_current<T>(
+    rx: &mpsc::Receiver<T>,
+    generation: u64,
+    serial_of: impl Fn(&T) -> u64,
+    out: &mut VecDeque<T>,
+    limit: usize,
+) -> usize {
+    let mut discarded = 0;
+    while out.len() < limit {
+        match rx.try_recv() {
+            Ok(item) => {
+                if is_obsolete(serial_of(&item), generation) {
+                    discarded += 1;
+                } else {
+                    out.push_back(item);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    discarded
+}
+
+/// Convert a position in seconds to a timestamp in the stream's time base.
+/// Demuxer `seek()` implementations expect timestamps in the stream time base
+/// (e.g. MP4 sample timescale, WAV sample count), not microseconds.
+fn sec_to_timestamp(sec: f64, time_base: Rational) -> i64 {
+    let tb = time_base.to_f64();
+    if sec <= 0.0 || tb <= 0.0 {
+        return 0;
+    }
+    (sec / tb).round() as i64
+}
+
+// ---------------------------------------------------------------------------
 // Data structures
 // ---------------------------------------------------------------------------
 
@@ -211,11 +277,16 @@ struct VideoFrame {
     pts_sec: f64,
     color_matrix: u32,
     full_range: u32,
+    /// Generation of the seek this frame belongs to (ffplay Frame.serial).
+    serial: u64,
 }
 
 /// Commands sent from the main thread to the read thread.
 enum Command {
     Quit,
+    /// Seek to an absolute position in seconds. The main thread has already
+    /// bumped the generation before sending this command.
+    Seek { target_sec: f64 },
 }
 
 /// Arguments for the read thread (reads packets, dispatches to per-stream decode threads).
@@ -231,6 +302,8 @@ struct ReadThreadArgs {
     /// stream_has_enough_packets check, lines 2854/3131-3141).
     video_pkt_count: Arc<AtomicU64>,
     audio_pkt_count: Arc<AtomicU64>,
+    /// ffplay-style generation counter, bumped by the main thread on seek.
+    generation: Arc<AtomicU64>,
 }
 
 /// Arguments for the video decode thread.
@@ -240,6 +313,7 @@ struct VideoDecodeArgs {
     frame_tx: mpsc::SyncSender<VideoFrame>,
     vid_time_base: Rational,
     pkt_count: Arc<AtomicU64>,
+    generation: Arc<AtomicU64>,
 }
 
 /// Arguments for the audio decode thread.
@@ -252,22 +326,30 @@ struct AudioDecodeArgs {
     device_sample_rate: u32,
     device_channels: usize,
     pkt_count: Arc<AtomicU64>,
+    generation: Arc<AtomicU64>,
 }
 
 /// Audio samples with PTS.
 struct AudioData {
     samples: Vec<f32>,
     pts_sec: f64,
+    /// Generation of the seek this chunk belongs to (ffplay Frame.serial).
+    serial: u64,
 }
 
 /// Non-blocking events from decode thread.
 enum DecodeEvent {
-    Eof,
+    /// EOF is tagged with the generation that produced it so a stale EOF
+    /// arriving just after a seek cannot terminate playback prematurely.
+    Eof { serial: u64 },
 }
 
 /// Messages sent to per-stream decode threads.
 enum PacketMsg {
     Packet(Packet),
+    /// ffplay's packet_queue_flush(): drop queued packets, flush the decoder
+    /// and start stamping frames with the new generation.
+    Flush,
 }
 
 // ---------------------------------------------------------------------------
@@ -331,6 +413,12 @@ struct App {
     eof: bool,
     audio_playing: bool,
     first_audio_pts: Option<f64>,
+    /// ffplay-style generation counter; bumped on every seek request.
+    seek_generation: Arc<AtomicU64>,
+    /// Last known playback position (seconds) used as the base for seeks.
+    seek_pos_sec: f64,
+    /// Earliest position in the file, in seconds (ffplay's ic->start_time).
+    start_time_sec: f64,
     paused: bool,
     pause_start: Option<Instant>,
     current_volume: f32,
@@ -394,6 +482,11 @@ fn main() {
 
 fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
     let ctx = InputContext::open(path)?;
+
+    // ffplay's ic->start_time is in AV_TIME_BASE units (microseconds).
+    let start_time_sec = pts_to_sec(ctx.start_time, Rational::new(1, 1_000_000));
+    // Shared ffplay-style generation counter, incremented on every seek.
+    let generation = Arc::new(AtomicU64::new(0));
 
     // Find video and audio streams.
     let video_info: Option<(usize, usize, usize, _, _)> = ctx
@@ -512,9 +605,12 @@ fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
         let pts_shared = audio_pts_shared.clone();
         let samples_written = audio_samples_written.clone();
         let samples_read = audio_samples_read.clone();
+        let cb_generation = Arc::clone(&generation);
         let cb_rate = device_sample_rate as f64;
         let cb_ch = device_channels as f64;
         let mut audio_consumer = rb_cons;
+        // Generation this callback has flushed its output buffer for.
+        let mut ack_generation = cb_generation.load(Ordering::Acquire);
 
         let stream = cpal_device
             .as_ref()
@@ -522,6 +618,18 @@ fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
             .build_output_stream(
                 &stream_config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    let gen = cb_generation.load(Ordering::Acquire);
+                    // Flush the audio output buffer on a seek: everything
+                    // buffered belongs to the superseded generation.
+                    // Matches ffplay clearing audio_buf_size/index (line 2963)
+                    // and discarding frames with an obsolete serial.
+                    let flushing = ack_generation != gen;
+                    if flushing {
+                        while audio_consumer.pop().is_some() {}
+                        samples_read.store(0, Ordering::Relaxed);
+                        ack_generation = gen;
+                    }
+
                     let gain = f32::from_bits(vol.load(Ordering::Relaxed));
                     let filled = audio_consumer.pop_slice(data);
                     for sample in &mut data[..filled] {
@@ -544,7 +652,10 @@ fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
                     // the duration of buffered samples.
                     let playing_pts = base_pts - buffered as f64 / (cb_rate * cb_ch);
                     let now = wall_time();
-                    if let Ok(mut clk) = clock.try_lock() {
+                    // Don't let audio buffered before the seek drag the clock
+                    // back to the old position; the main thread re-anchors it
+                    // at the seek target.
+                    if !flushing && let Ok(mut clk) = clock.try_lock() {
                         clk.set_at(playing_pts, now);
                     }
                 },
@@ -605,6 +716,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
     // Spawn video decode thread.
     if let (Some(dec), Some(pkt_rx)) = (video_decoder, video_pkt_rx) {
         let cnt = Arc::clone(&video_pkt_count);
+        let gen = Arc::clone(&generation);
         thread::spawn(move || {
             video_decode_thread(VideoDecodeArgs {
                 decoder: dec,
@@ -612,6 +724,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
                 frame_tx: video_tx,
                 vid_time_base,
                 pkt_count: cnt,
+                generation: gen,
             });
         });
     }
@@ -619,6 +732,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
     // Spawn audio decode thread.
     if let (Some(dec), Some(pkt_rx)) = (audio_decoder, audio_pkt_rx) {
         let cnt = Arc::clone(&audio_pkt_count);
+        let gen = Arc::clone(&generation);
         thread::spawn(move || {
             audio_decode_thread(AudioDecodeArgs {
                 decoder: dec,
@@ -629,11 +743,13 @@ fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
                 device_sample_rate,
                 device_channels,
                 pkt_count: cnt,
+                generation: gen,
             });
         });
     }
 
     // Spawn read thread.
+    let gen = Arc::clone(&generation);
     let _read_handle = thread::spawn(move || {
         read_thread_fn(ReadThreadArgs {
             ctx,
@@ -645,6 +761,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
             cmd_rx,
             video_pkt_count,
             audio_pkt_count,
+            generation: gen,
         });
     });
 
@@ -677,6 +794,9 @@ fn run(path: &str, initial_scale: Option<usize>) -> wedeo_core::Result<()> {
         eof: false,
         audio_playing: false,
         first_audio_pts: None,
+        seek_generation: generation,
+        seek_pos_sec: start_time_sec,
+        start_time_sec,
         paused: false,
         pause_start: None,
         current_volume: 1.0,
