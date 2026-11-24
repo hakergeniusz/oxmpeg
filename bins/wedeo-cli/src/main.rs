@@ -5,11 +5,14 @@
 //   wedeo-cli -i input.mp4 output.wav                   (transcode)
 //   wedeo-cli -i input.mp4 -c:v av1 output.mp4          (transcode with codec selection)
 //   wedeo-cli -i input.mp4 -c copy -y output.mkv        (remux, bit-exact)
+//   wedeo-cli -i a.mp4 -i b.mp4 -map 1:v:0 -c copy out.mkv (multi-input mapping)
+//   wedeo-cli -i in.mp4 -filter_complex '[0:v]hflip[v]' -map '[v]' out.mp4
 //   wedeo-cli -ss 1 -t 2 -vf hflip -i input.mp4 out.mp4 (time window + filters)
 //   wedeo-cli -codecs / -formats                        (list registered codecs/formats)
 //
-// Reference: FFmpeg fftools/ffmpeg_opt.c option table and opt_map(),
-// fftools/cmdutils.c parse_time(), fftools/ffmpeg_filter.c graph setup.
+// Reference: FFmpeg fftools/ffmpeg_opt.c option table, opt_map() and
+// opt_filter_complex(), fftools/cmdutils.c parse_time(),
+// fftools/ffmpeg_filter.c graph setup.
 
 use std::env;
 use std::io;
@@ -96,15 +99,31 @@ pub struct ScopedOption {
     pub value: String,
 }
 
-/// `-map 0[:spec]` stream selector. Only input 0 is supported.
+/// `-map [-]file_id[:stream_specifier]` stream selector, or a labelled
+/// `-filter_complex` output link such as `[v]` (FFmpeg opt_map(),
+/// fftools/ffmpeg_opt.c:562).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapTarget {
-    /// The Nth video stream of input 0.
-    Video(u32),
-    /// The Nth audio stream of input 0.
-    Audio(u32),
-    /// "0": the default (first video and first audio) streams.
-    All,
+    /// The Nth video stream of the given input file.
+    Video { file: usize, index: u32 },
+    /// The Nth audio stream of the given input file.
+    Audio { file: usize, index: u32 },
+    /// A bare file id: the default (first video and first audio) streams.
+    All { file: usize },
+    /// A labelled output of `-filter_complex`, e.g. `[v]`.
+    Label(String),
+}
+
+impl MapTarget {
+    /// Input file index for stream-based maps, `None` for filter labels.
+    pub fn file(&self) -> Option<usize> {
+        match self {
+            MapTarget::Video { file, .. }
+            | MapTarget::Audio { file, .. }
+            | MapTarget::All { file } => Some(*file),
+            MapTarget::Label(_) => None,
+        }
+    }
 }
 
 /// One filter in a comma-separated `-vf` / `-af` chain, with named options.
@@ -112,6 +131,32 @@ pub enum MapTarget {
 pub struct FilterSpec {
     pub name: String,
     pub args: Vec<(String, String)>,
+}
+
+/// One `[in]filter[,filter...][out]` chain of a `-filter_complex` graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterChain {
+    /// Input link labels, e.g. `0:v` or a previously defined output label.
+    pub inputs: Vec<String>,
+    pub filters: Vec<FilterSpec>,
+    /// Output link labels, e.g. `v` for a later `-map [v]`.
+    pub outputs: Vec<String>,
+}
+
+/// Parsed `-filter_complex` graph (semicolon-separated chains).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterComplexGraph {
+    pub chains: Vec<FilterChain>,
+}
+
+impl FilterComplexGraph {
+    /// All labelled outputs available to `-map [label]`.
+    pub fn output_labels(&self) -> Vec<&str> {
+        self.chains
+            .iter()
+            .flat_map(|chain| chain.outputs.iter().map(String::as_str))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +194,10 @@ pub struct CliOptions {
     pub frame_rate: Option<String>,
     pub video_filters: Vec<FilterSpec>,
     pub audio_filters: Vec<FilterSpec>,
+    /// Parsed graph description from `-filter_complex` / `-lavfi`.
+    pub filter_complex: Option<FilterComplexGraph>,
+    /// `-threads`: `None` means auto (let the encoder decide).
+    pub thread_count: Option<u32>,
     pub maps: Vec<MapTarget>,
     pub metadata: Vec<(String, String)>,
     pub movflags: Vec<String>,
@@ -192,6 +241,8 @@ impl CliOptions {
             frame_rate: None,
             video_filters: Vec::new(),
             audio_filters: Vec::new(),
+            filter_complex: None,
+            thread_count: None,
             maps: Vec::new(),
             metadata: Vec::new(),
             movflags: Vec::new(),
@@ -265,8 +316,10 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
     while i < args.len() {
         let arg = args[i].as_str();
         let scope = || {
-            if input_index == 0 {
-                OptionScope::Input(0)
+            // FFmpeg assigns input options to the next `-i`; options after
+            // the final input belong to the output (fftools/ffmpeg_opt.c).
+            if args[i + 1..].iter().any(|a| a == "-i") {
+                OptionScope::Input(input_index)
             } else {
                 OptionScope::Output
             }
@@ -361,15 +414,21 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             "-threads" => {
                 let value = take_value!(arg);
                 opts.record(scope(), arg, &value);
-                let value = if value == "auto" {
+                let normalized = if value == "auto" {
                     "0".to_string()
-                } else if value.parse::<u32>().is_err() {
-                    opts.fail(format!("Invalid threads value: '{value}'"));
-                    return opts;
                 } else {
                     value
                 };
-                opts.codec_options.push(("threads".into(), value));
+                match normalized.parse::<u32>() {
+                    Ok(count) => opts.thread_count = Some(count),
+                    Err(_) => {
+                        opts.fail(format!("Invalid threads value: '{value}'"));
+                        return opts;
+                    }
+                }
+                // Keep the codec-private option too: encoders that read
+                // `options.get_thread_count()` still see `-threads`.
+                opts.codec_options.push(("threads".into(), normalized));
             }
 
             "-frames:v" | "-vframes" => {
