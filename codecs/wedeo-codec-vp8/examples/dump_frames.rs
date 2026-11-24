@@ -19,7 +19,11 @@ fn dump_frame<W: Write>(out: &mut W, f: &wedeo_core::frame::Frame) {
     let v = f.video().unwrap();
     let w = v.width as usize;
     let h = v.height as usize;
-    for (p, pw, ph) in [(&v.planes[0], w, h), (&v.planes[1], w / 2, h / 2), (&v.planes[2], w / 2, h / 2)] {
+    for (p, pw, ph) in [
+        (&v.planes[0], w, h),
+        (&v.planes[1], w / 2, h / 2),
+        (&v.planes[2], w / 2, h / 2),
+    ] {
         let data = p.buffer.data();
         for row in 0..ph {
             let start = p.offset + row * p.linesize;
@@ -34,7 +38,10 @@ fn main() {
     assert_eq!(&data[0..4], b"DKIF");
     let mut pos = 32usize;
     let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
-    let mut decoder = registry::find_decoder(CodecId::Vp8).unwrap().create(params).unwrap();
+    let mut decoder = registry::find_decoder(CodecId::Vp8)
+        .unwrap()
+        .create(params)
+        .unwrap();
     let mut out = std::fs::File::create(&args[2]).unwrap();
     let mut n = 0;
     while pos + 12 <= data.len() {
@@ -48,7 +55,10 @@ fn main() {
         if decoder.send_packet(Some(&pkt)).is_ok() {
             loop {
                 match decoder.receive_frame() {
-                    Ok(f) => { dump_frame(&mut out, &f); n += 1; }
+                    Ok(f) => {
+                        dump_frame(&mut out, &f);
+                        n += 1;
+                    }
                     Err(Error::Again) => break,
                     Err(e) => panic!("recv {e:?}"),
                 }
@@ -60,5 +70,5 @@ fn main() {
         dump_frame(&mut out, &f);
         n += 1;
     }
-    eprintln!("dumped {n} frames to {}", &args[2]);
+    eprintln!("dumped {n} frames to {}", args[2]);
 }
