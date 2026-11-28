@@ -131,3 +131,27 @@ Debug-only note: both baseline and candidate `wedeo-framecrc` debug binaries
 abort at `core/src/ptr/mod.rs:554` in `mc::mc_luma` on this vector. The abort is
 pre-existing and unrelated to the candidate; debug builds are not usable as a
 parity gate for these vectors.
+
+## P_SKIP MV chain resolved, field-row mapping blocker (2026-11-28, no patch)
+
+At the new baseline `6c97e57` (201/283), paired release tracing and gdb resolved
+the `[6,0]` chain. Coded P_16x16 MB(4,1) has `mvp=[0,0]`, `mvd=[6,0]`, producing
+`mv=[6,0] ref=0`. P_SKIP MB(5,1) has A=`[6,0] ref=0`, B=`[0,0] ref=-1`,
+C=`[0,0] ref=-1`, so Wedeo's `predict_mv_skip_full()` picks A and propagates it
+along the skip chain. FFmpeg at `h264_mvpred.h:429` has the same A, but computes
+`top_mb_xy = mb_xy - (mb_stride << MB_FIELD) = -116`, out of range, so
+`top_type=0` and it jumps to `zeromv`, yielding `[0,0]`. The divergence is field
+top-neighbor availability, not MV cache contents or reference list order.
+
+A candidate using `mb_idx - 2*mb_width` for field-mode top neighbors and
+simulating FFmpeg's `zeromv` changed MB(5,1) to `[0,0]` and the vector MD5 from
+`df9bb164...` to `36a73ece...` (expected `7c05357a...`), but the full four-suite
+TOTAL stayed at 201/283 with no new ERROR/FAIL, so it was reverted.
+
+The deeper blocker is frame-row mapping: with deblock disabled, no-deblock YUV
+matches through frame row 31, then Wedeo writes row 32 as `[505,505,505,...]`
+versus FFmpeg `[82,92,111,...]`, row 40 as `[493,481,457,...]` versus
+`[82,92,111,...]`, and row 66 as all zero. `luma_block_offset()` applies the
+MBAFF `mb_y & !1` pair stride to every field-coded MB, which is wrong for PAFF
+after the second field row. Fixing P_SKIP alone cannot change the suite while
+this mapping is broken.

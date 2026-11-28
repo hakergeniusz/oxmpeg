@@ -2012,3 +2012,57 @@ unchanged, with no new ERROR/FAIL.
 Next: walk CABAC state 68 bin by bin on MB(0,1) and earlier top-field intra MBs
 to find the MB where the state first splits. HCAMFF1 frame 1 is a separate lead
 (field-pair reference list alignment).
+
+## Appendix AC: field 8x8 CAVLC scan table (2026-11-28, no patch)
+
+Measured at baseline `63c7725` (201/283) on `FREXT02_JVC_C` frame 0 with deblock
+disabled. After `63c7725` removed the zero-filled first column, 56216 luma
+samples still differ (max delta 57) while U/V are exact. First pixel split is
+Y(0,192): Wedeo 215, FFmpeg 208. The pixel belongs to the bottom field MB of
+MBAFF pair `mb_x=11`, `mb_y=1`, I_4x4 with `transform_size_8x8_flag=1`, QP 22;
+after field-plane reordering all 126 differing samples are in the bottom field
+and the top field is byte-exact. Deblocking on/off changes the count negligibly
+and frame 0 is an IDR I-frame, so this is not deblock or MC.
+
+Both decoders produce identical 8x8 prediction (block0 pred_sum 14528). FFmpeg
+gdb (`sl->mb_x=11, mb_y=1`) extracts runtime `field_scan8x8_cavlc` subtable 0 as
+`[0,9,16,7,18,19,20,27,28,35,36,43,45,56,54,60]` and block0 dequant coefficients
+`-75, -65, 60, -86, 38, 39` with NNZ=6 and level sum 7; block1 DC level -17.
+Wedeo parses the same levels (`dc=0, coeff_sum=7, nnz=6`; block1 `dc=-17`) but
+applies the frame-mode `ZIGZAG_SCAN_8X8_CAVLC` table to the field MB, placing
+coefficients at the wrong raster positions and producing the +7 delta that
+propagates to later MBs.
+
+A candidate adding `FIELD_SCAN_8X8_CAVLC` and selecting it when `mb_field` is set
+made `FREXT02_JVC_C` **frame 0 fully bit-exact on Y/U/V** and passed fmt, clippy,
+workspace tests and a fresh release sweep, but the full vector still fails:
+frame 1 has an independent interlaced inter/MC divergence (Y diff=100027,
+max_abs=183, plus U/V differences). Four-suite TOTAL stayed at 201/283 with no
+new ERROR/FAIL, so the candidate was reverted. Next lead: align field MV cache
+and `mc_dir_part` intermediates for frame 1 of this vector.
+
+## Appendix AD: CABAC state 68 is a victim (2026-11-28, no patch)
+
+At baseline `6c97e57`, bin-by-bin pairing on pure top-field I slice
+`HCAFF1_HHI` frame 0 found the first `cabac_state[68]` value split at the 85th
+state68 bin in the slice: both decoders enter with `state68=10`; Wedeo emits
+bit 1 (`10 -> 8`, `low=37126144, range=332`) while FFmpeg emits bit 0
+(`10 -> 12`, `low=2509184, range=400`). At the preceding bin both go
+`14 -> 10`, but `range` already differs (448 vs 307), so state 68 is downstream
+of an earlier divergence.
+
+Pairing 60 `get_cabac` call sites showed the upstream cause is the
+`transform_size_8x8_flag` context: FFmpeg `BIN n=825 line=2073 mb=0/2 idx=400
+state=73 range=334` versus Wedeo `seq=2688 idx=399 state=19 range=334`. Same
+entry `range`, different context. The suspected reason is pure-PAFF top
+neighbor selection: FFmpeg uses `top_xy = mb_xy - (mb_stride << MB_FIELD)`,
+while Wedeo's `compute_mbaff_neighbors` uses a field-local `2 * mb_stride` index
+that marks MB(0,1)'s top neighbor unavailable and selects ctx 399.
+
+Two candidates were tried and reverted: switching the pure-PAFF CABAC path to
+field-local top neighbors (first differing pixel moved from offset 8146 to 352,
+clearly worse) and patching `neighbor_ts` alone (first diff 8146 -> 8149,
+ndiff 135516 -> 136017). Neither improved CRC, so neither reached the full gate.
+Do not treat state 68 as a root cause; the next attempt needs a faithful
+pure-PAFF top-neighbor availability model that does not break other CABAC
+contexts.
