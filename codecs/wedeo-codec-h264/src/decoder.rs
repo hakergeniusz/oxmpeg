@@ -1952,6 +1952,15 @@ impl H264Decoder {
         let mut bot_left_nz = [0u8; 16];
         let mut bot_left_modes = [-1i8; 4];
         let mut bot_left_avail = false;
+        // Previous pair's top-MB right edge. FFmpeg's fill_decode_neighbors
+        // uses that MB as LTOP when a bottom MB is field-coded and its left
+        // neighbor is frame-coded (left_block_options[3]), and as both
+        // LTOP/LBOT for the reverse mismatch (option 1). top_left_* is
+        // overwritten with the current pair's top MB right edge before the
+        // bottom MB is parsed, so keep a separate copy.
+        let mut prev_top_left_nz = [0u8; 16];
+        let mut prev_top_left_modes = [-1i8; 4];
+        let mut prev_top_left_avail = false;
         // MBAFF: save top-row context for the bottom MB (same as CABAC path).
         // This holds the bottom MB of the previous pair, which is the spatial
         // top neighbor of a field-mode bottom MB (FFmpeg: top_xy = mb_xy -
@@ -1961,14 +1970,15 @@ impl H264Decoder {
         let mut saved_top_nz_cb_cavlc = [0u8; 2];
         let mut saved_top_nz_cr_cavlc = [0u8; 2];
         // Snapshot taken right after the top MB of a pair is decoded. A
-        // field-mode top MB in the next pair uses the top MB of the previous
-        // pair as its top neighbor when that MB was also field-mode; Wedeo's
-        // persistent top cache instead holds the previous pair's bottom MB.
-        let mut pair_top_modes = [-1i8; 4];
-        let mut pair_top_nz_luma = [0u8; 4];
-        let mut pair_top_nz_cb = [0u8; 2];
-        let mut pair_top_nz_cr = [0u8; 2];
-        let mut pair_top_field = false;
+        // field-mode top MB in the next pair row uses the same-column top MB
+        // two rows up (FFmpeg: top_xy = mb_xy - 2*mb_stride). Keep one
+        // snapshot per MB column: a single shared snapshot gets overwritten
+        // by every pair in a row and then feeds the wrong column next row.
+        let mut pair_top_modes = vec![[-1i8; 4]; mb_width as usize];
+        let mut pair_top_nz_luma = vec![[0u8; 4]; mb_width as usize];
+        let mut pair_top_nz_cb = vec![[0u8; 2]; mb_width as usize];
+        let mut pair_top_nz_cr = vec![[0u8; 2]; mb_width as usize];
+        let mut pair_top_field = vec![false; mb_width as usize];
         let mut prev_pair_top_modes = [-1i8; 4];
         let mut prev_pair_top_nz_luma = [0u8; 4];
         let mut prev_pair_top_nz_cb = [0u8; 2];
@@ -1993,11 +2003,11 @@ impl H264Decoder {
                     // Keep the top-MB snapshot from the previous pair: a
                     // field-mode top MB in this pair may need it as its top
                     // neighbor (FFmpeg h264_mvpred.h:527-530).
-                    prev_pair_top_modes = pair_top_modes;
-                    prev_pair_top_nz_luma = pair_top_nz_luma;
-                    prev_pair_top_nz_cb = pair_top_nz_cb;
-                    prev_pair_top_nz_cr = pair_top_nz_cr;
-                    prev_pair_top_field = pair_top_field;
+                    prev_pair_top_modes = pair_top_modes[mb_x as usize];
+                    prev_pair_top_nz_luma = pair_top_nz_luma[mb_x as usize];
+                    prev_pair_top_nz_cb = pair_top_nz_cb[mb_x as usize];
+                    prev_pair_top_nz_cr = pair_top_nz_cr[mb_x as usize];
+                    prev_pair_top_field = pair_top_field[mb_x as usize];
                     fdc.neighbor_ctx.left_nz = top_left_nz;
                     fdc.neighbor_ctx.left_intra4x4_mode = top_left_modes;
                     fdc.neighbor_ctx.left_available = top_left_avail;
@@ -2021,15 +2031,21 @@ impl H264Decoder {
                     // top MB may use it as the top neighbor.
                     let base = mb_x as usize * 4;
                     let base_chroma = mb_x as usize * 2;
-                    pair_top_modes
+                    pair_top_modes[mb_x as usize]
                         .copy_from_slice(&fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]);
-                    pair_top_nz_luma.copy_from_slice(&fdc.neighbor_ctx.top_nz_luma[base..base + 4]);
-                    pair_top_nz_cb
+                    pair_top_nz_luma[mb_x as usize]
+                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_luma[base..base + 4]);
+                    pair_top_nz_cb[mb_x as usize]
                         .copy_from_slice(&fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + 2]);
-                    pair_top_nz_cr
+                    pair_top_nz_cr[mb_x as usize]
                         .copy_from_slice(&fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + 2]);
-                    pair_top_field = mb_field_decoding_flag;
-                    // Save top's right edge, load bottom's left.
+                    pair_top_field[mb_x as usize] = mb_field_decoding_flag;
+                    // Save top's right edge, load bottom's left. Keep the
+                    // previous pair's top right edge for LTOP remapping of
+                    // the bottom MB (FFmpeg h264_mvpred.h:512-517).
+                    prev_top_left_nz = top_left_nz;
+                    prev_top_left_modes = top_left_modes;
+                    prev_top_left_avail = top_left_avail;
                     top_left_nz = fdc.neighbor_ctx.left_nz;
                     top_left_modes = fdc.neighbor_ctx.left_intra4x4_mode;
                     top_left_avail = fdc.neighbor_ctx.left_available;
@@ -2143,19 +2159,32 @@ impl H264Decoder {
                     2u8 // top pair, current frame, left field: rows 0,1
                 };
                 if option != 0 {
+                    // FFmpeg h264_mvpred.h:491-496, left_block_options[8..12]
+                    // selects the left neighbor's right-column rows. Option 1
+                    // uses rows 2,2,3,3; option 2 uses 0,0,1,1; option 3 uses
+                    // rows 0,2 from each field parent. The old [2,3,2,3] /
+                    // [0,1,0,1] mappings were transposed.
                     let rows: [usize; 4] = match option {
-                        1 => [2, 3, 2, 3],
-                        2 => [0, 1, 0, 1],
+                        1 => [2, 2, 3, 3],
+                        2 => [0, 0, 1, 1],
                         _ => [0, 2, 0, 2],
                     };
+                    // Which neighbor MB supplies LTOP (and, for options 1/2,
+                    // also LBOT) per FFmpeg's left_xy selection at 509-540.
+                    let (ltop_nz, ltop_modes, ltop_avail) =
+                        if option == 1 || (option == 3 && pair_pos == 1) {
+                            // Odd MB row: FFmpeg sets left_xy[LTOP] =
+                            // left_xy[LBOT] = mb_xy - mb_stride - 1, the top MB
+                            // of the left pair (h264_mvpred.h:514-517).
+                            (&prev_top_left_nz, &prev_top_left_modes, prev_top_left_avail)
+                        } else {
+                            (&top_left_nz, &top_left_modes, top_left_avail)
+                        };
                     for (dst, &src) in rows.iter().enumerate() {
-                        // LTOP is the top of the left pair, LBOT the bottom.
-                        // At pair_pos==0 top_left_* holds the previous pair's
-                        // top; at pair_pos==1 it holds this pair's top.
                         let (src_nz, src_mode, src_avail) = if option == 3 && dst >= 2 {
                             (&bot_left_nz, &bot_left_modes, bot_left_avail)
                         } else {
-                            (&top_left_nz, &top_left_modes, top_left_avail)
+                            (ltop_nz, ltop_modes, ltop_avail)
                         };
                         view.left_nz[dst] = if src_avail { src_nz[src] } else { 0 };
                         view.left_intra4x4_mode[dst] = if src_avail { src_mode[src] } else { -1 };
@@ -2164,32 +2193,24 @@ impl H264Decoder {
                     // option 3 reads row 0 from each field parent. 4:2:2 is
                     // intentionally left untouched (separate work unit).
                     if sps.chroma_format_idc == 1 {
-                        let cb = if option == 1 {
-                            top_left_nz[5]
-                        } else {
-                            top_left_nz[4]
-                        };
-                        let cr = if option == 1 {
-                            top_left_nz[7]
-                        } else {
-                            top_left_nz[6]
-                        };
+                        let cb = if option == 1 { ltop_nz[5] } else { ltop_nz[4] };
+                        let cr = if option == 1 { ltop_nz[7] } else { ltop_nz[6] };
                         if option == 3 {
-                            view.left_nz[4] = if top_left_avail { cb } else { 0 };
+                            view.left_nz[4] = if ltop_avail { cb } else { 0 };
                             view.left_nz[5] = if bot_left_avail { bot_left_nz[4] } else { 0 };
-                            view.left_nz[6] = if top_left_avail { cr } else { 0 };
+                            view.left_nz[6] = if ltop_avail { cr } else { 0 };
                             view.left_nz[7] = if bot_left_avail { bot_left_nz[6] } else { 0 };
                         } else {
-                            view.left_nz[4] = if top_left_avail { cb } else { 0 };
+                            view.left_nz[4] = if ltop_avail { cb } else { 0 };
                             view.left_nz[5] = view.left_nz[4];
-                            view.left_nz[6] = if top_left_avail { cr } else { 0 };
+                            view.left_nz[6] = if ltop_avail { cr } else { 0 };
                             view.left_nz[7] = view.left_nz[6];
                         }
                     }
                     view.left_available = if option == 3 {
-                        top_left_avail && bot_left_avail
+                        ltop_avail && bot_left_avail
                     } else {
-                        top_left_avail
+                        ltop_avail
                     };
                 }
 
