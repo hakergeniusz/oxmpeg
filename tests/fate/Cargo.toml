@@ -46,6 +46,7 @@ wedeo-filter-vflip = { workspace = true }
 wedeo-filter-pad = { workspace = true }
 wedeo-filter-transpose = { workspace = true }
 wedeo-filter-fps = { workspace = true }
+wedeo-filter-scale = { workspace = true }
 wedeo-format-ivf-mux = { workspace = true }
 wedeo-format-flv-demux = { workspace = true }
 wedeo-format-flv-mux = { workspace = true }

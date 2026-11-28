@@ -43,6 +43,7 @@ members = [
     "filters/wedeo-filter-pad",
     "filters/wedeo-filter-transpose",
     "filters/wedeo-filter-fps",
+    "filters/wedeo-filter-scale",
     "formats/wedeo-format-ivf-mux",
     "formats/wedeo-format-flv-demux",
     "formats/wedeo-format-flv-mux",
@@ -176,6 +177,7 @@ wedeo-filter-vflip = { path = "filters/wedeo-filter-vflip", version = "0.2.0" }
 wedeo-filter-pad = { path = "filters/wedeo-filter-pad", version = "0.2.0" }
 wedeo-filter-transpose = { path = "filters/wedeo-filter-transpose", version = "0.2.0" }
 wedeo-filter-fps = { path = "filters/wedeo-filter-fps", version = "0.2.0" }
+wedeo-filter-scale = { path = "filters/wedeo-filter-scale", version = "0.2.0" }
 wedeo-format-ivf-mux = { path = "formats/wedeo-format-ivf-mux", version = "0.2.0" }
 wedeo-format-flv-demux = { path = "formats/wedeo-format-flv-demux", version = "0.2.0" }
 wedeo-format-flv-mux = { path = "formats/wedeo-format-flv-mux", version = "0.2.0" }

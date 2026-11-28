@@ -390,7 +390,7 @@ fn copy_block<P: Sample>(
 
 /// Average dst with src: `dst[i] = (dst[i] + src[i] + 1) >> 1`.
 /// The 8-bit path is SIMD-dispatched; 16-bit uses the scalar i32 kernel.
-fn avg_block<P: McSample + PlaneSample>(
+pub(crate) fn avg_block<P: McSample + PlaneSample>(
     dst: &mut [P],
     dst_stride: usize,
     src: &[P],
@@ -663,7 +663,7 @@ fn rounded_div_mv_x2(a: [i16; 2], b: [i16; 2]) -> [i16; 2] {
 }
 
 /// Average four MVs using ROUNDED_DIV (for 4:2:0 chroma with 4x4 sub-blocks).
-fn rounded_div_mv_x4(a: [i16; 2], b: [i16; 2], c: [i16; 2], d: [i16; 2]) -> [i16; 2] {
+pub(crate) fn rounded_div_mv_x4(a: [i16; 2], b: [i16; 2], c: [i16; 2], d: [i16; 2]) -> [i16; 2] {
     [
         rounded_div(a[0] as i32 + b[0] as i32 + c[0] as i32 + d[0] as i32, 4),
         rounded_div(a[1] as i32 + b[1] as i32 + c[1] as i32 + d[1] as i32, 4),
