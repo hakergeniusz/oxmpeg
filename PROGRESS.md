@@ -17,9 +17,9 @@ for the authoritative compact table and the evidence links.
   and lifted JVT-AVC_V1 to 80/135 (four-suite 201/283). Full MBAFF/PAFF pixel
   parity remains open; see `PAFF_RESEARCH.md` Appendices Q, AB and S.
 - HEVC, native port: **32/227** conformance vectors BITEXACT
-- VP9: **222/226** vectors BITEXACT (four CRC differences: one resize, one 8-bit
-  4:2:2, two high-depth 4:2:2; zero zero-frame vectors and zero errors). Wave 10
-  added the high-depth cat6 extension-bit fix, lifting 220/226 to 222/226.
+- VP9: **225/226** vectors BITEXACT (one CRC difference: `vp90-2-05-resize.ivf`;
+  zero zero-frame vectors and zero errors). Wave 10's cat6 fix lifted 220/226
+  to 222/226; wave 14's 4:2:2 sub-8x8 chroma MV fix lifted it to 225/226.
 - WAV/PCM pipeline: byte-identical to FFmpeg 8.0.1 across all FATE suite samples
 - Audio via symphonia: 28 decoders, 10 demuxers, SNR-verified lossy codecs
 - **Video player:** GPU-accelerated via wgpu+winit, 24fps 0-drop 1080p playback,
@@ -92,10 +92,10 @@ Single-threaded gap: wedeo is **12x slower** than FFmpeg (scalar Rust vs C+NEON)
   format, 24 deblock + SAO. Temporal candidates are now aligned after the MV
   table fix; cross-component prediction needs more measured refinement before
   any gate change. See `HEVC_GAPS.md`.
-- **VP9 (four CRC differences).** `vp90-2-05-resize.ivf` needs both restored
+- **VP9 (one CRC difference).** `vp90-2-05-resize.ivf` needs both restored
   scaled MC and FFmpeg n9.1's swscale graph backend; a legacy bicubic prototype
-  was close but not bit-exact. The remaining three are 8-bit and high-depth
-  4:2:2 chroma cases. See `VP9_GAPS.md`.
+  was close but not bit-exact. All 8-bit and high-depth 4:2:2 vectors are now
+  bit-exact. See `VP9_GAPS.md`.
 - **VP9 probability adaptation** - `adapt_probs` is still not wired up between frames.
 - **Player seek** - removed (was buggy), needs reimplementation with ffplay's serial mechanism.
 - **Speed** - MC and deblock dominate; the SSE2 lowpass and deblock hoist experiments

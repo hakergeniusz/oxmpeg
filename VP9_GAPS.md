@@ -979,3 +979,23 @@ frame W=0x7ff37d97/F=0x09ab2b74 and 12760 differing Y pixels became 0);
 10/12-bit 4:2:0 and 4:4:4 remain exact. The 226-vector sweep moved
 220/226 -> 222/226 with 0 ZERO-FRAME and 0 ERROR; the four remaining diffs are
 resize, 8-bit yuv422 and 10/12-bit yuv422. No new failures.
+
+## 4:2:2 sub-8x8 chroma MV averaging fixed (commit ee860ab, 2026-11-28)
+
+The three remaining 4:2:2 vectors were all caused by one MC gap. FFmpeg's
+`vp9_mc_template.c` splits 4:2:2 sub-8x8 chroma into two 4-row halves with
+different averaged MVs: bs=8x4 uses `mv[0]` on top and
+`ROUNDED_DIV_MVx2(mv[0], mv[2])` on bottom; bs=4x4 uses
+`avg(mv[0],mv[1])` on top and `avg(mv[1],mv[2])` on bottom. The bottom choices
+are two libvpx quirks with FFmpeg comments (webm issue 993) and must be
+reproduced for bit-exactness. Wedeo used a single `mv[0]` for all 8 rows,
+corrupting invisible ALTREF frames whose chroma is later referenced.
+
+`codecs/wedeo-codec-vp9/src/mc.rs` now has 4:2:2 branches in
+`sub8x8_chroma_mc` and `sub8x8_chroma_mc_buf`, and the compound-prediction
+sub-8x8 chroma temp buffer height is `(4,8)` for 4:2:2 instead of `(4,4)`.
+Verified on main with a fresh release binary: `vp91-2-04-yuv422.webm` is
+10/10 CRC exact, both `vp93-2-20-*-yuv422.webm` vectors are exact, and the
+226-vector sweep moved 222/226 -> **225/226** with 0 ZERO-FRAME and 0 ERROR.
+The only remaining FAIL is `vp90-2-05-resize.ivf`, which still needs scaled MC
+plus FFmpeg n9.1's swscale graph backend.

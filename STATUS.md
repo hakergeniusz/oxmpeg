@@ -1,6 +1,6 @@
 # Wedeo measured status
 
-Verified at HEAD `63c7725` (2026-11-28) with a freshly built binary.
+Verified at HEAD `ee860ab` (2026-11-28) with a freshly built binary.
 Counts are bit-exact framecrc matches against FFmpeg, except the JVT rows,
 which are MD5 matches against the ITU reference YUV, and rows stating an SNR.
 Research appendices keep their original dates and commits; the numbers below
@@ -14,7 +14,7 @@ are the current ones.
 | JVT-AVC_V1 | 80/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 44/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
 | HEVC, native port | 32/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
-| VP9 | 222/226 | Four CRC differences (one resize, one 8-bit 4:2:2, two high-depth 4:2:2); no zero-frame or error vectors; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
+| VP9 | 225/226 | One CRC difference (`vp90-2-05-resize.ivf`); no zero-frame or error vectors; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
 | Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR (was -4.05 dB before pre-skip) | [DIVERGENCES.md](DIVERGENCES.md) |
 
 ## Current caveats
@@ -35,9 +35,13 @@ are the current ones.
   frame 0 and lifted 200/283 -> 201/283, JVT-AVC_V1 79/135 -> 80/135. Both
   were re-verified on main with fresh release binaries, fmt, clippy and
   workspace tests; the four known ERROR vectors are unchanged.
-- Older docs recording 3/227, 8/227, 211/226, 42/69, 197/283, 199/283,
-  200/283 or "PAFF not implemented" describe earlier measurements or states;
-  use the linked gap docs for the measured progression.
+- The VP9 4:2:2 sub-8x8 chroma MV averaging fix (`ee860ab`) reproduces two
+  libvpx bottom-block MV index quirks and corrects the compound temp buffer
+  height for 4:2:2, lifting 222/226 -> 225/226. All three 4:2:2 vectors are
+  now byte-exact; only `vp90-2-05-resize.ivf` remains.
+- Older docs recording 3/227, 8/227, 211/226, 220/226, 222/226, 42/69,
+  197/283, 199/283, 200/283 or "PAFF not implemented" describe earlier
+  measurements or states; use the linked gap docs for the measured progression.
 
 ## JVT-AVC_V1 failure classification (2026-11-27)
 
