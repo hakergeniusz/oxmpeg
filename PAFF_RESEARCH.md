@@ -2066,3 +2066,138 @@ ndiff 135516 -> 136017). Neither improved CRC, so neither reached the full gate.
 Do not treat state 68 as a root cause; the next attempt needs a faithful
 pure-PAFF top-neighbor availability model that does not break other CABAC
 contexts.
+
+## Appendix AE: PAFF frame-row stepping, not luma_block_offset (2026-11-28, analysis)
+
+Read-only source analysis corrected the earlier `luma_block_offset()` hypothesis.
+`mb.rs:771-793` already matches FFmpeg `h264_mb_template.c:56-73`: for
+`mb_y=2k+1` both produce frame row `32k+1` with `stride*2`. The formula is fine
+for MBAFF and pure PAFF.
+
+The real bug is row stepping in the slice loops. FFmpeg `h264_slice.c:2781-2790`
+and `2838-2847` do `++sl->mb_y` twice per field/MBAFF row, and
+`h264_slice_init()` at `1973-1978` converts `first_mb_addr` to a frame MB row
+via `(first_mb_addr/mb_width) << FIELD_OR_MBAFF_PICTURE`. Wedeo's
+`decode_slice_cabac()` (`decoder.rs:2389-2562`) steps `mb_addr += 1` per row at
+`2460`/`2544`, so field row f=1 is written to frame row 1 instead of 2, f=2 to
+frame row 2, and so on. This explains why rows 0-31 look correct while row 32
+onward is wrong (row 32 holds the previous field row's content), and why the
+P_SKIP-only fix changed nothing.
+
+Minimal fix plan (analysis only, not yet applied):
+
+1. `decoder.rs` `decode_slice_cabac()`: after each `mb_addr += 1` at `2460` and
+   `2544`, when the row wraps (`mb_addr % mb_width == 0`) and `is_paff`, add
+   `mb_addr += mb_width`. Place it after the deblock call so
+   `inline_deblock_paff_bottom_row()` still sees `completed_row = 2k+1`.
+   `top_stride = 2*mb_width` at `2399-2402` is already correct.
+2. `decoder.rs` `decode_slice_cavlc()` (`1725`): convert
+   `hdr.first_mb_in_slice` with `paff_frame_mb_addr()` at `1748`, and apply the
+   same PAFF row skip at `1824` and `1883`.
+3. `mb.rs` `compute_mbaff_neighbors()` (`127-261`): in the early
+   `!is_mbaff` branch, use `top_stride = 2*mb_stride` when `curr_field`; do NOT
+   run the FRAME_MBAFF `left_block_options` remap for pure PAFF (FFmpeg skips it
+   at `h264_mvpred.h:509-541`). `mbaff_skip_neighbors()` needs the same for
+   consistency.
+4. `mvpred.rs` `neighbor_b()` (`367-385`) and `get_neighbors_slice()`
+   (`617-632`): B/C neighbors need `mb_y-2` for field MBs (pass a field flag or
+   consult `slice_table`). This is the root of the P_SKIP `[6,0]` chain.
+5. Top-right availability checks in `hires.rs:126-132`, `mb.rs:4181-4183` and
+   `mb.rs:4390-4394` test `ctx.is_mbaff && ctx.mb_field`; widen to `ctx.mb_field`
+   because pure PAFF has `is_mbaff=false`.
+
+Chroma offset functions need no formula change; they only need the corrected
+frame `mb_y`. Progressive and MBAFF paths should be unaffected by the branch
+conditions. Full four-suite gate is required, with special attention to PAFF
+and PAFF+frame vectors and to already-exact 4:2:2 vectors for regressions.
+
+### Measured attempt (2026-11-28, no patch)
+
+All five plan items were implemented at baseline `7274dab` and measured with
+fresh release binaries. Steps 1-3 (slice row stepping, CAVLC first-MB address
+and row stepping, PAFF neighbor top stride) left the suite at `201/283` and
+turned `HCHP3_HHI_A` from FAIL into a real hang: the reference binary emits
+255 CRC lines in 0.5 s while the candidate timed out after 120 s with only
+5 lines. It was an already-failing vector, but the new ERROR fails the gate.
+
+Step 4 added `MvContext::field_top` and B/C/D neighbors selecting the top row
+two MB rows up. This visibly improved pixels (`Freh7_B` frame 0 Y_max 240 -> 11,
+U_max 148 -> 9, V_max 195 -> 16) but frames 1-9 still had Y_max 226-245 and the
+vector stayed at 0/100 matching frames. Step 5 (widening top-right availability
+to `ctx.mb_field`) changed nothing beyond step 4.
+
+Final gate on step 5: fmt, clippy and 1236 workspace tests passed, but the full
+sweep stayed at `201/283` with the `HCHP3_HHI_A` ERROR, so the whole candidate
+stack was reverted. The row-stepping model is directionally right for early PAFF
+pixels but not sufficient, and its interaction with deblock row completion
+(`inline_deblock_paff_bottom_row()`) can hang. Candidate diff and per-step logs
+are kept at `/tmp/ai-agent/w13-logs/` (ephemeral).
+
+## Appendix AF: FREXT02 frame 1 inter/MBAFF field path (2026-11-28, analysis)
+
+Read-only measurement of `FREXT02_JVC_C` frame 1 using wave 12's candidate YUV
+pair (frame 0 byte-identical, frame 1 Y diff 100027 / U 24810 / V 24433):
+first Y difference at row 0, col 16, Wedeo 252 vs FFmpeg 253. Differences are
+spread evenly across rows and columns (not a field-row shift); MB columns 0..10
+are partially wrong and columns 11+ are fully wrong, i.e. propagation from the
+first field-coded inter MB via MV/reference neighbors.
+
+ffmpeg `-debug pict` and gdb show frame 0 is IDR I (poc 65536/65537), frame 1
+is a P frame, MBAFF (`struct=3`), 396 MBs: 320 inter and 76 intra. The first
+failing MB(1,0)/(1,1) is a 16x8 interlaced L0 field MB with ref indices
+`0,0,1,1` selecting top/bottom fields; MB(1,0) partitions use reference
+poc 65536/65537 with `mx/my = 64/0` and `57/32`, and the chroma parity fix
+changes `my` 32 -> 30 and 36 -> 38 (`dy=6`).
+
+Wedeo-side conclusions (source-level inference, not runtime traces):
+
+1. `refs.rs::expand_short_term()` only emits a frame reference for
+   `structure == 3`, so no top/bottom field entries exist for MBAFF field MBs;
+   `apply_mc_partition()`'s `field_view` is then always false and field MBs read
+   the wrong reference rows.
+2. `cavlc.rs::decode_mb_cavlc()` passes `num_ref_idx_l0_active` (=1) directly
+   to `read_ref_idx` at lines 1025/1031/1062/1113/1165, while FFmpeg
+   `h264_cavlc.c:866/946/977/1015` uses `ref_count << MB_MBAFF(sl)` (=2). The
+   first field inter MB's ref_idx bits are therefore never consumed, shifting
+   all later MVD reads.
+3. `apply_mc_partition()` lacks FFmpeg's chroma parity correction
+   `my += 2*((mb_y&1)-(ref_pic.parity-1))`, so the measured 30/38 become 32/36.
+4. CAVLC MV neighbor prediction lacks `FIX_MV_MBAFF`/`MAP_MVS`; the CABAC path
+   has `cabac.rs::map_mbaff_neighbor()` (line 608) as a template. This drives
+   the column-by-column propagation.
+5. The wave 12 `FIELD_SCAN_8X8_CAVLC` fix is independent: it only repaired the
+   I-slice residual in frame 0, which does not touch ref_idx, reference lists,
+   MC or chroma parity.
+
+Verification plan: first reapply the field scan table, then add MBAFF field
+`ref_count << MB_MBAFF` in `decode_mb_cavlc()` and check frame 1's first pixel
+with deblock disabled; then add field reference entries, the chroma parity
+correction, and CAVLC MAP_MVS in that order, measuring each step against the
+frame-1 first-pixel coordinate and the three-plane diff counts. Full four-suite
+gate is required for any committed patch.
+
+### Measured attempt (2026-11-28, no patch)
+
+All four steps were implemented and measured with a fresh release binary at
+baseline `7274dab`, deblock disabled. `FIELD_SCAN_8X8_CAVLC` alone made frame 0
+bit-exact on Y/U/V (CRC identical) but left frame 1 at Y diff 100027.
+Then:
+
+| Step | frame 1 Y diff | frame 1 U/V diff | first differing pixel |
+|---|---|---|---|
+| ref_count << MB_MBAFF in `read_ref_idx` | 77466 | 12431 / 9638 | (0,80) 159 vs 165 |
+| + field reference entries, even/odd idx selects field | 73277 | 10906 / 7862 | (0,206) 129 vs 131 |
+| + chroma parity correction | 73277 | 10874 / 7965 | (0,206) |
+| + CAVLC MAP_MVS / FIX_MV_MBAFF | 70958 | 10167 / 7660 | (0,344) 171 vs 178 |
+
+Dropping the parity correction at the last step kept Y at 70958 and improved
+chroma slightly (U 10236 / V 7544), but parity is FFmpeg behavior and was kept
+for the gate measurement. A variant writing the current MB's `mb_field_flag`
+early made Y worse (71514) and moved the first diff back to (1,16), so it was
+reverted.
+
+A fresh release sweep stayed at `TOTAL: 201/283` with per-suite counts
+unchanged (50/52, 27/27, 80/135, 44/69) and no new ERROR/FAIL, so the whole
+candidate stack was reverted. The direction is measurably correct but frame 1
+still has ~70k wrong Y samples; this needs a different root cause, not more of
+the same four steps.
