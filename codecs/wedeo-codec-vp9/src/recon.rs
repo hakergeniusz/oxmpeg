@@ -1022,19 +1022,44 @@ fn reconstruct_inter_block_impl<P: ItxfmSample + PlaneSample + mc::McSample>(
         let y = P::plane_slice_mut(&mut fb.y).expect("luma plane sample type matches bit depth");
         let u = P::plane_slice_mut(&mut fb.u).expect("U plane sample type matches bit depth");
         let v = P::plane_slice_mut(&mut fb.v).expect("V plane sample type matches bit depth");
-        mc::inter_pred(
-            y,
-            u,
-            v,
-            fb.y_stride,
-            fb.uv_stride,
-            block,
-            ref_slots,
-            &header.ref_idx,
-            header.subsampling_x,
-            header.subsampling_y,
-            bit_depth,
-        );
+        // FFmpeg vp9recon.c:584-594: when either reference has a scaled
+        // dimension, the whole inter prediction uses the scaled template.
+        let ref0 = block.ref_frame[0] as usize;
+        let needs_scaled = header.mvscale[ref0][0] != 0
+            || (block.comp && header.mvscale[block.ref_frame[1] as usize][0] != 0);
+        if needs_scaled {
+            crate::scaled_mc::inter_pred_scaled(
+                y,
+                u,
+                v,
+                fb.y_stride,
+                fb.uv_stride,
+                block,
+                ref_slots,
+                &header.ref_idx,
+                header.subsampling_x,
+                header.subsampling_y,
+                bit_depth,
+                &header.mvscale,
+                &header.mvstep,
+                header.width as usize,
+                header.height as usize,
+            );
+        } else {
+            mc::inter_pred(
+                y,
+                u,
+                v,
+                fb.y_stride,
+                fb.uv_stride,
+                block,
+                ref_slots,
+                &header.ref_idx,
+                header.subsampling_x,
+                header.subsampling_y,
+                bit_depth,
+            );
+        }
     }
 
     let y = P::plane_slice_mut(&mut fb.y).expect("luma plane sample type matches bit depth");

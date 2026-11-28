@@ -269,6 +269,32 @@ impl Vp9Decoder {
             }
         }
 
+        // FFmpeg vp9.c:854-884: scaled motion compensation ratios for each
+        // reference slot. Zero means the reference has the same dimensions
+        // as the current frame and ordinary MC applies.
+        if header.frame_type == FrameType::InterFrame && !header.intra_only {
+            for i in 0..3 {
+                let slot = header.ref_idx[i] as usize;
+                if let Some(rf) = &self.ref_store.slots[slot] {
+                    let refw = rf.width;
+                    let refh = rf.height;
+                    if refw == header.width && refh == header.height {
+                        continue;
+                    }
+                    if header.width * 2 >= refw
+                        && header.height * 2 >= refh
+                        && header.width <= 16 * refw
+                        && header.height <= 16 * refh
+                    {
+                        let sx = ((refw as u64) << 14) / header.width as u64;
+                        let sy = ((refh as u64) << 14) / header.height as u64;
+                        header.mvscale[i] = [sx as u16, sy as u16];
+                        header.mvstep[i] = [((16 * sx) >> 14) as u8, ((16 * sy) >> 14) as u8];
+                    }
+                }
+            }
+        }
+
         // FFmpeg vp9.c:568-571, 641-643:
         //   last_invisible = s->s.h.invisible;                    (previous frame)
         //   s->s.h.invisible = !get_bits1(&s->gb);                (this frame)

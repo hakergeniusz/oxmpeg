@@ -4088,6 +4088,7 @@ dependencies = [
  "wedeo-filter-graph",
  "wedeo-filter-hflip",
  "wedeo-filter-pad",
+ "wedeo-filter-scale",
  "wedeo-filter-transpose",
  "wedeo-filter-vflip",
  "wedeo-format",
@@ -4290,6 +4291,7 @@ dependencies = [
  "wedeo-filter-graph",
  "wedeo-filter-hflip",
  "wedeo-filter-pad",
+ "wedeo-filter-scale",
  "wedeo-filter-transpose",
  "wedeo-filter-vflip",
  "wedeo-format",
@@ -4394,6 +4396,13 @@ dependencies = [
  "inventory",
  "wedeo-core",
  "wedeo-filter",
+]
+
+[[package]]
+name = "wedeo-filter-scale"
+version = "0.2.0"
+dependencies = [
+ "wedeo-core",
 ]
 
 [[package]]

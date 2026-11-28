@@ -209,6 +209,11 @@ pub struct FrameHeader {
     /// If width/height are 0, this indicates which ref_idx[i] to copy
     /// dimensions from. -1 means explicit dimensions were given.
     pub size_from_ref: i8,
+    /// FFmpeg `mvscale[i][dim]`: reference-to-current size ratio in 1/2^14
+    /// units, zero when the reference has the same dimensions.
+    pub mvscale: [[u16; 2]; 3],
+    /// FFmpeg `mvstep[i][dim]`: scaled block step in 1/16-pel units.
+    pub mvstep: [[u8; 2]; 3],
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +619,8 @@ where
             frame_ctx_id: 0,
             use_last_frame_mvs: false,
             size_from_ref: -1,
+            mvscale: [[0; 2]; 3],
+            mvstep: [[0; 2]; 3],
         };
         let tile_off = gb.byte_pos();
         return Ok((hdr, tile_off));
@@ -1323,6 +1330,8 @@ where
         // Vp9Decoder::decode_frame computes the real value after parsing.
         use_last_frame_mvs: false,
         size_from_ref,
+        mvscale: [[0; 2]; 3],
+        mvstep: [[0; 2]; 3],
     };
 
     Ok((hdr, tile_data_offset))

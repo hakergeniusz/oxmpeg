@@ -33,6 +33,7 @@ use wedeo_filter_fps as _;
 use wedeo_filter_graph as _;
 use wedeo_filter_hflip as _;
 use wedeo_filter_pad as _;
+use wedeo_filter_scale as _;
 use wedeo_filter_transpose as _;
 use wedeo_filter_vflip as _;
 use wedeo_format_avi_demux as _;
@@ -53,6 +54,7 @@ use wedeo_rav1d as _;
 use wedeo_symphonia as _;
 
 use wedeo_codec::decoder::{Decoder, DecoderBuilder};
+use wedeo_core::Frame;
 use wedeo_core::error::Error;
 use wedeo_core::frame::FramePlane;
 use wedeo_core::media_type::MediaType;
@@ -230,6 +232,9 @@ fn main() {
     // Determine which streams need decoding and create decoders for them.
     let mut decoders: Vec<Option<Box<dyn Decoder>>> = Vec::new();
     let mut decode_stream_indices: Vec<bool> = Vec::new();
+    // FFmpeg configures its filter graph from the first decoded frame; later
+    // frames with different dimensions are auto-scaled back to that size.
+    let mut display_sizes: Vec<Option<(u32, u32)>> = Vec::new();
 
     for stream in &ctx.streams {
         let cp = &stream.codec_params;
@@ -257,6 +262,7 @@ fn main() {
                 Ok(dec) => {
                     decoders.push(Some(dec));
                     decode_stream_indices.push(true);
+                    display_sizes.push(None);
                 }
                 Err(e) => {
                     eprintln!("Error creating decoder for stream {i}: {e}");
@@ -274,6 +280,7 @@ fn main() {
             }
             decoders.push(None);
             decode_stream_indices.push(false);
+            display_sizes.push(None);
         }
     }
 
@@ -290,7 +297,13 @@ fn main() {
                         eprintln!("Error decoding packet for stream {si}: {e}");
                         std::process::exit(1);
                     }
-                    drain_frames(decoder.as_mut(), si, &mut out, &mut raw_yuv_file);
+                    drain_frames(
+                        decoder.as_mut(),
+                        si,
+                        &mut out,
+                        &mut raw_yuv_file,
+                        &mut display_sizes[si],
+                    );
                 } else {
                     // Passthrough mode: checksum raw packet data
                     let data = packet.data.data();
@@ -314,7 +327,13 @@ fn main() {
                 for (si, dec_opt) in decoders.iter_mut().enumerate() {
                     if let Some(decoder) = dec_opt {
                         let _ = decoder.send_packet(None);
-                        drain_frames(decoder.as_mut(), si, &mut out, &mut raw_yuv_file);
+                        drain_frames(
+                            decoder.as_mut(),
+                            si,
+                            &mut out,
+                            &mut raw_yuv_file,
+                            &mut display_sizes[si],
+                        );
                     }
                 }
                 break;
@@ -327,16 +346,47 @@ fn main() {
     }
 }
 
+/// Apply FFmpeg's automatic output scaling: the first decoded frame's size
+/// becomes the filter graph's configured size, and later frames whose coded
+/// size differs are bicubic-rescaled to it.
+fn maybe_scale(frame: Frame, display_size: &mut Option<(u32, u32)>) -> Frame {
+    // Debug-only escape hatch for comparing raw decoder output against
+    // FFmpeg's `-noautoscale` reference.
+    if std::env::var_os("WEDEO_NO_AUTOSCALE").is_some() {
+        return frame;
+    }
+    let size = match frame.video() {
+        Some(v) => (v.width, v.height),
+        None => return frame,
+    };
+    if display_size.is_none() {
+        *display_size = Some(size);
+    }
+    let target = display_size.expect("display size was just set");
+    if size == target {
+        return frame;
+    }
+    match wedeo_filter_scale::scale_frame(&frame, target.0, target.1) {
+        Ok(scaled) => scaled,
+        Err(e) => {
+            eprintln!("Error scaling frame from {size:?} to {target:?}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Drain all available frames from a decoder and write framecrc lines.
 fn drain_frames(
     decoder: &mut dyn Decoder,
     si: usize,
     out: &mut impl Write,
     raw_yuv_file: &mut Option<std::fs::File>,
+    display_size: &mut Option<(u32, u32)>,
 ) {
     loop {
         match decoder.receive_frame() {
             Ok(frame) => {
+                let frame = maybe_scale(frame, display_size);
                 if let Some(video) = frame.video() {
                     let geom = match YuvGeometry::for_format(video.format) {
                         Some(geom) => geom,

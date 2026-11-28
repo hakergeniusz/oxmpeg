@@ -1902,6 +1902,9 @@ fn run_pipeline(
     // first picture is emitted. Drain only after a small batch so they can
     // overlap work across frames.
     let mut video_pending = 0u32;
+    // FFmpeg configures the output scaler from the first decoded frame and
+    // auto-scales later frames whose coded size changes.
+    let mut video_display_size: Option<(u32, u32)> = None;
     const DECODE_BATCH: u32 = 64;
     let started = Instant::now();
 
@@ -1954,7 +1957,10 @@ fn run_pipeline(
                     loop {
                         match dec.receive_frame() {
                             Ok(frame) => {
-                                let frames = filter_frames(pipeline.video_graph.as_mut(), frame)?;
+                                let frames = autoscale_frames(
+                                    filter_frames(pipeline.video_graph.as_mut(), frame)?,
+                                    &mut video_display_size,
+                                )?;
                                 for frame in frames {
                                     if video_frames_out >= frame_limit {
                                         break;
@@ -2046,7 +2052,10 @@ fn run_pipeline(
         loop {
             match dec.receive_frame() {
                 Ok(frame) => {
-                    let frames = filter_frames(pipeline.video_graph.as_mut(), frame)?;
+                    let frames = autoscale_frames(
+                        filter_frames(pipeline.video_graph.as_mut(), frame)?,
+                        &mut video_display_size,
+                    )?;
                     for frame in frames {
                         if video_frames_out < frame_limit {
                             enc.send_frame(Some(&frame))?;
@@ -2113,6 +2122,31 @@ fn filter_frames(graph: Option<&mut Graph>, frame: Frame) -> wedeo_core::Result<
         Some(graph) => graph.process(frame),
         None => Ok(vec![frame]),
     }
+}
+
+/// Replicate FFmpeg's automatic output scaling: the first decoded frame's
+/// size configures the graph, and later frames with a different coded size
+/// are bicubic-rescaled back to it.
+fn autoscale_frames(
+    frames: Vec<Frame>,
+    display_size: &mut Option<(u32, u32)>,
+) -> wedeo_core::Result<Vec<Frame>> {
+    let mut out = Vec::with_capacity(frames.len());
+    for frame in frames {
+        if let Some(video) = frame.video() {
+            let size = (video.width, video.height);
+            if display_size.is_none() {
+                *display_size = Some(size);
+            }
+            let target = display_size.expect("display size was just set");
+            if size != target {
+                out.push(wedeo_filter_scale::scale_frame(&frame, target.0, target.1)?);
+                continue;
+            }
+        }
+        out.push(frame);
+    }
+    Ok(out)
 }
 
 fn drain_encoder_to_output(
