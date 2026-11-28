@@ -1,4 +1,4 @@
-//! Conformance / integration tests for `wedeo-codec-hevc-cabac`.
+//! Conformance / integration tests for `oxmpeg-codec-hevc-cabac`.
 //!
 //! The engine is a library (not a framecrc-producing decoder), so these tests
 //! verify two things: exact FFmpeg-derived bin values on synthetic streams,
@@ -8,8 +8,8 @@
 
 use std::path::PathBuf;
 
-use wedeo_codec_hevc_cabac::{Cabac, ScanType};
-use wedeo_codec_hevc_ps::{
+use oxmpeg_codec_hevc_cabac::{Cabac, ScanType};
+use oxmpeg_codec_hevc_ps::{
     ParamSets, annex_b_split, ebsp_to_rbsp, parse_nal_header, parse_slice_header,
 };
 
@@ -94,13 +94,13 @@ fn fate_hevc_cabac_real_slices() {
             break; // one slice per sample is enough to exercise the engine
         }
     }
-    wedeo_fate::skip_if_no_samples!(slices_checked, "HEVC CABAC slice");
+    oxmpeg_fate::skip_if_no_samples!(slices_checked, "HEVC CABAC slice");
 }
 
 #[test]
 fn fate_hevc_cabac_scan_tables_from_ps() {
     // The crate must re-export the PS crate's diagonal scans unchanged.
-    use wedeo_codec_hevc_cabac::tables as t;
+    use oxmpeg_codec_hevc_cabac::tables as t;
     assert_eq!(t::DIAG_SCAN4X4_X.len(), 16);
     assert_eq!(t::DIAG_SCAN8X8_X.len(), 64);
     assert_eq!(t::DIAG_SCAN8X8_X[63], 7);

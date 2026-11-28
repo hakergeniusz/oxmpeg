@@ -1,0 +1,33 @@
+[package]
+name = "oxmpeg-codec-h264"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "H.264/AVC video codec for oxmpeg"
+
+[features]
+default = ["asm"]
+asm = []
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
+
+[dev-dependencies]
+divan = { workspace = true }
+
+[[bench]]
+name = "h264_bench"
+harness = false
+
+[lints]
+workspace = true

@@ -1,18 +1,18 @@
-//! Conformance / registration tests for `wedeo-filter-graph`.
+//! Conformance / registration tests for `oxmpeg-filter-graph`.
 //!
 //! Verifies that the graph crate's built-in source, sink and identity filters
-//! are visible through the shared `wedeo_filter` registry and that a graph
+//! are visible through the shared `oxmpeg_filter` registry and that a graph
 //! built entirely from registry factories transports frames end to end.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use wedeo_core::error::Result;
-use wedeo_core::frame::Frame;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_core::rational::Rational;
-use wedeo_filter_graph::{
+use oxmpeg_core::error::Result;
+use oxmpeg_core::frame::Frame;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_filter_graph::{
     Filter, FilterDescriptor, FilterFlags, FilterFormat, FilterFormats, FilterLinkConfig,
     FilterPadDescriptor, FilterPadDirection, FormatsConfig, Graph, filters, find_filter_by_name,
 };
@@ -33,7 +33,7 @@ fn graph_builtin_filters_registered() {
         "anull",
     ] {
         let factory = find_filter_by_name(name)
-            .unwrap_or_else(|| panic!("'{name}' filter was not registered by wedeo-filter-graph"));
+            .unwrap_or_else(|| panic!("'{name}' filter was not registered by oxmpeg-filter-graph"));
         assert_eq!(factory.descriptor().name, name);
     }
 }

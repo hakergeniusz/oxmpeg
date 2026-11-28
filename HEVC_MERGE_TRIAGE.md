@@ -15,18 +15,18 @@ frames of 149760 bytes, so this is a pixel divergence, not a frame-count issue.
 | plane | differing bytes | first differing sample |
 |---|---|---|
 | Y | 0 / 99840 | none |
-| Cb | 19769 / 49920 | x=67, y=0: Wedeo 169, FFmpeg 156 |
-| Cr | 20460 / 49920 | x=67, y=0: Wedeo 120, FFmpeg 111 |
+| Cb | 19769 / 49920 | x=67, y=0: Oxmpeg 169, FFmpeg 156 |
+| Cr | 20460 / 49920 | x=67, y=0: Oxmpeg 120, FFmpeg 111 |
 
 Frame 0 luma is byte-exact but chroma is not. Later frames also diverge in
-luma (frame 1 first luma diff at x=0, y=0: Wedeo 139, FFmpeg 138), consistent
+luma (frame 1 first luma diff at x=0, y=0: Oxmpeg 139, FFmpeg 138), consistent
 with a reconstructed-reference error that propagates through inter prediction.
 
 ## Hypotheses rejected with extracted values
 
 - Chroma QP / dequant mismatch: rejected. At the chroma TU x0=128, y0=0,
   log2_trafo_size=2, c_idx=1, FFmpeg reports qp_y=32 and all QP offsets zero.
-  Its nonzero levels are `720, -720, -1440, 720, 720, -2160, 2160`; Wedeo's
+  Its nonzero levels are `720, -720, -1440, 720, 720, -2160, 2160`; Oxmpeg's
   `decode_residual` returns the identical set for the same block.
 - Chroma motion interpolation as the first cause: rejected. The first
   divergent sample is inside an intra CTU. FFmpeg reports `MODE_INTRA`,
@@ -34,12 +34,12 @@ with a reconstructed-reference error that propagates through inter prediction.
   top and left samples 102, and first prediction samples 102, 102, 102, 101.
 
 FFmpeg SAO parameters at that CTB (c=1) were extracted as `eo=3` and offsets
-`0/2/0/0/0`, but Wedeo's corresponding values were not captured before the
+`0/2/0/0/0`, but Oxmpeg's corresponding values were not captured before the
 time budget ended, so SAO cannot yet be blamed or cleared.
 
 ## Next step
 
-Capture Wedeo's SAO parameters for the same CTB and compare with the FFmpeg
+Capture Oxmpeg's SAO parameters for the same CTB and compare with the FFmpeg
 values above. If they match, extract the post-prediction/pre-SAO chroma sample
 at (67,0) in both decoders. Do not patch on these partial results.
 
@@ -57,7 +57,7 @@ above, so this file's original "first divergence" is historical.
 - SAO parameters match exactly: c1 Edge eo=3 offsets `0/2/0/0/0`, c2 Edge
   eo=3 offsets `0/0/0/-1/-2` on both decoders.
 - Sample (67,0) also matches: FFmpeg prediction 101 + residual 55 = 156,
-  Wedeo identical; deblock and SAO leave it at 156 (EO=3 top row uses
+  Oxmpeg identical; deblock and SAO leave it at 156 (EO=3 top row uses
   `offset_val[0]=0`).
 - The first luma difference at that HEAD (`ce02fc5`) moved to Y(384,6).
 

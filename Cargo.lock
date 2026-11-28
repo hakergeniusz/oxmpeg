@@ -26,22 +26,23 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ahash"
-version = "0.8.12"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
+checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
- "getrandom",
+ "getrandom 0.4.3",
  "once_cell",
+ "serde",
  "version_check",
- "zerocopy 0.8.48",
+ "zerocopy 0.8.66",
 ]
 
 [[package]]
 name = "aho-corasick"
-version = "1.1.4"
+version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
 dependencies = [
  "memchr",
 ]
@@ -66,9 +67,9 @@ dependencies = [
 
 [[package]]
 name = "allocator-api2"
-version = "0.2.21"
+version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "alsa"
@@ -77,7 +78,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "812947049edcd670a82cd5c73c3661d2e58468577ba8489de58e1a73c04cbd5d"
 dependencies = [
  "alsa-sys",
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "cfg-if",
  "libc",
 ]
@@ -99,7 +100,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f2a1bb052857d5dd49572219344a7332b31b76405648eabac5bc68978251bcd"
 dependencies = [
  "android-properties",
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "cc",
  "jni 0.22.4",
  "libc",
@@ -108,7 +109,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -119,9 +120,9 @@ checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
 
 [[package]]
 name = "android_system_properties"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "819e7219dbd41043ac279b19830f2efc897156490d7fd6ea916720117ee66311"
+checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
 dependencies = [
  "libc",
 ]
@@ -178,15 +179,15 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.102"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arbitrary"
-version = "1.4.2"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
 name = "arg_enum_proc_macro"
@@ -196,7 +197,7 @@ checksum = "0ae92a5119aa49cdbcf6b9f893fe4e1d98b04ccbf82ee0584ad948a44a734dea"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -207,9 +208,9 @@ checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
 
 [[package]]
 name = "arrayvec"
-version = "0.7.6"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "as-raw-xcb-connection"
@@ -264,22 +265,23 @@ checksum = "49c98dba06b920588de7d63f6acc23f1e6a9fade5fd6198e564506334fb5a4f5"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "audio-core"
-version = "0.2.1"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f93ebbf82d06013f4c41fe71303feb980cddd78496d904d06be627972de51a24"
+checksum = "1a42cf8e5706cfa99ddfdf1b7d7b5f85541e0c06ae6b6df9c404fd0f6d2351ae"
 
 [[package]]
 name = "audioadapter"
-version = "2.0.0"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e25c5bb54993ad4693d8b68b6f29f872c5fd9f92a6469d0acb0cbaf80a13d0f9"
+checksum = "98e72b98fa467adcb7a88c5d1b8b686193185c81b9bf9c3fa3ac3524180cd55c"
 dependencies = [
  "audio-core",
+ "libm",
  "num-traits",
 ]
 
@@ -306,9 +308,9 @@ dependencies = [
 
 [[package]]
 name = "autocfg"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
+checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "av-bitstream"
@@ -316,6 +318,19 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e539d00bcd8aac3be7f171b32cd0f10de8a279d2824dda582b3fa54d708c8028"
 dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "av-data"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fca67ba5d317924c02180c576157afd54babe48a76ebc66ce6d34bb8ba08308e"
+dependencies = [
+ "byte-slice-cast",
+ "bytes",
+ "num-derive",
+ "num-rational",
  "num-traits",
 ]
 
@@ -349,7 +364,7 @@ dependencies = [
  "num-traits",
  "pastey 0.1.1",
  "rayon",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "v_frame",
  "y4m",
 ]
@@ -391,17 +406,17 @@ checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
 
 [[package]]
 name = "bitflags"
-version = "2.11.0"
+version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "843867be96c8daad0d758b57df9392b6d8d271134fce549de6ce169ff98a92af"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bitstream-io"
-version = "4.9.0"
+version = "4.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60d4bd9d1db2c6bdf285e223a7fa369d5ce98ec767dec949c6ca62863ce61757"
+checksum = "7eff00be299a18769011411c9def0d827e8f2d7bf0c3dbf53633147a8867fd1f"
 dependencies = [
- "core2",
+ "no_std_io2",
 ]
 
 [[package]]
@@ -419,7 +434,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c132eebf10f5cad5289222520a4a058514204aed6d791f1cf4fe8088b82d15f"
 dependencies = [
- "objc2 0.5.2",
+ "objc2 0.5.3",
 ]
 
 [[package]]
@@ -428,42 +443,48 @@ version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
 dependencies = [
- "objc2 0.6.4",
+ "objc2 0.6.5",
 ]
 
 [[package]]
 name = "built"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4ad8f11f288f48ca24471bbd51ac257aaeaaa07adae295591266b792902ae64"
+checksum = "5c0e531d93d39c34eef561e929e8a7f86d77a5af08aac4f6d6e39976c51858e9"
 dependencies = [
  "git2",
 ]
 
 [[package]]
 name = "bumpalo"
-version = "3.20.2"
+version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d20789868f4b01b2f2caec9f5c4e0213b41e3e5702a50157d699ae31ced2fcb"
+checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "byte-slice-cast"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7575182f7272186991736b70173b0ea045398f984bf5ebbb3804736ce1330c9d"
 
 [[package]]
 name = "bytemuck"
-version = "1.25.0"
+version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8efb64bd706a16a1bdde310ae86b351e4d21550d98d056f22f8a7f7a2183fec"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 dependencies = [
  "bytemuck_derive",
 ]
 
 [[package]]
 name = "bytemuck_derive"
-version = "1.10.2"
+version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9abbd1bc6865053c427f7198e6af43bfdedc55ab791faed4fbd361d789575ff"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -474,9 +495,9 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "bytes"
-version = "1.11.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "calloop"
@@ -484,7 +505,7 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b99da2f8558ca23c71f4fd15dc57c906239752dd27ff3c00a1d56b685b7cbfec"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "log",
  "polling",
  "rustix 0.38.44",
@@ -506,9 +527,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.2.57"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a0dd1ca384932ff3641c8718a02769f1698e7563dc6974ffd03346116310423"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -524,21 +545,21 @@ checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
 
 [[package]]
 name = "cfg-if"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cfg_aliases"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "clap"
-version = "4.6.0"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b193af5b67834b676abd72466a96c1024e6a6ad978a1f484bd90b85c94041351"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -546,9 +567,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.0"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "714a53001bf66416adb0e2ef5ac857140e7dc3a0c48fb28b2f10762fc4b5069f"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -558,30 +579,30 @@ dependencies = [
 
 [[package]]
 name = "clap_complete"
-version = "4.6.0"
+version = "4.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c9f1dde76b736e3681f28cec9d5a61299cbaae0fce80a68e43724ad56031eb"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
 dependencies = [
  "clap",
 ]
 
 [[package]]
 name = "clap_derive"
-version = "4.6.0"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1110bd8a634a1ab8cb04345d8d878267d57c3cf1b38d91b71af6686408bbca6a"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
 dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "clap_lex"
-version = "1.1.0"
+version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codespan-reporting"
@@ -602,9 +623,9 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "combine"
-version = "4.6.7"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
+checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "memchr",
@@ -685,21 +706,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "core2"
-version = "0.4.0"
+name = "core_detect"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b49ba7ef1ad6107f8824dbe97de947cbaac53c44e7f9756a1fba0d37c1eec505"
-dependencies = [
- "memchr",
-]
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "coreaudio-rs"
-version = "0.14.0"
+version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d15c3c3cee7c087938f7ad1c3098840b3ef1f1bdc7f6e496336c3b1e7a6f3914"
+checksum = "7d5d7dca3ebcf65a035582c9ad4385371a9d9ee6537474d2a278f4e1e475bb58"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "libc",
  "objc2-audio-toolbox",
  "objc2-core-audio",
@@ -724,7 +742,7 @@ dependencies = [
  "ndk-context",
  "num-derive",
  "num-traits",
- "objc2 0.6.4",
+ "objc2 0.6.5",
  "objc2-audio-toolbox",
  "objc2-avf-audio",
  "objc2-core-audio",
@@ -739,9 +757,9 @@ dependencies = [
 
 [[package]]
 name = "crossbeam"
-version = "0.8.4"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1137cd7e7fc0fb5d3c5a8678be38ec56e819125d8d7907411fe24ccb943faca8"
+checksum = "e71406cd8807725f7ac2f999a4cdd32e98f829fdf65f528343cebf945e41df1e"
 dependencies = [
  "crossbeam-channel",
  "crossbeam-deque",
@@ -752,18 +770,18 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-channel"
-version = "0.5.15"
+version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82b8f8f868b36967f9606790d1903570de9ceaf870a7bf9fbbd3016d636a2cb2"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
 dependencies = [
  "crossbeam-utils",
 ]
 
 [[package]]
 name = "crossbeam-deque"
-version = "0.8.6"
+version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dd111b7b7f7d55b72c0a6ae361660ee5853c9af73f70c3c2ef6858b950e2e51"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
 dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
@@ -780,18 +798,18 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-queue"
-version = "0.3.12"
+version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f58bbc28f91df819d0aa2a2c00cd19754769c2fad90579b3592b1c9ba7a3115"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
 dependencies = [
  "crossbeam-utils",
 ]
 
 [[package]]
 name = "crossbeam-utils"
-version = "0.8.21"
+version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crunchy"
@@ -828,7 +846,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1e04941e6acf6d42b8ff109e35a0f0237334aee1bfd7ad43a7f18d38451e0d9"
 dependencies = [
  "itertools 0.14.0",
- "pastey 0.2.1",
+ "pastey 0.2.3",
  "spin",
  "wasm-bindgen",
 ]
@@ -855,19 +873,8 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
- "bitflags 2.11.0",
- "objc2 0.6.4",
-]
-
-[[package]]
-name = "displaydoc"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97369cbbc041bc366949bc74d34658d6cda5621039731c6310521892a3a20ae0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
 ]
 
 [[package]]
@@ -892,7 +899,7 @@ checksum = "9556bc800956545d6420a640173e5ba7dfa82f38d3ea5a167eb555bc69ac3323"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -927,9 +934,9 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "either"
-version = "1.15.0"
+version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "encode_unicode"
@@ -939,11 +946,16 @@ checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
 name = "encoding_rs"
-version = "0.8.35"
+version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75030f3c4f45dafd7586dd6780965a8c7e8e285a5ecb86713e63a79c5b2766f3"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
 dependencies = [
  "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
 ]
 
 [[package]]
@@ -963,20 +975,20 @@ checksum = "44f23cf4b44bfce11a86ace86f8a73ffdec849c9fd00a386a53d278bd9e81fb3"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "equivalent"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "errno"
-version = "0.3.14"
+version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -999,9 +1011,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.9"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "foldhash"
@@ -1027,13 +1039,13 @@ dependencies = [
 
 [[package]]
 name = "foreign-types-macros"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a5c6c585bc94aaf2c7b51dd4c2ba22680844aba4c687be581871a6f518c5742"
+checksum = "ea5190182e6915eb873ddbc16e23b711b6eb1f9c00a0d0a3a91b5f6228475225"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1043,31 +1055,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
-name = "form_urlencoded"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
-dependencies = [
- "percent-encoding",
-]
-
-[[package]]
 name = "futures-core"
-version = "0.3.32"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e3450815272ef58cec6d564423f6e755e25379b217b0bc688e295ba24df6b1d"
+checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
 name = "futures-task"
-version = "0.3.32"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "037711b3d59c33004d3856fbdc83b99d4ff37a24768fa1be9ce3538a1cde4393"
+checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
 
 [[package]]
 name = "futures-util"
-version = "0.3.32"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6"
+checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
  "futures-task",
@@ -1091,7 +1094,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "windows-link",
 ]
 
@@ -1103,21 +1106,33 @@ checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
  "libc",
- "r-efi",
+ "r-efi 5.3.0",
  "wasip2",
 ]
 
 [[package]]
-name = "git2"
-version = "0.20.4"
+name = "getrandom"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b88256088d75a56f8ecfa070513a775dd9107f6530ef14919dac831af9cfe2b"
+checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
- "bitflags 2.11.0",
+ "cfg-if",
+ "js-sys",
+ "libc",
+ "r-efi 6.0.0",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "git2"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddddbf932745a6be37109b6112d3ee09696106f848449069d3a57bba937ab82e"
+dependencies = [
+ "bitflags 2.13.2",
  "libc",
  "libgit2-sys",
  "log",
- "url",
 ]
 
 [[package]]
@@ -1162,7 +1177,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "windows",
 ]
 
@@ -1172,7 +1187,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b89c83349105e3732062a895becfc71a8f921bb71ecbbdd8ff99263e3b53a0ca"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "gpu-descriptor-types",
  "hashbrown 0.15.5",
 ]
@@ -1183,7 +1198,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fdf242682df893b86f33a73828fb09ca4b2d3bb6cc95249707fc684d27484b91"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -1195,7 +1210,7 @@ dependencies = [
  "cfg-if",
  "crunchy",
  "num-traits",
- "zerocopy 0.8.48",
+ "zerocopy 0.8.66",
 ]
 
 [[package]]
@@ -1219,6 +1234,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1226,9 +1247,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hermit-abi"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
+checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hexf-parse"
@@ -1237,115 +1258,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
-name = "icu_collections"
-version = "2.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c6b649701667bbe825c3b7e6388cb521c23d88644678e83c0c4d0a621a34b43"
-dependencies = [
- "displaydoc",
- "potential_utf",
- "yoke",
- "zerofrom",
- "zerovec",
-]
-
-[[package]]
-name = "icu_locale_core"
-version = "2.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edba7861004dd3714265b4db54a3c390e880ab658fec5f7db895fae2046b5bb6"
-dependencies = [
- "displaydoc",
- "litemap",
- "tinystr",
- "writeable",
- "zerovec",
-]
-
-[[package]]
-name = "icu_normalizer"
-version = "2.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f6c8828b67bf8908d82127b2054ea1b4427ff0230ee9141c54251934ab1b599"
-dependencies = [
- "icu_collections",
- "icu_normalizer_data",
- "icu_properties",
- "icu_provider",
- "smallvec",
- "zerovec",
-]
-
-[[package]]
-name = "icu_normalizer_data"
-version = "2.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7aedcccd01fc5fe81e6b489c15b247b8b0690feb23304303a9e560f37efc560a"
-
-[[package]]
-name = "icu_properties"
-version = "2.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "020bfc02fe870ec3a66d93e677ccca0562506e5872c650f893269e08615d74ec"
-dependencies = [
- "icu_collections",
- "icu_locale_core",
- "icu_properties_data",
- "icu_provider",
- "zerotrie",
- "zerovec",
-]
-
-[[package]]
-name = "icu_properties_data"
-version = "2.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "616c294cf8d725c6afcd8f55abc17c56464ef6211f9ed59cccffe534129c77af"
-
-[[package]]
-name = "icu_provider"
-version = "2.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85962cf0ce02e1e0a629cc34e7ca3e373ce20dda4c4d7294bbd0bf1fdb59e614"
-dependencies = [
- "displaydoc",
- "icu_locale_core",
- "writeable",
- "yoke",
- "zerofrom",
- "zerotrie",
- "zerovec",
-]
-
-[[package]]
-name = "idna"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
-dependencies = [
- "idna_adapter",
- "smallvec",
- "utf8_iter",
-]
-
-[[package]]
-name = "idna_adapter"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3acae9609540aa318d1bc588455225fb2085b9ed0c4f6bd0d9d5bcd86f1a0344"
-dependencies = [
- "icu_normalizer",
- "icu_properties",
-]
-
-[[package]]
 name = "indexmap"
-version = "2.13.0"
+version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7714e70437a7dc3ac8eb7e6f8df75fd8eb422675fc7678aff7364301092b1017"
+checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -1356,7 +1275,7 @@ checksum = "c34819042dc3d3971c46c2190835914dfbe0c3c13f61449b2997f4e9722dfa60"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1367,9 +1286,9 @@ checksum = "f5bfae726bb3f672d4f4b1f29cee6c74898a35230a4c794d8292c21129107f21"
 
 [[package]]
 name = "inventory"
-version = "0.3.22"
+version = "0.3.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "009ae045c87e7082cb72dab0ccd01ae075dd00141ddc108f43a0ea150a9e7227"
+checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
 dependencies = [
  "rustversion",
 ]
@@ -1422,7 +1341,7 @@ dependencies = [
  "cesu8",
  "cfg-if",
  "combine",
- "jni-sys 0.3.0",
+ "jni-sys 0.3.1",
  "log",
  "thiserror 1.0.69",
  "walkdir",
@@ -1441,7 +1360,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "walkdir",
  "windows-link",
 ]
@@ -1456,14 +1375,17 @@ dependencies = [
  "quote",
  "rustc_version",
  "simd_cesu8",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "jni-sys"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eaf4bc02d17cbdd7ff4c7438cafcdf7fb9a4613313ad11b4f8fefe7d3fa0130"
+checksum = "41a652e1f9b6e0275df1f15b32661cf0d4b78d4d87ddec5e0c3c20f097433258"
+dependencies = [
+ "jni-sys 0.4.1",
+]
 
 [[package]]
 name = "jni-sys"
@@ -1481,26 +1403,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264"
 dependencies = [
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "jobserver"
-version = "0.1.34"
+version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9afb3de4395d6b3e67a780b6de64b51c978ecf11cb9a462c66be7d4ca9039d33"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.3",
  "libc",
 ]
 
 [[package]]
 name = "js-sys"
-version = "0.3.91"
+version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b49715b7073f385ba4bc528e5747d02e66cb39c6146efb66b781f131f0fb399c"
+checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
 dependencies = [
- "once_cell",
+ "cfg-if",
+ "futures-util",
  "wasm-bindgen",
 ]
 
@@ -1529,21 +1452,21 @@ checksum = "bf36173d4167ed999940f804952e6b08197cae5ad5d572eb4db150ce8ad5d58f"
 
 [[package]]
 name = "lazy_static"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.183"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5b646652bf6661599e1da8901b3b9522896f01e736bad5f723fe7a3a27f899d"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libfuzzer-sys"
-version = "0.4.12"
+version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f12a681b7dd8ce12bff52488013ba614b869148d54dd79836ab85aafdd53f08d"
+checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
 dependencies = [
  "arbitrary",
  "cc",
@@ -1551,9 +1474,9 @@ dependencies = [
 
 [[package]]
 name = "libgit2-sys"
-version = "0.18.3+1.9.2"
+version = "0.18.8+1.9.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9b3acc4b91781bb0b3386669d325163746af5f6e4f73e6d2d630e09a35f3487"
+checksum = "7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50"
 dependencies = [
  "cc",
  "libc",
@@ -1579,14 +1502,14 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libredox"
-version = "0.1.14"
+version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1744e39d1d6a9948f4f388969627434e31128196de472883b39f148769bfe30a"
+checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "libc",
  "plain",
- "redox_syscall 0.7.3",
+ "redox_syscall 0.9.5",
 ]
 
 [[package]]
@@ -1614,16 +1537,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
-name = "litemap"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6373607a59f0be73a39b6fe456b8192fcc3585f602af20751600e974dd455e77"
-
-[[package]]
 name = "litrs"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
+checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "lock_api"
@@ -1636,9 +1553,9 @@ dependencies = [
 
 [[package]]
 name = "log"
-version = "0.4.29"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mach2"
@@ -1680,28 +1597,34 @@ dependencies = [
 
 [[package]]
 name = "memchr"
-version = "2.8.0"
+version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
+checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "memmap2"
-version = "0.9.10"
+version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "714098028fe011992e1c3962653c96b2d578c4b4bce9036e15ff220319b1e0e3"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
 ]
 
 [[package]]
-name = "naga"
-version = "29.0.1"
+name = "multiversion_no_op"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa2630921705b9b01dcdd0b6864b9562ca3c1951eecd0f0c4f5f04f61e412647"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
+name = "naga"
+version = "29.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2bf919621e7975acb27d881bae2fb993e0d45c8e0446e85e6272971e00dc8df"
 dependencies = [
  "arrayvec",
  "bit-set",
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases",
  "codespan-reporting",
@@ -1715,7 +1638,7 @@ dependencies = [
  "once_cell",
  "rustc-hash",
  "spirv",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "unicode-ident",
 ]
 
@@ -1735,8 +1658,8 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3f42e7bbe13d351b6bead8286a43aac9534b82bd3cc43e47037f012ebfd62d4"
 dependencies = [
- "bitflags 2.11.0",
- "jni-sys 0.3.0",
+ "bitflags 2.13.2",
+ "jni-sys 0.3.1",
  "log",
  "ndk-sys",
  "num_enum",
@@ -1756,7 +1679,7 @@ version = "0.6.0+11769913"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
- "jni-sys 0.3.0",
+ "jni-sys 0.3.1",
 ]
 
 [[package]]
@@ -1764,6 +1687,15 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "no_std_io2"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "418abd1b6d34fbf6cae440dc874771b0525a604428704c76e48b29a5e67b8003"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "nom"
@@ -1791,9 +1723,9 @@ dependencies = [
 
 [[package]]
 name = "num-bigint"
-version = "0.4.6"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5e44f723f1133c9deac646763579fdb3ac745e418f2a7af9cd0c431da1f20b9"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -1816,14 +1748,14 @@ checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "num-integer"
-version = "0.1.46"
+version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7969661fd2958a5cb096e56c8e1ad0444ac2bbcd0061bd28660485a44879858f"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
 dependencies = [
  "num-traits",
 ]
@@ -1868,7 +1800,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1879,9 +1811,9 @@ checksum = "cdb91bdd390c7ce1a8607f35f3ca7151b65afc0ff5ff3b34fa350f7d7c7e4310"
 
 [[package]]
 name = "objc2"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a785d4eeff09c14c487497c162e92766fbb3e4059a71840cecc03d9a50b804"
+checksum = "19d5490aaf8f1d7cf7688dfa9b0ce07900e168852c45cd2c03f534dfd27cfd0b"
 dependencies = [
  "objc-sys",
  "objc2-encode",
@@ -1889,9 +1821,9 @@ dependencies = [
 
 [[package]]
 name = "objc2"
-version = "0.6.4"
+version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a12a8ed07aefc768292f076dc3ac8c48f3781c8f2d5851dd3d98950e8c5a89f"
+checksum = "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8"
 dependencies = [
  "objc2-encode",
 ]
@@ -1902,10 +1834,10 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4e89ad9e3d7d297152b17d39ed92cd50ca8063a89a9fa569046d41568891eff"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.5.1",
  "libc",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-core-data",
  "objc2-core-image",
  "objc2-foundation 0.2.2",
@@ -1918,9 +1850,9 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "libc",
- "objc2 0.6.4",
+ "objc2 0.6.5",
  "objc2-core-audio",
  "objc2-core-audio-types",
  "objc2-core-foundation",
@@ -1933,7 +1865,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13a380031deed8e99db00065c45937da434ca987c034e13b87e4441f9e4090be"
 dependencies = [
- "objc2 0.6.4",
+ "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]
 
@@ -1943,9 +1875,9 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74dd3b56391c7a0596a295029734d3c1c5e7e510a4cb30245f8221ccea96b009"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
 ]
@@ -1957,7 +1889,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5ff520e9c33812fd374d8deecef01d4a840e7b41862d849513de77e44aa4889"
 dependencies = [
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-foundation 0.2.2",
 ]
 
@@ -1968,7 +1900,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
 dependencies = [
  "dispatch2",
- "objc2 0.6.4",
+ "objc2 0.6.5",
  "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
@@ -1980,8 +1912,8 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a89f2ec274a0cf4a32642b2991e8b351a404d290da87bb6a9a9d8632490bd1c"
 dependencies = [
- "bitflags 2.11.0",
- "objc2 0.6.4",
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
 ]
 
 [[package]]
@@ -1990,9 +1922,9 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "617fbf49e071c178c0b24c080767db52958f716d9eabdf0890523aeae54773ef"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-foundation 0.2.2",
 ]
 
@@ -2002,11 +1934,11 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.6.2",
  "dispatch2",
  "libc",
- "objc2 0.6.4",
+ "objc2 0.6.5",
 ]
 
 [[package]]
@@ -2016,7 +1948,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55260963a527c99f1819c4f8e3b47fe04f9650694ef348ffd2227e8196d34c80"
 dependencies = [
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-foundation 0.2.2",
  "objc2-metal 0.2.2",
 ]
@@ -2028,7 +1960,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "000cfee34e683244f284252ee206a27953279d370e309649dc3ee317b37e5781"
 dependencies = [
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-contacts",
  "objc2-foundation 0.2.2",
 ]
@@ -2045,11 +1977,11 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ee638a5da3799329310ad4cfa62fbf045d5f56e3ef5ba4149e7452dcf89d5a8"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.5.1",
  "dispatch",
  "libc",
- "objc2 0.5.2",
+ "objc2 0.5.3",
 ]
 
 [[package]]
@@ -2058,10 +1990,10 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.6.2",
  "libc",
- "objc2 0.6.4",
+ "objc2 0.6.5",
  "objc2-core-foundation",
 ]
 
@@ -2072,7 +2004,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1a1ae721c5e35be65f01a03b6d2ac13a54cb4fa70d8a5da293d7b0020261398"
 dependencies = [
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-app-kit",
  "objc2-foundation 0.2.2",
 ]
@@ -2083,9 +2015,9 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd0cba1276f6023976a406a14ffa85e1fdd19df6b0f737b063b95f6c8c7aadd6"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-foundation 0.2.2",
 ]
 
@@ -2095,9 +2027,9 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.6.2",
- "objc2 0.6.4",
+ "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]
 
@@ -2107,9 +2039,9 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e42bee7bff906b14b167da2bac5efe6b6a07e6f7c0a21a7308d40c960242dc7a"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-foundation 0.2.2",
  "objc2-metal 0.2.2",
 ]
@@ -2120,8 +2052,8 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f"
 dependencies = [
- "bitflags 2.11.0",
- "objc2 0.6.4",
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
@@ -2133,7 +2065,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0a684efe3dec1b305badae1a28f6555f6ddd3bb2c2267896782858d5a78404dc"
 dependencies = [
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-foundation 0.2.2",
 ]
 
@@ -2143,9 +2075,9 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8bb46798b20cd6b91cbd113524c490f1686f4c4e8f49502431415f3512e2b6f"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-cloud-kit",
  "objc2-core-data",
  "objc2-core-image",
@@ -2165,7 +2097,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "44fa5f9748dbfe1ca6c0b79ad20725a11eca7c2218bceb4b005cb1be26273bfe"
 dependencies = [
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-foundation 0.2.2",
 ]
 
@@ -2175,9 +2107,9 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76cfcbf642358e8689af64cee815d139339f3ed8ad05103ed5eaf73db8d84cb3"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.5.1",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
 ]
@@ -2200,14 +2132,14 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "15ae32c275dabb0cd2c863460bf349e9abc3568ba2abf0f9eb7b7d2edeeed07e"
 dependencies = [
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "orbclient"
-version = "0.3.51"
+version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59aed3b33578edcfa1bc96a321d590d31832b6ad55a26f0313362ce687e9abd6"
+checksum = "5df339f526ea9a60e371768d50efc2f2508c7203290731565d1f7a6f71d21747"
 dependencies = [
  "libc",
  "libredox",
@@ -2215,9 +2147,9 @@ dependencies = [
 
 [[package]]
 name = "ordered-float"
-version = "5.3.0"
+version = "5.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7d950ca161dc355eaf28f82b11345ed76c6e1f6eb1f4f4479e0323b9e2fbd0e"
+checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
 dependencies = [
  "num-traits",
 ]
@@ -2267,7 +2199,7 @@ checksum = "ce90bfbe978dfc46d0c98d137b7c4566ac8eaae8c9209585eb53a8aedb0ef53c"
 dependencies = [
  "bytemuck",
  "serde_json",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2388,6 +2320,843 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg"
+version = "0.2.0"
+dependencies = [
+ "oxmpeg-bsf-aac-adtstoasc",
+ "oxmpeg-bsf-h264-mp4toannexb",
+ "oxmpeg-bsf-hevc-mp4toannexb",
+ "oxmpeg-codec",
+ "oxmpeg-codec-flac-native",
+ "oxmpeg-codec-h264",
+ "oxmpeg-codec-hevc",
+ "oxmpeg-codec-hevc-cabac",
+ "oxmpeg-codec-hevc-dsp",
+ "oxmpeg-codec-hevc-ps",
+ "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mpeg12",
+ "oxmpeg-codec-mpegvideo",
+ "oxmpeg-codec-pcm",
+ "oxmpeg-codec-vp8",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+ "oxmpeg-filter-copy",
+ "oxmpeg-filter-crop",
+ "oxmpeg-filter-format",
+ "oxmpeg-filter-fps",
+ "oxmpeg-filter-graph",
+ "oxmpeg-filter-hflip",
+ "oxmpeg-filter-pad",
+ "oxmpeg-filter-transpose",
+ "oxmpeg-filter-vflip",
+ "oxmpeg-format",
+ "oxmpeg-format-avi-demux",
+ "oxmpeg-format-flv-demux",
+ "oxmpeg-format-flv-mux",
+ "oxmpeg-format-h264",
+ "oxmpeg-format-hevc",
+ "oxmpeg-format-ivf-mux",
+ "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegts-demux",
+ "oxmpeg-format-mpegts-mux",
+ "oxmpeg-format-ogg",
+ "oxmpeg-format-wav",
+ "oxmpeg-rav1e",
+ "oxmpeg-resample",
+ "oxmpeg-scale",
+ "oxmpeg-symphonia",
+]
+
+[[package]]
+name = "oxmpeg-aac-oxideav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxideav-aac",
+ "oxideav-core",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-ac3-oxideav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxideav-ac3",
+ "oxideav-core",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-ass-oxideav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxideav-ass",
+ "oxideav-core",
+ "oxideav-subtitle",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-bsf-aac-adtstoasc"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-bsf-h264-mp4toannexb"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-bsf-hevc-mp4toannexb"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-cli"
+version = "0.2.0"
+dependencies = [
+ "oxmpeg-aac-oxideav",
+ "oxmpeg-ac3-oxideav",
+ "oxmpeg-ass-oxideav",
+ "oxmpeg-bsf-aac-adtstoasc",
+ "oxmpeg-bsf-h264-mp4toannexb",
+ "oxmpeg-bsf-hevc-mp4toannexb",
+ "oxmpeg-codec",
+ "oxmpeg-codec-flac-native",
+ "oxmpeg-codec-h264",
+ "oxmpeg-codec-hevc",
+ "oxmpeg-codec-hevc-cabac",
+ "oxmpeg-codec-hevc-dsp",
+ "oxmpeg-codec-hevc-ps",
+ "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mpeg12",
+ "oxmpeg-codec-mpegvideo",
+ "oxmpeg-codec-pcm",
+ "oxmpeg-codec-vp8",
+ "oxmpeg-codec-vp9",
+ "oxmpeg-core",
+ "oxmpeg-ffv1-oxideav",
+ "oxmpeg-filter-copy",
+ "oxmpeg-filter-crop",
+ "oxmpeg-filter-format",
+ "oxmpeg-filter-fps",
+ "oxmpeg-filter-graph",
+ "oxmpeg-filter-hflip",
+ "oxmpeg-filter-pad",
+ "oxmpeg-filter-scale",
+ "oxmpeg-filter-transpose",
+ "oxmpeg-filter-vflip",
+ "oxmpeg-format",
+ "oxmpeg-format-avi-demux",
+ "oxmpeg-format-flv-demux",
+ "oxmpeg-format-flv-mux",
+ "oxmpeg-format-h264",
+ "oxmpeg-format-hevc",
+ "oxmpeg-format-ivf",
+ "oxmpeg-format-ivf-mux",
+ "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegts-demux",
+ "oxmpeg-format-mpegts-mux",
+ "oxmpeg-format-ogg",
+ "oxmpeg-format-wav",
+ "oxmpeg-format-webm",
+ "oxmpeg-h264-rusty",
+ "oxmpeg-h265-oxideav",
+ "oxmpeg-mpeg4-oxideav",
+ "oxmpeg-prores-oxideav",
+ "oxmpeg-rav1d",
+ "oxmpeg-rav1e",
+ "oxmpeg-sub-image-oxideav",
+ "oxmpeg-subtitle-oxideav",
+ "oxmpeg-symphonia",
+ "oxmpeg-vorbis-enc",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "oxmpeg-codec"
+version = "0.2.0"
+dependencies = [
+ "av-bitstream",
+ "bitflags 2.13.2",
+ "inventory",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-flac-native"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-h264"
+version = "0.2.0"
+dependencies = [
+ "cc",
+ "divan",
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-hevc"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-hevc-cabac",
+ "oxmpeg-codec-hevc-dsp",
+ "oxmpeg-codec-hevc-ps",
+ "oxmpeg-codec-hevc-refs",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-hevc-cabac"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-hevc-ps",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-hevc-dsp"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-hevc-ps"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-hevc-refs"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-hevc-ps",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-mpeg12"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-mpegvideo"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-pcm"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-vp8"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-vp9"
+version = "0.2.0"
+dependencies = [
+ "bytemuck",
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-core"
+version = "0.2.0"
+dependencies = [
+ "aligned-vec",
+ "bitflags 2.13.2",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-fate"
+version = "0.2.0"
+dependencies = [
+ "adler2",
+ "md-5",
+ "oxmpeg-bsf-aac-adtstoasc",
+ "oxmpeg-bsf-h264-mp4toannexb",
+ "oxmpeg-bsf-hevc-mp4toannexb",
+ "oxmpeg-codec",
+ "oxmpeg-codec-flac-native",
+ "oxmpeg-codec-h264",
+ "oxmpeg-codec-hevc",
+ "oxmpeg-codec-hevc-cabac",
+ "oxmpeg-codec-hevc-dsp",
+ "oxmpeg-codec-hevc-ps",
+ "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mpeg12",
+ "oxmpeg-codec-mpegvideo",
+ "oxmpeg-codec-pcm",
+ "oxmpeg-codec-vp8",
+ "oxmpeg-codec-vp9",
+ "oxmpeg-core",
+ "oxmpeg-filter-copy",
+ "oxmpeg-filter-crop",
+ "oxmpeg-filter-format",
+ "oxmpeg-filter-fps",
+ "oxmpeg-filter-graph",
+ "oxmpeg-filter-hflip",
+ "oxmpeg-filter-pad",
+ "oxmpeg-filter-scale",
+ "oxmpeg-filter-transpose",
+ "oxmpeg-filter-vflip",
+ "oxmpeg-format",
+ "oxmpeg-format-avi-demux",
+ "oxmpeg-format-flv-demux",
+ "oxmpeg-format-flv-mux",
+ "oxmpeg-format-h264",
+ "oxmpeg-format-hevc",
+ "oxmpeg-format-ivf",
+ "oxmpeg-format-ivf-mux",
+ "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegts-demux",
+ "oxmpeg-format-mpegts-mux",
+ "oxmpeg-format-ogg",
+ "oxmpeg-format-wav",
+ "oxmpeg-format-webm",
+ "oxmpeg-rav1d",
+ "oxmpeg-rav1e",
+ "oxmpeg-symphonia",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "oxmpeg-ffv1-oxideav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxideav-core",
+ "oxideav-ffv1",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-filter"
+version = "0.2.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "inventory",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-filter-copy"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-crop"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-format"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-fps"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-filter-graph"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-hflip"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-pad"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-scale"
+version = "0.2.0"
+dependencies = [
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-filter-transpose"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-vflip"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-format"
+version = "0.2.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-avi-demux"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-flv-demux"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-flv-mux"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-h264"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-h264",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-hevc"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-hevc-ps",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-ivf"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-ivf-mux"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-matroska-mux"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-mp4"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+]
+
+[[package]]
+name = "oxmpeg-format-mpegts-demux"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-mpegts-mux"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-ogg"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-wav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-webm"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-h264-rusty"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "rusty_h264-common",
+ "rusty_h264-encoder",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-h265-oxideav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxideav-core",
+ "oxideav-h265",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-limits"
+version = "0.2.0"
+dependencies = [
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-mpeg4-oxideav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxideav-core",
+ "oxideav-mpeg4video",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-play"
+version = "0.2.0"
+dependencies = [
+ "cpal",
+ "oxmpeg-bsf-aac-adtstoasc",
+ "oxmpeg-bsf-h264-mp4toannexb",
+ "oxmpeg-bsf-hevc-mp4toannexb",
+ "oxmpeg-codec",
+ "oxmpeg-codec-flac-native",
+ "oxmpeg-codec-h264",
+ "oxmpeg-codec-hevc",
+ "oxmpeg-codec-hevc-cabac",
+ "oxmpeg-codec-hevc-dsp",
+ "oxmpeg-codec-hevc-ps",
+ "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mpeg12",
+ "oxmpeg-codec-mpegvideo",
+ "oxmpeg-codec-pcm",
+ "oxmpeg-codec-vp8",
+ "oxmpeg-core",
+ "oxmpeg-filter-copy",
+ "oxmpeg-filter-crop",
+ "oxmpeg-filter-format",
+ "oxmpeg-filter-fps",
+ "oxmpeg-filter-graph",
+ "oxmpeg-filter-hflip",
+ "oxmpeg-filter-pad",
+ "oxmpeg-filter-transpose",
+ "oxmpeg-filter-vflip",
+ "oxmpeg-format",
+ "oxmpeg-format-avi-demux",
+ "oxmpeg-format-flv-demux",
+ "oxmpeg-format-flv-mux",
+ "oxmpeg-format-h264",
+ "oxmpeg-format-hevc",
+ "oxmpeg-format-ivf-mux",
+ "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegts-demux",
+ "oxmpeg-format-mpegts-mux",
+ "oxmpeg-format-ogg",
+ "oxmpeg-format-wav",
+ "oxmpeg-rav1d",
+ "oxmpeg-resample",
+ "oxmpeg-scale",
+ "oxmpeg-symphonia",
+ "pollster",
+ "ringbuf",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "oxmpeg-prores-oxideav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxideav-core",
+ "oxideav-prores",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-rav1d"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "libc",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "rav1d",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-rav1e"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "rav1e",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-resample"
+version = "0.2.0"
+dependencies = [
+ "audioadapter-buffers",
+ "oxmpeg-core",
+ "rubato",
+]
+
+[[package]]
+name = "oxmpeg-scale"
+version = "0.2.0"
+dependencies = [
+ "dcv-color-primitives",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-sub-image-oxideav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxideav-core",
+ "oxideav-sub-image",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-subtitle-oxideav"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxideav-core",
+ "oxideav-subtitle",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-symphonia"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "opus-decoder",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "symphonia",
+]
+
+[[package]]
+name = "oxmpeg-vorbis-enc"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "vorbis-enc",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2424,9 +3193,9 @@ checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
 
 [[package]]
 name = "pastey"
-version = "0.2.1"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b867cad97c0791bbd3aaa6472142568c6c9e8f71937e98379f584cfb0cf35bec"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "percent-encoding"
@@ -2436,35 +3205,35 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project"
-version = "1.1.11"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1749c7ed4bcaf4c3d0a3efc28538844fb29bcdd7d2b67b2be7e20ba861ff517"
+checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
 dependencies = [
  "pin-project-internal",
 ]
 
 [[package]]
 name = "pin-project-internal"
-version = "1.1.11"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9b20ed30f105399776b9c883e68e536ef602a16ae6f596d2c473591d6ad64c6"
+checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "pkg-config"
-version = "0.3.32"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plain"
@@ -2482,7 +3251,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 
@@ -2494,26 +3263,17 @@ checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "portable-atomic"
-version = "1.13.1"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c33a9471896f1c69cecef8d20cbe2f7accd12527ce60845ff44c153bb2a21b49"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "portable-atomic-util"
-version = "0.2.6"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "091397be61a01d4be58e7841595bd4bfedb15f1cd54977d79b8271e94ed799a3"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
-]
-
-[[package]]
-name = "potential_utf"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b73949432f5e2a09657003c25bca5e19a0e9c84f8058ca374f49e0ebe605af77"
-dependencies = [
- "zerovec",
 ]
 
 [[package]]
@@ -2522,7 +3282,7 @@ version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
- "zerocopy 0.8.48",
+ "zerocopy 0.8.66",
 ]
 
 [[package]]
@@ -2551,30 +3311,30 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.106"
+version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
+checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "profiling"
-version = "1.0.17"
+version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eb8486b569e12e2c32ad3e204dbaba5e4b5b216e9367044f25f1dba42341773"
+checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 dependencies = [
  "profiling-procmacros",
 ]
 
 [[package]]
 name = "profiling-procmacros"
-version = "1.0.17"
+version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52717f9a02b6965224f95ca2a81e2e0c5c43baacd28ca057577988930b6c3d5b"
+checksum = "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb"
 dependencies = [
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2588,9 +3348,9 @@ dependencies = [
 
 [[package]]
 name = "quote"
-version = "1.0.45"
+version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41f2619966050689382d2b44f664f4bc593e129785a36d6ee376ddf37259b924"
+checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
@@ -2600,6 +3360,12 @@ name = "r-efi"
 version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
+
+[[package]]
+name = "r-efi"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rand"
@@ -2627,7 +3393,7 @@ version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
- "getrandom",
+ "getrandom 0.3.4",
 ]
 
 [[package]]
@@ -2638,12 +3404,13 @@ checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 
 [[package]]
 name = "rav1d"
-version = "1.1.0"
-source = "git+https://github.com/memorysafety/rav1d#9d78516f3232fe8b9c2bfe9d9a7506163033aae6"
+version = "1.1.1"
+source = "git+https://github.com/memorysafety/rav1d#2e7216c20ac2a75de204d6c8d7268b75a45959b4"
 dependencies = [
  "assert_matches",
  "atomig",
- "bitflags 2.11.0",
+ "av-data",
+ "bitflags 2.13.2",
  "cc",
  "cfg-if",
  "libc",
@@ -2698,7 +3465,7 @@ dependencies = [
  "scan_fmt",
  "signal-hook",
  "simd_helpers",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "v_frame",
  "y4m",
 ]
@@ -2709,7 +3476,7 @@ version = "11.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -2724,7 +3491,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40d213455a5f1dc59214213c7330e074ddf8114c9a42411eb890c767357ce135"
 dependencies = [
- "objc2 0.6.4",
+ "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
@@ -2732,9 +3499,9 @@ dependencies = [
 
 [[package]]
 name = "rayon"
-version = "1.11.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "368f01d005bf8fd9b1206fb6fa653e6c4a81ceb1466406b81792d87c5677a58f"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
 dependencies = [
  "either",
  "rayon-core",
@@ -2752,9 +3519,9 @@ dependencies = [
 
 [[package]]
 name = "realfft"
-version = "3.5.0"
+version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f821338fddb99d089116342c46e9f1fbf3828dba077674613e734e01d6ea8677"
+checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
 dependencies = [
  "rustfft",
 ]
@@ -2774,23 +3541,23 @@ version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
 ]
 
 [[package]]
 name = "redox_syscall"
-version = "0.7.3"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ce70a74e890531977d37e532c34d45e9055d2409ed08ddba14529471ed0be16"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
 ]
 
 [[package]]
 name = "regex-automata"
-version = "0.4.14"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e1dd4122fc1595e8162618945476892eefca7b88c52820e74af6262213cae8f"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -2805,9 +3572,9 @@ checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.10"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "renderdoc-sys"
@@ -2877,7 +3644,7 @@ version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fdb5bc1ae2baa591800df16c9ca78619bf65c0488b41b96ccec5d11220d8c154"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
@@ -2886,11 +3653,11 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
@@ -2899,9 +3666,9 @@ dependencies = [
 
 [[package]]
 name = "rustversion"
-version = "1.0.22"
+version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty_h264-accel"
@@ -2983,15 +3750,15 @@ dependencies = [
 
 [[package]]
 name = "semver"
-version = "1.0.27"
+version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.228"
+version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
+checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2999,22 +3766,22 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.228"
+version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
+checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.228"
+version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
+checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3041,9 +3808,9 @@ dependencies = [
 
 [[package]]
 name = "shlex"
-version = "1.3.0"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signal-hook"
@@ -3067,9 +3834,9 @@ dependencies = [
 
 [[package]]
 name = "simd_cesu8"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94f90157bb87cddf702797c5dadfa0be7d266cdf49e22da2fcaa32eff75b2c33"
+checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
 dependencies = [
  "rustc_version",
  "simdutf8",
@@ -3077,12 +3844,9 @@ dependencies = [
 
 [[package]]
 name = "simd_helpers"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95890f873bec569a0362c235787f3aca6e1e887302ba4840839bcc6459c42da6"
-dependencies = [
- "quote",
-]
+checksum = "f48ea32978b7ad365bd1ecce83827746d5d50dc006a8c85112b7acc3c716e3e7"
 
 [[package]]
 name = "simdutf8"
@@ -3107,9 +3871,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.15.1"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smithay-client-toolkit"
@@ -3117,7 +3881,7 @@ version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3457dea1f0eb631b4034d61d4d8c32074caa6cd1ab2d59f2327bd8461e2c0016"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "calloop",
  "calloop-wayland-source",
  "cursor-icon",
@@ -3147,9 +3911,9 @@ dependencies = [
 
 [[package]]
 name = "spin"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5fe4ccb98d9c292d56fec89a5e07da7fc4cf0dc11e156b41793132775d3e591"
+checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 dependencies = [
  "lock_api",
 ]
@@ -3160,7 +3924,7 @@ version = "0.4.0+sdk-1.4.341.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -3205,7 +3969,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3406,9 +4170,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "2.0.117"
+version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e665b8803e7b1d2a727f4023456bbbbe74da67099c585258af0ad9c5013b9b99"
+checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3416,14 +4180,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "synstructure"
-version = "0.13.2"
+name = "syn"
+version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -3441,7 +4205,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 
@@ -3456,11 +4220,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.18"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4288b5bcbc7920c07a1149a35cf9590a2aa808e0bc1eafaade0b80947865fbc4"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.18",
+ "thiserror-impl 2.0.21",
 ]
 
 [[package]]
@@ -3471,25 +4235,25 @@ checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.18"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebc4ee7f67670e9b64d05fa4253e753e016c6c95ff35b89b7941d6b856dec1d5"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "thread_local"
-version = "1.1.9"
+version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f60246a4944f24f6e018aa17cdeffb7818b76356965d03b07d6a9886e8962185"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
 ]
@@ -3520,35 +4284,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "tinystr"
-version = "0.8.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42d3e9c45c09de15d06dd8acf5f4e0e399e85927b7f00711024eb7ae10fa4869"
-dependencies = [
- "displaydoc",
- "zerovec",
-]
-
-[[package]]
 name = "to_method"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7c4ceeeca15c8384bbc3e011dbd8fccb7f068a440b752b7d9b32ceb0ca0e2e8"
 
 [[package]]
-name = "toml_datetime"
-version = "1.0.1+spec-1.1.0"
+name = "tokio"
+version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b320e741db58cac564e26c607d3cc1fdc4a88fd36c879568c07856ed83ff3e9"
+checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+dependencies = [
+ "pin-project-lite",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
 dependencies = [
  "serde_core",
 ]
 
 [[package]]
 name = "toml_edit"
-version = "0.25.5+spec-1.1.0"
+version = "0.25.21+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ca1a40644a28bce036923f6a431df0b34236949d111cc07cb6dca830c9ef2e1"
+checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap",
  "toml_datetime",
@@ -3558,9 +4321,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.0.10+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7df25b4befd31c4816df190124375d5a20c6b6921e2cad937316de3fccd63420"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
@@ -3584,7 +4347,7 @@ checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3644,45 +4407,27 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "typenum"
-version = "1.19.0"
+version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "562d481066bde0658276a35467c4af00bdc6ee726305698a55b86e61d7ad82bb"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "unicode-ident"
-version = "1.0.24"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-segmentation"
-version = "1.13.2"
+version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9629274872b2bfaf8d66f5f15725007f635594914870f65218920345aa11aa8c"
+checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "unicode-width"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
-
-[[package]]
-name = "url"
-version = "2.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
-dependencies = [
- "form_urlencoded",
- "idna",
- "percent-encoding",
- "serde",
-]
-
-[[package]]
-name = "utf8_iter"
-version = "1.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "utf8parse"
@@ -3727,7 +4472,7 @@ checksum = "d674d135b4a8c1d7e813e2f8d1c9a58308aee4a680323066025e53132218bd91"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3738,9 +4483,9 @@ checksum = "c1540da736810ed17651b1dbbd7a79d09c5adf714e7c331cc13f47d847ce17f2"
 
 [[package]]
 name = "walkdir"
-version = "2.5.0"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
@@ -3748,21 +4493,20 @@ dependencies = [
 
 [[package]]
 name = "wasip2"
-version = "1.0.2+wasi-0.2.9"
+version = "1.0.4+wasi-0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9517f9239f02c069db75e65f174b3da828fe5f5b945c4dd26bd25d89c03ebcf5"
+checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
 ]
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.114"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6532f9a5c1ece3798cb1c2cfdba640b9b3ba884f5db45973a6f442510a87d38e"
+checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
 dependencies = [
  "cfg-if",
- "once_cell",
  "rustversion",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
@@ -3770,23 +4514,20 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-futures"
-version = "0.4.64"
+version = "0.4.80"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9c5522b3a28661442748e09d40924dfb9ca614b21c00d3fd135720e48b67db8"
+checksum = "5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501"
 dependencies = [
- "cfg-if",
- "futures-util",
  "js-sys",
- "once_cell",
+ "tokio",
  "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.114"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18a2d50fcf105fb33bb15f00e7a77b772945a2ee45dcf454961fd843e74c18e6"
+checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -3794,35 +4535,35 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.114"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03ce4caeaac547cdf713d280eda22a730824dd11e6b8c3ca9e42247b25c631e3"
+checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
 dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
  "wasm-bindgen-shared",
 ]
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.114"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75a326b8c223ee17883a4251907455a2431acc2791c98c26279376490c378c16"
+checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "wayland-backend"
-version = "0.3.14"
+version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa75f400b7f719bcd68b3f47cd939ba654cedeef690f486db71331eec4c6a406"
+checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
  "downcast-rs",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "scoped-tls",
  "smallvec",
  "wayland-sys",
@@ -3830,12 +4571,12 @@ dependencies = [
 
 [[package]]
 name = "wayland-client"
-version = "0.31.13"
+version = "0.31.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab51d9f7c071abeee76007e2b742499e535148035bb835f97aaed1338cf516c3"
+checksum = "e3c36a0f861ad76d0901f2800b46321410d9f73f2ea88aac0650d86c32688073"
 dependencies = [
- "bitflags 2.11.0",
- "rustix 1.1.4",
+ "bitflags 2.13.2",
+ "rustix 1.1.6",
  "wayland-backend",
  "wayland-scanner",
 ]
@@ -3846,29 +4587,29 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "625c5029dbd43d25e6aa9615e88b829a5cad13b2819c4ae129fdbb7c31ab4c7e"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "cursor-icon",
  "wayland-backend",
 ]
 
 [[package]]
 name = "wayland-cursor"
-version = "0.31.13"
+version = "0.31.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b3298683470fbdc6ca40151dfc48c8f2fd4c41a26e13042f801f85002384091"
+checksum = "4a52d18780be9b1314328a3de5f930b73d2200112e3849ca6cb11822793fb34d"
 dependencies = [
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "wayland-client",
  "xcursor",
 ]
 
 [[package]]
 name = "wayland-protocols"
-version = "0.32.11"
+version = "0.32.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b23b5df31ceff1328f06ac607591d5ba360cf58f90c8fad4ac8d3a55a3c4aec7"
+checksum = "23d0c813de3daa2ed6520af85a3bd49b0e722a3078506899aa9686fea58dc4b6"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "wayland-backend",
  "wayland-client",
  "wayland-scanner",
@@ -3876,11 +4617,11 @@ dependencies = [
 
 [[package]]
 name = "wayland-protocols-plasma"
-version = "0.3.11"
+version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d392fc283a87774afc9beefcd6f931582bb97fe0e6ced0b306a62cb1d026527c"
+checksum = "2b6d8cf1eb2c1c31ed1f5643c88a6e53538129d4af80030c8cabd1f9fa884d91"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -3889,11 +4630,11 @@ dependencies = [
 
 [[package]]
 name = "wayland-protocols-wlr"
-version = "0.3.11"
+version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78248e4cc0eff8163370ba5c158630dcae1f3497a586b826eca2ef5f348d6235"
+checksum = "eb04e52f7836d7c7976c78ca0250d61e33873c34156a2a1fc9474828ec268234"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -3913,9 +4654,9 @@ dependencies = [
 
 [[package]]
 name = "wayland-sys"
-version = "0.31.10"
+version = "0.31.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "374f6b70e8e0d6bf9461a32988fd553b59ff630964924dad6e4a4eb6bd538d17"
+checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
 dependencies = [
  "dlib",
  "log",
@@ -3925,9 +4666,9 @@ dependencies = [
 
 [[package]]
 name = "web-sys"
-version = "0.3.91"
+version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "854ba17bb104abfb26ba36da9729addc7ce7f06f5c0f90f3c391f8461cca21f9"
+checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -3944,850 +4685,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "wedeo"
-version = "0.2.0"
-dependencies = [
- "wedeo-bsf-aac-adtstoasc",
- "wedeo-bsf-h264-mp4toannexb",
- "wedeo-bsf-hevc-mp4toannexb",
- "wedeo-codec",
- "wedeo-codec-flac-native",
- "wedeo-codec-h264",
- "wedeo-codec-hevc",
- "wedeo-codec-hevc-cabac",
- "wedeo-codec-hevc-dsp",
- "wedeo-codec-hevc-ps",
- "wedeo-codec-hevc-refs",
- "wedeo-codec-mpeg12",
- "wedeo-codec-mpegvideo",
- "wedeo-codec-pcm",
- "wedeo-codec-vp8",
- "wedeo-core",
- "wedeo-filter",
- "wedeo-filter-copy",
- "wedeo-filter-crop",
- "wedeo-filter-format",
- "wedeo-filter-fps",
- "wedeo-filter-graph",
- "wedeo-filter-hflip",
- "wedeo-filter-pad",
- "wedeo-filter-transpose",
- "wedeo-filter-vflip",
- "wedeo-format",
- "wedeo-format-avi-demux",
- "wedeo-format-flv-demux",
- "wedeo-format-flv-mux",
- "wedeo-format-h264",
- "wedeo-format-hevc",
- "wedeo-format-ivf-mux",
- "wedeo-format-matroska-mux",
- "wedeo-format-mp4",
- "wedeo-format-mpegts-demux",
- "wedeo-format-mpegts-mux",
- "wedeo-format-ogg",
- "wedeo-format-wav",
- "wedeo-rav1e",
- "wedeo-resample",
- "wedeo-scale",
- "wedeo-symphonia",
-]
-
-[[package]]
-name = "wedeo-aac-oxideav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "oxideav-aac",
- "oxideav-core",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-ac3-oxideav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "oxideav-ac3",
- "oxideav-core",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-ass-oxideav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "oxideav-ass",
- "oxideav-core",
- "oxideav-subtitle",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-bsf-aac-adtstoasc"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-bsf-h264-mp4toannexb"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-bsf-hevc-mp4toannexb"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-cli"
-version = "0.2.0"
-dependencies = [
- "tracing-subscriber",
- "wedeo-aac-oxideav",
- "wedeo-ac3-oxideav",
- "wedeo-ass-oxideav",
- "wedeo-bsf-aac-adtstoasc",
- "wedeo-bsf-h264-mp4toannexb",
- "wedeo-bsf-hevc-mp4toannexb",
- "wedeo-codec",
- "wedeo-codec-flac-native",
- "wedeo-codec-h264",
- "wedeo-codec-hevc",
- "wedeo-codec-hevc-cabac",
- "wedeo-codec-hevc-dsp",
- "wedeo-codec-hevc-ps",
- "wedeo-codec-hevc-refs",
- "wedeo-codec-mpeg12",
- "wedeo-codec-mpegvideo",
- "wedeo-codec-pcm",
- "wedeo-codec-vp8",
- "wedeo-codec-vp9",
- "wedeo-core",
- "wedeo-ffv1-oxideav",
- "wedeo-filter-copy",
- "wedeo-filter-crop",
- "wedeo-filter-format",
- "wedeo-filter-fps",
- "wedeo-filter-graph",
- "wedeo-filter-hflip",
- "wedeo-filter-pad",
- "wedeo-filter-scale",
- "wedeo-filter-transpose",
- "wedeo-filter-vflip",
- "wedeo-format",
- "wedeo-format-avi-demux",
- "wedeo-format-flv-demux",
- "wedeo-format-flv-mux",
- "wedeo-format-h264",
- "wedeo-format-hevc",
- "wedeo-format-ivf",
- "wedeo-format-ivf-mux",
- "wedeo-format-matroska-mux",
- "wedeo-format-mp4",
- "wedeo-format-mpegts-demux",
- "wedeo-format-mpegts-mux",
- "wedeo-format-ogg",
- "wedeo-format-wav",
- "wedeo-format-webm",
- "wedeo-h264-rusty",
- "wedeo-h265-oxideav",
- "wedeo-mpeg4-oxideav",
- "wedeo-prores-oxideav",
- "wedeo-rav1d",
- "wedeo-rav1e",
- "wedeo-sub-image-oxideav",
- "wedeo-subtitle-oxideav",
- "wedeo-symphonia",
- "wedeo-vorbis-enc",
-]
-
-[[package]]
-name = "wedeo-codec"
-version = "0.2.0"
-dependencies = [
- "av-bitstream",
- "bitflags 2.11.0",
- "inventory",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-flac-native"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-h264"
-version = "0.2.0"
-dependencies = [
- "cc",
- "divan",
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-hevc"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-codec-hevc-cabac",
- "wedeo-codec-hevc-dsp",
- "wedeo-codec-hevc-ps",
- "wedeo-codec-hevc-refs",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-hevc-cabac"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-codec-hevc-ps",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-hevc-dsp"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-hevc-ps"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-hevc-refs"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-codec-hevc-ps",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-mpeg12"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-mpegvideo"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-pcm"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-vp8"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-codec-vp9"
-version = "0.2.0"
-dependencies = [
- "bytemuck",
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-core"
-version = "0.2.0"
-dependencies = [
- "aligned-vec",
- "bitflags 2.11.0",
- "tracing",
-]
-
-[[package]]
-name = "wedeo-fate"
-version = "0.2.0"
-dependencies = [
- "adler2",
- "md-5",
- "tracing-subscriber",
- "wedeo-bsf-aac-adtstoasc",
- "wedeo-bsf-h264-mp4toannexb",
- "wedeo-bsf-hevc-mp4toannexb",
- "wedeo-codec",
- "wedeo-codec-flac-native",
- "wedeo-codec-h264",
- "wedeo-codec-hevc",
- "wedeo-codec-hevc-cabac",
- "wedeo-codec-hevc-dsp",
- "wedeo-codec-hevc-ps",
- "wedeo-codec-hevc-refs",
- "wedeo-codec-mpeg12",
- "wedeo-codec-mpegvideo",
- "wedeo-codec-pcm",
- "wedeo-codec-vp8",
- "wedeo-codec-vp9",
- "wedeo-core",
- "wedeo-filter-copy",
- "wedeo-filter-crop",
- "wedeo-filter-format",
- "wedeo-filter-fps",
- "wedeo-filter-graph",
- "wedeo-filter-hflip",
- "wedeo-filter-pad",
- "wedeo-filter-scale",
- "wedeo-filter-transpose",
- "wedeo-filter-vflip",
- "wedeo-format",
- "wedeo-format-avi-demux",
- "wedeo-format-flv-demux",
- "wedeo-format-flv-mux",
- "wedeo-format-h264",
- "wedeo-format-hevc",
- "wedeo-format-ivf",
- "wedeo-format-ivf-mux",
- "wedeo-format-matroska-mux",
- "wedeo-format-mp4",
- "wedeo-format-mpegts-demux",
- "wedeo-format-mpegts-mux",
- "wedeo-format-ogg",
- "wedeo-format-wav",
- "wedeo-format-webm",
- "wedeo-rav1d",
- "wedeo-rav1e",
- "wedeo-symphonia",
-]
-
-[[package]]
-name = "wedeo-ffv1-oxideav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "oxideav-core",
- "oxideav-ffv1",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-filter"
-version = "0.2.0"
-dependencies = [
- "bitflags 2.11.0",
- "inventory",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-filter-copy"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-core",
- "wedeo-filter",
-]
-
-[[package]]
-name = "wedeo-filter-crop"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-core",
- "wedeo-filter",
-]
-
-[[package]]
-name = "wedeo-filter-format"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-core",
- "wedeo-filter",
-]
-
-[[package]]
-name = "wedeo-filter-fps"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-core",
- "wedeo-filter",
-]
-
-[[package]]
-name = "wedeo-filter-graph"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-core",
- "wedeo-filter",
-]
-
-[[package]]
-name = "wedeo-filter-hflip"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-core",
- "wedeo-filter",
-]
-
-[[package]]
-name = "wedeo-filter-pad"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-core",
- "wedeo-filter",
-]
-
-[[package]]
-name = "wedeo-filter-scale"
-version = "0.2.0"
-dependencies = [
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-filter-transpose"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-core",
- "wedeo-filter",
-]
-
-[[package]]
-name = "wedeo-filter-vflip"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-core",
- "wedeo-filter",
-]
-
-[[package]]
-name = "wedeo-format"
-version = "0.2.0"
-dependencies = [
- "bitflags 2.11.0",
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-format-avi-demux"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-flv-demux"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-flv-mux"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-h264"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-codec-h264",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-hevc"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-codec-hevc-ps",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-ivf"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-ivf-mux"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-matroska-mux"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-mp4"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-mpegts-demux"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-mpegts-mux"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-ogg"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-wav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-format-webm"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-h264-rusty"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "rusty_h264-common",
- "rusty_h264-encoder",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-h265-oxideav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "oxideav-core",
- "oxideav-h265",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-limits"
-version = "0.2.0"
-dependencies = [
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-mpeg4-oxideav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "oxideav-core",
- "oxideav-mpeg4video",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-play"
-version = "0.2.0"
-dependencies = [
- "cpal",
- "pollster",
- "ringbuf",
- "wedeo-bsf-aac-adtstoasc",
- "wedeo-bsf-h264-mp4toannexb",
- "wedeo-bsf-hevc-mp4toannexb",
- "wedeo-codec",
- "wedeo-codec-flac-native",
- "wedeo-codec-h264",
- "wedeo-codec-hevc",
- "wedeo-codec-hevc-cabac",
- "wedeo-codec-hevc-dsp",
- "wedeo-codec-hevc-ps",
- "wedeo-codec-hevc-refs",
- "wedeo-codec-mpeg12",
- "wedeo-codec-mpegvideo",
- "wedeo-codec-pcm",
- "wedeo-codec-vp8",
- "wedeo-core",
- "wedeo-filter-copy",
- "wedeo-filter-crop",
- "wedeo-filter-format",
- "wedeo-filter-fps",
- "wedeo-filter-graph",
- "wedeo-filter-hflip",
- "wedeo-filter-pad",
- "wedeo-filter-transpose",
- "wedeo-filter-vflip",
- "wedeo-format",
- "wedeo-format-avi-demux",
- "wedeo-format-flv-demux",
- "wedeo-format-flv-mux",
- "wedeo-format-h264",
- "wedeo-format-hevc",
- "wedeo-format-ivf-mux",
- "wedeo-format-matroska-mux",
- "wedeo-format-mp4",
- "wedeo-format-mpegts-demux",
- "wedeo-format-mpegts-mux",
- "wedeo-format-ogg",
- "wedeo-format-wav",
- "wedeo-rav1d",
- "wedeo-resample",
- "wedeo-scale",
- "wedeo-symphonia",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "wedeo-prores-oxideav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "oxideav-core",
- "oxideav-prores",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-rav1d"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "libc",
- "rav1d",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-rav1e"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "rav1e",
- "tracing",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-resample"
-version = "0.2.0"
-dependencies = [
- "audioadapter-buffers",
- "rubato",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-scale"
-version = "0.2.0"
-dependencies = [
- "dcv-color-primitives",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-sub-image-oxideav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "oxideav-core",
- "oxideav-sub-image",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-subtitle-oxideav"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "oxideav-core",
- "oxideav-subtitle",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
-name = "wedeo-symphonia"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "opus-decoder",
- "symphonia",
- "wedeo-codec",
- "wedeo-core",
- "wedeo-format",
-]
-
-[[package]]
-name = "wedeo-vorbis-enc"
-version = "0.2.0"
-dependencies = [
- "inventory",
- "vorbis-enc",
- "wedeo-codec",
- "wedeo-core",
-]
-
-[[package]]
 name = "wgpu"
-version = "29.0.1"
+version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72c239a9a747bbd379590985bac952c2e53cb19873f7072b3370c6a6a8e06837"
+checksum = "76e8840e1ba2881d4cbb18d2147627a56af426ff064c0401eb0c8410c6325d07"
 dependencies = [
  "arrayvec",
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
@@ -4812,14 +4716,14 @@ dependencies = [
 
 [[package]]
 name = "wgpu-core"
-version = "29.0.1"
+version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e80ac6cf1895df6342f87d975162108f9d98772a0d74bc404ab7304ac29469e"
+checksum = "2f519832254e56965a9940c4af57dcb75f702b6f6fa4a0b172f685395843a4d7"
 dependencies = [
  "arrayvec",
  "bit-set",
  "bit-vec",
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "bytemuck",
  "cfg_aliases",
  "document-features",
@@ -4834,7 +4738,7 @@ dependencies = [
  "raw-window-handle",
  "rustc-hash",
  "smallvec",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-windows-linux-android",
@@ -4845,42 +4749,42 @@ dependencies = [
 
 [[package]]
 name = "wgpu-core-deps-apple"
-version = "29.0.0"
+version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43acd053312501689cd92a01a9638d37f3e41a5fd9534875efa8917ee2d11ac0"
+checksum = "f5e39e26c4c0e07589e67d18546cf79ff45383659fc72fca4dd293358a0347f3"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-emscripten"
-version = "29.0.0"
+version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef043bf135cc68b6f667c55ff4e345ce2b5924d75bad36a47921b0287ca4b24a"
+checksum = "01e09be551dc939498bdd5f6b2c66e55ab275dad25825267a08605a80fc9f0af"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
-version = "29.0.0"
+version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "725d5c006a8c02967b6d93ef04f6537ec4593313e330cfe86d9d3f946eb90f28"
+checksum = "4e592c1bbef6ad047647ae6e666ebd8cee7a32bb4544d9700ec96cbf73230257"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-hal"
-version = "29.0.1"
+version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89a47aef47636562f3937285af4c44b4b5b404b46577471411cc5313a921da7e"
+checksum = "97ace1c17727311c22a46e4e3faf56ea6de81af99dcc839bdfb54857b94d448d"
 dependencies = [
  "android_system_properties",
  "arrayvec",
  "ash",
  "bit-set",
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.6.2",
  "bytemuck",
  "cfg-if",
@@ -4897,7 +4801,7 @@ dependencies = [
  "log",
  "naga",
  "ndk-sys",
- "objc2 0.6.4",
+ "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
@@ -4913,7 +4817,7 @@ dependencies = [
  "raw-window-metal",
  "renderdoc-sys",
  "smallvec",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
@@ -4921,13 +4825,14 @@ dependencies = [
  "wgpu-types",
  "windows",
  "windows-core",
+ "windows-result",
 ]
 
 [[package]]
 name = "wgpu-naga-bridge"
-version = "29.0.1"
+version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4684f4410da0cf95a4cb63bb5edaac022461dedb6adf0b64d0d9b5f6890d51"
+checksum = "95226013f547544b223281cd16a4fb549aa9dcb562adbda0faae4c73ffbbc161"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -4935,11 +4840,11 @@ dependencies = [
 
 [[package]]
 name = "wgpu-types"
-version = "29.0.1"
+version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec2675540fb1a5cfa5ef122d3d5f390e2c75711a0b946410f2d6ac3a0f77d1f6"
+checksum = "84bf84cd9ca8ca45e2b223a3868f1adf9bfc0c66aeac212e76ee7e40fdadf8f5"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "bytemuck",
  "js-sys",
  "log",
@@ -5028,7 +4933,7 @@ checksum = "053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -5039,7 +4944,7 @@ checksum = "3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -5251,7 +5156,7 @@ dependencies = [
  "ahash",
  "android-activity",
  "atomic-waker",
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "block2 0.5.1",
  "bytemuck",
  "calloop",
@@ -5265,7 +5170,7 @@ dependencies = [
  "libc",
  "memmap2",
  "ndk",
- "objc2 0.5.2",
+ "objc2 0.5.3",
  "objc2-app-kit",
  "objc2-foundation 0.2.2",
  "objc2-ui-kit",
@@ -5296,24 +5201,18 @@ dependencies = [
 
 [[package]]
 name = "winnow"
-version = "1.0.0"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a90e88e4667264a994d34e6d1ab2d26d398dcdca8b7f52bec8668957517fc7d8"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]
 
 [[package]]
 name = "wit-bindgen"
-version = "0.51.0"
+version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7249219f66ced02969388cf2bb044a09756a083d0fab1e566056b04d9fbcaa5"
-
-[[package]]
-name = "writeable"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9edde0db4769d2dc68579893f2306b26c6ecfbe0ef499b013d731b7b9247e0b9"
+checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "x11-dl"
@@ -5337,7 +5236,7 @@ dependencies = [
  "libc",
  "libloading",
  "once_cell",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "x11rb-protocol",
 ]
 
@@ -5349,9 +5248,9 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xcursor"
-version = "0.3.10"
+version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bec9e4a500ca8864c5b47b8b482a73d62e4237670e5b5f1d6b9e3cae50f28f2b"
+checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xkbcommon-dl"
@@ -5359,7 +5258,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d039de8032a9a8856a6be89cea3e5d12fdd82306ab7c94d74e6deab2460651c5"
 dependencies = [
- "bitflags 2.11.0",
+ "bitflags 2.13.2",
  "dlib",
  "log",
  "once_cell",
@@ -5374,38 +5273,15 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xml-rs"
-version = "0.8.28"
+version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ae8337f8a065cfc972643663ea4279e04e7256de865aa66fe25cec5fb912d3f"
+checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
-
-[[package]]
-name = "yoke"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72d6e5c6afb84d73944e5cedb052c4680d5657337201555f9f2a16b7406d4954"
-dependencies = [
- "stable_deref_trait",
- "yoke-derive",
- "zerofrom",
-]
-
-[[package]]
-name = "yoke-derive"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b659052874eb698efe5b9e8cf382204678a0086ebf46982b79d6ca3182927e5d"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
- "synstructure",
-]
 
 [[package]]
 name = "zerocopy"
@@ -5419,11 +5295,11 @@ dependencies = [
 
 [[package]]
 name = "zerocopy"
-version = "0.8.48"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eed437bf9d6692032087e337407a86f04cd8d6a16a37199ed57949d415bd68e9"
+checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
 dependencies = [
- "zerocopy-derive 0.8.48",
+ "zerocopy-derive 0.8.66",
 ]
 
 [[package]]
@@ -5434,72 +5310,18 @@ checksum = "fa4f8080344d4671fb4e831a13ad1e68092748387dfc4f55e356242fae12ce3e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "zerocopy-derive"
-version = "0.8.48"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e3cd084b1788766f53af483dd21f93881ff30d7320490ec3ef7526d203bad4"
+checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
-]
-
-[[package]]
-name = "zerofrom"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50cc42e0333e05660c3587f3bf9d0478688e15d870fab3346451ce7f8c9fbea5"
-dependencies = [
- "zerofrom-derive",
-]
-
-[[package]]
-name = "zerofrom-derive"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d71e5d6e06ab090c67b5e44993ec16b72dcbaabc526db883a360057678b48502"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
- "synstructure",
-]
-
-[[package]]
-name = "zerotrie"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a59c17a5562d507e4b54960e8569ebee33bee890c70aa3fe7b97e85a9fd7851"
-dependencies = [
- "displaydoc",
- "yoke",
- "zerofrom",
-]
-
-[[package]]
-name = "zerovec"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c28719294829477f525be0186d13efa9a3c602f7ec202ca9e353d310fb9a002"
-dependencies = [
- "yoke",
- "zerofrom",
- "zerovec-derive",
-]
-
-[[package]]
-name = "zerovec-derive"
-version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eadce39539ca5cb3985590102671f2567e659fca9666581ad3411d59207951f3"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
+ "syn 2.0.119",
 ]
 
 [[package]]

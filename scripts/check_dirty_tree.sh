@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-DECODER_DIR="codecs/wedeo-codec-h264/src"
+DECODER_DIR="codecs/oxmpeg-codec-h264/src"
 
 dirty_files=$(git diff --name-only -- "$DECODER_DIR" 2>/dev/null || true)
 

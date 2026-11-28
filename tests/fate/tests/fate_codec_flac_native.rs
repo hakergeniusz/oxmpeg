@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-codec-flac-native`.
+//! Conformance tests for `oxmpeg-codec-flac-native`.
 //!
 //! Decodes FATE FLAC samples with the native decoder and compares the result,
 //! byte-for-byte and per-frame (framecrc), against FFmpeg's own FLAC decoder.
@@ -9,15 +9,15 @@ use std::path::Path;
 use std::process::Command;
 
 // Ensure native + adapter registrations are linked into this test binary.
-use wedeo_codec_flac_native as _;
-use wedeo_symphonia as _;
+use oxmpeg_codec_flac_native as _;
+use oxmpeg_symphonia as _;
 
-use wedeo_codec::decoder::{Decoder, DecoderBuilder};
-use wedeo_codec::registry::{find_decoder, find_decoder_by_name};
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::media_type::MediaType;
-use wedeo_format::context::InputContext;
+use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
+use oxmpeg_codec::registry::{find_decoder, find_decoder_by_name};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_format::context::InputContext;
 
 /// Every FLAC sample in FATE, with the FFmpeg raw format that matches the
 /// native decoder's output (S16 for <= 16 bps, S32 for > 16 bps).
@@ -36,9 +36,9 @@ const FLAC_SAMPLES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Decode the first FLAC stream of a file with wedeo's native decoder.
+/// Decode the first FLAC stream of a file with oxmpeg's native decoder.
 /// Returns one `(pts, pcm_bytes)` pair per decoded frame.
-fn decode_with_wedeo(path: &str) -> Vec<(i64, Vec<u8>)> {
+fn decode_with_oxmpeg(path: &str) -> Vec<(i64, Vec<u8>)> {
     let mut ctx = InputContext::open(path).unwrap_or_else(|e| panic!("open {path}: {e}"));
     let stream = ctx
         .streams
@@ -140,16 +140,16 @@ fn ffmpeg_framecrc(path: &str, pcm_codec: &str) -> Option<Vec<(usize, u32)>> {
 }
 
 /// FFmpeg's non-standard Adler-32: `av_adler32_update(0, ...)` uses s1=s2=0,
-/// not the RFC 1950 initial value of s1=1 (`wedeo_fate::adler32_compute`).
+/// not the RFC 1950 initial value of s1=1 (`oxmpeg_fate::adler32_compute`).
 fn ffmpeg_adler32(data: &[u8]) -> u32 {
     let mut hasher = adler2::Adler32::from_checksum(0);
     hasher.write_slice(data);
     hasher.checksum()
 }
 
-/// Per-frame (size, adler32) pairs from wedeo's decoded frames, in FFmpeg's
+/// Per-frame (size, adler32) pairs from oxmpeg's decoded frames, in FFmpeg's
 /// framecrc form.
-fn wedeo_framecrc(frames: &[(i64, Vec<u8>)]) -> Vec<(usize, u32)> {
+fn oxmpeg_framecrc(frames: &[(i64, Vec<u8>)]) -> Vec<(usize, u32)> {
     frames
         .iter()
         .map(|(_, pcm)| (pcm.len(), ffmpeg_adler32(pcm)))
@@ -160,10 +160,10 @@ fn wedeo_framecrc(frames: &[(i64, Vec<u8>)]) -> Vec<(usize, u32)> {
 /// frame-by-frame (framecrc).
 fn compare_sample(label: &str, path: &Path, sample_fmt: &str, pcm_codec: &str) {
     let path_str = path.to_str().unwrap();
-    let frames = decode_with_wedeo(path_str);
+    let frames = decode_with_oxmpeg(path_str);
     assert!(!frames.is_empty(), "no frames decoded from {label}");
 
-    let wedeo_pcm: Vec<u8> = frames
+    let oxmpeg_pcm: Vec<u8> = frames
         .iter()
         .flat_map(|(_, pcm)| pcm.iter().copied())
         .collect();
@@ -171,21 +171,21 @@ fn compare_sample(label: &str, path: &Path, sample_fmt: &str, pcm_codec: &str) {
     // Byte-for-byte comparison against FFmpeg's raw PCM output.
     if let Some(ffmpeg_pcm) = ffmpeg_raw_pcm(path_str, sample_fmt) {
         assert_eq!(
-            wedeo_pcm.len(),
+            oxmpeg_pcm.len(),
             ffmpeg_pcm.len(),
-            "{label}: PCM length differs (wedeo={} ffmpeg={})",
-            wedeo_pcm.len(),
+            "{label}: PCM length differs (oxmpeg={} ffmpeg={})",
+            oxmpeg_pcm.len(),
             ffmpeg_pcm.len()
         );
-        if wedeo_pcm != ffmpeg_pcm {
-            let first = wedeo_pcm
+        if oxmpeg_pcm != ffmpeg_pcm {
+            let first = oxmpeg_pcm
                 .iter()
                 .zip(ffmpeg_pcm.iter())
                 .position(|(a, b)| a != b)
                 .unwrap_or(0);
             panic!(
                 "{label}: PCM NOT bitexact; first difference at byte {first} of {}",
-                wedeo_pcm.len()
+                oxmpeg_pcm.len()
             );
         }
     } else {
@@ -194,17 +194,17 @@ fn compare_sample(label: &str, path: &Path, sample_fmt: &str, pcm_codec: &str) {
 
     // Bitexact per-frame framecrc comparison against FFmpeg.
     if let Some(ffmpeg) = ffmpeg_framecrc(path_str, pcm_codec) {
-        let wedeo = wedeo_framecrc(&frames);
+        let oxmpeg = oxmpeg_framecrc(&frames);
         assert_eq!(
-            wedeo.len(),
+            oxmpeg.len(),
             ffmpeg.len(),
-            "{label}: framecrc frame count differs (wedeo={} ffmpeg={})",
-            wedeo.len(),
+            "{label}: framecrc frame count differs (oxmpeg={} ffmpeg={})",
+            oxmpeg.len(),
             ffmpeg.len()
         );
         // Only compare (size, checksum): FFmpeg's frame timestamps are assigned
         // by its parser and are not part of the decoded sample data.
-        assert_eq!(wedeo, ffmpeg, "{label}: framecrc checksums differ");
+        assert_eq!(oxmpeg, ffmpeg, "{label}: framecrc checksums differ");
     } else {
         eprintln!("Skipping framecrc comparison for {label}: ffmpeg unavailable");
     }
@@ -212,7 +212,7 @@ fn compare_sample(label: &str, path: &Path, sample_fmt: &str, pcm_codec: &str) {
     eprintln!(
         "PASS: {label} - {} frames, {} PCM bytes",
         frames.len(),
-        wedeo_pcm.len()
+        oxmpeg_pcm.len()
     );
 }
 
@@ -232,14 +232,14 @@ fn test_native_decoder_registration() {
 fn test_flac_decode_bitexact_and_framecrc() {
     let mut checked = 0usize;
     for &(relative, sample_fmt, pcm_codec) in FLAC_SAMPLES {
-        let Some(sample) = wedeo_fate::fate_sample(relative) else {
+        let Some(sample) = oxmpeg_fate::fate_sample(relative) else {
             eprintln!("Skipping missing FATE sample: {relative}");
             continue;
         };
         compare_sample(relative, &sample, sample_fmt, pcm_codec);
         checked += 1;
     }
-    wedeo_fate::skip_if_no_samples!(checked, "FLAC");
+    oxmpeg_fate::skip_if_no_samples!(checked, "FLAC");
 }
 
 /// Synthetic streams covering subframe/decorrelation variants absent from FATE:
@@ -250,7 +250,7 @@ fn test_flac_synthetic_variants() {
     let dir = std::env::var("TMPDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir())
-        .join("wedeo-flac-synthetic");
+        .join("oxmpeg-flac-synthetic");
     if std::fs::create_dir_all(&dir).is_err() {
         eprintln!("Skipping synthetic FLAC tests: cannot create temp dir");
         return;
@@ -358,7 +358,7 @@ fn test_flac_synthetic_variants() {
         // The symphonia demuxer used by the harness currently rejects FLAC
         // STREAMINFO with 32 bits per sample. Do not fail the test for a
         // limitation outside this crate; the 33 bps decode path is covered by
-        // a direct unit test in `wedeo-codec-flac-native`.
+        // a direct unit test in `oxmpeg-codec-flac-native`.
         if InputContext::open(path.to_str().unwrap()).is_err() {
             eprintln!("Skipping {name}: demuxer cannot open 32-bit FLAC");
             continue;

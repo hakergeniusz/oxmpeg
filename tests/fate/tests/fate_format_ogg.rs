@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-format-ogg`.
+//! Conformance tests for `oxmpeg-format-ogg`.
 //!
 //! Compares the demuxed packet stream (timestamps, sizes, payload checksums)
 //! with FFmpeg's own Ogg demuxer via `-c copy -f framecrc`, and verifies that
@@ -7,14 +7,14 @@
 use std::path::Path;
 use std::process::Command;
 
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_format::context::InputContext;
-use wedeo_format::demuxer::ProbeData;
-use wedeo_format::registry::{find_demuxer_by_name, probe};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_format::context::InputContext;
+use oxmpeg_format::demuxer::ProbeData;
+use oxmpeg_format::registry::{find_demuxer_by_name, probe};
 
 // Ensure the native Ogg demuxer registration is linked into this test binary.
-use wedeo_format_ogg as _;
+use oxmpeg_format_ogg as _;
 
 const NOPTS: i64 = i64::MIN;
 
@@ -120,7 +120,7 @@ fn ffmpeg_framecrc(path: &Path) -> Option<Vec<Frame>> {
     Some(frames)
 }
 
-fn wedeo_framecrc(path: &Path) -> Vec<Frame> {
+fn oxmpeg_framecrc(path: &Path) -> Vec<Frame> {
     let mut ctx = InputContext::open(path.to_str().unwrap())
         .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     let mut frames = Vec::new();
@@ -149,21 +149,21 @@ fn compare_sample(relative: &str, path: &Path) -> bool {
         eprintln!("SKIP {relative}: ffmpeg unavailable");
         return true;
     };
-    let wedeo = wedeo_framecrc(path);
+    let oxmpeg = oxmpeg_framecrc(path);
 
-    if wedeo.len() != ffmpeg.len() {
+    if oxmpeg.len() != ffmpeg.len() {
         eprintln!(
-            "{relative}: packet count differs (wedeo={} ffmpeg={})",
-            wedeo.len(),
+            "{relative}: packet count differs (oxmpeg={} ffmpeg={})",
+            oxmpeg.len(),
             ffmpeg.len()
         );
-        for i in 0..3.min(wedeo.len()) {
-            eprintln!("  wedeo[{i}]={:?} ffmpeg[{i}]={:?}", wedeo[i], ffmpeg[i]);
+        for i in 0..3.min(oxmpeg.len()) {
+            eprintln!("  oxmpeg[{i}]={:?} ffmpeg[{i}]={:?}", oxmpeg[i], ffmpeg[i]);
         }
-        for i in 0..3.min(wedeo.len()) {
-            let a = wedeo.len() - 1 - i;
+        for i in 0..3.min(oxmpeg.len()) {
+            let a = oxmpeg.len() - 1 - i;
             let b = ffmpeg.len() - 1 - i;
-            eprintln!("  wedeo[{a}]={:?} ffmpeg[{b}]={:?}", wedeo[a], ffmpeg[b]);
+            eprintln!("  oxmpeg[{a}]={:?} ffmpeg[{b}]={:?}", oxmpeg[a], ffmpeg[b]);
         }
         return false;
     }
@@ -171,7 +171,7 @@ fn compare_sample(relative: &str, path: &Path) -> bool {
     // FFmpeg's av_read_frame() reorders packets across streams by DTS; our
     // thin InputContext returns them in file order.  Compare each stream's
     // packet sequence independently, which is what demuxer parity means.
-    let stream_count = wedeo
+    let stream_count = oxmpeg
         .iter()
         .chain(ffmpeg.iter())
         .map(|f| f.0 + 1)
@@ -179,7 +179,7 @@ fn compare_sample(relative: &str, path: &Path) -> bool {
         .unwrap_or(0);
     let mut by_stream_w = vec![Vec::new(); stream_count];
     let mut by_stream_f = vec![Vec::new(); stream_count];
-    for f in &wedeo {
+    for f in &oxmpeg {
         if f.0 < stream_count {
             by_stream_w[f.0].push(*f);
         }
@@ -194,7 +194,7 @@ fn compare_sample(relative: &str, path: &Path) -> bool {
     for (s, (ws, fs)) in by_stream_w.iter().zip(by_stream_f.iter()).enumerate() {
         if ws.len() != fs.len() {
             eprintln!(
-                "{relative} stream {s}: packet count differs (wedeo={} ffmpeg={})",
+                "{relative} stream {s}: packet count differs (oxmpeg={} ffmpeg={})",
                 ws.len(),
                 fs.len()
             );
@@ -202,21 +202,21 @@ fn compare_sample(relative: &str, path: &Path) -> bool {
         for (i, (w, f)) in ws.iter().zip(fs.iter()).enumerate() {
             if w != f {
                 if mismatches < 8 {
-                    eprintln!("{relative} stream {s} packet {i}: wedeo={w:?} ffmpeg={f:?}");
+                    eprintln!("{relative} stream {s} packet {i}: oxmpeg={w:?} ffmpeg={f:?}");
                 }
                 mismatches += 1;
             }
         }
     }
-    if mismatches > 0 || wedeo.len() != ffmpeg.len() {
+    if mismatches > 0 || oxmpeg.len() != ffmpeg.len() {
         eprintln!(
             "FAIL {relative}: {} of {} packets differ",
-            mismatches.max(wedeo.len().abs_diff(ffmpeg.len())),
-            wedeo.len().max(ffmpeg.len())
+            mismatches.max(oxmpeg.len().abs_diff(ffmpeg.len())),
+            oxmpeg.len().max(ffmpeg.len())
         );
         return false;
     }
-    eprintln!("PASS {relative}: {} packets bitexact", wedeo.len());
+    eprintln!("PASS {relative}: {} packets bitexact", oxmpeg.len());
     true
 }
 
@@ -253,7 +253,7 @@ fn test_native_demuxer_registration() {
 
 #[test]
 fn test_ogg_stream_metadata() {
-    let Some(sample) = wedeo_fate::fate_sample("vorbis/1.0.1-test_small.ogg") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("vorbis/1.0.1-test_small.ogg") else {
         eprintln!("Skipping: FATE sample unavailable");
         return;
     };
@@ -265,7 +265,7 @@ fn test_ogg_stream_metadata() {
     assert!(!stream.codec_params.extradata.is_empty());
     assert_eq!(
         stream.time_base,
-        wedeo_core::rational::Rational::new(1, 44_100)
+        oxmpeg_core::rational::Rational::new(1, 44_100)
     );
 }
 
@@ -274,7 +274,7 @@ fn test_framecrc_bitexact() {
     let mut checked = 0usize;
     let mut failed = 0usize;
     for relative in OGG_SAMPLES {
-        let Some(sample) = wedeo_fate::fate_sample(relative) else {
+        let Some(sample) = oxmpeg_fate::fate_sample(relative) else {
             eprintln!("Skipping missing FATE sample: {relative}");
             continue;
         };
@@ -283,6 +283,6 @@ fn test_framecrc_bitexact() {
         }
         checked += 1;
     }
-    wedeo_fate::skip_if_no_samples!(checked, "Ogg");
+    oxmpeg_fate::skip_if_no_samples!(checked, "Ogg");
     assert_eq!(failed, 0, "{failed} of {checked} Ogg samples diverged");
 }

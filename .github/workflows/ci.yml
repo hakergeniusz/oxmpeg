@@ -142,8 +142,8 @@ jobs:
           mkdir -p fate-suite
           rsync -a rsync://fate-suite.ffmpeg.org/fate-suite/h264-conformance fate-suite/
 
-      - name: Build wedeo-framecrc
-        run: cargo build --release --bin wedeo-framecrc -p wedeo-fate
+      - name: Build oxmpeg-framecrc
+        run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
 
       # Regression check: compare against committed baselines.
       # Exits 0 if no previously-passing test regressed.
@@ -203,8 +203,8 @@ jobs:
           path: jvt-vectors
           key: jvt-vectors-${{ hashFiles('test_suites/h264/*.json') }}
 
-      - name: Build wedeo-framecrc
-        run: cargo build --release --bin wedeo-framecrc -p wedeo-fate
+      - name: Build oxmpeg-framecrc
+        run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
 
       - name: Download JVT vectors
         continue-on-error: true

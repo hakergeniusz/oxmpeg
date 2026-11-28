@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-validate wedeo vs FFmpeg across all FATE suite directories.
+"""Cross-validate oxmpeg vs FFmpeg across all FATE suite directories.
 
 Usage:
     python3 scripts/fate_cross_validate.py [--dir h264] [--dir vp9-test-vectors] ...
@@ -17,18 +17,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FATE_SUITE = ROOT / "fate-suite"
 
-# Find wedeo-framecrc binary
-WEDEO = None
+# Find oxmpeg-framecrc binary
+OXMPEG = None
 for candidate in [
-    ROOT / "target" / "release" / "wedeo-framecrc",
-    ROOT / "target" / "debug" / "wedeo-framecrc",
+    ROOT / "target" / "release" / "oxmpeg-framecrc",
+    ROOT / "target" / "debug" / "oxmpeg-framecrc",
 ]:
     if candidate.exists():
-        WEDEO = candidate
+        OXMPEG = candidate
         break
 
-if not WEDEO:
-    print("ERROR: wedeo-framecrc not found. Run: cargo build --release --bin wedeo-framecrc")
+if not OXMPEG:
+    print("ERROR: oxmpeg-framecrc not found. Run: cargo build --release --bin oxmpeg-framecrc")
     sys.exit(1)
 
 KNOWN_DIRS = [
@@ -68,10 +68,10 @@ def run_framecrc(cmd, timeout=30):
 
 
 def compare_file(path):
-    """Compare one file. Returns (status, wedeo_frames, ffmpeg_frames)."""
-    w_lines, w_rc = run_framecrc([str(WEDEO), str(path)], timeout=60)
+    """Compare one file. Returns (status, oxmpeg_frames, ffmpeg_frames)."""
+    w_lines, w_rc = run_framecrc([str(OXMPEG), str(path)], timeout=60)
     if w_rc != 0:
-        return "SKIP_WEDEO", 0, 0
+        return "SKIP_OXMPEG", 0, 0
 
     ff_lines, ff_rc = run_framecrc(
         ["ffmpeg", "-bitexact", "-i", str(path), "-f", "framecrc", "-"],
@@ -119,12 +119,12 @@ def test_directory(dirname):
             print(f"  \033[32mBITEXACT\033[0m  {name} ({wf} frames, {dt:.1f}s)")
         elif status.startswith("SKIP"):
             skipped += 1
-            reason = "wedeo" if "WEDEO" in status else "ffmpeg"
+            reason = "oxmpeg" if "OXMPEG" in status else "ffmpeg"
             print(f"  \033[33mSKIP\033[0m      {name} ({reason} error)")
         else:
             failed += 1
             fail_names.append(name)
-            print(f"  \033[31mDIFF\033[0m      {name} (wedeo:{wf} ffmpeg:{ff}, {dt:.1f}s)")
+            print(f"  \033[31mDIFF\033[0m      {name} (oxmpeg:{wf} ffmpeg:{ff}, {dt:.1f}s)")
 
     print(f"  --- {dirname}: {passed} BITEXACT, {failed} DIFF, {skipped} SKIP ---")
     if fail_names and len(fail_names) <= 10:

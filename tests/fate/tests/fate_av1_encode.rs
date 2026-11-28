@@ -7,30 +7,30 @@ use std::path::PathBuf;
 use std::process::Command;
 
 // Ensure codec/format registrations are linked.
-use wedeo_codec_pcm as _;
-use wedeo_format_mp4 as _;
-use wedeo_rav1d as _;
-use wedeo_rav1e as _;
+use oxmpeg_codec_pcm as _;
+use oxmpeg_format_mp4 as _;
+use oxmpeg_rav1d as _;
+use oxmpeg_rav1e as _;
 
-use wedeo_codec::decoder::DecoderBuilder;
-use wedeo_codec::encoder::EncoderBuilder;
-use wedeo_core::buffer::Buffer;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::frame::{Frame, FrameData, FramePlane};
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::PacketFlags;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_core::rational::Rational;
-use wedeo_format::context::{InputContext, OutputContext};
-use wedeo_format::demuxer::Stream;
+use oxmpeg_codec::decoder::DecoderBuilder;
+use oxmpeg_codec::encoder::EncoderBuilder;
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::PacketFlags;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_format::context::{InputContext, OutputContext};
+use oxmpeg_format::demuxer::Stream;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 fn test_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("wedeo-fate-av1-encode");
+    let dir = std::env::temp_dir().join("oxmpeg-fate-av1-encode");
     std::fs::create_dir_all(&dir).ok();
     dir
 }
@@ -95,7 +95,7 @@ fn encode_to_mp4(
     builder = builder.option("speed", "10"); // fastest for tests
 
     let (mut encoder, extradata) =
-        wedeo_rav1e::create_av1_encoder(builder).expect("failed to create AV1 encoder");
+        oxmpeg_rav1e::create_av1_encoder(builder).expect("failed to create AV1 encoder");
 
     // Collect all encoded packets
     let mut packets = Vec::new();
@@ -127,7 +127,7 @@ fn encode_to_mp4(
     let packet_count = packets.len();
 
     // Mux to MP4
-    let mut params = wedeo_codec::decoder::CodecParameters::new(CodecId::Av1, MediaType::Video);
+    let mut params = oxmpeg_codec::decoder::CodecParameters::new(CodecId::Av1, MediaType::Video);
     params.width = width;
     params.height = height;
     params.pixel_format = PixelFormat::Yuv420p;
@@ -187,7 +187,7 @@ fn av1_encode_basic() {
     builder = builder.option("speed", "10");
 
     let (mut encoder, _extradata) =
-        wedeo_rav1e::create_av1_encoder(builder).expect("create encoder");
+        oxmpeg_rav1e::create_av1_encoder(builder).expect("create encoder");
 
     let mut packets = Vec::new();
 
@@ -308,7 +308,7 @@ fn av1_encode_ffmpeg_decodes() {
         frame_count, packet_count,
         "frame count mismatch: ffmpeg decoded {frame_count}, encoder produced {packet_count}"
     );
-    eprintln!("PASS: FFmpeg decoded {frame_count}/{packet_count} frames from wedeo/rav1e MP4");
+    eprintln!("PASS: FFmpeg decoded {frame_count}/{packet_count} frames from oxmpeg/rav1e MP4");
 }
 
 /// Round-trip: encode → mux MP4 → demux → decode (rav1d) → compare PSNR.
@@ -321,7 +321,7 @@ fn av1_roundtrip_decode() {
 
     encode_to_mp4(width, height, num_frames, &output);
 
-    // Demux and decode the MP4 with wedeo
+    // Demux and decode the MP4 with oxmpeg
     let mut ctx = InputContext::open(output.to_str().unwrap()).expect("failed to open MP4");
     let stream = ctx.streams.first().expect("no streams");
     assert_eq!(stream.codec_params.codec_id, CodecId::Av1);

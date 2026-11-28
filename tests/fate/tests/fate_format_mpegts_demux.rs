@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-format-mpegts-demux`.
+//! Conformance tests for `oxmpeg-format-mpegts-demux`.
 //!
 //! Covers registration/probe, low-level demuxing, bitexact framecrc comparison
 //! against FFmpeg for H264 FATE MPEG-TS samples, and bitexact MD5 comparison
@@ -10,16 +10,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // Link the demuxer registration into this test binary.
-use wedeo_format_mpegts_demux as _;
+use oxmpeg_format_mpegts_demux as _;
 
 use md5::{Digest, Md5};
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::rational::Rational;
-use wedeo_format::context::InputContext;
-use wedeo_format::demuxer::ProbeData;
-use wedeo_format::registry::{find_demuxer_by_name, probe};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_format::context::InputContext;
+use oxmpeg_format::demuxer::ProbeData;
+use oxmpeg_format::registry::{find_demuxer_by_name, probe};
 
 fn fate_path(rel: &str) -> Option<PathBuf> {
     let suite = std::env::var("FATE_SUITE").ok()?;
@@ -28,11 +28,11 @@ fn fate_path(rel: &str) -> Option<PathBuf> {
 }
 
 fn framecrc_bin() -> String {
-    env!("CARGO_BIN_EXE_wedeo-framecrc").to_string()
+    env!("CARGO_BIN_EXE_oxmpeg-framecrc").to_string()
 }
 
-/// Run `wedeo-framecrc` and return `(stdout, stderr)`.
-fn wedeo_framecrc(path: &Path) -> Option<(String, String)> {
+/// Run `oxmpeg-framecrc` and return `(stdout, stderr)`.
+fn oxmpeg_framecrc(path: &Path) -> Option<(String, String)> {
     let output = Command::new(framecrc_bin()).arg(path).output().ok()?;
     Some((
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -85,7 +85,7 @@ fn ffmpeg_payload_md5(path: &Path, stream: Option<usize>) -> Option<String> {
 }
 
 /// Demux all packets of a stream and MD5 their concatenated payloads.
-fn wedeo_payload_md5(path: &Path, stream_index: usize) -> (String, usize, u64) {
+fn oxmpeg_payload_md5(path: &Path, stream_index: usize) -> (String, usize, u64) {
     let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
     let mut hasher = Md5::new();
     let mut packets = 0usize;
@@ -135,22 +135,22 @@ fn parse_framecrc(output: &str) -> Vec<(String, String, String)> {
 /// are rescaled differently by FFmpeg's parsers (e.g. H264 90k -> 1/15), so
 /// the comparison focuses on the actual frame bytes, which is what bitexact
 /// demuxing + decoding must reproduce.
-fn compare_framecrc(wedeo: &str, ffmpeg: &str, label: &str) {
-    let w = parse_framecrc(wedeo);
+fn compare_framecrc(oxmpeg: &str, ffmpeg: &str, label: &str) {
+    let w = parse_framecrc(oxmpeg);
     let f = parse_framecrc(ffmpeg);
-    assert!(!w.is_empty(), "{label}: wedeo produced no framecrc lines");
+    assert!(!w.is_empty(), "{label}: oxmpeg produced no framecrc lines");
     assert!(!f.is_empty(), "{label}: ffmpeg produced no framecrc lines");
     assert_eq!(
         w.len(),
         f.len(),
-        "{label}: frame count differs (wedeo={}, ffmpeg={})",
+        "{label}: frame count differs (oxmpeg={}, ffmpeg={})",
         w.len(),
         f.len(),
     );
     for (i, (wline, fline)) in w.iter().zip(f.iter()).enumerate() {
         assert_eq!(
             wline, fline,
-            "{label}: frame {i} data mismatch (wedeo={wline:?}, ffmpeg={fline:?})"
+            "{label}: frame {i} data mismatch (oxmpeg={wline:?}, ffmpeg={fline:?})"
         );
     }
 }
@@ -191,8 +191,8 @@ fn fate_h264_demux_and_decoded_framecrc() {
     let Some(path) = fate_path("mpegts/h264small.ts") else {
         return;
     };
-    let Some((wedeo, stderr)) = wedeo_framecrc(&path) else {
-        panic!("failed to run wedeo-framecrc");
+    let Some((oxmpeg, stderr)) = oxmpeg_framecrc(&path) else {
+        panic!("failed to run oxmpeg-framecrc");
     };
     let Some(ffmpeg) = ffmpeg_framecrc(&path, false) else {
         return; // ffmpeg not installed
@@ -201,7 +201,7 @@ fn fate_h264_demux_and_decoded_framecrc() {
         !stderr.contains("Error opening"),
         "demuxer failed to open sample: {stderr}"
     );
-    compare_framecrc(&wedeo, &ffmpeg, "mpegts/h264small.ts");
+    compare_framecrc(&oxmpeg, &ffmpeg, "mpegts/h264small.ts");
 }
 
 #[test]
@@ -232,18 +232,18 @@ fn fate_payload_md5_matches_ffmpeg() {
         let Some(ffmpeg_md5) = ffmpeg_payload_md5(&path, Some(stream)) else {
             continue;
         };
-        let (wedeo_md5, packets, bytes) = wedeo_payload_md5(&path, stream);
+        let (oxmpeg_md5, packets, bytes) = oxmpeg_payload_md5(&path, stream);
         assert!(
             packets > 0,
             "{rel}: demuxer produced no packets for stream {stream}"
         );
         assert_eq!(
-            wedeo_md5, ffmpeg_md5,
+            oxmpeg_md5, ffmpeg_md5,
             "{rel} stream {stream}: payload MD5 mismatch ({packets} packets, {bytes} bytes)"
         );
         tested += 1;
     }
-    wedeo_fate::skip_if_no_samples!(tested, "MPEG-TS payload MD5");
+    oxmpeg_fate::skip_if_no_samples!(tested, "MPEG-TS payload MD5");
 }
 
 #[test]
@@ -269,12 +269,12 @@ fn fate_packet_boundaries_match_ffmpeg() {
     assert_eq!(
         produced.len(),
         expected.len(),
-        "PES packet count differs (wedeo={}, ffmpeg={})",
+        "PES packet count differs (oxmpeg={}, ffmpeg={})",
         produced.len(),
         expected.len()
     );
     for (i, (w, f)) in produced.iter().zip(expected.iter()).enumerate() {
-        assert_eq!(w, f, "PES packet {i} differs (wedeo={w:?}, ffmpeg={f:?})");
+        assert_eq!(w, f, "PES packet {i} differs (oxmpeg={w:?}, ffmpeg={f:?})");
     }
 }
 

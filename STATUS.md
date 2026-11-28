@@ -1,4 +1,4 @@
-# Wedeo measured status
+# Oxmpeg measured status
 
 Verified at HEAD `d2dcd9b` (2026-11-28) with a freshly built binary.
 Counts are bit-exact framecrc matches against FFmpeg, except the JVT rows,
@@ -55,7 +55,7 @@ are the current ones.
 
 Of the 53 JVT-AVC_V1 FAIL entries, only `FM1_BT_B`, `FM1_FT_E` (FMO, which
 FFmpeg w62 also rejects) and `SP1_BT_A` are nominally progressive. `SP1_BT_A`
-was measured: Wedeo and the debug FFmpeg produce byte-identical raw YUV for all
+was measured: Oxmpeg and the debug FFmpeg produce byte-identical raw YUV for all
 400 frames (MD5 `8f1fe866b567fe41a8327c68805c1352` on both). The suite's
 expected hash `ca0b3580f448cc1e07f81a4756273b59` is not stale: it is exactly
 the MD5 of `sp1_bt_a.yuv` in the official ITU archive
@@ -92,7 +92,7 @@ Evidence: `/tmp/ai-agent/frext_no_fix_evidence.md` (ephemeral).
 Every remaining FRext failure diverges on frame 0 in the Y plane. Deblocking is
 not the root cause for 23/25 (disabling it changes frame-0 differences by under
 1.3%). Entropy is mixed: 17 CABAC and 8 CAVLC vectors, so a CABAC-only fix
-cannot solve the group. A key observation: Wedeo's frame 0 has huge zero-filled
+cannot solve the group. A key observation: Oxmpeg's frame 0 has huge zero-filled
 areas, e.g. `FREXT02_JVC_C` has 100864/101376 zero luma samples (only the first
 MB column was written), suggesting missing macroblock coverage rather than
 arithmetic error.
@@ -116,16 +116,16 @@ the current 40/227, 187 remain
 (193 CRC diffs + 2 neither-decoder frame vectors). Measured: frame CRCs,
 YUV first-diff coordinates/values, and
 FFmpeg no-loop-filter comparisons. Stage attribution is inferred from
-signatures/names/published gdb values, not Wedeo internal stage dumps.
+signatures/names/published gdb values, not Oxmpeg internal stage dumps.
 
 1. **Inter prediction / MV / reference propagation (77 vectors).** 74 have an
    exact frame 0 and first differences in frames 1-4. Strongest signal: seven
    differently named vectors (`AMVP_A_MTK_4`, `SLPPLP_A/B`, `VPSID_A/B`, ...)
-   share the identical signature `f1 Y(102,0) Wedeo 132 / FFmpeg 133`, plus
+   share the identical signature `f1 Y(102,0) Oxmpeg 132 / FFmpeg 133`, plus
    groups of 5 and 4 repeated signatures - likely one shared root cause.
    Representative: `AMVP_A_MTK_4.bit`. Caveat: an exact frame 0 could also be
    a filter that rewrote reference frames after output; needs paired gdb.
-2. **Bitstream / DPB / output format (74 vectors).** 35 Wedeo-only errors
+2. **Bitstream / DPB / output format (74 vectors).** 35 Oxmpeg-only errors
    (18 `Invalid data found`, 17 `Not yet implemented`), 2 neither-decoder
    frame vectors, 36 frame-count/geometry mismatches. Representative:
    `12bit-444-qp74.hevc` hits the 10-bit+ output gate at `decoder.rs:2205`.
@@ -137,12 +137,12 @@ Important: `-skip_loop_filter all` cannot separate deblock from SAO. Report:
 
 ## FREXT02_JVC_C first-column fixed (2026-11-28, commit 63c7725)
 
-The huge zero-filled areas in Wedeo's frame 0 (100864/101376 zero luma samples)
+The huge zero-filled areas in Oxmpeg's frame 0 (100864/101376 zero luma samples)
 were NOT a slice start address, missing slice, context reset or row-progress
 gate. FFmpeg gdb shows a single slice with `first_mb=0` and normal MBAFF MB
-order; Wedeo aborted on `zeros_left < 0` at the second MB pair.
+order; Oxmpeg aborted on `zeros_left < 0` at the second MB pair.
 
-Paired gdb and Wedeo traces isolated four structural differences: option 3's
+Paired gdb and Oxmpeg traces isolated four structural differences: option 3's
 LTOP had to use the previous pair's top-MB right edge; options 1 and 2 had
 transposed NNZ row maps (`[2,2,3,3]` and `[0,0,1,1]`); option 1's LTOP/LBOT had
 to come from the previous pair's top MB; and the field-mode top-neighbor
@@ -155,8 +155,8 @@ JVT-AVC_V1 79/135 -> 80/135 with no new ERROR/FAIL. Residual frame-0 luma
 differences (56216 samples in columns 16..351) remain in the interlaced
 workstream.
 
-## SP1_BT_A closed (2026-11-28, no Wedeo action)
+## SP1_BT_A closed (2026-11-28, no Oxmpeg action)
 
-The ITU official golden YUV MD5 ca0b3580... is correct and must not be changed. FFmpeg w62 debug (`ffmpeg_g -threads 1 -bitexact`) produces MD5 8f1fe866... byte-identical to Wedeo for all 400 frames. ITU diverges from frame 10 onward (first diff Y(0,0): ITU 27 vs FFmpeg/Wedo 33; 390/400 frames differ). Every 10th frame is an SP slice (slice_type=3) with sp_for_switch_flag=0.
+The ITU official golden YUV MD5 ca0b3580... is correct and must not be changed. FFmpeg w62 debug (`ffmpeg_g -threads 1 -bitexact`) produces MD5 8f1fe866... byte-identical to Oxmpeg for all 400 frames. ITU diverges from frame 10 onward (first diff Y(0,0): ITU 27 vs FFmpeg/Wedo 33; 390/400 frames differ). Every 10th frame is an SP slice (slice_type=3) with sp_for_switch_flag=0.
 
-Root cause is in the reference decoder: H.264 8.6.1 requires SP slices with sp_for_switch_flag=0 to re-quantize in the transform domain, but FFmpeg `h264_slice.c:1915-1919` parses and discards sp_for_switch_flag/slice_qs_delta, and `slice_type_nos = slice_type & 3` demotes SP (6) to P (2). gdb confirmed `slice_type=6 slice_type_nos=2`; the CAVLC path still has `//FIXME SP correct ?`. Wedeo likewise decodes SP as P, so it correctly matches FFmpeg. Implementing full 8.6.1 would deliberately diverge from the verification target and is not a single-cause fix. Evidence: /tmp/ai-agent/SP1_BT_A_no_fix_evidence.md (ephemeral).
+Root cause is in the reference decoder: H.264 8.6.1 requires SP slices with sp_for_switch_flag=0 to re-quantize in the transform domain, but FFmpeg `h264_slice.c:1915-1919` parses and discards sp_for_switch_flag/slice_qs_delta, and `slice_type_nos = slice_type & 3` demotes SP (6) to P (2). gdb confirmed `slice_type=6 slice_type_nos=2`; the CAVLC path still has `//FIXME SP correct ?`. Oxmpeg likewise decodes SP as P, so it correctly matches FFmpeg. Implementing full 8.6.1 would deliberately diverge from the verification target and is not a single-cause fix. Evidence: /tmp/ai-agent/SP1_BT_A_no_fix_evidence.md (ephemeral).

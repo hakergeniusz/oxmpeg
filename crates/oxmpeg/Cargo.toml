@@ -1,0 +1,80 @@
+[package]
+name = "oxmpeg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "AI-generated Rust rewrite of FFmpeg — pure-Rust multimedia framework"
+readme = "README.md"
+
+[features]
+default = ["h264", "pcm", "wav", "h264-format", "mp4", "symphonia"]
+h264 = ["dep:oxmpeg-codec-h264"]
+pcm = ["dep:oxmpeg-codec-pcm"]
+wav = ["dep:oxmpeg-format-wav"]
+h264-format = ["dep:oxmpeg-format-h264"]
+mp4 = ["dep:oxmpeg-format-mp4"]
+symphonia = ["dep:oxmpeg-symphonia"]
+rav1e = ["dep:oxmpeg-rav1e"]
+
+full = ["dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc"]
+
+[dependencies]
+# Framework crates (always present)
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-filter = { workspace = true }
+oxmpeg-resample = { workspace = true }
+oxmpeg-scale = { workspace = true }
+
+# Implementation crates — linked for inventory registration at link time.
+# Each is optional so users can slim the binary by disabling unused formats.
+oxmpeg-codec-h264 = { workspace = true, optional = true }
+oxmpeg-codec-pcm = { workspace = true, optional = true }
+oxmpeg-format-wav = { workspace = true, optional = true }
+oxmpeg-format-h264 = { workspace = true, optional = true }
+oxmpeg-format-mp4 = { workspace = true, optional = true }
+oxmpeg-symphonia = { workspace = true, optional = true }
+oxmpeg-rav1e = { workspace = true, optional = true }
+# Note: oxmpeg-rav1d (AV1 via rav1d) is not included here because it depends
+# on a git-only crate and cannot be published to crates.io. To use AV1
+# decoding, depend on oxmpeg-rav1d directly from the git repository.
+
+oxmpeg-filter-graph = { workspace = true, optional = true }
+oxmpeg-filter-copy = { workspace = true, optional = true }
+oxmpeg-filter-format = { workspace = true, optional = true }
+oxmpeg-filter-crop = { workspace = true, optional = true }
+oxmpeg-filter-hflip = { workspace = true, optional = true }
+oxmpeg-filter-vflip = { workspace = true, optional = true }
+oxmpeg-filter-pad = { workspace = true, optional = true }
+oxmpeg-filter-transpose = { workspace = true, optional = true }
+oxmpeg-filter-fps = { workspace = true, optional = true }
+oxmpeg-format-ivf-mux = { workspace = true, optional = true }
+oxmpeg-format-flv-demux = { workspace = true, optional = true }
+oxmpeg-format-flv-mux = { workspace = true, optional = true }
+oxmpeg-format-avi-demux = { workspace = true, optional = true }
+oxmpeg-format-mpegts-demux = { workspace = true, optional = true }
+oxmpeg-format-mpegts-mux = { workspace = true, optional = true }
+oxmpeg-format-matroska-mux = { workspace = true, optional = true }
+oxmpeg-format-ogg = { workspace = true, optional = true }
+oxmpeg-bsf-h264-mp4toannexb = { workspace = true, optional = true }
+oxmpeg-bsf-hevc-mp4toannexb = { workspace = true, optional = true }
+oxmpeg-bsf-aac-adtstoasc = { workspace = true, optional = true }
+oxmpeg-codec-flac-native = { workspace = true, optional = true }
+oxmpeg-codec-mpegvideo = { workspace = true, optional = true }
+oxmpeg-codec-mpeg12 = { workspace = true, optional = true }
+oxmpeg-codec-vp8 = { workspace = true, optional = true }
+oxmpeg-codec-hevc-ps = { workspace = true, optional = true }
+oxmpeg-codec-hevc-cabac = { workspace = true, optional = true }
+oxmpeg-codec-hevc-dsp = { workspace = true, optional = true }
+oxmpeg-codec-hevc-refs = { workspace = true, optional = true }
+oxmpeg-codec-hevc = { workspace = true, optional = true }
+
+oxmpeg-format-hevc = { workspace = true, optional = true }
+
+[lints]
+workspace = true

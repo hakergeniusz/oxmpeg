@@ -5,13 +5,13 @@
 //! vertical subsampling). The expected byte sequences below are derived
 //! directly from that behaviour and are therefore bit-exact.
 
-use wedeo_core::buffer::Buffer;
-use wedeo_core::error::Error;
-use wedeo_core::frame::{Frame, FramePlane};
-use wedeo_core::media_type::MediaType;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_filter_vflip::registry::find_filter_by_name;
-use wedeo_filter_vflip::{FilterFlags, FilterFormat, FilterPadDirection, FormatsConfig};
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::{Frame, FramePlane};
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_filter_vflip::registry::find_filter_by_name;
+use oxmpeg_filter_vflip::{FilterFlags, FilterFormat, FilterPadDirection, FormatsConfig};
 
 fn make_frame(width: u32, height: u32, format: PixelFormat, planes: &[(&[u8], usize)]) -> Frame {
     let mut frame = Frame::new_video(width, height, format);
@@ -141,8 +141,8 @@ fn test_vflip_double_flip_is_identity() {
 
 #[test]
 fn test_vflip_rejects_audio_frames() {
-    use wedeo_core::channel_layout::ChannelLayout;
-    use wedeo_core::sample_format::SampleFormat;
+    use oxmpeg_core::channel_layout::ChannelLayout;
+    use oxmpeg_core::sample_format::SampleFormat;
 
     let frame = Frame::new_audio(128, SampleFormat::S16, 48000, ChannelLayout::stereo());
     let factory = find_filter_by_name("vflip").unwrap();

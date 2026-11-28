@@ -1,0 +1,17 @@
+[package]
+name = "oxmpeg-filter-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Work unit for libavfilter/avfilter.c (scaffolding, not yet implemented)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-filter = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

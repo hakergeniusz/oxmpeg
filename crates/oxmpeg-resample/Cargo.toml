@@ -1,0 +1,19 @@
+[package]
+name = "oxmpeg-resample"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Audio resampling for oxmpeg (libswresample equivalent)"
+
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+rubato = "1"
+audioadapter-buffers = "2"
+
+[lints]
+workspace = true

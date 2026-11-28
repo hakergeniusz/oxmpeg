@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-format-mp4`'s MP4/MOV muxer.
+//! Conformance tests for `oxmpeg-format-mp4`'s MP4/MOV muxer.
 //!
 //! Covers muxer registration, FFmpeg-compatible box structure (ftyp/moov/mdat,
 //! mvhd/trak/tkhd/mdia/mdhd/hdlr/minf/stbl, stsd/stts/stsc/stsz/stco, ctts,
@@ -6,19 +6,19 @@
 //! HEVC and AAC tracks, and a cross-decode round trip through system ffmpeg.
 
 // Link the crate's inventory registrations into this test binary.
-use wedeo_format_mp4 as _;
+use oxmpeg_format_mp4 as _;
 
-use wedeo_codec::decoder::CodecParameters;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::{Packet, PacketFlags};
-use wedeo_core::rational::Rational;
-use wedeo_format::context::{InputContext, OutputContext};
-use wedeo_format::demuxer::{Demuxer, Stream};
-use wedeo_format::io::{BufferedIo, FileIo};
-use wedeo_format::muxer::Muxer;
-use wedeo_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
-use wedeo_format_mp4::muxer::{Mp4Muxer, Mp4MuxerOptions};
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::rational::Rational;
+use oxmpeg_format::context::{InputContext, OutputContext};
+use oxmpeg_format::demuxer::{Demuxer, Stream};
+use oxmpeg_format::io::{BufferedIo, FileIo};
+use oxmpeg_format::muxer::Muxer;
+use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
+use oxmpeg_format_mp4::muxer::{Mp4Muxer, Mp4MuxerOptions};
 
 fn tmp_path(name: &str) -> String {
     std::env::temp_dir()
@@ -116,7 +116,7 @@ fn muxer_is_registered() {
 
 #[test]
 fn ffmpeg_compatible_box_structure() {
-    let path = tmp_path("wedeo_fate_mp4_mux_structure.mp4");
+    let path = tmp_path("oxmpeg_fate_mp4_mux_structure.mp4");
     let mut out =
         OutputContext::create(&path, "mp4", &[video_stream(CodecId::H264, &avcc())]).unwrap();
     for i in 0..3 {
@@ -162,7 +162,7 @@ fn ffmpeg_compatible_box_structure() {
 #[test]
 fn ftyp_matches_ffmpeg_bitexact() {
     // `ffmpeg -bitexact -f mp4` with H.264 produces this 32-byte ftyp box.
-    let path = tmp_path("wedeo_fate_mp4_mux_ftyp.mp4");
+    let path = tmp_path("oxmpeg_fate_mp4_mux_ftyp.mp4");
     let mut out = OutputContext::create(&path, "mp4", &[video_stream(CodecId::H264, &avcc())])
         .expect("create output");
     let mut pkt = Packet::from_slice(&[0u8; 16]);
@@ -184,7 +184,7 @@ fn ftyp_matches_ffmpeg_bitexact() {
 
 #[test]
 fn h264_roundtrip_and_b_frame_ctts() {
-    let path = tmp_path("wedeo_fate_mp4_mux_roundtrip.mp4");
+    let path = tmp_path("oxmpeg_fate_mp4_mux_roundtrip.mp4");
     let mut out =
         OutputContext::create(&path, "mp4", &[video_stream(CodecId::H264, &avcc())]).unwrap();
     // IPBBP: pts/dts differ, so ctts is required. First/last are keyframes.
@@ -210,8 +210,8 @@ fn h264_roundtrip_and_b_frame_ctts() {
         "keyframes must produce an stss box"
     );
 
-    // Demux with wedeo's own MP4 demuxer.
-    let mut demuxer = wedeo_format_mp4::demuxer::Mp4Demuxer::new();
+    // Demux with oxmpeg's own MP4 demuxer.
+    let mut demuxer = oxmpeg_format_mp4::demuxer::Mp4Demuxer::new();
     let io = FileIo::open(&path).unwrap();
     let mut io = BufferedIo::new(Box::new(io));
     let header = demuxer.read_header(&mut io).unwrap();
@@ -234,7 +234,7 @@ fn h264_roundtrip_and_b_frame_ctts() {
 
 #[test]
 fn audio_only_uses_m4a_brand_and_esds() {
-    let path = tmp_path("wedeo_fate_mp4_mux_audio.m4a");
+    let path = tmp_path("oxmpeg_fate_mp4_mux_audio.m4a");
     let stream = audio_stream();
     let mut out = OutputContext::create(&path, "mp4", &[stream]).unwrap();
     for i in 0..2 {
@@ -264,7 +264,7 @@ fn audio_only_uses_m4a_brand_and_esds() {
 
 #[test]
 fn hevc_hvc1_sample_entry() {
-    let path = tmp_path("wedeo_fate_mp4_mux_hevc.mp4");
+    let path = tmp_path("oxmpeg_fate_mp4_mux_hevc.mp4");
     let mut out =
         OutputContext::create(&path, "mp4", &[video_stream(CodecId::Hevc, &hvcc())]).unwrap();
     let mut pkt = Packet::from_slice(&[0u8; 200]);
@@ -280,7 +280,7 @@ fn hevc_hvc1_sample_entry() {
     assert!(has_box(&data, b"hvc1"), "missing hvc1 sample entry");
     assert!(has_box(&data, b"hvcC"), "missing hvcC configuration box");
 
-    let mut demuxer = wedeo_format_mp4::demuxer::Mp4Demuxer::new();
+    let mut demuxer = oxmpeg_format_mp4::demuxer::Mp4Demuxer::new();
     let io = FileIo::open(&path).unwrap();
     let mut io = BufferedIo::new(Box::new(io));
     let header = demuxer.read_header(&mut io).unwrap();
@@ -291,7 +291,7 @@ fn hevc_hvc1_sample_entry() {
 
 #[test]
 fn faststart_places_moov_before_mdat() {
-    let path = tmp_path("wedeo_fate_mp4_mux_faststart.mp4");
+    let path = tmp_path("oxmpeg_fate_mp4_mux_faststart.mp4");
     let stream = video_stream(CodecId::H264, &avcc());
     let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions { faststart: true });
     let io = FileIo::create(&path).unwrap();
@@ -329,7 +329,7 @@ fn faststart_places_moov_before_mdat() {
     assert_eq!(off, payload.len());
 
     // A demuxer must handle moov-before-mdat just as well.
-    let mut demuxer = wedeo_format_mp4::demuxer::Mp4Demuxer::new();
+    let mut demuxer = oxmpeg_format_mp4::demuxer::Mp4Demuxer::new();
     let io = FileIo::open(&path).unwrap();
     let mut io = BufferedIo::new(Box::new(io));
     demuxer.read_header(&mut io).unwrap();
@@ -341,7 +341,7 @@ fn faststart_places_moov_before_mdat() {
     std::fs::remove_file(&path).ok();
 }
 
-/// Generate an H.264 MP4 with ffmpeg, copy its packets through wedeo's demuxer
+/// Generate an H.264 MP4 with ffmpeg, copy its packets through oxmpeg's demuxer
 /// and muxer, then verify system ffmpeg can decode the re-muxed file with the
 /// same frame count. Skipped when ffmpeg is unavailable.
 #[test]
@@ -351,8 +351,8 @@ fn cross_decode_ffmpeg_h264() {
         return;
     };
 
-    let ref_path = tmp_path("wedeo_fate_mp4_mux_ffmpeg_ref.mp4");
-    let out_path = tmp_path("wedeo_fate_mp4_mux_ffmpeg_remux.mp4");
+    let ref_path = tmp_path("oxmpeg_fate_mp4_mux_ffmpeg_ref.mp4");
+    let out_path = tmp_path("oxmpeg_fate_mp4_mux_ffmpeg_remux.mp4");
 
     let generate = std::process::Command::new(&ffmpeg)
         .args([
@@ -383,8 +383,8 @@ fn cross_decode_ffmpeg_h264() {
         "ffmpeg failed to generate reference H.264 MP4"
     );
 
-    // Demux the reference with wedeo to obtain real avcC + length-prefixed NALs.
-    let mut input = InputContext::open(&ref_path).expect("open reference with wedeo");
+    // Demux the reference with oxmpeg to obtain real avcC + length-prefixed NALs.
+    let mut input = InputContext::open(&ref_path).expect("open reference with oxmpeg");
     let streams = input.streams.clone();
     assert!(!streams.is_empty());
     let mut out = OutputContext::create(&out_path, "mp4", &streams).expect("create remux output");

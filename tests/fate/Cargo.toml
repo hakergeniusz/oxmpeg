@@ -1,5 +1,5 @@
 [package]
-name = "wedeo-fate"
+name = "oxmpeg-fate"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,68 +7,68 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
-description = "FATE test suite harness for wedeo"
+description = "FATE test suite harness for oxmpeg"
 publish = false
 
 [[bin]]
-name = "wedeo-audiogen"
+name = "oxmpeg-audiogen"
 path = "src/audiogen.rs"
 
 [[bin]]
-name = "wedeo-framecrc"
+name = "oxmpeg-framecrc"
 path = "src/framecrc.rs"
 
 [dependencies]
-wedeo-core = { workspace = true }
-wedeo-codec = { workspace = true }
-wedeo-format = { workspace = true }
-wedeo-codec-pcm = { workspace = true }
-wedeo-codec-h264 = { workspace = true }
-wedeo-codec-vp9 = { workspace = true }
-wedeo-format-ivf = { workspace = true }
-wedeo-format-webm = { workspace = true }
-wedeo-format-wav = { workspace = true }
-wedeo-format-h264 = { workspace = true }
-wedeo-format-mp4 = { workspace = true }
-wedeo-symphonia = { workspace = true }
-wedeo-rav1d = { workspace = true }
-wedeo-rav1e = { workspace = true }
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-codec-pcm = { workspace = true }
+oxmpeg-codec-h264 = { workspace = true }
+oxmpeg-codec-vp9 = { workspace = true }
+oxmpeg-format-ivf = { workspace = true }
+oxmpeg-format-webm = { workspace = true }
+oxmpeg-format-wav = { workspace = true }
+oxmpeg-format-h264 = { workspace = true }
+oxmpeg-format-mp4 = { workspace = true }
+oxmpeg-symphonia = { workspace = true }
+oxmpeg-rav1d = { workspace = true }
+oxmpeg-rav1e = { workspace = true }
 tracing-subscriber = { workspace = true }
 adler2 = "2.0.1"
 md-5 = "0.10.6"
 
-wedeo-filter-graph = { workspace = true }
-wedeo-filter-copy = { workspace = true }
-wedeo-filter-format = { workspace = true }
-wedeo-filter-crop = { workspace = true }
-wedeo-filter-hflip = { workspace = true }
-wedeo-filter-vflip = { workspace = true }
-wedeo-filter-pad = { workspace = true }
-wedeo-filter-transpose = { workspace = true }
-wedeo-filter-fps = { workspace = true }
-wedeo-filter-scale = { workspace = true }
-wedeo-format-ivf-mux = { workspace = true }
-wedeo-format-flv-demux = { workspace = true }
-wedeo-format-flv-mux = { workspace = true }
-wedeo-format-avi-demux = { workspace = true }
-wedeo-format-mpegts-demux = { workspace = true }
-wedeo-format-mpegts-mux = { workspace = true }
-wedeo-format-matroska-mux = { workspace = true }
-wedeo-format-ogg = { workspace = true }
-wedeo-bsf-h264-mp4toannexb = { workspace = true }
-wedeo-bsf-hevc-mp4toannexb = { workspace = true }
-wedeo-bsf-aac-adtstoasc = { workspace = true }
-wedeo-codec-flac-native = { workspace = true }
-wedeo-codec-mpegvideo = { workspace = true }
-wedeo-codec-mpeg12 = { workspace = true }
-wedeo-codec-vp8 = { workspace = true }
-wedeo-codec-hevc-ps = { workspace = true }
-wedeo-codec-hevc-cabac = { workspace = true }
-wedeo-codec-hevc-dsp = { workspace = true }
-wedeo-codec-hevc-refs = { workspace = true }
-wedeo-codec-hevc = { workspace = true }
+oxmpeg-filter-graph = { workspace = true }
+oxmpeg-filter-copy = { workspace = true }
+oxmpeg-filter-format = { workspace = true }
+oxmpeg-filter-crop = { workspace = true }
+oxmpeg-filter-hflip = { workspace = true }
+oxmpeg-filter-vflip = { workspace = true }
+oxmpeg-filter-pad = { workspace = true }
+oxmpeg-filter-transpose = { workspace = true }
+oxmpeg-filter-fps = { workspace = true }
+oxmpeg-filter-scale = { workspace = true }
+oxmpeg-format-ivf-mux = { workspace = true }
+oxmpeg-format-flv-demux = { workspace = true }
+oxmpeg-format-flv-mux = { workspace = true }
+oxmpeg-format-avi-demux = { workspace = true }
+oxmpeg-format-mpegts-demux = { workspace = true }
+oxmpeg-format-mpegts-mux = { workspace = true }
+oxmpeg-format-matroska-mux = { workspace = true }
+oxmpeg-format-ogg = { workspace = true }
+oxmpeg-bsf-h264-mp4toannexb = { workspace = true }
+oxmpeg-bsf-hevc-mp4toannexb = { workspace = true }
+oxmpeg-bsf-aac-adtstoasc = { workspace = true }
+oxmpeg-codec-flac-native = { workspace = true }
+oxmpeg-codec-mpegvideo = { workspace = true }
+oxmpeg-codec-mpeg12 = { workspace = true }
+oxmpeg-codec-vp8 = { workspace = true }
+oxmpeg-codec-hevc-ps = { workspace = true }
+oxmpeg-codec-hevc-cabac = { workspace = true }
+oxmpeg-codec-hevc-dsp = { workspace = true }
+oxmpeg-codec-hevc-refs = { workspace = true }
+oxmpeg-codec-hevc = { workspace = true }
 
-wedeo-format-hevc = { workspace = true }
+oxmpeg-format-hevc = { workspace = true }
 
 [lints]
 workspace = true

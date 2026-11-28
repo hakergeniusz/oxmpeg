@@ -4,7 +4,7 @@ Source: `/var/cache/zstd5/ffmpeg-src-w62/libavcodec/` (FFmpeg 8.0.git, commit `0
 
 ## Status summary (2026-11-27)
 
-Wedeo now pairs top/bottom fields and uses field-view MC as a bounded step
+Oxmpeg now pairs top/bottom fields and uses field-view MC as a bounded step
 (commit `e61b4af`, Appendix Q), with documented trade-offs. Full interlaced
 pixel parity is still open. Appendices before Q record the earlier state and
 the then-current FRext baseline of 42/69; current FRext parity is 44/69 and the
@@ -847,7 +847,7 @@ Adds `cur` to `h->delayed_pic[]`, sets `DELAYED_PIC_REF` if non-reference, reord
 
 ---
 
-## Appendix A: wedeo Architecture Map (from subagent exploration)
+## Appendix A: oxmpeg Architecture Map (from subagent exploration)
 
 ### Field flags parsed but ignored
 - `slice.rs:126-128`: `field_pic_flag`, `bottom_field_flag` in `SliceHeader`
@@ -881,7 +881,7 @@ doubled-stride field addressing: `pair_base_y = (mb_y & !1)*16`, `field_offset =
 - Output ordering via `H264Decoder.delayed_pics: Vec<(poc, Frame, bool)>`; DPB never outputs directly
 
 ### Field POC reference implementation
-`formats/wedeo-format-h264/src/lib.rs:213-311` `init_poc()` already implements:
+`formats/oxmpeg-format-h264/src/lib.rs:213-311` `init_poc()` already implements:
 - `picture_structure = 1 + bottom_field_flag` (FFmpeg PICT_TOP=1, PICT_BOTTOM=2, PICT_FRAME=3)
 - POC type 0: `field_poc[0]=field_poc[1]=msb+lsb`, `+= delta_bottom` only for frames
 - `pic_field_poc[0]` set only for top/frame, `[1]` only for bottom/frame
@@ -983,7 +983,7 @@ FFmpeg before theorising further.
 
 ---
 
-## Appendix E: FFmpeg vs Wedeo PAFF ground truth (2026-11-26, measured)
+## Appendix E: FFmpeg vs Oxmpeg PAFF ground truth (2026-11-26, measured)
 
 Source: `/tmp/ai-agent/PAFF_GROUND_TRUTH.md` (gdb + temporary `trace!` probes, all reverted).
 Vector: `/var/cache/zstd5/tmp/freh7_2f.264` (352x288, 22x18 MBs, High/PIC-AFF, CABAC,
@@ -993,31 +993,31 @@ POC type 0, top-first complementary I+P field pair). Debug FFmpeg with `-threads
 | Decoder | Frames | framecrc |
 |---|---|---|
 | FFmpeg | **1** | `0x89f2e8d5` |
-| Wedeo | 2 | `0x068f1ce5`, `0xdeff31ea` |
+| Oxmpeg | 2 | `0x068f1ce5`, `0xdeff31ea` |
 
-~99.9% of Y samples differ against either Wedeo frame.
+~99.9% of Y samples differ against either Oxmpeg frame.
 
 ### FIRST POINT OF DIVERGENCE (slice-header handling, before MB decode)
 - FFmpeg: both slices have `first_mb_addr=0`; `h264_field_start` pairs them into
   **one picture** (same `curpic` pointer). `h264_slice_init` maps the top slice to
   `mb_y=0` (`picture_structure=1`) and the bottom slice to `mb_y=1`
   (`picture_structure=2`), both with `mb_field_decoding_flag=1`.
-- Wedeo: both slices take the `if hdr.first_mb_in_slice == 0` new-frame gate
+- Oxmpeg: both slices take the `if hdr.first_mb_in_slice == 0` new-frame gate
   (`decoder.rs:802`), allocate **separate FDCs** (`decoder.rs:828`), and start at
   `mb_y=0` using frame row addressing (`mb_y = mb_addr / mb_width`,
   `decoder.rs:1630/2040`). Two output frames.
 
 ### Measured per-MB divergences (post first-divergence)
-| Field | MB | FFmpeg | Wedeo |
+| Field | MB | FFmpeg | Oxmpeg |
 |---|---|---|---|
 | top/I | (1,0) | CABAC `state[68]`=8 | `state[68]`=0 (state[54] still 124) |
 | top/I | (0,2) | neighbor `top_xy=0`, `left_xy=0` | `top_idx=0`, `left_idx=None` |
 | bottom/P | (0,1) | cbp=239, mb_type=12480 (coded) | cbp=175, mb_type=3 (skip path) |
 
-FFmpeg field-row stride for top neighbors is `mb_stride*2`; Wedeo uses
+FFmpeg field-row stride for top neighbors is `mb_stride*2`; Oxmpeg uses
 `mb_width` (frame stride). FFmpeg's `mb_stride=23` (22 MBs + 1 padding).
 
-### Concrete Wedeo locations
+### Concrete Oxmpeg locations
 - `decoder.rs:802` - `first_mb_in_slice == 0` must not open a new frame for a
   complementary bottom field (FFmpeg `h264_slice.c:1483-1532,1614-1673`).
 - `decoder.rs:828` - must reuse `cur_pic_ptr` for the second field.
@@ -1068,8 +1068,8 @@ still differ by ~99.9% / ~99.3%, and chroma ~97-99%. No improvement in pixels.
 - MB(0,0): `cbp=239`, `mb_type=0`, `transform_8x8_flag=true`,
   `intra4x4_pred_mode=[2,2,1,1]` (DC/DC/H/H), `luma_coeffs[0]` all zero,
   `luma_8x8_coeffs[0][..8]=[1,1,0,3,0,-1,0,0]`. FFmpeg's cbp is also 239.
-- MB(1,2): Wedeo `cbp=15` vs FFmpeg `cbp=47` (entropy divergence persists).
-- Bottom P MB(0,1): Wedeo `mb_type=3, cbp=175` (skip) vs FFmpeg coded `cbp=239`.
+- MB(1,2): Oxmpeg `cbp=15` vs FFmpeg `cbp=47` (entropy divergence persists).
+- Bottom P MB(0,1): Oxmpeg `mb_type=3, cbp=175` (skip) vs FFmpeg coded `cbp=239`.
 
 ### Conclusion
 Pairing and field addressing alone are insufficient. The first MB's syntax
@@ -1080,7 +1080,7 @@ in bitstream parsing or frame assembly. Disabling deblocking does not help.
 ### Next step (do NOT repeat this partial patch)
 Extract FFmpeg gdb ground truth for the top I field MB(0,0): prediction buffer
 after intra prediction / before IDCT, dequantized 8x8 coefficients, and the
-field-mode destination stride/offset. Compare against Wedeo's `ctx.pic.y`
+field-mode destination stride/offset. Compare against Oxmpeg's `ctx.pic.y`
 immediately after `apply_macroblock` for the same MB. Find WHERE the first
 reconstructed pixel diverges before changing code again.
 
@@ -1088,26 +1088,26 @@ reconstructed pixel diverges before changing code again.
 
 ## Appendix G: Field-mode intra reconstruction ground truth (2026-11-26, reverted)
 
-Source: `/tmp/ai-agent/PAFF_INTRA_GROUND_TRUTH.md` (gdb + temporary Wedeo probes,
+Source: `/tmp/ai-agent/PAFF_INTRA_GROUND_TRUTH.md` (gdb + temporary Oxmpeg probes,
 all reverted). Vector `freh7_2f.264`, top I field MB(0,0).
 
 ### Measured, in order
 1. **Placement matches**: FFmpeg `dest_y - data[0]=0`, `linesize=352`,
-   reconstruction stride `704`, `block_offset[0]=0`; Wedeo offset 0,
+   reconstruction stride `704`, `block_offset[0]=0`; Oxmpeg offset 0,
    `y_stride=352`, block stride 704.
 2. **Prediction matches**: FFmpeg `pred8x8l` dir=11 (DC_128) gives eight 128s;
-   Wedeo mode=2 with top/left/top-left all 128 also gives eight 128s.
+   Oxmpeg mode=2 with top/left/top-left all 128 also gives eight 128s.
 3. **Coefficients diverge**: FFmpeg dequantized block
    `[1480,375,0,375,1232,233,-500,495,...]` (16 nonzeros in first 16) vs
-   Wedeo `[296,128,0,540,0,-127,0,0,...]` (6 nonzeros), both at QP 28 / CBP 239.
-4. Final row 0 follows: FFmpeg `0 33 214 255 247 251 239 255`, Wedeo
+   Oxmpeg `[296,128,0,540,0,-127,0,0,...]` (6 nonzeros), both at QP 28 / CBP 239.
+4. Final row 0 follows: FFmpeg `0 33 214 255 247 251 239 255`, Oxmpeg
    `151 138 118 118 130 133 120 110`.
 
 ### Measured table facts (not yet proven causal)
 - FFmpeg `h->field_scan8x8[0..15] = 0,1,2,8,9,3,4,10,16,11,5,6,7,12,17,24`
-  (= TRANSPOSE of the raw table), Wedeo `FIELD_SCAN_8X8[0..15] =
+  (= TRANSPOSE of the raw table), Oxmpeg `FIELD_SCAN_8X8[0..15] =
   0,8,16,1,9,24,32,17,2,25,40,48,56,33,10,3` (raw, untransposed).
-- FFmpeg dequant8[QP28][0..15] = `18944,4800,26240,...`, Wedeo =
+- FFmpeg dequant8[QP28][0..15] = `18944,4800,26240,...`, Oxmpeg =
   `18944,8160,23040,...` (transposes of each other).
 - These two orientation differences cancel for progressive zigzag (which is
   why all progressive vectors pass), but field scan needs a separate check.
@@ -1131,7 +1131,7 @@ cleaned) settles the field-mode coefficient divergence:
 
 - FFmpeg's raw pre-dequant levels (40 coefficients) and scan positions were
   extracted directly at the `STORE_BLOCK` multiply site.
-- Wedeo with `mb_field` threaded into `decode_mb_cabac` decodes the **identical
+- Oxmpeg with `mb_field` threaded into `decode_mb_cabac` decodes the **identical
   40 scan positions and every raw level**; its raster block is the exact
   transpose of FFmpeg's, which cancels with the opposite IDCT pass order.
 - The committed path passed a hardcoded `false` ("non-MBAFF: always frame
@@ -1158,7 +1158,7 @@ Measured (`/tmp/ai-agent/PAFF_MC_PLAN.md`) on bottom P field MB(0,1) of
 - `pic_as_field`: bottom parity shifts each plane by one original frame
   linesize (352 luma / 176 chroma) then doubles strides (352->704, 176->352);
   top parity only doubles strides. Ref parent == current picture parent.
-- Wedeo mapping: `mb.rs` MC call sites need a field-view branch
+- Oxmpeg mapping: `mb.rs` MC call sites need a field-view branch
   (`&rp.y[parity*stride..]`, doubled stride, field-coordinate ref_y);
   `decoder.rs` needs field MB rows plus `fdc.mb_field=true`.
 - **Deadlock rule:** skip `wait_for_row` when
@@ -1174,7 +1174,7 @@ Measured (`/tmp/ai-agent/PAFF_DEBLOCK_PLAN.md`) on the same vector:
   at `pix=3168`, `bS=[2,2,2,2]`, `tc=[1,1,1,1]`, alpha=20, beta=7, stepping
   4 rows by 704 (frame rows 9,11,13,15).
 - Bottom MB(0,3) top edge runs; above MB = bottom field MB(0,1).
-- Wedeo's `deblock_luma_offset` / `deblock_chroma_offset` / tables already match
+- Oxmpeg's `deblock_luma_offset` / `deblock_chroma_offset` / tables already match
   numerically. Required: `mb_field = hdr.field_pic_flag` for pure PAFF, pass
   frame MB rows into `inline_deblock_row`/`deblock_last_row`, and never route
   PAFF through MBAFF pair deblocking. Shared `row_progress` means the top field
@@ -1199,7 +1199,7 @@ introduced 4 new 120 s timeouts in the FRext suite (total errors 1 -> 5:
   content). Setting `ref_mask=3` lets the bottom field self-reference its own
   unwritten rows and must be avoided.
 - With `ref_mask=1`, decoded bottom-field MVs still differed from FFmpeg
-  ground truth (`[0,-5]` expected; Wedeo produced `[0,1]`, `[4,1]`, ...), so
+  ground truth (`[0,-5]` expected; Oxmpeg produced `[0,1]`, `[4,1]`, ...), so
   the bottom-field CABAC context / MV prediction needs its own ground truth.
 - Field-view MC (`&rp.y[parity*stride..]`, doubled stride, field-relative
   coords, skip `wait_for_row` for self-reference) is likely the source of the
@@ -1309,16 +1309,16 @@ CABAC state bytes [40]=0 [47]=10 (before mvd decode)
 So the MB is P_8x8 (not 16x16); the first sub-MB MV comes from the
 `pred_motion` call at `h264_cabac.c:2177` with all three neighbors
 `PART_NOT_AVAILABLE`, hence predictor `[0,0]`. The mvd context indices are 40
-and 47 (both neighbor sums 0). This is the exact input state that Wedeo must
+and 47 (both neighbor sums 0). This is the exact input state that Oxmpeg must
 reproduce for the first bottom-field MB.
 
-## Wedeo ground truth (baseline HEAD `f6d844c`, temporary `trace!` probes, reverted)
+## Oxmpeg ground truth (baseline HEAD `f6d844c`, temporary `trace!` probes, reverted)
 
 The baseline decoder does not pair the fields, so the bottom slice is decoded
 as a separate picture with `mb_x/mb_y = 0/0`. This is still the same first
 coded MB of the same bitstream slice, so the CABAC inputs are comparable.
-`wedeo-framecrc` with `RUST_LOG=wedeo_codec_h264::mb=trace,
-wedeo_codec_h264::cabac=trace`:
+`oxmpeg-framecrc` with `RUST_LOG=oxmpeg_codec_h264::mb=trace,
+oxmpeg_codec_h264::cabac=trace`:
 
 ```
 decoded MB mb_x=0 mb_y=0 qp=28 mb_type=3 cbp=7
@@ -1341,7 +1341,7 @@ This reproduces the `[0,1]` MV quoted in Appendix K. The later MVs (`[4,1]`,
 
 Aligned side by side at the first mvd bin of the bottom-field first MB:
 
-| Quantity | FFmpeg | Wedeo |
+| Quantity | FFmpeg | Oxmpeg |
 |---|---|---|
 | ref list L0 | 1 entry, top field only, `poc=65536`, `pic_id=0`, `frame_num=0` | 1 entry (baseline: parity unset; Appendix K attempt: top only) |
 | predictor | `[0,0]`, all neighbors unavailable | `[0,0]`, all neighbors unavailable |
@@ -1391,22 +1391,22 @@ of the vectors that previously hit 120 s timeouts.
 Commands (both decoders, raw YUV byte comparison):
 
 ```
-wedeo-framecrc <vec> --raw-yuv <wedeo.yuv>
+oxmpeg-framecrc <vec> --raw-yuv <oxmpeg.yuv>
 /var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g -y -v error -threads 1 -bitexact \
   -i <vec> -f rawvideo -pix_fmt yuv420p <ffmpeg.yuv>
 python3 /tmp/ai-agent/mbaff_compare.py <vec>
 ```
 
 Reproduction is deterministic: the prebuilt
-`/var/cache/zstd5/wedeo-target/release/wedeo-framecrc` and a fresh release build
+`/var/cache/zstd5/wedeo-target/release/oxmpeg-framecrc` and a fresh release build
 from this worktree produced identical first-divergence values.
 
 Baseline (deblocking on): all 10 frames DIFF; frame 0 first divergence at
-Y x=95, y=0, Wedeo 85 vs FFmpeg 84; 80,609 differing Y pixels, 11,830 U,
+Y x=95, y=0, Oxmpeg 85 vs FFmpeg 84; 80,609 differing Y pixels, 11,830 U,
 11,824 V; max abs delta 255.
 
-With `-skip_loop_filter all` / `WEDEO_NO_DEBLOCK=1`: frame 0 first divergence
-at Y x=96, y=0, Wedeo 81 vs FFmpeg 80; 79,944 differing Y pixels. The divergence
+With `-skip_loop_filter all` / `OXMPEG_NO_DEBLOCK=1`: frame 0 first divergence
+at Y x=96, y=0, Oxmpeg 81 vs FFmpeg 80; 79,944 differing Y pixels. The divergence
 is therefore in reconstruction, not deblocking.
 
 First-frame difference map (16x16 MB grid, no deblock), rows 0-5:
@@ -1436,7 +1436,7 @@ in `/tmp/ai-agent/mbaff_ffmpeg_*.txt`.
 
 Frame 0, `pict_type=1` (I): pairs x=0,1,2 are frame mode; x=3,4,5 are field mode
 (`mb_field_decoding_flag=1`, `mb_mbaff=1`); x=6 is frame mode; x=7 onward is
-field mode. Wedeo's `MBAFF_MB_START` trace for frame 0 shows the same
+field mode. Oxmpeg's `MBAFF_MB_START` trace for frame 0 shows the same
 `mb_field=true/false` sequence, so the field flags themselves agree.
 
 ### Field-mode MB(3,1), mb_xy=26 (`h264_cabac.c:2069` / `:2090` / `:2341`)
@@ -1473,7 +1473,7 @@ stored intra4x4 modes (mb2br layout) = 1 1 4 4 4 2 2 0
 ### QP progression frame 0 (gdb `h264_cabac.c:2491`)
 
 QP increments by 1 for each of the first 8 MBs, reaching 34 at MB(3,1);
-Wedeo's `decoded MB` trace shows the same QP sequence.
+Oxmpeg's `decoded MB` trace shows the same QP sequence.
 
 ### FFmpeg field scan tables (`gdb print h->field_scan8x8`)
 
@@ -1485,10 +1485,10 @@ These are the *transposed* variants from `init_scan_tables`
 `h264_slice.c:53-78` are different. CABAC residual uses the transposed variants
 (`h264_cabac.c:2424-2432`).
 
-## Wedeo traces (matching equivalent points)
+## Oxmpeg traces (matching equivalent points)
 
-Wedeo run with `RUST_LOG=wedeo_codec_h264=trace`, copied to
-`/tmp/ai-agent/mbaff-work/wedeo-framecrc-trace`.
+Oxmpeg run with `RUST_LOG=oxmpeg_codec_h264=trace`, copied to
+`/tmp/ai-agent/mbaff-work/oxmpeg-framecrc-trace`.
 
 Field flags at `MBAFF_MB_START` agree with FFmpeg. At MB(3,1):
 
@@ -1499,17 +1499,17 @@ INTRA_MODE_CTX mb_x=3 mb_y=1 scan_idx=8 left_mode=2 top_mode=8 predicted=2 mode=
 INTRA_MODE_CTX mb_x=3 mb_y=1 scan_idx=12 left_mode=2 top_mode=2 predicted=2 mode=2
 ```
 
-FFmpeg decoded `1, 9, 1, 4` from the same `pred=2`; Wedeo decoded `8, 2, 2, 2`.
-Both decoders agree on the predictor input (`pred=2`), but Wedeo's decoded
+FFmpeg decoded `1, 9, 1, 4` from the same `pred=2`; Oxmpeg decoded `8, 2, 2, 2`.
+Both decoders agree on the predictor input (`pred=2`), but Oxmpeg's decoded
 CABAC bins differ at the first 8x8 group. The most likely root cause is an
 earlier divergence in CABAC state, most plausibly in MB(3,0) residual decoding,
 because the decoded coefficient values for that field MB also differ
-(FFmpeg `[192,150,0,...]` vs Wedeo `DEQUANT coeff_sum=924 dc=384` for i8x8=0).
+(FFmpeg `[192,150,0,...]` vs Oxmpeg `DEQUANT coeff_sum=924 dc=384` for i8x8=0).
 
-Caveat: FFmpeg's `intra4x4_pred_mode_cache` layout (scan8) and Wedeo's
+Caveat: FFmpeg's `intra4x4_pred_mode_cache` layout (scan8) and Oxmpeg's
 `mode_cache` (raster) are different, so the raw cached mode arrays are not
 directly comparable. The `pred=2` values above are from FFmpeg's
-`pred_intra_mode` return value and Wedeo's `predicted` field respectively,
+`pred_intra_mode` return value and Oxmpeg's `predicted` field respectively,
 which are directly comparable.
 
 ## Hypotheses tested and rejected (measured)
@@ -1518,7 +1518,7 @@ which are directly comparable.
    (`compute_mbaff_neighbors` option 3 / `LEFT_LUMA_NZ_ROW`). Checked against
    FFmpeg `left_block_options[3]` and `pred_intra_mode`; both decoders use
    `pred=2` for the first 8x8 group, so the predictor is not the cause.
-2. Missing transpose of the field scan tables in Wedeo's CABAC residual:
+2. Missing transpose of the field scan tables in Oxmpeg's CABAC residual:
    changed `FIELD_SCAN_4X4` to `[0,1,4,2,3,5,6,7,8,9,10,11,12,13,14,15]` and
    `FIELD_SCAN_8X8_USIZE` to the transposed `tables::FIELD_SCAN_8X8`, matching
    FFmpeg `init_scan_tables`. Built and measured on HCAMFF1_HHI: first diff
@@ -1530,7 +1530,7 @@ makes the vector worse, so it is not a valid single-cause fix.
 
 ## Next step recommendation
 
-Extract Wedeo's `CabacReader::low`, `range` and `state[68]/[69]/[399]` immediately
+Extract Oxmpeg's `CabacReader::low`, `range` and `state[68]/[69]/[399]` immediately
 before `decode_cabac_mb_intra4x4_pred_mode` at MB(3,1) i=0, and compare with
 FFmpeg's `4354816/358, s68=2, s69=3, s399=15`. Then walk one MB back to
 MB(3,0) residual decoding and compare the first CABAC bin at which `low`/`range`
@@ -1541,8 +1541,8 @@ hypotheses were rejected by measurement.
 ## Files produced
 
 - `/tmp/ai-agent/mbaff_compare.py`, `mbaff_diffmap.py` (raw YUV comparison)
-- `/tmp/ai-agent/mbaff_work/HCAMFF1_HHI.{wedeo,ffmpeg}.yuv`
-- `/tmp/ai-agent/mbaff_wedeo_trace.log`, `mbaff_wedeo_trace2.log`
+- `/tmp/ai-agent/mbaff_work/HCAMFF1_HHI.{oxmpeg,ffmpeg}.yuv`
+- `/tmp/ai-agent/mbaff_oxmpeg_trace.log`, `mbaff_oxmpeg_trace2.log`
 - `/tmp/ai-agent/mbaff_ffmpeg_flags.txt`, `mbaff_ffmpeg_neighbors.txt`,
   `mbaff_ffmpeg_mb6.txt`, `mbaff_ffmpeg_mb6b.txt`, `mbaff_ffmpeg_qp.txt`,
   `mbaff_ffmpeg_mv.txt`, `mbaff_ffmpeg_mb6*.txt`
@@ -1555,9 +1555,9 @@ hypotheses were rejected by measurement.
 
 ## Appendix N: First divergent PAFF CABAC bin (2026-11-27)
 
-Fixed at commit `e2ccefa`: Wedeo used `mb_field` where FFmpeg uses
+Fixed at commit `e2ccefa`: Oxmpeg used `mb_field` where FFmpeg uses
 `mb_mbaff` for `rc = ref_count << MB_MBAFF(sl)`. Pure PAFF field pictures
-have `mb_field=1` but `mb_mbaff=0`, so Wedeo decoded 10 extra ref_idx bins
+have `mb_field=1` but `mb_mbaff=0`, so Oxmpeg decoded 10 extra ref_idx bins
 before mvd. After the fix, bins 0-9 and the first mvd ([0,-5]) match FFmpeg
 exactly with no suite regression (42/69 FRext at that commit, zero new
 timeouts). Final PAFF pixels still diverged because full field pairing,
@@ -1587,12 +1587,12 @@ inlined `get_cabac`), `:150`/`:153` (bypass), plus marker breakpoints at
 and `:2178` (first mvd). GDB scripts: `/tmp/ai-agent/ffmpeg_trace.gdb`,
 `ffmpeg_trace2.gdb`; raw output `ffmpeg_trace2.out`.
 
-Wedeo: temporary `trace!` probes inside `CabacReader::get_cabac`,
+Oxmpeg: temporary `trace!` probes inside `CabacReader::get_cabac`,
 `get_cabac_bypass`, `get_cabac_bypass_sign`, `get_cabac_terminate`, plus markers
 at P mb_type, sub_mb_type and mvd entry in `cabac.rs` and a bottom-field slice
-gate in `decoder.rs`. Built with `RUST_LOG=wedeo_codec_h264::cabac=trace`.
-Trace output: `/tmp/ai-agent/wedeo_trace_full.log` (baseline) and
-`wedeo_trace_fixed.log` (after fix). Slice start and P-sub-MB-type states
+gate in `decoder.rs`. Built with `RUST_LOG=oxmpeg_codec_h264::cabac=trace`.
+Trace output: `/tmp/ai-agent/oxmpeg_trace_full.log` (baseline) and
+`oxmpeg_trace_fixed.log` (after fix). Slice start and P-sub-MB-type states
 matched FFmpeg in both.
 
 ## Measured per-bin trace, slice start to first mvd
@@ -1600,7 +1600,7 @@ matched FFmpeg in both.
 Bins are numbered from 0 at the mb_skip_flag of the first bottom MB. `ctx` is
 the CABAC context-state index. Values are post-bin `low/range/pos`.
 
-| # | ctx | bin | FFmpeg low/range/pos | Wedeo low/range/pos | match |
+| # | ctx | bin | FFmpeg low/range/pos | Oxmpeg low/range/pos | match |
 |---|-----|-----|----------------------|---------------------|-------|
 | 0 | 11 | 0 | 28898304/300/2 | 28898304/300/2 | yes |
 | 1 | 14 | 0 | 28898304/291/2 | 28898304/291/2 | yes |
@@ -1619,13 +1619,13 @@ the first mvd entry state in FFmpeg.
 
 ### First divergence
 
-| # | ctx | bin | FFmpeg | Wedeo baseline |
+| # | ctx | bin | FFmpeg | Oxmpeg baseline |
 |---|-----|-----|--------|----------------|
 | 10 | 40 | 0 | `33693200/286/4` (mvd_x, state[40]=0) | `33693200/362/4` (ctx=54 ref_idx!) |
 
-Wedeo consumed an extra `ref_idx` bin at context 54 before mvd. The extra bins
+Oxmpeg consumed an extra `ref_idx` bin at context 54 before mvd. The extra bins
 were `ctx=54 bin=0`, `ctx=54 bin=0`, `ctx=54 bin=1`, `ctx=58`, `ctx=59 x5`,
-`ctx=55` (bins 10 through 20), after which Wedeo entered mvd at
+`ctx=55` (bins 10 through 20), after which Oxmpeg entered mvd at
 `low=17072128 range=394 pos=4` and decoded `[0,1]` instead of FFmpeg's
 `[0,-5]`. This exactly reproduces Appendix L's baseline `low/range`.
 
@@ -1634,7 +1634,7 @@ were `ctx=54 bin=0`, `ctx=54 bin=0`, `ctx=54 bin=1`, `ctx=58`, `ctx=59 x5`,
 FFmpeg `h264_cabac.c:2140` decodes ref_idx only when
 `rc = sl->ref_count[list] << MB_MBAFF(sl)` is greater than 1.
 `MB_MBAFF(h)` is `h->mb_mbaff = h->mb_aff_frame && mb_field_decoding_flag`,
-which is 0 for pure PAFF field pictures. Wedeo's `decode_mb_cabac` used
+which is 0 for pure PAFF field pictures. Oxmpeg's `decode_mb_cabac` used
 
 ```
 let ref_count_l0 = num_ref_idx_l0_active << u32::from(mb_field);
@@ -1651,18 +1651,18 @@ Add an explicit `mb_mbaff` parameter to `decode_mb_cabac` and use it for the
 doubling. The non-MBAFF PAFF path passes `false`; the MBAFF pair path passes
 `true`. No ref-list, MC, deblock or DPB code was touched.
 
-After the fix, the Wedeo per-bin trace is byte-identical to FFmpeg through the
+After the fix, the Oxmpeg per-bin trace is byte-identical to FFmpeg through the
 first mvd entry (`WDMARK mvd_start amvd0=0 amvd1=0 states[40,47]=[0,10]
 low=16846600 range=271 pos=4`); the first mvd bins then also match FFmpeg's
 trace (mvd_x `ctx=40 bin=0`, `low=33693200 range=286` after renormalization).
 
 ## Verification status (final)
 
-- Per-bin parity after fix: Wedeo bins 0-9 and the first mvd entry now match
+- Per-bin parity after fix: Oxmpeg bins 0-9 and the first mvd entry now match
   FFmpeg byte-for-byte (`low=16846600 range=271 pos=4`; first mvd bins
   `ctx=40 bin=0`, `low=33693200 range=286`). The spurious ctx=54 ref_idx bins
   are gone.
-- File-level framecrc: `wedeo-framecrc Freh7_B.264` produces 205 lines both
+- File-level framecrc: `oxmpeg-framecrc Freh7_B.264` produces 205 lines both
   before and after; field CRCs from the first bottom-field slice onward change.
 - Pixel comparison against FFmpeg raw YUV: the bottom-field luma rows do NOT
   reach parity (about 50680 differing luma bytes per frame before and after).
@@ -1677,13 +1677,13 @@ trace (mvd_x `ctx=40 bin=0`, `low=33693200 range=286` after renormalization).
   set (`diff` of sorted FAIL lists is empty), zero `timed out`/`ERROR` lines.
   Run with `JVT_VECTORS=/var/cache/zstd5/wedeo-ref/jvt-vectors python3
   scripts/suite_runner.py --suite jvt-fr-ext` on release binaries.
-- `cargo fmt --all -- --check` and `cargo clippy -p wedeo-codec-h264
+- `cargo fmt --all -- --check` and `cargo clippy -p oxmpeg-codec-h264
   --all-targets` both clean (only pre-existing workspace-dependency warnings).
 
 ## Conclusion
 
 The first divergent CABAC bin was measured: bin 10, context 54 (ref_idx) in
-Wedeo, where FFmpeg goes directly to mvd context 40. One measured root cause:
+Oxmpeg, where FFmpeg goes directly to mvd context 40. One measured root cause:
 PAFF incorrectly doubled `ref_count` because `mb_field` was used in place of
 `mb_mbaff`. The minimal fix restores full bin-level parity through the first
 mvd and kept the suite at 42/69 at that commit with no regressions or timeouts.
@@ -1720,25 +1720,25 @@ Required edges:
   same bottom-field row.
 - Bottom rows mb_y=3,5,...: top neighbour is `mb_xy - 2*mb_stride`, not
   `mb_xy - mb_stride` (which is the top field).
-- All edges use doubled stride and a bottom-field start offset. Wedeo's
+- All edges use doubled stride and a bottom-field start offset. Oxmpeg's
   `deblock_luma_offset` / `deblock_chroma_offset` formulas already match
   FFmpeg when `mb_field=true` and a FRAME MB row is passed.
 - mvy_limit=2 and intra top-edge bS=3 are field-flag driven and already
-  covered by Wedeo's `cur.mb_field` branch.
+  covered by Oxmpeg's `cur.mb_field` branch.
 - Pure PAFF must not enter the MBAFF first-vert / horiz-edge0 special cases;
   marking all PAFF MBs as field makes those inert.
 
-## Appendix P: deblock measured state in current Wedeo (2026-11-27)
+## Appendix P: deblock measured state in current Oxmpeg (2026-11-27)
 
 Existing `DEBLOCK_MB_START` / `DEBLOCK_EDGE` traces show the top field starts
 at mb_x=0/mb_y=0, then the bottom slice ALSO starts at mb_x=0/mb_y=0, with
 `cur_mb_field=false` and `y_stride=352` in both. bS is 2 as in FFmpeg but is
 applied to the wrong rows with the wrong stride.
 
-Raw YUV at that time: FFmpeg emits 150 frames, Wedeo 300 (before Appendix Q
+Raw YUV at that time: FFmpeg emits 150 frames, Oxmpeg 300 (before Appendix Q
 field pairing). Comparing
 frame 0, the first 16 rows have 2344/2816 differing even rows and 2718/2816
-differing odd rows. With `WEDEO_NO_DEBLOCK=1`, the first 32 rows still have
+differing odd rows. With `OXMPEG_NO_DEBLOCK=1`, the first 32 rows still have
 5154/5632 differing even rows, so reconstruction fails before deblocking.
 A deblock-only patch cannot be validated on this vector.
 
@@ -1791,7 +1791,7 @@ measured successor.
 ## Appendix R: top-field double-deblock fix (commit 056ffec, 2026-11-27)
 
 gdb on Freh7_B.264 showed FFmpeg filters each field row exactly once (top
-rows 0,2,4,..., then bottom rows 1,3,5,...). Wedeo tracing showed frame row 0
+rows 0,2,4,..., then bottom rows 1,3,5,...). Oxmpeg tracing showed frame row 0
 being filtered twice: the top slice's `inline_deblock_row` filtered it on
 completing row 1, then the bottom slice's `inline_deblock_paff_bottom_row`
 filtered `completed_row - 2 = 0` again. That produced about 50 +/-1 pixel
@@ -1828,13 +1828,13 @@ The vector is still not frame-exact; remaining error is from other stages.
 ## Appendix T: MBAFF CABAC exonerated at current HEAD (2026-11-27)
 
 Measured on `HCAMFF1_HHI.264` at HEAD `8e13c1e`. The earlier Appendix M
-divergence (FFmpeg sub-MB modes 1,9,1,4 vs Wedeo 8,2,2,2) was from the old
+divergence (FFmpeg sub-MB modes 1,9,1,4 vs Oxmpeg 8,2,2,2) was from the old
 `5e47eb4` baseline and was resolved by subsequent CABAC fixes, including the
 mb_mbaff ref-count fix. The pixel divergence remains: first luma diff x=95,
 y=0 with 80,609 differing Y pixels.
 
 gdb on FFmpeg `ff_h264_decode_mb_cabac` gated on MB(3,0) captured 1400
-contextual CABAC bins; Wedeo temporary tracing recorded ctx, bin, low and
+contextual CABAC bins; Oxmpeg temporary tracing recorded ctx, bin, low and
 range for each. After alignment, 1399 consecutive contextual bins matched in
 ctx, bin and range from MB(3,0) through MB(10,0), including MB(6,0) where the
 pixel divergence starts. MB(3,1) intra4x4 bins also matched with identical
@@ -1851,9 +1851,9 @@ this vector. Evidence: `/tmp/ai-agent/mbaff_paff_evidence.md` (ephemeral).
 
 Vector `HCAFF1_HHI.264` (352x288, yuv420p, 10 frames, PAFF+frame mixed).
 Even rows of frame 0 match byte-for-byte; odd rows differ by about 300 pixels
-each (95023 Y diffs total), first at Y(14,1) FFmpeg 88 / Wedeo 89. With
+each (95023 Y diffs total), first at Y(14,1) FFmpeg 88 / Oxmpeg 89. With
 deblocking disabled on both decoders the odd rows still differ by 94586
-pixels and the first diff moves to (16,1) FFmpeg 92 / Wedeo 105, so deblocking
+pixels and the first diff moves to (16,1) FFmpeg 92 / Oxmpeg 105, so deblocking
 only propagates an upstream error.
 
 First inconsistent MB is bottom MB(1,1). Syntax parses identically on both
@@ -1861,7 +1861,7 @@ sides: `mb_type=P_L0_16x16`, qp=31, cbp=0, ref_count[0]=1, mb_skip_flag=0,
 reference is the top field (ref_mask=1, linesize=704, offset 0). Paired
 ground truth:
 
-| Quantity | FFmpeg | Wedeo |
+| Quantity | FFmpeg | Oxmpeg |
 |---|---|---|
 | MB(0,1) mb_type / mvd | 12432 (16x8|L0) / [38,3], [1,0] | 1 (16x8) / [38,3], [1,0] |
 | MB(1,1) MV predictor | [38,3] | [38,3] |
@@ -1880,12 +1880,12 @@ Evidence: `/tmp/ai-agent/paffrecon_evidence.md` (ephemeral).
 ## Appendix V: MBAFF 8x8 intra above-left neighbor fix (commit 1f5a1fb, 2026-11-27)
 
 gdb on FFmpeg MB(4,1) of `HCAMFF1_HHI.264` measured 8x8 intra prediction sums
-5632/6656/6244/6464; Wedeo's values were all 64 higher (+1 per pixel). The
+5632/6656/6244/6464; Oxmpeg's values were all 64 higher (+1 per pixel). The
 cause was in `decode_intra8x8`: `has_above_left` used `mb_y - 1`, but in MBAFF
 field mode the previous field row is two frame MB rows up (FFmpeg
 `h264_mvpred.h:500`: `top_xy = mb_xy - (mb_stride << MB_FIELD)`). For a
 bottom-field MB in the first pair (mb_y=1) no above-left sample exists, yet
-Wedeo treated a fallback 128 as available, shifting `fl[0]` from 77 to 91 and
+Oxmpeg treated a fallback 128 as available, shifting `fl[0]` from 77 to 91 and
 DC prediction from 88 to 89. The +1 propagated through left neighbors to
 frame-mode MB(6,0), explaining the even-row exact / odd-row biased pattern.
 
@@ -1900,19 +1900,19 @@ and differing Y pixels fell 79944 -> 70275; with deblock on, (95,0) ->
 ## Appendix W: MBAFF CABAC measurement pitfall (2026-11-27)
 
 On `FREXT01_JVC_D.264` (MBAFF-only, 352x288, 16 frames) with deblocking off,
-frame 0 first differs at Y(32,0): Wedeo 128 vs FFmpeg 255, 150141 differing
+frame 0 first differs at Y(32,0): Oxmpeg 128 vs FFmpeg 255, 150141 differing
 pixels. Comparing `cabac_state` via gdb: MB(0,0) and MB(1,0) entry differ only
 in ctx70 (an artifact of different `mb_field_decoding_flag` decode timing),
 while MB(1,1) has 33 differing states and MB(2,0) has 109. The true divergence
 is localized at MB(1,0).
 
-An attempted paired bin trace using an FFmpeg gdb breakpoint plus a Wedeo
+An attempted paired bin trace using an FFmpeg gdb breakpoint plus a Oxmpeg
 out-of-line `get_cabac` breakpoint reported the first difference as FFmpeg
-ctx96 vs Wedeo ctx134. That was a measurement artifact: Wedeo's `RUST_LOG`
+ctx96 vs Oxmpeg ctx134. That was a measurement artifact: Oxmpeg's `RUST_LOG`
 shows MB(0,0) did decode the cat=2 block_idx=0 cbf bin (ctx96), and MB0/MB1
-pixels are byte-identical. LLVM inlining made the Wedeo breakpoint miss bins.
+pixels are byte-identical. LLVM inlining made the Oxmpeg breakpoint miss bins.
 Do not treat breakpoint-only bin traces as ground truth; use source-level
-temporary `trace!()` probes in Wedeo to pair bins at MB(1,0).
+temporary `trace!()` probes in Oxmpeg to pair bins at MB(1,0).
 
 No patch, no commit; the 18-minute cold build did not finish under parallel
 load so the remaining gates were not run. Evidence:
@@ -1923,7 +1923,7 @@ load so the remaining gates were not run. Evidence:
 ## Appendix X: pure-PAFF CABAC now aligned (2026-11-28, no patch)
 
 After commit eb59a58 (MAP_MVS gated on FRAME_MBAFF), gdb on `Freh7_B.264`
-first bottom MB (mb_x=0, mb_y=1) and Wedeo source-level tracing agree exactly:
+first bottom MB (mb_x=0, mb_y=1) and Oxmpeg source-level tracing agree exactly:
 mvd `[0,-5]`, predictor `[0,0]`, final MV `[0,-5]`; second partition mvd `[0,9]`,
 predictor `[0,-5]`, final MV `[0,4]`; mvd entry low=16846600 range=271 pos=4,
 state40/47/48 = 0/10/13. This resolves the divergence first seen in
@@ -1944,7 +1944,7 @@ At `Freh7_B.264` frame 0, the first divergent pixel Y(16,1) (Wedo 232 vs
 FFmpeg 255) lies inside bottom-field MB(1,1), which is an intra 8x8DCT MB, not
 a motion-compensated block. FFmpeg gdb at `h264_mb.c:651` reported dir=1
 (horizontal), topleft_available=0, prediction sum 12896 and first row 242 x8.
-Wedeo source-level tracing at the same MB gave prediction sum 12648, i.e. 248
+Oxmpeg source-level tracing at the same MB gave prediction sum 12648, i.e. 248
 lower = 8 x 31, consistent with `fl[0]` being filtered using a fallback
 top_left=128 instead of left[0].
 
@@ -1964,42 +1964,42 @@ odd rows 1..25 match for their first 16 pixels; the difference is confined to
 bottom-field MB(0,0) partition 1 (field rows 13..15).
 
 Entropy and MV are aligned: mb_type 12432 (16x8|L0), mvd [38,3]/[1,0],
-final MV [38,3]/[39,3] match FFmpeg (Appendix X). Wedeo MC parameters
+final MV [38,3]/[39,3] match FFmpeg (Appendix X). Oxmpeg MC parameters
 (dst_y=8, ref_luma_stride=704, ref_luma_height=144, dx=0, dy=3) match FFmpeg
 mc_dir_part (mx=39, my=35, stride 704, pic_height 144), and the first 12 field
 rows of MC output are byte-identical.
 
 The real first error is in the TOP field: frame row 32 has 349/352 differing
-pixels (x=39..54: FFmpeg [92,96,94,...] vs Wedeo [46,52,54,...]). Bottom-field
+pixels (x=39..54: FFmpeg [92,96,94,...] vs Oxmpeg [46,52,54,...]). Bottom-field
 rows 13..15 use a 6-tap vertical filter that reads top-field rows 26..36, so
 the bottom-field difference is downstream propagation, not the root cause.
 
-Wedeo source-level trace shows the corresponding top-field intra 8x8 MB has a
+Oxmpeg source-level trace shows the corresponding top-field intra 8x8 MB has a
 DC prediction sum of 8192 (= 64 x 128), i.e. a full-128 fallback, while FFmpeg
 reconstructs from real neighbour samples around 76..105. This is the only
 measured error location. An instrumented build to pair MC source rows was
 blocked by the shared build lock; no patch was committed.
-Next: pair FFmpeg hl_decode_mb and Wedeo decode_intra8x8 neighbour availability
+Next: pair FFmpeg hl_decode_mb and Oxmpeg decode_intra8x8 neighbour availability
 for that top-field MB. Evidence: /tmp/ai-agent/w10_frext_no_fix_evidence.md.
 
 ## Appendix AB: CABAC state 68 divergence on HCAFF1 (2026-11-28, no patch)
 
 Measured at HEAD `75b67bd` with the baseline release binary plus paired gdb on
-`ffmpeg_g` (`-threads 1 -skip_loop_filter all`) and Wedeo `trace!()`.
+`ffmpeg_g` (`-threads 1 -skip_loop_filter all`) and Oxmpeg `trace!()`.
 
 - `HCAFF1_HHI` is pure PAFF, top-field first (`poc=0`, `picture_structure=1`,
   `mb_aff_frame=0` at h264_slice.c:1818), not MBAFF.
-- First differences: HCAFF1 frame 0 Y(50,23) Wedeo 66 / FFmpeg 67 with deblock,
-  Y(0,27) Wedeo 87 / FFmpeg 88 without it. HCAMFF1 frame 0 Y(36,30) Wedeo 83 /
+- First differences: HCAFF1 frame 0 Y(50,23) Oxmpeg 66 / FFmpeg 67 with deblock,
+  Y(0,27) Oxmpeg 87 / FFmpeg 88 without it. HCAMFF1 frame 0 Y(36,30) Oxmpeg 83 /
   FFmpeg 82; with deblock disabled frame 0 is exact and frame 1 starts at
-  Y(0,0) Wedeo 52 / FFmpeg 81.
+  Y(0,0) Oxmpeg 52 / FFmpeg 81.
 - At MB(0,2) (top-field MB row 1, frame row 32), FFmpeg intra 8x8 sums are
   `[5120, 4003, 4319, 5327]` with modes `[2, 8, 3, 8]` and predictions
-  `[2, 1, 2, 3]`; Wedeo has modes `[8, 8, 8, 7]`, predictions `[2, 1, 2, 8]`
+  `[2, 1, 2, 3]`; Oxmpeg has modes `[8, 8, 8, 7]`, predictions `[2, 1, 2, 8]`
   and sums `[0, 95, 0, 0]`. First measurable split is `scan_idx=0`, where both
-  predictions are 2 but FFmpeg emits mode 2 and Wedeo mode 8.
+  predictions are 2 but FFmpeg emits mode 2 and Oxmpeg mode 8.
 - One bin earlier, entering `decode_cabac_mb_intra4x4_pred_mode`, FFmpeg has
-  `cabac_state[68]=14, low=27759200, range=307`; Wedeo has
+  `cabac_state[68]=14, low=27759200, range=307`; Oxmpeg has
   `state68=46, low=11494016, range=471`. So the divergence is earlier in the
   CABAC stream, not in the intra prediction formula itself.
 
@@ -2018,7 +2018,7 @@ to find the MB where the state first splits. HCAMFF1 frame 1 is a separate lead
 Measured at baseline `63c7725` (201/283) on `FREXT02_JVC_C` frame 0 with deblock
 disabled. After `63c7725` removed the zero-filled first column, 56216 luma
 samples still differ (max delta 57) while U/V are exact. First pixel split is
-Y(0,192): Wedeo 215, FFmpeg 208. The pixel belongs to the bottom field MB of
+Y(0,192): Oxmpeg 215, FFmpeg 208. The pixel belongs to the bottom field MB of
 MBAFF pair `mb_x=11`, `mb_y=1`, I_4x4 with `transform_size_8x8_flag=1`, QP 22;
 after field-plane reordering all 126 differing samples are in the bottom field
 and the top field is byte-exact. Deblocking on/off changes the count negligibly
@@ -2028,7 +2028,7 @@ Both decoders produce identical 8x8 prediction (block0 pred_sum 14528). FFmpeg
 gdb (`sl->mb_x=11, mb_y=1`) extracts runtime `field_scan8x8_cavlc` subtable 0 as
 `[0,9,16,7,18,19,20,27,28,35,36,43,45,56,54,60]` and block0 dequant coefficients
 `-75, -65, 60, -86, 38, 39` with NNZ=6 and level sum 7; block1 DC level -17.
-Wedeo parses the same levels (`dc=0, coeff_sum=7, nnz=6`; block1 `dc=-17`) but
+Oxmpeg parses the same levels (`dc=0, coeff_sum=7, nnz=6`; block1 `dc=-17`) but
 applies the frame-mode `ZIGZAG_SCAN_8X8_CAVLC` table to the field MB, placing
 coefficients at the wrong raster positions and producing the +7 delta that
 propagates to later MBs.
@@ -2045,7 +2045,7 @@ and `mc_dir_part` intermediates for frame 1 of this vector.
 
 At baseline `6c97e57`, bin-by-bin pairing on pure top-field I slice
 `HCAFF1_HHI` frame 0 found the first `cabac_state[68]` value split at the 85th
-state68 bin in the slice: both decoders enter with `state68=10`; Wedeo emits
+state68 bin in the slice: both decoders enter with `state68=10`; Oxmpeg emits
 bit 1 (`10 -> 8`, `low=37126144, range=332`) while FFmpeg emits bit 0
 (`10 -> 12`, `low=2509184, range=400`). At the preceding bin both go
 `14 -> 10`, but `range` already differs (448 vs 307), so state 68 is downstream
@@ -2053,10 +2053,10 @@ of an earlier divergence.
 
 Pairing 60 `get_cabac` call sites showed the upstream cause is the
 `transform_size_8x8_flag` context: FFmpeg `BIN n=825 line=2073 mb=0/2 idx=400
-state=73 range=334` versus Wedeo `seq=2688 idx=399 state=19 range=334`. Same
+state=73 range=334` versus Oxmpeg `seq=2688 idx=399 state=19 range=334`. Same
 entry `range`, different context. The suspected reason is pure-PAFF top
 neighbor selection: FFmpeg uses `top_xy = mb_xy - (mb_stride << MB_FIELD)`,
-while Wedeo's `compute_mbaff_neighbors` uses a field-local `2 * mb_stride` index
+while Oxmpeg's `compute_mbaff_neighbors` uses a field-local `2 * mb_stride` index
 that marks MB(0,1)'s top neighbor unavailable and selects ctx 399.
 
 Two candidates were tried and reverted: switching the pure-PAFF CABAC path to
@@ -2077,7 +2077,7 @@ for MBAFF and pure PAFF.
 The real bug is row stepping in the slice loops. FFmpeg `h264_slice.c:2781-2790`
 and `2838-2847` do `++sl->mb_y` twice per field/MBAFF row, and
 `h264_slice_init()` at `1973-1978` converts `first_mb_addr` to a frame MB row
-via `(first_mb_addr/mb_width) << FIELD_OR_MBAFF_PICTURE`. Wedeo's
+via `(first_mb_addr/mb_width) << FIELD_OR_MBAFF_PICTURE`. Oxmpeg's
 `decode_slice_cabac()` (`decoder.rs:2389-2562`) steps `mb_addr += 1` per row at
 `2460`/`2544`, so field row f=1 is written to frame row 1 instead of 2, f=2 to
 frame row 2, and so on. This explains why rows 0-31 look correct while row 32
@@ -2137,7 +2137,7 @@ are kept at `/tmp/ai-agent/w13-logs/` (ephemeral).
 
 Read-only measurement of `FREXT02_JVC_C` frame 1 using wave 12's candidate YUV
 pair (frame 0 byte-identical, frame 1 Y diff 100027 / U 24810 / V 24433):
-first Y difference at row 0, col 16, Wedeo 252 vs FFmpeg 253. Differences are
+first Y difference at row 0, col 16, Oxmpeg 252 vs FFmpeg 253. Differences are
 spread evenly across rows and columns (not a field-row shift); MB columns 0..10
 are partially wrong and columns 11+ are fully wrong, i.e. propagation from the
 first field-coded inter MB via MV/reference neighbors.
@@ -2149,7 +2149,7 @@ failing MB(1,0)/(1,1) is a 16x8 interlaced L0 field MB with ref indices
 poc 65536/65537 with `mx/my = 64/0` and `57/32`, and the chroma parity fix
 changes `my` 32 -> 30 and 36 -> 38 (`dy=6`).
 
-Wedeo-side conclusions (source-level inference, not runtime traces):
+Oxmpeg-side conclusions (source-level inference, not runtime traces):
 
 1. `refs.rs::expand_short_term()` only emits a frame reference for
    `structure == 3`, so no top/bottom field entries exist for MBAFF field MBs;
@@ -2201,3 +2201,101 @@ unchanged (50/52, 27/27, 80/135, 44/69) and no new ERROR/FAIL, so the whole
 candidate stack was reverted. The direction is measurably correct but frame 1
 still has ~70k wrong Y samples; this needs a different root cause, not more of
 the same four steps.
+
+## Appendix AG: fresh H.264 signature clusters at 201/283 (2026-11-28, no patch)
+
+A full reclassification at HEAD `46b9cf4` compared YUV streams frame by frame
+after deduplication (208 vectors: 130 MATCH, 75 DIFF, 3 SKIP). Crucial tooling
+detail: FFmpeg YUV extraction must use `-fps_mode passthrough`, otherwise CFR
+frame duplication contaminates signatures with fake first differences.
+
+Remaining differences are almost entirely interlaced: 74 of 75 DIFF vectors are
+`frame_order=tt`, one is `bb`. The three largest exact signatures (4 members
+each, frame 0 Y first difference) are:
+
+| Signature | Members | frame 0 differing samples |
+|---|---|---|
+| `(0,0) 18/20`, U `(0,0) 133/123`, V `(0,0) 127/121` | `CAMA1_TOSHIBA_B`, `CAMANL1_TOSHIBA_B`, `CAMANL2_TOSHIBA_B`, `CAPA1_TOSHIBA_B` | 151149 / 140517 / 140517 / 150506 |
+| `(0,0) 8/0`, U `(0,0) 116/93`, V `(0,0) 110/66` | `CVFI1_Sony_D`, `CVFI2_Sony_H`, `CVNLFI1_Sony_C`, `CVNLFI2_Sony_H` | ~516700 each |
+| `(0,0) 42/9`, U `(8,0) 126/128`, V `(40,0) 126/128` | `Sharp_MP_Field_1_B`, `Sharp_MP_Field_2_B`, `Sharp_MP_Field_3_B`, `Sharp_MP_PAFF_1r2` | 509305 each |
+
+Representative `Sharp_MP_Field_1_B.jvt`: FFmpeg gdb shows
+`picture_structure=1` (top field), `mb_field_decoding_flag=1`, `linesize=720`
+and `mb_linesize=1440`; Oxmpeg trace shows `mb_field=false`, `stride=720`.
+Entropy, dequant and IDCT agree (`post-IDCT pixels [9,18,38,48]` match FFmpeg),
+so the split is purely reconstruction addressing. `decode_slice_cavlc()` has no
+`field_pic_flag` handling, unlike the CABAC path.
+
+Two measured candidates were reverted: (1) porting the CABAC PAFF setup into
+CAVLC (`paff_frame_mb_addr()`, `fdc.mb_field=true`, double top stride,
+bottom-field pre-deblock and inline PAFF deblock) changed the Sharp MD5 from
+`45260a25...` to `e109d40a...` (expected `069ca956...`) but left the four-suite
+TOTAL at 201/283; (2) additionally stepping CAVLC by field rows also left every
+suite count unchanged. No new ERROR/timeout, but no gain, so no patch was kept.
+Evidence: `/var/cache/zstd5/w17-yuv/` (ephemeral).
+
+## Appendix AH: PAFF row-step hang mechanism (2026-11-28, no patch)
+
+The W13 CABAC-only row-stepping candidate hung `HCHP3_HHI_A`: reference binary
+emitted 255 CRC lines in 0.5 s, candidate timed out after 120 s with 5 lines;
+`OXMPEG_THREADS=1` hung too, so it was not thread starvation.
+
+Mechanism: with row stepping, top fields occupy even frame rows 0,2,...,34 and
+bottom fields odd rows 1,3,...,35. `inline_deblock_paff_bottom_row()` still
+delegates top-field rows to `inline_deblock_row()`, which publishes only
+`completed_row - 2`, i.e. even rows up to 32. For a B field MB whose L1 refers
+to the same frame's top field (`parity=1`), `apply_mc_bi_partition()` unconditionally
+called `wait_for_row(needed_row_l1)` for odd rows 31/33, while `mark_complete()`
+waits until both fields are decoded. Deadlock. Single-direction MC already had a
+`self_field_ref` wait-skip guard; bidirectional MC did not.
+
+Candidate (14 lines, reverted): CABAC-only `mb_addr += mb_width` at row wrap
+after deblock, plus the `self_field_ref` guard in `apply_mc_bi_partition()`.
+Measured: `HCHP3_HHI_A` went from hang to 2 s / 255 CRC lines (still FAIL),
+`FREXT02_JVC_C` had no pixel regression, and the four-suite TOTAL stayed at
+201/283 with no new ERROR/timeout, so it was reverted. `HCAFF1_HHI_B` moved to
+`mb_y=2` but still had `has_top=false` and a full-128 intra fallback because
+`apply_macroblock()` still looks one row up. Next attempt needs the PAFF
+two-row top-neighbour model together with the row step and this hang guard.
+
+### Combined attempt (2026-11-28, no patch)
+
+All three pieces were implemented together at `46b9cf4` and measured step by
+step. With row stepping plus the L1 `self_field_ref` guard, `HCHP3_HHI_A` no
+longer hung (255 CRC lines in ~1 s versus 5 lines/120 s before); at that point
+MB(0,2) had `has_top=false` and `pred_sum=8192`. Adding the PAFF two-row top
+neighbour (`top = mb_idx - 2*mb_stride`, CABAC callers passing the PAFF flag,
+no MBAFF remap) made `has_top=true` and produced
+`pred_sum = [5120, 4003, 4319, 5327]` with modes `[2,8,3,8]`, exactly matching
+FFmpeg's measured values, and `HCHP3_HHI_A` stayed hang-free.
+
+However the full four-suite TOTAL stayed at 201/283 (50/52, 27/27, 80/135,
+44/69) with no new ERROR/timeout. `HCAFF1_HHI_B` still had 0/10 matching frames;
+its CRC changed from `0x56d7a4ce...` to `0xb02c9636...` versus FFmpeg
+`0xb055a9bd...`, so the repaired intra MB is now correct but other frame
+differences dominate. The whole candidate was reverted because the gate did not
+rise. Evidence: `/tmp/ai-agent/w18-*.log` and `*.crc` (ephemeral).
+
+### Next divergence after the combo fix (2026-11-28, no patch)
+
+Rebuilding the combo patch cleanly (without W18's temporary trace instrumentation)
+reproduced the corrected top-field MB and a hang-free `HCHP3_HHI_A`, but the
+HCAFF1 frame CRC was `0xa48c9a95...` rather than W18's traced `0xb02c9636...`;
+W18's binary carried extra `INTRA_RAW_NEIGHBORS` traces, so CRC values from that
+run are not directly comparable. The first MB_RECON divergence moved to MB(3,2).
+
+With deblock disabled on both decoders and `-fps_mode passthrough` on FFmpeg,
+the first remaining differences were Y(0,33) 76 vs 73, U(0,7) 119 vs 118 and
+V(0,7) 133 vs 132, i.e. only bottom-field rows. Entropy/MV matched (mvd
+`[38,3]`/`[1,0]`, final MV `[38,3]`/`[39,3]`, `mb_field=1`,
+`mb_linesize=704`). For 4:2:0 field MBs, FFmpeg `h264_mb.c:289-292` applies
+`my += 2*((mb_y&1)-(ref_pic.parity-1))`, giving chroma phase 5 here, while
+Wedo had phase 3 (`chroma_dy=3`).
+
+A candidate adding the chroma parity correction reduced U diff 8311 -> 8011
+and V 7158 -> 6846 and moved the first chroma difference from (0,7) to (0,17),
+but Y was unchanged and the four-suite TOTAL stayed at 201/283 with no vector
+state changes, so it was reverted. The remaining bottom-field luma error
+(MB(0,3): FFmpeg `mx=39,my=67,ref=1`, Oxmpeg MC luma row0
+`[76,76,76,76,76,76,76,76,84,81,...]`) points to reference-field pairing or
+field row mapping, not deblock or entropy.

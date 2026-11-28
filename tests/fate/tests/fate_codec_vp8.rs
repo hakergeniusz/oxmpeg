@@ -10,17 +10,17 @@
 
 use std::path::PathBuf;
 
-use wedeo_codec::decoder::CodecParameters;
-use wedeo_codec::registry;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::frame::FrameFlags;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::pixel_format::PixelFormat;
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_codec::registry;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::FrameFlags;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::pixel_format::PixelFormat;
 
 // Ensure the decoder registration is linked into this test binary.
-use wedeo_codec_vp8 as _;
-use wedeo_format_ivf as _;
+use oxmpeg_codec_vp8 as _;
+use oxmpeg_format_ivf as _;
 
 fn suite_dir() -> Option<PathBuf> {
     std::env::var("FATE_SUITE").ok().map(PathBuf::from)
@@ -67,7 +67,7 @@ fn vp8_fate_keyframe_decode() {
         return;
     }
 
-    use wedeo_format::context::InputContext;
+    use oxmpeg_format::context::InputContext;
     let mut input = match InputContext::open(path.to_str().unwrap()) {
         Ok(c) => c,
         Err(e) => {
@@ -128,7 +128,7 @@ fn vp8_fate_keyframe_decode() {
 ///     so the padding columns inside the last macroblock stay addressable.
 #[test]
 fn vp8_fate_sintel_framecrc_parity() {
-    let Some(sample) = wedeo_fate::fate_sample("vp8/sintel-signbias.ivf") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("vp8/sintel-signbias.ivf") else {
         eprintln!("vp8/sintel-signbias.ivf not present; skipping");
         return;
     };
@@ -145,7 +145,7 @@ fn vp8_fate_sintel_framecrc_parity() {
         ("0x6535b2e8", 614880),
     ];
 
-    let lines = wedeo_fate::run_wedeo_framecrc(&sample).expect("wedeo-framecrc failed");
+    let lines = oxmpeg_fate::run_oxmpeg_framecrc(&sample).expect("oxmpeg-framecrc failed");
     let frames: Vec<(String, usize)> = lines
         .iter()
         .filter(|l| l.starts_with("0,"))

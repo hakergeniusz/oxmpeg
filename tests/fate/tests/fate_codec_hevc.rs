@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-codec-hevc`.
+//! Conformance tests for `oxmpeg-codec-hevc`.
 //!
 //! Verifies that the native HEVC decoder is registered at priority 100 and
 //! that it decodes real Annex B HEVC vectors from the FATE suite without
@@ -8,13 +8,13 @@
 use std::path::PathBuf;
 
 // Link the decoder's `inventory` registration into this test binary.
-use wedeo_codec_hevc as _;
+use oxmpeg_codec_hevc as _;
 
-use wedeo_codec::decoder::DecoderBuilder;
-use wedeo_codec_hevc_ps::{Sps, ebsp_to_rbsp, parse_nal_header, parse_sps};
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::Packet;
+use oxmpeg_codec::decoder::DecoderBuilder;
+use oxmpeg_codec_hevc_ps::{Sps, ebsp_to_rbsp, parse_nal_header, parse_sps};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
 
 fn fate_path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var("FATE_SUITE").unwrap_or_else(|_| "./fate-suite".into()))
@@ -22,8 +22,8 @@ fn fate_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn codec_params(extradata: Vec<u8>) -> wedeo_codec::decoder::CodecParameters {
-    let mut p = wedeo_codec::decoder::CodecParameters::new(CodecId::Hevc, MediaType::Video);
+fn codec_params(extradata: Vec<u8>) -> oxmpeg_codec::decoder::CodecParameters {
+    let mut p = oxmpeg_codec::decoder::CodecParameters::new(CodecId::Hevc, MediaType::Video);
     p.extradata = extradata;
     p
 }
@@ -31,9 +31,9 @@ fn codec_params(extradata: Vec<u8>) -> wedeo_codec::decoder::CodecParameters {
 /// Extract the first SPS from an Annex B stream and parse it so the test has
 /// independent ground truth for the expected frame geometry.
 fn first_sps(data: &[u8]) -> Option<Sps> {
-    for nal in wedeo_codec_hevc_ps::annex_b_split(data) {
+    for nal in oxmpeg_codec_hevc_ps::annex_b_split(data) {
         let (header, ebsp) = parse_nal_header(nal).ok()?;
-        if header.nal_unit_type != wedeo_codec_hevc_ps::NalUnitType::Sps {
+        if header.nal_unit_type != oxmpeg_codec_hevc_ps::NalUnitType::Sps {
             continue;
         }
         let rbsp = ebsp_to_rbsp(ebsp);
@@ -111,7 +111,7 @@ fn hevc_bitexact_frame_packing_persistence() {
                 }
                 frames += 1;
             }
-            Err(wedeo_core::Error::Again) | Err(wedeo_core::Error::Eof) => break,
+            Err(oxmpeg_core::Error::Again) | Err(oxmpeg_core::Error::Eof) => break,
             Err(_) => break,
         }
     }
@@ -153,7 +153,7 @@ fn hevc_chroma_predicted_when_all_cbf_zero() {
                     }
                 }
             }
-            Err(wedeo_core::Error::Again) | Err(wedeo_core::Error::Eof) => break,
+            Err(oxmpeg_core::Error::Again) | Err(oxmpeg_core::Error::Eof) => break,
             Err(_) => break,
         }
     }
@@ -165,7 +165,7 @@ fn hevc_chroma_predicted_when_all_cbf_zero() {
 
 /// Regression for the SAO component-state bug in `hls_sao_param`. FFmpeg
 /// keeps a single `SAOParams` per CTB and infers `sao_type_idx[2]` /
-/// `sao_eo_class[2]` from the CB component. Wedeo previously constructed a
+/// `sao_eo_class[2]` from the CB component. Oxmpeg previously constructed a
 /// fresh struct for every component, so the CR component saw a default
 /// `NotApplied` type, skipped all of its CABAC bins and desynchronised the
 /// decoder at the very first `split_cu_flag` (first TU became 16x16/mode 34
@@ -201,7 +201,7 @@ fn hevc_sao_chroma_state_keeps_first_ctu_cabac_in_sync() {
                 );
                 return;
             }
-            Err(wedeo_core::Error::Again) | Err(wedeo_core::Error::Eof) => break,
+            Err(oxmpeg_core::Error::Again) | Err(oxmpeg_core::Error::Eof) => break,
             Err(_) => break,
         }
     }
@@ -231,7 +231,7 @@ fn hevc_decoder_decodes_fate_vectors() {
         };
         let mut packet = Packet::from_slice(&data);
         packet.pts = 0;
-        // `wedeo-codec-hevc-cabac` uses `low += low` in its bypass coder,
+        // `oxmpeg-codec-hevc-cabac` uses `low += low` in its bypass coder,
         // which overflows in debug builds on some vectors (FFmpeg relies on
         // C wrapping here). Catch that known dependency panic so this test
         // still checks the frame/output path for the frames decoded before it.
@@ -249,7 +249,7 @@ fn hevc_decoder_decodes_fate_vectors() {
                         }
                         frames += 1;
                     }
-                    Err(wedeo_core::Error::Again) | Err(wedeo_core::Error::Eof) => break,
+                    Err(oxmpeg_core::Error::Again) | Err(oxmpeg_core::Error::Eof) => break,
                     Err(_) => break,
                 }
             }
@@ -260,5 +260,5 @@ fn hevc_decoder_decodes_fate_vectors() {
         }
         checked += 1;
     }
-    wedeo_fate::skip_if_no_samples!(checked, "HEVC decode");
+    oxmpeg_fate::skip_if_no_samples!(checked, "HEVC decode");
 }

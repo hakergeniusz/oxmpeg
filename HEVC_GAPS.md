@@ -8,7 +8,7 @@ Fixed 2026-11-27 at commit `86c1ccc` (cherry-picked from agent worktree).
 `Cabac::reinit()`. FFmpeg's `hls_pcm_sample()` (`hevcdec.c:1682`) reads luma,
 then Cb and Cr, from a byte-aligned bit reader, and then calls
 `skip_bytes(&lc->sub.cc, (length + 7) >> 3)` to restart CABAC past all PCM
-bytes. Wedeo now follows that order and `Cabac::reinit_skipping(n)` models
+bytes. Oxmpeg now follows that order and `Cabac::reinit_skipping(n)` models
 `skip_bytes`.
 
 Measured on `hevc-conformance/ipcm_B_NEC_2.bit` (1 frame, 416x240, yuv420p):
@@ -37,7 +37,7 @@ Commit `9f0d242` then fixed the chroma TU width passed to neighbour
 availability, lifting parity to 8/227 (five IPCM vectors newly matching, the
 original three retained).
 
-`wedeo-framecrc` links only the native decoder (priority 100), not the
+`oxmpeg-framecrc` links only the native decoder (priority 100), not the
 `oxideav` adapter, so HEVC parity numbers describe the native port.
 
 ## Next measured targets
@@ -63,13 +63,13 @@ original three retained).
 ## RESOLVED: inter TU internal deblock edges (commit f32250c, 2026-11-27)
 
 Vector `hevc-conformance/CIP_C_Panasonic_2.bit`: frame 0 exact, frame 1 had
-1713 differing luma bytes, first at x=271,y=0 (Wedeo 152, FFmpeg 150); chroma
+1713 differing luma bytes, first at x=271,y=0 (Oxmpeg 152, FFmpeg 150); chroma
 matched. gdb on both decoders showed identical MC output (162) and residual
 coefficient c[15]=-12, exonerating motion compensation and residual coding.
 
 FFmpeg `filter.c:551` measured `bs0=bs1=0` at x=264/272, y=0..24; its
 `ff_hevc_deblocking_boundary_strengths()` compares only MvField for internal
-edges, while `cbf_luma` is used only for a TU's own top/left edges. Wedeo's
+edges, while `cbf_luma` is used only for a TU's own top/left edges. Oxmpeg's
 `edge_bs()` used cbf on internal edges (`pcbf=qcbf=1` gave bs=1) and filtered
 150,159 into 152,157 at x=272. A new `internal_edge_bs()` skips cbf in the two
 internal loops of `boundary_strengths()`.
@@ -82,8 +82,8 @@ failing before).
 
 Vector: `hevc-conformance/CIP_A_Panasonic_3.bit` (11957 bytes, 2 frames,
 416x240 yuv420p, Main). Frame 0 bit-exact (`0x6e1f16d0`), frame 1 differs:
-Wedeo `0x3e35865a`, FFmpeg `0x5be5bde9`. Frame 1 diffs: Y 2353/99840,
-Cb 300/24960, Cr 634/24960. First luma difference at (80,61): Wedeo 124,
+Oxmpeg `0x3e35865a`, FFmpeg `0x5be5bde9`. Frame 1 diffs: Y 2353/99840,
+Cb 300/24960, Cr 634/24960. First luma difference at (80,61): Oxmpeg 124,
 FFmpeg 123; large full-8x8-block differences start at CTU (1,1)/(1,2), e.g.
 (64,64) 122 vs 116 and (66,64) 120 vs 95.
 
@@ -93,17 +93,17 @@ Y(96,80)=124, Y(64,128)=64, Y(80,128)=80. Most internal edges are bs=2
 (intra blocks), with zeros at x=120 and x=72 for y=80/88. SAO was not
 triggered at that CTB but was not directly confirmed to be disabled.
 
-No Wedeo-side intermediate values were captured: the isolated build was
+No Oxmpeg-side intermediate values were captured: the isolated build was
 blocked by 13 concurrent cargo processes / rav1d nasm scripts and exceeded the
 time budget. Deblocking, SAO and reconstruction remain unexonerated. Next step:
-pair the Wedeo pre-deblock samples at the coordinates above with the FFmpeg
+pair the Oxmpeg pre-deblock samples at the coordinates above with the FFmpeg
 values. Evidence: `/tmp/ai-agent/HEVC_C_GT.md` (ephemeral).
 
 ## IPRED_B_Nokia_3.bit first divergence (2026-11-27, no patch)
 
 Vector: `hevc-conformance/IPRED_B_Nokia_3.bit` (29168 bytes, 1 frame,
-1920x1080 yuv420p). FFmpeg framecrc `0x11ef5ddd`, Wedeo `0xe0e6497a`.
-First luma difference (320,1): Wedeo 30, FFmpeg 29. First chroma differences
+1920x1080 yuv420p). FFmpeg framecrc `0x11ef5ddd`, Oxmpeg `0xe0e6497a`.
+First luma difference (320,1): Oxmpeg 30, FFmpeg 29. First chroma differences
 (160,0): Cb 152 vs 153, Cr 124 vs 123. All differences are +/-1 at CTB
 boundaries (multiples of 64), pointing at deblock or SAO edge handling.
 
@@ -114,24 +114,24 @@ Vertical deblock: luma bs=2, qp=22, tc=1; Cb bs=2, c_tc=1. Y(320,1) goes
 deblock then +1 to 153 from SAO. FFmpeg pads the row above the first line
 with zeros, not a copy of row 0.
 
-No Wedeo-side staged values were captured: the isolated trace build was
+No Oxmpeg-side staged values were captured: the isolated trace build was
 blocked by cargo registry locks and concurrent rav1d/rav1e NASM scripts,
 exceeding the 20-minute budget. Probes were reverted; tree clean at d86b9d2.
-Next step: add Wedeo deblock/SAO traces at the CTB(5,0) boundaries and pair
+Next step: add Oxmpeg deblock/SAO traces at the CTB(5,0) boundaries and pair
 with the FFmpeg values above. Evidence: `/tmp/ai-agent/HEVC_D_GT.md`.
 
 ## RESOLVED: CIP neighbour availability per PU (commit 39c6b34, 2026-11-27)
 
 On `CIP_A_Panasonic_3.bit` frame 1, both decoders reconstructed 128 and
-vertical deblock produced 123, but Wedeo's horizontal deblock at (80,64) made
+vertical deblock produced 123, but Oxmpeg's horizontal deblock at (80,64) made
 it 124 because the q-side samples differed. Tracing back to TU(64,64) 32x32
-intra planar: FFmpeg predicted 122/121/120/119 while Wedeo predicted 128
+intra planar: FFmpeg predicted 122/121/120/119 while Oxmpeg predicted 128
 because it treated all reference samples as unavailable.
 
 gdb values: FFmpeg `cip=1` with cand_up/left/up_right/bottom_left all 1;
-Wedeo's per-pixel AND check made all four false. FFmpeg
+Oxmpeg's per-pixel AND check made all four false. FFmpeg
 `pred_template.c:167-207` samples every 2 pixels per PU and ORs the intra
-flags, including an `on_pu_edge` condition. Wedeo now follows that rule.
+flags, including an `on_pu_edge` condition. Oxmpeg now follows that rule.
 
 Verified: target vector luma diffs 2353 -> 1867, total differing bytes
 3287 -> 2809, first diff moved from (80,61) to (72,62). Full 227-vector sweep
@@ -144,15 +144,15 @@ byte-exact (2809 -> 0 differing bytes) and HEVC parity rose to 32/227.
 
 ## Intra prediction exonerated on IPRED/CIP vectors (2026-11-27)
 
-`IPRED_C_Mitsubishi_3.bit`: first frame diff Y(384,31) Wedeo 139 vs FFmpeg 140,
+`IPRED_C_Mitsubishi_3.bit`: first frame diff Y(384,31) Oxmpeg 139 vs FFmpeg 140,
 Cb(176,0) 133 vs 136. gdb at `pred_template.c:383` captured four luma TUs
 covering the point; FFmpeg predictions 154, 83, 158, 60 for the respective
-(x0,y0,log2,mode) tuples. Wedeo tracing produced the identical four values
+(x0,y0,log2,mode) tuples. Oxmpeg tracing produced the identical four values
 with matching neighbor-availability flags on the same TUs and modes.
 
 `cip_B_NEC_2.bit`: frame 0 exact, frame 1 first diff Y(360,32) 97 vs 95.
 gdb on an 8x8 planar TU (x0=360,y0=32,mode=0) gave FFmpeg prediction samples
-82 77 75 77 81 84 83 81 ...; all 64 Wedeo samples matched byte-for-byte.
+82 77 75 77 81 84 83 81 ...; all 64 Oxmpeg samples matched byte-for-byte.
 
 `IPRED_C_Mitsubishi_2.bit` and `IPRED_A_docomo_2.bit` show only small +/-1 to
 +/-3 edge differences, consistent with deblock/SAO rather than prediction.
@@ -168,7 +168,7 @@ padding also clamped to a copy of the first row/column, while FFmpeg's
 `sao_filter_CTB()` leaves zeros in `edge_emu_buffer`.
 
 Paired trace on IPRED_B_Nokia_3 CTB(5,0): deblock produced the same values as
-FFmpeg (Y(320,1) 28->29, Cb(160,0) 151->152). Wedeo's SAO left neighbour was
+FFmpeg (Y(320,1) 28->29, Cb(160,0) 151->152). Oxmpeg's SAO left neighbour was
 152 (duplicated first column) while FFmpeg's was 156. With Cb offsets
 `{0,1,1,0,0}`, `cmp(152,156)=-1` omitted the `+1`, giving 152 instead of 153.
 
@@ -187,7 +187,7 @@ differing bytes in frame 0.
 
 Paired values at CTB(3,0): FFmpeg gdb shows pre-deblock Y(192,63)=97,
 post-deblock=97, SAO type 2/2/2, luma EO class 3, offsets `0,2,0,-1,-2`,
-`lfase=1`, `restore=0`, post-SAO=97. Wedeo tracing shows pre-filter 94,
+`lfase=1`, `restore=0`, post-SAO=97. Oxmpeg tracing shows pre-filter 94,
 post-deblock 97 (matching FFmpeg), then SAO changes it to 95. The bottom-left
 padding sample read 0 from the left CTB's `sao_v` while the picture/diagonal
 sample was 116.
@@ -216,17 +216,17 @@ Both ERROR entries remain vectors where neither decoder emits frames.
 
 ## Sony/RAP cluster triage (2026-11-27, no patch)
 
-- `RAP_A_docomo_4.bit`: Wedeo emits 0 frames vs FFmpeg 86;
+- `RAP_A_docomo_4.bit`: Oxmpeg emits 0 frames vs FFmpeg 86;
   `RAP_B_Bossen_1.bit`: 64 vs 80 frames. Both are frame-count issues, not
   pixel-level divergence targets.
 - No file actually starts with `Sony_`; the Sony family uses `*_Sony_*` /
   `*_SONY_*` and all currently fail.
 - `INITQP_A_Sony_1.bit`: the apparent frame 0 difference came from an older
-  binary; with a current HEAD build frame 0 is exact. gdb and Wedeo tracing
+  binary; with a current HEAD build frame 0 is exact. gdb and Oxmpeg tracing
   at CTB(5,1) matched through deblock and SAO, so that location is cleared.
 - `SLIST_A_Sony_4.bit`: frame 0 exact; frame 1 differs massively
   (Y 381005/399360 bytes). Paired trace shows the divergence already at
-  `filter_picture()` entry for decode-order frame 4: Wedeo Y(1,0)=156,
+  `filter_picture()` entry for decode-order frame 4: Oxmpeg Y(1,0)=156,
   Y(80,0)=152 vs FFmpeg 151/135. The cause is reconstruction/reference-frame
   selection or slice reordering, not deblock/SAO.
 
@@ -235,7 +235,7 @@ No measured single cause in budget; probes reverted, no patch. Evidence:
 
 ## RESOLVED: CU part_mode timing (commit 8073af8, 2026-11-28)
 
-Wedeo assigned `self.part_mode = part_mode` after decoding PUs, so merge
+Oxmpeg assigned `self.part_mode = part_mode` after decoding PUs, so merge
 candidate derivation used the previous CU's partition. FFmpeg stores
 `lc->cu.part_mode` before PU decode. On `VPSID_A_VIDYO_1.bit` frame 1 PU(104,0),
 the stale `Part2Nx2N` made `is_available_a1` accept a left candidate that should
@@ -251,7 +251,7 @@ matches preserved, no new errors.
 ## Largest remaining inter signature: 11-vector temporal merge (2026-11-28)
 
 After commit 8073af8, the largest exact shared signature among the 77 inter
-vectors is 11 vectors with `f1 Y(0,0) Wedeo 139 / FFmpeg 138`:
+vectors is 11 vectors with `f1 Y(0,0) Oxmpeg 139 / FFmpeg 138`:
 `MERGE_A/B/C/D_TI_3`, `PMERGE_A/B/C/D/E_TI_3`, `RPS_A_docomo_4`,
 `RPS_F_docomo_1`. Next largest groups have only 5 and 3 members.
 
@@ -260,14 +260,14 @@ Paired measurements at POC1 PU(0,0), 32x32:
   `lc->na` neighbour flags zero, so the candidate must be temporal
   (collocated). FFmpeg collocated: `colPic=2`, temporal `pf=L0`,
   `colmv=(-6,-1)`, POC-scaled to `(-3,0)`.
-- Wedeo's merge call (gdb hit 257, x0=0,y0=0,32x32) returned `pf=BI`,
+- Oxmpeg's merge call (gdb hit 257, x0=0,y0=0,32x32) returned `pf=BI`,
   mv=(0,0)/(0,0), i.e. a zero temporal candidate. `temporal_luma_motion_vector`
   was called twice (L0 and L1) in that call.
 
 The shared root cause is the temporal merge candidate for the first PU of the
 second decoded picture. The exact failing sub-step (collocated picture choice,
 tab_mvf sample, long-term/POC check, or scaling) was NOT pinned: the instrumented
-build needed a temporary `tracing` dependency in `wedeo-codec-hevc-refs` and did
+build needed a temporary `tracing` dependency in `oxmpeg-codec-hevc-refs` and did
 not finish behind the shared build lock within budget. No patch, gates not run.
 Evidence: `/tmp/ai-agent/partnext_evidence.md`, `/tmp/ai-agent/partnext_fastsig.log`.
 Next: pair inputs of `make_temporal` / `derive_temporal_colocated_mvs` at that
@@ -291,12 +291,12 @@ multi-layer/multi-view VPS extension parse limitation (no single simple gate);
 ## RESOLVED: decoded-picture MV table for temporal candidates (commit ab1fa7e, 2026-11-28)
 
 FFmpeg keeps one `tab_mvf` per frame at `min_pu` granularity and writes MVs into
-it while decoding. Wedeo wrote MVs into `Picture::tab_mvf` but temporal merge/
+it while decoding. Oxmpeg wrote MVs into `Picture::tab_mvf` but temporal merge/
 AMVP candidates read a different table from the collocated DPB frame, allocated
 at `min_cb` granularity and never populated, so temporal candidates were always
 zero. Representative `VPSID_A_VIDYO_1.bit` first diverged at f3 Y(64,0) 143/144
 with 37655 differing bytes; gdb showed FFmpeg reading collocated MV (19,2) and
-scaling to (9,1) while Wedeo read the initial INTRA value.
+scaling to (9,1) while Oxmpeg read the initial INTRA value.
 
 Fix: use the decoded picture's MV table for temporal candidates and add the
 missing `slice_temporal_mvp_enabled_flag` check for AMVP. Verified twice with a
@@ -306,7 +306,7 @@ frames.
 
 ## Temporal candidates aligned after commit ab1fa7e (2026-11-28, no patch)
 
-At HEAD b632d28, paired ffmpeg_g gdb and Wedeo source-level traces on frame 1
+At HEAD b632d28, paired ffmpeg_g gdb and Oxmpeg source-level traces on frame 1
 (POC 1):
 
 - MERGE_A_TI_3.bit first PU(0,0): both decoders have temp_col L0/ref0
@@ -327,13 +327,13 @@ not run, tree clean. Evidence: /tmp/ai-agent/w10hetmp_evidence.md (ephemeral).
 ## L1-only prediction units fixed (commit 754f2dc, 2026-11-28)
 
 A fresh 227-vector classification at `c56f0e0` confirmed the old repeated
-signature `f1 Y(102,0) Wedeo 132 / FFmpeg 133` (7 vectors) is gone after the MV
+signature `f1 Y(102,0) Oxmpeg 132 / FFmpeg 133` (7 vectors) is gone after the MV
 table fix; the largest remaining exact signature is 5 frame-packing vectors
 sharing `f1 Y(3,29) 33/34`. Representative `MERGE_A_TI_3.bit` frame 1 first
-differs at Y(204,14) Wedeo 73 / FFmpeg 71. Paired gdb/traces showed the deblock
+differs at Y(204,14) Oxmpeg 73 / FFmpeg 71. Paired gdb/traces showed the deblock
 inputs were identical (`bs=1/1, qp=36, beta=34, tc=[4,4]`) and that the true
 error was pre-deblock: PU(200,16) is L1-only with `pred=2(L1), ref1=1,
-mv1=(55,17)`, but Wedeo left samples at (204,16..19) at the picture's initial
+mv1=(55,17)`, but Oxmpeg left samples at (204,16..19) at the picture's initial
 value 128 while FFmpeg had 69/72/74/71. `mc_block()` required an L0 reference
 before doing any MC, so L1-only PUs were skipped entirely.
 
@@ -348,15 +348,15 @@ environmental flake.
 ## QP prediction latched at CU-QP-delta block boundaries (commit d2dcd9b, 2026-11-28)
 
 The five frame-packing vectors share a current first output difference at frame
-4, `Y(6,30) Wedeo 31 / FFmpeg 32` (plus small Cb/Cr deltas). Paired gdb and
+4, `Y(6,30) Oxmpeg 31 / FFmpeg 32` (plus small Cb/Cr deltas). Paired gdb and
 `trace!()` found the true divergence earlier in decode order at POC7 residual
-quantization: FFmpeg `qp=32, scale=1632, coeffs=[-816,-408,...]` versus Wedeo
+quantization: FFmpeg `qp=32, scale=1632, coeffs=[-816,-408,...]` versus Oxmpeg
 `qp=33, scale=1824, coeffs=[-912,-456,...]`. The split was `qPy_pred=29,
 pred=30, delta=2, qp_y=32` on FFmpeg's side versus `qp_pred=30, pred=31,
-delta=2, qp_y=33` on Wedeo's.
+delta=2, qp_y=33` on Oxmpeg's.
 
 Two FFmpeg behaviors were missing: `qPy_pred` is latched only when a CU ends on
-a QP block boundary, and `set_qPy()` also runs for skip CUs. Wedeo updated
+a QP block boundary, and `set_qPy()` also runs for skip CUs. Oxmpeg updated
 `qPy_pred` inside `set_qp()` unconditionally and returned early for skip CUs,
 leaving `qp_y_tab` row 4 at 29 instead of 30 and shifting deblock QP by 1.
 

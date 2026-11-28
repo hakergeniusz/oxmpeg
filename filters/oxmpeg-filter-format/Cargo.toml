@@ -1,0 +1,17 @@
+[package]
+name = "oxmpeg-filter-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FFmpeg vf_format.c port: the metadata-only 'format' video filter"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-filter = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

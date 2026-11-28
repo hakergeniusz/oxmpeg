@@ -1,4 +1,4 @@
-# Wedeo Progress
+# Oxmpeg Progress
 
 ## Current Status (2026-11-28)
 
@@ -61,13 +61,13 @@ These numbers are from the 2026-04-05 measurement, not a current benchmark.
 
 | Config | Wall | User | System |
 |--------|------|------|--------|
-| wedeo single-threaded | 18.1s +/-1.2s | 16.7s | 0.59s |
-| wedeo Phase 7 (auto) | 12.8s +/-1.4s | 20.0s | 0.56s |
+| oxmpeg single-threaded | 18.1s +/-1.2s | 16.7s | 0.59s |
+| oxmpeg Phase 7 (auto) | 12.8s +/-1.4s | 20.0s | 0.56s |
 | FFmpeg -threads 1 | 1.50s +/-0.09s | 1.74s | 0.04s |
 | FFmpeg -threads 0 | 0.80s +/-0.11s | 3.75s | 0.20s |
 
-Threading speedup: wedeo **1.42x**, FFmpeg **1.87x**.
-Single-threaded gap: wedeo is **12x slower** than FFmpeg (scalar Rust vs C+NEON).
+Threading speedup: oxmpeg **1.42x**, FFmpeg **1.87x**.
+Single-threaded gap: oxmpeg is **12x slower** than FFmpeg (scalar Rust vs C+NEON).
 
 ### Profile Breakdown (active CPU, BBB 1080p)
 

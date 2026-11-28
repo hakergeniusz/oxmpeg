@@ -6,7 +6,7 @@ Measured 2026-11-27 against FFmpeg at commit `f6d844c`.
 
 ### Root cause
 
-`codecs/wedeo-codec-vp9/src/decoder.rs:194-201` contains an explicit early
+`codecs/oxmpeg-codec-vp9/src/decoder.rs:194-201` contains an explicit early
 return:
 
 ```rust
@@ -56,18 +56,18 @@ vectors. The earlier 211 bit-exact / 7 CRC baseline was recorded before the
 Measured 2026-11-27 at `f6d844c`, no source change committed.
 
 Vector `vp90-2-03-size-210x202.webm`, frame 1 first luma difference at x=157,
-y=203: Wedeo 154, FFmpeg 155. The earlier hypothesis blamed the horizontal row
+y=203: Oxmpeg 154, FFmpeg 155. The earlier hypothesis blamed the horizontal row
 filter and its `p7` input. Per-bin ground truth disproves that:
-`loop_filter_edge` input at y=160, x=203 in Wedeo is
+`loop_filter_edge` input at y=160, x=203 in Oxmpeg is
 `p7=152, p3=154, p2=154, p1=155, p0=155, q0=155, q1=155` with
 `E=61, I=19, H=1`. A gdb breakpoint at `vp9dsp_template.c:1826` in FFmpeg gave
 matching `p` values but `q0=156, q1=156, q2=157, q3=157`. The filter kernels
 in `loopfilter.rs:557-666` match FFmpeg tap by tap for filter4/filter8/
-filter16, and the E/I/H LUT agrees. The 8-tap formula on Wedeo's inputs yields
+filter16, and the E/I/H LUT agrees. The 8-tap formula on Oxmpeg's inputs yields
 154; on FFmpeg's q0/q1 it yields 155. So the row filter is correct and the
 divergence enters through q0/q1 before filtering.
 
-Wedeo's frame-1 vertical filter mask at row 160 only runs a 16-tap edge at
+Oxmpeg's frame-1 vertical filter mask at row 160 only runs a 16-tap edge at
 x=192 covering columns 184..199, so it cannot write column 203. No FFmpeg
 vertical filter call at x=200 was demonstrated either. Next step: extract the
 pre-loop-filter sample at (x=203, y=160) in both decoders and follow inter
@@ -84,7 +84,7 @@ filter based on the old p7 hypothesis.
 
 ## Measured root cause
 
-`codecs/wedeo-codec-vp9/src/decoder.rs` returns early for every frame with
+`codecs/oxmpeg-codec-vp9/src/decoder.rs` returns early for every frame with
 `header.bit_depth != 8`. Removing that gate alone produces frames with
 8-bit-sized planes and wrong sample values: the entire reconstruction path
 (`FrameBuffer`, IDCT, intra prediction, motion compensation, loop filter) stores
@@ -125,8 +125,8 @@ views (`as_u8`/`as_u8_mut` plus `Deref`/`Index`) keep the 8-bit call sites,
 including the loop filter, source-compatible; no reconstruction math
 changed and the early return stays in place.
 
-Verification: `cargo test --workspace`, `cargo clippy -p wedeo-codec-vp9
---all-targets -- -D warnings`, `cargo fmt -p wedeo-codec-vp9`, and full
+Verification: `cargo test --workspace`, `cargo clippy -p oxmpeg-codec-vp9
+--all-targets -- -D warnings`, `cargo fmt -p oxmpeg-codec-vp9`, and full
 FATE VP9 framecrc parity with no regressions. At that time the sweep was
 214 bit-exact, 4 known differences and 8 high-depth zero-frame vectors (the
 agent's isolated worktree was based on the older 211/7 baseline before the
@@ -148,9 +148,9 @@ bit-exact on FATE high-depth vectors may the early return be removed.
 
 ## Verification for stage 1
 
-- `cargo check --workspace`, `cargo test -p wedeo-codec-vp9` and
-  `cargo clippy -p wedeo-codec-vp9 -p wedeo-core`.
-- `wedeo-framecrc` versus `ffmpeg -bitexact -i <8-bit VP9 vector> -f framecrc -`
+- `cargo check --workspace`, `cargo test -p oxmpeg-codec-vp9` and
+  `cargo clippy -p oxmpeg-codec-vp9 -p oxmpeg-core`.
+- `oxmpeg-framecrc` versus `ffmpeg -bitexact -i <8-bit VP9 vector> -f framecrc -`
   on a representative 8-bit vector.
 
 ---
@@ -161,21 +161,21 @@ bit-exact on FATE high-depth vectors may the early return be removed.
 
 Worktree: `/home/hakergeniusz/.local/share/opencode/worktree/695063/vp9-other8`
 Base commit: `5e47eb4` (clean tree, no patch committed).
-Binaries: `wedeo-framecrc` from `CARGO_TARGET_DIR=/var/cache/zstd5/wedeo-target-vp9-other8`
+Binaries: `oxmpeg-framecrc` from `CARGO_TARGET_DIR=/var/cache/zstd5/wedeo-target-vp9-other8`
 and FFmpeg debug build `/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g`.
 Corpus: `/var/cache/zstd5/wedeo-ref/fate-suite/vp9-test-vectors/`.
 
 ## Reproduction and symmetric comparison
 
-CRCs were compared on the CRC field only (wedeo uses tb 1/1000, FFmpeg 1001/30000).
+CRCs were compared on the CRC field only (oxmpeg uses tb 1/1000, FFmpeg 1001/30000).
 Raw YUV was decoded from both binaries with the **same** loop-filter setting;
-an earlier asymmetric comparison (wedeo `WEDEO_NO_DEBLOCK=1`, FFmpeg default)
+an earlier asymmetric comparison (oxmpeg `OXMPEG_NO_DEBLOCK=1`, FFmpeg default)
 was discarded.
 
 ### `vp90-2-15-segkey_adpq.webm` (852x480, 150 shown frames)
 
-- Wedeo CRCs match FFmpeg exactly for frames 0..91; first mismatch at frame 92.
-- Raw-YUV diff frame 92: 1318 Y pixels, first at (x=849,y=286), Wedeo 125 /
+- Oxmpeg CRCs match FFmpeg exactly for frames 0..91; first mismatch at frame 92.
+- Raw-YUV diff frame 92: 1318 Y pixels, first at (x=849,y=286), Oxmpeg 125 /
   FFmpeg 124, magnitude max 172. U/V also differ (max 13 / 5).
 - Affected columns form 8x8-MI-aligned groups (192..217, 271..288, 656..687,
   839..851); affected rows are 286..313, 335..393, 422..432, 470..479.
@@ -183,32 +183,32 @@ was discarded.
   frame 0 is keyframe with `seg_enabled=1, update_map=1, prob=255,255,128`.
   Hidden altref frames occur in the stream; `update_map=1` again at decoded
   header index 89, and displayed frame 92 is the first affected output.
-- Wedeo's segmentation state (`decoder.rs:498-506`, `block.rs:333-394`) mirrors
+- Oxmpeg's segmentation state (`decoder.rs:498-506`, `block.rs:333-394`) mirrors
   FFmpeg's retention rule (`vp9.c:1618-1670`) and temporal pred-prob path
   (`vp9block.c:98-141`). No single measured field mismatch was obtained before
   the time budget expired, so no patch was made.
 
 ### `vp90-2-03-size-210x198.webm` (210x198, 10 frames)
 
-- Wedeo CRCs match frames 0..5; first mismatch at frame 6 (frames 6..9 differ).
+- Oxmpeg CRCs match frames 0..5; first mismatch at frame 6 (frames 6..9 differ).
 - Symmetric raw-YUV diff frame 6: 1646 Y pixels, first at (x=209,y=126),
-  Wedeo 33 / FFmpeg 32; U 264 px (max 4), V 325 px (max 3).
+  Oxmpeg 33 / FFmpeg 32; U 264 px (max 4), V 325 px (max 3).
 - A flat +1/+2 luma band at y=127..132, x=196..207 and a large mismatch at the
   bottom-right corner (y=192..197, x>=178, max |diff|=106) were measured.
 - FFmpeg header GT at decoded header index 6 (`gdb ignore 1 6`, `vp9.c:805`):
   `w=210 h=198 kf=0 invis=0 errres=0 intraonly=0 resetctx=0 refreshrefmask=1`,
   `refidx=0,1,2 signbias=0,0,0 framectx=0 refreshctx=1 parallelmode=0`,
   `tile_cols_log2=0 tile_rows_log2=0 baseq=174 ydc=0 uvdc=0 uvac=0`,
-  `filtmode=4 use_last_frame_mvs=1`. Wedeo parses the same fields
+  `filtmode=4 use_last_frame_mvs=1`. Oxmpeg parses the same fields
   (`refresh=1 ref_idx=[0,1,2] base_q_idx=174 tile 0,0`).
-- **Ruled out:** `use_last_frame_mvs`. Wedeo's `decoder.rs` debug log prints
+- **Ruled out:** `use_last_frame_mvs`. Oxmpeg's `decoder.rs` debug log prints
   the header default (`false`) *before* the `compute_use_last_frame_mvs`
   override at line 245; a temporary trace at the override measured
   `use_last=true` for frames 1..7, matching FFmpeg.
-- FFmpeg block GT (`vp9block.c:1292`, bottom-right region) and Wedeo block
+- FFmpeg block GT (`vp9block.c:1292`, bottom-right region) and Oxmpeg block
   trace (temporary, released) both show frame 5 matching, e.g. MI (24,24)
   `bs=7 skip=0 mv=(-28,16)`. At frame 6 MI (24,24) FFmpeg decodes
-  `bs=11 (4x8 px), skip=1, inter, mv=(84,0)`, while Wedeo decodes a
+  `bs=11 (4x8 px), skip=1, inter, mv=(84,0)`, while Oxmpeg decodes a
   `32x16 intra, skip=false` block. The partition/mode symbols have already
   diverged by that point; no single upstream symbol was isolated before the
   time budget expired.
@@ -229,8 +229,8 @@ odd-width MI grid (`s->cols = (210+7)>>3 = 27`, `s->sb_cols = 4`).
 ## RESOLVED: clipped NNZ edge context (commit d7ac5ba, 2026-11-27)
 
 All three previously failing 8-bit vectors (`210x198`, `210x202`,
-`segkey_adpq`) are now bit-exact. Root cause: Wedeo's `merge_ctx()` in
-`codecs/wedeo-codec-vp9/src/block.rs` kept only the first NNZ entry when a
+`segkey_adpq`) are now bit-exact. Root cause: Oxmpeg's `merge_ctx()` in
+`codecs/oxmpeg-codec-vp9/src/block.rs` kept only the first NNZ entry when a
 `step`-wide merge was clipped at the frame edge, whereas FFmpeg's MERGE reads
 a full step-wide word from the backing NNZ array. With a clipped local copy,
 OR-ing all remaining entries reproduces FFmpeg's value.
@@ -256,7 +256,7 @@ Base: `d86b9d2` (clean; all experiments were reverted, no commit).
 Corpus: `/var/cache/zstd5/wedeo-ref/fate-suite/vp9-test-vectors/` (226 files).
 FFmpeg: `/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g`, run with
 `-threads 1 -loglevel error -bitexact -i FILE -f framecrc -`.
-Wedeo: release `wedeo-framecrc` built in
+Oxmpeg: release `oxmpeg-framecrc` built in
 `CARGO_TARGET_DIR=/var/cache/zstd5/wedeo-target-vp9-rem`.
 
 ## Enumerated set (baseline binary at `d86b9d2`)
@@ -265,7 +265,7 @@ Wedeo: release `wedeo-framecrc` built in
 
 - `vp90-2-05-resize.ivf`: first CRC difference at frame 3.
 - `vp91-2-04-yuv422.webm`: first CRC difference at frame 1.
-- `vp91-2-04-yuv440.webm`: Wedeo 9 frames vs FFmpeg 10, first difference at frame 0.
+- `vp91-2-04-yuv440.webm`: Oxmpeg 9 frames vs FFmpeg 10, first difference at frame 0.
 - `vp91-2-04-yuv444.webm`: first CRC difference at frame 1.
 
 ## Experiment A: sticky colour config (measured, insufficient)
@@ -276,7 +276,7 @@ pixfmt=5 bd=8` for every subsequent header. FFmpeg only reads colour config
 for keyframes / intra-only frames (`vp9.c:580-610`); `s->ss_h`, `s->ss_v`,
 `s->bpp_index`, `s->pix_fmt` persist across ordinary inter frames.
 
-Wedeo `header.rs:640-644` defaults inter headers to 8-bit 4:2:0. Baseline
+Oxmpeg `header.rs:640-644` defaults inter headers to 8-bit 4:2:0. Baseline
 `vp91-2-04-yuv444.webm` output sizes: frame 0 304128 bytes (correct 4:4:4),
 frames 1+ 152064 bytes (4:2:0), while FFmpeg emits 304128 for every frame.
 
@@ -287,13 +287,13 @@ count. Result: output sizes became correct for 4:2:2 and 4:4:4, no regression
 in the 226-vector sweep (`214 exact, 4 diff, 8 zero`), but **no CRC became
 exact**. Hypothesis "wrong output format is the only cause" is disproved.
 
-Raw YUV after experiment A (`--raw-yuv` in wedeo-framecrc, FFmpeg
+Raw YUV after experiment A (`--raw-yuv` in oxmpeg-framecrc, FFmpeg
 `-f rawvideo -pix_fmt yuv444p`), frame 1, 352x288:
 
 - Y plane: 0 differing pixels (bit-exact).
-- U plane: 81156 differing pixels, first at (x=32,y=0), Wedeo 0 / FFmpeg 135.
-- V plane: 81007 differing pixels, first at (x=32,y=0), Wedeo 0 / FFmpeg 124.
-- The first 32 columns of both chroma planes match; from x=32 onward Wedeo
+- U plane: 81156 differing pixels, first at (x=32,y=0), Oxmpeg 0 / FFmpeg 135.
+- V plane: 81007 differing pixels, first at (x=32,y=0), Oxmpeg 0 / FFmpeg 124.
+- The first 32 columns of both chroma planes match; from x=32 onward Oxmpeg
   is largely zero, so chroma reconstruction/writeback coverage is suspect.
 
 ## Experiment B: chroma MV scaling (measured, disproved)
@@ -311,7 +311,7 @@ n=10 row=4 col=4 bs=8 mv=(16,-90)
 FFmpeg C passes the luma MV directly to chroma MC when `ss_h == 0`
 (`vp9_mc_template.c:81`, `:122`, `:157`); there is no rescale.
 
-Temporary Wedeo `trace!(target: "vp9_mc", ...)` in `mc.rs::mc_chroma` for
+Temporary Oxmpeg `trace!(target: "vp9_mc", ...)` in `mc.rs::mc_chroma` for
 row=0, col=32 measured:
 
 ```text
@@ -319,16 +319,16 @@ mv=(22,-90) ss_h=false ss_v=false mx=44 my=-180
 mv=(6,-19)  ss_h=false ss_v=false mx=12 my=-38
 ```
 
-i.e. Wedeo doubled the MV via `1 << !ss_h`. Removing that scaling and
+i.e. Oxmpeg doubled the MV via `1 << !ss_h`. Removing that scaling and
 rebuilding produced **no CRC improvement**: frame 1 still first differs at
-U(32,0), Wedeo 0 / FFmpeg 135, with 83778 U and 83506 V differing pixels.
+U(32,0), Oxmpeg 0 / FFmpeg 135, with 83778 U and 83506 V differing pixels.
 Hypothesis B is disproved; the change was reverted.
 
 ## State at handoff
 
 - No source changes remain; `git status --short` is empty; HEAD `d86b9d2`.
 - No commit was made and nothing was pushed.
-- `/var/cache/zstd5/wedeo-target-vp9-rem/release/wedeo-framecrc` still holds
+- `/var/cache/zstd5/wedeo-target-vp9-rem/release/oxmpeg-framecrc` still holds
   the experiment-B binary; rebuild from the clean worktree before reuse.
 - Scripts/logs: `/tmp/ai-agent/vp9_rem_sweep.py`, `vp9-rem-verify.log`,
   `vp9_rem_ff_hdr.out`, `vp9_rem_ff_chroma2.out`, `vp9_rem_w_mc_trace.log`,
@@ -349,7 +349,7 @@ evidence.
 
 GDB at `vp9.c:805`/`:884`: the 5th decode header is 282x173 with a 352x288
 reference, `mvscale=(20450,27275)`, `mvstep=(19,26)`. FFmpeg `vp9recon.c:444`
-confirms the scaled MC path. Wedeo's `mc.rs` only implements non-scaled
+confirms the scaled MC path. Oxmpeg's `mc.rs` only implements non-scaled
 prediction.
 
 A full scaled path was implemented (mvscale/mvstep parsing, mc_luma_scaled,
@@ -368,7 +368,7 @@ retry scaled MC expecting framecrc parity on this vector.
 ## RESOLVED: 8-bit 4:4:0 pixel format (commit 0bc9420, 2026-11-27)
 
 FFmpeg gdb at `vp9.c:520` measured `bits=0 ss_h=0 ss_v=1 pix_fmt=31`, i.e.
-8-bit 4:4:0 maps to `AV_PIX_FMT_YUV440P`. Wedeo had no such PixelFormat, so
+8-bit 4:4:0 maps to `AV_PIX_FMT_YUV440P`. Oxmpeg had no such PixelFormat, so
 `output_pixel_format(8,false,true)` returned None, the keyframe was dropped,
 and sticky config then parsed inter frames as 4:2:0 (9 frames of 21600 bytes
 instead of FFmpeg's 10 frames of 28800 bytes).
@@ -382,7 +382,7 @@ separate root cause (suspected sub-8x8 chroma MV under mixed subsampling).
 Follow-up: the inter-frame chroma differences were in sub-8x8 chroma MC for
 4:4:0 (`ss_h=0, ss_v=1`). FFmpeg's `vp9_mc_template.c` covers the whole 8x8
 luma region with one 8x4 chroma block, averaging the two vertical sub-block
-MVs for 8x4/4x4 and using separate left/right MVs for 4x8/4x4. Wedeo used a
+MVs for 8x4/4x4 and using separate left/right MVs for 4x8/4x4. Oxmpeg used a
 single 4x4 chroma prediction with the first sub-block MV, so the right half
 of `bs=11` block (row 0, col 4) used `(27,2)` instead of `(9,0)` (FFmpeg gdb
 at `vp9_mc_template.c:157`, `ss_h=0 ss_v=1`). Added `sub8x8_chroma_mc_440`
@@ -408,17 +408,17 @@ bit-depth-scaled thresholds, then gate removal) is still open.
 
 ## vp91-2-04-yuv422.webm: divergence in chroma loop filter (2026-11-27)
 
-Frame 0 bit-exact; frame 1 first differences U(0,16) Wedeo 105 vs FFmpeg 101,
+Frame 0 bit-exact; frame 1 first differences U(0,16) Oxmpeg 105 vs FFmpeg 101,
 V(0,17) 123 vs 124; luma fully exact. Paired extraction on luma 8x8 block
 (32,0) / chroma (16,0): FFmpeg gdb `inter_pred_8bpp` and
 `mc_chroma_unscaled` measured `bs=BS_8x8`, mv=(90,-1),
 filter=FILTER_8TAP_SHARP, mx=90 my=-2 x=21 y=-1, mx_frac=10 my_frac=14,
-src_stride_u=80, dst_u[0]=76, dst_v[0]=125. Wedeo tracing produced identical
+src_stride_u=80, dst_u[0]=76, dst_v[0]=125. Oxmpeg tracing produced identical
 inputs and predictions; forcing Scalar backend changed nothing, excluding SIMD.
 Coefficients also matched exactly: `{62,0,...,-73,0,73,0,73,0,73,-73}`,
 eob=16, uvtx=TX_4X4.
 
-After reconstruction Wedeo's 4x4 U block starts `[80,84,97,92]`; disabling
+After reconstruction Oxmpeg's 4x4 U block starts `[80,84,97,92]`; disabling
 `loop_filter_frame` left final pixels `[105,83,79,104]` unchanged. FFmpeg's
 final U row0[16..19] is `[101,79,75,100]` and `-skip_loop_filter all` does not
 change it (that FFmpeg tree has no skip_loop_filter check for VP9). Conclusion:
@@ -441,11 +441,11 @@ Earlier measurements used the wrong FFmpeg reference CRC. Ground truth:
   reference the resized frames. Both scaled MC AND output bicubic scaling are
   required; neither alone suffices.
 - `tests/fate/src/framecrc.rs` packs planes by `video.width/height` with no
-  display-size concept. `wedeo-cli` has no auto-scale. Scale target is the
+  display-size concept. `oxmpeg-cli` has no auto-scale. Scale target is the
   first decoded frame size 352x288, not the IVF header's 320x240.
 
 Full design (182 lines) in `/tmp/ai-agent/VP9_RESIZE_SCALE.md`: add a
-`wedeo-filter-scale` crate porting swscale bicubic with fixed-point rounding
+`oxmpeg-filter-scale` crate porting swscale bicubic with fixed-point rounding
 and odd chroma-height edge handling, wire it into framecrc and CLI, restore
 scaled MC, and debug against `-noautoscale` raw CRCs. No patch; too large for
 one 20-minute round.
@@ -464,7 +464,7 @@ Paired values at frame 1 SB0, chroma U row0[16..19]:
   change these pixels, so it is not the cause.
 - FFmpeg gdb at `vp9recon.c:646 itxfm_add`: same coefficients and eob=3,
   pre-ITXFM prediction `[109,84,76,98]`, post-ITXFM `[101,79,75,100]`.
-- Wedeo `INTER_POST` trace: bs=16x8, pred_u0=113, coefficients
+- Oxmpeg `INTER_POST` trace: bs=16x8, pred_u0=113, coefficients
   `[-105,0,0,0,-128,...]`, eob=3, reconstructed `[105,83,79,104]`; disabling
   `loop_filter_frame` changed nothing.
 - The residual side matches; prediction differs: 109 vs 113.
@@ -474,7 +474,7 @@ Paired values at frame 1 SB0, chroma U row0[16..19]:
 - Frame 0 U/V match byte-for-byte for row0..9 col8..35, so reference-frame
   LPF writes cannot explain it.
 
-Next step: pair Wedeo's second predictor MV/filter and compound averaging
+Next step: pair Oxmpeg's second predictor MV/filter and compound averaging
 rounding at that 16x8 block. No patch.
 
 ---
@@ -484,7 +484,7 @@ rounding at that 16x8 block. No patch.
 FFmpeg gdb at `vp9_mc_template.c:157`: the first divergent block is bs=11
 (Bs4x8), row=0 col=4, mv[0]=(27,2), mv[1]=(9,0). FFmpeg predicts the left and
 right 4x4 chroma halves with their own MVs; the 8x8 luma block covers 8x4
-chroma in 4:4:0 (ss_h=0, ss_v=1). Wedeo predicted once with the first MV.
+chroma in 4:4:0 (ss_h=0, ss_v=1). Oxmpeg predicted once with the first MV.
 
 Added `sub8x8_chroma_mc_440` with vertical-MV averaging and per-half prediction,
 and corrected the compound average region to 8x4. Verified `yuv440` all 10
@@ -521,12 +521,12 @@ HEAD `f827688`, tree clean at the end of this review.
 
 ### 1.1 Unit tests
 
-`cargo test -p wedeo-codec-vp9` (flock-serialised, low priority, dedicated
+`cargo test -p oxmpeg-codec-vp9` (flock-serialised, low priority, dedicated
 `CARGO_TARGET_DIR=/var/cache/zstd5/wedeo-target-hdverify`) passes:
 
     test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
-Only pre-existing workspace manifest warnings (`minifb`, `wedeo-limits`,
+Only pre-existing workspace manifest warnings (`minifb`, `oxmpeg-limits`,
 `workspace.package.description/readme`) appear; no VP9 warning or failure.
 
 The 10/12-bit tests are genuine reference comparisons, not self-consistency
@@ -557,7 +557,7 @@ checks:
 
 A fresh 226-vector sweep was run with
 `/tmp/ai-agent/vp9_hdverify_sweep.py` using
-`/var/cache/zstd5/wedeo-target-jvthash/release/wedeo-framecrc`. That binary
+`/var/cache/zstd5/wedeo-target-jvthash/release/oxmpeg-framecrc`. That binary
 was built from worktree `h264-jvt-hash`, verified to be at exactly `f827688`,
 the same commit as this worktree. Reference was system
 `ffmpeg -v error -threads 1 -bitexact -i FILE -f framecrc -`.
@@ -814,9 +814,9 @@ residual `itxfm_add` calls at `999-1009`, `1046-1056`, `1078-1088`.
 Only after 4.2-4.6 are unit-tested and the sweep shows high-depth vectors
 producing frames, delete `decoder.rs:225-232`. Then rerun:
 
-    cargo test -p wedeo-codec-vp9
-    cargo clippy -p wedeo-codec-vp9 --all-targets -- -D warnings
-    python3 /tmp/ai-agent/vp9_hdverify_sweep.py <newly built wedeo-framecrc>
+    cargo test -p oxmpeg-codec-vp9
+    cargo clippy -p oxmpeg-codec-vp9 --all-targets -- -D warnings
+    python3 /tmp/ai-agent/vp9_hdverify_sweep.py <newly built oxmpeg-framecrc>
 
 Acceptance: sweep stays at 220/226 for 8-bit with the same two known diffs,
 and high-depth vectors become EXACT or produce a small, measurable first
@@ -829,7 +829,7 @@ strides already handle.
 * `VP9_GAPS.md:503-504` gate-removal experiment still had 3 error cases after
   the byte truncation was visible; after typed plumbing these need rechecking.
 * FFmpeg `vp9recon.c:105-117` uses pre-loopfilter `s->intra_pred_data[]` at
-  superblock row boundaries. Wedeo's `prepare_intra_edges` always reads
+  superblock row boundaries. Oxmpeg's `prepare_intra_edges` always reads
   `plane_buf[(py-1)*stride + px]`. This is an existing 8-bit divergence
   candidate that may also limit high-depth parity; it is outside this wiring.
 * `intra_pred::Sample::from_i32` does not clip. The scaled pad constants are
@@ -856,11 +856,11 @@ mv0=(11,-1), mv1=(-81,3), filter=1, ref0=0, ref1=2. ref0 U row0
 `[109,84,76,98,86,79,85,95]`; derived second predictor
 `[100,82,76,103,92,79,83,97]`.
 
-Wedeo trace at the same block: identical mv0/mv1/filter/ref indices and
+Oxmpeg trace at the same block: identical mv0/mv1/filter/ref indices and
 identical ref0 U row0, but ref1 U row0 `[108,91,85,111,101,80,84,99]`,
 averaged U row0 `[113,88,80,102,90,79,85,96]`. The difference is in the
 second predictor's edge-emulation source pixels: FFmpeg emu row0 cols 0..14
-`[108,97,94,105,102,76,67,100,95,80,84,97,92,96,116]` vs Wedeo
+`[108,97,94,105,102,76,67,100,95,80,84,97,92,96,116]` vs Oxmpeg
 `[116,105,102,113,110,84,75,108,103,80,84,97,92,96,116]`. Only the first
 nine columns (chroma source x=7..15) differ; the rest match exactly.
 
@@ -888,7 +888,7 @@ ZERO-FRAME, 0 ERROR. After the later coefficient fix (`3a3b67b`) the
 sweep was 220/226; after the cat6 fix it is 222/226. Four CRC differences
 (one resize, one 8-bit 4:2:2, two high-depth 4:2:2), 0 zero-frame, 0 error
 remain. 8-bit match names unchanged. Note: the earlier stale sweep script pointed at
-`wedeo-target-verifydocs` and misleadingly reported 214/226 with 8 ZERO.
+`oxmpeg-target-verifydocs` and misleadingly reported 214/226 with 8 ZERO.
 
 ## Resize scaling: new swscale graph backend (2026-11-28, no patch)
 
@@ -916,14 +916,14 @@ Full design: `/tmp/ai-agent/VP9_SCALE_IMPL_DESIGN.md` (ephemeral). Estimate:
 
 ## RESOLVED: high-depth coefficient precision (commit 3a3b67b, 2026-11-28)
 
-12-bit 4:2:0 frames had 3473 pixels with delta exactly +2048. FFmpeg `vp9block.c:906-918` writes 32-bit coefficients with `AV_WN32A` on high-depth paths; Wedeo cast every coefficient through `as i16 as i32`, truncating 12-bit values. `block.rs` now keeps high-depth coefficients at 32-bit precision. Verified with a freshly built binary: 12-bit 4:2:0 and 12-bit 4:4:4 are byte-exact; VP9 sweep 218/226 -> 220/226 with 0 ZERO-FRAME, 0 ERROR and no new failures (the six remaining diffs are a strict subset of the prior eight).
+12-bit 4:2:0 frames had 3473 pixels with delta exactly +2048. FFmpeg `vp9block.c:906-918` writes 32-bit coefficients with `AV_WN32A` on high-depth paths; Oxmpeg cast every coefficient through `as i16 as i32`, truncating 12-bit values. `block.rs` now keeps high-depth coefficients at 32-bit precision. Verified with a freshly built binary: 12-bit 4:2:0 and 12-bit 4:4:4 are byte-exact; VP9 sweep 218/226 -> 220/226 with 0 ZERO-FRAME, 0 ERROR and no new failures (the six remaining diffs are a strict subset of the prior eight).
 
 ## yuv422 divergence is in the invisible ALTREF reference frame (2026-11-28, no patch)
 
-Paired gdb (ffmpeg_g vp9recon.c:377) and Wedeo source-level trace at frame 1,
+Paired gdb (ffmpeg_g vp9recon.c:377) and Oxmpeg source-level trace at frame 1,
 SB0, bs=7 comp=1 col=4 row=0, second predictor mx=15 my=6 x=10 y=0, ref1=slot 2:
 - FFmpeg ref1 U row0 cols0..21 `[128,130,102,82,103,108,91,108,97,94,105,102,76,67,100,95,80,84,97,92,96,116]`
-- Wedeo ref1 row0 `[128,131,106,84,111,116,99,116,105,102,113,110,84,75,108,103,80,84,97,92,96,116]`
+- Oxmpeg ref1 row0 `[128,131,106,84,111,116,99,116,105,102,113,110,84,75,108,103,80,84,97,92,96,116]`
 
 ref0 matched exactly, and MV/filter/ref indices/averaging were aligned; the
 emulated window 7..21 is inside the 80-wide chroma plane, so out-of-bounds
@@ -967,7 +967,7 @@ The high-depth 4:4:0 block-boundary divergence was a bool-decoder desync, not
 a reconstruction or chroma-packing bug. FFmpeg's
 `decode_coeffs_b_generic` (vp9block.c:879-886) reads two extra probability-255
 bits for 10-bit coefficients and four for 12-bit coefficients in the cat6
-magnitude range. Wedeo used the 8-bit branch for every bit depth, so the first
+magnitude range. Oxmpeg used the 8-bit branch for every bit depth, so the first
 cat6 coefficient consumed the wrong number of bits and every following symbol
 in the tile was corrupted. gdb on ffmpeg_g at vp9block.c:879 with
 `vp93-2-20-10bit-yuv440.webm` hit the branch 8 times with `bpp=10`.
@@ -988,10 +988,10 @@ different averaged MVs: bs=8x4 uses `mv[0]` on top and
 `ROUNDED_DIV_MVx2(mv[0], mv[2])` on bottom; bs=4x4 uses
 `avg(mv[0],mv[1])` on top and `avg(mv[1],mv[2])` on bottom. The bottom choices
 are two libvpx quirks with FFmpeg comments (webm issue 993) and must be
-reproduced for bit-exactness. Wedeo used a single `mv[0]` for all 8 rows,
+reproduced for bit-exactness. Oxmpeg used a single `mv[0]` for all 8 rows,
 corrupting invisible ALTREF frames whose chroma is later referenced.
 
-`codecs/wedeo-codec-vp9/src/mc.rs` now has 4:2:2 branches in
+`codecs/oxmpeg-codec-vp9/src/mc.rs` now has 4:2:2 branches in
 `sub8x8_chroma_mc` and `sub8x8_chroma_mc_buf`, and the compound-prediction
 sub-8x8 chroma temp buffer height is `(4,8)` for 4:2:2 instead of `(4,4)`.
 Verified on main with a fresh release binary: `vp91-2-04-yuv422.webm` is
@@ -1007,7 +1007,7 @@ Verified on main with a fresh release binary: `vp91-2-04-yuv422.webm` is
    and bilinear filters, and edge emulation (`scaled_mc.rs`, plus decoder,
    header and recon wiring).
 2. Output scaling matching FFmpeg's default `SWS_BICUBIC` autoscale: a new
-   `wedeo-filter-scale` crate used by framecrc and the CLI, resampling frames
+   `oxmpeg-filter-scale` crate used by framecrc and the CLI, resampling frames
    whose coded size differs from the first decoded frame (282x173 -> 352x288),
    with fixed-point rounding and odd chroma-height edge handling.
 

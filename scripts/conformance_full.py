@@ -18,7 +18,7 @@ Usage:
     python3 scripts/conformance_full.py --save-snapshot
 
 Requires:
-    - wedeo-framecrc binary (cargo build)
+    - oxmpeg-framecrc binary (cargo build)
     - ffmpeg binary in PATH
     - fate-suite/h264-conformance/ directory
 """
@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wedeo_utils import atomic_write_text, find_wedeo_binary
+from oxmpeg_utils import atomic_write_text, find_oxmpeg_binary
 from framecrc_compare import compare_one
 
 
@@ -65,7 +65,7 @@ PROGRESSIVE_CAVLC_FILES = [
     "CI1_FT_B.264", "CI_MW_D.264",
     # Long sequence (1)
     "LS_SVA_D.264",
-    # FMO excluded: FM1_BT_B.h264 produces 50 garbage frames from wedeo but 0
+    # FMO excluded: FM1_BT_B.h264 produces 50 garbage frames from oxmpeg but 0
     # from FFmpeg (FMO unimplemented in both). FM1_FT_E.264 also excluded.
 ]
 
@@ -91,7 +91,7 @@ PROGRESSIVE_CABAC_FILES = [
     "CAPM3_Sony_D.jsv",
 ]
 
-_SNAPSHOT_DIR = Path(os.environ.get("WEDEO_SNAPSHOT_DIR", Path(__file__).resolve().parent))
+_SNAPSHOT_DIR = Path(os.environ.get("OXMPEG_SNAPSHOT_DIR", Path(__file__).resolve().parent))
 SNAPSHOT_PATH = _SNAPSHOT_DIR / ".conformance_snapshot.json"
 CABAC_SNAPSHOT_PATH = _SNAPSHOT_DIR / ".conformance_cabac_snapshot.json"
 
@@ -125,7 +125,7 @@ def run_full(
     cabac: bool = False,
 ) -> tuple[list[str], list[tuple[str, int, int]]]:
     """Run conformance on all files. Returns (passing, diffs)."""
-    wedeo_bin = find_wedeo_binary()
+    oxmpeg_bin = find_oxmpeg_binary()
     known_passing = load_snapshot(cabac=cabac) if quick else set()
 
     passing = []
@@ -141,7 +141,7 @@ def run_full(
 
         try:
             total, matching, diff_frames, _ = compare_one(
-                fpath, wedeo_bin, no_deblock=no_deblock,
+                fpath, oxmpeg_bin, no_deblock=no_deblock,
             )
         except Exception as e:
             diffs.append((fname, -1, -1))
@@ -163,7 +163,7 @@ def run_full(
         # Triage mode: also test without deblock for DIFF files
         if triage and diff_frames and not no_deblock:
             total_nd, matching_nd, diff_nd, _ = compare_one(
-                fpath, wedeo_bin, no_deblock=True,
+                fpath, oxmpeg_bin, no_deblock=True,
             )
             if not diff_nd:
                 print(f"    (no-deblock: BITEXACT)")

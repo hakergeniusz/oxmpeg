@@ -1,0 +1,21 @@
+[package]
+name = "oxmpeg-prores-oxideav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "ProRes decoder and encoder adapters for oxmpeg backed by pure-Rust oxideav-prores (MIT)"
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+oxideav-prores = { workspace = true }
+oxideav-core = { workspace = true }
+
+[lints]
+workspace = true

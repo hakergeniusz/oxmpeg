@@ -6,16 +6,16 @@
 //! 3. End-to-end decode of a synthetic keyframe IVF file
 
 // Ensure codec and format registrations are linked.
-use wedeo_codec_vp9 as _;
-use wedeo_format_ivf as _;
-use wedeo_format_webm as _;
+use oxmpeg_codec_vp9 as _;
+use oxmpeg_format_ivf as _;
+use oxmpeg_format_webm as _;
 
-use wedeo_codec::registry;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::frame::FrameData;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_format::context::InputContext;
+use oxmpeg_codec::registry;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::FrameData;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_format::context::InputContext;
 
 #[test]
 fn vp9_keyframe_decode_64x64() {
@@ -63,7 +63,7 @@ fn vp9_keyframe_decode_64x64() {
         assert_eq!(v.width, 64, "Expected width 64");
         assert_eq!(v.height, 64, "Expected height 64");
         // This IVF file is VP9 Profile 1 with 4:4:4 chroma. FFmpeg reports
-        // `gbrp` for it, but wedeo has no GBRP variant and the decoder stores
+        // `gbrp` for it, but oxmpeg has no GBRP variant and the decoder stores
         // three equal-size planar samples, so `Yuv444p` labels the layout
         // correctly without changing the sample data.
         assert_eq!(v.format, PixelFormat::Yuv444p, "Expected YUV 4:4:4");

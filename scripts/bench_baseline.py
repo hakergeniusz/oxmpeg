@@ -31,7 +31,7 @@ DEFAULT_NAME = "default"
 
 def run_bench(filter_arg: str | None = None) -> str:
     """Run cargo bench and return the divan output (after 'Timer precision' line)."""
-    cmd = ["cargo", "bench", "-p", "wedeo-codec-h264"]
+    cmd = ["cargo", "bench", "-p", "oxmpeg-codec-h264"]
     if filter_arg:
         cmd += ["--", filter_arg]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)

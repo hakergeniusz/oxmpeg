@@ -1,13 +1,13 @@
-# wedeo
+# oxmpeg
 
 <img src="logo.webp" alt="oxmpeg crab mascot" width="420">
 
-wedeo is a pure-Rust rewrite of FFmpeg. It decodes and muxes real media, verifies its output bit-for-bit against FFmpeg's FATE suite, and runs in a video player built with wgpu. This fork is a development experiment in AI-assisted code translation and parallel agent orchestration.
+oxmpeg is a pure-Rust rewrite of FFmpeg. It decodes and muxes real media, verifies its output bit-for-bit against FFmpeg's FATE suite, and runs in a video player built with wgpu. This fork is a development experiment in AI-assisted code translation and parallel agent orchestration.
 
 This codebase is derived from two upstream projects:
 
 - [FFmpeg](https://github.com/FFmpeg/FFmpeg): its C source is read first and translated module by module into safe Rust. No bindgen, no c2rust, no FFI.
-- [the original wedeo project](https://github.com/sharifhsn/wedeo): the workspace layout, core traits, registry pattern, and verification harness came from there. This fork lives at [hakergeniusz/wedeo](https://github.com/hakergeniusz/wedeo).
+- [the original wedeo project](https://github.com/sharifhsn/wedeo): the workspace layout, core traits, registry pattern, and verification harness came from there. This fork lives at [hakergeniusz/oxmpeg](https://github.com/hakergeniusz/oxmpeg).
 
 Essentially all code in this fork was written by **OpenCode (Hy4 flash Free)**, directed by a human.
 
@@ -21,22 +21,22 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 - **Bitstream filters:** H.264 and HEVC MP4-to-Annex B, and AAC ADTS-to-ASC, with registry-driven initialization.
 - **Filters:** a DAG-based filter graph with FFmpeg 8 style format negotiation, options, and EOF flush, plus crop, copy, format, fps, flip, pad, and transpose filters.
 - **Adapters:** AV1 decoding through pure-Rust `rav1d`; audio through `symphonia`; AV1 encoding through `rav1e`.
-- **Player:** `wedeo-play` renders video with wgpu and uses ffplay-style A/V sync.
+- **Player:** `oxmpeg-play` renders video with wgpu and uses ffplay-style A/V sync.
 
 ## Performance
 
 "Blazingly fast" is aspirational here. On the historical Phase 7 benchmark
-(Big Buck Bunny 1080p, 10 s, 10 runs, measured 2026-04-05), Wedeo is about
+(Big Buck Bunny 1080p, 10 s, 10 runs, measured 2026-04-05), Oxmpeg is about
 **12x slower single-threaded** and **16x slower with threading** than FFmpeg:
 
 | Config | Wall | User | System |
 |---|---|---|---|
-| wedeo single-threaded | 18.1s +/-1.2s | 16.7s | 0.59s |
-| wedeo Phase 7 (auto) | 12.8s +/-1.4s | 20.0s | 0.56s |
+| oxmpeg single-threaded | 18.1s +/-1.2s | 16.7s | 0.59s |
+| oxmpeg Phase 7 (auto) | 12.8s +/-1.4s | 20.0s | 0.56s |
 | FFmpeg -threads 1 | 1.50s +/-0.09s | 1.74s | 0.04s |
 | FFmpeg -threads 0 | 0.80s +/-0.11s | 3.75s | 0.20s |
 
-Threading speedup: wedeo **1.42x**, FFmpeg **1.87x**. For playback, that is
+Threading speedup: oxmpeg **1.42x**, FFmpeg **1.87x**. For playback, that is
 still enough for 24fps 1080p with zero drops and A/V sync within +/-40 ms.
 Profiling puts motion compensation at ~26.6% and deblocking at ~18.2% of active
 CPU; the SSE2 lowpass and deblock-hoist experiments produced no reproducible
@@ -48,11 +48,11 @@ benchmark. See [PERF_PROFILE.md](PERF_PROFILE.md).
 Requires Rust 1.95+ (the repo pins stable with rustfmt and clippy). `nasm` is needed for the `rav1d` assembly. System `ffmpeg` is needed only for conformance checks.
 
 ```bash
-git clone https://github.com/hakergeniusz/wedeo.git
-cd wedeo
+git clone https://github.com/hakergeniusz/oxmpeg.git
+cd oxmpeg
 cargo build --workspace
-cargo run --bin wedeo-cli -- -codecs
-cargo run --bin wedeo-framecrc -p wedeo-fate -- tests/fate/data/vp9_keyframe_64x64.ivf
+cargo run --bin oxmpeg-cli -- -codecs
+cargo run --bin oxmpeg-framecrc -p oxmpeg-fate -- tests/fate/data/vp9_keyframe_64x64.ivf
 ```
 
 `-codecs` prints the FFmpeg-style codec registry. The framecrc command prints FFmpeg-compatible per-frame checksums; for the bundled 64x64 VP9 keyframe the first data line is:
@@ -64,9 +64,9 @@ cargo run --bin wedeo-framecrc -p wedeo-fate -- tests/fate/data/vp9_keyframe_64x
 Other useful commands:
 
 ```bash
-cargo run --bin wedeo-cli -- -i input.mp4          # probe, like ffprobe
-cargo run --bin wedeo-cli -- -i input.mp4 out.wav  # transcode audio
-cargo run --bin wedeo-play -- video.mp4            # play a file
+cargo run --bin oxmpeg-cli -- -i input.mp4          # probe, like ffprobe
+cargo run --bin oxmpeg-cli -- -i input.mp4 out.wav  # transcode audio
+cargo run --bin oxmpeg-play -- video.mp4            # play a file
 ```
 
 ## Verification
@@ -98,7 +98,7 @@ codecs/          native codecs and bitstream filters (h264, vp9, vp8, flac, hevc
 formats/         demuxers and muxers (mp4, wav, ivf, matroska, mpegts, ogg, flv, avi, hevc, ...)
 adapters/        pure-Rust external crates (rav1d, rav1e, symphonia)
 filters/         filter graph and individual filters
-bins/            wedeo-cli and wedeo-play
+bins/            oxmpeg-cli and oxmpeg-play
 tests/fate/      framecrc and FATE/JVT cross-validation harness
 scripts/         conformance runners, agent orchestration, crate factory
 ```
@@ -122,11 +122,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Run the verification commands above befo
 
 ## License
 
-The project is licensed under `LGPL-2.1-or-later`; see [COPYING.LGPLv2.1](COPYING.LGPLv2.1). Code derived from OxiMedia in `crates/wedeo-limits` is Apache-2.0, with attribution in [CREDITS.md](CREDITS.md) and the license text at `crates/wedeo-limits/LICENSE-APACHE`. Distributions including that code exercise the "or later" option, so the combined work is LGPL-3.0-or-later while the third-party file keeps its Apache notice.
+The project is licensed under `LGPL-2.1-or-later`; see [COPYING.LGPLv2.1](COPYING.LGPLv2.1). Code derived from OxiMedia in `crates/oxmpeg-limits` is Apache-2.0, with attribution in [CREDITS.md](CREDITS.md) and the license text at `crates/oxmpeg-limits/LICENSE-APACHE`. Distributions including that code exercise the "or later" option, so the combined work is LGPL-3.0-or-later while the third-party file keeps its Apache notice.
 
 ## Credits
 
 - FFmpeg contributors: the original C implementations and FATE reference behavior.
-- Original wedeo contributors: the workspace design and initial Rust translation.
-- OxiMedia / COOLJAPAN OU (Team Kitasan): allocation guard helpers in `crates/wedeo-limits`.
+- Original oxmpeg contributors: the workspace design and initial Rust translation.
+- OxiMedia / COOLJAPAN OU (Team Kitasan): allocation guard helpers in `crates/oxmpeg-limits`.
 - All development in this fork: OpenCode (Hy4 flash Free).

@@ -1,4 +1,4 @@
-//! FATE registration and conformance tests for `wedeo-bsf-aac-adtstoasc`.
+//! FATE registration and conformance tests for `oxmpeg-bsf-aac-adtstoasc`.
 //!
 //! The expected AudioSpecificConfig bytes below are ground truth from
 //! FFmpeg's own bitstream filter, e.g.:
@@ -11,16 +11,16 @@
 //! ```
 
 // Ensure the inventory registration is linked into this test binary.
-use wedeo_bsf_aac_adtstoasc as _;
-use wedeo_bsf_aac_adtstoasc::AacAdtstoAsc;
+use oxmpeg_bsf_aac_adtstoasc as _;
+use oxmpeg_bsf_aac_adtstoasc::AacAdtstoAsc;
 
-use wedeo_codec::bitstream_filter::{
+use oxmpeg_codec::bitstream_filter::{
     BitstreamFilter, bitstream_filters, create_initialized_bitstream_filter, find_bitstream_filter,
 };
-use wedeo_codec::decoder::CodecParameters;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::{Packet, PacketSideDataType};
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::{Packet, PacketSideDataType};
 
 /// Build a 7-byte ADTS header without CRC from the fields an ADTS parser reads.
 fn adts_header(profile: u32, sr_index: u32, chan_config: u32, payload_len: usize) -> Vec<u8> {

@@ -1,0 +1,17 @@
+[package]
+name = "oxmpeg-filter-hflip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Horizontal flip video filter (port of libavfilter/vf_hflip.c)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-filter = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

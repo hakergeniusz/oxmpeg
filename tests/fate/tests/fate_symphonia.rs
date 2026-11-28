@@ -8,28 +8,28 @@
 use std::process::Command;
 
 // Ensure all registrations are linked.
-use wedeo_codec_pcm as _;
-use wedeo_format_wav as _;
-use wedeo_symphonia as _;
+use oxmpeg_codec_pcm as _;
+use oxmpeg_format_wav as _;
+use oxmpeg_symphonia as _;
 
-fn wedeo_audiogen() -> String {
-    env!("CARGO_BIN_EXE_wedeo-audiogen").to_string()
+fn oxmpeg_audiogen() -> String {
+    env!("CARGO_BIN_EXE_oxmpeg-audiogen").to_string()
 }
 
 fn tmp_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("wedeo-fate-symphonia");
+    let dir = std::env::temp_dir().join("oxmpeg-fate-symphonia");
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 fn generate_test_wav(name: &str, sample_rate: u32, channels: u32) -> std::path::PathBuf {
     let path = tmp_dir().join(name);
-    let status = Command::new(wedeo_audiogen())
+    let status = Command::new(oxmpeg_audiogen())
         .arg(path.to_str().unwrap())
         .arg(sample_rate.to_string())
         .arg(channels.to_string())
         .status()
-        .expect("failed to run wedeo-audiogen");
+        .expect("failed to run oxmpeg-audiogen");
     assert!(status.success(), "audiogen failed");
     path
 }
@@ -39,8 +39,8 @@ fn generate_test_wav(name: &str, sample_rate: u32, channels: u32) -> std::path::
 /// Verify that native PCM decoders (priority 100) are chosen over symphonia wrappers (priority 50).
 #[test]
 fn test_native_pcm_decoder_wins() {
-    use wedeo_codec::registry;
-    use wedeo_core::codec_id::CodecId;
+    use oxmpeg_codec::registry;
+    use oxmpeg_core::codec_id::CodecId;
 
     let pcm_codecs = [
         CodecId::PcmS16le,
@@ -71,8 +71,8 @@ fn test_native_pcm_decoder_wins() {
 /// Verify that native WAV demuxer (priority 100) wins over symphonia's WAV support.
 #[test]
 fn test_native_wav_demuxer_wins() {
-    use wedeo_format::demuxer::ProbeData;
-    use wedeo_format::registry;
+    use oxmpeg_format::demuxer::ProbeData;
+    use oxmpeg_format::registry;
 
     // Build a minimal WAV header for probing
     let mut header = Vec::new();
@@ -100,8 +100,8 @@ fn test_native_wav_demuxer_wins() {
 /// Verify that symphonia provides decoders for non-PCM codecs.
 #[test]
 fn test_symphonia_decoders_registered() {
-    use wedeo_codec::registry;
-    use wedeo_core::codec_id::CodecId;
+    use oxmpeg_codec::registry;
+    use oxmpeg_core::codec_id::CodecId;
 
     let symphonia_codecs = [
         (CodecId::Flac, "flac_symphonia"),
@@ -128,7 +128,7 @@ fn test_symphonia_decoders_registered() {
 /// Verify that symphonia provides demuxers for non-WAV formats.
 #[test]
 fn test_symphonia_demuxers_registered() {
-    use wedeo_format::registry;
+    use oxmpeg_format::registry;
 
     let expected = [
         "ogg_symphonia",
@@ -153,8 +153,8 @@ fn test_symphonia_demuxers_registered() {
 /// Verify PCM encoders are registered.
 #[test]
 fn test_pcm_encoders_registered() {
-    use wedeo_codec::registry;
-    use wedeo_core::codec_id::CodecId;
+    use oxmpeg_codec::registry;
+    use oxmpeg_core::codec_id::CodecId;
 
     let encoder_codecs = [
         CodecId::PcmS16le,
@@ -178,12 +178,12 @@ fn test_pcm_encoders_registered() {
 /// Verify WAV muxer is registered.
 #[test]
 fn test_wav_muxer_registered() {
-    use wedeo_format::registry;
+    use oxmpeg_format::registry;
 
     let factory = registry::find_muxer_by_name("wav").expect("WAV muxer not registered");
     let desc = factory.descriptor();
     assert_eq!(desc.name, "wav");
-    assert_eq!(desc.audio_codec, wedeo_core::codec_id::CodecId::PcmS16le);
+    assert_eq!(desc.audio_codec, oxmpeg_core::codec_id::CodecId::PcmS16le);
 }
 
 // ---- WAV roundtrip test ----
@@ -192,12 +192,12 @@ fn test_wav_muxer_registered() {
 /// The roundtrip output must be bitexact with the original.
 #[test]
 fn test_wav_roundtrip_bitexact() {
-    use wedeo_codec::decoder::DecoderBuilder;
-    use wedeo_codec::encoder::EncoderBuilder;
-    use wedeo_core::error::Error;
-    use wedeo_core::media_type::MediaType;
-    use wedeo_format::context::{InputContext, OutputContext};
-    use wedeo_format::demuxer::Stream;
+    use oxmpeg_codec::decoder::DecoderBuilder;
+    use oxmpeg_codec::encoder::EncoderBuilder;
+    use oxmpeg_core::error::Error;
+    use oxmpeg_core::media_type::MediaType;
+    use oxmpeg_format::context::{InputContext, OutputContext};
+    use oxmpeg_format::demuxer::Stream;
 
     // Step 1: Generate source WAV
     let source_wav = generate_test_wav("roundtrip-source.wav", 44100, 2);
@@ -344,11 +344,11 @@ fn test_wav_roundtrip_bitexact() {
 // adapter and compare the decoded PCM output byte-for-byte against FFmpeg's output.
 // Skipped if FATE_SUITE is not set or ffmpeg is not available.
 
-/// Helper: decode a file through wedeo (symphonia path) and return raw interleaved PCM bytes.
-fn wedeo_decode_to_pcm(path: &str) -> Vec<u8> {
-    use wedeo_codec::decoder::DecoderBuilder;
-    use wedeo_core::error::Error;
-    use wedeo_format::context::InputContext;
+/// Helper: decode a file through oxmpeg (symphonia path) and return raw interleaved PCM bytes.
+fn oxmpeg_decode_to_pcm(path: &str) -> Vec<u8> {
+    use oxmpeg_codec::decoder::DecoderBuilder;
+    use oxmpeg_core::error::Error;
+    use oxmpeg_format::context::InputContext;
 
     let mut ctx = InputContext::open(path).unwrap();
     let params = ctx.streams[0].codec_params.clone();
@@ -438,15 +438,15 @@ fn ffmpeg_decode_to_pcm(
 /// Decode FLAC through symphonia, compare with FFmpeg output byte-for-byte.
 #[test]
 fn test_flac_decode_bitexact() {
-    let Some(sample) = wedeo_fate::fate_sample("filter/hdcd.flac") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("filter/hdcd.flac") else {
         eprintln!("Skipping: fate-suite/filter/hdcd.flac not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    // Decode with wedeo (symphonia)
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output for FLAC");
+    // Decode with oxmpeg (symphonia)
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for FLAC");
 
     // Symphonia decodes FLAC to S32 regardless of input bit depth.
     // Compare in S32 space.
@@ -456,15 +456,15 @@ fn test_flac_decode_bitexact() {
     };
 
     assert_eq!(
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len(),
-        "FLAC decode length differs: wedeo={} ffmpeg={}",
-        wedeo_pcm.len(),
+        "FLAC decode length differs: oxmpeg={} ffmpeg={}",
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len()
     );
 
-    if wedeo_pcm != ffmpeg_pcm {
-        let first_diff = wedeo_pcm
+    if oxmpeg_pcm != ffmpeg_pcm {
+        let first_diff = oxmpeg_pcm
             .iter()
             .zip(ffmpeg_pcm.iter())
             .position(|(a, b)| a != b)
@@ -472,29 +472,29 @@ fn test_flac_decode_bitexact() {
         panic!(
             "FLAC decode NOT bitexact! First difference at byte {} of {}",
             first_diff,
-            wedeo_pcm.len()
+            oxmpeg_pcm.len()
         );
     }
 
-    eprintln!("PASS: FLAC decode bitexact ({} bytes)", wedeo_pcm.len());
+    eprintln!("PASS: FLAC decode bitexact ({} bytes)", oxmpeg_pcm.len());
 }
 
 /// Decode a second FLAC sample (24-bit) to verify different bit depths.
 #[test]
 fn test_flac_24bit_decode_bitexact() {
-    let Some(sample) = wedeo_fate::fate_sample("filter/seq-3341-7_seq-3342-5-24bit.flac") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("filter/seq-3341-7_seq-3342-5-24bit.flac") else {
         eprintln!("Skipping: 24-bit FLAC sample not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
     assert!(
-        !wedeo_pcm.is_empty(),
-        "wedeo produced no output for 24-bit FLAC"
+        !oxmpeg_pcm.is_empty(),
+        "oxmpeg produced no output for 24-bit FLAC"
     );
 
-    // 24-bit FLAC decodes to S32 (with 8-bit left shift) in both wedeo and FFmpeg.
+    // 24-bit FLAC decodes to S32 (with 8-bit left shift) in both oxmpeg and FFmpeg.
     // This file is 48000 Hz stereo — use correct params.
     let Some(ffmpeg_pcm) = ffmpeg_decode_to_pcm(path, "s32le", 48000, 2) else {
         eprintln!("Skipping: ffmpeg not available");
@@ -502,15 +502,15 @@ fn test_flac_24bit_decode_bitexact() {
     };
 
     assert_eq!(
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len(),
-        "24-bit FLAC decode length differs: wedeo={} ffmpeg={}",
-        wedeo_pcm.len(),
+        "24-bit FLAC decode length differs: oxmpeg={} ffmpeg={}",
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len()
     );
 
-    if wedeo_pcm != ffmpeg_pcm {
-        let first_diff = wedeo_pcm
+    if oxmpeg_pcm != ffmpeg_pcm {
+        let first_diff = oxmpeg_pcm
             .iter()
             .zip(ffmpeg_pcm.iter())
             .position(|(a, b)| a != b)
@@ -518,27 +518,27 @@ fn test_flac_24bit_decode_bitexact() {
         panic!(
             "24-bit FLAC decode NOT bitexact! First difference at byte {} of {}",
             first_diff,
-            wedeo_pcm.len()
+            oxmpeg_pcm.len()
         );
     }
 
     eprintln!(
         "PASS: 24-bit FLAC decode bitexact ({} bytes)",
-        wedeo_pcm.len()
+        oxmpeg_pcm.len()
     );
 }
 
 /// Decode WavPack 16-bit lossless through symphonia, compare with FFmpeg.
 #[test]
 fn test_wavpack_16bit_decode_bitexact() {
-    let Some(sample) = wedeo_fate::fate_sample("wavpack/lossless/16bit-partial.wv") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("wavpack/lossless/16bit-partial.wv") else {
         eprintln!("Skipping: fate-suite/wavpack/lossless/16bit-partial.wv not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
     // Standalone .wv files require a WavPack format reader which may not be available.
-    let wedeo_pcm = match std::panic::catch_unwind(|| wedeo_decode_to_pcm(path)) {
+    let oxmpeg_pcm = match std::panic::catch_unwind(|| oxmpeg_decode_to_pcm(path)) {
         Ok(pcm) if !pcm.is_empty() => pcm,
         _ => {
             eprintln!("Skipping: WavPack standalone format not supported by current demuxers");
@@ -552,15 +552,15 @@ fn test_wavpack_16bit_decode_bitexact() {
     };
 
     assert_eq!(
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len(),
-        "WavPack 16-bit decode length differs: wedeo={} ffmpeg={}",
-        wedeo_pcm.len(),
+        "WavPack 16-bit decode length differs: oxmpeg={} ffmpeg={}",
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len()
     );
 
-    if wedeo_pcm != ffmpeg_pcm {
-        let first_diff = wedeo_pcm
+    if oxmpeg_pcm != ffmpeg_pcm {
+        let first_diff = oxmpeg_pcm
             .iter()
             .zip(ffmpeg_pcm.iter())
             .position(|(a, b)| a != b)
@@ -568,26 +568,26 @@ fn test_wavpack_16bit_decode_bitexact() {
         panic!(
             "WavPack 16-bit NOT bitexact! First difference at byte {} of {}",
             first_diff,
-            wedeo_pcm.len()
+            oxmpeg_pcm.len()
         );
     }
 
     eprintln!(
         "PASS: WavPack 16-bit decode bitexact ({} bytes)",
-        wedeo_pcm.len()
+        oxmpeg_pcm.len()
     );
 }
 
 /// Decode WavPack 24-bit lossless through symphonia, compare with FFmpeg.
 #[test]
 fn test_wavpack_24bit_decode_bitexact() {
-    let Some(sample) = wedeo_fate::fate_sample("wavpack/lossless/24bit-partial.wv") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("wavpack/lossless/24bit-partial.wv") else {
         eprintln!("Skipping: fate-suite/wavpack/lossless/24bit-partial.wv not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = match std::panic::catch_unwind(|| wedeo_decode_to_pcm(path)) {
+    let oxmpeg_pcm = match std::panic::catch_unwind(|| oxmpeg_decode_to_pcm(path)) {
         Ok(pcm) if !pcm.is_empty() => pcm,
         _ => {
             eprintln!("Skipping: WavPack standalone format not supported by current demuxers");
@@ -602,15 +602,15 @@ fn test_wavpack_24bit_decode_bitexact() {
     };
 
     assert_eq!(
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len(),
-        "WavPack 24-bit decode length differs: wedeo={} ffmpeg={}",
-        wedeo_pcm.len(),
+        "WavPack 24-bit decode length differs: oxmpeg={} ffmpeg={}",
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len()
     );
 
-    if wedeo_pcm != ffmpeg_pcm {
-        let first_diff = wedeo_pcm
+    if oxmpeg_pcm != ffmpeg_pcm {
+        let first_diff = oxmpeg_pcm
             .iter()
             .zip(ffmpeg_pcm.iter())
             .position(|(a, b)| a != b)
@@ -618,13 +618,13 @@ fn test_wavpack_24bit_decode_bitexact() {
         panic!(
             "WavPack 24-bit NOT bitexact! First difference at byte {} of {}",
             first_diff,
-            wedeo_pcm.len()
+            oxmpeg_pcm.len()
         );
     }
 
     eprintln!(
         "PASS: WavPack 24-bit decode bitexact ({} bytes)",
-        wedeo_pcm.len()
+        oxmpeg_pcm.len()
     );
 }
 
@@ -727,14 +727,14 @@ fn find_alignment_offset(reference: &[f32], test: &[f32], max_offset: usize) -> 
 /// Vorbis decode: near-bitexact (same sample count, SNR > 120 dB).
 #[test]
 fn test_vorbis_decode_near_bitexact() {
-    let Some(sample) = wedeo_fate::fate_sample("vorbis/1.0-test_small.ogg") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("vorbis/1.0-test_small.ogg") else {
         eprintln!("Skipping: vorbis sample not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output for Vorbis");
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for Vorbis");
 
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 44100, 2) else {
         eprintln!("Skipping: ffmpeg not available");
@@ -743,17 +743,17 @@ fn test_vorbis_decode_near_bitexact() {
 
     // Vorbis should produce the same sample count
     assert_eq!(
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len(),
-        "Vorbis sample count differs: wedeo={} ffmpeg={} (bytes)",
-        wedeo_pcm.len(),
+        "Vorbis sample count differs: oxmpeg={} ffmpeg={} (bytes)",
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len()
     );
 
-    let wedeo_f32 = bytes_to_f32(&wedeo_pcm);
+    let oxmpeg_f32 = bytes_to_f32(&oxmpeg_pcm);
     let ffmpeg_f32 = bytes_to_f32(&ffmpeg_pcm);
 
-    let (snr, max_err) = compute_snr_f32(&ffmpeg_f32, &wedeo_f32);
+    let (snr, max_err) = compute_snr_f32(&ffmpeg_f32, &oxmpeg_f32);
     eprintln!("Vorbis: SNR={snr:.1} dB, max_err={max_err:.2e}");
 
     assert!(
@@ -769,14 +769,14 @@ fn test_vorbis_decode_near_bitexact() {
 /// Vorbis mono: verify mono decode is also near-bitexact.
 #[test]
 fn test_vorbis_mono_decode_near_bitexact() {
-    let Some(sample) = wedeo_fate::fate_sample("vorbis/mono_small.ogg") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("vorbis/mono_small.ogg") else {
         eprintln!("Skipping: vorbis mono sample not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output");
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output");
 
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 44100, 1) else {
         eprintln!("Skipping: ffmpeg not available");
@@ -784,12 +784,12 @@ fn test_vorbis_mono_decode_near_bitexact() {
     };
 
     assert_eq!(
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len(),
         "Vorbis mono sample count differs"
     );
 
-    let (snr, max_err) = compute_snr_f32(&bytes_to_f32(&ffmpeg_pcm), &bytes_to_f32(&wedeo_pcm));
+    let (snr, max_err) = compute_snr_f32(&bytes_to_f32(&ffmpeg_pcm), &bytes_to_f32(&oxmpeg_pcm));
     eprintln!("Vorbis mono: SNR={snr:.1} dB, max_err={max_err:.2e}");
 
     assert!(snr > 120.0, "Vorbis mono SNR too low: {snr:.1} dB");
@@ -806,32 +806,32 @@ fn test_vorbis_mono_decode_near_bitexact() {
 /// should exceed 120 dB (the difference is just float rounding).
 #[test]
 fn test_mp3_decode_aligned_snr() {
-    let Some(sample) = wedeo_fate::fate_sample("audiomatch/square3.mp3") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("audiomatch/square3.mp3") else {
         eprintln!("Skipping: MP3 sample not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output for MP3");
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for MP3");
 
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 44100, 1) else {
         eprintln!("Skipping: ffmpeg not available");
         return;
     };
 
-    let wedeo_f32 = bytes_to_f32(&wedeo_pcm);
+    let oxmpeg_f32 = bytes_to_f32(&oxmpeg_pcm);
     let ffmpeg_f32 = bytes_to_f32(&ffmpeg_pcm);
 
     eprintln!(
-        "MP3: wedeo={} samples, ffmpeg={} samples (diff={})",
-        wedeo_f32.len(),
+        "MP3: oxmpeg={} samples, ffmpeg={} samples (diff={})",
+        oxmpeg_f32.len(),
         ffmpeg_f32.len(),
-        wedeo_f32.len() as i64 - ffmpeg_f32.len() as i64
+        oxmpeg_f32.len() as i64 - ffmpeg_f32.len() as i64
     );
 
     // MP3 encoder delay is typically 576-1152 samples. Allow up to 3000.
-    let sample_diff = (wedeo_f32.len() as i64 - ffmpeg_f32.len() as i64).unsigned_abs() as usize;
+    let sample_diff = (oxmpeg_f32.len() as i64 - ffmpeg_f32.len() as i64).unsigned_abs() as usize;
     assert!(
         sample_diff < 3000,
         "MP3 sample count differs too much: {} (max 3000 allowed)",
@@ -839,14 +839,14 @@ fn test_mp3_decode_aligned_snr() {
     );
 
     // Find alignment offset
-    let offset = find_alignment_offset(&ffmpeg_f32, &wedeo_f32, 3000);
+    let offset = find_alignment_offset(&ffmpeg_f32, &oxmpeg_f32, 3000);
     eprintln!("MP3: alignment offset = {offset} samples");
 
     // Compute SNR on aligned region
-    let compare_len = ffmpeg_f32.len().min(wedeo_f32.len() - offset);
+    let compare_len = ffmpeg_f32.len().min(oxmpeg_f32.len() - offset);
     let (snr, max_err) = compute_snr_f32(
         &ffmpeg_f32[..compare_len],
-        &wedeo_f32[offset..offset + compare_len],
+        &oxmpeg_f32[offset..offset + compare_len],
     );
     eprintln!("MP3 aligned: SNR={snr:.1} dB, max_err={max_err:.2e}");
 
@@ -867,38 +867,38 @@ fn test_mp3_decode_aligned_snr() {
 #[test]
 fn test_aac_decode_aligned_snr() {
     let Some(sample) =
-        wedeo_fate::fate_sample("audiomatch/tones_afconvert_44100_stereo_aac_lc.m4a")
+        oxmpeg_fate::fate_sample("audiomatch/tones_afconvert_44100_stereo_aac_lc.m4a")
     else {
         eprintln!("Skipping: AAC M4A sample not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output for AAC");
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for AAC");
 
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 44100, 2) else {
         eprintln!("Skipping: ffmpeg not available");
         return;
     };
 
-    let wedeo_f32 = bytes_to_f32(&wedeo_pcm);
+    let oxmpeg_f32 = bytes_to_f32(&oxmpeg_pcm);
     let ffmpeg_f32 = bytes_to_f32(&ffmpeg_pcm);
 
     eprintln!(
-        "AAC: wedeo={} samples, ffmpeg={} samples",
-        wedeo_f32.len(),
+        "AAC: oxmpeg={} samples, ffmpeg={} samples",
+        oxmpeg_f32.len(),
         ffmpeg_f32.len()
     );
 
     // Find alignment
-    let offset = find_alignment_offset(&ffmpeg_f32, &wedeo_f32, 5000);
+    let offset = find_alignment_offset(&ffmpeg_f32, &oxmpeg_f32, 5000);
     eprintln!("AAC: alignment offset = {offset} samples");
 
-    let compare_len = ffmpeg_f32.len().min(wedeo_f32.len() - offset);
+    let compare_len = ffmpeg_f32.len().min(oxmpeg_f32.len() - offset);
     let (snr, max_err) = compute_snr_f32(
         &ffmpeg_f32[..compare_len],
-        &wedeo_f32[offset..offset + compare_len],
+        &oxmpeg_f32[offset..offset + compare_len],
     );
     eprintln!("AAC aligned: SNR={snr:.1} dB, max_err={max_err:.2e}");
 
@@ -910,7 +910,7 @@ fn test_aac_decode_aligned_snr() {
         eprintln!(
             "Note: M4A AAC SNR is negative ({snr:.1} dB) — \
              symphonia's AAC decoder produces different output for M4A vs ADTS. \
-             This is a known symphonia limitation, not a wedeo issue."
+             This is a known symphonia limitation, not a oxmpeg issue."
         );
         return;
     }
@@ -920,16 +920,16 @@ fn test_aac_decode_aligned_snr() {
 /// AAC raw ADTS: verify direct decode without container.
 #[test]
 fn test_aac_adts_decode() {
-    let Some(sample) = wedeo_fate::fate_sample("aac/foo.aac") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("aac/foo.aac") else {
         eprintln!("Skipping: ADTS AAC sample not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
     assert!(
-        !wedeo_pcm.is_empty(),
-        "wedeo produced no output for ADTS AAC"
+        !oxmpeg_pcm.is_empty(),
+        "oxmpeg produced no output for ADTS AAC"
     );
 
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 44100, 2) else {
@@ -937,17 +937,17 @@ fn test_aac_adts_decode() {
         return;
     };
 
-    let wedeo_f32 = bytes_to_f32(&wedeo_pcm);
+    let oxmpeg_f32 = bytes_to_f32(&oxmpeg_pcm);
     let ffmpeg_f32 = bytes_to_f32(&ffmpeg_pcm);
 
     // Same sample count for ADTS (no priming offset)
     assert_eq!(
-        wedeo_f32.len(),
+        oxmpeg_f32.len(),
         ffmpeg_f32.len(),
         "ADTS AAC sample count differs"
     );
 
-    let (snr, _) = compute_snr_f32(&ffmpeg_f32, &wedeo_f32);
+    let (snr, _) = compute_snr_f32(&ffmpeg_f32, &oxmpeg_f32);
     eprintln!("AAC ADTS: SNR={snr:.1} dB");
 
     assert!(
@@ -964,14 +964,14 @@ fn test_aac_adts_decode() {
 /// with a stricter threshold and accept the lower quality for now.
 #[test]
 fn test_opus_decode_celt() {
-    let Some(sample) = wedeo_fate::fate_sample("opus/testvector01.mka") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("opus/testvector01.mka") else {
         eprintln!("Skipping: opus test vector not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output for Opus");
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for Opus");
 
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 48000, 2) else {
         eprintln!("Skipping: ffmpeg not available");
@@ -980,14 +980,14 @@ fn test_opus_decode_celt() {
 
     // Same sample count (stereo, so byte count = samples * 4)
     assert_eq!(
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len(),
-        "Opus sample count differs: wedeo={} ffmpeg={}",
-        wedeo_pcm.len() / 4,
+        "Opus sample count differs: oxmpeg={} ffmpeg={}",
+        oxmpeg_pcm.len() / 4,
         ffmpeg_pcm.len() / 4
     );
 
-    let (snr, max_err) = compute_snr_f32(&bytes_to_f32(&ffmpeg_pcm), &bytes_to_f32(&wedeo_pcm));
+    let (snr, max_err) = compute_snr_f32(&bytes_to_f32(&ffmpeg_pcm), &bytes_to_f32(&oxmpeg_pcm));
     eprintln!("Opus CELT: SNR={snr:.1} dB, max_err={max_err:.2e}");
 
     // CELT mode should be reasonably close (opus-decoder vs libopus)
@@ -1000,16 +1000,16 @@ fn test_opus_decode_celt() {
 /// Opus SILK mode: lower quality expected from the pure-Rust decoder.
 #[test]
 fn test_opus_decode_silk() {
-    let Some(sample) = wedeo_fate::fate_sample("opus/testvector02.mka") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("opus/testvector02.mka") else {
         eprintln!("Skipping: opus test vector 02 not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
     assert!(
-        !wedeo_pcm.is_empty(),
-        "wedeo produced no output for Opus SILK"
+        !oxmpeg_pcm.is_empty(),
+        "oxmpeg produced no output for Opus SILK"
     );
 
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 48000, 2) else {
@@ -1018,12 +1018,12 @@ fn test_opus_decode_silk() {
     };
 
     assert_eq!(
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len(),
         "Opus SILK sample count differs"
     );
 
-    let (snr, _max_err) = compute_snr_f32(&bytes_to_f32(&ffmpeg_pcm), &bytes_to_f32(&wedeo_pcm));
+    let (snr, _max_err) = compute_snr_f32(&bytes_to_f32(&ffmpeg_pcm), &bytes_to_f32(&oxmpeg_pcm));
     eprintln!("Opus SILK: SNR={snr:.1} dB");
 
     // SILK mode has lower quality in opus-decoder (~11-14 dB vs libopus).
@@ -1038,8 +1038,8 @@ fn test_opus_decode_silk() {
 /// Symphonia demuxer probes for non-WAV formats work correctly.
 #[test]
 fn test_symphonia_format_probing() {
-    use wedeo_format::demuxer::ProbeData;
-    use wedeo_format::registry;
+    use oxmpeg_format::demuxer::ProbeData;
+    use oxmpeg_format::registry;
 
     // OGG
     let ogg_header = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00";
@@ -1077,14 +1077,14 @@ fn test_symphonia_format_probing() {
 /// After alignment, the difference should be small (< 1 MP3 frame = 1152 samples).
 #[test]
 fn test_mp3_gapless_sample_count() {
-    let Some(sample) = wedeo_fate::fate_sample("audiomatch/square3.mp3") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("audiomatch/square3.mp3") else {
         eprintln!("Skipping: MP3 sample not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output for MP3");
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for MP3");
 
     // MP3 decodes to f32 (4 bytes per sample)
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 44100, 1) else {
@@ -1092,13 +1092,13 @@ fn test_mp3_gapless_sample_count() {
         return;
     };
 
-    let wedeo_samples = wedeo_pcm.len() / 4;
+    let oxmpeg_samples = oxmpeg_pcm.len() / 4;
     let ffmpeg_samples = ffmpeg_pcm.len() / 4;
-    let diff = (wedeo_samples as i64 - ffmpeg_samples as i64).unsigned_abs() as usize;
+    let diff = (oxmpeg_samples as i64 - ffmpeg_samples as i64).unsigned_abs() as usize;
 
     eprintln!(
-        "MP3 gapless: wedeo={} samples, ffmpeg={} samples, diff={}",
-        wedeo_samples, ffmpeg_samples, diff
+        "MP3 gapless: oxmpeg={} samples, ffmpeg={} samples, diff={}",
+        oxmpeg_samples, ffmpeg_samples, diff
     );
 
     // The difference should be bounded by a few MP3 frames (encoder delay + padding).
@@ -1114,19 +1114,19 @@ fn test_mp3_gapless_sample_count() {
 /// AAC M4A: verify priming trim reduces sample count difference.
 ///
 /// AAC has a priming delay of ~2048 samples. The sample count difference between
-/// wedeo (symphonia) and FFmpeg should be bounded by a few AAC frames.
+/// oxmpeg (symphonia) and FFmpeg should be bounded by a few AAC frames.
 #[test]
 fn test_aac_gapless_sample_count() {
     let Some(sample) =
-        wedeo_fate::fate_sample("audiomatch/tones_afconvert_44100_stereo_aac_lc.m4a")
+        oxmpeg_fate::fate_sample("audiomatch/tones_afconvert_44100_stereo_aac_lc.m4a")
     else {
         eprintln!("Skipping: AAC M4A sample not found");
         return;
     };
     let path = sample.to_str().unwrap();
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path);
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output for AAC");
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for AAC");
 
     // AAC decodes to f32 stereo (4 bytes per sample, 2 channels)
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 44100, 2) else {
@@ -1134,13 +1134,13 @@ fn test_aac_gapless_sample_count() {
         return;
     };
 
-    let wedeo_samples = wedeo_pcm.len() / 4;
+    let oxmpeg_samples = oxmpeg_pcm.len() / 4;
     let ffmpeg_samples = ffmpeg_pcm.len() / 4;
-    let diff = (wedeo_samples as i64 - ffmpeg_samples as i64).unsigned_abs() as usize;
+    let diff = (oxmpeg_samples as i64 - ffmpeg_samples as i64).unsigned_abs() as usize;
 
     eprintln!(
-        "AAC gapless: wedeo={} samples, ffmpeg={} samples, diff={}",
-        wedeo_samples, ffmpeg_samples, diff
+        "AAC gapless: oxmpeg={} samples, ffmpeg={} samples, diff={}",
+        oxmpeg_samples, ffmpeg_samples, diff
     );
 
     // AAC frame = 1024 samples * 2 channels = 2048 sample values.
@@ -1161,8 +1161,8 @@ fn test_aac_gapless_sample_count() {
 /// that the next packet's PTS is approximately at the expected position.
 #[test]
 fn test_seek_wav() {
-    use wedeo_format::context::InputContext;
-    use wedeo_format::demuxer::SeekFlags;
+    use oxmpeg_format::context::InputContext;
+    use oxmpeg_format::demuxer::SeekFlags;
 
     let source_wav = generate_test_wav("seek-test.wav", 44100, 2);
 
@@ -1215,10 +1215,10 @@ fn test_seek_wav() {
 /// FLAC seek: seek to midpoint, verify PTS is near target.
 #[test]
 fn test_seek_flac() {
-    use wedeo_format::context::InputContext;
-    use wedeo_format::demuxer::SeekFlags;
+    use oxmpeg_format::context::InputContext;
+    use oxmpeg_format::demuxer::SeekFlags;
 
-    let Some(sample) = wedeo_fate::fate_sample("filter/hdcd.flac") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("filter/hdcd.flac") else {
         eprintln!("Skipping: fate-suite/filter/hdcd.flac not found");
         return;
     };
@@ -1269,10 +1269,10 @@ fn test_seek_flac() {
 /// MP3 seek: seek to approximately 1/3 of duration and verify position.
 #[test]
 fn test_seek_mp3() {
-    use wedeo_format::context::InputContext;
-    use wedeo_format::demuxer::SeekFlags;
+    use oxmpeg_format::context::InputContext;
+    use oxmpeg_format::demuxer::SeekFlags;
 
-    let Some(sample) = wedeo_fate::fate_sample("audiomatch/square3.mp3") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("audiomatch/square3.mp3") else {
         eprintln!("Skipping: MP3 sample not found");
         return;
     };
@@ -1329,10 +1329,10 @@ fn test_seek_mp3() {
 /// should return an error, not panic.
 #[test]
 fn test_opus_multichannel_error() {
-    use wedeo_codec::decoder::{CodecParameters, DecoderBuilder};
-    use wedeo_core::channel_layout::ChannelLayout;
-    use wedeo_core::codec_id::CodecId;
-    use wedeo_core::media_type::MediaType;
+    use oxmpeg_codec::decoder::{CodecParameters, DecoderBuilder};
+    use oxmpeg_core::channel_layout::ChannelLayout;
+    use oxmpeg_core::codec_id::CodecId;
+    use oxmpeg_core::media_type::MediaType;
 
     let mut params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
     params.sample_rate = 48000;
@@ -1366,12 +1366,12 @@ fn test_aiff_pcm_decode() {
 
     let mut found = false;
     for rel_path in &aiff_paths {
-        if let Some(sample) = wedeo_fate::fate_sample(rel_path) {
+        if let Some(sample) = oxmpeg_fate::fate_sample(rel_path) {
             let path = sample.to_str().unwrap();
-            let pcm = wedeo_decode_to_pcm(path);
+            let pcm = oxmpeg_decode_to_pcm(path);
             assert!(
                 !pcm.is_empty(),
-                "wedeo produced no output for AIFF: {rel_path}"
+                "oxmpeg produced no output for AIFF: {rel_path}"
             );
             eprintln!("PASS: AIFF decode ({}, {} bytes)", rel_path, pcm.len());
             found = true;
@@ -1426,7 +1426,7 @@ fn test_adpcm_ima_wav_decode() {
 
     // Symphonia may fail with "valid frames per block is required" for
     // ADPCM files that lack the necessary container metadata.
-    let wedeo_pcm = match std::panic::catch_unwind(|| wedeo_decode_to_pcm(path.to_str().unwrap())) {
+    let oxmpeg_pcm = match std::panic::catch_unwind(|| oxmpeg_decode_to_pcm(path.to_str().unwrap())) {
         Ok(pcm) if !pcm.is_empty() => pcm,
         _ => {
             eprintln!(
@@ -1441,14 +1441,14 @@ fn test_adpcm_ima_wav_decode() {
         return;
     };
 
-    let sample_diff = (wedeo_pcm.len() as i64 - ffmpeg_pcm.len() as i64).unsigned_abs() as usize;
+    let sample_diff = (oxmpeg_pcm.len() as i64 - ffmpeg_pcm.len() as i64).unsigned_abs() as usize;
     assert!(
         sample_diff < 1000,
         "ADPCM IMA WAV sample count differs too much: {sample_diff}"
     );
     eprintln!(
         "PASS: ADPCM IMA WAV decode ({} bytes, diff={})",
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         sample_diff
     );
 }
@@ -1464,7 +1464,7 @@ fn test_adpcm_ms_decode() {
         return;
     };
 
-    let wedeo_pcm = match std::panic::catch_unwind(|| wedeo_decode_to_pcm(path.to_str().unwrap())) {
+    let oxmpeg_pcm = match std::panic::catch_unwind(|| oxmpeg_decode_to_pcm(path.to_str().unwrap())) {
         Ok(pcm) if !pcm.is_empty() => pcm,
         _ => {
             eprintln!("Skipping: symphonia cannot decode ADPCM MS (missing container metadata)");
@@ -1477,14 +1477,14 @@ fn test_adpcm_ms_decode() {
         return;
     };
 
-    let sample_diff = (wedeo_pcm.len() as i64 - ffmpeg_pcm.len() as i64).unsigned_abs() as usize;
+    let sample_diff = (oxmpeg_pcm.len() as i64 - ffmpeg_pcm.len() as i64).unsigned_abs() as usize;
     assert!(
         sample_diff < 1000,
         "ADPCM MS sample count differs too much: {sample_diff}"
     );
     eprintln!(
         "PASS: ADPCM MS decode ({} bytes, diff={})",
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         sample_diff
     );
 }
@@ -1498,9 +1498,9 @@ fn test_mp2_decode() {
         return;
     };
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path.to_str().unwrap());
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output for MP2");
-    eprintln!("PASS: MP2 decode ({} bytes)", wedeo_pcm.len());
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path.to_str().unwrap());
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for MP2");
+    eprintln!("PASS: MP2 decode ({} bytes)", oxmpeg_pcm.len());
 }
 
 /// ALAC decode through symphonia.
@@ -1516,10 +1516,10 @@ fn test_alac_decode() {
         return;
     };
 
-    let wedeo_pcm = wedeo_decode_to_pcm(path.to_str().unwrap());
-    assert!(!wedeo_pcm.is_empty(), "wedeo produced no output for ALAC");
+    let oxmpeg_pcm = oxmpeg_decode_to_pcm(path.to_str().unwrap());
+    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for ALAC");
 
-    // Try S32 first (wedeo may widen 16-bit ALAC to S32 via audio_buffer_to_frame).
+    // Try S32 first (oxmpeg may widen 16-bit ALAC to S32 via audio_buffer_to_frame).
     // If the lengths match with s32le, compare in S32 space.
     // Otherwise fall back to s16le comparison.
     let Some(ffmpeg_s32) = ffmpeg_decode_to_pcm(path.to_str().unwrap(), "s32le", 44100, 1) else {
@@ -1527,7 +1527,7 @@ fn test_alac_decode() {
         return;
     };
 
-    let (ffmpeg_pcm, fmt_name) = if wedeo_pcm.len() == ffmpeg_s32.len() {
+    let (ffmpeg_pcm, fmt_name) = if oxmpeg_pcm.len() == ffmpeg_s32.len() {
         (ffmpeg_s32, "s32le")
     } else {
         // Try s16le
@@ -1539,29 +1539,29 @@ fn test_alac_decode() {
         (ffmpeg_s16, "s16le")
     };
 
-    let len_diff = (wedeo_pcm.len() as i64 - ffmpeg_pcm.len() as i64).unsigned_abs() as usize;
+    let len_diff = (oxmpeg_pcm.len() as i64 - ffmpeg_pcm.len() as i64).unsigned_abs() as usize;
     eprintln!(
-        "ALAC ({}): wedeo={} bytes, ffmpeg={} bytes, diff={}",
+        "ALAC ({}): oxmpeg={} bytes, ffmpeg={} bytes, diff={}",
         fmt_name,
-        wedeo_pcm.len(),
+        oxmpeg_pcm.len(),
         ffmpeg_pcm.len(),
         len_diff
     );
 
-    if len_diff == 0 && wedeo_pcm == ffmpeg_pcm {
-        eprintln!("PASS: ALAC decode bitexact ({} bytes)", wedeo_pcm.len());
+    if len_diff == 0 && oxmpeg_pcm == ffmpeg_pcm {
+        eprintln!("PASS: ALAC decode bitexact ({} bytes)", oxmpeg_pcm.len());
     } else {
         // Allow small differences due to container priming/padding or format widening
         assert!(
             len_diff < 4000,
-            "ALAC decode length differs too much: wedeo={} ffmpeg={} diff={}",
-            wedeo_pcm.len(),
+            "ALAC decode length differs too much: oxmpeg={} ffmpeg={} diff={}",
+            oxmpeg_pcm.len(),
             ffmpeg_pcm.len(),
             len_diff
         );
         eprintln!(
             "PASS: ALAC decode near-bitexact ({} bytes, len_diff={})",
-            wedeo_pcm.len(),
+            oxmpeg_pcm.len(),
             len_diff
         );
     }

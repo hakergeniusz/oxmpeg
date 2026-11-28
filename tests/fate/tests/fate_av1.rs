@@ -1,6 +1,6 @@
 //! FATE-style integration tests for the AV1 decode pipeline via rav1d.
 //!
-//! Since wedeo doesn't have an IVF/OBU demuxer, these tests parse IVF
+//! Since oxmpeg doesn't have an IVF/OBU demuxer, these tests parse IVF
 //! inline (trivial format) and feed packets directly to the decoder.
 //! Decoded YUV frames are checksummed and compared against FFmpeg's
 //! framecrc output for bitexact conformance.
@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // Ensure the rav1d decoder is registered.
-use wedeo_rav1d as _;
+use oxmpeg_rav1d as _;
 
-use wedeo_codec::decoder::{CodecParameters, Decoder, DecoderBuilder};
-use wedeo_core::buffer::Buffer;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::Packet;
+use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderBuilder};
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
 
 // ---------------------------------------------------------------------------
 // Minimal IVF parser
@@ -78,7 +78,7 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Decode an IVF file through wedeo's rav1d adapter
+// Decode an IVF file through oxmpeg's rav1d adapter
 // ---------------------------------------------------------------------------
 
 /// Decoded frame info for comparison.
@@ -250,7 +250,7 @@ fn generate_test_ivf(path: &Path, width: u32, height: u32, frames: u32) -> bool 
 }
 
 fn test_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("wedeo-fate-av1");
+    let dir = std::env::temp_dir().join("oxmpeg-fate-av1");
     std::fs::create_dir_all(&dir).ok();
     dir
 }
@@ -314,7 +314,7 @@ fn av1_bitexact_vs_ffmpeg() {
         return;
     }
 
-    // Decode with wedeo/rav1d
+    // Decode with oxmpeg/rav1d
     let decoded = decode_ivf(&ivf_path);
     assert!(!decoded.is_empty(), "decoder produced no frames");
 
@@ -327,23 +327,23 @@ fn av1_bitexact_vs_ffmpeg() {
     assert_eq!(
         decoded.len(),
         ffmpeg_lines.len(),
-        "frame count mismatch: wedeo={}, ffmpeg={}",
+        "frame count mismatch: oxmpeg={}, ffmpeg={}",
         decoded.len(),
         ffmpeg_lines.len()
     );
 
     let mut mismatches = 0;
-    for (i, (wedeo_frame, ffmpeg_line)) in decoded.iter().zip(ffmpeg_lines.iter()).enumerate() {
+    for (i, (oxmpeg_frame, ffmpeg_line)) in decoded.iter().zip(ffmpeg_lines.iter()).enumerate() {
         let Some((ff_size, ff_crc)) = parse_framecrc_line(ffmpeg_line) else {
             panic!("failed to parse ffmpeg framecrc line {i}: {ffmpeg_line}");
         };
 
-        let wedeo_crc = format!("0x{:08x}", wedeo_frame.crc);
+        let oxmpeg_crc = format!("0x{:08x}", oxmpeg_frame.crc);
 
-        if wedeo_frame.size != ff_size || wedeo_crc != ff_crc {
+        if oxmpeg_frame.size != ff_size || oxmpeg_crc != ff_crc {
             eprintln!(
-                "DIFF frame {i}: wedeo(size={}, crc={wedeo_crc}) vs ffmpeg(size={ff_size}, crc={ff_crc})",
-                wedeo_frame.size,
+                "DIFF frame {i}: oxmpeg(size={}, crc={oxmpeg_crc}) vs ffmpeg(size={ff_size}, crc={ff_crc})",
+                oxmpeg_frame.size,
             );
             mismatches += 1;
         }

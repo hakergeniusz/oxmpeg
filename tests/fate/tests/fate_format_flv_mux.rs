@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-format-flv-mux`.
+//! Conformance tests for `oxmpeg-format-flv-mux`.
 //!
 //! Registration plus bitexact re-mux comparisons against FLV files produced
 //! by `ffmpeg -f flv` (ffmpeg n9.1). The reference files are embedded as hex:
@@ -13,24 +13,24 @@
 //!       -c:a aac -bitexact -b:a 32k -f flv -y ref_aac.flv
 //!
 //! Each test parses the reference tags, feeds the exact payload bytes back
-//! through the Wedeo muxer with the same stream parameters, and asserts that
+//! through the Oxmpeg muxer with the same stream parameters, and asserts that
 //! the resulting file is byte-for-byte identical. This checks the FLV header,
 //! onMetaData AMF encoding (including trailer patches), AVC/AAC sequence
 //! headers, per-tag timestamps/frametypes, previous-tag-size fields and the
 //! AVC end-of-sequence tag.
 
 // Link the registry entry into the test binary.
-use wedeo_format_flv_mux as _;
+use oxmpeg_format_flv_mux as _;
 
-use wedeo_codec::decoder::CodecParameters;
-use wedeo_core::channel_layout::ChannelLayout;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::{Packet, PacketFlags};
-use wedeo_core::rational::Rational;
-use wedeo_format::context::OutputContext;
-use wedeo_format::demuxer::Stream;
-use wedeo_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::rational::Rational;
+use oxmpeg_format::context::OutputContext;
+use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
 
 const FFMPEG_H264_HEX: &str = concat!(
     "464c56010100000009000000001200009f0000000000000002000a6f6e4d6574614461746108000000070008647572617469",
@@ -218,7 +218,7 @@ fn bitexact_against_ffmpeg_h264() {
         packets.push(p);
     }
 
-    let path = tmp_path("wedeo_fate_flv_mux_h264.flv");
+    let path = tmp_path("oxmpeg_fate_flv_mux_h264.flv");
     let mut out = OutputContext::create(&path, "flv", &[stream]).unwrap();
     for p in &packets {
         out.write_packet(p).unwrap();
@@ -269,7 +269,7 @@ fn bitexact_against_ffmpeg_aac() {
         packets.push(p);
     }
 
-    let path = tmp_path("wedeo_fate_flv_mux_aac.flv");
+    let path = tmp_path("oxmpeg_fate_flv_mux_aac.flv");
     let mut out = OutputContext::create(&path, "flv", &[stream]).unwrap();
     for p in &packets {
         out.write_packet(p).unwrap();

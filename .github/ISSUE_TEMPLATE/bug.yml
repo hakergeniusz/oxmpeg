@@ -15,7 +15,7 @@ body:
       label: Reproduction
       description: Input file and commands to reproduce.
       placeholder: |
-        cargo run --release --bin wedeo-framecrc -- input.264
+        cargo run --release --bin oxmpeg-framecrc -- input.264
         ffmpeg -bitexact -i input.264 -f framecrc -
     validations:
       required: true
@@ -27,5 +27,5 @@ body:
   - type: input
     id: version
     attributes:
-      label: wedeo version
+      label: oxmpeg version
       placeholder: "git rev: abc1234 or cargo version"

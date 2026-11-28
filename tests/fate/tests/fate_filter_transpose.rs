@@ -1,4 +1,4 @@
-//! Registration conformance checks for `wedeo-filter-transpose`.
+//! Registration conformance checks for `oxmpeg-filter-transpose`.
 //!
 //! The transpose filter is linked into this test binary by the workspace FATE
 //! harness, so the scalar transpose behaviour is covered by the crate's own
@@ -7,23 +7,23 @@
 //! registry and that the descriptor exposed to the graph matches FFmpeg's
 //! `ff_vf_transpose`.
 
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_filter_transpose as _;
-use wedeo_filter_transpose::{
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_filter_transpose as _;
+use oxmpeg_filter_transpose::{
     FilterFormat, FormatsConfig, create_filter_with_options, find_filter_by_name,
 };
 
 #[test]
 fn transpose_factory_is_registered() {
     assert!(
-        wedeo_filter_transpose::is_registered(),
+        oxmpeg_filter_transpose::is_registered(),
         "transpose filter factory was not submitted to the global inventory"
     );
 }
 
 #[test]
 fn transpose_descriptor_matches_ffmpeg() {
-    let descriptor = &wedeo_filter_transpose::TRANSPOSE_DESCRIPTOR;
+    let descriptor = &oxmpeg_filter_transpose::TRANSPOSE_DESCRIPTOR;
     assert_eq!(descriptor.name, "transpose");
     assert_eq!(descriptor.description, "Transpose input video.");
     assert_eq!(descriptor.inputs.len(), 1);
@@ -66,13 +66,13 @@ fn transpose_factory_options_reach_the_filter() {
     let mut numeric = create_filter_with_options("transpose", &[("dir", "1")]).unwrap();
 
     for filter in [&mut clock, &mut numeric] {
-        let mut frame = wedeo_core::Frame::new_video(2, 3, PixelFormat::Gray8);
+        let mut frame = oxmpeg_core::Frame::new_video(2, 3, PixelFormat::Gray8);
         frame
             .video_mut()
             .unwrap()
             .planes
-            .push(wedeo_core::frame::FramePlane {
-                buffer: wedeo_core::buffer::Buffer::from_slice(&[1u8, 2, 3, 4, 5, 6]),
+            .push(oxmpeg_core::frame::FramePlane {
+                buffer: oxmpeg_core::buffer::Buffer::from_slice(&[1u8, 2, 3, 4, 5, 6]),
                 offset: 0,
                 linesize: 2,
             });

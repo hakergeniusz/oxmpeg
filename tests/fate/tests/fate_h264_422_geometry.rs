@@ -4,19 +4,19 @@
 //! `h264pred_template.c:pred8x16_*`) and the 4:2:2 chroma reconstruction
 //! pipeline end to end against a bitexact JVT vector.
 
-use wedeo_codec::registry;
-use wedeo_codec_h264::intra_pred::predict_chroma_8x16;
-use wedeo_core::error::Error;
-use wedeo_core::frame::FrameData;
-use wedeo_core::frame::FramePlane;
-use wedeo_format::context::InputContext;
+use oxmpeg_codec::registry;
+use oxmpeg_codec_h264::intra_pred::predict_chroma_8x16;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::FrameData;
+use oxmpeg_core::frame::FramePlane;
+use oxmpeg_format::context::InputContext;
 
 use adler2::Adler32;
 use std::path::{Path, PathBuf};
 
 // Ensure codec and format registrations are linked.
-use wedeo_codec_h264 as _;
-use wedeo_format_h264 as _;
+use oxmpeg_codec_h264 as _;
+use oxmpeg_format_h264 as _;
 
 /// Allocate an 8x16 destination with padding (stride 16).
 fn dst() -> Vec<u8> {
@@ -45,7 +45,7 @@ fn chroma_8x16_dc_both_edges() {
 fn chroma_8x16_dc_top_only_uses_top_dc() {
     // With no left edge FFmpeg remaps DC to TOP_DC_PRED8x8: both column
     // halves are filled from the top samples for all 16 rows (previously
-    // wedeo filled the lower bands with mid-gray).
+    // oxmpeg filled the lower bands with mid-gray).
     let mut d = dst();
     let top = [100, 100, 100, 100, 200, 200, 200, 200];
     let left = [0u8; 16];

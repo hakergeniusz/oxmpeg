@@ -1,4 +1,4 @@
-# cargo-nextest configuration for wedeo
+# cargo-nextest configuration for oxmpeg
 # https://nexte.st/docs/configuration/
 
 [store]
@@ -39,19 +39,19 @@ path = "junit.xml"
 
 # FATE integration tests get more time (they do file I/O and spawn subprocesses)
 [[profile.default.overrides]]
-filter = "package(wedeo-fate) & kind(test)"
+filter = "package(oxmpeg-fate) & kind(test)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 leak-timeout = "2s"
 test-group = "fate-integration"
 
 [[profile.ci.overrides]]
-filter = "package(wedeo-fate) & kind(test)"
+filter = "package(oxmpeg-fate) & kind(test)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 leak-timeout = "2s"
 test-group = "fate-integration"
 
 # --- Test groups ---
-# FATE tests write to shared /tmp/wedeo-fate/ directories — limit concurrency
+# FATE tests write to shared /tmp/oxmpeg-fate/ directories — limit concurrency
 # to avoid filename collisions on files like asynth-44100-2.wav
 [test-groups.fate-integration]
 max-threads = 4

@@ -1,0 +1,69 @@
+[package]
+name = "oxmpeg-play"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Simple video player for oxmpeg (decode + display)"
+publish = false
+
+[[bin]]
+name = "oxmpeg-play"
+path = "src/main.rs"
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-scale = { workspace = true }
+oxmpeg-resample = { workspace = true }
+oxmpeg-codec-pcm = { workspace = true }
+oxmpeg-codec-h264 = { workspace = true }
+oxmpeg-format-wav = { workspace = true }
+oxmpeg-format-h264 = { workspace = true }
+oxmpeg-format-mp4 = { workspace = true }
+oxmpeg-rav1d = { workspace = true }
+oxmpeg-symphonia = { workspace = true }
+cpal = { workspace = true }
+pollster = { workspace = true }
+ringbuf = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }
+
+oxmpeg-filter-graph = { workspace = true }
+oxmpeg-filter-copy = { workspace = true }
+oxmpeg-filter-format = { workspace = true }
+oxmpeg-filter-crop = { workspace = true }
+oxmpeg-filter-hflip = { workspace = true }
+oxmpeg-filter-vflip = { workspace = true }
+oxmpeg-filter-pad = { workspace = true }
+oxmpeg-filter-transpose = { workspace = true }
+oxmpeg-filter-fps = { workspace = true }
+oxmpeg-format-ivf-mux = { workspace = true }
+oxmpeg-format-flv-demux = { workspace = true }
+oxmpeg-format-flv-mux = { workspace = true }
+oxmpeg-format-avi-demux = { workspace = true }
+oxmpeg-format-mpegts-demux = { workspace = true }
+oxmpeg-format-mpegts-mux = { workspace = true }
+oxmpeg-format-matroska-mux = { workspace = true }
+oxmpeg-format-ogg = { workspace = true }
+oxmpeg-bsf-h264-mp4toannexb = { workspace = true }
+oxmpeg-bsf-hevc-mp4toannexb = { workspace = true }
+oxmpeg-bsf-aac-adtstoasc = { workspace = true }
+oxmpeg-codec-flac-native = { workspace = true }
+oxmpeg-codec-mpegvideo = { workspace = true }
+oxmpeg-codec-mpeg12 = { workspace = true }
+oxmpeg-codec-vp8 = { workspace = true }
+oxmpeg-codec-hevc-ps = { workspace = true }
+oxmpeg-codec-hevc-cabac = { workspace = true }
+oxmpeg-codec-hevc-dsp = { workspace = true }
+oxmpeg-codec-hevc-refs = { workspace = true }
+oxmpeg-codec-hevc = { workspace = true }
+
+oxmpeg-format-hevc = { workspace = true }
+
+[lints]
+workspace = true

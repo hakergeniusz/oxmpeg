@@ -8,9 +8,9 @@ FATE harness. You do not edit any of those files.
 
 - **Yours, exclusively:** your crate directory (see `scripts/work_units.toml`) and
   `tests/fate/tests/fate_<your_crate>.rs`.
-- **Never touch:** root `Cargo.toml`, `Cargo.lock`, `crates/wedeo*/**`,
-  `bins/**`, `crates/wedeo-core/**`, `crates/wedeo-codec/**`,
-  `crates/wedeo-format/**`, `.github/**`, `test_suites/baselines/**`,
+- **Never touch:** root `Cargo.toml`, `Cargo.lock`, `crates/oxmpeg*/**`,
+  `bins/**`, `crates/oxmpeg-core/**`, `crates/oxmpeg-codec/**`,
+  `crates/oxmpeg-format/**`, `.github/**`, `test_suites/baselines/**`,
   `TODO.md`, `PROGRESS.md`, `DIVERGENCES.md`, `README.md`, another agent's
   crate, another agent's FATE test.
 - Need a shared interface change? Write it in your final report. The integrator
@@ -19,8 +19,8 @@ FATE harness. You do not edit any of those files.
 ## Setup
 
 ```bash
-git worktree add -b agent/<id> /var/tmp/wedeo-agent-<id> main
-cd /var/tmp/wedeo-agent-<id>
+git worktree add -b agent/<id> /var/tmp/oxmpeg-agent-<id> main
+cd /var/tmp/oxmpeg-agent-<id>
 source scripts/agent_env.sh <id>
 ```
 
@@ -35,7 +35,7 @@ Conformance assets in `/var/cache/zstd5/wedeo-ref/` are read-only.
 2. Implement the whole work unit. No partial codecs: decoder/format plus
    conformance tests must land together, or nothing lands.
 3. Register via `inventory::submit!` using the exact pattern from an existing
-   crate (`codecs/wedeo-codec-pcm/src/lib.rs`, `formats/wedeo-format-ivf/src/lib.rs`).
+   crate (`codecs/oxmpeg-codec-pcm/src/lib.rs`, `formats/oxmpeg-format-ivf/src/lib.rs`).
 4. Use `Result<T, E>` + `?`, `wrapping_*` for C overflow parity, safe Rust
    (`// SAFETY:` for the rare `unsafe`), `Vec<(String, String)>` for metadata.
 5. No `#[allow(clippy::*)]` without an explanatory comment. No `eprintln!`
@@ -46,14 +46,14 @@ Conformance assets in `/var/cache/zstd5/wedeo-ref/` are read-only.
 ```bash
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
-cargo test -p wedeo-<your-crate> -p wedeo-fate
+cargo test -p oxmpeg-<your-crate> -p oxmpeg-fate
 python3 scripts/framecrc_compare.py <conformance-vector> --pixel-detail
 python3 scripts/suite_runner.py --suite <your-shard> --check-snapshot \
   --snapshot-dir test_suites/baselines
 ```
 
 Never pass `--save-snapshot` with `test_suites/baselines` from an agent tree.
-If you need to record new passes, write to `$WEDEO_SNAPSHOT_DIR`.
+If you need to record new passes, write to `$OXMPEG_SNAPSHOT_DIR`.
 
 ## Deliverable
 

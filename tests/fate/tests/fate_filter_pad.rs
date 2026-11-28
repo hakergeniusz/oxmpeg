@@ -1,18 +1,18 @@
-//! Conformance/registration tests for `wedeo-filter-pad`.
+//! Conformance/registration tests for `oxmpeg-filter-pad`.
 //!
 //! Owned by the subagent implementing this work unit. Verifies that the `pad`
 //! filter is registered with the framework and that its output pixels and
 //! metadata match FFmpeg's `vf_pad` behavior on synthetic frames.
 
 // Ensure the registration is linked into the test binary.
-use wedeo_filter_pad as _;
+use oxmpeg_filter_pad as _;
 
-use wedeo_core::buffer::Buffer;
-use wedeo_core::frame::{Frame, FrameData, FramePlane};
-use wedeo_core::metadata::Metadata;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_core::rational::Rational;
-use wedeo_filter_pad::{
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
+use oxmpeg_core::metadata::Metadata;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_filter_pad::{
     Filter, FilterFormat, FormatsConfig, PadColor, PadFilter, create_filter_with_options,
     find_filter_by_name,
 };

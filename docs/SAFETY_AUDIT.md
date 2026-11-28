@@ -1,7 +1,7 @@
 # Safety Audit: rav1d adapter and H.264 shared picture
 
-Scope: `adapters/wedeo-rav1d/src/lib.rs` and
-`codecs/wedeo-codec-h264/src/shared_picture.rs` only. Other unsafe code in the
+Scope: `adapters/oxmpeg-rav1d/src/lib.rs` and
+`codecs/oxmpeg-codec-h264/src/shared_picture.rs` only. Other unsafe code in the
 workspace was out of scope for this work unit.
 
 Method: every `unsafe fn`, `unsafe impl`, `unsafe` block and `#[allow(...)]` in
@@ -21,7 +21,7 @@ an adjacent, explicit justification. All 7 constructs in `shared_picture.rs`
 are now documented, and the bare `#[allow(clippy::mut_from_ref)]` has a written
 justification.
 
-## rav1d adapter (`adapters/wedeo-rav1d/src/lib.rs`)
+## rav1d adapter (`adapters/oxmpeg-rav1d/src/lib.rs`)
 
 | File:line | Construct | Rationale | Remaining risk |
 | --- | --- | --- | --- |
@@ -65,7 +65,7 @@ justification.
   aliasing, lifetime and thread safety it relies on. The `unsafe impl Send`
   now names rav1d's upstream `Send + Sync` justification.
 
-## H.264 shared picture (`codecs/wedeo-codec-h264/src/shared_picture.rs`)
+## H.264 shared picture (`codecs/oxmpeg-codec-h264/src/shared_picture.rs`)
 
 | File:line | Construct | Rationale | Remaining risk |
 | --- | --- | --- | --- |
@@ -118,14 +118,14 @@ just a conformance regression.
 ## Verification
 
 * `cargo fmt --all -- --check` - clean.
-* `cargo clippy -p wedeo-rav1d -p wedeo-codec-h264 --all-targets -- -D warnings` -
+* `cargo clippy -p oxmpeg-rav1d -p oxmpeg-codec-h264 --all-targets -- -D warnings` -
   clean (only pre-existing workspace-manifest warnings from Cargo).
-* `cargo test -p wedeo-rav1d -p wedeo-codec-h264` - 319 passed, 0 failed
+* `cargo test -p oxmpeg-rav1d -p oxmpeg-codec-h264` - 319 passed, 0 failed
   (4 ignored), plus doc tests.
 * FATE integration tests: `fate_av1` 4/4 passed; `fate_h264` 21/22 passed.
   The remaining test, `fate_h264_high422_10bit_frame_layout`, hangs in this
   checkout: a debug-build `attempt to multiply with overflow` panic at
-  `codecs/wedeo-codec-h264/src/dequant.rs:210` occurs on a decoder worker
+  `codecs/oxmpeg-codec-h264/src/dequant.rs:210` occurs on a decoder worker
   thread, after which the main test waits forever. That file is outside this
   work unit; the failure reproduces when the test is run alone and is
   unrelated to the unsafe-comment changes made here.

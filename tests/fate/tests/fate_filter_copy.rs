@@ -1,14 +1,14 @@
-//! Conformance / registration tests for `wedeo-filter-copy`.
+//! Conformance / registration tests for `oxmpeg-filter-copy`.
 //!
 //! Mirrors FFmpeg's `vf_copy` filter: the registered `copy` filter must copy
 //! the input video unchanged to the output, preserving all metadata.
 
-// Ensure the inventory registration from `wedeo-filter-copy` is linked in.
-use wedeo_filter_copy as _;
+// Ensure the inventory registration from `oxmpeg-filter-copy` is linked in.
+use oxmpeg_filter_copy as _;
 
-use wedeo_core::frame::Frame;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_filter_copy::framework::registry::find_filter_by_name;
+use oxmpeg_core::frame::Frame;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_filter_copy::framework::registry::find_filter_by_name;
 
 #[test]
 fn copy_filter_is_registered() {

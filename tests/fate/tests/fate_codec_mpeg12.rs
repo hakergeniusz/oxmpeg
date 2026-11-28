@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-codec-mpeg12`.
+//! Conformance tests for `oxmpeg-codec-mpeg12`.
 //!
 //! * verifies both native decoders are registered at priority 100;
 //! * checks bitexact framecrc parity on a deterministic, frame-picture
@@ -14,17 +14,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // Ensure native + demuxer registrations are linked into this test binary.
-use wedeo_codec_mpeg12 as _;
-use wedeo_format_mpegts_demux as _;
+use oxmpeg_codec_mpeg12 as _;
+use oxmpeg_format_mpegts_demux as _;
 
-use wedeo_codec::decoder::{Decoder, DecoderBuilder};
-use wedeo_codec::registry::{find_decoder, find_decoder_by_name};
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::frame::FramePlane;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_format::context::InputContext;
+use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
+use oxmpeg_codec::registry::{find_decoder, find_decoder_by_name};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::FramePlane;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_format::context::InputContext;
 
 /// MPEG-2 FATE samples that the workspace's MPEG-TS demuxer can open.
 const MPEG2_SAMPLES: &[&str] = &[
@@ -66,8 +66,8 @@ fn pack_plane(plane: &FramePlane, w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-/// Decode one MPEG video stream with wedeo, returning tightly packed YUV.
-fn decode_with_wedeo(path: &Path) -> Result<Vec<Vec<u8>>, String> {
+/// Decode one MPEG video stream with oxmpeg, returning tightly packed YUV.
+fn decode_with_oxmpeg(path: &Path) -> Result<Vec<Vec<u8>>, String> {
     let path_str = path.to_str().unwrap_or("");
     let mut ctx = InputContext::open(path_str).map_err(|e| format!("open: {e}"))?;
     let Some(stream) = ctx.streams.iter().find(|s| {
@@ -161,7 +161,7 @@ fn ffmpeg_adler32(data: &[u8]) -> u32 {
     hasher.checksum()
 }
 
-fn wedeo_framecrc(frames: &[Vec<u8>]) -> Vec<String> {
+fn oxmpeg_framecrc(frames: &[Vec<u8>]) -> Vec<String> {
     frames
         .iter()
         .map(|f| format!("0x{:08x}", ffmpeg_adler32(f)))
@@ -174,7 +174,7 @@ fn synthetic_frame_picture_stream() -> Option<PathBuf> {
     let dir = std::env::var("TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir())
-        .join("wedeo-mpeg12-synthetic");
+        .join("oxmpeg-mpeg12-synthetic");
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join("frame_pictures.ts");
     let status = Command::new("ffmpeg")
@@ -211,12 +211,12 @@ fn test_frame_picture_bitexact_framecrc() {
         eprintln!("SKIP: ffmpeg could not generate a synthetic MPEG-2 stream");
         return;
     };
-    let frames = decode_with_wedeo(&path).expect("decode synthetic stream");
+    let frames = decode_with_oxmpeg(&path).expect("decode synthetic stream");
     assert_eq!(frames.len(), 10, "unexpected frame count");
-    let wedeo = wedeo_framecrc(&frames);
+    let oxmpeg = oxmpeg_framecrc(&frames);
     let ffmpeg = ffmpeg_framecrc(&path);
-    assert_eq!(wedeo.len(), ffmpeg.len());
-    let matching = wedeo.iter().zip(&ffmpeg).filter(|(a, b)| a == b).count();
+    assert_eq!(oxmpeg.len(), ffmpeg.len());
+    let matching = oxmpeg.iter().zip(&ffmpeg).filter(|(a, b)| a == b).count();
     eprintln!(
         "synthetic frame-picture stream: {matching}/{} bitexact",
         ffmpeg.len()
@@ -230,11 +230,11 @@ fn test_fate_mpeg2_sample_conformance() {
     let mut t_mpg_bitexact = None;
     let mut field_bitexact = None;
     for &relative in MPEG2_SAMPLES {
-        let Some(path) = wedeo_fate::fate_sample(relative) else {
+        let Some(path) = oxmpeg_fate::fate_sample(relative) else {
             eprintln!("Skipping missing FATE sample: {relative}");
             continue;
         };
-        let frames = match decode_with_wedeo(&path) {
+        let frames = match decode_with_oxmpeg(&path) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("{relative}: decode error: {e}");
@@ -242,41 +242,41 @@ fn test_fate_mpeg2_sample_conformance() {
                 continue;
             }
         };
-        let wedeo = wedeo_framecrc(&frames);
+        let oxmpeg = oxmpeg_framecrc(&frames);
         let ffmpeg = ffmpeg_framecrc(&path);
-        let total = wedeo.len().max(ffmpeg.len());
-        let matching = wedeo.iter().zip(&ffmpeg).filter(|(a, b)| a == b).count();
+        let total = oxmpeg.len().max(ffmpeg.len());
+        let matching = oxmpeg.iter().zip(&ffmpeg).filter(|(a, b)| a == b).count();
         eprintln!(
-            "{relative}: wedeo={} ffmpeg={} bitexact={matching}/{total}",
-            wedeo.len(),
+            "{relative}: oxmpeg={} ffmpeg={} bitexact={matching}/{total}",
+            oxmpeg.len(),
             ffmpeg.len()
         );
         if relative == "mpeg2/t.mpg" {
             // B frames must predict exactly: skipped B macroblocks reuse the
             // previous vectors, and a repeated sequence header at a GOP
             // boundary must keep the previous GOP's forward reference.
-            t_mpg_bitexact = Some((wedeo.len(), ffmpeg.len(), matching));
+            t_mpg_bitexact = Some((oxmpeg.len(), ffmpeg.len(), matching));
         } else if relative == "mpeg2/mpeg2_field_encoding.ts" {
             // Second-field DMV macroblocks must perform both field
             // predictions; dropping the second one leaves smooth residual
             // errors that accumulate through the GOP. The final access unit
             // is truncated in the sample: FFmpeg does not conceal errors in
             // field pictures, so its missing rows show the contents of the
-            // recycled frame buffer (frame N-3). Wedeo reproduces that by
+            // recycled frame buffer (frame N-3). Oxmpeg reproduces that by
             // starting each field pair from the same recycled picture.
-            field_bitexact = Some((wedeo.len(), ffmpeg.len(), matching));
+            field_bitexact = Some((oxmpeg.len(), ffmpeg.len(), matching));
         }
         assert!(!frames.is_empty(), "{relative}: decoded no frames");
         checked += 1;
     }
-    wedeo_fate::skip_if_no_samples!(checked, "MPEG-2");
-    if let Some((wedeo_len, ffmpeg_len, matching)) = t_mpg_bitexact {
-        assert_eq!(wedeo_len, ffmpeg_len, "t.mpg: frame count mismatch");
+    oxmpeg_fate::skip_if_no_samples!(checked, "MPEG-2");
+    if let Some((oxmpeg_len, ffmpeg_len, matching)) = t_mpg_bitexact {
+        assert_eq!(oxmpeg_len, ffmpeg_len, "t.mpg: frame count mismatch");
         assert_eq!(matching, ffmpeg_len, "t.mpg: every frame must be bitexact");
     }
-    if let Some((wedeo_len, ffmpeg_len, matching)) = field_bitexact {
+    if let Some((oxmpeg_len, ffmpeg_len, matching)) = field_bitexact {
         assert_eq!(
-            wedeo_len, ffmpeg_len,
+            oxmpeg_len, ffmpeg_len,
             "field-encoding sample: frame count mismatch"
         );
         assert_eq!(

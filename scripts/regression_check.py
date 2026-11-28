@@ -15,7 +15,7 @@ Usage:
     python3 scripts/regression_check.py -v
 
 Requires:
-    - wedeo-framecrc binary (cargo build)
+    - oxmpeg-framecrc binary (cargo build)
     - ffmpeg binary in PATH
     - scripts/.conformance_snapshot.json (from conformance_full.py --save-snapshot)
 """
@@ -27,7 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from conformance_full import SNAPSHOT_PATH, load_snapshot
-from wedeo_utils import find_wedeo_binary
+from oxmpeg_utils import find_oxmpeg_binary
 from framecrc_compare import compare_one
 
 
@@ -51,7 +51,7 @@ def main():
         print("Snapshot has no passing files.", file=sys.stderr)
         sys.exit(2)
 
-    wedeo_bin = find_wedeo_binary()
+    oxmpeg_bin = find_oxmpeg_binary()
     t0 = time.monotonic()
     regressions = []
     tested = 0
@@ -67,7 +67,7 @@ def main():
 
         tested += 1
         try:
-            total, matching, diff_frames, _ = compare_one(fpath, wedeo_bin)
+            total, matching, diff_frames, _ = compare_one(fpath, oxmpeg_bin)
         except Exception as e:
             regressions.append((fname, -1, -1))
             print(f"  ERROR     {fname}: {e}")

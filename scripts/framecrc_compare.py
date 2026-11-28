@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare framecrc output between wedeo and FFmpeg for H.264 files.
+"""Compare framecrc output between oxmpeg and FFmpeg for H.264 files.
 
 Runs both decoders, compares per-frame CRCs, and optionally does per-plane
 pixel-level analysis on mismatching frames.
@@ -15,7 +15,7 @@ Usage:
     python3 scripts/framecrc_compare.py --pixel-detail fate-suite/h264-conformance/SVA_CL1_E.264
 
 Requires:
-    - wedeo-framecrc binary (cargo build)
+    - oxmpeg-framecrc binary (cargo build)
     - ffmpeg binary in PATH
     - numpy (for --pixel-detail mode)
 """
@@ -26,9 +26,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wedeo_utils import (
+from oxmpeg_utils import (
     decode_yuv,
-    find_wedeo_binary,
+    find_oxmpeg_binary,
     get_video_info,
     run_framecrc,
 )
@@ -43,17 +43,17 @@ CONFORMANCE_FILES = [
 ]
 
 
-def compare_one(input_path, wedeo_bin, no_deblock=False, pixel_detail=False):
+def compare_one(input_path, oxmpeg_bin, no_deblock=False, pixel_detail=False):
     """Compare framecrc for a single file. Returns (total, matching, diff_frame_indices, plane_info).
 
     'total' is the number of frames compared (min of both counts).
     When frame counts differ, the extra frames from the longer output are
-    counted as diffs so that 0-wedeo-frame / N-ffmpeg-frame mismatches are
+    counted as diffs so that 0-oxmpeg-frame / N-ffmpeg-frame mismatches are
     never silently reported as BITEXACT.
     """
-    env = {"WEDEO_NO_DEBLOCK": "1"} if no_deblock else {}
+    env = {"OXMPEG_NO_DEBLOCK": "1"} if no_deblock else {}
 
-    wedeo_crcs = run_framecrc([str(wedeo_bin), str(input_path)], env=env)
+    oxmpeg_crcs = run_framecrc([str(oxmpeg_bin), str(input_path)], env=env)
 
     ffmpeg_cmd = ["ffmpeg", "-bitexact"]
     if no_deblock:
@@ -62,13 +62,13 @@ def compare_one(input_path, wedeo_bin, no_deblock=False, pixel_detail=False):
     ffmpeg_crcs = run_framecrc(ffmpeg_cmd)
 
     # Use max so that a frame-count mismatch is always visible.
-    total = max(len(wedeo_crcs), len(ffmpeg_crcs))
-    comparable = min(len(wedeo_crcs), len(ffmpeg_crcs))
+    total = max(len(oxmpeg_crcs), len(ffmpeg_crcs))
+    comparable = min(len(oxmpeg_crcs), len(ffmpeg_crcs))
     matching = 0
     diffs = []
 
     for i in range(comparable):
-        if wedeo_crcs[i] == ffmpeg_crcs[i]:
+        if oxmpeg_crcs[i] == ffmpeg_crcs[i]:
             matching += 1
         else:
             diffs.append(i)
@@ -83,7 +83,7 @@ def compare_one(input_path, wedeo_bin, no_deblock=False, pixel_detail=False):
         pixel_diffs = [i for i in diffs if i < comparable]
         if pixel_diffs:
             plane_info = pixel_plane_analysis(
-                input_path, wedeo_bin, no_deblock, pixel_diffs
+                input_path, oxmpeg_bin, no_deblock, pixel_diffs
             )
 
     return total, matching, diffs, plane_info
@@ -116,7 +116,7 @@ def probe_pix_fmt(input_path):
     return lines[0] if lines else None
 
 
-def pixel_plane_analysis(input_path, wedeo_bin, no_deblock, diff_frames):
+def pixel_plane_analysis(input_path, oxmpeg_bin, no_deblock, diff_frames):
     """Decode raw YUV and compare Y/U/V planes for differing frames.
 
     Only 8-bit 4:2:0 is analysed: decode_yuv() asks FFmpeg for yuv420p, so
@@ -134,14 +134,14 @@ def pixel_plane_analysis(input_path, wedeo_bin, no_deblock, diff_frames):
 
     import numpy as np
 
-    info = get_video_info(input_path, wedeo_bin=wedeo_bin, no_deblock=no_deblock)
+    info = get_video_info(input_path, oxmpeg_bin=oxmpeg_bin, no_deblock=no_deblock)
     w, h = info.width, info.height
     cw, ch = w // 2, h // 2
     y_size = w * h
     uv_size = cw * ch
     frame_size = y_size + 2 * uv_size
 
-    wd = decode_yuv(input_path, "wedeo", no_deblock=no_deblock, wedeo_bin=wedeo_bin)
+    wd = decode_yuv(input_path, "oxmpeg", no_deblock=no_deblock, oxmpeg_bin=oxmpeg_bin)
     fd = decode_yuv(input_path, "ffmpeg", no_deblock=no_deblock)
 
     min_len = min(len(wd), len(fd))
@@ -171,7 +171,7 @@ def pixel_plane_analysis(input_path, wedeo_bin, no_deblock, diff_frames):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare framecrc: wedeo vs FFmpeg")
+    parser = argparse.ArgumentParser(description="Compare framecrc: oxmpeg vs FFmpeg")
     parser.add_argument("input", nargs="?", help="H.264 input file")
     parser.add_argument("--all", action="store_true", help="Compare all 17 Baseline files")
     parser.add_argument("--no-deblock", action="store_true", help="Disable deblocking filter")
@@ -181,7 +181,7 @@ def main():
                         help="Path to conformance files (default: fate-suite/h264-conformance)")
     args = parser.parse_args()
 
-    wedeo_bin = find_wedeo_binary()
+    oxmpeg_bin = find_oxmpeg_binary()
 
     if args.all:
         files = [Path(args.fate_dir) / f for f in CONFORMANCE_FILES]
@@ -201,7 +201,7 @@ def main():
 
         total_files += 1
         total, matching, diffs, plane_info = compare_one(
-            input_path, wedeo_bin, args.no_deblock, args.pixel_detail
+            input_path, oxmpeg_bin, args.no_deblock, args.pixel_detail
         )
 
         if not diffs:

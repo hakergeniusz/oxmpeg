@@ -1,7 +1,7 @@
 //! High 10 intra reconstruction regression tests.
 //!
-//! Covers the `u16` reconstruction path in `wedeo-codec-h264::hires` and the
-//! bit-depth scaling of the deblocking thresholds in `wedeo-codec-h264::deblock`.
+//! Covers the `u16` reconstruction path in `oxmpeg-codec-h264::hires` and the
+//! bit-depth scaling of the deblocking thresholds in `oxmpeg-codec-h264::deblock`.
 //!
 //! References: FFmpeg `h264_mb_template.c`, `h264idct_template.c`,
 //! `h264pred_template.c`, `h264_loopfilter.c`, `h264dsp_template.c`.
@@ -9,14 +9,14 @@
 use std::path::{Path, PathBuf};
 
 // Ensure codec and format registrations are linked.
-use wedeo_codec_h264 as _;
-use wedeo_format_h264 as _;
+use oxmpeg_codec_h264 as _;
+use oxmpeg_format_h264 as _;
 
-use wedeo_codec::registry;
-use wedeo_core::error::Error;
-use wedeo_core::frame::FrameData;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_format::context::InputContext;
+use oxmpeg_codec::registry;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::FrameData;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_format::context::InputContext;
 
 fn frext_file(name: &str) -> Option<PathBuf> {
     let dir = std::env::var("FATE_SUITE").ok()?;
@@ -127,13 +127,13 @@ fn fate_h264_high10_intra_bitexact() {
     let Some(path) = frext_file("PPH10I1_Panasonic_A.264") else {
         return;
     };
-    let wedeo = std::env::var("CARGO_BIN_EXE_wedeo-framecrc")
+    let oxmpeg = std::env::var("CARGO_BIN_EXE_oxmpeg-framecrc")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("wedeo-framecrc"));
-    let wedeo_out = std::process::Command::new(wedeo)
+        .unwrap_or_else(|_| PathBuf::from("oxmpeg-framecrc"));
+    let oxmpeg_out = std::process::Command::new(oxmpeg)
         .arg(&path)
         .output()
-        .expect("run wedeo-framecrc");
+        .expect("run oxmpeg-framecrc");
     let ffmpeg_out = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-bitexact", "-i"])
         .arg(&path)
@@ -147,8 +147,8 @@ fn fate_h264_high10_intra_bitexact() {
             .filter_map(|l| l.rsplit(',').next().map(|c| c.trim().to_string()))
             .collect()
     };
-    let wedeo_crcs = crcs(&wedeo_out.stdout);
+    let oxmpeg_crcs = crcs(&oxmpeg_out.stdout);
     let ffmpeg_crcs = crcs(&ffmpeg_out.stdout);
-    assert!(!wedeo_crcs.is_empty());
-    assert_eq!(wedeo_crcs, ffmpeg_crcs);
+    assert!(!oxmpeg_crcs.is_empty());
+    assert_eq!(oxmpeg_crcs, ffmpeg_crcs);
 }

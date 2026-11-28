@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-filter-hflip`.
+//! Conformance tests for `oxmpeg-filter-hflip`.
 //!
 //! Two layers of verification:
 //! 1. The filter is discoverable through the `FilterFactory` registry and its
@@ -10,13 +10,13 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use wedeo_core::buffer::Buffer;
-use wedeo_core::frame::{Frame, FramePlane};
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_filter_hflip::{FilterFormat, FormatsConfig, RegisteredFilter as Filter, registry};
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::frame::{Frame, FramePlane};
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_filter_hflip::{FilterFormat, FormatsConfig, RegisteredFilter as Filter, registry};
 
 fn tmp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("wedeo-fate-hflip");
+    let dir = std::env::temp_dir().join("oxmpeg-fate-hflip");
     std::fs::create_dir_all(&dir).expect("create tmp dir");
     dir
 }

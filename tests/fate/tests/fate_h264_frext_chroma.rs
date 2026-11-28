@@ -1,6 +1,6 @@
 //! FATE-style tests for H.264 FRext 4:2:2 chroma coefficient handling.
 //!
-//! Focused on the coefficient-parsing paths owned by `wedeo-codec-h264`:
+//! Focused on the coefficient-parsing paths owned by `oxmpeg-codec-h264`:
 //! CAVLC 4:2:2 chroma DC token/total-zeros tables, chroma AC neighbor
 //! contexts across both chroma planes, and CABAC 4:2:2 chroma DC context
 //! offsets. Conformance vectors are decoded end-to-end to verify the
@@ -10,18 +10,18 @@
 use std::path::{Path, PathBuf};
 
 // Ensure codec and format registrations are linked.
-use wedeo_codec_h264 as _;
-use wedeo_format_h264 as _;
+use oxmpeg_codec_h264 as _;
+use oxmpeg_format_h264 as _;
 
-use wedeo_codec::registry;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::frame::FrameData;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_format::context::InputContext;
+use oxmpeg_codec::registry;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::frame::FrameData;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_format::context::InputContext;
 
-use wedeo_codec::bitstream::{BitRead, BitReadBE};
-use wedeo_codec_h264::cavlc::{NeighborContext, compute_nc};
-use wedeo_codec_h264::cavlc_tables::{
+use oxmpeg_codec::bitstream::{BitRead, BitReadBE};
+use oxmpeg_codec_h264::cavlc::{NeighborContext, compute_nc};
+use oxmpeg_codec_h264::cavlc_tables::{
     read_coeff_token_chroma422_dc, read_total_zeros_chroma422_dc,
 };
 
@@ -66,12 +66,12 @@ fn decode_vector(path: &Path) -> Option<(usize, PixelFormat)> {
                                 count += 1;
                             }
                         }
-                        Err(wedeo_core::error::Error::Again) => break,
+                        Err(oxmpeg_core::error::Error::Again) => break,
                         Err(_) => break,
                     }
                 }
             }
-            Err(wedeo_core::error::Error::Eof) => break,
+            Err(oxmpeg_core::error::Error::Eof) => break,
             Err(_) => break,
         }
     }

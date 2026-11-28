@@ -1,17 +1,17 @@
-//! FATE registration and conformance tests for `wedeo-bsf-hevc-mp4toannexb`.
+//! FATE registration and conformance tests for `oxmpeg-bsf-hevc-mp4toannexb`.
 
 // Ensure the inventory registration is linked into this test binary.
-use wedeo_bsf_hevc_mp4toannexb as _;
+use oxmpeg_bsf_hevc_mp4toannexb as _;
 
-use wedeo_codec::bitstream_filter::{
+use oxmpeg_codec::bitstream_filter::{
     BitstreamFilter, bitstream_filters, create_initialized_bitstream_filter, find_bitstream_filter,
 };
-use wedeo_codec::decoder::CodecParameters;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::{Packet, PacketSideData, PacketSideDataType};
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::{Packet, PacketSideData, PacketSideDataType};
 
-use wedeo_bsf_hevc_mp4toannexb::HevcMp4ToAnnexb;
+use oxmpeg_bsf_hevc_mp4toannexb::HevcMp4ToAnnexb;
 
 #[test]
 fn registered_by_name() {

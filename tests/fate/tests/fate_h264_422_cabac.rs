@@ -9,21 +9,21 @@
 //! `h->non_zero_count[mb_xy]` for the left/top macroblocks.
 //!
 //! FFmpeg's scan8 table places 4:2:2 chroma blocks in a 4x2 cache grid
-//! (Cb rows 6..9, Cr rows 11..14, cols 4..5). Wedeo stores chroma NNZ as
+//! (Cb rows 6..9, Cr rows 11..14, cols 4..5). Oxmpeg stores chroma NNZ as
 //! Cb[16..24] and Cr[24..32], two columns by four rows, so the left/top
 //! context indices need an explicit 4:2:2 mapping. The 4:2:0 path is
 //! deliberately left untouched.
 
 use std::path::PathBuf;
 
-use wedeo_codec::registry;
-use wedeo_codec_h264 as _;
-use wedeo_codec_h264::cabac::{CabacNeighborCtx, get_nz_neighbors};
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::frame::FrameData;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_format::context::InputContext;
-use wedeo_format_h264 as _;
+use oxmpeg_codec::registry;
+use oxmpeg_codec_h264 as _;
+use oxmpeg_codec_h264::cabac::{CabacNeighborCtx, get_nz_neighbors};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::frame::FrameData;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_format::context::InputContext;
+use oxmpeg_format_h264 as _;
 
 /// JVT FRext vector location (read-only conformance asset).
 fn jvt_frext_file(name: &str) -> PathBuf {
@@ -33,7 +33,7 @@ fn jvt_frext_file(name: &str) -> PathBuf {
 }
 
 /// FFmpeg MB0 flat NNZ values (`h->non_zero_count[0][16..48]`) from gdb,
-/// converted into Wedeo's two-columns-per-row chroma storage.
+/// converted into Oxmpeg's two-columns-per-row chroma storage.
 fn ffmpeg_mb0_chroma_nnz() -> [u8; 16] {
     // FFmpeg flat slots: Cb [3,3,0,0, 3,5,0,0, 5,0,0,0, 5,2,0,0],
     // Cr [3,3,0,0, 3,6,0,0, 5,2,0,0, 4,0,0,0].
@@ -110,7 +110,7 @@ fn cbf_422_top_neighbor_uses_bottom_chroma_row() {
 #[test]
 fn cbf_420_neighbor_mapping_is_unchanged() {
     let mut ctx = CabacNeighborCtx::new(2, 2);
-    // Cb rows [7, 9], Cr rows [11, 13] in Wedeo's flat 2x2 layout.
+    // Cb rows [7, 9], Cr rows [11, 13] in Oxmpeg's flat 2x2 layout.
     ctx.nz_count[16] = 7;
     ctx.nz_count[18] = 9;
     ctx.nz_count[17] = 8;
@@ -163,12 +163,12 @@ fn frext_422_cabac_vectors_stay_in_sync() {
                                     frames += 1;
                                 }
                             }
-                            Err(wedeo_core::error::Error::Again) => break,
+                            Err(oxmpeg_core::error::Error::Again) => break,
                             Err(_) => break,
                         }
                     }
                 }
-                Err(wedeo_core::error::Error::Eof) => break,
+                Err(oxmpeg_core::error::Error::Eof) => break,
                 Err(_) => break,
             }
         }

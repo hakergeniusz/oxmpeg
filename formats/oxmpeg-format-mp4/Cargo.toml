@@ -1,0 +1,20 @@
+[package]
+name = "oxmpeg-format-mp4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "MP4/MOV format demuxer and muxer for oxmpeg"
+
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

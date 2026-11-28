@@ -1,0 +1,3418 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+#![allow(unsafe_code)] // verified FFmpeg-derived SIMD/FFI/tile-threading kernels
+// H.264/AVC decoder.
+//
+// Implements NAL unit parsing (SPS, PPS, slice header) and macroblock-level
+// decoding for I-frames via CAVLC, intra prediction, dequantization, IDCT,
+// and in-loop deblocking.
+//
+// Reference: FFmpeg libavcodec/h264dec.c, h264_slice.c
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use tracing::{debug, trace, warn};
+use oxmpeg_codec::bitstream::{BitRead, BitReadBE, get_ue_golomb};
+use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
+use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
+use oxmpeg_codec::registry::DecoderFactory;
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::frame::{Frame, FrameData, FrameFlags, FramePlane, PictureType};
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
+use oxmpeg_core::pixel_format::PixelFormat;
+
+use crate::deblock::{self, PictureBuffer};
+use crate::dpb::{Dpb, DpbEntry, RefStatus};
+use crate::mb::{self, FrameDecodeContext};
+use crate::nal::{NalUnit, NalUnitType, split_annex_b, split_nalff};
+use crate::pps::{Pps, parse_pps};
+use crate::refs::{self, RefListEntry};
+use crate::shared_picture::{BufferPool, RefPic, SharedPicture};
+use crate::slice::{SliceHeader, SliceType, parse_slice_header};
+use crate::sps::{Sps, parse_sps};
+use crate::thread_pool::{DecodeThreadPool, FrameWork, InFlightDecode, SliceWorkUnit};
+
+/// Map a slice's `first_mb_in_slice` to a frame MB address.
+///
+/// PAFF field slices address MBs in field rows; the decode context stores
+/// pixels in frame rows. FFmpeg h264_slice.c:2040-2050 maps `mb_y` to
+/// `(first_mb / mb_width) << 1`, plus one for the bottom field.
+fn paff_frame_mb_addr(hdr: &SliceHeader, first_mb: u32, mb_width: u32) -> u32 {
+    if !hdr.field_pic_flag {
+        return first_mb;
+    }
+    let field_y = first_mb / mb_width;
+    let field_x = first_mb % mb_width;
+    field_y * 2 * mb_width + field_x + u32::from(hdr.bottom_field_flag) * mb_width
+}
+
+// ---------------------------------------------------------------------------
+// Threading configuration
+// ---------------------------------------------------------------------------
+
+/// Number of frame-decode worker threads.
+/// Reads `OXMPEG_THREADS` env var (1 = single-threaded, 0 or unset = auto).
+fn decode_thread_count() -> usize {
+    if let Some(n) = std::env::var("OXMPEG_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        return n.clamp(1, 4);
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2)
+}
+
+// ---------------------------------------------------------------------------
+// Sample format helpers
+// ---------------------------------------------------------------------------
+
+/// Select the output pixel format from SPS bit depth and chroma format.
+///
+/// FFmpeg's `ff_h264_get_pix_fmt` maps 8-bit 4:2:0/4:2:2/4:4:4 to
+/// AV_PIX_FMT_YUV420P/YUV422P/YUV444P and 10-bit to the corresponding *P10LE
+/// formats. Monochrome is output as 4:2:0 (matching the existing Oxmpeg
+/// behavior and FFmpeg's `AV_PIX_FMT_YUV420P` fallback).
+pub(crate) fn pixel_format_for(bit_depth: u8, chroma_format_idc: u8) -> PixelFormat {
+    match (bit_depth, chroma_format_idc) {
+        (8, 2) => PixelFormat::Yuv422p,
+        (8, 3) => PixelFormat::Yuv444p,
+        (10, 0) | (10, 1) => PixelFormat::Yuv420p10le,
+        (10, 2) => PixelFormat::Yuv422p10le,
+        (10, 3) => PixelFormat::Yuv444p10le,
+        // Bit depths other than 8/10 have no Frame pixel format yet; keep the
+        // legacy 8-bit representation rather than losing the frame.
+        _ => PixelFormat::Yuv420p,
+    }
+}
+
+/// Full-precision high-depth reconstruction for an MB that the generic
+/// (`u8`) path has just decoded. `mb` is `Some` when the caller still owns the
+/// parsed macroblock (CABAC / direct CAVLC), which lets us handle I_PCM.
+#[allow(clippy::too_many_arguments)] // matches the decoder's per-MB parameter set
+fn post_decode_mb_hires(
+    fdc: &mut FrameDecodeContext,
+    hdr: &SliceHeader,
+    mb_x: u32,
+    mb_y: u32,
+    ref_pics: &[RefPic],
+    ref_pics_l1: &[RefPic],
+    mut mb: Option<&mut crate::cavlc::Macroblock>,
+) {
+    if !fdc.pic.is_high_depth() {
+        return;
+    }
+    if let Some(mb) = mb.as_mut()
+        && mb.is_pcm
+    {
+        crate::hires::decode_pcm_mb_hires(fdc, mb, mb_x, mb_y);
+    }
+    crate::hires::reconstruct_inter_mb_hires(
+        fdc,
+        hdr,
+        mb_x,
+        mb_y,
+        ref_pics,
+        ref_pics_l1,
+        mb.as_deref(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Decoder state
+// ---------------------------------------------------------------------------
+
+/// H.264/AVC decoder.
+///
+/// Parses SPS, PPS, and slice headers from NAL units. Decodes I-frames via
+/// CAVLC, intra prediction, dequantization, IDCT, and in-loop deblocking.
+pub struct H264Decoder {
+    /// Stored Sequence Parameter Sets, indexed by sps_id (0..31).
+    sps_list: [Option<Sps>; 32],
+    /// Stored Picture Parameter Sets, indexed by pps_id (0..255).
+    pps_list: Box<[Option<Pps>; 256]>,
+    /// Decoded frame width (from active SPS, after cropping).
+    width: u32,
+    /// Decoded frame height (from active SPS, after cropping).
+    height: u32,
+    /// Running frame counter for output PTS assignment.
+    frame_num: u64,
+    /// Queue of decoded frames awaiting output.
+    output_queue: VecDeque<Frame>,
+    /// True once send_packet(None) has been called (drain mode).
+    draining: bool,
+    /// A PPS requested an unsupported feature (currently FMO). FFmpeg w62
+    /// rejects the whole stream in that case and emits no frames; keep that
+    /// behaviour here instead of decoding slices that reference pictures
+    /// which were never decoded because their PPS was rejected.
+    fmo_rejected: bool,
+    /// NALFF length size for MP4/avcC-style streams (0 = Annex B).
+    nalff_length_size: u8,
+    /// Codec descriptor for the Decoder trait.
+    codec_descriptor: CodecDescriptor,
+    /// In-progress frame decode context for multi-slice frames.
+    current_fdc: Option<FrameDecodeContext>,
+    /// Last slice header for the current frame (for deblocking parameters).
+    current_last_hdr: Option<SliceHeader>,
+    /// Buffered slices for the current frame (decoded on worker thread).
+    pending_slices: Vec<SliceWorkUnit>,
+    /// Queue of in-flight frame metadata (dispatch order).
+    /// Non-ref B-frames accumulate here; ref frames trigger join-all.
+    in_flight_queue: VecDeque<InFlightFrame>,
+    /// Persistent thread pool for frame decode workers.
+    pool: DecodeThreadPool,
+    /// Monotonic counter for FIFO result ordering.
+    next_dispatch_id: u64,
+    /// Buffer for out-of-order results from the pool.
+    result_buffer: HashMap<u64, Box<InFlightDecode>>,
+    /// Pool of reusable PictureBuffers to avoid per-frame malloc/free.
+    buffer_pool: Arc<Mutex<BufferPool>>,
+    /// PTS of the current frame being decoded.
+    current_pts: i64,
+    /// Decoded Picture Buffer for reference picture management.
+    dpb: Dpb,
+    /// Reference list 0 (DPB indices) for the current slice.
+    ref_list_l0: Vec<RefListEntry>,
+    /// Reference list 1 (DPB indices) for B-slices.
+    ref_list_l1: Vec<RefListEntry>,
+    /// Whether the current NAL is an IDR.
+    current_is_idr: bool,
+    /// frame_num from the current slice header.
+    current_frame_num_h264: u32,
+    /// POC type 0 state: previous reference picture's PicOrderCntMsb.
+    prev_poc_msb: i32,
+    /// POC type 0 state: previous reference picture's pic_order_cnt_lsb.
+    prev_poc_lsb: u32,
+    /// Computed POC for the current picture.
+    current_poc: i32,
+    /// nal_ref_idc of the current picture (non-zero = reference).
+    current_nal_ref_idc: u8,
+    /// POC type 1/2 state: frame_num_offset for wrap detection.
+    frame_num_offset: i32,
+    /// POC type 1/2 state: previous frame_num_offset.
+    prev_frame_num_offset: i32,
+    /// POC type 1/2 state: previous frame_num (H.264 level).
+    prev_frame_num_h264: u32,
+    /// Reorder buffer depth (matching FFmpeg's `has_b_frames`).
+    /// Starts at `num_reorder_frames` from VUI, or 0 if not signalled.
+    /// Dynamically increased when B-frames or out-of-order POCs are detected.
+    reorder_depth: usize,
+    /// True if VUI bitstream_restriction is present (num_reorder_frames >= 0).
+    /// When set, reorder_depth is NOT dynamically increased beyond the VUI value
+    /// (matching FFmpeg h264_slice.c:1328 `!sps->bitstream_restriction_flag`).
+    has_bitstream_restriction: bool,
+    /// Sorted ascending history of recent POCs for out-of-order detection
+    /// (matching FFmpeg's `last_pocs` array in h264_slice.c).
+    last_pocs: [i64; 16],
+    /// Crop offsets in pixels from the active SPS.
+    crop_left: u32,
+    crop_top: u32,
+    /// Delayed picture buffer for POC-ordered output (matching FFmpeg's
+    /// `delayed_pic`). Frames are inserted here and the minimum-POC frame
+    /// is output when `delayed_pics.len() > reorder_depth`.
+    /// The bool flag is `mmco_reset` — set when MMCO-5 or out_of_order==16
+    /// causes a POC sequence restart. Acts as a barrier in min-POC search.
+    delayed_pics: Vec<(i32, Frame, bool)>, // (poc, frame, mmco_reset)
+    /// DPB slot index for the current frame's placeholder entry (Phase 3).
+    /// Set when store_placeholder is called at frame start, consumed in complete_in_flight.
+    current_dpb_idx: Option<usize>,
+    /// True when the in-progress frame is a pure PAFF top field awaiting its
+    /// complementary bottom field. The bottom slice joins this frame instead
+    /// of starting a new one (FFmpeg h264_field_start).
+    current_paff_top: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Frame-level threading types
+// ---------------------------------------------------------------------------
+
+/// Tracks an in-flight frame submitted to the thread pool.
+/// No longer holds a JoinHandle — the pool manages threads.
+struct InFlightFrame {
+    /// Monotonic dispatch ID for FIFO result ordering.
+    sequence_id: u64,
+    /// Pre-computed output ordering data (from pre-dispatch state update).
+    frame_mmco_reset: bool,
+    out_of_order: usize,
+}
+
+// Compile-time check: types must be Send for cross-thread dispatch.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<SliceWorkUnit>();
+    assert_send::<FrameDecodeContext>();
+};
+
+/// Inline deblock for a completed progressive MB row.
+///
+/// Deblocks the PREVIOUS row (Y-1), not the just-completed row (Y).
+/// This preserves intra prediction correctness: row Y's decode read
+/// pre-deblock pixels from row Y-1. It's now safe to deblock Y-1
+/// since no future decode will read its pre-deblock state.
+///
+/// After deblocking row Y-1, row Y-2 is finalized (row Y-1's top edge
+/// filter was the last write to row Y-2). So publish row Y-2.
+///
+/// When deblock is disabled: publish the completed row immediately.
+fn inline_deblock_row(
+    fdc: &mut FrameDecodeContext,
+    completed_row: u32,
+    mb_width: u32,
+    deblock_enabled: bool,
+) {
+    // Multi-slice parallel decode: skip inline deblock entirely.
+    // A serial deblock pass runs after all slices complete.
+    if fdc.postpone_deblock {
+        return;
+    }
+    if deblock_enabled {
+        if completed_row > 0 {
+            deblock::deblock_row(
+                &mut fdc.pic,
+                &fdc.mb_info,
+                &fdc.slice_table,
+                &fdc.slice_deblock_params,
+                completed_row - 1,
+                mb_width,
+            );
+            if completed_row > 1 {
+                fdc.pic.publish_row((completed_row - 2) as i32);
+            }
+        }
+    } else {
+        fdc.pic.publish_row(completed_row as i32);
+    }
+}
+
+/// Inline deblock for a PAFF bottom field row.
+///
+/// A bottom field row's same-field predecessor is two frame rows above, and
+/// row progress must not regress below the already-complete top field.
+///
+/// The bottom slice starts at frame row `first_row`; rows above it belong to
+/// the top field only and were already filtered by the top slice's deferred
+/// inline pass. Filtering them here a second time changes the top field's
+/// first row by a few units (measured on Freh7_B.264), because FFmpeg filters
+/// each field row exactly once.
+fn inline_deblock_paff_bottom_row(
+    fdc: &mut FrameDecodeContext,
+    completed_row: u32,
+    mb_width: u32,
+    deblock_enabled: bool,
+    is_paff_bottom: bool,
+    first_row: u32,
+) {
+    if !is_paff_bottom {
+        inline_deblock_row(
+            fdc,
+            completed_row.saturating_sub(1),
+            mb_width,
+            deblock_enabled,
+        );
+        return;
+    }
+    if !fdc.postpone_deblock && deblock_enabled && completed_row >= 2 {
+        let target = completed_row - 2;
+        if target < first_row {
+            return;
+        }
+        deblock::deblock_row(
+            &mut fdc.pic,
+            &fdc.mb_info,
+            &fdc.slice_table,
+            &fdc.slice_deblock_params,
+            target,
+            mb_width,
+        );
+    }
+}
+
+/// Inline deblock for a completed MBAFF pair row.
+///
+/// Same deferred-by-1 principle: deblocks the PREVIOUS pair row, then
+/// publishes the pair row before that.
+fn inline_deblock_pair_row(
+    fdc: &mut FrameDecodeContext,
+    pair_row: u32,
+    mb_width: u32,
+    deblock_enabled: bool,
+) {
+    if fdc.postpone_deblock {
+        return;
+    }
+    if deblock_enabled {
+        if pair_row > 0 {
+            deblock::deblock_row_mbaff(
+                &mut fdc.pic,
+                &fdc.mb_info,
+                &fdc.slice_table,
+                &fdc.slice_deblock_params,
+                pair_row - 1,
+                mb_width,
+            );
+            if pair_row > 1 {
+                fdc.pic.publish_row(((pair_row - 1) * 2 - 1) as i32);
+            }
+        }
+    } else {
+        fdc.pic.publish_row((pair_row * 2 + 1) as i32);
+    }
+}
+
+/// Compute intra4x4 right-column modes as i8 for CABAC neighbor storage.
+/// Mirrors the mode array computed in `apply_macroblock` for `NeighborContext`.
+fn mb_intra4x4_modes_i8(mb: &crate::cavlc::Macroblock, constrained_intra: bool) -> [i8; 16] {
+    if mb.is_intra4x4 {
+        let mut modes = [-1i8; 16];
+        for (i, mode) in modes.iter_mut().enumerate() {
+            *mode = mb.intra4x4_pred_mode[i] as i8;
+        }
+        modes
+    } else if mb.is_intra {
+        [2i8; 16] // DC_PRED for I_16x16, I_PCM
+    } else if constrained_intra {
+        [-1i8; 16] // unavailable for inter when constrained_intra_pred
+    } else {
+        [2i8; 16] // DC_PRED for inter (matches FFmpeg fill_decode_caches)
+    }
+}
+
+impl H264Decoder {
+    /// Create a new H264Decoder from codec parameters.
+    pub fn new(params: CodecParameters) -> Result<Self> {
+        let mut decoder = Self {
+            sps_list: Default::default(),
+            pps_list: Box::new(std::array::from_fn(|_| None)),
+            width: params.width.max(16),
+            height: params.height.max(16),
+            frame_num: 0,
+            output_queue: VecDeque::new(),
+            draining: false,
+            fmo_rejected: false,
+            nalff_length_size: 0,
+            codec_descriptor: CodecDescriptor {
+                id: CodecId::H264,
+                media_type: MediaType::Video,
+                name: "h264",
+                long_name: "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+                properties: CodecProperties::LOSSY.union(CodecProperties::REORDER),
+                profiles: &[],
+            },
+            current_fdc: None,
+            current_last_hdr: None,
+            pending_slices: Vec::new(),
+            in_flight_queue: VecDeque::new(),
+            pool: DecodeThreadPool::new(decode_thread_count()),
+            next_dispatch_id: 0,
+            result_buffer: HashMap::new(),
+            buffer_pool: Arc::new(Mutex::new(BufferPool::new())),
+            current_pts: 0,
+            dpb: Dpb::new(16),
+            ref_list_l0: Vec::new(),
+            ref_list_l1: Vec::new(),
+            current_is_idr: false,
+            current_frame_num_h264: 0,
+            prev_poc_msb: 0,
+            prev_poc_lsb: 0,
+            current_poc: 0,
+            current_nal_ref_idc: 0,
+            frame_num_offset: 0,
+            prev_frame_num_offset: 0,
+            prev_frame_num_h264: 0,
+            reorder_depth: 0,
+            has_bitstream_restriction: false,
+            last_pocs: [i64::MIN; 16],
+            crop_left: 0,
+            crop_top: 0,
+            delayed_pics: Vec::new(),
+            current_dpb_idx: None,
+            current_paff_top: false,
+        };
+
+        // Parse avcC extradata if present (MP4/NALFF format).
+        // avcC box layout:
+        //   byte 0: configurationVersion (1)
+        //   byte 1: AVCProfileIndication
+        //   byte 2: profile_compatibility
+        //   byte 3: AVCLevelIndication
+        //   byte 4: 6 reserved bits (111111) + lengthSizeMinusOne (2 bits)
+        //   byte 5: 3 reserved bits (111) + numOfSequenceParameterSets (5 bits)
+        //   then: { u16 spsLength, spsNALUnit[spsLength] } * numSPS
+        //   then: u8 numOfPictureParameterSets
+        //   then: { u16 ppsLength, ppsNALUnit[ppsLength] } * numPPS
+        if params.extradata.len() >= 7 && params.extradata[0] == 1 {
+            decoder.nalff_length_size = (params.extradata[4] & 0x03) + 1;
+            decoder.parse_avcc_extradata(&params.extradata)?;
+        }
+
+        Ok(decoder)
+    }
+
+    /// Parse SPS and PPS NAL units from avcC extradata.
+    fn parse_avcc_extradata(&mut self, extradata: &[u8]) -> Result<()> {
+        if extradata.len() < 7 {
+            return Err(Error::InvalidData);
+        }
+
+        let mut pos = 5;
+
+        // Parse SPS entries
+        let num_sps = (extradata[pos] & 0x1F) as usize;
+        pos += 1;
+        for _ in 0..num_sps {
+            if pos + 2 > extradata.len() {
+                return Err(Error::InvalidData);
+            }
+            let sps_len = u16::from_be_bytes([extradata[pos], extradata[pos + 1]]) as usize;
+            pos += 2;
+            if pos + sps_len > extradata.len() {
+                return Err(Error::InvalidData);
+            }
+            // The SPS NAL unit includes the header byte; parse_sps expects RBSP after it.
+            if sps_len > 1 {
+                let nalus = split_annex_b(
+                    // Wrap in a fake start code so split_annex_b can parse it,
+                    // or just call parse_nal_unit directly. Since we have raw NAL
+                    // bytes (header + RBSP), we can manually handle this.
+                    &extradata[pos..pos + sps_len],
+                );
+                // split_annex_b won't work on raw bytes without start codes.
+                // Instead, parse manually: byte 0 is NAL header, rest is raw RBSP.
+                if let Ok(sps) = parse_sps_from_nal(&extradata[pos..pos + sps_len]) {
+                    let id = sps.sps_id as usize;
+                    self.apply_sps(&sps);
+                    self.sps_list[id] = Some(sps);
+                }
+                // Suppress unused variable warning
+                let _ = nalus;
+            }
+            pos += sps_len;
+        }
+
+        // Parse PPS entries
+        if pos >= extradata.len() {
+            return Ok(());
+        }
+        let num_pps = extradata[pos] as usize;
+        pos += 1;
+        for _ in 0..num_pps {
+            if pos + 2 > extradata.len() {
+                return Err(Error::InvalidData);
+            }
+            let pps_len = u16::from_be_bytes([extradata[pos], extradata[pos + 1]]) as usize;
+            pos += 2;
+            if pos + pps_len > extradata.len() {
+                return Err(Error::InvalidData);
+            }
+            if pps_len > 1 {
+                match parse_pps_from_nal(&extradata[pos..pos + pps_len], &self.sps_list) {
+                    Ok(pps) => {
+                        let id = pps.pps_id as usize;
+                        self.pps_list[id] = Some(pps);
+                    }
+                    Err(Error::PatchwelcomeNotImplemented) => {
+                        warn!("FMO PPS in extradata rejected");
+                        self.fmo_rejected = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            pos += pps_len;
+        }
+
+        Ok(())
+    }
+
+    /// Compute Picture Order Count (type 0) per ITU-T H.264 Section 8.2.1.1.
+    ///
+    /// For IDR: POC = 0, reset prev_poc_msb/lsb.
+    /// For non-IDR: compute poc_msb from wrap-around detection of poc_lsb,
+    /// then poc = poc_msb + pic_order_cnt_lsb.
+    fn compute_poc_type0(
+        &mut self,
+        sps: &Sps,
+        hdr: &SliceHeader,
+        is_idr: bool,
+        _nal_ref_idc: u8,
+    ) -> i32 {
+        if is_idr {
+            self.prev_poc_msb = 0;
+            self.prev_poc_lsb = 0;
+            return hdr.pic_order_cnt_lsb as i32;
+        }
+
+        let max_poc_lsb = 1u32 << sps.log2_max_poc_lsb;
+        let poc_lsb = hdr.pic_order_cnt_lsb;
+
+        // Detect MSB wrap-around (spec 8-3)
+        let poc_msb = if poc_lsb < self.prev_poc_lsb
+            && (self.prev_poc_lsb.wrapping_sub(poc_lsb)) >= max_poc_lsb / 2
+        {
+            self.prev_poc_msb + max_poc_lsb as i32
+        } else if poc_lsb > self.prev_poc_lsb
+            && (poc_lsb.wrapping_sub(self.prev_poc_lsb)) > max_poc_lsb / 2
+        {
+            self.prev_poc_msb - max_poc_lsb as i32
+        } else {
+            self.prev_poc_msb
+        };
+
+        poc_msb + poc_lsb as i32
+    }
+
+    /// Compute frame_num_offset, handling wrap when frame_num < prev_frame_num.
+    ///
+    /// Reference: FFmpeg h264_parse.c:287-289.
+    fn compute_frame_num_offset(&mut self, frame_num: u32, max_frame_num: u32, is_idr: bool) {
+        if is_idr {
+            self.prev_frame_num_offset = 0;
+            self.frame_num_offset = 0;
+        } else {
+            self.frame_num_offset = self.prev_frame_num_offset;
+            if frame_num < self.prev_frame_num_h264 {
+                self.frame_num_offset += max_frame_num as i32;
+            }
+        }
+    }
+
+    /// Compute POC for poc_type == 2.
+    ///
+    /// Reference: FFmpeg h264_parse.c:344-352.
+    fn compute_poc_type2(&self, frame_num: u32, nal_ref_idc: u8) -> i32 {
+        let mut poc = 2 * (self.frame_num_offset + frame_num as i32);
+        if nal_ref_idc == 0 {
+            poc -= 1;
+        }
+        poc
+    }
+
+    /// Compute POC for poc_type == 1.
+    ///
+    /// Reference: FFmpeg h264_parse.c:308-343.
+    fn compute_poc_type1(&self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i32 {
+        let abs_frame_num = if sps.num_ref_frames_in_poc_cycle != 0 {
+            let mut afn = self.frame_num_offset + hdr.frame_num as i32;
+            if nal_ref_idc == 0 && afn > 0 {
+                afn -= 1;
+            }
+            afn
+        } else {
+            0
+        };
+
+        let expectedpoc: i64 = if abs_frame_num > 0 {
+            let expected_delta_per_poc_cycle: i64 =
+                sps.offset_for_ref_frame.iter().map(|&v| v as i64).sum();
+            let poc_cycle_length = sps.num_ref_frames_in_poc_cycle as i32;
+            let poc_cycle_cnt = (abs_frame_num - 1) / poc_cycle_length;
+            let frame_num_in_poc_cycle = ((abs_frame_num - 1) % poc_cycle_length) as usize;
+
+            let mut ep = poc_cycle_cnt as i64 * expected_delta_per_poc_cycle;
+            for i in 0..=frame_num_in_poc_cycle {
+                ep += sps.offset_for_ref_frame[i] as i64;
+            }
+            if nal_ref_idc == 0 {
+                ep += sps.offset_for_non_ref_pic as i64;
+            }
+            ep
+        } else {
+            0
+        };
+
+        // field_poc[0] and field_poc[1], take min for frame POC
+        let field_poc_0 = expectedpoc + hdr.delta_pic_order_cnt[0] as i64;
+        let field_poc_1 = field_poc_0
+            + sps.offset_for_top_to_bottom_field as i64
+            + hdr.delta_pic_order_cnt[1] as i64;
+
+        // For frame mode, POC is min of both fields
+        (field_poc_0.min(field_poc_1)) as i32
+    }
+
+    /// Update decoder dimensions from an SPS.
+    fn apply_sps(&mut self, sps: &Sps) {
+        /// Maximum number of DPB MBs for a given level_idc.
+        /// From H.264 Table A-1, matching FFmpeg h264_ps.c level_max_dpb_mbs.
+        fn level_max_dpb_mbs(level_idc: u8) -> u32 {
+            match level_idc {
+                9 => 396, // Level 1b
+                10 => 396,
+                11 => 900,
+                12 | 13 | 20 => 2376,
+                21 => 4752,
+                22 | 30 => 8100,
+                31 => 18000,
+                32 => 20480,
+                40 | 41 => 32768,
+                42 => 34816,
+                50..=52 => 184320,
+                _ => 184320,
+            }
+        }
+
+        let w = sps.width();
+        let h = sps.height();
+        if w > 0 && h > 0 {
+            self.width = w;
+            self.height = h;
+        }
+        self.crop_left = sps.crop_left;
+        self.crop_top = sps.crop_top;
+
+        // Pre-set reorder_depth from VUI num_reorder_frames (matching FFmpeg
+        // h264_slice.c:1304-1306). This ensures the reorder buffer is active
+        // before the first B-frame arrives.
+        if sps.num_reorder_frames >= 0 {
+            self.has_bitstream_restriction = true;
+            let nr = sps.num_reorder_frames as usize;
+            if nr > self.reorder_depth {
+                self.reorder_depth = nr;
+            }
+        } else if !self.has_bitstream_restriction && sps.profile_idc != 66 {
+            // When VUI bitstream_restriction is absent and the profile
+            // supports B-frames (non-Baseline), estimate reorder depth
+            // from the level's max DPB capacity (matching FFmpeg
+            // h264_ps.c:538-550). FFmpeg normally discovers reorder depth
+            // via avformat_find_stream_info probing; since oxmpeg doesn't
+            // probe, we pre-set it from the level to avoid premature
+            // output of P-frames before their B-frame successors arrive.
+            let mb_count = sps.mb_width * sps.mb_height;
+            let level_dpb_frames = level_max_dpb_mbs(sps.level_idc)
+                .checked_div(mb_count)
+                .map_or(1, |v| v.min(15) as usize);
+            // Cap at max_num_ref_frames (like FFmpeg) to avoid excessive
+            // buffering for small frames at high levels.
+            let estimated = level_dpb_frames.min(sps.max_num_ref_frames as usize);
+            if estimated > self.reorder_depth {
+                self.reorder_depth = estimated;
+            }
+        }
+    }
+
+    /// Fill frame_num gap by creating dummy DPB entries.
+    ///
+    /// When frame_num is not consecutive with prev_frame_num, advance
+    /// prev_frame_num through each missing value, creating dummy DPB
+    /// entries (cloned from the most recent short-term ref) and running
+    /// sliding window marking for each.
+    ///
+    /// Reference: FFmpeg h264_slice.c:1506-1570.
+    fn fill_frame_num_gap(&mut self, frame_num: u32, max_frame_num: u32, sps: &Sps) {
+        let expected_next = (self.prev_frame_num_h264 + 1) % max_frame_num;
+        if frame_num == self.prev_frame_num_h264 || frame_num == expected_next {
+            return;
+        }
+
+        debug!(
+            frame_num,
+            prev_frame_num = self.prev_frame_num_h264,
+            max_frame_num,
+            max_refs = sps.max_num_ref_frames,
+            gaps_allowed = sps.gaps_in_frame_num_allowed,
+            "frame_num gap detected"
+        );
+
+        if !sps.gaps_in_frame_num_allowed {
+            self.last_pocs = [i64::MIN; 16];
+        }
+
+        let mb_w = sps.mb_width;
+        let mb_h = sps.mb_height;
+        let pic_w = mb_w * 16;
+        let pic_h = mb_h * 16;
+        let y_stride = pic_w as usize;
+        let uv_stride = (pic_w / 2) as usize;
+        let total_4x4 = (mb_w * mb_h * 16) as usize;
+
+        let max_refs = sps.max_num_ref_frames;
+
+        // Find the most recent short-term ref to clone pixel data from
+        // (error concealment, matching FFmpeg h264_slice.c:1546-1558).
+        let prev_pic = self
+            .dpb
+            .entries
+            .iter()
+            .filter_map(|e| e.as_ref())
+            .filter(|e| e.status == RefStatus::ShortTerm)
+            .max_by_key(|e| e.frame_num)
+            .map(|e| (Arc::clone(&e.pic), e.poc));
+
+        // Safety limit: never fill more than max_frame_num steps
+        let mut steps = 0u32;
+        while self.prev_frame_num_h264 != frame_num
+            && (self.prev_frame_num_h264 + 1) % max_frame_num != frame_num
+            && steps < max_frame_num
+        {
+            self.prev_frame_num_h264 = (self.prev_frame_num_h264 + 1) % max_frame_num;
+            steps += 1;
+
+            let gap_frame_num = self.prev_frame_num_h264;
+
+            // Clone previous ref picture data, or use mid-grey fallback.
+            // Arc::clone is a cheap refcount bump — gap frames share pixel data.
+            let (pic, poc) = if let Some((prev_pic, prev_poc)) = &prev_pic {
+                (Arc::clone(prev_pic), *prev_poc + 2 * steps as i32)
+            } else {
+                let pic = SharedPicture::new(PictureBuffer {
+                    y: vec![128u8; y_stride * pic_h as usize],
+                    u: vec![128u8; uv_stride * (pic_h / 2) as usize],
+                    v: vec![128u8; uv_stride * (pic_h / 2) as usize],
+                    y_stride,
+                    uv_stride,
+                    width: pic_w,
+                    height: pic_h,
+                    mb_width: mb_w,
+                    mb_height: mb_h,
+                    bit_depth: sps.bit_depth_luma,
+                    chroma_format_idc: sps.chroma_format_idc,
+                    ..PictureBuffer::empty()
+                });
+                // FFmpeg h264_slice.c:1547-1548 reports INT_MAX progress for
+                // gap frames. No decode worker will publish rows for this
+                // mid-grey placeholder, so mark it complete here to keep
+                // `wait_for_row()` on later reference frames from blocking.
+                pic.mark_complete();
+                (pic, 0)
+            };
+
+            let entry = DpbEntry {
+                pic,
+                poc,
+                field_poc: [poc, poc],
+                ref_mask: 0,
+                frame_num: gap_frame_num,
+                status: RefStatus::Unused,
+                long_term_frame_idx: 0,
+                mv_info: vec![[0i16; 2]; total_4x4],
+                ref_info: vec![-1i8; total_4x4],
+                mv_info_l1: vec![[0i16; 2]; total_4x4],
+                ref_info_l1: vec![-1i8; total_4x4],
+                mb_intra: vec![true; (mb_w * mb_h) as usize],
+                needs_output: false,
+                ref_poc_l0: Vec::new(),
+                ref_poc_l1: Vec::new(),
+            };
+
+            // Make room if DPB is full
+            if self.dpb.is_full() {
+                self.dpb.remove_oldest_short_term();
+                if self.dpb.is_full() {
+                    for i in 0..self.dpb.entries.len() {
+                        if let Some(e) = &self.dpb.entries[i]
+                            && e.status == RefStatus::Unused
+                        {
+                            self.dpb.entries[i] = None;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(dpb_idx) = self.dpb.store(entry) {
+                refs::sliding_window_mark_gap(
+                    &mut self.dpb,
+                    max_refs,
+                    dpb_idx,
+                    gap_frame_num,
+                    max_frame_num,
+                );
+            }
+        }
+    }
+
+    /// Process a single NAL unit.
+    #[tracing::instrument(skip_all, fields(nal_type = ?nalu.nal_type))]
+    fn process_nal(&mut self, nalu: &NalUnit, pkt_pts: i64) -> Result<()> {
+        match nalu.nal_type {
+            NalUnitType::Sps => match parse_sps(&nalu.data) {
+                Ok(sps) => {
+                    let id = sps.sps_id as usize;
+                    debug!(
+                        sps_id = id,
+                        width = sps.width(),
+                        height = sps.height(),
+                        frame_mbs_only = sps.frame_mbs_only_flag,
+                        mb_aff = sps.mb_aff,
+                        "SPS parsed"
+                    );
+                    self.apply_sps(&sps);
+                    self.sps_list[id] = Some(sps);
+                }
+                Err(e) => {
+                    warn!(error = ?e, "SPS parse failed");
+                }
+            },
+            NalUnitType::Pps => match parse_pps(&nalu.data, &self.sps_list) {
+                Ok(pps) => {
+                    let id = pps.pps_id as usize;
+                    debug!(pps_id = id, sps_id = pps.sps_id, "PPS parsed");
+                    self.pps_list[id] = Some(pps);
+                }
+                Err(e) => {
+                    if e == Error::PatchwelcomeNotImplemented {
+                        // FFmpeg w62 leaves the PPS unset and rejects every
+                        // slice that follows. Do the same: slices using the
+                        // remaining valid PPS would reference pictures that
+                        // were never decoded, producing garbage frames.
+                        self.fmo_rejected = true;
+                    }
+                    warn!(error = ?e, "PPS parse failed");
+                }
+            },
+            NalUnitType::Idr | NalUnitType::Slice => {
+                if self.fmo_rejected {
+                    return Ok(());
+                }
+                // Parse slice header
+                let hdr = parse_slice_header(
+                    &nalu.data,
+                    nalu.nal_type,
+                    nalu.nal_ref_idc,
+                    &self.sps_list,
+                    &self.pps_list,
+                )?;
+
+                // Look up PPS and SPS for this slice (clone to avoid borrow conflicts)
+                let pps = self.pps_list[hdr.pps_id as usize]
+                    .clone()
+                    .ok_or(Error::InvalidData)?;
+                let sps = self.sps_list[pps.sps_id as usize]
+                    .clone()
+                    .ok_or(Error::InvalidData)?;
+
+                let is_idr = nalu.nal_type == NalUnitType::Idr;
+                // FFmpeg picture_structure: 1 = top field, 2 = bottom field,
+                // 3 = frame. Pure PAFF bottom slices join the top field's
+                // FrameDecodeContext (h264_slice.c:1483-1532).
+                let field_structure = if hdr.field_pic_flag {
+                    if hdr.bottom_field_flag { 2 } else { 1 }
+                } else {
+                    3
+                };
+                let paff_continuation = field_structure == 2
+                    && self.current_paff_top
+                    && hdr.first_mb_in_slice == 0
+                    && self.current_fdc.is_some();
+
+                // Check if this starts a new frame
+                if hdr.first_mb_in_slice == 0 && !paff_continuation {
+                    // Flush any in-progress frame and store in DPB
+                    self.finish_current_frame();
+
+                    debug!(
+                        slice_type = ?hdr.slice_type,
+                        first_mb = hdr.first_mb_in_slice,
+                        frame_num = hdr.frame_num,
+                        poc = self.current_poc,
+                        pps_id = hdr.pps_id,
+                        slice_qp = hdr.slice_qp,
+                        num_ref_l0 = hdr.num_ref_idx_l0_active,
+                        num_ref_l1 = hdr.num_ref_idx_l1_active,
+                        deblock_idc = hdr.disable_deblocking_filter_idc,
+                        cabac_init_idc = hdr.cabac_init_idc,
+                        direct_spatial = hdr.direct_spatial_mv_pred_flag,
+                        weighted_bipred_idc = hdr.weighted_bipred_idc,
+                        mmco_count = hdr.mmco_ops.len(),
+                        is_idr,
+                        use_weight = hdr.use_weight,
+                        use_weight_chroma = hdr.use_weight_chroma,
+                        "SLICE"
+                    );
+
+                    // Start new frame context
+                    self.current_fdc =
+                        Some(FrameDecodeContext::new(&sps, &pps, Some(&self.buffer_pool)));
+                    // Store the packet PTS for this frame, matching FFmpeg's
+                    // ff_decode_frame_props which copies pkt->pts to frame->pts.
+                    self.current_pts = pkt_pts;
+                    self.current_is_idr = is_idr;
+                    self.current_frame_num_h264 = hdr.frame_num;
+                    self.current_nal_ref_idc = nalu.nal_ref_idc;
+                    self.current_paff_top = field_structure == 1;
+
+                    // Dynamic reorder depth increase (matching FFmpeg
+                    // h264_slice.c:1328-1331). B-frames need at least depth 1.
+                    if hdr.slice_type.is_b() && self.reorder_depth < 1 {
+                        self.reorder_depth = 1;
+                    }
+
+                    // Frame num gap fill (H.264 Section 8.2.5.2).
+                    // When frame_num is not consecutive, advance prev_frame_num
+                    // through each gap value, creating dummy DPB entries and
+                    // running sliding window marking for each.
+                    // Reference: FFmpeg h264_slice.c:1506-1570.
+                    let max_frame_num = 1u32 << sps.log2_max_frame_num;
+                    if !is_idr {
+                        self.fill_frame_num_gap(hdr.frame_num, max_frame_num, &sps);
+                    }
+
+                    // Compute spec-compliant POC
+                    self.compute_frame_num_offset(hdr.frame_num, max_frame_num, is_idr);
+
+                    if sps.poc_type == 0 {
+                        self.current_poc =
+                            self.compute_poc_type0(&sps, &hdr, is_idr, nalu.nal_ref_idc);
+                    } else if sps.poc_type == 1 {
+                        self.current_poc = self.compute_poc_type1(&sps, &hdr, nalu.nal_ref_idc);
+                    } else {
+                        // POC type 2
+                        self.current_poc = self.compute_poc_type2(hdr.frame_num, nalu.nal_ref_idc);
+                    }
+
+                    // Early DPB insertion (Phase 3): store a placeholder so
+                    // later frames can find this picture in ref lists. MC will
+                    // wait_for_row() until the needed rows are decoded.
+                    if nalu.nal_ref_idc > 0 || is_idr {
+                        // Make room in DPB if needed
+                        if self.dpb.is_full() {
+                            self.dpb.remove_oldest_short_term();
+                            if self.dpb.is_full() {
+                                for i in 0..self.dpb.entries.len() {
+                                    if let Some(e) = &self.dpb.entries[i]
+                                        && e.status == RefStatus::Unused
+                                    {
+                                        self.dpb.entries[i] = None;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref fdc) = self.current_fdc {
+                            let shared = fdc.pic.shared().clone();
+                            self.current_dpb_idx =
+                                self.dpb
+                                    .store_placeholder(shared, self.current_poc, hdr.frame_num);
+                        }
+                    }
+                }
+
+                if paff_continuation {
+                    // The top field is already decoded. Make its DPB slot a
+                    // short-term reference with a top-only mask: ref_mask=3
+                    // would let the bottom field reference its own unwritten
+                    // rows (Appendix K). FFmpeg's bottom-field ref list at
+                    // h264_slice.c:1981 has exactly this one top-field entry.
+                    if let Some(idx) = self.current_dpb_idx
+                        && let Some(entry) = self.dpb.get_mut(idx)
+                    {
+                        entry.status = RefStatus::ShortTerm;
+                        entry.ref_mask = 1;
+                    }
+                    // All top-field rows are complete. Mark the shared
+                    // picture complete so bottom-field self-references never
+                    // wait on rows belonging to the bottom field itself.
+                    if let Some(fdc) = self.current_fdc.as_mut() {
+                        // No later publish from this frame lowers the value:
+                        // PAFF bottom rows use a non-publishing deblock path.
+                        fdc.pic.mark_complete();
+                        fdc.is_mbaff = false; // pure PAFF never uses MBAFF pair deblock
+                    }
+                    self.current_paff_top = false;
+                }
+
+                // Build reference lists per-slice. Different slices within
+                // a frame can have different types (e.g., CABAST3 has
+                // alternating I/P slices). Each P/B slice needs its own
+                // reference list; I-slices clear the lists.
+                if hdr.slice_type.is_p() {
+                    let max_frame_num = 1u32 << sps.log2_max_frame_num;
+                    self.ref_list_l0 = refs::build_ref_list_p(
+                        &self.dpb,
+                        &hdr,
+                        hdr.frame_num,
+                        max_frame_num,
+                        field_structure,
+                    );
+                    self.ref_list_l1.clear();
+                    debug!(
+                        poc = self.current_poc,
+                        l0_len = self.ref_list_l0.len(),
+                        l0_pocs = ?self.ref_list_l0.iter().map(|e| self.dpb.get(e.dpb_idx).map(|d| d.poc)).collect::<Vec<_>>(),
+                        l0_frame_nums = ?self.ref_list_l0.iter().map(|e| self.dpb.get(e.dpb_idx).map(|d| d.frame_num)).collect::<Vec<_>>(),
+                        "REFLIST"
+                    );
+                } else if hdr.slice_type.is_b() {
+                    let max_frame_num_b = 1u32 << sps.log2_max_frame_num;
+                    let (l0, l1) = refs::build_ref_list_b(
+                        &self.dpb,
+                        &hdr,
+                        self.current_poc,
+                        max_frame_num_b,
+                        field_structure,
+                    );
+                    debug!(
+                        poc = self.current_poc,
+                        l0_len = l0.len(),
+                        l1_len = l1.len(),
+                        l0_pocs = ?l0.iter().map(|e| self.dpb.get(e.dpb_idx).map(|d| d.poc)).collect::<Vec<_>>(),
+                        l1_pocs = ?l1.iter().map(|e| self.dpb.get(e.dpb_idx).map(|d| d.poc)).collect::<Vec<_>>(),
+                        "REFLIST"
+                    );
+                    self.ref_list_l0 = l0;
+                    self.ref_list_l1 = l1;
+                } else {
+                    self.ref_list_l0.clear();
+                    self.ref_list_l1.clear();
+                }
+
+                // Buffer this slice for worker thread decode.
+                // Take the fdc temporarily to avoid borrow conflicts with self.dpb.
+                if let Some(mut fdc) = self.current_fdc.take() {
+                    // Track slice boundaries for neighbor availability.
+                    // First slice (first_mb==0) starts at 0; continuations increment.
+                    if hdr.first_mb_in_slice > 0 {
+                        fdc.current_slice += 1;
+                    }
+
+                    // Store per-slice deblocking parameters on the FDC.
+                    // The worker thread uses these for inline deblock.
+                    let slice_idx = fdc.current_slice as usize;
+                    let (slice_chroma_qp_offset, slice_bit_depth) = self.pps_list
+                        [hdr.pps_id as usize]
+                        .as_ref()
+                        .map_or(([0, 0], 8), |pps| {
+                            (pps.chroma_qp_index_offset, pps.bit_depth_luma)
+                        });
+                    if slice_idx >= fdc.slice_deblock_params.len() {
+                        fdc.slice_deblock_params
+                            .resize(slice_idx + 1, deblock::SliceDeblockParams::default());
+                    }
+                    fdc.slice_deblock_params[slice_idx] = deblock::SliceDeblockParams {
+                        alpha_c0_offset: hdr.slice_alpha_c0_offset,
+                        beta_offset: hdr.slice_beta_offset,
+                        disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc,
+                        chroma_qp_index_offset: slice_chroma_qp_offset,
+                        bit_depth_luma: slice_bit_depth,
+                    };
+
+                    // Build list of reference entries for MC.
+                    let to_ref_pic = |entry: &RefListEntry| {
+                        self.dpb.get(entry.dpb_idx).map(|e| {
+                            if entry.parity == 3 {
+                                RefPic::frame(Arc::clone(&e.pic), e.poc, e.frame_num)
+                            } else {
+                                let poc = e.field_poc[(entry.parity - 1) as usize];
+                                RefPic::field(Arc::clone(&e.pic), entry.parity, poc, e.frame_num)
+                            }
+                        })
+                    };
+                    let ref_pic_list: Vec<RefPic> =
+                        self.ref_list_l0.iter().filter_map(to_ref_pic).collect();
+                    let ref_pic_list_l1: Vec<RefPic> =
+                        self.ref_list_l1.iter().filter_map(to_ref_pic).collect();
+
+                    // Set per-slice DPB-derived state on the FDC, then snapshot
+                    // into SliceWorkUnit. Use std::mem::take to move large vectors
+                    // (col_mv etc.) into the SliceWorkUnit without double-cloning.
+                    if hdr.slice_type.is_p() || hdr.slice_type.is_b() {
+                        fdc.cur_l0_ref_poc = self
+                            .ref_list_l0
+                            .iter()
+                            .filter_map(|entry| self.dpb.get(entry.dpb_idx).map(|e| e.poc))
+                            .collect();
+                        fdc.cur_l0_ref_dpb = self.ref_list_l0.iter().map(|e| e.dpb_idx).collect();
+                    } else {
+                        fdc.cur_l0_ref_poc.clear();
+                        fdc.cur_l0_ref_dpb.clear();
+                    }
+                    if hdr.slice_type.is_b() {
+                        fdc.cur_l1_ref_poc = self
+                            .ref_list_l1
+                            .iter()
+                            .filter_map(|entry| self.dpb.get(entry.dpb_idx).map(|e| e.poc))
+                            .collect();
+                        fdc.cur_l1_ref_dpb = self.ref_list_l1.iter().map(|e| e.dpb_idx).collect();
+                    } else {
+                        fdc.cur_l1_ref_poc.clear();
+                        fdc.cur_l1_ref_dpb.clear();
+                    }
+
+                    // Populate colocated info from L1[0] for direct mode
+                    if hdr.slice_type.is_b() && !self.ref_list_l1.is_empty() {
+                        let l1_0_dpb_idx = self.ref_list_l1[0].dpb_idx;
+                        if let Some(entry) = self.dpb.get(l1_0_dpb_idx) {
+                            fdc.col_mv = entry.mv_info.clone();
+                            fdc.col_ref = entry.ref_info.clone();
+                            fdc.col_mv_l1 = entry.mv_info_l1.clone();
+                            fdc.col_ref_l1 = entry.ref_info_l1.clone();
+                            fdc.col_mb_intra = entry.mb_intra.clone();
+                            fdc.col_poc = entry.poc;
+                            fdc.col_ref_poc_l0 = entry.ref_poc_l0.clone();
+                            fdc.col_ref_poc_l1 = entry.ref_poc_l1.clone();
+                            fdc.col_l1_is_long_term =
+                                entry.status == crate::dpb::RefStatus::LongTerm;
+                        }
+                        fdc.cur_poc = self.current_poc;
+
+                        // Pre-compute implicit weights for weighted_bipred_idc=2
+                        if pps.weighted_bipred_idc == 2 {
+                            fdc.compute_implicit_weights();
+                        }
+                    }
+
+                    if hdr.slice_type.is_p() || hdr.slice_type.is_b() {
+                        for entry in &self.ref_list_l0 {
+                            if let Some(e) = self.dpb.get(entry.dpb_idx) {
+                                // SAFETY: Ref frames are joined — PROGRESS_COMPLETE.
+                                let pic = unsafe { e.pic.data() };
+                                let s = pic.y_stride;
+                                let row128: Vec<u8> = (155..166usize)
+                                    .map(|x| {
+                                        if 128 < pic.height as usize && x < pic.width as usize {
+                                            pic.y[128 * s + x]
+                                        } else {
+                                            0
+                                        }
+                                    })
+                                    .collect();
+                                trace!(
+                                    frame_num = self.frame_num,
+                                    dpb_idx = entry.dpb_idx,
+                                    ref_frame_num = e.frame_num,
+                                    ref_poc = e.poc,
+                                    status = ?e.status,
+                                    row128 = ?row128,
+                                    "ref_pic_list L0 entry"
+                                );
+                            }
+                        }
+                    }
+
+                    // Snapshot per-slice state into SliceWorkUnit.
+                    // Use take() for large vectors to avoid double-cloning:
+                    // DPB entry → FDC (clone), FDC → SliceWorkUnit (move).
+                    let cur_slice_idx = fdc.current_slice;
+                    self.pending_slices.push(SliceWorkUnit {
+                        hdr: hdr.clone(),
+                        rbsp: nalu.data.clone(),
+                        sps: sps.clone(),
+                        pps: pps.clone(),
+                        ref_pics_l0: ref_pic_list,
+                        ref_pics_l1: ref_pic_list_l1,
+                        slice_idx: cur_slice_idx,
+                        cur_l0_ref_poc: std::mem::take(&mut fdc.cur_l0_ref_poc),
+                        cur_l0_ref_dpb: std::mem::take(&mut fdc.cur_l0_ref_dpb),
+                        cur_l1_ref_poc: std::mem::take(&mut fdc.cur_l1_ref_poc),
+                        cur_l1_ref_dpb: std::mem::take(&mut fdc.cur_l1_ref_dpb),
+                        col_mv: std::mem::take(&mut fdc.col_mv),
+                        col_ref: std::mem::take(&mut fdc.col_ref),
+                        col_mv_l1: std::mem::take(&mut fdc.col_mv_l1),
+                        col_ref_l1: std::mem::take(&mut fdc.col_ref_l1),
+                        col_mb_intra: std::mem::take(&mut fdc.col_mb_intra),
+                        col_poc: fdc.col_poc,
+                        col_l1_is_long_term: fdc.col_l1_is_long_term,
+                        col_ref_poc_l0: std::mem::take(&mut fdc.col_ref_poc_l0),
+                        col_ref_poc_l1: std::mem::take(&mut fdc.col_ref_poc_l1),
+                        implicit_weight: std::mem::take(&mut fdc.implicit_weight),
+                        cur_poc: fdc.cur_poc,
+                        next_slice_first_mb: 0, // computed in finish_current_frame
+                    });
+
+                    self.current_last_hdr = Some(hdr.clone());
+                    self.current_fdc = Some(fdc);
+                }
+            }
+            // SEI, AUD, Filler, and other NAL types are silently ignored.
+            NalUnitType::Sei
+            | NalUnitType::Aud
+            | NalUnitType::Filler
+            | NalUnitType::EndSequence
+            | NalUnitType::EndStream
+            | NalUnitType::SliceA
+            | NalUnitType::SliceB
+            | NalUnitType::SliceC => {}
+        }
+        Ok(())
+    }
+
+    /// Flush a completed frame: dispatch all buffered slices to a worker
+    /// thread, manage the in-flight queue, apply pre-dispatch state updates.
+    ///
+    /// Phase 6: the entire slice decode + last-row deblock + mark_complete
+    /// runs on a dedicated std::thread. Reference frames join immediately;
+    /// non-ref B-frames are deferred in in_flight_queue.
+    fn finish_current_frame(&mut self) {
+        if let (Some(fdc), Some(last_hdr)) = (self.current_fdc.take(), self.current_last_hdr.take())
+        {
+            self.current_paff_top = false;
+            let mut slices = std::mem::take(&mut self.pending_slices);
+            if slices.is_empty() {
+                // No slices buffered — put FDC back
+                self.current_fdc = Some(fdc);
+                self.current_last_hdr = Some(last_hdr);
+                return;
+            }
+
+            // Compute slice boundaries for parallel decode.
+            // Sort by frame MB address: a bottom field slice at field row 0
+            // maps to frame row 1, so it follows the top field slice.
+            slices
+                .sort_by_key(|s| paff_frame_mb_addr(&s.hdr, s.hdr.first_mb_in_slice, fdc.mb_width));
+            let total_mbs = fdc.mb_width * fdc.mb_height;
+            for i in 0..slices.len() {
+                slices[i].next_slice_first_mb = if i + 1 < slices.len() {
+                    paff_frame_mb_addr(
+                        &slices[i + 1].hdr,
+                        slices[i + 1].hdr.first_mb_in_slice,
+                        fdc.mb_width,
+                    )
+                } else {
+                    total_mbs
+                };
+            }
+
+            let deblock_enabled = std::env::var("OXMPEG_NO_DEBLOCK").is_err();
+            let poc = self.current_poc;
+            let frame_num_h264 = self.current_frame_num_h264;
+            let nal_ref_idc = self.current_nal_ref_idc;
+            let is_idr = self.current_is_idr;
+            let ref_list_l0 = self.ref_list_l0.clone();
+            let ref_list_l1 = self.ref_list_l1.clone();
+            let dpb_idx = self.current_dpb_idx.take();
+            let is_ref = nal_ref_idc > 0 || is_idr;
+
+            // === Pre-dispatch state updates ===
+            // These must happen before the next frame's process_nal to ensure
+            // correct POC computation, frame_num gap fill, and ref list build.
+
+            // IDR resets last_pocs
+            if is_idr {
+                self.last_pocs = [i64::MIN; 16];
+            }
+
+            let has_mmco5 = last_hdr.adaptive_ref_pic_marking
+                && last_hdr
+                    .mmco_ops
+                    .iter()
+                    .any(|op| matches!(op, crate::slice::MmcoOp::Reset));
+            if has_mmco5 {
+                self.last_pocs = [i64::MIN; 16];
+            }
+
+            // last_pocs update + out_of_order computation
+            let cur_poc_i64 = if has_mmco5 { 0i64 } else { poc as i64 };
+            let mut insert_pos = 0usize;
+            for i in 0..=16 {
+                if i == 16 || cur_poc_i64 < self.last_pocs[i] {
+                    if i > 0 {
+                        self.last_pocs[i - 1] = cur_poc_i64;
+                    }
+                    insert_pos = i;
+                    break;
+                } else if i > 0 {
+                    self.last_pocs[i - 1] = self.last_pocs[i];
+                }
+            }
+
+            let mut out_of_order = 16 - insert_pos;
+            if last_hdr.slice_type.is_b()
+                || (self.last_pocs[14] > i64::MIN && (self.last_pocs[15] - self.last_pocs[14]) > 2)
+            {
+                out_of_order = out_of_order.max(1);
+            }
+
+            if out_of_order == 16 {
+                self.last_pocs = [i64::MIN; 16];
+                self.last_pocs[0] = cur_poc_i64;
+            } else if out_of_order > self.reorder_depth && !self.has_bitstream_restriction {
+                self.reorder_depth = out_of_order;
+            }
+
+            // === Queue management (before state updates for correct mid_stream_idr) ===
+            // Ref frames: join all queued non-ref frames first to ensure
+            // correct output ordering in delayed_pics. Must happen before
+            // mid_stream_idr check so delayed_pics reflects all prior frames.
+            if is_ref {
+                self.join_all_in_flight();
+            }
+            // Enforce max in-flight capacity
+            let max_in_flight = decode_thread_count();
+            while self.in_flight_queue.len() >= max_in_flight {
+                self.join_oldest_in_flight();
+            }
+
+            let mid_stream_idr = is_idr && !self.delayed_pics.is_empty();
+            let frame_mmco_reset = has_mmco5 || out_of_order == 16 || mid_stream_idr;
+
+            // POC state update (ref frames only — non-ref don't affect POC tracking)
+            if nal_ref_idc > 0 {
+                let max_poc_lsb = self
+                    .sps_list
+                    .iter()
+                    .find_map(|s| s.as_ref().map(|sps| 1u32 << sps.log2_max_poc_lsb))
+                    .unwrap_or(16);
+                let poc_lsb = last_hdr.pic_order_cnt_lsb;
+                if is_idr {
+                    self.prev_poc_msb = 0;
+                    self.prev_poc_lsb = 0;
+                } else {
+                    let poc_msb = if poc_lsb < self.prev_poc_lsb
+                        && (self.prev_poc_lsb.wrapping_sub(poc_lsb)) >= max_poc_lsb / 2
+                    {
+                        self.prev_poc_msb + max_poc_lsb as i32
+                    } else if poc_lsb > self.prev_poc_lsb
+                        && (poc_lsb.wrapping_sub(self.prev_poc_lsb)) > max_poc_lsb / 2
+                    {
+                        self.prev_poc_msb - max_poc_lsb as i32
+                    } else {
+                        self.prev_poc_msb
+                    };
+                    self.prev_poc_msb = poc_msb;
+                    self.prev_poc_lsb = poc_lsb;
+                }
+            }
+
+            // frame_num state (all frames)
+            self.prev_frame_num_offset = self.frame_num_offset;
+            self.prev_frame_num_h264 = frame_num_h264;
+            self.frame_num += 1;
+
+            // Note: MMCO-5 resets prev_frame_num/poc to 0 in complete_in_flight
+            // (post-join). Safe because ref frames are joined before next frame.
+
+            // === Dispatch to thread pool ===
+            let seq_id = self.next_dispatch_id;
+            self.next_dispatch_id += 1;
+
+            let pkt_pts = self.current_pts;
+            self.pool.submit(Box::new(FrameWork {
+                fdc,
+                slices,
+                deblock_enabled,
+                sequence_id: seq_id,
+                poc,
+                frame_num_h264,
+                nal_ref_idc,
+                is_idr,
+                last_hdr,
+                ref_list_l0,
+                ref_list_l1,
+                dpb_idx,
+                pkt_pts,
+            }));
+
+            self.in_flight_queue.push_back(InFlightFrame {
+                sequence_id: seq_id,
+                frame_mmco_reset,
+                out_of_order,
+            });
+
+            // Ref frames: join immediately (DPB/MMCO must complete before
+            // next frame's ref list build)
+            if is_ref {
+                self.join_oldest_in_flight();
+            }
+        }
+    }
+
+    /// Wait for the oldest in-flight frame result and run post-join completion.
+    /// Uses FIFO ordering: if the pool delivers results out of order, buffers
+    /// them in `result_buffer` until the needed `sequence_id` arrives.
+    fn join_oldest_in_flight(&mut self) {
+        if let Some(frame) = self.in_flight_queue.pop_front() {
+            let needed = frame.sequence_id;
+
+            // Check buffer first
+            let boxed = if let Some(b) = self.result_buffer.remove(&needed) {
+                b
+            } else {
+                // Recv until we get the one we need, buffering others
+                loop {
+                    match self.pool.recv() {
+                        Some(result) => {
+                            if result.sequence_id == needed {
+                                break result.decode;
+                            }
+                            self.result_buffer.insert(result.sequence_id, result.decode);
+                        }
+                        None => {
+                            warn!("pool result channel closed unexpectedly");
+                            return;
+                        }
+                    }
+                }
+            };
+
+            self.complete_in_flight(boxed, frame.frame_mmco_reset, frame.out_of_order);
+        }
+    }
+
+    /// Join all in-flight frames in dispatch order.
+    fn join_all_in_flight(&mut self) {
+        while !self.in_flight_queue.is_empty() {
+            self.join_oldest_in_flight();
+        }
+    }
+
+    /// Complete an in-flight decode: emit output frame, DPB store.
+    ///
+    /// Post-join work only. Pre-dispatch state updates (last_pocs, reorder_depth,
+    /// POC state, frame_num) were already applied in `finish_current_frame`.
+    fn complete_in_flight(
+        &mut self,
+        mut in_flight: Box<InFlightDecode>,
+        frame_mmco_reset: bool,
+        out_of_order: usize,
+    ) {
+        let frame = self.fdc_to_frame(&mut in_flight.fdc, &in_flight.last_hdr, in_flight.pkt_pts);
+        debug!(
+            poc = in_flight.poc,
+            reorder_depth = self.reorder_depth,
+            "frame complete"
+        );
+
+        // Add to delayed_pics and flush output
+        self.delayed_pics
+            .push((in_flight.poc, frame, frame_mmco_reset));
+
+        let has_barrier = self.delayed_pics.iter().any(|(_, _, reset)| *reset);
+        let allow_output = out_of_order == 0 || has_barrier;
+        while allow_output && self.delayed_pics.len() > self.reorder_depth {
+            let out_idx = if self.delayed_pics[0].2 {
+                0
+            } else {
+                let barrier = self
+                    .delayed_pics
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, (_, _, reset))| *reset)
+                    .map(|(i, _)| i)
+                    .unwrap_or(self.delayed_pics.len());
+                self.delayed_pics[..barrier]
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (poc, _, _))| *poc)
+                    .map(|(i, _)| i)
+                    .unwrap()
+            };
+            let (_, f, _) = self.delayed_pics.remove(out_idx);
+            // Frame already carries the correct PTS from the packet
+            // (set in fdc_to_frame). Matching FFmpeg, which never
+            // overwrites frame->pts during delayed_pic output.
+            self.output_queue.push_back(f);
+        }
+
+        // Non-reference pictures don't need DPB storage.
+        if in_flight.nal_ref_idc == 0 {
+            return;
+        }
+
+        // Store decoded picture in DPB for reference
+        let mb_width = in_flight.fdc.mb_width;
+        let mb_height = in_flight.fdc.mb_height;
+        let total_blocks = (mb_width * mb_height * 16) as usize;
+
+        let (mv_info, ref_info, mv_info_l1, ref_info_l1, mb_intra) = {
+            let fdc = &in_flight.fdc;
+            let mv_info = if fdc.mv_ctx.mv.len() == total_blocks {
+                fdc.mv_ctx.mv.clone()
+            } else {
+                vec![[0i16; 2]; total_blocks]
+            };
+            let ref_info = if fdc.mv_ctx.ref_idx.len() == total_blocks {
+                fdc.mv_ctx.ref_idx.clone()
+            } else {
+                vec![-1i8; total_blocks]
+            };
+            let mv_info_l1 = if fdc.mv_ctx.mv_l1.len() == total_blocks {
+                fdc.mv_ctx.mv_l1.clone()
+            } else {
+                vec![[0i16; 2]; total_blocks]
+            };
+            let ref_info_l1 = if fdc.mv_ctx.ref_idx_l1.len() == total_blocks {
+                fdc.mv_ctx.ref_idx_l1.clone()
+            } else {
+                vec![-1i8; total_blocks]
+            };
+
+            {
+                let px = 10 * 16;
+                let py = 2 * 16;
+                let s = fdc.pic.y_stride;
+                let val = fdc.pic.y[py * s + px];
+                let val2 = fdc.pic.y[py * s + px + 2];
+                tracing::trace!(
+                    mb10_2_pixel0 = val,
+                    mb10_2_pixel2 = val2,
+                    y_ptr = ?fdc.pic.y.as_ptr(),
+                    "DPB store check"
+                );
+            }
+
+            let mb_intra: Vec<bool> = fdc.mb_info.iter().map(|info| info.is_intra).collect();
+            (mv_info, ref_info, mv_info_l1, ref_info_l1, mb_intra)
+        };
+
+        let ref_poc_l0: Vec<i32> = in_flight
+            .ref_list_l0
+            .iter()
+            .filter_map(|entry| self.dpb.get(entry.dpb_idx).map(|e| e.poc))
+            .collect();
+        let ref_poc_l1: Vec<i32> = in_flight
+            .ref_list_l1
+            .iter()
+            .filter_map(|entry| self.dpb.get(entry.dpb_idx).map(|e| e.poc))
+            .collect();
+
+        let dpb_idx = if let Some(idx) = in_flight.dpb_idx {
+            self.dpb.finalize_entry(
+                idx,
+                mv_info,
+                ref_info,
+                mv_info_l1,
+                ref_info_l1,
+                mb_intra,
+                ref_poc_l0,
+                ref_poc_l1,
+            );
+            Some(idx)
+        } else {
+            let entry = DpbEntry {
+                pic: in_flight.fdc.pic.into_shared(),
+                poc: in_flight.poc,
+                field_poc: [in_flight.poc, in_flight.poc],
+                ref_mask: 0,
+                frame_num: in_flight.frame_num_h264,
+                status: RefStatus::Unused,
+                long_term_frame_idx: 0,
+                mv_info,
+                ref_info,
+                mv_info_l1,
+                ref_info_l1,
+                mb_intra,
+                needs_output: false,
+                ref_poc_l0,
+                ref_poc_l1,
+            };
+
+            if self.dpb.is_full() {
+                self.dpb.remove_oldest_short_term();
+                if self.dpb.is_full() {
+                    for i in 0..self.dpb.entries.len() {
+                        if let Some(e) = &self.dpb.entries[i]
+                            && e.status == RefStatus::Unused
+                        {
+                            self.dpb.entries[i] = None;
+                            break;
+                        }
+                    }
+                }
+            }
+            self.dpb.store(entry)
+        };
+
+        let mut mmco_did_reset = false;
+        if let Some(dpb_idx) = dpb_idx {
+            {
+                let e = self.dpb.get(dpb_idx).unwrap();
+                // SAFETY: Decode + deblock complete — picture is PROGRESS_COMPLETE.
+                let pic = unsafe { e.pic.data() };
+                tracing::trace!(
+                    dpb_idx,
+                    h264_frame_num = e.frame_num,
+                    y_ptr = ?pic.y.as_ptr(),
+                    pixel_160_32 = pic.y[32 * pic.y_stride + 160],
+                    "DPB stored entry"
+                );
+            }
+            let (sps_max_refs, max_frame_num) = self
+                .sps_list
+                .iter()
+                .find_map(|s| {
+                    s.as_ref()
+                        .map(|sps| (sps.max_num_ref_frames, 1u32 << sps.log2_max_frame_num))
+                })
+                .unwrap_or((4, 16));
+            mmco_did_reset = refs::mark_reference(
+                &mut self.dpb,
+                &in_flight.last_hdr,
+                in_flight.is_idr,
+                in_flight.frame_num_h264,
+                max_frame_num,
+                sps_max_refs,
+                Some(dpb_idx),
+            );
+        }
+
+        // DPB summary log
+        {
+            let st_fns: Vec<u32> = self
+                .dpb
+                .entries
+                .iter()
+                .filter_map(|e| {
+                    e.as_ref()
+                        .and_then(|e| (e.status == RefStatus::ShortTerm).then_some(e.frame_num))
+                })
+                .collect();
+            let lt_fns: Vec<u32> = self
+                .dpb
+                .entries
+                .iter()
+                .filter_map(|e| {
+                    e.as_ref().and_then(|e| {
+                        (e.status == RefStatus::LongTerm).then_some(e.long_term_frame_idx)
+                    })
+                })
+                .collect();
+            let st_pocs: Vec<i32> = self
+                .dpb
+                .entries
+                .iter()
+                .filter_map(|e| {
+                    e.as_ref()
+                        .and_then(|e| (e.status == RefStatus::ShortTerm).then_some(e.poc))
+                })
+                .collect();
+            debug!(
+                frame_num = in_flight.frame_num_h264,
+                poc = in_flight.poc,
+                short_term_count = st_fns.len(),
+                short_term_pocs = ?st_pocs,
+                short_term_fns = ?st_fns,
+                long_term_count = lt_fns.len(),
+                long_term_indices = ?lt_fns,
+                "DPB"
+            );
+        }
+
+        // MMCO-5 (Reset) overrides the pre-dispatch state updates.
+        // Safe because ref frames (which have MMCO) are joined immediately.
+        if mmco_did_reset {
+            debug!(
+                h264_fn = in_flight.frame_num_h264,
+                "MMCO-5 reset: prev_frame_num/poc/offset → 0"
+            );
+            self.prev_frame_num_h264 = 0;
+            self.prev_poc_msb = 0;
+            self.prev_poc_lsb = 0;
+            self.prev_frame_num_offset = 0;
+        }
+    }
+
+    /// Decode a slice into a FrameDecodeContext.
+    ///
+    /// Dispatches to CAVLC or CABAC slice decode based on PPS entropy_coding_mode_flag.
+    /// Returns the number of MBs decoded in this slice.
+    #[allow(clippy::too_many_arguments)] // H.264 slice decode needs all parameters
+    #[tracing::instrument(skip_all, fields(first_mb = hdr.first_mb_in_slice, slice_type = ?hdr.slice_type))]
+    pub(crate) fn decode_slice_into(
+        rbsp: &[u8],
+        hdr: &SliceHeader,
+        sps: &Sps,
+        pps: &Pps,
+        fdc: &mut FrameDecodeContext,
+        ref_pics: &[RefPic],
+        ref_pics_l1: &[RefPic],
+    ) -> Result<u32> {
+        fdc.qp = hdr.slice_qp as u8;
+        fdc.last_qscale_diff = 0; // H.264 spec: prevMbQpDelta = 0 at slice start
+
+        if pps.entropy_coding_mode_flag {
+            Self::decode_slice_cabac(rbsp, hdr, sps, pps, fdc, ref_pics, ref_pics_l1)
+        } else {
+            Self::decode_slice_cavlc(rbsp, hdr, sps, pps, fdc, ref_pics, ref_pics_l1)
+        }
+    }
+
+    /// Decode a CAVLC-coded slice.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_slice_cavlc(
+        rbsp: &[u8],
+        hdr: &SliceHeader,
+        sps: &Sps,
+        pps: &Pps,
+        fdc: &mut FrameDecodeContext,
+        ref_pics: &[RefPic],
+        ref_pics_l1: &[RefPic],
+    ) -> Result<u32> {
+        let mb_width = sps.mb_width;
+        let mb_height = sps.mb_height;
+        let total_mbs = mb_width * mb_height;
+        let rbsp_bits = rbsp.len() * 8;
+
+        // Create a bitstream reader starting at the macroblock data.
+        let mut padded = Vec::with_capacity(rbsp.len() + 8);
+        padded.extend_from_slice(rbsp);
+        padded.resize(rbsp.len() + 8, 0);
+        let mut br = BitReadBE::new(&padded);
+        tracing::debug!(header_bits = hdr.header_bits, "slice header size");
+        br.skip_bits(hdr.header_bits);
+
+        // Decode macroblocks for this slice
+        let first_mb = hdr.first_mb_in_slice;
+        let mut mbs_decoded = 0u32;
+        let is_inter_slice = hdr.slice_type.is_p() || hdr.slice_type.is_b();
+        let is_mbaff = !sps.frame_mbs_only_flag && sps.mb_aff;
+
+        if is_mbaff {
+            return Self::decode_slice_cavlc_mbaff(
+                &mut br,
+                rbsp_bits,
+                hdr,
+                sps,
+                pps,
+                fdc,
+                ref_pics,
+                ref_pics_l1,
+                is_inter_slice,
+            );
+        }
+
+        let deblock_enabled = std::env::var("OXMPEG_NO_DEBLOCK").is_err();
+        let mut mb_addr = first_mb;
+
+        while mb_addr < total_mbs {
+            let mb_x = mb_addr % mb_width;
+            let mb_y = mb_addr / mb_width;
+
+            // Update neighbor context at the start of each row
+            if mb_x == 0 {
+                fdc.neighbor_ctx.new_row();
+                // Top is available only if it exists AND is in the same slice.
+                fdc.neighbor_ctx.top_available =
+                    mb_y > 0 && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+            } else if mb_addr == first_mb {
+                // First MB of a continuation slice that doesn't start at
+                // column 0: the left neighbor is from the previous slice.
+                fdc.neighbor_ctx.left_available = false;
+                fdc.neighbor_ctx.top_available =
+                    mb_y > 0 && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+            }
+
+            if is_inter_slice {
+                // For inter slices, mb_skip_run MUST be parsed before any
+                // early-exit check.  The skip run can signal that the very last
+                // MB in the frame is a P_SKIP; if we broke out before parsing
+                // it (because only the run + RBSP trailing bits remain), that
+                // MB would stay at the zero-initialised value.
+                //
+                // However, if parsing fails because we've consumed almost all
+                // RBSP data (only trailing bits remain), that's a normal end
+                // of slice, not an error.
+                let mb_skip_run = match get_ue_golomb(&mut br) {
+                    Ok(v) => v,
+                    Err(_) if br.consumed() + 8 >= rbsp_bits => break,
+                    Err(e) => return Err(e),
+                };
+                trace!(mb_addr, mb_skip_run, bits = br.consumed(), "mb_skip_run");
+
+                // Process skipped MBs
+                for _ in 0..mb_skip_run {
+                    if mb_addr >= total_mbs {
+                        break;
+                    }
+                    let skip_x = mb_addr % mb_width;
+                    let skip_y = mb_addr / mb_width;
+                    if skip_x == 0 && mb_addr != first_mb {
+                        fdc.neighbor_ctx.new_row();
+                    }
+                    // Per-MB top availability (slice-boundary aware)
+                    fdc.neighbor_ctx.top_available = skip_y > 0
+                        && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+                    if hdr.slice_type.is_b() {
+                        mb::decode_b_skip_mb(fdc, hdr, skip_x, skip_y, ref_pics, ref_pics_l1);
+                    } else {
+                        mb::decode_skip_mb(fdc, hdr, skip_x, skip_y, ref_pics, ref_pics_l1);
+                    }
+                    post_decode_mb_hires(fdc, hdr, skip_x, skip_y, ref_pics, ref_pics_l1, None);
+                    mb_addr += 1;
+                    mbs_decoded += 1;
+                    // Inline deblock + publish with 1-row delay
+                    if mb_addr.is_multiple_of(mb_width) {
+                        inline_deblock_row(fdc, mb_addr / mb_width - 1, mb_width, deblock_enabled);
+                    }
+                }
+
+                if mb_addr >= total_mbs {
+                    break; // Skip run consumed remaining MBs
+                }
+
+                // Check if we've consumed all RBSP data after skip run.
+                // Use a tight margin: the stop bit is 1 bit + ≤7 alignment
+                // zeros, but after a skip run we may still have a coded MB.
+                // A coded MB needs at least a mb_type UE code (1 bit min).
+                if br.consumed() + 1 >= rbsp_bits {
+                    break;
+                }
+
+                // Re-check row boundary after skips
+                let mb_x = mb_addr % mb_width;
+                let mb_y = mb_addr / mb_width;
+                if mb_x == 0 && mb_addr != first_mb {
+                    fdc.neighbor_ctx.new_row();
+                    fdc.neighbor_ctx.top_available = mb_y > 0
+                        && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+                }
+            } else {
+                // Intra slice: no skip run. A coded MB needs at least a 1-bit
+                // mb_type UE code, so only break when no bits remain. An 8-bit
+                // margin skipped the final MB of I-slices whose last MB plus
+                // RBSP trailing bits occupied fewer than 8 bits.
+                if br.consumed() + 1 >= rbsp_bits {
+                    break;
+                }
+            }
+
+            // Update per-MB neighbor availability (slice-boundary aware).
+            // top_available must be per-MB because the top row may span
+            // multiple slices (when first_mb is mid-row).
+            let mb_x = mb_addr % mb_width;
+            let mb_y = mb_addr / mb_width;
+            fdc.neighbor_ctx.top_available =
+                mb_y > 0 && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+
+            // Decode coded MB
+            let mut mb = mb::decode_macroblock(
+                fdc,
+                &mut br,
+                hdr,
+                sps,
+                pps,
+                mb_x,
+                mb_y,
+                ref_pics,
+                ref_pics_l1,
+            )?;
+            post_decode_mb_hires(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1, Some(&mut mb));
+            mb_addr += 1;
+            mbs_decoded += 1;
+            // Inline deblock + publish with 1-row delay
+            if mb_addr.is_multiple_of(mb_width) {
+                inline_deblock_row(fdc, mb_addr / mb_width - 1, mb_width, deblock_enabled);
+            }
+        }
+
+        // Validate bitstream position: after decoding all MBs in this slice,
+        // the reader should be near the end of the RBSP (within ~16 bits for
+        // the trailing RBSP stop bit and alignment padding). Large discrepancies
+        // indicate a CAVLC desync.
+        let bits_remaining = rbsp_bits.saturating_sub(br.consumed());
+        if bits_remaining > 16 {
+            warn!(
+                first_mb,
+                bits_remaining,
+                consumed = br.consumed(),
+                rbsp_bits,
+                mbs_decoded,
+                "CAVLC desync: slice ended with excess bits remaining"
+            );
+        }
+
+        Ok(mbs_decoded)
+    }
+
+    /// Decode a CAVLC-coded slice in MBAFF mode (MB pairs).
+    ///
+    /// Processes MBs in pairs: top (even mb_y) then bottom (odd mb_y).
+    /// Reads mb_field_decoding_flag from bitstream at the top MB of each pair.
+    /// Skip run persists across pair members.
+    ///
+    /// Reference: FFmpeg h264_slice.c:2681-2755 (CAVLC MBAFF pair loop),
+    ///            h264_cavlc.c:689-701 (MBAFF skip/field flag logic).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_slice_cavlc_mbaff(
+        br: &mut BitReadBE<'_>,
+        rbsp_bits: usize,
+        hdr: &SliceHeader,
+        sps: &Sps,
+        pps: &Pps,
+        fdc: &mut FrameDecodeContext,
+        ref_pics: &[RefPic],
+        ref_pics_l1: &[RefPic],
+        is_inter_slice: bool,
+    ) -> Result<u32> {
+        let mb_width = sps.mb_width;
+        let mb_height = sps.mb_height;
+        let total_mbs = mb_width * mb_height;
+        let first_mb = hdr.first_mb_in_slice;
+        let deblock_enabled = std::env::var("OXMPEG_NO_DEBLOCK").is_err();
+
+        // For MBAFF, first_mb_in_slice is in pair units.
+        let mut mb_x = first_mb % mb_width;
+        let mut mb_y = (first_mb / mb_width) * 2;
+        let first_mb_flat = mb_x + mb_y * mb_width;
+
+        let mut mbs_decoded = 0u32;
+        // mb_skip_run persists across both MBs of a pair and across pairs.
+        // -1 means "not yet read for this coded region".
+        let mut mb_skip_run: i32 = -1;
+        // MBAFF field decoding flag: true when the current pair is field-coded.
+        let mut mb_field_decoding_flag = false;
+
+        // Two separate left-side contexts for top and bottom MB rows.
+        let mut top_left_nz = [0u8; 16];
+        let mut top_left_modes = [-1i8; 4];
+        let mut top_left_avail = false;
+        let mut bot_left_nz = [0u8; 16];
+        let mut bot_left_modes = [-1i8; 4];
+        let mut bot_left_avail = false;
+        // Previous pair's top-MB right edge. FFmpeg's fill_decode_neighbors
+        // uses that MB as LTOP when a bottom MB is field-coded and its left
+        // neighbor is frame-coded (left_block_options[3]), and as both
+        // LTOP/LBOT for the reverse mismatch (option 1). top_left_* is
+        // overwritten with the current pair's top MB right edge before the
+        // bottom MB is parsed, so keep a separate copy.
+        let mut prev_top_left_nz = [0u8; 16];
+        let mut prev_top_left_modes = [-1i8; 4];
+        let mut prev_top_left_avail = false;
+        // MBAFF: save top-row context for the bottom MB (same as CABAC path).
+        // This holds the bottom MB of the previous pair, which is the spatial
+        // top neighbor of a field-mode bottom MB (FFmpeg: top_xy = mb_xy -
+        // (mb_stride << MB_FIELD)).
+        let mut saved_top_modes_cavlc = [-1i8; 4];
+        let mut saved_top_nz_luma_cavlc = [0u8; 4];
+        let mut saved_top_nz_cb_cavlc = [0u8; 2];
+        let mut saved_top_nz_cr_cavlc = [0u8; 2];
+        // Snapshot taken right after the top MB of a pair is decoded. A
+        // field-mode top MB in the next pair row uses the same-column top MB
+        // two rows up (FFmpeg: top_xy = mb_xy - 2*mb_stride). Keep one
+        // snapshot per MB column: a single shared snapshot gets overwritten
+        // by every pair in a row and then feeds the wrong column next row.
+        let mut pair_top_modes = vec![[-1i8; 4]; mb_width as usize];
+        let mut pair_top_nz_luma = vec![[0u8; 4]; mb_width as usize];
+        let mut pair_top_nz_cb = vec![[0u8; 2]; mb_width as usize];
+        let mut pair_top_nz_cr = vec![[0u8; 2]; mb_width as usize];
+        let mut pair_top_field = vec![false; mb_width as usize];
+        let mut prev_pair_top_modes = [-1i8; 4];
+        let mut prev_pair_top_nz_luma = [0u8; 4];
+        let mut prev_pair_top_nz_cb = [0u8; 2];
+        let mut prev_pair_top_nz_cr = [0u8; 2];
+        let mut prev_pair_top_field = false;
+
+        'pair_loop: loop {
+            if mb_y >= mb_height {
+                break;
+            }
+
+            for pair_pos in 0..2u32 {
+                let cur_y = mb_y + pair_pos;
+                let mb_addr = mb_x + cur_y * mb_width;
+
+                if mb_addr >= total_mbs {
+                    break 'pair_loop;
+                }
+
+                // MBAFF left-side neighbor: load the correct row's context.
+                if pair_pos == 0 {
+                    // Keep the top-MB snapshot from the previous pair: a
+                    // field-mode top MB in this pair may need it as its top
+                    // neighbor (FFmpeg h264_mvpred.h:527-530).
+                    prev_pair_top_modes = pair_top_modes[mb_x as usize];
+                    prev_pair_top_nz_luma = pair_top_nz_luma[mb_x as usize];
+                    prev_pair_top_nz_cb = pair_top_nz_cb[mb_x as usize];
+                    prev_pair_top_nz_cr = pair_top_nz_cr[mb_x as usize];
+                    prev_pair_top_field = pair_top_field[mb_x as usize];
+                    fdc.neighbor_ctx.left_nz = top_left_nz;
+                    fdc.neighbor_ctx.left_intra4x4_mode = top_left_modes;
+                    fdc.neighbor_ctx.left_available = top_left_avail;
+                    if mb_x == 0 {
+                        fdc.neighbor_ctx.new_row();
+                    }
+                    // MBAFF: save top-row context before top MB overwrites it.
+                    let base = mb_x as usize * 4;
+                    let base_chroma = mb_x as usize * 2;
+                    saved_top_modes_cavlc
+                        .copy_from_slice(&fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]);
+                    saved_top_nz_luma_cavlc
+                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_luma[base..base + 4]);
+                    saved_top_nz_cb_cavlc
+                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + 2]);
+                    saved_top_nz_cr_cavlc
+                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + 2]);
+                } else {
+                    // Snapshot the top MB of this pair right after it was
+                    // decoded (skip or coded); the next pair's field-mode
+                    // top MB may use it as the top neighbor.
+                    let base = mb_x as usize * 4;
+                    let base_chroma = mb_x as usize * 2;
+                    pair_top_modes[mb_x as usize]
+                        .copy_from_slice(&fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]);
+                    pair_top_nz_luma[mb_x as usize]
+                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_luma[base..base + 4]);
+                    pair_top_nz_cb[mb_x as usize]
+                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + 2]);
+                    pair_top_nz_cr[mb_x as usize]
+                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + 2]);
+                    pair_top_field[mb_x as usize] = mb_field_decoding_flag;
+                    // Save top's right edge, load bottom's left. Keep the
+                    // previous pair's top right edge for LTOP remapping of
+                    // the bottom MB (FFmpeg h264_mvpred.h:512-517).
+                    prev_top_left_nz = top_left_nz;
+                    prev_top_left_modes = top_left_modes;
+                    prev_top_left_avail = top_left_avail;
+                    top_left_nz = fdc.neighbor_ctx.left_nz;
+                    top_left_modes = fdc.neighbor_ctx.left_intra4x4_mode;
+                    top_left_avail = fdc.neighbor_ctx.left_available;
+                    fdc.neighbor_ctx.left_nz = bot_left_nz;
+                    fdc.neighbor_ctx.left_intra4x4_mode = bot_left_modes;
+                    fdc.neighbor_ctx.left_available = bot_left_avail;
+                    if mb_x == 0 {
+                        fdc.neighbor_ctx.new_row();
+                    }
+                    // MBAFF field-mode: restore pre-top-MB top context (the
+                    // bottom MB of the previous pair) for luma, chroma and
+                    // intra4x4 modes.
+                    if mb_field_decoding_flag {
+                        let base = mb_x as usize * 4;
+                        let base_chroma = mb_x as usize * 2;
+                        fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]
+                            .copy_from_slice(&saved_top_modes_cavlc);
+                        fdc.neighbor_ctx.top_nz_luma[base..base + 4]
+                            .copy_from_slice(&saved_top_nz_luma_cavlc);
+                        fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + 2]
+                            .copy_from_slice(&saved_top_nz_cb_cavlc);
+                        fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + 2]
+                            .copy_from_slice(&saved_top_nz_cr_cavlc);
+                    }
+                }
+                fdc.neighbor_ctx.top_available = cur_y > 0
+                    && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+                // A field-mode MB two rows down addresses its top neighbor
+                // with a doubled stride (top_xy = mb_xy - 2*mb_stride). For
+                // the bottom MB of the first pair that neighbor is off-picture.
+                if mb_field_decoding_flag && cur_y & 1 != 0 {
+                    fdc.neighbor_ctx.top_available = cur_y >= 2
+                        && fdc.slice_table[(mb_addr - 2 * mb_width) as usize] == fdc.current_slice;
+                }
+                if mb_addr == first_mb_flat && mb_x == 0 {
+                    fdc.neighbor_ctx.left_available = false;
+                }
+
+                if is_inter_slice {
+                    // Read skip run if we haven't yet
+                    if mb_skip_run < 0 {
+                        mb_skip_run = match get_ue_golomb(br) {
+                            Ok(v) => v as i32,
+                            Err(_) if br.consumed() + 8 >= rbsp_bits => break 'pair_loop,
+                            Err(e) => return Err(e),
+                        };
+                        trace!(mb_x, cur_y, mb_skip_run, "MBAFF mb_skip_run");
+                    }
+
+                    if mb_skip_run > 0 {
+                        mb_skip_run -= 1;
+
+                        // MBAFF: read mb_field_decoding_flag at top MB when this
+                        // is the last skip of the run.
+                        // Reference: FFmpeg h264_cavlc.c:690-692.
+                        if pair_pos == 0 && mb_skip_run == 0 {
+                            mb_field_decoding_flag = br.get_bit();
+                        }
+
+                        // Set field mode for pixel reconstruction
+                        fdc.mb_field = mb_field_decoding_flag;
+
+                        // Decode skip MB
+                        if hdr.slice_type.is_b() {
+                            mb::decode_b_skip_mb(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1);
+                        } else {
+                            mb::decode_skip_mb(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1);
+                        }
+                        post_decode_mb_hires(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1, None);
+                        mbs_decoded += 1;
+                        continue; // next pair_pos
+                    }
+
+                    // mb_skip_run == 0: this MB is coded. Reset for next read.
+                    mb_skip_run = -1;
+
+                    if br.consumed() + 1 >= rbsp_bits {
+                        break 'pair_loop;
+                    }
+                } else if br.consumed() + 8 >= rbsp_bits {
+                    break 'pair_loop;
+                }
+
+                // Coded MB: read mb_field_decoding_flag on top MB
+                // Reference: FFmpeg h264_cavlc.c:698-701.
+                if pair_pos == 0 {
+                    mb_field_decoding_flag = br.get_bit();
+                }
+
+                // Set field mode for pixel reconstruction
+                fdc.mb_field = mb_field_decoding_flag;
+
+                // FFmpeg's fill_decode_neighbors (h264_mvpred.h:487) picks one
+                // of four left_block_options remaps when the current MB and
+                // its left neighbor disagree on field/frame mode, and shifts
+                // top_xy for field-mode MBs. Oxmpeg's caches store frame-order
+                // rows, so parse with a field-view copy and copy only the
+                // current MB's frame-order update back afterwards.
+                let original_ctx = fdc.neighbor_ctx.clone();
+                let mut view = original_ctx.clone();
+                let mb_idx = mb_addr as usize;
+                let left_is_field = mb_x > 0 && fdc.mb_field_flag[mb_idx - 1];
+                let mismatch = mb_x > 0 && left_is_field != mb_field_decoding_flag;
+                let option = if !mismatch {
+                    0u8
+                } else if mb_field_decoding_flag {
+                    3u8 // current field, left frame: rows 0,2 / 0,2
+                } else if cur_y & 1 != 0 {
+                    1u8 // bottom pair, current frame, left field: rows 2,3
+                } else {
+                    2u8 // top pair, current frame, left field: rows 0,1
+                };
+                if option != 0 {
+                    // FFmpeg h264_mvpred.h:491-496, left_block_options[8..12]
+                    // selects the left neighbor's right-column rows. Option 1
+                    // uses rows 2,2,3,3; option 2 uses 0,0,1,1; option 3 uses
+                    // rows 0,2 from each field parent. The old [2,3,2,3] /
+                    // [0,1,0,1] mappings were transposed.
+                    let rows: [usize; 4] = match option {
+                        1 => [2, 2, 3, 3],
+                        2 => [0, 0, 1, 1],
+                        _ => [0, 2, 0, 2],
+                    };
+                    // Which neighbor MB supplies LTOP (and, for options 1/2,
+                    // also LBOT) per FFmpeg's left_xy selection at 509-540.
+                    let (ltop_nz, ltop_modes, ltop_avail) =
+                        if option == 1 || (option == 3 && pair_pos == 1) {
+                            // Odd MB row: FFmpeg sets left_xy[LTOP] =
+                            // left_xy[LBOT] = mb_xy - mb_stride - 1, the top MB
+                            // of the left pair (h264_mvpred.h:514-517).
+                            (&prev_top_left_nz, &prev_top_left_modes, prev_top_left_avail)
+                        } else {
+                            (&top_left_nz, &top_left_modes, top_left_avail)
+                        };
+                    for (dst, &src) in rows.iter().enumerate() {
+                        let (src_nz, src_mode, src_avail) = if option == 3 && dst >= 2 {
+                            (&bot_left_nz, &bot_left_modes, bot_left_avail)
+                        } else {
+                            (ltop_nz, ltop_modes, ltop_avail)
+                        };
+                        view.left_nz[dst] = if src_avail { src_nz[src] } else { 0 };
+                        view.left_intra4x4_mode[dst] = if src_avail { src_mode[src] } else { -1 };
+                    }
+                    // 4:2:0 chroma: options 1/2 reuse one row of the left MB;
+                    // option 3 reads row 0 from each field parent. 4:2:2 is
+                    // intentionally left untouched (separate work unit).
+                    if sps.chroma_format_idc == 1 {
+                        let cb = if option == 1 { ltop_nz[5] } else { ltop_nz[4] };
+                        let cr = if option == 1 { ltop_nz[7] } else { ltop_nz[6] };
+                        if option == 3 {
+                            view.left_nz[4] = if ltop_avail { cb } else { 0 };
+                            view.left_nz[5] = if bot_left_avail { bot_left_nz[4] } else { 0 };
+                            view.left_nz[6] = if ltop_avail { cr } else { 0 };
+                            view.left_nz[7] = if bot_left_avail { bot_left_nz[6] } else { 0 };
+                        } else {
+                            view.left_nz[4] = if ltop_avail { cb } else { 0 };
+                            view.left_nz[5] = view.left_nz[4];
+                            view.left_nz[6] = if ltop_avail { cr } else { 0 };
+                            view.left_nz[7] = view.left_nz[6];
+                        }
+                    }
+                    view.left_available = if option == 3 {
+                        ltop_avail && bot_left_avail
+                    } else {
+                        ltop_avail
+                    };
+                }
+
+                // A field-mode top MB whose predecessor pair is field-coded
+                // takes its top neighbor from that pair's top MB, not from the
+                // bottom MB kept in the persistent cache.
+                if mb_field_decoding_flag && cur_y & 1 == 0 && prev_pair_top_field {
+                    let base = mb_x as usize * 4;
+                    let base_chroma = mb_x as usize * 2;
+                    view.top_intra4x4_mode[base..base + 4].copy_from_slice(&prev_pair_top_modes);
+                    view.top_nz_luma[base..base + 4].copy_from_slice(&prev_pair_top_nz_luma);
+                    view.top_nz_cb[base_chroma..base_chroma + 2]
+                        .copy_from_slice(&prev_pair_top_nz_cb);
+                    view.top_nz_cr[base_chroma..base_chroma + 2]
+                        .copy_from_slice(&prev_pair_top_nz_cr);
+                    view.top_available = cur_y >= 2
+                        && fdc.slice_table[(mb_addr - 2 * mb_width) as usize] == fdc.current_slice;
+                }
+
+                fdc.neighbor_ctx = view;
+                let decode_result = mb::decode_macroblock(
+                    fdc,
+                    br,
+                    hdr,
+                    sps,
+                    pps,
+                    mb_x,
+                    cur_y,
+                    ref_pics,
+                    ref_pics_l1,
+                );
+                let updated = std::mem::replace(&mut fdc.neighbor_ctx, original_ctx);
+                // write_back_non_zero_count/write_back_intra_pred_mode store
+                // the current MB in frame order regardless of field mode.
+                let base = mb_x as usize * 4;
+                let base_chroma = mb_x as usize * 2;
+                fdc.neighbor_ctx.left_nz = updated.left_nz;
+                fdc.neighbor_ctx.left_intra4x4_mode = updated.left_intra4x4_mode;
+                fdc.neighbor_ctx.left_available = updated.left_available;
+                fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]
+                    .copy_from_slice(&updated.top_intra4x4_mode[base..base + 4]);
+                fdc.neighbor_ctx.top_nz_luma[base..base + 4]
+                    .copy_from_slice(&updated.top_nz_luma[base..base + 4]);
+                fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + 2]
+                    .copy_from_slice(&updated.top_nz_cb[base_chroma..base_chroma + 2]);
+                fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + 2]
+                    .copy_from_slice(&updated.top_nz_cr[base_chroma..base_chroma + 2]);
+                decode_result?;
+                post_decode_mb_hires(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1, None);
+                mbs_decoded += 1;
+            }
+
+            // After the pair, save bottom MB's right edge as next pair's bottom-row left.
+            bot_left_nz = fdc.neighbor_ctx.left_nz;
+            bot_left_modes = fdc.neighbor_ctx.left_intra4x4_mode;
+            bot_left_avail = fdc.neighbor_ctx.left_available;
+
+            // Advance to next pair
+            mb_x += 1;
+            if mb_x >= mb_width {
+                // Pair row complete — inline deblock + publish with 1-pair-row delay
+                inline_deblock_pair_row(fdc, mb_y / 2, mb_width, deblock_enabled);
+                mb_x = 0;
+                mb_y += 2;
+            }
+        }
+
+        // Validate bitstream position
+        let bits_remaining = rbsp_bits.saturating_sub(br.consumed());
+        if bits_remaining > 16 {
+            warn!(
+                first_mb,
+                bits_remaining,
+                consumed = br.consumed(),
+                rbsp_bits,
+                mbs_decoded,
+                "CAVLC MBAFF desync: slice ended with excess bits remaining"
+            );
+        }
+
+        Ok(mbs_decoded)
+    }
+
+    /// Decode a CABAC-coded slice.
+    ///
+    /// The CABAC slice loop differs from CAVLC:
+    /// - Skip is per-MB (not skip_run)
+    /// - Arithmetic coding engine replaces exp-golomb/VLC bitreading
+    /// - Terminate symbol signals end of slice
+    ///
+    /// Reference: FFmpeg h264_cabac.c:1920-2499 (ff_h264_decode_mb_cabac).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_slice_cabac(
+        rbsp: &[u8],
+        hdr: &SliceHeader,
+        sps: &Sps,
+        pps: &Pps,
+        fdc: &mut FrameDecodeContext,
+        ref_pics: &[RefPic],
+        ref_pics_l1: &[RefPic],
+    ) -> Result<u32> {
+        use crate::cabac::{
+            CabacDecodeCache, CabacNeighborCtx, CabacReader, decode_cabac_mb_skip, decode_mb_cabac,
+        };
+        use crate::cabac_tables::init_cabac_states;
+
+        let mb_width = sps.mb_width;
+        let mb_height = sps.mb_height;
+        let total_mbs = mb_width * mb_height;
+
+        // Byte-align: CABAC data starts at byte boundary after slice header
+        let data_start = hdr.header_bits.div_ceil(8);
+        if data_start >= rbsp.len() {
+            return Err(Error::InvalidData);
+        }
+
+        // Add padding for safe CABAC reads
+        let mut padded = Vec::with_capacity(rbsp.len() - data_start + 64);
+        padded.extend_from_slice(&rbsp[data_start..]);
+        padded.resize(padded.len() + 64, 0);
+
+        let mut reader = CabacReader::new(&padded)?;
+
+        // Initialize context states
+        let is_intra = hdr.slice_type.is_intra();
+        let mut cabac_state = init_cabac_states(
+            hdr.slice_qp,
+            sps.bit_depth_luma,
+            is_intra,
+            hdr.cabac_init_idc,
+        );
+
+        // Initialize CABAC neighbor context
+        let mut cabac_nb = CabacNeighborCtx::new(mb_width, mb_height);
+
+        // Decode macroblocks. PAFF field MB addresses are in field rows;
+        // reconstruction buffers use frame rows with doubled stride.
+        let first_mb = paff_frame_mb_addr(hdr, hdr.first_mb_in_slice, mb_width);
+        let mut mbs_decoded = 0u32;
+        let is_inter_slice = hdr.slice_type.is_p() || hdr.slice_type.is_b();
+        let is_mbaff = !sps.frame_mbs_only_flag && sps.mb_aff && !hdr.field_pic_flag;
+        let is_paff = hdr.field_pic_flag;
+        let is_paff_bottom = is_paff && hdr.bottom_field_flag;
+        let deblock_enabled = std::env::var("OXMPEG_NO_DEBLOCK").is_err();
+        if is_paff {
+            fdc.is_mbaff = false;
+            fdc.mb_field = true;
+            if hdr.bottom_field_flag && deblock_enabled && fdc.mb_height >= 2 {
+                // The top field's last row was deferred by the 1-row inline
+                // deblock delay. Filter it before the bottom field writes rows.
+                deblock::deblock_row(
+                    &mut fdc.pic,
+                    &fdc.mb_info,
+                    &fdc.slice_table,
+                    &fdc.slice_deblock_params,
+                    fdc.mb_height - 2,
+                    mb_width,
+                );
+            }
+        }
+
+        if is_mbaff {
+            mbs_decoded = Self::decode_slice_cabac_mbaff(
+                &mut reader,
+                &mut cabac_state,
+                &mut cabac_nb,
+                hdr,
+                sps,
+                pps,
+                fdc,
+                ref_pics,
+                ref_pics_l1,
+                is_inter_slice,
+            )?;
+        } else {
+            let mut mb_addr = first_mb;
+
+            while mb_addr < total_mbs {
+                let mb_x = mb_addr % mb_width;
+                let mb_y = mb_addr / mb_width;
+                let mb_idx = mb_addr as usize;
+
+                // Update neighbor context at the start of each row.
+                // PAFF fields use a doubled top stride: the neighbor above
+                // belongs to the same field two frame rows up.
+                let top_stride = if is_paff { 2 * mb_width } else { mb_width };
+                let top_mb = mb_addr.checked_sub(top_stride);
+                let top_available =
+                    top_mb.is_some_and(|a| fdc.slice_table[a as usize] == fdc.current_slice);
+                if mb_x == 0 {
+                    fdc.neighbor_ctx.new_row();
+                    fdc.neighbor_ctx.top_available = top_available;
+                } else if mb_addr == first_mb {
+                    fdc.neighbor_ctx.left_available = false;
+                    fdc.neighbor_ctx.top_available = top_available;
+                }
+
+                // For inter slices: decode skip flag
+                if is_inter_slice {
+                    trace!(
+                        "CABAC_SKIP_DECODE mb_x={} mb_y={} is_b={}",
+                        mb_x,
+                        mb_y,
+                        hdr.slice_type.is_b()
+                    );
+                    let nb = crate::mb::compute_mbaff_neighbors(
+                        mb_x,
+                        mb_y,
+                        mb_width,
+                        is_paff,
+                        is_paff,
+                        &fdc.mb_field_flag,
+                        &fdc.slice_table,
+                        fdc.current_slice,
+                    );
+                    let skip = decode_cabac_mb_skip(
+                        &mut reader,
+                        &mut cabac_state,
+                        &cabac_nb,
+                        nb.left_idx,
+                        nb.top_idx,
+                        hdr.slice_type.is_b(),
+                    );
+
+                    if skip != 0 {
+                        // Handle skip MB
+                        if hdr.slice_type.is_b() {
+                            mb::decode_b_skip_mb(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1);
+                        } else {
+                            mb::decode_skip_mb(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1);
+                        }
+                        post_decode_mb_hires(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1, None);
+                        fdc.last_qscale_diff = 0;
+
+                        // Update CABAC neighbor context for skip MB
+                        cabac_nb.update_after_mb(
+                            mb_idx, true, false, false, false, 0, 0, &[0; 40], false,
+                        );
+                        let skip_modes = if pps.constrained_intra_pred {
+                            [-1i8; 16]
+                        } else {
+                            [2i8; 16]
+                        };
+                        cabac_nb.store_intra4x4_modes(mb_idx, &skip_modes);
+                        cabac_nb.update_mvd_ref_skip(mb_idx);
+
+                        mb_addr += 1;
+                        mbs_decoded += 1;
+                        // Inline deblock + publish with 1-row delay
+                        if mb_addr.is_multiple_of(mb_width) {
+                            inline_deblock_paff_bottom_row(
+                                fdc,
+                                mb_addr / mb_width,
+                                mb_width,
+                                deblock_enabled,
+                                is_paff_bottom,
+                                first_mb / mb_width,
+                            );
+                        }
+
+                        // Check terminate after skip
+                        if reader.get_cabac_terminate() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                // Update per-MB neighbor availability (slice-boundary aware)
+                fdc.neighbor_ctx.top_available = top_available;
+
+                // Decode coded MB via CABAC
+                let mut cache = CabacDecodeCache::new();
+                let nb = crate::mb::compute_mbaff_neighbors(
+                    mb_x,
+                    mb_y,
+                    mb_width,
+                    is_paff,
+                    is_paff,
+                    &fdc.mb_field_flag,
+                    &fdc.slice_table,
+                    fdc.current_slice,
+                );
+                let mut mb = decode_mb_cabac(
+                    &mut reader,
+                    &mut cabac_state,
+                    hdr.slice_type,
+                    pps,
+                    &cabac_nb,
+                    &fdc.neighbor_ctx,
+                    &fdc.slice_table,
+                    fdc.current_slice,
+                    mb_x,
+                    mb_y,
+                    mb_width,
+                    hdr.num_ref_idx_l0_active,
+                    hdr.num_ref_idx_l1_active,
+                    fdc.last_qscale_diff,
+                    &mut cache,
+                    fdc.direct_8x8_inference_flag,
+                    fdc.decode_chroma,
+                    hdr.field_pic_flag, // pure PAFF: every MB is field-coded
+                    false,              // pure PAFF: no MBAFF frame pairs
+                    false,              // pure PAFF: FRAME_MBAFF = 0
+                    sps.chroma_format_idc,
+                    &nb,
+                )?;
+
+                // Apply entropy-agnostic processing (dequant, IDCT, pred, MC, neighbor update)
+                mb::apply_macroblock(fdc, &mut mb, hdr, pps, mb_x, mb_y, ref_pics, ref_pics_l1)?;
+                post_decode_mb_hires(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1, Some(&mut mb));
+
+                // Write back MVD/ref from scan8 cache to flat storage, then update scalar fields
+                cache.write_back(&mut cabac_nb, mb_idx);
+                cabac_nb.update_after_mb(
+                    mb_idx,
+                    false,
+                    mb.is_intra16x16 || mb.is_pcm,
+                    mb.is_intra,
+                    mb.is_direct,
+                    mb.cbp,
+                    mb.chroma_pred_mode,
+                    &mb.non_zero_count,
+                    mb.transform_size_8x8_flag,
+                );
+                cabac_nb.store_intra4x4_modes(
+                    mb_idx,
+                    &mb_intra4x4_modes_i8(&mb, pps.constrained_intra_pred),
+                );
+
+                mb_addr += 1;
+                mbs_decoded += 1;
+                // Inline deblock + publish with 1-row delay
+                if mb_addr.is_multiple_of(mb_width) {
+                    inline_deblock_paff_bottom_row(
+                        fdc,
+                        mb_addr / mb_width,
+                        mb_width,
+                        deblock_enabled,
+                        is_paff_bottom,
+                        first_mb / mb_width,
+                    );
+                }
+
+                // Check terminate
+                if reader.get_cabac_terminate() {
+                    break;
+                }
+            }
+        }
+
+        debug!(first_mb, mbs_decoded, "CABAC slice decoded");
+
+        Ok(mbs_decoded)
+    }
+
+    /// Decode a CABAC-coded slice in MBAFF mode (MB pairs).
+    ///
+    /// Processes MBs in pairs: top (even mb_y) then bottom (odd mb_y).
+    /// Reads mb_field_decoding_flag from CABAC at the top MB of each pair.
+    ///
+    /// Reference: FFmpeg h264_slice.c:2612-2680 (CABAC MBAFF pair loop),
+    ///            h264_cabac.c:1935-1962 (MBAFF skip/field flag logic).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_slice_cabac_mbaff(
+        reader: &mut crate::cabac::CabacReader<'_>,
+        cabac_state: &mut [u8; 1024],
+        cabac_nb: &mut crate::cabac::CabacNeighborCtx,
+        hdr: &SliceHeader,
+        sps: &Sps,
+        pps: &Pps,
+        fdc: &mut FrameDecodeContext,
+        ref_pics: &[RefPic],
+        ref_pics_l1: &[RefPic],
+        is_inter_slice: bool,
+    ) -> Result<u32> {
+        use crate::cabac::{
+            CabacDecodeCache, decode_cabac_field_decoding_flag, decode_cabac_mb_skip,
+            decode_mb_cabac,
+        };
+
+        let mb_width = sps.mb_width;
+        let mb_height = sps.mb_height;
+        let first_mb = hdr.first_mb_in_slice;
+
+        // For MBAFF, first_mb_in_slice is in pair units.
+        // Convert to (mb_x, pair_row_y):
+        let mut mb_x = first_mb % mb_width;
+        let mut mb_y = (first_mb / mb_width) * 2; // pair row → even mb_y
+        let first_mb_flat = mb_x + mb_y * mb_width;
+
+        let mut mbs_decoded = 0u32;
+        let mut mb_field_decoding_flag = false;
+        let deblock_enabled = std::env::var("OXMPEG_NO_DEBLOCK").is_err();
+
+        // Two separate left-side contexts for MBAFF: one for top MBs, one for bottom MBs.
+        // After each pair, the top row's left context holds the top MB's right edge,
+        // and the bottom row's holds the bottom MB's right edge.
+        let mut top_left_nz = [0u8; 16];
+        let mut top_left_modes = [-1i8; 4];
+        let mut top_left_avail = false;
+        let mut bot_left_nz = [0u8; 16];
+        let mut bot_left_modes = [-1i8; 4];
+        let mut bot_left_avail = false;
+        // MBAFF: save top-row context (intra4x4 modes + NNZ) for the bottom MB.
+        // When the top MB of a pair runs update_after_mb, it overwrites
+        // top_intra4x4_mode at the current column. For field-mode bottom MBs,
+        // the actual top neighbor is from the previous pair row, so we must
+        // save the pre-overwrite values.
+        let mut saved_top_modes = [-1i8; 4];
+        let mut saved_top_nz_luma = [0u8; 4];
+
+        loop {
+            if mb_y >= mb_height {
+                break;
+            }
+
+            // --- Process MB pair: top (mb_y) and bottom (mb_y + 1) ---
+
+            // MBAFF skip state for pair interaction (FFmpeg: prev_mb_skipped, next_mb_skipped)
+            let mut top_was_skipped = false;
+            let mut bot_skip_preread = false;
+            let mut bot_skip_value = false;
+
+            for pair_pos in 0..2u32 {
+                let cur_y = mb_y + pair_pos;
+                let mb_addr = mb_x + cur_y * mb_width;
+                let mb_idx = mb_addr as usize;
+
+                // MBAFF left-side neighbor context:
+                // The top MB's left neighbor is the TOP MB of the previous pair.
+                // The bottom MB's left neighbor is the BOTTOM MB of the previous pair.
+                // We maintain separate left contexts for top and bottom rows.
+                if pair_pos == 0 {
+                    // Top MB: load top-row left context.
+                    fdc.neighbor_ctx.left_nz = top_left_nz;
+                    fdc.neighbor_ctx.left_intra4x4_mode = top_left_modes;
+                    fdc.neighbor_ctx.left_available = top_left_avail;
+                    if mb_x == 0 {
+                        fdc.neighbor_ctx.new_row();
+                    }
+                    // MBAFF: save top-row context BEFORE the top MB overwrites it.
+                    // The bottom MB needs these values when it's field-mode
+                    // (its spatial top neighbor is from the previous pair row).
+                    let base = mb_x as usize * 4;
+                    saved_top_modes
+                        .copy_from_slice(&fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]);
+                    saved_top_nz_luma
+                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_luma[base..base + 4]);
+                } else {
+                    // Bottom MB: save top MB's right edge as the next pair's top-row left.
+                    top_left_nz = fdc.neighbor_ctx.left_nz;
+                    top_left_modes = fdc.neighbor_ctx.left_intra4x4_mode;
+                    top_left_avail = fdc.neighbor_ctx.left_available;
+                    // Load bottom-row left context.
+                    fdc.neighbor_ctx.left_nz = bot_left_nz;
+                    fdc.neighbor_ctx.left_intra4x4_mode = bot_left_modes;
+                    fdc.neighbor_ctx.left_available = bot_left_avail;
+                    if mb_x == 0 {
+                        fdc.neighbor_ctx.new_row();
+                    }
+                    // MBAFF field-mode: restore pre-top-MB top context.
+                    // For field-mode bottom MBs, the spatial above neighbor
+                    // is from the previous pair row (mb_y - 2*stride), not
+                    // the current pair's top MB. Restore the saved values.
+                    if mb_field_decoding_flag {
+                        let base = mb_x as usize * 4;
+                        fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]
+                            .copy_from_slice(&saved_top_modes);
+                        fdc.neighbor_ctx.top_nz_luma[base..base + 4]
+                            .copy_from_slice(&saved_top_nz_luma);
+                    }
+                }
+                fdc.neighbor_ctx.top_available = cur_y > 0
+                    && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+                // First MB of slice may lack left neighbor
+                if mb_addr == first_mb_flat && mb_x == 0 {
+                    fdc.neighbor_ctx.left_available = false;
+                }
+
+                // For inter slices: decode skip flag
+                if is_inter_slice {
+                    // Bottom MB of pair: if top was skipped, use pre-decoded skip value
+                    let skip = if pair_pos == 1 && top_was_skipped && bot_skip_preread {
+                        bot_skip_value
+                    } else {
+                        {
+                            let (skip_left, skip_top) = crate::mb::mbaff_skip_neighbors(
+                                mb_x,
+                                cur_y,
+                                mb_width,
+                                true,
+                                mb_field_decoding_flag,
+                                &fdc.mb_field_flag,
+                                &fdc.slice_table,
+                                fdc.current_slice,
+                            );
+                            decode_cabac_mb_skip(
+                                reader,
+                                cabac_state,
+                                cabac_nb,
+                                skip_left,
+                                skip_top,
+                                hdr.slice_type.is_b(),
+                            ) != 0
+                        }
+                    };
+
+                    if skip {
+                        if pair_pos == 0 {
+                            // Top MB is skip. Also decode bottom MB skip flag.
+                            top_was_skipped = true;
+                            let bot_skip = {
+                                let (skip_left, skip_top) = crate::mb::mbaff_skip_neighbors(
+                                    mb_x,
+                                    cur_y + 1,
+                                    mb_width,
+                                    true,
+                                    mb_field_decoding_flag,
+                                    &fdc.mb_field_flag,
+                                    &fdc.slice_table,
+                                    fdc.current_slice,
+                                );
+                                decode_cabac_mb_skip(
+                                    reader,
+                                    cabac_state,
+                                    cabac_nb,
+                                    skip_left,
+                                    skip_top,
+                                    hdr.slice_type.is_b(),
+                                ) != 0
+                            };
+                            bot_skip_preread = true;
+                            bot_skip_value = bot_skip;
+                            if !bot_skip {
+                                // Bottom is coded: read mb_field_decoding_flag
+                                let above_pair_field = if mb_y >= 2 {
+                                    let above_idx = (mb_x + (mb_y - 2) * mb_width) as usize;
+                                    if fdc.slice_table[above_idx] == fdc.current_slice {
+                                        cabac_nb.mb_field_flag[above_idx]
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                mb_field_decoding_flag = decode_cabac_field_decoding_flag(
+                                    reader,
+                                    cabac_state,
+                                    mb_field_decoding_flag,
+                                    mb_x,
+                                    above_pair_field,
+                                );
+                            }
+                        }
+
+                        // Set field mode for pixel reconstruction
+                        fdc.mb_field = mb_field_decoding_flag;
+
+                        // Decode skip MB
+                        if hdr.slice_type.is_b() {
+                            mb::decode_b_skip_mb(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1);
+                        } else {
+                            mb::decode_skip_mb(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1);
+                        }
+                        post_decode_mb_hires(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1, None);
+                        fdc.last_qscale_diff = 0;
+
+                        cabac_nb.update_after_mb(
+                            mb_idx, true, false, false, false, 0, 0, &[0; 40], false,
+                        );
+                        let skip_modes = if pps.constrained_intra_pred {
+                            [-1i8; 16]
+                        } else {
+                            [2i8; 16]
+                        };
+                        cabac_nb.store_intra4x4_modes(mb_idx, &skip_modes);
+                        cabac_nb.update_mvd_ref_skip(mb_idx);
+                        cabac_nb.mb_field_flag[mb_idx] = mb_field_decoding_flag;
+                        mbs_decoded += 1;
+                        continue; // next pair_pos
+                    }
+                }
+
+                // Coded MB (or intra slice): read mb_field_decoding_flag on top MB
+                if pair_pos == 0 {
+                    // Look up above pair's mb_field_decoding_flag for CABAC context.
+                    // Above pair is at (mb_x, mb_y-2). Check slice boundary.
+                    let above_pair_field = if mb_y >= 2 {
+                        let above_idx = (mb_x + (mb_y - 2) * mb_width) as usize;
+                        if fdc.slice_table[above_idx] == fdc.current_slice {
+                            cabac_nb.mb_field_flag[above_idx]
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    mb_field_decoding_flag = decode_cabac_field_decoding_flag(
+                        reader,
+                        cabac_state,
+                        mb_field_decoding_flag,
+                        mb_x,
+                        above_pair_field,
+                    );
+                    top_was_skipped = false;
+                }
+
+                // Set field mode for pixel reconstruction
+                fdc.mb_field = mb_field_decoding_flag;
+
+                // Update per-MB top availability
+                fdc.neighbor_ctx.top_available = cur_y > 0
+                    && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+
+                // Decode coded MB via CABAC
+                trace!(
+                    "MBAFF_MB_START mb_x={} mb_y={} mb_field={} pos={} low={} range={}",
+                    mb_x,
+                    cur_y,
+                    mb_field_decoding_flag,
+                    reader.pos(),
+                    reader.low(),
+                    reader.range()
+                );
+                let mut cache = CabacDecodeCache::new();
+                let nb = crate::mb::compute_mbaff_neighbors(
+                    mb_x,
+                    cur_y,
+                    mb_width,
+                    true,
+                    mb_field_decoding_flag,
+                    &fdc.mb_field_flag,
+                    &fdc.slice_table,
+                    fdc.current_slice,
+                );
+                let mut mb = decode_mb_cabac(
+                    reader,
+                    cabac_state,
+                    hdr.slice_type,
+                    pps,
+                    cabac_nb,
+                    &fdc.neighbor_ctx,
+                    &fdc.slice_table,
+                    fdc.current_slice,
+                    mb_x,
+                    cur_y,
+                    mb_width,
+                    hdr.num_ref_idx_l0_active,
+                    hdr.num_ref_idx_l1_active,
+                    fdc.last_qscale_diff,
+                    &mut cache,
+                    fdc.direct_8x8_inference_flag,
+                    fdc.decode_chroma,
+                    mb_field_decoding_flag,
+                    true, // MBAFF frame: pairs of field/frame MBs
+                    true, // FRAME_MBAFF = 1 for MBAFF frame pairs
+                    sps.chroma_format_idc,
+                    &nb,
+                )?;
+
+                mb::apply_macroblock(fdc, &mut mb, hdr, pps, mb_x, cur_y, ref_pics, ref_pics_l1)?;
+                post_decode_mb_hires(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1, Some(&mut mb));
+
+                cache.write_back(cabac_nb, mb_idx);
+                cabac_nb.update_after_mb(
+                    mb_idx,
+                    false,
+                    mb.is_intra16x16 || mb.is_pcm,
+                    mb.is_intra,
+                    mb.is_direct,
+                    mb.cbp,
+                    mb.chroma_pred_mode,
+                    &mb.non_zero_count,
+                    mb.transform_size_8x8_flag,
+                );
+                cabac_nb.store_intra4x4_modes(
+                    mb_idx,
+                    &mb_intra4x4_modes_i8(&mb, pps.constrained_intra_pred),
+                );
+                cabac_nb.mb_field_flag[mb_idx] = mb_field_decoding_flag;
+                mbs_decoded += 1;
+            }
+
+            // After the pair, save bottom MB's right edge as next pair's bottom-row left.
+            bot_left_nz = fdc.neighbor_ctx.left_nz;
+            bot_left_modes = fdc.neighbor_ctx.left_intra4x4_mode;
+            bot_left_avail = fdc.neighbor_ctx.left_available;
+
+            // Trace CABAC state after each pair for divergence detection
+            trace!(
+                "MBAFF_PAIR_DONE mb_x={} mb_y={} pos={} low={} range={}",
+                mb_x,
+                mb_y,
+                reader.pos(),
+                reader.low(),
+                reader.range()
+            );
+
+            // Advance to next pair
+            mb_x += 1;
+            if mb_x >= mb_width {
+                // Pair row complete — inline deblock + publish with 1-pair-row delay
+                inline_deblock_pair_row(fdc, mb_y / 2, mb_width, deblock_enabled);
+                mb_x = 0;
+                mb_y += 2; // Skip to next pair row
+            }
+
+            // A slice that terminates at a pair-row boundary still completes
+            // that row (FFmpeg: CABAC termination runs after row completion).
+            if reader.get_cabac_terminate() {
+                break;
+            }
+        }
+
+        Ok(mbs_decoded)
+    }
+
+    /// Convert a deblocked FrameDecodeContext to a Frame (pixel copy only).
+    fn fdc_to_frame(&self, fdc: &mut FrameDecodeContext, hdr: &SliceHeader, pts: i64) -> Frame {
+        // Convert PictureBuffer to Frame, applying SPS crop offsets.
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let bit_depth = fdc.pic.bit_depth;
+        // Only 10-bit has a matching Frame pixel format so far.
+        let high_depth = bit_depth == 10;
+        let (shift_w, shift_h) = match fdc.pic.chroma_format_idc {
+            1 => (1usize, 1usize), // 4:2:0
+            2 => (1, 0),           // 4:2:2
+            3 => (0, 0),           // 4:4:4
+            _ => (1, 1),           // monochrome is output as 4:2:0 (FFmpeg behavior)
+        };
+        let chroma_width = width >> shift_w;
+        let chroma_height = height >> shift_h;
+        let crop_x = self.crop_left as usize;
+        let crop_y = self.crop_top as usize;
+        let chroma_crop_x = crop_x >> shift_w;
+        let chroma_crop_y = crop_y >> shift_h;
+
+        // Output linesize is in bytes; 10-bit samples occupy two bytes each.
+        let bytes_per_sample = usize::from(high_depth) + 1;
+        let y_linesize = width * bytes_per_sample;
+        let uv_linesize = chroma_width * bytes_per_sample;
+
+        let mut y_data = Vec::with_capacity(y_linesize * height);
+        let mut u_data = Vec::with_capacity(uv_linesize * chroma_height);
+        let mut v_data = Vec::with_capacity(uv_linesize * chroma_height);
+
+        for row in 0..height {
+            let src_start = (crop_y + row) * fdc.pic.y_stride + crop_x;
+            if high_depth {
+                for &sample in &fdc.pic.y16[src_start..src_start + width] {
+                    y_data.extend_from_slice(&sample.to_le_bytes());
+                }
+            } else {
+                y_data.extend_from_slice(&fdc.pic.y[src_start..src_start + width]);
+            }
+        }
+        for row in 0..chroma_height {
+            let src_start = (chroma_crop_y + row) * fdc.pic.uv_stride + chroma_crop_x;
+            if high_depth {
+                for &sample in &fdc.pic.u16[src_start..src_start + chroma_width] {
+                    u_data.extend_from_slice(&sample.to_le_bytes());
+                }
+                for &sample in &fdc.pic.v16[src_start..src_start + chroma_width] {
+                    v_data.extend_from_slice(&sample.to_le_bytes());
+                }
+            } else {
+                u_data.extend_from_slice(&fdc.pic.u[src_start..src_start + chroma_width]);
+                v_data.extend_from_slice(&fdc.pic.v[src_start..src_start + chroma_width]);
+            }
+        }
+
+        let y_plane = FramePlane {
+            buffer: Buffer::from_slice(&y_data),
+            offset: 0,
+            linesize: y_linesize,
+        };
+        let u_plane = FramePlane {
+            buffer: Buffer::from_slice(&u_data),
+            offset: 0,
+            linesize: uv_linesize,
+        };
+        let v_plane = FramePlane {
+            buffer: Buffer::from_slice(&v_data),
+            offset: 0,
+            linesize: uv_linesize,
+        };
+
+        let format = pixel_format_for(bit_depth, fdc.pic.chroma_format_idc);
+        let mut frame = Frame::new_video(self.width, self.height, format);
+        frame.pts = pts;
+
+        let pict_type = match hdr.slice_type {
+            SliceType::I | SliceType::SI => PictureType::I,
+            SliceType::P | SliceType::SP => PictureType::P,
+            SliceType::B => PictureType::B,
+        };
+
+        if let FrameData::Video(ref mut video) = frame.data {
+            video.planes = vec![y_plane, u_plane, v_plane];
+            video.picture_type = pict_type;
+        }
+
+        if hdr.slice_type.is_intra() {
+            frame.flags |= FrameFlags::KEY;
+        }
+
+        frame
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper functions for parsing NAL units from raw bytes (avcC extradata)
+// ---------------------------------------------------------------------------
+
+/// Parse an SPS from a raw NAL unit (header byte + payload).
+fn parse_sps_from_nal(nal_bytes: &[u8]) -> Result<Sps> {
+    if nal_bytes.is_empty() {
+        return Err(Error::InvalidData);
+    }
+    // Skip the NAL header byte, then remove emulation prevention bytes.
+    // The NalUnit parser already does EPB removal, but here we have raw bytes
+    // from avcC, so we need to do it manually.
+    let rbsp = remove_epb(&nal_bytes[1..]);
+    parse_sps(&rbsp)
+}
+
+/// Parse a PPS from a raw NAL unit (header byte + payload).
+fn parse_pps_from_nal(nal_bytes: &[u8], sps_list: &[Option<Sps>; 32]) -> Result<Pps> {
+    if nal_bytes.is_empty() {
+        return Err(Error::InvalidData);
+    }
+    let rbsp = remove_epb(&nal_bytes[1..]);
+    parse_pps(&rbsp, sps_list)
+}
+
+/// Remove emulation prevention bytes (0x00 0x00 0x03 -> 0x00 0x00).
+fn remove_epb(data: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if i + 2 < data.len() && data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x03 {
+            rbsp.push(0x00);
+            rbsp.push(0x00);
+            i += 3;
+        } else {
+            rbsp.push(data[i]);
+            i += 1;
+        }
+    }
+    rbsp
+}
+
+// ---------------------------------------------------------------------------
+// Decoder trait implementation
+// ---------------------------------------------------------------------------
+
+impl Decoder for H264Decoder {
+    #[tracing::instrument(skip_all, fields(has_packet = packet.is_some()))]
+    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<()> {
+        match packet {
+            Some(pkt) => {
+                let data = pkt.data.data();
+                let pts = pkt.pts;
+
+                // Split into NAL units using the appropriate method
+                let nalus = if self.nalff_length_size > 0 {
+                    split_nalff(data, self.nalff_length_size)
+                } else {
+                    split_annex_b(data)
+                };
+
+                for nalu in &nalus {
+                    if let Err(e) = self.process_nal(nalu, pts) {
+                        warn!(
+                            error = ?e,
+                            nal_type = ?nalu.nal_type,
+                            "NAL decode error"
+                        );
+                    }
+                }
+
+                Ok(())
+            }
+            None => {
+                // Drain mode: no more packets will be sent.
+                // Flush any in-progress frame and join all in-flight workers.
+                self.finish_current_frame();
+                self.join_all_in_flight();
+
+                // Flush all remaining delayed_pics using barrier-aware
+                // min-POC search, matching FFmpeg's send_next_delayed_frame()
+                // (h264dec.c:987-1001). Unlike a simple sort, this respects
+                // mmco_reset barriers to avoid interleaving frames from
+                // different POC sequences.
+                while !self.delayed_pics.is_empty() {
+                    let out_idx = if self.delayed_pics[0].2 {
+                        0
+                    } else {
+                        let barrier = self
+                            .delayed_pics
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .find(|(_, (_, _, reset))| *reset)
+                            .map(|(i, _)| i)
+                            .unwrap_or(self.delayed_pics.len());
+                        self.delayed_pics[..barrier]
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, (poc, _, _))| *poc)
+                            .map(|(i, _)| i)
+                            .unwrap()
+                    };
+                    let (_, f, _) = self.delayed_pics.remove(out_idx);
+                    // Frame already carries the correct PTS from the packet.
+                    self.output_queue.push_back(f);
+                }
+
+                self.draining = true;
+                Ok(())
+            }
+        }
+    }
+
+    #[tracing::instrument(skip_all)]
+    fn receive_frame(&mut self) -> Result<Frame> {
+        if let Some(frame) = self.output_queue.pop_front() {
+            Ok(frame)
+        } else if self.draining {
+            Err(Error::Eof)
+        } else {
+            Err(Error::Again)
+        }
+    }
+
+    fn flush(&mut self) {
+        self.finish_current_frame();
+        self.join_all_in_flight();
+        self.pending_slices.clear();
+        self.output_queue.clear();
+        self.draining = false;
+        self.frame_num = 0;
+        self.dpb.clear();
+        self.ref_list_l0.clear();
+        self.ref_list_l1.clear();
+        self.current_fdc = None;
+        self.current_last_hdr = None;
+        self.prev_poc_msb = 0;
+        self.prev_poc_lsb = 0;
+        self.current_poc = 0;
+        self.current_nal_ref_idc = 0;
+        self.reorder_depth = 0;
+        self.has_bitstream_restriction = false;
+        self.last_pocs = [i64::MIN; 16];
+        self.delayed_pics.clear();
+        // SPS/PPS are retained across flush (matching FFmpeg behavior).
+    }
+
+    fn descriptor(&self) -> &CodecDescriptor {
+        &self.codec_descriptor
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Factory registration
+// ---------------------------------------------------------------------------
+
+struct H264DecoderFactory;
+
+impl DecoderFactory for H264DecoderFactory {
+    fn descriptor(&self) -> &DecoderDescriptor {
+        static DESC: DecoderDescriptor = DecoderDescriptor {
+            codec_id: CodecId::H264,
+            name: "h264",
+            long_name: "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+            media_type: MediaType::Video,
+            capabilities: CodecCapabilities::DR1,
+            properties: CodecProperties::LOSSY.union(CodecProperties::REORDER),
+            priority: 100,
+        };
+        &DESC
+    }
+
+    fn create(&self, params: CodecParameters) -> Result<Box<dyn Decoder>> {
+        Ok(Box::new(H264Decoder::new(params)?))
+    }
+}
+
+inventory::submit!(&H264DecoderFactory as &dyn DecoderFactory);
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_core::packet::Packet;
+
+    fn make_params() -> CodecParameters {
+        CodecParameters::new(CodecId::H264, MediaType::Video)
+    }
+
+    #[test]
+    fn create_decoder() {
+        let params = make_params();
+        let decoder = H264Decoder::new(params);
+        assert!(decoder.is_ok());
+    }
+
+    #[test]
+    fn decoder_drain_returns_eof() {
+        let params = make_params();
+        let mut decoder = H264Decoder::new(params).unwrap();
+
+        // No packets sent, receive should return Again
+        assert_eq!(decoder.receive_frame().unwrap_err(), Error::Again);
+
+        // Send drain signal
+        decoder.send_packet(None).unwrap();
+
+        // Should return Eof
+        assert_eq!(decoder.receive_frame().unwrap_err(), Error::Eof);
+    }
+
+    #[test]
+    fn decoder_flush_clears_state() {
+        let params = make_params();
+        let mut decoder = H264Decoder::new(params).unwrap();
+
+        decoder.send_packet(None).unwrap();
+        assert!(decoder.draining);
+
+        decoder.flush();
+        assert!(!decoder.draining);
+        assert!(decoder.output_queue.is_empty());
+    }
+
+    #[test]
+    fn decoder_processes_sps_pps() {
+        let params = make_params();
+        let mut decoder = H264Decoder::new(params).unwrap();
+
+        // Build a minimal Annex B stream: SPS + PPS (no slice data)
+        // SPS: Baseline 320x240 (from sps.rs test)
+        let sps_rbsp: &[u8] = &[0x42, 0x80, 0x1E, 0xF4, 0x0A, 0x0F, 0xC0];
+
+        // Build PPS RBSP for Baseline (CAVLC, default settings)
+        let pps_rbsp = build_test_pps();
+
+        // Assemble Annex B stream (SPS + PPS only, no slice)
+        let mut stream = Vec::new();
+        // SPS
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x67]);
+        stream.extend_from_slice(sps_rbsp);
+        // PPS
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x68]);
+        stream.extend_from_slice(&pps_rbsp);
+
+        let pkt = Packet::from_slice(&stream);
+        decoder.send_packet(Some(&pkt)).unwrap();
+
+        // SPS/PPS processing should not produce frames
+        assert_eq!(decoder.receive_frame().unwrap_err(), Error::Again);
+
+        // Verify SPS and PPS were stored
+        assert!(decoder.sps_list[0].is_some());
+        assert!(decoder.pps_list[0].is_some());
+
+        // Verify dimensions updated
+        assert_eq!(decoder.width, 320);
+        assert_eq!(decoder.height, 240);
+    }
+
+    #[test]
+    fn decoder_handles_invalid_slice_gracefully() {
+        let params = make_params();
+        let mut decoder = H264Decoder::new(params).unwrap();
+
+        // Build SPS + PPS + IDR with only header (no MB data).
+        // The decoder should log a warning and skip the NAL, not panic.
+        let sps_rbsp: &[u8] = &[0x42, 0x80, 0x1E, 0xF4, 0x0A, 0x0F, 0xC0];
+        let pps_rbsp = build_test_pps();
+        let idr_rbsp = build_test_idr_slice();
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x67]);
+        stream.extend_from_slice(sps_rbsp);
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x68]);
+        stream.extend_from_slice(&pps_rbsp);
+        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65]);
+        stream.extend_from_slice(&idr_rbsp);
+
+        let pkt = Packet::from_slice(&stream);
+        // send_packet should succeed (errors in individual NALs are logged, not fatal)
+        decoder.send_packet(Some(&pkt)).unwrap();
+
+        // The IDR slice has no MB data, so decode will fail and be skipped.
+        // No frame should be produced.
+        assert_eq!(decoder.receive_frame().unwrap_err(), Error::Again);
+    }
+
+    #[test]
+    fn decoder_descriptor() {
+        let params = make_params();
+        let decoder = H264Decoder::new(params).unwrap();
+        let desc = decoder.descriptor();
+        assert_eq!(desc.id, CodecId::H264);
+        assert_eq!(desc.media_type, MediaType::Video);
+        assert_eq!(desc.name, "h264");
+    }
+
+    #[test]
+    fn factory_descriptor() {
+        let factory = H264DecoderFactory;
+        let desc = factory.descriptor();
+        assert_eq!(desc.codec_id, CodecId::H264);
+        assert_eq!(desc.name, "h264");
+        assert_eq!(desc.priority, 100);
+        assert_eq!(desc.media_type, MediaType::Video);
+    }
+
+    // --- Test helpers ---
+
+    /// Build a minimal PPS bitstream for Baseline profile.
+    fn build_test_pps() -> Vec<u8> {
+        let mut bits = Vec::new();
+        encode_ue(&mut bits, 0); // pps_id = 0
+        encode_ue(&mut bits, 0); // sps_id = 0
+        bits.push(false); // entropy_coding_mode_flag = 0 (CAVLC)
+        bits.push(false); // bottom_field_pic_order_in_frame_present = 0
+        encode_ue(&mut bits, 0); // num_slice_groups_minus1 = 0
+        encode_ue(&mut bits, 0); // num_ref_idx_l0_default_active_minus1 = 0
+        encode_ue(&mut bits, 0); // num_ref_idx_l1_default_active_minus1 = 0
+        bits.push(false); // weighted_pred_flag = 0
+        bits.push(false); // weighted_bipred_idc = 0 (2 bits)
+        bits.push(false);
+        encode_se(&mut bits, 0); // pic_init_qp_minus26 = 0
+        encode_se(&mut bits, 0); // pic_init_qs_minus26 = 0
+        encode_se(&mut bits, 0); // chroma_qp_index_offset = 0
+        bits.push(true); // deblocking_filter_parameters_present = 1
+        bits.push(false); // constrained_intra_pred = 0
+        bits.push(false); // redundant_pic_cnt_present = 0
+        bits_to_bytes(&bits)
+    }
+
+    /// Build a minimal IDR I-slice header for testing.
+    fn build_test_idr_slice() -> Vec<u8> {
+        let mut bits = Vec::new();
+        encode_ue(&mut bits, 0); // first_mb_in_slice = 0
+        encode_ue(&mut bits, 7); // slice_type = 7 (I, all same)
+        encode_ue(&mut bits, 0); // pps_id = 0
+        push_bits(&mut bits, 0, 4); // frame_num = 0 (log2_max_frame_num=4)
+        encode_ue(&mut bits, 0); // idr_pic_id = 0
+        push_bits(&mut bits, 0, 4); // pic_order_cnt_lsb = 0 (log2_max_poc_lsb=4)
+        // dec_ref_pic_marking (IDR, nal_ref_idc=3):
+        bits.push(false); // no_output_of_prior_pics = 0
+        bits.push(false); // long_term_reference_flag = 0
+        encode_se(&mut bits, 0); // slice_qp_delta = 0
+        // deblocking:
+        encode_ue(&mut bits, 0); // disable_deblocking_filter_idc = 0
+        encode_se(&mut bits, 0); // alpha_offset_div2 = 0
+        encode_se(&mut bits, 0); // beta_offset_div2 = 0
+        bits_to_bytes(&bits)
+    }
+
+    fn encode_ue(bits: &mut Vec<bool>, val: u32) {
+        let code = val + 1;
+        let n = 32 - code.leading_zeros();
+        for _ in 0..n - 1 {
+            bits.push(false);
+        }
+        for i in (0..n).rev() {
+            bits.push((code >> i) & 1 != 0);
+        }
+    }
+
+    fn encode_se(bits: &mut Vec<bool>, val: i32) {
+        let ue_val = if val <= 0 {
+            (-2 * val) as u32
+        } else {
+            (2 * val - 1) as u32
+        };
+        encode_ue(bits, ue_val);
+    }
+
+    fn push_bits(bits: &mut Vec<bool>, val: u32, n: usize) {
+        for i in (0..n).rev() {
+            bits.push((val >> i) & 1 != 0);
+        }
+    }
+
+    fn bits_to_bytes(bits: &[bool]) -> Vec<u8> {
+        let num_bytes = bits.len().div_ceil(8);
+        let mut bytes = vec![0u8; num_bytes];
+        for (i, &bit) in bits.iter().enumerate() {
+            if bit {
+                bytes[i / 8] |= 1 << (7 - (i % 8));
+            }
+        }
+        bytes
+    }
+}

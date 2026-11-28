@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publish all wedeo workspace crates to crates.io in topological order.
+# Publish all oxmpeg workspace crates to crates.io in topological order.
 #
 # Usage:
 #   ./scripts/publish.sh          # dry-run (default)
@@ -9,9 +9,9 @@
 # dependent crate can be published. The script sleeps between publishes.
 #
 # Excluded from publishing:
-#   - wedeo-rav1d: depends on rav1d via git (unreleased aarch64 NEON fixes)
-#   - wedeo-cli, wedeo-play: binary crates
-#   - wedeo-fate: test harness
+#   - oxmpeg-rav1d: depends on rav1d via git (unreleased aarch64 NEON fixes)
+#   - oxmpeg-cli, oxmpeg-play: binary crates
+#   - oxmpeg-fate: test harness
 set -euo pipefail
 
 DRY_RUN=true
@@ -21,19 +21,19 @@ fi
 
 # Topological publish order — each crate's deps must already be on crates.io.
 CRATES=(
-    wedeo-core
-    wedeo-codec
-    wedeo-format
-    wedeo-filter
-    wedeo-resample
-    wedeo-scale
-    wedeo-codec-pcm
-    wedeo-codec-h264
-    wedeo-format-wav
-    wedeo-format-h264
-    wedeo-format-mp4
-    wedeo-symphonia
-    wedeo
+    oxmpeg-core
+    oxmpeg-codec
+    oxmpeg-format
+    oxmpeg-filter
+    oxmpeg-resample
+    oxmpeg-scale
+    oxmpeg-codec-pcm
+    oxmpeg-codec-h264
+    oxmpeg-format-wav
+    oxmpeg-format-h264
+    oxmpeg-format-mp4
+    oxmpeg-symphonia
+    oxmpeg
 )
 
 DELAY=30  # seconds between publishes for index propagation
@@ -44,7 +44,7 @@ for crate in "${CRATES[@]}"; do
         echo "  [dry-run] would publish $crate"
     else
         cargo publish -p "$crate"
-        if [[ "$crate" != "wedeo" ]]; then
+        if [[ "$crate" != "oxmpeg" ]]; then
             echo "  waiting ${DELAY}s for crates.io index..."
             sleep "$DELAY"
         fi

@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-codec-hevc-ps`.
+//! Conformance tests for `oxmpeg-codec-hevc-ps`.
 //!
 //! Parses real HEVC parameter sets from the FATE suite and checks the derived
 //! SPS fields against FFmpeg's own `Parsed SPS` debug output (coded wxh,
@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use wedeo_codec_hevc_ps::{
+use oxmpeg_codec_hevc_ps::{
     NalUnitType, annex_b_split, ebsp_to_rbsp, parse_nal_header, parse_pps, parse_slice_header,
     parse_sps, parse_vps,
 };
@@ -105,7 +105,7 @@ fn fate_hevc_parameter_sets() {
         assert!(n_vcl > 0, "no VCL NALs in {name}");
 
         // Exercise the slice-header API on the first IRAP slice.
-        let mut sets = wedeo_codec_hevc_ps::ParamSets::new();
+        let mut sets = oxmpeg_codec_hevc_ps::ParamSets::new();
         for nal in annex_b_split(&data) {
             if nal.len() < 2 {
                 continue;
@@ -120,7 +120,7 @@ fn fate_hevc_parameter_sets() {
                     .unwrap_or_else(|e| panic!("slice context failed for {name}: {e}"));
                 let sh = parse_slice_header(&rbsp, &ctx)
                     .unwrap_or_else(|e| panic!("slice header parse failed for {name}: {e}"));
-                assert_eq!(sh.slice_type, wedeo_codec_hevc_ps::SliceType::I, "{name}");
+                assert_eq!(sh.slice_type, oxmpeg_codec_hevc_ps::SliceType::I, "{name}");
                 assert!(sh.data_offset > 0, "{name}");
                 slice_headers_checked += 1;
                 break;
@@ -128,7 +128,7 @@ fn fate_hevc_parameter_sets() {
         }
         checked += 1;
     }
-    wedeo_fate::skip_if_no_samples!(checked, "HEVC parameter sets");
+    oxmpeg_fate::skip_if_no_samples!(checked, "HEVC parameter sets");
     assert!(
         slice_headers_checked > 0,
         "no real slice headers were parsed"

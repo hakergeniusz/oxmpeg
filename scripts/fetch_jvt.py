@@ -14,7 +14,7 @@ Usage:
     python3 scripts/fetch_jvt.py --jobs 8                # parallel downloads
     python3 scripts/fetch_jvt.py --dest /shared/jvt-vectors  # shared staging path
 Environment:
-    WEDEO_REF_DIR stages into "$WEDEO_REF_DIR/jvt-vectors" unless --dest is given.
+    OXMPEG_REF_DIR stages into "$OXMPEG_REF_DIR/jvt-vectors" unless --dest is given.
 """
 
 import argparse
@@ -50,10 +50,10 @@ def discover_suites() -> dict[str, Path]:
 
 
 def resolve_vectors_dir(dest_arg: str | None) -> Path:
-    """Destination: --dest > WEDEO_REF_DIR/jvt-vectors > jvt-vectors/."""
+    """Destination: --dest > OXMPEG_REF_DIR/jvt-vectors > jvt-vectors/."""
     if dest_arg:
         return Path(dest_arg).expanduser().resolve()
-    ref_dir = os.environ.get("WEDEO_REF_DIR")
+    ref_dir = os.environ.get("OXMPEG_REF_DIR")
     if ref_dir:
         return Path(ref_dir).expanduser().resolve() / "jvt-vectors"
     return VECTORS_DIR
@@ -180,7 +180,7 @@ def main():
     parser.add_argument("--suite", help="Suite name (e.g. JVT-AVC_V1). Default: all suites.")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be downloaded")
     parser.add_argument("--jobs", type=int, default=4, help="Parallel downloads (default: 4)")
-    parser.add_argument("--dest", help="Destination directory (default: $WEDEO_REF_DIR/jvt-vectors or jvt-vectors/)")
+    parser.add_argument("--dest", help="Destination directory (default: $OXMPEG_REF_DIR/jvt-vectors or jvt-vectors/)")
     parser.add_argument("--force", action="store_true", help="Re-download vectors that already exist")
     args = parser.parse_args()
 

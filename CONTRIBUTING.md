@@ -1,4 +1,4 @@
-# Contributing to wedeo
+# Contributing to oxmpeg
 
 Contributions are welcome from both humans and AI agents.
 
@@ -109,19 +109,19 @@ Every PR must include these sections:
 
 ## Adding a new codec
 
-1. Create `codecs/wedeo-codec-<name>/` with `Cargo.toml` depending on
-   `wedeo-core` + `wedeo-codec` + `inventory`
+1. Create `codecs/oxmpeg-codec-<name>/` with `Cargo.toml` depending on
+   `oxmpeg-core` + `oxmpeg-codec` + `inventory`
 2. Implement the `Decoder` trait (`send_packet`/`receive_frame`/`flush`)
 3. Create a `DecoderFactory` impl and register with `inventory::submit!`
 4. Add the crate to `workspace.members` in root `Cargo.toml`
-5. Add `use wedeo_codec_<name> as _;` in `wedeo-cli` and `wedeo-fate` to
+5. Add `use oxmpeg_codec_<name> as _;` in `oxmpeg-cli` and `oxmpeg-fate` to
    ensure linking
 6. Add FATE tests comparing framecrc output against FFmpeg
 
 ## Adding a new format
 
-1. Create `formats/wedeo-format-<name>/` with `Cargo.toml` depending on
-   `wedeo-core` + `wedeo-format` + `inventory`
+1. Create `formats/oxmpeg-format-<name>/` with `Cargo.toml` depending on
+   `oxmpeg-core` + `oxmpeg-format` + `inventory`
 2. Implement the `Demuxer` trait (`read_header`/`read_packet`/`seek`) and
    `DemuxerFactory` with `probe()`
 3. Register with `inventory::submit!`

@@ -11,17 +11,17 @@
 use std::path::{Path, PathBuf};
 
 // Ensure codec and format registrations are linked.
-use wedeo_codec_h264 as _;
-use wedeo_format_h264 as _;
+use oxmpeg_codec_h264 as _;
+use oxmpeg_format_h264 as _;
 
-use wedeo_codec::registry;
-use wedeo_codec_h264::nal::{NalUnitType, split_annex_b};
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::frame::FrameData;
-use wedeo_core::packet::Packet;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_format::context::InputContext;
+use oxmpeg_codec::registry;
+use oxmpeg_codec_h264::nal::{NalUnitType, split_annex_b};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::FrameData;
+use oxmpeg_core::packet::Packet;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_format::context::InputContext;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -191,7 +191,7 @@ fn h264_decoder_registered() {
 
 #[test]
 fn h264_demuxer_registered() {
-    use wedeo_format::registry as fmt_registry;
+    use oxmpeg_format::registry as fmt_registry;
     // Check that the H.264 demuxer can be found
     let h264_factory = fmt_registry::demuxers().find(|f| f.descriptor().name == "h264");
     assert!(h264_factory.is_some(), "H.264 demuxer should be registered");
@@ -304,7 +304,7 @@ fn fate_h264_demuxer_au_grouping() {
     assert!(
         packets[0]
             .flags
-            .contains(wedeo_core::packet::PacketFlags::KEY)
+            .contains(oxmpeg_core::packet::PacketFlags::KEY)
     );
 }
 
@@ -376,13 +376,13 @@ fn fate_h264_demuxer_b_frame_pts() {
         "PTS values should form a dense display-order sequence"
     );
 
-    let wedeo = wedeo_fate::run_wedeo_framecrc(&path).expect("wedeo-framecrc failed");
-    let Some(ffmpeg) = wedeo_fate::run_ffmpeg_framecrc_video(&path) else {
+    let oxmpeg = oxmpeg_fate::run_oxmpeg_framecrc(&path).expect("oxmpeg-framecrc failed");
+    let Some(ffmpeg) = oxmpeg_fate::run_ffmpeg_framecrc_video(&path) else {
         eprintln!("SKIP: ffmpeg not available for cross-validation");
         return;
     };
     assert_eq!(
-        framecrc_data(&wedeo),
+        framecrc_data(&oxmpeg),
         framecrc_data(&ffmpeg),
         "B-frame framecrc (including PTS) must match FFmpeg"
     );
@@ -421,17 +421,17 @@ fn fate_h264_ba1_sony_d_bitexact() {
         return;
     }
 
-    let wedeo = match wedeo_fate::run_wedeo_framecrc(&path) {
+    let oxmpeg = match oxmpeg_fate::run_oxmpeg_framecrc(&path) {
         Ok(lines) => lines,
-        Err(e) => panic!("wedeo-framecrc failed: {e}"),
+        Err(e) => panic!("oxmpeg-framecrc failed: {e}"),
     };
 
-    let Some(ffmpeg) = wedeo_fate::run_ffmpeg_framecrc_video(&path) else {
+    let Some(ffmpeg) = oxmpeg_fate::run_ffmpeg_framecrc_video(&path) else {
         eprintln!("SKIP: ffmpeg not available for cross-validation");
         return;
     };
 
-    match wedeo_fate::compare_framecrc_lines(&wedeo, &ffmpeg) {
+    match oxmpeg_fate::compare_framecrc_lines(&oxmpeg, &ffmpeg) {
         Ok(()) => eprintln!("PASS: BA1_Sony_D.jsv BITEXACT"),
         Err(e) => panic!("BA1_Sony_D.jsv NOT BITEXACT:\n{e}"),
     }
@@ -445,17 +445,17 @@ fn fate_h264_sva_ba1_b_bitexact() {
         return;
     }
 
-    let wedeo = match wedeo_fate::run_wedeo_framecrc(&path) {
+    let oxmpeg = match oxmpeg_fate::run_oxmpeg_framecrc(&path) {
         Ok(lines) => lines,
-        Err(e) => panic!("wedeo-framecrc failed: {e}"),
+        Err(e) => panic!("oxmpeg-framecrc failed: {e}"),
     };
 
-    let Some(ffmpeg) = wedeo_fate::run_ffmpeg_framecrc_video(&path) else {
+    let Some(ffmpeg) = oxmpeg_fate::run_ffmpeg_framecrc_video(&path) else {
         eprintln!("SKIP: ffmpeg not available for cross-validation");
         return;
     };
 
-    match wedeo_fate::compare_framecrc_lines(&wedeo, &ffmpeg) {
+    match oxmpeg_fate::compare_framecrc_lines(&oxmpeg, &ffmpeg) {
         Ok(()) => eprintln!("PASS: SVA_BA1_B.264 BITEXACT"),
         Err(e) => panic!("SVA_BA1_B.264 NOT BITEXACT:\n{e}"),
     }
@@ -469,17 +469,17 @@ fn fate_h264_sva_nl1_b_bitexact() {
         return;
     }
 
-    let wedeo = match wedeo_fate::run_wedeo_framecrc(&path) {
+    let oxmpeg = match oxmpeg_fate::run_oxmpeg_framecrc(&path) {
         Ok(lines) => lines,
-        Err(e) => panic!("wedeo-framecrc failed: {e}"),
+        Err(e) => panic!("oxmpeg-framecrc failed: {e}"),
     };
 
-    let Some(ffmpeg) = wedeo_fate::run_ffmpeg_framecrc_video(&path) else {
+    let Some(ffmpeg) = oxmpeg_fate::run_ffmpeg_framecrc_video(&path) else {
         eprintln!("SKIP: ffmpeg not available for cross-validation");
         return;
     };
 
-    match wedeo_fate::compare_framecrc_lines(&wedeo, &ffmpeg) {
+    match oxmpeg_fate::compare_framecrc_lines(&oxmpeg, &ffmpeg) {
         Ok(()) => eprintln!("PASS: SVA_NL1_B.264 BITEXACT"),
         Err(e) => panic!("SVA_NL1_B.264 NOT BITEXACT:\n{e}"),
     }
@@ -495,17 +495,17 @@ fn fate_h264_bamq1_jvc_c_bitexact() {
         return;
     }
 
-    let wedeo = match wedeo_fate::run_wedeo_framecrc(&path) {
+    let oxmpeg = match oxmpeg_fate::run_oxmpeg_framecrc(&path) {
         Ok(lines) => lines,
-        Err(e) => panic!("wedeo-framecrc failed: {e}"),
+        Err(e) => panic!("oxmpeg-framecrc failed: {e}"),
     };
 
-    let Some(ffmpeg) = wedeo_fate::run_ffmpeg_framecrc_video(&path) else {
+    let Some(ffmpeg) = oxmpeg_fate::run_ffmpeg_framecrc_video(&path) else {
         eprintln!("SKIP: ffmpeg not available for cross-validation");
         return;
     };
 
-    match wedeo_fate::compare_framecrc_lines(&wedeo, &ffmpeg) {
+    match oxmpeg_fate::compare_framecrc_lines(&oxmpeg, &ffmpeg) {
         Ok(()) => eprintln!("PASS: BAMQ1_JVC_C.264 BITEXACT"),
         Err(e) => panic!("BAMQ1_JVC_C.264 NOT BITEXACT:\n{e}"),
     }
@@ -797,15 +797,15 @@ fn fate_h264_high10_inter_bitexact() {
     if !path.exists() {
         return;
     }
-    let wedeo = std::env::var("CARGO_BIN_EXE_wedeo-framecrc")
+    let oxmpeg = std::env::var("CARGO_BIN_EXE_oxmpeg-framecrc")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("wedeo-framecrc"));
-    let output = std::process::Command::new(wedeo)
+        .unwrap_or_else(|_| PathBuf::from("oxmpeg-framecrc"));
+    let output = std::process::Command::new(oxmpeg)
         .arg(&path)
         .output()
-        .expect("run wedeo-framecrc");
-    let wedeo_out = String::from_utf8_lossy(&output.stdout);
-    let wedeo_crcs: Vec<String> = wedeo_out
+        .expect("run oxmpeg-framecrc");
+    let oxmpeg_out = String::from_utf8_lossy(&output.stdout);
+    let oxmpeg_crcs: Vec<String> = oxmpeg_out
         .lines()
         .filter(|l| !l.starts_with('#'))
         .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
@@ -822,6 +822,6 @@ fn fate_h264_high10_inter_bitexact() {
         .filter(|l| !l.starts_with('#'))
         .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
         .collect();
-    assert!(!wedeo_crcs.is_empty());
-    assert_eq!(wedeo_crcs, ffmpeg_crcs);
+    assert!(!oxmpeg_crcs.is_empty());
+    assert_eq!(oxmpeg_crcs, ffmpeg_crcs);
 }

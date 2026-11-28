@@ -1,23 +1,23 @@
-//! Conformance tests for `wedeo-format-avi-demux`.
+//! Conformance tests for `oxmpeg-format-avi-demux`.
 //!
 //! Registration, probe, and bitexact packet-CRC comparison against
 //! `ffmpeg -bitexact -i <FATE AVI sample> -c copy -f framecrc -`.
 //! Comparing in stream-copy mode isolates the demuxer from decoder behaviour:
 //! every CRC and size must match FFmpeg's packet extraction exactly.
 
-use wedeo_format_avi_demux as _;
+use oxmpeg_format_avi_demux as _;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use adler2::Adler32;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::rational::Rational;
-use wedeo_format::context::InputContext;
-use wedeo_format::demuxer::{PROBE_SCORE_MAX, ProbeData};
-use wedeo_format::registry::{demuxers, find_demuxer_by_name};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_format::context::InputContext;
+use oxmpeg_format::demuxer::{PROBE_SCORE_MAX, ProbeData};
+use oxmpeg_format::registry::{demuxers, find_demuxer_by_name};
 
 fn fate_sample(relative: &str) -> Option<PathBuf> {
     let dir = std::env::var("FATE_SUITE").unwrap_or_else(|_| "fate-suite".to_string());
@@ -38,7 +38,7 @@ struct Pkt {
     crc: u32,
 }
 
-fn wedeo_packets(path: &Path) -> Vec<Pkt> {
+fn oxmpeg_packets(path: &Path) -> Vec<Pkt> {
     let mut input = InputContext::open(path.to_str().unwrap())
         .unwrap_or_else(|e| panic!("opening {}: {e}", path.display()));
     let mut packets = Vec::new();
@@ -97,7 +97,7 @@ fn compare_packets(relative: &str, stream_filter: Option<usize>) {
         eprintln!("SKIP: FATE sample {relative} not found");
         return;
     };
-    let wedeo: Vec<Pkt> = wedeo_packets(&path)
+    let oxmpeg: Vec<Pkt> = oxmpeg_packets(&path)
         .into_iter()
         .filter(|p| stream_filter.is_none_or(|s| p.stream == s))
         .collect();
@@ -106,21 +106,21 @@ fn compare_packets(relative: &str, stream_filter: Option<usize>) {
         .filter(|p| stream_filter.is_none_or(|s| p.stream == s))
         .collect();
     assert!(
-        !wedeo.is_empty(),
-        "wedeo produced no packets for {}",
+        !oxmpeg.is_empty(),
+        "oxmpeg produced no packets for {}",
         path.display()
     );
     assert_eq!(
-        wedeo.len(),
+        oxmpeg.len(),
         ffmpeg.len(),
         "packet count mismatch for {}",
         path.display()
     );
-    for (i, (w, f)) in wedeo.iter().zip(ffmpeg.iter()).enumerate() {
+    for (i, (w, f)) in oxmpeg.iter().zip(ffmpeg.iter()).enumerate() {
         assert_eq!(
             (w.stream, w.size, w.crc),
             (f.stream, f.size, f.crc),
-            "packet {i} mismatch for {}\n  wedeo:  stream={} size={} crc=0x{:08x}\n  ffmpeg: stream={} size={} crc=0x{:08x}",
+            "packet {i} mismatch for {}\n  oxmpeg:  stream={} size={} crc=0x{:08x}\n  ffmpeg: stream={} size={} crc=0x{:08x}",
             path.display(),
             w.stream,
             w.size,
@@ -217,7 +217,7 @@ struct FullPkt {
     crc: u32,
 }
 
-fn wedeo_full(path: &Path) -> std::result::Result<Vec<FullPkt>, String> {
+fn oxmpeg_full(path: &Path) -> std::result::Result<Vec<FullPkt>, String> {
     let mut input = InputContext::open(path.to_str().unwrap()).map_err(|e| format!("open: {e}"))?;
     let mut out = Vec::new();
     loop {
@@ -305,10 +305,10 @@ fn sweep_one_file() {
     };
     let dir = std::env::var("FATE_SUITE").unwrap_or_else(|_| "fate-suite".to_string());
     let path = Path::new(&dir).join(&rel);
-    let w = wedeo_full(&path).unwrap_or_else(|e| panic!("wedeo: {e}"));
+    let w = oxmpeg_full(&path).unwrap_or_else(|e| panic!("oxmpeg: {e}"));
     let f = ffmpeg_full(&path).unwrap_or_else(|e| panic!("ffmpeg: {e}"));
     println!(
-        "=== {rel}: wedeo {} pkts, ffmpeg {} pkts ===",
+        "=== {rel}: oxmpeg {} pkts, ffmpeg {} pkts ===",
         w.len(),
         f.len()
     );
@@ -340,7 +340,7 @@ fn sweep_all_avi_samples() {
             .unwrap_or(path)
             .display()
             .to_string();
-        let w = match wedeo_full(path) {
+        let w = match oxmpeg_full(path) {
             Ok(v) => v,
             Err(e) => {
                 n_open_err += 1;
@@ -371,7 +371,7 @@ fn sweep_all_avi_samples() {
         if w.len() != f.len() {
             n_count_err += 1;
             detail.push(format!(
-                "COUNT    {rel}: wedeo={} ffmpeg={} (first mismatch idx {:?})",
+                "COUNT    {rel}: oxmpeg={} ffmpeg={} (first mismatch idx {:?})",
                 w.len(),
                 f.len(),
                 first_bad
@@ -379,7 +379,7 @@ fn sweep_all_avi_samples() {
         } else if let Some(i) = first_bad {
             n_mismatch += 1;
             detail.push(format!(
-                "MISMATCH {rel}: idx {i}: wedeo={:?} ffmpeg={:?}",
+                "MISMATCH {rel}: idx {i}: oxmpeg={:?} ffmpeg={:?}",
                 w[i], f[i]
             ));
         } else {

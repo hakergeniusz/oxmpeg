@@ -1,9 +1,9 @@
-//! Conformance tests for `wedeo-format-hevc`.
+//! Conformance tests for `oxmpeg-format-hevc`.
 //!
 //! Covers registration/probe at priority 100, lossless raw Annex B demuxing,
 //! bitexact packet CRC/size parity against FFmpeg's `-c copy` framecrc for
 //! FATE HEVC vectors, hvcC extradata generation, and a smoke test that
-//! `wedeo-framecrc` can now open raw `.hevc` directly. Samples are read-only
+//! `oxmpeg-framecrc` can now open raw `.hevc` directly. Samples are read-only
 //! from `$FATE_SUITE`; tests skip cleanly when the suite or `ffmpeg` is
 //! unavailable.
 
@@ -11,14 +11,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // Link the demuxer registration into this test binary.
-use wedeo_format_hevc as _;
+use oxmpeg_format_hevc as _;
 
-use wedeo_codec_hevc_ps::{NalUnitType, annex_b_split, parse_nal_header};
-use wedeo_core::codec_id::CodecId;
-use wedeo_format::context::InputContext;
-use wedeo_format::demuxer::{PROBE_SCORE_MAX, ProbeData};
-use wedeo_format::registry::{find_demuxer_by_name, probe};
-use wedeo_format_hevc::annexb_to_hvcc;
+use oxmpeg_codec_hevc_ps::{NalUnitType, annex_b_split, parse_nal_header};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_format::context::InputContext;
+use oxmpeg_format::demuxer::{PROBE_SCORE_MAX, ProbeData};
+use oxmpeg_format::registry::{find_demuxer_by_name, probe};
+use oxmpeg_format_hevc::annexb_to_hvcc;
 
 fn fate_path(rel: &str) -> Option<PathBuf> {
     let suite = std::env::var("FATE_SUITE").ok()?;
@@ -27,7 +27,7 @@ fn fate_path(rel: &str) -> Option<PathBuf> {
 }
 
 fn framecrc_bin() -> String {
-    env!("CARGO_BIN_EXE_wedeo-framecrc").to_string()
+    env!("CARGO_BIN_EXE_oxmpeg-framecrc").to_string()
 }
 
 /// FFmpeg's non-standard Adler-32 init (`s1 = s2 = 0`), as used by framecrc.
@@ -58,8 +58,8 @@ fn parse_packet_crcs(output: &str) -> Vec<(usize, u32)> {
         .collect()
 }
 
-/// Demux all packets through wedeo and return their `(size, crc)` pairs.
-fn wedeo_packet_crcs(path: &Path) -> Vec<(usize, u32)> {
+/// Demux all packets through oxmpeg and return their `(size, crc)` pairs.
+fn oxmpeg_packet_crcs(path: &Path) -> Vec<(usize, u32)> {
     let mut ctx = match InputContext::open(path.to_str().unwrap()) {
         Ok(ctx) => ctx,
         Err(e) => panic!("open {}: {e}", path.display()),
@@ -174,11 +174,11 @@ fn packet_crcs_match_ffmpeg_copy_for_fate_vectors() {
         let Some(reference) = ffmpeg_packet_crcs(&path) else {
             continue;
         };
-        let actual = wedeo_packet_crcs(&path);
+        let actual = oxmpeg_packet_crcs(&path);
         assert_eq!(
             actual.len(),
             reference.len(),
-            "packet count for {rel}: wedeo {} vs ffmpeg {}",
+            "packet count for {rel}: oxmpeg {} vs ffmpeg {}",
             actual.len(),
             reference.len()
         );
@@ -189,7 +189,7 @@ fn packet_crcs_match_ffmpeg_copy_for_fate_vectors() {
         packets += actual.len();
         compared += 1;
     }
-    wedeo_fate::skip_if_no_samples!(compared, "HEVC packet CRC");
+    oxmpeg_fate::skip_if_no_samples!(compared, "HEVC packet CRC");
     eprintln!("PACKET_CONFORMANCE compared={compared} packets={packets}");
 }
 
@@ -219,7 +219,7 @@ fn all_fate_hevc_packet_crcs_match_ffmpeg() {
             let Some(reference) = ffmpeg_packet_crcs(&path) else {
                 continue;
             };
-            let actual = std::panic::catch_unwind(|| wedeo_packet_crcs(&path));
+            let actual = std::panic::catch_unwind(|| oxmpeg_packet_crcs(&path));
             total += 1;
             match actual {
                 Ok(a) if a == reference => {
@@ -227,7 +227,7 @@ fn all_fate_hevc_packet_crcs_match_ffmpeg() {
                     packets += a.len();
                 }
                 Ok(a) => mismatched.push(format!(
-                    "{}: wedeo {} pkts vs ffmpeg {} pkts",
+                    "{}: oxmpeg {} pkts vs ffmpeg {} pkts",
                     path.display(),
                     a.len(),
                     reference.len()
@@ -237,7 +237,7 @@ fn all_fate_hevc_packet_crcs_match_ffmpeg() {
         }
     }
     eprintln!("PACKET_SURVEY total={total} matched={matched} packets={packets}");
-    wedeo_fate::skip_if_no_samples!(total, "HEVC packet survey");
+    oxmpeg_fate::skip_if_no_samples!(total, "HEVC packet survey");
     assert!(
         mismatched.is_empty(),
         "{} of {total} HEVC vectors mismatched: {}",
@@ -246,7 +246,7 @@ fn all_fate_hevc_packet_crcs_match_ffmpeg() {
     );
 }
 
-/// `wedeo-framecrc` used to fail to open raw `.hevc`; it must now select the
+/// `oxmpeg-framecrc` used to fail to open raw `.hevc`; it must now select the
 /// `hevc` demuxer and emit valid framecrc headers plus decoded frames.
 #[test]
 fn framecrc_opens_raw_hevc_and_emits_frames() {

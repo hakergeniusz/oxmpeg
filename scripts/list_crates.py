@@ -5,7 +5,7 @@ Usage:
     python3 scripts/list_crates.py                 # path per line
     python3 scripts/list_crates.py --format json   # JSON array of objects
     python3 scripts/list_crates.py --kind filter   # only one kind
-    python3 scripts/list_crates.py --filter-wedeo  # exclude legacy framework crates
+    python3 scripts/list_crates.py --filter-oxmpeg  # exclude legacy framework crates
 """
 
 import argparse
@@ -54,7 +54,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--format", choices=["lines", "json"], default="lines")
     parser.add_argument("--kind", choices=KINDS + ("work-unit",))
-    parser.add_argument("--filter-wedeo", action="store_true",
+    parser.add_argument("--filter-oxmpeg", action="store_true",
                         help="only work-unit crates (codec/format/filter/bsf)")
     args = parser.parse_args()
 
@@ -63,7 +63,7 @@ def main() -> None:
         crates = [c for c in crates if c["kind"] in ("codec", "format", "filter", "bsf")]
     elif args.kind:
         crates = [c for c in crates if c["kind"] == args.kind]
-    if args.filter_wedeo:
+    if args.filter_oxmpeg:
         crates = [c for c in crates if c["kind"] in ("codec", "format", "filter", "bsf")]
 
     if args.format == "json":

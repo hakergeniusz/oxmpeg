@@ -1,21 +1,21 @@
-//! Conformance tests for `wedeo-format-mpegts-mux`.
+//! Conformance tests for `oxmpeg-format-mpegts-mux`.
 //!
 //! Covers registration, a bitexact comparison against `ffmpeg -f mpegts`
 //! output for a three-frame MPEG-1 video elementary stream, and structural
 //! checks of PAT/PMT/SDT and PES packets.
 
 // Link the muxer registration into this test binary.
-use wedeo_format_mpegts_mux as _;
+use oxmpeg_format_mpegts_mux as _;
 
-use wedeo_codec::decoder::CodecParameters;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::PacketFlags;
-use wedeo_core::rational::Rational;
-use wedeo_core::timestamp::NOPTS_VALUE;
-use wedeo_format::context::OutputContext;
-use wedeo_format::demuxer::Stream;
-use wedeo_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::PacketFlags;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_core::timestamp::NOPTS_VALUE;
+use oxmpeg_format::context::OutputContext;
+use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
 
 /// A 16x16 MPEG-1 video elementary stream generated with:
 ///   ffmpeg -f lavfi -i "testsrc2=size=16x16:rate=25" -frames:v 3 \
@@ -194,7 +194,7 @@ fn bitexact_against_ffmpeg_mpegts() {
     assert_eq!(M1V_ES.len(), 432);
     assert_eq!(FFMPEG_TS.len(), 1316);
 
-    let path = tmp_path("wedeo_fate_mpegts_mux_bitexact.ts");
+    let path = tmp_path("oxmpeg_fate_mpegts_mux_bitexact.ts");
     let stream = video_stream(CodecId::Mpeg1video, Rational::new(1, 1_200_000));
     let mut out = OutputContext::create(&path, "mpegts", &[stream]).unwrap();
 
@@ -206,7 +206,7 @@ fn bitexact_against_ffmpeg_mpegts() {
         (NOPTS_VALUE, 96_000, &M1V_ES[404..432], PacketFlags::empty()),
     ];
     for (pts, dts, payload, flags) in frames {
-        let mut packet = wedeo_core::packet::Packet::from_slice(payload);
+        let mut packet = oxmpeg_core::packet::Packet::from_slice(payload);
         packet.pts = *pts;
         packet.dts = *dts;
         packet.duration = 48_000;
@@ -252,7 +252,7 @@ fn psi_tables_match_ffmpeg_reference_sections() {
 
 #[test]
 fn two_streams_produce_two_pmt_entries_and_audio_pes() {
-    let path = tmp_path("wedeo_fate_mpegts_mux_two_streams.ts");
+    let path = tmp_path("oxmpeg_fate_mpegts_mux_two_streams.ts");
     let mut video = video_stream(CodecId::H264, Rational::new(1, 90_000));
     video.index = 0;
     let mut audio_params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
@@ -262,7 +262,7 @@ fn two_streams_produce_two_pmt_entries_and_audio_pes() {
 
     let mut out = OutputContext::create(&path, "mpegts", &[video, audio]).unwrap();
 
-    let mut vp = wedeo_core::packet::Packet::from_slice(&[0xaa; 32]);
+    let mut vp = oxmpeg_core::packet::Packet::from_slice(&[0xaa; 32]);
     vp.pts = 0;
     vp.dts = 0;
     vp.duration = 3600;
@@ -270,7 +270,7 @@ fn two_streams_produce_two_pmt_entries_and_audio_pes() {
     out.write_packet(&vp).unwrap();
 
     for i in 0..3 {
-        let mut ap = wedeo_core::packet::Packet::from_slice(&[0xbb; 64]);
+        let mut ap = oxmpeg_core::packet::Packet::from_slice(&[0xbb; 64]);
         ap.stream_index = 1;
         ap.pts = i * 1920;
         ap.dts = i * 1920;

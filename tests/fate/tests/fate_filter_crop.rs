@@ -1,15 +1,15 @@
-//! Registration conformance test for `wedeo-filter-crop`.
+//! Registration conformance test for `oxmpeg-filter-crop`.
 //!
 //! Verifies that the `crop` filter is submitted to the frozen filter registry
 //! and that a factory-created instance implements the whole `Filter` contract
 //! (descriptor, activate, filter_frame) on a synthetic video frame.
 
-use wedeo_core::PixelFormat;
-use wedeo_core::buffer::Buffer;
-use wedeo_core::frame::{Frame, FramePlane};
-use wedeo_core::media_type::MediaType;
-use wedeo_filter_crop::registry::{create_filter_with_options, filters, find_filter_by_name};
-use wedeo_filter_crop::{FilterFormat, FormatsConfig};
+use oxmpeg_core::PixelFormat;
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::frame::{Frame, FramePlane};
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_filter_crop::registry::{create_filter_with_options, filters, find_filter_by_name};
+use oxmpeg_filter_crop::{FilterFormat, FormatsConfig};
 
 #[test]
 fn crop_filter_is_registered() {

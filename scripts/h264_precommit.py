@@ -27,12 +27,12 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wedeo_utils import find_wedeo_binary
+from oxmpeg_utils import find_oxmpeg_binary
 from framecrc_compare import compare_one
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPTS_DIR.parent
-SNAPSHOT_DIR = Path(os.environ.get("WEDEO_SNAPSHOT_DIR", SCRIPTS_DIR))
+SNAPSHOT_DIR = Path(os.environ.get("OXMPEG_SNAPSHOT_DIR", SCRIPTS_DIR))
 BASELINE_SNAPSHOT = SNAPSHOT_DIR / ".conformance_snapshot.json"
 CABAC_SNAPSHOT = SNAPSHOT_DIR / ".conformance_cabac_snapshot.json"
 FREXT_SNAPSHOT_DIR = ROOT / "test_suites" / "baselines"
@@ -98,7 +98,7 @@ def load_snapshot(path: Path) -> list[str]:
 
 
 def check_files(
-    files: list[str], fate_dir: str, wedeo_bin: str, label: str
+    files: list[str], fate_dir: str, oxmpeg_bin: str, label: str
 ) -> tuple[int, int]:
     """Check a list of files. Returns (passed, regressed)."""
     passed = 0
@@ -110,7 +110,7 @@ def check_files(
             continue
         try:
             # compare_one returns (total, matching, diff_indices, plane_info)
-            total, matching, _diffs, _planes = compare_one(str(file_path), wedeo_bin)
+            total, matching, _diffs, _planes = compare_one(str(file_path), oxmpeg_bin)
         except Exception as e:
             print(f"  FAIL  {name} ({e})")
             regressed += 1
@@ -142,9 +142,9 @@ def main():
     run_cabac = not args.quick and not args.frext
     run_frext = not args.quick
 
-    wedeo_bin = find_wedeo_binary()
-    if not wedeo_bin:
-        print("ERROR: wedeo-framecrc binary not found. Run: cargo build --release -p wedeo-fate", file=sys.stderr)
+    oxmpeg_bin = find_oxmpeg_binary()
+    if not oxmpeg_bin:
+        print("ERROR: oxmpeg-framecrc binary not found. Run: cargo build --release -p oxmpeg-fate", file=sys.stderr)
         sys.exit(2)
 
     start = time.monotonic()
@@ -162,7 +162,7 @@ def main():
             setup_errors += 1
         else:
             print(f"Baseline: checking {len(baseline_files)} known-passing files...")
-            p, r = check_files(baseline_files, args.fate_dir, wedeo_bin, "baseline")
+            p, r = check_files(baseline_files, args.fate_dir, oxmpeg_bin, "baseline")
             total_passed += p
             total_regressed += r
             if r == 0:
@@ -178,7 +178,7 @@ def main():
             setup_errors += 1
         else:
             print(f"CABAC: checking {len(cabac_files)} known-passing files...")
-            p, r = check_files(cabac_files, args.fate_dir, wedeo_bin, "CABAC")
+            p, r = check_files(cabac_files, args.fate_dir, oxmpeg_bin, "CABAC")
             total_passed += p
             total_regressed += r
             if r == 0:

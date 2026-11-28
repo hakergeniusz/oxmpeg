@@ -1,0 +1,22 @@
+[package]
+name = "oxmpeg-subtitle-oxideav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Text subtitle (SRT/WebVTT) decoder and encoder adapters for oxmpeg backed by pure-Rust oxideav-subtitle (MIT)"
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+oxideav-core = { workspace = true }
+# Rendering (`text`) and the ASS sibling are not used by this adapter; the
+# cue IR and the SRT/WebVTT codec factories are all in the base crate.
+oxideav-subtitle = { workspace = true }
+
+[lints]
+workspace = true

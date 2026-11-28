@@ -1,4 +1,4 @@
-//! Conformance and registration tests for `wedeo-filter-fps`.
+//! Conformance and registration tests for `oxmpeg-filter-fps`.
 //!
 //! The expected frame counts and timestamps below were produced with the
 //! system FFmpeg (n9.1) using `-vf fps=N -f framecrc` on synthetic inputs:
@@ -11,10 +11,10 @@
 //! - EOF tail: frames at 0s and 1.5s (tb 1/2), `fps=2` -> pts 0,1,2 plus the
 //!   tail frame at pts 3
 
-use wedeo_core::frame::Frame;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_core::rational::Rational;
-use wedeo_filter_fps::{
+use oxmpeg_core::frame::Frame;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_filter_fps::{
     FilterFlags, FilterTrait, FpsFilter, create_filter_with_options, find_filter_by_name,
     is_registered,
 };

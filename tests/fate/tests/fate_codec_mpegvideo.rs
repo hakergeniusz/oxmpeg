@@ -1,11 +1,11 @@
-//! Conformance / API smoke tests for `wedeo-codec-mpegvideo`.
+//! Conformance / API smoke tests for `oxmpeg-codec-mpegvideo`.
 //!
 //! This crate is a reusable building-block library (no decoder registration),
 //! so there is no framecrc vector to compare here. These tests instead verify
-//! the public API from a separate crate, exactly as `wedeo-codec-mpeg12` will
+//! the public API from a separate crate, exactly as `oxmpeg-codec-mpeg12` will
 //! consume it.
 
-use wedeo_codec_mpegvideo::tables::{
+use oxmpeg_codec_mpegvideo::tables::{
     MPEG1_DEFAULT_INTRA_MATRIX, MPEG12_RL_NB_ELEMS, ZIGZAG_DIRECT,
 };
 
@@ -22,10 +22,10 @@ fn public_tables_are_consistent() {
 
 #[test]
 fn public_api_builds_context_and_decodes_vlc() {
-    use wedeo_codec::bitstream::{BitRead, BitReadBE};
-    use wedeo_codec_mpegvideo::picture::MpegEncContext;
-    use wedeo_codec_mpegvideo::scan::init_scantable_identity;
-    use wedeo_codec_mpegvideo::vlc::{dc_luma_vlc, get_xbits};
+    use oxmpeg_codec::bitstream::{BitRead, BitReadBE};
+    use oxmpeg_codec_mpegvideo::picture::MpegEncContext;
+    use oxmpeg_codec_mpegvideo::scan::init_scantable_identity;
+    use oxmpeg_codec_mpegvideo::vlc::{dc_luma_vlc, get_xbits};
 
     let ctx = MpegEncContext::new(352, 288);
     assert_eq!(ctx.mb_width, 22);

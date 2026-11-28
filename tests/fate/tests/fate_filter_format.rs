@@ -1,4 +1,4 @@
-//! Negotiation and passthrough conformance tests for `wedeo-filter-format`.
+//! Negotiation and passthrough conformance tests for `oxmpeg-filter-format`.
 //!
 //! FFmpeg's `format` filter is metadata-only: it has no `filter_frame()`, its
 //! entire behavior is `query_formats()` narrowing the pad formats to the
@@ -7,13 +7,13 @@
 //! graph), and that frames pass through untouched.
 
 // Link the inventory registration under test.
-use wedeo_filter_format as _;
+use oxmpeg_filter_format as _;
 
-use wedeo_core::Frame;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_core::rational::Rational;
-use wedeo_filter_format::{
+use oxmpeg_core::Frame;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_filter_format::{
     Filter, FilterFlags, FilterFormat, FilterFormats, FilterGraph, FilterLinkConfig,
     FilterPadDirection, FormatFilter, FormatsConfig, create_filter_with_options,
     find_filter_by_name,
@@ -54,7 +54,7 @@ fn format_filter_passthrough_preserves_frame() {
     assert_eq!(
         out[0].metadata.len(),
         1,
-        "no wedeo.format.* metadata workaround"
+        "no oxmpeg.format.* metadata workaround"
     );
 
     let video = out[0].video().expect("video frame");

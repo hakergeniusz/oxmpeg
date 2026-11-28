@@ -1,0 +1,22 @@
+[package]
+name = "oxmpeg-format-h264"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "H.264 Annex B raw bitstream demuxer for oxmpeg"
+
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-codec-h264 = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

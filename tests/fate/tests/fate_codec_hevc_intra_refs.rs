@@ -12,15 +12,15 @@
 
 use std::path::PathBuf;
 
-use wedeo_codec::decoder::DecoderBuilder;
-use wedeo_codec_hevc as _;
-use wedeo_codec_hevc::intra::{IntraState, intra_defaults};
-use wedeo_codec_hevc::picture::Picture;
-use wedeo_codec_hevc_ps::{ParamSets, Sps, annex_b_split};
-use wedeo_codec_hevc_refs::{Mv, MvField, PredFlag, RefGeometry};
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::Packet;
+use oxmpeg_codec::decoder::DecoderBuilder;
+use oxmpeg_codec_hevc as _;
+use oxmpeg_codec_hevc::intra::{IntraState, intra_defaults};
+use oxmpeg_codec_hevc::picture::Picture;
+use oxmpeg_codec_hevc_ps::{ParamSets, Sps, annex_b_split};
+use oxmpeg_codec_hevc_refs::{Mv, MvField, PredFlag, RefGeometry};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
 
 fn fate_path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var("FATE_SUITE").unwrap_or_else(|_| "./fate-suite".into()))
@@ -28,8 +28,8 @@ fn fate_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn params(extradata: Vec<u8>) -> wedeo_codec::decoder::CodecParameters {
-    let mut p = wedeo_codec::decoder::CodecParameters::new(CodecId::Hevc, MediaType::Video);
+fn params(extradata: Vec<u8>) -> oxmpeg_codec::decoder::CodecParameters {
+    let mut p = oxmpeg_codec::decoder::CodecParameters::new(CodecId::Hevc, MediaType::Video);
     p.extradata = extradata;
     p
 }
@@ -51,7 +51,7 @@ fn decode_pir(data: &[u8]) -> usize {
                 assert_eq!(video.height, 1080, "frame {frames} height");
                 frames += 1;
             }
-            Err(wedeo_core::Error::Again) | Err(wedeo_core::Error::Eof) => break,
+            Err(oxmpeg_core::Error::Again) | Err(oxmpeg_core::Error::Eof) => break,
             Err(e) => panic!("unexpected decoder error after frame {frames}: {e}"),
         }
     }
@@ -95,7 +95,7 @@ fn intra_defaults_preserves_inter_motion_fields() {
 }
 
 /// Rebuild FFmpeg's `min_tb_addr_zs` table from the parsed CTB address map
-/// and compare every entry with the one used by `wedeo-codec-hevc-refs`.
+/// and compare every entry with the one used by `oxmpeg-codec-hevc-refs`.
 #[test]
 fn z_scan_table_matches_ffmpeg_on_pir() {
     let data = match std::fs::read(fate_path("pir.hevc")) {
@@ -171,7 +171,7 @@ fn hevc_444_intra_still_decodes() {
                 assert_eq!(video.planes.len(), 3, "4:4:4 has three planes");
                 frames += 1;
             }
-            Err(wedeo_core::Error::Again) | Err(wedeo_core::Error::Eof) => break,
+            Err(oxmpeg_core::Error::Again) | Err(oxmpeg_core::Error::Eof) => break,
             Err(e) => panic!("unexpected 4:4:4 decoder error: {e}"),
         }
     }

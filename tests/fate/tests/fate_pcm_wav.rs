@@ -1,8 +1,8 @@
 //! FATE-style integration tests for PCM/WAV pipeline.
 //!
-//! These tests verify bit-exact parity between wedeo and FFmpeg by:
+//! These tests verify bit-exact parity between oxmpeg and FFmpeg by:
 //! 1. Generating synthetic audio with the bitexact audiogen
-//! 2. Demuxing + decoding with wedeo
+//! 2. Demuxing + decoding with oxmpeg
 //! 3. Comparing framecrc output or raw MD5 against FFmpeg reference values
 //!
 //! Tests that require fate-suite samples are skipped if the directory
@@ -13,42 +13,42 @@ use std::process::Command;
 
 // ---- Helpers ----
 
-fn wedeo_audiogen() -> String {
-    env!("CARGO_BIN_EXE_wedeo-audiogen").to_string()
+fn oxmpeg_audiogen() -> String {
+    env!("CARGO_BIN_EXE_oxmpeg-audiogen").to_string()
 }
 
-fn wedeo_framecrc() -> String {
-    env!("CARGO_BIN_EXE_wedeo-framecrc").to_string()
+fn oxmpeg_framecrc() -> String {
+    env!("CARGO_BIN_EXE_oxmpeg-framecrc").to_string()
 }
 
 fn tmp_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("wedeo-fate");
+    let dir = std::env::temp_dir().join("oxmpeg-fate");
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-/// Generate a synthetic WAV file using wedeo-audiogen.
+/// Generate a synthetic WAV file using oxmpeg-audiogen.
 fn generate_test_wav(name: &str, sample_rate: u32, channels: u32) -> std::path::PathBuf {
     let path = tmp_dir().join(name);
-    let status = Command::new(wedeo_audiogen())
+    let status = Command::new(oxmpeg_audiogen())
         .arg(path.to_str().unwrap())
         .arg(sample_rate.to_string())
         .arg(channels.to_string())
         .status()
-        .expect("failed to run wedeo-audiogen");
+        .expect("failed to run oxmpeg-audiogen");
     assert!(status.success(), "audiogen failed");
     path
 }
 
-/// Run wedeo-framecrc on a file and return stdout.
+/// Run oxmpeg-framecrc on a file and return stdout.
 fn framecrc(input: &Path) -> String {
-    let output = Command::new(wedeo_framecrc())
+    let output = Command::new(oxmpeg_framecrc())
         .arg(input.to_str().unwrap())
         .output()
-        .expect("failed to run wedeo-framecrc");
+        .expect("failed to run oxmpeg-framecrc");
     assert!(
         output.status.success(),
-        "wedeo-framecrc failed: {}",
+        "oxmpeg-framecrc failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
@@ -80,8 +80,8 @@ fn ffmpeg_framecrc(input: &Path) -> Option<String> {
 }
 
 /// Compare framecrc outputs, ignoring comment lines that may differ.
-fn compare_framecrc(wedeo_output: &str, ffmpeg_output: &str) -> Result<(), String> {
-    let wedeo_data: Vec<&str> = wedeo_output
+fn compare_framecrc(oxmpeg_output: &str, ffmpeg_output: &str) -> Result<(), String> {
+    let oxmpeg_data: Vec<&str> = oxmpeg_output
         .lines()
         .filter(|l| !l.starts_with('#'))
         .collect();
@@ -90,22 +90,22 @@ fn compare_framecrc(wedeo_output: &str, ffmpeg_output: &str) -> Result<(), Strin
         .filter(|l| !l.starts_with('#'))
         .collect();
 
-    if wedeo_data.len() != ffmpeg_data.len() {
+    if oxmpeg_data.len() != ffmpeg_data.len() {
         return Err(format!(
-            "Packet count differs: wedeo={}, ffmpeg={}",
-            wedeo_data.len(),
+            "Packet count differs: oxmpeg={}, ffmpeg={}",
+            oxmpeg_data.len(),
             ffmpeg_data.len()
         ));
     }
 
-    for (i, (w, f)) in wedeo_data.iter().zip(ffmpeg_data.iter()).enumerate() {
+    for (i, (w, f)) in oxmpeg_data.iter().zip(ffmpeg_data.iter()).enumerate() {
         // Compare fields: stream_index, dts, pts, duration, size, checksum
         let w_fields: Vec<&str> = w.split(',').map(|s| s.trim()).collect();
         let f_fields: Vec<&str> = f.split(',').map(|s| s.trim()).collect();
 
         if w_fields.len() < 6 || f_fields.len() < 6 {
             return Err(format!(
-                "Line {}: malformed framecrc line\n  wedeo:  {w}\n  ffmpeg: {f}",
+                "Line {}: malformed framecrc line\n  oxmpeg:  {w}\n  ffmpeg: {f}",
                 i + 1
             ));
         }
@@ -113,7 +113,7 @@ fn compare_framecrc(wedeo_output: &str, ffmpeg_output: &str) -> Result<(), Strin
         // Compare size and checksum (fields 4 and 5) — these are the critical ones
         if w_fields[4] != f_fields[4] || w_fields[5] != f_fields[5] {
             return Err(format!(
-                "Line {} data mismatch:\n  wedeo:  {w}\n  ffmpeg: {f}",
+                "Line {} data mismatch:\n  oxmpeg:  {w}\n  ffmpeg: {f}",
                 i + 1
             ));
         }
@@ -122,10 +122,10 @@ fn compare_framecrc(wedeo_output: &str, ffmpeg_output: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Compute MD5 of raw decoded output from wedeo.
+/// Compute MD5 of raw decoded output from oxmpeg.
 #[allow(dead_code)]
-fn wedeo_decode_md5(input: &Path) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_wedeo-framecrc"))
+fn oxmpeg_decode_md5(input: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_oxmpeg-framecrc"))
         .arg(input.to_str().unwrap())
         .output()
         .expect("failed to run");
@@ -136,24 +136,24 @@ fn wedeo_decode_md5(input: &Path) -> String {
     // Use the CLI decode command instead.
     let cli = std::env::current_dir()
         .unwrap()
-        .join("target/debug/wedeo-cli");
+        .join("target/debug/oxmpeg-cli");
     if !cli.exists() {
         // Fallback: return framecrc output hash
-        return wedeo_fate::md5_bytes(&output.stdout);
+        return oxmpeg_fate::md5_bytes(&output.stdout);
     }
 
     let decode_output = Command::new(cli)
         .args(["decode", input.to_str().unwrap()])
         .output()
-        .expect("failed to run wedeo-cli decode");
+        .expect("failed to run oxmpeg-cli decode");
     assert!(decode_output.status.success());
 
-    wedeo_fate::md5_bytes(&decode_output.stdout)
+    oxmpeg_fate::md5_bytes(&decode_output.stdout)
 }
 
 // ---- Tests ----
 
-/// Test that audiogen produces a valid WAV file that wedeo can demux.
+/// Test that audiogen produces a valid WAV file that oxmpeg can demux.
 #[test]
 fn test_audiogen_44100_stereo() {
     let wav = generate_test_wav("asynth-44100-2.wav", 44100, 2);
@@ -201,7 +201,7 @@ fn test_audiogen_96000_mono() {
 /// Bitexact audiogen parity: verify the generated WAV matches FFmpeg's audiogen byte-for-byte.
 ///
 /// This test compiles and runs FFmpeg's audiogen.c, then compares the output
-/// with wedeo's audiogen. Skipped if cc is not available.
+/// with oxmpeg's audiogen. Skipped if cc is not available.
 #[test]
 fn test_audiogen_bitexact_vs_ffmpeg() {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -236,37 +236,37 @@ fn test_audiogen_bitexact_vs_ffmpeg() {
 
     // Generate with both
     let ffmpeg_wav = tmp_dir().join("ffmpeg-asynth-44100-2.wav");
-    let wedeo_wav = tmp_dir().join("wedeo-asynth-44100-2.wav");
+    let oxmpeg_wav = tmp_dir().join("oxmpeg-asynth-44100-2.wav");
 
     Command::new(ffmpeg_bin.to_str().unwrap())
         .args([ffmpeg_wav.to_str().unwrap(), "44100", "2"])
         .status()
         .unwrap();
 
-    Command::new(wedeo_audiogen())
-        .args([wedeo_wav.to_str().unwrap(), "44100", "2"])
+    Command::new(oxmpeg_audiogen())
+        .args([oxmpeg_wav.to_str().unwrap(), "44100", "2"])
         .status()
         .unwrap();
 
     // Compare byte-for-byte
     let ffmpeg_data = std::fs::read(&ffmpeg_wav).unwrap();
-    let wedeo_data = std::fs::read(&wedeo_wav).unwrap();
+    let oxmpeg_data = std::fs::read(&oxmpeg_wav).unwrap();
 
     assert_eq!(
         ffmpeg_data.len(),
-        wedeo_data.len(),
-        "File sizes differ: ffmpeg={} wedeo={}",
+        oxmpeg_data.len(),
+        "File sizes differ: ffmpeg={} oxmpeg={}",
         ffmpeg_data.len(),
-        wedeo_data.len()
+        oxmpeg_data.len()
     );
 
     assert_eq!(
         ffmpeg_data,
-        wedeo_data,
+        oxmpeg_data,
         "audiogen output is NOT bitexact! First difference at byte {}",
         ffmpeg_data
             .iter()
-            .zip(wedeo_data.iter())
+            .zip(oxmpeg_data.iter())
             .position(|(a, b)| a != b)
             .unwrap_or(0)
     );
@@ -280,7 +280,7 @@ fn test_audiogen_bitexact_vs_ffmpeg() {
 #[test]
 fn test_framecrc_parity_with_ffmpeg() {
     let wav = generate_test_wav("fate-parity-44100-2.wav", 44100, 2);
-    let wedeo_output = framecrc(&wav);
+    let oxmpeg_output = framecrc(&wav);
 
     let Some(ffmpeg_output) = ffmpeg_framecrc(&wav) else {
         eprintln!("Skipping: ffmpeg not available for cross-validation");
@@ -290,7 +290,7 @@ fn test_framecrc_parity_with_ffmpeg() {
     // Extract data lines (non-comment) and compare total byte counts.
     // Symphonia may split data into different packet sizes, but the total
     // raw PCM data must be identical.
-    let wedeo_data: Vec<&str> = wedeo_output
+    let oxmpeg_data: Vec<&str> = oxmpeg_output
         .lines()
         .filter(|l| !l.starts_with('#'))
         .collect();
@@ -310,20 +310,20 @@ fn test_framecrc_parity_with_ffmpeg() {
             .sum()
     };
 
-    let wedeo_total = parse_total_size(&wedeo_data);
+    let oxmpeg_total = parse_total_size(&oxmpeg_data);
     let ffmpeg_total = parse_total_size(&ffmpeg_data);
 
     assert_eq!(
-        wedeo_total,
+        oxmpeg_total,
         ffmpeg_total,
-        "Total packet data size differs: wedeo={wedeo_total} ({} packets), ffmpeg={ffmpeg_total} ({} packets)",
-        wedeo_data.len(),
+        "Total packet data size differs: oxmpeg={oxmpeg_total} ({} packets), ffmpeg={ffmpeg_total} ({} packets)",
+        oxmpeg_data.len(),
         ffmpeg_data.len()
     );
 
     eprintln!(
-        "PASS: total PCM data matches FFmpeg ({wedeo_total} bytes; wedeo={} packets, ffmpeg={} packets)",
-        wedeo_data.len(),
+        "PASS: total PCM data matches FFmpeg ({oxmpeg_total} bytes; oxmpeg={} packets, ffmpeg={} packets)",
+        oxmpeg_data.len(),
         ffmpeg_data.len()
     );
 }
@@ -331,7 +331,7 @@ fn test_framecrc_parity_with_ffmpeg() {
 /// Test with a FATE suite WAV sample (if available).
 #[test]
 fn test_fate_suite_wav_sample() {
-    let Some(sample) = wedeo_fate::fate_sample("wav/200828-005.wav") else {
+    let Some(sample) = oxmpeg_fate::fate_sample("wav/200828-005.wav") else {
         eprintln!("Skipping: fate-suite/wav/200828-005.wav not found");
         eprintln!("Set FATE_SUITE env var or place samples in ./fate-suite/");
         return;

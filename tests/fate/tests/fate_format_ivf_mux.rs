@@ -1,22 +1,22 @@
-//! Conformance tests for `wedeo-format-ivf-mux`.
+//! Conformance tests for `oxmpeg-format-ivf-mux`.
 //!
 //! Covers registration, the FFmpeg-compatible IVF byte layout (bitexact
 //! comparison against an `ffmpeg -f ivf` reference), fourcc mapping, and a
 //! mux/demux round-trip with the existing IVF demuxer.
 
 // Ensure the muxer and demuxer registrations are linked into the test binary.
-use wedeo_format_ivf as _;
-use wedeo_format_ivf_mux as _;
+use oxmpeg_format_ivf as _;
+use oxmpeg_format_ivf_mux as _;
 
-use wedeo_codec::decoder::CodecParameters;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::error::Error;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::Packet;
-use wedeo_core::rational::Rational;
-use wedeo_format::context::{InputContext, OutputContext};
-use wedeo_format::demuxer::Stream;
-use wedeo_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_format::context::{InputContext, OutputContext};
+use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
 
 /// A 16x16 VP8 keyframe muxed by ffmpeg n9.1.
 ///
@@ -92,7 +92,7 @@ fn bitexact_against_ffmpeg_ivf() {
         Rational::new(fps_den as i32, fps_num as i32),
     );
 
-    let path = tmp_path("wedeo_fate_ivf_mux_bitexact.ivf");
+    let path = tmp_path("oxmpeg_fate_ivf_mux_bitexact.ivf");
     let mut out = OutputContext::create(&path, "ivf", &[stream]).unwrap();
 
     // Re-mux the exact packet bytes carried by the ffmpeg-generated file.
@@ -117,7 +117,7 @@ fn bitexact_against_ffmpeg_ivf() {
 
 #[test]
 fn roundtrip_with_ivf_demuxer() {
-    let path = tmp_path("wedeo_fate_ivf_mux_roundtrip.ivf");
+    let path = tmp_path("oxmpeg_fate_ivf_mux_roundtrip.ivf");
     let stream = video_stream(CodecId::Vp9, 128, 96, Rational::new(1, 30));
     let mut out = OutputContext::create(&path, "ivf", &[stream]).unwrap();
     let frames: [(i64, &[u8]); 3] = [(0, b"first frame"), (15, b"second"), (30, b"third!")];
@@ -156,7 +156,7 @@ fn fourcc_for_all_supported_codecs() {
         (CodecId::Av1, *b"AV01"),
     ];
     for (codec_id, fourcc) in cases {
-        let path = tmp_path(&format!("wedeo_fate_ivf_mux_{}.ivf", codec_id.name()));
+        let path = tmp_path(&format!("oxmpeg_fate_ivf_mux_{}.ivf", codec_id.name()));
         let stream = video_stream(codec_id, 320, 240, Rational::new(1, 24));
         OutputContext::create(&path, "ivf", &[stream])
             .unwrap()

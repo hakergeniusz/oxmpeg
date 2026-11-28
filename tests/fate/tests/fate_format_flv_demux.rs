@@ -1,4 +1,4 @@
-//! Conformance tests for `wedeo-format-flv-demux`.
+//! Conformance tests for `oxmpeg-format-flv-demux`.
 //!
 //! Covers registration/probing, FLV header + tag parsing, AVC/AAC extradata
 //! extraction, and bitexact comparison against FFmpeg on FATE FLV samples.
@@ -7,7 +7,7 @@
 //! `ffmpeg -c copy -f framecrc` (tests the demuxer in isolation, independent of
 //! decoder status).
 //!
-//! NOTE: decoded-video framecrc parity is not asserted here.  The wedeo H.264
+//! NOTE: decoded-video framecrc parity is not asserted here.  The oxmpeg H.264
 //! decoder in this snapshot fails on FLV's avcC extradata path (the same NALs
 //! decode bit-exact when remuxed to Annex B), so an end-to-end assertion would
 //! measure the decoder rather than this demuxer.  This is tracked as a
@@ -23,13 +23,13 @@ use std::process::Command;
 type PacketInfo = (i64, i64, u32, u32, bool);
 
 // Ensure the demuxer registration is linked into the test binary.
-use wedeo_format_flv_demux as _;
+use oxmpeg_format_flv_demux as _;
 
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_format::context::InputContext;
-use wedeo_format::demuxer::{PROBE_SCORE_MAX, ProbeData};
-use wedeo_format::registry::{demuxers, find_demuxer_by_name};
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_format::context::InputContext;
+use oxmpeg_format::demuxer::{PROBE_SCORE_MAX, ProbeData};
+use oxmpeg_format::registry::{demuxers, find_demuxer_by_name};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -98,7 +98,7 @@ fn adler32(data: &[u8]) -> u32 {
 
 /// Demux `path`, returning the index of the first video stream and the CRC of
 /// each packet on that stream (AVCC-format bytes, matching `-c copy`).
-fn wedeo_packet_crcs(path: &Path) -> (usize, Vec<u32>) {
+fn oxmpeg_packet_crcs(path: &Path) -> (usize, Vec<u32>) {
     let mut ctx = InputContext::open(path.to_str().unwrap())
         .unwrap_or_else(|e| panic!("open {}: {e:?}", path.display()));
     let video_index = ctx
@@ -115,7 +115,7 @@ fn wedeo_packet_crcs(path: &Path) -> (usize, Vec<u32>) {
                 crcs.push(adler32(pkt.data.data()));
             }
             Ok(_) => {}
-            Err(wedeo_core::error::Error::Eof) => break,
+            Err(oxmpeg_core::error::Error::Eof) => break,
             Err(e) => panic!("read_packet on {}: {e:?}", path.display()),
         }
     }
@@ -129,19 +129,19 @@ fn ffmpeg_packet_crcs(path: &Path) -> Vec<u32> {
         .collect()
 }
 
-fn assert_crc_sequences(name: &str, wedeo: &[u32], ffmpeg: &[u32]) {
-    let total = wedeo.len().max(ffmpeg.len());
-    let matching = wedeo
+fn assert_crc_sequences(name: &str, oxmpeg: &[u32], ffmpeg: &[u32]) {
+    let total = oxmpeg.len().max(ffmpeg.len());
+    let matching = oxmpeg
         .iter()
         .zip(ffmpeg.iter())
         .take_while(|(a, b)| a == b)
         .count();
-    let first_diff = (0..total.min(wedeo.len()).min(ffmpeg.len())).find(|&i| wedeo[i] != ffmpeg[i]);
+    let first_diff = (0..total.min(oxmpeg.len()).min(ffmpeg.len())).find(|&i| oxmpeg[i] != ffmpeg[i]);
     assert_eq!(
-        wedeo.len(),
+        oxmpeg.len(),
         ffmpeg.len(),
-        "{name}: packet count mismatch (wedeo={}, ffmpeg={})",
-        wedeo.len(),
+        "{name}: packet count mismatch (oxmpeg={}, ffmpeg={})",
+        oxmpeg.len(),
         ffmpeg.len()
     );
     assert!(
@@ -222,7 +222,7 @@ fn probe_fate_flv_samples() {
         );
         checked += 1;
     }
-    wedeo_fate::skip_if_no_samples!(checked, "FLV");
+    oxmpeg_fate::skip_if_no_samples!(checked, "FLV");
 }
 
 // ---------------------------------------------------------------------------
@@ -254,12 +254,12 @@ fn demux_streamloop_header_and_packets() {
             Ok(pkt) => {
                 assert_eq!(pkt.stream_index, 0);
                 assert!(pkt.data.size() > 0);
-                if pkt.flags.contains(wedeo_core::packet::PacketFlags::KEY) {
+                if pkt.flags.contains(oxmpeg_core::packet::PacketFlags::KEY) {
                     keyframes += 1;
                 }
                 packets += 1;
             }
-            Err(wedeo_core::error::Error::Eof) => break,
+            Err(oxmpeg_core::error::Error::Eof) => break,
             Err(e) => panic!("{e:?}"),
         }
     }
@@ -310,9 +310,9 @@ fn bitexact_packet_crc_vs_ffmpeg_copy() {
         "flv/Enigma_Principles_of_Lust-part.flv",
     ] {
         let Some(path) = sample(rel) else { continue };
-        let (_, wedeo) = wedeo_packet_crcs(&path);
+        let (_, oxmpeg) = oxmpeg_packet_crcs(&path);
         let ffmpeg = ffmpeg_packet_crcs(&path);
-        assert_crc_sequences(rel, &wedeo, &ffmpeg);
+        assert_crc_sequences(rel, &oxmpeg, &ffmpeg);
     }
 }
 
@@ -371,7 +371,7 @@ fn diagnostic_all_flv_samples() {
                 continue;
             }
         };
-        println!("  wedeo streams: {}", ctx.nb_streams());
+        println!("  oxmpeg streams: {}", ctx.nb_streams());
         for st in &ctx.streams {
             println!(
                 "   stream {}: {:?} {:?} tb={}/{} extradata={} dur={}",
@@ -392,9 +392,9 @@ fn diagnostic_all_flv_samples() {
                     p.pts,
                     p.data.size() as u32,
                     adler32(p.data.data()),
-                    p.flags.contains(wedeo_core::packet::PacketFlags::KEY),
+                    p.flags.contains(oxmpeg_core::packet::PacketFlags::KEY),
                 )),
-                Err(wedeo_core::error::Error::Eof) => break,
+                Err(oxmpeg_core::error::Error::Eof) => break,
                 Err(e) => {
                     println!("  READ ERROR: {e:?}");
                     break;
@@ -410,7 +410,7 @@ fn diagnostic_all_flv_samples() {
             let eq = ffcrc == wcrc;
             let firstdiff = (0..ffcrc.len().min(wcrc.len())).find(|&j| ffcrc[j] != wcrc[j]);
             println!(
-                "  stream {i}: ff={} wedeo={} crc_equal={eq} firstdiff={firstdiff:?}",
+                "  stream {i}: ff={} oxmpeg={} crc_equal={eq} firstdiff={firstdiff:?}",
                 ffcrc.len(),
                 wcrc.len()
             );

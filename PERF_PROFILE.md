@@ -1,6 +1,6 @@
 # H.264 decoder CPU profile (2026-11-27)
 
-Measured with `perf 7.3.5-2`, `WEDEO_THREADS=1`, release `wedeo-framecrc`,
+Measured with `perf 7.3.5-2`, `OXMPEG_THREADS=1`, release `oxmpeg-framecrc`,
 vector `src19td.IBP.264` (720x480, 257 frames). Single decode about 5.13 s;
 8 rounds, about 41 s total. `perf record -g --call-graph=dwarf -F 999`
 captured 54,249 samples with zero losses. The hybrid CPU produced two PMU

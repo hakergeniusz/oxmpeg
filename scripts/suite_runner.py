@@ -29,13 +29,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from wedeo_utils import atomic_write_text, find_ffmpeg_binary, find_wedeo_binary, run_framecrc
+from oxmpeg_utils import atomic_write_text, find_ffmpeg_binary, find_oxmpeg_binary, run_framecrc
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_DIR = ROOT / "test_suites" / "h264"
 VECTORS_DIR = Path(os.environ.get("JVT_VECTORS", ROOT / "jvt-vectors"))
 FATE_DIR = Path(os.environ.get("FATE_SUITE", ROOT / "fate-suite")) / "h264-conformance"
-DEFAULT_SNAPSHOT_DIR = Path(os.environ.get("WEDEO_SNAPSHOT_DIR", Path(__file__).resolve().parent))
+DEFAULT_SNAPSHOT_DIR = Path(os.environ.get("OXMPEG_SNAPSHOT_DIR", Path(__file__).resolve().parent))
 
 
 # ── Suite definitions ────────────────────────────────────────────────────────
@@ -117,11 +117,11 @@ def all_suites() -> dict[str, Suite]:
 
 def compare_one_framecrc(
     input_path: Path,
-    wedeo_bin: Path,
+    oxmpeg_bin: Path,
     ffmpeg_bin: Path,
 ) -> tuple[str, str]:
     """Compare framecrc output. Returns (status, detail)."""
-    wedeo_crcs = run_framecrc([str(wedeo_bin), str(input_path)])
+    oxmpeg_crcs = run_framecrc([str(oxmpeg_bin), str(input_path)])
     ffmpeg_cmd = [
         str(ffmpeg_bin), "-bitexact",
         "-i", str(input_path),
@@ -129,12 +129,12 @@ def compare_one_framecrc(
     ]
     ffmpeg_crcs = run_framecrc(ffmpeg_cmd)
 
-    total = max(len(wedeo_crcs), len(ffmpeg_crcs))
+    total = max(len(oxmpeg_crcs), len(ffmpeg_crcs))
     if total == 0:
         return "ERROR", "no frames from either decoder"
 
-    comparable = min(len(wedeo_crcs), len(ffmpeg_crcs))
-    matching = sum(1 for i in range(comparable) if wedeo_crcs[i] == ffmpeg_crcs[i])
+    comparable = min(len(oxmpeg_crcs), len(ffmpeg_crcs))
+    matching = sum(1 for i in range(comparable) if oxmpeg_crcs[i] == ffmpeg_crcs[i])
 
     if matching == total:
         return "MATCH", f"framecrc: {total} frames"
@@ -144,7 +144,7 @@ def compare_one_framecrc(
 
 def compare_one_md5(
     input_path: Path,
-    wedeo_bin: Path,
+    oxmpeg_bin: Path,
     expected_md5: str,
 ) -> tuple[str, str]:
     """Compare MD5 of raw YUV output. Returns (status, detail)."""
@@ -152,18 +152,18 @@ def compare_one_md5(
         yuv_path = Path(f.name)
     try:
         result = subprocess.run(
-            [str(wedeo_bin), str(input_path), "--raw-yuv", str(yuv_path)],
+            [str(oxmpeg_bin), str(input_path), "--raw-yuv", str(yuv_path)],
             capture_output=True,
             timeout=120,
         )
         if result.returncode != 0:
             stderr = result.stderr.decode(errors="replace")[-200:]
-            return "ERROR", f"wedeo exited {result.returncode}: {stderr}"
+            return "ERROR", f"oxmpeg exited {result.returncode}: {stderr}"
         if not yuv_path.exists() or yuv_path.stat().st_size == 0:
             return "ERROR", "no YUV output"
         actual_md5 = hashlib.md5(yuv_path.read_bytes()).hexdigest()
     except subprocess.TimeoutExpired:
-        return "ERROR", "wedeo timed out (120s)"
+        return "ERROR", "oxmpeg timed out (120s)"
     finally:
         yuv_path.unlink(missing_ok=True)
 
@@ -189,7 +189,7 @@ def _snapshot_path(suite_name: str, snapshot_dir: Path) -> Path:
 
 def run_suite(
     suite: Suite,
-    wedeo_bin: Path,
+    oxmpeg_bin: Path,
     ffmpeg_bin: Path | None,
     format_filter: set[str] | None = None,
     profile_filter: set[str] | None = None,
@@ -235,12 +235,12 @@ def run_suite(
 
         # Run comparison
         if vec.comparison == "md5":
-            status, detail = compare_one_md5(vec.input_path, wedeo_bin, vec.expected_md5)
+            status, detail = compare_one_md5(vec.input_path, oxmpeg_bin, vec.expected_md5)
         elif vec.comparison == "framecrc":
             if ffmpeg_bin is None:
                 results.append(RunResult(vec.name, "SKIP", "FFmpeg not available"))
                 continue
-            status, detail = compare_one_framecrc(vec.input_path, wedeo_bin, ffmpeg_bin)
+            status, detail = compare_one_framecrc(vec.input_path, oxmpeg_bin, ffmpeg_bin)
         else:
             results.append(RunResult(vec.name, "ERROR", f"unknown comparison: {vec.comparison}"))
             continue
@@ -346,7 +346,7 @@ def main():
     snapshot_dir = args.snapshot_dir or DEFAULT_SNAPSHOT_DIR
 
     # Find binaries
-    wedeo_bin = find_wedeo_binary()
+    oxmpeg_bin = find_oxmpeg_binary()
     ffmpeg_bin = None
     needs_ffmpeg = any(s.comparison == "framecrc" for s in selected.values())
     if needs_ffmpeg:
@@ -358,7 +358,7 @@ def main():
 
     for slug, suite in selected.items():
         results = run_suite(
-            suite, wedeo_bin, ffmpeg_bin,
+            suite, oxmpeg_bin, ffmpeg_bin,
             format_filter=format_filter,
             profile_filter=profile_filter,
             check_snapshot=args.check_snapshot,

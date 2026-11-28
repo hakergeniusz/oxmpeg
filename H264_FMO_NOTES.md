@@ -1,4 +1,4 @@
-# H.264 FMO: why Wedeo should not implement it
+# H.264 FMO: why Oxmpeg should not implement it
 
 Measured 2026-11-27 at HEAD `5e47eb4`.
 
@@ -30,16 +30,16 @@ gdb breakpoint on `h264_ps.c:759` extracted these PPS values:
 The debug FFmpeg binary exits quickly with zero frames and `non-existing PPS
 referenced` / `no frame!` messages for FM1_BT_B, FM2_SVA_B and FM2_SVA_C.
 
-## Wedeo already matches that behaviour
+## Oxmpeg already matches that behaviour
 
-`codecs/wedeo-codec-h264/src/pps.rs:337-342` rejects `slice_group_count > 1`
-with `Error::PatchwelcomeNotImplemented`. Implementing FMO would make Wedeo
+`codecs/oxmpeg-codec-h264/src/pps.rs:337-342` rejects `slice_group_count > 1`
+with `Error::PatchwelcomeNotImplemented`. Implementing FMO would make Oxmpeg
 emit frames exactly where the reference decoder emits none, reducing parity.
 The suite ERROR entries for FM2_SVA_B and FM2_SVA_C are therefore correct.
 
 ## Historical failure-path hang (fixed at `d86b9d2`)
 
-JVT FM1_BT_B previously timed out in Wedeo (120 s) while FFmpeg exited quickly.
+JVT FM1_BT_B previously timed out in Oxmpeg (120 s) while FFmpeg exited quickly.
 It was a hang on the rejection path, not missing FMO decoding. Two candidate
 unbounded waits were identified by code inspection but NOT reproduced as the
 cause:
@@ -66,7 +66,7 @@ candidate above was the cause. The trace showed:
 
 That picture came from `fill_frame_num_gap()`. FFmpeg's
 `h264_slice.c:1547-1548` reports `INT_MAX` progress for gap frames, because no
-decode worker will ever publish their rows. Wedeo's mid-grey fallback did not,
+decode worker will ever publish their rows. Oxmpeg's mid-grey fallback did not,
 so later slices using the non-FMO PPS0 waited forever on a placeholder created
 for the FMO-rejected frames.
 
@@ -76,7 +76,7 @@ Two verified changes:
    `ff_thread_report_progress(..., INT_MAX, ...)`.
 2. `decoder.rs`: once a PPS is rejected with `PatchwelcomeNotImplemented`, skip
    subsequent slice NALs. FFmpeg w62 leaves the rejected PPS unset and emits no
-   frames for FM1_BT_B; Wedeo must not decode the remaining PPS0 slices against
+   frames for FM1_BT_B; Oxmpeg must not decode the remaining PPS0 slices against
    pictures that were never decoded.
 
 Measured after the fix: FM1_BT_B exits in ~0.08 s with zero framecrc frames

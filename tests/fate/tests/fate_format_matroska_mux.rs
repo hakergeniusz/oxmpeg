@@ -1,21 +1,21 @@
-//! Conformance tests for `wedeo-format-matroska-mux`.
+//! Conformance tests for `oxmpeg-format-matroska-mux`.
 //!
 //! Covers factory registration, a byte-for-byte comparison with an
 //! `ffmpeg -f matroska` reference (single PCM audio frame), and structural
 //! checks of CodecID / DocType entries for the other supported codecs.
 
 // Ensure both muxer registrations are linked into the test binary.
-use wedeo_format_matroska_mux as _;
+use oxmpeg_format_matroska_mux as _;
 
-use wedeo_codec::decoder::CodecParameters;
-use wedeo_core::channel_layout::ChannelLayout;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::{Packet, PacketFlags};
-use wedeo_core::rational::Rational;
-use wedeo_format::context::OutputContext;
-use wedeo_format::demuxer::Stream;
-use wedeo_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::rational::Rational;
+use oxmpeg_format::context::OutputContext;
+use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
 
 /// `ffmpeg -bitexact -i tone.wav -map_metadata -1 -c:a copy -bitexact
 ///    -f matroska -y ref.mkv`
@@ -158,7 +158,7 @@ fn muxer_is_registered() {
 fn bitexact_against_ffmpeg_matroska() {
     let payload = first_simple_block_payload(FFMPEG_PCM_MATROSKA);
 
-    let path = tmp_path("wedeo_fate_matroska_mux_bitexact.mkv");
+    let path = tmp_path("oxmpeg_fate_matroska_mux_bitexact.mkv");
     let mut out = OutputContext::create(&path, "matroska", &[pcm_stream()]).unwrap();
     let mut packet = Packet::from_slice(payload);
     packet.pts = 0;
@@ -184,7 +184,7 @@ fn track_entries_match_ffmpeg_codec_ids() {
         (CodecId::Aac, MediaType::Audio, "A_AAC"),
     ];
     for (codec_id, media_type, expected) in cases {
-        let path = tmp_path(&format!("wedeo_fate_matroska_mux_{}.mkv", codec_id.name()));
+        let path = tmp_path(&format!("oxmpeg_fate_matroska_mux_{}.mkv", codec_id.name()));
         let mut out = OutputContext::create(
             &path,
             "matroska",
@@ -213,7 +213,7 @@ fn track_entries_match_ffmpeg_codec_ids() {
 
 #[test]
 fn webm_uses_webm_doctype_without_crc() {
-    let path = tmp_path("wedeo_fate_matroska_mux_webm.webm");
+    let path = tmp_path("oxmpeg_fate_matroska_mux_webm.webm");
     let mut out = OutputContext::create(
         &path,
         "webm",

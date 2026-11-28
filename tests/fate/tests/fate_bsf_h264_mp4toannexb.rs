@@ -1,15 +1,15 @@
-//! FATE registration and conformance tests for `wedeo-bsf-h264-mp4toannexb`.
+//! FATE registration and conformance tests for `oxmpeg-bsf-h264-mp4toannexb`.
 
 // Ensure the inventory registration is linked into this test binary.
-use wedeo_bsf_h264_mp4toannexb as _;
+use oxmpeg_bsf_h264_mp4toannexb as _;
 
-use wedeo_codec::bitstream_filter::{
+use oxmpeg_codec::bitstream_filter::{
     bitstream_filters, create_initialized_bitstream_filter, find_bitstream_filter,
 };
-use wedeo_codec::decoder::CodecParameters;
-use wedeo_core::codec_id::CodecId;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::Packet;
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
 
 #[test]
 fn registered_by_name() {
@@ -54,8 +54,8 @@ fn factory_creates_working_filter() {
     }
 
     let mut packet = Packet::from_slice(&avcc);
-    packet.side_data.push(wedeo_core::packet::PacketSideData {
-        data_type: wedeo_core::packet::PacketSideDataType::NewExtradata,
+    packet.side_data.push(oxmpeg_core::packet::PacketSideData {
+        data_type: oxmpeg_core::packet::PacketSideDataType::NewExtradata,
         data: extradata,
     });
 
@@ -76,7 +76,7 @@ fn factory_creates_working_filter() {
         out[0]
             .side_data
             .iter()
-            .all(|s| s.data_type != wedeo_core::packet::PacketSideDataType::NewExtradata)
+            .all(|s| s.data_type != oxmpeg_core::packet::PacketSideDataType::NewExtradata)
     );
 
     assert!(filter.flush().unwrap().is_empty());
@@ -87,11 +87,11 @@ fn factory_creates_working_filter() {
 /// registry path. This proves `CodecParameters.extradata` is consumed by the
 /// registered filter without needing `with_extradata()`.
 const FIXTURE_EXTRADATA: &[u8] =
-    include_bytes!("../../../codecs/wedeo-bsf-h264-mp4toannexb/tests/data/extradata.bin");
+    include_bytes!("../../../codecs/oxmpeg-bsf-h264-mp4toannexb/tests/data/extradata.bin");
 const FIXTURE_PACKETS: &[u8] =
-    include_bytes!("../../../codecs/wedeo-bsf-h264-mp4toannexb/tests/data/packets.bin");
+    include_bytes!("../../../codecs/oxmpeg-bsf-h264-mp4toannexb/tests/data/packets.bin");
 const FIXTURE_EXPECTED: &[u8] =
-    include_bytes!("../../../codecs/wedeo-bsf-h264-mp4toannexb/tests/data/expected_annexb.bin");
+    include_bytes!("../../../codecs/oxmpeg-bsf-h264-mp4toannexb/tests/data/expected_annexb.bin");
 
 fn be32(bytes: &[u8]) -> usize {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize

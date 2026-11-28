@@ -74,7 +74,7 @@ scripts/.suite_*_snapshot.json
 /scripts/shodh_watchdog.sh
 /scripts/scrape_atomics_book.py
 /scripts/build_cabac_trace.sh
-/scripts/wedeo-trace.sh
+/scripts/oxmpeg-trace.sh
 /scripts/verify_*.py
 /scripts/frext_triage.py
 /scripts/audit_*.py

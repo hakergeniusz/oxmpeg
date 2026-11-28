@@ -20,7 +20,7 @@ esac
 [ -n "$NAME" ] || { echo "error: missing name" >&2; exit 2; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CRATE="wedeo-$KIND-$NAME"
+CRATE="oxmpeg-$KIND-$NAME"
 case "$KIND" in
     codec|bsf) DIR="codecs/$CRATE" ;;
     format)    DIR="formats/$CRATE" ;;
@@ -32,14 +32,14 @@ if [ -e "$ROOT/$DIR" ]; then
     exit 1
 fi
 
-FW="wedeo-codec"
-[ "$KIND" = format ] && FW="wedeo-format"
-[ "$KIND" = filter ] && FW="wedeo-filter"
+FW="oxmpeg-codec"
+[ "$KIND" = format ] && FW="oxmpeg-format"
+[ "$KIND" = filter ] && FW="oxmpeg-filter"
 TRAIT=codec
 [ "$KIND" = format ] && TRAIT="demuxer/muxer"
 [ "$KIND" = filter ] && TRAIT=filter
 [ "$KIND" = bsf ] && TRAIT=bitstream_filter
-TEST="fate_${CRATE#wedeo-}"
+TEST="fate_${CRATE#oxmpeg-}"
 TEST="${TEST//-/_}"
 
 mkdir -p "$ROOT/$DIR/src"
@@ -55,7 +55,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-wedeo-core = { workspace = true }
+oxmpeg-core = { workspace = true }
 $FW = { workspace = true }
 inventory = { workspace = true }
 

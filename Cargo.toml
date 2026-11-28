@@ -1,69 +1,69 @@
 [workspace]
 members = [
-    "crates/wedeo",
-    "crates/wedeo-core",
-    "crates/wedeo-codec",
-    "crates/wedeo-format",
-    "crates/wedeo-filter",
-    "crates/wedeo-resample",
-    "crates/wedeo-scale",
-    "crates/wedeo-limits",
-    "formats/wedeo-format-hevc",
-    "codecs/wedeo-codec-pcm",
-    "codecs/wedeo-codec-h264",
-    "formats/wedeo-format-wav",
-    "formats/wedeo-format-h264",
-    "formats/wedeo-format-mp4",
-    "codecs/wedeo-codec-vp9",
-    "formats/wedeo-format-ivf",
-    "formats/wedeo-format-webm",
-    "adapters/wedeo-symphonia",
-    "adapters/wedeo-rav1d",
-    "adapters/wedeo-rav1e",
-    "adapters/wedeo-h264-rusty",
-    "adapters/wedeo-h265-oxideav",
-    "adapters/wedeo-aac-oxideav",
-    "adapters/wedeo-ac3-oxideav",
-    "adapters/wedeo-prores-oxideav",
-    "adapters/wedeo-mpeg4-oxideav",
-    "adapters/wedeo-ffv1-oxideav",
-    "adapters/wedeo-vorbis-enc",
-    "adapters/wedeo-subtitle-oxideav",
-    "adapters/wedeo-ass-oxideav",
-    "adapters/wedeo-sub-image-oxideav",
-    "bins/wedeo-cli",
-    "bins/wedeo-play",
+    "crates/oxmpeg",
+    "crates/oxmpeg-core",
+    "crates/oxmpeg-codec",
+    "crates/oxmpeg-format",
+    "crates/oxmpeg-filter",
+    "crates/oxmpeg-resample",
+    "crates/oxmpeg-scale",
+    "crates/oxmpeg-limits",
+    "formats/oxmpeg-format-hevc",
+    "codecs/oxmpeg-codec-pcm",
+    "codecs/oxmpeg-codec-h264",
+    "formats/oxmpeg-format-wav",
+    "formats/oxmpeg-format-h264",
+    "formats/oxmpeg-format-mp4",
+    "codecs/oxmpeg-codec-vp9",
+    "formats/oxmpeg-format-ivf",
+    "formats/oxmpeg-format-webm",
+    "adapters/oxmpeg-symphonia",
+    "adapters/oxmpeg-rav1d",
+    "adapters/oxmpeg-rav1e",
+    "adapters/oxmpeg-h264-rusty",
+    "adapters/oxmpeg-h265-oxideav",
+    "adapters/oxmpeg-aac-oxideav",
+    "adapters/oxmpeg-ac3-oxideav",
+    "adapters/oxmpeg-prores-oxideav",
+    "adapters/oxmpeg-mpeg4-oxideav",
+    "adapters/oxmpeg-ffv1-oxideav",
+    "adapters/oxmpeg-vorbis-enc",
+    "adapters/oxmpeg-subtitle-oxideav",
+    "adapters/oxmpeg-ass-oxideav",
+    "adapters/oxmpeg-sub-image-oxideav",
+    "bins/oxmpeg-cli",
+    "bins/oxmpeg-play",
     "tests/fate",
-    "filters/wedeo-filter-graph",
-    "filters/wedeo-filter-copy",
-    "filters/wedeo-filter-format",
-    "filters/wedeo-filter-crop",
-    "filters/wedeo-filter-hflip",
-    "filters/wedeo-filter-vflip",
-    "filters/wedeo-filter-pad",
-    "filters/wedeo-filter-transpose",
-    "filters/wedeo-filter-fps",
-    "filters/wedeo-filter-scale",
-    "formats/wedeo-format-ivf-mux",
-    "formats/wedeo-format-flv-demux",
-    "formats/wedeo-format-flv-mux",
-    "formats/wedeo-format-avi-demux",
-    "formats/wedeo-format-mpegts-demux",
-    "formats/wedeo-format-mpegts-mux",
-    "formats/wedeo-format-matroska-mux",
-    "formats/wedeo-format-ogg",
-    "codecs/wedeo-bsf-h264-mp4toannexb",
-    "codecs/wedeo-bsf-hevc-mp4toannexb",
-    "codecs/wedeo-bsf-aac-adtstoasc",
-    "codecs/wedeo-codec-flac-native",
-    "codecs/wedeo-codec-mpegvideo",
-    "codecs/wedeo-codec-mpeg12",
-    "codecs/wedeo-codec-vp8",
-    "codecs/wedeo-codec-hevc-ps",
-    "codecs/wedeo-codec-hevc-cabac",
-    "codecs/wedeo-codec-hevc-dsp",
-    "codecs/wedeo-codec-hevc-refs",
-    "codecs/wedeo-codec-hevc",
+    "filters/oxmpeg-filter-graph",
+    "filters/oxmpeg-filter-copy",
+    "filters/oxmpeg-filter-format",
+    "filters/oxmpeg-filter-crop",
+    "filters/oxmpeg-filter-hflip",
+    "filters/oxmpeg-filter-vflip",
+    "filters/oxmpeg-filter-pad",
+    "filters/oxmpeg-filter-transpose",
+    "filters/oxmpeg-filter-fps",
+    "filters/oxmpeg-filter-scale",
+    "formats/oxmpeg-format-ivf-mux",
+    "formats/oxmpeg-format-flv-demux",
+    "formats/oxmpeg-format-flv-mux",
+    "formats/oxmpeg-format-avi-demux",
+    "formats/oxmpeg-format-mpegts-demux",
+    "formats/oxmpeg-format-mpegts-mux",
+    "formats/oxmpeg-format-matroska-mux",
+    "formats/oxmpeg-format-ogg",
+    "codecs/oxmpeg-bsf-h264-mp4toannexb",
+    "codecs/oxmpeg-bsf-hevc-mp4toannexb",
+    "codecs/oxmpeg-bsf-aac-adtstoasc",
+    "codecs/oxmpeg-codec-flac-native",
+    "codecs/oxmpeg-codec-mpegvideo",
+    "codecs/oxmpeg-codec-mpeg12",
+    "codecs/oxmpeg-codec-vp8",
+    "codecs/oxmpeg-codec-hevc-ps",
+    "codecs/oxmpeg-codec-hevc-cabac",
+    "codecs/oxmpeg-codec-hevc-dsp",
+    "codecs/oxmpeg-codec-hevc-refs",
+    "codecs/oxmpeg-codec-hevc",
 ]
 resolver = "3"
 
@@ -101,31 +101,31 @@ pollster = "0.4"
 ringbuf = "0.5.2"
 wgpu = "29"
 winit = "0.30"
-wedeo-core = { path = "crates/wedeo-core", version = "0.2.0" }
-wedeo-codec = { path = "crates/wedeo-codec", version = "0.2.0" }
-wedeo-format = { path = "crates/wedeo-format", version = "0.2.0" }
-wedeo-filter = { path = "crates/wedeo-filter", version = "0.2.0" }
-wedeo-resample = { path = "crates/wedeo-resample", version = "0.2.0" }
-wedeo-scale = { path = "crates/wedeo-scale", version = "0.2.0" }
-wedeo-codec-pcm = { path = "codecs/wedeo-codec-pcm", version = "0.2.0" }
-wedeo-format-wav = { path = "formats/wedeo-format-wav", version = "0.2.0" }
-wedeo-codec-h264 = { path = "codecs/wedeo-codec-h264", version = "0.2.0" }
-wedeo-format-h264 = { path = "formats/wedeo-format-h264", version = "0.2.0" }
-wedeo-format-mp4 = { path = "formats/wedeo-format-mp4", version = "0.2.0" }
-wedeo-symphonia = { path = "adapters/wedeo-symphonia", version = "0.2.0" }
-wedeo-rav1d = { path = "adapters/wedeo-rav1d", version = "0.2.0" }
-wedeo-rav1e = { path = "adapters/wedeo-rav1e", version = "0.2.0" }
-wedeo-h264-rusty = { path = "adapters/wedeo-h264-rusty", version = "0.2.0" }
-wedeo-h265-oxideav = { path = "adapters/wedeo-h265-oxideav", version = "0.2.0" }
-wedeo-aac-oxideav = { path = "adapters/wedeo-aac-oxideav", version = "0.2.0" }
-wedeo-ac3-oxideav = { path = "adapters/wedeo-ac3-oxideav", version = "0.2.0" }
-wedeo-prores-oxideav = { path = "adapters/wedeo-prores-oxideav", version = "0.2.0" }
-wedeo-mpeg4-oxideav = { path = "adapters/wedeo-mpeg4-oxideav", version = "0.2.0" }
-wedeo-ffv1-oxideav = { path = "adapters/wedeo-ffv1-oxideav", version = "0.2.0" }
-wedeo-vorbis-enc = { path = "adapters/wedeo-vorbis-enc", version = "0.2.0" }
-wedeo-subtitle-oxideav = { path = "adapters/wedeo-subtitle-oxideav", version = "0.2.0" }
-wedeo-ass-oxideav = { path = "adapters/wedeo-ass-oxideav", version = "0.2.0" }
-wedeo-sub-image-oxideav = { path = "adapters/wedeo-sub-image-oxideav", version = "0.2.0" }
+oxmpeg-core = { path = "crates/oxmpeg-core", version = "0.2.0" }
+oxmpeg-codec = { path = "crates/oxmpeg-codec", version = "0.2.0" }
+oxmpeg-format = { path = "crates/oxmpeg-format", version = "0.2.0" }
+oxmpeg-filter = { path = "crates/oxmpeg-filter", version = "0.2.0" }
+oxmpeg-resample = { path = "crates/oxmpeg-resample", version = "0.2.0" }
+oxmpeg-scale = { path = "crates/oxmpeg-scale", version = "0.2.0" }
+oxmpeg-codec-pcm = { path = "codecs/oxmpeg-codec-pcm", version = "0.2.0" }
+oxmpeg-format-wav = { path = "formats/oxmpeg-format-wav", version = "0.2.0" }
+oxmpeg-codec-h264 = { path = "codecs/oxmpeg-codec-h264", version = "0.2.0" }
+oxmpeg-format-h264 = { path = "formats/oxmpeg-format-h264", version = "0.2.0" }
+oxmpeg-format-mp4 = { path = "formats/oxmpeg-format-mp4", version = "0.2.0" }
+oxmpeg-symphonia = { path = "adapters/oxmpeg-symphonia", version = "0.2.0" }
+oxmpeg-rav1d = { path = "adapters/oxmpeg-rav1d", version = "0.2.0" }
+oxmpeg-rav1e = { path = "adapters/oxmpeg-rav1e", version = "0.2.0" }
+oxmpeg-h264-rusty = { path = "adapters/oxmpeg-h264-rusty", version = "0.2.0" }
+oxmpeg-h265-oxideav = { path = "adapters/oxmpeg-h265-oxideav", version = "0.2.0" }
+oxmpeg-aac-oxideav = { path = "adapters/oxmpeg-aac-oxideav", version = "0.2.0" }
+oxmpeg-ac3-oxideav = { path = "adapters/oxmpeg-ac3-oxideav", version = "0.2.0" }
+oxmpeg-prores-oxideav = { path = "adapters/oxmpeg-prores-oxideav", version = "0.2.0" }
+oxmpeg-mpeg4-oxideav = { path = "adapters/oxmpeg-mpeg4-oxideav", version = "0.2.0" }
+oxmpeg-ffv1-oxideav = { path = "adapters/oxmpeg-ffv1-oxideav", version = "0.2.0" }
+oxmpeg-vorbis-enc = { path = "adapters/oxmpeg-vorbis-enc", version = "0.2.0" }
+oxmpeg-subtitle-oxideav = { path = "adapters/oxmpeg-subtitle-oxideav", version = "0.2.0" }
+oxmpeg-ass-oxideav = { path = "adapters/oxmpeg-ass-oxideav", version = "0.2.0" }
+oxmpeg-sub-image-oxideav = { path = "adapters/oxmpeg-sub-image-oxideav", version = "0.2.0" }
 
 # Pure-Rust H.264 encoder (BSD-2-Clause). `default-features = false` avoids
 # the global allocator and the unsafe accel crate; `std` keeps diagnostics.
@@ -165,38 +165,38 @@ oxideav-sub-image = { version = "0.0.9", default-features = false }
 
 # Pure-Rust Vorbis encoder, aoTuV b6.03 port (BSD-3-Clause).
 vorbis-enc = "0.1.1"
-wedeo-codec-vp9 = { path = "codecs/wedeo-codec-vp9", version = "0.2.0" }
-wedeo-format-ivf = { path = "formats/wedeo-format-ivf", version = "0.2.0" }
-wedeo-format-webm = { path = "formats/wedeo-format-webm", version = "0.2.0" }
-wedeo-filter-graph = { path = "filters/wedeo-filter-graph", version = "0.2.0" }
-wedeo-filter-copy = { path = "filters/wedeo-filter-copy", version = "0.2.0" }
-wedeo-filter-format = { path = "filters/wedeo-filter-format", version = "0.2.0" }
-wedeo-filter-crop = { path = "filters/wedeo-filter-crop", version = "0.2.0" }
-wedeo-filter-hflip = { path = "filters/wedeo-filter-hflip", version = "0.2.0" }
-wedeo-filter-vflip = { path = "filters/wedeo-filter-vflip", version = "0.2.0" }
-wedeo-filter-pad = { path = "filters/wedeo-filter-pad", version = "0.2.0" }
-wedeo-filter-transpose = { path = "filters/wedeo-filter-transpose", version = "0.2.0" }
-wedeo-filter-fps = { path = "filters/wedeo-filter-fps", version = "0.2.0" }
-wedeo-filter-scale = { path = "filters/wedeo-filter-scale", version = "0.2.0" }
-wedeo-format-ivf-mux = { path = "formats/wedeo-format-ivf-mux", version = "0.2.0" }
-wedeo-format-flv-demux = { path = "formats/wedeo-format-flv-demux", version = "0.2.0" }
-wedeo-format-flv-mux = { path = "formats/wedeo-format-flv-mux", version = "0.2.0" }
-wedeo-format-avi-demux = { path = "formats/wedeo-format-avi-demux", version = "0.2.0" }
-wedeo-format-mpegts-demux = { path = "formats/wedeo-format-mpegts-demux", version = "0.2.0" }
-wedeo-format-mpegts-mux = { path = "formats/wedeo-format-mpegts-mux", version = "0.2.0" }
-wedeo-format-matroska-mux = { path = "formats/wedeo-format-matroska-mux", version = "0.2.0" }
-wedeo-format-ogg = { path = "formats/wedeo-format-ogg", version = "0.2.0" }
-wedeo-bsf-h264-mp4toannexb = { path = "codecs/wedeo-bsf-h264-mp4toannexb", version = "0.2.0" }
-wedeo-bsf-hevc-mp4toannexb = { path = "codecs/wedeo-bsf-hevc-mp4toannexb", version = "0.2.0" }
-wedeo-bsf-aac-adtstoasc = { path = "codecs/wedeo-bsf-aac-adtstoasc", version = "0.2.0" }
-wedeo-codec-flac-native = { path = "codecs/wedeo-codec-flac-native", version = "0.2.0" }
-wedeo-codec-mpegvideo = { path = "codecs/wedeo-codec-mpegvideo", version = "0.2.0" }
-wedeo-codec-mpeg12 = { path = "codecs/wedeo-codec-mpeg12", version = "0.2.0" }
-wedeo-codec-vp8 = { path = "codecs/wedeo-codec-vp8", version = "0.2.0" }
-wedeo-codec-hevc-ps = { path = "codecs/wedeo-codec-hevc-ps", version = "0.2.0" }
-wedeo-codec-hevc-cabac = { path = "codecs/wedeo-codec-hevc-cabac", version = "0.2.0" }
-wedeo-codec-hevc-dsp = { path = "codecs/wedeo-codec-hevc-dsp", version = "0.2.0" }
-wedeo-codec-hevc-refs = { path = "codecs/wedeo-codec-hevc-refs", version = "0.2.0" }
-wedeo-codec-hevc = { path = "codecs/wedeo-codec-hevc", version = "0.2.0" }
-wedeo-limits = { path = "crates/wedeo-limits", version = "0.2.0" }
-wedeo-format-hevc = { path = "formats/wedeo-format-hevc", version = "0.2.0" }
+oxmpeg-codec-vp9 = { path = "codecs/oxmpeg-codec-vp9", version = "0.2.0" }
+oxmpeg-format-ivf = { path = "formats/oxmpeg-format-ivf", version = "0.2.0" }
+oxmpeg-format-webm = { path = "formats/oxmpeg-format-webm", version = "0.2.0" }
+oxmpeg-filter-graph = { path = "filters/oxmpeg-filter-graph", version = "0.2.0" }
+oxmpeg-filter-copy = { path = "filters/oxmpeg-filter-copy", version = "0.2.0" }
+oxmpeg-filter-format = { path = "filters/oxmpeg-filter-format", version = "0.2.0" }
+oxmpeg-filter-crop = { path = "filters/oxmpeg-filter-crop", version = "0.2.0" }
+oxmpeg-filter-hflip = { path = "filters/oxmpeg-filter-hflip", version = "0.2.0" }
+oxmpeg-filter-vflip = { path = "filters/oxmpeg-filter-vflip", version = "0.2.0" }
+oxmpeg-filter-pad = { path = "filters/oxmpeg-filter-pad", version = "0.2.0" }
+oxmpeg-filter-transpose = { path = "filters/oxmpeg-filter-transpose", version = "0.2.0" }
+oxmpeg-filter-fps = { path = "filters/oxmpeg-filter-fps", version = "0.2.0" }
+oxmpeg-filter-scale = { path = "filters/oxmpeg-filter-scale", version = "0.2.0" }
+oxmpeg-format-ivf-mux = { path = "formats/oxmpeg-format-ivf-mux", version = "0.2.0" }
+oxmpeg-format-flv-demux = { path = "formats/oxmpeg-format-flv-demux", version = "0.2.0" }
+oxmpeg-format-flv-mux = { path = "formats/oxmpeg-format-flv-mux", version = "0.2.0" }
+oxmpeg-format-avi-demux = { path = "formats/oxmpeg-format-avi-demux", version = "0.2.0" }
+oxmpeg-format-mpegts-demux = { path = "formats/oxmpeg-format-mpegts-demux", version = "0.2.0" }
+oxmpeg-format-mpegts-mux = { path = "formats/oxmpeg-format-mpegts-mux", version = "0.2.0" }
+oxmpeg-format-matroska-mux = { path = "formats/oxmpeg-format-matroska-mux", version = "0.2.0" }
+oxmpeg-format-ogg = { path = "formats/oxmpeg-format-ogg", version = "0.2.0" }
+oxmpeg-bsf-h264-mp4toannexb = { path = "codecs/oxmpeg-bsf-h264-mp4toannexb", version = "0.2.0" }
+oxmpeg-bsf-hevc-mp4toannexb = { path = "codecs/oxmpeg-bsf-hevc-mp4toannexb", version = "0.2.0" }
+oxmpeg-bsf-aac-adtstoasc = { path = "codecs/oxmpeg-bsf-aac-adtstoasc", version = "0.2.0" }
+oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.2.0" }
+oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.2.0" }
+oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.2.0" }
+oxmpeg-codec-vp8 = { path = "codecs/oxmpeg-codec-vp8", version = "0.2.0" }
+oxmpeg-codec-hevc-ps = { path = "codecs/oxmpeg-codec-hevc-ps", version = "0.2.0" }
+oxmpeg-codec-hevc-cabac = { path = "codecs/oxmpeg-codec-hevc-cabac", version = "0.2.0" }
+oxmpeg-codec-hevc-dsp = { path = "codecs/oxmpeg-codec-hevc-dsp", version = "0.2.0" }
+oxmpeg-codec-hevc-refs = { path = "codecs/oxmpeg-codec-hevc-refs", version = "0.2.0" }
+oxmpeg-codec-hevc = { path = "codecs/oxmpeg-codec-hevc", version = "0.2.0" }
+oxmpeg-limits = { path = "crates/oxmpeg-limits", version = "0.2.0" }
+oxmpeg-format-hevc = { path = "formats/oxmpeg-format-hevc", version = "0.2.0" }

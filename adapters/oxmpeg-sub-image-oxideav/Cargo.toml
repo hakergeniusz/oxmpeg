@@ -1,0 +1,20 @@
+[package]
+name = "oxmpeg-sub-image-oxideav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Bitmap subtitle (PGS/DVB/VobSub) decoder and encoder adapters for oxmpeg backed by pure-Rust oxideav-sub-image (MIT)"
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+oxideav-core = { workspace = true }
+oxideav-sub-image = { workspace = true }
+
+[lints]
+workspace = true

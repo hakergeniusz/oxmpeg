@@ -76,8 +76,8 @@ jobs:
         timeout-minutes: 10
         run: python3 scripts/fetch_jvt.py --jobs 8
 
-      - name: Build wedeo-framecrc
-        run: cargo build --release --bin wedeo-framecrc -p wedeo-fate
+      - name: Build oxmpeg-framecrc
+        run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
 
       - name: Generate snapshots into a temp dir
         id: gen

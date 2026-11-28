@@ -1,6 +1,6 @@
-# Wedeo vs FFmpeg: Behavioral Divergences
+# Oxmpeg vs FFmpeg: Behavioral Divergences
 
-This document tracks known differences between wedeo and FFmpeg's behavior.
+This document tracks known differences between oxmpeg and FFmpeg's behavior.
 These are not bugs — they are architectural choices or consequences of using
 symphonia as the audio backend instead of reimplementing FFmpeg's code.
 
@@ -13,7 +13,7 @@ symphonia as the audio backend instead of reimplementing FFmpeg's code.
 AudioSpecificConfig *before* the decoder opens. Channels are known at
 demuxer level.
 
-**Wedeo**: Symphonia's MP4 demuxer sometimes reports `channels: None`.
+**Oxmpeg**: Symphonia's MP4 demuxer sometimes reports `channels: None`.
 We use two fallbacks:
 1. Parse AudioSpecificConfig bits 9-12 in `guess_channels_from_extradata()`
 2. Detect from `AudioBufferRef::spec().channels` after the first decode
@@ -27,7 +27,7 @@ all common cases.
 **FFmpeg**: The Ogg/MKV demuxer reads the Opus ID header (RFC 7845) and
 sets channel count at demux time.
 
-**Wedeo**: Symphonia's demuxer may not expose channel count for Opus tracks
+**Oxmpeg**: Symphonia's demuxer may not expose channel count for Opus tracks
 in MKV containers. We extract it from the Opus ID header in extradata
 (byte 9) or default to stereo.
 
@@ -35,7 +35,7 @@ in MKV containers. We extract it from the Opus ID header in extradata
 
 **FFmpeg**: Mono is represented as `FrontCenter` (FC) in all contexts.
 
-**Wedeo**: Symphonia reports mono as `FRONT_LEFT` with count=1 for formats
+**Oxmpeg**: Symphonia reports mono as `FRONT_LEFT` with count=1 for formats
 that lack explicit channel mapping (e.g., basic WAV without
 WAVEFORMATEXTENSIBLE). We special-case this in `channels_to_layout()` to
 return `ChannelLayout::mono()` (FC), matching FFmpeg.
@@ -48,7 +48,7 @@ return `ChannelLayout::mono()` (FC), matching FFmpeg.
 `bitrate / 8 / 10 / block_align`, rounded down to a power of 2, then
 multiplied by `block_align`.
 
-**Wedeo**: Symphonia uses its own packet sizing logic. Packet boundaries
+**Oxmpeg**: Symphonia uses its own packet sizing logic. Packet boundaries
 differ from FFmpeg, so framecrc output is not line-for-line identical.
 However, the total decoded audio data is byte-identical.
 
@@ -58,7 +58,7 @@ However, the total decoded audio data is byte-identical.
 the LAME/Xing header or iTunes gapless metadata. Output sample count
 matches the original audio duration.
 
-**Wedeo**: Symphonia's gapless mode (`enable_gapless: true`) trims
+**Oxmpeg**: Symphonia's gapless mode (`enable_gapless: true`) trims
 encoder delay via LAME/Xing headers. Sample count difference vs FFmpeg
 is now bounded by ~1-3 MP3 frames. SNR exceeds 120 dB.
 
@@ -67,10 +67,10 @@ is now bounded by ~1-3 MP3 frames. SNR exceeds 120 dB.
 **FFmpeg**: Trims the standard 2048-sample AAC encoder delay using
 `initial_padding` from the container's `edit list` or `iTunSMPB` metadata.
 
-**Wedeo**: Parses `iTunSMPB` metadata from M4A containers to determine
+**Oxmpeg**: Parses `iTunSMPB` metadata from M4A containers to determine
 encoder delay and padding, then trims via `trim_start`/`trim_end` on
 packets. Symphonia's MP4 demuxer does not natively support gapless, so
-this is handled in the wedeo adapter layer. Sample count difference vs
+this is handled in the oxmpeg adapter layer. Sample count difference vs
 FFmpeg is bounded by ~5 AAC frames. For raw ADTS AAC (no container),
 no trimming is applied (same as before).
 
@@ -81,7 +81,7 @@ no trimming is applied (same as before).
 **FFmpeg**: Uses libopus (C reference implementation) via FFI, or its own
 internal decoder. Both produce identical output.
 
-**Wedeo**: Uses the `opus-decoder` crate (0.1.1), a pure-Rust
+**Oxmpeg**: Uses the `opus-decoder` crate (0.1.1), a pure-Rust
 reimplementation. Quality varies by mode:
 - CELT mode: ~48 dB SNR vs FFmpeg (good, float precision differences)
 - SILK mode: 9.79 dB SNR on `fate-suite/opus/silk-lbrr-mono.mka` after the
@@ -90,9 +90,9 @@ reimplementation. Quality varies by mode:
 - Hybrid mode: still shows accuracy gaps of the same class
 
 Measured on `fate-suite/opus/silk-lbrr-mono.mka` with WAV framecrc and PCM SNR
-(2026-11-27): before the fix Wedeo produced 43200 samples vs FFmpeg's 43278,
+(2026-11-27): before the fix Oxmpeg produced 43200 samples vs FFmpeg's 43278,
 with -4.05 dB SNR. FFmpeg logs `skip 312/960 samples` from Matroska CodecDelay.
-Symphonia 0.5.5 ignores CodecDelay, and Wedeo's Ogg demuxer emits
+Symphonia 0.5.5 ignores CodecDelay, and Oxmpeg's Ogg demuxer emits
 `SkipSamples` side data that nothing consumes, so the decoder now reads the
 pre-skip from bytes 10..12 of the OpusHead extradata itself. After the fix
 SNR is 9.79 dB (CELT control `testvector01.mka` unchanged at 87.29 dB).
@@ -108,7 +108,7 @@ ignored by Symphonia.
 **FFmpeg**: Internal Vorbis decoder compiled with platform-specific float
 instruction scheduling.
 
-**Wedeo**: Symphonia's Vorbis decoder is pure Rust. Produces ~140 dB SNR
+**Oxmpeg**: Symphonia's Vorbis decoder is pure Rust. Produces ~140 dB SNR
 vs FFmpeg — only the last bit of IEEE 754 mantissa differs. Functionally
 bitexact.
 
@@ -117,7 +117,7 @@ bitexact.
 **FFmpeg**: Lossy codecs (MP3, AAC, Vorbis) typically output `fltp`
 (float planar) format.
 
-**Wedeo**: All audio output is interleaved (packed). Symphonia decodes to
+**Oxmpeg**: All audio output is interleaved (packed). Symphonia decodes to
 planar buffers internally, but `audio_buffer_to_frame()` interleaves them
 into a single packed plane. This matches FFmpeg's behavior after
 `aresample` or when the output format is explicitly set to packed.
@@ -129,7 +129,7 @@ into a single packed plane. This matches FFmpeg's behavior after
 **FFmpeg**: The demuxer borrows the I/O context (`AVIOContext`) — it never
 owns it. The `AVFormatContext` manages the I/O lifecycle.
 
-**Wedeo**: Symphonia's `FormatReader` owns its I/O source. We transfer
+**Oxmpeg**: Symphonia's `FormatReader` owns its I/O source. We transfer
 ownership via `BufferedIo::take_inner()`, replacing the inner `IoContext`
 with a dead stub. After `read_header()`, the `BufferedIo` parameter to
 `read_packet()` and `seek()` is ignored — all I/O goes through symphonia's
@@ -140,7 +140,7 @@ internal reader.
 **FFmpeg**: `AVIOContext` has unified read/write buffering with separate
 read and write positions.
 
-**Wedeo**: `BufferedIo` has independent `read_buf` and `write_buf`. Read
+**Oxmpeg**: `BufferedIo` has independent `read_buf` and `write_buf`. Read
 buffering is invalidated on seek/flush. Write buffering flushes on seek
 or explicit `flush()` call. The two buffers are never active simultaneously
 in practice (a given `BufferedIo` is used for either reading or writing).
@@ -153,7 +153,7 @@ in practice (a given `BufferedIo` is used for either reading or writing).
 implementations exist (e.g., internal vs external libopus), build-time
 configuration controls which is linked.
 
-**Wedeo**: Uses runtime priority-based selection. Multiple implementations
+**Oxmpeg**: Uses runtime priority-based selection. Multiple implementations
 can coexist (e.g., native PCM at priority 100, symphonia PCM at priority
 100). `find_decoder()` picks the highest priority; `probe()` uses priority
 as a tie-breaker when probe scores are equal.
@@ -163,7 +163,7 @@ as a tie-breaker when probe scores are equal.
 **FFmpeg**: WAV probe returns `AVPROBE_SCORE_MAX - 1` (99) for RIFF+WAVE,
 `AVPROBE_SCORE_MAX` (100) for RF64/BW64.
 
-**Wedeo**: Same scores. The symphonia WAV demuxer replicates FFmpeg's exact
+**Oxmpeg**: Same scores. The symphonia WAV demuxer replicates FFmpeg's exact
 probe scoring including the ACT demuxer conflict avoidance.
 
 ## Timestamp Handling
@@ -173,7 +173,7 @@ probe scoring including the ACT demuxer conflict avoidance.
 **FFmpeg**: Timestamps can be negative. `int64_t` is used throughout.
 `NOPTS_VALUE` is `INT64_MIN`.
 
-**Wedeo**: Same convention (`i64`, `NOPTS_VALUE = i64::MIN`). However,
+**Oxmpeg**: Same convention (`i64`, `NOPTS_VALUE = i64::MIN`). However,
 when passing timestamps to symphonia, we cast `i64` to `u64` which wraps
 negative values. This could cause issues for files with negative DTS, but
 is safe for typical audio files.
@@ -186,7 +186,7 @@ is safe for typical audio files.
 the `+ 1` overflows `int` for ue = 0xFFFFFFFF. C signed overflow is UB,
 but FFmpeg relies on wrapping (compiled with `-fwrapv`).
 
-**Wedeo**: Same formula in `get_se_golomb`. In Rust debug mode, the `+ 1`
+**Oxmpeg**: Same formula in `get_se_golomb`. In Rust debug mode, the `+ 1`
 would panic on i32 overflow. In release mode it wraps. This is unreachable
 in practice — H.264 syntax elements constrain ue to ~100,000 max.
 
@@ -207,7 +207,7 @@ See `H264.md` and `H264_FMO_NOTES.md`.
 decoding. Small levels (fitting in a 16-bit peek) take a direct lookup path;
 large levels fall back to prefix/suffix parsing.
 
-**Wedeo**: Uses direct prefix/suffix parsing for all levels (no lookup table
+**Oxmpeg**: Uses direct prefix/suffix parsing for all levels (no lookup table
 acceleration). Produces identical coefficient values to FFmpeg for all tested
 content.
 
@@ -226,7 +226,7 @@ overflow. FFmpeg works in practice because the dequant normalization is fused
 inline in `decode_residual` as `(level * qmul + 32) >> 6`, producing smaller
 intermediate values that fit in int16.
 
-**Wedeo**: Uses `dequant_4x4_flat()` which applies the spec-equivalent formula
+**Oxmpeg**: Uses `dequant_4x4_flat()` which applies the spec-equivalent formula
 without the intermediate 64x factor:
 `level * DEQUANT4_COEFF_INIT[qp%6][pos_class] << (qp/6)`.
 For the default flat-16 scaling matrix (Baseline/Main profile), this produces
@@ -244,7 +244,7 @@ a per-position flat dequant variant.
 (`h264_parser.c`) to detect access unit boundaries, tracking frame_num,
 pic_order_cnt, and field_pic_flag changes.
 
-**Wedeo**: Uses a simplified AU boundary detection: AUD NALs, SPS/PPS/SEI NALs
+**Oxmpeg**: Uses a simplified AU boundary detection: AUD NALs, SPS/PPS/SEI NALs
 before slices, and `first_mb_in_slice == 0` (detected by checking if the first
 exp-golomb bit is '1'). This is correct for conformance test files but may
 mis-group NALs in streams with unusual NAL ordering.
@@ -258,7 +258,7 @@ for real-world streams.
 decoded frame data (when transcoding). For video conformance tests, FFmpeg
 decodes the video and checksums the raw YUV output.
 
-**Wedeo**: The framecrc tool auto-detects video streams and uses decode mode
+**Oxmpeg**: The framecrc tool auto-detects video streams and uses decode mode
 (matching FFmpeg's decode behavior). Audio streams use packet passthrough mode
 (matching FFmpeg's `-c copy`). The output format matches FFmpeg's header lines
 (`#codec_id 0: rawvideo`, `#dimensions 0: WxH`, `#sar 0: N/D`).
@@ -268,7 +268,7 @@ decodes the video and checksums the raw YUV output.
 **FFmpeg**: Initializes Adler-32 with `s1=0, s2=0` (non-standard, differs
 from RFC 1950's `s1=1`).
 
-**Wedeo**: Matches FFmpeg's non-standard init using
+**Oxmpeg**: Matches FFmpeg's non-standard init using
 `adler2::Adler32::from_checksum(0)` in the framecrc tool. The standard
 Adler-32 (`adler2::Adler32::new()`) is used elsewhere.
 
@@ -282,7 +282,7 @@ rather than the literal spec text. Verified via full spec compliance audit.
 **Spec (C.4)**: DPB bumping process — output the picture with smallest
 PicOrderCnt when the DPB is full.
 
-**Wedeo/FFmpeg**: Uses a separate `delayed_pics` buffer with dynamically
+**Oxmpeg/FFmpeg**: Uses a separate `delayed_pics` buffer with dynamically
 computed reorder depth based on `last_pocs` heuristic. Non-reference pictures
 skip DPB storage entirely and are routed directly through `delayed_pics`.
 
@@ -294,7 +294,7 @@ output order exactly (goal is FFmpeg parity, not spec-literal HRD conformance).
 **Spec**: 4x4 sub-block indices use z-scan (zigzag within each 8x8 partition):
 0,1,4,5,2,3,6,7,8,9,12,13,10,11,14,15.
 
-**Wedeo/FFmpeg**: Uses raster-scan (row-major) internally. All lookups,
+**Oxmpeg/FFmpeg**: Uses raster-scan (row-major) internally. All lookups,
 neighbor context, and colocated MV storage use raster indices consistently,
 so the mapping is correct end-to-end.
 
@@ -302,7 +302,7 @@ so the mapping is correct end-to-end.
 
 **Spec**: `more_rbsp_data()` checks for trailing RBSP bits.
 
-**Wedeo/FFmpeg**: For profiles 66, 77, 88 with constraint_set flags set,
+**Oxmpeg/FFmpeg**: For profiles 66, 77, 88 with constraint_set flags set,
 high-profile PPS extensions are not parsed regardless of remaining data.
 
 ### MMCO-5 MaxLongTermFrameIdx not tracked separately
@@ -310,7 +310,7 @@ high-profile PPS extensions are not parsed regardless of remaining data.
 **Spec (8.2.5.4.5)**: MMCO-5 sets MaxLongTermFrameIdx to "no long-term
 frame indices", preventing subsequent MMCO-6 from assigning long-term indices.
 
-**Wedeo**: Does not track MaxLongTermFrameIdx as a separate variable. MMCO-5
+**Oxmpeg**: Does not track MaxLongTermFrameIdx as a separate variable. MMCO-5
 clears all long-term refs, but a subsequent MMCO-6 in the same MMCO command
 sequence could assign a long-term index without the spec's guard check.
 
@@ -322,7 +322,7 @@ re-enable long-term indices after MMCO-5).
 **Spec (8.2.5.3)**: Sliding window removes the short-term ref with smallest
 FrameNumWrap (which accounts for wrap-around).
 
-**Wedeo**: The main `sliding_window_mark` path uses FrameNumWrap correctly.
+**Oxmpeg**: The main `sliding_window_mark` path uses FrameNumWrap correctly.
 The emergency fallback `Dpb::remove_oldest_short_term` (used only for
 `fill_frame_num_gap` and DPB overflow) uses raw `frame_num` instead of
 FrameNumWrap. For gap fill, frame_nums are sequential within one wrap cycle
@@ -333,7 +333,7 @@ so the comparison is equivalent.
 **Spec (Table 9-6 note)**: level_prefix should not exceed 15 for
 Baseline/Main profiles.
 
-**Wedeo**: Allows level_prefix up to 28, handling the extended suffix
+**Oxmpeg**: Allows level_prefix up to 28, handling the extended suffix
 computation for High profile 10-bit content. More permissive than the
 spec's Baseline/Main conformance constraint, but correct for all profiles.
 
@@ -342,6 +342,6 @@ spec's Baseline/Main conformance constraint, but correct for all profiles.
 **Spec (8.4.1.2.2)**: Tracks `directZeroPredictionFlag` as an explicit
 variable that controls MV suppression when colZeroFlag is set.
 
-**Wedeo**: Does not track the flag as a named variable. The equivalent
+**Oxmpeg**: Does not track the flag as a named variable. The equivalent
 behavior (set both refs to 0 and zero-out MVs when both neighbor refs
 are unavailable) is implemented inline in the spatial direct code path.

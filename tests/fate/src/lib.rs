@@ -2,7 +2,7 @@
 //! FATE test support library.
 //!
 //! Provides utilities for running FATE-style comparison tests between
-//! wedeo and FFmpeg outputs.
+//! oxmpeg and FFmpeg outputs.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -84,16 +84,16 @@ pub fn diff_output(expected: &str, actual: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Run wedeo-framecrc on a file and capture stdout.
+/// Run oxmpeg-framecrc on a file and capture stdout.
 pub fn run_framecrc(input_path: &Path, binary: &str) -> Result<String, String> {
     let output = Command::new(binary)
         .arg(input_path.to_str().unwrap())
         .output()
-        .map_err(|e| format!("Failed to run wedeo-framecrc: {e}"))?;
+        .map_err(|e| format!("Failed to run oxmpeg-framecrc: {e}"))?;
 
     if !output.status.success() {
         return Err(format!(
-            "wedeo-framecrc failed: {}",
+            "oxmpeg-framecrc failed: {}",
             String::from_utf8_lossy(&output.stderr)
         ));
     }
@@ -101,7 +101,7 @@ pub fn run_framecrc(input_path: &Path, binary: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Run wedeo-audiogen to create a test WAV file.
+/// Run oxmpeg-audiogen to create a test WAV file.
 pub fn run_audiogen(
     output_path: &Path,
     sample_rate: u32,
@@ -113,11 +113,11 @@ pub fn run_audiogen(
         .arg(sample_rate.to_string())
         .arg(channels.to_string())
         .output()
-        .map_err(|e| format!("Failed to run wedeo-audiogen: {e}"))?;
+        .map_err(|e| format!("Failed to run oxmpeg-audiogen: {e}"))?;
 
     if !output.status.success() {
         return Err(format!(
-            "wedeo-audiogen failed: {}",
+            "oxmpeg-audiogen failed: {}",
             String::from_utf8_lossy(&output.stderr)
         ));
     }
@@ -132,9 +132,9 @@ pub fn adler32_compute(data: &[u8]) -> u32 {
     hasher.checksum()
 }
 
-/// Run wedeo-framecrc binary on a file and return stdout lines.
-pub fn run_wedeo_framecrc(path: &Path) -> Result<Vec<String>, String> {
-    let bin = std::env::var("CARGO_BIN_EXE_wedeo-framecrc")
+/// Run oxmpeg-framecrc binary on a file and return stdout lines.
+pub fn run_oxmpeg_framecrc(path: &Path) -> Result<Vec<String>, String> {
+    let bin = std::env::var("CARGO_BIN_EXE_oxmpeg-framecrc")
         .or_else(|_| {
             // Fallback: search in target directory relative to manifest
             let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -143,23 +143,23 @@ pub fn run_wedeo_framecrc(path: &Path) -> Result<Vec<String>, String> {
                 let bin = workspace
                     .join("target")
                     .join(profile)
-                    .join("wedeo-framecrc");
+                    .join("oxmpeg-framecrc");
                 if bin.exists() {
                     return Ok(bin.to_str().unwrap().to_string());
                 }
             }
             Err(std::env::VarError::NotPresent)
         })
-        .map_err(|_| "wedeo-framecrc binary not found".to_string())?;
+        .map_err(|_| "oxmpeg-framecrc binary not found".to_string())?;
 
     let output = Command::new(&bin)
         .arg(path.to_str().unwrap())
         .output()
-        .map_err(|e| format!("Failed to run wedeo-framecrc: {e}"))?;
+        .map_err(|e| format!("Failed to run oxmpeg-framecrc: {e}"))?;
 
     if !output.status.success() {
         return Err(format!(
-            "wedeo-framecrc failed: {}",
+            "oxmpeg-framecrc failed: {}",
             String::from_utf8_lossy(&output.stderr)
         ));
     }
@@ -231,7 +231,7 @@ impl FramecrcField {
 /// * Stream index and packet flags are exact by default; they encode which
 ///   stream and whether the packet is a key frame.
 /// * DTS/PTS/duration differences are collected as *notes* by default. FFmpeg's
-///   framecrc prints the container timestamps verbatim, while wedeo's decode
+///   framecrc prints the container timestamps verbatim, while oxmpeg's decode
 ///   path may report presentation timestamps for both dts and pts. Timestamp
 ///   drift must never mask nor manufacture a decoded-pixel mismatch, so it is
 ///   reported separately instead of failing the comparison.
@@ -259,13 +259,13 @@ impl Default for FramecrcPolicy {
     }
 }
 
-/// One field-level difference between a wedeo and an FFmpeg framecrc data line.
+/// One field-level difference between a oxmpeg and an FFmpeg framecrc data line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FramecrcFieldDiff {
     /// Zero-based index among data lines (header lines are excluded).
     pub frame: usize,
     pub field: FramecrcField,
-    pub wedeo: String,
+    pub oxmpeg: String,
     pub ffmpeg: String,
 }
 
@@ -289,14 +289,14 @@ impl FramecrcVerdict {
         let mut out = String::new();
         for diff in &self.mismatches {
             out.push_str(&format!(
-                "Frame {} {:?} mismatch:\n  wedeo:  {}\n  ffmpeg: {}\n",
-                diff.frame, diff.field, diff.wedeo, diff.ffmpeg
+                "Frame {} {:?} mismatch:\n  oxmpeg:  {}\n  ffmpeg: {}\n",
+                diff.frame, diff.field, diff.oxmpeg, diff.ffmpeg
             ));
         }
         for diff in &self.notes {
             out.push_str(&format!(
-                "Frame {} {:?} note (tolerance):\n  wedeo:  {}\n  ffmpeg: {}\n",
-                diff.frame, diff.field, diff.wedeo, diff.ffmpeg
+                "Frame {} {:?} note (tolerance):\n  oxmpeg:  {}\n  ffmpeg: {}\n",
+                diff.frame, diff.field, diff.oxmpeg, diff.ffmpeg
             ));
         }
         out.trim_end().to_string()
@@ -310,7 +310,7 @@ pub struct FramecrcComparison {
     /// These are always hard errors, independent of the tolerance policy.
     pub structural_errors: Vec<String>,
     pub differences: Vec<FramecrcFieldDiff>,
-    pub wedeo_frame_count: usize,
+    pub oxmpeg_frame_count: usize,
     pub ffmpeg_frame_count: usize,
 }
 
@@ -319,7 +319,7 @@ impl FramecrcComparison {
     pub fn is_exact(&self) -> bool {
         self.structural_errors.is_empty()
             && self.differences.is_empty()
-            && self.wedeo_frame_count == self.ffmpeg_frame_count
+            && self.oxmpeg_frame_count == self.ffmpeg_frame_count
     }
 
     /// Apply a tolerance policy, splitting differences into mismatches and notes.
@@ -365,7 +365,7 @@ impl FramecrcComparison {
 /// This is the structured counterpart to [`compare_framecrc_lines`]: it records
 /// every differing field so callers can apply their own [`FramecrcPolicy`] and
 /// distinguish timestamp drift from bit-exact data mismatches.
-pub fn compare_framecrc_lines_full(wedeo: &[String], ffmpeg: &[String]) -> FramecrcComparison {
+pub fn compare_framecrc_lines_full(oxmpeg: &[String], ffmpeg: &[String]) -> FramecrcComparison {
     fn data_lines(lines: &[String]) -> Vec<&str> {
         lines
             .iter()
@@ -373,30 +373,30 @@ pub fn compare_framecrc_lines_full(wedeo: &[String], ffmpeg: &[String]) -> Frame
             .filter(|l| !l.starts_with('#'))
             .collect()
     }
-    let wedeo_data = data_lines(wedeo);
+    let oxmpeg_data = data_lines(oxmpeg);
     let ffmpeg_data = data_lines(ffmpeg);
 
     let mut result = FramecrcComparison {
-        wedeo_frame_count: wedeo_data.len(),
+        oxmpeg_frame_count: oxmpeg_data.len(),
         ffmpeg_frame_count: ffmpeg_data.len(),
         ..FramecrcComparison::default()
     };
 
-    if wedeo_data.len() != ffmpeg_data.len() {
+    if oxmpeg_data.len() != ffmpeg_data.len() {
         result.structural_errors.push(format!(
-            "Frame count differs: wedeo={}, ffmpeg={}",
-            wedeo_data.len(),
+            "Frame count differs: oxmpeg={}, ffmpeg={}",
+            oxmpeg_data.len(),
             ffmpeg_data.len()
         ));
     }
 
-    for (i, (w, f)) in wedeo_data.iter().zip(ffmpeg_data.iter()).enumerate() {
+    for (i, (w, f)) in oxmpeg_data.iter().zip(ffmpeg_data.iter()).enumerate() {
         let w_fields: Vec<&str> = w.split(',').map(str::trim).collect();
         let f_fields: Vec<&str> = f.split(',').map(str::trim).collect();
 
         if w_fields.len() < 6 || f_fields.len() < 6 {
             result.structural_errors.push(format!(
-                "Frame {i}: malformed framecrc line\n  wedeo:  {w}\n  ffmpeg: {f}"
+                "Frame {i}: malformed framecrc line\n  oxmpeg:  {w}\n  ffmpeg: {f}"
             ));
             continue;
         }
@@ -423,7 +423,7 @@ pub fn compare_framecrc_lines_full(wedeo: &[String], ffmpeg: &[String]) -> Frame
             result.differences.push(FramecrcFieldDiff {
                 frame: i,
                 field: field_for(index, if wv.is_empty() { fv } else { wv }),
-                wedeo: wv.to_string(),
+                oxmpeg: wv.to_string(),
                 ffmpeg: fv.to_string(),
             });
         }
@@ -432,13 +432,13 @@ pub fn compare_framecrc_lines_full(wedeo: &[String], ffmpeg: &[String]) -> Frame
     result
 }
 
-/// Compare framecrc lines between wedeo and FFmpeg, ignoring comment lines.
+/// Compare framecrc lines between oxmpeg and FFmpeg, ignoring comment lines.
 /// Returns Ok(()) if all data lines match on size and checksum fields.
 ///
 /// Timestamp differences are reported by [`compare_framecrc_lines_full`] but do
 /// not fail this legacy helper; see [`FramecrcPolicy::default()`].
-pub fn compare_framecrc_lines(wedeo: &[String], ffmpeg: &[String]) -> Result<(), String> {
-    compare_framecrc_lines_full(wedeo, ffmpeg).into_result(&FramecrcPolicy::default())
+pub fn compare_framecrc_lines(oxmpeg: &[String], ffmpeg: &[String]) -> Result<(), String> {
+    compare_framecrc_lines_full(oxmpeg, ffmpeg).into_result(&FramecrcPolicy::default())
 }
 
 #[cfg(test)]
@@ -467,18 +467,18 @@ mod tests {
 
     #[test]
     fn test_framecrc_field_comparison_exact_and_policy() {
-        let wedeo = vec!["#tb 0: 1/25".to_string(), line("0", "152064", "0x12345678")];
+        let oxmpeg = vec!["#tb 0: 1/25".to_string(), line("0", "152064", "0x12345678")];
         let ffmpeg = vec![
             "#tb 0: 1/25".to_string(),
             line("7", "152064", "0x12345678"), // only timestamps differ
         ];
-        let cmp = compare_framecrc_lines_full(&wedeo, &ffmpeg);
+        let cmp = compare_framecrc_lines_full(&oxmpeg, &ffmpeg);
         assert!(!cmp.is_exact());
         assert_eq!(cmp.differences.len(), 2); // dts, pts
         assert!(cmp.differences.iter().all(|d| d.field.is_timestamp()));
 
         // Default policy: timestamps are notes, so the legacy helper still passes.
-        assert!(compare_framecrc_lines(&wedeo, &ffmpeg).is_ok());
+        assert!(compare_framecrc_lines(&oxmpeg, &ffmpeg).is_ok());
         let verdict = cmp.evaluate(&FramecrcPolicy::default());
         assert!(verdict.is_pass());
         assert!(verdict.mismatches.is_empty());
@@ -498,34 +498,34 @@ mod tests {
 
     #[test]
     fn test_framecrc_field_comparison_size_and_checksum_are_always_exact() {
-        let wedeo = vec![line("0", "152064", "0x12345678")];
+        let oxmpeg = vec![line("0", "152064", "0x12345678")];
         let ffmpeg = vec![line("0", "152064", "0xdeadbeef")];
-        let cmp = compare_framecrc_lines_full(&wedeo, &ffmpeg);
+        let cmp = compare_framecrc_lines_full(&oxmpeg, &ffmpeg);
         assert_eq!(
             cmp.differences,
             vec![FramecrcFieldDiff {
                 frame: 0,
                 field: FramecrcField::Checksum,
-                wedeo: "0x12345678".to_string(),
+                oxmpeg: "0x12345678".to_string(),
                 ffmpeg: "0xdeadbeef".to_string(),
             }]
         );
-        assert!(compare_framecrc_lines(&wedeo, &ffmpeg).is_err());
+        assert!(compare_framecrc_lines(&oxmpeg, &ffmpeg).is_err());
 
-        let wedeo = vec![line("0", "152064", "0x12345678")];
+        let oxmpeg = vec![line("0", "152064", "0x12345678")];
         let ffmpeg = vec![line("0", "152068", "0x12345678")];
-        let cmp = compare_framecrc_lines_full(&wedeo, &ffmpeg);
+        let cmp = compare_framecrc_lines_full(&oxmpeg, &ffmpeg);
         assert_eq!(cmp.differences[0].field, FramecrcField::Size);
-        assert!(compare_framecrc_lines(&wedeo, &ffmpeg).is_err());
+        assert!(compare_framecrc_lines(&oxmpeg, &ffmpeg).is_err());
     }
 
     #[test]
     fn test_framecrc_flags_and_structural_errors() {
-        let wedeo = vec![format!("{}, F=0x0001", line("0", "10", "0x1"))];
+        let oxmpeg = vec![format!("{}, F=0x0001", line("0", "10", "0x1"))];
         let ffmpeg = vec![line("0", "10", "0x1")];
-        let cmp = compare_framecrc_lines_full(&wedeo, &ffmpeg);
+        let cmp = compare_framecrc_lines_full(&oxmpeg, &ffmpeg);
         assert_eq!(cmp.differences[0].field, FramecrcField::Flags);
-        assert!(compare_framecrc_lines(&wedeo, &ffmpeg).is_err());
+        assert!(compare_framecrc_lines(&oxmpeg, &ffmpeg).is_err());
 
         // Relaxing flags is explicit, not implicit.
         let relaxed = FramecrcPolicy {
@@ -535,7 +535,7 @@ mod tests {
         assert!(cmp.clone().into_result(&relaxed).is_ok());
 
         let err = compare_framecrc_lines(&[line("0", "10", "0x1")], &[]).unwrap_err();
-        assert_eq!(err, "Frame count differs: wedeo=1, ffmpeg=0");
+        assert_eq!(err, "Frame count differs: oxmpeg=1, ffmpeg=0");
 
         let err =
             compare_framecrc_lines(&["garbage".to_string()], &["junk".to_string()]).unwrap_err();

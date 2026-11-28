@@ -1,4 +1,4 @@
-//! framecrc output generator for wedeo.
+//! framecrc output generator for oxmpeg.
 //!
 //! Produces output in FFmpeg's framecrc format. Operates in two modes:
 //!
@@ -11,56 +11,56 @@ use std::env;
 use std::io::{self, Write};
 
 // Ensure codec/format registrations are linked.
-use wedeo_bsf_aac_adtstoasc as _;
-use wedeo_bsf_h264_mp4toannexb as _;
-use wedeo_bsf_hevc_mp4toannexb as _;
-use wedeo_codec_flac_native as _;
-use wedeo_codec_h264 as _;
-use wedeo_codec_hevc as _;
-use wedeo_codec_hevc_cabac as _;
-use wedeo_codec_hevc_dsp as _;
-use wedeo_codec_hevc_ps as _;
-use wedeo_codec_hevc_refs as _;
-use wedeo_codec_mpeg12 as _;
-use wedeo_codec_mpegvideo as _;
-use wedeo_codec_pcm as _;
-use wedeo_codec_vp8 as _;
-use wedeo_codec_vp9 as _;
-use wedeo_filter_copy as _;
-use wedeo_filter_crop as _;
-use wedeo_filter_format as _;
-use wedeo_filter_fps as _;
-use wedeo_filter_graph as _;
-use wedeo_filter_hflip as _;
-use wedeo_filter_pad as _;
-use wedeo_filter_scale as _;
-use wedeo_filter_transpose as _;
-use wedeo_filter_vflip as _;
-use wedeo_format_avi_demux as _;
-use wedeo_format_flv_demux as _;
-use wedeo_format_flv_mux as _;
-use wedeo_format_h264 as _;
-use wedeo_format_hevc as _;
-use wedeo_format_ivf as _;
-use wedeo_format_ivf_mux as _;
-use wedeo_format_matroska_mux as _;
-use wedeo_format_mp4 as _;
-use wedeo_format_mpegts_demux as _;
-use wedeo_format_mpegts_mux as _;
-use wedeo_format_ogg as _;
-use wedeo_format_wav as _;
-use wedeo_format_webm as _;
-use wedeo_rav1d as _;
-use wedeo_symphonia as _;
+use oxmpeg_bsf_aac_adtstoasc as _;
+use oxmpeg_bsf_h264_mp4toannexb as _;
+use oxmpeg_bsf_hevc_mp4toannexb as _;
+use oxmpeg_codec_flac_native as _;
+use oxmpeg_codec_h264 as _;
+use oxmpeg_codec_hevc as _;
+use oxmpeg_codec_hevc_cabac as _;
+use oxmpeg_codec_hevc_dsp as _;
+use oxmpeg_codec_hevc_ps as _;
+use oxmpeg_codec_hevc_refs as _;
+use oxmpeg_codec_mpeg12 as _;
+use oxmpeg_codec_mpegvideo as _;
+use oxmpeg_codec_pcm as _;
+use oxmpeg_codec_vp8 as _;
+use oxmpeg_codec_vp9 as _;
+use oxmpeg_filter_copy as _;
+use oxmpeg_filter_crop as _;
+use oxmpeg_filter_format as _;
+use oxmpeg_filter_fps as _;
+use oxmpeg_filter_graph as _;
+use oxmpeg_filter_hflip as _;
+use oxmpeg_filter_pad as _;
+use oxmpeg_filter_scale as _;
+use oxmpeg_filter_transpose as _;
+use oxmpeg_filter_vflip as _;
+use oxmpeg_format_avi_demux as _;
+use oxmpeg_format_flv_demux as _;
+use oxmpeg_format_flv_mux as _;
+use oxmpeg_format_h264 as _;
+use oxmpeg_format_hevc as _;
+use oxmpeg_format_ivf as _;
+use oxmpeg_format_ivf_mux as _;
+use oxmpeg_format_matroska_mux as _;
+use oxmpeg_format_mp4 as _;
+use oxmpeg_format_mpegts_demux as _;
+use oxmpeg_format_mpegts_mux as _;
+use oxmpeg_format_ogg as _;
+use oxmpeg_format_wav as _;
+use oxmpeg_format_webm as _;
+use oxmpeg_rav1d as _;
+use oxmpeg_symphonia as _;
 
-use wedeo_codec::decoder::{Decoder, DecoderBuilder};
-use wedeo_core::Frame;
-use wedeo_core::error::Error;
-use wedeo_core::frame::FramePlane;
-use wedeo_core::media_type::MediaType;
-use wedeo_core::packet::PacketFlags;
-use wedeo_core::pixel_format::PixelFormat;
-use wedeo_format::context::InputContext;
+use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
+use oxmpeg_core::Frame;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::FramePlane;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::PacketFlags;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_format::context::InputContext;
 
 fn init_tracing() {
     tracing_subscriber::fmt()
@@ -200,7 +200,7 @@ fn main() {
 
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: wedeo-framecrc <input-file>");
+        eprintln!("usage: oxmpeg-framecrc <input-file>");
         std::process::exit(1);
     }
 
@@ -250,12 +250,12 @@ fn main() {
             // SAR: use 0/1 if not set (matching FFmpeg)
             writeln!(out, "#sar {i}: 0/1").unwrap();
 
-            // Create a decoder for this stream. WEDEO_DECODER forces a named
+            // Create a decoder for this stream. OXMPEG_DECODER forces a named
             // implementation (useful when several decoders share a codec id).
-            let forced = std::env::var("WEDEO_DECODER").ok();
+            let forced = std::env::var("OXMPEG_DECODER").ok();
             match forced
                 .as_deref()
-                .and_then(wedeo_codec::registry::find_decoder_by_name)
+                .and_then(oxmpeg_codec::registry::find_decoder_by_name)
                 .map(|f| f.create(cp.clone()))
                 .unwrap_or_else(|| DecoderBuilder::new(cp.clone()).open())
             {
@@ -352,7 +352,7 @@ fn main() {
 fn maybe_scale(frame: Frame, display_size: &mut Option<(u32, u32)>) -> Frame {
     // Debug-only escape hatch for comparing raw decoder output against
     // FFmpeg's `-noautoscale` reference.
-    if std::env::var_os("WEDEO_NO_AUTOSCALE").is_some() {
+    if std::env::var_os("OXMPEG_NO_AUTOSCALE").is_some() {
         return frame;
     }
     let size = match frame.video() {
@@ -366,7 +366,7 @@ fn maybe_scale(frame: Frame, display_size: &mut Option<(u32, u32)>) -> Frame {
     if size == target {
         return frame;
     }
-    match wedeo_filter_scale::scale_frame(&frame, target.0, target.1) {
+    match oxmpeg_filter_scale::scale_frame(&frame, target.0, target.1) {
         Ok(scaled) => scaled,
         Err(e) => {
             eprintln!("Error scaling frame from {size:?} to {target:?}: {e}");

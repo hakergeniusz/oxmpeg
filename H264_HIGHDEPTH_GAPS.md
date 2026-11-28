@@ -21,7 +21,7 @@ high-depth case.
 
 ### Measured divergence
 
-Frame 0 first differing sample: luma (x=607, y=964), FFmpeg 468, Wedeo 0.
+Frame 0 first differing sample: luma (x=607, y=964), FFmpeg 468, Oxmpeg 0.
 2137 differing bytes, all luma, confined to one four-row band y=964..967,
 x=607..939 (MB row 60, columns 37..58). U and V are byte-identical, and rows
 outside the band are identical. FREH10-1 has 20 differing frames in the first
@@ -36,14 +36,14 @@ global dequant or output-scale error.
   `intra4x4`; no I_PCM MBs occur in frame 0.
 - Output packing/cropping: U/V match byte for byte and only one luma MB-row
   band differs.
-- Bitstream parsing: Wedeo trace and FFmpeg gdb agree at MB(37,60) on QP 33,
+- Bitstream parsing: Oxmpeg trace and FFmpeg gdb agree at MB(37,60) on QP 33,
   MB type I_4x4 and CBP 35; FFmpeg also reports NNZ 14 and intra prediction
   mode 4 for that block.
 
 ### What remains
 
 The distinction between high-depth `intra_pred::predict_4x4` and
-`dequant_4x4`/`idct4x4_add` on the `u16` plane is not yet measured. Wedeo's
+`dequant_4x4`/`idct4x4_add` on the `u16` plane is not yet measured. Oxmpeg's
 `INTRA_FINAL_ROWS` trace prints the `u8` plane, which the high-depth path does
 not write, so those all-zero values are not evidence.
 
@@ -51,7 +51,7 @@ Next measured steps: gdb FFmpeg frame 0 MB(37,60) block 7 with
 `sl->poc == 0` and a u16 row stride of 1920 (`sl->linesize` is in pixels),
 dumping the prediction before IDCT and the 16 dequantized coefficients before
 `ff_h264_idct_add_10_c`; add a temporary `trace!()` in
-`codecs/wedeo-codec-h264/src/hires.rs::decode_intra4x4_hires` for the same
+`codecs/oxmpeg-codec-h264/src/hires.rs::decode_intra4x4_hires` for the same
 block to print u16 prediction, coefficients and post-IDCT rows. Patch only the
 kernel that actually diverges, then verify all 20 frames and keep FRext at
 43/69 or better.
@@ -62,9 +62,9 @@ kernel that actually diverges, then verify all 20 frames and keep FRext at
 
 Measured at MB(37,60) block 7 of FREH10-1: u16 4x4 prediction and dequantized
 coefficients match FFmpeg exactly, so both were exonerated. The divergence is
-after the IDCT: FFmpeg produces 468/994/1011/540 in column 3 while Wedeo's
+after the IDCT: FFmpeg produces 468/994/1011/540 in column 3 while Oxmpeg's
 column was all zero. FFmpeg compiles `h264idct_template.c` with
-`dctcoef = int32_t` for BIT_DEPTH > 8; Wedeo reused the i16 butterfly and
+`dctcoef = int32_t` for BIT_DEPTH > 8; Oxmpeg reused the i16 butterfly and
 truncated a first-pass value of 44800, zeroing the whole column.
 
 `idct.rs` now uses i32 intermediates for u16 4x4 IDCT and DC-only add; the 8-bit
@@ -77,7 +77,7 @@ differences fell from 160 to 13 frames (a separate issue), and FRext rose from
 ## RESOLVED: high-depth coefficient storage overflow (FREH10-2)
 
 Measured on `WB_10bit_QP21_1920x1088.264`, frame 0 MB(24,60) block at spatial
-(4,4): FFmpeg's gdb reports dequantized DC 34496 at QP 33, while Wedeo's
+(4,4): FFmpeg's gdb reports dequantized DC 34496 at QP 33, while Oxmpeg's
 `Macroblock::luma_coeffs` (i16) held -31040, i.e. 34496 - 65536. The other 15
 coefficients matched FFmpeg's int32 values. FFmpeg's `sl->mb` stores `dctcoef`
 as int32 when BIT_DEPTH > 8 (h264dec.h), so the i16 storage is the cause.
@@ -89,7 +89,7 @@ produces the int32 coefficients and both intra4x4 and inter u16 paths feed them
 to `idct4x4_add_wide`.
 
 Verified FREH10-2 is 358/358 frames bit-exact, FREH10-1 stays 360/360, JVT-FR-EXT
-stays 43/69 with no new timeouts, and `cargo clippy -p wedeo-codec-h264
+stays 43/69 with no new timeouts, and `cargo clippy -p oxmpeg-codec-h264
 --all-targets -- -D warnings` plus `cargo fmt --check` pass.
 
 ---
@@ -119,15 +119,15 @@ FRext suite 44/69 with zero errors and zero timeouts. The i32 precision fixes
 ## Hi422FREXT16-19 measured P_SKIP divergence (2026-11-28, no patch)
 
 All four remaining 4:2:2 FRext failures are interlaced: `Hi422FREXT16/18` are
-PAFF and `Hi422FREXT17/19` are MBAFF. Paired gdb on ffmpeg_g and Wedeo
+PAFF and `Hi422FREXT17/19` are MBAFF. Paired gdb on ffmpeg_g and Oxmpeg
 `trace!()` found the first substantive divergence in `Hi422FREXT16_SONY_A` at
-bottom-field MB5: P_SKIP MV `[6,0]` in Wedeo versus `[0,0]` in FFmpeg. A
+bottom-field MB5: P_SKIP MV `[6,0]` in Oxmpeg versus `[0,0]` in FFmpeg. A
 neighbor/MV candidate based on this clue was tried at HEAD `75b67bd` and
 reverted: the fresh release binary produced the same four-suite TOTAL
 `200/283` as baseline, with no new ERROR/FAIL and no per-suite change
 (50/52, 27/27, 79/135, 44/69). The MV provenance is still the leading clue.
 
-Debug-only note: both baseline and candidate `wedeo-framecrc` debug binaries
+Debug-only note: both baseline and candidate `oxmpeg-framecrc` debug binaries
 abort at `core/src/ptr/mod.rs:554` in `mc::mc_luma` on this vector. The abort is
 pre-existing and unrelated to the candidate; debug builds are not usable as a
 parity gate for these vectors.
@@ -137,7 +137,7 @@ parity gate for these vectors.
 At the new baseline `6c97e57` (201/283), paired release tracing and gdb resolved
 the `[6,0]` chain. Coded P_16x16 MB(4,1) has `mvp=[0,0]`, `mvd=[6,0]`, producing
 `mv=[6,0] ref=0`. P_SKIP MB(5,1) has A=`[6,0] ref=0`, B=`[0,0] ref=-1`,
-C=`[0,0] ref=-1`, so Wedeo's `predict_mv_skip_full()` picks A and propagates it
+C=`[0,0] ref=-1`, so Oxmpeg's `predict_mv_skip_full()` picks A and propagates it
 along the skip chain. FFmpeg at `h264_mvpred.h:429` has the same A, but computes
 `top_mb_xy = mb_xy - (mb_stride << MB_FIELD) = -116`, out of range, so
 `top_type=0` and it jumps to `zeromv`, yielding `[0,0]`. The divergence is field
@@ -149,7 +149,7 @@ simulating FFmpeg's `zeromv` changed MB(5,1) to `[0,0]` and the vector MD5 from
 TOTAL stayed at 201/283 with no new ERROR/FAIL, so it was reverted.
 
 The deeper blocker is frame-row mapping: with deblock disabled, no-deblock YUV
-matches through frame row 31, then Wedeo writes row 32 as `[505,505,505,...]`
+matches through frame row 31, then Oxmpeg writes row 32 as `[505,505,505,...]`
 versus FFmpeg `[82,92,111,...]`, row 40 as `[493,481,457,...]` versus
 `[82,92,111,...]`, and row 66 as all zero. `luma_block_offset()` applies the
 MBAFF `mb_y & !1` pair stride to every field-coded MB, which is wrong for PAFF

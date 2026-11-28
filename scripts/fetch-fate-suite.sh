@@ -1,7 +1,7 @@
 #!/bin/bash
 # Download FFmpeg FATE test samples.
 # Usage: ./scripts/fetch-fate-suite.sh [--dest DIR] [--force] [destination]
-# Environment: WEDEO_REF_DIR stages into "$WEDEO_REF_DIR/fate-suite".
+# Environment: OXMPEG_REF_DIR stages into "$OXMPEG_REF_DIR/fate-suite".
 set -euo pipefail
 
 DEST=""
@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
             ;;
         -h|--help)
             echo "Usage: $0 [--dest DIR] [--force] [destination]"
-            echo "  --dest DIR  stage into DIR (default: \$WEDEO_REF_DIR/fate-suite or fate-suite/)"
+            echo "  --dest DIR  stage into DIR (default: \$OXMPEG_REF_DIR/fate-suite or fate-suite/)"
             echo "  --force     re-sync even if a completed marker is present"
             exit 0
             ;;
@@ -34,14 +34,14 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$DEST" ]; then
-    if [ -n "${WEDEO_REF_DIR:-}" ]; then
-        DEST="$WEDEO_REF_DIR/fate-suite"
+    if [ -n "${OXMPEG_REF_DIR:-}" ]; then
+        DEST="$OXMPEG_REF_DIR/fate-suite"
     else
         DEST="fate-suite"
     fi
 fi
 
-MARKER="$DEST/.wedeo-fate-suite-complete"
+MARKER="$DEST/.oxmpeg-fate-suite-complete"
 if [ -f "$MARKER" ] && [ "$FORCE" -eq 0 ]; then
     echo "FATE suite already staged at $DEST/ (marker present); skipping. Use --force to re-sync."
     exit 0

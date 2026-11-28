@@ -1,6 +1,6 @@
-//! Conformance tests for `wedeo-codec-hevc-refs`.
+//! Conformance tests for `oxmpeg-codec-hevc-refs`.
 //!
-//! Parses real HEVC streams from the FATE suite with `wedeo-codec-hevc-ps`,
+//! Parses real HEVC streams from the FATE suite with `oxmpeg-codec-hevc-ps`,
 //! then drives the DPB / RPS / reference-list pipeline with the *parsed*
 //! `ShortTermRps`, `LongTermRps` and `SliceHeader` values. This checks that
 //! the library accepts the same reference structures FFmpeg produces for
@@ -10,10 +10,10 @@
 
 use std::path::PathBuf;
 
-use wedeo_codec_hevc_ps::{
+use oxmpeg_codec_hevc_ps::{
     NalUnitType, ParamSets, SliceHeader, SliceType, annex_b_split, ebsp_to_rbsp, parse_nal_header,
 };
-use wedeo_codec_hevc_refs::{
+use oxmpeg_codec_hevc_refs::{
     Dpb, FrameRpsParams, MvFieldTable, NewRefParams, RefGeometry, RefPicList, SliceRplParams,
     slice_rpl,
 };
@@ -42,8 +42,8 @@ fn new_ref(poc: i32, irap: bool) -> NewRefParams {
 fn drive_slice(
     sh: &SliceHeader,
     nal: NalUnitType,
-    sps: &wedeo_codec_hevc_ps::Sps,
-    pps: &wedeo_codec_hevc_ps::Pps,
+    sps: &oxmpeg_codec_hevc_ps::Sps,
+    pps: &oxmpeg_codec_hevc_ps::Pps,
 ) -> bool {
     if sh.short_term_rps.is_none() || sh.inter_layer_pred || sh.slice_type == SliceType::I {
         return false;
@@ -152,7 +152,7 @@ fn fate_hevc_refs_pipeline() {
             let Ok(ctx) = sets.slice_context(0, header, poc_tid0, false, !parsed.is_empty()) else {
                 continue;
             };
-            if let Ok(sh) = wedeo_codec_hevc_ps::parse_slice_header(&rbsp, &ctx) {
+            if let Ok(sh) = oxmpeg_codec_hevc_ps::parse_slice_header(&rbsp, &ctx) {
                 poc_tid0 = sh.poc;
                 parsed.push((header.nal_unit_type, sh));
             }
@@ -183,7 +183,7 @@ fn fate_hevc_refs_pipeline() {
         }
     }
 
-    wedeo_fate::skip_if_no_samples!(streams, "HEVC refs");
+    oxmpeg_fate::skip_if_no_samples!(streams, "HEVC refs");
     assert!(geometry > 0, "no parameter sets parsed");
     assert!(slices > 0, "no non-IRAP slice headers with an RPS parsed");
     assert!(rpl_ok > 0, "no reference list was built from a real RPS");
