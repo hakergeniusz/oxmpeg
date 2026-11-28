@@ -809,6 +809,7 @@ impl CtuDecoder<'_, '_> {
             Ok(more)
         } else {
             self.hls_coding_unit(x0, y0, log2_cb_size, flags)?;
+            self.update_qp_pred(x0, y0, log2_cb_size);
             let end = ((x0 + cb_size) % (1 << self.sps.log2_ctb_size) == 0
                 || x0 + cb_size >= self.sps.width as i32)
                 && ((y0 + cb_size) % (1 << self.sps.log2_ctb_size) == 0
@@ -922,8 +923,14 @@ impl CtuDecoder<'_, '_> {
             if !self.sh.disable_deblocking_filter_flag {
                 boundary_strengths(self.pic, self.sps, x0, y0, log2_cb_size, true);
             }
+            // FFmpeg's hls_coding_unit() ends with `ff_hevc_set_qPy()` for a
+            // skip CU too (hevcdec.c:2612-2613); the early return skipped it.
+            if self.pps.cu_qp_delta_enabled_flag && !self.is_cu_qp_delta_coded {
+                self.set_qp(x0, y0, log2_cb_size);
+            }
             self.set_qp_tab(x0, y0, log2_cb_size);
             self.set_ct_depth(x0, y0, log2_cb_size, ct_depth);
+            self.update_qp_pred(x0, y0, log2_cb_size);
             return Ok(());
         }
 
@@ -1127,6 +1134,7 @@ impl CtuDecoder<'_, '_> {
         }
         self.set_qp_tab(x0, y0, log2_cb_size);
         self.set_ct_depth(x0, y0, log2_cb_size, ct_depth);
+        self.update_qp_pred(x0, y0, log2_cb_size);
         Ok(())
     }
 
@@ -1206,8 +1214,20 @@ impl CtuDecoder<'_, '_> {
         } else {
             pred
         };
-        self.q_py_pred = self.qp_y;
         let _ = log2_cb_size;
+    }
+
+    /// `qPy_pred` is not updated by `set_qPy()` itself. FFmpeg only latches
+    /// `lc->sub.qPy_pred = lc->sub.qp_y` when a CU ends on a CU-QP-delta
+    /// block boundary (`hevcdec.c:2618-2620` and `2695-2696`). Doing it in
+    /// `set_qp()` instead leaks a QP from a non-boundary CU into the next QG.
+    fn update_qp_pred(&mut self, x0: i32, y0: i32, log2_cb_size: u32) {
+        let qp_block_mask =
+            (1i32 << (self.sps.log2_ctb_size as i32 - self.pps.diff_cu_qp_delta_depth as i32)) - 1;
+        let end = 1i32 << log2_cb_size;
+        if ((x0 + end) & qp_block_mask) == 0 && ((y0 + end) & qp_block_mask) == 0 {
+            self.q_py_pred = self.qp_y;
+        }
     }
 
     /// `hls_transform_tree()` from hevcdec.c.
