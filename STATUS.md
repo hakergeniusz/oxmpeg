@@ -1,6 +1,6 @@
 # Wedeo measured status
 
-Verified at HEAD `03bb296` (2026-11-28) with a freshly built binary.
+Verified at HEAD `63c7725` (2026-11-28) with a freshly built binary.
 Counts are bit-exact framecrc matches against FFmpeg, except the JVT rows,
 which are MD5 matches against the ITU reference YUV, and rows stating an SNR.
 Research appendices keep their original dates and commits; the numbers below
@@ -8,10 +8,10 @@ are the current ones.
 
 | Area | Measured result | Details / gaps |
 |---|---|---|
-| H.264, four suites combined | **200/283** | [H264.md](H264.md) |
+| H.264, four suites combined | **201/283** | [H264.md](H264.md) |
 | FATE CAVLC | 50/52 | Two FMO vectors yield no frames in either decoder; [H264_FMO_NOTES.md](H264_FMO_NOTES.md) |
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
-| JVT-AVC_V1 | 79/135 | [H264.md](H264.md) |
+| JVT-AVC_V1 | 80/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 44/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
 | HEVC, native port | 32/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
 | VP9 | 222/226 | Four CRC differences (one resize, one 8-bit 4:2:2, two high-depth 4:2:2); no zero-frame or error vectors; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
@@ -28,18 +28,20 @@ are the current ones.
   Q and S.
 - FMO is deliberately rejected: FFmpeg w62 rejects it too and emits zero
   frames. The FM1_BT_B rejection-path hang was fixed at `d86b9d2`.
-- The MBAFF 4:2:0 chroma AC NNZ bottom-left neighbor fix (`03bb296`) made
-  `CAMACI3_Sony_C` frame 0 byte-exact and lifted JVT-AVC_V1 from 78/135 to
-  79/135 and the four-suite total from 199/283 to 200/283. Full suite, fmt,
-  clippy and workspace tests were re-verified on main with a fresh binary; the
-  four known ERROR vectors and the remaining FAILs are unchanged.
-- Older docs recording 3/227, 8/227, 211/226, 42/69, 197/283, 199/283 or
-  "PAFF not implemented" describe earlier measurements or states; use the
-  linked gap docs for the measured progression.
+- Two measured H.264 neighbor fixes are now integrated: the MBAFF 4:2:0
+  chroma AC NNZ bottom-left fix (`03bb296`) made `CAMACI3_Sony_C` frame 0
+  byte-exact and lifted 199/283 -> 200/283; the MBAFF CAVLC field-neighbor
+  fix (`63c7725`) removed all 100864 zero luma samples in `FREXT02_JVC_C`
+  frame 0 and lifted 200/283 -> 201/283, JVT-AVC_V1 79/135 -> 80/135. Both
+  were re-verified on main with fresh release binaries, fmt, clippy and
+  workspace tests; the four known ERROR vectors are unchanged.
+- Older docs recording 3/227, 8/227, 211/226, 42/69, 197/283, 199/283,
+  200/283 or "PAFF not implemented" describe earlier measurements or states;
+  use the linked gap docs for the measured progression.
 
 ## JVT-AVC_V1 failure classification (2026-11-27)
 
-Of the 54 JVT-AVC_V1 FAIL entries, only `FM1_BT_B`, `FM1_FT_E` (FMO, which
+Of the 53 JVT-AVC_V1 FAIL entries, only `FM1_BT_B`, `FM1_FT_E` (FMO, which
 FFmpeg w62 also rejects) and `SP1_BT_A` are nominally progressive. `SP1_BT_A`
 was measured: Wedeo and the debug FFmpeg produce byte-identical raw YUV for all
 400 frames (MD5 `8f1fe866b567fe41a8327c68805c1352` on both). The suite's
@@ -120,21 +122,25 @@ signatures/names/published gdb values, not Wedeo internal stage dumps.
 Important: `-skip_loop_filter all` cannot separate deblock from SAO. Report:
 `/tmp/ai-agent/HEVC_CLASSIFICATION.md` (ephemeral).
 
-## FREXT02_JVC_C first-column clue resolved (2026-11-28, no patch)
+## FREXT02_JVC_C first-column fixed (2026-11-28, commit 63c7725)
 
 The huge zero-filled areas in Wedeo's frame 0 (100864/101376 zero luma samples)
-are NOT a slice start address, missing slice, context reset or row-progress
+were NOT a slice start address, missing slice, context reset or row-progress
 gate. FFmpeg gdb shows a single slice with `first_mb=0` and normal MBAFF MB
-order. Wedeo trace hit `CAVLC error site 532`: `zeros_left < 0` aborts at the
-second MB pair, leaving the rest of the frame at zero.
+order; Wedeo aborted on `zeros_left < 0` at the second MB pair.
 
-FFmpeg's nC sequence at MB(1,0) diverges from Wedeo's starting at the third
-residual block, matching a missing `left_block_options[3]` field/frame left
-neighbor remapping. A candidate remap was tried but failed the gates: zero
-samples only fell 100864 -> 100359/100608, FRext dropped 44/69 -> 42/69 with
-two new errors, and the failure moved to `chroma_pred_mode`. A correct fix needs
-top-neighbor and other paths together, beyond a single-cause patch.
-Evidence: `/tmp/ai-agent/firstcol_evidence.md` (ephemeral).
+Paired gdb and Wedeo traces isolated four structural differences: option 3's
+LTOP had to use the previous pair's top-MB right edge; options 1 and 2 had
+transposed NNZ row maps (`[2,2,3,3]` and `[0,0,1,1]`); option 1's LTOP/LBOT had
+to come from the previous pair's top MB; and the field-mode top-neighbor
+snapshot had to be stored per MB column instead of as one shared value
+overwritten by each pair. An earlier partial remap failed the gates (100864 ->
+100359/100608, FRext 44/69 -> 42/69 with new errors, divergence moved to
+`chroma_pred_mode`). The combined fix (`63c7725`) takes frame 0 from 100864 to
+0 zero luma samples and lifts the four-suite total 200/283 -> 201/283 and
+JVT-AVC_V1 79/135 -> 80/135 with no new ERROR/FAIL. Residual frame-0 luma
+differences (56216 samples in columns 16..351) remain in the interlaced
+workstream.
 
 ## SP1_BT_A closed (2026-11-28, no Wedeo action)
 

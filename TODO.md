@@ -17,9 +17,9 @@
 - [x] **Pixel format conversion** — wedeo-scale now wraps dcv-color-primitives for I420/NV12↔RGB24/BGR24/RGBA/BGRA conversions. Converter struct with metadata preservation. 11 unit tests.
 
 ### Video codecs (native Rust, no existing crate covers these)
-- [x] **H.264 decoder** - 77/77 decodable progressive BITEXACT (50 CAVLC + 27 CABAC; two FMO CAVLC vectors produce no frames in either decoder), 44/69 JVT FRext; four-suite total 200/283. See `H264.md` for detailed status.
+- [x] **H.264 decoder** - 77/77 decodable progressive BITEXACT (50 CAVLC + 27 CABAC; two FMO CAVLC vectors produce no frames in either decoder), 44/69 JVT FRext; four-suite total 201/283. See `H264.md` for detailed status.
   - [ ] FMO (Flexible Macroblock Ordering) - do not implement: FFmpeg w62 rejects it with Patchwelcome and emits zero frames, while Wedeo already rejects it with the same effect. Measured evidence in `H264_FMO_NOTES.md`. The FM1_BT_B failure-path hang was diagnosed and fixed at `d86b9d2`; it was not an unbounded `wait_for_row()` Condvar or panic-unsafe thread-pool join.
-  - [ ] Interlaced (MBAFF/PAFF) - field-aware DPB metadata (`ref_mask`, `field_poc`) and field-aware ref-list construction are in place (parity-carrying `RefListEntry` / `RefPic`). PAFF top/bottom field pairing and field-view MC are now enabled as a bounded step (commit `e61b4af`); the top-field first-row double-deblock was fixed at `056ffec`, and high-depth bottom fields now run `post_decode_mb_hires` with field semantics (`9636f08`). `mark_complete()` remains a temporary guard that a per-field row-progress model should replace. The 4:2:0 chroma AC NNZ bottom-left neighbor fix at `03bb296` made `CAMACI3_Sony_C` frame 0 byte-exact and lifted JVT-AVC_V1 to 79/135 (four-suite 200/283), but later frames still diverge independently. Full interlaced parity remains open; MBAFF pixel reconstruction is partial. See `PAFF_RESEARCH.md` Appendices Q and S. The older CABAC-bin divergence in Appendix L was fixed at `e2ccefa` and is historical.
+  - [ ] Interlaced (MBAFF/PAFF) - field-aware DPB metadata (`ref_mask`, `field_poc`) and field-aware ref-list construction are in place (parity-carrying `RefListEntry` / `RefPic`). PAFF top/bottom field pairing and field-view MC are now enabled as a bounded step (commit `e61b4af`); the top-field first-row double-deblock was fixed at `056ffec`, and high-depth bottom fields now run `post_decode_mb_hires` with field semantics (`9636f08`). `mark_complete()` remains a temporary guard that a per-field row-progress model should replace. The 4:2:0 chroma AC NNZ bottom-left neighbor fix at `03bb296` made `CAMACI3_Sony_C` frame 0 byte-exact and lifted JVT-AVC_V1 to 79/135 (four-suite 200/283), but later frames still diverge independently. The MBAFF CAVLC field-neighbor fix at `63c7725` cleared all zero luma samples in `FREXT02_JVC_C` frame 0, lifting JVT-AVC_V1 to 80/135 and the four-suite total to 201/283; residual luma differences in columns 16..351 remain. Full interlaced parity remains open; MBAFF pixel reconstruction is partial. See `PAFF_RESEARCH.md` Appendices Q, AB and S. The older CABAC-bin divergence in Appendix L was fixed at `e2ccefa` and is historical.
   - [ ] 10-bit / 4:2:2 - progressive 4:2:2 8/10-bit and Hi422FR1-4,6-9,10-15 are BITEXACT; 10-bit 4:2:0 FREH10-1 is 360/360 frames bit-exact after widening the u16 4x4 IDCT to i32 intermediates (commit 4a0c0ea). FREH10-2 is now 358/358 frames bit-exact after the i32 coefficient precision fix (commit b46b0fc); see `H264_HIGHDEPTH_GAPS.md`. Interlaced vectors still have field-handling diffs.
 - [x] **AV1 decoder via rav1d** — `adapters/wedeo-rav1d/` wraps rav1d behind wedeo `Decoder` trait.
 - [x] **Video player with audio** — `bins/wedeo-play/` has full A/V playback: wgpu+winit GPU rendering, cpal audio output, ffplay-style A/V sync (pts_drift audio clock), resampling via wedeo-resample, 5.1→stereo downmix, volume control, pause. Supports H.264/AV1 video + symphonia audio codecs.
@@ -98,3 +98,11 @@ Remaining optimizations:
   from 0.886x to 1.101x, i.e. within noise. The scalar loops are already
   auto-vectorized by LLVM. Do not retry this without a new profile showing a
   real bottleneck. Evidence: /tmp/ai-agent/ (ephemeral).
+
+## Future
+
+- [ ] **Rename the project to `oxmpeg`** - deferred until the current H.264,
+  HEVC and VP9 parity work settles. The repository has left the upstream fork
+  network and is now an independent rewrite, so a distinct name is appropriate.
+  When doing the rename, coordinate crate names, binaries, docs, CI workflow,
+  the `fork` remote and any published artifacts. No renames have been made yet.

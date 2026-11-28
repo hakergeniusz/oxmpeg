@@ -113,3 +113,21 @@ The three 8-bit TANDBERG 4:2:2 vectors (FREXT1/2/3_TANDBERG_A) also matched.
 Hi422FREXT16-19 remain DIFF as expected (interlaced, known open issue).
 FRext suite 44/69 with zero errors and zero timeouts. The i32 precision fixes
 (4a0c0ea, b46b0fc) caused no regression in 4:2:2.
+
+---
+
+## Hi422FREXT16-19 measured P_SKIP divergence (2026-11-28, no patch)
+
+All four remaining 4:2:2 FRext failures are interlaced: `Hi422FREXT16/18` are
+PAFF and `Hi422FREXT17/19` are MBAFF. Paired gdb on ffmpeg_g and Wedeo
+`trace!()` found the first substantive divergence in `Hi422FREXT16_SONY_A` at
+bottom-field MB5: P_SKIP MV `[6,0]` in Wedeo versus `[0,0]` in FFmpeg. A
+neighbor/MV candidate based on this clue was tried at HEAD `75b67bd` and
+reverted: the fresh release binary produced the same four-suite TOTAL
+`200/283` as baseline, with no new ERROR/FAIL and no per-suite change
+(50/52, 27/27, 79/135, 44/69). The MV provenance is still the leading clue.
+
+Debug-only note: both baseline and candidate `wedeo-framecrc` debug binaries
+abort at `core/src/ptr/mod.rs:554` in `mc::mc_luma` on this vector. The abort is
+pre-existing and unrelated to the candidate; debug builds are not usable as a
+parity gate for these vectors.

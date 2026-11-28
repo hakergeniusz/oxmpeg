@@ -8,7 +8,7 @@ Wedeo now pairs top/bottom fields and uses field-view MC as a bounded step
 (commit `e61b4af`, Appendix Q), with documented trade-offs. Full interlaced
 pixel parity is still open. Appendices before Q record the earlier state and
 the then-current FRext baseline of 42/69; current FRext parity is 44/69 and the
-four-suite total is 200/283. See `STATUS.md` for the compact snapshot.
+four-suite total is 201/283. See `STATUS.md` for the compact snapshot.
 
 ## CRITICAL CORRECTION TO THE INITIAL ASSUMPTION
 
@@ -1981,3 +1981,34 @@ measured error location. An instrumented build to pair MC source rows was
 blocked by the shared build lock; no patch was committed.
 Next: pair FFmpeg hl_decode_mb and Wedeo decode_intra8x8 neighbour availability
 for that top-field MB. Evidence: /tmp/ai-agent/w10_frext_no_fix_evidence.md.
+
+## Appendix AB: CABAC state 68 divergence on HCAFF1 (2026-11-28, no patch)
+
+Measured at HEAD `75b67bd` with the baseline release binary plus paired gdb on
+`ffmpeg_g` (`-threads 1 -skip_loop_filter all`) and Wedeo `trace!()`.
+
+- `HCAFF1_HHI` is pure PAFF, top-field first (`poc=0`, `picture_structure=1`,
+  `mb_aff_frame=0` at h264_slice.c:1818), not MBAFF.
+- First differences: HCAFF1 frame 0 Y(50,23) Wedeo 66 / FFmpeg 67 with deblock,
+  Y(0,27) Wedeo 87 / FFmpeg 88 without it. HCAMFF1 frame 0 Y(36,30) Wedeo 83 /
+  FFmpeg 82; with deblock disabled frame 0 is exact and frame 1 starts at
+  Y(0,0) Wedeo 52 / FFmpeg 81.
+- At MB(0,2) (top-field MB row 1, frame row 32), FFmpeg intra 8x8 sums are
+  `[5120, 4003, 4319, 5327]` with modes `[2, 8, 3, 8]` and predictions
+  `[2, 1, 2, 3]`; Wedeo has modes `[8, 8, 8, 7]`, predictions `[2, 1, 2, 8]`
+  and sums `[0, 95, 0, 0]`. First measurable split is `scan_idx=0`, where both
+  predictions are 2 but FFmpeg emits mode 2 and Wedeo mode 8.
+- One bin earlier, entering `decode_cabac_mb_intra4x4_pred_mode`, FFmpeg has
+  `cabac_state[68]=14, low=27759200, range=307`; Wedeo has
+  `state68=46, low=11494016, range=471`. So the divergence is earlier in the
+  CABAC stream, not in the intra prediction formula itself.
+
+Two candidates were tried and reverted: a pure-PAFF field top-neighbour stride
+change (`top_stride = 2 * mb_stride` when `!is_mbaff && curr_field`) and a
+`predict_8x8l` `fl = 128` fallback. Both changed neighbour availability or a
+few bytes but left the first divergence and the full-suite `TOTAL: 200/283`
+unchanged, with no new ERROR/FAIL.
+
+Next: walk CABAC state 68 bin by bin on MB(0,1) and earlier top-field intra MBs
+to find the MB where the state first splits. HCAMFF1 frame 1 is a separate lead
+(field-pair reference list alignment).
