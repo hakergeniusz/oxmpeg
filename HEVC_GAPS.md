@@ -344,3 +344,24 @@ full sweep 32/227 -> **34/227**, with `DBLK_A_MAIN10_VIXS_2.bit` and
 errors. `DSLICE_B_HHI_5.bit` timed out once in the loaded sweep but decoded
 normally on both decoders when run directly (46 vs 50 CRC lines), so it is an
 environmental flake.
+
+## QP prediction latched at CU-QP-delta block boundaries (commit d2dcd9b, 2026-11-28)
+
+The five frame-packing vectors share a current first output difference at frame
+4, `Y(6,30) Wedeo 31 / FFmpeg 32` (plus small Cb/Cr deltas). Paired gdb and
+`trace!()` found the true divergence earlier in decode order at POC7 residual
+quantization: FFmpeg `qp=32, scale=1632, coeffs=[-816,-408,...]` versus Wedeo
+`qp=33, scale=1824, coeffs=[-912,-456,...]`. The split was `qPy_pred=29,
+pred=30, delta=2, qp_y=32` on FFmpeg's side versus `qp_pred=30, pred=31,
+delta=2, qp_y=33` on Wedeo's.
+
+Two FFmpeg behaviors were missing: `qPy_pred` is latched only when a CU ends on
+a QP block boundary, and `set_qPy()` also runs for skip CUs. Wedeo updated
+`qPy_pred` inside `set_qp()` unconditionally and returned early for skip CUs,
+leaving `qp_y_tab` row 4 at 29 instead of 30 and shifting deblock QP by 1.
+
+Verified with a fresh release binary: all five frame-packing vectors plus
+`multiview.mov` are 12/12 CRC exact, and the full sweep rose 34/227 ->
+**40/227** with all prior matches kept. An occasional `DSLICE_B_HHI_5.bit`
+timeout under load was again confirmed environmental by a direct 120 s
+single-vector run on both decoders.

@@ -1,5 +1,7 @@
 # wedeo
 
+<img src="logo.webp" alt="oxmpeg crab mascot" width="420">
+
 wedeo is a pure-Rust rewrite of FFmpeg. It decodes and muxes real media, verifies its output bit-for-bit against FFmpeg's FATE suite, and runs in a video player built with wgpu. This fork is a development experiment in AI-assisted code translation and parallel agent orchestration.
 
 This codebase is derived from two upstream projects:
@@ -14,12 +16,32 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 ## Highlights
 
 - **Bit-exact verification:** 201/283 vectors are bit-exact across four H.264 suites, using FFmpeg framecrc for FATE and ITU reference MD5 for JVT (50/52 FATE CAVLC, 27/27 FATE CABAC, 80/135 JVT-AVC_V1, 44/69 JVT-FR-EXT). Two CAVLC FMO vectors produce no frames in either decoder; see `H264.md` for details.
-- **Native video decoders:** H.264 (77/77 decodable progressive FATE vectors bitexact), VP9 (226/226 vectors bit-exact), VP8, MPEG-1/2, FLAC, and HEVC (34/227 vectors bit-exact against FFmpeg; native port still in progress).
+- **Native video decoders:** H.264 (77/77 decodable progressive FATE vectors bitexact), VP9 (226/226 vectors bit-exact), VP8, MPEG-1/2, FLAC, and HEVC (40/227 vectors bit-exact against FFmpeg; native port still in progress).
 - **Containers:** demuxers for WAV, IVF, MP4/MOV, Matroska/WebM, MPEG-TS, Ogg, FLV, AVI, and raw H.264/HEVC. Muxers for WAV, IVF, MP4/MOV, Matroska/WebM, MPEG-TS, and FLV.
 - **Bitstream filters:** H.264 and HEVC MP4-to-Annex B, and AAC ADTS-to-ASC, with registry-driven initialization.
 - **Filters:** a DAG-based filter graph with FFmpeg 8 style format negotiation, options, and EOF flush, plus crop, copy, format, fps, flip, pad, and transpose filters.
 - **Adapters:** AV1 decoding through pure-Rust `rav1d`; audio through `symphonia`; AV1 encoding through `rav1e`.
 - **Player:** `wedeo-play` renders video with wgpu and uses ffplay-style A/V sync.
+
+## Performance
+
+"Blazingly fast" is aspirational here. On the historical Phase 7 benchmark
+(Big Buck Bunny 1080p, 10 s, 10 runs, measured 2026-04-05), Wedeo is about
+**12x slower single-threaded** and **16x slower with threading** than FFmpeg:
+
+| Config | Wall | User | System |
+|---|---|---|---|
+| wedeo single-threaded | 18.1s +/-1.2s | 16.7s | 0.59s |
+| wedeo Phase 7 (auto) | 12.8s +/-1.4s | 20.0s | 0.56s |
+| FFmpeg -threads 1 | 1.50s +/-0.09s | 1.74s | 0.04s |
+| FFmpeg -threads 0 | 0.80s +/-0.11s | 3.75s | 0.20s |
+
+Threading speedup: wedeo **1.42x**, FFmpeg **1.87x**. For playback, that is
+still enough for 24fps 1080p with zero drops and A/V sync within +/-40 ms.
+Profiling puts motion compensation at ~26.6% and deblocking at ~18.2% of active
+CPU; the SSE2 lowpass and deblock-hoist experiments produced no reproducible
+wall-clock win. These numbers are a historical snapshot, not a current
+benchmark. See [PERF_PROFILE.md](PERF_PROFILE.md).
 
 ## Quick start
 
