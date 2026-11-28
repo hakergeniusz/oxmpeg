@@ -25,7 +25,7 @@ pixels.
 
 ## Overall parity
 
-Current at HEAD `58d2c0c`: 32/227 bit-exact vectors. The progression below is
+Current at HEAD `754f2dc`: 34/227 bit-exact vectors. The progression below is
 recorded at the commits named in each step.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
@@ -323,3 +323,24 @@ Conclusion: collocated picture selection, tab_mvf sampling, long-term/POC
 checks and scaling are all correct after the MV-table fix. Residual pixel
 differences are downstream of MV derivation (MC/deblock/SAO). No patch, gates
 not run, tree clean. Evidence: /tmp/ai-agent/w10hetmp_evidence.md (ephemeral).
+
+## L1-only prediction units fixed (commit 754f2dc, 2026-11-28)
+
+A fresh 227-vector classification at `c56f0e0` confirmed the old repeated
+signature `f1 Y(102,0) Wedeo 132 / FFmpeg 133` (7 vectors) is gone after the MV
+table fix; the largest remaining exact signature is 5 frame-packing vectors
+sharing `f1 Y(3,29) 33/34`. Representative `MERGE_A_TI_3.bit` frame 1 first
+differs at Y(204,14) Wedeo 73 / FFmpeg 71. Paired gdb/traces showed the deblock
+inputs were identical (`bs=1/1, qp=36, beta=34, tc=[4,4]`) and that the true
+error was pre-deblock: PU(200,16) is L1-only with `pred=2(L1), ref1=1,
+mv1=(55,17)`, but Wedeo left samples at (204,16..19) at the picture's initial
+value 128 while FFmpeg had 69/72/74/71. `mc_block()` required an L0 reference
+before doing any MC, so L1-only PUs were skipped entirely.
+
+`mc_block()` now returns early only when L0 is actually needed, and binds `r0`
+from `ref1` for L1-only PUs. Verified on main with a fresh release binary:
+full sweep 32/227 -> **34/227**, with `DBLK_A_MAIN10_VIXS_2.bit` and
+`DBLK_A_MAIN10_VIXS_3.bit` newly matching, no regressions and no new decoder
+errors. `DSLICE_B_HHI_5.bit` timed out once in the loaded sweep but decoded
+normally on both decoders when run directly (46 vs 50 CRC lines), so it is an
+environmental flake.

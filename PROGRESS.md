@@ -16,7 +16,8 @@ for the authoritative compact table and the evidence links.
   fix at `63c7725` cleared all 100864 zero luma samples in `FREXT02_JVC_C` frame 0
   and lifted JVT-AVC_V1 to 80/135 (four-suite 201/283). Full MBAFF/PAFF pixel
   parity remains open; see `PAFF_RESEARCH.md` Appendices Q, AB and S.
-- HEVC, native port: **32/227** conformance vectors BITEXACT
+- HEVC, native port: **34/227** conformance vectors BITEXACT. The L1-only MC
+  fix at `754f2dc` added `DBLK_A_MAIN10_VIXS_2/3.bit`.
 - VP9: **225/226** vectors BITEXACT (one CRC difference: `vp90-2-05-resize.ivf`;
   zero zero-frame vectors and zero errors). Wave 10's cat6 fix lifted 220/226
   to 222/226; wave 14's 4:2:2 sub-8x8 chroma MV fix lifted it to 225/226.
@@ -87,7 +88,7 @@ Single-threaded gap: wedeo is **12x slower** than FFmpeg (scalar Rust vs C+NEON)
   (`FREXT02_JVC_C`, traced to `zeros_left < 0` and a missing field/frame left
   remap), odd-row bottom-field inter (`HCAFF1_HHI_B`, mvd `[1,0]` vs `[1,-2]`),
   and high-depth 4:2:2 residual. See `STATUS.md` and `PAFF_RESEARCH.md`.
-- **HEVC (195 of 227 vectors still non-matching).** Classified clusters: 77
+- **HEVC (193 of 227 vectors still non-matching).** Classified clusters: 77
   inter prediction / MV / reference propagation, 74 bitstream / DPB / output
   format, 24 deblock + SAO. Temporal candidates are now aligned after the MV
   table fix; cross-component prediction needs more measured refinement before
