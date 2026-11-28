@@ -1968,7 +1968,14 @@ fn mc_block(
     } else {
         None
     };
-    let (Some(r0), _) = (ref0, ()) else {
+    // FFmpeg's hls_prediction_unit() resolves L0 and L1 independently: an
+    // L1-only PU must still run MC even when there is no L0 reference. The
+    // l0 binding is only read by the L0 and BI branches below, so fall back to
+    // the L1 reference for L1-only PUs (never dereferenced there).
+    if mv.pred_flag.has_l0() && ref0.is_none() {
+        return Ok(());
+    }
+    let Some(r0) = ref0.or(ref1) else {
         return Ok(());
     };
 
