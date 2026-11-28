@@ -1,6 +1,6 @@
 # Wedeo measured status
 
-Verified at HEAD `754f2dc` (2026-11-28) with a freshly built binary.
+Verified at HEAD `73059c2` (2026-11-28) with a freshly built binary.
 Counts are bit-exact framecrc matches against FFmpeg, except the JVT rows,
 which are MD5 matches against the ITU reference YUV, and rows stating an SNR.
 Research appendices keep their original dates and commits; the numbers below
@@ -14,7 +14,7 @@ are the current ones.
 | JVT-AVC_V1 | 80/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 44/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
 | HEVC, native port | 34/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
-| VP9 | 225/226 | One CRC difference (`vp90-2-05-resize.ivf`); no zero-frame or error vectors; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
+| VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
 | Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR (was -4.05 dB before pre-skip) | [DIVERGENCES.md](DIVERGENCES.md) |
 
 ## Current caveats
@@ -38,7 +38,9 @@ are the current ones.
 - The VP9 4:2:2 sub-8x8 chroma MV averaging fix (`ee860ab`) reproduces two
   libvpx bottom-block MV index quirks and corrects the compound temp buffer
   height for 4:2:2, lifting 222/226 -> 225/226. All three 4:2:2 vectors are
-  now byte-exact; only `vp90-2-05-resize.ivf` remains.
+  now byte-exact. The resize fix (`73059c2`) adds VP9 scaled MC and an
+  FFmpeg-compatible `SWS_BICUBIC` output scaler in framecrc and the CLI,
+  lifting 225/226 -> **226/226** with 0 FAIL, 0 ZERO-FRAME and 0 ERROR.
 - The HEVC L1-only MC fix (`754f2dc`) stops `mc_block()` from skipping PUs that
   have no L0 reference, lifting 32/227 -> 34/227. `DSLICE_B_HHI_5.bit` timed
   out once in the verification sweep under load but decoded normally when run

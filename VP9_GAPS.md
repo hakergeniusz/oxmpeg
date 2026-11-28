@@ -997,5 +997,20 @@ sub-8x8 chroma temp buffer height is `(4,8)` for 4:2:2 instead of `(4,4)`.
 Verified on main with a fresh release binary: `vp91-2-04-yuv422.webm` is
 10/10 CRC exact, both `vp93-2-20-*-yuv422.webm` vectors are exact, and the
 226-vector sweep moved 222/226 -> **225/226** with 0 ZERO-FRAME and 0 ERROR.
-The only remaining FAIL is `vp90-2-05-resize.ivf`, which still needs scaled MC
-plus FFmpeg n9.1's swscale graph backend.
+
+## VP9 full parity: resize vector fixed (commit 73059c2, 2026-11-28)
+
+`vp90-2-05-resize.ivf` needed two independent subsystems, as the design in
+`/tmp/ai-agent/VP9_RESIZE_SCALE.md` concluded:
+
+1. Decoder-side scaled motion compensation: mvscale/mvstep setup, scaled 8tap
+   and bilinear filters, and edge emulation (`scaled_mc.rs`, plus decoder,
+   header and recon wiring).
+2. Output scaling matching FFmpeg's default `SWS_BICUBIC` autoscale: a new
+   `wedeo-filter-scale` crate used by framecrc and the CLI, resampling frames
+   whose coded size differs from the first decoded frame (282x173 -> 352x288),
+   with fixed-point rounding and odd chroma-height edge handling.
+
+Verified on main with a fresh release binary and all gates green: the 226-vector
+sweep is **226/226 MATCH, 0 FAIL, 0 ZERO-FRAME, 0 ERROR**. VP9 is now bit-exact
+on the entire tested corpus.

@@ -17,7 +17,7 @@ Measured state at HEAD `bfa97e3` (2026-11-28), from `STATUS.md`:
 |---|---|
 | H.264, four suites combined | 201/283 (CAVLC 50/52, CABAC 27/27, JVT-AVC_V1 80/135, JVT-FR-EXT 44/69) |
 | HEVC, native port | 34/227 |
-| VP9 | 225/226 (one CRC difference: resize; no zero-frame or error vectors) |
+| VP9 | 226/226 (all vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error) |
 | Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR |
 
 Workspace gates pass: `cargo fmt --all -- --check`,
