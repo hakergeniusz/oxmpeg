@@ -837,6 +837,10 @@ pub fn inter_pred<P: McSample + PlaneSample>(
             } else if !ss_h && ss_v {
                 // 4:4:0 chroma covers the whole 8x8 luma region: 8x4.
                 (8, 4)
+            } else if ss_h && !ss_v {
+                // 4:2:2 chroma has full height (no vertical subsampling):
+                // an 8x8 luma region maps to 4x8 chroma.
+                (4, 8)
             } else {
                 (4, 4)
             }
@@ -1289,6 +1293,63 @@ fn sub8x8_chroma_mc_buf<P: McSample + PlaneSample>(
         return;
     }
     let bs = block.bs;
+    // 4:2:2 sub-8x8: two 4-row chroma halves with libvpx-matched MVs
+    // (see the non-buf variant below for details).
+    if ss_h && !ss_v && (bs == BlockSize::Bs8x4 || bs == BlockSize::Bs4x4) {
+        let (top_mv, bot_mv) = if bs == BlockSize::Bs8x4 {
+            (
+                block.mv[0][ri],
+                rounded_div_mv_x2(block.mv[0][ri], block.mv[2][ri]),
+            )
+        } else {
+            (
+                rounded_div_mv_x2(block.mv[0][ri], block.mv[1][ri]),
+                rounded_div_mv_x2(block.mv[1][ri], block.mv[2][ri]),
+            )
+        };
+        mc_chroma(
+            dst_u,
+            dst_v,
+            dst_stride,
+            ref_u,
+            ref_v,
+            ref_frame.fb.uv_stride,
+            ref_uv_w,
+            ref_uv_h,
+            uv_row,
+            uv_col,
+            &top_mv,
+            4,
+            4,
+            filter,
+            bit_depth,
+            ss_h,
+            ss_v,
+            emu_buf,
+        );
+        let bot_off = 4 * dst_stride;
+        mc_chroma(
+            &mut dst_u[bot_off..],
+            &mut dst_v[bot_off..],
+            dst_stride,
+            ref_u,
+            ref_v,
+            ref_frame.fb.uv_stride,
+            ref_uv_w,
+            ref_uv_h,
+            uv_row + 4,
+            uv_col,
+            &bot_mv,
+            4,
+            4,
+            filter,
+            bit_depth,
+            ss_h,
+            ss_v,
+            emu_buf,
+        );
+        return;
+    }
     let chroma_mv = match bs {
         BlockSize::Bs8x4 if ss_v => rounded_div_mv_x2(block.mv[0][ri], block.mv[2][ri]),
         BlockSize::Bs4x8 if ss_h => rounded_div_mv_x2(block.mv[0][ri], block.mv[1][ri]),
@@ -1474,6 +1535,69 @@ fn sub8x8_chroma_mc<P: McSample + PlaneSample>(
         return;
     }
     let bs = block.bs;
+
+    // 4:2:2 sub-8x8 blocks: FFmpeg/libvpx split chroma into two 4-row halves
+    // with distinct averaged MVs (see vp9_mc_template.c):
+    //   8x4: top = mv[0], bottom = avg(mv[0], mv[2]) (libvpx bug)
+    //   4x4: top = avg(mv[0], mv[1]), bottom = avg(mv[1], mv[2]) (libvpx bug)
+    // Using one MV for the whole block corrupts invisible ALTREF frames in
+    // 8-bit 4:2:2 streams. Reproduce the libvpx MVs for bitstream parity.
+    if ss_h && !ss_v && (bs == BlockSize::Bs8x4 || bs == BlockSize::Bs4x4) {
+        let (top_mv, bot_mv) = if bs == BlockSize::Bs8x4 {
+            (
+                block.mv[0][0],
+                rounded_div_mv_x2(block.mv[0][0], block.mv[2][0]),
+            )
+        } else {
+            (
+                rounded_div_mv_x2(block.mv[0][0], block.mv[1][0]),
+                rounded_div_mv_x2(block.mv[1][0], block.mv[2][0]),
+            )
+        };
+        let u_off = uv_row * uv_stride + uv_col;
+        mc_chroma(
+            &mut u[u_off..],
+            &mut v[u_off..],
+            uv_stride,
+            ref_u,
+            ref_v,
+            ref_frame.fb.uv_stride,
+            ref_uv_w,
+            ref_uv_h,
+            uv_row,
+            uv_col,
+            &top_mv,
+            4,
+            4,
+            filter,
+            bit_depth,
+            ss_h,
+            ss_v,
+            emu_buf,
+        );
+        let bot_off = u_off + 4 * uv_stride;
+        mc_chroma(
+            &mut u[bot_off..],
+            &mut v[bot_off..],
+            uv_stride,
+            ref_u,
+            ref_v,
+            ref_frame.fb.uv_stride,
+            ref_uv_w,
+            ref_uv_h,
+            uv_row + 4,
+            uv_col,
+            &bot_mv,
+            4,
+            4,
+            filter,
+            bit_depth,
+            ss_h,
+            ss_v,
+            emu_buf,
+        );
+        return;
+    }
 
     // For 4:2:0, sub-8x8 chroma uses averaged MVs from the luma sub-blocks.
     let chroma_mv = match bs {
