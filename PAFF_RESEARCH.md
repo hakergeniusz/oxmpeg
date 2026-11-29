@@ -2667,3 +2667,31 @@ This confirms that even the systematic field-view model fixes the measured
 pixel paths but cannot cross the per-vector framecrc gate; the remaining
 difference lies elsewhere in reconstruction.
 
+## Appendix AT: CAMA entropy chain + FIX_MV_MBAFF exhausted (2026-11-29, no patch)
+
+Wave 32 at `1921981` reproduced the full CAMA ladder: baseline dec1 52 MB,
+frame 0 CRC `0x85fc9e09`, Y diff 101020; per-MB `mb_mbaff` plus NAL raw-parity
+init gave 128 MB / `0xce30bb76` / 99402; adding field-domain `ref_idx`
+preservation gave 396 MB / `0x2242add7` / 86128; adding MBAFF field-view MC
+gave `0xbfd22636` / 82107, all with 6/90 matches, unchanged I frames and
+TOTAL 201/283.
+
+Paired values at the next divergence, frame 0 MB(1,0): FFmpeg `mb_type=0x1088
+(P_16x16+INTERLACED), cbp=0x2d, qp=25`; its frame-mode left neighbour stores
+MV `[10,4]`, which `FIX_MV_MBAFF` (`h264_mvpred.h:917`) halves to `[10,2]`, then
+`mvd=[-1,-2]`, `mv=[9,0]`, bottom-field reference (`pic->reference=2`).
+Oxmpeg at Stage C had `mv_a=[10,4]`, `mvp=[10,4]`, `mv=[9,2]` with a top/frame
+field view; both decoders agreed on `cur_field=true, left_field=false`, so
+the field flag parsing was not at fault.
+
+Applying FIX_MV_MBAFF produced `mv=[9,0]` and Y(16,0) 73 -> 90, matching
+FFmpeg's MV, but Y error sum rose 1486160 -> 1529863 and matches stayed 6/90.
+Adding a bottom-field parity flip moved the first difference to (176,0)
+103/134 and raised the error sum further to 1581555. Two measured hypotheses
+failed, so work stopped; all candidates were reverted with no commit.
+
+Conclusion across Appendices AQ/AS/AT: entropy, field-view references and MV
+halving can all be made to match FFmpeg numerically, yet no interlaced H.264
+vector crosses the framecrc gate. Further parity requires a systematic
+interlaced reconstruction rewrite, not another isolated patch.
+
