@@ -2646,3 +2646,24 @@ in frame 0 with deblock off, but still diverge by ~36k samples per frame from
 frame 1 onward. No single-point patch could flip any candidate, so nothing was
 committed. Ranking scripts and JSON are in `/var/cache/zstd5/w30_rank*.py/json`.
 
+## Appendix AS: systematic field-reference model tried (2026-11-29, no patch)
+
+Wave 30 implemented the full accumulated model at `1460d63`: pure-PAFF slice
+setup from `/var/cache/zstd5/w28-cvfi-paff.patch`, per-MB `mb_mbaff`, NAL
+raw-parity CABAC init, field-domain ref_idx kept through MC, MBAFF field-view
+references at `16+2i`/`16+2i+1` with `(16+ref)^(mb_y&1)` mapping, doubled
+CAVLC ref_count for field MBs, field parity/chroma phase, and the L1
+`self_field_ref` wait guard.
+
+The full four-suite TOTAL stayed at 201/283 (50/52, 27/27, 80/135, 44/69)
+with zero vector state changes and no new ERROR/timeout. CVFI rows 17/25
+stayed byte-exact (10741 differing samples, first diff at (144,59)); CAMA
+dec1 reached 396 MB with first diff Y(16,0) and ~82153 differing samples;
+`HCHP3_HHI_A` stayed FAIL without hanging; all six I-frame vectors were
+unchanged. Because the main gate did not rise, the 953-line patch was reverted,
+not committed. It is preserved at `/var/cache/zstd5/w30-field-model.patch`.
+
+This confirms that even the systematic field-view model fixes the measured
+pixel paths but cannot cross the per-vector framecrc gate; the remaining
+difference lies elsewhere in reconstruction.
+

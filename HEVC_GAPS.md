@@ -427,3 +427,19 @@ three pre-existing ERROR entries remained. fmt, clippy and workspace tests
 passed. Remaining zero-frame groups (`DBLK_D/E/G_VIXS_*`, `PS_A_VIDYO_3`) have
 other roots, including `decode_ctb` InvalidData and PPS range/3d/SCC
 extensions.
+
+### DBLK zero-frame root: false PCM from CABAC desync (2026-11-29, no patch)
+
+Wave 30 traced the `DBLK_D/E/G_VIXS_*` zero-frame group to
+`hls_coding_quadtree -> hls_coding_unit -> decode_pcm -> BitReader::read_bits()`
+in `decode_ctb`, at `ts=408, rs=458, x=576, y=352, log2_cb_size=4,
+cabac_pos=384, slice_len=660`. A 16x16 PCM block would need 576 bytes from
+offset 384, past the slice end, so `InvalidData` is raised. FFmpeg has zero
+`hls_pcm_sample()` hits for the same vector, so the PCM flag is a false
+positive from CABAC desynchronization. Associated missing slice-state pieces:
+dependent-slice `slice_addr` inheritance, CABAC context reuse across NALs,
+and tile-boundary stop. A candidate implementing those three removed the
+first-frame error but all six vectors still emitted no frames, and the second
+frame failed again at `ts=485, rs=465, x=800, y=352` with the same false PCM.
+The 227-vector sweep stayed at 78/227 with no new ERROR/timeout, so the
+patch was reverted; no commit.
