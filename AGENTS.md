@@ -133,6 +133,17 @@ vectors in `/var/cache/zstd5/wedeo-ref/jvt-vectors`, debug FFmpeg at
 - Report commits and pushes as measured facts, not as intentions. An agent message
   is not evidence; git and the suite logs are.
 
+## Version control
+
+- `git` on PATH is a symlink to `grit`, an opinionated Git client. Use
+  `grit <command> --json` when reading results; progress goes to stderr.
+- `grit commit` auto-stages the whole worktree by default. Use
+  `grit commit --staged` after intentional `grit add -- <paths>` staging.
+- For raw Git commands grit does not implement, such as `ls-remote` or
+  `--no-pager`, call `/usr/bin/git` explicitly.
+- Push only verified integration commits; use `grit push fork main` and
+  confirm the remote ref afterwards.
+
 ## Reference
 
 - FFmpeg source: `./FFmpeg/` - read C code before writing Rust equivalents.
