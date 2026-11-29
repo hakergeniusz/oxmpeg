@@ -28,6 +28,13 @@ are the current ones.
   of bytes differ, CAMACI3_Sony_C 70.43%, HCAFF1_HHI_B 96.03%). Do not change
   `suite_runner.py`, `framecrc.rs` packing or the JSON `result` hashes.
   Evidence: `/var/cache/zstd5/jvt-yuv-audit/`.
+- H.264 output-geometry audit at `01d6e14`: across all 283 vectors, width,
+  height, frame size and pixel format always match; pts/timebase differences
+  do not affect the suite's CRC/YUV-MD5 comparison. `cama1_vtc_c` is the only
+  real frame-count bug (bottom-first PAFF split into two frames), but even a
+  perfect simulated pairing cannot reproduce the ITU MD5, so a patch cannot
+  flip it. `FM1_FT_E` and the SP1/sp2 vectors are ITU-reference divergences,
+  not Wedeo output bugs. Evidence: `/var/cache/zstd5/w37_*`.
 - PAFF top/bottom field pairing and field-view motion compensation are
   implemented as a bounded step (commit `e61b4af`), with documented trade-offs:
   the top-field first row was double-deblocked (fixed at 056ffec),
