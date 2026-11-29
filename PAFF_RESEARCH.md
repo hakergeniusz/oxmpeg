@@ -2517,3 +2517,27 @@ introduced a real 120 s timeout on `HCHP3_HHI_A`, so it was rejected.
 
 All candidates were reverted; no commit and no push. Next lead: find what
 drives ctx 55 state at bin 1157 before revisiting MC.
+
+## Appendix AN: bin 1157 is ref_idx halving, not CABAC state (2026-11-28, no patch)
+
+Wave 27 identified the bin 1157 syntax element as `ref_idx_l0` in
+`decode_cabac_mb_ref(sl, list=0, n=4)` (`h264_cabac.c:2142`, P_8x8 sub-MB) at
+MB(1,1), `mb_xy=24`, `field=1`, `mb_mbaff=1`, `frame_mbaff=1`, `ref_count=[1,1]`
+doubled to 2 by MB_MBAFF. FFmpeg ctx 55 comes from `scan8[4]=14`, left
+`ref_cache[0][13]=1` adding 1, and ctx base 54. Its prestate is 5 (first use),
+post 3, `bit=0`, `low=1402624`, `range=256`.
+
+Correction to Appendix AM: Oxmpeg was not using ctx 55 with state 10 at that
+bin; it used ctx 54 with prestate 8 / post 10. The cause is Oxmpeg's
+`if mb_field { ref_idx >> 1 }` in `cabac.rs::decode_cabac_mb_ref()`. FFmpeg
+keeps the field-domain ref_idx in `ref_cache` (values 1), while Oxmpeg halves
+it to 0, so bin 1157's left-neighbour context drops from 55 to 54.
+
+Preserving field ref_idx in the cache and folding `mb.ref_idx_l0/l1` back to
+frame indices only on return raised dec1 from 128 to 396 MB, changed frame 0
+CRC to `0x2242add7`, reduced Y diff to 86128 and made bin 1157 identical to
+FFmpeg; the six I-frame CRCs stayed unchanged. Adding MBAFF field-view MC on
+top changed CRC to `0xbfd22636` and Y diff to 82107, still 6/90 frames. The
+full four-suite TOTAL remained 201/283 with no new ERROR/timeout and no
+`HCHP3_HHI_A` timeout, so all candidates were reverted. CAMA's remaining gap
+is in pixel reconstruction/reference-chain, not CABAC context selection.

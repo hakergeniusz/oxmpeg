@@ -25,7 +25,7 @@ pixels.
 
 ## Overall parity
 
-Current at HEAD `754f2dc`: 34/227 bit-exact vectors. The progression below is
+Current at HEAD `56eccce`: 54/227 bit-exact vectors. The progression below is
 recorded at the commits named in each step.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
@@ -365,3 +365,25 @@ Verified with a fresh release binary: all five frame-packing vectors plus
 **40/227** with all prior matches kept. An occasional `DSLICE_B_HHI_5.bit`
 timeout under load was again confirmed environmental by a direct 120 s
 single-vector run on both decoders.
+
+## RPL-based deblock boundary strength fixed (commit 56eccce, 2026-11-29)
+
+At 40/227 the five frame-packing signature `f4 Y(6,30) 31/32` had disappeared
+after the QP fix. The largest remaining exact signature was four vectors
+(`frame-packing-not-output.hevc`, `NoOutPrior_A/B_Qualcomm_1.bit`,
+`OPFLAG_C_Qualcomm_1.bit`) sharing `f1 Y(606,206) 79/80`. Paired gdb/trace on
+`frame-packing-not-output.hevc` showed identical MVs and reference samples;
+the split was in deblock boundary strength at PU(576,192), edge (600,208):
+FFmpeg `bs=0`, Oxmpeg `bs=1`. Both sides had identical tab_mvf and RPL
+`L0=[0,8,0] / L1=[8,0,0]`, but Oxmpeg compared raw `ref_idx` values (0 vs 1)
+while FFmpeg `boundary_strength()` compares reference POCs from the RPL,
+including the swapped L0/L1 BI branch and a 4 quarter-pel MV threshold.
+
+Threading the decoded frame's RPL into `boundary_strengths()` / `edge_bs()` /
+`internal_edge_bs()` and porting FFmpeg's three POC-comparison branches raised
+the full sweep from 40/227 to **54/227** with 14 new matches, no regressions
+and no new decoder ERROR/timeout. Newly matching vectors include
+`frame-packing-changed.hevc`, `AMVP_B_MTK_4.bit`, `INITQP_A/B_Sony_1.bit`,
+`MERGE_A/B/D_TI_3.bit`, `MERGE_F_MTK_4.bit`, `SAO_E_Canon_4.bit`,
+`SAO_F_Canon_3.bit`, `SLICES_A_Rovi_3.bit`, `TMVP_A_MS_2.bit` and
+`TSKIP_A_MS_2/3.bit`. The 3-vector `f1 Y(382,32) 128/127` group still fails.

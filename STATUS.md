@@ -1,8 +1,8 @@
 # Oxmpeg measured status
 
-Verified at HEAD `5a15c97` (2026-11-29). Full H.264 / HEVC / VP9 suites and
-all gates were last run on the renamed code at `f41ffe0`; commits since then
-are docs-only or build-cache tooling.
+Verified at HEAD `56eccce` (2026-11-29). The full HEVC sweep and all gates were
+run at this commit; H.264 (201/283) and VP9 (226/226) were last fully verified
+on the renamed tree at `f41ffe0`, with no H.264/VP9 code changes since.
 Counts are bit-exact framecrc matches against FFmpeg, except the JVT rows,
 which are MD5 matches against the ITU reference YUV, and rows stating an SNR.
 Research appendices keep their original dates and commits; the numbers below
@@ -15,7 +15,7 @@ are the current ones.
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
 | JVT-AVC_V1 | 80/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 44/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
-| HEVC, native port | 40/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
+| HEVC, native port | 54/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
 | VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
 | Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR (was -4.05 dB before pre-skip) | [DIVERGENCES.md](DIVERGENCES.md) |
 
@@ -47,6 +47,8 @@ are the current ones.
   have no L0 reference, lifting 32/227 -> 34/227. The QP-prediction latch fix
   (`d2dcd9b`) then lifted 34/227 -> 40/227: FFmpeg updates `qPy_pred` only when
   a CU ends on a QP block boundary and also calls `set_qPy()` for skip CUs.
+  The RPL-based deblock boundary-strength fix (`56eccce`) then lifted
+  40/227 -> 54/227 with 14 new matches and no new decoder errors.
   `DSLICE_B_HHI_5.bit` has timed out occasionally under load but decodes
   normally when run directly on both decoders, so it is an environmental flake.
 - Older docs recording 3/227, 8/227, 211/226, 220/226, 222/226, 42/69,
@@ -114,7 +116,7 @@ measured, caveat: used a prebuilt binary containing all current H.264 fixes).
 ## HEVC failure map at 32/227 (classified 2026-11-27, rechecked 2026-11-28)
 
 At 18/227 this covered 209 failing vectors; at 32/227, 195 remained, and at
-the current 40/227, 187 remain
+the current 54/227, 173 remain
 (193 CRC diffs + 2 neither-decoder frame vectors). Measured: frame CRCs,
 YUV first-diff coordinates/values, and
 FFmpeg no-loop-filter comparisons. Stage attribution is inferred from
