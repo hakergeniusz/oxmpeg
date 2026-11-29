@@ -2299,3 +2299,22 @@ state changes, so it was reverted. The remaining bottom-field luma error
 (MB(0,3): FFmpeg `mx=39,my=67,ref=1`, Oxmpeg MC luma row0
 `[76,76,76,76,76,76,76,76,84,81,...]`) points to reference-field pairing or
 field row mapping, not deblock or entropy.
+
+### MV prediction, not reference row mapping (2026-11-28, no patch)
+
+Paired gdb/trace at MB(0,3) showed reference field selection, field row and
+`my` were already correct: FFmpeg `reference=1` (top field), `my=67`, field row
+16 / frame row 32, and Oxmpeg `luma_ref_y=16`, `ref_luma_stride=704` with an
+identical source row. The divergence was in MVP: FFmpeg takes the same-field
+MB two rows up via `top_xy = mb_xy - (mb_stride << MB_FIELD)`, yielding MV
+`[39,3]`; Oxmpeg looked one row up at the opposite field (slice unavailable)
+and chose `mvp=[0,0]`.
+
+A candidate added `MvContext::field_top` and made field MB B/C/D neighbours use
+`mb_y-2`, set by `apply_macroblock()` from `ctx.mb_field`, on top of the W18
+combo patch and W19 chroma parity fix. Measured: MB(0,3) MV became
+`[39,3]/[41,3]` with matching luma source rows; HCAFF1 frame 0 Y diff fell
+44077 -> 21 and U/V became exact. fmt, clippy and workspace tests passed, but
+the four-suite TOTAL stayed at 201/283 with no new ERROR/timeout, so the whole
+candidate stack was reverted. The remaining 21 luma differences and the other
+vectors still need separate fixes.
