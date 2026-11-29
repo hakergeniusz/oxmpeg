@@ -2391,3 +2391,24 @@ split is at ordinal 179: FFmpeg is still decoding luma 4x4 residual
 (`decode_cabac_residual_internal cat=2, n=3, max_coeff=16`, ctx 140) while
 Oxmpeg has finished the MB and started the next one (ctx 11). Both candidates
 were reverted because the gate did not rise.
+
+### Correction: no CABAC residual split (2026-11-28, no patch)
+
+Wave 23 rechecked this with the correct NAL parity source. Checking only
+`data_start & 1` is wrong: the target NAL has no emulation-prevention bytes,
+`data_start = 4` (even), but FFmpeg's `bytestream_start` is odd
+(`0x...1d`). Passing `raw_data_parity` from the NAL unit and using
+`(raw_data_parity + data_start) & 1` reproduces FFmpeg's init exactly
+(`low=52189782, pos=3` for bytes `[199,22,149,221]`).
+
+With that fix plus the per-MB field flag, the first 572 context bins have
+identical `ctx/state`, and FFmpeg's pre-bin `(low, range)` matches Oxmpeg's
+post-previous-bin values. There is no residual-stage split at ordinal 179:
+seq 179 is `coeff_abs_level_m1` ctx 247 state 11, matched by Oxmpeg ord 203,
+and ctx 140 at seq 156/198 is just the significance context. The earlier
+claim was a counting artifact caused by the 86-unit `low` offset.
+
+The four-suite TOTAL still stayed at 201/283 with the same per-vector
+CAMA result (6/90 frames). Remaining CAMA differences are whole-frame
+reconstruction/reference-chain errors (frame 0 Y_max 255, U_max 177,
+V_max 204; matching frames recur at 2, 17, 32, 47, 62, 77), not entropy.
