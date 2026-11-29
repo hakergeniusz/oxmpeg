@@ -2598,3 +2598,26 @@ difference (Y(16,0) became 137, 90, then first diff at (88,0) 81/83) but the
 four-suite TOTAL stayed at 201/283 and total Y error grew in every case. They
 were reverted; no commit. Stage C's remaining gap is the MBAFF field-parity /
 MV-neighbour chain, not entropy.
+
+## Appendix AQ: all measured H.264 field fixes combined (2026-11-29, no patch)
+
+Wave 29 applied the persistent `w28-cvfi-paff.patch` and then stacked the
+CAMA fixes from Appendix AN on top of the current baseline:
+
+- Step 0 (pure-PAFF CAVLC): CVFI frame 0 row17/row25 cols504-511 byte-exact,
+  U diff 2104 / V diff 2108, first Y diff at (144,59), 10741 differing samples.
+- Step 1 (per-MB `mb_mbaff`, NAL raw-parity CABAC init, field `ref_idx`
+  preserved): CAMA dec1 52 -> 396 MB, frame 0 CRC `0x85fc9e09` ->
+  `0x2242add7`, Y diff 101020 -> 86128.
+- Step 2 (MBAFF field-view MC, field/chroma parity): CAMA frame 0 CRC
+  -> `0xbfd22636`, Y diff -> 82107. CVFI rows stayed exact.
+
+The four-suite TOTAL was 201/283 after every step; a line-by-line comparison
+of all 283 vectors with Step 0 showed zero MATCH/FAIL/ERROR state changes,
+no new ERROR/timeout and no `HCHP3_HHI_A` timeout. The six I-frame CRCs were
+unchanged throughout. All candidates were reverted, so no commit was made.
+
+Taken with Appendices AG/AH/AM/AO/AP, this confirms that incremental patches
+can make large pixel-level improvements but cannot cross the per-vector
+framecrc gate for the remaining interlaced vectors. Further H.264 parity needs
+a systematic interlaced reconstruction rewrite rather than another patch.
