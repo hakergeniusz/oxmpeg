@@ -360,8 +360,15 @@ impl HevcDecoder {
         self.cur_ref = None;
         if let (Some(pps), Some(sps)) = (self.filter_pps.take(), self.filter_sps.take()) {
             let disable = self.filter_disable_deblock;
+            // FFmpeg derives deblock boundary strengths from the slice RPL
+            // stored on the decoded frame, not the raw reference indices.
+            let rpl = self
+                .dpb
+                .frame(handle.slot)
+                .and_then(|f| f.rpl.first().copied())
+                .unwrap_or_default();
             if let Some(pic) = self.pictures.get_mut(handle) {
-                filter_picture(pic, &sps, &pps, disable)?;
+                filter_picture(pic, &sps, &pps, &rpl, disable)?;
             }
         }
         Ok(())
@@ -921,7 +928,7 @@ impl CtuDecoder<'_, '_> {
             self.prediction_unit(x0, y0, cb_size, cb_size, log2_cb_size, 0, flags, true)?;
             intra_defaults(&mut self.intra, self.sps, x0, y0, log2_cb_size, self.pic);
             if !self.sh.disable_deblocking_filter_flag {
-                boundary_strengths(self.pic, self.sps, x0, y0, log2_cb_size, true);
+                boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
             }
             // FFmpeg's hls_coding_unit() ends with `ff_hevc_set_qPy()` for a
             // skip CU too (hevcdec.c:2612-2613); the early return skipped it.
@@ -1125,7 +1132,7 @@ impl CtuDecoder<'_, '_> {
                     &cbf,
                 )?;
             } else if !self.sh.disable_deblocking_filter_flag {
-                boundary_strengths(self.pic, self.sps, x0, y0, log2_cb_size, true);
+                boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
             }
         }
         let _ = min_cb_width;
@@ -1359,7 +1366,7 @@ impl CtuDecoder<'_, '_> {
             }
         }
         if !self.sh.disable_deblocking_filter_flag {
-            boundary_strengths(self.pic, self.sps, x0, y0, log2_trafo_size, true);
+            boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_trafo_size, true);
         }
         Ok(())
     }

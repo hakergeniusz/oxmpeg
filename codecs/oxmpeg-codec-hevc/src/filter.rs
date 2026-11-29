@@ -9,7 +9,7 @@ use oxmpeg_codec_hevc_dsp::sao::{
     SaoBorders, SaoEdgeFlags, SaoType, sao_band_filter, sao_edge_filter, sao_edge_restore,
 };
 use oxmpeg_codec_hevc_ps::{Pps, Sps};
-use oxmpeg_codec_hevc_refs::{Mv, MvField};
+use oxmpeg_codec_hevc_refs::{Mv, MvField, PredFlag, RefPicList};
 use oxmpeg_core::Result;
 
 use crate::picture::Picture;
@@ -21,12 +21,13 @@ pub fn filter_picture(
     pic: &mut Picture,
     sps: &Sps,
     pps: &Pps,
+    rpl: &[RefPicList; 2],
     disable_deblock: bool,
 ) -> Result<()> {
     let ctb_size = 1i32 << sps.log2_ctb_size;
 
     if !disable_deblock {
-        restore_pcm_boundary_strengths(pic, sps);
+        restore_pcm_boundary_strengths(pic, sps, rpl);
         for ry in 0..sps.ctb_height as i32 {
             for rx in 0..sps.ctb_width as i32 {
                 let ctb = (ry * sps.ctb_width as i32 + rx) as usize;
@@ -88,7 +89,7 @@ pub fn filter_picture(
 /// returns before the transform-tree path that normally calls
 /// `boundary_strengths()`, so PCM CUs have zero strengths. Replay that step
 /// from the per-PU PCM map and the stored CU depths before deblocking.
-fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps) {
+fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps, rpl: &[RefPicList; 2]) {
     if !sps.pcm_enabled {
         return;
     }
@@ -124,7 +125,7 @@ fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps) {
                 continue;
             }
             seen.push((x0, y0, log2_cb));
-            boundary_strengths(pic, sps, x0, y0, log2_cb, true);
+            boundary_strengths(pic, sps, rpl, x0, y0, log2_cb, true);
         }
     }
 }
@@ -730,6 +731,7 @@ fn store_hv(
 pub fn boundary_strengths(
     pic: &mut Picture,
     sps: &Sps,
+    rpl: &[RefPicList; 2],
     x0: i32,
     y0: i32,
     log2_trafo_size: u32,
@@ -738,7 +740,7 @@ pub fn boundary_strengths(
     let size = 1i32 << log2_trafo_size;
     if y0 > 0 && (y0 & 7) == 0 {
         for i in (0..size).step_by(4) {
-            let bs = edge_bs(pic, sps, x0 + i, y0 - 1, x0 + i, y0, same_slice);
+            let bs = edge_bs(pic, sps, rpl, x0 + i, y0 - 1, x0 + i, y0, same_slice);
             if let Some(slot) = pic.bs_h_mut((x0 + i) as usize, y0 as usize) {
                 *slot = bs;
             }
@@ -746,7 +748,7 @@ pub fn boundary_strengths(
     }
     if x0 > 0 && (x0 & 7) == 0 {
         for i in (0..size).step_by(4) {
-            let bs = edge_bs(pic, sps, x0 - 1, y0 + i, x0, y0 + i, same_slice);
+            let bs = edge_bs(pic, sps, rpl, x0 - 1, y0 + i, x0, y0 + i, same_slice);
             if let Some(slot) = pic.bs_v_mut(x0 as usize, (y0 + i) as usize) {
                 *slot = bs;
             }
@@ -757,7 +759,7 @@ pub fn boundary_strengths(
         if !is_intra {
             for j in (8..size).step_by(8) {
                 for i in (0..size).step_by(4) {
-                    let bs = internal_edge_bs(pic, sps, x0 + i, y0 + j - 1, x0 + i, y0 + j);
+                    let bs = internal_edge_bs(pic, sps, rpl, x0 + i, y0 + j - 1, x0 + i, y0 + j);
                     if let Some(slot) = pic.bs_h_mut((x0 + i) as usize, (y0 + j) as usize) {
                         *slot = bs;
                     }
@@ -765,7 +767,7 @@ pub fn boundary_strengths(
             }
             for j in (0..size).step_by(4) {
                 for i in (8..size).step_by(8) {
-                    let bs = internal_edge_bs(pic, sps, x0 + i - 1, y0 + j, x0 + i, y0 + j);
+                    let bs = internal_edge_bs(pic, sps, rpl, x0 + i - 1, y0 + j, x0 + i, y0 + j);
                     if let Some(slot) = pic.bs_v_mut((x0 + i) as usize, (y0 + j) as usize) {
                         *slot = bs;
                     }
@@ -791,7 +793,18 @@ fn cbf_at(pic: &Picture, sps: &Sps, x: i32, y: i32) -> u8 {
         .unwrap_or(0)
 }
 
-fn edge_bs(pic: &Picture, sps: &Sps, xp: i32, yp: i32, xq: i32, yq: i32, same_slice: bool) -> u8 {
+// Mirrors FFmpeg's ff_hevc_deblocking_boundary_strengths() edge inputs.
+#[allow(clippy::too_many_arguments)]
+fn edge_bs(
+    pic: &Picture,
+    sps: &Sps,
+    rpl: &[RefPicList; 2],
+    xp: i32,
+    yp: i32,
+    xq: i32,
+    yq: i32,
+    same_slice: bool,
+) -> u8 {
     let pu = |v: i32| (v as u32 >> sps.log2_min_pu_size) as usize;
     let (Some(p), Some(q)) = (
         pic.tab_mvf.get(pu(xp), pu(yp)),
@@ -808,7 +821,7 @@ fn edge_bs(pic: &Picture, sps: &Sps, xp: i32, yp: i32, xq: i32, yq: i32, same_sl
     if same_slice && mvf_equal(*p, *q) {
         return 0;
     }
-    boundary_strength(*p, *q)
+    boundary_strength(*p, *q, rpl)
 }
 
 /// Boundary strength for TU internal boundaries of inter TUs.
@@ -817,7 +830,15 @@ fn edge_bs(pic: &Picture, sps: &Sps, xp: i32, yp: i32, xq: i32, yq: i32, same_sl
 /// compares MvFields here; it does not consult `cbf_luma`, which is used only
 /// for the TU's own top/left edges. Treating a coded residual as a boundary
 /// would filter every 8x8 edge inside an inter TU.
-fn internal_edge_bs(pic: &Picture, sps: &Sps, xp: i32, yp: i32, xq: i32, yq: i32) -> u8 {
+fn internal_edge_bs(
+    pic: &Picture,
+    sps: &Sps,
+    rpl: &[RefPicList; 2],
+    xp: i32,
+    yp: i32,
+    xq: i32,
+    yq: i32,
+) -> u8 {
     let pu = |v: i32| (v as u32 >> sps.log2_min_pu_size) as usize;
     let (Some(p), Some(q)) = (
         pic.tab_mvf.get(pu(xp), pu(yp)),
@@ -828,7 +849,7 @@ fn internal_edge_bs(pic: &Picture, sps: &Sps, xp: i32, yp: i32, xq: i32, yq: i32
     if mvf_equal(*p, *q) {
         0
     } else {
-        boundary_strength(*p, *q)
+        boundary_strength(*p, *q, rpl)
     }
 }
 
@@ -840,27 +861,54 @@ fn mvf_equal(a: MvField, b: MvField) -> bool {
         && a.ref_idx[1] == b.ref_idx[1]
 }
 
-/// FFmpeg's `boundary_strength()` (filter.c 698-761), simplified: POC-based
-/// reference comparison is approximated by reference-index comparison.
-fn boundary_strength(curr: MvField, neigh: MvField) -> u8 {
-    let mv_diff = |a: Mv, b: Mv| (a.x - b.x).abs() >= 4 || (a.y - b.y).abs() >= 4;
-    if curr.pred_flag == oxmpeg_codec_hevc_refs::PredFlag::BI
-        && neigh.pred_flag == oxmpeg_codec_hevc_refs::PredFlag::BI
-    {
-        if curr.ref_idx == neigh.ref_idx {
+/// FFmpeg's `boundary_strength()` (filter.c 698-761).
+///
+/// FFmpeg compares the reference POCs from the slice RPL, not the raw
+/// reference indices. A BI/BI pair whose L0 and L1 references are swapped
+/// still gets bs=0 when the cross MV deltas are all below four quarter pels.
+fn boundary_strength(curr: MvField, neigh: MvField, rpl: &[RefPicList; 2]) -> u8 {
+    let mv_diff = |a: Mv, b: Mv| {
+        (i32::from(a.x) - i32::from(b.x)).abs() >= 4 || (i32::from(a.y) - i32::from(b.y)).abs() >= 4
+    };
+    let poc = |list: usize, idx: i8| -> i32 {
+        if idx < 0 {
+            return i32::MIN;
+        }
+        rpl[list]
+            .list
+            .get(idx as usize)
+            .copied()
+            .unwrap_or(i32::MIN)
+    };
+    if curr.pred_flag == PredFlag::BI && neigh.pred_flag == PredFlag::BI {
+        let c0 = poc(0, curr.ref_idx[0]);
+        let c1 = poc(1, curr.ref_idx[1]);
+        let n0 = poc(0, neigh.ref_idx[0]);
+        let n1 = poc(1, neigh.ref_idx[1]);
+        if c0 == n0 && c0 == c1 && n0 == n1 {
+            // Both fields reference the same L0 and L1 picture.
             if mv_diff(curr.mv[0], neigh.mv[0]) || mv_diff(curr.mv[1], neigh.mv[1]) {
+                return 1;
+            }
+            return 0;
+        } else if n0 == c0 && n1 == c1 {
+            if mv_diff(curr.mv[0], neigh.mv[0]) || mv_diff(curr.mv[1], neigh.mv[1]) {
+                return 1;
+            }
+            return 0;
+        } else if n1 == c0 && n0 == c1 {
+            // L0 and L1 are swapped between the two fields.
+            if mv_diff(curr.mv[0], neigh.mv[1]) || mv_diff(curr.mv[1], neigh.mv[0]) {
                 return 1;
             }
             return 0;
         }
         return 1;
     }
-    if curr.pred_flag != oxmpeg_codec_hevc_refs::PredFlag::BI
-        && neigh.pred_flag != oxmpeg_codec_hevc_refs::PredFlag::BI
-    {
-        let i = usize::from(curr.pred_flag == oxmpeg_codec_hevc_refs::PredFlag::L1);
-        let j = usize::from(neigh.pred_flag == oxmpeg_codec_hevc_refs::PredFlag::L1);
-        if curr.ref_idx[i] == neigh.ref_idx[j] {
+    if curr.pred_flag != PredFlag::BI && neigh.pred_flag != PredFlag::BI {
+        let i = usize::from(curr.pred_flag == PredFlag::L1);
+        let j = usize::from(neigh.pred_flag == PredFlag::L1);
+        if poc(i, curr.ref_idx[i]) == poc(j, neigh.ref_idx[j]) {
             if mv_diff(curr.mv[i], neigh.mv[j]) {
                 return 1;
             }
