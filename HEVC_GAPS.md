@@ -25,7 +25,7 @@ pixels.
 
 ## Overall parity
 
-Current at HEAD `d4e05cd`: 78/227 bit-exact vectors. The progression below is
+Current at HEAD `bfb0b7c`: 80/227 bit-exact vectors. The progression below is
 recorded at the commits named in each step.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
@@ -443,3 +443,20 @@ first-frame error but all six vectors still emitted no frames, and the second
 frame failed again at `ts=485, rs=465, x=800, y=352` with the same false PCM.
 The 227-vector sweep stayed at 78/227 with no new ERROR/timeout, so the
 patch was reverted; no commit.
+
+## I_PCM samples preserved across deblock and SAO (commit bfb0b7c, 2026-11-29)
+
+The PCM cluster `ipcm_C_NEC_2/3.bit` shared `f0 Y(148,125) 79/81`. FFmpeg sets
+`pcm_enabled=1, pcm_loop_filter_disabled=1, sao_enabled=1` and calls
+`set_deblocking_bypass()` from `hls_pcm_sample()`; Oxmpeg marked PCM CUs only
+for `transquant_bypass_enable_flag`, so I_PCM samples were modified by both
+deblock and SAO. Differences were confined to filter footprints around PCM CU
+boundaries (luma x=124..160/y=125..144, chroma x=62..79/y=62..71).
+
+Marking PCM CUs when `pcm_loop_filter_disabled` is set, passing FFmpeg-style
+`no_p/no_q` masks into luma/chroma deblock, and restoring saved PCM samples
+after SAO raised the full sweep from 78/227 to **80/227** with two new matches
+(`ipcm_C_NEC_2.bit`, `ipcm_C_NEC_3.bit`), no lost vectors and the same three
+pre-existing ERROR entries. `ipcm_D_NEC_2/3` differences dropped from Y 160 /
+Cb 63 / Cr 62 to Y 32 / Cb 20 / Cr 23 but still fail. fmt, clippy and
+workspace tests passed.
