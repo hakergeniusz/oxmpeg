@@ -2452,3 +2452,36 @@ Implementation plan (not applied):
 
 Acceptance: matched frames > 6/90, I-frame CRCs unchanged, display frame 0
 Y diff 101020 -> 0, and four-suite TOTAL above 201/283 with no new ERROR.
+
+## Appendix AL: pure-PAFF field views already exist (2026-11-28, analysis)
+
+Read-only recheck at `224a292` corrected the CVFI clue: the current baseline
+release binary still fails at frame 0 `(0,0)` (Y diff 344888/85952/85894), both
+with and without deblock. The `Y(504,17)` first difference only appears after
+reapplying the reverted 13-line CAVLC candidate (`mb_field=true`,
+`paff_frame_mb_addr()`, row-end `+= mb_width`), so it is not a baseline fact.
+
+FFmpeg gdb at `h264_mb.c:217` for `CVFI1_Sony_D.jsv` frame 0 MB(31,1), 4x8
+sub-partitions `n=12/13`: MV `[1,29]` / `[-44,28]`, `ref_idx=0`, reference
+`pic->reference=1` (top field), POC 65536, `linesize=1440`, full-pixel
+samples `(504,15)` and `(497,15)`. Truth values with deblock off: row 17
+cols 504-511 `[87,88,87,89,89,89,89,89]`, row 25 `[80,77,69,68,66,68,68,64]`,
+reference row 30 `[90,89,87,87,95,105,105,95]`.
+
+Static source comparison showed pure PAFF references are already field views:
+`refs.rs:63-101 expand_short_term()` emits `parity=structure` and opposite
+entries for `structure != 3`, and `decoder.rs:1093-1101 to_ref_pic()` maps them
+to `RefPic::field(...)`. `mb.rs:2051 field_view = ref_pic.is_field() && ctx.mb_field`
+therefore can be true for pure PAFF. The real gap is in
+`decode_slice_cavlc()` (`decoder.rs:1725-1908`): no `paff_frame_mb_addr()`, no
+`fdc.mb_field=true`, top neighbours always `mb_addr - mb_width`, no PAFF
+deblock, and no field row stepping. `compute_mbaff_neighbors()` and
+`get_neighbors_slice()` also use one-row top/B/C neighbours for pure PAFF.
+Chroma parity `my += 2*((mb_y&1)-(parity-1))` from `h264_mb.c:289-292` is also
+missing in `apply_mc_partition()`.
+
+Implementation order: reapply the 13-line CAVLC candidate and confirm the
+first difference moves to `Y(504,17)`; then add PAFF slice-entry setup,
+two-row neighbours and field row stepping; finally add chroma parity. Do not
+change `refs.rs` or `decoder.rs:1093-1101` for pure PAFF. Coordinate with the
+MBAFF field-view work on `mb.rs:2051` so that line is edited only once.
