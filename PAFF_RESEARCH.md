@@ -2621,3 +2621,28 @@ Taken with Appendices AG/AH/AM/AO/AP, this confirms that incremental patches
 can make large pixel-level improvements but cannot cross the per-vector
 framecrc gate for the remaining interlaced vectors. Further H.264 parity needs
 a systematic interlaced reconstruction rewrite rather than another patch.
+
+## Appendix AR: smallest remaining H.264 vectors at 1460d63 (2026-11-29, no patch)
+
+A full 283-vector YUV ranking found that the only 'zero-diff' failures are
+both-decoder zero-frame FMO vectors (`FM1_FT_E`, `SP1_BT_A`, `sp2_bt_b`),
+which cannot be fixed by pixel patches. Excluding them, the five smallest
+real failures by differing samples are:
+
+| Vector | differing samples | differing frames | first difference |
+|---|---|---|---|
+| `CAMACI3_Sony_C` | 441389 | 15/17 | frame 1 Y(0,0) 89 vs 62 |
+| `CAMASL3_Sony_B` | 537968 | 15/17 | frame 1 Y(0,0) 77 vs 64 |
+| `CVMAQP3_Sony_D` | 540790 | 17/17 | frame 0 Y(2,28) 102 vs 100 |
+| `CVMAQP2_Sony_G` | 547995 | 17/17 | frame 0 Y(2,28) 102 vs 100 |
+| `FI1_Sony_E` | 623037 | 17/17 | frame 0 Y(0,0) 86 vs 83 |
+
+All five are 192x128 `field_order=tt` MBAFF vectors. `CAMACI3_Sony_C` frame 1
+MB(0,0) shows Oxmpeg `mb_type=3, cbp=111, DEQUANT block0 dc=-1024` versus
+FFmpeg frame_num=1 MB(0,1) `mb_type=0x81, cbp=47, mb[0]=-1024`; with deblock
+disabled the vector still has 438388 differing samples, so deblock is not the
+root cause. `CVMAQP2/3` differ by only 107 samples in frame 0 and become exact
+in frame 0 with deblock off, but still diverge by ~36k samples per frame from
+frame 1 onward. No single-point patch could flip any candidate, so nothing was
+committed. Ranking scripts and JSON are in `/var/cache/zstd5/w30_rank*.py/json`.
+
