@@ -2695,3 +2695,35 @@ halving can all be made to match FFmpeg numerically, yet no interlaced H.264
 vector crosses the framecrc gate. Further parity requires a systematic
 interlaced reconstruction rewrite, not another isolated patch.
 
+## Appendix AU: untested field-POC input (2026-11-29, hypothesis pending ground truth)
+
+A read-only synthesis review of the persistent patches found that the one
+input never fed into any experiment is field POC. Oxmpeg computes
+`field_poc_0/field_poc_1` in `decoder.rs:627-631` but discards one with `min()`;
+`store_placeholder` (~785), the in-flight store (~1578) and `dpb.rs:405` write
+`field_poc: [poc, poc]`. FFmpeg `ff_h264_init_poc()` (`h264_parse.c:280-345`)
+keeps top and bottom POCs distinct (the unused half is `INT_MAX`) and frame
+POC is their min. Downstream consumers already exist in Oxmpeg: `refs.rs:147
+entry_poc()`, `refs.rs:213 build_ref_list_b()`, `decoder.rs:1098 to_ref_pic()`
+and direct-mode `ref_poc_l0/l1`.
+
+The two persistent patches and all w25-w33 experiments changed entropy, MC,
+ neighbours, parity and POC-independent ref views, but never touched POC
+ computation or DPB field-POC storage. This matches the symptom that I frames
+ are exact while inter frames fail, and that PAFF bottom fields have their own
+ `pic_order_cnt_lsb`.
+
+Hypothesis (not yet measured): feeding real field POCs into DPB and reference
+lists will change inter-frame selection. Ground-truth gate before any patch:
+gdb FFmpeg `ff_h264_init_poc` on `CAMA1_TOSHIBA_B`, `HCAFF1_HHI_B`,
+`Hi422FREXT17_SONY_A`, `CVFI1_Sony_D` for the first three frames and confirm
+at least one reference has `field_poc[0] != field_poc[1]` while Oxmpeg always
+stores `[poc,poc]`. If that fails, abandon the hypothesis immediately.
+
+Suggested fix scope: `compute_poc_type0/1/2` return field pairs without changing
+`current_poc`; `store_placeholder` and the in-flight store write the pair; PAFF
+bottom-field continuation writes only `field_poc[1]`; `refs.rs` consumers stay
+unchanged. Reuse w30 as the single patch base (not w28), keep w32's ref_idx
+fold-back out of it, retain `!chroma422` chroma parity, and require TOTAL >
+201/283 with no new ERROR/timeout before any commit.
+
