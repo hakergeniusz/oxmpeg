@@ -202,38 +202,179 @@ fn pps_range_extensions(br: &mut BitReader<'_>, pps: &mut Pps, sps: &Sps) -> Res
     Ok(())
 }
 
+/// Extension readers matching FFmpeg's `GetBitContext`: reads past the end of
+/// the RBSP return zero instead of failing. Base-layer parameter sets may end
+/// inside an extension that the decoder does not use.
+fn ext_flag(br: &mut BitReader<'_>) -> bool {
+    br.read_flag().unwrap_or(false)
+}
+
+fn ext_bits(br: &mut BitReader<'_>, n: usize) -> u32 {
+    br.read_bits(n).unwrap_or(0)
+}
+
+fn ext_ue(br: &mut BitReader<'_>) -> u32 {
+    br.read_ue().unwrap_or(0)
+}
+
+fn ext_se(br: &mut BitReader<'_>) -> i32 {
+    br.read_se().unwrap_or(0)
+}
+
+fn log2_plus1(v: u32) -> usize {
+    if v == 0 {
+        0
+    } else {
+        32 - v.leading_zeros() as usize
+    }
+}
+
+/// Parameters consumed by `colour_mapping_table()` and its octants.
+struct ColourMappingParams {
+    octant_depth: u32,
+    y_part_num_log2: u32,
+    luma_in: u32,
+    luma_out: u32,
+    res_quant: u32,
+    delta_flc: u32,
+}
+
+/// FFmpeg `colour_mapping_octants()`; only bit consumption matters for base
+/// layer decoding (the mapping itself is not applied).
+fn colour_mapping_octants(br: &mut BitReader<'_>, depth: u32, p: &ColourMappingParams) {
+    let split = depth < p.octant_depth && ext_flag(br);
+    if split {
+        for _ in 0..8 {
+            colour_mapping_octants(br, depth + 1, p);
+        }
+        return;
+    }
+    let res_bits =
+        (10i64 + p.luma_in as i64 - p.luma_out as i64 - p.res_quant as i64 - p.delta_flc as i64)
+            .max(0) as usize;
+    for _ in 0..(1u32 << p.y_part_num_log2) {
+        for _ in 0..4 {
+            if ext_flag(br) {
+                for _ in 0..3 {
+                    let q = ext_ue(br);
+                    let r = if res_bits > 0 {
+                        ext_bits(br, res_bits)
+                    } else {
+                        0
+                    };
+                    if q != 0 || r != 0 {
+                        ext_flag(br);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// FFmpeg `colour_mapping_table()`.
+fn colour_mapping_table(br: &mut BitReader<'_>) -> Result<()> {
+    let num_ref_layers = ext_ue(br) + 1;
+    if num_ref_layers > 62 {
+        return Err(Error::InvalidData);
+    }
+    for _ in 0..num_ref_layers {
+        let _ = ext_bits(br, 6);
+    }
+    let octant_depth = ext_bits(br, 2);
+    let y_part_num_log2 = ext_bits(br, 2);
+    let luma_in = ext_ue(br) + 8;
+    let chroma_in = ext_ue(br) + 8;
+    let luma_out = ext_ue(br) + 8;
+    let chroma_out = ext_ue(br) + 8;
+    if luma_out < luma_in || chroma_out < chroma_in {
+        return Err(Error::InvalidData);
+    }
+    let res_quant = ext_bits(br, 2);
+    let delta_flc = ext_bits(br, 2) + 1;
+    if octant_depth == 1 {
+        let _ = ext_se(br);
+        let _ = ext_se(br);
+    }
+    colour_mapping_octants(
+        br,
+        0,
+        &ColourMappingParams {
+            octant_depth,
+            y_part_num_log2,
+            luma_in,
+            luma_out,
+            res_quant,
+            delta_flc,
+        },
+    );
+    Ok(())
+}
+
+/// FFmpeg `delta_dlt()`.
+fn delta_dlt(br: &mut BitReader<'_>, depth_minus8: u32) {
+    let bits = depth_minus8 as usize + 8;
+    let n = ext_bits(br, bits);
+    if n == 0 {
+        return;
+    }
+    let max_diff = if n > 1 { ext_bits(br, bits) } else { 0 };
+    let mut min_diff_minus1 = -1i64;
+    if n > 2 && max_diff != 0 {
+        min_diff_minus1 = ext_bits(br, log2_plus1(max_diff)) as i64;
+    }
+    if max_diff as i64 > min_diff_minus1 + 1 {
+        let d = (max_diff as i64 - min_diff_minus1 - 1) as u32;
+        br.skip_bits((n as usize - 1) * log2_plus1(d));
+    }
+}
+
+/// FFmpeg `pps_3d_extension()`; all values are unused by base-layer decoding.
+fn pps_3d_extension(br: &mut BitReader<'_>) {
+    if ext_flag(br) {
+        let depth_layers_minus1 = ext_bits(br, 6);
+        let depth_minus8 = ext_bits(br, 4);
+        for _ in 0..=depth_layers_minus1 {
+            if ext_flag(br) && !ext_flag(br) {
+                if ext_flag(br) {
+                    br.skip_bits(1usize << (depth_minus8 as usize + 8));
+                } else {
+                    delta_dlt(br, depth_minus8);
+                }
+            }
+        }
+    }
+}
+
 /// PPS multilayer extension (FFmpeg `pps_multilayer_extension`). Base-layer
 /// decoding does not use these values, but they must be consumed to keep the
 /// remaining extension syntax aligned with FFmpeg.
 fn pps_multilayer_extension(br: &mut BitReader<'_>) -> Result<()> {
-    let _poc_reset_info_present_flag = br.read_flag()?;
-    if br.read_flag()? {
+    let _poc_reset_info_present_flag = ext_flag(br);
+    if ext_flag(br) {
         br.skip_bits(6); // pps_scaling_list_ref_layer_id
     }
-    let num_ref_loc_offsets = br.read_ue()?;
+    let num_ref_loc_offsets = ext_ue(br);
     for _ in 0..num_ref_loc_offsets {
         br.skip_bits(6); // ref_loc_offset_layer_id
-        if br.read_flag()? {
+        if ext_flag(br) {
             for _ in 0..4 {
-                br.read_se()?; // scaled_ref_layer offsets
+                let _ = ext_se(br); // scaled_ref_layer offsets
             }
         }
-        if br.read_flag()? {
+        if ext_flag(br) {
             for _ in 0..4 {
-                br.read_se()?; // ref_region offsets
+                let _ = ext_se(br); // ref_region offsets
             }
         }
-        if br.read_flag()? {
-            br.read_ue31()?; // phase_hor_luma
-            br.read_ue31()?; // phase_ver_luma
-            br.read_ue()?; // phase_hor_chroma + 8
-            br.read_ue()?; // phase_ver_chroma + 8
+        if ext_flag(br) {
+            let _ = ext_ue(br); // phase_hor_luma
+            let _ = ext_ue(br); // phase_ver_luma
+            let _ = ext_ue(br); // phase_hor_chroma + 8
+            let _ = ext_ue(br); // phase_ver_chroma + 8
         }
     }
-    if br.read_flag()? {
-        // colour_mapping_table() is not implemented; the base layer does not
-        // use it.
-        return Err(Error::PatchwelcomeNotImplemented);
+    if ext_flag(br) {
+        colour_mapping_table(br)?;
     }
     Ok(())
 }
@@ -242,13 +383,13 @@ fn pps_multilayer_extension(br: &mut BitReader<'_>) -> Result<()> {
 /// to the scalar fields needed by slice headers (palette initializers are
 /// consumed but not stored).
 fn pps_scc_extension(br: &mut BitReader<'_>, pps: &mut Pps, sps: &Sps) -> Result<()> {
-    pps.pps_curr_pic_ref_enabled_flag = br.read_flag()?;
-    pps.residual_adaptive_colour_transform_enabled_flag = br.read_flag()?;
+    pps.pps_curr_pic_ref_enabled_flag = ext_flag(br);
+    pps.residual_adaptive_colour_transform_enabled_flag = ext_flag(br);
     if pps.residual_adaptive_colour_transform_enabled_flag {
-        pps.pps_slice_act_qp_offsets_present_flag = br.read_flag()?;
-        pps.pps_act_y_qp_offset = br.read_se()?.wrapping_sub(5);
-        pps.pps_act_cb_qp_offset = br.read_se()?.wrapping_sub(5);
-        pps.pps_act_cr_qp_offset = br.read_se()?.wrapping_sub(3);
+        pps.pps_slice_act_qp_offsets_present_flag = ext_flag(br);
+        pps.pps_act_y_qp_offset = ext_se(br).wrapping_sub(5);
+        pps.pps_act_cb_qp_offset = ext_se(br).wrapping_sub(5);
+        pps.pps_act_cr_qp_offset = ext_se(br).wrapping_sub(3);
         for off in [
             pps.pps_act_y_qp_offset,
             pps.pps_act_cb_qp_offset,
@@ -259,22 +400,22 @@ fn pps_scc_extension(br: &mut BitReader<'_>, pps: &mut Pps, sps: &Sps) -> Result
             }
         }
     }
-    pps.pps_palette_predictor_initializers_present_flag = br.read_flag()?;
+    pps.pps_palette_predictor_initializers_present_flag = ext_flag(br);
     if pps.pps_palette_predictor_initializers_present_flag {
-        pps.pps_num_palette_predictor_initializers = br.read_ue()?;
+        pps.pps_num_palette_predictor_initializers = ext_ue(br);
         if pps.pps_num_palette_predictor_initializers != 0 {
             if pps.pps_num_palette_predictor_initializers as usize > 128 {
                 return Err(Error::InvalidData);
             }
-            let monochrome = br.read_flag()?;
-            let luma_depth = br.read_ue31()? + 8;
+            let monochrome = ext_flag(br);
+            let luma_depth = ext_ue(br) + 8;
             if luma_depth != sps.bit_depth {
                 return Err(Error::InvalidData);
             }
             let chroma_depth = if monochrome {
                 luma_depth
             } else {
-                let d = br.read_ue31()? + 8;
+                let d = ext_ue(br) + 8;
                 if d != sps.bit_depth_chroma {
                     return Err(Error::InvalidData);
                 }
@@ -284,7 +425,7 @@ fn pps_scc_extension(br: &mut BitReader<'_>, pps: &mut Pps, sps: &Sps) -> Result
             for comp in 0..num_comps {
                 let depth = if comp == 0 { luma_depth } else { chroma_depth };
                 for _ in 0..pps.pps_num_palette_predictor_initializers {
-                    let _ = br.read_bits(depth as usize)?;
+                    let _ = ext_bits(br, depth as usize);
                 }
             }
         }
@@ -554,7 +695,7 @@ pub fn parse_pps(rbsp: &[u8], sps: &Sps) -> Result<Pps> {
             pps_multilayer_extension(&mut br)?;
         }
         if pps.pps_3d_extension_flag {
-            return Err(Error::PatchwelcomeNotImplemented);
+            pps_3d_extension(&mut br);
         }
         if pps.pps_scc_extension_flag {
             pps_scc_extension(&mut br, &mut pps, sps)?;
