@@ -50,6 +50,14 @@ Without `TMPDIR`, the run hits `Disk quota exceeded` and reports a false 197/283
 Without `CARGO_TARGET_DIR`, `oxmpeg-framecrc` is missing and the runner fails with
 `FileNotFoundError`.
 
+Cargo keeps a fast local live target at `/var/cache/zstd5/wedeo-target`. Its
+compressed archive lives on the sshfs mount at
+`/mnt/bad-computer/rust-build-cache/wedeo/` using zstd level 5, files >= 1 MiB
+compressed individually and smaller files grouped into ~1 MiB tar chunks.
+Run `scripts/cache-pack.sh` after a build session (never while cargo is active),
+`scripts/cache-restore.sh` to hydrate the live target, and `scripts/cache-gc.sh`
+after a conformance milestone. All three use nice/ionice internally.
+
 Full H.264 suite (the gate for any H.264 change):
 
 ```sh
