@@ -1026,6 +1026,14 @@ impl CtuDecoder<'_, '_> {
                     self.set_pcm(x0, y0, log2_cb_size);
                 }
                 intra_defaults(&mut self.intra, self.sps, x0, y0, log2_cb_size, self.pic);
+                // FFmpeg's hls_pcm_sample() (hevcdec.c:1700) derives boundary
+                // strengths for every PCM CU, even when pcm_loop_filter_disabled
+                // is clear and the CU is not in is_pcm. Oxmpeg's deferred
+                // restore_pcm_boundary_strengths() only sees marked CUs, so
+                // unmarked PCM CUs never get their deblock edges.
+                if !self.sh.disable_deblocking_filter_flag {
+                    boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
+                }
             } else {
                 intra_prediction_unit(
                     self.cabac,
