@@ -2807,3 +2807,40 @@ diverge with deblock disabled, so the remaining error is entropy/MC. The
 patch was reverted; it is preserved at
 `/var/cache/zstd5/snapshots/w33-h264-deblock/topxy-deblock.patch`.
 
+## Appendix AY: all persistent patches applied together (2026-11-29, no patch)
+
+Wave 35 stacked the w30 field model, the w33 structural additions (CABAC PAFF
+row stepping, per-MB `field_top`, FIX_MV_MBAFF/MAP_MVS), the deblock
+`top_xy` patch and the field-POC pipeline in one worktree. Four successive
+sweeps all returned 201/283 (50/52, 27/27, 80/135, 44/69):
+
+| Stage | vectors whose MD5 changed | MATCH flips |
+|---|---|---|
+| w30 base | 75 | 0 |
+| + w33 additions | 51 | 0 |
+| + deblock top_xy | 20 | 0 |
+| + field POC | 21 | 0 |
+
+Zero MATCH regressions, zero new ERROR/timeout, I-frame vectors unchanged.
+Representative CRC chains: CAMA1_TOSHIBA_B `8040e421 -> 8fcd3cb3 ->
+893b9705 -> 61db1d7e`, CVMAQP3 `8c25e82c -> ... -> de545c6f`,
+Hi422FREXT16 `df9bb164 -> ... -> e19c8f81`; all stayed FAIL. The 1646-line
+combined patch is preserved at `/var/cache/zstd5/w35-combo.patch`, logs at
+`/var/cache/zstd5/w35-step{1..4}.sweep.log`. Everything was reverted without a
+commit. The missing piece is not the simultaneous presence of these fixes.
+
+## Appendix AZ: HF19 skip/field stage exonerated (2026-11-29, no patch)
+
+Wave 35 compared FFmpeg gdb at `h264_cabac.c:1301/1370` with Oxmpeg traces on
+`Hi422FREXT19_SONY_A` frame 1 MBAFF pair(0,0). Top and bottom skip bins were
+byte-identical: ctx 0, state[11] 25/27, `low=5630464`, `range=510/382`,
+`bin=1`. No field-flag bin was decoded for that pair (first field flag at
+mb_x=5), and both decoders reconstructed the pair as skip with `mv=[0,0]`,
+`mb_field=false`. Skip-flag context, field-flag context, prior CABAC state and
+MBAFF pair neighbour mapping were all ruled out: no local patch was justified.
+
+The pair's reconstructed u16 values already matched FFmpeg (`row0/1=412`,
+`row16/17=401`). Y(0,1) 401/412 is introduced downstream after the skip pair,
+inside the field-model/reference reconstruction, not at CABAC or skip decoding.
+No patch, no sweep, no commit.
+
