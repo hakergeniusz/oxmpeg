@@ -219,3 +219,23 @@ The four-suite TOTAL was 201/283 at every stage (50/52, 27/27, 80/135,
 because the `505/495` row-32 residual disappeared after Stage B. All
 candidates were reverted; no commit. Logs: `/tmp/ai-agent/w32-*.log`
 (ephemeral), YUV/scripts in `/var/cache/zstd5/hi422-measure/`.
+
+## Wave 33 frame-1 ground truth and reproducibility caveat (2026-11-29, no patch)
+
+Rebuilding Stage A+B from persisted artifacts reproduced the HF17/HF19 frame 1
+probe pixels exactly: HF17 Y(1304,0) 65/65 and HF19 Y(81,0) 341/341. The next
+divergences were measured:
+
+- HF17 frame 1 first diff Y(1808,0) 87/FFmpeg 65. FFmpeg MB(113,0) is
+  field-mode `mbt=0x1088, cbp=16, mv=[0,0], ref_cache=17`, no luma residual;
+  Oxmpeg parsed `mt=0, cbp=11` with non-zero coefficients and produced 87.
+- HF19 frame 1 first diff Y(0,1) 401/FFmpeg 412. FFmpeg MBAFF pair(0,0) has
+  both top and bottom MBs as skip (`mbt=0x23008, mv=[0,0]`); Oxmpeg decoded
+  the bottom MB as coded field-mode and wrote reference row 16 into frame row 1.
+
+The rebuilt candidate stayed at 201/283 with no new ERROR/timeout. Importantly,
+wave 32's Stage B pixel gains for HF16/HF18 (frame 0 exact / Y diff 235) could
+not be reproduced from the persisted patch plus documentation; the earlier
+exact variant likely lived only in ephemeral `/tmp` scripts. Future attempts
+should persist each successful hunk set, not just the final patch. Both
+hypotheses failed or were previously rejected, so no patch was committed.
