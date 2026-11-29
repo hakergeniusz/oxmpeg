@@ -2568,3 +2568,33 @@ Full four-suite sweep stayed at 201/283 at every step, with no vector flipping
 to MATCH and no new ERROR/timeout in the final version, so all changes were
 reverted. The complete patch is preserved at
 `/var/cache/zstd5/w28-cvfi-paff.patch` for a future combined attempt.
+
+## Appendix AP: CAMA Stage C first pixel gap (2026-11-29, no patch)
+
+Wave 28 rebuilt Stage C (AJ fixes, field-domain `ref_idx` preserved in CABAC,
+MBAFF field-view MC) and reproduced frame 0 CRC `0xbfd22636`, dec1 = 396 MB,
+Y diff 82107, 6/90 frames, six I-frame CRCs unchanged, no `HCHP3_HHI_A`
+timeout, four-suite TOTAL 201/283.
+
+With deblock disabled on both decoders, the first difference after Stage C is
+frame 0 Y(16,0) `Oxmpeg 73 / FFmpeg 95`, in the first inter frame MB(1,0)
+(P_L0_16x16, cbp=45, qp=25). Paired values:
+
+| Value | FFmpeg | Oxmpeg |
+|---|---|---|
+| MB type / field | `0x1088 P_16x16+INTERLACED`, field=1 | `mb_type=0`, `mb_field=true` |
+| reference | `ref_cache[0]=[17,17,17,17]`, bottom field (`reference=2`), data offset 352, linesize 704 | `ref_pics0=[(3,0,0)]`, top field (`field_parity=1`), offset 0 |
+| MVD / MV | `mvd=[1,2]` (actual -2), `mv=[9,0]`, left `[10,2]` | `mvd=[-1,-2]`, `mvp=[10,4]`, `mv=[9,2]` |
+| reconstructed row0[16..] | `[95,97,86,87,87,...]` | `[73,82,87,87,87,...]` |
+
+FFmpeg's `FIX_MV_MBAFF` (`h264_mvpred.h:917`) halves the vertical component of
+a frame-mode left neighbour (`[10,4]` -> `[10,2]`); Oxmpeg used `[10,4]`.
+MBAFF field-parity selection also differs from FFmpeg's
+`(16+ref) ^ (mb_y&1)` mapping.
+
+Three incremental candidates were measured: flipping `field_parity`,
+FIX_MV_MBAFF neighbour scaling, and both together. All moved the first
+difference (Y(16,0) became 137, 90, then first diff at (88,0) 81/83) but the
+four-suite TOTAL stayed at 201/283 and total Y error grew in every case. They
+were reverted; no commit. Stage C's remaining gap is the MBAFF field-parity /
+MV-neighbour chain, not entropy.

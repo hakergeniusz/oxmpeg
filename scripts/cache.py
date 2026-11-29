@@ -124,23 +124,30 @@ def restore():
     return 0
 
 
-def gc():
+def gc(dry_run=False):
     man = load_manifest()
     keep = {rel: e for rel, e in man.items() if (LIVE / rel).exists()}
     blobs = {e["blob"] for e in keep.values()}
-    for b in (CACHE / "singles").glob("*.zst"):
-        if "singles/" + b.name not in blobs:
-            b.unlink()
-    for b in (CACHE / "chunks").glob("*.tar.zst"):
-        if "chunks/" + b.name not in blobs:
-            b.unlink()
+    stale = [b for b in (CACHE / "singles").glob("*.zst")
+             if "singles/" + b.name not in blobs]
+    stale += [b for b in (CACHE / "chunks").glob("*.tar.zst")
+              if "chunks/" + b.name not in blobs]
+    print("gc would keep %d entries and remove %d blobs%s" %
+          (len(keep), len(stale), " (dry run)" if dry_run else ""))
+    if dry_run:
+        return 0
+    for b in stale:
+        b.unlink()
     save_manifest(keep)
     run(["rsync", "-a", str(STAGING) + "/", str(CACHE) + "/"])
-    print("gc kept %d entries" % len(keep))
     return 0
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=["pack", "restore", "gc"])
-    sys.exit({"pack": pack, "restore": restore, "gc": gc}[ap.parse_args().action]())
+    ap.add_argument("--dry-run", action="store_true",
+                    help="gc: list stale blobs without deleting anything")
+    args = ap.parse_args()
+    actions = {"pack": pack, "restore": restore, "gc": lambda: gc(args.dry_run)}
+    sys.exit(actions[args.action]())
