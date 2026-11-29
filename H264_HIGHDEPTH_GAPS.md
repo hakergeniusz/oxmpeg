@@ -155,3 +155,40 @@ versus FFmpeg `[82,92,111,...]`, row 40 as `[493,481,457,...]` versus
 MBAFF `mb_y & !1` pair stride to every field-coded MB, which is wrong for PAFF
 after the second field row. Fixing P_SKIP alone cannot change the suite while
 this mapping is broken.
+
+## Measured 4:2:2 interlaced triage at 1460d63 (2026-11-29, no patch)
+
+All four remaining `Hi422FREXT16-19` vectors are CABAC, not CAVLC: 16/18 are
+PAFF (`picture_structure=1`) and 17/19 are MBAFF (`picture_structure=3`,
+`mb_aff_frame=1`), so the w28 CAVLC patch cannot be copied wholesale.
+Measurements with deblock disabled (`OXMPEG_NO_DEBLOCK=1` vs FFmpeg
+`-skip_loop_filter all -fps_mode passthrough`):
+
+| Vector | frame 0 | frame 1 |
+|---|---|---|
+| HF16 (PAFF, 1920x1088) | first Y(82,1) 60/58, row 32 at x=0 `505` vs `82`, Y diff 2,039,544 | first Y(1600,0) 62/65, Y diff 2,030,823 |
+| HF18 (PAFF, 720x480) | first Y(416,1) 395/398, row 32 at x=0 `495` vs `398`, Y diff 326,283 | first Y(336,0) 451/435, Y diff 328,390 |
+| HF17 (MBAFF, 1920x1088) | all three planes byte-exact | first Y(1304,0) 68/65, Y diff 2,015,192 |
+| HF19 (MBAFF, 720x480) | all three planes byte-exact | first Y(81,0) 342/341, Y diff 342,885 |
+
+HF16/HF18 frame 0 is a field-row mapping plus field-reference MVP problem:
+even/ top-field row 0..31 is correct, row 32 is wrong and row 33/64 go to
+zero; the bottom-field error starts at the known P_SKIP MB with left-inherited
+MV instead of FFmpeg's `zeromv`. HF17/HF19 frame 0 is only a 4:2:0-style
+deblock/parity delta (<=3) when deblock is on, so it is not the blocker.
+
+HF17/HF19 frame 1 is the MBAFF CABAC chain from Appendix AN/AP: FFmpeg
+`MB_MBAFF(sl) = mb_aff_frame && mb_field_decoding_flag` does not double
+`ref_count` for frame-mode MBs, while Oxmpeg passes literal `true`; the
+aligned-only CABAC init and `ref_idx >> 1` then shift the stream. Measured
+FFmpeg ground truth: HF17 MB(81,0) `mb_type=0x23008, cbp=16, mv=[0,0]`;
+HF19 MB(5,0) `0x3040, cbp=0, mv=[0,-11]`.
+
+Repair order: (A) per-MB `mb_mbaff`, NAL raw-parity unaligned init, and
+field-domain `ref_idx` preservation for HF17/HF19; (B) PAFF neighbour/row
+stepping for HF16/HF18, reusing only the shared hunks of
+`/var/cache/zstd5/w28-cvfi-paff.patch` and keeping the `!chroma422` chroma
+parity guard; (C) u16 4:2:2 prediction/IDCT trace at top-field row 32 if the
+residual `505/495` values remain. Do not apply the W20 P_SKIP-only fix,
+W13 row stepping alone, or any CAVLC-specific hunks. Evidence:
+`/var/cache/zstd5/hi422-measure/` (persistent).
