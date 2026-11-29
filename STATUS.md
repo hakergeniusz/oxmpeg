@@ -1,6 +1,8 @@
 # Oxmpeg measured status
 
-Verified at HEAD `d2dcd9b` (2026-11-28) with a freshly built binary.
+Verified at HEAD `5a15c97` (2026-11-29). Full H.264 / HEVC / VP9 suites and
+all gates were last run on the renamed code at `f41ffe0`; commits since then
+are docs-only or build-cache tooling.
 Counts are bit-exact framecrc matches against FFmpeg, except the JVT rows,
 which are MD5 matches against the ITU reference YUV, and rows stating an SNR.
 Research appendices keep their original dates and commits; the numbers below

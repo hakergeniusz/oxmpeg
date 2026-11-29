@@ -91,3 +91,9 @@ while each third-party source file keeps its original Apache 2.0 notice.
 
 References: GNU license list, entries for Apache License 2.0 and LGPL 2.1
 (https://www.gnu.org/licenses/license-list.html).
+
+## Project assets
+
+`logo.jpg` and `logo.webp` are AI-generated mascot artwork for the Oxmpeg
+project (rusty mechanical crab holding a stylized "2"), created for this
+repository and covered by the project's LGPL-2.1-or-later license.
