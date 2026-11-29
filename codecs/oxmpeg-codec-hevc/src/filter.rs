@@ -886,8 +886,13 @@ fn boundary_strength(curr: MvField, neigh: MvField, rpl: &[RefPicList; 2]) -> u8
         let n0 = poc(0, neigh.ref_idx[0]);
         let n1 = poc(1, neigh.ref_idx[1]);
         if c0 == n0 && c0 == c1 && n0 == n1 {
-            // Both fields reference the same L0 and L1 picture.
-            if mv_diff(curr.mv[0], neigh.mv[0]) || mv_diff(curr.mv[1], neigh.mv[1]) {
+            // All four references point at the same picture. FFmpeg's
+            // boundary_strength() (filter.c:702-709) requires both the direct
+            // and the cross MV comparisons to exceed four quarter pels before
+            // returning bs=1; checking only the direct pair is too strict.
+            let direct = mv_diff(curr.mv[0], neigh.mv[0]) || mv_diff(curr.mv[1], neigh.mv[1]);
+            let cross = mv_diff(curr.mv[0], neigh.mv[1]) || mv_diff(curr.mv[1], neigh.mv[0]);
+            if direct && cross {
                 return 1;
             }
             return 0;
