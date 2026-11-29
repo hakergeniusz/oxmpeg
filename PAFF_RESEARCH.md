@@ -2318,3 +2318,47 @@ combo patch and W19 chroma parity fix. Measured: MB(0,3) MV became
 the four-suite TOTAL stayed at 201/283 with no new ERROR/timeout, so the whole
 candidate stack was reverted. The remaining 21 luma differences and the other
 vectors still need separate fixes.
+
+### All known field fixes combined (2026-11-28, no patch)
+
+Wave 21 stacked every measured-but-insufficient fix in one worktree and ran
+the full four-suite sweep after each addition: W18 CABAC combo, W19 chroma
+parity, W20 field MVP, Appendix AC field 8x8 CAVLC scan table, and Appendix AG
+CAVLC PAFF addressing. The TOTAL stayed at 201/283 at every step, with per-suite
+counts fixed at 50/52, 27/27, 80/135, 44/69 and the same four baseline ERROR
+vectors. Individual representative vectors changed CRCs at almost every step
+(HCAFF1, FREXT02, Sharp_MP, HCHP3), but none flipped to MATCH: each vector has
+additional independent divergences in later frames. `HCHP3_HHI_A` stayed
+hang-free and no new ERROR/timeout appeared. fmt failed only on rustfmt line
+wrapping of the candidate, clippy and workspace tests passed. Because the gate
+did not rise, the whole stack was reverted. This strongly suggests incremental
+single-stage patches cannot flip interlaced vectors; a systematic rewrite of
+the interlaced path is needed for further H.264 parity.
+
+## Appendix AI: CAMA vs CVFI clusters are distinct (2026-11-28, no patch)
+
+Two four-member clusters from Appendix AG were measured at `c53e86f` with
+`-fps_mode passthrough` on FFmpeg. They do not share a root cause.
+
+- `CAMA1_TOSHIBA_B` (CABAC MBAFF): frame 0 IDR I MB(0,0) is bit-exact through
+  entropy, dequant and IDCT (`mb[0]=-7040`, reconstructed row
+  `[18,18,18,18,12,50,153,205,...]`). The first real divergence is the next P
+  frame MB(0,0): FFmpeg `mb_type=0x3040 (P_8x8), cbp=47, ref_idx=0,
+  mvd=[0,11], mv=[0,-11]`; Oxmpeg `mb_type=3 (P_8x8), cbp=95, ref_idx=2,
+  mvd=[0,12], mv=[0,12]`. MB type matches but `ref_idx`/`mvd` already split at
+  the CABAC entropy layer. This is not a field-row addressing or CAVLC issue.
+- `CVFI1_Sony_D` (CAVLC pure PAFF): FFmpeg top-field IDR MB(0,0) uses runtime
+  `field_scan=[0,4,1,8,12,5,9,13,2,6,10,14,3,7,11,15]`; Oxmpeg had
+  `mb_field=false` and applied the frame 4x4 zigzag, giving post-dequant
+  `[-5632,-1280,512,-320,...]` versus FFmpeg
+  `[-5632,-1280,0,0,-2240,800,-320,-400,...]`. Setting `mb_field=true` made
+  post-IDCT match FFmpeg; adding `paff_frame_mb_addr()` and field-row stepping
+  moved the first difference to Y(504,17) in a bottom-field 4x8 sub-partition
+  with matching MVs `[1,29]/[-44,28]` but wrong MC/reference samples.
+
+A 13-line CAVLC candidate (`field_pic_flag` -> `mb_field=true`,
+`paff_frame_mb_addr()`, two row-end `+= mb_width`) reduced CVFI frame 0 Y diff
+344888 -> 242654 (deblock on) / 207288 (off) and moved the first difference
+(0,0) -> (3,1) -> (504,17), but left CAMA unchanged and the four-suite TOTAL at
+201/283 with no new ERROR/timeout, so it was reverted. Next lead: the CAMA
+CABAC `ref_idx`/`mvd` split, which may be shared by other MBAFF vectors.
