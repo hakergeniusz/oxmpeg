@@ -21,6 +21,13 @@ are the current ones.
 
 ## Current caveats
 
+- JVT MD5 harness audited at `f5e17a2`: ITU golden YUV is byte-identical to
+  FFmpeg `rawvideo` output for the sampled vectors, and Wedeo's `--raw-yuv`
+  packing matches frame count, geometry, plane order and framecrc CRCs. The
+  failures are genuine decoded-pixel differences (e.g. CAMA1_TOSHIBA_B 91.26%
+  of bytes differ, CAMACI3_Sony_C 70.43%, HCAFF1_HHI_B 96.03%). Do not change
+  `suite_runner.py`, `framecrc.rs` packing or the JSON `result` hashes.
+  Evidence: `/var/cache/zstd5/jvt-yuv-audit/`.
 - PAFF top/bottom field pairing and field-view motion compensation are
   implemented as a bounded step (commit `e61b4af`), with documented trade-offs:
   the top-field first row was double-deblocked (fixed at 056ffec),
