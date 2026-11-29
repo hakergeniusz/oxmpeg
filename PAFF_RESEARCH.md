@@ -2844,3 +2844,24 @@ The pair's reconstructed u16 values already matched FFmpeg (`row0/1=412`,
 inside the field-model/reference reconstruction, not at CABAC or skip decoding.
 No patch, no sweep, no commit.
 
+## Appendix BA: CAVLC MBAFF ref_count doubling (2026-11-29, no patch)
+
+`CVMAQP3_Sony_D` is CAVLC. Its display frame 1 is a B frame
+(`field_poc=65537`, POC 1). At MB(1,0), FFmpeg gdb showed
+`mb_type=0xf0c0 (B_8x8+INTERLACED), field=1, qp=1, cbp=47` and L0 sub-partition
+0 with predicted MV `(7,0)`, MVD `(0,-13)`, final MV `(7,-13)`, ref=1. Oxmpeg
+parsed `raw_mb_type=22` with matching cbp but `decode_macroblock` failed after
+`bits_before_cbp=476`, leaving the rest of frame 1 at zero (36536 differing
+samples, first Y(16,0) 0/120).
+
+Root cause: FFmpeg `h264_cavlc.c:866/946/977/1015` uses
+`rc = ref_count << MB_MBAFF(sl)`; Oxmpeg `decode_mb_cavlc()` passed
+`num_ref_idx_*_active` directly, so field MBs read the wrong ref_idx width and
+the bitstream desynchronized. Applying the doubling on top of the deblock
+`top_xy` patch made that MB match FFmpeg (MV `(7,-13)`, ref_l0=1) and reduced
+frame 1 differences 36536 -> 31039 with max delta 255 -> 199, but the four-suite
+TOTAL stayed 201/283 with no new ERROR/timeout and no I-frame regression. The
+candidate was reverted and is preserved at
+`/var/cache/zstd5/w36-cvmaqp-candidate.patch`. Remaining divergence is further
+downstream in field reference selection/MC/row mapping, not entropy.
+
