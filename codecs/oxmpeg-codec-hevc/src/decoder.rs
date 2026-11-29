@@ -7,6 +7,8 @@
 
 use std::collections::VecDeque;
 
+use tracing::trace;
+
 use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
 use oxmpeg_codec::registry::DecoderFactory;
@@ -113,7 +115,16 @@ impl HevcDecoder {
         self.eos = false;
         self.slice_initialized = false;
 
-        let nals = self.split_nals(data)?;
+        let nals = self.split_nals(data).map_err(|e| {
+            trace!(error = ?e, packet_len = data.len(), "HEVC split_nals failed");
+            e
+        })?;
+        trace!(
+            packet_len = data.len(),
+            pts,
+            nal_count = nals.len(),
+            "HEVC decode_packet start"
+        );
         // EOS/EOB flags within this packet.
         let mut eos_at_start = true;
         for nal in &nals {
@@ -131,19 +142,41 @@ impl HevcDecoder {
         }
 
         for nal in nals {
-            let (header, ebsp) = parse_nal_header(nal)?;
+            let (header, ebsp) = parse_nal_header(nal).map_err(|e| {
+                trace!(error = ?e, nal_len = nal.len(), "HEVC parse_nal_header failed");
+                e
+            })?;
+            trace!(nal_type = ?header.nal_unit_type, nuh_layer_id = header.nuh_layer_id, nal_len = nal.len(), "HEVC nal");
             let rbsp = ebsp_to_rbsp(ebsp);
             match header.nal_unit_type {
-                NalUnitType::Vps | NalUnitType::Sps | NalUnitType::Pps => {
-                    self.ps.decode_nal(nal)?;
+                NalUnitType::Vps | NalUnitType::Sps | NalUnitType::Pps
+                    if header.nuh_layer_id == 0 =>
+                {
+                    if let Err(e) = self.ps.decode_nal(nal) {
+                        trace!(
+                            nal_type = ?header.nal_unit_type,
+                            nuh_layer_id = header.nuh_layer_id,
+                            error = ?e,
+                            "HEVC parameter set decode failed"
+                        );
+                        return Err(e);
+                    }
                 }
                 t if t.is_vcl() && header.nuh_layer_id == 0 => {
-                    self.decode_slice(&rbsp, header.nal_unit_type, header.nuh_temporal_id_plus1)?;
+                    self.decode_slice(&rbsp, header.nal_unit_type, header.nuh_temporal_id_plus1)
+                        .map_err(|e| {
+                            trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
+                            e
+                        })?;
                 }
                 _ => {}
             }
         }
-        self.finish_frame()?;
+        self.finish_frame().map_err(|e| {
+            trace!(error = ?e, "HEVC finish_frame failed");
+            e
+        })?;
+        trace!("HEVC decode_packet ok");
         Ok(())
     }
 
@@ -210,16 +243,26 @@ impl HevcDecoder {
             self.poc_tid0,
             self.last_eos,
             self.slice_initialized,
-        )?;
+        ).map_err(|e| {
+            trace!(error = ?e, pps_id, sps_id, nal_type = ?nal_type, "HEVC parse_slice_header failed");
+            e
+        })?;
+        trace!(pps_id, sps_id, poc = sh.poc, first_slice, nal_type = ?nal_type, "HEVC slice header");
 
         if first_slice {
             self.finish_frame()?;
-            self.start_frame(&sh, &sps, sps_id)?;
+            self.start_frame(&sh, &sps, sps_id).map_err(|e| {
+                trace!(error = ?e, pps_id, sps_id, poc = sh.poc, "HEVC start_frame failed");
+                e
+            })?;
         } else if self.cur_ref.is_none() {
             return Err(Error::InvalidData);
         }
 
-        self.decode_slice_data(rbsp, &sh, &sps, &pps)?;
+        self.decode_slice_data(rbsp, &sh, &sps, &pps).map_err(|e| {
+            trace!(error = ?e, pps_id, sps_id, poc = sh.poc, "HEVC decode_slice_data failed");
+            e
+        })?;
         self.slice_initialized = true;
 
         // 8.3.1: prevTid0Pic update.
@@ -414,6 +457,12 @@ impl HevcDecoder {
         let data_offset = sh.data_offset.min(rbsp.len());
         let slice_data = &rbsp[data_offset..];
         let sub_offsets = self.wpp_offsets(sh, slice_data, sps);
+        trace!(
+            data_offset,
+            slice_len = slice_data.len(),
+            entry_offsets = sh.num_entry_point_offsets,
+            "HEVC slice data"
+        );
         let mut cabac = Cabac::new(slice_data)?;
         cabac.init_state_from_slice(sh);
 
@@ -595,7 +644,10 @@ impl CtuDecoder<'_, '_> {
                 }
             }
 
-            let more = self.decode_ctb(rs, x, y, ts)?;
+            let more = self.decode_ctb(rs, x, y, ts).map_err(|e| {
+                trace!(error = ?e, ts, rs, x, y, "HEVC decode_ctb failed");
+                e
+            })?;
             ts += 1;
             // FFmpeg's ff_hevc_save_states(): publish the contexts after the
             // second CTB of a row (or every CTB when the row is two wide) so
