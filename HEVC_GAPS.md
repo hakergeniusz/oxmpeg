@@ -25,7 +25,7 @@ pixels.
 
 ## Overall parity
 
-Current at HEAD `55a5a5a`: 72/227 bit-exact vectors. The progression below is
+Current at HEAD `d4e05cd`: 78/227 bit-exact vectors. The progression below is
 recorded at the commits named in each step.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
@@ -409,3 +409,21 @@ matches include `frame-packing-not-output.hevc`, `NoOutPrior_B_Qualcomm_1.bit`,
 `ENTP_A_LG_2.bit` and `SAO_G_Canon_3.bit`. fmt, clippy and workspace tests
 passed. Remaining large groups are zero-frame `LEN` mismatches and the
 4-vector `f1 Y(173,284) 83/82` signature.
+
+## PPS multilayer extension fixed for base-layer streams (commit d4e05cd, 2026-11-29)
+
+At 72/227 the six-vector `f0 LEN:(0,24576)` group produced no frames because
+the base-layer PPS carried `pps_multilayer_extension_flag=1` and Oxmpeg
+returned `PatchwelcomeNotImplemented`. FFmpeg consumes those bits instead.
+Two vectors also had `nuh_layer_id=6 && max_sub_layers_minus1=7` parameter
+sets, which FFmpeg ignores as non-base-layer while Oxmpeg rejected.
+
+Implementing `pps_multilayer_extension()` bit consumption (keeping the
+unsupported `colour_mapping_table` error) and ignoring parameter sets from
+non-base layers raised the full sweep from 72/227 to **78/227** with six new
+matches: `frame-packing-boundary-base/enhancement/multiview/nested.hevc`,
+`mv_nuh_layer_id.bit` and `MVHEVCS_B.bit`. No vectors were lost and the same
+three pre-existing ERROR entries remained. fmt, clippy and workspace tests
+passed. Remaining zero-frame groups (`DBLK_D/E/G_VIXS_*`, `PS_A_VIDYO_3`) have
+other roots, including `decode_ctb` InvalidData and PPS range/3d/SCC
+extensions.
