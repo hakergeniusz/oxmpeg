@@ -2768,3 +2768,42 @@ Everything was reverted; no commit. The 1256-line combined patch is preserved
 at `/var/cache/zstd5/w33-rewrite.patch`, with the full sweep log at
 `/var/cache/zstd5/w33-sweep1.log`.
 
+## Appendix AW: field-POC pipeline verified and exhausted (2026-11-29, no patch)
+
+Ground truth at `ff_h264_init_poc` (`h264_parse.c:364`) confirmed the AU
+hypothesis: `CAMA1_TOSHIBA_B` frame POC pairs `[0,1]`, `[65536,65537]`,
+`[-4,-3]` with `delta_pic_order_cnt_bottom=1`; pure-PAFF vectors used
+`[base,INT_MAX]` / `[INT_MAX,base]`, and every first inter-frame reference had
+`field_poc[0] != field_poc[1]` (typically `[65536,65537]`). Oxmpeg stored
+`[poc,poc]` at baseline.
+
+Wave 34 implemented field pairs end to end on the w30 base: `compute_poc_type0/1/2`
+returned `(frame_poc, field_pair)` without changing `current_poc`, frames got
+`[base, base+delta_bottom]`, top/bottom fields got the unused half `INT_MAX`,
+placeholder and in-flight stores carried the pair, PAFF bottom continuation
+wrote only `field_poc[1]`, and `refs.rs` consumers stayed unchanged. A fresh
+release sweep showed **75 FAIL vectors changed CRC**, confirming the data
+reached the reference chain, but the four-suite TOTAL stayed 201/283 with zero
+MATCH flips and zero regressions; `HCHP3_HHI_A` remained FAIL without timeout.
+All changes were reverted, no commit. The hypothesis is now closed: feeding
+real field POC into DPB is not the missing input.
+
+## Appendix AX: MBAFF deblock top_xy adjustment (2026-11-29, no patch)
+
+`CVMAQP3_Sony_D` / `CVMAQP2_Sony_G` frame 0 first differed at Y(2,28)
+102/FFmpeg 100 in field-mode MB(0,2), horizontal edge 0. Both decoders had
+`bS=[3,3,3,3]`; the split was the neighbour QP: FFmpeg `h264_loopfilter.c:594`
+used `qp=42` (`alpha=101, beta=14, tc0=9`), while Oxmpeg used `cur_qp=39` and
+a two-rows-up field MB QP of 51, giving `avg_qp=45` (`alpha=144, beta=15,
+tc0=13`). FFmpeg `fill_filter_caches` (`h264_slice.c:2438-2445`) switches
+`top_xy` from `mb_xy-2*mb_stride` to `mb_xy-mb_stride` when the two-rows-up
+same-field MB is frame-coded; Oxmpeg `deblock.rs` hard-coded `2*mb_width`.
+
+A 150-line patch adding `deblock_top_xy()` and using it for bS/QP/chroma QP
+made both vectors' frame 0 Y/U/V differences go to `0/0/0`, but the full
+sweep stayed at 201/283 with no new ERROR/timeout and no MATCH flip; 27 FAIL
+vectors changed MD5 but stayed FAIL. `CVMAQP3` frames 1-14 and 16 still
+diverge with deblock disabled, so the remaining error is entropy/MC. The
+patch was reverted; it is preserved at
+`/var/cache/zstd5/snapshots/w33-h264-deblock/topxy-deblock.patch`.
+
