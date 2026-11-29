@@ -25,7 +25,7 @@ pixels.
 
 ## Overall parity
 
-Current at HEAD `56eccce`: 54/227 bit-exact vectors. The progression below is
+Current at HEAD `55a5a5a`: 72/227 bit-exact vectors. The progression below is
 recorded at the commits named in each step.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
@@ -386,4 +386,26 @@ and no new decoder ERROR/timeout. Newly matching vectors include
 `frame-packing-changed.hevc`, `AMVP_B_MTK_4.bit`, `INITQP_A/B_Sony_1.bit`,
 `MERGE_A/B/D_TI_3.bit`, `MERGE_F_MTK_4.bit`, `SAO_E_Canon_4.bit`,
 `SAO_F_Canon_3.bit`, `SLICES_A_Rovi_3.bit`, `TMVP_A_MS_2.bit` and
-`TSKIP_A_MS_2/3.bit`. The 3-vector `f1 Y(382,32) 128/127` group still fails.
+`TSKIP_A_MS_2/3.bit`. The 3-vector `f1 Y(382,32) 128/127` group still fails at
+that point.
+
+## BI/BI deblock strength for shared reference (commit 55a5a5a, 2026-11-29)
+
+At 54/227 the 3-vector group `MERGE_C/E_TI_3.bit`, `PMERGE_A_TI_3.bit` shared
+`f1 Y(382,32) 128/127`. Gdb/trace pushed the divergence earlier to POC4
+vertical edge `x=384,y=32`: FFmpeg `filter.c:551` gave `bs=0` while Oxmpeg gave
+`bs=1`. Both decoders had `pred_flag=3/3` (BI/BI), `ref_idx=(0,0)/(0,0)`,
+`curr MV=(-11,4)(-6,9)`, `left MV=(-6,6)(-9,7)` and `cbf=0/0`. Direct MV
+difference `dx=5` reached the threshold, but cross differences `(-2,-3)` and
+`(0,3)` did not; FFmpeg requires **both** direct and cross comparisons to
+exceed four quarter-pels when all four references are the same picture, while
+Oxmpeg checked only the direct pair.
+
+Changing `boundary_strength()`'s `c0==n0 && c0==c1 && n0==n1` branch to require
+`direct && cross` raised the full sweep from 54/227 to **72/227** with 18 new
+matches, zero lost vectors and the same three pre-existing ERROR entries. New
+matches include `frame-packing-not-output.hevc`, `NoOutPrior_B_Qualcomm_1.bit`,
+`MERGE_G_HHI_4.bit`, `RQT_A..G_HHI_4.bit`, `CAINIT_A/B/D_SHARP_4.bit`,
+`ENTP_A_LG_2.bit` and `SAO_G_Canon_3.bit`. fmt, clippy and workspace tests
+passed. Remaining large groups are zero-frame `LEN` mismatches and the
+4-vector `f1 Y(173,284) 83/82` signature.
