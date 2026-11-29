@@ -2747,3 +2747,24 @@ are consumers and should stay unchanged. `decoder.rs:785` is gap-fill and
 should keep `[poc,poc]`. Avoid w30-modified ranges in `decoder.rs`
 (1100-1109, 1191-1198, 1709-1900, 2311-2494, 2866-2873).
 
+## Appendix AV: CABAC row stepping + MAP_MVS combo (2026-11-29, no patch)
+
+Wave 33 added three structural pieces on top of the w30 base: CABAC PAFF
+row-end `mb_addr += mb_width` (FFmpeg `h264_slice.c:2842-2847` steps both
+CABAC and CAVLC paths), per-MB `mv_ctx.field_top` tied to `ctx.mb_field`, and
+A/B/C `FIX_MV_MBAFF`/`MAP_MVS` mapping (field-neighbour ref doubled with
+`mv_y` halved, reverse otherwise). High-depth kept the baseline u16/i32 path
+and no 4:2:0-only chroma parity for 4:2:2.
+
+The full four-suite sweep stayed at 201/283 (50/52, 27/27, 80/135, 44/69)
+with no new ERROR/timeout and no I-frame regression. Pixel improvements were
+large: `Hi422FREXT16_SONY_A` frame 0 became **bit-exact on all planes** (from
+2,039,544 differing Y samples), though frame 1 still had 501,848 differences
+and the whole vector failed; `CAMACI3_Sony_C` frame 1 first difference moved
+from 89/62 to 91/62 with 6123 differing samples and still failed its MD5. No
+ablation builds were possible because the build slot was saturated.
+
+Everything was reverted; no commit. The 1256-line combined patch is preserved
+at `/var/cache/zstd5/w33-rewrite.patch`, with the full sweep log at
+`/var/cache/zstd5/w33-sweep1.log`.
+
