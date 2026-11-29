@@ -2412,3 +2412,43 @@ The four-suite TOTAL still stayed at 201/283 with the same per-vector
 CAMA result (6/90 frames). Remaining CAMA differences are whole-frame
 reconstruction/reference-chain errors (frame 0 Y_max 255, U_max 177,
 V_max 204; matching frames recur at 2, 17, 32, 47, 62, 77), not entropy.
+
+## Appendix AK: CAMA I-frame period and MBAFF field-view gap (2026-11-28, analysis)
+
+Read-only frame analysis of `CAMA1_TOSHIBA_B` at `98c0723` confirmed that only
+the six I frames (display 2, 17, 32, 47, 62, 77) match; all 84 inter frames
+differ. The 15-frame period is the I-frame interval, not IDR, scene change or
+DPB flush: there is one IDR shown at frame 2, and five non-IDR I frames every
+15 frames. Display frames 0 and 1 are negative-POC P frames. Reference list
+ordering matched FFmpeg's `h264_initialise_ref_list()` in Oxmpeg trace logs.
+
+Two AJ defects are still present in the baseline source: `decoder.rs:2850-2872`
+passes literal `true` as `mb_mbaff` instead of the per-MB field flag, and
+`cabac.rs:50-62` always uses aligned CABAC init. Trace logs showed 55 of 89
+slice decodes terminating early (e.g. 52 MB instead of 396), which explains
+whole-frame differences before any MC analysis.
+
+The deeper reconstruction gap: FFmpeg `h264_refs.c:268-289` adds two field-view
+entries per MBAFF reference and `h264_mb_template.c:63-90` maps `ref_cache` to
+`(16+ref) ^ (mb_y&1)` for field-mode MBs. Oxmpeg's `to_ref_pic()` only creates
+`RefPic::frame` for MBAFF references, so in `mb.rs::apply_mc_partition()`
+`field_view = ref_pic.is_field() && ctx.mb_field` is always false. Field-mode
+MBs write with doubled destination stride but read references with frame
+stride. Measured by trace: 11166 of 19360 MBs are field-mode, so this path is
+large. The chain breaks at each I frame, which needs no reference.
+
+Implementation plan (not applied):
+
+1. Restore the AJ fixes: per-MB field flag as `mb_mbaff`, and NAL raw-parity
+   driven three-byte unaligned CABAC init. Check dec1 (display frame 0) reaches
+   396 decoded MB instead of 52 and display frame 0 CRC becomes `0x9a9ce366`.
+2. In `mb.rs::apply_mc_partition()`, set
+   `field_view = ctx.mb_field && (ref_pic.is_field() || ctx.is_mbaff)`; derive
+   `field_parity` from `ref_pic.parity` or `(mb_y&1)+1`; use it for the existing
+   bottom-offset logic, and add the 4:2:0 chroma compensation
+   `chroma_ref_y += 2*((mb_y&1)-(field_parity-1))`.
+3. Only if B frames remain wrong, revisit direct-mode ref indices and MBAFF
+   implicit weights (`h264_slice.c:716-745`).
+
+Acceptance: matched frames > 6/90, I-frame CRCs unchanged, display frame 0
+Y diff 101020 -> 0, and four-suite TOTAL above 201/283 with no new ERROR.
