@@ -71,6 +71,18 @@ Reference assets: FATE vectors in `/var/cache/zstd5/wedeo-ref/fate-suite`, JVT
 vectors in `/var/cache/zstd5/wedeo-ref/jvt-vectors`, debug FFmpeg at
 `/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g`.
 
+## Scratch files and tmpfs
+
+- Never write YUV dumps, trace logs or other large artifacts under `/tmp`.
+  `/tmp` is a 7.8 GB tmpfs; past agents filled it with multi-gigabyte dumps.
+  Put all such files under `/var/cache/zstd5/<task>/` instead.
+- `scripts/agent_env.sh` sets `TMPDIR` and snapshots to persistent paths under
+  `/var/cache/zstd5/`; source it before spawning work. Subagent prompts must
+  repeat this requirement because each subagent starts with a fresh context.
+- Run `scripts/check_tmp.sh` after any agent run. It fails if any file under
+  `/tmp/ai-agent` exceeds 50 MB or if `/tmp` is over 50% full. Do not commit or
+  declare a wave done while it fails.
+
 ## Verification gates before any push
 
 1. Rebuild a fresh binary with the current tree. Never trust a stale binary or a

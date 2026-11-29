@@ -33,8 +33,10 @@ fi
 
 # Per-agent scratch. std::env::temp_dir() honours TMPDIR, so Rust FATE tests
 # with fixed filenames (asynth-44100-2.wav etc.) stay isolated.
-export TMPDIR="/tmp/ai-agent/oxmpeg-agent-$OXMPEG_AGENT_ID-tmp"
-export OXMPEG_SNAPSHOT_DIR="/tmp/ai-agent/oxmpeg-agent-$OXMPEG_AGENT_ID-snapshots"
+# Scratch must live on the persistent disk, never on tmpfs: YUV dumps and trace
+# logs from conformance runs routinely exceed 100 MB and have filled /tmp.
+export TMPDIR="/var/cache/zstd5/agent-scratch/oxmpeg-agent-$OXMPEG_AGENT_ID/tmp"
+export OXMPEG_SNAPSHOT_DIR="/var/cache/zstd5/snapshots/oxmpeg/agent-$OXMPEG_AGENT_ID"
 mkdir -p "$TMPDIR" "$OXMPEG_SNAPSHOT_DIR"
 
 # Shared, read-only conformance assets. Fetched once by the assets agent.
