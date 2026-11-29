@@ -192,3 +192,30 @@ parity guard; (C) u16 4:2:2 prediction/IDCT trace at top-field row 32 if the
 residual `505/495` values remain. Do not apply the W20 P_SKIP-only fix,
 W13 row stepping alone, or any CAVLC-specific hunks. Evidence:
 `/var/cache/zstd5/hi422-measure/` (persistent).
+
+## Measured staged attempt at 1921981 (2026-11-29, no patch)
+
+Wave 32 applied the A/B stages in order and measured each with a fresh release
+binary:
+
+- Stage A (per-MB `mb_mbaff` + NAL raw-parity unaligned CABAC init): HF17 frame 1
+  Y(1304,0) went 68 -> 65 (matching FFmpeg) and the first difference moved to
+  (1808,0); HF19 Y(81,0) went 342 -> 341 (matching). Both frame 0 vectors
+  stayed byte-exact. TOTAL stayed 201/283.
+- Adding field-domain `ref_idx` preservation produced similar pixel values but
+  introduced a real 120 s timeout on `HCHP3_HHI_A`, so that sub-variant was
+  rejected.
+- Stage B (PAFF shared hunks from `w28-cvfi-paff.patch`: `field_top` two-row
+  neighbours, field row stepping, top-right widening, L1 `self_field_ref`
+  guard; no CAVLC hunks and no `cmvy` chroma parity): HF16 frame 0 became
+  **byte-exact**; HF18 frame 0 Y diff dropped 326283 -> 235 with row 32/33/64
+  x=0 now 398/398, 398/398 and 366/366. Their frame 1 errors also dropped.
+- A+B together preserved both improvements: HF17/HF19 first-difference
+  probes matched FFmpeg and HF16/HF18 frame 0 stayed exact; `HCHP3_HHI_A`
+  remained FAIL without timing out.
+
+The four-suite TOTAL was 201/283 at every stage (50/52, 27/27, 80/135,
+44/69) with no new ERROR/timeout in the final variants. Stage C was not needed
+because the `505/495` row-32 residual disappeared after Stage B. All
+candidates were reverted; no commit. Logs: `/tmp/ai-agent/w32-*.log`
+(ephemeral), YUV/scripts in `/var/cache/zstd5/hi422-measure/`.
