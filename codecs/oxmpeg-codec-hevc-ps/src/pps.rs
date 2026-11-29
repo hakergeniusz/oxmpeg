@@ -202,6 +202,42 @@ fn pps_range_extensions(br: &mut BitReader<'_>, pps: &mut Pps, sps: &Sps) -> Res
     Ok(())
 }
 
+/// PPS multilayer extension (FFmpeg `pps_multilayer_extension`). Base-layer
+/// decoding does not use these values, but they must be consumed to keep the
+/// remaining extension syntax aligned with FFmpeg.
+fn pps_multilayer_extension(br: &mut BitReader<'_>) -> Result<()> {
+    let _poc_reset_info_present_flag = br.read_flag()?;
+    if br.read_flag()? {
+        br.skip_bits(6); // pps_scaling_list_ref_layer_id
+    }
+    let num_ref_loc_offsets = br.read_ue()?;
+    for _ in 0..num_ref_loc_offsets {
+        br.skip_bits(6); // ref_loc_offset_layer_id
+        if br.read_flag()? {
+            for _ in 0..4 {
+                br.read_se()?; // scaled_ref_layer offsets
+            }
+        }
+        if br.read_flag()? {
+            for _ in 0..4 {
+                br.read_se()?; // ref_region offsets
+            }
+        }
+        if br.read_flag()? {
+            br.read_ue31()?; // phase_hor_luma
+            br.read_ue31()?; // phase_ver_luma
+            br.read_ue()?; // phase_hor_chroma + 8
+            br.read_ue()?; // phase_ver_chroma + 8
+        }
+    }
+    if br.read_flag()? {
+        // colour_mapping_table() is not implemented; the base layer does not
+        // use it.
+        return Err(Error::PatchwelcomeNotImplemented);
+    }
+    Ok(())
+}
+
 /// PPS screen-content-coding extension (FFmpeg `pps_scc_extension`), limited
 /// to the scalar fields needed by slice headers (palette initializers are
 /// consumed but not stored).
@@ -514,7 +550,10 @@ pub fn parse_pps(rbsp: &[u8], sps: &Sps) -> Result<Pps> {
         if sps.ptl.profile_idc >= PROFILE_HEVC_REXT as u32 && pps.pps_range_extensions_flag {
             pps_range_extensions(&mut br, &mut pps, sps)?;
         }
-        if pps.pps_multilayer_extension_flag || pps.pps_3d_extension_flag {
+        if pps.pps_multilayer_extension_flag {
+            pps_multilayer_extension(&mut br)?;
+        }
+        if pps.pps_3d_extension_flag {
             return Err(Error::PatchwelcomeNotImplemented);
         }
         if pps.pps_scc_extension_flag {
