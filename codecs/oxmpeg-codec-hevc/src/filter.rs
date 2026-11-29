@@ -55,6 +55,51 @@ pub fn filter_picture(
     }
 
     if sps.sao_enabled {
+        // FFmpeg's sao_filter_CTB() calls restore_tqb_pixels() after each
+        // CTB when pcm_loop_filter_disabled (or transquant_bypass) is set:
+        // SAO must not change I_PCM samples. Save them before the SAO pass
+        // and write them back after it.
+        let pcmf = (sps.pcm_enabled && sps.pcm.pcm_loop_filter_disabled)
+            || pps.transquant_bypass_enable_flag;
+        let mut pcm_saved: Vec<(usize, usize, u16)> = Vec::new();
+        if pcmf {
+            let min_pu = 1usize << sps.log2_min_pu_size;
+            let comp_count = if sps.chroma_format_idc != 0 { 3 } else { 1 };
+            for py in 0..sps.min_pu_height as usize {
+                for px in 0..pic.min_pu_width {
+                    if pic
+                        .is_pcm
+                        .get(py * pic.min_pu_width + px)
+                        .copied()
+                        .unwrap_or(0)
+                        == 0
+                    {
+                        continue;
+                    }
+                    let x0 = px << sps.log2_min_pu_size;
+                    let y0 = py << sps.log2_min_pu_size;
+                    for c in 0..comp_count {
+                        let (hs, vs) = if c == 0 {
+                            (0, 0)
+                        } else {
+                            (sps.hshift[c], sps.vshift[c])
+                        };
+                        let (pw, ph) = pic.plane_size[c];
+                        for j in 0..(min_pu >> vs) {
+                            for i in 0..(min_pu >> hs) {
+                                let x = (x0 >> hs) + i;
+                                let y = (y0 >> vs) + j;
+                                if x < pw && y < ph {
+                                    let idx = pic.index(c, x, y);
+                                    pcm_saved.push((c, idx, pic.planes[c][idx]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // FFmpeg's `hevcdec.c:150-166` allocates one `sao_pixel_buffer_h/v`
         // pair per component. Each plane has its own width/height, so a
         // single shared buffer indexed with the component's plane size lets
@@ -79,6 +124,9 @@ pub fn filter_picture(
                     ry * ctb_size,
                 )?;
             }
+        }
+        for (c, idx, value) in pcm_saved {
+            pic.planes[c][idx] = value;
         }
     }
     Ok(())
@@ -151,6 +199,25 @@ fn deblock_ctb(
     let mut x_end2;
     let bit_depth = sps.bit_depth as u8;
 
+    // FFmpeg's deblocking_filter_CTB() (filter.c:524-527) sets `pcmf` when
+    // PCM samples must not be filtered, and uses get_pcm() to build the
+    // no_p/no_q masks passed to the loop filters. Without these masks the
+    // deblocking filter changes samples inside and next to I_PCM CUs.
+    let pcmf =
+        (sps.pcm_enabled && sps.pcm.pcm_loop_filter_disabled) || pps.transquant_bypass_enable_flag;
+    let is_pcm = |x: i32, y: i32| -> bool {
+        if !pcmf || x < 0 || y < 0 {
+            return false;
+        }
+        let px = (x as u32 >> sps.log2_min_pu_size) as usize;
+        let py = (y as u32 >> sps.log2_min_pu_size) as usize;
+        pic.is_pcm
+            .get(py * pic.min_pu_width + px)
+            .copied()
+            .unwrap_or(0)
+            != 0
+    };
+
     for y in (y0..y_end).step_by(8) {
         // Vertical luma boundaries.
         let mut x = if x0 == 0 { 8 } else { x0 };
@@ -173,6 +240,8 @@ fn deblock_ctb(
                     },
                 ];
                 let base = pic.index(0, x as usize, y as usize);
+                let no_p = [is_pcm(x - 1, y), is_pcm(x - 1, y + 4)];
+                let no_q = [is_pcm(x, y), is_pcm(x, y + 4)];
                 dsp::deblock::loop_filter_luma(
                     &mut pic.planes[0],
                     base,
@@ -180,8 +249,8 @@ fn deblock_ctb(
                     pic.stride[0] as isize,
                     beta,
                     &tc,
-                    &[false, false],
-                    &[false, false],
+                    &no_p,
+                    &no_q,
                     bit_depth,
                 )
                 .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
@@ -221,6 +290,8 @@ fn deblock_ctb(
                     },
                 ];
                 let base = pic.index(0, x as usize, y as usize);
+                let no_p = [is_pcm(x, y - 1), is_pcm(x + 4, y - 1)];
+                let no_q = [is_pcm(x, y), is_pcm(x + 4, y)];
                 dsp::deblock::loop_filter_luma(
                     &mut pic.planes[0],
                     base,
@@ -228,8 +299,8 @@ fn deblock_ctb(
                     1,
                     beta,
                     &tc,
-                    &[false, false],
-                    &[false, false],
+                    &no_p,
+                    &no_q,
                     bit_depth,
                 )
                 .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
@@ -286,14 +357,16 @@ fn deblock_ctb(
                             (x >> sps.hshift[c]) as usize,
                             (y >> sps.vshift[c]) as usize,
                         );
+                        let no_p = [is_pcm(x - 1, y), is_pcm(x - 1, y + 4 * v)];
+                        let no_q = [is_pcm(x, y), is_pcm(x, y + 4 * v)];
                         dsp::deblock::loop_filter_chroma(
                             &mut pic.planes[c],
                             base,
                             1,
                             pic.stride[c] as isize,
                             &c_tc,
-                            &[false, false],
-                            &[false, false],
+                            &no_p,
+                            &no_q,
                             bd,
                         )
                         .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
@@ -356,14 +429,16 @@ fn deblock_ctb(
                             (x >> sps.hshift[c]) as usize,
                             (y >> sps.vshift[c]) as usize,
                         );
+                        let no_p = [is_pcm(x, y - 1), is_pcm(x + 4 * h, y - 1)];
+                        let no_q = [is_pcm(x, y), is_pcm(x + 4 * h, y)];
                         dsp::deblock::loop_filter_chroma(
                             &mut pic.planes[c],
                             base,
                             pic.stride[c] as isize,
                             1,
                             &c_tc,
-                            &[false, false],
-                            &[false, false],
+                            &no_p,
+                            &no_q,
                             bd,
                         )
                         .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
