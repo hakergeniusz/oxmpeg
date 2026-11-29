@@ -2541,3 +2541,30 @@ top changed CRC to `0xbfd22636` and Y diff to 82107, still 6/90 frames. The
 full four-suite TOTAL remained 201/283 with no new ERROR/timeout and no
 `HCHP3_HHI_A` timeout, so all candidates were reverted. CAMA's remaining gap
 is in pixel reconstruction/reference-chain, not CABAC context selection.
+
+## Appendix AO: pure-PAFF CAVLC fixes nearly converge (2026-11-29, no patch)
+
+At `f0d43fa` the CVFI baseline still failed at `(0,0)` (Y diff 344872, deblock
+off). Wave 28 replayed the 13-line CAVLC candidate and then completed the
+PAFF slice setup step by step:
+
+| Step | first diff | Y diff (deblock off) | row17 cols504-511 |
+|---|---|---|---|
+| baseline | `(0,0)` 8/0 | 344872 | `[0,0,2,2,15,27,24,23]` |
+| CAVLC candidate | `(504,17)` 73/87 | 207288 | `[73,74,73,75,89,89,89,89]` |
+| + full PAFF slice setup | `(322,27)` 30/29 | 30353 | exact `[87,88,87,89,...]` |
+| + chroma parity / L1 guard | `(322,27)` (Y unchanged) | 30353 | still exact |
+
+The full PAFF setup added two-row top neighbours, bottom-field pre-deblock,
+`inline_deblock_paff_bottom_row()`, field row stepping, no MBAFF left remap,
+and B/C neighbours at `mb_y-2`. Deblock-on Y diff fell 242654 -> 127272.
+Applying FFmpeg's chroma parity to `cmvy` (not the chroma row coordinate)
+reduced U diff 26401 -> 2104 and V diff 25600 -> 2108, and the L1
+`self_field_ref` guard removed the `HCHP3_HHI_A` timeout introduced in step 2
+(ERROR -> FAIL). Widening top-right availability to `ctx.mb_field` gave no
+further gain.
+
+Full four-suite sweep stayed at 201/283 at every step, with no vector flipping
+to MATCH and no new ERROR/timeout in the final version, so all changes were
+reverted. The complete patch is preserved at
+`/var/cache/zstd5/w28-cvfi-paff.patch` for a future combined attempt.
