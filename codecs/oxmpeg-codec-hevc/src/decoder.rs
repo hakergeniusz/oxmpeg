@@ -1019,6 +1019,12 @@ impl CtuDecoder<'_, '_> {
             }
             if pcm_flag {
                 self.decode_pcm(x0, y0, log2_cb_size)?;
+                // FFmpeg's hls_pcm_sample() (hevcdec.c:2523-2525) marks the
+                // PCM CU in is_pcm when pcm_loop_filter_disabled is set so
+                // deblock and SAO leave its samples untouched.
+                if self.sps.pcm.pcm_loop_filter_disabled {
+                    self.set_pcm(x0, y0, log2_cb_size);
+                }
                 intra_defaults(&mut self.intra, self.sps, x0, y0, log2_cb_size, self.pic);
             } else {
                 intra_prediction_unit(
