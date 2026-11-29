@@ -2865,3 +2865,25 @@ candidate was reverted and is preserved at
 `/var/cache/zstd5/w36-cvmaqp-candidate.patch`. Remaining divergence is further
 downstream in field reference selection/MC/row mapping, not entropy.
 
+## Appendix BB: CAVLC field scan + ref_count align entropy (2026-11-29, no patch)
+
+Wave 38 applied Appendix AC (`FIELD_SCAN_8X8_CAVLC`) and Appendix BA's
+`ref_count << MB_MBAFF` together at `2cd8e9c`. The four-suite TOTAL stayed
+201/283 after each stage, with no I-frame regression and no `HCHP3_HHI_A`
+timeout, so both candidates were reverted.
+
+Important measured result: on `FREXT02_JVC_C` frame 1, the combination removed
+the previously observed entropy desync. All 394 MB `mb_type` and `cbp` values
+now match FFmpeg (Wedo `raw_mb_type=3, cbp=2, field=true` vs FFmpeg
+`mb_type=0x10030c0, cbp=2, qp=30`), and the bit position differs by a constant
++8 from the slice header. The first pixel difference after disabling deblock
+moved to MB(1,0) Y(16,0) 217/FFmpeg 214.
+
+At that MB (P_L0_L0_16x8 field, `cbp=12, qp=30`) FFmpeg part1 used left MV
+`(-2,0)` and predicted MV `(-2,0)`, giving MVD `(-5,0)` and final MV `(-7,0)`.
+Oxmpeg used left MV `(-3,0)` and considered top/corner neighbours available
+with `mv=(0,0)`, so `mvp=(0,0)`, MVD `(-5,0)` and final MV `(-5,0)`. The
+remaining split is MBAFF CAVLC MV-neighbour availability/ref mapping, i.e. the
+MAP_MVS/FIX_MV_MBAFF area that earlier waves found could not flip a vector by
+itself. Evidence: `/var/cache/zstd5/w38-cavlc-field/`.
+
