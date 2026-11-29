@@ -2362,3 +2362,32 @@ A 13-line CAVLC candidate (`field_pic_flag` -> `mb_field=true`,
 (0,0) -> (3,1) -> (504,17), but left CAMA unchanged and the four-suite TOTAL at
 201/283 with no new ERROR/timeout, so it was reverted. Next lead: the CAMA
 CABAC `ref_idx`/`mvd` split, which may be shared by other MBAFF vectors.
+
+## Appendix AJ: CAMA CABAC has two real defects (2026-11-28, no patch)
+
+At `c53e86f`, bin-by-bin gdb/trace on `CAMA1_TOSHIBA_B` first P frame MB(0,0)
+showed bins 1-13 identical (ctx 11 field flag, 70 skip, 14/15/16 mb_type,
+21/22/23 sub_mb_type). The first split is bin 14: FFmpeg ctx 40 (mvd_x),
+state=1, `low=42643456, range=356`; Oxmpeg ctx 54 (ref_idx), state=14,
+`low=42646448, range=356`.
+
+Defect 1: FFmpeg `MB_MBAFF(sl)` is the **per-MB** `mb_field_decoding_flag`,
+not the frame-level `mb_aff_frame`. At this MB the field flag is 0 and
+`ref_count[0]=1`, so FFmpeg skips ref_idx. Oxmpeg passed the frame-level `true`
+into `decode_mb_cabac`, doubled `ref_count_l0` to 2, and consumed extra
+ctx 54/58/59 ref_idx bins; cbp, mvd and everything after shifted.
+
+Defect 2: FFmpeg's `bytestream_start` is odd here, so it uses the three-byte
+unaligned init with bytes `199,22,149,221` and `low=52189782 = b0<<18|b1<<10|b2<<2|2`.
+Oxmpeg always used aligned init `low=52189696`, an 86-unit offset that doubles
+on renormalization and eventually flips decode decisions. The source comment
+calling this offset cosmetic is wrong for this vector.
+
+Two candidates were measured: passing the per-MB field flag, then additionally
+using the unaligned init. Bin alignment extended to ordinal 178 with identical
+ctx/state/low/range on both sides, but the four-suite TOTAL stayed at 201/283
+(no new ERROR/timeout) and `CAMA1` still matched only 6/90 frames. The next
+split is at ordinal 179: FFmpeg is still decoding luma 4x4 residual
+(`decode_cabac_residual_internal cat=2, n=3, max_coeff=16`, ctx 140) while
+Oxmpeg has finished the MB and started the next one (ctx 11). Both candidates
+were reverted because the gate did not rise.
