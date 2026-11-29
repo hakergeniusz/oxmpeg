@@ -9,7 +9,6 @@
 // picks a multiple of block_align derived from the bitrate, rounded down to a
 // power of two. For 48 kHz stereo s16le that is 4096 samples (16384 bytes).
 
-use tracing::debug;
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
@@ -26,6 +25,7 @@ use oxmpeg_format::demuxer::{
 };
 use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
+use tracing::debug;
 
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;

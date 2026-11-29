@@ -136,7 +136,8 @@ fn assert_crc_sequences(name: &str, oxmpeg: &[u32], ffmpeg: &[u32]) {
         .zip(ffmpeg.iter())
         .take_while(|(a, b)| a == b)
         .count();
-    let first_diff = (0..total.min(oxmpeg.len()).min(ffmpeg.len())).find(|&i| oxmpeg[i] != ffmpeg[i]);
+    let first_diff =
+        (0..total.min(oxmpeg.len()).min(ffmpeg.len())).find(|&i| oxmpeg[i] != ffmpeg[i]);
     assert_eq!(
         oxmpeg.len(),
         ffmpeg.len(),

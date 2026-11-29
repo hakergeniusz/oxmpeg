@@ -10,8 +10,8 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::PacketFlags;
 use oxmpeg_core::rational::Rational;
 
-use tracing::debug;
 use oxmpeg_core::error::{Error, Result};
+use tracing::debug;
 
 use crate::BitReader;
 use crate::vorbis_parser::{

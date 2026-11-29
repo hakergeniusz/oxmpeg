@@ -16,19 +16,19 @@
 //! overflow, with branchless masks (`>> 31`) matching the reference bit-for-bit.
 //! No FFI, no bindgen, no c2rust.
 
-use tracing::trace;
 use oxmpeg_core::error::{Error, Result};
+use tracing::trace;
 
 use inventory as _;
 use oxmpeg_codec as _;
 
 pub mod tables;
 
+use oxmpeg_codec_hevc_ps::{SliceHeader, SliceType};
 pub use tables::{
     CABAC_MAX_BIN, CTX_IDX_MAP, HEVC_CONTEXTS, HEVC_STAT_COEFFS, INIT_VALUES, LPS_RANGE,
     MLPS_STATE, NORM_SHIFT, ctx,
 };
-use oxmpeg_codec_hevc_ps::{SliceHeader, SliceType};
 
 // ---------------------------------------------------------------------------
 // Constants from libavcodec/cabac.h / cabac.c

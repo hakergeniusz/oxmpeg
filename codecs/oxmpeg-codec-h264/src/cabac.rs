@@ -8,8 +8,8 @@
 //
 // Reference: FFmpeg libavcodec/cabac.c, cabac_functions.h, cabac.h, h264_cabac.c
 
-use tracing::trace;
 use oxmpeg_core::error::{Error, Result};
+use tracing::trace;
 
 use crate::cabac_tables::{
     COEFF_ABS_LEVEL_M1_OFFSET, COEFF_ABS_LEVEL_TRANSITION, COEFF_ABS_LEVEL1_CTX,

@@ -8,7 +8,6 @@
 
 use std::collections::VecDeque;
 
-use tracing::{debug, warn};
 use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
 use oxmpeg_codec::registry::DecoderFactory;
@@ -19,6 +18,7 @@ use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketSideDataType};
 use oxmpeg_core::sample_format::SampleFormat;
+use tracing::{debug, warn};
 
 use crate::bitstream::BitReader;
 use crate::crc::crc8_atm;

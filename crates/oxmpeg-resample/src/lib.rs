@@ -3,11 +3,11 @@
 // Wraps the rubato crate behind a simple interleaved f32 interface.
 
 use audioadapter_buffers::direct::InterleavedSlice;
+use oxmpeg_core::error::{Error, Result};
 use rubato::{
     Async, FixedAsync, PolynomialDegree, SincInterpolationParameters, SincInterpolationType,
     WindowFunction,
 };
-use oxmpeg_core::error::{Error, Result};
 
 /// Resampling quality preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

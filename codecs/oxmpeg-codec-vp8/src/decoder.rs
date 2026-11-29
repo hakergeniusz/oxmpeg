@@ -7,7 +7,6 @@
 
 use std::collections::VecDeque;
 
-use tracing::debug;
 use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
 use oxmpeg_codec::registry::DecoderFactory;
@@ -16,6 +15,7 @@ use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
+use tracing::debug;
 
 use crate::bool_decoder::BoolDecoder;
 use crate::coeff::{CoeffState, MbState, decode_mb_coeffs};

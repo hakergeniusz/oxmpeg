@@ -26,7 +26,6 @@
 //   bytes  0-3 : frame_size (u32le)
 //   bytes  4-11: pts (u64le)
 
-use tracing::{debug, trace};
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
@@ -42,6 +41,7 @@ use oxmpeg_format::demuxer::{
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
+use tracing::{debug, trace};
 
 // ---------------------------------------------------------------------------
 // IVF file header constants

@@ -1,9 +1,9 @@
-use symphonia::core::audio::{AudioBufferRef, Signal};
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::error::Result;
 use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
 use oxmpeg_core::sample_format::SampleFormat;
+use symphonia::core::audio::{AudioBufferRef, Signal};
 
 /// Convert a symphonia AudioBufferRef to a oxmpeg Frame.
 ///

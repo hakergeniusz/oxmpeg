@@ -18,7 +18,6 @@
 
 use std::collections::VecDeque;
 
-use tracing::{info, trace};
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_codec_h264::nal::{NalUnitType, split_annex_b};
 use oxmpeg_codec_h264::pps::{Pps, parse_pps};
@@ -38,6 +37,7 @@ use oxmpeg_format::demuxer::{
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
+use tracing::{info, trace};
 
 /// Size of the initial read buffer for probing and header parsing.
 const INITIAL_READ_SIZE: usize = 64 * 1024;

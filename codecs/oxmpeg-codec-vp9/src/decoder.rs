@@ -14,7 +14,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use tracing::{debug, trace, warn};
 use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
 use oxmpeg_codec::registry::DecoderFactory;
@@ -26,6 +25,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
+use tracing::{debug, trace, warn};
 
 use crate::block::{BlockInfo, TileDecodeContext, decode_sb};
 use crate::bool_decoder::BoolDecoder;

@@ -1,5 +1,5 @@
-use symphonia::core::codecs::CodecType;
 use oxmpeg_core::codec_id::CodecId;
+use symphonia::core::codecs::CodecType;
 
 /// Map a symphonia CodecType to a oxmpeg CodecId.
 pub fn symphonia_to_oxmpeg(ct: CodecType) -> CodecId {

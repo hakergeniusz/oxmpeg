@@ -5,9 +5,9 @@
 // Reference: ITU-T H.264 Section 9.2, FFmpeg libavcodec/h264_cavlc.c
 // (`decode_residual`, `ff_h264_decode_mb_cavlc`)
 
-use tracing::{trace, warn};
 use oxmpeg_codec::bitstream::{BitRead, BitReadBE, get_se_golomb, get_ue_golomb};
 use oxmpeg_core::error::{Error, Result};
+use tracing::{trace, warn};
 
 use crate::cavlc_tables::{
     read_coeff_token, read_coeff_token_chroma422_dc, read_run_before, read_total_zeros,

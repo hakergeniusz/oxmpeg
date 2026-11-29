@@ -2140,7 +2140,9 @@ fn autoscale_frames(
             }
             let target = display_size.expect("display size was just set");
             if size != target {
-                out.push(oxmpeg_filter_scale::scale_frame(&frame, target.0, target.1)?);
+                out.push(oxmpeg_filter_scale::scale_frame(
+                    &frame, target.0, target.1,
+                )?);
                 continue;
             }
         }

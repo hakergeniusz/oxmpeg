@@ -28,7 +28,6 @@ mod amf;
 
 use std::collections::VecDeque;
 
-use tracing::{debug, trace, warn};
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
@@ -43,6 +42,7 @@ use oxmpeg_format::demuxer::{
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
+use tracing::{debug, trace, warn};
 
 // ---------------------------------------------------------------------------
 // Constants (libavformat/flv.h)

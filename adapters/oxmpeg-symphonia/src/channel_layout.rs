@@ -1,5 +1,5 @@
-use symphonia::core::audio::Channels;
 use oxmpeg_core::channel_layout::{Channel, ChannelLayout, ChannelOrder};
+use symphonia::core::audio::Channels;
 
 /// Convert a oxmpeg ChannelLayout back to symphonia Channels.
 ///

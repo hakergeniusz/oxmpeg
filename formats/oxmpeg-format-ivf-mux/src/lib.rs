@@ -27,7 +27,6 @@
 // so those transforms remain the responsibility of the pipeline that feeds
 // packets to this muxer.
 
-use tracing::{error, trace};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::packet::Packet;
@@ -35,6 +34,7 @@ use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
+use tracing::{error, trace};
 
 const IVF_MAGIC: &[u8; 4] = b"DKIF";
 const IVF_FILE_HEADER_LEN: u16 = 32;

@@ -123,8 +123,12 @@ impl OxideavAacDecoder {
         for plane in a.data {
             data.extend_from_slice(&plane);
         }
-        let mut out =
-            WFrame::new_audio(a.samples, WSample::S16, sample_rate, oxmpeg_layout(channels));
+        let mut out = WFrame::new_audio(
+            a.samples,
+            WSample::S16,
+            sample_rate,
+            oxmpeg_layout(channels),
+        );
         out.pts = a.pts.unwrap_or(NOPTS);
         out.duration = a.samples as i64;
         if let FrameData::Audio(audio) = &mut out.data {

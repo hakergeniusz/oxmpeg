@@ -15,7 +15,6 @@
 mod crc;
 
 use crc::crc32_mpeg2;
-use tracing::{debug, trace};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
@@ -26,6 +25,7 @@ use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
+use tracing::{debug, trace};
 
 // ---------------------------------------------------------------------------
 // Constants (libavformat/mpegts.h and mpegtsenc.c)

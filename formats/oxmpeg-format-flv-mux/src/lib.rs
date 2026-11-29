@@ -34,7 +34,6 @@
 //! pipeline responsibility in Oxmpeg, as there is no bitstream-filter hook on
 //! the muxer).
 
-use tracing::{error, trace, warn};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
@@ -43,6 +42,7 @@ use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
+use tracing::{error, trace, warn};
 
 // --- flv.h constants -------------------------------------------------------
 

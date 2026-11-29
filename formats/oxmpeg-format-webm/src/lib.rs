@@ -12,7 +12,6 @@
 //   [Segment]
 //     [SeekHead] [Info] [Tracks] [Cluster [SimpleBlock]* ]* [Cues] ...
 
-use tracing::{debug, trace, warn};
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
@@ -30,6 +29,7 @@ use oxmpeg_format::demuxer::{
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
+use tracing::{debug, trace, warn};
 
 // ---------------------------------------------------------------------------
 // EBML element IDs

@@ -13,9 +13,6 @@ use std::io::{self, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::{Arc, Mutex};
 
-use vorbis_enc::{
-    BitrateManagementStrategy, Encoder as VEncoder, EncoderBuilder as VorbisEncoderBuilder,
-};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
 use oxmpeg_codec::encoder::{Encoder as WEncoder, EncoderBuilder};
 use oxmpeg_codec::registry::EncoderFactory;
@@ -26,6 +23,9 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet as WPacket, PacketFlags as WPacketFlags};
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_core::sample_format::SampleFormat as WSample;
+use vorbis_enc::{
+    BitrateManagementStrategy, Encoder as VEncoder, EncoderBuilder as VorbisEncoderBuilder,
+};
 
 /// In-memory sink shared with the encoder through an `Arc`.
 #[derive(Clone, Default)]

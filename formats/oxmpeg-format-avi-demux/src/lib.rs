@@ -22,7 +22,6 @@ mod tags;
 #[cfg(test)]
 mod tests;
 
-use tracing::{debug, trace};
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
@@ -38,6 +37,7 @@ use oxmpeg_format::demuxer::{
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
+use tracing::{debug, trace};
 
 use tags::{bmp_tag_to_codec_id, wav_tag_to_codec_id};
 

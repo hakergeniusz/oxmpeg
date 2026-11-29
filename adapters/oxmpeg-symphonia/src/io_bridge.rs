@@ -1,7 +1,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
-use symphonia::core::io::MediaSource;
 use oxmpeg_format::io::IoContext;
+use symphonia::core::io::MediaSource;
 
 /// Wraps a oxmpeg `Box<dyn IoContext>` as a symphonia `MediaSource`.
 ///

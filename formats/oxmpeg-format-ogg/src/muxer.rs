@@ -19,7 +19,6 @@
 //! The muxer deliberately does not write Theora or FLAC streams: Oxmpeg has no
 //! encoder emitting their Xiph extradata in the packet API yet.
 
-use tracing::{debug, trace, warn};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::packet::Packet;
@@ -28,6 +27,7 @@ use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
+use tracing::{debug, trace, warn};
 
 use crate::mapping::opus_duration;
 use crate::page::{MAX_SEGMENTS, PageBuilder, lacing_values};

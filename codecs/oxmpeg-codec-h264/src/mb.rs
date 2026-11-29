@@ -9,9 +9,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use tracing::{debug, trace};
 use oxmpeg_codec::bitstream::BitReadBE;
 use oxmpeg_core::error::Result;
+use tracing::{debug, trace};
 
 use crate::cavlc::{Macroblock, NeighborContext, decode_mb_cavlc};
 use crate::deblock::{MbDeblockInfo, PictureBuffer, SliceDeblockParams};

@@ -1,7 +1,7 @@
-use tracing::debug;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
+use tracing::debug;
 
 use crate::demuxer::{Demuxer, ProbeData, SeekFlags, Stream};
 use crate::io::{BufferedIo, FileIo};

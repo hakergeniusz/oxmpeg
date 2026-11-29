@@ -23,7 +23,6 @@
 mod ebml;
 
 use ebml::*;
-use tracing::{debug, trace, warn};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
@@ -33,6 +32,7 @@ use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
+use tracing::{debug, trace, warn};
 
 /// Bytes FFmpeg reserves for the SeekHead at the start of a Segment:
 /// `MAX_SEEKHEAD_ENTRIES * MAX_SEEKENTRY_SIZE + 14` with

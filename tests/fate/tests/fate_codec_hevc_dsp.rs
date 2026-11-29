@@ -155,8 +155,8 @@ fn fate_hevc_dsp_transforms_and_filters() {
     check_u16("DEBLOCK_LUMA", &block);
 
     let src: Vec<u16> = px("SAO_SRC");
-    let stride =
-        2 * oxmpeg_codec_hevc_dsp::MAX_PB_SIZE + oxmpeg_codec_hevc_dsp::AV_INPUT_BUFFER_PADDING_SIZE;
+    let stride = 2 * oxmpeg_codec_hevc_dsp::MAX_PB_SIZE
+        + oxmpeg_codec_hevc_dsp::AV_INPUT_BUFFER_PADDING_SIZE;
     let offsets = [0i16, -3, 5, -7, 9];
     let mut dst = vec![0u16; 64];
     sao::sao_band_filter(

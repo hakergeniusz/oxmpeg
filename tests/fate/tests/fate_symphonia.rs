@@ -734,7 +734,10 @@ fn test_vorbis_decode_near_bitexact() {
     let path = sample.to_str().unwrap();
 
     let oxmpeg_pcm = oxmpeg_decode_to_pcm(path);
-    assert!(!oxmpeg_pcm.is_empty(), "oxmpeg produced no output for Vorbis");
+    assert!(
+        !oxmpeg_pcm.is_empty(),
+        "oxmpeg produced no output for Vorbis"
+    );
 
     let Some(ffmpeg_pcm) = ffmpeg_decode_f32(path, 44100, 2) else {
         eprintln!("Skipping: ffmpeg not available");
@@ -1426,7 +1429,8 @@ fn test_adpcm_ima_wav_decode() {
 
     // Symphonia may fail with "valid frames per block is required" for
     // ADPCM files that lack the necessary container metadata.
-    let oxmpeg_pcm = match std::panic::catch_unwind(|| oxmpeg_decode_to_pcm(path.to_str().unwrap())) {
+    let oxmpeg_pcm = match std::panic::catch_unwind(|| oxmpeg_decode_to_pcm(path.to_str().unwrap()))
+    {
         Ok(pcm) if !pcm.is_empty() => pcm,
         _ => {
             eprintln!(
@@ -1464,7 +1468,8 @@ fn test_adpcm_ms_decode() {
         return;
     };
 
-    let oxmpeg_pcm = match std::panic::catch_unwind(|| oxmpeg_decode_to_pcm(path.to_str().unwrap())) {
+    let oxmpeg_pcm = match std::panic::catch_unwind(|| oxmpeg_decode_to_pcm(path.to_str().unwrap()))
+    {
         Ok(pcm) if !pcm.is_empty() => pcm,
         _ => {
             eprintln!("Skipping: symphonia cannot decode ADPCM MS (missing container metadata)");

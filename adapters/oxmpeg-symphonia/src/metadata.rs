@@ -1,5 +1,5 @@
-use symphonia::core::meta::{MetadataRevision, StandardTagKey};
 use oxmpeg_core::metadata::Metadata;
+use symphonia::core::meta::{MetadataRevision, StandardTagKey};
 
 /// Convert symphonia metadata to oxmpeg Metadata.
 pub fn convert_metadata(revision: &MetadataRevision) -> Metadata {
