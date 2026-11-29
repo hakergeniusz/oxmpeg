@@ -2485,3 +2485,35 @@ first difference moves to `Y(504,17)`; then add PAFF slice-entry setup,
 two-row neighbours and field row stepping; finally add chroma parity. Do not
 change `refs.rs` or `decoder.rs:1093-1101` for pure PAFF. Coordinate with the
 MBAFF field-view work on `mb.rs:2051` so that line is edited only once.
+
+## Appendix AM: wave 25 field-view attempt and bin 1157 (2026-11-28, no patch)
+
+At `224a292`, wave 25 restored both AJ fixes (per-MB `mb_mbaff` and NAL
+raw-parity driven unaligned CABAC init). Measured on `CAMA1_TOSHIBA_B`:
+
+| Version | dec1 MBs | frame 0 CRC | Y diff | four-suite TOTAL |
+|---|---|---|---|---|
+| baseline | 52 | `0x85fc9e09` | 101020 | 201/283 |
+| AJ fixes only | 128 | `0xce30bb76` | 99402 | 201/283 |
+| + MBAFF field-view MC | 128 | `0x9c48f00a` | 99251 | 201/283 |
+| + remove `ref_idx >> 1` (diagnostic) | 396 | `0x28268e07` | 84104 | 201/283, new `HCHP3_HHI_A` timeout |
+
+The six I-frame CRCs stayed unchanged in every version. The AJ fixes are
+confirmed correct (NAL `raw_data_parity=1`, `data_start=4`, bytes
+`[199,22,149,221]`, init `low=52189782`), but dec1 stopped at MB pair 64
+(`mb_x=19, mb_y=4`) instead of 396 MB. The first 1156 context bins had
+identical `low/range/bit`, and the 1024-byte CABAC state tables dumped from
+both decoders were byte-identical. The first split is bin 1157: FFmpeg
+`ctx=55, state=3, low=1402624, range=256`; Oxmpeg `ctx=55, state=10,
+low=44918528, range=356`. A third CABAC state source differs before this bin
+and is not covered by AJ.
+
+The field-view MC change (`field_view = ctx.mb_field && (ref_pic.is_field() ||
+ctx.is_mbaff)`, `field_parity` for bottom offsets, 4:2:0 chroma parity) was
+measured independently: frame 0 CRC `0xce30bb76` -> `0x9c48f00a`, Y diff
+99402 -> 99251, no I-frame regression, no new ERROR/timeout, but TOTAL stayed
+201/283. Removing Oxmpeg's `ref_idx >> 1` reached 396 MB and lower Y diff but
+introduced a real 120 s timeout on `HCHP3_HHI_A`, so it was rejected.
+
+All candidates were reverted; no commit and no push. Next lead: find what
+drives ctx 55 state at bin 1157 before revisiting MC.
