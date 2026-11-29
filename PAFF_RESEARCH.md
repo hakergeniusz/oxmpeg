@@ -2727,3 +2727,23 @@ unchanged. Reuse w30 as the single patch base (not w28), keep w32's ref_idx
 fold-back out of it, retain `!chroma422` chroma parity, and require TOTAL >
 201/283 with no new ERROR/timeout before any commit.
 
+### Patch-base audit (2026-11-29, read-only)
+
+`/var/cache/zstd5/w30-field-model.patch` applies cleanly with zero conflicts at
+`1c81861` (`git apply --check` exit 0 on both the live repo and a clean
+`git archive` snapshot). It already contains all 21 hunks of the w28 patch, so
+w28 must not be applied again. It has no w32-style `ref_idx` fold-back (only
+comments at patch lines 95-103), no FIX_MV_MBAFF, no parity flip, and never
+touches `current_poc`, `compute_poc_type*`, `dpb.rs` or `refs.rs`, so the
+field-POC work can be stacked without editing w30-modified regions.
+
+Field-POC edit locations at baseline `1c81861`: `decoder.rs:535-568`
+(`compute_poc_type0`), `585-594` (type2), `596-633` (type1, currently discards
+`field_poc_1` with `min()`), `957-988` (POC assignment and
+`store_placeholder` call), `995-1011` (PAFF bottom-field continuation),
+`1144-1145`/`1551-1578` (direct-mode ref POC and in-flight store); `dpb.rs:139`
+(`store_placeholder` wrapper) and `405` (test helper); `refs.rs:142-150/212-246`
+are consumers and should stay unchanged. `decoder.rs:785` is gap-fill and
+should keep `[poc,poc]`. Avoid w30-modified ranges in `decoder.rs`
+(1100-1109, 1191-1198, 1709-1900, 2311-2494, 2866-2873).
+
