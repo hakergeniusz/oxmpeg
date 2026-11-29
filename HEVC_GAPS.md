@@ -25,7 +25,7 @@ pixels.
 
 ## Overall parity
 
-Current at HEAD `bfb0b7c`: 80/227 bit-exact vectors. The progression below is
+Current at HEAD `5af2515`: 83/227 bit-exact vectors. The progression below is
 recorded at the commits named in each step.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
@@ -460,3 +460,20 @@ after SAO raised the full sweep from 78/227 to **80/227** with two new matches
 pre-existing ERROR entries. `ipcm_D_NEC_2/3` differences dropped from Y 160 /
 Cb 63 / Cr 62 to Y 32 / Cb 20 / Cr 23 but still fail. fmt, clippy and
 workspace tests passed.
+
+## PCM deblock per CU and PPS 3D extensions (commits 9eba107, 5af2515, 2026-11-29)
+
+Wave 36/37 added two more HEVC matches:
+
+- `9eba107`: FFmpeg `hls_pcm_sample()` derives deblock boundary strengths for
+  every PCM CU, while Oxmpeg only replayed them from the `is_pcm` map, which
+  omits PCM CUs when `pcm_loop_filter_disabled` is clear and CU-level
+  transquant bypass is absent. Deriving strengths at decode time for each PCM
+  CU raised 80/227 -> 82/227 (`ipcm_D_NEC_2/3.bit` now exact).
+- `5af2515`: consuming PPS multilayer and 3D extensions instead of returning
+  `PatchwelcomeNotImplemented` fixed `PS_A_VIDYO_3.bit`, raising 82/227 ->
+  83/227 with no lost vectors. The remaining `LEN:(0,149760)` vectors still
+  fail (RASL skipping, extradata NAL order, RPL modification).
+
+Both fixes were verified on main together: all gates green, 83/227 with the
+same three pre-existing ERROR entries, and `scripts/check_tmp.sh` passing.
