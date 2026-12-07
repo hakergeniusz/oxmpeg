@@ -25,9 +25,9 @@ pixels.
 
 ## Overall parity
 
-Current at the 2026-12-06 change: **87/227** bit-exact vectors. Previously
-documented at `5af2515`: 83/227. The progression below is recorded at the
-commits named in each step.
+Current: **133/227** bit-exact vectors (2026-12-07, verified on main after
+`2d7af9c`). Previously documented: 90/227, 87/227 and 83/227 at `5af2515`.
+The progression below is recorded at the commits named in each step.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
 `cbf_cr_cb_TUDepth_4_circle.h265`, and two trivial 384-byte constant
