@@ -2692,16 +2692,21 @@ impl Decoder for HevcDecoder {
                 // The format must come from the picture itself: after a
                 // parameter change the SPS list already holds the new SPS
                 // while older pictures are still being drained.
-                let fmt = oxmpeg_codec_hevc_ps::map_pixel_format(
+                // A `match` here instead of `unwrap_or`: the fallback must not
+                // run (and return) when the picture format is already known.
+                let fmt = match oxmpeg_codec_hevc_ps::map_pixel_format(
                     pic.chroma_format_idc,
                     pic.bit_depth as u32,
                 )
                 .or_else(|| self.sps_pixfmt(handle))
-                .unwrap_or(match pic.bit_depth {
-                    8 => PixelFormat::Yuv420p,
-                    10 => PixelFormat::Yuv420p10le,
-                    _ => return Err(Error::PatchwelcomeNotImplemented),
-                });
+                {
+                    Some(f) => f,
+                    None => match pic.bit_depth {
+                        8 => PixelFormat::Yuv420p,
+                        10 => PixelFormat::Yuv420p10le,
+                        _ => return Err(Error::PatchwelcomeNotImplemented),
+                    },
+                };
                 trace!(
                     fmt = fmt.name(),
                     pic_bit_depth = pic.bit_depth,
