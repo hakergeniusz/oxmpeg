@@ -2984,7 +2984,10 @@ impl H264Decoder {
                     fdc.direct_8x8_inference_flag,
                     fdc.decode_chroma,
                     mb_field_decoding_flag,
-                    true, // MBAFF frame: pairs of field/frame MBs
+                    // FFmpeg MB_MBAFF(sl) = mb_aff_frame && mb_field_decoding_flag.
+                    // Doubling the reference count for every MBAFF MB (not just
+                    // field-coded ones) desynchronizes CABAC by a ref_idx bin.
+                    mb_field_decoding_flag,
                     true, // FRAME_MBAFF = 1 for MBAFF frame pairs
                     sps.chroma_format_idc,
                     &nb,

@@ -1163,7 +1163,6 @@ fn decode_cabac_mb_ref(
     list: usize,
     cache_pos: usize,
     is_b_slice: bool,
-    mb_field: bool,
 ) -> i32 {
     let ref_a = cache.ref_cache[list][cache_pos - 1] as i32;
     let ref_b = cache.ref_cache[list][cache_pos - 8] as i32;
@@ -1200,9 +1199,17 @@ fn decode_cabac_mb_ref(
         }
     }
     // Field-coded MBAFF MBs select a field reference (index *2 + parity).
-    // Oxmpeg stores frame references in `ref_pics`, so reduce to the frame
-    // index here; field parity is applied by motion compensation.
-    if mb_field { ref_idx >> 1 } else { ref_idx }
+    // The raw value (0..2*ref_count-1) is what FFmpeg keeps in ref_cache and
+    // uses for later ref_idx contexts / MAP_MVS; only MC reduces it to the
+    // frame index (see `ref_for_mc`).
+    ref_idx
+}
+
+/// Map a raw MBAFF ref index (field index for field-coded MBs) to the index
+/// used by motion compensation, which stores one entry per reference frame.
+#[inline]
+fn ref_for_mc(ref_idx: i32, mb_field: bool) -> i8 {
+    (if mb_field { ref_idx >> 1 } else { ref_idx }) as i8
 }
 
 /// Check if a cache position refers to a direct-mode neighbor MB.
@@ -2412,15 +2419,15 @@ pub fn decode_mb_cabac(
         match mb.mb_type {
             0 => {
                 // P_L0_16x16: one ref, one mvd
-                if ref_count_l0 > 1 {
-                    mb.ref_idx_l0[0] = decode_cabac_mb_ref(
+                let ref_raw = if ref_count_l0 > 1 {
+                    decode_cabac_mb_ref(
                         reader, state, cache, cabac_nb, nb_left, nb_top, 0, SCAN8[0], false,
-                        mb_field,
-                    ) as i8;
+                    )
                 } else {
-                    mb.ref_idx_l0[0] = 0;
-                }
-                fill_rectangle(&mut cache.ref_cache[0], SCAN8[0], 4, 4, 8, mb.ref_idx_l0[0]);
+                    0
+                };
+                mb.ref_idx_l0[0] = ref_for_mc(ref_raw, mb_field);
+                fill_rectangle(&mut cache.ref_cache[0], SCAN8[0], 4, 4, 8, ref_raw as i8);
                 let (mx, my, ax, ay) = decode_cabac_mb_mvd(reader, state, cache, 0, SCAN8[0]);
                 mb.mvd_l0[0] = [mx, my];
                 fill_rectangle(&mut cache.mvd_cache[0], SCAN8[0], 4, 4, 8, [ax, ay]);
@@ -2429,22 +2436,15 @@ pub fn decode_mb_cabac(
                 // P_L0_L0_16x8
                 for part in 0..2u32 {
                     let scan8_n = SCAN8[part as usize * 8];
-                    if ref_count_l0 > 1 {
-                        mb.ref_idx_l0[part as usize] = decode_cabac_mb_ref(
+                    let ref_raw = if ref_count_l0 > 1 {
+                        decode_cabac_mb_ref(
                             reader, state, cache, cabac_nb, nb_left, nb_top, 0, scan8_n, false,
-                            mb_field,
-                        ) as i8;
+                        )
                     } else {
-                        mb.ref_idx_l0[part as usize] = 0;
-                    }
-                    fill_rectangle(
-                        &mut cache.ref_cache[0],
-                        scan8_n,
-                        4,
-                        2,
-                        8,
-                        mb.ref_idx_l0[part as usize],
-                    );
+                        0
+                    };
+                    mb.ref_idx_l0[part as usize] = ref_for_mc(ref_raw, mb_field);
+                    fill_rectangle(&mut cache.ref_cache[0], scan8_n, 4, 2, 8, ref_raw as i8);
                 }
                 for part in 0..2u32 {
                     let scan8_n = SCAN8[part as usize * 8];
@@ -2457,22 +2457,15 @@ pub fn decode_mb_cabac(
                 // P_L0_L0_8x16
                 for part in 0..2u32 {
                     let scan8_n = SCAN8[part as usize * 4];
-                    if ref_count_l0 > 1 {
-                        mb.ref_idx_l0[part as usize] = decode_cabac_mb_ref(
+                    let ref_raw = if ref_count_l0 > 1 {
+                        decode_cabac_mb_ref(
                             reader, state, cache, cabac_nb, nb_left, nb_top, 0, scan8_n, false,
-                            mb_field,
-                        ) as i8;
+                        )
                     } else {
-                        mb.ref_idx_l0[part as usize] = 0;
-                    }
-                    fill_rectangle(
-                        &mut cache.ref_cache[0],
-                        scan8_n,
-                        2,
-                        4,
-                        8,
-                        mb.ref_idx_l0[part as usize],
-                    );
+                        0
+                    };
+                    mb.ref_idx_l0[part as usize] = ref_for_mc(ref_raw, mb_field);
+                    fill_rectangle(&mut cache.ref_cache[0], scan8_n, 2, 4, 8, ref_raw as i8);
                 }
                 for part in 0..2u32 {
                     let scan8_n = SCAN8[part as usize * 4];
@@ -2493,8 +2486,8 @@ pub fn decode_mb_cabac(
                 }
                 let ref_count = if mb.mb_type == 4 { 1 } else { ref_count_l0 };
                 for i in 0..4 {
-                    if ref_count > 1 {
-                        mb.ref_idx_l0[i] = decode_cabac_mb_ref(
+                    let ref_raw = if ref_count > 1 {
+                        decode_cabac_mb_ref(
                             reader,
                             state,
                             cache,
@@ -2504,18 +2497,18 @@ pub fn decode_mb_cabac(
                             0,
                             SCAN8[i * 4],
                             false,
-                            mb_field,
-                        ) as i8;
+                        )
                     } else {
-                        mb.ref_idx_l0[i] = 0;
-                    }
+                        0
+                    };
+                    mb.ref_idx_l0[i] = ref_for_mc(ref_raw, mb_field);
                     fill_rectangle(
                         &mut cache.ref_cache[0],
                         SCAN8[i * 4],
                         2,
                         2,
                         8,
-                        mb.ref_idx_l0[i],
+                        ref_raw as i8,
                     );
                 }
                 for i in 0..4 {
@@ -2569,8 +2562,8 @@ pub fn decode_mb_cabac(
                     continue;
                 }
                 let info = &B_SUB_MB_TYPE_INFO[mb.sub_mb_type[i] as usize];
-                if info.2 && ref_count_l0 > 1 {
-                    mb.ref_idx_l0[i] = decode_cabac_mb_ref(
+                let ref_raw = if info.2 && ref_count_l0 > 1 {
+                    decode_cabac_mb_ref(
                         reader,
                         state,
                         cache,
@@ -2580,19 +2573,25 @@ pub fn decode_mb_cabac(
                         0,
                         SCAN8[i * 4],
                         true,
-                        mb_field,
-                    ) as i8;
-                } else if info.2 {
-                    mb.ref_idx_l0[i] = 0;
+                    )
+                } else {
+                    0
+                };
+                if info.2 {
+                    mb.ref_idx_l0[i] = ref_for_mc(ref_raw, mb_field);
+                    fill_rectangle(
+                        &mut cache.ref_cache[0],
+                        SCAN8[i * 4],
+                        2,
+                        2,
+                        8,
+                        ref_raw as i8,
+                    );
+                } else {
+                    // FFmpeg fills LIST_NOT_USED for directions the partition
+                    // does not use.
+                    fill_rectangle(&mut cache.ref_cache[0], SCAN8[i * 4], 2, 2, 8, -1);
                 }
-                fill_rectangle(
-                    &mut cache.ref_cache[0],
-                    SCAN8[i * 4],
-                    2,
-                    2,
-                    8,
-                    mb.ref_idx_l0[i],
-                );
             }
             // ref_idx L1
             for i in 0..4 {
@@ -2600,8 +2599,8 @@ pub fn decode_mb_cabac(
                     continue;
                 }
                 let info = &B_SUB_MB_TYPE_INFO[mb.sub_mb_type[i] as usize];
-                if info.3 && ref_count_l1 > 1 {
-                    mb.ref_idx_l1[i] = decode_cabac_mb_ref(
+                let ref_raw = if info.3 && ref_count_l1 > 1 {
+                    decode_cabac_mb_ref(
                         reader,
                         state,
                         cache,
@@ -2611,19 +2610,23 @@ pub fn decode_mb_cabac(
                         1,
                         SCAN8[i * 4],
                         true,
-                        mb_field,
-                    ) as i8;
-                } else if info.3 {
-                    mb.ref_idx_l1[i] = 0;
+                    )
+                } else {
+                    0
+                };
+                if info.3 {
+                    mb.ref_idx_l1[i] = ref_for_mc(ref_raw, mb_field);
+                    fill_rectangle(
+                        &mut cache.ref_cache[1],
+                        SCAN8[i * 4],
+                        2,
+                        2,
+                        8,
+                        ref_raw as i8,
+                    );
+                } else {
+                    fill_rectangle(&mut cache.ref_cache[1], SCAN8[i * 4], 2, 2, 8, -1);
                 }
-                fill_rectangle(
-                    &mut cache.ref_cache[1],
-                    SCAN8[i * 4],
-                    2,
-                    2,
-                    8,
-                    mb.ref_idx_l1[i],
-                );
             }
             // mvd L0
             for i in 0..4 {
@@ -2710,32 +2713,32 @@ pub fn decode_mb_cabac(
             for p in 0..part_count {
                 if mb.b_list_flags[p][0] {
                     let scan8_n = ref_scan8(p);
-                    if ref_count_l0 > 1 {
-                        mb.ref_idx_l0[p] = decode_cabac_mb_ref(
+                    let ref_raw = if ref_count_l0 > 1 {
+                        decode_cabac_mb_ref(
                             reader, state, cache, cabac_nb, nb_left, nb_top, 0, scan8_n, true,
-                            mb_field,
-                        ) as i8;
+                        )
                     } else {
-                        mb.ref_idx_l0[p] = 0;
-                    }
+                        0
+                    };
+                    mb.ref_idx_l0[p] = ref_for_mc(ref_raw, mb_field);
                     let (w, h) = part_dims(p);
-                    fill_rectangle(&mut cache.ref_cache[0], scan8_n, w, h, 8, mb.ref_idx_l0[p]);
+                    fill_rectangle(&mut cache.ref_cache[0], scan8_n, w, h, 8, ref_raw as i8);
                 }
             }
             // ref_idx L1
             for p in 0..part_count {
                 if mb.b_list_flags[p][1] {
                     let scan8_n = ref_scan8(p);
-                    if ref_count_l1 > 1 {
-                        mb.ref_idx_l1[p] = decode_cabac_mb_ref(
+                    let ref_raw = if ref_count_l1 > 1 {
+                        decode_cabac_mb_ref(
                             reader, state, cache, cabac_nb, nb_left, nb_top, 1, scan8_n, true,
-                            mb_field,
-                        ) as i8;
+                        )
                     } else {
-                        mb.ref_idx_l1[p] = 0;
-                    }
+                        0
+                    };
+                    mb.ref_idx_l1[p] = ref_for_mc(ref_raw, mb_field);
                     let (w, h) = part_dims(p);
-                    fill_rectangle(&mut cache.ref_cache[1], scan8_n, w, h, 8, mb.ref_idx_l1[p]);
+                    fill_rectangle(&mut cache.ref_cache[1], scan8_n, w, h, 8, ref_raw as i8);
                 }
             }
             // mvd L0
