@@ -22,7 +22,8 @@ use crate::mc;
 use crate::mvpred::{self, MvContext};
 use crate::pps::Pps;
 use crate::shared_picture::{BufferPool, PicHandle, PictureFormat, RefPic};
-use crate::slice::SliceHeader;
+use crate::slice::{SliceHeader, SliceType};
+use crate::sp;
 use crate::sps::Sps;
 
 // ---------------------------------------------------------------------------
@@ -1462,6 +1463,10 @@ fn decode_inter_mb(
 
     trace!(mb_x, mb_y, mb_type = mb.mb_type, "inter MB");
 
+    // SP/SI inter MBs use the SP reconstruction (JM `smb`), where the
+    // prediction is requantized at QP_S instead of just adding the residual.
+    let sp_smb = is_sp_smb(ctx, slice_hdr, mb);
+
     match mb.mb_type {
         0 => {
             // P_L0_16x16: one 16x16 partition
@@ -1938,9 +1943,12 @@ fn decode_inter_mb(
         trace!(mb_x, mb_y, row0 = ?mc_row0, "inter MC luma");
     }
 
-    // Add residual on top of the motion-compensated prediction
+    // Add residual on top of the motion-compensated prediction.
+    // SP/SI inter MBs reconstruct through the SP process instead (8.5.2).
     let cbp_luma = mb.cbp & 0x0F;
-    if cbp_luma != 0 {
+    if sp_smb {
+        reconstruct_sp_luma_mb(ctx, &mb.luma_coeffs, slice_hdr, mb_x, mb_y, qp);
+    } else if cbp_luma != 0 {
         if mb.transform_size_8x8_flag {
             // 8x8 transform inter residual (High profile)
             for (i8x8, &(bx, by)) in BLOCK_8X8_OFFSET.iter().enumerate() {
@@ -2030,7 +2038,92 @@ fn decode_inter_mb(
     }
 
     // Decode chroma for inter MB (same as intra, but prediction is from MC)
-    decode_chroma_inter(ctx, mb, mb_x, mb_y, chroma_qp);
+    if sp_smb {
+        reconstruct_sp_chroma_mb(ctx, mb, slice_hdr, mb_x, mb_y, qp);
+    } else {
+        decode_chroma_inter(ctx, mb, mb_x, mb_y, chroma_qp);
+    }
+}
+
+/// True when this MB uses the SP/SI reconstruction (JM `smb`): an inter MB
+/// in an SP or SI slice. Only 8-bit 4:2:0 and the 4x4 transform are
+/// implemented; everything else stays on the normal decode path.
+fn is_sp_smb(ctx: &FrameDecodeContext, slice_hdr: &SliceHeader, mb: &Macroblock) -> bool {
+    matches!(slice_hdr.slice_type, SliceType::SP | SliceType::SI)
+        && !mb.is_intra
+        && !mb.transform_size_8x8_flag
+        && ctx.pic.bit_depth == 8
+        && ctx.pic.chroma_format_idc == 1
+}
+
+/// SP/SI luma reconstruction: requantize the prediction at QP_S, add the
+/// residual levels, dequantize at QP_S and inverse transform (JM itrans_sp).
+fn reconstruct_sp_luma_mb(
+    ctx: &mut FrameDecodeContext,
+    levels: &[[i16; 16]; 16],
+    slice_hdr: &SliceHeader,
+    mb_x: u32,
+    mb_y: u32,
+    qp: u8,
+) {
+    let (luma_off, stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
+    let mut out = [0u8; 256];
+    sp::reconstruct_sp_luma(
+        &ctx.pic.y[luma_off..],
+        stride,
+        levels,
+        qp,
+        slice_hdr.slice_qs.clamp(0, 51) as u8,
+        slice_hdr.sp_for_switch_flag,
+        &mut out,
+        16,
+    );
+    for y in 0..16 {
+        let dst = luma_off + y * stride;
+        ctx.pic.y[dst..dst + 16].copy_from_slice(&out[y * 16..y * 16 + 16]);
+    }
+}
+
+/// SP/SI chroma reconstruction (JM itrans_sp_cr + itrans4x4).
+fn reconstruct_sp_chroma_mb(
+    ctx: &mut FrameDecodeContext,
+    mb: &Macroblock,
+    slice_hdr: &SliceHeader,
+    mb_x: u32,
+    mb_y: u32,
+    qp: u8,
+) {
+    let si = slice_hdr.slice_type == SliceType::SI;
+    for plane in 0..2usize {
+        let (c_off, c_stride) = chroma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
+        let dc: [i16; 4] = mb.chroma_dc[plane][..4].try_into().unwrap();
+        let ac: [[i16; 16]; 4] = mb.chroma_ac[plane][..4].try_into().unwrap();
+        let mut out = [0u8; 64];
+        {
+            let pred = if plane == 0 { &ctx.pic.u } else { &ctx.pic.v };
+            sp::reconstruct_sp_chroma(
+                &pred[c_off..],
+                c_stride,
+                &dc,
+                &ac,
+                qp,
+                slice_hdr.slice_qs.clamp(0, 51) as u8,
+                slice_hdr.sp_for_switch_flag,
+                si,
+                &mut out,
+                8,
+            );
+        }
+        let dst_plane = if plane == 0 {
+            &mut ctx.pic.u
+        } else {
+            &mut ctx.pic.v
+        };
+        for y in 0..8 {
+            let dst = c_off + y * c_stride;
+            dst_plane[dst..dst + 8].copy_from_slice(&out[y * 8..y * 8 + 8]);
+        }
+    }
 }
 
 /// Apply motion compensation for one partition block.
@@ -2266,10 +2359,55 @@ pub fn decode_skip_mb(
         }
     }
 
+    // SP/SI skip MBs also go through the SP requantization (JM mb_pred_sp_skip).
+    if matches!(slice_hdr.slice_type, SliceType::SP | SliceType::SI)
+        && ctx.pic.bit_depth == 8
+        && ctx.pic.chroma_format_idc == 1
+    {
+        reconstruct_sp_luma_mb(ctx, &[[0i16; 16]; 16], slice_hdr, mb_x, mb_y, ctx.qp);
+        reconstruct_sp_chroma_zero(ctx, slice_hdr, mb_x, mb_y);
+    }
+
     // Record slice ownership, update neighbor context, and store deblock info.
     finalize_skip_mb(ctx, mb_x, mb_y, false);
+}
 
-    let _ = slice_hdr; // reserved for future use (e.g. weighted prediction)
+/// SP/SI chroma reconstruction for a skip MB (zero residual).
+fn reconstruct_sp_chroma_zero(
+    ctx: &mut FrameDecodeContext,
+    slice_hdr: &SliceHeader,
+    mb_x: u32,
+    mb_y: u32,
+) {
+    let si = slice_hdr.slice_type == SliceType::SI;
+    for plane in 0..2usize {
+        let (c_off, c_stride) = chroma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
+        let mut out = [0u8; 64];
+        {
+            let pred = if plane == 0 { &ctx.pic.u } else { &ctx.pic.v };
+            sp::reconstruct_sp_chroma(
+                &pred[c_off..],
+                c_stride,
+                &[0i16; 4],
+                &[[0i16; 16]; 4],
+                slice_hdr.slice_qp.clamp(0, 51) as u8,
+                slice_hdr.slice_qs.clamp(0, 51) as u8,
+                slice_hdr.sp_for_switch_flag,
+                si,
+                &mut out,
+                8,
+            );
+        }
+        let dst_plane = if plane == 0 {
+            &mut ctx.pic.u
+        } else {
+            &mut ctx.pic.v
+        };
+        for y in 0..8 {
+            let dst = c_off + y * c_stride;
+            dst_plane[dst..dst + 8].copy_from_slice(&out[y * 8..y * 8 + 8]);
+        }
+    }
 }
 
 /// Decode a B_Skip macroblock (direct prediction, no residual).

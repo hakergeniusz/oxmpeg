@@ -168,6 +168,11 @@ pub struct SliceHeader {
     // --- SP/SI ---
     pub sp_for_switch_flag: bool,
     pub slice_qs_delta: i32,
+    /// Computed: pps.pic_init_qs + slice_qs_delta (SP/SI slices).
+    pub slice_qs: i32,
+    /// Chroma QP for slice_qp and slice_qs (Table 8-15 mapped).
+    pub slice_chroma_qp: [i32; 2],
+    pub slice_qs_chroma: [i32; 2],
 
     // --- Weighted prediction ---
     pub luma_log2_weight_denom: u32,
@@ -232,6 +237,9 @@ impl Default for SliceHeader {
             slice_qp: 0,
             sp_for_switch_flag: false,
             slice_qs_delta: 0,
+            slice_qs: 0,
+            slice_chroma_qp: [0; 2],
+            slice_qs_chroma: [0; 2],
             luma_log2_weight_denom: 0,
             chroma_log2_weight_denom: 0,
             luma_weight_l0: Vec::new(),
@@ -616,6 +624,10 @@ pub fn parse_slice_header(
     // 16. Slice QP delta
     hdr.slice_qp_delta = get_se_golomb(&mut br)?;
     hdr.slice_qp = pps.pic_init_qp + hdr.slice_qp_delta;
+    hdr.slice_chroma_qp = [
+        pps.chroma_qp(0, hdr.slice_qp) as i32,
+        pps.chroma_qp(1, hdr.slice_qp) as i32,
+    ];
 
     // 17. SP/SI specific fields
     if hdr.slice_type == SliceType::SP {
@@ -623,6 +635,11 @@ pub fn parse_slice_header(
     }
     if hdr.slice_type == SliceType::SP || hdr.slice_type == SliceType::SI {
         hdr.slice_qs_delta = get_se_golomb(&mut br)?;
+        hdr.slice_qs = pps.pic_init_qs + hdr.slice_qs_delta;
+        hdr.slice_qs_chroma = [
+            pps.chroma_qp(0, hdr.slice_qs) as i32,
+            pps.chroma_qp(1, hdr.slice_qs) as i32,
+        ];
     }
 
     // 18. Deblocking filter

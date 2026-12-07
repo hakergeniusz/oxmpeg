@@ -1000,6 +1000,8 @@ impl H264Decoder {
                         cabac_init_idc = hdr.cabac_init_idc,
                         direct_spatial = hdr.direct_spatial_mv_pred_flag,
                         weighted_bipred_idc = hdr.weighted_bipred_idc,
+                        sp_switch = hdr.sp_for_switch_flag,
+                        slice_qs = hdr.slice_qs,
                         mmco_count = hdr.mmco_ops.len(),
                         is_idr,
                         use_weight = hdr.use_weight,
@@ -1177,6 +1179,7 @@ impl H264Decoder {
                         disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc,
                         chroma_qp_index_offset: slice_chroma_qp_offset,
                         bit_depth_luma: slice_bit_depth,
+                        is_sp: matches!(hdr.slice_type, SliceType::SP | SliceType::SI),
                     };
 
                     // Build list of reference entries for MC.

@@ -10,10 +10,10 @@ are the current ones.
 
 | Area | Measured result | Details / gaps |
 |---|---|---|
-| H.264, four suites combined | **201/283** | [H264.md](H264.md) |
+| H.264, four suites combined | **206/283** | [H264.md](H264.md) |
 | FATE CAVLC | 50/52 | Two FMO vectors yield no frames in either decoder; [H264_FMO_NOTES.md](H264_FMO_NOTES.md) |
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
-| JVT-AVC_V1 | 80/135 | [H264.md](H264.md) |
+| JVT-AVC_V1 | 85/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 44/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
 | HEVC, native port | 192/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
 | VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
@@ -179,6 +179,23 @@ overwritten by each pair. An earlier partial remap failed the gates (100864 ->
 JVT-AVC_V1 79/135 -> 80/135 with no new ERROR/FAIL. Residual frame-0 luma
 differences (56216 samples in columns 16..351) remain in the interlaced
 workstream.
+
+## SP/SI reconstruction landed (2026-12-07)
+
+`SP1_BT_A` and `sp2_bt_b` now match the ITU reference MD5
+(`ca0b3580...`, `77fef826...`): JVT-AVC_V1 83/135 -> 85/135, four-suite total
+204/283 -> 206/283, no other vector changed (50/52, 27/27, 85/135, 44/69).
+
+Previously SP was decoded as P (FFmpeg does the same, which is why Oxmpeg and
+FFmpeg were byte-identical while both diverged from ITU). The decoder now
+implements the SP/SI reconstruction of H.264 8.5.2 (JM `itrans_sp` /
+`itrans_sp_cr`): forward transform of the prediction, combination with the
+transmitted levels in the transform domain, requantization at QP_S
+(`slice_qs_delta`), dequantization and inverse transform. SP/SI slices also
+use the fixed deblocking boundary strengths of H.264 8.7 (JM
+`loop_filter_normal.c`): 4 on the macroblock edge, 3 on internal edges.
+Verified pre-deblock bit-exact against JM 19.0 for all 400 frames of both
+vectors.
 
 ## SP1_BT_A closed (2026-11-28, no Oxmpeg action)
 

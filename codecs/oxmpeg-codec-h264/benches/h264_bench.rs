@@ -678,6 +678,7 @@ mod deblock {
             disable_deblocking_filter_idc: 0,
             chroma_qp_index_offset: [0, 0],
             bit_depth_luma: 8,
+            is_sp: false,
         }];
 
         (pic, mb_info, slice_table, slice_params)
