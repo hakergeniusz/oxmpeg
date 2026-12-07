@@ -324,6 +324,12 @@ pub struct Cabac<'a> {
 }
 
 impl<'a> Cabac<'a> {
+    /// Current CABAC state `(low, range, byte position)` for conformance
+    /// tracing against FFmpeg's decoder.
+    pub fn trace_state(&self) -> (i32, i32, usize) {
+        (self.low, self.range, self.pos)
+    }
+
     /// Open CABAC on `data`.
     ///
     /// Mirrors FFmpeg `ff_init_cabac_decoder` using the fixed aligned path
