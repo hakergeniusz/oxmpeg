@@ -1,0 +1,206 @@
+//! Sequence and picture parameter set syntax writers (H.264 7.3.2.1, 7.3.2.2).
+//!
+//! The encoder emits one SPS and one PPS for the whole session: Baseline
+//! profile, 4:2:0 8-bit, CAVLC, one slice group, no weighted prediction and
+//! deblocking filter control present in the slice header.
+
+use crate::bitwriter::BitWriter;
+
+/// Level limit table from H.264 Table A-1: `(level_idc, MaxFS)`, in
+/// increasing order of `MaxFS`. Level 1b shares the limits of level 1.1.
+const LEVEL_MAX_FS: [(u8, u64); 19] = [
+    (10, 99),
+    (11, 396),
+    (12, 396),
+    (13, 396),
+    (20, 396),
+    (21, 792),
+    (22, 1_620),
+    (30, 1_620),
+    (31, 3_600),
+    (32, 5_120),
+    (40, 8_192),
+    (41, 8_192),
+    (42, 8_704),
+    (50, 22_080),
+    (51, 36_864),
+    (52, 36_864),
+    (60, 139_264),
+    (61, 139_264),
+    (62, 139_264),
+];
+
+/// Geometry and parameter-set state shared by all pictures of a session.
+#[derive(Debug, Clone)]
+pub struct EncoderParams {
+    /// Visible picture width in luma samples (must be even for 4:2:0).
+    pub width: u32,
+    /// Visible picture height in luma samples (must be even for 4:2:0).
+    pub height: u32,
+    /// Width in macroblocks.
+    pub mb_width: u32,
+    /// Height in macroblocks.
+    pub mb_height: u32,
+    /// `frame_crop_{left,right,top,bottom}_offset`, in crop units, or `None`.
+    pub crop: Option<[u32; 4]>,
+    /// H.264 level signalled in the SPS.
+    pub level_idc: u8,
+}
+
+impl EncoderParams {
+    /// The lowest level whose frame-size limits fit this picture (H.264
+    /// A.3.1), or level 6.2 for pictures larger than any level allows.
+    fn level_idc(mb_width: u32, mb_height: u32) -> u8 {
+        let width = u64::from(mb_width);
+        let height = u64::from(mb_height);
+        LEVEL_MAX_FS
+            .iter()
+            .find(|&&(_, max_fs)| {
+                width * height <= max_fs
+                    && width * width <= 8 * max_fs
+                    && height * height <= 8 * max_fs
+            })
+            .map_or(62, |&(level_idc, _)| level_idc)
+    }
+
+    /// Validate the picture size and derive macroblock counts and cropping.
+    pub fn new(width: u32, height: u32) -> oxmpeg_core::Result<Self> {
+        use oxmpeg_core::Error;
+        if width == 0 || height == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        // ChromaArrayType 1 (4:2:0) crops in units of 2x2 luma samples, so odd
+        // dimensions cannot be represented by frame cropping.
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(Error::InvalidArgument);
+        }
+        let mb_width = width.div_ceil(16);
+        let mb_height = height.div_ceil(16);
+        let padded_width = mb_width * 16;
+        let padded_height = mb_height * 16;
+        let crop = if padded_width != width || padded_height != height {
+            // CropUnitX = SubWidthC = 2, CropUnitY = SubHeightC = 2 for 4:2:0
+            // progressive frames (H.264 7.4.2.1.1).
+            Some([
+                0,
+                (padded_width - width) / 2,
+                0,
+                (padded_height - height) / 2,
+            ])
+        } else {
+            None
+        };
+        Ok(Self {
+            width,
+            height,
+            mb_width,
+            mb_height,
+            crop,
+            level_idc: Self::level_idc(mb_width, mb_height),
+        })
+    }
+
+    /// The SPS RBSP (without the NAL header), `seq_parameter_set_rbsp()`.
+    pub fn sps_rbsp(&self) -> Vec<u8> {
+        let mut bw = BitWriter::with_capacity(16);
+        bw.put_bits(66, 8); // profile_idc: Baseline
+        // constraint_set0..5_flag = 0, reserved_zero_2bits = 0
+        bw.put_bits(0, 8);
+        bw.put_bits(u32::from(self.level_idc), 8);
+        bw.put_ue(0); // seq_parameter_set_id
+        bw.put_ue(0); // log2_max_frame_num_minus4
+        bw.put_ue(0); // pic_order_cnt_type
+        bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        bw.put_ue(0); // max_num_ref_frames: IDR-only stream uses no references
+        bw.put_bit(false); // gaps_in_frame_num_value_allowed_flag
+        bw.put_ue(self.mb_width - 1); // pic_width_in_mbs_minus1
+        bw.put_ue(self.mb_height - 1); // pic_height_in_map_units_minus1
+        bw.put_bit(true); // frame_mbs_only_flag
+        bw.put_bit(true); // direct_8x8_inference_flag
+        match self.crop {
+            Some([left, right, top, bottom]) => {
+                bw.put_bit(true); // frame_cropping_flag
+                for offset in [left, right, top, bottom] {
+                    bw.put_ue(offset);
+                }
+            }
+            None => bw.put_bit(false), // frame_cropping_flag
+        }
+        bw.put_bit(false); // vui_parameters_present_flag
+        bw.rbsp_trailing_bits();
+        bw.into_bytes()
+    }
+
+    /// The PPS RBSP (without the NAL header), `pic_parameter_set_rbsp()`.
+    pub fn pps_rbsp(&self) -> Vec<u8> {
+        let mut bw = BitWriter::with_capacity(8);
+        bw.put_ue(0); // pic_parameter_set_id
+        bw.put_ue(0); // seq_parameter_set_id
+        bw.put_bit(false); // entropy_coding_mode_flag: CAVLC
+        bw.put_bit(false); // bottom_field_pic_order_in_frame_present_flag
+        bw.put_ue(0); // num_slice_groups_minus1
+        bw.put_ue(0); // num_ref_idx_l0_default_active_minus1
+        bw.put_ue(0); // num_ref_idx_l1_default_active_minus1
+        bw.put_bit(false); // weighted_pred_flag
+        bw.put_bits(0, 2); // weighted_bipred_idc
+        bw.put_se(0); // pic_init_qp_minus26
+        bw.put_se(0); // pic_init_qs_minus26
+        bw.put_se(0); // chroma_qp_index_offset
+        bw.put_bit(true); // deblocking_filter_control_present_flag
+        bw.put_bit(false); // constrained_intra_pred_flag
+        bw.put_bit(false); // redundant_pic_cnt_present_flag
+        bw.rbsp_trailing_bits();
+        bw.into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_codec_h264::pps::parse_pps;
+    use oxmpeg_codec_h264::sps::parse_sps;
+
+    #[test]
+    fn sps_roundtrips_through_decoder_parser() {
+        let params = EncoderParams::new(320, 240).unwrap();
+        let rbsp = params.sps_rbsp();
+        let sps = parse_sps(&rbsp).unwrap();
+        assert_eq!(sps.profile_idc, 66);
+        assert_eq!(sps.level_idc, params.level_idc);
+        assert_eq!(sps.mb_width, 20);
+        assert_eq!(sps.mb_height, 15);
+        assert_eq!(sps.width(), 320);
+        assert_eq!(sps.height(), 240);
+        assert!(sps.frame_mbs_only_flag);
+        assert_eq!(sps.chroma_format_idc, 1);
+        assert!(!sps.vui_parameters_present);
+    }
+
+    #[test]
+    fn sps_crops_odd_macroblock_size() {
+        let params = EncoderParams::new(320, 180).unwrap();
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert_eq!(sps.mb_height, 12); // 180 -> 192
+        assert_eq!(sps.height(), 180);
+        assert_eq!(sps.width(), 320);
+    }
+
+    #[test]
+    fn pps_roundtrips_through_decoder_parser() {
+        let params = EncoderParams::new(64, 48).unwrap();
+        let mut sps_list: [Option<oxmpeg_codec_h264::sps::Sps>; 32] = Default::default();
+        sps_list[0] = Some(parse_sps(&params.sps_rbsp()).unwrap());
+        let pps = parse_pps(&params.pps_rbsp(), &sps_list).unwrap();
+        assert_eq!(pps.pps_id, 0);
+        assert_eq!(pps.sps_id, 0);
+        assert!(!pps.entropy_coding_mode_flag);
+        assert!(pps.deblocking_filter_parameters_present);
+        assert_eq!(pps.num_ref_idx_l0_default_active, 1);
+    }
+
+    #[test]
+    fn odd_dimensions_rejected() {
+        assert!(EncoderParams::new(0, 16).is_err());
+        assert!(EncoderParams::new(17, 16).is_err());
+    }
+}
