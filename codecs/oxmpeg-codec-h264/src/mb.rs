@@ -149,11 +149,8 @@ pub fn compute_mbaff_neighbors(
         } else {
             None
         };
-        // Field pictures address the MB row above in the same field, which is
-        // two frame MB rows up (FFmpeg h264_mvpred.h top_xy = mb_xy - (mb_stride << MB_FIELD)).
-        let top_stride = if curr_field { 2 * mb_stride } else { mb_stride };
-        let top = if mb_idx >= top_stride {
-            let ti = mb_idx - top_stride;
+        let top = if mb_y > 0 {
+            let ti = mb_idx - mb_stride;
             if slice_table[ti] == current_slice {
                 Some(ti)
             } else {
@@ -294,11 +291,8 @@ pub fn mbaff_skip_neighbors(
         } else {
             None
         };
-        // Field pictures address the MB row above in the same field, which is
-        // two frame MB rows up (FFmpeg h264_mvpred.h top_xy = mb_xy - (mb_stride << MB_FIELD)).
-        let top_stride = if curr_field { 2 * mb_stride } else { mb_stride };
-        let top = if mb_idx >= top_stride {
-            let ti = mb_idx - top_stride;
+        let top = if mb_y > 0 {
+            let ti = mb_idx - mb_stride;
             if slice_table[ti] == current_slice {
                 Some(ti)
             } else {
