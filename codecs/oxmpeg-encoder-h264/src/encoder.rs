@@ -1,11 +1,8 @@
-//! Minimal H.264/AVC Baseline intra encoder.
+//! Baseline intra encoder: single-slice IDR pictures of I_16x16 macroblocks
+//! with CAVLC residual coding, plus an I_PCM fallback.
 //!
-//! Every picture is coded as an IDR picture in a single slice. Macroblocks are
-//! coded as I_PCM (H.264 7.3.4), which stores the samples verbatim, so the
-//! encoder is lossless by construction and needs no transform, quantization,
-//! prediction or loop filter. Output is Annex B (start-code delimited NAL
-//! units); the parameter sets are repeated before every IDR picture so each
-//! packet is independently decodable.
+//! The parameter sets are repeated before every IDR picture so each packet is
+//! independently decodable. Output is Annex B (start-code delimited NAL units).
 
 use std::collections::VecDeque;
 
@@ -20,107 +17,41 @@ use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat;
 
 use crate::bitwriter::BitWriter;
+use crate::mb::{MbCoder, PcmMode};
 use crate::nal::{NAL_TYPE_IDR, NAL_TYPE_PPS, NAL_TYPE_SPS, nal_to_annexb, nal_to_raw};
 use crate::params::EncoderParams;
+use crate::picture::PaddedPlanes;
 
-/// Macroblock type `I_PCM` in an I slice (H.264 Table 7-11).
-const MB_TYPE_I_PCM: u32 = 25;
+/// Default quantization parameter for the I_16x16 path.
+const DEFAULT_QP: u8 = 26;
 
-/// Samples per 8x8 chroma block.
-const CHROMA_BLOCK: usize = 8;
+/// QP the PPS `pic_init_qp_minus26 = 0` makes the slice QP base.
+const SLICE_QP_BASE: i32 = 26;
 
-/// A YUV 4:2:0 picture, padded to whole macroblocks by edge replication.
-struct PaddedPlanes {
-    luma: Vec<u8>,
-    cb: Vec<u8>,
-    cr: Vec<u8>,
+/// One picture being encoded: the padded source and the reconstructed samples
+/// that intra prediction reads from.
+struct Picture {
+    source: PaddedPlanes,
+    recon: PaddedPlanes,
 }
 
-impl PaddedPlanes {
-    /// Copy the visible area of `video` into macroblock-padded planes.
-    ///
-    /// Samples outside the visible area are only needed because the coded
-    /// picture is a whole number of macroblocks; they are cropped away by the
-    /// decoder, so replicating the last row/column keeps them plausible.
-    fn from_frame(video: &VideoFrameData, mb_width: u32, mb_height: u32) -> Result<Self> {
-        if video.format != PixelFormat::Yuv420p {
-            return Err(Error::InvalidArgument);
-        }
-        if video.planes.len() < 3 {
-            return Err(Error::InvalidData);
-        }
-        let luma = pad_plane(
-            &video.planes[0],
-            video.width,
-            video.height,
-            mb_width as usize * 16,
-            mb_height as usize * 16,
-        )?;
-        let chroma_width = video.width.div_ceil(2);
-        let chroma_height = video.height.div_ceil(2);
-        let cb = pad_plane(
-            &video.planes[1],
-            chroma_width,
-            chroma_height,
-            mb_width as usize * CHROMA_BLOCK,
-            mb_height as usize * CHROMA_BLOCK,
-        )?;
-        let cr = pad_plane(
-            &video.planes[2],
-            chroma_width,
-            chroma_height,
-            mb_width as usize * CHROMA_BLOCK,
-            mb_height as usize * CHROMA_BLOCK,
-        )?;
-        Ok(Self { luma, cb, cr })
+impl Picture {
+    fn new(video: &VideoFrameData, mb_width: u32, mb_height: u32) -> Result<Self> {
+        let source = PaddedPlanes::from_frame(video, mb_width, mb_height)?;
+        let recon = source.clone();
+        Ok(Self { source, recon })
     }
-}
-
-/// Copy one plane's visible area into a padded buffer of `dst_width` x
-/// `dst_height`.
-fn pad_plane(
-    plane: &oxmpeg_core::frame::FramePlane,
-    width: u32,
-    height: u32,
-    dst_width: usize,
-    dst_height: usize,
-) -> Result<Vec<u8>> {
-    let width = width as usize;
-    let height = height as usize;
-    if width == 0 || height == 0 || width > dst_width || height > dst_height {
-        return Err(Error::InvalidData);
-    }
-    if plane.linesize < width {
-        return Err(Error::InvalidData);
-    }
-    let src = plane.buffer.data();
-    let start = plane.offset;
-    let needed = (height - 1) * plane.linesize + width;
-    if start + needed > src.len() {
-        return Err(Error::InvalidData);
-    }
-
-    let mut dst = vec![0u8; dst_width * dst_height];
-    for y in 0..height {
-        let src_row = &src[start + y * plane.linesize..start + y * plane.linesize + width];
-        let dst_row = &mut dst[y * dst_width..y * dst_width + width];
-        dst_row.copy_from_slice(src_row);
-        // Replicate the last visible column into the padding.
-        let last = src_row[width - 1];
-        dst[y * dst_width + width..(y + 1) * dst_width].fill(last);
-    }
-    // Replicate the last visible row into the padding.
-    for y in height..dst_height {
-        let (before, after) = dst.split_at_mut(y * dst_width);
-        let last_row = &before[(height - 1) * dst_width..height * dst_width];
-        after[..dst_width].copy_from_slice(last_row);
-    }
-    Ok(dst)
 }
 
 /// H.264 Baseline intra encoder producing Annex B IDR pictures.
 pub struct H264Encoder {
     params: EncoderParams,
+    /// Picture quantization parameter (I_16x16 path).
+    qp: u8,
+    /// Code every macroblock as I_PCM (lossless).
+    force_pcm: bool,
+    /// Allow the rate-distortion I_PCM fallback for I_16x16 macroblocks.
+    pcm_fallback: bool,
     /// Distinguishes consecutive IDR pictures (H.264 7.4.3).
     idr_pic_id: u32,
     pending: VecDeque<Frame>,
@@ -142,10 +73,25 @@ impl H264Encoder {
             return Err(Error::InvalidArgument);
         }
         let params = EncoderParams::new(builder.width, builder.height)?;
+
+        let qp = match builder.options.get_i64("qp") {
+            Some(qp) => u8::try_from(qp.clamp(0, 51)).map_err(|_| Error::InvalidArgument)?,
+            None => DEFAULT_QP,
+        };
+        let force_pcm = match builder.options.get("intra") {
+            Some("pcm") => true,
+            Some("i16x16") | None => false,
+            Some(_) => return Err(Error::InvalidArgument),
+        };
+        let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
+
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
         Ok(Self {
             params,
+            qp,
+            force_pcm,
+            pcm_fallback,
             idr_pic_id: 0,
             pending: VecDeque::new(),
             draining: false,
@@ -155,7 +101,7 @@ impl H264Encoder {
     }
 
     /// Slice header for an IDR I slice (H.264 7.3.3), followed by the slice data.
-    fn slice_rbsp(&self, planes: &PaddedPlanes) -> Vec<u8> {
+    fn slice_rbsp(&self, picture: &mut Picture) -> Vec<u8> {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
@@ -169,42 +115,35 @@ impl H264Encoder {
         // dec_ref_pic_marking(), IdrPicFlag = 1
         bw.put_bit(false); // no_output_of_prior_pics_flag
         bw.put_bit(false); // long_term_reference_flag
-        bw.put_se(0); // slice_qp_delta
+        bw.put_se(i32::from(self.qp) - SLICE_QP_BASE); // slice_qp_delta
         bw.put_ue(1); // disable_deblocking_filter_idc: filter disabled
 
-        // slice_data(): every macroblock is I_PCM.
-        let mb_w = self.params.mb_width as usize;
-        let mb_h = self.params.mb_height as usize;
-        for mb_y in 0..mb_h {
-            for mb_x in 0..mb_w {
-                bw.put_ue(MB_TYPE_I_PCM);
-                bw.byte_align_zero(); // pcm_alignment_zero_bit
-                self.put_pcm_samples(&mut bw, planes, mb_x, mb_y);
+        let pcm = if self.force_pcm {
+            PcmMode::Force
+        } else if self.pcm_fallback {
+            PcmMode::Fallback
+        } else {
+            PcmMode::Off
+        };
+        let mut coder = MbCoder::new(
+            self.params.mb_width as usize,
+            self.params.mb_height as usize,
+            self.qp,
+        );
+        for mb_y in 0..self.params.mb_height as usize {
+            for mb_x in 0..self.params.mb_width as usize {
+                coder.encode_mb(
+                    &mut bw,
+                    &picture.source,
+                    &mut picture.recon,
+                    mb_x,
+                    mb_y,
+                    pcm,
+                );
             }
         }
         bw.rbsp_trailing_bits();
         bw.into_bytes()
-    }
-
-    /// `pcm_sample_luma` (16x16) then `pcm_sample_chroma` (8x8 Cb, 8x8 Cr),
-    /// both in raster order (H.264 7.3.4).
-    fn put_pcm_samples(&self, bw: &mut BitWriter, planes: &PaddedPlanes, mb_x: usize, mb_y: usize) {
-        let luma_stride = self.params.mb_width as usize * 16;
-        for y in 0..16 {
-            let row = (mb_y * 16 + y) * luma_stride + mb_x * 16;
-            for &sample in &planes.luma[row..row + 16] {
-                bw.put_bits(u32::from(sample), 8);
-            }
-        }
-        let chroma_stride = self.params.mb_width as usize * CHROMA_BLOCK;
-        for chroma in [&planes.cb, &planes.cr] {
-            for y in 0..CHROMA_BLOCK {
-                let row = (mb_y * CHROMA_BLOCK + y) * chroma_stride + mb_x * CHROMA_BLOCK;
-                for &sample in &chroma[row..row + CHROMA_BLOCK] {
-                    bw.put_bits(u32::from(sample), 8);
-                }
-            }
-        }
     }
 
     fn encode_frame(&mut self, frame: &Frame) -> Result<Packet> {
@@ -212,8 +151,8 @@ impl H264Encoder {
         if video.width != self.params.width || video.height != self.params.height {
             return Err(Error::InvalidArgument);
         }
-        let planes = PaddedPlanes::from_frame(video, self.params.mb_width, self.params.mb_height)?;
-        let slice_rbsp = self.slice_rbsp(&planes);
+        let mut picture = Picture::new(video, self.params.mb_width, self.params.mb_height)?;
+        let slice_rbsp = self.slice_rbsp(&mut picture);
 
         let mut data =
             Vec::with_capacity(self.sps_rbsp.len() + self.pps_rbsp.len() + slice_rbsp.len() + 64);
@@ -291,7 +230,7 @@ impl EncoderFactory for H264EncoderFactory {
             long_name: "H.264 / AVC intra encoder",
             media_type: MediaType::Video,
             capabilities: CodecCapabilities::empty(),
-            properties: CodecProperties::INTRA_ONLY.union(CodecProperties::LOSSLESS),
+            properties: CodecProperties::INTRA_ONLY,
             supported_sample_formats: &[],
             supported_pixel_formats: &[PixelFormat::Yuv420p],
             priority: 100,

@@ -12,11 +12,12 @@ description = "H.264/AVC intra encoder for oxmpeg"
 [dependencies]
 oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
+# Shared H.264 reconstruction kernels (IDCT, dequantization, intra prediction)
+# and VLC tables, so the encoder's closed-loop reconstruction is bit-exact with
+# the decoder's.
+oxmpeg-codec-h264 = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
-
-[dev-dependencies]
-oxmpeg-codec-h264 = { workspace = true }
 
 [lints]
 workspace = true

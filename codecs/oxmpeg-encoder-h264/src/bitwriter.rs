@@ -4,6 +4,14 @@
 //! 7.2). This writer keeps the partially filled byte so that syntax elements
 //! of arbitrary bit length can be appended without intermediate buffers.
 
+/// Saved writer state for [`BitWriter::rollback`].
+#[derive(Debug, Clone, Copy)]
+pub struct BitWriterCheckpoint {
+    len: usize,
+    used: u8,
+    last_byte: u8,
+}
+
 /// Writes bits most-significant-bit first into a byte buffer.
 #[derive(Debug, Default)]
 pub struct BitWriter {
@@ -75,6 +83,36 @@ impl BitWriter {
 
     pub fn is_byte_aligned(&self) -> bool {
         self.used == 0
+    }
+
+    /// Number of bits written so far.
+    pub fn bits_written(&self) -> usize {
+        if self.used == 0 {
+            self.data.len() * 8
+        } else {
+            (self.data.len() - 1) * 8 + self.used as usize
+        }
+    }
+
+    /// Save the current position so the writer can be restored with
+    /// [`Self::rollback`] (used to discard a trial macroblock encoding).
+    pub fn checkpoint(&self) -> BitWriterCheckpoint {
+        BitWriterCheckpoint {
+            len: self.data.len(),
+            used: self.used,
+            last_byte: self.data.last().copied().unwrap_or(0),
+        }
+    }
+
+    /// Restore a checkpoint taken by [`Self::checkpoint`], discarding every
+    /// bit written since.
+    pub fn rollback(&mut self, checkpoint: BitWriterCheckpoint) {
+        self.data.truncate(checkpoint.len);
+        if checkpoint.used != 0 {
+            let last = self.data.len() - 1;
+            self.data[last] = checkpoint.last_byte;
+        }
+        self.used = checkpoint.used;
     }
 
     /// `pcm_alignment_zero_bit` (H.264 7.3.4): zero bits up to a byte boundary.
