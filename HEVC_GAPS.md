@@ -891,3 +891,13 @@ Full sweep on main: 162/227 -> 176/227 (77.5%), 14 new vectors, no regressions:
 ENTP_A/B/C, DSLICE_C_HHI_5, PICSIZE_A/C, CAINIT_E/F, SAO_B_MediaTek_5,
 hdr10_plus_h265_sample, pico-mv-hevc, tile_row_order_multislice,
 tiles_nodeblock.
+
+## 2026-12-07: 422/444 pixel-format mapping + BLA POC (179/227)
+
+Patch 24d1005: map_pixel_format() lacked (10,2)/(10,3)/(12,1)/(12,2), so
+yuv422p10/yuv444p10 streams were labelled yuv420p10 (pixels were right,
+frame size was wrong); and compute_poc() returned 0 for BLA pictures instead
+of keeping pic_order_cnt_lsb on top of a zeroed POC msb, which made the next
+frame's RPS point at a POC that was never stored.
+
+Full sweep on main: 176/227 -> 179/227 (78.9%), no vector lost.
