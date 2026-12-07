@@ -543,6 +543,7 @@ impl HevcDecoder {
             intra: intra_state,
             cabac: &mut cabac,
             slice_data,
+            end_of_tiles_x: sps.width as i32,
             wpp_states: self.common_cabac,
             dpb: &self.dpb,
             pictures: &self.pictures,
@@ -599,6 +600,8 @@ struct CtuDecoder<'a, 'b> {
     intra: IntraState,
     cabac: &'a mut Cabac<'b>,
     slice_data: &'b [u8],
+    /// FFmpeg's `lc->end_of_tiles_x`, latched at tile boundaries.
+    end_of_tiles_x: i32,
     /// Context models published by the second CTB of the previous WPP row.
     wpp_states: Option<CabacStates>,
     dpb: &'a Dpb,
@@ -651,6 +654,18 @@ impl CtuDecoder<'_, '_> {
             let x = (rs % ctb_width) as i32 * (1 << self.sps.log2_ctb_size);
             let y = (rs / ctb_width) as i32 * (1 << self.sps.log2_ctb_size);
 
+            // FFmpeg's ff_hevc_cabac_init() for a CTB that is not the first
+            // of the slice segment: a tile boundary continues the substream
+            // and re-initialises the context models; the WPP row branch below
+            // is independent and may also fire.
+            if self.pps.tiles_enabled_flag && ts != self.slice_start_ts {
+                let prev = ts - 1;
+                if self.pps.tile.tile_id.get(ts) != self.pps.tile.tile_id.get(prev) {
+                    self.cabac.reinit()?;
+                    self.cabac.init_state_from_slice(self.sh);
+                    self.first_qp_group = true;
+                }
+            }
             if self.pps.entropy_coding_sync_enabled_flag && ts.is_multiple_of(ctb_width) {
                 // hls_decode_neighbour(): the QP prediction group restarts on
                 // every CTB row when entropy sync is enabled.
@@ -699,28 +714,94 @@ impl CtuDecoder<'_, '_> {
     fn decode_ctb(&mut self, rs: usize, x_ctb: i32, y_ctb: i32, ctb_ts: usize) -> Result<bool> {
         let sps = self.sps;
         let ctb_size = 1i32 << sps.log2_ctb_size;
+        let ctb_width = sps.ctb_width as i32;
         let ctb_addr_in_slice = rs as i32 - self.sh.slice_addr as i32;
-        let ctb_up_flag = y_ctb > 0 && ctb_addr_in_slice >= sps.ctb_width as i32;
-        let ctb_left_flag = x_ctb > 0 && ctb_addr_in_slice > 0;
-        let ctb_up_right_flag = y_ctb > 0
-            && ctb_addr_in_slice + 1 >= sps.ctb_width as i32
-            && rs + 1 < self.pic.tab_slice_address.len();
-        let ctb_up_left_flag = x_ctb > 0 && y_ctb > 0 && ctb_addr_in_slice > sps.ctb_width as i32;
         self.pic.tab_slice_address[rs] = self.sh.slice_addr as i32;
+
+        // FFmpeg's hls_decode_neighbour(): boundary flags from tile and slice
+        // geometry. Cross-tile neighbours are unavailable for prediction and
+        // context derivation even though they may already be decoded.
+        const BOUNDARY_LEFT_SLICE: u32 = 1 << 0;
+        const BOUNDARY_LEFT_TILE: u32 = 1 << 1;
+        const BOUNDARY_UPPER_SLICE: u32 = 1 << 2;
+        const BOUNDARY_UPPER_TILE: u32 = 1 << 3;
+        let tile_id = &self.pps.tile.tile_id;
+        let rs_to_ts = &self.pps.tile.ctb_addr_rs_to_ts;
+        let tid = |r: usize| -> i32 {
+            rs_to_ts
+                .get(r)
+                .and_then(|&t| tile_id.get(t.max(0) as usize))
+                .copied()
+                .unwrap_or(0)
+        };
+        let mut boundary_flags = 0u32;
+        if self.pps.tiles_enabled_flag {
+            if x_ctb > 0 && tid(rs) != tid(rs - 1) {
+                boundary_flags |= BOUNDARY_LEFT_TILE;
+            }
+            if x_ctb > 0 && self.pic.tab_slice_address[rs] != self.pic.tab_slice_address[rs - 1] {
+                boundary_flags |= BOUNDARY_LEFT_SLICE;
+            }
+            if y_ctb > 0 && tid(rs) != tid(rs - ctb_width as usize) {
+                boundary_flags |= BOUNDARY_UPPER_TILE;
+            }
+            if y_ctb > 0
+                && self.pic.tab_slice_address[rs]
+                    != self.pic.tab_slice_address[rs - ctb_width as usize]
+            {
+                boundary_flags |= BOUNDARY_UPPER_SLICE;
+            }
+            if ctb_ts != 0 && tile_id.get(ctb_ts) != tile_id.get(ctb_ts - 1) {
+                let idx_x = self
+                    .pps
+                    .tile
+                    .col_idx_x
+                    .get((x_ctb >> sps.log2_ctb_size) as usize)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let cw = self.pps.column_width.get(idx_x).copied().unwrap_or(0);
+                self.end_of_tiles_x = x_ctb + (cw as i32) * ctb_size;
+                self.first_qp_group = true;
+            }
+        } else {
+            if ctb_addr_in_slice <= 0 {
+                boundary_flags |= BOUNDARY_LEFT_SLICE;
+            }
+            if ctb_addr_in_slice < ctb_width {
+                boundary_flags |= BOUNDARY_UPPER_SLICE;
+            }
+            self.end_of_tiles_x = sps.width as i32;
+        }
+        if self.pps.entropy_coding_sync_enabled_flag {
+            if x_ctb == 0 && (y_ctb & (ctb_size - 1)) == 0 {
+                self.first_qp_group = true;
+            }
+            self.end_of_tiles_x = sps.width as i32;
+        }
+
         let flags = NeighbourCtbFlags {
-            ctb_left_flag,
-            ctb_up_flag,
-            ctb_up_left_flag,
-            ctb_up_right_flag,
-            end_of_tiles_x: sps.width as i32,
+            ctb_left_flag: x_ctb > 0
+                && ctb_addr_in_slice > 0
+                && boundary_flags & BOUNDARY_LEFT_TILE == 0,
+            ctb_up_flag: y_ctb > 0
+                && ctb_addr_in_slice >= ctb_width
+                && boundary_flags & BOUNDARY_UPPER_TILE == 0,
+            ctb_up_left_flag: x_ctb > 0
+                && y_ctb > 0
+                && ctb_addr_in_slice > ctb_width
+                && tid(rs) == tid(rs - 1 - ctb_width as usize),
+            ctb_up_right_flag: y_ctb > 0
+                && ctb_addr_in_slice + 1 >= ctb_width
+                && tid(rs) == tid(rs + 1 - ctb_width as usize),
+            end_of_tiles_x: self.end_of_tiles_x,
             end_of_tiles_y: (y_ctb + ctb_size).min(sps.height as i32),
         };
         self.ctb_flags = flags;
         self.ct_depth = 0;
-        let _ = ctb_ts;
 
         // SAO parameters (CABAC-coded, must be parsed here).
-        self.hls_sao_param(rs, ctb_left_flag, ctb_up_flag)?;
+        self.hls_sao_param(rs, flags.ctb_left_flag, flags.ctb_up_flag)?;
         if let Some(v) = self.pic.deblock_tc.get_mut(rs) {
             *v = self.sh.tc_offset;
         }
