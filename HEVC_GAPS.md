@@ -749,3 +749,17 @@ frame-4 pixel mismatch is **downstream of CABAC** (reference picture selection
 explanation, and the WPP family should be debugged through the DPB, not the
 entropy decoder. The reference's trace cap is compiled in at 4000 bins, so
 comparisons beyond the first picture need a rebuilt reference.
+
+## WPP DPB comparison (2026-12-07, no patch)
+
+Per-picture DPB dump at the same point in both decoders (ff_hevc_frame_rps
+entry; slots printed as poc:flags) for WPP_A_ericsson_MAIN10_2.bit:
+**all 48 pictures are identical** between Oxmpeg and the reference - same
+frames, same POC, same OUTPUT/SHORT_REF/LONG_REF/UNAVAILABLE flags. Reference
+picture management is therefore also ruled out for this vector, like CABAC.
+The remaining mismatch (frames 0-3 exact, frame 4 onward wrong from CTB row 1
+down, every pixel, deltas up to ~950) must come from prediction or filtering
+inside the row, or from the WPP substream state at a row boundary. Next
+useful measurement: per-CTB reconstruction comparison (e.g. first differing
+CTB and its prediction mode), or raise the reference's compiled-in 4000-bin
+trace cap by rebuilding it.
