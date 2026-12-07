@@ -27,7 +27,7 @@ pub fn filter_picture(
     let ctb_size = 1i32 << sps.log2_ctb_size;
 
     if !disable_deblock {
-        restore_pcm_boundary_strengths(pic, sps, rpl);
+        restore_pcm_boundary_strengths(pic, sps, rpl, pps);
         for ry in 0..sps.ctb_height as i32 {
             for rx in 0..sps.ctb_width as i32 {
                 let ctb = (ry * sps.ctb_width as i32 + rx) as usize;
@@ -137,7 +137,7 @@ pub fn filter_picture(
 /// returns before the transform-tree path that normally calls
 /// `boundary_strengths()`, so PCM CUs have zero strengths. Replay that step
 /// from the per-PU PCM map and the stored CU depths before deblocking.
-fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps, rpl: &[RefPicList; 2]) {
+fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps, rpl: &[RefPicList; 2], pps: &Pps) {
     if !sps.pcm_enabled {
         return;
     }
@@ -173,7 +173,7 @@ fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps, rpl: &[RefPicLis
                 continue;
             }
             seen.push((x0, y0, log2_cb));
-            boundary_strengths(pic, sps, rpl, x0, y0, log2_cb, true);
+            boundary_strengths(pic, sps, rpl, x0, y0, log2_cb, true, Some(pps));
         }
     }
 }
@@ -803,6 +803,7 @@ fn store_hv(
 
 /// Boundary strength derivation for one TU (FFmpeg's
 /// `ff_hevc_deblocking_boundary_strengths`).
+#[allow(clippy::too_many_arguments)] // mirrors FFmpeg's ff_hevc_deblocking_boundary_strengths(lc, l, pps, x0, y0, log2_trafo_size)
 pub fn boundary_strengths(
     pic: &mut Picture,
     sps: &Sps,
@@ -811,9 +812,55 @@ pub fn boundary_strengths(
     y0: i32,
     log2_trafo_size: u32,
     same_slice: bool,
+    pps: Option<&Pps>,
 ) {
     let size = 1i32 << log2_trafo_size;
-    if y0 > 0 && (y0 & 7) == 0 {
+    let mut boundary_upper = y0 > 0 && (y0 & 7) == 0;
+    let mut boundary_left = x0 > 0 && (x0 & 7) == 0;
+    // FFmpeg's ff_hevc_deblocking_boundary_strengths(): the edge between two
+    // CTBs is not filtered when it is a slice boundary and the slice header
+    // disables filtering across slices, or a tile boundary and the PPS
+    // disables filtering across tiles.
+    let ctb_size = 1i32 << sps.log2_ctb_size;
+    if let Some(pps) = pps {
+        let ctb_width = sps.ctb_width as usize;
+        let tile_id = |ctb: usize| -> i32 {
+            pps.tile
+                .ctb_addr_rs_to_ts
+                .get(ctb)
+                .and_then(|&ts| pps.tile.tile_id.get(ts.max(0) as usize))
+                .copied()
+                .unwrap_or(0)
+        };
+        let cur_ctb = |x: i32, y: i32| -> usize {
+            (y as usize >> sps.log2_ctb_size) * ctb_width + (x as usize >> sps.log2_ctb_size)
+        };
+        if boundary_upper && y0 % ctb_size == 0 {
+            let cur = cur_ctb(x0, y0);
+            let up = cur - ctb_width;
+            let slice_edge = pic.tab_slice_address.get(cur) != pic.tab_slice_address.get(up);
+            let lf_slice = pic.filter_slice_edges.get(cur).copied().unwrap_or(true);
+            let tile_edge = pps.tiles_enabled_flag && tile_id(cur) != tile_id(up);
+            if (!lf_slice && slice_edge)
+                || (!pps.loop_filter_across_tiles_enabled_flag && tile_edge)
+            {
+                boundary_upper = false;
+            }
+        }
+        if boundary_left && x0 % ctb_size == 0 {
+            let cur = cur_ctb(x0, y0);
+            let left = cur - 1;
+            let slice_edge = pic.tab_slice_address.get(cur) != pic.tab_slice_address.get(left);
+            let lf_slice = pic.filter_slice_edges.get(cur).copied().unwrap_or(true);
+            let tile_edge = pps.tiles_enabled_flag && tile_id(cur) != tile_id(left);
+            if (!lf_slice && slice_edge)
+                || (!pps.loop_filter_across_tiles_enabled_flag && tile_edge)
+            {
+                boundary_left = false;
+            }
+        }
+    }
+    if boundary_upper {
         for i in (0..size).step_by(4) {
             let bs = edge_bs(pic, sps, rpl, x0 + i, y0 - 1, x0 + i, y0, same_slice);
             if let Some(slot) = pic.bs_h_mut((x0 + i) as usize, y0 as usize) {
@@ -821,7 +868,7 @@ pub fn boundary_strengths(
             }
         }
     }
-    if x0 > 0 && (x0 & 7) == 0 {
+    if boundary_left {
         for i in (0..size).step_by(4) {
             let bs = edge_bs(pic, sps, rpl, x0 - 1, y0 + i, x0, y0 + i, same_slice);
             if let Some(slot) = pic.bs_v_mut(x0 as usize, (y0 + i) as usize) {
