@@ -246,7 +246,7 @@ impl Sps {
 
 /// `map_pixel_format()` from `ps.c`, restricted to the pixel formats present
 /// in oxmpeg-core. `chroma_format_idc == 0` is monochrome.
-fn map_pixel_format(chroma_format_idc: u32, bit_depth: u32) -> Option<PixelFormat> {
+pub fn map_pixel_format(chroma_format_idc: u32, bit_depth: u32) -> Option<PixelFormat> {
     match (bit_depth, chroma_format_idc) {
         (8, 0) => Some(PixelFormat::Gray8),
         (8, 1) => Some(PixelFormat::Yuv420p),

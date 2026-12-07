@@ -52,6 +52,12 @@ pub struct HevcDecoder {
     nal_length_size: usize,
     poc_tid0: i32,
     last_eos: bool,
+    /// 8.3.1: RASL pictures associated with this IRAP are not output
+    /// (FFmpeg `no_rasl_output_flag`).
+    no_rasl_output_flag: bool,
+    /// FFmpeg `skipping_frame`: the first slice of this picture was skipped,
+    /// so the remaining slices are dropped before parsing.
+    skipping_frame: bool,
     eos: bool,
     slice_initialized: bool,
     cur_ref: Option<FrameRef>,
@@ -113,8 +119,13 @@ impl HevcDecoder {
             draining: false,
             nal_length_size,
             poc_tid0: 0,
+            // FFmpeg's hevc_decode_init() starts with s->eos = 1, so the
+            // first packet sees last_eos = 1 and the first IRAP behaves as if
+            // it followed an EOS.
             last_eos: false,
-            eos: false,
+            eos: true,
+            no_rasl_output_flag: false,
+            skipping_frame: false,
             slice_initialized: false,
             cur_ref: None,
             pts: 0,
@@ -234,6 +245,11 @@ impl HevcDecoder {
         // Peek the PPS id (first_slice flag, optional IRAP flag, then ue(v)).
         let mut br = BitReader::new(rbsp);
         let first_slice = br.read_flag()?;
+        // FFmpeg drops the remaining slices of a picture whose first slice
+        // was skipped, before parsing anything else (hevcdec.c:4455).
+        if self.skipping_frame && !first_slice {
+            return Ok(());
+        }
         if nal_type.is_irap() {
             let _ = br.read_flag()?; // no_output_of_prior_pics_flag
         }
@@ -274,8 +290,35 @@ impl HevcDecoder {
             trace!(error = ?e, pps_id, sps_id, nal_type = ?nal_type, "HEVC parse_slice_header failed");
             e
         })?;
-        trace!(pps_id, sps_id, poc = sh.poc, first_slice, nal_type = ?nal_type, "HEVC slice header");
+        trace!(
+            pps_id,
+            sps_id,
+            poc = sh.poc,
+            first_slice,
+            pic_output = sh.pic_output_flag,
+            no_output = sh.no_output_of_prior_pics_flag,
+            nal_type = ?nal_type,
+            "HEVC slice header"
+        );
         self.last_sh = Some(sh.clone());
+
+        // FFmpeg's hevc_frame_start(): IDR/BLA, and a CRA that follows an
+        // EOS, make the associated RASL pictures non-output (8.3.1).
+        if first_slice && nal_type.is_irap() {
+            self.no_rasl_output_flag = nal_type.is_idr()
+                || matches!(
+                    nal_type,
+                    NalUnitType::BlaWLp | NalUnitType::BlaWRadl | NalUnitType::BlaNLp
+                )
+                || (nal_type == NalUnitType::CraNut && self.last_eos);
+        }
+        if matches!(nal_type, NalUnitType::RaslN | NalUnitType::RaslR) && self.no_rasl_output_flag {
+            // FFmpeg skips these pictures completely (hevcdec.c:4468): no
+            // frame is started, decoded or output.
+            self.skipping_frame = true;
+            return Ok(());
+        }
+        self.skipping_frame = false;
 
         if first_slice {
             self.finish_frame()?;
@@ -345,13 +388,23 @@ impl HevcDecoder {
             self.last_sps_id = Some(sps_id);
         }
 
+        trace!(
+            sps_id,
+            sps_w = sps.width,
+            sps_h = sps.height,
+            sps_bit_depth = sps.bit_depth,
+            sps_chroma = sps.chroma_format_idc,
+            pps_id = sh.pps_id,
+            poc = sh.poc,
+            "HEVC start_frame"
+        );
         let min_cb_width = sps.min_cb_width as usize;
         let min_cb_height = sps.min_cb_height as usize;
         let mut empty_mvf = MvFieldTable::new(min_cb_width, min_cb_height);
         let slot = self.dpb.set_new_ref(NewRefParams {
             poc: sh.poc,
             pic_output_flag: sh.pic_output_flag,
-            is_irap: true,
+            is_irap: nal_type.is_irap(),
             is_recovering: false,
             recovery_poc: i32::MAX,
             output_corrupt: false,
@@ -398,7 +451,7 @@ impl HevcDecoder {
         // Apply the reference picture set (FFmpeg's ff_hevc_frame_rps).
         let params = FrameRpsParams {
             sh,
-            nal_unit_type: NalUnitType::TrailR, // used only for IRAP gating
+            nal_unit_type: nal_type,
             poc: sh.poc,
             log2_max_poc_lsb: sps.log2_max_poc_lsb,
             recovery_poc: i32::MAX,
@@ -406,7 +459,9 @@ impl HevcDecoder {
             show_all: false,
             inter_layer_poc: None,
         };
-        let _ = self.dpb.frame_rps(&params);
+        if let Err(e) = self.dpb.frame_rps(&params) {
+            trace!(error = ?e, "frame_rps failed");
+        }
 
         // Output frames in POC order.
         let max_output = sps
@@ -423,12 +478,14 @@ impl HevcDecoder {
 
     fn flush_outputs(&mut self, discard: bool) -> Result<()> {
         let handles = self.dpb.output_frames(0, 0, discard)?;
+        trace!(n = handles.len(), discard, "HEVC flush_outputs");
         self.output_queue.extend(handles);
         Ok(())
     }
 
     fn emit_outputs(&mut self, max_output: usize, max_dpb: usize) -> Result<()> {
         let handles = self.dpb.output_frames(max_output, max_dpb, false)?;
+        trace!(n = handles.len(), max_output, max_dpb, "HEVC emit_outputs");
         self.output_queue.extend(handles);
         Ok(())
     }
@@ -486,7 +543,13 @@ impl HevcDecoder {
                 if frame.nb_rpl_elems() == 0 {
                     frame.rpl.resize(1, [RefPicList::default(); 2]);
                 }
-                collocated = slice_rpl(frame, &rps, &params)?;
+                collocated = match slice_rpl(frame, &rps, &params) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        trace!(error = ?e, "slice_rpl failed");
+                        return Err(e);
+                    }
+                };
                 rpl = frame.rpl[0];
             }
         }
@@ -498,6 +561,11 @@ impl HevcDecoder {
             data_offset,
             slice_len = slice_data.len(),
             entry_offsets = sh.num_entry_point_offsets,
+            slice_addr = sh.slice_ctb_addr_rs,
+            tiles = pps.tiles_enabled_flag,
+            wpp = pps.entropy_coding_sync_enabled_flag,
+            tile_cols = pps.num_tile_columns,
+            tile_rows = pps.num_tile_rows,
             "HEVC slice data"
         );
         let start_ts = pps
@@ -510,7 +578,13 @@ impl HevcDecoder {
         let tile_changed = pps.tiles_enabled_flag
             && start_ts > 0
             && pps.tile.tile_id.get(start_ts) != pps.tile.tile_id.get(start_ts - 1);
-        let mut cabac = Cabac::new(slice_data)?;
+        let mut cabac = match Cabac::new(slice_data) {
+            Ok(c) => c,
+            Err(e) => {
+                trace!(error = ?e, slice_len = slice_data.len(), "cabac init failed");
+                return Err(e);
+            }
+        };
         // FFmpeg's ff_hevc_cabac_init() at the first CTB of a slice segment:
         // an independent segment (or a tile change) re-initialises the
         // context models, a dependent segment keeps the ones left by the
@@ -718,8 +792,8 @@ impl CtuDecoder<'_, '_> {
         let sps = self.sps;
         let pps = self.pps;
         let ctb_size = 1i32 << sps.log2_ctb_size;
-        let ctb_addr_in_slice = rs as i32 - self.sh.slice_addr as i32;
         let ctb_width = sps.ctb_width as usize;
+        let ctb_addr_in_slice = rs as i32 - self.sh.slice_addr as i32;
         self.pic.tab_slice_address[rs] = self.sh.slice_addr as i32;
         // FFmpeg hls_decode_neighbour(): tile boundaries make the left/upper
         // neighbours unavailable and cap the tile's right edge.
@@ -1025,6 +1099,9 @@ impl CtuDecoder<'_, '_> {
         log2_cb_size: u32,
         flags: NeighbourCtbFlags,
     ) -> Result<()> {
+        let (low, range, pos) = self.cabac.trace_state();
+        trace!(target: "oxmpeg_codec_hevc::cu",
+            x0 = x0, y0 = y0, log2 = log2_cb_size, low = low, range = range, pos = pos, "CU");
         let cb_size = 1i32 << log2_cb_size;
         let log2_min_cb = self.sps.log2_min_cb_size;
         let length = cb_size >> log2_min_cb;
@@ -1589,8 +1666,12 @@ impl CtuDecoder<'_, '_> {
                 self.is_cu_qp_delta_coded = true;
                 self.set_qp(cb_x_base, cb_y_base, log2_cb_size);
             }
+            // FFmpeg's cbf_chroma includes the 4:2:2 second chroma components
+            // (hevcdec.c:1350); omitting them skips a CABAC bin and desyncs.
             if self.sh.cu_chroma_qp_offset_enabled_flag
-                && (cbf_cb[0] != 0 || cbf_cr[0] != 0)
+                && (cbf_cb[0] != 0
+                    || cbf_cr[0] != 0
+                    || (self.sps.chroma_format_idc == 2 && (cbf_cb[1] != 0 || cbf_cr[1] != 0)))
                 && !self.cu_transquant_bypass
                 && !self.is_cu_chroma_qp_offset_coded
             {
@@ -2608,12 +2689,28 @@ impl Decoder for HevcDecoder {
                 // FFmpeg's ff_hevc_output_frames: nb_output <= max_output and
                 // nb_dpb <= max_dpb. We only emit frames already removed from
                 // the DPB here, so their samples are complete.
-                let fmt = match (self.sps_pixfmt(handle), pic.bit_depth) {
-                    (Some(f), _) => f,
-                    (None, 8) => PixelFormat::Yuv420p,
-                    (None, 10) => PixelFormat::Yuv420p10le,
-                    (None, _) => return Err(Error::PatchwelcomeNotImplemented),
-                };
+                // The format must come from the picture itself: after a
+                // parameter change the SPS list already holds the new SPS
+                // while older pictures are still being drained.
+                let fmt = oxmpeg_codec_hevc_ps::map_pixel_format(
+                    pic.chroma_format_idc,
+                    pic.bit_depth as u32,
+                )
+                .or_else(|| self.sps_pixfmt(handle))
+                .unwrap_or(match pic.bit_depth {
+                    8 => PixelFormat::Yuv420p,
+                    10 => PixelFormat::Yuv420p10le,
+                    _ => return Err(Error::PatchwelcomeNotImplemented),
+                });
+                trace!(
+                    fmt = fmt.name(),
+                    pic_bit_depth = pic.bit_depth,
+                    pic_chroma = pic.chroma_format_idc,
+                    pic_w = pic.width,
+                    pic_h = pic.height,
+                    poc = pic.poc,
+                    "HEVC receive_frame"
+                );
                 let (crop_l, crop_t, crop_r, crop_b) = self.pic_crop(handle);
                 let (width, height, planes) = pic.cropped_planes(crop_l, crop_t, crop_r, crop_b);
                 let planes = planes
@@ -2655,8 +2752,12 @@ impl Decoder for HevcDecoder {
         self.cur_ref = None;
         self.draining = false;
         self.poc_tid0 = 0;
+        // FFmpeg's hevc_decode_flush() sets s->eos = 1; the next packet then
+        // starts with last_eos = 1.
         self.last_eos = false;
-        self.eos = false;
+        self.eos = true;
+        self.no_rasl_output_flag = false;
+        self.skipping_frame = false;
         self.slice_initialized = false;
         self.last_sps_id = None;
         self.filter_pps = None;

@@ -187,11 +187,21 @@ impl Picture {
                 continue;
             }
             let (pw, ph) = self.plane_size[c];
-            let cs = if c == 0 { 1 } else { 2 };
-            let cw = pw.saturating_sub((crop_left as usize / cs) + (crop_right as usize / cs));
-            let ch = ph.saturating_sub((crop_top as usize / cs) + (crop_bottom as usize / cs));
-            let x0 = PAD + crop_left as usize / cs;
-            let y0 = PAD + crop_top as usize / cs;
+            // HEVC conformance-window offsets are in chroma samples for
+            // chroma planes: SubWidthC/SubHeightC from the chroma format.
+            let (cs_x, cs_y) = if c == 0 {
+                (1, 1)
+            } else {
+                match self.chroma_format_idc {
+                    1 => (2, 2),
+                    2 => (2, 1),
+                    _ => (1, 1),
+                }
+            };
+            let cw = pw.saturating_sub(crop_left as usize / cs_x + crop_right as usize / cs_x);
+            let ch = ph.saturating_sub(crop_top as usize / cs_y + crop_bottom as usize / cs_y);
+            let x0 = PAD + crop_left as usize / cs_x;
+            let y0 = PAD + crop_top as usize / cs_y;
             let bytes_per_sample = usize::from(self.bit_depth > 8) + 1;
             let mut plane = Vec::with_capacity(cw * ch * bytes_per_sample);
             for y in 0..ch {

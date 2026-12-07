@@ -97,6 +97,8 @@ struct YuvGeometry {
     log2_chroma_w: u32,
     log2_chroma_h: u32,
     bytes_per_sample: usize,
+    /// Number of planes rawvideo writes for this format: 1 for gray, 3 for YUV.
+    planes: usize,
 }
 
 impl YuvGeometry {
@@ -116,6 +118,10 @@ impl YuvGeometry {
             PixelFormat::Yuv444p10le | PixelFormat::Yuv444p10be => (0, 0, 2),
             PixelFormat::Yuv444p12le | PixelFormat::Yuv444p12be => (0, 0, 2),
             PixelFormat::Yuv420p16le | PixelFormat::Yuv420p16be => (1, 1, 2),
+            // Gray has no chroma planes; the plane count below marks it
+            // single-plane so only Y is written.
+            PixelFormat::Gray8 => (0, 0, 1),
+            PixelFormat::Gray16le | PixelFormat::Gray16be => (0, 0, 2),
             // Newly added planar variants (e.g. yuv422p12le) are derived from
             // the FFmpeg-style format name below.
             _ => {
@@ -150,13 +156,21 @@ impl YuvGeometry {
                     log2_chroma_w,
                     log2_chroma_h,
                     bytes_per_sample,
+                    planes: 3,
                 });
             }
+        };
+        // Rawvideo writes a single plane for gray formats and three for YUV.
+        let planes = if format.name().starts_with("gray") {
+            1
+        } else {
+            3
         };
         Some(Self {
             log2_chroma_w,
             log2_chroma_h,
             bytes_per_sample,
+            planes,
         })
     }
 }
@@ -408,9 +422,10 @@ fn drain_frames(
                     let chroma_width = width.div_ceil(1usize << geom.log2_chroma_w);
                     let chroma_height = height.div_ceil(1usize << geom.log2_chroma_h);
 
-                    if video.planes.len() < 3 {
+                    if video.planes.len() < geom.planes {
                         eprintln!(
-                            "Error: expected 3 YUV planes for {}, got {}",
+                            "Error: expected {} planes for {}, got {}",
+                            geom.planes,
                             video.format.name(),
                             video.planes.len()
                         );
@@ -424,25 +439,25 @@ fn drain_frames(
                         geom.bytes_per_sample,
                         "Y",
                     );
-                    let u = pack_plane_or_exit(
-                        &video.planes[1],
-                        chroma_width,
-                        chroma_height,
-                        geom.bytes_per_sample,
-                        "U",
-                    );
-                    let v = pack_plane_or_exit(
-                        &video.planes[2],
-                        chroma_width,
-                        chroma_height,
-                        geom.bytes_per_sample,
-                        "V",
-                    );
-
-                    let mut raw = Vec::with_capacity(y.len() + u.len() + v.len());
-                    raw.extend_from_slice(&y);
-                    raw.extend_from_slice(&u);
-                    raw.extend_from_slice(&v);
+                    let mut raw = y;
+                    if geom.planes == 3 {
+                        let u = pack_plane_or_exit(
+                            &video.planes[1],
+                            chroma_width,
+                            chroma_height,
+                            geom.bytes_per_sample,
+                            "U",
+                        );
+                        let v = pack_plane_or_exit(
+                            &video.planes[2],
+                            chroma_width,
+                            chroma_height,
+                            geom.bytes_per_sample,
+                            "V",
+                        );
+                        raw.extend_from_slice(&u);
+                        raw.extend_from_slice(&v);
+                    }
 
                     // Optionally dump raw YUV
                     if let Some(f) = raw_yuv_file.as_mut() {

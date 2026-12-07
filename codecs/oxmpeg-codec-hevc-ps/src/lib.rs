@@ -46,7 +46,7 @@ pub use scaling::{ScalingList, parse_scaling_list_data, scaling_list_defaults};
 pub use scan::{DIAG_SCAN4X4_X, DIAG_SCAN4X4_Y, DIAG_SCAN8X8_X, DIAG_SCAN8X8_Y};
 pub use sei::{SeiMessage, SeiPayloadType, parse_sei_message};
 pub use slice::{L0, L1, SliceHeader, SliceType, compute_poc, parse_slice_header};
-pub use sps::{Sps, parse_sps};
+pub use sps::{Sps, map_pixel_format, parse_sps};
 pub use vps::{Vps, parse_vps};
 pub use vui::{
     CommonVui, HrdParams, SubLayerHrdParams, Vui, decode_hrd, parse_common_vui, parse_vui,
