@@ -206,6 +206,10 @@ fn decode_frame(fw: FrameWork) -> Box<InFlightDecode> {
 /// Inline deblocking runs with 1-row delay during decode.
 fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
     let mut fdc = fw.fdc;
+    // FMO decodes MBs out of raster order, so inline row deblocking is
+    // disabled for the whole picture and a full deblock pass runs at the end.
+    let fmo_picture = fw.slices.iter().any(|s| s.pps.num_slice_groups > 1);
+    fdc.fmo_picture = fmo_picture;
 
     // Decode the single slice (or all slices sequentially for safety)
     for slice in fw.slices.into_iter() {
@@ -238,8 +242,21 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
         );
     }
 
-    // Last-row deblock (inline deblock defers by 1 row)
-    deblock_last_row(&mut fdc, fw.deblock_enabled);
+    if fmo_picture {
+        // No inline deblock ran, so filter every row once, in raster order.
+        if fw.deblock_enabled {
+            deblock::deblock_frame(
+                &mut fdc.pic,
+                &fdc.mb_info,
+                &fdc.slice_table,
+                &fdc.slice_deblock_params,
+                false,
+            );
+        }
+    } else {
+        // Last-row deblock (inline deblock defers by 1 row)
+        deblock_last_row(&mut fdc, fw.deblock_enabled);
+    }
     fdc.pic.mark_complete();
 
     Box::new(InFlightDecode {

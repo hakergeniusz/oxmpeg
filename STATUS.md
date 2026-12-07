@@ -10,10 +10,10 @@ are the current ones.
 
 | Area | Measured result | Details / gaps |
 |---|---|---|
-| H.264, four suites combined | **201/283** | [H264.md](H264.md) |
+| H.264, four suites combined | **202/283** | [H264.md](H264.md), [H264_FMO_NOTES.md](H264_FMO_NOTES.md) |
 | FATE CAVLC | 50/52 | Two FMO vectors yield no frames in either decoder; [H264_FMO_NOTES.md](H264_FMO_NOTES.md) |
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
-| JVT-AVC_V1 | 80/135 | [H264.md](H264.md) |
+| JVT-AVC_V1 | 81/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 44/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
 | HEVC, native port | 162/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
 | VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
@@ -42,8 +42,14 @@ are the current ones.
   (9636f08), and `mark_complete()` is a temporary guard for self-reference
   waits. Full interlaced parity is still open. See `PAFF_RESEARCH.md` Appendices
   Q and S.
-- FMO is deliberately rejected: FFmpeg w62 rejects it too and emits zero
-  frames. The FM1_BT_B rejection-path hang was fixed at `d86b9d2`.
+- FMO is now decoded for progressive CAVLC pictures (2026-12-07): PPS slice
+  group parameters, the H.264 8.2.2 MbToSliceGroupMap and slice-group MB
+  iteration follow JM `fmo.c`. `FM2_SVA_C` became ITU-exact (JVT-AVC_V1
+  80/135 -> 81/135). `FM1_BT_B` and `FM1_FT_E` decode all frames but still
+  differ from the ITU reference; interlaced and CABAC FMO stay rejected.
+  The FREH10-2 ERROR in one sweep was a 120 s timeout under load: running it
+  directly reproduces the expected MD5 `853ed99f...`. The FM1_BT_B
+  rejection-path hang was fixed at `d86b9d2`.
 - Two measured H.264 neighbor fixes are now integrated: the MBAFF 4:2:0
   chroma AC NNZ bottom-left fix (`03bb296`) made `CAMACI3_Sony_C` frame 0
   byte-exact and lifted 199/283 -> 200/283; the MBAFF CAVLC field-neighbor

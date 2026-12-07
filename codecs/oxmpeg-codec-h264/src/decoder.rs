@@ -26,6 +26,7 @@ use tracing::{debug, trace, warn};
 
 use crate::deblock::{self, PictureBuffer};
 use crate::dpb::{Dpb, DpbEntry, RefStatus};
+use crate::fmo;
 use crate::mb::{self, FrameDecodeContext};
 use crate::nal::{NalUnit, NalUnitType, split_annex_b, split_nalff};
 use crate::pps::{Pps, parse_pps};
@@ -47,6 +48,24 @@ fn paff_frame_mb_addr(hdr: &SliceHeader, first_mb: u32, mb_width: u32) -> u32 {
     let field_y = first_mb / mb_width;
     let field_x = first_mb % mb_width;
     field_y * 2 * mb_width + field_x + u32::from(hdr.bottom_field_flag) * mb_width
+}
+
+/// True when the remaining bits of the slice RBSP are exactly the
+/// rbsp_trailing_bits: a stop bit set to 1 followed by zero alignment bits
+/// (H.264 7.3.4). Used to detect the end of an FMO slice without guessing.
+fn only_trailing_bits(br: &mut BitReadBE<'_>, rbsp_bits: usize) -> bool {
+    let left = rbsp_bits.saturating_sub(br.consumed());
+    if left == 0 {
+        return true;
+    }
+    if left > 8 {
+        return false;
+    }
+    let mut tmp = *br;
+    if !tmp.get_bit() {
+        return false;
+    }
+    (1..left).all(|_| !tmp.get_bit())
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +286,11 @@ fn inline_deblock_row(
     // Multi-slice parallel decode: skip inline deblock entirely.
     // A serial deblock pass runs after all slices complete.
     if fdc.postpone_deblock {
+        return;
+    }
+    // FMO decodes MBs out of raster order, so per-row inline deblocking
+    // cannot run; the whole picture is deblocked once at the end.
+    if fdc.fmo_picture {
         return;
     }
     if deblock_enabled {
@@ -1750,6 +1774,27 @@ impl H264Decoder {
         let is_inter_slice = hdr.slice_type.is_p() || hdr.slice_type.is_b();
         let is_mbaff = !sps.frame_mbs_only_flag && sps.mb_aff;
 
+        // FMO (H.264 8.2.2): macroblocks are decoded in slice-group order.
+        // Only progressive CAVLC pictures are supported; interlaced FMO and
+        // CABAC FMO stay unsupported.
+        if pps.num_slice_groups > 1 {
+            if !sps.frame_mbs_only_flag {
+                warn!("FMO in an interlaced picture is not supported");
+                return Ok(0);
+            }
+            return Self::decode_slice_cavlc_fmo(
+                &mut br,
+                rbsp_bits,
+                hdr,
+                sps,
+                pps,
+                fdc,
+                ref_pics,
+                ref_pics_l1,
+                is_inter_slice,
+            );
+        }
+
         if is_mbaff {
             return Self::decode_slice_cavlc_mbaff(
                 &mut br,
@@ -1901,6 +1946,120 @@ impl H264Decoder {
                 rbsp_bits,
                 mbs_decoded,
                 "CAVLC desync: slice ended with excess bits remaining"
+            );
+        }
+
+        Ok(mbs_decoded)
+    }
+
+    /// Decode a CAVLC slice belonging to an FMO picture (H.264 8.2.2).
+    ///
+    /// Macroblocks are visited in slice-group order: after each MB the next
+    /// address is the next raster address with the same slice group id
+    /// (JM `FmoGetNextMBNr`). Inline row deblocking is disabled for FMO
+    /// pictures; `deblock_frame` filters the whole picture at the end.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_slice_cavlc_fmo(
+        br: &mut BitReadBE<'_>,
+        rbsp_bits: usize,
+        hdr: &SliceHeader,
+        sps: &Sps,
+        pps: &Pps,
+        fdc: &mut FrameDecodeContext,
+        ref_pics: &[RefPic],
+        ref_pics_l1: &[RefPic],
+        is_inter_slice: bool,
+    ) -> Result<u32> {
+        let mb_width = sps.mb_width;
+        let total_mbs = mb_width * sps.mb_height;
+        // Derive the map once per picture (JM derives it at picture init):
+        // a mid-picture PPS redefinition must not reshuffle remaining MBs.
+        if fdc.fmo_map.is_empty() {
+            fdc.fmo_map = fmo::mb_to_slice_group_map(sps, pps, hdr.slice_group_change_cycle);
+        }
+        let mut mb_addr = hdr.first_mb_in_slice;
+        if mb_addr >= total_mbs {
+            return Err(Error::InvalidData);
+        }
+        let map = std::mem::take(&mut fdc.fmo_map);
+        fdc.fmo_picture = true;
+        let mut prev_addr: Option<u32> = None;
+        let mut skip_run: Option<u32> = None;
+        let mut mbs_decoded = 0u32;
+
+        loop {
+            // The slice is over once only rbsp_trailing_bits remain. Pending
+            // skip MBs from an already-read mb_skip_run still have to be
+            // decoded first (JM `cod_counter`).
+            let pending_skip = is_inter_slice && skip_run.is_some_and(|n| n > 0);
+            if !pending_skip && only_trailing_bits(br, rbsp_bits) {
+                break;
+            }
+            let mb_x = mb_addr % mb_width;
+            let mb_y = mb_addr / mb_width;
+
+            // In FMO order the previously decoded MB is usually not the
+            // spatial neighbour, so left availability only holds for
+            // consecutive addresses (H.264 6.4.1, JM `mb_is_available`).
+            let consecutive = prev_addr.is_some_and(|prev| prev + 1 == mb_addr);
+            if mb_x == 0 || prev_addr.is_none() || !consecutive {
+                fdc.neighbor_ctx.new_row();
+            }
+            fdc.neighbor_ctx.top_available =
+                mb_y > 0 && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+
+            if is_inter_slice {
+                if skip_run.is_none() {
+                    skip_run = Some(get_ue_golomb(br)?);
+                }
+                if skip_run.unwrap() > 0 {
+                    skip_run = Some(skip_run.unwrap() - 1);
+                    if hdr.slice_type.is_b() {
+                        mb::decode_b_skip_mb(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1);
+                    } else {
+                        mb::decode_skip_mb(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1);
+                    }
+                    post_decode_mb_hires(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1, None);
+                    mbs_decoded += 1;
+                    prev_addr = Some(mb_addr);
+                    match fmo::next_mb_in_slice_group(&map, mb_addr) {
+                        Some(next) => {
+                            mb_addr = next;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                // A skip run of zero means the following MB is coded; a new
+                // run starts after it (JM `cod_counter`).
+                skip_run = None;
+                if only_trailing_bits(br, rbsp_bits) {
+                    break;
+                }
+            }
+
+            let mut mb =
+                mb::decode_macroblock(fdc, br, hdr, sps, pps, mb_x, mb_y, ref_pics, ref_pics_l1)?;
+            post_decode_mb_hires(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1, Some(&mut mb));
+            mbs_decoded += 1;
+            prev_addr = Some(mb_addr);
+            match fmo::next_mb_in_slice_group(&map, mb_addr) {
+                Some(next) => mb_addr = next,
+                None => break,
+            }
+        }
+
+        fdc.fmo_map = map;
+
+        let bits_remaining = rbsp_bits.saturating_sub(br.consumed());
+        if bits_remaining > 16 {
+            warn!(
+                first_mb = hdr.first_mb_in_slice,
+                bits_remaining,
+                consumed = br.consumed(),
+                rbsp_bits,
+                mbs_decoded,
+                "CAVLC FMO desync: slice ended with excess bits remaining"
             );
         }
 
@@ -2316,6 +2475,14 @@ impl H264Decoder {
             CabacDecodeCache, CabacNeighborCtx, CabacReader, decode_cabac_mb_skip, decode_mb_cabac,
         };
         use crate::cabac_tables::init_cabac_states;
+
+        // FMO reorders macroblocks; the CABAC loop below assumes raster
+        // order, so refuse instead of desyncing (progressive CAVLC FMO is
+        // handled in decode_slice_cavlc).
+        if pps.num_slice_groups > 1 {
+            warn!("FMO with CABAC is not supported");
+            return Ok(0);
+        }
 
         let mb_width = sps.mb_width;
         let mb_height = sps.mb_height;

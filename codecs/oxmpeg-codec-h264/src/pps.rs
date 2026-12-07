@@ -34,8 +34,21 @@ pub struct Pps {
     pub entropy_coding_mode_flag: bool,
     /// bottom_field_pic_order_in_frame_present_flag.
     pub bottom_field_pic_order_in_frame_present: bool,
-    /// num_slice_groups_minus1 + 1 (always 1 for Baseline/Main/High).
+    /// num_slice_groups_minus1 + 1 (1..=8).
     pub num_slice_groups: u32,
+    /// slice_group_map_type (0..=6), only meaningful when num_slice_groups > 1.
+    pub slice_group_map_type: u32,
+    /// run_length_minus1 per slice group (map type 0).
+    pub run_length_minus1: [u32; 8],
+    /// top_left / bottom_right map-unit addresses (map type 2).
+    pub top_left: [u32; 8],
+    pub bottom_right: [u32; 8],
+    /// slice_group_change_direction_flag (map types 3..=5).
+    pub slice_group_change_direction_flag: bool,
+    /// slice_group_change_rate_minus1 + 1 (map types 3..=5).
+    pub slice_group_change_rate: u32,
+    /// Explicit per-map-unit slice group ids (map type 6).
+    pub slice_group_id: Vec<u8>,
     /// num_ref_idx_l0_default_active_minus1 + 1.
     pub num_ref_idx_l0_default_active: u32,
     /// num_ref_idx_l1_default_active_minus1 + 1.
@@ -335,10 +348,60 @@ pub fn parse_pps(data: &[u8], sps_list: &[Option<Sps>; 32]) -> Result<Pps> {
     let bottom_field_pic_order_in_frame_present = br.get_bit();
 
     let num_slice_groups_minus1 = get_ue_golomb(&mut br)?;
+    if num_slice_groups_minus1 >= 8 {
+        return Err(Error::InvalidData);
+    }
     let num_slice_groups = num_slice_groups_minus1 + 1;
+
+    // H.264 7.3.2.1.1: FMO (Flexible Macroblock Ordering) parameters.
+    let mut slice_group_map_type = 0u32;
+    let mut run_length_minus1 = [0u32; 8];
+    let mut top_left = [0u32; 8];
+    let mut bottom_right = [0u32; 8];
+    let mut slice_group_change_direction_flag = false;
+    let mut slice_group_change_rate = 1u32;
+    let mut slice_group_id = Vec::new();
     if num_slice_groups > 1 {
-        // FMO (Flexible Macroblock Ordering) not supported.
-        return Err(Error::PatchwelcomeNotImplemented);
+        slice_group_map_type = get_ue_golomb(&mut br)?;
+        match slice_group_map_type {
+            0 => {
+                for i in 0..num_slice_groups as usize {
+                    run_length_minus1[i] = get_ue_golomb(&mut br)?;
+                }
+            }
+            1 => {}
+            2 => {
+                // JM reads only num_slice_groups_minus1 rectangles: the last
+                // group is the left-over background and its rectangle is
+                // implied. Streams follow JM here (JVT-F078), so read the same
+                // count or the rest of the PPS is misaligned.
+                for i in 0..(num_slice_groups - 1) as usize {
+                    top_left[i] = get_ue_golomb(&mut br)?;
+                    bottom_right[i] = get_ue_golomb(&mut br)?;
+                }
+            }
+            3..=5 => {
+                slice_group_change_direction_flag = br.get_bit();
+                slice_group_change_rate = get_ue_golomb(&mut br)? + 1;
+            }
+            6 => {
+                let pic_size_in_map_units = get_ue_golomb(&mut br)? + 1;
+                if pic_size_in_map_units > 65536 {
+                    return Err(Error::InvalidData);
+                }
+                // slice_group_id[i] is u(v), v = Ceil(Log2(num_slice_groups)).
+                let bits = 32 - (num_slice_groups - 1).leading_zeros();
+                slice_group_id.reserve(pic_size_in_map_units as usize);
+                for _ in 0..pic_size_in_map_units {
+                    let id = br.get_bits_32(bits as usize);
+                    if id >= num_slice_groups {
+                        return Err(Error::InvalidData);
+                    }
+                    slice_group_id.push(id as u8);
+                }
+            }
+            _ => return Err(Error::InvalidData),
+        }
     }
 
     let ref_count_l0 = get_ue_golomb(&mut br)? + 1;
@@ -427,6 +490,13 @@ pub fn parse_pps(data: &[u8], sps_list: &[Option<Sps>; 32]) -> Result<Pps> {
         entropy_coding_mode_flag,
         bottom_field_pic_order_in_frame_present,
         num_slice_groups,
+        slice_group_map_type,
+        run_length_minus1,
+        top_left,
+        bottom_right,
+        slice_group_change_direction_flag,
+        slice_group_change_rate,
+        slice_group_id,
         num_ref_idx_l0_default_active: ref_count_l0,
         num_ref_idx_l1_default_active: ref_count_l1,
         weighted_pred_flag,
@@ -446,6 +516,44 @@ pub fn parse_pps(data: &[u8], sps_list: &[Option<Sps>; 32]) -> Result<Pps> {
         scaling_matrix8,
         scaling_matrix_present,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn test_pps() -> Pps {
+    Pps {
+        pps_id: 0,
+        sps_id: 0,
+        bit_depth_luma: 8,
+        entropy_coding_mode_flag: false,
+        bottom_field_pic_order_in_frame_present: false,
+        num_slice_groups: 1,
+        slice_group_map_type: 0,
+        run_length_minus1: [0; 8],
+        top_left: [0; 8],
+        bottom_right: [0; 8],
+        slice_group_change_direction_flag: false,
+        slice_group_change_rate: 1,
+        slice_group_id: Vec::new(),
+        num_ref_idx_l0_default_active: 1,
+        num_ref_idx_l1_default_active: 1,
+        weighted_pred_flag: false,
+        weighted_bipred_idc: 0,
+        pic_init_qp: 26,
+        pic_init_qs: 26,
+        chroma_qp_index_offset: [0, 0],
+        chroma_qp_table: [crate::tables::CHROMA_QP_TABLE; 2].map(|row| {
+            let mut table = [0u8; crate::tables::QP_MAX_NUM + 1];
+            table[..row.len()].copy_from_slice(&row);
+            table
+        }),
+        deblocking_filter_parameters_present: true,
+        constrained_intra_pred: false,
+        redundant_pic_cnt_present: false,
+        transform_8x8_mode: false,
+        scaling_matrix4: [[16; 16]; 6],
+        scaling_matrix8: [[16; 64]; 6],
+        scaling_matrix_present: false,
+    }
 }
 
 impl Pps {

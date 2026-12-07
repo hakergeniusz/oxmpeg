@@ -15,6 +15,7 @@ pub mod deblock;
 pub mod decoder;
 pub mod dequant;
 pub mod dpb;
+pub mod fmo;
 pub mod hires;
 pub mod idct;
 pub mod intra_pred;

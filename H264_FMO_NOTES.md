@@ -1,4 +1,30 @@
-# H.264 FMO: why Oxmpeg should not implement it
+# H.264 FMO notes
+
+## Update 2026-12-07: FMO is implemented for progressive CAVLC
+
+The 2026-11-27 analysis below concluded FMO should stay unimplemented
+because FFmpeg rejects it. That parity argument holds for the FATE
+framecrc suites, but JVT-AVC_V1 compares raw-YUV MD5 against the ITU
+reference decoder, which does decode FMO. FMO is now implemented:
+
+- `pps.rs` parses all slice-group parameters (map types 0..6, run
+  lengths, rectangles, change direction/rate, explicit ids, and the
+  JM-compatible `num_slice_groups_minus1` rectangle count for type 2).
+- `slice.rs` reads `slice_group_change_cycle` for map types 3..5.
+- `fmo.rs` derives the MbToSliceGroupMap per picture (H.264 8.2.2),
+  ported from JM `ldecod/src/fmo.c`.
+- `decoder.rs` visits macroblocks in slice-group order in the CAVLC
+  path and defers deblocking to a full-picture pass.
+- Interlaced and CABAC FMO are still rejected.
+
+Measured: `FM2_SVA_C` now matches the ITU MD5 (JVT-AVC_V1 80/135 ->
+81/135). `FM1_BT_B` and `FM1_FT_E` decode every frame now but still
+differ from the ITU reference (the FM1 streams tour every map type and
+have further reconstruction differences). In FATE, FM2_SVA_B/C now
+produce frames while FFmpeg still produces none, so those rows change
+from ERROR to FAIL without changing the 50/52 CAVLC match count.
+
+## Historical analysis (2026-11-27): why Oxmpeg should not implement it
 
 Measured 2026-11-27 at HEAD `5e47eb4`.
 

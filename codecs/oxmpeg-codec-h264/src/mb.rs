@@ -469,6 +469,15 @@ pub struct FrameDecodeContext {
     /// Used by the multi-slice parallel decode path, which runs a serial
     /// deblock pass after all slices complete (FFmpeg's `postpone_filter` model).
     pub postpone_deblock: bool,
+    /// True when the current picture uses FMO (num_slice_groups > 1).
+    /// FMO decodes MBs out of raster order, so inline row deblocking cannot
+    /// be used; the whole frame is deblocked after all slices are decoded.
+    pub fmo_picture: bool,
+    /// MbToSliceGroupMap for the current picture (H.264 8.2.2). Derived once
+    /// per picture from the first FMO slice, like JM `fmo_init` in image.c:
+    /// a PPS redefinition in the middle of a picture does not change the map
+    /// of the remaining slices.
+    pub fmo_map: Vec<u8>,
 }
 
 impl FrameDecodeContext {
@@ -616,6 +625,8 @@ impl FrameDecodeContext {
             bi_scratch_u: [0u8; 128],
             bi_scratch_v: [0u8; 128],
             postpone_deblock: false,
+            fmo_picture: false,
+            fmo_map: Vec::new(),
         }
     }
 
