@@ -844,3 +844,25 @@ artifacts from other worktrees):
 measurement. Newly exact include RPS_A/B/E/F, LTRPSPS_A, AMP_A/B/D/E/F,
 MVHEVCS_A/E/F, SAO_A/C/D, PICSIZE_B/D, HRD_A_Fujitsu_2/3, RPLM_A, TMVP_A,
 TSCL_A/B. `cargo fmt --check` clean; hevc-dsp and hevc tests pass.
+
+## 2026-12-07: slice-segment CABAC continuation (152/227)
+
+Patch d3dcad6 (from agent/wpp2 aeff5d3) makes the WPP family 12/12. Root
+causes, in order of impact:
+
+1. Dependent slice segments did not inherit the previous segment's slice
+   header (FFmpeg keeps s->sh persistent; unparsed fields - SAO flag,
+   slice_type, slice_qp_delta, weighted pred, ref counts, deblock, POC -
+   carry over). A missing SAO flag desynchronises entropy decoding.
+2. CABAC context models were re-initialised at every segment; FFmpeg only
+   re-inits for independent segments (or a tile change) and otherwise keeps
+   sub.cabac_state. sub_cabac/common_cabac are now persisted on the decoder.
+3. WPP row boundaries now always follow the serial path: terminate bin,
+   reinit at the rewound pointer, load common states - the entry-point offset
+   path was removed (it was also the source of EBSP/RBSP confusion).
+4. cu_qp_delta QP prediction (qp_y/qPy_pred) must persist across segments.
+5. IntraState (tab_ipm) belongs to the whole picture, not one segment.
+
+Full sweep on main with this patch: 152/227 bit-exact (67.0%), no vector of
+the 90/227 baseline lost. fmt, clippy (-D warnings) and the HEVC crate tests
+pass.
