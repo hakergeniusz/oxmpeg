@@ -685,3 +685,35 @@ Reverted. The remaining delta is either the init-branch parity
 RBSP offset in Oxmpeg is not the EBSP offset FFmpeg sees, so parity cannot be
 derived directly) or the saved context models; do not retry without
 measuring FFmpeg's `sub.cc.low`/bytestream parity at the row boundary.
+
+## WPP row-boundary parity, measured (2026-12-07, no patch)
+
+Follow-up to the previous WPP entry. Ground truth at row boundaries of
+`WPP_A_ericsson_MAIN10_2.bit` from gdb on the reference:
+
+- The rewound bytestream pointer parity is **1 for some pictures, 0 for
+  others** (EBSP offsets 1763, 288, 897, 756, ...), and FFmpeg takes the odd
+  `ff_init_cabac_decoder` branch exactly when it is odd (`pos` after init =
+  rewound+3 vs +2).
+- The saved context models at row starts are e.g. `[10 27 7 23 51 1 1 1]` for
+  picture 0 row 1.
+
+A patch that mapped the RBSP position to EBSP coordinates through the removed
+emulation-prevention bytes (new `ebsp_to_rbsp_with_skips`,
+`Cabac::new_at(data, odd)`, `reinit_skipping_at(0, odd)`) reproduced FFmpeg
+exactly at every measured row boundary: picture 0 row 1 `low=30075146` and
+states `[10 27 7 23 51 1 1 1]`, row 2 `low=48935424` and states
+`[16 35 5 19 49 1 1 1]`, picture 1 row 1 `low=5894656` and states
+`[16 124 24 5 23 1 124 21]` - all identical to the reference. The 10-bit 4:4:4
+stream's row arithmetic is therefore fully understood.
+
+It is still not shippable: the WPP family regressed to 0/12 passing (10 of 12
+vectors now produce zero frames). The missing piece is slice-segment
+continuation: at a dependent slice segment FFmpeg re-opens the arithmetic
+decoder at the segment start but keeps the context models from the previous
+segment (`cabac_init_state` only for independent segments or a tile change),
+and at a row boundary it loads the persisted `common_cabac_state`. Oxmpeg
+re-initialises the context models for every slice segment and does not persist
+WPP states across segments, so honouring the parity alone desynchronises the
+following segment. Fixing this needs persistent CABAC state across slice
+segments (an architectural change), not another one-line init tweak.
