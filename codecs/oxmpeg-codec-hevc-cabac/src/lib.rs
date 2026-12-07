@@ -1068,8 +1068,10 @@ impl<'a> Cabac<'a> {
 
         let mut info = ResidualInfo::default();
 
-        // transform_skip_flag is coded only when enabled for this block size.
+        // transform_skip_flag is coded only when enabled for this block size
+        // and the CU does not use transquant bypass (cabac.c:1160-1180).
         if params.transform_skip_enabled
+            && !params.cu_transquant_bypass
             && log2_trafo_size as u32 <= params.log2_max_transform_skip_block_size
         {
             info.transform_skip_flag = self.decode_transform_skip_flag(c_idx);

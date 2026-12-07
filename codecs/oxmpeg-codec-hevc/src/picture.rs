@@ -49,6 +49,9 @@ pub struct Picture {
     pub sao: Vec<SaoParams>,
     pub deblock_tc: Vec<i32>,
     pub deblock_beta: Vec<i32>,
+    /// Per-CTB slice deblocking_filter_disabled_flag. FFmpeg checks it only
+    /// while deriving boundary strengths, never before filtering.
+    pub deblock_disabled: Vec<u8>,
     pub filter_slice_edges: Vec<bool>,
     /// Conformance-window offsets (left, top, right, bottom) of the SPS that
     /// decoded this picture. Output uses the picture's own SPS, never the
@@ -123,6 +126,7 @@ impl Picture {
             sao: vec![SaoParams::default(); ctb_count],
             deblock_tc: vec![0; ctb_count],
             deblock_beta: vec![0; ctb_count],
+            deblock_disabled: vec![0; ctb_count],
             filter_slice_edges: vec![false; ctb_count],
             crop: (0, 0, 0, 0),
             pix_fmt: None,
