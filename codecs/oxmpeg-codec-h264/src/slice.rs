@@ -193,6 +193,10 @@ pub struct SliceHeader {
     pub slice_alpha_c0_offset: i32,
     pub slice_beta_offset: i32,
 
+    // --- FMO ---
+    /// slice_group_change_cycle (map types 3-5 only).
+    pub slice_group_change_cycle: u32,
+
     // --- Derived ---
     /// Number of bits consumed by the slice header in the RBSP.
     /// The macroblock data starts at this bit offset.
@@ -240,6 +244,7 @@ impl Default for SliceHeader {
             disable_deblocking_filter_idc: 0,
             slice_alpha_c0_offset: 0,
             slice_beta_offset: 0,
+            slice_group_change_cycle: 0,
             header_bits: 0,
         }
     }
@@ -637,6 +642,19 @@ pub fn parse_slice_header(
         }
     }
 
+    // 19. FMO slice group change cycle (map types 3-5).
+    if pps.num_slice_groups > 1 && (3..=5).contains(&pps.fmo.slice_group_map_type) {
+        let pic_size = crate::fmo::pic_size_in_map_units(sps);
+        let rate = pps.fmo.slice_group_change_rate_minus1 as usize + 1;
+        let max = pic_size.div_ceil(rate);
+        // u(v) with v = Ceil(Log2(PicSizeInMapUnits / SliceGroupChangeRate + 1)).
+        let bits = (usize::BITS - max.leading_zeros()) as usize;
+        hdr.slice_group_change_cycle = br.get_bits_32(bits);
+        if hdr.slice_group_change_cycle > max as u32 {
+            return Err(Error::InvalidData);
+        }
+    }
+
     // Store the number of header bits consumed so the caller can find
     // the start of macroblock data in the RBSP.
     hdr.header_bits = br.consumed();
@@ -751,6 +769,7 @@ mod tests {
             entropy_coding_mode_flag: false, // CAVLC
             bottom_field_pic_order_in_frame_present: false,
             num_slice_groups: 1,
+            fmo: Default::default(),
             num_ref_idx_l0_default_active: 1,
             num_ref_idx_l1_default_active: 1,
             weighted_pred_flag: false,
