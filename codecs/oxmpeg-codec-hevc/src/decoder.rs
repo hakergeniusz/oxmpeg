@@ -279,7 +279,7 @@ impl HevcDecoder {
 
         if first_slice {
             self.finish_frame()?;
-            self.start_frame(&sh, &sps, sps_id).map_err(|e| {
+            self.start_frame(&sh, &sps, sps_id, nal_type).map_err(|e| {
                 trace!(error = ?e, pps_id, sps_id, poc = sh.poc, "HEVC start_frame failed");
                 e
             })?;
@@ -313,31 +313,36 @@ impl HevcDecoder {
     }
 
     /// Begin a new picture (FFmpeg's `hevc_frame_start`).
-    fn start_frame(&mut self, sh: &SliceHeader, sps: &Sps, sps_id: u32) -> Result<()> {
+    fn start_frame(
+        &mut self,
+        sh: &SliceHeader,
+        sps: &Sps,
+        sps_id: u32,
+        nal_type: NalUnitType,
+    ) -> Result<()> {
         // A new picture: the CABAC continuation state of the previous one is
         // never read (every picture starts with an independent segment).
         self.sub_cabac = None;
         self.common_cabac = None;
         self.intra = None;
-        let new_sequence = self.last_sps_id != Some(sps_id) || sh.no_output_of_prior_pics_flag;
+        // FFmpeg's hevc_frame_start: a new sequence begins at an IDR/BLA
+        // picture (or after an end-of-sequence). Only then are all pending
+        // output frames drained (output_frames(0, 0, no_output_flag)).
+        let new_sequence = nal_type.is_idr()
+            || matches!(
+                nal_type,
+                NalUnitType::BlaWLp | NalUnitType::BlaWRadl | NalUnitType::BlaNLp
+            )
+            || self.last_eos;
         if new_sequence {
             self.flush_outputs(sh.no_output_of_prior_pics_flag)?;
             self.dpb.clear_refs();
-            self.pictures.clear();
-            self.last_sps_id = Some(sps_id);
         }
-        if sh.no_output_of_prior_pics_flag {
-            self.flush_outputs(true)?;
-        }
-        if matches!(sh.pic_order_cnt_lsb, _) {
-            // IDR pictures clear all references.
-        }
-        // IDR is detected through the NAL type handed to the slice parser; the
-        // SPS-independent check uses POC == 0 with no short-term RPS.
-        // We conservatively clear references when there is no RPS at all.
-        if sh.short_term_rps.is_none() && sh.long_term_rps.nb_refs == 0 && sh.poc == 0 {
+        // FFmpeg's set_sps path: an SPS change clears the reference flags but
+        // keeps frames that are still pending output.
+        if self.last_sps_id != Some(sps_id) {
             self.dpb.clear_refs();
-            self.pictures.clear();
+            self.last_sps_id = Some(sps_id);
         }
 
         let min_cb_width = sps.min_cb_width as usize;
