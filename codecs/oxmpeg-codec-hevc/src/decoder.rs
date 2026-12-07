@@ -865,6 +865,15 @@ impl CtuDecoder<'_, '_> {
                     break;
                 }
             }
+            // hevcdec.c latches qPy_pred when a split node ends on a CU-QP-delta
+            // block boundary (this matters when the trailing children were
+            // clipped away by the picture edge, e.g. the last CTB row).
+            let qp_block_mask = (1i32
+                << (self.sps.log2_ctb_size as i32 - self.pps.diff_cu_qp_delta_depth as i32))
+                - 1;
+            if ((x0 + cb_size) & qp_block_mask) == 0 && (y0 + cb_size) & qp_block_mask == 0 {
+                self.q_py_pred = self.qp_y;
+            }
             Ok(more)
         } else {
             self.hls_coding_unit(x0, y0, log2_cb_size, flags)?;
@@ -1558,6 +1567,10 @@ impl CtuDecoder<'_, '_> {
                 intra_pred_mode: self.intra.mode,
                 intra_pred_mode_c: self.intra.mode_c,
             };
+            // FFmpeg keeps the post-inverse-transform luma residual in
+            // `lc->edge_emu_buffer`; the chroma planes reuse it for the
+            // cross-component (CCLM) prediction.
+            let mut luma_residual: Vec<i16> = Vec::new();
             if cbf_luma != 0 {
                 crate::residual::decode_residual(
                     self.cabac,
@@ -1569,6 +1582,8 @@ impl CtuDecoder<'_, '_> {
                     scan_idx,
                     0,
                     &mut coeffs,
+                    Some(&mut luma_residual),
+                    None,
                 )?;
             }
             // HEVC cross-component prediction (8.5.11.1). The syntax bins
@@ -1587,17 +1602,20 @@ impl CtuDecoder<'_, '_> {
                 && self.pps.cross_component_prediction_enabled_flag
                 && cbf_luma != 0
                 && (!self.pred_mode_intra || self.intra.chroma_modes[sel] == 4);
-            let mut res_scale_val = 0i32;
+            // Cross-component (CCLM) residual scale for Cb. Decoded before the
+            // Cb loop, exactly where FFmpeg calls hls_cross_component_pred(lc, 0).
+            // The bins are only read when `cross_pf` holds, which can only
+            // happen when `chroma_tu` does, matching FFmpeg's gating.
+            let mut res_scale_cb = 0i32;
             if cross_pf {
                 let plus1 = self.cabac.decode_log2_res_scale_abs(0);
-                res_scale_val = if plus1 != 0 {
+                res_scale_cb = if plus1 != 0 {
                     let sign = self.cabac.decode_res_scale_sign_flag(0);
                     (1i32 << (plus1 - 1)) * (1 - 2 * i32::from(sign))
                 } else {
                     0
                 };
             }
-            let _ = res_scale_val;
 
             if chroma_tu {
                 for i in 0..usize::from(self.sps.chroma_format_idc == 2) + 1 {
@@ -1623,14 +1641,35 @@ impl CtuDecoder<'_, '_> {
                             scan_idx_c,
                             1,
                             &mut coeffs,
+                            None,
+                            cross_pf.then_some((res_scale_cb, &luma_residual[..])),
                         )?;
+                    } else if cross_pf && res_scale_cb != 0 {
+                        // FFmpeg: chroma plane with no coded residual still
+                        // receives the cross-component CCLM contribution.
+                        crate::residual::add_scaled_luma_residual(
+                            self.pic,
+                            self.sps,
+                            x0 as usize,
+                            cy as usize,
+                            log2_c,
+                            1,
+                            res_scale_cb,
+                            &luma_residual,
+                        );
                     }
                 }
+                // FFmpeg: hls_cross_component_pred(lc, 1) — decoded after the
+                // Cb loop and applied to Cr only.
+                let mut res_scale_cr = 0i32;
                 if cross_pf {
                     let plus1 = self.cabac.decode_log2_res_scale_abs(1);
-                    if plus1 != 0 {
-                        let _ = self.cabac.decode_res_scale_sign_flag(1);
-                    }
+                    res_scale_cr = if plus1 != 0 {
+                        let sign = self.cabac.decode_res_scale_sign_flag(1);
+                        (1i32 << (plus1 - 1)) * (1 - 2 * i32::from(sign))
+                    } else {
+                        0
+                    };
                 }
                 for i in 0..usize::from(self.sps.chroma_format_idc == 2) + 1 {
                     let cy = y0 + (i as i32) * size_c;
@@ -1655,7 +1694,22 @@ impl CtuDecoder<'_, '_> {
                             scan_idx_c,
                             2,
                             &mut coeffs,
+                            None,
+                            cross_pf.then_some((res_scale_cr, &luma_residual[..])),
                         )?;
+                    } else if cross_pf && res_scale_cr != 0 {
+                        // FFmpeg: chroma plane with no coded residual still
+                        // receives the cross-component CCLM contribution.
+                        crate::residual::add_scaled_luma_residual(
+                            self.pic,
+                            self.sps,
+                            x0 as usize,
+                            cy as usize,
+                            log2_c,
+                            2,
+                            res_scale_cr,
+                            &luma_residual,
+                        );
                     }
                 }
             } else if self.sps.chroma_format_idc != 0 && blk_idx == 3 {
@@ -1684,6 +1738,8 @@ impl CtuDecoder<'_, '_> {
                                 scan_idx_c,
                                 comp,
                                 &mut coeffs,
+                                None,
+                                None,
                             )?;
                         }
                     }

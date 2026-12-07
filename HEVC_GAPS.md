@@ -25,8 +25,9 @@ pixels.
 
 ## Overall parity
 
-Current at HEAD `5af2515`: 83/227 bit-exact vectors. The progression below is
-recorded at the commits named in each step.
+Current at the 2026-12-06 change: **87/227** bit-exact vectors. Previously
+documented at `5af2515`: 83/227. The progression below is recorded at the
+commits named in each step.
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
 `cbf_cr_cb_TUDepth_4_circle.h265`, and two trivial 384-byte constant
@@ -477,3 +478,149 @@ Wave 36/37 added two more HEVC matches:
 
 Both fixes were verified on main together: all gates green, 83/227 with the
 same three pre-existing ERROR entries, and `scripts/check_tmp.sh` passing.
+
+## CCLM gate divergence, measured on QMATRIX (2026-12-05, landed 2026-12-06)
+
+Restored the wiped reference assets and rebuilt the reference FFmpeg from the
+same commit (`05c674c913`) with the w62 flags plus HEVC support; with that
+reference the tree measures **83/227** (the documented baseline). The
+system n9.1 ffmpeg gives 81/227 because its RExt 12-bit 4:4:4 decoding differs
+(`12bit-444-qp74/75` CRCs `0x676fd247`/`0x7305dde0` vs the w62-era
+`0xe49d741e`/`0xd93c96fd`). Always pin
+`REF_FFMPEG=/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g` for parity sweeps.
+
+An initial CCLM attempt did measure no parity change, but it was measured
+before the accompanying fixes landed (see the next section); the combined
+change set is now committed and lifts the sweep to **87/227** (see "2026-12-06:
+QP prediction latch + CCLM residual path" below). The CCLM residual handling
+itself mirrors FFmpeg's `ff_hevc_hls_residual_coding`: `(res_scale *
+coeffs_y[i]) >> 3` is added after the inverse transform (and in the zero-CBF
+chroma path via `add_scaled_luma_residual`), `res_scale` is decoded for Cb
+before the Cb loop and for Cr after it, and `luma_residual` is exported from
+the luma transform to feed both.
+
+Ground truth from temporary hit counters on
+`QMATRIX_A_RExt_Sony_1.bit` explains the remaining gap (frames 6+ of that
+vector still diverge; frames 0-5 are now bit-exact):
+
+| gate counter | FFmpeg | Oxmpeg |
+|---|---|---|
+| `hls_transform_unit` calls | 74466 | 63454 |
+| chroma TU branch | 25377 | 29241 |
+| `cross_component_prediction_enabled_flag` | 25377 | 29241 |
+| `cbf_luma` | 21492 | 18211 |
+| `chroma_mode_c == 4` (LM) | 18122 | 9703 |
+| inter PU | 4050 | 4064 |
+| `cross_pf` | 16224 | 7304 |
+
+The dominant divergence is `chroma_mode_c == 4`: FFmpeg's raw chroma mode 4
+(LM_CHROMA, `ff_hevc_intra_chroma_pred_mode_decode` returning 4 when the
+terminate bin is 0) is seen in ~18k TU contexts vs ~9.7k in Oxmpeg. Both CABAC
+decoders implement the same bin logic (`cabac.c:739` vs
+`oxmpeg-codec-hevc-cabac/src/lib.rs:711`), so the gap is upstream of the bin:
+FFmpeg latches `tu.chroma_mode_c` from `pu.chroma_mode_c[blk_idx]` for 4:4:4
+intra split at depth 1 and from `[0]` otherwise (hevcdec.c:1579-1588), and it
+reuses that latched value across the whole transform tree; Oxmpeg's
+`cross_pf` reads `self.intra.chroma_modes[sel]` where `sel = blk_idx & 3` for
+every format. Measure the per-TU latched value on both sides before any fix.
+
+Evidence: `/var/cache/zstd5/qmatrix-ff-gates.txt`,
+`/var/cache/zstd5/qmatrix-ox-gates.txt`, `/var/cache/zstd5/hevc-sweep-clean.log`.
+Reference assets: `/var/cache/zstd5/wedeo-ref/fate-suite/{hevc,hevc-conformance}`.
+
+## QMATRIX transform-split divergence (2026-12-05, no patch)
+
+Per-TU traces on `QMATRIX_A_RExt_Sony_1.bit` (4:4:4, IdrWRadl) pinned where the
+CABAC states diverge, upstream of CCLM entirely:
+
+- At `x=24 y=0 lts=3 depth=0 blk=0`, FFmpeg decodes
+  `split_transform_flag=0` (8x8 TU, no split) while Oxmpeg decodes `1`
+  (four 4x4 TUs at `depth=1`). Evidence:
+  `/var/cache/zstd5/qmatrix-ff-split.txt`,
+  `/var/cache/zstd5/qmatrix-ox-split.txt`.
+- Both decoders report `part=Part2Nx2N` / `intra_split_flag=0` there, so the
+  split flag itself is the first structural divergence.
+- FFmpeg's chroma-mode latch at transform-tree entry
+  (`hevcdec.c:1579-1588`) showed `latched == fresh_pu == 1` at that CU, i.e.
+  no stale latch; Oxmpeg's `chroma_modes[0]` was 0 after its split. The CABAC
+  state had already diverged before this CU.
+
+This means a CCLM-only fix cannot move this vector: the transform trees differ.
+Next step is a per-bin CABAC comparison at the first CU where the states split
+(use `-loglevel debug`/`TU_TRACE` style instrumentation on both decoders, then
+remove it). All temporary traces/counters were reverted after measurement.
+
+## First CABAC bin divergence on QMATRIX (2026-12-05, no patch)
+
+A bin-level trace of both CABAC engines on `QMATRIX_A_RExt_Sony_1.bit` pinned
+the first entropy divergence:
+
+- Bins 0-84 decode to the same values in both decoders.
+- Bin **85** is the first value difference: FFmpeg `0`, Oxmpeg `1`.
+- Immediately after, the bin *kinds* also diverge (FFmpeg regular bins 86-92,
+  Oxmpeg bypass bins 86-90), i.e. full entropy desync.
+- A syntax-element trace on the Oxmpeg side shows bin 39 is
+  `decode_cu_qp_delta_abs` of the first CU and the next syntax element is
+  `decode_part_mode` at bin 835. So bins 40-834 are the **residual coefficient
+  stream** of that CU, and bin 85 lies inside it.
+
+Evidence: `/var/cache/zstd5/qmatrix-ff-bins.txt`,
+`/var/cache/zstd5/qmatrix-ox-bins.txt`, `/var/cache/zstd5/qmatrix-ox-syntax.txt`.
+This is upstream of both the transform-split divergence and CCLM: the two
+decoders disagree inside residual coefficient decoding of the first CU. Next
+step is to identify the exact coefficient-decode bin at index 85 on both sides
+(e.g. trace `decode_residual_coefficients` context/value at bin 85), then fix
+the smallest measured cause. All temporary instrumentation was reverted.
+
+## 2026-12-06: QP prediction latch + CCLM residual path (87/227)
+
+Two changes landed together against `5af2515`:
+
+1. **`qPy_pred` is now latched in the split branch of `hls_coding_quadtree`.**
+   FFmpeg latches `lc->sub.qPy_pred` at the end of both the leaf path
+   (inside `hls_coding_unit`) and the split path (`hevcdec.c` split epilogue).
+   Oxmpeg only latched at leaves, so the QP predictor went stale whenever a
+   split node ended on a CU-QP boundary whose trailing children were clipped
+   by the picture edge (e.g. the last CTB row of a 720p picture whose last
+   CTB row contains only 8x8/16x16 CUs). Fix: latch in the split epilogue
+   under the same `(x0 + size) & qp_block_mask == 0 && (y0 + size) & qp_block_mask == 0`
+   condition. Measured on `QMATRIX_A_RExt_Sony_1.bit` (4:4:4 RExt): frame 0
+   and frames 1-5 decode bit-exactly (previously only frames 1-2 did); the
+   first remaining mismatch is at frame 6 (localised to CTB row 0, Y x in
+   [272,1119], chroma x in [320,326], max delta 13).
+2. **The CCLM residual path was wired up** (`residual.rs`, `decoder.rs`):
+   `decode_residual` takes an optional `luma_out` sink (post-inverse-transform
+   luma residual) and an optional `cross` pair `(res_scale, &luma)`; chroma
+   TUs add `(res_scale * luma[i]) >> 3` after the inverse transform, and the
+   `cbf == 0` chroma case goes through `add_scaled_luma_residual`. `res_scale`
+   is decoded for Cb before the Cb loop and for Cr after it, mirroring FFmpeg.
+   Also folded in: the implicit-RDPCM/sign-hiding mode now uses the per-plane
+   intra mode (`intra_pred_mode_c` for chroma), transform-skip intra 4x4
+   rotation (`dsp_template.c`), and the coefficient decode paths use the
+   `cabac_bypass_bits` bulk helper (`decode_coeff_abs_level_remaining`,
+   `decode_coeff_sign_flag`) instead of per-bin bypass reads — the bulk path
+   leaves a different `low` behind and is not optional (see cabac.c).
+
+Sweep with the pinned reference (`/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g`,
+227 vectors incl. the `.mov/.mp4/.bin/.h265` container files):
+
+- HEAD `5af2515`: **83/227** bit-exact.
+- With these changes: **87/227** (+4: `PERSIST_RPARAM_A_RExt_Sony_1.bit`,
+  `PERSIST_RPARAM_A_RExt_Sony_3.bit`, `SAO_A_RExt_MediaTek_1.bit`,
+  `WPP_HIGH_TP_444_8BIT_RExt_Apple_2.bit`; no previously-passing vector was
+  lost).
+- `QMATRIX_A_RExt_Sony_1.bit` remains failing overall (frame 6 onwards
+  diverges; bins inside residual coding still desync — see the 2026-12-05
+  bin-level note above; the CCLM work fixed frames 0-5 of it).
+- A previously tried odd-pointer CABAC init branch is **not** included: it
+  made parity worse (`frame-packing-persistence.hevc`,
+  `frame-packing-upsampled.hevc` regressed to decode errors). Do not reapply.
+- 5 vectors still error out in the reference FFmpeg itself (`dv84.mov`,
+  `hdr10plus-padded-1f.mp4`, `two_first_slice.mp4`,
+  `EXT_A_ericsson_3.bit`, `TSUNEQBD_A_MAIN10_Technicolor_2.bit`); they count
+  as not passing.
+
+Harness note: the comparison harness must compare only the CRC field of each
+framecrc line (like `scripts/oxmpeg_utils.py::run_framecrc`), not whole lines;
+`oxmpeg-framecrc` prints raw container PTS values while FFmpeg renumbers
+them, so whole-line comparison undercounts parity.

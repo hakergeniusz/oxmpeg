@@ -299,7 +299,11 @@ pub fn decode_coefficients(
         } else {
             nb_sig
         };
-        let mut sign_bits = decode_signs(cabac, nb_signs);
+        // FFmpeg's `coeff_sign_flag_decode()` uses the bulk `cabac_bypass_bits`
+        // helper for more than two signs. The helper is not a mere optimisation:
+        // it leaves a different `low` behind than decoding the same number of
+        // bins one by one, which changes every following arithmetic decision.
+        let mut sign_bits = cabac.decode_coeff_sign_flag(nb_signs) << (16 - nb_signs);
 
         let mut rice_init = false;
         let mut sum_abs = 0i32;
@@ -312,7 +316,7 @@ pub fn decode_coefficients(
             if m < 8 {
                 level = 1 + i32::from(greater1_flag[m]);
                 if level == if m as i32 == first_greater1 { 3 } else { 2 } {
-                    let remaining = coeff_level_remaining(cabac, c_rice_param);
+                    let remaining = cabac.decode_coeff_abs_level_remaining(c_rice_param);
 
                     level += remaining;
                     if level > (3 << c_rice_param) {
@@ -325,7 +329,7 @@ pub fn decode_coefficients(
                     adapt_rice(cabac, params, bypass_ctx, c_idx, remaining, &mut rice_init);
                 }
             } else {
-                let remaining = coeff_level_remaining(cabac, c_rice_param);
+                let remaining = cabac.decode_coeff_abs_level_remaining(c_rice_param);
                 level = 1 + remaining;
 
                 if level > (3 << c_rice_param) {
@@ -379,43 +383,4 @@ fn adapt_rice(
         *stat -= 1;
     }
     *rice_init = true;
-}
-
-/// `coeff_abs_level_remaining_decode()` using plain bypass bins. The shared
-/// crate's `bypass_bits` fast path is only an optimisation over this loop.
-fn coeff_level_remaining(cabac: &mut Cabac<'_>, rice: usize) -> i32 {
-    let mut prefix = 0i32;
-    while prefix < 31 && cabac.get_cabac_bypass() != 0 {
-        prefix += 1;
-    }
-    if prefix < 3 {
-        let mut suffix = 0i32;
-        for _ in 0..rice {
-            suffix = (suffix << 1) | cabac.get_cabac_bypass() as i32;
-        }
-        (((prefix as usize) << rice) | (suffix as usize)) as i32
-    } else {
-        let pm3 = (prefix - 3) as usize;
-        // FFmpeg: CABAC_MAX_BIN / overlong suffix is an error, return 0.
-        if prefix >= 31 || pm3 + rice > 16 + 6 {
-            return 0;
-        }
-        let k = pm3 + rice;
-        let mut suffix = 0i32;
-        for _ in 0..k {
-            suffix = suffix.wrapping_shl(1) | cabac.get_cabac_bypass() as i32;
-        }
-        ((1i32 << pm3) + 3 - 1)
-            .wrapping_shl(rice as u32)
-            .wrapping_add(suffix)
-    }
-}
-
-/// `coeff_sign_flag_decode()`: `nb` bypass bins packed MSB-first in bits 15..0.
-fn decode_signs(cabac: &mut Cabac<'_>, nb: usize) -> u32 {
-    let mut ret = 0u32;
-    for _ in 0..nb {
-        ret = (ret << 1) | cabac.get_cabac_bypass() as u32;
-    }
-    (ret << (16 - nb.min(16))) & 0xFFFF
 }

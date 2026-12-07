@@ -1,7 +1,7 @@
 # Oxmpeg measured status
 
-Verified at HEAD `5af2515` (2026-11-29). The full HEVC sweep and all gates were
-run at this commit; H.264 (201/283) and VP9 (226/226) were last fully verified
+Verified at HEAD `5af2515` (2026-11-29); the HEVC row was re-verified on
+2026-12-06 with the 2026-12-06 fix (87/227, see HEVC_GAPS.md). H.264 (201/283) and VP9 (226/226) were last fully verified
 on the renamed tree at `f41ffe0`, with no H.264/VP9 code changes since.
 Counts are bit-exact framecrc matches against FFmpeg, except the JVT rows,
 which are MD5 matches against the ITU reference YUV, and rows stating an SNR.
@@ -15,7 +15,7 @@ are the current ones.
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
 | JVT-AVC_V1 | 80/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 44/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
-| HEVC, native port | 83/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
+| HEVC, native port | 87/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
 | VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
 | Opus SILK, `silk-lbrr-mono.mka` | 9.79 dB SNR (was -4.05 dB before pre-skip) | [DIVERGENCES.md](DIVERGENCES.md) |
 
@@ -65,7 +65,11 @@ are the current ones.
   40/227 -> 54/227 with 14 new matches and no new decoder errors. The BI/BI
   deblock strength fix (`55a5a5a`) then lifted 54/227 -> 72/227 with 18 more
   matches. PPS multilayer-extension parsing and base-layer parameter-set
-  filtering (`d4e05cd`) lifted 72/227 -> 78/227. I_PCM deblock/SAO preservation (`bfb0b7c`) lifted 78/227 -> 80/227, per-CU PCM deblock (`9eba107`) to 82/227, and PPS 3D extension parsing (`5af2515`) to 83/227, all without regressions.
+  filtering (`d4e05cd`) lifted 72/227 -> 78/227. I_PCM deblock/SAO preservation (`bfb0b7c`) lifted 78/227 -> 80/227, per-CU PCM deblock (`9eba107`) to 82/227, and PPS 3D extension parsing (`5af2515`) to 83/227.
+  The 2026-12-06 change (split-node `qPy_pred` latch, CCLM residual path,
+  coefficient bypass-bits parity) lifted it to 87/227 (`PERSIST_RPARAM_A_RExt_Sony_1/3.bit`,
+  `SAO_A_RExt_MediaTek_1.bit`, `WPP_HIGH_TP_444_8BIT_RExt_Apple_2.bit`),
+  no regressions.
   `DSLICE_B_HHI_5.bit` has timed out occasionally under load but decodes
   normally when run directly on both decoders, so it is an environmental flake.
 - Older docs recording 3/227, 8/227, 211/226, 220/226, 222/226, 42/69,
