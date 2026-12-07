@@ -67,7 +67,6 @@ pub struct HevcDecoder {
     /// Filter parameters from the last decoded slice of the current picture.
     filter_pps: Option<Pps>,
     filter_sps: Option<Sps>,
-    filter_disable_deblock: bool,
     /// FFmpeg's `lc->sub.cabac_state`: context models carried across the
     /// slice segments of one picture.
     sub_cabac: Option<CabacStates>,
@@ -132,7 +131,6 @@ impl HevcDecoder {
             last_sps_id: None,
             filter_pps: None,
             filter_sps: None,
-            filter_disable_deblock: false,
             sub_cabac: None,
             common_cabac: None,
             last_sh: None,
@@ -187,13 +185,15 @@ impl HevcDecoder {
                     if header.nuh_layer_id == 0 =>
                 {
                     if let Err(e) = self.ps.decode_nal(nal) {
+                        // FFmpeg logs and keeps going when a parameter set
+                        // cannot be parsed yet (e.g. a PPS that precedes its
+                        // SPS in the stream, as in RPS_C_ericsson_5).
                         trace!(
                             nal_type = ?header.nal_unit_type,
                             nuh_layer_id = header.nuh_layer_id,
                             error = ?e,
                             "HEVC parameter set decode failed"
                         );
-                        return Err(e);
                     }
                 }
                 t if t.is_vcl() && header.nuh_layer_id == 0 => {
@@ -505,7 +505,6 @@ impl HevcDecoder {
         };
         self.cur_ref = None;
         if let (Some(pps), Some(sps)) = (self.filter_pps.take(), self.filter_sps.take()) {
-            let disable = self.filter_disable_deblock;
             // FFmpeg derives deblock boundary strengths from the slice RPL
             // stored on the decoded frame, not the raw reference indices.
             let rpl = self
@@ -514,7 +513,7 @@ impl HevcDecoder {
                 .and_then(|f| f.rpl.first().copied())
                 .unwrap_or_default();
             if let Some(pic) = self.pictures.get_mut(handle) {
-                filter_picture(pic, &sps, &pps, &rpl, disable)?;
+                filter_picture(pic, &sps, &pps, &rpl)?;
             }
         }
         Ok(())
@@ -641,7 +640,10 @@ impl HevcDecoder {
                 sh.slice_qp
             },
             q_py_pred: self.sub_qpy_pred,
-            first_qp_group: !sh.dependent_slice_segment_flag,
+            // FFmpeg re-opens the substream (and thus first_qp_group) at
+            // every tile change, even for a dependent slice segment; within
+            // one tile a dependent segment keeps the running QP state.
+            first_qp_group: !sh.dependent_slice_segment_flag || tile_changed,
             cu_qp_delta: 0,
             is_cu_qp_delta_coded: false,
             is_cu_chroma_qp_offset_coded: false,
@@ -670,7 +672,6 @@ impl HevcDecoder {
         // Remember filter parameters for `finish_frame`.
         self.filter_pps = Some(pps.clone());
         self.filter_sps = Some(sps.clone());
-        self.filter_disable_deblock = sh.disable_deblocking_filter_flag;
 
         Ok(())
     }
@@ -863,6 +864,9 @@ impl CtuDecoder<'_, '_> {
         }
         if let Some(v) = self.pic.filter_slice_edges.get_mut(rs) {
             *v = self.sh.slice_loop_filter_across_slices_enabled_flag;
+        }
+        if let Some(v) = self.pic.deblock_disabled.get_mut(rs) {
+            *v = u8::from(self.sh.disable_deblocking_filter_flag);
         }
 
         let more = self.hls_coding_quadtree(x_ctb, y_ctb, sps.log2_ctb_size, 0, flags)?;

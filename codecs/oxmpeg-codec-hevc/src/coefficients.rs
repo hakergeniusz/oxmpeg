@@ -29,7 +29,13 @@ pub fn decode_coefficients(
     coeffs[..size * size].fill(0);
     let mut info = ResidualInfo::default();
 
-    if params.transform_skip_enabled && log2 <= params.log2_max_transform_skip_block_size as usize {
+    // FFmpeg decodes transform_skip_flag inside the
+    // !cu_transquant_bypass_flag block (cabac.c:1160-1180), so a bypass CU
+    // has no transform_skip_flag bin.
+    if params.transform_skip_enabled
+        && !params.cu_transquant_bypass
+        && log2 <= params.log2_max_transform_skip_block_size as usize
+    {
         info.transform_skip_flag = cabac.decode_transform_skip_flag(c_idx);
     }
     let bypass_ctx = info.transform_skip_flag != 0 || params.cu_transquant_bypass;

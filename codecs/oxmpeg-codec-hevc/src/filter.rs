@@ -22,35 +22,32 @@ pub fn filter_picture(
     sps: &Sps,
     pps: &Pps,
     rpl: &[RefPicList; 2],
-    disable_deblock: bool,
 ) -> Result<()> {
     let ctb_size = 1i32 << sps.log2_ctb_size;
 
-    if !disable_deblock {
-        restore_pcm_boundary_strengths(pic, sps, rpl, pps);
-        for ry in 0..sps.ctb_height as i32 {
-            for rx in 0..sps.ctb_width as i32 {
-                let ctb = (ry * sps.ctb_width as i32 + rx) as usize;
-                // FFmpeg's deblocking_filter_CTB() uses the *left* CTB's
-                // offsets for the horizontal edges in the first eight columns
-                // of a CTB (filter.c:528-534, 586-587 and 651).
-                let (left_beta, left_tc) = if rx > 0 {
-                    (pic.deblock_beta[ctb - 1], pic.deblock_tc[ctb - 1])
-                } else {
-                    (0, 0)
-                };
-                deblock_ctb(
-                    pic,
-                    sps,
-                    pps,
-                    rx * ctb_size,
-                    ry * ctb_size,
-                    pic.deblock_beta[ctb],
-                    pic.deblock_tc[ctb],
-                    left_beta,
-                    left_tc,
-                )?;
-            }
+    restore_pcm_boundary_strengths(pic, sps, rpl, pps);
+    for ry in 0..sps.ctb_height as i32 {
+        for rx in 0..sps.ctb_width as i32 {
+            let ctb = (ry * sps.ctb_width as i32 + rx) as usize;
+            // FFmpeg's deblocking_filter_CTB() uses the *left* CTB's
+            // offsets for the horizontal edges in the first eight columns
+            // of a CTB (filter.c:528-534, 586-587 and 651).
+            let (left_beta, left_tc) = if rx > 0 {
+                (pic.deblock_beta[ctb - 1], pic.deblock_tc[ctb - 1])
+            } else {
+                (0, 0)
+            };
+            deblock_ctb(
+                pic,
+                sps,
+                pps,
+                rx * ctb_size,
+                ry * ctb_size,
+                pic.deblock_beta[ctb],
+                pic.deblock_tc[ctb],
+                left_beta,
+                left_tc,
+            )?;
         }
     }
 
@@ -170,6 +167,13 @@ fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps, rpl: &[RefPicLis
             let x0 = x & !(size - 1);
             let y0 = y & !(size - 1);
             if seen.contains(&(x0, y0, log2_cb)) {
+                continue;
+            }
+            // FFmpeg's hls_pcm_sample() derives these strengths only when the
+            // CU's slice has deblocking enabled (hevcdec.c:1699).
+            let ctb = (y0 as usize >> sps.log2_ctb_size) * sps.ctb_width as usize
+                + (x0 as usize >> sps.log2_ctb_size);
+            if pic.deblock_disabled.get(ctb).copied().unwrap_or(0) != 0 {
                 continue;
             }
             seen.push((x0, y0, log2_cb));
