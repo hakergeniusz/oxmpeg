@@ -92,7 +92,14 @@ impl Dpb {
     }
 
     pub fn alloc_frame(&mut self) -> Result<usize> {
-        self.prune_empty_slots();
+        // Do NOT prune here: FFmpeg's alloc_frame only reuses slots whose
+        // `f == NULL`. During ff_hevc_frame_rps the reference flags are
+        // cleared with mark_ref(frame, 0), which leaves the frame allocated
+        // so find_ref_idx() can still locate it by POC; frames are released
+        // at the end of frame_rps (or by output_frames / clear_refs).
+        // Pruning eagerly would delete a reference that a later RPS entry
+        // in the same picture still refers to, and the picture would get a
+        // bogus "missing" reference instead.
         let slot = self
             .frames
             .iter()
