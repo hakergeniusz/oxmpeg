@@ -901,3 +901,13 @@ of keeping pic_order_cnt_lsb on top of a zeroed POC msb, which made the next
 frame's RPS point at a POC that was never stored.
 
 Full sweep on main: 176/227 -> 179/227 (78.9%), no vector lost.
+
+## 2026-12-07: container/format fixes (188/227)
+
+Patches 8180dc0 + 32d685c: RASL pictures skipped as a whole (no_rasl_output_flag
+with eos=1 initial), 4:2:2 chroma QP offset flag gating (cbf_cb[1]/cbf_cr[1]),
+per-plane conformance-window cropping, gray8 in the framecrc harness, output
+format taken from the picture itself with a lazy fallback, and flushing
+pending output before set_new_ref on IDR.
+
+Full sweep on main: 179/227 -> 188/227 (82.8%), no vector lost.
