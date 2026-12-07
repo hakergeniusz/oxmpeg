@@ -50,6 +50,12 @@ pub struct Picture {
     pub deblock_tc: Vec<i32>,
     pub deblock_beta: Vec<i32>,
     pub filter_slice_edges: Vec<bool>,
+    /// Conformance-window offsets (left, top, right, bottom) of the SPS that
+    /// decoded this picture. Output uses the picture's own SPS, never the
+    /// most recently parsed one (FFmpeg: `cur_frame->pps->sps`).
+    pub crop: (u32, u32, u32, u32),
+    /// Pixel format of the SPS that decoded this picture.
+    pub pix_fmt: Option<oxmpeg_core::PixelFormat>,
 }
 
 impl Picture {
@@ -118,6 +124,8 @@ impl Picture {
             deblock_tc: vec![0; ctb_count],
             deblock_beta: vec![0; ctb_count],
             filter_slice_edges: vec![false; ctb_count],
+            crop: (0, 0, 0, 0),
+            pix_fmt: None,
         }
     }
 

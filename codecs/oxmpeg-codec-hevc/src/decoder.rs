@@ -415,7 +415,7 @@ impl HevcDecoder {
             let f = self.dpb.frame(slot).ok_or(Error::Bug)?;
             FrameRef::new(slot, f.id, f.poc)
         };
-        let picture = Picture::new(
+        let mut picture = Picture::new(
             sh.poc,
             sps.width as usize,
             sps.height as usize,
@@ -429,6 +429,14 @@ impl HevcDecoder {
             sps.min_pu_height as usize,
             sps.ctb_size as usize,
         );
+        // Output must use this picture's own SPS (FFmpeg `cur_frame->pps->sps`).
+        picture.crop = (
+            sps.output_window.left_offset,
+            sps.output_window.top_offset,
+            sps.output_window.right_offset,
+            sps.output_window.bottom_offset,
+        );
+        picture.pix_fmt = sps.pix_fmt;
         self.pictures.insert(handle, picture);
         // Initialise deblock parameters for every CTB from the slice header.
         if let Some(frame) = self.dpb.frame_mut(slot) {
@@ -1157,7 +1165,16 @@ impl CtuDecoder<'_, '_> {
             )?;
             intra_defaults(&mut self.intra, self.sps, x0, y0, log2_cb_size, self.pic);
             if !self.sh.disable_deblocking_filter_flag {
-                boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
+                boundary_strengths(
+                    self.pic,
+                    self.sps,
+                    &self.rpl,
+                    x0,
+                    y0,
+                    log2_cb_size,
+                    true,
+                    Some(self.pps),
+                );
             }
             // FFmpeg's hls_coding_unit() ends with `ff_hevc_set_qPy()` for a
             // skip CU too (hevcdec.c:2612-2613); the early return skipped it.
@@ -1209,7 +1226,16 @@ impl CtuDecoder<'_, '_> {
                 // restore_pcm_boundary_strengths() only sees marked CUs, so
                 // unmarked PCM CUs never get their deblock edges.
                 if !self.sh.disable_deblocking_filter_flag {
-                    boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
+                    boundary_strengths(
+                        self.pic,
+                        self.sps,
+                        &self.rpl,
+                        x0,
+                        y0,
+                        log2_cb_size,
+                        true,
+                        Some(self.pps),
+                    );
                 }
             } else {
                 intra_prediction_unit(
@@ -1457,7 +1483,16 @@ impl CtuDecoder<'_, '_> {
                     &cbf,
                 )?;
             } else if !self.sh.disable_deblocking_filter_flag {
-                boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
+                boundary_strengths(
+                    self.pic,
+                    self.sps,
+                    &self.rpl,
+                    x0,
+                    y0,
+                    log2_cb_size,
+                    true,
+                    Some(self.pps),
+                );
             }
         }
         let _ = min_cb_width;
@@ -1691,7 +1726,16 @@ impl CtuDecoder<'_, '_> {
             }
         }
         if !self.sh.disable_deblocking_filter_flag {
-            boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_trafo_size, true);
+            boundary_strengths(
+                self.pic,
+                self.sps,
+                &self.rpl,
+                x0,
+                y0,
+                log2_trafo_size,
+                true,
+                Some(self.pps),
+            );
         }
         Ok(())
     }
@@ -2892,55 +2936,23 @@ impl Decoder for HevcDecoder {
 // simple by deferring lookups until after the picture has been cloned.
 impl HevcDecoder {
     fn sps_pixfmt(&self, handle: FrameRef) -> Option<PixelFormat> {
-        let sps_id = self.ps.pps_list.iter().flatten().find_map(|p| {
-            if self
-                .ps
-                .sps_list
-                .get(p.sps_id as usize)
-                .and_then(Option::as_ref)
-                .is_some()
-            {
-                Some(p.sps_id)
-            } else {
-                None
-            }
-        })?;
-        self.ps
-            .sps_list
-            .get(sps_id as usize)
-            .and_then(Option::as_ref)
-            .and_then(|s| s.pix_fmt)
-            .or_else(|| {
-                self.pictures
-                    .get(handle)
-                    .and_then(|p| match (p.chroma_format_idc, p.bit_depth) {
-                        (0, 8) => Some(PixelFormat::Gray8),
-                        (1, 8) => Some(PixelFormat::Yuv420p),
-                        (1, 10) => Some(PixelFormat::Yuv420p10le),
-                        (3, 12) => Some(PixelFormat::Yuv444p12le),
-                        _ => None,
-                    })
+        // FFmpeg reads the pixel format from the picture's own SPS
+        // (`cur_frame->pps->sps`), not from the latest parameter set: after a
+        // new SPS arrives, pending pictures must keep their format.
+        let pic = self.pictures.get(handle)?;
+        pic.pix_fmt
+            .or(match (pic.chroma_format_idc, pic.bit_depth) {
+                (0, 8) => Some(PixelFormat::Gray8),
+                (1, 8) => Some(PixelFormat::Yuv420p),
+                (1, 10) => Some(PixelFormat::Yuv420p10le),
+                (3, 12) => Some(PixelFormat::Yuv444p12le),
+                _ => None,
             })
     }
-    fn pic_crop(&self, _handle: FrameRef) -> (u32, u32, u32, u32) {
-        // Framecrc requires cropped dimensions; use the active SPS window.
-        self.ps
-            .sps_list
-            .iter()
-            .flatten()
-            .find_map(|s| {
-                if s.width > 0 {
-                    Some((
-                        s.output_window.left_offset,
-                        s.output_window.top_offset,
-                        s.output_window.right_offset,
-                        s.output_window.bottom_offset,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or((0, 0, 0, 0))
+    fn pic_crop(&self, handle: FrameRef) -> (u32, u32, u32, u32) {
+        // FFmpeg crops with the window of the picture's own SPS; the most
+        // recently parsed SPS may belong to a later picture.
+        self.pictures.get(handle).map_or((0, 0, 0, 0), |p| p.crop)
     }
     fn pts_for(&self, _handle: FrameRef) -> i64 {
         self.pts
