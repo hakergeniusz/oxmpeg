@@ -961,10 +961,10 @@ fn test_aac_adts_decode() {
 
 /// Opus decode: verify structural correctness and basic signal quality.
 ///
-/// The opus-decoder crate is a pure-Rust Opus implementation. Its CELT mode
-/// produces good quality (~48 dB SNR vs FFmpeg/libopus), but SILK and hybrid
-/// modes have lower accuracy (~11-14 dB SNR). We test the CELT path (vector01)
-/// with a stricter threshold and accept the lower quality for now.
+/// The rusty-opus crate is a pure-Rust Opus implementation that is bit-exact
+/// with libopus on the RFC vectors. The reference here is FFmpeg's native
+/// decoder, which resamples SILK differently, so the thresholds stay loose
+/// compared with the libopus comparisons in DIVERGENCES.md.
 #[test]
 fn test_opus_decode_celt() {
     let Some(sample) = oxmpeg_fate::fate_sample("opus/testvector01.mka") else {
@@ -993,7 +993,7 @@ fn test_opus_decode_celt() {
     let (snr, max_err) = compute_snr_f32(&bytes_to_f32(&ffmpeg_pcm), &bytes_to_f32(&oxmpeg_pcm));
     eprintln!("Opus CELT: SNR={snr:.1} dB, max_err={max_err:.2e}");
 
-    // CELT mode should be reasonably close (opus-decoder vs libopus)
+    // CELT mode should be reasonably close (rusty-opus vs FFmpeg native)
     assert!(
         snr > 30.0,
         "Opus CELT SNR too low: {snr:.1} dB (expected > 30 dB)"
@@ -1029,9 +1029,9 @@ fn test_opus_decode_silk() {
     let (snr, _max_err) = compute_snr_f32(&bytes_to_f32(&ffmpeg_pcm), &bytes_to_f32(&oxmpeg_pcm));
     eprintln!("Opus SILK: SNR={snr:.1} dB");
 
-    // SILK mode has lower quality in opus-decoder (~11-14 dB vs libopus).
-    // Accept > 5 dB to catch catastrophic failures while acknowledging
-    // this pure-Rust implementation has accuracy gaps in SILK mode.
+    // SILK is bit-exact against libopus; the low SNR here is FFmpeg's
+    // libswresample upsampling difference. Accept > 5 dB to catch
+    // catastrophic failures.
     assert!(
         snr > 5.0,
         "Opus SILK SNR too low: {snr:.1} dB (expected > 5 dB)"
@@ -1328,7 +1328,7 @@ fn test_seek_mp3() {
 
 /// Opus: verify clean error for >2 channels.
 ///
-/// The opus-decoder crate only supports mono/stereo. Requesting 6 channels
+/// The rusty-opus crate only supports mono/stereo. Requesting 6 channels
 /// should return an error, not panic.
 #[test]
 fn test_opus_multichannel_error() {

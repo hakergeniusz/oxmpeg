@@ -14,12 +14,12 @@ use oxmpeg_core::sample_format::SampleFormat;
 
 use crate::decoder::trim_frame;
 
-/// Opus decoder wrapper using the `opus-decoder` crate.
+/// Opus decoder wrapper using the `rusty-opus` crate.
 ///
-/// Opus always decodes at 48 kHz internally. The opus-decoder crate supports
+/// Opus always decodes at 48 kHz internally. The rusty-opus crate supports
 /// output at 8/12/16/24/48 kHz. We decode to f32 at the stream's sample rate.
 struct OpusDecoderWrapper {
-    inner: opus_decoder::OpusDecoder,
+    inner: rusty_opus::OpusDecoder,
     pending_packets: VecDeque<Packet>,
     drained: bool,
     sample_rate: u32,
@@ -51,11 +51,11 @@ impl OpusDecoderWrapper {
         } else {
             2 // Opus default: stereo
         };
-        // opus-decoder supports 1 or 2 channels (mono/stereo).
+        // rusty-opus supports 1 or 2 channels (mono/stereo).
         // For surround, you'd need OpusMultistreamDecoder.
         if channels > 2 {
             return Err(Error::Other(format!(
-                "opus-decoder: only mono/stereo supported, got {channels} channels"
+                "rusty-opus: only mono/stereo supported, got {channels} channels"
             )));
         }
         let channels = channels.max(1);
@@ -76,10 +76,10 @@ impl OpusDecoderWrapper {
         };
         let pre_skip = ((pre_skip_48k as u64 * sample_rate as u64) / 48_000) as u32;
 
-        let inner = opus_decoder::OpusDecoder::new(sample_rate, channels)
-            .map_err(|e| Error::Other(format!("opus-decoder init: {e}")))?;
+        let inner = rusty_opus::OpusDecoder::new(sample_rate as i32, channels)
+            .map_err(|e| Error::Other(format!("rusty-opus init: {e}")))?;
 
-        let max_frame = inner.max_frame_size_per_channel() * channels;
+        let max_frame = 5760 * channels;
 
         // Use the resolved channel count for layout
         let channel_layout = if params.channel_layout.nb_channels > 0 {
@@ -103,7 +103,7 @@ impl OpusDecoderWrapper {
                 id: CodecId::Opus,
                 media_type: MediaType::Audio,
                 name: "opus",
-                long_name: "Opus audio decoder [opus-decoder]",
+                long_name: "Opus audio decoder [rusty-opus]",
                 properties: CodecProperties::LOSSY,
                 profiles: &[],
             },
@@ -135,8 +135,8 @@ impl Decoder for OpusDecoderWrapper {
 
             let samples_per_channel = self
                 .inner
-                .decode_float(data, &mut self.decode_buf, false)
-                .map_err(|e| Error::Other(format!("opus decode: {e}")))?;
+                .decode(data, 5760, &mut self.decode_buf)
+                .map_err(|e| Error::Other(format!("rusty-opus decode: {e}")))?;
 
             let total_samples = samples_per_channel * self.channels;
 
@@ -200,7 +200,8 @@ impl Decoder for OpusDecoderWrapper {
     }
 
     fn flush(&mut self) {
-        self.inner.reset();
+        self.inner = rusty_opus::OpusDecoder::new(self.sample_rate as i32, self.channels)
+            .expect("opus decoder reinit");
         self.pending_packets.clear();
         self.drained = false;
         self.pre_skip_remaining = 0;
@@ -221,7 +222,7 @@ impl DecoderFactory for OpusDecoderFactory {
         static DESC: DecoderDescriptor = DecoderDescriptor {
             codec_id: CodecId::Opus,
             name: "opus",
-            long_name: "Opus audio decoder [opus-decoder]",
+            long_name: "Opus audio decoder [rusty-opus]",
             media_type: MediaType::Audio,
             capabilities: CodecCapabilities::empty(),
             properties: CodecProperties::LOSSY,
