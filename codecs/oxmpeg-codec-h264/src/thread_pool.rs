@@ -257,8 +257,17 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
             }
         }
     } else {
-        // Last-row deblock (inline deblock defers by 1 row)
-        deblock_last_row(&mut fdc, fw.deblock_enabled);
+        // Last-row deblock (inline deblock defers by 1 row). A PAFF picture
+        // ends on its bottom field normally, but a lone top field is legal:
+        // its pending row is then mb_height - 2, not the last frame row.
+        let paff_last_row = fw.last_hdr.field_pic_flag.then(|| {
+            if fw.last_hdr.bottom_field_flag {
+                fdc.mb_height.saturating_sub(1)
+            } else {
+                fdc.mb_height.saturating_sub(2)
+            }
+        });
+        deblock_last_row(&mut fdc, fw.deblock_enabled, paff_last_row);
     }
     fdc.pic.mark_complete();
 
@@ -277,10 +286,29 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
 }
 
 /// Deblock the last row (deferred by inline deblock's 1-row delay).
-fn deblock_last_row(fdc: &mut FrameDecodeContext, deblock_enabled: bool) {
+///
+/// `paff_last_row` is the row still pending for a PAFF field picture (only
+/// one row is pending there: the other field's last row was flushed when the
+/// bottom field started).
+fn deblock_last_row(
+    fdc: &mut FrameDecodeContext,
+    deblock_enabled: bool,
+    paff_last_row: Option<u32>,
+) {
     if deblock_enabled {
         let mb_height = fdc.mb_height;
         let mb_width = fdc.mb_width;
+        if let Some(row) = paff_last_row {
+            deblock::deblock_row(
+                &mut fdc.pic,
+                &fdc.mb_info,
+                &fdc.slice_table,
+                &fdc.slice_deblock_params,
+                row,
+                mb_width,
+            );
+            return;
+        }
         if fdc.is_mbaff {
             let pair_rows = mb_height / 2;
             if pair_rows > 0 {
