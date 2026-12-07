@@ -28,4 +28,25 @@ copyrightable and are cited inline where used:
   7.4.1 (emulation prevention), 7.4.3 (IDR fields) and 8.7 (deblocking).
 - The ChromaArrayType 1 cropping units (H.264 7.4.2.1.1).
 
+## Inter prediction (P pictures)
+
+P-picture coding was added later and introduces no third-party code either:
+
+- The motion-compensation kernels (`mc_luma`, `mc_chroma`), the MV
+  prediction helpers (`predict_mv`, `predict_mv_skip_full`, `MvContext`) and
+  the inter CBP code table come from Oxmpeg's own H.264 decoder crate
+  (`oxmpeg-codec-h264`), which is part of this project and licensed
+  LGPL-2.1-or-later like this crate.
+- The motion search (integer-pel full search around the predictor followed by
+  quarter-pel refinement, SAD scored) is a textbook block-matching search
+  written for this crate from the specification.
+
+Specification-level facts used, all cited inline in the code:
+
+- ITU-T H.264 Table 7-13 (P macroblock types), Table 9-4 (inter
+  `coded_block_pattern` mapping), and clauses 7.3.3 (slice header fields for
+  P slices), 7.3.4 (P macroblock syntax), 8.4.1 (motion vector prediction,
+  including 8.4.1.1 for P_Skip) and 8.4.2 (inter prediction and
+  interpolation).
+
 No GPL-derived material is present in this crate.

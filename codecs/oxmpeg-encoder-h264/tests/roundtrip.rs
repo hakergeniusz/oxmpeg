@@ -157,20 +157,35 @@ fn psnr(input: &Frame, decoded: &Frame) -> f64 {
     10.0 * (255.0f64 * 255.0 / mse).log10()
 }
 
-/// Decodes `annexb` with FFmpeg into raw yuv420p, returning `None` when no
-/// `ffmpeg` binary is available.
-fn ffmpeg_decode(annexb: &[u8], width: u32, height: u32, tag: &str) -> Option<Vec<u8>> {
+/// FFmpeg binary to cross-check against: `OXMPEG_FFMPEG` when set (the
+/// pinned reference build), otherwise `ffmpeg` from `PATH`.
+fn ffmpeg_bin() -> Option<String> {
     use std::process::Command;
-    if Command::new("ffmpeg").arg("-version").output().is_err() {
+    let bin = std::env::var("OXMPEG_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
+    if Command::new(&bin).arg("-version").output().is_err() {
         eprintln!("ffmpeg not found, skipping cross-decoder check");
         return None;
     }
+    Some(bin)
+}
+
+/// Decodes `frames` pictures of `annexb` with FFmpeg into raw yuv420p,
+/// returning `None` when no FFmpeg binary is available.
+fn ffmpeg_decode_frames(
+    annexb: &[u8],
+    width: u32,
+    height: u32,
+    frames: usize,
+    tag: &str,
+) -> Option<Vec<u8>> {
+    use std::process::Command;
+    let bin = ffmpeg_bin()?;
     let dir = std::env::temp_dir().join(format!("oxmpeg-enc-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let input = dir.join("in.h264");
     let output = dir.join("out.yuv");
     std::fs::write(&input, annexb).unwrap();
-    let status = Command::new("ffmpeg")
+    let status = Command::new(&bin)
         .args(["-v", "error", "-y", "-f", "h264", "-i"])
         .arg(&input)
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p"])
@@ -180,9 +195,14 @@ fn ffmpeg_decode(annexb: &[u8], width: u32, height: u32, tag: &str) -> Option<Ve
     assert!(status.success(), "ffmpeg failed to decode the stream");
     let raw = std::fs::read(&output).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let expected = (width * height * 3 / 2) as usize;
+    let expected = (width * height * 3 / 2) as usize * frames;
     assert_eq!(raw.len(), expected, "unexpected FFmpeg output size");
     Some(raw)
+}
+
+/// Single-picture FFmpeg decode.
+fn ffmpeg_decode(annexb: &[u8], width: u32, height: u32, tag: &str) -> Option<Vec<u8>> {
+    ffmpeg_decode_frames(annexb, width, height, 1, tag)
 }
 
 /// The three planes of a decoded frame as tightly packed yuv420p.
@@ -495,4 +515,202 @@ fn pcm_decodes_identically_with_ffmpeg() {
 fn invalid_intra_option_is_rejected() {
     let b = builder_with(16, 16, &[("intra", "i4x4")]);
     assert!(H264Encoder::new(&b).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// P slices
+// ---------------------------------------------------------------------------
+
+/// Encode a sequence of frames, returning one Annex B packet per frame.
+fn encode_frames(enc: &mut H264Encoder, frames: &[Frame]) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    for frame in frames {
+        enc.send_frame(Some(frame)).unwrap();
+        packets.push(enc.receive_packet().unwrap().data.data().to_vec());
+    }
+    enc.send_frame(None).unwrap();
+    assert_eq!(enc.receive_packet().unwrap_err(), Error::Eof);
+    packets
+}
+
+/// A synthetic moving clip: a textured background panning by (2, 1) pixels
+/// per frame plus a moving bright box, so P pictures have real motion to
+/// predict and intra pictures cannot.
+fn moving_clip(width: u32, height: u32, frames: usize) -> Vec<Frame> {
+    // High-frequency detail: expensive for intra, nearly free for motion
+    // compensation when the motion is found.
+    let texture =
+        |u: i32, v: i32| (u.wrapping_mul(73) + v.wrapping_mul(151) + (u * v).rem_euclid(97)) as u8;
+    (0..frames)
+        .map(|t| {
+            let dx = 2 * t as i32;
+            let dy = t as i32;
+            yuv420_frame(
+                width,
+                height,
+                |x, y| {
+                    let base = texture(x as i32 - dx, y as i32 - dy);
+                    let bx = (x as i32 - 4 * t as i32).rem_euclid(width as i32);
+                    let by = (y as i32 - 3 * t as i32).rem_euclid(height as i32);
+                    if bx < 12 && by < 12 {
+                        base.saturating_add(60)
+                    } else {
+                        base
+                    }
+                },
+                |x, y| texture(x as i32 - dx / 2, y as i32 - dy / 2),
+                |x, y| 128u8.wrapping_add(texture(x as i32 + dx, y as i32 + dy) / 3),
+            )
+        })
+        .collect()
+}
+
+/// Mean PSNR over corresponding frames.
+fn mean_psnr(input: &[Frame], decoded: &[Frame]) -> f64 {
+    assert_eq!(input.len(), decoded.len());
+    input
+        .iter()
+        .zip(decoded)
+        .map(|(a, b)| psnr(a, b))
+        .sum::<f64>()
+        / input.len() as f64
+}
+
+#[test]
+fn p_slice_multi_frame_roundtrips() {
+    let frames = moving_clip(64, 48, 8);
+    let mut enc = H264Encoder::new(&builder_with(64, 48, &[("qp", "26")])).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    assert_eq!(packets.len(), frames.len());
+    // Only the first packet repeats the parameter sets.
+    let first_nalus = oxmpeg_codec_h264::nal::split_annex_b(&packets[0]);
+    assert_eq!(first_nalus.len(), 3);
+    for packet in &packets[1..] {
+        let nalus = oxmpeg_codec_h264::nal::split_annex_b(packet);
+        assert_eq!(nalus.len(), 1);
+        assert_eq!(
+            nalus[0].nal_type,
+            oxmpeg_codec_h264::nal::NalUnitType::Slice
+        );
+    }
+    let all: Vec<u8> = packets.concat();
+    let decoded = decode(&all);
+    assert_eq!(decoded.len(), frames.len());
+    for (i, frame) in decoded.iter().enumerate() {
+        assert_eq!(
+            (frame.video().unwrap().width, frame.video().unwrap().height),
+            (64, 48),
+            "frame {i}"
+        );
+        assert!(
+            psnr(&frames[i], frame) > 25.0,
+            "frame {i} PSNR {:.2}",
+            psnr(&frames[i], frame)
+        );
+    }
+}
+
+/// At the same QP, P pictures must beat all-intra pictures on moving content
+/// while using much fewer bits. QP 18 is excluded because the intra coder
+/// degenerates to I_PCM there and the comparison stops being meaningful.
+#[test]
+fn p_slice_improves_psnr_over_all_intra() {
+    let frames = moving_clip(64, 48, 8);
+    for qp in ["26", "34"] {
+        let mut inter = H264Encoder::new(&builder_with(64, 48, &[("qp", qp)])).unwrap();
+        let inter_packets = encode_frames(&mut inter, &frames);
+        let mut intra =
+            H264Encoder::new(&builder_with(64, 48, &[("qp", qp), ("gop", "1")])).unwrap();
+        let intra_packets = encode_frames(&mut intra, &frames);
+
+        let inter_decoded = decode(&inter_packets.concat());
+        let intra_decoded = decode(&intra_packets.concat());
+        // Frame 0 is the same IDR picture in both streams; compare the rest.
+        let inter_psnr = mean_psnr(&frames[1..], &inter_decoded[1..]);
+        let intra_psnr = mean_psnr(&frames[1..], &intra_decoded[1..]);
+        assert!(
+            inter_psnr > intra_psnr,
+            "QP {qp}: P-chain {inter_psnr:.2} dB must beat all-intra {intra_psnr:.2} dB"
+        );
+        let inter_bytes: usize = inter_packets[1..].iter().map(Vec::len).sum();
+        let intra_bytes: usize = intra_packets[1..].iter().map(Vec::len).sum();
+        assert!(
+            inter_bytes * 2 < intra_bytes,
+            "QP {qp}: P chain {inter_bytes} B must be less than half of all-intra {intra_bytes} B"
+        );
+    }
+}
+
+#[test]
+fn p_slice_static_sequence_is_mostly_skip() {
+    let frames: Vec<Frame> = (0..4)
+        .map(|_| {
+            yuv420_frame(
+                64,
+                48,
+                |x, y| ((x * 9 + y * 5) % 200 + 20) as u8,
+                |x, y| (100 + x as i32 - y as i32).clamp(0, 255) as u8,
+                |_, y| (40 + y * 2) as u8,
+            )
+        })
+        .collect();
+    let mut enc = H264Encoder::new(&builder_with(64, 48, &[("qp", "26")])).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    // Static content: after the IDR every picture should be dominated by
+    // P_Skip and therefore tiny.
+    assert!(
+        packets[1].len() * 4 < packets[0].len(),
+        "P packet {} bytes vs IDR {} bytes",
+        packets[1].len(),
+        packets[0].len()
+    );
+    assert!(
+        packets[3].len() <= packets[1].len() + 64,
+        "static P pictures should not grow: {} vs {}",
+        packets[3].len(),
+        packets[1].len()
+    );
+    let decoded = decode(&packets.concat());
+    assert_eq!(decoded.len(), frames.len());
+    for (i, frame) in decoded.iter().enumerate() {
+        assert!(psnr(&frames[i], frame) > 30.0, "frame {i}");
+    }
+}
+
+/// Oxmpeg's decoder and FFmpeg must reconstruct every picture of a P-slice
+/// stream bit-identically (equal frames imply equal framecrc).
+#[test]
+fn p_slice_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 5);
+    let mut enc = H264Encoder::new(&builder_with(64, 48, &[("qp", "26")])).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    let stream = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "p") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg);
+}
+
+#[test]
+fn p_slice_non_macroblock_aligned_roundtrips() {
+    // 34x18 -> 3x2 macroblocks, cropped back to 34x18.
+    let frames = moving_clip(34, 18, 5);
+    let mut enc = H264Encoder::new(&builder_with(34, 18, &[("qp", "26")])).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    let decoded = decode(&packets.concat());
+    assert_eq!(decoded.len(), frames.len());
+    for (i, frame) in decoded.iter().enumerate() {
+        assert_eq!(
+            (frame.video().unwrap().width, frame.video().unwrap().height),
+            (34, 18),
+            "frame {i}"
+        );
+        assert!(psnr(&frames[i], frame) > 20.0, "frame {i}");
+    }
 }

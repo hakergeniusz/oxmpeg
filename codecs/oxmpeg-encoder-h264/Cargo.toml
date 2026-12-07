@@ -7,7 +7,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
-description = "H.264/AVC intra encoder for oxmpeg"
+description = "H.264/AVC encoder for oxmpeg"
 
 [dependencies]
 oxmpeg-core = { workspace = true }

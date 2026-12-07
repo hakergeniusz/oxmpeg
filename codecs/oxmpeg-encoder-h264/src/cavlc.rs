@@ -14,6 +14,7 @@ use oxmpeg_codec_h264::cavlc_tables::{
     COEFF_TOKEN_BITS_3, COEFF_TOKEN_LEN_0, COEFF_TOKEN_LEN_1, COEFF_TOKEN_LEN_2, COEFF_TOKEN_LEN_3,
     COEFF_TOKEN_TABLE_INDEX, RUN_BEFORE_BITS, RUN_BEFORE_LEN, TOTAL_ZEROS_BITS, TOTAL_ZEROS_LEN,
 };
+use oxmpeg_codec_h264::tables::GOLOMB_TO_INTER_CBP;
 
 use crate::bitwriter::BitWriter;
 
@@ -49,6 +50,16 @@ fn coeff_token(nc: i32, total_coeff: usize, trailing_ones: usize) -> (u8, u8) {
 fn put_vlc(bw: &mut BitWriter, len: u8, bits: u8) {
     debug_assert!(len > 0, "undefined VLC entry");
     bw.put_bits(u32::from(bits), u32::from(len));
+}
+
+/// Writes the inter `coded_block_pattern` `me(v)` code for `cbp`
+/// (H.264 Table 9-4), using the decoder's own codeNum-to-CBP table.
+pub fn write_cbp_inter(bw: &mut BitWriter, cbp: u32) {
+    let code = GOLOMB_TO_INTER_CBP
+        .iter()
+        .position(|&c| u32::from(c) == cbp)
+        .expect("inter CBP is a permutation of 0..=47");
+    bw.put_ue(code as u32);
 }
 
 /// Writes `level_prefix` (unary) and `level_suffix` for one level code
