@@ -2129,7 +2129,6 @@ fn mc_block(
     let bit_depth = sps.bit_depth as u8;
     let weighted = (sh.slice_type == SliceType::P && pps.weighted_pred_flag)
         || (sh.slice_type == SliceType::B && pps.weighted_bipred_flag);
-    let _ = weighted;
 
     let get_ref = |list: usize, idx: usize| -> Option<&Picture> {
         let handle = *rpl.get(list)?.r#ref.get(idx)?;
@@ -2207,22 +2206,43 @@ fn mc_block(
     let dst_base = pic.index(0, x0 as usize, y0 as usize);
     let dst = &mut pic.planes[0][dst_base..];
     let pwt = sh.pred_weight_table.as_ref();
+    // FFmpeg's weight_flag: weighted slices always take the *_w_* MC functions.
+    // Identity weights reproduce the unweighted result exactly, so this is
+    // equivalent to skipping the call when nothing is weighted.
+    let uni_w =
+        |list: usize, idx: usize, luma: bool, comp: usize| -> Option<dsp::inter::UniWeight> {
+            let t = pwt?;
+            let (denom, wx, ox) = if luma {
+                let (w, o) = if list == L0 {
+                    (t.luma_weight_l0[idx], t.luma_offset_l0[idx])
+                } else {
+                    (t.luma_weight_l1[idx], t.luma_offset_l1[idx])
+                };
+                (t.luma_log2_weight_denom, w, o)
+            } else {
+                let (w, o) = if list == L0 {
+                    (t.chroma_weight_l0[idx][comp], t.chroma_offset_l0[idx][comp])
+                } else {
+                    (t.chroma_weight_l1[idx][comp], t.chroma_offset_l1[idx][comp])
+                };
+                (t.chroma_log2_weight_denom, w, o)
+            };
+            Some(dsp::inter::UniWeight {
+                denom: denom as u8,
+                wx,
+                ox,
+            })
+        };
     if mv.pred_flag == PredFlag::L0 {
         let (rx, ry) = luma_origin(mv.mv[0]);
         let params = luma_params(mv.mv[0]);
         let idx = mv.ref_idx[0].max(0) as usize;
-        if weighted
-            && pwt.is_some_and(|t| {
-                t.luma_log2_weight_denom > 0
-                    || t.luma_weight_l0[idx] != (1 << t.luma_log2_weight_denom)
-            })
-        {
-            let t = pwt.unwrap();
-            let weight = dsp::inter::UniWeight {
-                denom: t.luma_log2_weight_denom as u8,
-                wx: t.luma_weight_l0[idx],
-                ox: t.luma_offset_l0[idx],
-            };
+        let weight = if weighted {
+            uni_w(L0, idx, true, 0)
+        } else {
+            None
+        };
+        if let Some(weight) = weight {
             dsp::inter::uni_w_luma(
                 dst,
                 pic.stride[0],
@@ -2254,44 +2274,56 @@ fn mc_block(
         let r1 = ref1.unwrap();
         let (rx, ry) = luma_origin(mv.mv[1]);
         let params = luma_params(mv.mv[1]);
-        dsp::inter::uni_luma(
-            dst,
-            pic.stride[0],
-            &r1.planes[0],
-            r1.stride[0],
-            w,
-            h,
-            rx,
-            ry,
-            params,
-        )
-        .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+        let idx = mv.ref_idx[1].max(0) as usize;
+        let weight = if weighted {
+            uni_w(L1, idx, true, 0)
+        } else {
+            None
+        };
+        if let Some(weight) = weight {
+            dsp::inter::uni_w_luma(
+                dst,
+                pic.stride[0],
+                &r1.planes[0],
+                r1.stride[0],
+                w,
+                h,
+                rx,
+                ry,
+                params,
+                weight,
+            )
+            .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+        } else {
+            dsp::inter::uni_luma(
+                dst,
+                pic.stride[0],
+                &r1.planes[0],
+                r1.stride[0],
+                w,
+                h,
+                rx,
+                ry,
+                params,
+            )
+            .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+        }
     } else if mv.pred_flag == PredFlag::BI {
         let Some(r1) = ref1 else { return Ok(()) };
         let (rx0, ry0) = luma_origin(mv.mv[0]);
         let (rx1, ry1) = luma_origin(mv.mv[1]);
         let p0 = luma_params(mv.mv[0]);
         let p1 = luma_params(mv.mv[1]);
-        let mut second = vec![0i16; h * dsp::MAX_PB_SIZE];
+        let idx0 = mv.ref_idx[0].max(0) as usize;
+        let idx1 = mv.ref_idx[1].max(0) as usize;
+        // FFmpeg's luma_mc_bi(): filter ref0 into the 14-bit temp buffer first,
+        // then run the (optionally weighted) second MC on ref1.
+        let mut first = vec![0i16; h * dsp::MAX_PB_SIZE];
         dsp::inter::put_luma(
-            &mut second,
+            &mut first,
             dsp::MAX_PB_SIZE,
-            &r1.planes[0],
-            r1.stride[0],
-            w,
-            h,
-            rx1,
-            ry1,
-            p1,
-        )
-        .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
-        dsp::inter::bi_luma(
-            dst,
-            pic.stride[0],
             &r0.planes[0],
             r0.stride[0],
-            &second,
-            dsp::MAX_PB_SIZE,
             w,
             h,
             rx0,
@@ -2299,6 +2331,48 @@ fn mc_block(
             p0,
         )
         .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+        let weight = if weighted {
+            pwt.map(|t| dsp::inter::BiWeight {
+                denom: t.luma_log2_weight_denom as u8,
+                wx0: t.luma_weight_l0[idx0],
+                wx1: t.luma_weight_l1[idx1],
+                ox: t.luma_offset_l0[idx0] + t.luma_offset_l1[idx1],
+            })
+        } else {
+            None
+        };
+        if let Some(weight) = weight {
+            dsp::inter::bi_w_luma(
+                dst,
+                pic.stride[0],
+                &r1.planes[0],
+                r1.stride[0],
+                &first,
+                dsp::MAX_PB_SIZE,
+                w,
+                h,
+                rx1,
+                ry1,
+                p1,
+                weight,
+            )
+            .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+        } else {
+            dsp::inter::bi_luma(
+                dst,
+                pic.stride[0],
+                &r1.planes[0],
+                r1.stride[0],
+                &first,
+                dsp::MAX_PB_SIZE,
+                w,
+                h,
+                rx1,
+                ry1,
+                p1,
+            )
+            .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+        }
     }
 
     if sps.chroma_format_idc == 0 {
@@ -2315,64 +2389,144 @@ fn mc_block(
         let dst = &mut pic.planes[c][dst_base..];
         if mv.pred_flag == PredFlag::L0 {
             let (rx, ry) = chroma_origin(mv.mv[0]);
-            dsp::inter::uni_chroma(
-                dst,
-                pic.stride[c],
-                &r0.planes[c],
-                r0.stride[c],
-                cw,
-                ch,
-                rx,
-                ry,
-                chroma_params(mv.mv[0]),
-            )
-            .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+            let params = chroma_params(mv.mv[0]);
+            let idx = mv.ref_idx[0].max(0) as usize;
+            let weight = if weighted {
+                uni_w(L0, idx, false, c - 1)
+            } else {
+                None
+            };
+            if let Some(weight) = weight {
+                dsp::inter::uni_w_chroma(
+                    dst,
+                    pic.stride[c],
+                    &r0.planes[c],
+                    r0.stride[c],
+                    cw,
+                    ch,
+                    rx,
+                    ry,
+                    params,
+                    weight,
+                )
+                .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+            } else {
+                dsp::inter::uni_chroma(
+                    dst,
+                    pic.stride[c],
+                    &r0.planes[c],
+                    r0.stride[c],
+                    cw,
+                    ch,
+                    rx,
+                    ry,
+                    params,
+                )
+                .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+            }
         } else if mv.pred_flag == PredFlag::L1 && ref1.is_some() {
             let r1 = ref1.unwrap();
             let (rx, ry) = chroma_origin(mv.mv[1]);
-            dsp::inter::uni_chroma(
-                dst,
-                pic.stride[c],
-                &r1.planes[c],
-                r1.stride[c],
-                cw,
-                ch,
-                rx,
-                ry,
-                chroma_params(mv.mv[1]),
-            )
-            .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+            let params = chroma_params(mv.mv[1]);
+            let idx = mv.ref_idx[1].max(0) as usize;
+            let weight = if weighted {
+                uni_w(L1, idx, false, c - 1)
+            } else {
+                None
+            };
+            if let Some(weight) = weight {
+                dsp::inter::uni_w_chroma(
+                    dst,
+                    pic.stride[c],
+                    &r1.planes[c],
+                    r1.stride[c],
+                    cw,
+                    ch,
+                    rx,
+                    ry,
+                    params,
+                    weight,
+                )
+                .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+            } else {
+                dsp::inter::uni_chroma(
+                    dst,
+                    pic.stride[c],
+                    &r1.planes[c],
+                    r1.stride[c],
+                    cw,
+                    ch,
+                    rx,
+                    ry,
+                    params,
+                )
+                .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+            }
         } else if mv.pred_flag == PredFlag::BI {
             let Some(r1) = ref1 else { return Ok(()) };
             let (rx0, ry0) = chroma_origin(mv.mv[0]);
             let (rx1, ry1) = chroma_origin(mv.mv[1]);
-            let mut second = vec![0i16; ch * dsp::MAX_PB_SIZE];
+            let p0 = chroma_params(mv.mv[0]);
+            let p1 = chroma_params(mv.mv[1]);
+            let idx0 = mv.ref_idx[0].max(0) as usize;
+            let idx1 = mv.ref_idx[1].max(0) as usize;
+            // Same order as FFmpeg's chroma_mc_bi(): ref0 first, then the
+            // (optionally weighted) second MC on ref1.
+            let mut first = vec![0i16; ch * dsp::MAX_PB_SIZE];
             dsp::inter::put_chroma(
-                &mut second,
+                &mut first,
                 dsp::MAX_PB_SIZE,
-                &r1.planes[c],
-                r1.stride[c],
-                cw,
-                ch,
-                rx1,
-                ry1,
-                chroma_params(mv.mv[1]),
-            )
-            .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
-            dsp::inter::bi_chroma(
-                dst,
-                pic.stride[c],
                 &r0.planes[c],
                 r0.stride[c],
-                &second,
-                dsp::MAX_PB_SIZE,
                 cw,
                 ch,
                 rx0,
                 ry0,
-                chroma_params(mv.mv[0]),
+                p0,
             )
             .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+            let weight = if weighted {
+                pwt.map(|t| dsp::inter::BiWeight {
+                    denom: t.chroma_log2_weight_denom as u8,
+                    wx0: t.chroma_weight_l0[idx0][c - 1],
+                    wx1: t.chroma_weight_l1[idx1][c - 1],
+                    ox: t.chroma_offset_l0[idx0][c - 1] + t.chroma_offset_l1[idx1][c - 1],
+                })
+            } else {
+                None
+            };
+            if let Some(weight) = weight {
+                dsp::inter::bi_w_chroma(
+                    dst,
+                    pic.stride[c],
+                    &r1.planes[c],
+                    r1.stride[c],
+                    &first,
+                    dsp::MAX_PB_SIZE,
+                    cw,
+                    ch,
+                    rx1,
+                    ry1,
+                    p1,
+                    weight,
+                )
+                .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+            } else {
+                dsp::inter::bi_chroma(
+                    dst,
+                    pic.stride[c],
+                    &r1.planes[c],
+                    r1.stride[c],
+                    &first,
+                    dsp::MAX_PB_SIZE,
+                    cw,
+                    ch,
+                    rx1,
+                    ry1,
+                    p1,
+                )
+                .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
+            }
         }
     }
     Ok(())
