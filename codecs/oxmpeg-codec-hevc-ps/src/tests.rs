@@ -352,6 +352,7 @@ fn slice_header_roundtrip() {
         vps: &vps,
         sps: &sps,
         pps: &pps,
+        prev_sh: None,
     };
     let sh = parse_slice_header(&make_slice_header(), &ctx).unwrap();
     assert!(sh.first_slice_in_pic_flag);

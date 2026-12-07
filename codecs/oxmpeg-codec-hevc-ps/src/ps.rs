@@ -37,6 +37,18 @@ impl Default for ParamSets {
     }
 }
 
+/// Inputs of [`ParamSets::parse_slice_header`] beyond the bitstream itself.
+#[derive(Clone, Copy)]
+pub struct SliceHeaderParams<'a> {
+    /// POC of the previous picture with TemporalId == 0.
+    pub poc_tid0: i32,
+    pub last_eos: bool,
+    /// Whether an independent slice has already been initialized in the picture.
+    pub slice_initialized: bool,
+    /// Previously parsed slice segment header of the picture.
+    pub prev_sh: Option<&'a SliceHeader>,
+}
+
 impl ParamSets {
     pub fn new() -> Self {
         Self::default()
@@ -120,6 +132,7 @@ impl ParamSets {
             vps,
             sps,
             pps,
+            prev_sh: None,
         })
     }
 
@@ -130,11 +143,16 @@ impl ParamSets {
         rbsp: &[u8],
         pps_id: u32,
         header: crate::NalUnitHeader,
-        poc_tid0: i32,
-        last_eos: bool,
-        slice_initialized: bool,
+        params: SliceHeaderParams<'_>,
     ) -> Result<SliceHeader> {
-        let ctx = self.slice_context(pps_id, header, poc_tid0, last_eos, slice_initialized)?;
+        let mut ctx = self.slice_context(
+            pps_id,
+            header,
+            params.poc_tid0,
+            params.last_eos,
+            params.slice_initialized,
+        )?;
+        ctx.prev_sh = params.prev_sh;
         parse_slice_header(rbsp, &ctx)
     }
 
