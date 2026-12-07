@@ -39,7 +39,7 @@ pub use nal::{
     parse_nal_unit,
 };
 pub use pps::{Pps, TileInfo, parse_pps};
-pub use ps::{ParamSets, ParameterSetKind, decode_extradata, decode_nal_units};
+pub use ps::{ParamSets, ParameterSetKind, SliceHeaderParams, decode_extradata, decode_nal_units};
 pub use ptl::{ProfileTierLevel, SubLayerProfileTierLevel};
 pub use rps::{ShortTermRps, parse_short_term_rps};
 pub use scaling::{ScalingList, parse_scaling_list_data, scaling_list_defaults};

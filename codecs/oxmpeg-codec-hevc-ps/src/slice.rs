@@ -75,6 +75,10 @@ pub struct SliceContext<'a> {
     pub vps: &'a Vps,
     pub sps: &'a Sps,
     pub pps: &'a Pps,
+    /// Previously parsed slice segment header of the picture (FFmpeg keeps
+    /// `s->sh` alive; a dependent segment inherits every field it does not
+    /// code itself).
+    pub prev_sh: Option<&'a SliceHeader>,
 }
 
 /// Typed slice segment header (FFmpeg's `SliceHeader`).
@@ -440,6 +444,23 @@ pub fn parse_slice_header(rbsp: &[u8], ctx: &SliceContext<'_>) -> Result<SliceHe
         if !sh.dependent_slice_segment_flag {
             sh.slice_addr = sh.slice_segment_addr;
         }
+    }
+
+    if sh.dependent_slice_segment_flag {
+        // A dependent slice segment codes none of the picture-level fields:
+        // it inherits them from the previous segment (FFmpeg parses into the
+        // persistent s->sh).
+        let prev = ctx.prev_sh.ok_or(Error::InvalidData)?;
+        let first = sh.first_slice_in_pic_flag;
+        let no_output = sh.no_output_of_prior_pics_flag;
+        let pps_id = sh.pps_id;
+        let segment_addr = sh.slice_segment_addr;
+        sh = prev.clone();
+        sh.first_slice_in_pic_flag = first;
+        sh.no_output_of_prior_pics_flag = no_output;
+        sh.pps_id = pps_id;
+        sh.dependent_slice_segment_flag = true;
+        sh.slice_segment_addr = segment_addr;
     }
 
     if !sh.dependent_slice_segment_flag {

@@ -62,6 +62,23 @@ pub struct HevcDecoder {
     filter_pps: Option<Pps>,
     filter_sps: Option<Sps>,
     filter_disable_deblock: bool,
+    /// FFmpeg's `lc->sub.cabac_state`: context models carried across the
+    /// slice segments of one picture.
+    sub_cabac: Option<CabacStates>,
+    /// FFmpeg's `s->cabac` (`common_cabac_state`): models saved after the
+    /// second CTB of a WPP row and loaded at the next row start.
+    common_cabac: Option<CabacStates>,
+    /// Last parsed slice segment header (FFmpeg's persistent `s->sh`), used
+    /// to inherit the fields a dependent segment does not code.
+    last_sh: Option<SliceHeader>,
+    /// Intra prediction neighbour state (FFmpeg's `l->tab_ipm`): it belongs
+    /// to the picture, not to one slice segment.
+    intra: Option<IntraState>,
+    /// FFmpeg's `lc->sub.qp_y`: QP carried across the slice segments of a
+    /// picture when cu_qp_delta is enabled.
+    sub_qp_y: i32,
+    /// FFmpeg's `lc->sub.qPy_pred`: QP prediction state, also persistent.
+    sub_qpy_pred: i32,
 }
 
 impl HevcDecoder {
@@ -105,6 +122,12 @@ impl HevcDecoder {
             filter_pps: None,
             filter_sps: None,
             filter_disable_deblock: false,
+            sub_cabac: None,
+            common_cabac: None,
+            last_sh: None,
+            intra: None,
+            sub_qp_y: 0,
+            sub_qpy_pred: 0,
         })
     }
 
@@ -240,14 +263,19 @@ impl HevcDecoder {
             rbsp,
             pps_id,
             header,
-            self.poc_tid0,
-            self.last_eos,
-            self.slice_initialized,
-        ).map_err(|e| {
+            oxmpeg_codec_hevc_ps::SliceHeaderParams {
+                poc_tid0: self.poc_tid0,
+                last_eos: self.last_eos,
+                slice_initialized: self.slice_initialized,
+                prev_sh: self.last_sh.as_ref(),
+            },
+        )
+        .map_err(|e| {
             trace!(error = ?e, pps_id, sps_id, nal_type = ?nal_type, "HEVC parse_slice_header failed");
             e
         })?;
         trace!(pps_id, sps_id, poc = sh.poc, first_slice, nal_type = ?nal_type, "HEVC slice header");
+        self.last_sh = Some(sh.clone());
 
         if first_slice {
             self.finish_frame()?;
@@ -286,6 +314,11 @@ impl HevcDecoder {
 
     /// Begin a new picture (FFmpeg's `hevc_frame_start`).
     fn start_frame(&mut self, sh: &SliceHeader, sps: &Sps, sps_id: u32) -> Result<()> {
+        // A new picture: the CABAC continuation state of the previous one is
+        // never read (every picture starts with an independent segment).
+        self.sub_cabac = None;
+        self.common_cabac = None;
+        self.intra = None;
         let new_sequence = self.last_sps_id != Some(sps_id) || sh.no_output_of_prior_pics_flag;
         if new_sequence {
             self.flush_outputs(sh.no_output_of_prior_pics_flag)?;
@@ -456,65 +489,95 @@ impl HevcDecoder {
         let geo = RefGeometry::from_ps(sps, pps);
         let data_offset = sh.data_offset.min(rbsp.len());
         let slice_data = &rbsp[data_offset..];
-        let sub_offsets = self.wpp_offsets(sh, slice_data, sps);
         trace!(
             data_offset,
             slice_len = slice_data.len(),
             entry_offsets = sh.num_entry_point_offsets,
             "HEVC slice data"
         );
+        let start_ts = pps
+            .tile
+            .ctb_addr_rs_to_ts
+            .get(start_ctb)
+            .copied()
+            .unwrap_or(0)
+            .max(0) as usize;
+        let tile_changed = pps.tiles_enabled_flag
+            && start_ts > 0
+            && pps.tile.tile_id.get(start_ts) != pps.tile.tile_id.get(start_ts - 1);
         let mut cabac = Cabac::new(slice_data)?;
-        cabac.init_state_from_slice(sh);
+        // FFmpeg's ff_hevc_cabac_init() at the first CTB of a slice segment:
+        // an independent segment (or a tile change) re-initialises the
+        // context models, a dependent segment keeps the ones left by the
+        // previous segment.
+        if !sh.dependent_slice_segment_flag || tile_changed {
+            cabac.init_state_from_slice(sh);
+        } else if let Some((states, stat_coeff)) = self.sub_cabac {
+            cabac.load_states(states, stat_coeff);
+        }
+        if !sh.first_slice_in_pic_flag
+            && pps.entropy_coding_sync_enabled_flag
+            && start_ts.is_multiple_of(sps.ctb_width as usize)
+        {
+            if sps.ctb_width == 1 {
+                cabac.init_state_from_slice(sh);
+            } else if sh.dependent_slice_segment_flag
+                && let Some((states, stat_coeff)) = self.common_cabac
+            {
+                cabac.load_states(states, stat_coeff);
+            }
+        }
 
-        let intra_state = IntraState::new(sps.min_pu_width as usize, sps.min_pu_height as usize);
+        let intra_state = self.intra.take().unwrap_or_else(|| {
+            IntraState::new(sps.min_pu_width as usize, sps.min_pu_height as usize)
+        });
         // Temporarily remove the current picture from the store so it can be
         // borrowed mutably while the store is borrowed for reference frames.
         let mut picture = self.pictures.remove(handle).ok_or(Error::Bug)?;
-        let decode_result: Result<()> = (|| {
-            let mut decoder = CtuDecoder {
-                sps,
-                pps,
-                sh,
-                geo: &geo,
-                pic: &mut picture,
-                intra: intra_state,
-                cabac: &mut cabac,
-                slice_data,
-                sub_offsets: &sub_offsets,
-                wpp_states: None,
-                dpb: &self.dpb,
-                pictures: &self.pictures,
-                rpl,
-                collocated,
-                qp_y: sh.slice_qp,
-                q_py_pred: sh.slice_qp,
-                first_qp_group: !sh.dependent_slice_segment_flag,
-                cu_qp_delta: 0,
-                is_cu_qp_delta_coded: false,
-                is_cu_chroma_qp_offset_coded: false,
-                cu_qp_offset_cb: 0,
-                cu_qp_offset_cr: 0,
-                slice_start_ts: 0,
-                ctb_flags: NeighbourCtbFlags::default(),
-                ct_depth: 0,
-                pu_merge_flag: false,
-                intra_split: false,
-                part_mode: PartMode::Part2Nx2N,
-                pred_mode_intra: sh.slice_type == SliceType::I,
-                cu_transquant_bypass: false,
-                max_trafo_depth: 0,
-            };
-            decoder.slice_start_ts = pps
-                .tile
-                .ctb_addr_rs_to_ts
-                .get(start_ctb)
-                .copied()
-                .unwrap_or(0)
-                .max(0) as usize;
-            decoder.decode_ctbs(start_ctb)?;
-            Ok(())
-        })();
+        let mut decoder = CtuDecoder {
+            sps,
+            pps,
+            sh,
+            geo: &geo,
+            pic: &mut picture,
+            intra: intra_state,
+            cabac: &mut cabac,
+            slice_data,
+            wpp_states: self.common_cabac,
+            dpb: &self.dpb,
+            pictures: &self.pictures,
+            rpl,
+            collocated,
+            qp_y: if pps.cu_qp_delta_enabled_flag {
+                self.sub_qp_y
+            } else {
+                sh.slice_qp
+            },
+            q_py_pred: self.sub_qpy_pred,
+            first_qp_group: !sh.dependent_slice_segment_flag,
+            cu_qp_delta: 0,
+            is_cu_qp_delta_coded: false,
+            is_cu_chroma_qp_offset_coded: false,
+            cu_qp_offset_cb: 0,
+            cu_qp_offset_cr: 0,
+            slice_start_ts: start_ts,
+            ctb_flags: NeighbourCtbFlags::default(),
+            ct_depth: 0,
+            pu_merge_flag: false,
+            intra_split: false,
+            part_mode: PartMode::Part2Nx2N,
+            pred_mode_intra: sh.slice_type == SliceType::I,
+            cu_transquant_bypass: false,
+            max_trafo_depth: 0,
+        };
+        let decode_result = decoder.decode_ctbs(start_ctb);
+        self.sub_qp_y = decoder.qp_y;
+        self.sub_qpy_pred = decoder.q_py_pred;
+        self.common_cabac = decoder.wpp_states;
+        self.intra = Some(decoder.intra);
+        let sub_cabac = cabac.save_states();
         self.pictures.insert(handle, picture);
+        self.sub_cabac = Some(sub_cabac);
         decode_result?;
 
         // Remember filter parameters for `finish_frame`.
@@ -523,27 +586,6 @@ impl HevcDecoder {
         self.filter_disable_deblock = sh.disable_deblocking_filter_flag;
 
         Ok(())
-    }
-
-    fn wpp_offsets(&self, sh: &SliceHeader, _slice_data: &[u8], _sps: &Sps) -> Vec<usize> {
-        if sh.num_entry_point_offsets == 0 {
-            return Vec::new();
-        }
-        // FFmpeg's sh.offset[] values are relative to the whole NAL, but the
-        // caller indexes `slice_data`, which already starts at data_offset.
-        // Adding data_offset here shifts every substream by that amount.
-        let mut offsets = Vec::with_capacity(sh.num_entry_point_offsets + 1);
-        offsets.push(0);
-        let mut sum = 0usize;
-        for &v in sh
-            .entry_point_offset
-            .iter()
-            .take(sh.num_entry_point_offsets)
-        {
-            sum = sum.saturating_add(v as usize);
-            offsets.push(sum);
-        }
-        offsets
     }
 }
 
@@ -557,7 +599,6 @@ struct CtuDecoder<'a, 'b> {
     intra: IntraState,
     cabac: &'a mut Cabac<'b>,
     slice_data: &'b [u8],
-    sub_offsets: &'a [usize],
     /// Context models published by the second CTB of the previous WPP row.
     wpp_states: Option<CabacStates>,
     dpb: &'a Dpb,
@@ -610,37 +651,24 @@ impl CtuDecoder<'_, '_> {
             let x = (rs % ctb_width) as i32 * (1 << self.sps.log2_ctb_size);
             let y = (rs / ctb_width) as i32 * (1 << self.sps.log2_ctb_size);
 
-            if !self.sub_offsets.is_empty()
-                && ts.is_multiple_of(ctb_width)
-                && ts != self.slice_start_ts
-            {
-                let row = ts / ctb_width;
-                if let Some(&off) = self.sub_offsets.get(row) {
-                    // FFmpeg ends the previous row with a terminate bin, then
-                    // opens this row's substream and inherits the context
-                    // models saved after the previous row's second CTB
+            if self.pps.entropy_coding_sync_enabled_flag && ts.is_multiple_of(ctb_width) {
+                // hls_decode_neighbour(): the QP prediction group restarts on
+                // every CTB row when entropy sync is enabled.
+                self.first_qp_group = true;
+                if ts != self.slice_start_ts {
+                    // FFmpeg reads the end_of_subset_one_bit terminate bin at
+                    // every CTB-row boundary, rewinds the arithmetic decoder to
+                    // the byte-aligned position, and loads the context models
+                    // saved after the second CTB of the previous row
                     // (`ff_hevc_cabac_init` -> substream_continue + load_states).
+                    // The serial path never uses the entry-point offsets.
                     let _ = self.cabac.get_cabac_terminate();
-                    let data = &self.slice_data[off.min(self.slice_data.len())..];
-                    // With a single CTB per row FFmpeg re-initialises the
-                    // contexts instead of loading the neighbour row's states.
-                    let restored = if ctb_width == 1 {
-                        None
-                    } else {
-                        self.wpp_states.take()
-                    };
-                    let next = match restored {
-                        Some((states, stat_coeff)) => {
-                            Cabac::new_with_states(data, states, stat_coeff)?
-                        }
-                        None => {
-                            let mut c = Cabac::new(data)?;
-                            c.init_state_from_slice(self.sh);
-                            c
-                        }
-                    };
-                    *self.cabac = next;
-                    self.first_qp_group = true;
+                    self.cabac.reinit()?;
+                    if ctb_width == 1 {
+                        self.cabac.init_state_from_slice(self.sh);
+                    } else if let Some((states, stat_coeff)) = self.wpp_states {
+                        self.cabac.load_states(states, stat_coeff);
+                    }
                 }
             }
 
@@ -652,15 +680,15 @@ impl CtuDecoder<'_, '_> {
             // FFmpeg's ff_hevc_save_states(): publish the contexts after the
             // second CTB of a row (or every CTB when the row is two wide) so
             // the next WPP row can inherit them.
-            if ts % ctb_width == 2 || (ctb_width == 2 && ts.is_multiple_of(ctb_width)) {
+            if self.pps.entropy_coding_sync_enabled_flag
+                && (ts % ctb_width == 2 || (ctb_width == 2 && ts.is_multiple_of(ctb_width)))
+            {
                 self.wpp_states = Some(self.cabac.save_states());
             }
             // FFmpeg's decode_slice_data stops at the end-of-slice flag. With
             // WPP substreams the flag also fires at row ends; in that case the
             // next row is decoded from the next substream by the loop above.
-            if !more
-                && !(self.sub_offsets.len() > 1 && ts.is_multiple_of(ctb_width) && ts < ctb_count)
-            {
+            if !more {
                 break;
             }
         }
