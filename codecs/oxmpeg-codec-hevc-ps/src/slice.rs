@@ -373,24 +373,30 @@ fn pred_weight_table(br: &mut BitReader<'_>, sh: &mut SliceHeader, sps: &Sps) ->
     Ok(())
 }
 
-/// `ff_hevc_frame_nb_refs()` (from `hevcdec.c`): number of distinct refs.
-fn frame_nb_refs(sh: &SliceHeader) -> usize {
-    let mut ref_count = 0usize;
-    for i in 0..sh.nb_refs[L0] as usize {
-        let is_lt = i < sh.long_term_rps.nb_refs && sh.long_term_rps.used[i];
-        if !is_lt {
-            ref_count += 1;
-        }
-    }
-    if sh.slice_type == SliceType::B {
-        for i in 0..sh.nb_refs[L1] as usize {
-            let is_lt = i < sh.long_term_rps.nb_refs && sh.long_term_rps.used[i];
-            if !is_lt {
-                ref_count += 1;
+/// `ff_hevc_frame_nb_refs()` (refs.c): number of distinct pictures the
+/// current frame's RPS actually uses. Counts ST *used* entries and LT *used*
+/// entries; it does not depend on the active reference counts.
+fn frame_nb_refs(sh: &SliceHeader, pps: &Pps) -> usize {
+    let mut ret = 0usize;
+    if let Some(rps) = &sh.short_term_rps {
+        for i in 0..rps.num_delta_pocs as usize {
+            if rps.used & (1 << i) != 0 {
+                ret += 1;
             }
         }
     }
-    ref_count
+    for i in 0..sh.long_term_rps.nb_refs.min(sh.long_term_rps.used.len()) {
+        if sh.long_term_rps.used[i] {
+            ret += 1;
+        }
+    }
+    if sh.inter_layer_pred {
+        ret += 1;
+    }
+    if pps.pps_curr_pic_ref_enabled_flag {
+        ret += 1;
+    }
+    ret
 }
 
 /// Parse a slice segment header from a slice NAL's RBSP.
@@ -417,7 +423,10 @@ pub fn parse_slice_header(rbsp: &[u8], ctx: &SliceContext<'_>) -> Result<SliceHe
     }
 
     if !sh.first_slice_in_pic_flag {
-        let slice_address_length = (sps.ctb_size as f64).log2().ceil() as usize;
+        // FFmpeg: av_ceil_log2(sps->ctb_width * sps->ctb_height) - the number
+        // of bits needed for a CTB address, not log2(ctb_size).
+        let ctb_count = (sps.ctb_width * sps.ctb_height).max(1);
+        let slice_address_length = (32 - (ctb_count - 1).leading_zeros()) as usize;
         if pps.dependent_slice_segments_enabled_flag {
             sh.dependent_slice_segment_flag = br.read_flag()?;
         }
@@ -536,7 +545,7 @@ pub fn parse_slice_header(rbsp: &[u8], ctx: &SliceContext<'_>) -> Result<SliceHe
                 return Err(Error::InvalidData);
             }
 
-            let nb_refs = frame_nb_refs(&sh);
+            let nb_refs = frame_nb_refs(&sh, pps);
             if nb_refs == 0 {
                 return Err(Error::InvalidData);
             }

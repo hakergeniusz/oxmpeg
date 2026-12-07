@@ -41,10 +41,14 @@ pub struct FrameRpsParams<'a> {
 
 /// The decoded picture buffer.
 ///
-/// Frames live in a fixed array of `MAX_DPB_SIZE` slots, mirroring FFmpeg's
-/// `HEVCLayerContext.DPB`. `Option::None` denotes a free slot (FFmpeg's
-/// `frame->f == NULL`). A monotonically increasing id makes [`FrameRef`]
-/// handles reject stale references after a slot is recycled.
+/// Frames live in a fixed array of `DPB_SIZE` slots, mirroring FFmpeg's
+/// `HEVCLayerContext.DPB[32]` (hevcdec.h:470). `HEVC_MAX_DPB_SIZE` (16) only
+/// bounds the reference pictures in an RPS; output-pending pictures occupy
+/// slots on top of those, so the array must be twice that size or a valid
+/// stream with many reordered pictures runs out of slots.
+/// `Option::None` denotes a free slot (FFmpeg's `frame->f == NULL`). A
+/// monotonically increasing id makes [`FrameRef`] handles reject stale
+/// references after a slot is recycled.
 #[derive(Debug, Clone)]
 pub struct Dpb {
     pub frames: Vec<Option<HevcFrame>>,
@@ -54,9 +58,12 @@ pub struct Dpb {
     next_id: u64,
 }
 
+/// FFmpeg's `HEVCFrame DPB[32]` array size (hevcdec.h:470).
+pub const DPB_SIZE: usize = 2 * MAX_DPB_SIZE;
+
 impl Default for Dpb {
     fn default() -> Self {
-        Self::new(MAX_DPB_SIZE)
+        Self::new(DPB_SIZE)
     }
 }
 

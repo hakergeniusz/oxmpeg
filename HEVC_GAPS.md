@@ -624,3 +624,36 @@ Harness note: the comparison harness must compare only the CRC field of each
 framecrc line (like `scripts/oxmpeg_utils.py::run_framecrc`), not whole lines;
 `oxmpeg-framecrc` prints raw container PTS values while FFmpeg renumbers
 them, so whole-line comparison undercounts parity.
+
+## 2026-12-07: DPB size, slice address length, RPS ref count (88/227)
+
+Three reference-management bugs found by reading FFmpeg w61 next to Oxmpeg:
+
+1. **DPB array size.** FFmpeg's `HEVCLayerContext.DPB` is `HEVCFrame DPB[32]`
+   (hevcdec.h:470). `HEVC_MAX_DPB_SIZE` (16) bounds only the *reference*
+   pictures in an RPS; output-pending pictures occupy slots on top of those.
+   Oxmpeg allocated 16 slots, so a valid stream with many reordered pictures
+   hit `OutOfMemory` in `set_new_ref` once all 16 were flagged. Measured on
+   `RPS_B_qualcomm_5.bit`: FFmpeg and Oxmpeg had *identical* DPB contents at
+   poc=19 (16 frames), but FFmpeg then allocated slot 16 of 32. Oxmpeg now
+   uses `DPB_SIZE = 2 * MAX_DPB_SIZE`. `RPS_C_ericsson_4.bit` became
+   bit-exact; `RPS_B_qualcomm_5` (15 -> 300 frames), `RPS_E_qualcomm_5`
+   (1 -> 300), `LTRPSPS_A_Qualcomm_1` (12 -> 500), `RPLM_A/B_qualcomm_4`
+   (0 -> 300) now decode their full length.
+2. **Slice address length.** `slice_segment_addr` is `av_ceil_log2(ctb_width
+   * ctb_height)` bits, not log2(ctb_size): 8 bits vs 6 for a 1280x720 picture
+   with 20x12 CTBs. The wrong length shifted every following field of a
+   non-first slice segment. `RPS_E_qualcomm_5` went from 1 frame to full
+   length with this fix alone.
+3. **`ff_hevc_frame_nb_refs()`.** The local copy counted active reference
+   counts minus long-term entries; FFmpeg counts ST *used* entries plus LT
+   *used* entries (+ inter-layer + curr-pic-ref). The old formula can hit
+   zero for a valid P/B slice whose RPS is dominated by long-term refs, then
+   the slice is rejected as "Zero refs".
+
+Sweep after the three fixes: **88/227** (from 87), no regressions. Clippy
+(`-D warnings`), fmt and the HEVC crate tests pass. Remaining RPS-family diffs
+are pixel mismatches (e.g. `RPS_B_qualcomm_5` 193/300 frames match) and
+`frame_rps` failing on a missing long-term reference at poc=250 in
+`RPS_D_ericsson_5` (the error is currently swallowed; the DPB shows
+UNAVAILABLE frames generated for poc210/poc245).
