@@ -820,3 +820,27 @@ FFmpeg's slice_substreams_init() converts entry_point_offset to RBSP
 coordinates using skipped_bytes_pos, while Oxmpeg's wpp_offsets() indexes the
 already de-escaped RBSP with the raw offsets - every entry point shifts by the
 number of removed emulation-prevention bytes in 10-bit/4:4:4 streams.
+
+## 2026-12-07: signed MC origins (133/227, goal reached)
+
+`mc_block()` clamped the motion-compensation origin to zero before the
+interpolation DSP. FFmpeg's `emulated_edge_mc()` instead clamps every filter
+tap to the picture and keeps the block's true (possibly negative) origin.
+Clamping the origin shifted the interpolation phase: on RPS_A_docomo_4 POC 40
+a 12x16 PU at (144,16) with mv=(-159,-237) read reference rows 1..5 in its
+last two rows instead of the replicated top row, producing 1-2 level diffs
+that propagated. Committed as `2d7af9c` (cherry-picked from `agent/rps`
+`f51d94e`, file modes fixed).
+
+Measured on main with an isolated target dir (the shared target dir had stale
+artifacts from other worktrees):
+
+    133/227 bit-exact (58.6%)
+    errors: 5 (all pre-existing: dv84.mov, hdr10plus-padded-1f.mp4,
+             two_first_slice.mp4, EXT_A_ericsson_3.bit,
+             TSUNEQBD_A_MAIN10_Technicolor_2.bit)
+
++43 vectors vs 90/227, zero regressions, PASS set identical to the branch
+measurement. Newly exact include RPS_A/B/E/F, LTRPSPS_A, AMP_A/B/D/E/F,
+MVHEVCS_A/E/F, SAO_A/C/D, PICSIZE_B/D, HRD_A_Fujitsu_2/3, RPLM_A, TMVP_A,
+TSCL_A/B. `cargo fmt --check` clean; hevc-dsp and hevc tests pass.
