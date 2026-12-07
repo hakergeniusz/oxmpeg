@@ -75,6 +75,10 @@ const CHANNELS: u32 = 0x9F;
 const CLUSTER: u32 = 0x1F43_B675;
 const CLUSTER_TIMECODE: u32 = 0xE7;
 const SIMPLE_BLOCK: u32 = 0xA3;
+const BLOCK_GROUP: u32 = 0xA0;
+const BLOCK: u32 = 0xA1;
+const BLOCK_DURATION: u32 = 0x9B;
+const DISCARD_PADDING: u32 = 0x75A2;
 
 // EBML global elements (can appear anywhere)
 const EBML_VOID: u32 = 0xEC;
@@ -249,6 +253,21 @@ fn read_string(io: &mut BufferedIo, size: u64) -> Result<String> {
     String::from_utf8(data[..end].to_vec()).map_err(|_| Error::InvalidData)
 }
 
+/// Convert nanoseconds to samples at `sample_rate`, rounding to nearest.
+///
+/// Params: signed `ns` duration and `sample_rate` in Hz.
+/// Returns: signed sample count (matches FFmpeg's av_rescale_q rounding).
+fn ns_to_samples(ns: i64, sample_rate: u32) -> i64 {
+    let num = i128::from(ns) * i128::from(sample_rate);
+    let den = 1_000_000_000i128;
+    let rounded = if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        -((-num + den / 2) / den)
+    };
+    rounded as i64
+}
+
 /// Skip `size` bytes in the stream.
 fn skip_element(io: &mut BufferedIo, size: u64) -> Result<()> {
     if size == SIZE_UNKNOWN {
@@ -343,6 +362,124 @@ impl WebmDemuxer {
             cluster_end: None,
             segment_end: None,
         }
+    }
+
+    /// Build a packet from a Matroska Block/SimpleBlock payload.
+    ///
+    /// Params: raw block `data` (track VINT, 16-bit timecode delta, flags
+    /// byte, frame), byte `pos`, optional `block_duration` in timestamp
+    /// units, and `discard_padding_ns` (positive trims the end, negative
+    /// trims the start).
+    /// Returns: `Ok(Some(packet))` for a wanted track, `Ok(None)` when the
+    /// block belongs to a track that is not exposed.
+    fn emit_block(
+        &mut self,
+        data: &[u8],
+        pos: u64,
+        block_duration: Option<u64>,
+        discard_padding_ns: i64,
+    ) -> Result<Option<Packet>> {
+        // Parse track number (VINT with size encoding).
+        let (track_number, vint_len) = read_vint_track_number(data)?;
+
+        if data.len() < vint_len + 3 {
+            return Err(Error::InvalidData);
+        }
+
+        // Timecode delta: signed 16-bit big-endian.
+        let timecode_delta = i16::from_be_bytes([data[vint_len], data[vint_len + 1]]);
+
+        // Flags byte.
+        let flags_byte = data[vint_len + 2];
+        let keyframe = flags_byte & 0x80 != 0;
+        let lacing = (flags_byte >> 1) & 0x03;
+
+        if lacing != 0 {
+            // We don't implement lacing — VP9 video should never use it.
+            return Err(Error::InvalidData);
+        }
+
+        // Frame data starts after track_number + 2 bytes timecode + 1 byte flags.
+        let header_len = vint_len + 3;
+        let mut frame_data = data[header_len..].to_vec();
+        // Matroska AV1 stores sequence-header OBUs in CodecPrivate.
+        // Prepend them to the first frame so rav1d can decode it.
+        if let Some(track) = self.tracks.iter_mut().find(|t| t.number == track_number)
+            && track.codec_id == CodecId::Av1
+            && !track.codec_private.is_empty()
+            && !track.av1_config_sent
+        {
+            let mut with_config = if track.codec_private.first() == Some(&0x81) {
+                // AV1CodecConfigurationRecord: 4-byte header
+                // followed by concatenated config OBUs.
+                track.codec_private[4..].to_vec()
+            } else {
+                track.codec_private.clone()
+            };
+            with_config.extend_from_slice(&frame_data);
+            frame_data = with_config;
+            track.av1_config_sent = true;
+        }
+
+        // Look up the track — skip tracks that are not exposed as streams.
+        let stream_index = match self.find_stream_index(track_number) {
+            Some(idx) => idx,
+            None => {
+                trace!(track_number, "skipping block for non-video track");
+                return Ok(None);
+            }
+        };
+
+        // Compute PTS.
+        let pts = self.cluster_timecode + timecode_delta as i64;
+
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&frame_data);
+        pkt.pts = pts;
+        pkt.dts = pts;
+        pkt.stream_index = stream_index;
+        pkt.pos = pos as i64;
+
+        if keyframe {
+            pkt.flags = PacketFlags::KEY;
+        }
+
+        // Duration: an explicit BlockDuration wins over DefaultDuration.
+        if let Some(duration) = block_duration {
+            pkt.duration = duration as i64;
+        } else if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
+            && track.default_duration_ns > 0
+            && self.timecode_scale_ns > 0
+        {
+            // Convert nanoseconds to timestamp units.
+            pkt.duration = (track.default_duration_ns / self.timecode_scale_ns) as i64;
+        }
+
+        // Matroska DiscardPadding is in nanoseconds and trims decoded
+        // samples at the end (or the start when negative), matching
+        // FFmpeg's AV_PKT_DATA_SKIP_SAMPLES mapping.
+        if discard_padding_ns != 0
+            && let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
+            && track.sample_rate > 0
+        {
+            let samples = ns_to_samples(discard_padding_ns, track.sample_rate);
+            if samples >= 0 {
+                pkt.trim_end = samples.min(i64::from(u32::MAX)) as u32;
+            } else {
+                pkt.trim_start = (-samples).min(i64::from(u32::MAX)) as u32;
+            }
+        }
+
+        trace!(
+            stream_index,
+            track_number,
+            pts,
+            keyframe,
+            size = frame_data.len(),
+            "block"
+        );
+
+        Ok(Some(pkt))
     }
 
     /// Find the output stream index for a given Matroska track number.
@@ -841,90 +978,65 @@ impl Demuxer for WebmDemuxer {
                         return Err(Error::InvalidData);
                     }
 
-                    // Parse track number (VINT with size encoding).
-                    let (track_number, vint_len) = read_vint_track_number(&data)?;
-
-                    if data.len() < vint_len + 3 {
+                    if let Some(pkt) = self.emit_block(&data, pos, None, 0)? {
+                        return Ok(pkt);
+                    }
+                    continue;
+                }
+                BLOCK_GROUP => {
+                    // A BlockGroup wraps a Block with optional BlockDuration
+                    // and DiscardPadding. The last audio block of gapless
+                    // streams is commonly a BlockGroup, so skipping it drops
+                    // a whole packet.
+                    if elem_size == SIZE_UNKNOWN {
                         return Err(Error::InvalidData);
                     }
-
-                    // Timecode delta: signed 16-bit big-endian.
-                    let timecode_delta = i16::from_be_bytes([data[vint_len], data[vint_len + 1]]);
-
-                    // Flags byte.
-                    let flags_byte = data[vint_len + 2];
-                    let keyframe = flags_byte & 0x80 != 0;
-                    let lacing = (flags_byte >> 1) & 0x03;
-
-                    if lacing != 0 {
-                        // We don't implement lacing — VP9 video should never use it.
-                        return Err(Error::InvalidData);
-                    }
-
-                    // Frame data starts after track_number + 2 bytes timecode + 1 byte flags.
-                    let header_len = vint_len + 3;
-                    let mut frame_data = data[header_len..].to_vec();
-                    // Matroska AV1 stores sequence-header OBUs in CodecPrivate.
-                    // Prepend them to the first frame so rav1d can decode it.
-                    if let Some(track) = self.tracks.iter_mut().find(|t| t.number == track_number)
-                        && track.codec_id == CodecId::Av1
-                        && !track.codec_private.is_empty()
-                        && !track.av1_config_sent
-                    {
-                        let mut with_config = if track.codec_private.first() == Some(&0x81) {
-                            // AV1CodecConfigurationRecord: 4-byte header
-                            // followed by concatenated config OBUs.
-                            track.codec_private[4..].to_vec()
-                        } else {
-                            track.codec_private.clone()
-                        };
-                        with_config.extend_from_slice(&frame_data);
-                        frame_data = with_config;
-                        track.av1_config_sent = true;
-                    }
-
-                    // Look up the track — skip non-video tracks silently.
-                    let stream_index = match self.find_stream_index(track_number) {
-                        Some(idx) => idx,
-                        None => {
-                            trace!(track_number, "skipping block for non-video track");
-                            continue;
+                    let group_end = io.tell()? + elem_size;
+                    let mut block: Option<Vec<u8>> = None;
+                    let mut block_duration: Option<u64> = None;
+                    let mut discard_padding_ns: i64 = 0;
+                    while io.tell()? < group_end {
+                        let child_id = read_element_id(io)?;
+                        let child_size = read_vint_size(io)?;
+                        match child_id {
+                            BLOCK => {
+                                if child_size == SIZE_UNKNOWN || child_size < 4 {
+                                    return Err(Error::InvalidData);
+                                }
+                                let expected = child_size as usize;
+                                let data = io.read_up_to(expected)?;
+                                if data.len() != expected {
+                                    return Err(Error::Eof);
+                                }
+                                block = Some(data);
+                            }
+                            BLOCK_DURATION => {
+                                block_duration = Some(read_uint(io, child_size)?);
+                            }
+                            DISCARD_PADDING => {
+                                if child_size == 0 || child_size > 8 {
+                                    return Err(Error::InvalidData);
+                                }
+                                let n = child_size as usize;
+                                let mut buf = [0u8; 8];
+                                io.read_exact(&mut buf[..n])?;
+                                let mut value = 0i64;
+                                for &b in &buf[..n] {
+                                    value = (value << 8) | i64::from(b);
+                                }
+                                let shift = 64 - 8 * n as u32;
+                                discard_padding_ns = (value << shift) >> shift;
+                            }
+                            _ => skip_element(io, child_size)?,
                         }
-                    };
-
-                    // Compute PTS.
-                    let pts = self.cluster_timecode + timecode_delta as i64;
-
-                    let mut pkt = Packet::new();
-                    pkt.data = Buffer::from_slice(&frame_data);
-                    pkt.pts = pts;
-                    pkt.dts = pts;
-                    pkt.stream_index = stream_index;
-                    pkt.pos = pos as i64;
-
-                    if keyframe {
-                        pkt.flags = PacketFlags::KEY;
                     }
-
-                    // Duration from DefaultDuration if available.
-                    if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
-                        && track.default_duration_ns > 0
-                        && self.timecode_scale_ns > 0
+                    if let Some(block) = block
+                        && let Some(pkt) =
+                            self.emit_block(&block, pos, block_duration, discard_padding_ns)?
                     {
-                        // Convert nanoseconds to timestamp units.
-                        pkt.duration = (track.default_duration_ns / self.timecode_scale_ns) as i64;
+                        return Ok(pkt);
                     }
-
-                    trace!(
-                        stream_index,
-                        track_number,
-                        pts,
-                        keyframe,
-                        size = frame_data.len(),
-                        "SimpleBlock"
-                    );
-
-                    return Ok(pkt);
+                    continue;
                 }
                 // EBML global elements — silently skip.
                 EBML_VOID | EBML_CRC32 => {
@@ -1043,3 +1155,20 @@ impl DemuxerFactory for WebmDemuxerFactory {
 }
 
 inventory::submit!(&WebmDemuxerFactory as &dyn DemuxerFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::ns_to_samples;
+
+    #[test]
+    fn discard_padding_nanoseconds_round_to_samples() {
+        // 570 samples at 48 kHz is exactly 11.875 ms.
+        assert_eq!(ns_to_samples(11_875_000, 48_000), 570);
+        // Round to nearest sample.
+        assert_eq!(ns_to_samples(10_000, 48_000), 0);
+        assert_eq!(ns_to_samples(10_417, 48_000), 1);
+        // Negative padding trims the start.
+        assert_eq!(ns_to_samples(-11_875_000, 48_000), -570);
+        assert_eq!(ns_to_samples(0, 48_000), 0);
+    }
+}
