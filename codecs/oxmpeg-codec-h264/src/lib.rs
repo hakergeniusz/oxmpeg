@@ -29,6 +29,7 @@ pub mod refs;
 pub mod sei;
 pub mod shared_picture;
 pub mod slice;
+pub mod sp;
 pub mod sps;
 pub mod tables;
 pub mod thread_pool;

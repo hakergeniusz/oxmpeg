@@ -1177,6 +1177,7 @@ impl H264Decoder {
                         disable_deblocking_filter_idc: hdr.disable_deblocking_filter_idc,
                         chroma_qp_index_offset: slice_chroma_qp_offset,
                         bit_depth_luma: slice_bit_depth,
+                        is_sp: matches!(hdr.slice_type, SliceType::SP | SliceType::SI),
                     };
 
                     // Build list of reference entries for MC.
@@ -1801,6 +1802,14 @@ impl H264Decoder {
         ref_pics_l1: &[RefPic],
     ) -> Result<u32> {
         fdc.qp = hdr.slice_qp as u8;
+        if matches!(hdr.slice_type, SliceType::SP | SliceType::SI) {
+            // H.264 7.4.3: SliceQS = 26 + pic_init_qs_minus26 + slice_qs_delta.
+            fdc.qs = (pps.pic_init_qs + hdr.slice_qs_delta).clamp(0, 51) as u8;
+            fdc.sp_switch = hdr.sp_for_switch_flag;
+        } else {
+            fdc.qs = hdr.slice_qp.clamp(0, 51) as u8;
+            fdc.sp_switch = false;
+        }
         fdc.last_qscale_diff = 0; // H.264 spec: prevMbQpDelta = 0 at slice start
 
         if pps.entropy_coding_mode_flag {

@@ -22,7 +22,7 @@ use crate::mc;
 use crate::mvpred::{self, MvContext};
 use crate::pps::Pps;
 use crate::shared_picture::{BufferPool, PicHandle, PictureFormat, RefPic};
-use crate::slice::SliceHeader;
+use crate::slice::{SliceHeader, SliceType};
 use crate::sps::Sps;
 
 // ---------------------------------------------------------------------------
@@ -378,6 +378,11 @@ pub struct FrameDecodeContext {
     pub neighbor_ctx: NeighborContext,
     /// Current QP (starts from PPS init_qp + slice_qp_delta, modified per-MB).
     pub qp: u8,
+    /// SP/SI quantization parameter `QS` (JM `currSlice->qs`), used by the
+    /// SP reconstruction. Set per slice by the decoder.
+    pub qs: u8,
+    /// `sp_for_switch_flag` of the current SP slice.
+    pub sp_switch: bool,
     /// Per-plane chroma QP for the current MB (computed by `apply_macroblock`).
     /// Cached here so the high-depth reconstruction pass can apply chroma
     /// residual after motion compensation without re-parsing the PPS.
@@ -574,6 +579,8 @@ impl FrameDecodeContext {
             mb_info: vec![MbDeblockInfo::default(); total_mbs],
             neighbor_ctx: NeighborContext::new(mb_width),
             qp: 0,
+            qs: 0,
+            sp_switch: false,
             chroma_qp: [0, 0],
             mb_width,
             mb_height,
@@ -1938,6 +1945,44 @@ fn decode_inter_mb(
         trace!(mb_x, mb_y, row0 = ?mc_row0, "inter MC luma");
     }
 
+    // SP slices: fold the prediction into the coefficient domain and
+    // reconstruct with QS (H.264 8.5.2, JM itrans_sp / itrans_sp_cr). The
+    // regular dequant+IDCT path below assumes P reconstruction.
+    if slice_hdr.slice_type == SliceType::SP
+        && !mb.is_intra
+        && !mb.transform_size_8x8_flag
+        && ctx.pic.bit_depth == 8
+        && ctx.pic.chroma_format_idc == 1
+        && !ctx.is_mbaff
+        && !ctx.mb_field
+        && ctx.decode_chroma
+    {
+        let params = crate::sp::SpParams {
+            qp: qp as i32,
+            qs: ctx.qs as i32,
+            sp_switch: ctx.sp_switch,
+        };
+        let (luma_off, luma_stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
+        crate::sp::reconstruct_luma_mb(
+            &mut ctx.pic.y[luma_off..],
+            luma_stride,
+            &mb.luma_coeffs,
+            params,
+        );
+        let (c_off, c_stride) = chroma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
+        let pic = &mut *ctx.pic;
+        let (u, v) = (&mut pic.u, &mut pic.v);
+        crate::sp::reconstruct_chroma_mb(
+            &mut u[c_off..],
+            &mut v[c_off..],
+            c_stride,
+            &mb.chroma_dc,
+            &mb.chroma_ac,
+            params,
+        );
+        return;
+    }
+
     // Add residual on top of the motion-compensated prediction
     let cbp_luma = mb.cbp & 0x0F;
     if cbp_luma != 0 {
@@ -2263,6 +2308,40 @@ pub fn decode_skip_mb(
         // Fill MV context for all 16 4x4 blocks
         for blk in 0..16 {
             ctx.mv_ctx.set(mb_x, mb_y, blk, mv, 0);
+        }
+
+        // SP slices reconstruct skipped MBs with the SP transform as well
+        // (JM mb_pred_sp_skip -> iTransform(smb=1)); there is no residual.
+        if slice_hdr.slice_type == SliceType::SP
+            && ctx.pic.bit_depth == 8
+            && ctx.pic.chroma_format_idc == 1
+            && !ctx.is_mbaff
+            && !ctx.mb_field
+            && ctx.decode_chroma
+        {
+            let params = crate::sp::SpParams {
+                qp: ctx.qp as i32,
+                qs: ctx.qs as i32,
+                sp_switch: ctx.sp_switch,
+            };
+            let (luma_off, luma_stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
+            crate::sp::reconstruct_luma_mb(
+                &mut ctx.pic.y[luma_off..],
+                luma_stride,
+                &[[0i16; 16]; 16],
+                params,
+            );
+            let (c_off, c_stride) = chroma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
+            let pic = &mut *ctx.pic;
+            let (u, v) = (&mut pic.u, &mut pic.v);
+            crate::sp::reconstruct_chroma_mb(
+                &mut u[c_off..],
+                &mut v[c_off..],
+                c_stride,
+                &[[0i16; 8]; 2],
+                &[[[0i16; 16]; 8]; 2],
+                params,
+            );
         }
     }
 
