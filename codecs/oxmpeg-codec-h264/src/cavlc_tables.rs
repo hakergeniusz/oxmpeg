@@ -25,42 +25,42 @@ use oxmpeg_core::error::{Error, Result};
 
 /// Codeword lengths for coeff_token, nC 0-1 (Table 9-5(a)).
 /// Indexed as [total_coeff * 4 + trailing_ones].
-const COEFF_TOKEN_LEN_0: [u8; 4 * 17] = [
+pub const COEFF_TOKEN_LEN_0: [u8; 4 * 17] = [
     1, 0, 0, 0, 6, 2, 0, 0, 8, 6, 3, 0, 9, 8, 7, 5, 10, 9, 8, 6, 11, 10, 9, 7, 13, 11, 10, 8, 13,
     13, 11, 9, 13, 13, 13, 10, 14, 14, 13, 11, 14, 14, 14, 13, 15, 15, 14, 14, 15, 15, 15, 14, 16,
     15, 15, 15, 16, 16, 16, 15, 16, 16, 16, 16, 16, 16, 16, 16,
 ];
 
 /// Codeword values for coeff_token, nC 0-1.
-const COEFF_TOKEN_BITS_0: [u8; 4 * 17] = [
+pub const COEFF_TOKEN_BITS_0: [u8; 4 * 17] = [
     1, 0, 0, 0, 5, 1, 0, 0, 7, 4, 1, 0, 7, 6, 5, 3, 7, 6, 5, 3, 7, 6, 5, 4, 15, 6, 5, 4, 11, 14, 5,
     4, 8, 10, 13, 4, 15, 14, 9, 4, 11, 10, 13, 12, 15, 14, 9, 12, 11, 10, 13, 8, 15, 1, 9, 12, 11,
     14, 13, 8, 7, 10, 9, 12, 4, 6, 5, 8,
 ];
 
 /// Codeword lengths for coeff_token, nC 2-3 (Table 9-5(b)).
-const COEFF_TOKEN_LEN_1: [u8; 4 * 17] = [
+pub const COEFF_TOKEN_LEN_1: [u8; 4 * 17] = [
     2, 0, 0, 0, 6, 2, 0, 0, 6, 5, 3, 0, 7, 6, 6, 4, 8, 6, 6, 4, 8, 7, 7, 5, 9, 8, 8, 6, 11, 9, 9,
     6, 11, 11, 11, 7, 12, 11, 11, 9, 12, 12, 12, 11, 12, 12, 12, 11, 13, 13, 13, 12, 13, 13, 13,
     13, 13, 14, 13, 13, 14, 14, 14, 13, 14, 14, 14, 14,
 ];
 
 /// Codeword values for coeff_token, nC 2-3.
-const COEFF_TOKEN_BITS_1: [u8; 4 * 17] = [
+pub const COEFF_TOKEN_BITS_1: [u8; 4 * 17] = [
     3, 0, 0, 0, 11, 2, 0, 0, 7, 7, 3, 0, 7, 10, 9, 5, 7, 6, 5, 4, 4, 6, 5, 6, 7, 6, 5, 8, 15, 6, 5,
     4, 11, 14, 13, 4, 15, 10, 9, 4, 11, 14, 13, 12, 8, 10, 9, 8, 15, 14, 13, 12, 11, 10, 9, 12, 7,
     11, 6, 8, 9, 8, 10, 1, 7, 6, 5, 4,
 ];
 
 /// Codeword lengths for coeff_token, nC 4-7 (Table 9-5(c)).
-const COEFF_TOKEN_LEN_2: [u8; 4 * 17] = [
+pub const COEFF_TOKEN_LEN_2: [u8; 4 * 17] = [
     4, 0, 0, 0, 6, 4, 0, 0, 6, 5, 4, 0, 6, 5, 5, 4, 7, 5, 5, 4, 7, 5, 5, 4, 7, 6, 6, 4, 7, 6, 6, 4,
     8, 7, 7, 5, 8, 8, 7, 6, 9, 8, 8, 7, 9, 9, 8, 8, 9, 9, 9, 8, 10, 9, 9, 9, 10, 10, 10, 10, 10,
     10, 10, 10, 10, 10, 10, 10,
 ];
 
 /// Codeword values for coeff_token, nC 4-7.
-const COEFF_TOKEN_BITS_2: [u8; 4 * 17] = [
+pub const COEFF_TOKEN_BITS_2: [u8; 4 * 17] = [
     15, 0, 0, 0, 15, 14, 0, 0, 11, 15, 13, 0, 8, 12, 14, 12, 15, 10, 11, 11, 11, 8, 9, 10, 9, 14,
     13, 9, 8, 10, 9, 8, 15, 14, 13, 13, 11, 14, 10, 12, 15, 10, 13, 12, 11, 14, 9, 12, 8, 10, 13,
     8, 13, 7, 9, 12, 9, 12, 11, 10, 5, 8, 7, 6, 1, 4, 3, 2,
@@ -68,14 +68,14 @@ const COEFF_TOKEN_BITS_2: [u8; 4 * 17] = [
 
 /// Codeword lengths for coeff_token, nC >= 8 (Table 9-5(d)).
 /// Fixed 6-bit codes.
-const COEFF_TOKEN_LEN_3: [u8; 4 * 17] = [
+pub const COEFF_TOKEN_LEN_3: [u8; 4 * 17] = [
     6, 0, 0, 0, 6, 6, 0, 0, 6, 6, 6, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
     6, 6, 6, 6,
 ];
 
 /// Codeword values for coeff_token, nC >= 8.
-const COEFF_TOKEN_BITS_3: [u8; 4 * 17] = [
+pub const COEFF_TOKEN_BITS_3: [u8; 4 * 17] = [
     3, 0, 0, 0, 0, 1, 0, 0, 4, 5, 6, 0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
     23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
     47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
@@ -87,18 +87,18 @@ const COEFF_TOKEN_BITS_3: [u8; 4 * 17] = [
 
 /// Maps nC value (0..16) to coeff_token table index (0..3).
 /// From FFmpeg's `coeff_token_table_index`.
-const COEFF_TOKEN_TABLE_INDEX: [u8; 17] = [0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3];
+pub const COEFF_TOKEN_TABLE_INDEX: [u8; 17] = [0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3];
 
 // ---------------------------------------------------------------------------
 // Chroma DC coeff_token tables (H.264 spec Table 9-5(e) for 4:2:0)
 // ---------------------------------------------------------------------------
 
 /// Codeword lengths for chroma DC coeff_token (4:2:0, max 4 coeffs).
-const CHROMA_DC_COEFF_TOKEN_LEN: [u8; 4 * 5] =
+pub const CHROMA_DC_COEFF_TOKEN_LEN: [u8; 4 * 5] =
     [2, 0, 0, 0, 6, 1, 0, 0, 6, 6, 3, 0, 6, 7, 7, 6, 6, 8, 8, 7];
 
 /// Codeword values for chroma DC coeff_token (4:2:0).
-const CHROMA_DC_COEFF_TOKEN_BITS: [u8; 4 * 5] =
+pub const CHROMA_DC_COEFF_TOKEN_BITS: [u8; 4 * 5] =
     [1, 0, 0, 0, 7, 1, 0, 0, 4, 6, 1, 0, 3, 3, 2, 5, 2, 3, 2, 0];
 
 // ---------------------------------------------------------------------------
@@ -106,7 +106,7 @@ const CHROMA_DC_COEFF_TOKEN_BITS: [u8; 4 * 5] =
 // ---------------------------------------------------------------------------
 
 /// Codeword lengths for total_zeros (4x4 blocks), indexed by [total_coeff - 1][total_zeros].
-const TOTAL_ZEROS_LEN: [[u8; 16]; 15] = [
+pub const TOTAL_ZEROS_LEN: [[u8; 16]; 15] = [
     [1, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 9],
     [3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 6, 6, 0],
     [4, 3, 3, 3, 4, 4, 3, 3, 4, 5, 5, 6, 5, 6, 0, 0],
@@ -125,7 +125,7 @@ const TOTAL_ZEROS_LEN: [[u8; 16]; 15] = [
 ];
 
 /// Codeword values for total_zeros (4x4 blocks).
-const TOTAL_ZEROS_BITS: [[u8; 16]; 15] = [
+pub const TOTAL_ZEROS_BITS: [[u8; 16]; 15] = [
     [1, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 1],
     [7, 6, 5, 4, 3, 5, 4, 3, 2, 3, 2, 3, 2, 1, 0, 0],
     [5, 7, 6, 5, 4, 3, 4, 3, 2, 3, 2, 1, 1, 0, 0, 0],
@@ -186,10 +186,10 @@ const CHROMA422_DC_COEFF_TOKEN_BITS: [u8; 4 * 9] = [
     5, 4, 7, 5, 4, 4,
 ];
 
-const CHROMA_DC_TOTAL_ZEROS_LEN: [[u8; 4]; 3] = [[1, 2, 3, 3], [1, 2, 2, 0], [1, 1, 0, 0]];
+pub const CHROMA_DC_TOTAL_ZEROS_LEN: [[u8; 4]; 3] = [[1, 2, 3, 3], [1, 2, 2, 0], [1, 1, 0, 0]];
 
 /// Codeword values for chroma DC total_zeros (4:2:0).
-const CHROMA_DC_TOTAL_ZEROS_BITS: [[u8; 4]; 3] = [[1, 1, 1, 0], [1, 1, 0, 0], [1, 0, 0, 0]];
+pub const CHROMA_DC_TOTAL_ZEROS_BITS: [[u8; 4]; 3] = [[1, 1, 1, 0], [1, 1, 0, 0], [1, 0, 0, 0]];
 
 const CHROMA_DC_TOTAL_ZEROS_COUNT: [u8; 3] = [4, 3, 2];
 
@@ -198,7 +198,7 @@ const CHROMA_DC_TOTAL_ZEROS_COUNT: [u8; 3] = [4, 3, 2];
 // ---------------------------------------------------------------------------
 
 /// Codeword lengths for run_before, indexed by [min(zeros_left, 7) - 1][run_before].
-const RUN_BEFORE_LEN: [[u8; 16]; 7] = [
+pub const RUN_BEFORE_LEN: [[u8; 16]; 7] = [
     [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     [1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     [2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -209,7 +209,7 @@ const RUN_BEFORE_LEN: [[u8; 16]; 7] = [
 ];
 
 /// Codeword values for run_before.
-const RUN_BEFORE_BITS: [[u8; 16]; 7] = [
+pub const RUN_BEFORE_BITS: [[u8; 16]; 7] = [
     [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     [3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],

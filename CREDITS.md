@@ -28,6 +28,22 @@ contributors; see the `FFmpeg/` source tree for the full list. Each ported
 Rust module names the C file it follows. Oxmpeg is distributed under the same
 `LGPL-2.1-or-later` license (`LICENSE`, `COPYING.LGPLv2.1`).
 
+## H.264 intra encoder
+
+`codecs/oxmpeg-encoder-h264/` implements the encoding side of H.264
+(LGPL-2.1-or-later): intra prediction mode decision, the 4x4 integer transform
+and quantization, the luma/chroma DC Hadamard transforms and CAVLC residual
+coding. Its closed-loop reconstruction calls the reconstruction kernels of
+`codecs/oxmpeg-codec-h264` directly, so encoder and decoder share one
+implementation of the normative inverse transform.
+
+- The CAVLC residual writer follows ITU-T H.264 9.2 and was cross-checked
+  against the CAVLC encoder of [rusty_h264](https://www.mata.network/)
+  (`rusty_h264-common/src/cavlc.rs`, BSD-2-Clause, Copyright (c) 2026 Mata
+  Network) for level/suffix-length adaptation and escape codes. No code was
+  copied verbatim; the VLC tables are the H.264 specification tables already
+  transcribed in `codecs/oxmpeg-codec-h264`.
+
 ## Third-party crates used by Oxmpeg
 
 No third-party Rust source is copied into this repository: Oxmpeg depends on
