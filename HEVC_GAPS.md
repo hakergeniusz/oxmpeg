@@ -785,3 +785,38 @@ first picture whose output differs:
 
 The reference's trace cap is compiled in at 4000 bins, so comparisons beyond
 the first window need a rebuilt reference.
+
+## Correction: CABAC init branch parity is decode-equivalent (2026-12-07)
+
+A dedicated harness built from the reference's own cabac.c/cabac_functions.h
+(ARCH_X86=0, same code as the reference binary) placed identical bitstream
+data at even and odd addresses, forced ff_init_cabac_decoder through both
+branches and decoded 1,000,000 bins from the same context state, comparing
+bin values, context state and range:
+
+    WPP_A_MAIN10 offset 200/len 4000    -> mismatches=0
+    WPP_A_MAIN10 offset 50000/len 30000 -> mismatches=0
+    WPP_B_MAIN10 offset 300/len 6000    -> mismatches=0
+    WPP_A_MAIN   offset 1000/len 20000  -> mismatches=0
+
+(The first harness version lacked zero padding and produced 11 false
+mismatches; with AV_INPUT_BUFFER_PADDING_SIZE-style padding all runs are 0.)
+
+So the odd/even branch is only FFmpeg's 2-byte-alignment representation: the
+decoded bin sequence is identical, and the internal low/pos differ but
+skip_bytes() recovers the true pointer from low. The earlier entry
+"Slice-start CABAC parity, bin-level" compared full tuples including low, so
+its "first divergent bin" was a low difference with identical bin values.
+Conclusion: do NOT pursue EBSP-parity-aware init; the 90 -> 87 regression from
+that patch must have come from the row-continuation/base_offset changes
+bundled with it.
+
+Related WPP structure measurements (gdb on the reference): WPP slices in
+WPP_A are mostly single-CTB independent segments with
+num_entry_point_offsets=0, and at a CTB-row boundary FFmpeg reads the
+terminate bin twice (end_of_slice_segment_flag returns 0, then
+end_of_subset_one_bit in ff_hevc_cabac_init). A concrete next lead:
+FFmpeg's slice_substreams_init() converts entry_point_offset to RBSP
+coordinates using skipped_bytes_pos, while Oxmpeg's wpp_offsets() indexes the
+already de-escaped RBSP with the raw offsets - every entry point shifts by the
+number of removed emulation-prevention bytes in 10-bit/4:4:4 streams.
