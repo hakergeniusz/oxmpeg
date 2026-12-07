@@ -866,3 +866,13 @@ causes, in order of impact:
 Full sweep on main with this patch: 152/227 bit-exact (67.0%), no vector of
 the 90/227 baseline lost. fmt, clippy (-D warnings) and the HEVC crate tests
 pass.
+
+## 2026-12-07: weighted prediction for chroma, L1 and bi (156/227)
+
+Patch 44c0a8a: mc_block() only weighted L0 luma. FFmpeg weights every PU of a
+weighted slice: chroma uni in both lists, L1 luma, and the bi-predicted second
+MC with combined offsets. The existing dsp uni_w/bi_w helpers are now wired
+in using pred_weight_table entries by ref_idx.
+
+Full sweep on main: 152/227 -> 156/227 (all four WP_* vectors exact), no
+regressions. fmt and clippy (-D warnings) clean.
