@@ -54,7 +54,7 @@ algorithms and implementations are essential to the rewrite.
 | [aligned-vec](https://github.com/sarah-ek/aligned-vec/) 0.6.4 | Aligned picture/sample buffers (`AVec`) | MIT | `crates/oxmpeg-core` |
 | [bytemuck](https://github.com/Lokathor/bytemuck) 1.25.0 | `Pod` casts for VP9 reconstruction buffers (`cast_slice`, `cast_slice_mut`) | Zlib OR Apache-2.0 OR MIT | `codecs/oxmpeg-codec-vp9` (dependency only) |
 | [rav1e](https://github.com/xiph/rav1e/) 0.8 | AV1 encoding | BSD-2-Clause | `adapters/oxmpeg-rav1e` |
-| [Rusopus / opus-decoder](https://github.com/TadeuszWolfGang/Rusopus) 0.1.1 | Opus decoding | MIT OR Apache-2.0 | `adapters/oxmpeg-symphonia/src/opus.rs` |
+| [rusty-opus](https://github.com/Remade-With-Rust/rusty-opus) 1.0.2 | Opus decoding (SILK, CELT and hybrid) | BSD-3-Clause | `adapters/oxmpeg-symphonia/src/opus.rs` |
 | [rubato](https://github.com/HEnquist/rubato) 1.0.1 | Audio resampling | MIT | `crates/oxmpeg-resample` |
 | [audioadapter-buffers](https://crates.io/crates/audioadapter-buffers) 2.0.0 | `InterleavedSlice` sample-buffer abstraction used by the resampler | MIT | `crates/oxmpeg-resample` (dependency only) |
 | [dcv-color-primitives](https://github.com/aws/dcv-color-primitives) 1.0.0 | I420/NV12 to RGB pixel conversion | MIT-0 | `crates/oxmpeg-scale` |

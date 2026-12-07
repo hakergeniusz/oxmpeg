@@ -33,7 +33,7 @@ symphonia = { version = "0.5.5", default-features = false, features = [
     "adpcm",
     "opt-simd",
 ] }
-opus-decoder = "0.1.1"
+rusty-opus = "1.2.1"
 
 [lints]
 workspace = true

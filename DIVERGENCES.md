@@ -83,13 +83,20 @@ internal decoder. The two do not produce identical output: the native
 decoder upsamples SILK with libswresample, whose low-pass response and
 delay differ from libopus's resampler.
 
-**Oxmpeg**: Uses the `opus-decoder` crate (0.1.1), a pure-Rust
-reimplementation. Quality varies by mode (measured 2026-12-07 against
-`ffmpeg -c:a libopus` on the RFC vectors, 16-bit PCM SNR):
-- SILK mode: bit-exact (infinite SNR) on `silk-lbrr-mono.mka`,
-  `testvector02.mka`, `testvector03.mka` and `testvector04.mka`
-- CELT mode: 78-87 dB (float precision differences)
-- Hybrid mode: 43-58 dB
+**Oxmpeg**: Uses the `rusty-opus` crate (1.2.1), a pure-Rust
+implementation of RFC 6716. Measured 2026-12-07 against libopus
+(`libopus.so`, float decoder, packet-by-packet) on the RFC vectors,
+16-bit PCM SNR:
+- SILK mode: bit-exact on `silk-lbrr-mono.mka`, `testvector02.mka`,
+  `testvector03.mka` and `testvector04.mka`
+- CELT mode: 99-106 dB
+- Hybrid mode: 101-108 dB
+- All 12 vectors: at least 98 dB
+
+The previous `opus-decoder` 0.1.1 crate measured 78-87 dB on CELT and
+43-58 dB on hybrid. Its hybrid CELT synthesis diverged in the high band
+even though the range decoder consumed exactly the same bits as libopus
+(verified by comparing `ec_tell` and the final range per packet).
 
 Measured on `fate-suite/opus/silk-lbrr-mono.mka`: against FFmpeg's native
 decoder the file still measures 9.80 dB PCM SNR, but against libopus it is
@@ -104,8 +111,7 @@ Symphonia ignores Matroska CodecDelay) took the file from -4.05 dB to
 The WebM demuxer now reads BlockGroup blocks and their DiscardPadding, so
 the final packet is no longer dropped: `silk-lbrr-mono.mka` decodes to
 43278 samples (was 42888), matching FFmpeg's count, with the 570-sample
-tail trimmed. CELT control `testvector01.mka` is unchanged at 87.29 dB
-against libopus.
+tail trimmed.
 
 ### Vorbis floating-point precision
 
