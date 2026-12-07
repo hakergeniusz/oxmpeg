@@ -876,3 +876,18 @@ in using pred_weight_table entries by ref_idx.
 
 Full sweep on main: 152/227 -> 156/227 (all four WP_* vectors exact), no
 regressions. fmt and clippy (-D warnings) clean.
+
+## 2026-12-07: tile-boundary CABAC reinit (176/227, 75% milestone)
+
+Patch e11c6ea: within a slice, the first CTB of a new tile must re-open the
+arithmetic decoder (substream_continue) and re-initialise the context models
+(cabac_init_state), and hls_decode_neighbour must clear ctb_left/up flags at
+tile boundaries, fix up-right/up-left by tile id and latch end_of_tiles_x to
+the tile's right edge. CTB traces (rs + range) now match the reference for
+all 12240 CTBs of ENTP_A_Qualcomm_1 and all 25500 of DSLICE_C_HHI_5 (which
+previously errored with zero frames).
+
+Full sweep on main: 162/227 -> 176/227 (77.5%), 14 new vectors, no regressions:
+ENTP_A/B/C, DSLICE_C_HHI_5, PICSIZE_A/C, CAINIT_E/F, SAO_B_MediaTek_5,
+hdr10_plus_h265_sample, pico-mv-hevc, tile_row_order_multislice,
+tiles_nodeblock.
