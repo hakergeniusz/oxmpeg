@@ -175,8 +175,8 @@ pub fn put_luma(
     src_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
 ) -> Result<()> {
     check_geometry(width, height, dst_stride)?;
@@ -197,7 +197,7 @@ pub fn put_luma(
     if !half && !vertical {
         for row in 0..height {
             for col in 0..width {
-                let v = i32::from(sample(src, src_stride, (x + col) as i64, (y + row) as i64)?)
+                let v = i32::from(sample(src, src_stride, x + col as i64, y + row as i64)?)
                     << scale_shift;
                 dst[col + row * dst_stride] = v as i16;
             }
@@ -217,8 +217,8 @@ pub fn put_luma(
                     line[k + 4] = i32::from(sample(
                         src,
                         src_stride,
-                        x as i64 + col as i64 + k as i64 - 3,
-                        y as i64 + row as i64,
+                        x + col as i64 + k as i64 - 3,
+                        y + row as i64,
                     )?);
                 }
                 let v = luma_filter(&line, 7, 1, hf) >> pixel_shift;
@@ -236,8 +236,8 @@ pub fn put_luma(
                     line[k] = i32::from(sample(
                         src,
                         src_stride,
-                        x as i64 + col as i64,
-                        y as i64 + row as i64 + k as i64 - 3,
+                        x + col as i64,
+                        y + row as i64 + k as i64 - 3,
                     )?);
                 }
                 let v = luma_filter(&line, 3, 1, vf) >> pixel_shift;
@@ -257,8 +257,8 @@ pub fn put_luma(
                 line[k + 4] = i32::from(sample(
                     src,
                     src_stride,
-                    x as i64 + col as i64 + k as i64 - 3,
-                    y as i64 + row as i64 - EXTRA as i64,
+                    x + col as i64 + k as i64 - 3,
+                    y + row as i64 - EXTRA as i64,
                 )?);
             }
             tmp[col + row * MAX_PB_SIZE] = luma_filter(&line, 7, 1, hf) >> pixel_shift;
@@ -284,8 +284,8 @@ pub fn put_chroma(
     src_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
 ) -> Result<()> {
     check_geometry(width, height, dst_stride)?;
@@ -303,7 +303,7 @@ pub fn put_chroma(
     if !half && !vertical {
         for row in 0..height {
             for col in 0..width {
-                let v = i32::from(sample(src, src_stride, (x + col) as i64, (y + row) as i64)?)
+                let v = i32::from(sample(src, src_stride, x + col as i64, y + row as i64)?)
                     << scale_shift;
                 dst[col + row * dst_stride] = v as i16;
             }
@@ -323,8 +323,8 @@ pub fn put_chroma(
                     line[k + 1] = i32::from(sample(
                         src,
                         src_stride,
-                        x as i64 + col as i64 + k as i64 - 1,
-                        y as i64 + row as i64,
+                        x + col as i64 + k as i64 - 1,
+                        y + row as i64,
                     )?);
                 }
                 let v = chroma_filter(&line, 2, 1, hf) >> pixel_shift;
@@ -342,8 +342,8 @@ pub fn put_chroma(
                     line[k] = i32::from(sample(
                         src,
                         src_stride,
-                        x as i64 + col as i64,
-                        y as i64 + row as i64 + k as i64 - 1,
+                        x + col as i64,
+                        y + row as i64 + k as i64 - 1,
                     )?);
                 }
                 let v = chroma_filter(&line, 1, 1, vf) >> pixel_shift;
@@ -362,8 +362,8 @@ pub fn put_chroma(
                 line[k + 1] = i32::from(sample(
                     src,
                     src_stride,
-                    x as i64 + col as i64 + k as i64 - 1,
-                    y as i64 + row as i64 - EXTRA as i64,
+                    x + col as i64 + k as i64 - 1,
+                    y + row as i64 - EXTRA as i64,
                 )?);
             }
             tmp[col + row * MAX_PB_SIZE] = chroma_filter(&line, 2, 1, hf) >> pixel_shift;
@@ -410,8 +410,8 @@ pub fn uni_luma(
     src_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
 ) -> Result<()> {
     check_geometry(width, height, dst_stride)?;
@@ -439,8 +439,8 @@ pub fn uni_chroma(
     src_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
 ) -> Result<()> {
     check_geometry(width, height, dst_stride)?;
@@ -489,8 +489,8 @@ pub fn uni_w_luma(
     src_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
     weight: UniWeight,
 ) -> Result<()> {
@@ -527,8 +527,8 @@ pub fn uni_w_chroma(
     src_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
     weight: UniWeight,
 ) -> Result<()> {
@@ -592,8 +592,8 @@ pub fn bi_luma(
     src2_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
 ) -> Result<()> {
     check_geometry(width, height, dst_stride)?;
@@ -639,8 +639,8 @@ pub fn bi_chroma(
     src2_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
 ) -> Result<()> {
     check_geometry(width, height, dst_stride)?;
@@ -714,8 +714,8 @@ pub fn bi_w_luma(
     src2_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
     weight: BiWeight,
 ) -> Result<()> {
@@ -763,8 +763,8 @@ pub fn bi_w_chroma(
     src2_stride: usize,
     width: usize,
     height: usize,
-    x: usize,
-    y: usize,
+    x: i64,
+    y: i64,
     params: McParams,
     weight: BiWeight,
 ) -> Result<()> {

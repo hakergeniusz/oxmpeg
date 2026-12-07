@@ -211,7 +211,7 @@ fn inter_luma_and_chroma_interpolation_match_ffmpeg() {
 fn inter_weighted_prediction_matches_ffmpeg() {
     let src = pixels("INTER_SRC");
     let src_stride = 16;
-    let (x, y, w, h) = (4usize, 4usize, 8usize, 8usize);
+    let (x, y, w, h) = (4i64, 4i64, 8usize, 8usize);
     let src2 = i16s("INTER_SRC2");
 
     let mut dst = vec![0u16; h * w];

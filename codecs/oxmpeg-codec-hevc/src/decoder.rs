@@ -2151,22 +2151,28 @@ fn mc_block(
         )
     };
 
-    let luma_origin = |mv: Mv| -> (usize, usize) {
+    // Signed origins: FFmpeg's emulated_edge_mc() clamps every filter tap to
+    // the picture, so a block origin above/left of the picture must keep its
+    // true (negative) position. Clamping the origin itself would shift the
+    // interpolation phase and read wrong rows near the top/left edge.
+    let luma_origin = |mv: Mv| -> (i64, i64) {
         (
-            (crate::picture::PAD as i32 + x0 + (i32::from(mv.x) >> 2)).max(0) as usize,
-            (crate::picture::PAD as i32 + y0 + (i32::from(mv.y) >> 2)).max(0) as usize,
+            i64::from(crate::picture::PAD as i32 + x0 + (i32::from(mv.x) >> 2)),
+            i64::from(crate::picture::PAD as i32 + y0 + (i32::from(mv.y) >> 2)),
         )
     };
-    let chroma_origin = |mv: Mv| -> (usize, usize) {
+    let chroma_origin = |mv: Mv| -> (i64, i64) {
         (
-            (crate::picture::PAD as i32
-                + (x0 >> sps.hshift[1])
-                + (i32::from(mv.x) >> (2 + sps.hshift[1])))
-                .max(0) as usize,
-            (crate::picture::PAD as i32
-                + (y0 >> sps.vshift[1])
-                + (i32::from(mv.y) >> (2 + sps.vshift[1])))
-                .max(0) as usize,
+            i64::from(
+                crate::picture::PAD as i32
+                    + (x0 >> sps.hshift[1])
+                    + (i32::from(mv.x) >> (2 + sps.hshift[1])),
+            ),
+            i64::from(
+                crate::picture::PAD as i32
+                    + (y0 >> sps.vshift[1])
+                    + (i32::from(mv.y) >> (2 + sps.vshift[1])),
+            ),
         )
     };
 
