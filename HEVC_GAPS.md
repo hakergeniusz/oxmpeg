@@ -911,3 +911,13 @@ format taken from the picture itself with a lazy fallback, and flushing
 pending output before set_new_ref on IDR.
 
 Full sweep on main: 179/227 -> 188/227 (82.8%), no vector lost.
+
+## 2026-12-07: CU origin for 8x8 merge blocks (192/227)
+
+Patch fda94c8: with log2_parallel_merge_level > 2 an 8x8 CU is one merge block
+anchored at the CU origin with part_idx forced to 0, and neighbour
+availability is computed from the overridden geometry. Oxmpeg passed the PU
+origin and pre-computed na from the 4x8 PU, so the second PU of an 8x8 CU got
+a wrong candidate list.
+
+Full sweep on main: 188/227 -> 192/227 (84.6%), no vector lost.
