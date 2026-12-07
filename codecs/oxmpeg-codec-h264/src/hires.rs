@@ -123,7 +123,7 @@ fn block_neighbors(
         if blk_x < 3 {
             true
         } else {
-            let tr_y_opt = if ctx.is_mbaff && ctx.mb_field {
+            let tr_y_opt = if ctx.mb_field {
                 if mb_y >= 2 { Some(mb_y - 2) } else { None }
             } else if mb_y > 0 {
                 Some(mb_y - 1)
@@ -673,7 +673,7 @@ pub fn reconstruct_inter_mb_hires(
             // h264_mb.c:60-70 skips the same check).
             let self_field_ref = Arc::ptr_eq(&ref_pic.pic, &self_pic) && ref_pic.is_field();
             if !self_field_ref {
-                ref_pic.wait_for_row(needed_row as i32);
+                ref_pic.wait_for_mb_row(needed_row as i32);
             }
             // SAFETY: self-field rows are complete before the bottom field
             // starts; all other rows are guaranteed by wait_for_row.

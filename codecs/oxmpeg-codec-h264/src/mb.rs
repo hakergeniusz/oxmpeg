@@ -150,8 +150,11 @@ pub fn compute_mbaff_neighbors(
         } else {
             None
         };
-        let top = if mb_y > 0 {
-            let ti = mb_idx - mb_stride;
+        // Field pictures address the MB row above in the same field, which is
+        // two frame MB rows up (FFmpeg h264_mvpred.h top_xy = mb_xy - (mb_stride << MB_FIELD)).
+        let top_stride = if curr_field { 2 * mb_stride } else { mb_stride };
+        let top = if mb_idx >= top_stride {
+            let ti = mb_idx - top_stride;
             if slice_table[ti] == current_slice {
                 Some(ti)
             } else {
@@ -292,8 +295,10 @@ pub fn mbaff_skip_neighbors(
         } else {
             None
         };
-        let top = if mb_y > 0 {
-            let ti = mb_idx - mb_stride;
+        // Same field-aware top as compute_mbaff_neighbors.
+        let top_stride = if curr_field { 2 * mb_stride } else { mb_stride };
+        let top = if mb_idx >= top_stride {
+            let ti = mb_idx - top_stride;
             if slice_table[ti] == current_slice {
                 Some(ti)
             } else {
@@ -2160,7 +2165,7 @@ fn apply_mc_partition(
     // here would deadlock (FFmpeg h264_mb.c:60-70 skips the same check).
     let self_field_ref = Arc::ptr_eq(&ref_pic.pic, ctx.pic.shared()) && ref_pic.is_field();
     if !self_field_ref {
-        ref_pic.wait_for_row(needed_mb_row as i32);
+        ref_pic.wait_for_mb_row(needed_mb_row as i32);
     }
 
     // SAFETY: the top field of a self-reference is complete before the bottom
@@ -3804,7 +3809,7 @@ fn apply_mc_bi_partition(
     let mvy_l1 = mv_l1[1] as i32;
     let ref_y_bottom_l1 = dst_y_await + (mvy_l1 >> 2) + block_h as i32 + 3;
     let needed_row_l1 = (ref_y_bottom_l1.max(0) as u32 / 16).min(ref_l1.mb_height() - 1);
-    ref_l1.wait_for_row(needed_row_l1 as i32);
+    ref_l1.wait_for_mb_row(needed_row_l1 as i32);
 
     // SAFETY: wait_for_row guarantees the needed rows are published.
     let rp_l1 = unsafe { ref_l1.data() };
@@ -4529,7 +4534,7 @@ fn decode_intra4x4(
                 // pair row (2 MB-rows above), not the immediately adjacent
                 // MB row. The previous pair row is always fully decoded,
                 // so the check should use mb_y-2 instead of mb_y-1.
-                let tr_y_opt = if ctx.is_mbaff && ctx.mb_field {
+                let tr_y_opt = if ctx.mb_field {
                     // Field mode: above row is from previous pair row
                     if mb_y >= 2 { Some(mb_y - 2) } else { None }
                 } else if mb_y > 0 {

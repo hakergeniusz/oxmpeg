@@ -257,6 +257,10 @@ pub struct MvContext {
     pub mb_width: u32,
     /// MB height in the current frame.
     pub mb_height: u32,
+    /// Current MB is field-coded (PAFF field picture or MBAFF field MB): the
+    /// MB row above in the same field is two frame MB rows up, matching
+    /// FFmpeg's `top_xy = mb_xy - (mb_stride << MB_FIELD(sl))`.
+    pub field_top: bool,
 }
 
 /// Map a 4x4 block index (0..16, raster scan of 4x4 sub-blocks within MB)
@@ -289,6 +293,7 @@ impl MvContext {
             ref_idx_l1: vec![Self::PART_NOT_AVAILABLE; total_blocks],
             mb_width,
             mb_height,
+            field_top: false,
         }
     }
 
@@ -614,14 +619,18 @@ impl MvContext {
             }
         };
 
+        // MB row above in the same field: two rows up for field MBs.
+        let top_mb_y =
+            |y: u32| -> Option<u32> { y.checked_sub(if self.field_top { 2 } else { 1 }) };
+
         // Neighbor B (top)
         let (mv_b, ref_b, b_avail) = {
-            let b_ok = blk_y > 0 || (mb_y > 0 && same_slice(mb_x, mb_y - 1));
+            let b_ok = blk_y > 0 || top_mb_y(mb_y).is_some_and(|y| same_slice(mb_x, y));
             if b_ok {
                 let (nb_mb_y, b_blk_y) = if blk_y > 0 {
                     (mb_y, blk_y - 1)
                 } else {
-                    (mb_y - 1, 3)
+                    (top_mb_y(mb_y).unwrap(), 3)
                 };
                 let blk_idx = (blk_x + b_blk_y * 4) as usize;
                 let (mv, r) = self.get_for_list(mb_x, nb_mb_y, blk_idx, list);
@@ -634,9 +643,13 @@ impl MvContext {
         // Neighbor C (top-right, falling back to D=top-left)
         let (mv_c, ref_c, c_avail) = {
             let cr_x = blk_x + part_width;
-            let cr_y = blk_y.wrapping_sub(1);
             let abs_cr_x = mb_x as i32 * 4 + cr_x as i32;
-            let abs_cr_y = mb_y as i32 * 4 + cr_y as i32;
+            // Field MBs: the block above is in the same field two MB rows up.
+            let abs_cr_y = if blk_y == 0 {
+                top_mb_y(mb_y).map_or(-1, |y| y as i32 * 4 + 3)
+            } else {
+                mb_y as i32 * 4 + (blk_y - 1) as i32
+            };
 
             let c_mb_ok = if abs_cr_x >= 0
                 && abs_cr_y >= 0
@@ -669,7 +682,11 @@ impl MvContext {
                     let dl_x = blk_x.wrapping_sub(1);
                     let dl_y = blk_y.wrapping_sub(1);
                     let abs_dl_x = mb_x as i32 * 4 + dl_x as i32;
-                    let abs_dl_y = mb_y as i32 * 4 + dl_y as i32;
+                    let abs_dl_y = if blk_y == 0 {
+                        top_mb_y(mb_y).map_or(-1, |y| y as i32 * 4 + 3)
+                    } else {
+                        mb_y as i32 * 4 + dl_y as i32
+                    };
                     let d_ok = abs_dl_x >= 0
                         && abs_dl_y >= 0
                         && abs_dl_x < self.mb_width as i32 * 4
@@ -698,7 +715,11 @@ impl MvContext {
                 let dl_x = blk_x.wrapping_sub(1);
                 let dl_y = blk_y.wrapping_sub(1);
                 let abs_dl_x = mb_x as i32 * 4 + dl_x as i32;
-                let abs_dl_y = mb_y as i32 * 4 + dl_y as i32;
+                let abs_dl_y = if blk_y == 0 {
+                    top_mb_y(mb_y).map_or(-1, |y| y as i32 * 4 + 3)
+                } else {
+                    mb_y as i32 * 4 + dl_y as i32
+                };
 
                 let d_mb_ok = if abs_dl_x >= 0
                     && abs_dl_y >= 0

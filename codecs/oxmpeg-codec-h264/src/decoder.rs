@@ -331,46 +331,70 @@ fn inline_deblock_row(
     }
 }
 
-/// Inline deblock for a PAFF bottom field row.
+/// Inline deblock + progress publish for a PAFF field row.
 ///
-/// A bottom field row's same-field predecessor is two frame rows above, and
-/// row progress must not regress below the already-complete top field.
+/// `decoded_row` is the frame MB row just decoded: even for the top field,
+/// odd for the bottom field. A field MB's vertical edges only involve its own
+/// field two frame rows away (`above_stride = 2 * mb_width` in deblock), so
+/// the decoded row can be filtered immediately and never touches the other
+/// field's lines. After filtering, row `decoded_row - 2` of this field is
+/// final and is published on this field's parity counter.
 ///
-/// The bottom slice starts at frame row `first_row`; rows above it belong to
-/// the top field only and were already filtered by the top slice's deferred
-/// inline pass. Filtering them here a second time changes the top field's
-/// first row by a few units (measured on Freh7_B.264), because FFmpeg filters
-/// each field row exactly once.
-fn inline_deblock_paff_bottom_row(
+/// The last row of each field is filtered at the field end instead: the top
+/// field's last row when the bottom field starts, the bottom field's last row
+/// by `deblock_last_row`. Keeping that split means every field row is
+/// filtered exactly once.
+fn inline_deblock_paff_row(
     fdc: &mut FrameDecodeContext,
-    completed_row: u32,
+    decoded_row: u32,
     mb_width: u32,
     deblock_enabled: bool,
-    is_paff_bottom: bool,
-    first_row: u32,
+    bottom: bool,
 ) {
-    if !is_paff_bottom {
-        inline_deblock_row(
-            fdc,
-            completed_row.saturating_sub(1),
-            mb_width,
-            deblock_enabled,
-        );
+    if fdc.postpone_deblock {
         return;
     }
-    if !fdc.postpone_deblock && deblock_enabled && completed_row >= 2 {
-        let target = completed_row - 2;
-        if target < first_row {
-            return;
-        }
+    let last_row = if bottom {
+        fdc.mb_height - 1
+    } else {
+        fdc.mb_height - 2
+    };
+    if deblock_enabled && decoded_row != last_row {
         deblock::deblock_row(
             &mut fdc.pic,
             &fdc.mb_info,
             &fdc.slice_table,
             &fdc.slice_deblock_params,
-            target,
+            decoded_row,
             mb_width,
         );
+    }
+    if decoded_row >= 2 {
+        fdc.pic.publish_field_row((decoded_row - 2) as i32, bottom);
+    }
+}
+
+/// Row-end deblock + publish for one decoded MB row, field aware.
+///
+/// `mb_addr` is the address just past the completed row. Returns the address
+/// where the next MB is decoded: PAFF field slices advance two frame rows per
+/// decoded field row (FFmpeg h264_slice.c `++mb_y; if (FIELD_OR_MBAFF_PICTURE)
+/// ++mb_y`), frame pictures advance one.
+fn finish_row(
+    fdc: &mut FrameDecodeContext,
+    mb_addr: u32,
+    mb_width: u32,
+    deblock_enabled: bool,
+    is_paff: bool,
+    bottom: bool,
+) -> u32 {
+    let decoded_row = mb_addr / mb_width - 1;
+    if is_paff {
+        inline_deblock_paff_row(fdc, decoded_row, mb_width, deblock_enabled, bottom);
+        mb_addr + mb_width
+    } else {
+        inline_deblock_row(fdc, decoded_row, mb_width, deblock_enabled);
+        mb_addr
     }
 }
 
@@ -1088,13 +1112,11 @@ impl H264Decoder {
                         entry.status = RefStatus::ShortTerm;
                         entry.ref_mask = 1;
                     }
-                    // All top-field rows are complete. Mark the shared
-                    // picture complete so bottom-field self-references never
-                    // wait on rows belonging to the bottom field itself.
                     if let Some(fdc) = self.current_fdc.as_mut() {
-                        // No later publish from this frame lowers the value:
-                        // PAFF bottom rows use a non-publishing deblock path.
-                        fdc.pic.mark_complete();
+                        // The top field is not decoded yet at parse time (the
+                        // frame is dispatched later), so progress is published
+                        // by the decode thread when it reaches the first
+                        // bottom slice (inline_deblock_paff_row callers).
                         fdc.is_mbaff = false; // pure PAFF never uses MBAFF pair deblock
                     }
                     self.current_paff_top = false;
@@ -1341,10 +1363,17 @@ impl H264Decoder {
             }
 
             // Compute slice boundaries for parallel decode.
-            // Sort by frame MB address: a bottom field slice at field row 0
-            // maps to frame row 1, so it follows the top field slice.
-            slices
-                .sort_by_key(|s| paff_frame_mb_addr(&s.hdr, s.hdr.first_mb_in_slice, fdc.mb_width));
+            // Sort by field then frame MB address: a bottom field slice at
+            // field row 0 maps to frame row 1, and the whole top field must be
+            // decoded before the bottom field starts (FFmpeg decodes PAFF
+            // fields in bitstream order; the bottom field's self-references
+            // and the top-field completion publish rely on that order).
+            slices.sort_by_key(|s| {
+                (
+                    u8::from(s.hdr.field_pic_flag && s.hdr.bottom_field_flag),
+                    paff_frame_mb_addr(&s.hdr, s.hdr.first_mb_in_slice, fdc.mb_width),
+                )
+            });
             let total_mbs = fdc.mb_width * fdc.mb_height;
             for i in 0..slices.len() {
                 slices[i].next_slice_first_mb = if i + 1 < slices.len() {
@@ -1735,6 +1764,19 @@ impl H264Decoder {
                 sps_max_refs,
                 Some(dpb_idx),
             );
+            // FFmpeg h264_refs.c: `cur_pic_ptr->reference |= picture_structure`
+            // at each field's field end. A PAFF picture that completes with its
+            // bottom field becomes a full frame reference; the top-field mask
+            // was set to 1 when the pair was detected.
+            if in_flight.last_hdr.field_pic_flag
+                && let Some(entry) = self.dpb.get_mut(dpb_idx)
+            {
+                entry.ref_mask |= if in_flight.last_hdr.bottom_field_flag {
+                    2
+                } else {
+                    1
+                };
+            }
         }
 
         // DPB summary log
@@ -1842,11 +1884,12 @@ impl H264Decoder {
         tracing::debug!(header_bits = hdr.header_bits, "slice header size");
         br.skip_bits(hdr.header_bits);
 
-        // Decode macroblocks for this slice
-        let first_mb = hdr.first_mb_in_slice;
+        // Decode macroblocks for this slice. PAFF field slices address MBs in
+        // field rows; the decode context stores pixels in frame rows.
+        let first_mb = paff_frame_mb_addr(hdr, hdr.first_mb_in_slice, mb_width);
         let mut mbs_decoded = 0u32;
         let is_inter_slice = hdr.slice_type.is_p() || hdr.slice_type.is_b();
-        let is_mbaff = !sps.frame_mbs_only_flag && sps.mb_aff;
+        let is_mbaff = !sps.frame_mbs_only_flag && sps.mb_aff && !hdr.field_pic_flag;
 
         if is_mbaff {
             return Self::decode_slice_cavlc_mbaff(
@@ -1863,6 +1906,33 @@ impl H264Decoder {
         }
 
         let deblock_enabled = std::env::var("OXMPEG_NO_DEBLOCK").is_err();
+        let is_paff = hdr.field_pic_flag;
+        let is_paff_bottom = is_paff && hdr.bottom_field_flag;
+        let top_stride = if is_paff { 2 * mb_width } else { mb_width };
+        if is_paff {
+            // FFmpeg h264_slice.c: every MB in a field picture is field-coded
+            // and the picture is never FRAME_MBAFF.
+            fdc.is_mbaff = false;
+            fdc.mb_field = true;
+            fdc.mv_ctx.field_top = true;
+            if hdr.bottom_field_flag && hdr.first_mb_in_slice == 0 {
+                // First bottom slice: the whole top field has been decoded.
+                // Filter its last row and mark the top parity complete.
+                if deblock_enabled && fdc.mb_height >= 2 {
+                    deblock::deblock_row(
+                        &mut fdc.pic,
+                        &fdc.mb_info,
+                        &fdc.slice_table,
+                        &fdc.slice_deblock_params,
+                        fdc.mb_height - 2,
+                        mb_width,
+                    );
+                }
+                fdc.pic.mark_field_complete(false);
+            }
+        } else {
+            fdc.mv_ctx.field_top = false;
+        }
         // FMO: per-picture macroblock-to-slice-group map. MBs are visited in
         // raster order within their slice group (H.264 8.2.2 NextMbAddress).
         let fmo_map = if pps.num_slice_groups > 1 {
@@ -1887,20 +1957,21 @@ impl H264Decoder {
 
         while mb_addr < total_mbs {
             let mb_x = mb_addr % mb_width;
-            let mb_y = mb_addr / mb_width;
 
             // Update neighbor context at the start of each row
             if mb_x == 0 {
                 fdc.neighbor_ctx.new_row();
                 // Top is available only if it exists AND is in the same slice.
+                let top_mb = mb_addr.checked_sub(top_stride);
                 fdc.neighbor_ctx.top_available =
-                    mb_y > 0 && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+                    top_mb.is_some_and(|a| fdc.slice_table[a as usize] == fdc.current_slice);
             } else if mb_addr == first_mb {
                 // First MB of a continuation slice that doesn't start at
                 // column 0: the left neighbor is from the previous slice.
                 fdc.neighbor_ctx.left_available = false;
+                let top_mb = mb_addr.checked_sub(top_stride);
                 fdc.neighbor_ctx.top_available =
-                    mb_y > 0 && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+                    top_mb.is_some_and(|a| fdc.slice_table[a as usize] == fdc.current_slice);
             }
 
             if is_inter_slice {
@@ -1935,8 +2006,9 @@ impl H264Decoder {
                             && fdc.slice_table[(mb_addr - 1) as usize] == fdc.current_slice;
                     }
                     // Per-MB top availability (slice-boundary aware)
-                    fdc.neighbor_ctx.top_available = skip_y > 0
-                        && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+                    let skip_top_mb = mb_addr.checked_sub(top_stride);
+                    fdc.neighbor_ctx.top_available = skip_top_mb
+                        .is_some_and(|a| fdc.slice_table[a as usize] == fdc.current_slice);
                     if hdr.slice_type.is_b() {
                         mb::decode_b_skip_mb(fdc, hdr, skip_x, skip_y, ref_pics, ref_pics_l1);
                     } else {
@@ -1947,7 +2019,14 @@ impl H264Decoder {
                     mbs_decoded += 1;
                     // Inline deblock + publish with 1-row delay
                     if mb_addr.is_multiple_of(mb_width) {
-                        inline_deblock_row(fdc, mb_addr / mb_width - 1, mb_width, deblock_enabled);
+                        mb_addr = finish_row(
+                            fdc,
+                            mb_addr,
+                            mb_width,
+                            deblock_enabled,
+                            is_paff,
+                            is_paff_bottom,
+                        );
                     }
                 }
 
@@ -1965,11 +2044,11 @@ impl H264Decoder {
 
                 // Re-check row boundary after skips
                 let mb_x = mb_addr % mb_width;
-                let mb_y = mb_addr / mb_width;
                 if mb_x == 0 && mb_addr != first_mb {
                     fdc.neighbor_ctx.new_row();
-                    fdc.neighbor_ctx.top_available = mb_y > 0
-                        && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+                    let top_mb = mb_addr.checked_sub(top_stride);
+                    fdc.neighbor_ctx.top_available =
+                        top_mb.is_some_and(|a| fdc.slice_table[a as usize] == fdc.current_slice);
                 }
             } else {
                 // Intra slice: no skip run. A coded MB needs at least a 1-bit
@@ -1986,8 +2065,9 @@ impl H264Decoder {
             // multiple slices (when first_mb is mid-row).
             let mb_x = mb_addr % mb_width;
             let mb_y = mb_addr / mb_width;
+            let top_mb = mb_addr.checked_sub(top_stride);
             fdc.neighbor_ctx.top_available =
-                mb_y > 0 && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+                top_mb.is_some_and(|a| fdc.slice_table[a as usize] == fdc.current_slice);
             if fmo.is_some() {
                 fdc.neighbor_ctx.left_available =
                     mb_x > 0 && fdc.slice_table[(mb_addr - 1) as usize] == fdc.current_slice;
@@ -2010,7 +2090,14 @@ impl H264Decoder {
             mbs_decoded += 1;
             // Inline deblock + publish with 1-row delay
             if mb_addr.is_multiple_of(mb_width) {
-                inline_deblock_row(fdc, mb_addr / mb_width - 1, mb_width, deblock_enabled);
+                mb_addr = finish_row(
+                    fdc,
+                    mb_addr,
+                    mb_width,
+                    deblock_enabled,
+                    is_paff,
+                    is_paff_bottom,
+                );
             }
         }
 
@@ -2484,18 +2571,29 @@ impl H264Decoder {
         if is_paff {
             fdc.is_mbaff = false;
             fdc.mb_field = true;
-            if hdr.bottom_field_flag && deblock_enabled && fdc.mb_height >= 2 {
-                // The top field's last row was deferred by the 1-row inline
-                // deblock delay. Filter it before the bottom field writes rows.
-                deblock::deblock_row(
-                    &mut fdc.pic,
-                    &fdc.mb_info,
-                    &fdc.slice_table,
-                    &fdc.slice_deblock_params,
-                    fdc.mb_height - 2,
-                    mb_width,
-                );
+            // PAFF MV prediction addresses the top neighbour two frame MB rows
+            // up, in the same field (FFmpeg h264_mvpred.h top_xy =
+            // mb_xy - (mb_stride << MB_FIELD)).
+            fdc.mv_ctx.field_top = true;
+            if hdr.bottom_field_flag && hdr.first_mb_in_slice == 0 {
+                // First bottom slice: the whole top field has been decoded.
+                // Filter its last row (deferred because no same-field row
+                // follows it) and mark the top parity complete; the bottom
+                // field publishes its own rows from here on.
+                if deblock_enabled && fdc.mb_height >= 2 {
+                    deblock::deblock_row(
+                        &mut fdc.pic,
+                        &fdc.mb_info,
+                        &fdc.slice_table,
+                        &fdc.slice_deblock_params,
+                        fdc.mb_height - 2,
+                        mb_width,
+                    );
+                }
+                fdc.pic.mark_field_complete(false);
             }
+        } else {
+            fdc.mv_ctx.field_top = false;
         }
 
         if is_mbaff {
@@ -2542,11 +2640,13 @@ impl H264Decoder {
                         mb_y,
                         hdr.slice_type.is_b()
                     );
+                    // FRAME_MBAFF is 0 for pure PAFF: only the field top
+                    // stride applies, not the MBAFF pair logic.
                     let nb = crate::mb::compute_mbaff_neighbors(
                         mb_x,
                         mb_y,
                         mb_width,
-                        is_paff,
+                        false,
                         is_paff,
                         &fdc.mb_field_flag,
                         &fdc.slice_table,
@@ -2587,13 +2687,13 @@ impl H264Decoder {
                         mbs_decoded += 1;
                         // Inline deblock + publish with 1-row delay
                         if mb_addr.is_multiple_of(mb_width) {
-                            inline_deblock_paff_bottom_row(
+                            mb_addr = finish_row(
                                 fdc,
-                                mb_addr / mb_width,
+                                mb_addr,
                                 mb_width,
                                 deblock_enabled,
+                                is_paff,
                                 is_paff_bottom,
-                                first_mb / mb_width,
                             );
                         }
 
@@ -2614,7 +2714,7 @@ impl H264Decoder {
                     mb_x,
                     mb_y,
                     mb_width,
-                    is_paff,
+                    false,
                     is_paff,
                     &fdc.mb_field_flag,
                     &fdc.slice_table,
@@ -2671,13 +2771,13 @@ impl H264Decoder {
                 mbs_decoded += 1;
                 // Inline deblock + publish with 1-row delay
                 if mb_addr.is_multiple_of(mb_width) {
-                    inline_deblock_paff_bottom_row(
+                    mb_addr = finish_row(
                         fdc,
-                        mb_addr / mb_width,
+                        mb_addr,
                         mb_width,
                         deblock_enabled,
+                        is_paff,
                         is_paff_bottom,
-                        first_mb / mb_width,
                     );
                 }
 
