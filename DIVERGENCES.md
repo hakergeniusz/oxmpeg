@@ -79,29 +79,33 @@ no trimming is applied (same as before).
 ### Opus decoder quality
 
 **FFmpeg**: Uses libopus (C reference implementation) via FFI, or its own
-internal decoder. Both produce identical output.
+internal decoder. The two do not produce identical output: the native
+decoder upsamples SILK with libswresample, whose low-pass response and
+delay differ from libopus's resampler.
 
 **Oxmpeg**: Uses the `opus-decoder` crate (0.1.1), a pure-Rust
-reimplementation. Quality varies by mode:
-- CELT mode: ~48 dB SNR vs FFmpeg (good, float precision differences)
-- SILK mode: 9.79 dB SNR on `fate-suite/opus/silk-lbrr-mono.mka` after the
-  pre-skip fix (was -4.05 dB before it); other SILK vectors still have
-  accuracy gaps
-- Hybrid mode: still shows accuracy gaps of the same class
+reimplementation. Quality varies by mode (measured 2026-12-07 against
+`ffmpeg -c:a libopus` on the RFC vectors, 16-bit PCM SNR):
+- SILK mode: bit-exact (infinite SNR) on `silk-lbrr-mono.mka`,
+  `testvector02.mka`, `testvector03.mka` and `testvector04.mka`
+- CELT mode: 78-87 dB (float precision differences)
+- Hybrid mode: 43-58 dB
 
-Measured on `fate-suite/opus/silk-lbrr-mono.mka` with WAV framecrc and PCM SNR
-(2026-11-27): before the fix Oxmpeg produced 43200 samples vs FFmpeg's 43278,
-with -4.05 dB SNR. FFmpeg logs `skip 312/960 samples` from Matroska CodecDelay.
-Symphonia 0.5.5 ignores CodecDelay, and Oxmpeg's Ogg demuxer emits
-`SkipSamples` side data that nothing consumes, so the decoder now reads the
-pre-skip from bytes 10..12 of the OpusHead extradata itself. After the fix
-SNR is 9.79 dB (CELT control `testvector01.mka` unchanged at 87.29 dB).
-The residual is upstream: `opus-decoder` 0.1.1's 8 kHz to 48 kHz resampler has
-a different phase from libopus (best waveform correlation after the pre-skip
-fix is at a -4 sample shift), and libopus applies SILK CNG/PLC glue which the
-crate approximates. libopus has no SILK post-filter, so no post-filter is
-missing here. Matroska DiscardPadding (570 samples on this vector) is also
-ignored by Symphonia.
+Measured on `fate-suite/opus/silk-lbrr-mono.mka`: against FFmpeg's native
+decoder the file still measures 9.80 dB PCM SNR, but against libopus it is
+bit-exact. The 9.80 dB is FFmpeg's own resampler difference, not a SILK
+defect: FFmpeg converts the SILK internal rate with libswresample
+(`filter_size` 8 for NB plus 4 samples of initial silence), and its native
+output needs a +4 sample alignment against libopus with a -6.5 dB tilt above
+8 kHz. The earlier pre-skip fix (reading bytes 10..12 of OpusHead because
+Symphonia ignores Matroska CodecDelay) took the file from -4.05 dB to
+9.79 dB and is still required.
+
+The WebM demuxer now reads BlockGroup blocks and their DiscardPadding, so
+the final packet is no longer dropped: `silk-lbrr-mono.mka` decodes to
+43278 samples (was 42888), matching FFmpeg's count, with the 570-sample
+tail trimmed. CELT control `testvector01.mka` is unchanged at 87.29 dB
+against libopus.
 
 ### Vorbis floating-point precision
 
