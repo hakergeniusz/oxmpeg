@@ -177,7 +177,17 @@ impl BufferPool {
 /// which document the row-level contract callers must uphold.
 pub struct SharedPicture {
     data: UnsafeCell<PictureBuffer>,
-    row_progress: AtomicI32,
+    /// Per-field row progress in frame MB rows: `[0]` top field, `[1]` bottom
+    /// field. `-1` = nothing published, `PROGRESS_COMPLETE` = done.
+    ///
+    /// PAFF fields are decoded one after the other into the same frame buffer:
+    /// the top field owns even MB rows and the bottom field odd rows. A single
+    /// counter would have to regress when the other field takes over (the
+    /// bottom field starts at row 1 after the top field published the last even
+    /// row), and readers blocked on the regressed value hung (HCHP3_HHI_A).
+    /// Two counters, one per parity, never regress; both are additionally
+    /// max-stored so `mark_complete()` racing a field publish cannot lower them.
+    row_progress: [AtomicI32; 2],
     mb_height: u32,
     // For blocking wait when spin is insufficient
     progress_mutex: Mutex<()>,
@@ -202,7 +212,7 @@ impl SharedPicture {
         let mb_height = pic.mb_height;
         Arc::new(Self {
             data: UnsafeCell::new(pic),
-            row_progress: AtomicI32::new(-1),
+            row_progress: [AtomicI32::new(-1), AtomicI32::new(-1)],
             mb_height,
             progress_mutex: Mutex::new(()),
             progress_cond: Condvar::new(),
@@ -215,7 +225,7 @@ impl SharedPicture {
         let mb_height = pic.mb_height;
         Arc::new(Self {
             data: UnsafeCell::new(pic),
-            row_progress: AtomicI32::new(-1),
+            row_progress: [AtomicI32::new(-1), AtomicI32::new(-1)],
             mb_height,
             progress_mutex: Mutex::new(()),
             progress_cond: Condvar::new(),
@@ -267,33 +277,93 @@ impl SharedPicture {
         unsafe { &mut *self.data.get() }
     }
 
-    /// Called by decode thread after completing MB row `row`.
+    /// Called by decode thread after completing MB row `row` of a frame
+    /// picture (both fields of that row are final).
     pub fn publish_row(&self, row: i32) {
-        self.row_progress.store(row, Ordering::Release);
+        self.publish_row_parity(row, 3);
+    }
+
+    /// Called by decode thread after completing field row `row` (a frame MB
+    /// row) of a PAFF picture. `bottom` selects the field parity counter.
+    pub fn publish_field_row(&self, row: i32, bottom: bool) {
+        self.publish_row_parity(row, if bottom { 2 } else { 1 });
+    }
+
+    /// Mark one field of a PAFF picture as fully decoded + deblocked.
+    pub fn mark_field_complete(&self, bottom: bool) {
+        self.publish_field_row(PROGRESS_COMPLETE, bottom);
+    }
+
+    /// Publish `row` for the fields selected by the `parity` bitmask
+    /// (1 = top, 2 = bottom, 3 = both). Max-store keeps progress monotonic
+    /// even when a field-complete marker races a lower row publish from the
+    /// other field.
+    fn publish_row_parity(&self, row: i32, parity: u8) {
+        if parity & 1 != 0 {
+            self.row_progress[0].fetch_max(row, Ordering::Release);
+        }
+        if parity & 2 != 0 {
+            self.row_progress[1].fetch_max(row, Ordering::Release);
+        }
         self.progress_cond.notify_all();
     }
 
-    /// Called by reader threads before accessing reference pixels from `row`.
-    /// Uses hybrid spin → condvar strategy (OXMPEG_SYNTHESIS §4).
+    /// True when a frame reader of MB row `row` can proceed.
+    ///
+    /// Frame row `row` contains top-field row `row/2` and bottom-field row
+    /// `(row-1)/2`, so the top counter must have reached the even row
+    /// `row & !1` and the bottom counter the odd row `row` (or `row - 1`
+    /// when `row` is even).
+    fn frame_row_ready(&self, row: i32) -> bool {
+        let top_req = row & !1;
+        let bottom_req = if row & 1 == 0 { row - 1 } else { row };
+        self.row_progress[0].load(Ordering::Acquire) >= top_req
+            && self.row_progress[1].load(Ordering::Acquire) >= bottom_req
+    }
+
+    fn field_row_ready(&self, row: i32, bottom: bool) -> bool {
+        self.row_progress[usize::from(bottom)].load(Ordering::Acquire) >= row
+    }
+
+    /// Called by reader threads before accessing reference pixels from frame
+    /// MB row `row`. Uses hybrid spin → condvar strategy (OXMPEG_SYNTHESIS §4).
     pub fn wait_for_row(&self, row: i32) {
+        self.wait_until(row, 3);
+    }
+
+    /// Called by reader threads before accessing reference pixels from field
+    /// MB row `row` (a frame MB row) of a PAFF reference.
+    pub fn wait_for_field_row(&self, row: i32, bottom: bool) {
+        self.wait_until(row, if bottom { 2 } else { 1 });
+    }
+
+    fn ready(&self, row: i32, parity: u8) -> bool {
+        match parity {
+            1 => self.field_row_ready(row, false),
+            2 => self.field_row_ready(row, true),
+            _ => self.frame_row_ready(row),
+        }
+    }
+
+    fn wait_until(&self, row: i32, parity: u8) {
         // Fast path: already done
-        if self.row_progress.load(Ordering::Acquire) >= row {
+        if self.ready(row, parity) {
             return;
         }
 
         // Phase 1: brief spin (microsecond waits)
         let mut spin = 0;
-        while self.row_progress.load(Ordering::Relaxed) < row && spin < 100 {
+        while !self.ready(row, parity) && spin < 100 {
             spin += 1;
             std::hint::spin_loop();
         }
-        if self.row_progress.load(Ordering::Acquire) >= row {
+        if self.ready(row, parity) {
             return;
         }
 
         // Phase 2: condvar wait (millisecond+ waits)
         let mut guard = self.progress_mutex.lock().unwrap();
-        while self.row_progress.load(Ordering::Acquire) < row {
+        while !self.ready(row, parity) {
             guard = self.progress_cond.wait(guard).unwrap();
         }
     }
@@ -304,7 +374,8 @@ impl SharedPicture {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.row_progress.load(Ordering::Relaxed) == PROGRESS_COMPLETE
+        self.row_progress[0].load(Ordering::Relaxed) == PROGRESS_COMPLETE
+            && self.row_progress[1].load(Ordering::Relaxed) == PROGRESS_COMPLETE
     }
 
     pub fn mb_height(&self) -> u32 {
@@ -369,6 +440,16 @@ impl PicHandle {
     /// Signal a row is decoded (delegates to SharedPicture).
     pub fn publish_row(&self, row: i32) {
         self.shared.publish_row(row);
+    }
+
+    /// Signal a PAFF field row is decoded (delegates to SharedPicture).
+    pub fn publish_field_row(&self, row: i32, bottom: bool) {
+        self.shared.publish_field_row(row, bottom);
+    }
+
+    /// Mark one PAFF field as fully decoded.
+    pub fn mark_field_complete(&self, bottom: bool) {
+        self.shared.mark_field_complete(bottom);
     }
 
     /// Mark picture as fully complete.
@@ -459,5 +540,67 @@ impl RefPic {
     #[inline]
     pub fn is_field(&self) -> bool {
         self.parity != 3
+    }
+
+    /// Wait until the rows needed to read MB row `mb_row` are published.
+    ///
+    /// `mb_row` is in the reference's own addressing, exactly as the MC call
+    /// sites compute it: a field row for a single-field entry, a frame row
+    /// otherwise. Field progress counters are stored in frame rows, so a
+    /// field row `k` maps to frame row `2k` (top) or `2k + 1` (bottom).
+    pub fn wait_for_mb_row(&self, mb_row: i32) {
+        match self.parity {
+            1 => self.pic.wait_for_field_row(2 * mb_row, false),
+            2 => self.pic.wait_for_field_row(2 * mb_row + 1, true),
+            _ => self.pic.wait_for_row(mb_row),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deblock::PictureBuffer;
+
+    fn pic() -> Arc<SharedPicture> {
+        SharedPicture::new(PictureBuffer::empty())
+    }
+
+    #[test]
+    fn frame_row_needs_both_fields() {
+        let p = pic();
+        p.publish_field_row(4, false); // top field reached frame row 4
+        assert!(!p.ready(4, 3), "bottom field row 3 is still missing");
+        p.publish_field_row(3, true);
+        assert!(p.ready(4, 3));
+    }
+
+    #[test]
+    fn field_wait_is_parity_specific() {
+        let p = pic();
+        p.publish_field_row(10, false);
+        assert!(p.ready(10, 1), "top field row 10 is published");
+        assert!(!p.ready(10, 2), "bottom field row 10 is not");
+    }
+
+    #[test]
+    fn progress_never_regresses_after_complete() {
+        let p = pic();
+        p.mark_complete();
+        // A late publish from the other field must not lower progress.
+        p.publish_field_row(0, true);
+        assert!(p.is_complete());
+        assert!(p.ready(i32::MAX - 8, 3));
+    }
+
+    #[test]
+    fn field_ref_wait_uses_frame_row_mapping() {
+        let p = pic();
+        p.publish_field_row(4, false); // top field rows 0 and 2 (frame rows)
+        let top = RefPic::field(Arc::clone(&p), 1, 0, 0);
+        top.wait_for_mb_row(2); // field row 2 -> frame row 4
+        let bottom = RefPic::field(Arc::clone(&p), 2, 1, 0);
+        p.publish_field_row(5, true);
+        bottom.wait_for_mb_row(2); // field row 2 -> frame row 5
     }
 }
