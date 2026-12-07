@@ -1143,7 +1143,18 @@ impl CtuDecoder<'_, '_> {
         }
 
         if skip {
-            self.prediction_unit(x0, y0, cb_size, cb_size, log2_cb_size, 0, flags, true)?;
+            self.prediction_unit(
+                x0,
+                y0,
+                cb_size,
+                cb_size,
+                log2_cb_size,
+                0,
+                flags,
+                true,
+                x0,
+                y0,
+            )?;
             intra_defaults(&mut self.intra, self.sps, x0, y0, log2_cb_size, self.pic);
             if !self.sh.disable_deblocking_filter_flag {
                 boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
@@ -1220,10 +1231,32 @@ impl CtuDecoder<'_, '_> {
             let quarter = cb_size >> 2;
             match part_mode {
                 PartMode::Part2Nx2N => {
-                    self.prediction_unit(x0, y0, cb_size, cb_size, log2_cb_size, 0, flags, false)?;
+                    self.prediction_unit(
+                        x0,
+                        y0,
+                        cb_size,
+                        cb_size,
+                        log2_cb_size,
+                        0,
+                        flags,
+                        false,
+                        x0,
+                        y0,
+                    )?;
                 }
                 PartMode::Part2NxN => {
-                    self.prediction_unit(x0, y0, cb_size, half, log2_cb_size, 0, flags, false)?;
+                    self.prediction_unit(
+                        x0,
+                        y0,
+                        cb_size,
+                        half,
+                        log2_cb_size,
+                        0,
+                        flags,
+                        false,
+                        x0,
+                        y0,
+                    )?;
                     self.prediction_unit(
                         x0,
                         y0 + half,
@@ -1233,10 +1266,23 @@ impl CtuDecoder<'_, '_> {
                         1,
                         flags,
                         false,
+                        x0,
+                        y0,
                     )?;
                 }
                 PartMode::PartNx2N => {
-                    self.prediction_unit(x0, y0, half, cb_size, log2_cb_size, 0, flags, false)?;
+                    self.prediction_unit(
+                        x0,
+                        y0,
+                        half,
+                        cb_size,
+                        log2_cb_size,
+                        0,
+                        flags,
+                        false,
+                        x0,
+                        y0,
+                    )?;
                     self.prediction_unit(
                         x0 + half,
                         y0,
@@ -1246,10 +1292,23 @@ impl CtuDecoder<'_, '_> {
                         1,
                         flags,
                         false,
+                        x0,
+                        y0,
                     )?;
                 }
                 PartMode::Part2NxnU => {
-                    self.prediction_unit(x0, y0, cb_size, quarter, log2_cb_size, 0, flags, false)?;
+                    self.prediction_unit(
+                        x0,
+                        y0,
+                        cb_size,
+                        quarter,
+                        log2_cb_size,
+                        0,
+                        flags,
+                        false,
+                        x0,
+                        y0,
+                    )?;
                     self.prediction_unit(
                         x0,
                         y0 + quarter,
@@ -1259,6 +1318,8 @@ impl CtuDecoder<'_, '_> {
                         1,
                         flags,
                         false,
+                        x0,
+                        y0,
                     )?;
                 }
                 PartMode::Part2NxnD => {
@@ -1271,6 +1332,8 @@ impl CtuDecoder<'_, '_> {
                         0,
                         flags,
                         false,
+                        x0,
+                        y0,
                     )?;
                     self.prediction_unit(
                         x0,
@@ -1281,10 +1344,23 @@ impl CtuDecoder<'_, '_> {
                         1,
                         flags,
                         false,
+                        x0,
+                        y0,
                     )?;
                 }
                 PartMode::PartNlx2N => {
-                    self.prediction_unit(x0, y0, quarter, cb_size, log2_cb_size, 0, flags, false)?;
+                    self.prediction_unit(
+                        x0,
+                        y0,
+                        quarter,
+                        cb_size,
+                        log2_cb_size,
+                        0,
+                        flags,
+                        false,
+                        x0,
+                        y0,
+                    )?;
                     self.prediction_unit(
                         x0 + quarter,
                         y0,
@@ -1294,6 +1370,8 @@ impl CtuDecoder<'_, '_> {
                         1,
                         flags,
                         false,
+                        x0,
+                        y0,
                     )?;
                 }
                 PartMode::PartNrx2N => {
@@ -1306,6 +1384,8 @@ impl CtuDecoder<'_, '_> {
                         0,
                         flags,
                         false,
+                        x0,
+                        y0,
                     )?;
                     self.prediction_unit(
                         x0 + cb_size - quarter,
@@ -1316,6 +1396,8 @@ impl CtuDecoder<'_, '_> {
                         1,
                         flags,
                         false,
+                        x0,
+                        y0,
                     )?;
                 }
                 PartMode::PartNxN => {
@@ -1325,7 +1407,18 @@ impl CtuDecoder<'_, '_> {
                         (x0, y0 + half, 2),
                         (x0 + half, y0 + half, 3),
                     ] {
-                        self.prediction_unit(px, py, half, half, log2_cb_size, idx, flags, false)?;
+                        self.prediction_unit(
+                            px,
+                            py,
+                            half,
+                            half,
+                            log2_cb_size,
+                            idx,
+                            flags,
+                            false,
+                            x0,
+                            y0,
+                        )?;
                     }
                 }
             }
@@ -2000,15 +2093,9 @@ impl CtuDecoder<'_, '_> {
         part_idx: usize,
         flags: NeighbourCtbFlags,
         skip: bool,
+        cu_x: i32,
+        cu_y: i32,
     ) -> Result<()> {
-        let na = oxmpeg_codec_hevc_refs::set_neighbour_available(
-            x0,
-            y0,
-            n_pb_w,
-            n_pb_h,
-            self.sps.log2_ctb_size,
-            flags,
-        );
         let mut merge_idx = 0usize;
         if !skip {
             self.pu_merge_flag = self.cabac.decode_merge_flag() != 0;
@@ -2022,6 +2109,24 @@ impl CtuDecoder<'_, '_> {
             let temporal =
                 make_temporal(self.dpb, self.pictures, &self.rpl, self.sh, self.collocated);
             let cur_mvf = &self.pic.tab_mvf;
+            // FFmpeg's ff_hevc_luma_mv_merge_mode (mvs.c:498-509): for an 8x8
+            // CU with log2_parallel_merge_level > 2, the whole CU is treated
+            // as one 8x8 merge block rooted at the CU origin, and neighbour
+            // availability is recomputed for that overridden block.
+            let single_mcl = self.geo.log2_parallel_merge_level > 2 && (1i32 << log2_cb_size) == 8;
+            let (na_x, na_y, na_w, na_h) = if single_mcl {
+                (cu_x, cu_y, 8, 8)
+            } else {
+                (x0, y0, n_pb_w, n_pb_h)
+            };
+            let na = oxmpeg_codec_hevc_refs::set_neighbour_available(
+                na_x,
+                na_y,
+                na_w,
+                na_h,
+                self.sps.log2_ctb_size,
+                flags,
+            );
             luma_mv_merge_mode(
                 self.geo,
                 na,
@@ -2035,12 +2140,20 @@ impl CtuDecoder<'_, '_> {
                 n_pb_w,
                 n_pb_h,
                 log2_cb_size,
-                x0,
-                y0,
+                cu_x,
+                cu_y,
                 merge_idx,
                 temporal.as_ref(),
             )
         } else {
+            let na = oxmpeg_codec_hevc_refs::set_neighbour_available(
+                x0,
+                y0,
+                n_pb_w,
+                n_pb_h,
+                self.sps.log2_ctb_size,
+                flags,
+            );
             self.amvp(x0, y0, n_pb_w, n_pb_h, na)?
         };
 
