@@ -452,6 +452,9 @@ pub struct FrameDecodeContext {
     /// True if the SPS has frame_mbs_only_flag=false (MBAFF capable).
     /// Used by `compute_mbaff_neighbors` to decide neighbor addressing.
     pub is_mbaff: bool,
+    /// True when the picture uses FMO. Disables the row-order inline
+    /// deblock/publish path; the frame is deblocked in raster order at the end.
+    pub fmo_active: bool,
     /// MBAFF field-coded MB flag. When true, this MB is part of a field-coded pair:
     /// stride is doubled (writes to every other row), and the bottom field (mb_y & 1 == 1)
     /// starts one row below the pair's top-left corner.
@@ -610,6 +613,7 @@ impl FrameDecodeContext {
             slice_deblock_params: Vec::new(),
             decode_chroma,
             is_mbaff: !sps.frame_mbs_only_flag && sps.mb_aff,
+            fmo_active: false,
             mb_field: false,
             mc_scratch: mc::McScratch::new(),
             bi_scratch_y: [0u8; 256],

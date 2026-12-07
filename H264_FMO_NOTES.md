@@ -1,87 +1,78 @@
-# H.264 FMO: why Oxmpeg should not implement it
+# H.264 FMO support
 
-Measured 2026-11-27 at HEAD `5e47eb4`.
+Status: implemented for progressive frame pictures with CAVLC entropy
+coding. Measured 2026-12-07 in worktree `/tmp/ai-agent/h264c/wt`
+(branch `agent/h264c`, parent `f88f3b8`).
 
-## FFmpeg w62 rejects FMO
+## What works
 
-`libavcodec/h264_ps.c:755-763` parses `slice_group_count` and rejects anything
-above 1:
+The PPS parser accepts all seven `slice_group_map_type` values (0-6)
+instead of rejecting `num_slice_groups_minus1 > 0`:
 
-```c
-pps->slice_group_count = get_ue_golomb(gb) + 1;
-if (pps->slice_group_count > 1) {
-    pps->mb_slice_group_map_type = get_ue_golomb(gb);
-    avpriv_report_missing_feature(avctx, "FMO");
-    ret = AVERROR_PATCHWELCOME;
-    goto fail;
-}
-```
+- type 0: `run_length_minus1` interleaved runs
+- type 1: dispersed
+- type 2: foreground rectangles (`top_left`/`bottom_right`)
+- type 3: box-out spiral
+- type 4: raster split
+- type 5: wipe
+- type 6: explicit `slice_group_id` map
 
-`h264_slice.c` has no `slice_group` map construction code to mirror.
+`slice_group_change_cycle` is parsed in the slice header for map types
+3-5 (H.264 7.3.3). `fmo.rs` builds the per-picture MbToSliceGroupMap
+following JM `fmo.c` (including the MBAFF and field-picture expansions),
+and the CAVLC decode loop follows `NextMbAddress` (H.264 8.2.2) instead
+of incrementing the MB address linearly. FMO pictures deblock the whole
+frame in raster order after all slices are decoded, because MBs are no
+longer decoded in row order.
 
-gdb breakpoint on `h264_ps.c:759` extracted these PPS values:
+FMO streams may start a picture at `first_mb_in_slice != 0` (the first
+slice in the bitstream is not necessarily the one containing MB 0), so
+picture boundaries for FMO-involved slices use JM's `is_new_picture`
+comparison (PPS id, frame_num, field flags, IDR id, POC) instead of the
+`first_mb_in_slice == 0` rule.
 
-| Vector | Parsed PPS values |
-|---|---|
-| FM2_SVA_B | PPS0: `slice_group_count=3`, map type 0 |
-| FM1_BT_B | PPS1..7 have counts 8,8,3,2,2,2,7 (map type 0); PPS0 has no FMO |
-| FM1_FT_E, SVA_FM1_E | all counts are 1; their names are misleading |
+## Measured results
 
-The debug FFmpeg binary exits quickly with zero frames and `non-existing PPS
-referenced` / `no frame!` messages for FM1_BT_B, FM2_SVA_B and FM2_SVA_C.
+Raw-YUV MD5 of the decoder output vs the ITU golden hashes (the same hashes
+the JVT suite compares against; JM 19.0 was verified to reproduce them):
 
-## Oxmpeg already matches that behaviour
+| Vector | Groups / map | Oxmpeg MD5 | Reference |
+|---|---|---|---|
+| FM1_BT_B.h264 | 8 PPS, type 0 | f21ad956409cfa237099f7ac28390614 | ITU golden f21ad956... MATCH |
+| FM2_SVA_B.264 | 3, type 0 | bd0ed007d1cba3746073cb82974a1191 | JM 19.0 bd0ed007... (no ITU hash in manifest) |
+| FM2_SVA_C.264 | 3, type 0 | 2ca2331ff02689d0cc036935a7f0d4bf | ITU golden 2ca2331f... MATCH |
 
-`codecs/oxmpeg-codec-h264/src/pps.rs:337-342` rejects `slice_group_count > 1`
-with `Error::PatchwelcomeNotImplemented`. Implementing FMO would make Oxmpeg
-emit frames exactly where the reference decoder emits none, reducing parity.
-The suite ERROR entries for FM2_SVA_B and FM2_SVA_C are therefore correct.
+`FM1_FT_E.264` and `SVA_FM1_E.264` are not FMO streams
+(`num_slice_groups_minus1 == 0`); they already match their golden MD5s.
 
-## Historical failure-path hang (fixed at `d86b9d2`)
+Suites:
 
-JVT FM1_BT_B previously timed out in Oxmpeg (120 s) while FFmpeg exited quickly.
-It was a hang on the rejection path, not missing FMO decoding. Two candidate
-unbounded waits were identified by code inspection but NOT reproduced as the
-cause:
+| Suite | Before | After |
+|---|---|---|
+| JVT-AVC_V1 (135 vectors) | 80/135 (documented) | 83/135 |
+| FATE CAVLC | 50/52 | 50/52 |
+| FATE CABAC | 27/27 | 27/27 |
+| JVT-FR-EXT | 44/69 | 44/69 |
 
-- `shared_picture.rs:278`: `wait_for_row()` waits on a Condvar with no timeout.
-- `thread_pool.rs:151`: workers have no `catch_unwind`; if a worker panics,
-  `join_oldest_in_flight()` blocks forever on `recv()`.
+The two remaining FATE CAVLC entries are FM2_SVA_B/FM2_SVA_C: FFmpeg
+cannot decode FMO (it emits zero frames), so the framecrc comparison can
+never match. They now decode (FAIL 0/17 instead of ERROR) and are verified
+against the ITU/JM hashes above instead. Do not change `suite_runner.py`
+to special-case them.
 
-Do not patch either on hypothesis alone. The next pass must reproduce the hang
-with a trace, confirm which wait never returns, then add a bounded wait or
-panic-safe result delivery and verify zero frames plus a fast exit, with no new
-timeouts in the four-suite baseline (199/283 at HEAD).
+## Not supported
 
-## Resolution
+- CABAC FMO: no available conformance vector uses it. Such streams are
+  rejected at slice level (the decoder emits no frames, like the former
+  unconditional PPS rejection).
+- Interlaced FMO (field pictures / MBAFF): the map derivation handles the
+  layouts, but the MBAFF decode loop is not wired to FMO. Rejected the
+  same way.
 
-Reproduced at HEAD `ce02fc5` with a 30 s timeout and `tracing` probes in
-`wait_for_row()`, `worker_loop()` and `join_oldest_in_flight()`. Neither
-candidate above was the cause. The trace showed:
+## History
 
-- main thread blocked in `join_oldest_in_flight()`, waiting for `sequence_id=0`;
-- worker blocked in `wait_for_row(row=1)` on a reference picture with
-  `row_progress=-1`;
-- no worker panic and no closed result channel.
-
-That picture came from `fill_frame_num_gap()`. FFmpeg's
-`h264_slice.c:1547-1548` reports `INT_MAX` progress for gap frames, because no
-decode worker will ever publish their rows. Oxmpeg's mid-grey fallback did not,
-so later slices using the non-FMO PPS0 waited forever on a placeholder created
-for the FMO-rejected frames.
-
-Two verified changes:
-
-1. `decoder.rs`: mark the mid-grey gap picture complete, matching FFmpeg's
-   `ff_thread_report_progress(..., INT_MAX, ...)`.
-2. `decoder.rs`: once a PPS is rejected with `PatchwelcomeNotImplemented`, skip
-   subsequent slice NALs. FFmpeg w62 leaves the rejected PPS unset and emits no
-   frames for FM1_BT_B; Oxmpeg must not decode the remaining PPS0 slices against
-   pictures that were never decoded.
-
-Measured after the fix: FM1_BT_B exits in ~0.08 s with zero framecrc frames
-(FFmpeg: zero frames), and the four-suite baseline was 197/283 at that commit
-with no new timeouts (199/283 at HEAD after the later high-depth fixes).
-
-Full source excerpts, the seven map types and the raster-remap rules are in
-`/tmp/ai-agent/H264_FMO_GT.md` (ephemeral; regenerate if needed).
+FFmpeg w61/w62 rejects FMO in `h264_ps.c` and never implemented it
+(`#define FMO 0` in `h264dec.h`), so it cannot be the oracle. The earlier
+decision to reject FMO was about matching FFmpeg's zero-frame output, not
+about correctness. The rejection-path hang on JVT FM1_BT_B was fixed at
+`d86b9d2` before this work.

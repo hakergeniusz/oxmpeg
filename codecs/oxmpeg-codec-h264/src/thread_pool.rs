@@ -238,8 +238,28 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
         );
     }
 
-    // Last-row deblock (inline deblock defers by 1 row)
-    deblock_last_row(&mut fdc, fw.deblock_enabled);
+    if fdc.fmo_active {
+        // FMO decodes macroblocks out of raster row order, so the row-ordered
+        // inline deblock path cannot run. Deblock the whole frame in raster
+        // order once every slice is decoded.
+        if fw.deblock_enabled {
+            let mb_width = fdc.mb_width;
+            let mb_height = fdc.mb_height;
+            for row in 0..mb_height {
+                deblock::deblock_row(
+                    &mut fdc.pic,
+                    &fdc.mb_info,
+                    &fdc.slice_table,
+                    &fdc.slice_deblock_params,
+                    row,
+                    mb_width,
+                );
+            }
+        }
+    } else {
+        // Last-row deblock (inline deblock defers by 1 row)
+        deblock_last_row(&mut fdc, fw.deblock_enabled);
+    }
     fdc.pic.mark_complete();
 
     Box::new(InFlightDecode {

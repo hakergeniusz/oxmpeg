@@ -35,6 +35,47 @@ use crate::slice::{SliceHeader, SliceType, parse_slice_header};
 use crate::sps::{Sps, parse_sps};
 use crate::thread_pool::{DecodeThreadPool, FrameWork, InFlightDecode, SliceWorkUnit};
 
+/// Picture-boundary detection following JM `is_new_picture`.
+///
+/// Used for FMO streams, where a picture may start at any
+/// first_mb_in_slice instead of 0: slices of one picture share the PPS and
+/// frame/picture-order parameters, while a new picture changes at least one
+/// of them (H.264 7.4.1.2.4).
+#[allow(clippy::too_many_arguments)]
+fn is_new_picture_jm(
+    hdr: &SliceHeader,
+    prev: &SliceHeader,
+    is_idr: bool,
+    prev_is_idr: bool,
+    nal_ref_idc: u8,
+    prev_nal_ref_idc: u8,
+    poc_type: u8,
+    bottom_field_present: bool,
+) -> bool {
+    let mut new_pic = hdr.pps_id != prev.pps_id
+        || hdr.frame_num != prev.frame_num
+        || hdr.field_pic_flag != prev.field_pic_flag
+        || is_idr != prev_is_idr;
+    if hdr.field_pic_flag && prev.field_pic_flag {
+        new_pic |= hdr.bottom_field_flag != prev.bottom_field_flag;
+    }
+    new_pic |= nal_ref_idc != prev_nal_ref_idc && (nal_ref_idc == 0 || prev_nal_ref_idc == 0);
+    if is_idr && prev_is_idr {
+        new_pic |= hdr.idr_pic_id != prev.idr_pic_id;
+    }
+    match poc_type {
+        0 => {
+            new_pic |= hdr.pic_order_cnt_lsb != prev.pic_order_cnt_lsb;
+            if bottom_field_present && !hdr.field_pic_flag {
+                new_pic |= hdr.delta_pic_order_cnt_bottom != prev.delta_pic_order_cnt_bottom;
+            }
+        }
+        1 => new_pic |= hdr.delta_pic_order_cnt != prev.delta_pic_order_cnt,
+        _ => {}
+    }
+    new_pic
+}
+
 /// Map a slice's `first_mb_in_slice` to a frame MB address.
 ///
 /// PAFF field slices address MBs in field rows; the decode context stores
@@ -266,7 +307,9 @@ fn inline_deblock_row(
 ) {
     // Multi-slice parallel decode: skip inline deblock entirely.
     // A serial deblock pass runs after all slices complete.
-    if fdc.postpone_deblock {
+    // FMO decodes MBs out of raster row order, so the row-ordered inline
+    // path is skipped; thread_pool deblocks the whole frame afterwards.
+    if fdc.postpone_deblock || fdc.fmo_active {
         return;
     }
     if deblock_enabled {
@@ -885,6 +928,17 @@ impl H264Decoder {
                     .ok_or(Error::InvalidData)?;
 
                 let is_idr = nalu.nal_type == NalUnitType::Idr;
+                // FMO is decoded only for progressive frame pictures with CAVLC.
+                // CABAC and interlaced FMO stay rejected (no frames emitted),
+                // matching the former unconditional PPS rejection.
+                if pps.num_slice_groups > 1
+                    && (pps.entropy_coding_mode_flag
+                        || !sps.frame_mbs_only_flag
+                        || hdr.field_pic_flag)
+                {
+                    self.fmo_rejected = true;
+                    return Ok(());
+                }
                 // FFmpeg picture_structure: 1 = top field, 2 = bottom field,
                 // 3 = frame. Pure PAFF bottom slices join the top field's
                 // FrameDecodeContext (h264_slice.c:1483-1532).
@@ -898,8 +952,38 @@ impl H264Decoder {
                     && hdr.first_mb_in_slice == 0
                     && self.current_fdc.is_some();
 
+                // FMO pictures may start at any first_mb_in_slice, so
+                // FMO-involved slices use JM's picture-boundary comparison
+                // instead of the first_mb == 0 rule.
+                let fmo_involved = pps.num_slice_groups > 1
+                    || self.current_last_hdr.as_ref().is_some_and(|prev| {
+                        self.pps_list
+                            .get(prev.pps_id as usize)
+                            .and_then(|p| p.as_ref())
+                            .is_some_and(|p| p.num_slice_groups > 1)
+                    });
+                let starts_new_picture = if fmo_involved {
+                    !paff_continuation
+                        && match &self.current_last_hdr {
+                            Some(prev) => is_new_picture_jm(
+                                &hdr,
+                                prev,
+                                is_idr,
+                                self.current_is_idr,
+                                nalu.nal_ref_idc,
+                                self.current_nal_ref_idc,
+                                sps.poc_type,
+                                pps.bottom_field_pic_order_in_frame_present,
+                            ),
+                            None => true,
+                        }
+                } else {
+                    hdr.first_mb_in_slice == 0 && !paff_continuation
+                };
+                let is_first_slice_of_picture = starts_new_picture;
+
                 // Check if this starts a new frame
-                if hdr.first_mb_in_slice == 0 && !paff_continuation {
+                if starts_new_picture {
                     // Flush any in-progress frame and store in DPB
                     self.finish_current_frame();
 
@@ -1063,8 +1147,14 @@ impl H264Decoder {
                 // Take the fdc temporarily to avoid borrow conflicts with self.dpb.
                 if let Some(mut fdc) = self.current_fdc.take() {
                     // Track slice boundaries for neighbor availability.
-                    // First slice (first_mb==0) starts at 0; continuations increment.
-                    if hdr.first_mb_in_slice > 0 {
+                    // The first slice of a picture starts at 0; continuations
+                    // increment. FMO pictures can start at first_mb != 0, so
+                    // there the picture-start flag decides instead.
+                    if fmo_involved {
+                        if !is_first_slice_of_picture {
+                            fdc.current_slice += 1;
+                        }
+                    } else if hdr.first_mb_in_slice > 0 {
                         fdc.current_slice += 1;
                     }
 
@@ -1765,6 +1855,26 @@ impl H264Decoder {
         }
 
         let deblock_enabled = std::env::var("OXMPEG_NO_DEBLOCK").is_err();
+        // FMO: per-picture macroblock-to-slice-group map. MBs are visited in
+        // raster order within their slice group (H.264 8.2.2 NextMbAddress).
+        let fmo_map = if pps.num_slice_groups > 1 {
+            crate::fmo::mb_slice_group_map(
+                pps,
+                sps,
+                hdr.field_pic_flag,
+                hdr.slice_group_change_cycle,
+            )
+        } else {
+            None
+        };
+        if fmo_map.is_some() {
+            fdc.fmo_active = true;
+        }
+        let fmo = fmo_map.as_deref();
+        let advance = |addr: u32| match fmo {
+            Some(map) => crate::fmo::next_mb_in_slice_group(map, addr),
+            None => addr + 1,
+        };
         let mut mb_addr = first_mb;
 
         while mb_addr < total_mbs {
@@ -1812,6 +1922,10 @@ impl H264Decoder {
                     if skip_x == 0 && mb_addr != first_mb {
                         fdc.neighbor_ctx.new_row();
                     }
+                    if fmo.is_some() {
+                        fdc.neighbor_ctx.left_available = skip_x > 0
+                            && fdc.slice_table[(mb_addr - 1) as usize] == fdc.current_slice;
+                    }
                     // Per-MB top availability (slice-boundary aware)
                     fdc.neighbor_ctx.top_available = skip_y > 0
                         && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
@@ -1821,7 +1935,7 @@ impl H264Decoder {
                         mb::decode_skip_mb(fdc, hdr, skip_x, skip_y, ref_pics, ref_pics_l1);
                     }
                     post_decode_mb_hires(fdc, hdr, skip_x, skip_y, ref_pics, ref_pics_l1, None);
-                    mb_addr += 1;
+                    mb_addr = advance(mb_addr);
                     mbs_decoded += 1;
                     // Inline deblock + publish with 1-row delay
                     if mb_addr.is_multiple_of(mb_width) {
@@ -1866,6 +1980,10 @@ impl H264Decoder {
             let mb_y = mb_addr / mb_width;
             fdc.neighbor_ctx.top_available =
                 mb_y > 0 && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
+            if fmo.is_some() {
+                fdc.neighbor_ctx.left_available =
+                    mb_x > 0 && fdc.slice_table[(mb_addr - 1) as usize] == fdc.current_slice;
+            }
 
             // Decode coded MB
             let mut mb = mb::decode_macroblock(
@@ -1880,7 +1998,7 @@ impl H264Decoder {
                 ref_pics_l1,
             )?;
             post_decode_mb_hires(fdc, hdr, mb_x, mb_y, ref_pics, ref_pics_l1, Some(&mut mb));
-            mb_addr += 1;
+            mb_addr = advance(mb_addr);
             mbs_decoded += 1;
             // Inline deblock + publish with 1-row delay
             if mb_addr.is_multiple_of(mb_width) {

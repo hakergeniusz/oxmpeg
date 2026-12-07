@@ -18,6 +18,30 @@ pub const MAX_PPS_COUNT: usize = 256;
 /// Maximum SPS count (H.264 spec allows sps_id 0..31).
 pub const MAX_SPS_COUNT: usize = 32;
 
+/// Maximum slice groups per picture (H.264 A.2.1 allows 1..=8).
+pub const MAX_SLICE_GROUPS: usize = 8;
+
+/// FMO (flexible macroblock ordering) parameters from the PPS.
+///
+/// Reference: ITU-T H.264 7.3.2.2, JM reference decoder `parset.c`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FmoParams {
+    /// slice_group_map_type (0..=6); 0 when num_slice_groups == 1.
+    pub slice_group_map_type: u32,
+    /// run_length_minus1[iGroup] (map type 0).
+    pub run_length_minus1: [u32; MAX_SLICE_GROUPS],
+    /// top_left[iGroup] (map type 2).
+    pub top_left: [u32; MAX_SLICE_GROUPS],
+    /// bottom_right[iGroup] (map type 2).
+    pub bottom_right: [u32; MAX_SLICE_GROUPS],
+    /// slice_group_change_direction_flag (map types 3-5).
+    pub slice_group_change_direction_flag: bool,
+    /// slice_group_change_rate_minus1 (map types 3-5).
+    pub slice_group_change_rate_minus1: u32,
+    /// slice_group_id[i] for every map unit (map type 6).
+    pub slice_group_id: Vec<u32>,
+}
+
 /// Picture Parameter Set (PPS).
 ///
 /// Reference: ITU-T H.264 Section 7.3.2.2, FFmpeg libavcodec/h264_ps.h
@@ -34,8 +58,10 @@ pub struct Pps {
     pub entropy_coding_mode_flag: bool,
     /// bottom_field_pic_order_in_frame_present_flag.
     pub bottom_field_pic_order_in_frame_present: bool,
-    /// num_slice_groups_minus1 + 1 (always 1 for Baseline/Main/High).
+    /// num_slice_groups_minus1 + 1 (1..=8).
     pub num_slice_groups: u32,
+    /// FMO parameters (only meaningful when num_slice_groups > 1).
+    pub fmo: FmoParams,
     /// num_ref_idx_l0_default_active_minus1 + 1.
     pub num_ref_idx_l0_default_active: u32,
     /// num_ref_idx_l1_default_active_minus1 + 1.
@@ -335,10 +361,59 @@ pub fn parse_pps(data: &[u8], sps_list: &[Option<Sps>; 32]) -> Result<Pps> {
     let bottom_field_pic_order_in_frame_present = br.get_bit();
 
     let num_slice_groups_minus1 = get_ue_golomb(&mut br)?;
+    if num_slice_groups_minus1 > 7 {
+        // H.264 A.2.1: num_slice_groups_minus1 is in [0, 7].
+        return Err(Error::InvalidData);
+    }
     let num_slice_groups = num_slice_groups_minus1 + 1;
-    if num_slice_groups > 1 {
-        // FMO (Flexible Macroblock Ordering) not supported.
-        return Err(Error::PatchwelcomeNotImplemented);
+    let mut fmo = FmoParams::default();
+    if num_slice_groups_minus1 > 0 {
+        fmo.slice_group_map_type = get_ue_golomb(&mut br)?;
+        if fmo.slice_group_map_type > 6 {
+            return Err(Error::InvalidData);
+        }
+        let pic_size_in_map_units = crate::fmo::pic_size_in_map_units(sps);
+        match fmo.slice_group_map_type {
+            0 => {
+                for i in 0..=num_slice_groups_minus1 as usize {
+                    fmo.run_length_minus1[i] = get_ue_golomb(&mut br)?;
+                }
+            }
+            2 => {
+                for i in 0..num_slice_groups_minus1 as usize {
+                    fmo.top_left[i] = get_ue_golomb(&mut br)?;
+                    fmo.bottom_right[i] = get_ue_golomb(&mut br)?;
+                    if fmo.top_left[i] > fmo.bottom_right[i]
+                        || fmo.bottom_right[i] as usize >= pic_size_in_map_units
+                    {
+                        return Err(Error::InvalidData);
+                    }
+                }
+            }
+            3..=5 => {
+                fmo.slice_group_change_direction_flag = br.get_bit();
+                fmo.slice_group_change_rate_minus1 = get_ue_golomb(&mut br)?;
+                if fmo.slice_group_change_rate_minus1 as usize >= pic_size_in_map_units {
+                    return Err(Error::InvalidData);
+                }
+            }
+            6 => {
+                let map_units_minus1 = get_ue_golomb(&mut br)?;
+                if map_units_minus1 as usize + 1 != pic_size_in_map_units {
+                    return Err(Error::InvalidData);
+                }
+                let bits = crate::fmo::slice_group_id_bits(num_slice_groups_minus1);
+                fmo.slice_group_id.reserve(pic_size_in_map_units);
+                for _ in 0..pic_size_in_map_units {
+                    let id = br.get_bits_32(bits);
+                    if id > num_slice_groups_minus1 {
+                        return Err(Error::InvalidData);
+                    }
+                    fmo.slice_group_id.push(id);
+                }
+            }
+            _ => {}
+        }
     }
 
     let ref_count_l0 = get_ue_golomb(&mut br)? + 1;
@@ -427,6 +502,7 @@ pub fn parse_pps(data: &[u8], sps_list: &[Option<Sps>; 32]) -> Result<Pps> {
         entropy_coding_mode_flag,
         bottom_field_pic_order_in_frame_present,
         num_slice_groups,
+        fmo,
         num_ref_idx_l0_default_active: ref_count_l0,
         num_ref_idx_l1_default_active: ref_count_l1,
         weighted_pred_flag,
