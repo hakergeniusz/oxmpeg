@@ -2637,6 +2637,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-encoder-h264"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-h264",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-fate"
 version = "0.2.0"
 dependencies = [

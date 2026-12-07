@@ -10,6 +10,7 @@ members = [
     "crates/oxmpeg-limits",
     "formats/oxmpeg-format-hevc",
     "codecs/oxmpeg-codec-pcm",
+    "codecs/oxmpeg-encoder-h264",
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
     "formats/oxmpeg-format-h264",
