@@ -657,3 +657,31 @@ are pixel mismatches (e.g. `RPS_B_qualcomm_5` 193/300 frames match) and
 `frame_rps` failing on a missing long-term reference at poc=250 in
 `RPS_D_ericsson_5` (the error is currently swallowed; the DPB shows
 UNAVAILABLE frames generated for poc210/poc245).
+
+## WPP row continuation without entry points (2026-12-07, no patch)
+
+Measured on `WPP_A_ericsson_MAIN10_2.bit` (416x240, 64x64 CTBs, 7 CTB wide):
+frame 4 decodes bit-exactly for the whole first CTB row (y < 64) and is
+garbage from the second row down (every pixel, deltas up to ~950 on 10-bit).
+Row 0 is exact, so the desync is the WPP row continuation.
+
+FFmpeg's *serial* decode path never uses the entry-point offsets: at each
+CTB-row boundary `ff_hevc_cabac_init()` reads the terminate bin and calls
+`substream_continue()`, i.e. `skip_bytes(cc, 0)` (rewind the bytestream by the
+CABAC lookahead, re-open there) and then `load_states()` from the models
+saved after the previous row's second CTB. Ground truth at the first row
+boundary showed `sh.offset[]` is uninitialized garbage (32767) for these
+slices, i.e. `num_entry_point_offsets == 0` - the row start is implicit in the
+bytestream position.
+
+Oxmpeg only re-initialises at row boundaries when `sub_offsets` is non-empty,
+so with zero entry points row 1 runs on row 0's final CABAC state. A patch
+mirroring the serial path (`get_cabac_terminate()` + `Cabac::reinit()` +
+`load_states`) was tried: row 1 still desynced and by row 2 the terminate bin
+decoded as 0 and the CABAC position ran past the substream end
+(`pos=544 > len=543`), turning the 43-frame mismatch into a decode error.
+Reverted. The remaining delta is either the init-branch parity
+(`ff_init_cabac_decoder` picks the odd branch when its pointer is odd; the
+RBSP offset in Oxmpeg is not the EBSP offset FFmpeg sees, so parity cannot be
+derived directly) or the saved context models; do not retry without
+measuring FFmpeg's `sub.cc.low`/bytestream parity at the row boundary.
