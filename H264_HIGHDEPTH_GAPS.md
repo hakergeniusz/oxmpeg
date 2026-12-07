@@ -267,3 +267,36 @@ JVT-AVC_V1 83/135, JVT-FR-EXT 44/69, four-suite total 204/283.
 - Frames 1+ still diverge on HF17/HF19 (MBAFF field/CABAC chain, see the waves
   above), so the four vectors still FAIL and the suite stays 204/283
   (50/52, 27/27, 83/135, 44/69). No regression, no vector flipped.
+
+## Hi422FREXT16-19 deblock table and patch boundary audit (2026-12-07)
+
+Measured with the isolated target-dir binary (`CARGO_TARGET_DIR=/var/cache/zstd5/h264f-target`),
+reference `/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g -threads 1` (deblock off via
+`-skip_loop_filter all`, Oxmpeg deblock off via `OXMPEG_NO_DEBLOCK=1`), output
+`yuv422p10le`. Counts are differing samples in **frame 0**, all planes:
+
+| vector | deblock | base Y / U / V | patched Y / U / V | first diff (base) | first diff (patched) |
+|---|---|---|---|---|---|
+| HF16 (PAFF) | on  | 2048154 / 1016371 / 997374 | same | Y(62,1) | Y(62,1) |
+| HF16 (PAFF) | off | 2039544 / 1011888 / 994071 | same | Y(82,1) | Y(82,1) |
+| HF17 (MBAFF) | on  | 117407 / 39030 / 20253 | **0 / 0 / 0** | Y(270,0) | EXACT |
+| HF17 (MBAFF) | off | EXACT | EXACT | - | - |
+| HF18 (PAFF) | on  | 327999 / 163735 / 163188 | same | Y(399,1) | Y(399,1) |
+| HF18 (PAFF) | off | 326283 / 162614 / 162291 | same | Y(416,1) | Y(416,1) |
+| HF19 (MBAFF) | on  | 34500 / 9998 / 7634 | **0 / 0 / 0** | Y(125,0) | EXACT |
+| HF19 (MBAFF) | off | EXACT | EXACT | - | - |
+
+Field-structure attribution for the PAFF vectors: gdb shows every HF16/HF18
+picture has `picture_structure` 1 or 2 (top/bottom field). Frame 0 is the first
+divergence. Odd frame rows (bottom field) differ from frame row 1 on; even rows
+(top field) are byte-exact through frame row 30 on Y, U and V, and the first
+wrong even row is 32 on all three planes. That is the known field row-mapping
+bug, owned by the PAFF/MBAFF work, not a bit-depth/scaling problem. HF17/HF19
+frames 1+ still diverge in the MBAFF field/CABAC chain.
+
+Patch boundary: the 4:2:2 chroma strip offset and `inner_iters=2` are applied
+only when `P::BITS > 8`, so the 8-bit MBAFF path stays byte-identical; the u16
+plane dispatch and the `<< (BIT_DEPTH - 8)` threshold scaling only change
+high-depth pictures. Build `cargo build --release -p oxmpeg-fate --bin
+oxmpeg-framecrc` exit code 0. Full suite after the patch: 204/283
+(50/52, 27/27, 83/135, 44/69), the JVT-AVC_V1 FAIL list unchanged.
