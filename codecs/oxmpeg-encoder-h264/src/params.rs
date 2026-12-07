@@ -111,7 +111,7 @@ impl EncoderParams {
         bw.put_ue(0); // log2_max_frame_num_minus4
         bw.put_ue(0); // pic_order_cnt_type
         bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
-        bw.put_ue(0); // max_num_ref_frames: IDR-only stream uses no references
+        bw.put_ue(1); // max_num_ref_frames: one reference for P pictures
         bw.put_bit(false); // gaps_in_frame_num_value_allowed_flag
         bw.put_ue(self.mb_width - 1); // pic_width_in_mbs_minus1
         bw.put_ue(self.mb_height - 1); // pic_height_in_map_units_minus1

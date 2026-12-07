@@ -8,6 +8,7 @@
 const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
 /// NAL unit types used by the encoder (H.264 Table 7-1).
+pub const NAL_TYPE_NON_IDR: u8 = 1;
 pub const NAL_TYPE_IDR: u8 = 5;
 pub const NAL_TYPE_SPS: u8 = 7;
 pub const NAL_TYPE_PPS: u8 = 8;
