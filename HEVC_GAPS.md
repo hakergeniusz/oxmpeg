@@ -717,3 +717,15 @@ re-initialises the context models for every slice segment and does not persist
 WPP states across segments, so honouring the parity alone desynchronises the
 following segment. Fixing this needs persistent CABAC state across slice
 segments (an architectural change), not another one-line init tweak.
+
+## Dependent slice-segment CABAC continuation, measured (2026-12-07, no patch)
+
+Implemented the architectural piece the previous entry asked for: persistent
+`last_cabac_states` and `wpp_states` on `HevcDecoder` (FFmpeg's running
+`sub.cabac_state` and `common_cabac_state`), no context re-init for dependent
+segments, `load_states` at dependent row boundaries, and the parity-aware
+substream init from the previous entry. Measured on the WPP family: still
+**0/12** bit-exact (WPP_D 18/48 frames, WPP_E_MAIN 4/48, the rest 0). The
+desync therefore is not (only) the segment-state continuation; a bin-level
+comparison at the first divergent CTB is needed, as was done for QMATRIX.
+Reverted; the tree stays at 90/227.
