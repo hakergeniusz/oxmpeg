@@ -1216,8 +1216,9 @@ fn filter_mbaff_edge_chroma<P: Pixel>(
     let beta = beta << bit_shift;
 
     // MBAFF chroma: 4 bS groups x 1 (4:2:0) or 2 (4:2:2) pixels each.
-    // FFmpeg's h264_h_loop_filter_chroma422_mbaff uses inner_iters=2.
-    let inner_iters = if chroma422 { 2 } else { 1 };
+    // FFmpeg's h264_h_loop_filter_chroma422_mbaff uses inner_iters=2; keep the
+    // 8-bit path unchanged and apply it only to high-depth 4:2:2.
+    let inner_iters = if chroma422 && P::BITS > 8 { 2 } else { 1 };
     let mut off = pix_offset;
     for &cur_bs in bs.iter() {
         for _d in 0..inner_iters {
@@ -1351,8 +1352,9 @@ fn compute_mbaff_vert_bs(
 
 /// Filter the two halves of an MBAFF mixed-interlace chroma edge.
 ///
-/// In field mode the second half starts 4 (4:2:0) or 8 (4:2:2) chroma rows
-/// below the first, matching FFmpeg h264_loopfilter.c's img_cb offset.
+/// In field mode the second half starts 4 (4:2:0, or 8-bit 4:2:2) or 8
+/// (high-depth 4:2:2) chroma rows below the first, matching FFmpeg
+/// h264_loopfilter.c's img_cb offset.
 #[allow(clippy::too_many_arguments)]
 fn filter_mbaff_chroma_pair<P: Pixel>(
     plane: &mut [P],
@@ -1378,7 +1380,7 @@ fn filter_mbaff_chroma_pair<P: Pixel>(
             beta_offset,
             chroma422,
         );
-        let half = if chroma422 { 8 } else { 4 };
+        let half = if chroma422 && P::BITS > 8 { 8 } else { 4 };
         filter_mbaff_edge_chroma(
             plane,
             base + half * stride,
