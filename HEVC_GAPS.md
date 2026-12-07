@@ -763,3 +763,25 @@ inside the row, or from the WPP substream state at a row boundary. Next
 useful measurement: per-CTB reconstruction comparison (e.g. first differing
 CTB and its prediction mode), or raise the reference's compiled-in 4000-bin
 trace cap by rebuilding it.
+
+## Slice-start CABAC parity, bin-level (2026-12-07, no patch)
+
+Per-picture bin window (reference counter reset via gdb at ff_hevc_frame_rps,
+Oxmpeg's via an env-gated reset) on POC 4 of WPP_A_ericsson_MAIN10_2.bit, the
+first picture whose output differs:
+
+- With the current fixed even init branch, the FIRST regular bin already
+  diverges: Oxmpeg low=60755456 vs reference low=60755118. The difference
+  (338) is exactly the init-branch delta (odd branch adds
+  byte2<<2 + 2 = 174 instead of 1<<9 = 512), i.e. the reference took the ODD
+  branch for this slice start.
+- Applying slice-start parity with EBSP-coordinate mapping (emulation-prevention
+  bytes compensated) makes all 3414 traced regular bins of POC 4 identical to
+  the reference - the parity model is correct for this picture.
+- But the full 227-vector sweep then drops 90 -> 87 (WPP family still 0/12),
+  so the patch is not shippable. Either the RBSP->EBSP mapping convention
+  (p <= x vs p < x) is off for some NALs, or parity must not be applied at
+  every slice start. Do not reapply globally without resolving that.
+
+The reference's trace cap is compiled in at 4000 bins, so comparisons beyond
+the first window need a rebuilt reference.
