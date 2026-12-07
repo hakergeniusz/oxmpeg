@@ -206,15 +206,17 @@ pub fn compute_poc(
     } else {
         prev_poc_msb
     };
-    // For BLA picture types, POCmsb is set to 0.
-    if matches!(
+    // For BLA picture types, POCmsb is set to 0; the POC is still
+    // `POCmsb + pic_order_cnt_lsb`, not a full reset to zero.
+    let poc_msb = if matches!(
         nal_unit_type,
         NalUnitType::BlaWLp | NalUnitType::BlaWRadl | NalUnitType::BlaNLp
     ) {
         0
     } else {
-        poc_msb + poc_lsb
-    }
+        poc_msb
+    };
+    poc_msb + poc_lsb
 }
 
 fn decode_lt_rps(

@@ -253,8 +253,12 @@ fn map_pixel_format(chroma_format_idc: u32, bit_depth: u32) -> Option<PixelForma
         (8, 2) => Some(PixelFormat::Yuv422p),
         (8, 3) => Some(PixelFormat::Yuv444p),
         (10, 1) => Some(PixelFormat::Yuv420p10le),
+        (10, 2) => Some(PixelFormat::Yuv422p10le),
+        (10, 3) => Some(PixelFormat::Yuv444p10le),
+        (12, 1) => Some(PixelFormat::Yuv420p12le),
+        (12, 2) => Some(PixelFormat::Yuv422p12le),
         (12, 3) => Some(PixelFormat::Yuv444p12le),
-        // Core does not yet expose 9-bit or the remaining 10/12-bit variants.
+        // Core does not yet expose 9-bit, 12-bit monochrome or the 16-bit variants.
         _ => None,
     }
 }
