@@ -2245,7 +2245,13 @@ fn apply_mc_partition(
     };
 
     let cmvx = mvx;
-    let cmvy = mvy;
+    // FFmpeg h264_mb.c: for 4:2:0 field MBs the chroma MV is offset when
+    // predicting from a field of opposite parity (reference is the ref
+    // picture's field mask: 1 top, 2 bottom, 3 frame).
+    let mut cmvy = mvy;
+    if !chroma422 && ctx.mb_field && ctx.pic.chroma_format_idc == 1 {
+        cmvy += 2 * ((mb_y & 1) as i32 - (ref_pic.parity as i32 - 1));
+    }
     let chroma_ref_x = chroma_dst_x + (cmvx >> 3);
     // 4:2:2 chroma vertical MV is quarter-pel (ysh=2), not eighth-pel;
     // the fractional part is `(my << 1) & 7` in FFmpeg mc_dir_part.
