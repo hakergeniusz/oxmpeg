@@ -729,3 +729,23 @@ substream init from the previous entry. Measured on the WPP family: still
 desync therefore is not (only) the segment-state continuation; a bin-level
 comparison at the first divergent CTB is needed, as was done for QMATRIX.
 Reverted; the tree stays at 90/227.
+
+## WPP bin-level CABAC comparison (2026-12-07, no patch)
+
+Bin-level trace of the first picture of WPP_A_ericsson_MAIN10_2.bit with the
+reference's built-in `BIN_TRACE` (regular bins: `BIN n R ctx state low range
+value new_low`, bypass bins: `BIN n B value low range new_low`, one shared
+counter) and the same trace added temporarily to Oxmpeg's CABAC.
+
+Result: the **regular-bin sequences are identical for all 3301 traced bins**
+(context, state, low, range, value and resulting low all match). The only
+difference is how many single bypass bins were traced inside the window - a
+consequence of the bypass fast/slow path split, not of divergent decoding.
+
+So for this vector the entropy decode of picture 0 is bit-exact and the
+frame-4 pixel mismatch is **downstream of CABAC** (reference picture selection
+/ prediction / filtering), not a residual or CABAC bug. The earlier
+"row 1 onward is garbage" observation still needs a reference-picture
+explanation, and the WPP family should be debugged through the DPB, not the
+entropy decoder. The reference's trace cap is compiled in at 4000 bins, so
+comparisons beyond the first picture need a rebuilt reference.
