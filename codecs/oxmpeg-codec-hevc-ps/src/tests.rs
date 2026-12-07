@@ -415,6 +415,17 @@ fn hvcc_detection() {
 }
 
 #[test]
+fn bla_poc_keeps_poc_lsb() {
+    use crate::slice::compute_poc;
+    // poc_tid0 = 60, pic_order_cnt_lsb = 4 over a 64-LSB range: an ordinary
+    // picture wraps POCmsb up by one and lands at 68...
+    assert_eq!(compute_poc(6, 60, 4, NalUnitType::TrailR), 68);
+    // ...but a BLA picture forces POCmsb to 0 while keeping the LSB: POC 4,
+    // not a full reset to 0.
+    assert_eq!(compute_poc(6, 60, 4, NalUnitType::BlaWLp), 4);
+}
+
+#[test]
 fn invalid_inputs_rejected() {
     assert!(parse_vps(&[]).is_err());
     assert!(parse_sps(&[], 0).is_err());
