@@ -354,18 +354,17 @@ fn inline_deblock_paff_row(
     if fdc.postpone_deblock {
         return;
     }
-    let last_row = if bottom {
-        fdc.mb_height - 1
-    } else {
-        fdc.mb_height - 2
-    };
-    if deblock_enabled && decoded_row != last_row {
+    // One field row of delay: filter row decoded_row - 2 now that decoded_row
+    // is available. The last two rows of a field are filtered at the field
+    // end (bottom-field start flush for the top field, deblock_last_row for
+    // the bottom field), so every field row is filtered exactly once.
+    if deblock_enabled && decoded_row >= 2 {
         deblock::deblock_row(
             &mut fdc.pic,
             &fdc.mb_info,
             &fdc.slice_table,
             &fdc.slice_deblock_params,
-            decoded_row,
+            decoded_row - 2,
             mb_width,
         );
     }
