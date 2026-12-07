@@ -115,6 +115,9 @@ pub struct SliceDeblockParams {
     /// Luma bit depth from the SPS; selects the chroma QP mapping table and
     /// scales the deblocking thresholds (FFmpeg uses `1 << (bit_depth - 8)`).
     pub bit_depth_luma: u8,
+    /// True for SP/SI slices: H.264 8.7 fixes the boundary strength to 4 on
+    /// the macroblock edge and 3 on internal edges (JM loop_filter_normal.c).
+    pub is_sp: bool,
 }
 
 impl Default for SliceDeblockParams {
@@ -125,6 +128,7 @@ impl Default for SliceDeblockParams {
             disable_deblocking_filter_idc: 0,
             chroma_qp_index_offset: [0, 0],
             bit_depth_luma: 8,
+            is_sp: false,
         }
     }
 }
@@ -1820,7 +1824,15 @@ fn deblock_mb(
         } else {
             !top_available
         };
-        let luma_bs = compute_luma_bs(is_vertical, mb_info, mb_x, mb_y, mb_width);
+        let mut luma_bs = compute_luma_bs(is_vertical, mb_info, mb_x, mb_y, mb_width);
+        if params.is_sp {
+            // H.264 8.7 / JM loop_filter_normal.c: SP and SI slices use a
+            // fixed boundary strength, 4 on the macroblock edge and 3 on the
+            // internal edges, regardless of pixel data.
+            for (edge, bs_edge) in luma_bs.iter_mut().enumerate() {
+                *bs_edge = [if edge == 0 { 4 } else { 3 }; 4];
+            }
+        }
 
         trace!(
             mb_x, mb_y, is_vertical,
@@ -3096,6 +3108,7 @@ mod tests {
             disable_deblocking_filter_idc: 0,
             chroma_qp_index_offset: [0, 0],
             bit_depth_luma: 8,
+            is_sp: false,
         }];
         (mb_info, slice_table, slice_params)
     }
