@@ -1627,14 +1627,19 @@ impl H264Decoder {
                 let px = 10 * 16;
                 let py = 2 * 16;
                 let s = fdc.pic.y_stride;
-                let val = fdc.pic.y[py * s + px];
-                let val2 = fdc.pic.y[py * s + px + 2];
-                tracing::trace!(
-                    mb10_2_pixel0 = val,
-                    mb10_2_pixel2 = val2,
-                    y_ptr = ?fdc.pic.y.as_ptr(),
-                    "DPB store check"
-                );
+                // The probe reads macroblock (10, 2), which does not exist in
+                // pictures smaller than 11x3 macroblocks; guard the access so
+                // valid small pictures do not panic.
+                if px + 2 < s && py * s + px + 2 < fdc.pic.y.len() {
+                    let val = fdc.pic.y[py * s + px];
+                    let val2 = fdc.pic.y[py * s + px + 2];
+                    tracing::trace!(
+                        mb10_2_pixel0 = val,
+                        mb10_2_pixel2 = val2,
+                        y_ptr = ?fdc.pic.y.as_ptr(),
+                        "DPB store check"
+                    );
+                }
             }
 
             let mb_intra: Vec<bool> = fdc.mb_info.iter().map(|info| info.is_intra).collect();
