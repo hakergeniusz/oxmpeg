@@ -656,6 +656,19 @@ impl CtuDecoder<'_, '_> {
             let x = (rs % ctb_width) as i32 * (1 << self.sps.log2_ctb_size);
             let y = (rs / ctb_width) as i32 * (1 << self.sps.log2_ctb_size);
 
+            // FFmpeg ff_hevc_cabac_init(): a CTB that starts a new tile inside
+            // the slice restarts the arithmetic decoder at the byte-aligned
+            // position and re-initialises the context models.
+            if self.pps.tiles_enabled_flag
+                && ts > 0
+                && ts != self.slice_start_ts
+                && self.pps.tile.tile_id.get(ts) != self.pps.tile.tile_id.get(ts - 1)
+            {
+                self.cabac.reinit()?;
+                self.cabac.init_state_from_slice(self.sh);
+                self.first_qp_group = true;
+            }
+
             if self.pps.entropy_coding_sync_enabled_flag && ts.is_multiple_of(ctb_width) {
                 // hls_decode_neighbour(): the QP prediction group restarts on
                 // every CTB row when entropy sync is enabled.
@@ -703,26 +716,60 @@ impl CtuDecoder<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     fn decode_ctb(&mut self, rs: usize, x_ctb: i32, y_ctb: i32, ctb_ts: usize) -> Result<bool> {
         let sps = self.sps;
+        let pps = self.pps;
         let ctb_size = 1i32 << sps.log2_ctb_size;
         let ctb_addr_in_slice = rs as i32 - self.sh.slice_addr as i32;
-        let ctb_up_flag = y_ctb > 0 && ctb_addr_in_slice >= sps.ctb_width as i32;
-        let ctb_left_flag = x_ctb > 0 && ctb_addr_in_slice > 0;
-        let ctb_up_right_flag = y_ctb > 0
-            && ctb_addr_in_slice + 1 >= sps.ctb_width as i32
-            && rs + 1 < self.pic.tab_slice_address.len();
-        let ctb_up_left_flag = x_ctb > 0 && y_ctb > 0 && ctb_addr_in_slice > sps.ctb_width as i32;
+        let ctb_width = sps.ctb_width as usize;
         self.pic.tab_slice_address[rs] = self.sh.slice_addr as i32;
+        // FFmpeg hls_decode_neighbour(): tile boundaries make the left/upper
+        // neighbours unavailable and cap the tile's right edge.
+        let tid = pps.tile.tile_id.get(ctb_ts).copied().unwrap_or(0);
+        let tile_of = |r: usize| -> i32 {
+            pps.tile
+                .ctb_addr_rs_to_ts
+                .get(r)
+                .and_then(|&t| pps.tile.tile_id.get(t.max(0) as usize))
+                .copied()
+                .unwrap_or(-1)
+        };
+        let mut left_tile = false;
+        let mut up_tile = false;
+        let mut end_of_tiles_x = sps.width as i32;
+        if pps.tiles_enabled_flag {
+            if x_ctb > 0 {
+                left_tile = tile_of(rs - 1) != tid;
+            }
+            if y_ctb > 0 {
+                up_tile = tile_of(rs - ctb_width) != tid;
+            }
+            let tb_x = rs % ctb_width;
+            let tx = pps.tile.col_idx_x.get(tb_x).copied().unwrap_or(0).max(0) as usize;
+            end_of_tiles_x = pps
+                .tile
+                .col_bd
+                .get(tx + 1)
+                .copied()
+                .unwrap_or(sps.width as i32)
+                << sps.log2_ctb_size;
+        }
+        let ctb_up_flag = y_ctb > 0 && ctb_addr_in_slice >= ctb_width as i32 && !up_tile;
+        let ctb_left_flag = x_ctb > 0 && ctb_addr_in_slice > 0 && !left_tile;
+        let mut ctb_up_right_flag = y_ctb > 0 && ctb_addr_in_slice + 1 >= ctb_width as i32;
+        let mut ctb_up_left_flag = x_ctb > 0 && y_ctb > 0 && ctb_addr_in_slice > ctb_width as i32;
+        if pps.tiles_enabled_flag {
+            ctb_up_right_flag = ctb_up_right_flag && tile_of(rs + 1 - ctb_width) == tid;
+            ctb_up_left_flag = ctb_up_left_flag && tile_of(rs - 1 - ctb_width) == tid;
+        }
         let flags = NeighbourCtbFlags {
             ctb_left_flag,
             ctb_up_flag,
             ctb_up_left_flag,
             ctb_up_right_flag,
-            end_of_tiles_x: sps.width as i32,
+            end_of_tiles_x,
             end_of_tiles_y: (y_ctb + ctb_size).min(sps.height as i32),
         };
         self.ctb_flags = flags;
         self.ct_depth = 0;
-        let _ = ctb_ts;
 
         // SAO parameters (CABAC-coded, must be parsed here).
         self.hls_sao_param(rs, ctb_left_flag, ctb_up_flag)?;
