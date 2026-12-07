@@ -1163,7 +1163,10 @@ fn decode_cabac_mb_ref(
     list: usize,
     cache_pos: usize,
     is_b_slice: bool,
-    mb_field: bool,
+    // MBAFF field MB: the ref list is frame-based and ref_count was doubled
+    // (FFmpeg rc = ref_count << MB_MBAFF), so the decoded field index pairs
+    // up per frame. Pure PAFF keeps field indices: its list is field-based.
+    halve_ref: bool,
 ) -> i32 {
     let ref_a = cache.ref_cache[list][cache_pos - 1] as i32;
     let ref_b = cache.ref_cache[list][cache_pos - 8] as i32;
@@ -1202,7 +1205,7 @@ fn decode_cabac_mb_ref(
     // Field-coded MBAFF MBs select a field reference (index *2 + parity).
     // Oxmpeg stores frame references in `ref_pics`, so reduce to the frame
     // index here; field parity is applied by motion compensation.
-    if mb_field { ref_idx >> 1 } else { ref_idx }
+    if halve_ref { ref_idx >> 1 } else { ref_idx }
 }
 
 /// Check if a cache position refers to a direct-mode neighbor MB.
@@ -1238,7 +1241,8 @@ fn decode_cabac_mb_mvd_component(
     // This maps: amvd <= 2 -> +2, 3 <= amvd <= 32 -> +1, amvd >= 33 -> +0
     let ctx_offset = (((amvd - 3) >> 31) + ((amvd - 33) >> 31) + 2) as usize;
 
-    if reader.get_cabac(&mut state[ctx_base + ctx_offset]) == 0 {
+    let idx = ctx_base + ctx_offset;
+    if reader.get_cabac(&mut state[idx]) == 0 {
         return (0, 0);
     }
 
@@ -2414,8 +2418,16 @@ pub fn decode_mb_cabac(
                 // P_L0_16x16: one ref, one mvd
                 if ref_count_l0 > 1 {
                     mb.ref_idx_l0[0] = decode_cabac_mb_ref(
-                        reader, state, cache, cabac_nb, nb_left, nb_top, 0, SCAN8[0], false,
-                        mb_field,
+                        reader,
+                        state,
+                        cache,
+                        cabac_nb,
+                        nb_left,
+                        nb_top,
+                        0,
+                        SCAN8[0],
+                        false,
+                        mb_field && frame_mbaff,
                     ) as i8;
                 } else {
                     mb.ref_idx_l0[0] = 0;
@@ -2431,8 +2443,16 @@ pub fn decode_mb_cabac(
                     let scan8_n = SCAN8[part as usize * 8];
                     if ref_count_l0 > 1 {
                         mb.ref_idx_l0[part as usize] = decode_cabac_mb_ref(
-                            reader, state, cache, cabac_nb, nb_left, nb_top, 0, scan8_n, false,
-                            mb_field,
+                            reader,
+                            state,
+                            cache,
+                            cabac_nb,
+                            nb_left,
+                            nb_top,
+                            0,
+                            scan8_n,
+                            false,
+                            mb_field && frame_mbaff,
                         ) as i8;
                     } else {
                         mb.ref_idx_l0[part as usize] = 0;
@@ -2459,8 +2479,16 @@ pub fn decode_mb_cabac(
                     let scan8_n = SCAN8[part as usize * 4];
                     if ref_count_l0 > 1 {
                         mb.ref_idx_l0[part as usize] = decode_cabac_mb_ref(
-                            reader, state, cache, cabac_nb, nb_left, nb_top, 0, scan8_n, false,
-                            mb_field,
+                            reader,
+                            state,
+                            cache,
+                            cabac_nb,
+                            nb_left,
+                            nb_top,
+                            0,
+                            scan8_n,
+                            false,
+                            mb_field && frame_mbaff,
                         ) as i8;
                     } else {
                         mb.ref_idx_l0[part as usize] = 0;
@@ -2504,7 +2532,7 @@ pub fn decode_mb_cabac(
                             0,
                             SCAN8[i * 4],
                             false,
-                            mb_field,
+                            mb_field && frame_mbaff,
                         ) as i8;
                     } else {
                         mb.ref_idx_l0[i] = 0;
@@ -2580,7 +2608,7 @@ pub fn decode_mb_cabac(
                         0,
                         SCAN8[i * 4],
                         true,
-                        mb_field,
+                        mb_field && frame_mbaff,
                     ) as i8;
                 } else if info.2 {
                     mb.ref_idx_l0[i] = 0;
@@ -2611,7 +2639,7 @@ pub fn decode_mb_cabac(
                         1,
                         SCAN8[i * 4],
                         true,
-                        mb_field,
+                        mb_field && frame_mbaff,
                     ) as i8;
                 } else if info.3 {
                     mb.ref_idx_l1[i] = 0;
@@ -2712,8 +2740,16 @@ pub fn decode_mb_cabac(
                     let scan8_n = ref_scan8(p);
                     if ref_count_l0 > 1 {
                         mb.ref_idx_l0[p] = decode_cabac_mb_ref(
-                            reader, state, cache, cabac_nb, nb_left, nb_top, 0, scan8_n, true,
-                            mb_field,
+                            reader,
+                            state,
+                            cache,
+                            cabac_nb,
+                            nb_left,
+                            nb_top,
+                            0,
+                            scan8_n,
+                            true,
+                            mb_field && frame_mbaff,
                         ) as i8;
                     } else {
                         mb.ref_idx_l0[p] = 0;
@@ -2728,8 +2764,16 @@ pub fn decode_mb_cabac(
                     let scan8_n = ref_scan8(p);
                     if ref_count_l1 > 1 {
                         mb.ref_idx_l1[p] = decode_cabac_mb_ref(
-                            reader, state, cache, cabac_nb, nb_left, nb_top, 1, scan8_n, true,
-                            mb_field,
+                            reader,
+                            state,
+                            cache,
+                            cabac_nb,
+                            nb_left,
+                            nb_top,
+                            1,
+                            scan8_n,
+                            true,
+                            mb_field && frame_mbaff,
                         ) as i8;
                     } else {
                         mb.ref_idx_l1[p] = 0;

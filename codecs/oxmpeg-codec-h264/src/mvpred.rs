@@ -623,6 +623,21 @@ impl MvContext {
         let top_mb_y =
             |y: u32| -> Option<u32> { y.checked_sub(if self.field_top { 2 } else { 1 }) };
 
+        // Fetch a 4x4 block by absolute block coordinates. The C/D fallback
+        // below computes field-aware absolute coordinates, so the fetch must
+        // use the same ones instead of re-deriving them from (mb_x, mb_y).
+        let fetch_block = |abs_x: i32, abs_y: i32| -> Option<([i16; 2], i8)> {
+            if abs_x < 0
+                || abs_y < 0
+                || abs_x >= self.mb_width as i32 * 4
+                || abs_y >= self.mb_height as i32 * 4
+            {
+                return None;
+            }
+            let blk = ((abs_x % 4) + (abs_y % 4) * 4) as usize;
+            Some(self.get_for_list(abs_x as u32 / 4, abs_y as u32 / 4, blk, list))
+        };
+
         // Neighbor B (top)
         let (mv_b, ref_b, b_avail) = {
             let b_ok = blk_y > 0 || top_mb_y(mb_y).is_some_and(|y| same_slice(mb_x, y));
@@ -700,7 +715,7 @@ impl MvContext {
                                 || same_slice(d_mb_x, d_mb_y)
                         };
                     if d_ok {
-                        match self.try_get_neighbor_list(mb_x, mb_y, dl_x, dl_y, list) {
+                        match fetch_block(abs_dl_x, abs_dl_y) {
                             Some((mv, r)) => (mv, r, true),
                             None => ([0, 0], -1, false),
                         }
@@ -735,7 +750,7 @@ impl MvContext {
                 };
 
                 if d_mb_ok {
-                    match self.try_get_neighbor_list(mb_x, mb_y, dl_x, dl_y, list) {
+                    match fetch_block(abs_dl_x, abs_dl_y) {
                         Some((mv, r)) => (mv, r, true),
                         None => ([0, 0], -1, false),
                     }
