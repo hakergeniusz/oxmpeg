@@ -239,3 +239,31 @@ not be reproduced from the persisted patch plus documentation; the earlier
 exact variant likely lived only in ephemeral `/tmp` scripts. Future attempts
 should persist each successful hunk set, not just the final patch. Both
 hypotheses failed or were previously rejected, so no patch was committed.
+
+
+## Hi422FREXT16-19 4:2:2 high-depth verification (2026-12-07, patch 157e19a)
+
+Baseline HEAD 32d685c, fresh release binary in an isolated target dir:
+JVT-AVC_V1 83/135, JVT-FR-EXT 44/69, four-suite total 204/283.
+
+- **Sample scaling is correct where field structure is correct.**
+  HF17/HF19 (MBAFF) frame 0 is byte-exact against `ffmpeg_g` on all three
+  planes with deblocking disabled, so 10-bit 4:2:2 dequant, IDCT, prediction
+  and output packing are right.
+- **HF16/HF18 are entirely PAFF field pictures** (gdb `picture_structure`
+  is 1/2 for every picture, even though the first IDR parses as a frame
+  picture). The top field matches FFmpeg byte-for-byte for the first 16 MB
+  rows, i.e. frame even rows 0..30 including chroma; the first bad frame row
+  is 32 in Y, U and V. That is the known field row-mapping bug owned by the
+  PAFF/MBAFF agents, not a bit-depth issue.
+- **Deblocking-enabled HF17/HF19 frame 0 diverged** from FFmpeg in 176690 /
+  52132 samples (max delta 29 / 15) although the reconstruction was exact.
+  Root cause in `deblock.rs`: the MBAFF mixed-interlace special edges
+  (`deblock_mbaff_first_vert_edge`, `deblock_mbaff_horiz_edge0`) always
+  filtered `pic.y/u/v`, which are unused for bit depth > 8, and they lacked
+  FFmpeg's `alpha/beta/tc << (BIT_DEPTH - 8)` scaling and the 4:2:2 chroma
+  `inner_iters=2` / 8-row second-strip offset. Fixed in 157e19a: frame 0 is
+  now byte-exact on both vectors with deblocking on (0 differing samples).
+- Frames 1+ still diverge on HF17/HF19 (MBAFF field/CABAC chain, see the waves
+  above), so the four vectors still FAIL and the suite stays 204/283
+  (50/52, 27/27, 83/135, 44/69). No regression, no vector flipped.
