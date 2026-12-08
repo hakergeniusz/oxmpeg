@@ -1,23 +1,23 @@
 # Oxmpeg measured status
 
-Verified at HEAD `5af2515` (2026-11-29); the HEVC row was re-verified on
-2026-12-06 with the 2026-12-06 fix (87/227, see HEVC_GAPS.md). H.264 (201/283) and VP9 (226/226) were last fully verified
-on the renamed tree at `f41ffe0`, with no H.264/VP9 code changes since.
-Counts are bit-exact framecrc matches against FFmpeg, except the JVT rows,
-which are MD5 matches against the ITU reference YUV, and rows stating an SNR.
-Research appendices keep their original dates and commits; the numbers below
-are the current ones.
+Verified 2026-12-08. Counts are bit-exact framecrc matches against FFmpeg,
+except the JVT rows, which are MD5 matches against the ITU reference YUV, and
+rows stating an SNR. The HEVC sweep uses the reference flags
+`-reinit_filter 0 -noautorotate -an`. Research appendices keep their original
+dates and commits; the numbers below are the current ones.
 
 | Area | Measured result | Details / gaps |
 |---|---|---|
-| H.264, four suites combined | **206/283** | [H264.md](H264.md) |
+| H.264, four suites combined | **208/283** | [H264.md](H264.md) |
 | FATE CAVLC | 50/52 | Two FMO vectors yield no frames in either decoder; [H264_FMO_NOTES.md](H264_FMO_NOTES.md) |
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
-| JVT-AVC_V1 | 85/135 | [H264.md](H264.md) |
+| JVT-AVC_V1 | 87/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 44/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
-| HEVC, native port | 192/227 | [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
+| H.264 encoder (native) | IDR+P, I16x16, P16x16/P8x8, CAVLC, in-loop deblock | I4x4/I8x8 and CABAC are on branches (`codecs/oxmpeg-encoder-h264`) |
+| HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
 | VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
-| Opus SILK, `silk-lbrr-mono.mka` | Bit-exact with libopus; 9.80 dB vs FFmpeg native (resampler difference) | [DIVERGENCES.md](DIVERGENCES.md) |
+| AV1 FATE | **4/4** | `tests/fate/tests/fate_av1.rs` |
+| Opus | SILK RFC vectors bit-exact with libopus; Bad Apple max 1 LSB, 105.8 dB SNR | Resampler notes in [DIVERGENCES.md](DIVERGENCES.md) |
 
 ## Current caveats
 
@@ -69,7 +69,18 @@ are the current ones.
   The 2026-12-06 change (split-node `qPy_pred` latch, CCLM residual path,
   coefficient bypass-bits parity) lifted it to 87/227 (`PERSIST_RPARAM_A_RExt_Sony_1/3.bit`,
   `SAO_A_RExt_MediaTek_1.bit`, `WPP_HIGH_TP_444_8BIT_RExt_Apple_2.bit`),
-  no regressions.
+  no regressions. Later fixes recorded in HEVC_GAPS.md (DPB size, signed MC
+  origins, slice-segment CABAC continuation, weighted chroma/L1/bi prediction,
+  tile-boundary CABAC reinit, pixel-format mapping, container fixes and 8x8
+  merge-block CU origin) took it through 192/227 to the 2026-12-08 sweep:
+  **222/227 (97.8%)** with the reference flags
+  `-reinit_filter 0 -noautorotate -an` (221/227 with the shared script
+  unchanged, plus `dv84.mov`, whose reference command needs both flags).
+  The 5 remaining are `tile_row_order_damaged.hevc` (no deterministic
+  reference oracle), `two_first_slice.mp4` (truncated; Oxmpeg 30 vs reference
+  34 frames) and three vectors the reference itself cannot decode
+  (`hdr10plus-padded-1f.mp4`, `EXT_A_ericsson_3.bit`,
+  `TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
   `DSLICE_B_HHI_5.bit` has timed out occasionally under load but decodes
   normally when run directly on both decoders, so it is an environmental flake.
 - Older docs recording 3/227, 8/227, 211/226, 220/226, 222/226, 42/69,
@@ -136,9 +147,9 @@ measured, caveat: used a prebuilt binary containing all current H.264 fixes).
 
 ## HEVC failure map at 32/227 (classified 2026-11-27, rechecked 2026-11-28)
 
-At 18/227 this covered 209 failing vectors; at 32/227, 195 remained, and at
-the current 83/227, 144 remain
-(193 CRC diffs + 2 neither-decoder frame vectors). Measured: frame CRCs,
+At 18/227 this covered 209 failing vectors; at 32/227, 195 remained; at
+83/227, 144 remained (193 CRC diffs + 2 neither-decoder frame vectors). At the
+current 222/227, 5 remain (see the HEVC caveat above). Measured: frame CRCs,
 YUV first-diff coordinates/values, and
 FFmpeg no-loop-filter comparisons. Stage attribution is inferred from
 signatures/names/published gdb values, not Oxmpeg internal stage dumps.
