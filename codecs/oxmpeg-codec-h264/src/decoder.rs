@@ -2672,7 +2672,17 @@ impl H264Decoder {
 
                         // Update CABAC neighbor context for skip MB
                         cabac_nb.update_after_mb(
-                            mb_idx, true, false, false, false, 0, 0, &[0; 40], false,
+                            mb_idx,
+                            true,
+                            false,
+                            false,
+                            // B-slice skipped MBs carry MB_TYPE_DIRECT2 (FFmpeg
+                            // decode_mb_skip), so they count as direct neighbors.
+                            hdr.slice_type.is_b(),
+                            0,
+                            0,
+                            &[0; 40],
+                            false,
                         );
                         let skip_modes = if pps.constrained_intra_pred {
                             [-1i8; 16]
@@ -2681,6 +2691,7 @@ impl H264Decoder {
                         };
                         cabac_nb.store_intra4x4_modes(mb_idx, &skip_modes);
                         cabac_nb.update_mvd_ref_skip(mb_idx);
+                        cabac_nb.store_direct_info(mb_idx, false, [false; 4]);
 
                         mb_addr += 1;
                         mbs_decoded += 1;
@@ -2765,6 +2776,21 @@ impl H264Decoder {
                     mb_idx,
                     &mb_intra4x4_modes_i8(&mb, pps.constrained_intra_pred),
                 );
+                {
+                    // FFmpeg direct_table: per-8x8 direct flags for B_8x8 MBs,
+                    // read by the B-slice ref_idx context in fill().
+                    let is_b = hdr.slice_type.is_b();
+                    let is8x8 = is_b && mb.mb_type == 22; // B_8x8 raw index
+                    let mut part_direct = [false; 4];
+                    if mb.is_direct {
+                        part_direct = [true; 4];
+                    } else if is8x8 {
+                        for i in 0..4 {
+                            part_direct[i] = mb.sub_mb_type[i] == 0; // B_Direct_8x8
+                        }
+                    }
+                    cabac_nb.store_direct_info(mb_idx, is8x8, part_direct);
+                }
 
                 mb_addr += 1;
                 mbs_decoded += 1;
@@ -3005,7 +3031,17 @@ impl H264Decoder {
                         fdc.last_qscale_diff = 0;
 
                         cabac_nb.update_after_mb(
-                            mb_idx, true, false, false, false, 0, 0, &[0; 40], false,
+                            mb_idx,
+                            true,
+                            false,
+                            false,
+                            // B-slice skipped MBs carry MB_TYPE_DIRECT2 (FFmpeg
+                            // decode_mb_skip), so they count as direct neighbors.
+                            hdr.slice_type.is_b(),
+                            0,
+                            0,
+                            &[0; 40],
+                            false,
                         );
                         let skip_modes = if pps.constrained_intra_pred {
                             [-1i8; 16]
@@ -3014,6 +3050,7 @@ impl H264Decoder {
                         };
                         cabac_nb.store_intra4x4_modes(mb_idx, &skip_modes);
                         cabac_nb.update_mvd_ref_skip(mb_idx);
+                        cabac_nb.store_direct_info(mb_idx, false, [false; 4]);
                         cabac_nb.mb_field_flag[mb_idx] = mb_field_decoding_flag;
                         mbs_decoded += 1;
                         continue; // next pair_pos
@@ -3091,7 +3128,9 @@ impl H264Decoder {
                     fdc.direct_8x8_inference_flag,
                     fdc.decode_chroma,
                     mb_field_decoding_flag,
-                    true, // MBAFF frame: pairs of field/frame MBs
+                    // FFmpeg MB_MBAFF = mb_aff_frame && mb_field_decoding_flag:
+                    // only FIELD MBs double the effective reference count.
+                    mb_field_decoding_flag,
                     true, // FRAME_MBAFF = 1 for MBAFF frame pairs
                     sps.chroma_format_idc,
                     &nb,
@@ -3116,6 +3155,21 @@ impl H264Decoder {
                     mb_idx,
                     &mb_intra4x4_modes_i8(&mb, pps.constrained_intra_pred),
                 );
+                {
+                    // FFmpeg direct_table: per-8x8 direct flags for B_8x8 MBs,
+                    // read by the B-slice ref_idx context in fill().
+                    let is_b = hdr.slice_type.is_b();
+                    let is8x8 = is_b && mb.mb_type == 22; // B_8x8 raw index
+                    let mut part_direct = [false; 4];
+                    if mb.is_direct {
+                        part_direct = [true; 4];
+                    } else if is8x8 {
+                        for i in 0..4 {
+                            part_direct[i] = mb.sub_mb_type[i] == 0; // B_Direct_8x8
+                        }
+                    }
+                    cabac_nb.store_direct_info(mb_idx, is8x8, part_direct);
+                }
                 cabac_nb.mb_field_flag[mb_idx] = mb_field_decoding_flag;
                 mbs_decoded += 1;
             }
@@ -3142,6 +3196,16 @@ impl H264Decoder {
                 inline_deblock_pair_row(fdc, mb_y / 2, mb_width, deblock_enabled);
                 mb_x = 0;
                 mb_y += 2; // Skip to next pair row
+                // FFmpeg predict_field_decoding_flag (h264_slice.c:2630): the
+                // first pair of the next row inherits the field flag from its
+                // above MB when that one is in the same slice (the left MB check
+                // is the padding column at x=0 and never matches). The flag is
+                // only a prediction: a coded pair overwrites it from the stream.
+                if mb_y < mb_height {
+                    let above_idx = ((mb_y - 1) * mb_width) as usize;
+                    mb_field_decoding_flag = fdc.slice_table[above_idx] == fdc.current_slice
+                        && cabac_nb.mb_field_flag[above_idx];
+                }
             }
 
             // A slice that terminates at a pair-row boundary still completes
