@@ -67,6 +67,8 @@ pub struct H264Encoder {
     idr_pic_id: u32,
     /// Distance between IDR pictures; 0 keeps a single IDR at the start.
     gop: u32,
+    /// Whether P macroblocks may use 8x8 partitions (P_8x8).
+    p8x8: bool,
     /// Pictures encoded so far.
     frame_index: u32,
     /// `frame_num` of the next picture (H.264 7.4.3).
@@ -105,6 +107,7 @@ impl H264Encoder {
             Some(_) => return Err(Error::InvalidArgument),
         };
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
+        let p8x8 = builder.options.get_bool("p8x8").unwrap_or(true);
         let gop = match builder.options.get_i64("gop") {
             Some(gop) if gop >= 0 => u32::try_from(gop).map_err(|_| Error::InvalidArgument)?,
             Some(_) => return Err(Error::InvalidArgument),
@@ -120,6 +123,7 @@ impl H264Encoder {
             pcm_fallback,
             idr_pic_id: 0,
             gop,
+            p8x8,
             frame_index: 0,
             frame_num: 0,
             poc_lsb: 0,
@@ -184,6 +188,7 @@ impl H264Encoder {
             self.params.mb_width as usize,
             self.params.mb_height as usize,
             self.qp,
+            self.p8x8,
         );
         for mb_y in 0..self.params.mb_height as usize {
             for mb_x in 0..self.params.mb_width as usize {
@@ -201,9 +206,32 @@ impl H264Encoder {
         bw.into_bytes()
     }
 
-    /// One P picture: every macroblock is P_Skip, P_L0_16x16 or intra, with
-    /// skip runs coded as `mb_skip_run` (H.264 7.3.4).
+    /// One P picture: every macroblock is P_Skip, P_L0_16x16, P_8x8 or intra,
+    /// with skip runs coded as `mb_skip_run` (H.264 7.3.4).
+    ///
+    /// When P_8x8 is enabled and selected somewhere, the picture is coded a
+    /// second time without 8x8 partitions and the reconstruction with the
+    /// lower squared error is kept: at a fixed QP, a rate-distortion win that
+    /// reconstructs worse would lower PSNR.
     fn p_slice_rbsp(&self, picture: &mut Picture) -> Vec<u8> {
+        let recon_start = picture.recon.clone();
+        let (rbsp_p8x8, ssd_p8x8, used_p8x8) = self.p_slice_pass(picture, self.p8x8);
+        if !self.p8x8 || !used_p8x8 {
+            return rbsp_p8x8;
+        }
+        let recon_p8x8 = picture.recon.clone();
+        picture.recon = recon_start;
+        let (rbsp_16x16, ssd_16x16, _) = self.p_slice_pass(picture, false);
+        if ssd_16x16 < ssd_p8x8 {
+            return rbsp_16x16;
+        }
+        picture.recon = recon_p8x8;
+        rbsp_p8x8
+    }
+
+    /// One coding pass over a P picture, returning the slice RBSP, the
+    /// squared reconstruction error and whether P_8x8 was used.
+    fn p_slice_pass(&self, picture: &mut Picture, allow_p8x8: bool) -> (Vec<u8>, u64, bool) {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
@@ -213,6 +241,7 @@ impl H264Encoder {
             self.params.mb_width as usize,
             self.params.mb_height as usize,
             self.qp,
+            allow_p8x8,
         );
         let reference = self
             .reference
@@ -237,7 +266,32 @@ impl H264Encoder {
             bw.put_ue(skip_run);
         }
         bw.rbsp_trailing_bits();
-        bw.into_bytes()
+        let ssd = self.visible_ssd(&picture.source, &picture.recon);
+        (bw.into_bytes(), ssd, coder.used_p8x8())
+    }
+
+    /// Squared error between source and reconstruction over the visible
+    /// picture area; the macroblock padding is not part of the PSNR.
+    fn visible_ssd(&self, source: &PaddedPlanes, recon: &PaddedPlanes) -> u64 {
+        let stride = self.params.mb_width as usize * 16;
+        let chroma_stride = self.params.mb_width as usize * 8;
+        let width = self.params.width as usize;
+        let height = self.params.height as usize;
+        let mut ssd = 0u64;
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * stride + x;
+                ssd += u64::from(source.luma[idx].abs_diff(recon.luma[idx])).pow(2);
+            }
+        }
+        for y in 0..height.div_ceil(2) {
+            for x in 0..width.div_ceil(2) {
+                let idx = y * chroma_stride + x;
+                ssd += u64::from(source.cb[idx].abs_diff(recon.cb[idx])).pow(2);
+                ssd += u64::from(source.cr[idx].abs_diff(recon.cr[idx])).pow(2);
+            }
+        }
+        ssd
     }
 
     fn encode_frame(&mut self, frame: &Frame) -> Result<Packet> {

@@ -714,3 +714,107 @@ fn p_slice_non_macroblock_aligned_roundtrips() {
         assert!(psnr(&frames[i], frame) > 20.0, "frame {i}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// P_8x8 (8x8 partitions)
+// ---------------------------------------------------------------------------
+
+/// A static textured background where each 8x8 square moves in its own
+/// direction, so a 16x16 partition cannot predict a macroblock but 8x8
+/// partitions can.
+fn partitioned_motion_clip(width: u32, height: u32, frames: usize) -> Vec<Frame> {
+    let texture =
+        |u: i32, v: i32| (u.wrapping_mul(31) ^ v.wrapping_mul(57) ^ (u * v).rem_euclid(43)) as u8;
+    (0..frames)
+        .map(|t| {
+            let t = t as i32;
+            yuv420_frame(
+                width,
+                height,
+                |x, y| {
+                    let bx = x as i32 / 8;
+                    let by = y as i32 / 8;
+                    let (dx, dy) = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        [((bx * 7 + by * 13).rem_euclid(4)) as usize];
+                    texture(x as i32 - dx * t, y as i32 - dy * t)
+                },
+                |x, y| 128 + ((x + y) % 64) as u8,
+                |x, y| 64 + ((2 * x + y) % 96) as u8,
+            )
+        })
+        .collect()
+}
+
+/// Encodes `frames` twice at the same QP, once with P_8x8 enabled and once
+/// with only 16x16 inter partitions, returning both Annex B streams.
+fn encode_with_and_without_p8x8(
+    frames: &[Frame],
+    width: u32,
+    height: u32,
+    qp: &str,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut with = H264Encoder::new(&builder_with(width, height, &[("qp", qp)])).unwrap();
+    let with_p8x8 = encode_frames(&mut with, frames).concat();
+    let mut without =
+        H264Encoder::new(&builder_with(width, height, &[("qp", qp), ("p8x8", "0")])).unwrap();
+    let without_p8x8 = encode_frames(&mut without, frames).concat();
+    (with_p8x8, without_p8x8)
+}
+
+#[test]
+fn p_8x8_partitions_are_selected_and_roundtrip() {
+    let frames = partitioned_motion_clip(48, 32, 5);
+    let (stream, baseline) = encode_with_and_without_p8x8(&frames, 48, 32, "26");
+    assert_ne!(stream, baseline, "P_8x8 must be selected on this clip");
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    for (i, frame) in decoded.iter().enumerate() {
+        assert!(psnr(&frames[i], frame) > 30.0, "frame {i}");
+    }
+    // The 8x8 partitions must pay for themselves at the same QP.
+    assert!(
+        stream.len() < baseline.len(),
+        "P_8x8 stream {} B must be smaller than the 16x16 baseline {} B",
+        stream.len(),
+        baseline.len()
+    );
+}
+
+#[test]
+fn p_8x8_decodes_identically_with_ffmpeg() {
+    // 34x18 is not macroblock aligned, so the 8x8 partitions of the edge
+    // macroblocks read into the padded reference as well.
+    let frames = partitioned_motion_clip(34, 18, 5);
+    let (stream, baseline) = encode_with_and_without_p8x8(&frames, 34, 18, "26");
+    assert_ne!(stream, baseline, "P_8x8 must be selected on this clip");
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 34, 18, frames.len(), "p8x8") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg);
+}
+
+/// At equal QP the P_8x8 chain must never lose PSNR against the P_16x16
+/// baseline: the picture-level fallback keeps the better reconstruction.
+#[test]
+fn p_8x8_psnr_not_worse_than_p16x16() {
+    for (w, h) in [(48u32, 32u32), (34, 18)] {
+        let frames = partitioned_motion_clip(w, h, 5);
+        for qp in ["18", "26", "34"] {
+            let (stream, baseline) = encode_with_and_without_p8x8(&frames, w, h, qp);
+            let decoded = decode(&stream);
+            let decoded_baseline = decode(&baseline);
+            let with_p8x8 = mean_psnr(&frames[1..], &decoded[1..]);
+            let without = mean_psnr(&frames[1..], &decoded_baseline[1..]);
+            assert!(
+                with_p8x8 >= without,
+                "QP {qp} {w}x{h}: P_8x8 {with_p8x8:.3} dB < P_16x16 {without:.3} dB"
+            );
+        }
+    }
+}
