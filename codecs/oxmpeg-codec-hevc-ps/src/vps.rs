@@ -9,6 +9,11 @@ use crate::ptl::{ProfileTierLevel, SubLayerProfileTierLevel, parse_ptl};
 use crate::vui::{HrdParams, decode_hrd, read_window};
 use crate::{MAX_DPB_SIZE, MAX_LAYER_SETS, MAX_SUB_LAYERS, Window};
 
+/// FFmpeg `HEVC_SCALABILITY_MULTIVIEW` (`hevc.h`): stereoscopic / MV-HEVC.
+const SCALABILITY_MULTIVIEW: u16 = 1 << 14;
+/// FFmpeg `HEVC_SCALABILITY_AUXILIARY` (`hevc.h`): auxiliary layer, e.g. alpha.
+const SCALABILITY_AUXILIARY: u16 = 1 << 12;
+
 /// A VPS representation format (from the VPS extension), FFmpeg's
 /// `RepFormat`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +73,16 @@ impl Default for VpsExtension {
             rep_format: None,
             dpb_size: VpsDpbSize::default(),
         }
+    }
+}
+
+impl VpsExtension {
+    /// FFmpeg's `ff_hevc_is_alpha_video()`: a two-layer auxiliary video whose
+    /// second layer carries the alpha plane.
+    pub fn is_alpha_video(&self) -> bool {
+        self.nb_layers == 2
+            && self.layer_id_in_nuh[1] != 0
+            && self.scalability_mask_flag & SCALABILITY_AUXILIARY != 0
     }
 }
 
@@ -160,7 +175,7 @@ fn decode_vps_ext(
         return Err(Error::InvalidData);
     }
     // MULTIVIEW (bit 14) or AUXILIARY (bit 12).
-    if scalability_mask_flag & 0x4040 == 0 {
+    if scalability_mask_flag & (SCALABILITY_MULTIVIEW | SCALABILITY_AUXILIARY) == 0 {
         return Err(Error::PatchwelcomeNotImplemented);
     }
 
@@ -206,7 +221,7 @@ fn decode_vps_ext(
         for i in 0..num_scalability_types {
             dimension_id[i] = br.read_bits(dimension_id_len[i] as usize)?;
         }
-        if scalability_mask_flag & 0x4000 != 0 {
+        if scalability_mask_flag & SCALABILITY_MULTIVIEW != 0 {
             // MULTIVIEW: one extra dimension index.
             // (index is only used for the auxiliary check below)
         }
@@ -215,7 +230,7 @@ fn decode_vps_ext(
 
     let view_id_len = br.read_bits(4)? as usize;
     if view_id_len != 0 {
-        let count = if scalability_mask_flag & 0x4000 != 0 {
+        let count = if scalability_mask_flag & SCALABILITY_MULTIVIEW != 0 {
             2
         } else {
             1

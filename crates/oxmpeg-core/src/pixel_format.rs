@@ -7,6 +7,9 @@ use bitflags::bitflags;
 pub enum PixelFormat {
     None = -1,
     Yuv420p = 0,
+    /// planar YUV 4:2:0 with a full-resolution alpha plane, 20bpp.
+    /// Matches FFmpeg's `AV_PIX_FMT_YUVA420P` (libavutil/pixfmt.h).
+    Yuva420p = 35,
     Yuyv422 = 1,
     Rgb24 = 2,
     Bgr24 = 3,
@@ -91,6 +94,7 @@ impl PixelFormat {
         match self {
             PixelFormat::None => "none",
             PixelFormat::Yuv420p => "yuv420p",
+            PixelFormat::Yuva420p => "yuva420p",
             PixelFormat::Yuyv422 => "yuyv422",
             PixelFormat::Rgb24 => "rgb24",
             PixelFormat::Bgr24 => "bgr24",

@@ -59,6 +59,9 @@ pub struct Picture {
     pub crop: (u32, u32, u32, u32),
     /// Pixel format of the SPS that decoded this picture.
     pub pix_fmt: Option<oxmpeg_core::PixelFormat>,
+    /// Alpha plane, in the layout of plane 0. Filled from the auxiliary alpha
+    /// layer after it is decoded (FFmpeg's `replace_alpha_plane()`).
+    pub alpha: Option<Vec<u16>>,
 }
 
 impl Picture {
@@ -130,6 +133,7 @@ impl Picture {
             filter_slice_edges: vec![false; ctb_count],
             crop: (0, 0, 0, 0),
             pix_fmt: None,
+            alpha: None,
         }
     }
 
@@ -219,6 +223,30 @@ impl Picture {
             for y in 0..ch {
                 for x in 0..cw {
                     let v = self.planes[c][(y0 + y) * self.stride[c] + x0 + x];
+                    if bytes_per_sample == 1 {
+                        plane.push(v as u8);
+                    } else {
+                        plane.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            out.push((plane, cw * bytes_per_sample));
+        }
+        if let Some(alpha) = &self.alpha {
+            // The alpha plane has plane-0 geometry, so it uses the luma crop
+            // offsets (FFmpeg's AV_PIX_FMT_YUVA420P descriptor gives the alpha
+            // plane log2_chroma_w/h = 0).
+            let cw = self.width.saturating_sub((crop_left + crop_right) as usize);
+            let ch = self
+                .height
+                .saturating_sub((crop_top + crop_bottom) as usize);
+            let x0 = PAD + crop_left as usize;
+            let y0 = PAD + crop_top as usize;
+            let bytes_per_sample = usize::from(self.bit_depth > 8) + 1;
+            let mut plane = Vec::with_capacity(cw * ch * bytes_per_sample);
+            for y in 0..ch {
+                for x in 0..cw {
+                    let v = alpha[(y0 + y) * self.stride[0] + x0 + x];
                     if bytes_per_sample == 1 {
                         plane.push(v as u8);
                     } else {

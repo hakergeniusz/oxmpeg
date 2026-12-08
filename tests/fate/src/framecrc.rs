@@ -99,10 +99,21 @@ struct YuvGeometry {
     bytes_per_sample: usize,
     /// Number of planes rawvideo writes for this format: 1 for gray, 3 for YUV.
     planes: usize,
+    /// Whether plane 3 is a full-resolution alpha plane (YUVA formats).
+    alpha: bool,
 }
 
 impl YuvGeometry {
     fn for_format(format: PixelFormat) -> Option<Self> {
+        if format == PixelFormat::Yuva420p {
+            return Some(Self {
+                log2_chroma_w: 1,
+                log2_chroma_h: 1,
+                bytes_per_sample: 1,
+                planes: 4,
+                alpha: true,
+            });
+        }
         let (log2_chroma_w, log2_chroma_h, bytes_per_sample) = match format {
             PixelFormat::Yuv420p | PixelFormat::Yuvj420p => (1, 1, 1),
             PixelFormat::Yuv422p | PixelFormat::Yuvj422p => (1, 0, 1),
@@ -157,6 +168,7 @@ impl YuvGeometry {
                     log2_chroma_h,
                     bytes_per_sample,
                     planes: 3,
+                    alpha: false,
                 });
             }
         };
@@ -171,6 +183,7 @@ impl YuvGeometry {
             log2_chroma_h,
             bytes_per_sample,
             planes,
+            alpha: false,
         })
     }
 }
@@ -440,7 +453,7 @@ fn drain_frames(
                         "Y",
                     );
                     let mut raw = y;
-                    if geom.planes == 3 {
+                    if geom.planes >= 3 {
                         let u = pack_plane_or_exit(
                             &video.planes[1],
                             chroma_width,
@@ -457,6 +470,16 @@ fn drain_frames(
                         );
                         raw.extend_from_slice(&u);
                         raw.extend_from_slice(&v);
+                    }
+                    if geom.alpha {
+                        let a = pack_plane_or_exit(
+                            &video.planes[3],
+                            width,
+                            height,
+                            geom.bytes_per_sample,
+                            "A",
+                        );
+                        raw.extend_from_slice(&a);
                     }
 
                     // Optionally dump raw YUV

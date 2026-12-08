@@ -31,7 +31,7 @@ use oxmpeg_core::{CodecId, Error, MediaType, Result};
 
 use crate::filter::{boundary_strengths, filter_picture};
 use crate::intra::{IntraState, intra_defaults, intra_predict_tu, intra_prediction_unit};
-use crate::picture::{Picture, PictureStore};
+use crate::picture::{PAD, Picture, PictureStore};
 
 /// Snapshot of CABAC context models shared between WPP rows (FFmpeg's
 /// `common_cabac_state`).
@@ -39,6 +39,24 @@ type CabacStates = (
     [u8; oxmpeg_codec_hevc_cabac::HEVC_CONTEXTS],
     [u8; oxmpeg_codec_hevc_cabac::HEVC_STAT_COEFFS],
 );
+
+/// Per-layer decoding state, saved while another layer of the same access
+/// unit is decoded (FFmpeg's `HEVCLayerContext` plus the slice continuation
+/// state that FFmpeg keeps per layer through its local contexts).
+#[derive(Default)]
+struct LayerState {
+    dpb: Dpb,
+    pictures: PictureStore,
+    cur_ref: Option<FrameRef>,
+    sub_cabac: Option<CabacStates>,
+    common_cabac: Option<CabacStates>,
+    intra: Option<IntraState>,
+    sub_qp_y: i32,
+    sub_qpy_pred: i32,
+    filter_pps: Option<Pps>,
+    filter_sps: Option<Sps>,
+    last_sps_id: Option<u32>,
+}
 
 /// The native HEVC decoder.
 pub struct HevcDecoder {
@@ -84,6 +102,13 @@ pub struct HevcDecoder {
     sub_qp_y: i32,
     /// FFmpeg's `lc->sub.qPy_pred`: QP prediction state, also persistent.
     sub_qpy_pred: i32,
+    /// Saved state of the layers that are not currently decoded. The fields
+    /// above hold the state of `cur_layer`; switching layers swaps them in
+    /// and out (FFmpeg's `HEVCContext.layers[]`). Boxed and allocated on the
+    /// first switch so single-layer streams pay nothing.
+    layers: [Option<Box<LayerState>>; 2],
+    /// VPS layer index of the layer the fields above belong to.
+    cur_layer: usize,
 }
 
 impl HevcDecoder {
@@ -137,7 +162,40 @@ impl HevcDecoder {
             intra: None,
             sub_qp_y: 0,
             sub_qpy_pred: 0,
+            layers: std::array::from_fn(|_| None),
+            cur_layer: 0,
         })
+    }
+
+    /// Swap the live decoding fields with one saved layer slot.
+    fn swap_live_layer(&mut self, idx: usize) {
+        let saved: &mut LayerState = self.layers[idx]
+            .get_or_insert_with(|| Box::new(LayerState::default()))
+            .as_mut();
+        std::mem::swap(&mut self.dpb, &mut saved.dpb);
+        std::mem::swap(&mut self.pictures, &mut saved.pictures);
+        std::mem::swap(&mut self.cur_ref, &mut saved.cur_ref);
+        std::mem::swap(&mut self.sub_cabac, &mut saved.sub_cabac);
+        std::mem::swap(&mut self.common_cabac, &mut saved.common_cabac);
+        std::mem::swap(&mut self.intra, &mut saved.intra);
+        std::mem::swap(&mut self.sub_qp_y, &mut saved.sub_qp_y);
+        std::mem::swap(&mut self.sub_qpy_pred, &mut saved.sub_qpy_pred);
+        std::mem::swap(&mut self.filter_pps, &mut saved.filter_pps);
+        std::mem::swap(&mut self.filter_sps, &mut saved.filter_sps);
+        std::mem::swap(&mut self.last_sps_id, &mut saved.last_sps_id);
+    }
+
+    /// Switch the active layer. FFmpeg keeps one `HEVCLayerContext` per layer
+    /// and points at it; Rust cannot alias the fields that way, so the state is
+    /// parked in and loaded from the per-layer slots instead.
+    fn switch_layer(&mut self, layer: usize) {
+        if self.cur_layer == layer || layer >= self.layers.len() {
+            return;
+        }
+        // Park the live state in its own slot, then load the target's.
+        self.swap_live_layer(self.cur_layer);
+        self.swap_live_layer(layer);
+        self.cur_layer = layer;
     }
 
     /// Feed one packet (an access unit in HEVC) through the decoder.
@@ -181,9 +239,7 @@ impl HevcDecoder {
             trace!(nal_type = ?header.nal_unit_type, nuh_layer_id = header.nuh_layer_id, nal_len = nal.len(), "HEVC nal");
             let rbsp = ebsp_to_rbsp(ebsp);
             match header.nal_unit_type {
-                NalUnitType::Vps | NalUnitType::Sps | NalUnitType::Pps
-                    if header.nuh_layer_id == 0 =>
-                {
+                NalUnitType::Vps | NalUnitType::Sps | NalUnitType::Pps => {
                     if let Err(e) = self.ps.decode_nal(nal) {
                         // FFmpeg logs and keeps going when a parameter set
                         // cannot be parsed yet (e.g. a PPS that precedes its
@@ -196,17 +252,22 @@ impl HevcDecoder {
                         );
                     }
                 }
-                t if t.is_vcl() && header.nuh_layer_id == 0 => {
-                    self.decode_slice(&rbsp, header.nal_unit_type, header.nuh_temporal_id_plus1)
-                        .map_err(|e| {
-                            trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
-                            e
-                        })?;
+                t if t.is_vcl() => {
+                    self.decode_slice(
+                        &rbsp,
+                        header.nal_unit_type,
+                        header.nuh_temporal_id_plus1,
+                        header.nuh_layer_id,
+                    )
+                    .map_err(|e| {
+                        trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
+                        e
+                    })?;
                 }
                 _ => {}
             }
         }
-        self.finish_frame().map_err(|e| {
+        self.finish_all_layers().map_err(|e| {
             trace!(error = ?e, "HEVC finish_frame failed");
             e
         })?;
@@ -241,7 +302,13 @@ impl HevcDecoder {
     }
 
     /// Parse and decode one VCL NAL.
-    fn decode_slice(&mut self, rbsp: &[u8], nal_type: NalUnitType, tid_plus1: u8) -> Result<()> {
+    fn decode_slice(
+        &mut self,
+        rbsp: &[u8],
+        nal_type: NalUnitType,
+        tid_plus1: u8,
+        nuh_layer_id: u8,
+    ) -> Result<()> {
         // Peek the PPS id (first_slice flag, optional IRAP flag, then ue(v)).
         let mut br = BitReader::new(rbsp);
         let first_slice = br.read_flag()?;
@@ -254,25 +321,57 @@ impl HevcDecoder {
             let _ = br.read_flag()?; // no_output_of_prior_pics_flag
         }
         let pps_id = br.read_ue()?;
-        let pps = self
+        // A non-base layer whose parameter sets could not be parsed (for
+        // example an unsupported multi-layer SPS extension) is skipped, like
+        // FFmpeg skipping layers it does not decode. The base layer keeps
+        // strict error reporting.
+        let pps = match self
             .ps
             .pps_list
             .get(pps_id as usize)
             .and_then(Option::as_ref)
-            .ok_or(Error::InvalidData)?
-            .clone();
+        {
+            Some(pps) => pps.clone(),
+            None if nuh_layer_id > 0 => return Ok(()),
+            None => return Err(Error::InvalidData),
+        };
         let sps_id = pps.sps_id;
-        let sps = self
+        let sps = match self
             .ps
             .sps_list
             .get(sps_id as usize)
             .and_then(Option::as_ref)
-            .ok_or(Error::InvalidData)?
-            .clone();
+        {
+            Some(sps) => sps.clone(),
+            None if nuh_layer_id > 0 => return Ok(()),
+            None => return Err(Error::InvalidData),
+        };
+        // FFmpeg's decode_slice(): skip layers that are not decoded. Only
+        // the base layer and the alpha layer of an auxiliary video are
+        // decoded here; the alpha layer exists to fill the base frame's
+        // alpha plane.
+        let vps = self
+            .ps
+            .vps_list
+            .get(sps.vps_id as usize)
+            .and_then(Option::as_ref);
+        let extension = vps.and_then(|v| v.extension.as_ref());
+        let layer_idx: i32 = match extension {
+            Some(ext) => ext
+                .layer_idx
+                .get(nuh_layer_id as usize)
+                .copied()
+                .unwrap_or(-1) as i32,
+            None => -i32::from(nuh_layer_id != 0),
+        };
+        if layer_idx < 0 || (layer_idx > 0 && !extension.is_some_and(|e| e.is_alpha_video())) {
+            return Ok(());
+        }
+        self.switch_layer(layer_idx as usize);
         let header = oxmpeg_codec_hevc_ps::NalUnitHeader {
             forbidden_zero_bit: false,
             nal_unit_type: nal_type,
-            nuh_layer_id: 0,
+            nuh_layer_id,
             nuh_temporal_id_plus1: tid_plus1,
         };
         let sh = self.ps.parse_slice_header(
@@ -371,14 +470,22 @@ impl HevcDecoder {
         // FFmpeg's hevc_frame_start: a new sequence begins at an IDR/BLA
         // picture (or after an end-of-sequence). Only then are all pending
         // output frames drained (output_frames(0, 0, no_output_flag)).
-        let new_sequence = nal_type.is_idr()
-            || matches!(
-                nal_type,
-                NalUnitType::BlaWLp | NalUnitType::BlaWRadl | NalUnitType::BlaNLp
-            )
-            || self.last_eos;
+        // FFmpeg only starts a new sequence from the base layer: a higher
+        // layer starts its own picture inside an access unit whose base
+        // picture is still being decoded.
+        let new_sequence = self.cur_layer == 0
+            && (nal_type.is_idr()
+                || matches!(
+                    nal_type,
+                    NalUnitType::BlaWLp | NalUnitType::BlaWRadl | NalUnitType::BlaNLp
+                )
+                || self.last_eos);
         if new_sequence {
             self.flush_outputs(sh.no_output_of_prior_pics_flag)?;
+            self.dpb.clear_refs();
+        } else if nal_type.is_idr() {
+            // FFmpeg clears the references of the layer being started on
+            // every IDR, including the higher layers of an access unit.
             self.dpb.clear_refs();
         }
         // FFmpeg's set_sps path: an SPS change clears the reference flags but
@@ -480,7 +587,13 @@ impl HevcDecoder {
             .temporal_layer
             .get(sps.max_sub_layers.saturating_sub(1))
             .map_or(16, |t| t.max_dec_pic_buffering as usize);
-        self.emit_outputs(max_output, max_dpb)?;
+        if self.cur_layer == 0 {
+            self.emit_outputs(max_output, max_dpb)?;
+        } else {
+            // Higher layers only feed the base frame's alpha plane; their
+            // frames are never output (FFmpeg: layers_active_output = 1).
+            let _ = self.dpb.output_frames(max_output, max_dpb, false)?;
+        }
         Ok(())
     }
 
@@ -516,7 +629,64 @@ impl HevcDecoder {
                 filter_picture(pic, &sps, &pps, &rpl)?;
             }
         }
+        if self.cur_layer != 0 {
+            self.copy_alpha_plane(handle);
+        }
         Ok(())
+    }
+
+    /// Copy the decoded alpha layer's luma plane into the base layer's alpha
+    /// plane. FFmpeg's `replace_alpha_plane()` achieves the same by pointing
+    /// the alpha layer's plane 0 buffer at the base frame's plane 3.
+    fn copy_alpha_plane(&mut self, alpha_handle: FrameRef) {
+        // The base layer's current picture is the one this access unit
+        // belongs to; it is finished after the higher layers (see
+        // finish_all_layers), so cur_ref is still set.
+        let Some(base_layer) = self.layers[0].as_ref() else {
+            return;
+        };
+        let Some(base_handle) = base_layer.cur_ref else {
+            return;
+        };
+        let Some(alpha) = self.pictures.get(alpha_handle) else {
+            return;
+        };
+        let Some(base) = self.layers[0]
+            .as_mut()
+            .and_then(|l| l.pictures.get_mut(base_handle))
+        else {
+            return;
+        };
+        let w = base.width.min(alpha.width);
+        let h = base.height.min(alpha.height);
+        let dst_stride = base.stride[0];
+        let mut plane = vec![0u16; dst_stride * (base.height + 2 * PAD)];
+        for y in 0..h {
+            let src = (y + PAD) * alpha.stride[0] + PAD;
+            let dst = (y + PAD) * dst_stride + PAD;
+            plane[dst..dst + w].copy_from_slice(&alpha.planes[0][src..src + w]);
+        }
+        base.alpha = Some(plane);
+    }
+
+    /// Finish every layer's current picture (FFmpeg's `hevc_frame_end()`
+    /// loop at the end of `decode_nal_units()`). Higher layers finish first so
+    /// the alpha layer still sees the base layer's current picture.
+    fn finish_all_layers(&mut self) -> Result<()> {
+        let cur = self.cur_layer;
+        let mut result = Ok(());
+        for layer in (0..self.layers.len()).rev() {
+            // Layers that were never decoded have nothing to finish.
+            if layer != cur && self.layers[layer].is_none() {
+                continue;
+            }
+            self.switch_layer(layer);
+            if let Err(e) = self.finish_frame() {
+                result = Err(e);
+            }
+        }
+        self.switch_layer(cur);
+        result
     }
 
     /// Decode the slice data (CABAC + CTU loop), FFmpeg's `decode_slice_data`.
@@ -2843,7 +3013,9 @@ impl Decoder for HevcDecoder {
     fn receive_frame(&mut self) -> Result<Frame> {
         loop {
             if let Some(handle) = self.output_queue.pop_front() {
-                let pic = match self.pictures.get(handle) {
+                // Only the base layer is ever queued for output, and it may
+                // be parked in its layer slot while a higher layer decodes.
+                let pic = match self.pictures_of(0).and_then(|store| store.get(handle)) {
                     Some(p) => p,
                     None => continue,
                 };
@@ -2855,18 +3027,27 @@ impl Decoder for HevcDecoder {
                 // while older pictures are still being drained.
                 // A `match` here instead of `unwrap_or`: the fallback must not
                 // run (and return) when the picture format is already known.
-                let fmt = match oxmpeg_codec_hevc_ps::map_pixel_format(
-                    pic.chroma_format_idc,
-                    pic.bit_depth as u32,
-                )
-                .or_else(|| self.sps_pixfmt(handle))
-                {
-                    Some(f) => f,
-                    None => match pic.bit_depth {
-                        8 => PixelFormat::Yuv420p,
-                        10 => PixelFormat::Yuv420p10le,
+                // A filled alpha plane turns the base frame into a YUVA
+                // format (FFmpeg's map_to_alpha_format()).
+                let fmt = if pic.alpha.is_some() {
+                    match (pic.chroma_format_idc, pic.bit_depth) {
+                        (1, 8) => PixelFormat::Yuva420p,
                         _ => return Err(Error::PatchwelcomeNotImplemented),
-                    },
+                    }
+                } else {
+                    match oxmpeg_codec_hevc_ps::map_pixel_format(
+                        pic.chroma_format_idc,
+                        pic.bit_depth as u32,
+                    )
+                    .or_else(|| self.sps_pixfmt(handle))
+                    {
+                        Some(f) => f,
+                        None => match pic.bit_depth {
+                            8 => PixelFormat::Yuv420p,
+                            10 => PixelFormat::Yuv420p10le,
+                            _ => return Err(Error::PatchwelcomeNotImplemented),
+                        },
+                    }
                 };
                 trace!(
                     fmt = fmt.name(),
@@ -2900,6 +3081,10 @@ impl Decoder for HevcDecoder {
                 return Ok(frame);
             }
             if self.draining {
+                // Only the base layer is output; a higher layer's pending
+                // frames are discarded, never queued (FFmpeg's
+                // layers_active_output mask).
+                self.switch_layer(0);
                 self.flush_outputs(false)?;
                 if self.output_queue.is_empty() {
                     return Err(Error::Eof);
@@ -2928,6 +3113,11 @@ impl Decoder for HevcDecoder {
         self.last_sps_id = None;
         self.filter_pps = None;
         self.filter_sps = None;
+        for layer in &mut self.layers {
+            *layer = None;
+        }
+        // Every layer is cleared, so the live fields are layer 0's again.
+        self.cur_layer = 0;
         let _ = &self.params;
     }
 
@@ -2939,11 +3129,21 @@ impl Decoder for HevcDecoder {
 // Small accessors used by `receive_frame`. They keep the borrow of `self`
 // simple by deferring lookups until after the picture has been cloned.
 impl HevcDecoder {
+    /// Pictures of a layer: the live store for the current layer, the parked
+    /// slot for any other.
+    fn pictures_of(&self, layer: usize) -> Option<&PictureStore> {
+        if layer == self.cur_layer {
+            Some(&self.pictures)
+        } else {
+            self.layers[layer].as_ref().map(|l| &l.pictures)
+        }
+    }
+
     fn sps_pixfmt(&self, handle: FrameRef) -> Option<PixelFormat> {
         // FFmpeg reads the pixel format from the picture's own SPS
         // (`cur_frame->pps->sps`), not from the latest parameter set: after a
         // new SPS arrives, pending pictures must keep their format.
-        let pic = self.pictures.get(handle)?;
+        let pic = self.pictures_of(0)?.get(handle)?;
         pic.pix_fmt
             .or(match (pic.chroma_format_idc, pic.bit_depth) {
                 (0, 8) => Some(PixelFormat::Gray8),
@@ -2956,7 +3156,9 @@ impl HevcDecoder {
     fn pic_crop(&self, handle: FrameRef) -> (u32, u32, u32, u32) {
         // FFmpeg crops with the window of the picture's own SPS; the most
         // recently parsed SPS may belong to a later picture.
-        self.pictures.get(handle).map_or((0, 0, 0, 0), |p| p.crop)
+        self.pictures_of(0)
+            .and_then(|store| store.get(handle))
+            .map_or((0, 0, 0, 0), |p| p.crop)
     }
     fn pts_for(&self, _handle: FrameRef) -> i64 {
         self.pts
