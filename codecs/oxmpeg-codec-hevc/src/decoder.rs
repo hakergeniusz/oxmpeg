@@ -25,7 +25,7 @@ use oxmpeg_codec_hevc_refs::{
     TemporalCtx, luma_mv_merge_mode, luma_mv_mvp_mode, slice_rpl,
 };
 use oxmpeg_core::buffer::Buffer;
-use oxmpeg_core::frame::{Frame, FramePlane, PictureType};
+use oxmpeg_core::frame::{Frame, FrameData, FramePlane, PictureType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::{CodecId, Error, MediaType, Result};
 
@@ -90,6 +90,15 @@ pub struct HevcDecoder {
     slice_idx: usize,
     /// FFmpeg's `s->collocated_ref`, carried across dependent segments.
     slice_collocated: Option<FrameRef>,
+    /// `nuh_layer_id` decoded by this instance: 0 for the base layer, 1 for
+    /// the auxiliary (alpha) layer sub-decoder.
+    layer_id: u8,
+    /// Sub-decoder for the auxiliary alpha layer of a two-layer stream,
+    /// created on the first NAL that belongs to it.
+    sub: Option<Box<HevcDecoder>>,
+    /// Alpha-layer frames drained from `sub`, in output order, waiting to be
+    /// paired with the base-layer frame at the same position.
+    alpha_out: VecDeque<Frame>,
 }
 
 /// `ff_hevc_is_hvcc()` from hevc.h: distinguish an ISO/IEC 14496-15 hvcC
@@ -148,6 +157,9 @@ impl HevcDecoder {
             sub_qpy_pred: 0,
             slice_idx: 0,
             slice_collocated: None,
+            layer_id: 0,
+            sub: None,
+            alpha_out: VecDeque::new(),
         })
     }
 
@@ -184,6 +196,9 @@ impl HevcDecoder {
             }
         }
 
+        // A NAL of a higher layer: this instance is the base layer and a
+        // sub-decoder handles the auxiliary layer (alpha video).
+        let mut other_layer = false;
         for nal in nals {
             let (header, ebsp) = parse_nal_header(nal).map_err(|e| {
                 trace!(error = ?e, nal_len = nal.len(), "HEVC parse_nal_header failed");
@@ -191,9 +206,12 @@ impl HevcDecoder {
             })?;
             trace!(nal_type = ?header.nal_unit_type, nuh_layer_id = header.nuh_layer_id, nal_len = nal.len(), "HEVC nal");
             let rbsp = ebsp_to_rbsp(ebsp);
+            if header.nuh_layer_id > self.layer_id {
+                other_layer = true;
+            }
             match header.nal_unit_type {
                 NalUnitType::Vps | NalUnitType::Sps | NalUnitType::Pps
-                    if header.nuh_layer_id == 0 =>
+                    if header.nuh_layer_id <= self.layer_id =>
                 {
                     if let Err(e) = self.ps.decode_nal(nal) {
                         // FFmpeg logs and keeps going when a parameter set
@@ -207,7 +225,7 @@ impl HevcDecoder {
                         );
                     }
                 }
-                t if t.is_vcl() && header.nuh_layer_id == 0 => {
+                t if t.is_vcl() && header.nuh_layer_id == self.layer_id => {
                     self.decode_slice(&rbsp, header.nal_unit_type, header.nuh_temporal_id_plus1)
                         .map_err(|e| {
                             trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
@@ -216,6 +234,20 @@ impl HevcDecoder {
                 }
                 _ => {}
             }
+        }
+        // Layer 1 (alpha) NALs get their own decode context, exactly like
+        // FFmpeg's per-layer HEVCLayerContext. The sub-decoder re-parses the
+        // packet and only consumes its own layer's NALs (plus parameter sets).
+        if other_layer && self.layer_id == 0 && self.has_alpha_layer() {
+            if self.sub.is_none() {
+                let mut sub = HevcDecoder::new(self.params.clone())?;
+                sub.layer_id = 1;
+                self.sub = Some(Box::new(sub));
+            }
+            if let Some(sub) = self.sub.as_mut() {
+                sub.decode_packet(data, pts)?;
+            }
+            self.pump_sub()?;
         }
         self.finish_frame().map_err(|e| {
             trace!(error = ?e, "HEVC finish_frame failed");
@@ -527,6 +559,37 @@ impl HevcDecoder {
         let handles = self.dpb.output_frames(max_output, max_dpb, false)?;
         trace!(n = handles.len(), max_output, max_dpb, "HEVC emit_outputs");
         self.output_queue.extend(handles);
+        Ok(())
+    }
+
+    /// FFmpeg's `ff_hevc_is_alpha_video()`: a two-layer VPS whose second layer
+    /// is an auxiliary layer (alpha), not a second view. Multiview streams
+    /// also code two layers but keep only the base view's output.
+    fn has_alpha_layer(&self) -> bool {
+        self.ps.vps_list.iter().flatten().any(|vps| {
+            vps.extension.as_ref().is_some_and(|ext| {
+                ext.nb_layers == 2
+                    && ext.layer_id_in_nuh[1] != 0
+                    && ext.scalability_mask_flag & 0x1000 != 0
+            })
+        })
+    }
+
+    /// Move every available frame out of the alpha sub-decoder into the
+    /// pairing queue. The two layers have the same picture sequence, so the
+    /// k-th alpha output belongs to the k-th base output.
+    fn pump_sub(&mut self) -> Result<()> {
+        let mut frames = Vec::new();
+        if let Some(sub) = self.sub.as_mut() {
+            loop {
+                match sub.receive_frame() {
+                    Ok(f) => frames.push(f),
+                    Err(Error::Again) | Err(Error::Eof) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        self.alpha_out.extend(frames);
         Ok(())
     }
 
@@ -2895,6 +2958,9 @@ impl Decoder for HevcDecoder {
             }
             None => {
                 self.draining = true;
+                if let Some(sub) = self.sub.as_mut() {
+                    sub.send_packet(None)?;
+                }
                 Ok(())
             }
         }
@@ -2957,9 +3023,13 @@ impl Decoder for HevcDecoder {
                 if self.pic_key(handle) {
                     frame.flags |= oxmpeg_core::frame::FrameFlags::KEY;
                 }
+                if let Some(alpha) = self.alpha_out.pop_front() {
+                    frame = merge_alpha_frame(frame, alpha);
+                }
                 return Ok(frame);
             }
             if self.draining {
+                self.pump_sub()?;
                 self.flush_outputs(false)?;
                 if self.output_queue.is_empty() {
                     return Err(Error::Eof);
@@ -2971,6 +3041,10 @@ impl Decoder for HevcDecoder {
     }
 
     fn flush(&mut self) {
+        if let Some(sub) = self.sub.as_mut() {
+            sub.flush();
+        }
+        self.alpha_out.clear();
         self.ps = ParamSets::new();
         self.dpb.flush();
         self.pictures.clear();
@@ -3051,3 +3125,20 @@ impl DecoderFactory for HevcDecoderFactory {
 }
 
 inventory::submit!(&HevcDecoderFactory as &dyn DecoderFactory);
+
+/// Combine a decoded base-layer frame with the alpha layer's luma plane,
+/// producing FFmpeg's YUVA420P output. FFmpeg points the alpha frame's luma at
+/// the base frame's alpha plane (`refs.c:100`); copying the samples is the same
+/// result without sharing the buffer.
+fn merge_alpha_frame(mut base: Frame, alpha: Frame) -> Frame {
+    if let (FrameData::Video(base_video), FrameData::Video(alpha_video)) =
+        (&mut base.data, alpha.data)
+        && base_video.format == PixelFormat::Yuv420p
+        && alpha_video.format == PixelFormat::Yuv420p
+        && let Some(plane) = alpha_video.planes.into_iter().next()
+    {
+        base_video.planes.push(plane);
+        base_video.format = PixelFormat::Yuva420p;
+    }
+    base
+}

@@ -83,6 +83,8 @@ fn format_info(format: PixelFormat) -> FormatInfo {
     match format {
         // Planar 4:2:0, 8-bit.
         PixelFormat::Yuv420p | PixelFormat::Yuvj420p => FormatInfo::new([1, 1, 1, 0], 1, 1),
+        // Planar 4:2:0 with a full-resolution alpha plane, 8-bit.
+        PixelFormat::Yuva420p => FormatInfo::new([1, 1, 1, 1], 1, 1),
         // Planar 4:2:2, 8-bit.
         PixelFormat::Yuv422p | PixelFormat::Yuvj422p => FormatInfo::new([1, 1, 1, 0], 1, 0),
         // Planar 4:4:0, 8-bit (full-width, half-height chroma).

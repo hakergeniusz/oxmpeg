@@ -118,6 +118,8 @@ impl YuvGeometry {
             PixelFormat::Yuv444p10le | PixelFormat::Yuv444p10be => (0, 0, 2),
             PixelFormat::Yuv444p12le | PixelFormat::Yuv444p12be => (0, 0, 2),
             PixelFormat::Yuv420p16le | PixelFormat::Yuv420p16be => (1, 1, 2),
+            // YUVA420P: like yuv420p plus a full-resolution alpha plane.
+            PixelFormat::Yuva420p => (1, 1, 1),
             // Gray has no chroma planes; the plane count below marks it
             // single-plane so only Y is written.
             PixelFormat::Gray8 => (0, 0, 1),
@@ -160,9 +162,12 @@ impl YuvGeometry {
                 });
             }
         };
-        // Rawvideo writes a single plane for gray formats and three for YUV.
+        // Rawvideo writes a single plane for gray formats, three for YUV and
+        // four for YUVA (the alpha plane is full resolution).
         let planes = if format.name().starts_with("gray") {
             1
+        } else if format.name().starts_with("yuva") {
+            4
         } else {
             3
         };
@@ -457,7 +462,7 @@ fn drain_frames(
                         "Y",
                     );
                     let mut raw = y;
-                    if geom.planes == 3 {
+                    if geom.planes >= 3 {
                         let u = pack_plane_or_exit(
                             &video.planes[1],
                             chroma_width,
@@ -474,6 +479,16 @@ fn drain_frames(
                         );
                         raw.extend_from_slice(&u);
                         raw.extend_from_slice(&v);
+                    }
+                    if geom.planes == 4 {
+                        let a = pack_plane_or_exit(
+                            &video.planes[3],
+                            width,
+                            height,
+                            geom.bytes_per_sample,
+                            "A",
+                        );
+                        raw.extend_from_slice(&a);
                     }
 
                     // Optionally dump raw YUV

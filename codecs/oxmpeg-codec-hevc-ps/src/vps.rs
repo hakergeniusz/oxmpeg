@@ -159,8 +159,9 @@ fn decode_vps_ext(
     if num_scalability_types == 0 {
         return Err(Error::InvalidData);
     }
-    // MULTIVIEW (bit 14) or AUXILIARY (bit 12).
-    if scalability_mask_flag & 0x4040 == 0 {
+    // MULTIVIEW (bit 14) or AUXILIARY (bit 12), FFmpeg's
+    // HEVC_SCALABILITY_MULTIVIEW | HEVC_SCALABILITY_AUXILIARY.
+    if scalability_mask_flag & 0x5000 == 0 {
         return Err(Error::PatchwelcomeNotImplemented);
     }
 
