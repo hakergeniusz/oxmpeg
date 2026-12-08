@@ -13,7 +13,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
-use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
@@ -30,6 +30,7 @@ use crate::boxes;
 // ---------------------------------------------------------------------------
 
 /// Pre-computed per-sample entry for O(1) packet reads.
+#[derive(Clone, Copy)]
 struct SampleEntry {
     /// Byte offset in the file.
     offset: u64,
@@ -43,6 +44,8 @@ struct SampleEntry {
     duration: u32,
     /// Whether this sample is a sync (keyframe) sample.
     is_keyframe: bool,
+    /// 1-based sample description index from stsc (0 when unknown).
+    stsd_index: u32,
 }
 
 /// Build the flat sample index from the parsed sample table boxes.
@@ -79,6 +82,7 @@ fn build_sample_index(
                 cts_offset: 0,
                 duration: delta,
                 is_keyframe: false,
+                stsd_index: 0,
             });
             dts += delta as i64;
         }
@@ -110,9 +114,11 @@ fn build_sample_index(
         // Find which stsc entry applies to this chunk.
         // The last entry whose first_chunk <= chunk_1indexed wins.
         let mut samples_in_chunk = 0u32;
+        let mut stsd_index = 0u32;
         for entry in stsc.iter().rev() {
             if entry.0 <= chunk_1indexed {
                 samples_in_chunk = entry.1;
+                stsd_index = entry.2;
                 break;
             }
         }
@@ -131,6 +137,7 @@ fn build_sample_index(
             };
             samples[sample_idx].offset = chunk_offset + offset_in_chunk;
             samples[sample_idx].size = size;
+            samples[sample_idx].stsd_index = stsd_index;
             offset_in_chunk += size as u64;
             sample_idx += 1;
         }
@@ -164,7 +171,8 @@ struct TrackParseState {
     duration: u64,
     width: u32,
     height: u32,
-    stsd_entry: Option<boxes::StsdEntry>,
+    /// Every sample description of the track, in stsd order.
+    stsd_entries: Vec<boxes::StsdEntry>,
     stts: Vec<(u32, u32)>,
     stsc: Vec<(u32, u32, u32)>,
     fixed_sample_size: u32,
@@ -182,7 +190,7 @@ impl TrackParseState {
             duration: 0,
             width: 0,
             height: 0,
-            stsd_entry: None,
+            stsd_entries: Vec::new(),
             stts: Vec::new(),
             stsc: Vec::new(),
             fixed_sample_size: 0,
@@ -211,6 +219,11 @@ struct Mp4TrackState {
     samples: Vec<SampleEntry>,
     current_sample: usize,
     timescale: u32,
+    /// Per-description extradata, indexed by `SampleEntry::stsd_index - 1`.
+    stsd_entries: Vec<boxes::StsdEntry>,
+    /// Description index used by the last emitted sample (FFmpeg's
+    /// `MOVStreamContext::last_stsd_index`).
+    last_stsd_index: usize,
 }
 
 pub struct Mp4Demuxer {
@@ -283,10 +296,20 @@ impl Demuxer for Mp4Demuxer {
             }
 
             let stream_index = streams.len();
-            let stsd = match &tps.stsd_entry {
-                Some(e) => e,
-                None => continue,
-            };
+            if tps.stsd_entries.is_empty() {
+                continue;
+            }
+            // FFmpeg's mov_read_trak: the primary extradata is the one of
+            // entry[stsc[0].id - 1] when the first chunk already uses a later
+            // sample description, otherwise entry 0.
+            let primary_stsd_index = tps
+                .stsc
+                .first()
+                .map(|e| e.2 as usize)
+                .filter(|&id| id > 1 && id <= tps.stsd_entries.len())
+                .unwrap_or(1)
+                - 1;
+            let stsd = &tps.stsd_entries[primary_stsd_index];
 
             let samples = build_sample_index(
                 &tps.stts,
@@ -353,6 +376,8 @@ impl Demuxer for Mp4Demuxer {
                 samples,
                 current_sample: 0,
                 timescale: tps.timescale,
+                stsd_entries: tps.stsd_entries.clone(),
+                last_stsd_index: primary_stsd_index,
             });
         }
 
@@ -400,7 +425,7 @@ impl Demuxer for Mp4Demuxer {
 
         let track_idx = best_track.ok_or(Error::Eof)?;
         let track = &mut self.tracks[track_idx];
-        let sample = &track.samples[track.current_sample];
+        let sample = track.samples[track.current_sample];
 
         // Seek to sample position and read data
         io.seek(sample.offset)?;
@@ -415,6 +440,22 @@ impl Demuxer for Mp4Demuxer {
         pkt.pos = sample.offset as i64;
         if sample.is_keyframe {
             pkt.flags = PacketFlags::KEY;
+        }
+
+        // FFmpeg's mov_change_extradata(): when the sample description
+        // changes, hand the decoder the new extradata as packet side data.
+        if sample.stsd_index > 0 {
+            let stsd_index = sample.stsd_index as usize - 1;
+            if stsd_index < track.stsd_entries.len() && stsd_index != track.last_stsd_index {
+                track.last_stsd_index = stsd_index;
+                let extradata = &track.stsd_entries[stsd_index].extradata;
+                if !extradata.is_empty() {
+                    pkt.side_data.push(PacketSideData {
+                        data_type: PacketSideDataType::NewExtradata,
+                        data: extradata.clone(),
+                    });
+                }
+            }
         }
 
         track.current_sample += 1;
@@ -599,7 +640,7 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
 
         match &header.box_type {
             b"stsd" => {
-                tps.stsd_entry = Some(boxes::parse_stsd(io, payload_size)?);
+                tps.stsd_entries = boxes::parse_stsd(io, payload_size)?;
             }
             b"stts" => {
                 tps.stts = boxes::parse_stts(io)?;
@@ -761,6 +802,27 @@ mod tests {
         }
 
         muxer.write_trailer(&mut io).unwrap();
+    }
+
+    #[test]
+    fn test_sample_index_tracks_stsd_index() {
+        // Two chunks of two samples; the second chunk switches to the second
+        // sample description (stsc id 2), as in extradata-reload-multi-stsd.
+        let stts = [(4u32, 1u32)];
+        let stsc = [(1u32, 2u32, 1u32), (2, 2, 2)];
+        let sizes = [10u32, 20, 30, 40];
+        let chunks = [100u64, 200];
+        let samples = build_sample_index(&stts, &stsc, 0, &sizes, &chunks, &[], &[]);
+
+        assert_eq!(samples.len(), 4);
+        assert_eq!(samples[0].stsd_index, 1);
+        assert_eq!(samples[1].stsd_index, 1);
+        assert_eq!(samples[2].stsd_index, 2);
+        assert_eq!(samples[3].stsd_index, 2);
+        assert_eq!(samples[0].offset, 100);
+        assert_eq!(samples[1].offset, 110);
+        assert_eq!(samples[2].offset, 200);
+        assert_eq!(samples[3].offset, 230);
     }
 
     #[test]

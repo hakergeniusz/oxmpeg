@@ -58,7 +58,7 @@ use oxmpeg_core::Frame;
 use oxmpeg_core::error::Error;
 use oxmpeg_core::frame::FramePlane;
 use oxmpeg_core::media_type::MediaType;
-use oxmpeg_core::packet::PacketFlags;
+use oxmpeg_core::packet::{PacketFlags, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_format::context::InputContext;
 
@@ -249,6 +249,11 @@ fn main() {
     // FFmpeg configures its filter graph from the first decoded frame; later
     // frames with different dimensions are auto-scaled back to that size.
     let mut display_sizes: Vec<Option<(u32, u32)>> = Vec::new();
+    // A sample description change (AV_PKT_DATA_NEW_EXTRADATA) is a
+    // container-level reconfiguration. The HEVC sweep runs the FFmpeg
+    // reference with -reinit_filter 0, which passes such frames through at
+    // their native size, so stop rescaling that stream once it happens.
+    let mut autoscale: Vec<bool> = Vec::new();
 
     for stream in &ctx.streams {
         let cp = &stream.codec_params;
@@ -277,6 +282,7 @@ fn main() {
                     decoders.push(Some(dec));
                     decode_stream_indices.push(true);
                     display_sizes.push(None);
+                    autoscale.push(true);
                 }
                 Err(e) => {
                     eprintln!("Error creating decoder for stream {i}: {e}");
@@ -295,6 +301,7 @@ fn main() {
             decoders.push(None);
             decode_stream_indices.push(false);
             display_sizes.push(None);
+            autoscale.push(true);
         }
     }
 
@@ -306,6 +313,13 @@ fn main() {
 
                 if si < decode_stream_indices.len() && decode_stream_indices[si] {
                     // Decode mode: feed packet to decoder, output decoded frames
+                    if packet
+                        .side_data
+                        .iter()
+                        .any(|s| s.data_type == PacketSideDataType::NewExtradata)
+                    {
+                        autoscale[si] = false;
+                    }
                     let decoder = decoders[si].as_mut().unwrap();
                     if let Err(e) = decoder.send_packet(Some(&packet)) {
                         eprintln!("Error decoding packet for stream {si}: {e}");
@@ -317,6 +331,7 @@ fn main() {
                         &mut out,
                         &mut raw_yuv_file,
                         &mut display_sizes[si],
+                        autoscale[si],
                     );
                 } else {
                     // Passthrough mode: checksum raw packet data
@@ -347,6 +362,7 @@ fn main() {
                             &mut out,
                             &mut raw_yuv_file,
                             &mut display_sizes[si],
+                            autoscale[si],
                         );
                     }
                 }
@@ -363,10 +379,10 @@ fn main() {
 /// Apply FFmpeg's automatic output scaling: the first decoded frame's size
 /// becomes the filter graph's configured size, and later frames whose coded
 /// size differs are bicubic-rescaled to it.
-fn maybe_scale(frame: Frame, display_size: &mut Option<(u32, u32)>) -> Frame {
+fn maybe_scale(frame: Frame, display_size: &mut Option<(u32, u32)>, autoscale: bool) -> Frame {
     // Debug-only escape hatch for comparing raw decoder output against
     // FFmpeg's `-noautoscale` reference.
-    if std::env::var_os("OXMPEG_NO_AUTOSCALE").is_some() {
+    if !autoscale || std::env::var_os("OXMPEG_NO_AUTOSCALE").is_some() {
         return frame;
     }
     let size = match frame.video() {
@@ -396,11 +412,12 @@ fn drain_frames(
     out: &mut impl Write,
     raw_yuv_file: &mut Option<std::fs::File>,
     display_size: &mut Option<(u32, u32)>,
+    autoscale: bool,
 ) {
     loop {
         match decoder.receive_frame() {
             Ok(frame) => {
-                let frame = maybe_scale(frame, display_size);
+                let frame = maybe_scale(frame, display_size, autoscale);
                 if let Some(video) = frame.video() {
                     let geom = match YuvGeometry::for_format(video.format) {
                         Some(geom) => geom,

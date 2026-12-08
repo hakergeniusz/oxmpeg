@@ -59,6 +59,10 @@ pub struct Picture {
     pub crop: (u32, u32, u32, u32),
     /// Pixel format of the SPS that decoded this picture.
     pub pix_fmt: Option<oxmpeg_core::PixelFormat>,
+    /// Presentation timestamp of the packet that started this picture.
+    /// Output must use it, not the timestamp of whatever packet is being
+    /// decoded when a reordered picture is finally emitted.
+    pub pts: i64,
 }
 
 impl Picture {
@@ -130,6 +134,7 @@ impl Picture {
             filter_slice_edges: vec![false; ctb_count],
             crop: (0, 0, 0, 0),
             pix_fmt: None,
+            pts: 0,
         }
     }
 

@@ -62,8 +62,10 @@ pub struct HevcDecoder {
     slice_initialized: bool,
     cur_ref: Option<FrameRef>,
     pts: i64,
-    /// Set when an SPS changes geometry; forces a new sequence.
-    last_sps_id: Option<u32>,
+    /// SPS that started the most recent picture. Compared by value so an
+    /// SPS re-sent under the same id still forces a new sequence (FFmpeg
+    /// compares object identity with `l->sps != sps`).
+    last_sps: Option<Sps>,
     /// Filter parameters from the last decoded slice of the current picture.
     filter_pps: Option<Pps>,
     filter_sps: Option<Sps>,
@@ -86,6 +88,13 @@ pub struct HevcDecoder {
     sub_qpy_pred: i32,
 }
 
+/// `ff_hevc_is_hvcc()` from hevc.h: distinguish an ISO/IEC 14496-15 hvcC
+/// configuration record from an Annex B stream. The PS crate keeps its own
+/// copy private, so the check is repeated here.
+fn is_hvcc(data: &[u8]) -> bool {
+    data.len() >= 23 && (data[0] == 1 || (data[0] == 0 && (data[1] != 0 || data[2] > 1)))
+}
+
 impl HevcDecoder {
     /// Construct a decoder from stream parameters.
     pub fn new(params: CodecParameters) -> Result<Self> {
@@ -93,12 +102,8 @@ impl HevcDecoder {
         let mut nal_length_size = 0usize;
         if !params.extradata.is_empty() {
             ps.decode_extradata(&params.extradata)?;
-            // `ff_hevc_is_hvcc()` (hevc.h), inlined: the PS crate does not
-            // re-export its local helper.
-            let d = &params.extradata;
-            let is_hvcc = d.len() >= 23 && (d[0] == 1 || (d[0] == 0 && (d[1] != 0 || d[2] > 1)));
-            if is_hvcc {
-                nal_length_size = ((d[21] & 3) as usize) + 1;
+            if is_hvcc(&params.extradata) {
+                nal_length_size = ((params.extradata[21] & 3) as usize) + 1;
             }
         }
         Ok(Self {
@@ -128,7 +133,7 @@ impl HevcDecoder {
             slice_initialized: false,
             cur_ref: None,
             pts: 0,
-            last_sps_id: None,
+            last_sps: None,
             filter_pps: None,
             filter_sps: None,
             sub_cabac: None,
@@ -211,6 +216,16 @@ impl HevcDecoder {
             e
         })?;
         trace!("HEVC decode_packet ok");
+        Ok(())
+    }
+
+    /// FFmpeg's `hevc_decode_extradata()` for AV_PKT_DATA_NEW_EXTRADATA:
+    /// re-parse the parameter sets and adopt the NAL length size of hvcC.
+    fn update_extradata(&mut self, data: &[u8]) -> Result<()> {
+        self.ps.decode_extradata(data)?;
+        if is_hvcc(data) {
+            self.nal_length_size = ((data[21] & 3) as usize) + 1;
+        }
         Ok(())
     }
 
@@ -371,21 +386,24 @@ impl HevcDecoder {
         // FFmpeg's hevc_frame_start: a new sequence begins at an IDR/BLA
         // picture (or after an end-of-sequence). Only then are all pending
         // output frames drained (output_frames(0, 0, no_output_flag)).
+        // A changed SPS object also starts a new sequence (see the
+        // `l->sps != sps` branch below).
+        let sps_changed = self.last_sps.as_ref() != Some(sps);
         let new_sequence = nal_type.is_idr()
             || matches!(
                 nal_type,
                 NalUnitType::BlaWLp | NalUnitType::BlaWRadl | NalUnitType::BlaNLp
             )
-            || self.last_eos;
+            || self.last_eos
+            || sps_changed;
         if new_sequence {
             self.flush_outputs(sh.no_output_of_prior_pics_flag)?;
             self.dpb.clear_refs();
         }
-        // FFmpeg's set_sps path: an SPS change clears the reference flags but
-        // keeps frames that are still pending output.
-        if self.last_sps_id != Some(sps_id) {
-            self.dpb.clear_refs();
-            self.last_sps_id = Some(sps_id);
+        // FFmpeg's set_sps path: a new SPS object clears the reference flags,
+        // drains pending output as a new sequence and rebinds the format.
+        if sps_changed {
+            self.last_sps = Some(sps.clone());
         }
 
         trace!(
@@ -437,6 +455,7 @@ impl HevcDecoder {
             sps.output_window.bottom_offset,
         );
         picture.pix_fmt = sps.pix_fmt;
+        picture.pts = self.pts;
         self.pictures.insert(handle, picture);
         // Initialise deblock parameters for every CTB from the slice header.
         if let Some(frame) = self.dpb.frame_mut(slot) {
@@ -2830,6 +2849,16 @@ impl Decoder for HevcDecoder {
     fn send_packet(&mut self, packet: Option<&oxmpeg_core::packet::Packet>) -> Result<()> {
         match packet {
             Some(p) => {
+                // FFmpeg's hevc_receive_frame(): extradata carried by the
+                // packet (a mid-stream sample description change) is
+                // re-parsed before the NAL units.
+                for side in &p.side_data {
+                    if side.data_type == oxmpeg_core::packet::PacketSideDataType::NewExtradata
+                        && !side.data.is_empty()
+                    {
+                        self.update_extradata(&side.data)?;
+                    }
+                }
                 let pts = p.pts;
                 self.decode_packet(p.data.data(), pts)
             }
@@ -2925,7 +2954,7 @@ impl Decoder for HevcDecoder {
         self.no_rasl_output_flag = false;
         self.skipping_frame = false;
         self.slice_initialized = false;
-        self.last_sps_id = None;
+        self.last_sps = None;
         self.filter_pps = None;
         self.filter_sps = None;
         let _ = &self.params;
@@ -2958,8 +2987,8 @@ impl HevcDecoder {
         // recently parsed SPS may belong to a later picture.
         self.pictures.get(handle).map_or((0, 0, 0, 0), |p| p.crop)
     }
-    fn pts_for(&self, _handle: FrameRef) -> i64 {
-        self.pts
+    fn pts_for(&self, handle: FrameRef) -> i64 {
+        self.pictures.get(handle).map_or(self.pts, |p| p.pts)
     }
     fn pic_type(&self, _handle: FrameRef) -> PictureType {
         PictureType::None

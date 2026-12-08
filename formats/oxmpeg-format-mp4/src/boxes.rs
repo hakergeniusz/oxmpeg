@@ -200,6 +200,7 @@ pub fn parse_hdlr(io: &mut BufferedIo, payload_remaining: u64) -> Result<Hdlr> {
 // Sample description (stsd) — avc1 + avcC, mp4a + esds
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct StsdEntry {
     pub fourcc: [u8; 4],
     /// For video: width, height
@@ -212,39 +213,58 @@ pub struct StsdEntry {
     pub extradata: Vec<u8>,
 }
 
-pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<StsdEntry> {
+/// Parse every entry of a Sample Description box.
+///
+/// All entries are kept: the sample-to-chunk table may switch the sample
+/// description mid-stream, and FFmpeg stores one extradata blob per entry
+/// (`MOVStreamContext::extradata` array) to signal such switches.
+pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEntry>> {
     let (_version, _flags) = read_full_box_header(io)?;
     let entry_count = io.read_u32be()?;
-    if entry_count == 0 {
+    // FFmpeg rejects an empty table and caps the count at 1024.
+    if entry_count == 0 || entry_count > 1024 {
         return Err(Error::InvalidData);
     }
 
-    // Read the first sample entry (we only support single sample description)
-    let entry_header = read_box_header(io)?;
-    let fourcc = entry_header.box_type;
-    let entry_payload = entry_header.payload_size().unwrap_or(0);
+    let mut entries = Vec::with_capacity(entry_count as usize);
+    for _ in 0..entry_count {
+        let entry_header = read_box_header(io)?;
+        let fourcc = entry_header.box_type;
+        let entry_payload = entry_header.payload_size().unwrap_or(0);
+        let entry_start = io.tell()?;
 
-    match &fourcc {
-        b"avc1" | b"avc3" => parse_avc1_entry(io, fourcc, entry_payload),
-        b"hev1" | b"hvc1" => parse_hev1_entry(io, fourcc, entry_payload),
-        b"av01" => parse_av01_entry(io, fourcc, entry_payload),
-        b"mp4a" => parse_mp4a_entry(io, fourcc, entry_payload),
-        b"opus" | b"Opus" => parse_opus_entry(io, fourcc, entry_payload),
-        _ => {
-            // Unknown codec — skip the entry
-            if entry_payload > 0 {
-                io.skip(entry_payload)?;
+        let entry = match &fourcc {
+            b"avc1" | b"avc3" => parse_avc1_entry(io, fourcc, entry_payload)?,
+            b"hev1" | b"hvc1" => parse_hev1_entry(io, fourcc, entry_payload)?,
+            b"av01" => parse_av01_entry(io, fourcc, entry_payload)?,
+            b"mp4a" => parse_mp4a_entry(io, fourcc, entry_payload)?,
+            b"opus" | b"Opus" => parse_opus_entry(io, fourcc, entry_payload)?,
+            _ => {
+                // Unknown codec — skip the entry
+                if entry_payload > 0 {
+                    io.skip(entry_payload)?;
+                }
+                StsdEntry {
+                    fourcc,
+                    width: 0,
+                    height: 0,
+                    channel_count: 0,
+                    sample_rate: 0,
+                    extradata: Vec::new(),
+                }
             }
-            Ok(StsdEntry {
-                fourcc,
-                width: 0,
-                height: 0,
-                channel_count: 0,
-                sample_rate: 0,
-                extradata: Vec::new(),
-            })
+        };
+        entries.push(entry);
+
+        // The per-codec parser normally consumes the whole entry; make sure
+        // the reader is positioned at the next entry regardless.
+        let consumed = io.tell()? - entry_start;
+        if consumed < entry_payload {
+            io.skip(entry_payload - consumed)?;
         }
     }
+
+    Ok(entries)
 }
 
 fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
@@ -696,4 +716,36 @@ pub fn parse_ctts(io: &mut BufferedIo) -> Result<Vec<(u32, i32)>> {
         entries.push((count, offset));
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_format::io::FileIo;
+
+    #[test]
+    fn parse_stsd_keeps_every_entry() {
+        // Full box header, entry_count 2, then two sample entries with an
+        // unknown fourcc (skipped by payload size).
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        payload.extend_from_slice(&2u32.to_be_bytes()); // entry_count
+        for fourcc in [b"s263", b"mp4v"] {
+            payload.extend_from_slice(&16u32.to_be_bytes()); // entry size
+            payload.extend_from_slice(fourcc);
+            payload.extend_from_slice(&[0u8; 8]); // entry payload
+        }
+
+        let path = std::env::temp_dir().join("oxmpeg_parse_stsd_multi.bin");
+        std::fs::write(&path, &payload).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+
+        let entries = parse_stsd(&mut io, payload.len() as u64).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(&entries[0].fourcc, b"s263");
+        assert_eq!(&entries[1].fourcc, b"mp4v");
+
+        std::fs::remove_file(&path).ok();
+    }
 }
