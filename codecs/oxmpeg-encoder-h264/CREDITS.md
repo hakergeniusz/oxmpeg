@@ -52,4 +52,15 @@ Specification-level facts used, all cited inline in the code:
   including 8.4.1.1 for P_Skip) and 8.4.2 (inter prediction and
   interpolation).
 
+## In-loop deblocking
+
+- The filter is Oxmpeg's own H.264 decoder implementation
+  (`oxmpeg-codec-h264::deblock`, FFmpeg-derived and LGPL-2.1-or-later): the
+  encoder fills the same per-macroblock `MbDeblockInfo` the decoder produces
+  and runs `deblock_row` over its reconstruction, so both sides filter
+  identically.
+- The slice-header fields `disable_deblocking_filter_idc`,
+  `slice_alpha_c0_offset_div2` and `slice_beta_offset_div2` follow H.264
+  clause 7.3.3.
+
 No GPL-derived material is present in this crate.
