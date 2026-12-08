@@ -2464,6 +2464,7 @@ pub fn decode_mb_cabac(
                 } else {
                     mb.ref_idx_l0[0] = 0;
                 }
+                mb.ref_raw_l0[0] = ref_raw as i8;
                 fill_rectangle(&mut cache.ref_cache[0], SCAN8[0], 4, 4, 8, ref_raw as i8);
                 let (mx, my, ax, ay) = decode_cabac_mb_mvd(reader, state, cache, 0, SCAN8[0]);
                 mb.mvd_l0[0] = [mx, my];
@@ -2481,6 +2482,7 @@ pub fn decode_mb_cabac(
                     } else {
                         mb.ref_idx_l0[part as usize] = 0;
                     }
+                    mb.ref_raw_l0[part as usize] = ref_raw as i8;
                     fill_rectangle(&mut cache.ref_cache[0], scan8_n, 4, 2, 8, ref_raw as i8);
                 }
                 for part in 0..2u32 {
@@ -2502,6 +2504,7 @@ pub fn decode_mb_cabac(
                     } else {
                         mb.ref_idx_l0[part as usize] = 0;
                     }
+                    mb.ref_raw_l0[part as usize] = ref_raw as i8;
                     fill_rectangle(&mut cache.ref_cache[0], scan8_n, 2, 4, 8, ref_raw as i8);
                 }
                 for part in 0..2u32 {
@@ -2530,6 +2533,7 @@ pub fn decode_mb_cabac(
                     } else {
                         mb.ref_idx_l0[i] = 0;
                     }
+                    mb.ref_raw_l0[i] = ref_raw as i8;
                     fill_rectangle(
                         &mut cache.ref_cache[0],
                         SCAN8[i * 4],
@@ -2594,6 +2598,7 @@ pub fn decode_mb_cabac(
                 if info.2 && ref_count_l0 > 1 {
                     ref_raw = decode_cabac_mb_ref(reader, state, cache, 0, SCAN8[i * 4], true);
                     mb.ref_idx_l0[i] = ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                    mb.ref_raw_l0[i] = ref_raw as i8;
                 } else if info.2 {
                     mb.ref_idx_l0[i] = 0;
                 }
@@ -2616,6 +2621,7 @@ pub fn decode_mb_cabac(
                 if info.3 && ref_count_l1 > 1 {
                     ref_raw = decode_cabac_mb_ref(reader, state, cache, 1, SCAN8[i * 4], true);
                     mb.ref_idx_l1[i] = ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                    mb.ref_raw_l1[i] = ref_raw as i8;
                 } else if info.3 {
                     mb.ref_idx_l1[i] = 0;
                 }
@@ -2720,6 +2726,7 @@ pub fn decode_mb_cabac(
                     } else {
                         mb.ref_idx_l0[p] = 0;
                     }
+                    mb.ref_raw_l0[p] = ref_raw as i8;
                     let (w, h) = part_dims(p);
                     fill_rectangle(&mut cache.ref_cache[0], scan8_n, w, h, 8, ref_raw as i8);
                 }
@@ -2735,6 +2742,7 @@ pub fn decode_mb_cabac(
                     } else {
                         mb.ref_idx_l1[p] = 0;
                     }
+                    mb.ref_raw_l1[p] = ref_raw as i8;
                     let (w, h) = part_dims(p);
                     fill_rectangle(&mut cache.ref_cache[1], scan8_n, w, h, 8, ref_raw as i8);
                 }
