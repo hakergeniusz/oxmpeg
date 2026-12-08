@@ -96,14 +96,24 @@ fn main() {
         let t0 = Instant::now();
         let name = Path::new(f).file_name().and_then(|n| n.to_str()).unwrap_or(f).to_string();
         let (wl, _) = run(Command::new(&ox).arg(f));
-        // -reinit_filter 0 is an INPUT option (before -i): without it the
-        // reference CLI truncates output on streams that change resolution or
-        // bit depth mid-sequence (filter reinit ENOMEM), making those vectors
-        // uncomparable.
+        // Input options (before -i): -reinit_filter 0 keeps streams that change
+        // resolution or bit depth mid-sequence comparable (filter reinit
+        // ENOMEM truncates output otherwise); -noautorotate neutralizes the
+        // Display Matrix so rotated mov/mp4 vectors compare in coded orientation.
+        // -an is an output option: the pinned reference build has no audio
+        // encoders, so an audio track aborts the whole output before video.
         let (fl, _) = run(Command::new(&reference)
-            .args(["-bitexact", "-v", "error", "-reinit_filter", "0", "-i"])
+            .args([
+                "-bitexact",
+                "-v",
+                "error",
+                "-reinit_filter",
+                "0",
+                "-noautorotate",
+                "-i",
+            ])
             .arg(f)
-            .args(["-f", "framecrc", "-"]));
+            .args(["-an", "-f", "framecrc", "-"]));
         let wl = crc_lines(&wl);
         let fl = crc_lines(&fl);
         let dt = t0.elapsed().as_secs_f32();
