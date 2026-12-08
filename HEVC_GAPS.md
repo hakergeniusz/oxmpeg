@@ -921,3 +921,33 @@ origin and pre-computed na from the 4x8 PU, so the second PU of an 8x8 CU got
 a wrong candidate list.
 
 Full sweep on main: 188/227 -> 192/227 (84.6%), no vector lost.
+
+## 2026-12-08: dv84.mov reference unlock, no decoder difference
+
+`hevc/dv84.mov` (HEVC Main 10, 1920x1080, AAC track, Display Matrix -90) was
+one of the 5 vectors that "error out in the reference FFmpeg itself". The
+reference is only blocked by the invocation:
+
+    /var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g -bitexact -v error -noautorotate \
+        -i fate-suite/hevc/dv84.mov -an -f framecrc -
+
+decodes 100/100 frames (rc 0). Without `-an` the minimal reference build fails
+to select a pcm_s16le encoder for the AAC track; without `-noautorotate` the
+Display Matrix makes it emit 1080x1920.
+
+Measured against a fresh build of this tree (`oxmpeg-framecrc`): all 100
+framecrc Adler-32 values match the reference, and the raw yuv420p10le dumps are
+byte-identical for all 100 frames
+(sha256 `4a934fce63d1cfc136c4c645e0fe61f6c214602c731a3b54aa749a6ad28b171d`).
+There is no plane, frame or byte-order difference.
+
+The earlier "all 100 CRCs differ, low 16 bits match" observation was measured
+against the rotated reference (1080x1920): a 90 degree rotation permutes the
+same samples, so the Adler-32 sum (low 16 bits) is unchanged while the
+position-weighted part differs. Measured: full CRC match 0/100, low-16 match
+100/100.
+
+Full 227-vector sweep with the shared script unchanged: 221/227, same 5
+reference errors and the same `tile_row_order_damaged.hevc` failure as before,
+so no regression. Adding `-noautorotate -an` for dv84.mov to the sweep
+reference command counts it as a pass: 222/227.
