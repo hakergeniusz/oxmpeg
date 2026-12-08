@@ -1,9 +1,10 @@
 //! Encode a raw YUV 4:2:0 8-bit file into an Annex B H.264 stream.
 //!
-//! Usage: `encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop] [key=value ...]`
+//! Usage: `encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop] [entropy] [key=value ...]`
 //!
 //! Trailing `key=value` arguments set any encoder option, e.g. `p8x8=0` or
-//! `i8x8=1`.
+//! `i8x8=1`; the third positional argument may also be a bare entropy
+//! value (`cavlc` or `cabac`).
 
 use std::env;
 use std::fs;
@@ -32,7 +33,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 5 {
         return Err(
-            "usage: encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop] [key=value ...]"
+            "usage: encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop] [entropy] [key=value ...]"
                 .into(),
         );
     }
@@ -66,6 +67,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         builder.options.set(key, value);
+    }
+    if let Some(entropy) = args.get(7).filter(|a| !a.contains('=')) {
+        builder.options.set("entropy", entropy.clone());
     }
     let mut encoder = H264Encoder::new(&builder)?;
 

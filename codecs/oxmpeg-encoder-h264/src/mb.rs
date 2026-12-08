@@ -2,7 +2,7 @@
 //! DC Hadamard, I_4x4 and I_8x8 (I_NxN) with per-block mode decision over the
 //! nine Intra_4x4/Intra_8x8 prediction modes and the 4x4 or 8x8 transform, the
 //! 8x8 intra chroma prediction, forward transform, quantization,
-//! reconstruction and CAVLC residual syntax. I_PCM stays available as a
+//! reconstruction and CAVLC/CABAC residual syntax. I_PCM stays available as a
 //! fallback. Inter (P) macroblock coding lives in the same file.
 
 use oxmpeg_codec_h264::deblock::MbDeblockInfo;
@@ -16,6 +16,7 @@ use oxmpeg_codec_h264::mvpred::{self, MvContext};
 use oxmpeg_codec_h264::tables::{ZIGZAG_SCAN_4X4, ZIGZAG_SCAN_8X8_CAVLC};
 
 use crate::bitwriter::{BitWriter, BitWriterCheckpoint, se_len, ue_len};
+use crate::cabac_syntax::{CabacSlice, NnzView};
 use crate::cavlc::{write_cbp_inter, write_cbp_intra4x4, write_residual_block};
 use crate::me::MotionEstimator;
 use crate::picture::PaddedPlanes;
@@ -381,6 +382,45 @@ struct ChromaCoding {
     cbp: u32,
 }
 
+/// Samples of one coded I_16x16 macroblock, before entropy-coding the syntax.
+struct I16Coded {
+    pred_mode: u8,
+    chroma_mode: u8,
+    /// Luma DC levels in raster order.
+    dc_levels: [i32; 16],
+    /// Per raster block, AC levels in scan order (index 0 is zigzag position 1).
+    ac_levels: [[i32; 15]; 16],
+    luma_cbp: u32,
+    chroma: ChromaCoding,
+    ssd: u64,
+}
+
+/// Samples of one coded P_L0_16x16 macroblock, before entropy-coding the syntax.
+struct P16Coded {
+    /// Per raster block, all sixteen levels in scan order.
+    levels: [[i32; 16]; 16],
+    luma_cbp: u32,
+    chroma: ChromaCoding,
+    ssd: u64,
+}
+
+/// Reconstruction, neighbour counts and bit position of one macroblock, saved
+/// so a trial encoding can be rolled back.
+struct SamplesState {
+    luma: [u8; 256],
+    cb: [u8; 64],
+    cr: [u8; 64],
+    nnz_luma: [u8; 16],
+    nnz_cb: [u8; 4],
+    nnz_cr: [u8; 4],
+}
+
+/// Quantized inter residual of one macroblock, ready to be written.
+struct InterResidualCoded {
+    levels: [[i32; 16]; 16],
+    luma_cbp: u32,
+    chroma: ChromaCoding,
+}
 /// Per-macroblock encoder state: quantization parameters, the dequantization
 /// table, the non-zero-count context used for CAVLC `coeff_token` selection
 /// and the motion-vector context used for P-slice prediction.
@@ -1377,17 +1417,17 @@ impl MbCoder {
         }
     }
 
-    /// Codes one I_16x16 macroblock and returns the squared reconstruction
-    /// error (luma and chroma).
-    fn write_i16x16(
+    /// Codes the samples of one I_16x16 macroblock: luma prediction,
+    /// transform, quantization and reconstruction, chroma prediction and
+    /// chroma residual coding. Returns everything the syntax writers need, so
+    /// the CAVLC and CABAC paths share one decision path.
+    fn code_i16x16(
         &mut self,
-        bw: &mut BitWriter,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
         mb_x: usize,
         mb_y: usize,
-        mb_type_offset: u32,
-    ) -> u64 {
+    ) -> I16Coded {
         let luma_stride = self.mb_width * 16;
         let chroma_stride = self.mb_width * 8;
         let has_top = mb_y > 0;
@@ -1509,38 +1549,6 @@ impl MbCoder {
         let chroma_mode = self.predict_chroma(source, recon, mb_x, mb_y);
 
         let chroma = self.code_chroma(source, recon, mb_x, mb_y);
-        let cbp_chroma = chroma.cbp;
-
-        // --- Syntax: mb_type, chroma mode, QP delta, residuals. ---
-        let mb_type = 1 + u32::from(best_mode) + 4 * cbp_chroma + 12 * u32::from(luma_cbp != 0);
-
-        bw.put_ue(mb_type + mb_type_offset);
-        bw.put_ue(u32::from(chroma_mode));
-        bw.put_se(i32::from(self.qp) - self.last_qp);
-        self.last_qp = i32::from(self.qp);
-
-        // Luma DC in zigzag scan order.
-        let mut dc_scan = [0i32; 16];
-        for k in 0..16 {
-            dc_scan[k] = dc_levels[ZIGZAG_SCAN_4X4[k] as usize];
-        }
-        let nc = self.nc_luma(mb_x * 4, mb_y * 4);
-        write_residual_block(bw, &dc_scan, 16, nc);
-
-        // Luma AC blocks in H.264 block scan order.
-        if luma_cbp != 0 {
-            for scan_idx in 0..16 {
-                let raster = SCAN_TO_RASTER[scan_idx];
-                let bx = raster % 4;
-                let by = raster / 4;
-                let nc = self.nc_luma(mb_x * 4 + bx, mb_y * 4 + by);
-                let nz = write_residual_block(bw, &ac_levels[raster], 15, nc);
-                self.nnz_luma[(mb_y * 4 + by) * self.mb_width * 4 + mb_x * 4 + bx] = nz;
-            }
-        }
-
-        // Chroma DC (nC = -1, the chroma DC context), then chroma AC.
-        self.write_chroma(bw, mb_x, mb_y, &chroma);
 
         // --- Squared error of the reconstruction. ---
         let mut ssd = 0u64;
@@ -1558,7 +1566,63 @@ impl MbCoder {
                 ssd += u64::from(source.cr[idx].abs_diff(recon.cr[idx])).pow(2);
             }
         }
-        ssd
+        I16Coded {
+            pred_mode: best_mode,
+            chroma_mode,
+            dc_levels,
+            ac_levels,
+            luma_cbp,
+            chroma,
+            ssd,
+        }
+    }
+
+    /// Codes one I_16x16 macroblock with CAVLC and returns the squared
+    /// reconstruction error.
+    fn write_i16x16(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mb_type_offset: u32,
+    ) -> u64 {
+        let coded = self.code_i16x16(source, recon, mb_x, mb_y);
+
+        let mb_type = 1
+            + u32::from(coded.pred_mode)
+            + 4 * coded.chroma.cbp
+            + 12 * u32::from(coded.luma_cbp != 0);
+        bw.put_ue(mb_type + mb_type_offset);
+        bw.put_ue(u32::from(coded.chroma_mode));
+        bw.put_se(i32::from(self.qp) - self.last_qp);
+        self.last_qp = i32::from(self.qp);
+
+        // Luma DC in zigzag scan order.
+        let mut dc_scan = [0i32; 16];
+        for (k, slot) in dc_scan.iter_mut().enumerate() {
+            *slot = coded.dc_levels[ZIGZAG_SCAN_4X4[k] as usize];
+        }
+        let nc = self.nc_luma(mb_x * 4, mb_y * 4);
+        write_residual_block(bw, &dc_scan, 16, nc);
+
+        // Luma AC blocks in H.264 block scan order.
+        if coded.luma_cbp != 0 {
+            for scan_idx in 0..16 {
+                let raster = SCAN_TO_RASTER[scan_idx];
+                let bx = raster % 4;
+                let by = raster / 4;
+                let nc = self.nc_luma(mb_x * 4 + bx, mb_y * 4 + by);
+                let nz = write_residual_block(bw, &coded.ac_levels[raster], 15, nc);
+                self.nnz_luma[(mb_y * 4 + by) * self.mb_width * 4 + mb_x * 4 + bx] = nz;
+            }
+        }
+
+        // Chroma DC (nC = -1, the chroma DC context), then chroma AC.
+        self.write_chroma(bw, mb_x, mb_y, &coded.chroma);
+
+        coded.ssd
     }
 
     /// Codes one I_PCM macroblock (H.264 7.3.4) and copies the source samples
@@ -1917,6 +1981,82 @@ impl MbCoder {
         ssd
     }
 
+    /// Saves the reconstruction and non-zero counts touched by one
+    /// macroblock, so a trial encoding can be rolled back.
+    fn save_samples(&self, recon: &PaddedPlanes, mb_x: usize, mb_y: usize) -> SamplesState {
+        let mut state = SamplesState {
+            luma: [0u8; 256],
+            cb: [0u8; 64],
+            cr: [0u8; 64],
+            nnz_luma: [0u8; 16],
+            nnz_cb: [0u8; 4],
+            nnz_cr: [0u8; 4],
+        };
+        let x = mb_x * 16;
+        let y = mb_y * 16;
+        for j in 0..16 {
+            let row = (y + j) * self.luma_stride + x;
+            state.luma[j * 16..(j + 1) * 16].copy_from_slice(&recon.luma[row..row + 16]);
+        }
+        let cx = mb_x * 8;
+        let cy = mb_y * 8;
+        for j in 0..8 {
+            let row = (cy + j) * self.chroma_stride + cx;
+            state.cb[j * 8..(j + 1) * 8].copy_from_slice(&recon.cb[row..row + 8]);
+            state.cr[j * 8..(j + 1) * 8].copy_from_slice(&recon.cr[row..row + 8]);
+        }
+        for y4 in 0..4 {
+            for x4 in 0..4 {
+                state.nnz_luma[y4 * 4 + x4] =
+                    self.nnz_luma[(mb_y * 4 + y4) * self.mb_width * 4 + mb_x * 4 + x4];
+            }
+        }
+        for y2 in 0..2 {
+            for x2 in 0..2 {
+                let idx = (mb_y * 2 + y2) * self.mb_width * 2 + mb_x * 2 + x2;
+                state.nnz_cb[y2 * 2 + x2] = self.nnz_cb[idx];
+                state.nnz_cr[y2 * 2 + x2] = self.nnz_cr[idx];
+            }
+        }
+        state
+    }
+
+    /// Restores the samples saved by [`Self::save_samples`].
+    fn restore_samples(
+        &mut self,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        state: SamplesState,
+    ) {
+        let x = mb_x * 16;
+        let y = mb_y * 16;
+        for j in 0..16 {
+            let row = (y + j) * self.luma_stride + x;
+            recon.luma[row..row + 16].copy_from_slice(&state.luma[j * 16..(j + 1) * 16]);
+        }
+        let cx = mb_x * 8;
+        let cy = mb_y * 8;
+        for j in 0..8 {
+            let row = (cy + j) * self.chroma_stride + cx;
+            recon.cb[row..row + 8].copy_from_slice(&state.cb[j * 8..(j + 1) * 8]);
+            recon.cr[row..row + 8].copy_from_slice(&state.cr[j * 8..(j + 1) * 8]);
+        }
+        for y4 in 0..4 {
+            for x4 in 0..4 {
+                self.nnz_luma[(mb_y * 4 + y4) * self.mb_width * 4 + mb_x * 4 + x4] =
+                    state.nnz_luma[y4 * 4 + x4];
+            }
+        }
+        for y2 in 0..2 {
+            for x2 in 0..2 {
+                let idx = (mb_y * 2 + y2) * self.mb_width * 2 + mb_x * 2 + x2;
+                self.nnz_cb[idx] = state.nnz_cb[y2 * 2 + x2];
+                self.nnz_cr[idx] = state.nnz_cr[y2 * 2 + x2];
+            }
+        }
+    }
+
     /// Saves the reconstruction, non-zero counts, bit position and QP state
     /// touched by one macroblock, so a trial encoding can be rolled back.
     fn save_state(
@@ -2035,6 +2175,29 @@ impl MbCoder {
         }
     }
 
+    /// Codes the samples of one P_L0_16x16 macroblock: motion compensation,
+    /// luma and chroma residual coding. Returns the quantized levels and the
+    /// squared reconstruction error; the syntax writers consume the result.
+    // Same natural grouping as the P macroblock coder: pictures, position, MV.
+    #[allow(clippy::too_many_arguments)]
+    fn code_p16x16(
+        &mut self,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mv: [i16; 2],
+    ) -> P16Coded {
+        self.mc_mb(recon, reference, mb_x, mb_y, mv);
+        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+        P16Coded {
+            levels: coded.levels,
+            luma_cbp: coded.luma_cbp,
+            chroma: coded.chroma,
+            ssd: self.mb_ssd(source, recon, mb_x, mb_y),
+        }
+    }
     /// Codes one P_L0_16x16 macroblock: motion compensation, the inter
     /// macroblock header and the residual syntax. Returns the squared
     /// reconstruction error.
@@ -2482,24 +2645,16 @@ impl MbCoder {
         self.write_inter_residual(bw, source, recon, mb_x, mb_y, dct8x8_allowed)
     }
 
-    /// Codes the luma and chroma residual of an inter macroblock whose
-    /// prediction is already in `recon`, writes the coded block pattern and
-    /// the QP delta, and returns the squared reconstruction error.
-    ///
-    /// `dct8x8_allowed` mirrors the decoder's condition for reading the
-    /// `transform_size_8x8_flag` bit of an inter macroblock: the PPS enables
-    /// the 8x8 transform and every sub-macroblock partition is 8x8
-    /// (H.264 7.3.5.3.1). The encoder codes the residual 4x4 only, so the bit
-    /// is always 0, but it must be present exactly when the decoder reads it.
-    fn write_inter_residual(
+    /// Transforms, quantizes and reconstructs the inter residual whose
+    /// prediction is already in `recon`, returning the coded levels.
+    /// Shared by the CAVLC and CABAC inter syntax writers.
+    fn code_inter_residual(
         &mut self,
-        bw: &mut BitWriter,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
         mb_x: usize,
         mb_y: usize,
-        dct8x8_allowed: bool,
-    ) -> u64 {
+    ) -> InterResidualCoded {
         let x = mb_x * 16;
         let y = mb_y * 16;
         let stride = self.luma_stride;
@@ -2551,6 +2706,33 @@ impl MbCoder {
 
         // Chroma residual and reconstruction; the prediction is in recon.
         let chroma = self.code_chroma(source, recon, mb_x, mb_y);
+        InterResidualCoded {
+            levels,
+            luma_cbp,
+            chroma,
+        }
+    }
+    /// Codes the luma and chroma residual of an inter macroblock whose
+    /// prediction is already in `recon`, writes the coded block pattern and
+    /// the QP delta, and returns the squared reconstruction error.
+    ///
+    /// `dct8x8_allowed` mirrors the decoder's condition for reading the
+    /// `transform_size_8x8_flag` bit of an inter macroblock: the PPS enables
+    /// the 8x8 transform and every sub-macroblock partition is 8x8
+    /// (H.264 7.3.5.3.1). The encoder codes the residual 4x4 only, so the bit
+    /// is always 0, but it must be present exactly when the decoder reads it.
+    fn write_inter_residual(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        dct8x8_allowed: bool,
+    ) -> u64 {
+        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+        let luma_cbp = coded.luma_cbp;
+        let chroma = &coded.chroma;
 
         let cbp = luma_cbp | (chroma.cbp << 4);
         write_cbp_inter(bw, cbp);
@@ -2570,17 +2752,362 @@ impl MbCoder {
             let group = (by / 2) * 2 + bx / 2;
             let nc = self.nc_luma(mb_x * 4 + bx, mb_y * 4 + by);
             let nz = if luma_cbp & (1 << group) != 0 {
-                write_residual_block(bw, &levels[raster], 16, nc)
+                write_residual_block(bw, &coded.levels[raster], 16, nc)
             } else {
                 0
             };
             self.nnz_luma[(mb_y * 4 + by) * self.mb_width * 4 + mb_x * 4 + bx] = nz;
         }
 
-        self.write_chroma(bw, mb_x, mb_y, &chroma);
+        self.write_chroma(bw, mb_x, mb_y, chroma);
 
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
+    // ------------------------------------------------------------------
+    // CABAC
+    // ------------------------------------------------------------------
+
+    /// Picture-wide non-zero-count view for CABAC context derivation.
+    fn nnz_view(&self) -> NnzView<'_> {
+        NnzView {
+            luma: &self.nnz_luma,
+            cb: &self.nnz_cb,
+            cr: &self.nnz_cr,
+            luma_width: self.mb_width * 4,
+            chroma_width: self.mb_width * 2,
+        }
+    }
+
+    /// CABAC variant of [`Self::encode_mb`]: codes one intra macroblock.
+    /// I_PCM is not supported in CABAC-coded slices by this encoder.
+    pub fn encode_mb_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+    ) {
+        self.is_intra[mb_y * self.mb_width + mb_x] = true;
+        self.transform_8x8[mb_y * self.mb_width + mb_x] = false;
+        let coded = self.code_i16x16(source, recon, mb_x, mb_y);
+        self.write_i16x16_cabac(cabac, mb_x, mb_y, &coded, false);
+        self.mark_dc_modes(mb_x, mb_y);
+    }
+
+    /// Codes one I_16x16 macroblock with CABAC.
+    fn write_i16x16_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        mb_x: usize,
+        mb_y: usize,
+        coded: &I16Coded,
+        p_slice: bool,
+    ) {
+        let luma_cbp = coded.luma_cbp != 0;
+        if p_slice {
+            cabac.p_intra(mb_x, mb_y, coded.pred_mode, coded.chroma.cbp, luma_cbp);
+        } else {
+            cabac.intra_mb_type(
+                mb_x,
+                mb_y,
+                3,
+                true,
+                coded.pred_mode,
+                coded.chroma.cbp,
+                luma_cbp,
+            );
+        }
+        cabac.chroma_pred_mode(mb_x, mb_y, coded.chroma_mode);
+        cabac.qp_delta(i32::from(self.qp));
+
+        // Luma DC in significance-map (zigzag) order.
+        let mut dc_scan = [0i32; 16];
+        for (k, slot) in dc_scan.iter_mut().enumerate() {
+            *slot = coded.dc_levels[ZIGZAG_SCAN_4X4[k] as usize];
+        }
+        let dc_nz = {
+            let nnz = self.nnz_view();
+            cabac.luma_dc(mb_x, mb_y, &nnz, true, &dc_scan)
+        };
+
+        // Luma AC blocks in H.264 block scan order. Every block's CBF is coded
+        // when any 8x8 group is coded, matching the decoder's residual loop.
+        if coded.luma_cbp != 0 {
+            for scan_idx in 0..16 {
+                let raster = SCAN_TO_RASTER[scan_idx];
+                let nz = {
+                    let nnz = self.nnz_view();
+                    cabac.luma_ac(mb_x, mb_y, &nnz, true, raster, &coded.ac_levels[raster])
+                };
+                let bx = raster % 4;
+                let by = raster / 4;
+                self.nnz_luma[(mb_y * 4 + by) * self.mb_width * 4 + mb_x * 4 + bx] = nz;
+            }
+        } else {
+            for blk in 0..16 {
+                self.nnz_luma[(mb_y * 4 + blk / 4) * self.mb_width * 4 + mb_x * 4 + blk % 4] = 0;
+            }
+        }
+
+        let chroma_dc = self.write_chroma_cabac(cabac, mb_x, mb_y, &coded.chroma, true);
+
+        // I_16x16 signals luma CBP as all-or-nothing in mb_type: the
+        // decoder's I_MB_TYPE_INFO stores 0xF for every 8x8 group when any
+        // luma AC coefficient is coded, so the neighbour cache must too.
+        let signalled_luma_cbp = if coded.luma_cbp != 0 { 0xF } else { 0 };
+        let mut cbp = signalled_luma_cbp | (coded.chroma.cbp << 4) | chroma_dc;
+        if dc_nz > 0 {
+            cbp |= 0x100;
+        }
+        cabac.update_mb(
+            mb_x,
+            mb_y,
+            false,
+            true,
+            true,
+            coded.chroma_mode,
+            cbp,
+            [0, 0],
+        );
+    }
+
+    /// Codes the chroma residual of one macroblock with CABAC and updates the
+    /// chroma non-zero counts. Returns the chroma DC coded flags (CBP bits 6-7).
+    fn write_chroma_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        mb_x: usize,
+        mb_y: usize,
+        chroma: &ChromaCoding,
+        is_intra: bool,
+    ) -> u32 {
+        let width = self.mb_width * 2;
+        let mut dc_coded = 0u32;
+        if chroma.cbp > 0 {
+            for plane in 0..2 {
+                let coded = {
+                    let nnz = self.nnz_view();
+                    cabac.chroma_dc(mb_x, mb_y, &nnz, is_intra, plane, &chroma.dc_levels[plane])
+                };
+                if coded {
+                    dc_coded |= 0x40 << plane;
+                }
+            }
+        }
+        for plane in 0..2 {
+            for blk in 0..4 {
+                let bx = blk % 2;
+                let by = blk / 2;
+                let idx = (mb_y * 2 + by) * width + mb_x * 2 + bx;
+                let nz = if chroma.cbp == 2 {
+                    let block_idx = 16 + 4 * plane + blk;
+                    let nnz = self.nnz_view();
+                    cabac.chroma_ac(
+                        mb_x,
+                        mb_y,
+                        &nnz,
+                        is_intra,
+                        block_idx,
+                        &chroma.ac_levels[plane][blk],
+                    )
+                } else {
+                    0
+                };
+                if plane == 0 {
+                    self.nnz_cb[idx] = nz;
+                } else {
+                    self.nnz_cr[idx] = nz;
+                }
+            }
+        }
+        dc_coded
+    }
+
+    /// Codes one P_L0_16x16 macroblock with CABAC.
+    #[allow(clippy::too_many_arguments)]
+    fn write_p16x16_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mv: [i16; 2],
+    ) -> u64 {
+        let coded = self.code_p16x16(source, recon, reference, mb_x, mb_y, mv);
+
+        cabac.p_inter_16x16();
+        let n = self
+            .mv_ctx
+            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        let mvd = [
+            i32::from(mv[0]) - i32::from(mvp[0]),
+            i32::from(mv[1]) - i32::from(mvp[1]),
+        ];
+        cabac.mvd(mb_x, mb_y, mvd);
+
+        let cbp = coded.luma_cbp | (coded.chroma.cbp << 4);
+        cabac.cbp_luma(mb_x, mb_y, coded.luma_cbp, false);
+        cabac.cbp_chroma(mb_x, mb_y, coded.chroma.cbp, false);
+
+        let mut abs_mvd = [0u8; 2];
+        for (dst, &d) in abs_mvd.iter_mut().zip(mvd.iter()) {
+            *dst = d.unsigned_abs().min(70) as u8;
+        }
+
+        let mut stored_cbp = cbp;
+        if cbp != 0 {
+            cabac.qp_delta(i32::from(self.qp));
+            for scan_idx in 0..16 {
+                let raster = SCAN_TO_RASTER[scan_idx];
+                let group = (raster / 4 / 2) * 2 + (raster % 4) / 2;
+                let nz = if coded.luma_cbp & (1 << group) != 0 {
+                    let nnz = self.nnz_view();
+                    cabac.luma_4x4(mb_x, mb_y, &nnz, false, raster, &coded.levels[raster])
+                } else {
+                    0
+                };
+                let bx = raster % 4;
+                let by = raster / 4;
+                self.nnz_luma[(mb_y * 4 + by) * self.mb_width * 4 + mb_x * 4 + bx] = nz;
+            }
+            stored_cbp |= self.write_chroma_cabac(cabac, mb_x, mb_y, &coded.chroma, false);
+        } else {
+            for blk in 0..16 {
+                self.nnz_luma[(mb_y * 4 + blk / 4) * self.mb_width * 4 + mb_x * 4 + blk % 4] = 0;
+            }
+            for by in 0..2 {
+                for bx in 0..2 {
+                    let idx = (mb_y * 2 + by) * self.mb_width * 2 + mb_x * 2 + bx;
+                    self.nnz_cb[idx] = 0;
+                    self.nnz_cr[idx] = 0;
+                }
+            }
+        }
+
+        cabac.update_mb(mb_x, mb_y, false, false, false, 0, stored_cbp, abs_mvd);
+        coded.ssd
+    }
+
+    /// CABAC variant of [`Self::encode_p_mb`]: chooses between P_Skip,
+    /// P_L0_16x16 and I_16x16 by rate-distortion and writes the CABAC syntax.
+    /// Returns the squared reconstruction error of the chosen mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_p_mb_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> u64 {
+        self.is_intra[mb_y * self.mb_width + mb_x] = false;
+        self.transform_8x8[mb_y * self.mb_width + mb_x] = false;
+        let n = self
+            .mv_ctx
+            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        let skip_mv = mvpred::predict_mv_skip_full(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, n.a_avail, n.b_avail, n.c_avail,
+        );
+        let best_mv = self.me.search(
+            source,
+            reference,
+            mb_x,
+            mb_y,
+            mvp,
+            self.luma_stride,
+            self.pic_width,
+            self.pic_height,
+        );
+
+        let skip_ssd = self.predicted_ssd(source, reference, mb_x, mb_y, skip_mv);
+        let mut best_cost = 1.0 + skip_ssd as f64 / self.lambda2;
+        let mut best_mode = 0u8; // 0 = skip, 1 = inter, 2 = intra
+
+        // P_L0_16x16 trial.
+        let checkpoint = cabac.checkpoint(mb_x, mb_y);
+        let start = cabac.bits_written();
+        let state = self.save_samples(recon, mb_x, mb_y);
+        let inter_ssd =
+            self.write_p16x16_cabac(cabac, source, recon, reference, mb_x, mb_y, best_mv);
+        let inter_bits = cabac.bits_written() - start;
+        self.restore_samples(recon, mb_x, mb_y, state);
+        cabac.rollback(checkpoint);
+        let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
+        if inter_cost < best_cost {
+            best_cost = inter_cost;
+            best_mode = 1;
+        }
+
+        // I_16x16 trial.
+        let checkpoint = cabac.checkpoint(mb_x, mb_y);
+        let start = cabac.bits_written();
+        let state = self.save_samples(recon, mb_x, mb_y);
+        let intra = self.code_i16x16(source, recon, mb_x, mb_y);
+        self.write_i16x16_cabac(cabac, mb_x, mb_y, &intra, true);
+        let intra_bits = cabac.bits_written() - start;
+        self.restore_samples(recon, mb_x, mb_y, state);
+        cabac.rollback(checkpoint);
+        let intra_cost = intra_bits as f64 + intra.ssd as f64 / self.lambda2;
+        if intra_cost < best_cost {
+            best_mode = 2;
+        }
+
+        // Test aid: OX_FORCE_MODE overrides the rate-distortion choice to
+        // exercise specific mode mixes (p01/p02/p12, or a plain 0/1/2).
+        if let Some(f) = forced_mode() {
+            best_mode = match f {
+                "p01" => u8::from((mb_x + mb_y) % 2 == 1),
+                "p02" => 2 * u8::from((mb_x + mb_y) % 2 == 1),
+                "p12" => 1 + u8::from((mb_x + mb_y) % 2 == 1),
+                other => other.parse().unwrap(),
+            };
+        }
+        if best_mode == 0 {
+            cabac.p_skip(mb_x, mb_y, true);
+            self.mc_mb(recon, reference, mb_x, mb_y, skip_mv);
+            self.clear_nnz(mb_x, mb_y);
+            self.set_mv(mb_x, mb_y, skip_mv);
+            self.mark_dc_modes(mb_x, mb_y);
+            cabac.update_mb(mb_x, mb_y, true, false, false, 0, 0, [0, 0]);
+            skip_ssd
+        } else {
+            cabac.p_skip(mb_x, mb_y, false);
+            if best_mode == 1 {
+                let ssd =
+                    self.write_p16x16_cabac(cabac, source, recon, reference, mb_x, mb_y, best_mv);
+                self.set_mv(mb_x, mb_y, best_mv);
+                self.mark_dc_modes(mb_x, mb_y);
+                ssd
+            } else {
+                let intra = self.code_i16x16(source, recon, mb_x, mb_y);
+                self.write_i16x16_cabac(cabac, mb_x, mb_y, &intra, true);
+                self.is_intra[mb_y * self.mb_width + mb_x] = true;
+                self.set_mv_intra(mb_x, mb_y);
+                self.mark_dc_modes(mb_x, mb_y);
+                intra.ssd
+            }
+        }
+    }
+}
+
+/// `OX_FORCE_MODE` test override for the macroblock mode choice, read once.
+///
+/// Values are `0`/`1`/`2` (skip, inter, intra) or the alternating mixes
+/// `p01`/`p02`/`p12`, which exercise every inter/intra context combination.
+fn forced_mode() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| std::env::var("OX_FORCE_MODE").ok())
+        .as_deref()
 }
 
 /// Copies the 16x16 luma and 8x8 chroma samples of one macroblock from

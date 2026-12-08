@@ -1,4 +1,5 @@
-//! H.264/AVC Baseline encoder for oxmpeg.
+//! H.264/AVC encoder for oxmpeg: Baseline CAVLC by default, Main profile
+//! CABAC with the `entropy=cabac` option.
 //!
 //! Pictures are coded as single-slice IDR I pictures or P pictures. The first
 //! picture is an IDR; later pictures are P pictures (unless the `gop` option
@@ -9,7 +10,9 @@
 //! (V/H/DC/plane) with the luma DC Hadamard, or I_NxN with a per-block mode
 //! decision over the nine Intra_4x4 / Intra_8x8 modes (most-probable-mode
 //! syntax) and the 4x4 or 8x8 luma transform, plus the 8x8 intra chroma
-//! prediction. Residuals are quantized, coded with CAVLC. I_PCM remains
+//! prediction. Residuals are quantized and coded with CAVLC, or with CABAC
+//! when `entropy=cabac` is set (I_16x16 / P_L0_16x16 decision only).
+//! I_PCM remains
 //! available as a per-macroblock fallback (and as a forced mode), which keeps
 //! the encoder lossless when selected.
 //!
@@ -50,10 +53,16 @@
 //! - `deblock` (default on): run the in-loop deblocking filter and signal it
 //!   in the slice header. Forced I_PCM mode always disables it to stay
 //!   lossless.
+//! - `entropy` (`cavlc` or `cabac`, default `cavlc`): CABAC switches the SPS to
+//!   Main profile and the PPS to arithmetic coding. I_PCM is only available
+//!   with CAVLC, and CABAC coding uses the I_16x16 / P_L0_16x16 decision
+//!   only (no I_NxN, P_8x8 or I_PCM modes, no 8x8 transform).
 
 #![forbid(unsafe_code)]
 
 mod bitwriter;
+mod cabac;
+mod cabac_syntax;
 mod cavlc;
 mod encoder;
 mod mb;

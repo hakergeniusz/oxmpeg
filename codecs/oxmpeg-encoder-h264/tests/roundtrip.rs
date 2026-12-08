@@ -313,6 +313,15 @@ fn consecutive_idr_pictures_have_distinct_idr_pic_id() {
 }
 
 #[test]
+fn cabac_pcm_and_unknown_entropy_are_rejected() {
+    let b = builder_with(16, 16, &[("entropy", "cabac"), ("intra", "pcm")]);
+    assert!(H264Encoder::new(&b).is_err());
+
+    let b = builder_with(16, 16, &[("entropy", "magic")]);
+    assert!(H264Encoder::new(&b).is_err());
+}
+
+#[test]
 fn unsupported_pixel_format_is_rejected() {
     let mut b = builder(16, 16);
     b.pixel_format = PixelFormat::Yuv444p;
@@ -394,6 +403,153 @@ fn i16x16_gradient_image_has_reasonable_psnr() {
         let psnr = psnr(&frame, &frames[0]);
         assert!(psnr > 30.0, "{width}x{height}: gradient PSNR {psnr:.2} dB");
     }
+}
+
+// ---------------------------------------------------------------------------
+// CABAC
+// ---------------------------------------------------------------------------
+
+/// CABAC-coded IDR: the arithmetic coder must round-trip through the decoder
+/// and produce the same samples as FFmpeg's decoder.
+#[test]
+fn cabac_idr_roundtrips_and_matches_ffmpeg() {
+    let cases = [
+        (16, 16, "26"),
+        (64, 48, "26"),
+        (34, 18, "26"),
+        (64, 48, "0"),
+        (64, 48, "51"),
+    ];
+    for (width, height, qp) in cases {
+        let options = [("entropy", "cabac"), ("qp", qp)];
+        let frame = yuv420_frame(
+            width,
+            height,
+            |x, y| (((x * 3 + y * 2) % 256) as u8).wrapping_add(20),
+            |x, y| (128 + x as i32 / 2 - y as i32 / 3).clamp(0, 255) as u8,
+            |x, y| (200 - x as i32 / 3 - y as i32 / 5).clamp(0, 255) as u8,
+        );
+        let mut enc = H264Encoder::new(&builder_with(width, height, &options)).unwrap();
+        let data = encode(&mut enc, &frame);
+        let frames = decode(&data);
+        assert_eq!(frames.len(), 1, "{width}x{height}");
+        let psnr = psnr(&frame, &frames[0]);
+        assert!(
+            psnr > 20.0,
+            "{width}x{height} {options:?}: CABAC PSNR {psnr:.2} dB"
+        );
+
+        if let Some(raw) = ffmpeg_decode(&data, width, height, "cabac-idr") {
+            assert_eq!(
+                raw,
+                frame_to_yuv(&frames[0]),
+                "{width}x{height}: decoders differ"
+            );
+        }
+    }
+}
+
+/// CABAC P pictures: skip flags, inter mb_type, MVD, CBP and residuals.
+#[test]
+fn cabac_p_picture_roundtrips_and_matches_ffmpeg() {
+    let (width, height) = (64, 48);
+    let frames_in: Vec<Frame> = (0..4)
+        .map(|t| {
+            yuv420_frame(
+                width,
+                height,
+                move |x, y| {
+                    (((x as i32 * 3 + y as i32 * 2 + t * 7) % 128) + 40).clamp(0, 255) as u8
+                },
+                move |x, y| (128 + x as i32 / 2 - y as i32 / 3 + t).clamp(0, 255) as u8,
+                move |x, y| (200 - x as i32 / 3 - y as i32 / 5).clamp(0, 255) as u8,
+            )
+        })
+        .collect();
+    let mut enc = H264Encoder::new(&builder_with(width, height, &[("entropy", "cabac")])).unwrap();
+    let mut annexb = Vec::new();
+    for frame in &frames_in {
+        annexb.extend_from_slice(&encode(&mut enc, frame));
+    }
+    let decoded = decode(&annexb);
+    assert_eq!(decoded.len(), frames_in.len());
+    for (i, (input, output)) in frames_in.iter().zip(decoded.iter()).enumerate() {
+        let psnr = psnr(input, output);
+        assert!(psnr > 28.0, "frame {i}: CABAC P PSNR {psnr:.2} dB");
+    }
+    if let Some(raw) = ffmpeg_decode_frames(&annexb, width, height, frames_in.len(), "cabac-p") {
+        let mut ours = Vec::new();
+        for frame in &decoded {
+            ours.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(raw, ours, "decoders differ on the P sequence");
+    }
+}
+
+/// A P picture that mixes inter and intra macroblocks: the left half keeps
+/// the previous picture (inter/skip), the right half changes completely
+/// (intra). An I_16x16 neighbour signals luma CBP all-or-nothing in mb_type,
+/// so the encoder's neighbour cache must store the signalled pattern rather
+/// than the partial block mask, or the cbp_luma contexts diverge from the
+/// decoders.
+#[test]
+fn cabac_mixed_inter_intra_decodes_identically_with_ffmpeg() {
+    let (width, height) = (176, 144);
+    let frames_in: Vec<Frame> = (0..4u32)
+        .map(|t| {
+            yuv420_frame(
+                width,
+                height,
+                move |x, y| {
+                    if t == 0 || x < 88 {
+                        let sx = x.saturating_sub(2 * t);
+                        let sy = y.saturating_sub(t);
+                        (((sx * 5 + sy * 3) % 200 + 20) & 255) as u8
+                    } else {
+                        (((x * 13 + y * 7 + t * 31) % 97 + 50) & 255) as u8
+                    }
+                },
+                move |x, y| {
+                    if t == 0 || x < 44 {
+                        let sx = x.saturating_sub(t);
+                        let sy = y.saturating_sub(t);
+                        ((128 + sx as i32 - sy as i32).rem_euclid(100) + 60) as u8
+                    } else {
+                        (((x * 11 + y * 5 + t * 17) % 80 + 70) & 255) as u8
+                    }
+                },
+                move |x, y| {
+                    if t == 0 || x < 44 {
+                        let sx = x.saturating_sub(t);
+                        let sy = y.saturating_sub(t);
+                        ((200 - (sx / 2) as i32 + (sy / 3) as i32) & 255) as u8
+                    } else {
+                        (((x * 7 + y * 9 + t * 23) % 80 + 90) & 255) as u8
+                    }
+                },
+            )
+        })
+        .collect();
+    let mut enc = H264Encoder::new(&builder_with(width, height, &[("entropy", "cabac")])).unwrap();
+    let packets = encode_frames(&mut enc, &frames_in);
+    let stream = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames_in.len());
+    for (i, (input, output)) in frames_in.iter().zip(decoded.iter()).enumerate() {
+        assert!(psnr(input, output) > 25.0, "frame {i}");
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, width, height, frames_in.len(), "cabac-mixed")
+    else {
+        return;
+    };
+    let mut ours = Vec::new();
+    for frame in &decoded {
+        ours.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(
+        ours, ffmpeg,
+        "decoders differ on a mixed inter/intra sequence"
+    );
 }
 
 /// The quantizer must work at both ends of the H.264 QP range.

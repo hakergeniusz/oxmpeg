@@ -1,6 +1,6 @@
-//! H.264/AVC Baseline encoder: single-slice IDR I pictures followed by P
-//! pictures that predict from the previous reconstruction, with CAVLC
-//! residual coding.
+//! H.264/AVC encoder: single-slice IDR I pictures followed by P pictures
+//! that predict from the previous reconstruction, with CAVLC (Baseline or
+//! High profile) or CABAC (Main profile) entropy coding.
 //!
 //! The first picture is an IDR I picture; later pictures are P pictures
 //! unless the `gop` option asks for periodic IDRs. P macroblocks are coded as
@@ -23,6 +23,7 @@ use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat;
 
 use crate::bitwriter::BitWriter;
+use crate::cabac_syntax::CabacSlice;
 use crate::mb::{IntraModes, MbCoder, PcmMode};
 use crate::nal::{
     NAL_TYPE_IDR, NAL_TYPE_NON_IDR, NAL_TYPE_PPS, NAL_TYPE_SPS, nal_to_annexb, nal_to_raw,
@@ -72,6 +73,8 @@ pub struct H264Encoder {
     idr_pic_id: u32,
     /// Distance between IDR pictures; 0 keeps a single IDR at the start.
     gop: u32,
+    /// Code slices with CABAC (Main profile) instead of CAVLC.
+    cabac: bool,
     /// Whether P macroblocks may use 8x8 partitions (P_8x8).
     p8x8: bool,
     /// Whether P_8x8 partitions may be split into 8x4, 4x8 or 4x4
@@ -135,8 +138,23 @@ impl H264Encoder {
             None => 0,
         };
 
+        let cabac = match builder.options.get("entropy") {
+            Some("cavlc") | None => false,
+            Some("cabac") => true,
+            Some(_) => return Err(Error::InvalidArgument),
+        };
+        if cabac && force_pcm {
+            // I_PCM in CABAC slices is not implemented by this encoder.
+            return Err(Error::InvalidArgument);
+        }
+        // CABAC coding here covers the 4x4-transform modes only (see the
+        // cabac_syntax module), so it always signals the Main profile: the
+        // I_8x8 transform and with it the High profile stay CAVLC-only.
+        let i8x8 = i8x8 && !cabac;
+
         let mut params = params;
         params.high_profile = i8x8;
+        params.cabac = cabac;
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
         Ok(Self {
@@ -144,6 +162,7 @@ impl H264Encoder {
             qp,
             force_pcm,
             pcm_fallback,
+            cabac,
             idr_pic_id: 0,
             gop,
             p8x8,
@@ -220,8 +239,18 @@ impl H264Encoder {
         bw.put_bit(false); // ref_pic_list_modification_flag_l0
         // dec_ref_pic_marking(), IdrPicFlag = 0: sliding window
         bw.put_bit(false); // adaptive_ref_pic_marking_mode_flag
+        if self.cabac {
+            bw.put_ue(0); // cabac_init_idc: P/B init table 0
+        }
         bw.put_se(i32::from(self.qp) - SLICE_QP_BASE); // slice_qp_delta
         self.put_deblocking_header(bw, filter);
+    }
+
+    /// Align the slice header with `cabac_alignment_one_bit` (H.264 7.3.3).
+    fn cabac_align(bw: &mut BitWriter) {
+        while !bw.is_byte_aligned() {
+            bw.put_bit(true);
+        }
     }
 
     /// One IDR I picture: every macroblock is I_16x16 or I_PCM.
@@ -240,6 +269,34 @@ impl H264Encoder {
             self.intra,
             self.transform_8x8_mode,
         );
+        if self.cabac {
+            Self::cabac_align(&mut bw);
+            let mut cabac = CabacSlice::new(
+                self.params.mb_width as usize,
+                self.params.mb_height as usize,
+                self.qp,
+                true,
+                0,
+            );
+            let total = self.params.mb_width * self.params.mb_height;
+            let mut coded = 0;
+            for mb_y in 0..self.params.mb_height as usize {
+                for mb_x in 0..self.params.mb_width as usize {
+                    coder.encode_mb_cabac(
+                        &mut cabac,
+                        &picture.source,
+                        &mut picture.recon,
+                        mb_x,
+                        mb_y,
+                    );
+                    coded += 1;
+                    cabac.end_of_slice(coded == total);
+                }
+            }
+            let mut data = bw.into_bytes();
+            data.extend(cabac.finish());
+            return (data, coder.deblock_info());
+        }
         for mb_y in 0..self.params.mb_height as usize {
             for mb_x in 0..self.params.mb_width as usize {
                 coder.encode_mb(
@@ -341,6 +398,35 @@ impl H264Encoder {
             .reference
             .as_ref()
             .expect("a P picture is only coded after a reference picture");
+        if self.cabac {
+            Self::cabac_align(&mut bw);
+            let mut cabac = CabacSlice::new(
+                self.params.mb_width as usize,
+                self.params.mb_height as usize,
+                self.qp,
+                false,
+                0,
+            );
+            let total = self.params.mb_width * self.params.mb_height;
+            let mut coded = 0;
+            for mb_y in 0..self.params.mb_height as usize {
+                for mb_x in 0..self.params.mb_width as usize {
+                    coder.encode_p_mb_cabac(
+                        &mut cabac,
+                        &picture.source,
+                        &mut picture.recon,
+                        reference,
+                        mb_x,
+                        mb_y,
+                    );
+                    coded += 1;
+                    cabac.end_of_slice(coded == total);
+                }
+            }
+            let mut data = bw.into_bytes();
+            data.extend(cabac.finish());
+            return (data, false, coder.deblock_info());
+        }
         let mut skip_run = 0u32;
         for mb_y in 0..self.params.mb_height as usize {
             for mb_x in 0..self.params.mb_width as usize {
@@ -524,7 +610,13 @@ impl Encoder for H264Encoder {
         let pps_nal = nal_to_raw(3, NAL_TYPE_PPS, &self.pps_rbsp);
         let mut out = Vec::with_capacity(11 + sps_nal.len() + pps_nal.len());
         out.push(1); // configurationVersion
-        out.push(if self.params.high_profile { 100 } else { 66 }); // AVCProfileIndication
+        out.push(if self.params.high_profile {
+            100
+        } else if self.cabac {
+            77
+        } else {
+            66
+        });
         out.push(0); // profile_compatibility
         out.push(self.params.level_idc); // AVCLevelIndication
         out.push(0xFF); // reserved (6) | lengthSizeMinusOne = 3
