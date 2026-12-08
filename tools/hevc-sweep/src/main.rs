@@ -96,8 +96,12 @@ fn main() {
         let t0 = Instant::now();
         let name = Path::new(f).file_name().and_then(|n| n.to_str()).unwrap_or(f).to_string();
         let (wl, _) = run(Command::new(&ox).arg(f));
+        // -reinit_filter 0 is an INPUT option (before -i): without it the
+        // reference CLI truncates output on streams that change resolution or
+        // bit depth mid-sequence (filter reinit ENOMEM), making those vectors
+        // uncomparable.
         let (fl, _) = run(Command::new(&reference)
-            .args(["-bitexact", "-v", "error", "-i"])
+            .args(["-bitexact", "-v", "error", "-reinit_filter", "0", "-i"])
             .arg(f)
             .args(["-f", "framecrc", "-"]));
         let wl = crc_lines(&wl);
