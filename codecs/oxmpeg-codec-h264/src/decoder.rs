@@ -228,8 +228,12 @@ pub struct H264Decoder {
     prev_poc_msb: i32,
     /// POC type 0 state: previous reference picture's pic_order_cnt_lsb.
     prev_poc_lsb: u32,
-    /// Computed POC for the current picture.
+    /// Computed POC for the current picture (min of the two field POCs).
     current_poc: i32,
+    /// Per-field POCs of the current picture, FFmpeg H264Picture.field_poc.
+    /// Only the POC of the field(s) decoded so far is valid; the other stays
+    /// i32::MAX, exactly like ff_h264_init_poc's pic_field_poc updates.
+    current_field_poc: [i32; 2],
     /// nal_ref_idc of the current picture (non-zero = reference).
     current_nal_ref_idc: u8,
     /// POC type 1/2 state: frame_num_offset for wrap detection.
@@ -485,6 +489,7 @@ impl H264Decoder {
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
             current_poc: 0,
+            current_field_poc: [i32::MAX; 2],
             current_nal_ref_idc: 0,
             frame_num_offset: 0,
             prev_frame_num_offset: 0,
@@ -604,11 +609,19 @@ impl H264Decoder {
         hdr: &SliceHeader,
         is_idr: bool,
         _nal_ref_idc: u8,
-    ) -> i32 {
+        is_frame: bool,
+    ) -> [i32; 2] {
         if is_idr {
             self.prev_poc_msb = 0;
             self.prev_poc_lsb = 0;
-            return hdr.pic_order_cnt_lsb as i32;
+            let poc = hdr.pic_order_cnt_lsb as i32;
+            let bottom = poc
+                + if is_frame {
+                    hdr.delta_pic_order_cnt[1]
+                } else {
+                    0
+                };
+            return [poc, bottom];
         }
 
         let max_poc_lsb = 1u32 << sps.log2_max_poc_lsb;
@@ -627,7 +640,16 @@ impl H264Decoder {
             self.prev_poc_msb
         };
 
-        poc_msb + poc_lsb as i32
+        let poc = poc_msb + poc_lsb as i32;
+        // FFmpeg ff_h264_init_poc: the bottom field adds delta_poc_bottom,
+        // and only a frame picture carries delta_pic_order_cnt[1].
+        let bottom = poc
+            + if is_frame {
+                hdr.delta_pic_order_cnt[1]
+            } else {
+                0
+            };
+        [poc, bottom]
     }
 
     /// Compute frame_num_offset, handling wrap when frame_num < prev_frame_num.
@@ -648,18 +670,25 @@ impl H264Decoder {
     /// Compute POC for poc_type == 2.
     ///
     /// Reference: FFmpeg h264_parse.c:344-352.
-    fn compute_poc_type2(&self, frame_num: u32, nal_ref_idc: u8) -> i32 {
+    fn compute_poc_type2(&self, frame_num: u32, nal_ref_idc: u8) -> [i32; 2] {
         let mut poc = 2 * (self.frame_num_offset + frame_num as i32);
         if nal_ref_idc == 0 {
             poc -= 1;
         }
-        poc
+        // FFmpeg h264_parse.c:350-357: both fields share the POC.
+        [poc, poc]
     }
 
     /// Compute POC for poc_type == 1.
     ///
     /// Reference: FFmpeg h264_parse.c:308-343.
-    fn compute_poc_type1(&self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i32 {
+    fn compute_poc_type1(
+        &self,
+        sps: &Sps,
+        hdr: &SliceHeader,
+        nal_ref_idc: u8,
+        is_frame: bool,
+    ) -> [i32; 2] {
         let abs_frame_num = if sps.num_ref_frames_in_poc_cycle != 0 {
             let mut afn = self.frame_num_offset + hdr.frame_num as i32;
             if nal_ref_idc == 0 && afn > 0 {
@@ -689,14 +718,16 @@ impl H264Decoder {
             0
         };
 
-        // field_poc[0] and field_poc[1], take min for frame POC
+        // FFmpeg h264_parse.c:344-349: the bottom field is the top field
+        // plus offset_for_top_to_bottom_field; delta_pic_order_cnt[1] is
+        // only part of a frame picture's bottom POC.
         let field_poc_0 = expectedpoc + hdr.delta_pic_order_cnt[0] as i64;
-        let field_poc_1 = field_poc_0
-            + sps.offset_for_top_to_bottom_field as i64
-            + hdr.delta_pic_order_cnt[1] as i64;
+        let mut field_poc_1 = field_poc_0 + sps.offset_for_top_to_bottom_field as i64;
+        if is_frame {
+            field_poc_1 += hdr.delta_pic_order_cnt[1] as i64;
+        }
 
-        // For frame mode, POC is min of both fields
-        (field_poc_0.min(field_poc_1)) as i32
+        [field_poc_0 as i32, field_poc_1 as i32]
     }
 
     /// Update decoder dimensions from an SPS.
@@ -1062,15 +1093,26 @@ impl H264Decoder {
                     // Compute spec-compliant POC
                     self.compute_frame_num_offset(hdr.frame_num, max_frame_num, is_idr);
 
-                    if sps.poc_type == 0 {
-                        self.current_poc =
-                            self.compute_poc_type0(&sps, &hdr, is_idr, nalu.nal_ref_idc);
+                    let is_frame = field_structure == 3;
+                    let fp = if sps.poc_type == 0 {
+                        self.compute_poc_type0(&sps, &hdr, is_idr, nalu.nal_ref_idc, is_frame)
                     } else if sps.poc_type == 1 {
-                        self.current_poc = self.compute_poc_type1(&sps, &hdr, nalu.nal_ref_idc);
+                        self.compute_poc_type1(&sps, &hdr, nalu.nal_ref_idc, is_frame)
                     } else {
                         // POC type 2
-                        self.current_poc = self.compute_poc_type2(hdr.frame_num, nalu.nal_ref_idc);
+                        self.compute_poc_type2(hdr.frame_num, nalu.nal_ref_idc)
+                    };
+                    // FFmpeg ff_h264_init_poc (h264_parse.c:358-362) only
+                    // records the POC of the field(s) just decoded: the other
+                    // field stays INT_MAX and the picture POC is the minimum.
+                    self.current_field_poc = [i32::MAX; 2];
+                    if field_structure != 2 {
+                        self.current_field_poc[0] = fp[0];
                     }
+                    if field_structure != 1 {
+                        self.current_field_poc[1] = fp[1];
+                    }
+                    self.current_poc = self.current_field_poc[0].min(self.current_field_poc[1]);
 
                     // Early DPB insertion (Phase 3): store a placeholder so
                     // later frames can find this picture in ref lists. MC will
@@ -1092,9 +1134,13 @@ impl H264Decoder {
                         }
                         if let Some(ref fdc) = self.current_fdc {
                             let shared = fdc.pic.shared().clone();
-                            self.current_dpb_idx =
-                                self.dpb
-                                    .store_placeholder(shared, self.current_poc, hdr.frame_num);
+                            self.current_dpb_idx = self.dpb.store_placeholder_fields(
+                                shared,
+                                self.current_poc,
+                                self.current_field_poc,
+                                0,
+                                hdr.frame_num,
+                            );
                         }
                     }
                 }
@@ -1110,6 +1156,25 @@ impl H264Decoder {
                     {
                         entry.status = RefStatus::ShortTerm;
                         entry.ref_mask = 1;
+                    }
+                    // The bottom field fills the pair's second field POC
+                    // (FFmpeg ff_h264_init_poc: pic_field_poc[1] only for the
+                    // bottom field). The top field's POC was recorded when the
+                    // pair started.
+                    let fp = if sps.poc_type == 0 {
+                        self.compute_poc_type0(&sps, &hdr, is_idr, nalu.nal_ref_idc, false)
+                    } else if sps.poc_type == 1 {
+                        self.compute_poc_type1(&sps, &hdr, nalu.nal_ref_idc, false)
+                    } else {
+                        self.compute_poc_type2(hdr.frame_num, nalu.nal_ref_idc)
+                    };
+                    self.current_field_poc[1] = fp[1];
+                    self.current_poc = self.current_field_poc[0].min(self.current_field_poc[1]);
+                    if let Some(idx) = self.current_dpb_idx
+                        && let Some(entry) = self.dpb.get_mut(idx)
+                    {
+                        entry.field_poc[1] = fp[1];
+                        entry.poc = entry.field_poc[0].min(entry.field_poc[1]);
                     }
                     if let Some(fdc) = self.current_fdc.as_mut() {
                         // The top field is not decoded yet at parse time (the
@@ -1144,10 +1209,17 @@ impl H264Decoder {
                     );
                 } else if hdr.slice_type.is_b() {
                     let max_frame_num_b = 1u32 << sps.log2_max_frame_num;
+                    // FFmpeg sorts B lists around the POC of the current
+                    // FIELD: cur_poc = pic->field_poc[structure == bottom].
+                    let cur_field_poc = match field_structure {
+                        2 => self.current_field_poc[1],
+                        1 => self.current_field_poc[0],
+                        _ => self.current_poc,
+                    };
                     let (l0, l1) = refs::build_ref_list_b(
                         &self.dpb,
                         &hdr,
-                        self.current_poc,
+                        cur_field_poc,
                         max_frame_num_b,
                         field_structure,
                     );

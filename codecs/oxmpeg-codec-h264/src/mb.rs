@@ -1510,8 +1510,13 @@ fn decode_inter_mb(
             ];
             trace!(mb_x, mb_y, mvp = ?mvp, mvd = ?mb.mvd_l0[0], mv = ?mv, "16x16 MV");
 
-            let ref_pic = &ref_pics[ref_idx.min(ref_pics.len() - 1)];
-            apply_mc_partition(ctx, ref_pic, mb_x, mb_y, 0, 0, 16, 16, mv);
+            let ref_pic = mc_ref_view(
+                ctx,
+                &ref_pics[ref_idx.min(ref_pics.len() - 1)],
+                mb.ref_raw_l0[0],
+                mb_y,
+            );
+            apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, 0, 0, 16, 16, mv);
             if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                 apply_weight_p(ctx, slice_hdr, mb_x, mb_y, 0, 0, 16, 16, ref_idx);
             }
@@ -1561,8 +1566,13 @@ fn decode_inter_mb(
 
                 trace!(mb_x, mb_y, part, mvp = ?mvp, mvd = ?mb.mvd_l0[part as usize], mv = ?mv, ref_idx, "16x8 MV");
 
-                let ref_pic = &ref_pics[ref_idx.min(ref_pics.len() - 1)];
-                apply_mc_partition(ctx, ref_pic, mb_x, mb_y, 0, blk_y * 4, 16, 8, mv);
+                let ref_pic = mc_ref_view(
+                    ctx,
+                    &ref_pics[ref_idx.min(ref_pics.len() - 1)],
+                    mb.ref_raw_l0[part as usize],
+                    mb_y,
+                );
+                apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, 0, blk_y * 4, 16, 8, mv);
                 if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                     apply_weight_p(ctx, slice_hdr, mb_x, mb_y, 0, blk_y * 4, 16, 8, ref_idx);
                 }
@@ -1608,8 +1618,13 @@ fn decode_inter_mb(
                     mvp[1].wrapping_add(mb.mvd_l0[part as usize][1]),
                 ];
 
-                let ref_pic = &ref_pics[ref_idx.min(ref_pics.len() - 1)];
-                apply_mc_partition(ctx, ref_pic, mb_x, mb_y, blk_x * 4, 0, 8, 16, mv);
+                let ref_pic = mc_ref_view(
+                    ctx,
+                    &ref_pics[ref_idx.min(ref_pics.len() - 1)],
+                    mb.ref_raw_l0[part as usize],
+                    mb_y,
+                );
+                apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, blk_x * 4, 0, 8, 16, mv);
                 if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                     apply_weight_p(ctx, slice_hdr, mb_x, mb_y, blk_x * 4, 0, 8, 16, ref_idx);
                 }
@@ -1674,10 +1689,15 @@ fn decode_inter_mb(
                         ];
                         trace!(mb_x, mb_y, i8x8, mvp = ?mvp, mvd = ?mb.mvd_l0[mvd_idx], mv = ?mv, "P_8x8 MV");
 
-                        let ref_pic = &ref_pics[ref_idx.min(ref_pics.len() - 1)];
+                        let ref_pic = mc_ref_view(
+                            ctx,
+                            &ref_pics[ref_idx.min(ref_pics.len() - 1)],
+                            mb.ref_raw_l0[i8x8],
+                            mb_y,
+                        );
                         apply_mc_partition(
                             ctx,
-                            ref_pic,
+                            &ref_pic,
                             mb_x,
                             mb_y,
                             part_x * 4,
@@ -1748,10 +1768,15 @@ fn decode_inter_mb(
                                 mv_c = ?n.mv_c, ref_c = n.ref_c, c_avail = n.c_avail,
                                 mvp = ?mvp, mvd = ?mb.mvd_l0[mvd_idx], mv = ?mv, "P_8x4 MV");
 
-                            let ref_pic = &ref_pics[ref_idx.min(ref_pics.len() - 1)];
+                            let ref_pic = mc_ref_view(
+                                ctx,
+                                &ref_pics[ref_idx.min(ref_pics.len() - 1)],
+                                mb.ref_raw_l0[i8x8],
+                                mb_y,
+                            );
                             apply_mc_partition(
                                 ctx,
-                                ref_pic,
+                                &ref_pic,
                                 mb_x,
                                 mb_y,
                                 part_x * 4,
@@ -1821,10 +1846,15 @@ fn decode_inter_mb(
                                 mv_c = ?n.mv_c, ref_c = n.ref_c, c_avail = n.c_avail,
                                 mvp = ?mvp, mvd = ?mb.mvd_l0[mvd_idx], mv = ?mv, "P_4x8 MV");
 
-                            let ref_pic = &ref_pics[ref_idx.min(ref_pics.len() - 1)];
+                            let ref_pic = mc_ref_view(
+                                ctx,
+                                &ref_pics[ref_idx.min(ref_pics.len() - 1)],
+                                mb.ref_raw_l0[i8x8],
+                                mb_y,
+                            );
                             apply_mc_partition(
                                 ctx,
-                                ref_pic,
+                                &ref_pic,
                                 mb_x,
                                 mb_y,
                                 sub_x * 4,
@@ -1890,10 +1920,15 @@ fn decode_inter_mb(
                                 mvp[1].wrapping_add(mb.mvd_l0[mvd_idx][1]),
                             ];
 
-                            let ref_pic = &ref_pics[ref_idx.min(ref_pics.len() - 1)];
+                            let ref_pic = mc_ref_view(
+                                ctx,
+                                &ref_pics[ref_idx.min(ref_pics.len() - 1)],
+                                mb.ref_raw_l0[i8x8],
+                                mb_y,
+                            );
                             apply_mc_partition(
                                 ctx,
-                                ref_pic,
+                                &ref_pic,
                                 mb_x,
                                 mb_y,
                                 sub_x * 4,
@@ -2135,6 +2170,22 @@ fn reconstruct_sp_chroma_mb(
 ///
 /// Copies the motion-compensated luma and chroma prediction from `ref_pic` into
 /// the destination picture buffer at (mb_x*16 + px_offset_x, mb_y*16 + px_offset_y).
+/// Field view of a reference for field-coded MBs.
+///
+/// FFmpeg keeps the raw (doubled) reference index in the MB cache and
+/// remaps it to a field reference entry at MC time:
+///     `(16 + ref) ^ (mb_y & 1)`   (h264_mb_template.c:81)
+/// Oxmpeg's reference list holds frame entries for MBAFF, so the field view
+/// is rebuilt here from the raw index.
+#[inline]
+fn mc_ref_view(ctx: &FrameDecodeContext, ref_pic: &RefPic, raw: i8, mb_y: u32) -> RefPic {
+    if ctx.is_mbaff && ctx.mb_field && !ref_pic.is_field() {
+        let parity = (((raw as u8) ^ (mb_y as u8)) & 1) + 1;
+        return RefPic::field(ref_pic.pic.clone(), parity, ref_pic.poc, ref_pic.frame_num);
+    }
+    ref_pic.clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_mc_partition(
     ctx: &mut FrameDecodeContext,
@@ -2359,7 +2410,8 @@ pub fn decode_skip_mb(
         trace!(mb_x, mb_y, mv = ?mv, "P_SKIP MV");
 
         // Apply motion compensation from ref_pics[0]
-        apply_mc_partition(ctx, &ref_pics[0], mb_x, mb_y, 0, 0, 16, 16, mv);
+        let ref_pic = mc_ref_view(ctx, &ref_pics[0], 0, mb_y);
+        apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, 0, 0, 16, 16, mv);
         if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
             apply_weight_p(ctx, slice_hdr, mb_x, mb_y, 0, 0, 16, 16, 0);
         }

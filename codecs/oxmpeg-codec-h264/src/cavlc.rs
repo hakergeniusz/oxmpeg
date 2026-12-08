@@ -629,6 +629,15 @@ pub struct Macroblock {
     pub ref_idx_l0: [i8; 4],
     /// Reference indices for list 1 (4 entries for 4 partitions).
     pub ref_idx_l1: [i8; 4],
+    /// Raw (pre-halving) list 0 reference index per partition.
+    ///
+    /// MBAFF field-coded MBs decode a doubled field index (FFmpeg ref_count
+    /// << MB_MBAFF). `ref_idx_l0` keeps the frame index for MC; the dropped
+    /// parity bit is needed to pick the reference field, exactly FFmpeg's
+    /// (16 + ref) ^ (mb_y & 1) remap.
+    pub ref_raw_l0: [i8; 4],
+    /// Raw (pre-halving) list 1 reference index per partition.
+    pub ref_raw_l1: [i8; 4],
     /// Motion vector differences for list 0.
     /// 16 entries: 4 partitions x up to 4 sub-partitions, each [dx, dy].
     pub mvd_l0: [[i16; 2]; 16],
@@ -671,6 +680,8 @@ impl Default for Macroblock {
             mb_qp_delta: 0,
             sub_mb_type: [0; 4],
             ref_idx_l0: [-1; 4],
+            ref_raw_l0: [0; 4],
+            ref_raw_l1: [0; 4],
             ref_idx_l1: [-1; 4],
             mvd_l0: [[0; 2]; 16],
             mvd_l1: [[0; 2]; 16],
@@ -1258,6 +1269,12 @@ pub fn decode_mb_cavlc(
             chroma_format_idc,
         )?;
     }
+
+    // CAVLC stores the reference index exactly as read (no MBAFF halving),
+    // so the raw field index is the stored value. MBAFF field MBs need it to
+    // select the reference field at MC time.
+    mb.ref_raw_l0 = mb.ref_idx_l0;
+    mb.ref_raw_l1 = mb.ref_idx_l1;
 
     Ok(mb)
 }
