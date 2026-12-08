@@ -568,6 +568,8 @@ impl HevcDecoder {
             slice_start_ts: start_ts,
             ctb_flags: NeighbourCtbFlags::default(),
             ct_depth: 0,
+            cu_x: 0,
+            cu_y: 0,
             pu_merge_flag: false,
             intra_split: false,
             part_mode: PartMode::Part2Nx2N,
@@ -623,6 +625,9 @@ struct CtuDecoder<'a, 'b> {
     ctb_flags: NeighbourCtbFlags,
     /// Current CTB's TU-level state.
     ct_depth: u32,
+    /// Origin of the coding unit being decoded (FFmpeg's `lc->cu.x/y`).
+    cu_x: i32,
+    cu_y: i32,
     pu_merge_flag: bool,
     intra_split: bool,
     part_mode: PartMode,
@@ -989,6 +994,10 @@ impl CtuDecoder<'_, '_> {
         // FFmpeg's hls_coding_unit uses `lc->ct_depth`, set by the quadtree
         // caller, not the neighbour table (which is still zero at this point).
         let ct_depth = self.ct_depth;
+        // FFmpeg's lc->cu.x/y: the origin of this coding unit, read by merge
+        // mode when log2_parallel_merge_level > 2.
+        self.cu_x = x0;
+        self.cu_y = y0;
 
         self.clear_skip(x_cb, y_cb, length as usize);
         self.intra.modes = [1; 4];
@@ -1873,14 +1882,6 @@ impl CtuDecoder<'_, '_> {
         flags: NeighbourCtbFlags,
         skip: bool,
     ) -> Result<()> {
-        let na = oxmpeg_codec_hevc_refs::set_neighbour_available(
-            x0,
-            y0,
-            n_pb_w,
-            n_pb_h,
-            self.sps.log2_ctb_size,
-            flags,
-        );
         let mut merge_idx = 0usize;
         if !skip {
             self.pu_merge_flag = self.cabac.decode_merge_flag() != 0;
@@ -1891,6 +1892,30 @@ impl CtuDecoder<'_, '_> {
         }
 
         let current_mv = if merge {
+            // FFmpeg's ff_hevc_luma_mv_merge_mode() applies the parallel-merge
+            // adjustment before deriving neighbour availability: for an 8x8 CU
+            // with log2_parallel_merge_level > 2, every PU is treated as the
+            // whole CU (x0/y0 = lc->cu.x/y, nPbW = nPbH = nCS, part_idx = 0).
+            let single_mcl_flag =
+                self.pps.log2_parallel_merge_level > 2 && (1i32 << log2_cb_size) == 8;
+            let (mx, my, mw, mh) = if single_mcl_flag {
+                (
+                    self.cu_x,
+                    self.cu_y,
+                    1i32 << log2_cb_size,
+                    1i32 << log2_cb_size,
+                )
+            } else {
+                (x0, y0, n_pb_w, n_pb_h)
+            };
+            let na = oxmpeg_codec_hevc_refs::set_neighbour_available(
+                mx,
+                my,
+                mw,
+                mh,
+                self.sps.log2_ctb_size,
+                flags,
+            );
             let temporal =
                 make_temporal(self.dpb, self.pictures, &self.rpl, self.sh, self.collocated);
             let cur_mvf = &self.pic.tab_mvf;
@@ -1907,12 +1932,22 @@ impl CtuDecoder<'_, '_> {
                 n_pb_w,
                 n_pb_h,
                 log2_cb_size,
-                x0,
-                y0,
+                self.cu_x,
+                self.cu_y,
                 merge_idx,
                 temporal.as_ref(),
             )
         } else {
+            // FFmpeg's hevc_luma_mv_mvp_mode() derives availability from the
+            // PU geometry (no parallel-merge adjustment for AMVP).
+            let na = oxmpeg_codec_hevc_refs::set_neighbour_available(
+                x0,
+                y0,
+                n_pb_w,
+                n_pb_h,
+                self.sps.log2_ctb_size,
+                flags,
+            );
             self.amvp(x0, y0, n_pb_w, n_pb_h, na)?
         };
 
