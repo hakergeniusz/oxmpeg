@@ -63,4 +63,32 @@ Specification-level facts used, all cited inline in the code:
   `slice_alpha_c0_offset_div2` and `slice_beta_offset_div2` follow H.264
   clause 7.3.3.
 
+## I_4x4 / I_8x8 intra modes
+
+The I_NxN modes introduce no third-party code either:
+
+- Intra prediction reuses Oxmpeg's own decoder kernels
+  (`oxmpeg-codec-h264::intra_pred`: `predict_4x4`, `predict_8x8l` and the 8x8
+  `predict_chroma_8x8`), and the 8x8 residual path reuses the decoder's
+  `dequant::Dequant8Table` / `dequant_8x8` and `idct::idct8x8_add`, all part of
+  this project under LGPL-2.1-or-later. The encoder's 8x8 quantizer projects
+  residuals onto the decoder's own inverse-transform basis, which it derives
+  from that implementation.
+- The CAVLC 8x8 sub-block scan order and the Intra_4x4 `coded_block_pattern`
+  table come from the same decoder crate (`ZIGZAG_SCAN_8X8_CAVLC`,
+  `GOLOMB_TO_INTRA4X4_CBP`).
+
+Specification-level facts used, all cited inline in the code:
+
+- ITU-T H.264 clauses 7.3.4 (I_NxN syntax, `transform_size_8x8_flag`,
+  `prev_intra4x4_pred_mode_flag` / `rem_intra4x4_pred_mode`,
+  `intra_chroma_pred_mode`), 8.3.1.1 (most probable mode), 8.3.1.2
+  (Intra_4x4 prediction), 8.3.2.2 (Intra_8x8 prediction, reference-sample
+  filtering), 8.3.2.3 (intra chroma prediction), 8.5.9.2 / 8.5.10.2 /
+  8.5.12.2 (8x8 forward/inverse transform and scaling), and Table 9-4
+  (Intra_4x4 `coded_block_pattern` mapping).
+- The 8x8 transform requires the High profile PPS extension
+  (`transform_8x8_mode_flag`, clause 7.3.2.2); the SPS high-profile fields
+  for 8-bit 4:2:0 follow clause 7.3.2.1.
+
 No GPL-derived material is present in this crate.
