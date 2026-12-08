@@ -182,15 +182,25 @@ impl HevcDecoder {
                             error = ?e,
                             "HEVC parameter set decode failed"
                         );
-                        return Err(e);
+                        // FFmpeg logs the error but keeps decoding the rest of
+                        // the packet: a PPS may arrive before the SPS it
+                        // references and be re-sent later (RPS_C_ericsson_5
+                        // starts with VPS VPS PPS VPS SPS PPS). Slices that
+                        // still lack their parameter sets fail on their own.
                     }
                 }
                 t if t.is_vcl() && header.nuh_layer_id == 0 => {
-                    self.decode_slice(&rbsp, header.nal_unit_type, header.nuh_temporal_id_plus1)
-                        .map_err(|e| {
-                            trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
-                            e
-                        })?;
+                    let skipped = skipped_bytes_positions(ebsp);
+                    self.decode_slice(
+                        &rbsp,
+                        &skipped,
+                        header.nal_unit_type,
+                        header.nuh_temporal_id_plus1,
+                    )
+                    .map_err(|e| {
+                        trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
+                        e
+                    })?;
                 }
                 _ => {}
             }
@@ -230,7 +240,13 @@ impl HevcDecoder {
     }
 
     /// Parse and decode one VCL NAL.
-    fn decode_slice(&mut self, rbsp: &[u8], nal_type: NalUnitType, tid_plus1: u8) -> Result<()> {
+    fn decode_slice(
+        &mut self,
+        rbsp: &[u8],
+        skipped_bytes_pos: &[usize],
+        nal_type: NalUnitType,
+        tid_plus1: u8,
+    ) -> Result<()> {
         // Peek the PPS id (first_slice flag, optional IRAP flag, then ue(v)).
         let mut br = BitReader::new(rbsp);
         let first_slice = br.read_flag()?;
@@ -287,10 +303,11 @@ impl HevcDecoder {
             return Err(Error::InvalidData);
         }
 
-        self.decode_slice_data(rbsp, &sh, &sps, &pps).map_err(|e| {
-            trace!(error = ?e, pps_id, sps_id, poc = sh.poc, "HEVC decode_slice_data failed");
-            e
-        })?;
+        self.decode_slice_data(rbsp, skipped_bytes_pos, &sh, &sps, &pps)
+            .map_err(|e| {
+                trace!(error = ?e, pps_id, sps_id, poc = sh.poc, "HEVC decode_slice_data failed");
+                e
+            })?;
         self.slice_initialized = true;
 
         // 8.3.1: prevTid0Pic update.
@@ -459,6 +476,7 @@ impl HevcDecoder {
     fn decode_slice_data(
         &mut self,
         rbsp: &[u8],
+        skipped_bytes_pos: &[usize],
         sh: &SliceHeader,
         sps: &Sps,
         pps: &Pps,
@@ -469,7 +487,10 @@ impl HevcDecoder {
         // Build reference lists for inter slices (FFmpeg's ff_hevc_slice_rpl).
         let mut rpl = [RefPicList::default(), RefPicList::default()];
         let mut collocated = None;
-        if sh.slice_type != SliceType::I {
+        // FFmpeg builds the reference lists only for independent slice
+        // segments; a dependent segment reuses the lists of the segment it
+        // continues (hevcdec.c: !dependent_slice_segment_flag && slice_type != I).
+        if !sh.dependent_slice_segment_flag && sh.slice_type != SliceType::I {
             let params = SliceRplParams {
                 sh,
                 pps_curr_pic_ref_enabled_flag: pps.pps_curr_pic_ref_enabled_flag,
@@ -489,11 +510,23 @@ impl HevcDecoder {
                 collocated = slice_rpl(frame, &rps, &params)?;
                 rpl = frame.rpl[0];
             }
+        } else if let Some(frame) = self.dpb.frame(handle.slot) {
+            if frame.nb_rpl_elems() > 0 {
+                rpl = frame.rpl[0];
+                let li = sh.collocated_list;
+                if (sh.collocated_ref_idx as usize) < rpl[li].nb_refs {
+                    collocated = rpl[li].r#ref[sh.collocated_ref_idx as usize];
+                }
+            }
         }
 
         let geo = RefGeometry::from_ps(sps, pps);
         let data_offset = sh.data_offset.min(rbsp.len());
         let slice_data = &rbsp[data_offset..];
+        // FFmpeg slice_substreams_init(): entry-point offsets are byte counts
+        // over the NAL payload; convert them to RBSP coordinates by dropping
+        // the emulation-prevention bytes that fall inside each segment.
+        let tile_segments = tile_substreams(sh, rbsp.len(), skipped_bytes_pos);
         trace!(
             data_offset,
             slice_len = slice_data.len(),
@@ -548,6 +581,7 @@ impl HevcDecoder {
             intra: intra_state,
             cabac: &mut cabac,
             slice_data,
+            tile_segments: &tile_segments,
             wpp_states: self.common_cabac,
             dpb: &self.dpb,
             pictures: &self.pictures,
@@ -604,6 +638,8 @@ struct CtuDecoder<'a, 'b> {
     intra: IntraState,
     cabac: &'a mut Cabac<'b>,
     slice_data: &'b [u8],
+    /// (start, size) of every tile substream inside slice_data.
+    tile_segments: &'a [(usize, usize)],
     /// Context models published by the second CTB of the previous WPP row.
     wpp_states: Option<CabacStates>,
     dpb: &'a Dpb,
@@ -655,6 +691,43 @@ impl CtuDecoder<'_, '_> {
                 .max(0) as usize;
             let x = (rs % ctb_width) as i32 * (1 << self.sps.log2_ctb_size);
             let y = (rs / ctb_width) as i32 * (1 << self.sps.log2_ctb_size);
+            // Tile substreams: every tile is an independent CABAC segment that
+            // starts byte-aligned at its entry point with freshly initialised
+            // context models (FFmpeg ff_hevc_cabac_init -> substream_load +
+            // cabac_init_state). The previous tile's stream is simply dropped.
+            if self.pps.tiles_enabled_flag && !self.pps.entropy_coding_sync_enabled_flag {
+                let tid = self.pps.tile.tile_id.get(ts).copied().unwrap_or(0).max(0) as usize;
+                let prev_tid = if ts > self.slice_start_ts {
+                    self.pps
+                        .tile
+                        .tile_id
+                        .get(ts - 1)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(0) as usize
+                } else {
+                    tid
+                };
+                if tid != prev_tid {
+                    let first_tid = self
+                        .pps
+                        .tile
+                        .tile_id
+                        .get(self.slice_start_ts)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    if let Some(&(start, size)) = self.tile_segments.get(tid - first_tid) {
+                        let end = (start + size).min(self.slice_data.len());
+                        let data = self.slice_data.get(start..end).unwrap_or(&[]);
+                        *self.cabac = Cabac::new(data)?;
+                        self.cabac.init_state_from_slice(self.sh);
+                        self.first_qp_group = true;
+                        self.qp_y = self.sh.slice_qp;
+                        self.q_py_pred = self.sh.slice_qp;
+                    }
+                }
+            }
 
             if self.pps.entropy_coding_sync_enabled_flag && ts.is_multiple_of(ctb_width) {
                 // hls_decode_neighbour(): the QP prediction group restarts on
@@ -694,6 +767,14 @@ impl CtuDecoder<'_, '_> {
             // WPP substreams the flag also fires at row ends; in that case the
             // next row is decoded from the next substream by the loop above.
             if !more {
+                // A tile boundary also yields end_of_slice_segment_flag=1; the
+                // next tile's substream is opened at the top of the loop.
+                let tile_boundary = self.pps.tiles_enabled_flag
+                    && ts < ctb_count
+                    && self.pps.tile.tile_id.get(ts) != self.pps.tile.tile_id.get(ts - 1);
+                if tile_boundary {
+                    continue;
+                }
                 break;
             }
         }
@@ -705,24 +786,63 @@ impl CtuDecoder<'_, '_> {
         let sps = self.sps;
         let ctb_size = 1i32 << sps.log2_ctb_size;
         let ctb_addr_in_slice = rs as i32 - self.sh.slice_addr as i32;
-        let ctb_up_flag = y_ctb > 0 && ctb_addr_in_slice >= sps.ctb_width as i32;
-        let ctb_left_flag = x_ctb > 0 && ctb_addr_in_slice > 0;
-        let ctb_up_right_flag = y_ctb > 0
-            && ctb_addr_in_slice + 1 >= sps.ctb_width as i32
-            && rs + 1 < self.pic.tab_slice_address.len();
-        let ctb_up_left_flag = x_ctb > 0 && y_ctb > 0 && ctb_addr_in_slice > sps.ctb_width as i32;
+        let ctb_width = sps.ctb_width as usize;
+        // Tile boundaries act as picture boundaries for neighbour
+        // availability, SAO merge and deblocking (FFmpeg hls_decode_neighbour).
         self.pic.tab_slice_address[rs] = self.sh.slice_addr as i32;
+        let tid = self.pps.tile.tile_id.get(ctb_ts).copied().unwrap_or(0);
+        let tile_of_rs = |r: usize| -> i32 {
+            self.pps
+                .tile
+                .ctb_addr_rs_to_ts
+                .get(r)
+                .and_then(|&t| self.pps.tile.tile_id.get(t.max(0) as usize))
+                .copied()
+                .unwrap_or(tid)
+        };
+        let left_tile = self.pps.tiles_enabled_flag && x_ctb > 0 && tid != tile_of_rs(rs - 1);
+        let upper_tile =
+            self.pps.tiles_enabled_flag && y_ctb > 0 && tid != tile_of_rs(rs - ctb_width);
+        let ctb_up_flag = y_ctb > 0 && ctb_addr_in_slice >= ctb_width as i32 && !upper_tile;
+        let ctb_left_flag = x_ctb > 0 && ctb_addr_in_slice > 0 && !left_tile;
+        let ctb_up_right_flag = y_ctb > 0
+            && ctb_addr_in_slice + 1 >= ctb_width as i32
+            && rs + 1 - ctb_width < self.pic.tab_slice_address.len()
+            && tid == tile_of_rs(rs + 1 - ctb_width);
+        let ctb_up_left_flag = x_ctb > 0
+            && y_ctb > 0
+            && ctb_addr_in_slice - 1 >= ctb_width as i32
+            && tid == tile_of_rs(rs - 1 - ctb_width);
+        let end_of_tiles_x = if self.pps.tiles_enabled_flag {
+            let idx = self
+                .pps
+                .tile
+                .col_idx_x
+                .get((x_ctb >> sps.log2_ctb_size) as usize)
+                .copied()
+                .unwrap_or(0)
+                .max(0) as usize;
+            self.pps
+                .tile
+                .col_bd
+                .get(idx + 1)
+                .copied()
+                .unwrap_or(sps.ctb_width as i32)
+                .max(0)
+                << sps.log2_ctb_size
+        } else {
+            sps.width as i32
+        };
         let flags = NeighbourCtbFlags {
             ctb_left_flag,
             ctb_up_flag,
             ctb_up_left_flag,
             ctb_up_right_flag,
-            end_of_tiles_x: sps.width as i32,
+            end_of_tiles_x,
             end_of_tiles_y: (y_ctb + ctb_size).min(sps.height as i32),
         };
         self.ctb_flags = flags;
         self.ct_depth = 0;
-        let _ = ctb_ts;
 
         // SAO parameters (CABAC-coded, must be parsed here).
         self.hls_sao_param(rs, ctb_left_flag, ctb_up_flag)?;
@@ -2709,3 +2829,77 @@ impl DecoderFactory for HevcDecoderFactory {
 }
 
 inventory::submit!(&HevcDecoderFactory as &dyn DecoderFactory);
+
+/// Positions of the emulation-prevention bytes removed by the EBSP-to-RBSP
+/// conversion, relative to the NAL payload after the two-byte header.
+fn skipped_bytes_positions(ebsp: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut zeros = 0u32;
+    for (i, &b) in ebsp.iter().enumerate() {
+        if zeros >= 2 && b == 0x03 {
+            out.push(i);
+            zeros = 0;
+            continue;
+        }
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+/// Split a slice into tile substreams: FFmpeg slice_substreams_init().
+/// Returns (start, size) per subset in slice-data (post-header RBSP)
+/// coordinates.
+fn tile_substreams(
+    sh: &SliceHeader,
+    rbsp_len: usize,
+    skipped_bytes_pos: &[usize],
+) -> Vec<(usize, usize)> {
+    let data_offset = sh.data_offset.min(rbsp_len);
+    let n = sh.num_entry_point_offsets;
+    if n == 0 || sh.entry_point_offset.len() < n {
+        return vec![(0, rbsp_len - data_offset)];
+    }
+    let mut offset = data_offset as i64;
+    let mut cmpt = 0i64;
+    let mut startheader = offset + i64::from(sh.entry_point_offset[0]);
+    for &j in skipped_bytes_pos {
+        let j = j as i64;
+        if j >= offset && j < startheader {
+            startheader -= 1;
+            cmpt += 1;
+        }
+    }
+    let mut offs = vec![0i64; n + 1];
+    let mut sizes = vec![0i64; n + 1];
+    offs[0] = data_offset as i64;
+    for i in 1..n {
+        offset += i64::from(sh.entry_point_offset[i - 1]) - cmpt;
+        cmpt = 0;
+        startheader = offset + i64::from(sh.entry_point_offset[i]);
+        for &j in skipped_bytes_pos {
+            let j = j as i64;
+            if j >= offset && j < startheader {
+                startheader -= 1;
+                cmpt += 1;
+            }
+        }
+        sizes[i] = i64::from(sh.entry_point_offset[i]) - cmpt;
+        offs[i] = offset;
+    }
+    offset += i64::from(sh.entry_point_offset[n - 1]) - cmpt;
+    sizes[n] = rbsp_len as i64 - offset;
+    offs[n] = offset;
+    sizes[0] = offs[1] - offs[0];
+    (0..=n)
+        .map(|i| {
+            (
+                (offs[i] - data_offset as i64).max(0) as usize,
+                sizes[i].max(0) as usize,
+            )
+        })
+        .collect()
+}
