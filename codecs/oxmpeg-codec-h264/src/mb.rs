@@ -478,6 +478,9 @@ pub struct FrameDecodeContext {
     /// Used by the multi-slice parallel decode path, which runs a serial
     /// deblock pass after all slices complete (FFmpeg's `postpone_filter` model).
     pub postpone_deblock: bool,
+    /// True for the second field of a PAFF pair (either parity). The first
+    /// field's last deblock row is flushed when this field starts.
+    pub is_second_field: bool,
 }
 
 impl FrameDecodeContext {
@@ -626,6 +629,7 @@ impl FrameDecodeContext {
             bi_scratch_u: [0u8; 128],
             bi_scratch_v: [0u8; 128],
             postpone_deblock: false,
+            is_second_field: false,
         }
     }
 

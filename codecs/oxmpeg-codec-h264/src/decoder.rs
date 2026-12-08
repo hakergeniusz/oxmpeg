@@ -261,10 +261,20 @@ pub struct H264Decoder {
     /// DPB slot index for the current frame's placeholder entry (Phase 3).
     /// Set when store_placeholder is called at frame start, consumed in complete_in_flight.
     current_dpb_idx: Option<usize>,
-    /// True when the in-progress frame is a pure PAFF top field awaiting its
-    /// complementary bottom field. The bottom slice joins this frame instead
-    /// of starting a new one (FFmpeg h264_field_start).
-    current_paff_top: bool,
+    /// Parity of the first field of a PAFF pair awaiting its complementary
+    /// field (1 = top, 2 = bottom), or None when no field is pending. The
+    /// complementary field joins this picture instead of starting a new one
+    /// (FFmpeg h264_field_start's `first_field` + `picture_structure`).
+    pending_field: Option<u8>,
+    /// Parity of the field that started the current picture (None for frame
+    /// pictures). Used to order slices of a PAFF pair by field, first field
+    /// first, since BFF streams code the bottom field first.
+    current_first_field_parity: Option<u8>,
+    /// POC of the field currently being parsed, used for reference list
+    /// sorting and direct-mode/implicit-weight math (FFmpeg uses
+    /// `field_poc[picture_structure - 1]`). For the second field of a pair
+    /// this differs from `current_poc`, which holds the pair POC (min).
+    current_field_poc: i32,
 }
 
 // ---------------------------------------------------------------------------
@@ -496,7 +506,9 @@ impl H264Decoder {
             crop_top: 0,
             delayed_pics: Vec::new(),
             current_dpb_idx: None,
-            current_paff_top: false,
+            pending_field: None,
+            current_first_field_parity: None,
+            current_field_poc: 0,
         };
 
         // Parse avcC extradata if present (MP4/NALFF format).
@@ -627,7 +639,15 @@ impl H264Decoder {
             self.prev_poc_msb
         };
 
-        poc_msb + poc_lsb as i32
+        // FFmpeg h264_parse.c:304-307: both field POCs start equal and only
+        // a frame picture folds in delta_poc_bottom; the picture POC is the
+        // min of the two. A field picture keeps the single known POC.
+        let field_poc_0 = poc_msb + poc_lsb as i32;
+        if hdr.field_pic_flag {
+            field_poc_0
+        } else {
+            field_poc_0.min(field_poc_0 + hdr.delta_pic_order_cnt_bottom)
+        }
     }
 
     /// Compute frame_num_offset, handling wrap when frame_num < prev_frame_num.
@@ -691,9 +711,12 @@ impl H264Decoder {
 
         // field_poc[0] and field_poc[1], take min for frame POC
         let field_poc_0 = expectedpoc + hdr.delta_pic_order_cnt[0] as i64;
-        let field_poc_1 = field_poc_0
-            + sps.offset_for_top_to_bottom_field as i64
-            + hdr.delta_pic_order_cnt[1] as i64;
+        let mut field_poc_1 = field_poc_0 + sps.offset_for_top_to_bottom_field as i64;
+        // FFmpeg h264_parse.c:342-343 adds delta_poc[1] only for a frame
+        // picture; for fields the second delta is not parsed and absent.
+        if !hdr.field_pic_flag {
+            field_poc_1 += hdr.delta_pic_order_cnt[1] as i64;
+        }
 
         // For frame mode, POC is min of both fields
         (field_poc_0.min(field_poc_1)) as i32
@@ -963,15 +986,18 @@ impl H264Decoder {
                     return Ok(());
                 }
                 // FFmpeg picture_structure: 1 = top field, 2 = bottom field,
-                // 3 = frame. Pure PAFF bottom slices join the top field's
-                // FrameDecodeContext (h264_slice.c:1483-1532).
+                // 3 = frame. The complementary field of a PAFF pair joins the
+                // first field's FrameDecodeContext (h264_slice.c:1483-1532).
+                // Either parity can be first: BFF streams code bottom first,
+                // TFF streams top first, and FFmpeg pairs both.
                 let field_structure = if hdr.field_pic_flag {
                     if hdr.bottom_field_flag { 2 } else { 1 }
                 } else {
                     3
                 };
-                let paff_continuation = field_structure == 2
-                    && self.current_paff_top
+                let paff_continuation = field_structure != 3
+                    && self.pending_field == Some(3 - field_structure)
+                    && hdr.frame_num == self.current_frame_num_h264
                     && hdr.first_mb_in_slice == 0
                     && self.current_fdc.is_some();
 
@@ -1041,7 +1067,12 @@ impl H264Decoder {
                     self.current_is_idr = is_idr;
                     self.current_frame_num_h264 = hdr.frame_num;
                     self.current_nal_ref_idc = nalu.nal_ref_idc;
-                    self.current_paff_top = field_structure == 1;
+                    self.pending_field = if field_structure != 3 {
+                        Some(field_structure)
+                    } else {
+                        None
+                    };
+                    self.current_first_field_parity = self.pending_field;
 
                     // Dynamic reorder depth increase (matching FFmpeg
                     // h264_slice.c:1328-1331). B-frames need at least depth 1.
@@ -1071,6 +1102,7 @@ impl H264Decoder {
                         // POC type 2
                         self.current_poc = self.compute_poc_type2(hdr.frame_num, nalu.nal_ref_idc);
                     }
+                    self.current_field_poc = self.current_poc;
 
                     // Early DPB insertion (Phase 3): store a placeholder so
                     // later frames can find this picture in ref lists. MC will
@@ -1100,25 +1132,41 @@ impl H264Decoder {
                 }
 
                 if paff_continuation {
-                    // The top field is already decoded. Make its DPB slot a
-                    // short-term reference with a top-only mask: ref_mask=3
-                    // would let the bottom field reference its own unwritten
-                    // rows (Appendix K). FFmpeg's bottom-field ref list at
-                    // h264_slice.c:1981 has exactly this one top-field entry.
+                    // Second field of a PAFF pair. FFmpeg's ff_h264_init_poc
+                    // fills the other field_poc slot and the picture POC
+                    // becomes min of both (h264_parse.c:358-362); the pair is
+                    // one output frame. The first field's DPB slot becomes a
+                    // short-term reference carrying only the first parity:
+                    // ref_mask=3 would let the second field reference its own
+                    // unwritten rows (Appendix K). FFmpeg's field ref list
+                    // (h264_slice.c:1981) has exactly that one field entry.
+                    let second_poc = if sps.poc_type == 0 {
+                        self.compute_poc_type0(&sps, &hdr, is_idr, nalu.nal_ref_idc)
+                    } else if sps.poc_type == 1 {
+                        self.compute_poc_type1(&sps, &hdr, nalu.nal_ref_idc)
+                    } else {
+                        self.compute_poc_type2(hdr.frame_num, nalu.nal_ref_idc)
+                    };
+                    self.current_field_poc = second_poc;
+                    self.current_poc = self.current_poc.min(second_poc);
+                    let first_parity = self.pending_field.unwrap_or(3 - field_structure);
                     if let Some(idx) = self.current_dpb_idx
                         && let Some(entry) = self.dpb.get_mut(idx)
                     {
                         entry.status = RefStatus::ShortTerm;
-                        entry.ref_mask = 1;
+                        entry.ref_mask = first_parity;
+                        entry.field_poc[(field_structure - 1) as usize] = second_poc;
+                        entry.poc = self.current_poc;
                     }
                     if let Some(fdc) = self.current_fdc.as_mut() {
-                        // The top field is not decoded yet at parse time (the
-                        // frame is dispatched later), so progress is published
-                        // by the decode thread when it reaches the first
-                        // bottom slice (inline_deblock_paff_row callers).
+                        // The first field is not decoded yet at parse time
+                        // (the frame is dispatched later), so progress is
+                        // published by the decode thread when it reaches the
+                        // second field's first slice.
                         fdc.is_mbaff = false; // pure PAFF never uses MBAFF pair deblock
+                        fdc.is_second_field = true;
                     }
-                    self.current_paff_top = false;
+                    self.pending_field = None;
                 }
 
                 // Build reference lists per-slice. Different slices within
@@ -1147,7 +1195,7 @@ impl H264Decoder {
                     let (l0, l1) = refs::build_ref_list_b(
                         &self.dpb,
                         &hdr,
-                        self.current_poc,
+                        self.current_field_poc,
                         max_frame_num_b,
                         field_structure,
                     );
@@ -1260,7 +1308,7 @@ impl H264Decoder {
                             fdc.col_l1_is_long_term =
                                 entry.status == crate::dpb::RefStatus::LongTerm;
                         }
-                        fdc.cur_poc = self.current_poc;
+                        fdc.cur_poc = self.current_field_poc;
 
                         // Pre-compute implicit weights for weighted_bipred_idc=2
                         if pps.weighted_bipred_idc == 2 {
@@ -1352,7 +1400,11 @@ impl H264Decoder {
     fn finish_current_frame(&mut self) {
         if let (Some(fdc), Some(last_hdr)) = (self.current_fdc.take(), self.current_last_hdr.take())
         {
-            self.current_paff_top = false;
+            // Capture before clearing: the slice sort below needs the parity
+            // of the field that started this picture.
+            let first_field_parity = self.current_first_field_parity.unwrap_or(3);
+            self.pending_field = None;
+            self.current_first_field_parity = None;
             let mut slices = std::mem::take(&mut self.pending_slices);
             if slices.is_empty() {
                 // No slices buffered — put FDC back
@@ -1362,14 +1414,23 @@ impl H264Decoder {
             }
 
             // Compute slice boundaries for parallel decode.
-            // Sort by field then frame MB address: a bottom field slice at
-            // field row 0 maps to frame row 1, and the whole top field must be
-            // decoded before the bottom field starts (FFmpeg decodes PAFF
-            // fields in bitstream order; the bottom field's self-references
-            // and the top-field completion publish rely on that order).
+            // Sort by field then frame MB address: a field slice at field
+            // row 0 maps to its frame row (even for top, odd for bottom), and
+            // the whole first field must be decoded before the second starts
+            // (FFmpeg decodes PAFF fields in bitstream order; the second
+            // field's self-references and the first-field completion publish
+            // rely on that order). Either parity can be first.
             slices.sort_by_key(|s| {
+                let parity = if s.hdr.field_pic_flag {
+                    if s.hdr.bottom_field_flag { 2 } else { 1 }
+                } else {
+                    3
+                };
+                // Second field's slices after the first field's. For BFF
+                // pairs the first field is the bottom one.
+                let field_order = u8::from(first_field_parity != 3 && parity != first_field_parity);
                 (
-                    u8::from(s.hdr.field_pic_flag && s.hdr.bottom_field_flag),
+                    field_order,
                     paff_frame_mb_addr(&s.hdr, s.hdr.first_mb_in_slice, fdc.mb_width),
                 )
             });
@@ -1914,20 +1975,28 @@ impl H264Decoder {
             fdc.is_mbaff = false;
             fdc.mb_field = true;
             fdc.mv_ctx.field_top = true;
-            if hdr.bottom_field_flag && hdr.first_mb_in_slice == 0 {
-                // First bottom slice: the whole top field has been decoded.
-                // Filter its last row and mark the top parity complete.
+            if fdc.is_second_field && hdr.first_mb_in_slice == 0 {
+                // First slice of the second field: the first field is fully
+                // decoded. Filter its last row and mark its parity complete.
+                // The first field has the opposite parity of this one, and
+                // either parity can come first (BFF codes bottom first).
+                let first_is_bottom = !hdr.bottom_field_flag;
+                let first_last_row = if first_is_bottom {
+                    fdc.mb_height.saturating_sub(1)
+                } else {
+                    fdc.mb_height.saturating_sub(2)
+                };
                 if deblock_enabled && fdc.mb_height >= 2 {
                     deblock::deblock_row(
                         &mut fdc.pic,
                         &fdc.mb_info,
                         &fdc.slice_table,
                         &fdc.slice_deblock_params,
-                        fdc.mb_height - 2,
+                        first_last_row,
                         mb_width,
                     );
                 }
-                fdc.pic.mark_field_complete(false);
+                fdc.pic.mark_field_complete(first_is_bottom);
             }
         } else {
             fdc.mv_ctx.field_top = false;
@@ -2574,22 +2643,30 @@ impl H264Decoder {
             // up, in the same field (FFmpeg h264_mvpred.h top_xy =
             // mb_xy - (mb_stride << MB_FIELD)).
             fdc.mv_ctx.field_top = true;
-            if hdr.bottom_field_flag && hdr.first_mb_in_slice == 0 {
-                // First bottom slice: the whole top field has been decoded.
-                // Filter its last row (deferred because no same-field row
-                // follows it) and mark the top parity complete; the bottom
-                // field publishes its own rows from here on.
+            if fdc.is_second_field && hdr.first_mb_in_slice == 0 {
+                // First slice of the second field: the first field is fully
+                // decoded. Filter its last row (deferred because no same-field
+                // row follows it) and mark its parity complete; the second
+                // field publishes its own rows from here on. The first field
+                // has the opposite parity of this one, and either parity can
+                // come first (BFF codes bottom first).
+                let first_is_bottom = !hdr.bottom_field_flag;
+                let first_last_row = if first_is_bottom {
+                    fdc.mb_height.saturating_sub(1)
+                } else {
+                    fdc.mb_height.saturating_sub(2)
+                };
                 if deblock_enabled && fdc.mb_height >= 2 {
                     deblock::deblock_row(
                         &mut fdc.pic,
                         &fdc.mb_info,
                         &fdc.slice_table,
                         &fdc.slice_deblock_params,
-                        fdc.mb_height - 2,
+                        first_last_row,
                         mb_width,
                     );
                 }
-                fdc.pic.mark_field_complete(false);
+                fdc.pic.mark_field_complete(first_is_bottom);
             }
         } else {
             fdc.mv_ctx.field_top = false;
