@@ -196,6 +196,10 @@ pub fn slice_rpl(
 
         let rpl = &mut cur_frame.rpl[params.slice_idx][list_idx];
 
+        // FFmpeg stores each slice's list in its own rpl_tab slot, so the
+        // modified list starts empty. Our single slot is reused across the
+        // slices of a picture: reset it or nb_refs accumulates.
+        rpl.nb_refs = 0;
         // Reorder the references if necessary.
         if sh.rpl_modification_flag[list_idx] {
             for i in 0..sh.nb_refs[list_idx] as usize {
