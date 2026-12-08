@@ -113,6 +113,12 @@ the final packet is no longer dropped: `silk-lbrr-mono.mka` decodes to
 43278 samples (was 42888), matching FFmpeg's count, with the 570-sample
 tail trimmed.
 
+FATE coverage (2026-12-08, `cargo test -p oxmpeg-fate --test fate_symphonia`
+with `fate-suite/opus`): all Opus tests pass. Against FFmpeg's native
+decoder, `testvector01.mka` (CELT) measures 139.1 dB (max_err 1.79e-7) and
+`testvector02.mka` (SILK) 9.6 dB; the multichannel path is rejected with an
+error as expected.
+
 ### Vorbis floating-point precision
 
 **FFmpeg**: Internal Vorbis decoder compiled with platform-specific float
