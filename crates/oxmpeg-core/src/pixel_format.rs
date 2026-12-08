@@ -18,6 +18,9 @@ pub enum PixelFormat {
     /// Matches FFmpeg's `AV_PIX_FMT_YUV440P` (libavutil/pixfmt.h).
     Yuv440p = 33,
     Gray8 = 8,
+    /// planar YUV 4:2:0 with a full-resolution alpha plane, 8-bit.
+    /// Matches FFmpeg's `AV_PIX_FMT_YUVA420P` (libavutil/pixfmt.h).
+    Yuva420p = 35,
     MonoWhite = 9,
     MonoBlack = 10,
     Pal8 = 11,
@@ -100,6 +103,7 @@ impl PixelFormat {
             PixelFormat::Yuv411p => "yuv411p",
             PixelFormat::Yuv440p => "yuv440p",
             PixelFormat::Gray8 => "gray8",
+            PixelFormat::Yuva420p => "yuva420p",
             PixelFormat::MonoWhite => "monowhite",
             PixelFormat::MonoBlack => "monoblack",
             PixelFormat::Pal8 => "pal8",
