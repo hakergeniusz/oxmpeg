@@ -20,9 +20,9 @@ use oxmpeg_codec_hevc_ps::{
     ebsp_to_rbsp, parse_nal_header,
 };
 use oxmpeg_codec_hevc_refs::{
-    Dpb, FrameRef, FrameRpsParams, Mv, MvField, MvFieldTable, MvpParams, NeighbourAvailability,
-    NeighbourCtbFlags, NewRefParams, PredFlag, RefGeometry, RefPicList, SliceRplParams,
-    TemporalCtx, luma_mv_merge_mode, luma_mv_mvp_mode, slice_rpl,
+    Dpb, FrameFlags, FrameRef, FrameRpsParams, Mv, MvField, MvFieldTable, MvpParams,
+    NeighbourAvailability, NeighbourCtbFlags, NewRefParams, PredFlag, RefGeometry, RefPicList,
+    SliceRplParams, TemporalCtx, luma_mv_merge_mode, luma_mv_mvp_mode, slice_rpl,
 };
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::frame::{Frame, FrameData, FramePlane, PictureType};
@@ -99,6 +99,38 @@ pub struct HevcDecoder {
     /// Alpha-layer frames drained from `sub`, in output order, waiting to be
     /// paired with the base-layer frame at the same position.
     alpha_out: VecDeque<Frame>,
+    /// A slice segment of the current picture failed to decode. FFmpeg
+    /// swallows AVERROR_INVALIDDATA and keeps going; the picture is then
+    /// dropped from output by the frame-thread error path.
+    slice_error: bool,
+    /// Decode-order previous picture, used to conceal the CTBs a failed slice
+    /// segment left undecoded (frame-pool reuse content).
+    last_decoded: Option<FrameRef>,
+    /// Temporary knob for the concealment experiment.
+    conceal: ConcealMode,
+}
+
+/// Temporary: which content fills CTBs left undecoded by a failed slice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConcealMode {
+    /// Picture::new's neutral gray.
+    Gray,
+    /// Zeroed samples (a fresh FFmpeg frame buffer is zero-filled).
+    Zero,
+    /// Copy of the decode-order previous picture.
+    Prev,
+    /// Zero fill, then the first CTB of the previous picture: the state of a
+    /// reference that a concurrent decoder thread has only started writing.
+    Trunc,
+}
+
+fn conceal_mode_from_env() -> ConcealMode {
+    match std::env::var("OX_HEVC_CONCEAL").as_deref() {
+        Ok("zero") => ConcealMode::Zero,
+        Ok("prev") => ConcealMode::Prev,
+        Ok("trunc") => ConcealMode::Trunc,
+        _ => ConcealMode::Gray,
+    }
 }
 
 /// `ff_hevc_is_hvcc()` from hevc.h: distinguish an ISO/IEC 14496-15 hvcC
@@ -160,6 +192,9 @@ impl HevcDecoder {
             layer_id: 0,
             sub: None,
             alpha_out: VecDeque::new(),
+            slice_error: false,
+            last_decoded: None,
+            conceal: conceal_mode_from_env(),
         })
     }
 
@@ -226,11 +261,18 @@ impl HevcDecoder {
                     }
                 }
                 t if t.is_vcl() && header.nuh_layer_id == self.layer_id => {
-                    self.decode_slice(&rbsp, header.nal_unit_type, header.nuh_temporal_id_plus1)
-                        .map_err(|e| {
-                            trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
-                            e
-                        })?;
+                    if let Err(e) =
+                        self.decode_slice(&rbsp, header.nal_unit_type, header.nuh_temporal_id_plus1)
+                    {
+                        trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
+                        // FFmpeg's decode_nal_unit() swallows AVERROR_INVALIDDATA
+                        // unless AV_EF_EXPLODE is set: the picture keeps whatever
+                        // was decoded and the next NAL is processed normally.
+                        if !matches!(e, Error::InvalidData) {
+                            return Err(e);
+                        }
+                        self.slice_error = true;
+                    }
                 }
                 _ => {}
             }
@@ -424,6 +466,7 @@ impl HevcDecoder {
         // A new picture: the CABAC continuation state of the previous one is
         // never read (every picture starts with an independent segment).
         self.sub_cabac = None;
+        self.slice_error = false;
         self.common_cabac = None;
         self.intra = None;
         self.slice_idx = 0;
@@ -492,6 +535,20 @@ impl HevcDecoder {
             sps.min_pu_height as usize,
             sps.ctb_size as usize,
         );
+        // Temporary concealment experiment: the content of CTBs a failed
+        // slice segment leaves undecoded.
+        match self.conceal {
+            ConcealMode::Gray => {}
+            ConcealMode::Zero => picture.fill_value(0),
+            ConcealMode::Prev => {
+                if let Some(prev) = self.last_decoded.and_then(|h| self.pictures.get(h)) {
+                    picture.copy_visible_from(prev);
+                }
+            }
+            ConcealMode::Trunc => {
+                picture.fill_value(0);
+            }
+        }
         // Output must use this picture's own SPS (FFmpeg `cur_frame->pps->sps`).
         picture.crop = (
             sps.output_window.left_offset,
@@ -611,6 +668,29 @@ impl HevcDecoder {
                 filter_picture(pic, &sps, &pps, &rpl)?;
             }
         }
+        if self.slice_error && self.conceal == ConcealMode::Trunc {
+            // Emulate the reference state where a concurrent thread had
+            // written only the first CTB of picture B when C read it.
+            if let (Some(pic), Some(sps)) = (self.pictures.get_mut(handle), self.last_sps.as_ref())
+            {
+                pic.zero_except_ctb(0, 0, sps.log2_ctb_size);
+            }
+        }
+        // FFmpeg's frame-thread error path drops a picture whose slice
+        // segment failed: the DPB entry stays as a reference for the next
+        // picture, but it is never handed to the output.
+        if self.slice_error && std::env::var_os("OX_HEVC_KEEP_ERRORED").is_none() {
+            // FFmpeg writes the errored picture into the frame-thread
+            // FIFO, but that context is torn down without the frame ever
+            // reaching the output; in this serial pipeline the equivalent
+            // is to withdraw the already-queued handle.
+            self.output_queue.retain(|h| *h != handle);
+            if let Some(frame) = self.dpb.frame_mut(handle.slot) {
+                frame.flags.remove(FrameFlags::OUTPUT);
+            }
+            trace!(poc = handle.poc, "HEVC drop errored picture from output");
+        }
+        self.last_decoded = Some(handle);
         Ok(())
     }
 

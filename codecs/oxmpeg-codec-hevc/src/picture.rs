@@ -148,6 +148,76 @@ impl Picture {
         (y + PAD) * self.stride[c] + x + PAD
     }
 
+    /// Fill every visible sample of every plane with `value`.
+    pub fn fill_value(&mut self, value: u16) {
+        for c in 0..3 {
+            let (pw, ph) = self.plane_size[c];
+            if pw == 0 {
+                continue;
+            }
+            for y in 0..ph {
+                let row = (y + PAD) * self.stride[c] + PAD;
+                self.planes[c][row..row + pw].fill(value);
+            }
+        }
+    }
+
+    /// Copy the visible samples of `other` into this picture (same coded
+    /// geometry required). Used to model the frame-pool reuse content that
+    /// fills CTBs left undecoded by a failed slice segment.
+    pub fn copy_visible_from(&mut self, other: &Picture) {
+        if self.plane_size != other.plane_size || self.stride != other.stride {
+            return;
+        }
+        for c in 0..3 {
+            let (pw, ph) = self.plane_size[c];
+            if pw == 0 {
+                continue;
+            }
+            for y in 0..ph {
+                let dst = (y + PAD) * self.stride[c] + PAD;
+                let src = (y + PAD) * other.stride[c] + PAD;
+                self.planes[c][dst..dst + pw].copy_from_slice(&other.planes[c][src..src + pw]);
+            }
+        }
+    }
+
+    /// Zero every visible sample except the CTB at luma raster position
+    /// `ctb_x, ctb_y`. Temporary helper for the partial-reference experiment.
+    pub fn zero_except_ctb(&mut self, ctb_x: usize, ctb_y: usize, log2_ctb_size: u32) {
+        let size = 1usize << log2_ctb_size;
+        let mut saved: [Vec<u16>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut geom = [(0usize, 0usize, 0usize, 0usize); 3]; // x0,y0,w,h
+        for c in 0..3 {
+            let (pw, ph) = self.plane_size[c];
+            if pw == 0 {
+                continue;
+            }
+            let hshift = (self.width / pw).trailing_zeros() as usize;
+            let vshift = (self.height / ph).trailing_zeros() as usize;
+            let x0 = ((ctb_x * size) >> hshift).min(pw);
+            let y0 = ((ctb_y * size) >> vshift).min(ph);
+            let w = (size >> hshift).min(pw - x0);
+            let h = (size >> vshift).min(ph - y0);
+            geom[c] = (x0, y0, w, h);
+            for y in y0..y0 + h {
+                let start = (y + PAD) * self.stride[c] + PAD + x0;
+                saved[c].extend_from_slice(&self.planes[c][start..start + w]);
+            }
+        }
+        self.fill_value(0);
+        for c in 0..3 {
+            let (x0, y0, w, h) = geom[c];
+            if w == 0 || h == 0 {
+                continue;
+            }
+            for (row, y) in (y0..y0 + h).enumerate() {
+                let start = (y + PAD) * self.stride[c] + PAD + x0;
+                self.planes[c][start..start + w].copy_from_slice(&saved[c][row * w..(row + 1) * w]);
+            }
+        }
+    }
+
     /// Linear index of a luma sample at luma coordinates, with chroma shift.
     #[inline]
     pub fn index_shifted(&self, c: usize, x: usize, y: usize, hshift: u32, vshift: u32) -> usize {
