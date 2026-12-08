@@ -235,8 +235,13 @@ fn main() {
     // FFmpeg configures its filter graph from the first decoded frame; later
     // frames with different dimensions are auto-scaled back to that size.
     let mut display_sizes: Vec<Option<(u32, u32)>> = Vec::new();
+    // FFmpeg's CLI emits framecrc timestamps renumbered per stream from 0
+    // (CFR output), never the decoder's raw packet pts. The FATE reference
+    // files are all sequential 0..N-1, so mirror that here.
+    let mut output_pts: Vec<i64> = Vec::new();
 
     for stream in &ctx.streams {
+        output_pts.push(0);
         let cp = &stream.codec_params;
         let i = stream.index;
         let tb = &stream.time_base;
@@ -303,6 +308,7 @@ fn main() {
                         &mut out,
                         &mut raw_yuv_file,
                         &mut display_sizes[si],
+                        &mut output_pts[si],
                     );
                 } else {
                     // Passthrough mode: checksum raw packet data
@@ -333,6 +339,7 @@ fn main() {
                             &mut out,
                             &mut raw_yuv_file,
                             &mut display_sizes[si],
+                            &mut output_pts[si],
                         );
                     }
                 }
@@ -382,12 +389,15 @@ fn drain_frames(
     out: &mut impl Write,
     raw_yuv_file: &mut Option<std::fs::File>,
     display_size: &mut Option<(u32, u32)>,
+    pts_counter: &mut i64,
 ) {
     loop {
         match decoder.receive_frame() {
             Ok(frame) => {
                 let frame = maybe_scale(frame, display_size);
                 if let Some(video) = frame.video() {
+                    let out_pts = *pts_counter;
+                    *pts_counter += 1;
                     let geom = match YuvGeometry::for_format(video.format) {
                         Some(geom) => geom,
                         None => {
@@ -456,7 +466,7 @@ fn drain_frames(
                     writeln!(
                         out,
                         "{si}, {:>10}, {:>10}, {:>8}, {:>8}, 0x{crc:08x}",
-                        frame.pts, frame.pts, 1, size,
+                        out_pts, out_pts, 1, size,
                     )
                     .unwrap();
                 }
