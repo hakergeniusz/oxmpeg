@@ -23,7 +23,7 @@ use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat;
 
 use crate::bitwriter::BitWriter;
-use crate::mb::{MbCoder, PcmMode};
+use crate::mb::{IntraModes, MbCoder, PcmMode};
 use crate::nal::{
     NAL_TYPE_IDR, NAL_TYPE_NON_IDR, NAL_TYPE_PPS, NAL_TYPE_SPS, nal_to_annexb, nal_to_raw,
 };
@@ -72,6 +72,10 @@ pub struct H264Encoder {
     p8x8: bool,
     /// Whether the in-loop deblocking filter runs (and is signalled).
     deblock: bool,
+    /// Intra modes offered to the rate-distortion decision.
+    intra: IntraModes,
+    /// Whether the High profile PPS `transform_8x8_mode_flag` is signalled.
+    transform_8x8_mode: bool,
     /// Pictures encoded so far.
     frame_index: u32,
     /// `frame_num` of the next picture (H.264 7.4.3).
@@ -109,6 +113,11 @@ impl H264Encoder {
             Some("i16x16") | None => false,
             Some(_) => return Err(Error::InvalidArgument),
         };
+        // `intra = i16x16` restricts the intra coder to I_16x16; otherwise the
+        // I_NxN modes are enabled by their own options.
+        let restricted = matches!(builder.options.get("intra"), Some("i16x16"));
+        let i4x4 = !restricted && builder.options.get_bool("i4x4").unwrap_or(true);
+        let i8x8 = !restricted && builder.options.get_bool("i8x8").unwrap_or(false);
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
         let p8x8 = builder.options.get_bool("p8x8").unwrap_or(true);
         let deblock = builder.options.get_bool("deblock").unwrap_or(true);
@@ -118,6 +127,8 @@ impl H264Encoder {
             None => 0,
         };
 
+        let mut params = params;
+        params.high_profile = i8x8;
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
         Ok(Self {
@@ -129,6 +140,8 @@ impl H264Encoder {
             gop,
             p8x8,
             deblock,
+            intra: IntraModes { i4x4, i8x8 },
+            transform_8x8_mode: i8x8,
             frame_index: 0,
             frame_num: 0,
             poc_lsb: 0,
@@ -214,6 +227,8 @@ impl H264Encoder {
             self.params.mb_height as usize,
             self.qp,
             self.p8x8,
+            self.intra,
+            self.transform_8x8_mode,
         );
         for mb_y in 0..self.params.mb_height as usize {
             for mb_x in 0..self.params.mb_width as usize {
@@ -273,6 +288,8 @@ impl H264Encoder {
             self.params.mb_height as usize,
             self.qp,
             allow_p8x8,
+            self.intra,
+            self.transform_8x8_mode,
         );
         let reference = self
             .reference
@@ -464,7 +481,7 @@ impl Encoder for H264Encoder {
         let pps_nal = nal_to_raw(3, NAL_TYPE_PPS, &self.pps_rbsp);
         let mut out = Vec::with_capacity(11 + sps_nal.len() + pps_nal.len());
         out.push(1); // configurationVersion
-        out.push(66); // AVCProfileIndication (Baseline)
+        out.push(if self.params.high_profile { 100 } else { 66 }); // AVCProfileIndication
         out.push(0); // profile_compatibility
         out.push(self.params.level_idc); // AVCLevelIndication
         out.push(0xFF); // reserved (6) | lengthSizeMinusOne = 3
@@ -549,7 +566,7 @@ mod tests {
     /// Encodes five pictures at QP 40 (where the deblocking filter is
     /// active), returning the decoded frames and the encoder's reference
     /// reconstruction after each picture.
-    fn encode_and_decode(deblock: bool) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
+    fn encode_and_decode(deblock: bool, i8x8: bool) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
         const W: u32 = 48;
         const H: u32 = 32;
         let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
@@ -559,6 +576,9 @@ mod tests {
         builder.options.set("qp", "40");
         if !deblock {
             builder.options.set("deblock", "0");
+        }
+        if i8x8 {
+            builder.options.set("i8x8", "1");
         }
         let mut enc = H264Encoder::new(&builder).unwrap();
         let mut dec =
@@ -656,8 +676,8 @@ mod tests {
     /// decoder sees. Checked with the filter on and off.
     #[test]
     fn deblocked_reference_matches_decoder_reconstruction() {
-        let (on_decoded, on_refs, width, height) = encode_and_decode(true);
-        let (off_decoded, off_refs, _, _) = encode_and_decode(false);
+        let (on_decoded, on_refs, width, height) = encode_and_decode(true, false);
+        let (off_decoded, off_refs, _, _) = encode_and_decode(false, false);
 
         // The filter must actually alter this content, otherwise the
         // comparison would be vacuous.
@@ -669,6 +689,19 @@ mod tests {
 
         for (decoded, references) in [(&on_decoded, &on_refs), (&off_decoded, &off_refs)] {
             for (t, (frame, reference)) in decoded.iter().zip(references).enumerate() {
+                assert_reference_matches(frame, reference, t, width, height);
+            }
+        }
+    }
+
+    /// Same invariant with the High profile 8x8 transform enabled: the
+    /// encoder's reference must stay equal to the decoder's reconstruction,
+    /// including the 8x8-transform deblocking edges.
+    #[test]
+    fn i8x8_reference_matches_decoder_reconstruction() {
+        for deblock in [true, false] {
+            let (decoded, references, width, height) = encode_and_decode(deblock, true);
+            for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                 assert_reference_matches(frame, reference, t, width, height);
             }
         }

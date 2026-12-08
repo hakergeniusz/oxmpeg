@@ -14,7 +14,7 @@ use oxmpeg_codec_h264::cavlc_tables::{
     COEFF_TOKEN_BITS_3, COEFF_TOKEN_LEN_0, COEFF_TOKEN_LEN_1, COEFF_TOKEN_LEN_2, COEFF_TOKEN_LEN_3,
     COEFF_TOKEN_TABLE_INDEX, RUN_BEFORE_BITS, RUN_BEFORE_LEN, TOTAL_ZEROS_BITS, TOTAL_ZEROS_LEN,
 };
-use oxmpeg_codec_h264::tables::GOLOMB_TO_INTER_CBP;
+use oxmpeg_codec_h264::tables::{GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTRA4X4_CBP};
 
 use crate::bitwriter::BitWriter;
 
@@ -59,6 +59,17 @@ pub fn write_cbp_inter(bw: &mut BitWriter, cbp: u32) {
         .iter()
         .position(|&c| u32::from(c) == cbp)
         .expect("inter CBP is a permutation of 0..=47");
+    bw.put_ue(code as u32);
+}
+
+/// Writes the `coded_block_pattern` `me(v)` code of an I_NxN macroblock
+/// (H.264 Table 9-4, the Intra_4x4 column), using the decoder's own
+/// codeNum-to-CBP table.
+pub fn write_cbp_intra4x4(bw: &mut BitWriter, cbp: u32) {
+    let code = GOLOMB_TO_INTRA4X4_CBP
+        .iter()
+        .position(|&c| u32::from(c) == cbp)
+        .expect("intra4x4 CBP is a permutation of 0..=47");
     bw.put_ue(code as u32);
 }
 

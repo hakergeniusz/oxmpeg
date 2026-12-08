@@ -45,6 +45,9 @@ pub struct EncoderParams {
     pub crop: Option<[u32; 4]>,
     /// H.264 level signalled in the SPS.
     pub level_idc: u8,
+    /// Signal the High profile instead of Baseline, so `transform_8x8_mode`
+    /// (I_8x8 luma transform) can be enabled in the PPS.
+    pub high_profile: bool,
 }
 
 impl EncoderParams {
@@ -97,17 +100,26 @@ impl EncoderParams {
             mb_height,
             crop,
             level_idc: Self::level_idc(mb_width, mb_height),
+            high_profile: false,
         })
     }
 
     /// The SPS RBSP (without the NAL header), `seq_parameter_set_rbsp()`.
     pub fn sps_rbsp(&self) -> Vec<u8> {
         let mut bw = BitWriter::with_capacity(16);
-        bw.put_bits(66, 8); // profile_idc: Baseline
+        bw.put_bits(if self.high_profile { 100 } else { 66 }, 8); // profile_idc
         // constraint_set0..5_flag = 0, reserved_zero_2bits = 0
         bw.put_bits(0, 8);
         bw.put_bits(u32::from(self.level_idc), 8);
         bw.put_ue(0); // seq_parameter_set_id
+        if self.high_profile {
+            // high-profile extension for 8-bit 4:2:0 with no scaling lists.
+            bw.put_ue(1); // chroma_format_idc: 4:2:0
+            bw.put_ue(0); // bit_depth_luma_minus8
+            bw.put_ue(0); // bit_depth_chroma_minus8
+            bw.put_bit(false); // qpprime_y_zero_transform_bypass_flag
+            bw.put_bit(false); // seq_scaling_matrix_present_flag
+        }
         bw.put_ue(0); // log2_max_frame_num_minus4
         bw.put_ue(0); // pic_order_cnt_type
         bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
@@ -149,6 +161,11 @@ impl EncoderParams {
         bw.put_bit(true); // deblocking_filter_control_present_flag
         bw.put_bit(false); // constrained_intra_pred_flag
         bw.put_bit(false); // redundant_pic_cnt_present_flag
+        if self.high_profile {
+            bw.put_bit(true); // transform_8x8_mode_flag
+            bw.put_bit(false); // pic_scaling_matrix_present_flag
+            bw.put_se(0); // second_chroma_qp_index_offset
+        }
         bw.rbsp_trailing_bits();
         bw.into_bytes()
     }
@@ -196,6 +213,24 @@ mod tests {
         assert!(!pps.entropy_coding_mode_flag);
         assert!(pps.deblocking_filter_parameters_present);
         assert_eq!(pps.num_ref_idx_l0_default_active, 1);
+    }
+
+    #[test]
+    fn high_profile_parameter_sets_roundtrip() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.high_profile = true;
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert_eq!(sps.profile_idc, 100);
+        assert_eq!(sps.chroma_format_idc, 1);
+        assert_eq!(sps.bit_depth_luma, 8);
+        assert!(!sps.scaling_matrix_present);
+        let mut sps_list: [Option<oxmpeg_codec_h264::sps::Sps>; 32] = Default::default();
+        sps_list[0] = Some(sps);
+        let pps = parse_pps(&params.pps_rbsp(), &sps_list).unwrap();
+        assert!(pps.transform_8x8_mode);
+        assert!(!pps.scaling_matrix_present);
+        // second_chroma_qp_index_offset 0: both chroma tables agree.
+        assert_eq!(pps.chroma_qp_table[0][26], pps.chroma_qp_table[1][26]);
     }
 
     #[test]
