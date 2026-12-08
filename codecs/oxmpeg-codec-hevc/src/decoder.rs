@@ -1031,7 +1031,15 @@ impl CtuDecoder<'_, '_> {
             self.prediction_unit(x0, y0, cb_size, cb_size, log2_cb_size, 0, flags, true)?;
             intra_defaults(&mut self.intra, self.sps, x0, y0, log2_cb_size, self.pic);
             if !self.sh.disable_deblocking_filter_flag {
-                boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
+                boundary_strengths(
+                    self.pic,
+                    self.sps,
+                    self.pps,
+                    &self.rpl,
+                    x0,
+                    y0,
+                    log2_cb_size,
+                );
             }
             // FFmpeg's hls_coding_unit() ends with `ff_hevc_set_qPy()` for a
             // skip CU too (hevcdec.c:2612-2613); the early return skipped it.
@@ -1083,7 +1091,15 @@ impl CtuDecoder<'_, '_> {
                 // restore_pcm_boundary_strengths() only sees marked CUs, so
                 // unmarked PCM CUs never get their deblock edges.
                 if !self.sh.disable_deblocking_filter_flag {
-                    boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
+                    boundary_strengths(
+                        self.pic,
+                        self.sps,
+                        self.pps,
+                        &self.rpl,
+                        x0,
+                        y0,
+                        log2_cb_size,
+                    );
                 }
             } else {
                 intra_prediction_unit(
@@ -1249,7 +1265,15 @@ impl CtuDecoder<'_, '_> {
                     &cbf,
                 )?;
             } else if !self.sh.disable_deblocking_filter_flag {
-                boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_cb_size, true);
+                boundary_strengths(
+                    self.pic,
+                    self.sps,
+                    self.pps,
+                    &self.rpl,
+                    x0,
+                    y0,
+                    log2_cb_size,
+                );
             }
         }
         let _ = min_cb_width;
@@ -1483,7 +1507,15 @@ impl CtuDecoder<'_, '_> {
             }
         }
         if !self.sh.disable_deblocking_filter_flag {
-            boundary_strengths(self.pic, self.sps, &self.rpl, x0, y0, log2_trafo_size, true);
+            boundary_strengths(
+                self.pic,
+                self.sps,
+                self.pps,
+                &self.rpl,
+                x0,
+                y0,
+                log2_trafo_size,
+            );
         }
         Ok(())
     }

@@ -27,7 +27,7 @@ pub fn filter_picture(
     let ctb_size = 1i32 << sps.log2_ctb_size;
 
     if !disable_deblock {
-        restore_pcm_boundary_strengths(pic, sps, rpl);
+        restore_pcm_boundary_strengths(pic, sps, pps, rpl);
         for ry in 0..sps.ctb_height as i32 {
             for rx in 0..sps.ctb_width as i32 {
                 let ctb = (ry * sps.ctb_width as i32 + rx) as usize;
@@ -137,7 +137,7 @@ pub fn filter_picture(
 /// returns before the transform-tree path that normally calls
 /// `boundary_strengths()`, so PCM CUs have zero strengths. Replay that step
 /// from the per-PU PCM map and the stored CU depths before deblocking.
-fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps, rpl: &[RefPicList; 2]) {
+fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps, pps: &Pps, rpl: &[RefPicList; 2]) {
     if !sps.pcm_enabled {
         return;
     }
@@ -173,7 +173,7 @@ fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps, rpl: &[RefPicLis
                 continue;
             }
             seen.push((x0, y0, log2_cb));
-            boundary_strengths(pic, sps, rpl, x0, y0, log2_cb, true);
+            boundary_strengths(pic, sps, pps, rpl, x0, y0, log2_cb);
         }
     }
 }
@@ -806,26 +806,80 @@ fn store_hv(
 pub fn boundary_strengths(
     pic: &mut Picture,
     sps: &Sps,
+    pps: &Pps,
     rpl: &[RefPicList; 2],
     x0: i32,
     y0: i32,
     log2_trafo_size: u32,
-    same_slice: bool,
 ) {
     let size = 1i32 << log2_trafo_size;
+    let ctb_size = 1i32 << sps.log2_ctb_size;
+    let ctb_rs = ((y0 as u32 >> sps.log2_ctb_size) * sps.ctb_width
+        + (x0 as u32 >> sps.log2_ctb_size)) as usize;
+    // FFmpeg's l->filter_slice_edges[ctb]: loop filter across the slice edge.
+    let lfase = pic.filter_slice_edges.get(ctb_rs).copied().unwrap_or(true);
+    let no_tile_filter = pps.tiles_enabled_flag && !pps.loop_filter_across_tiles_enabled_flag;
+    // FFmpeg indexes tile_id by CTB *tile-scan* address.
+    let tile_addr = |ctb: usize| {
+        pps.tile
+            .ctb_addr_rs_to_ts
+            .get(ctb)
+            .and_then(|&ts| pps.tile.tile_id.get(usize::try_from(ts).unwrap_or(0)))
+            .copied()
+            .unwrap_or(0)
+    };
     if y0 > 0 && (y0 & 7) == 0 {
-        for i in (0..size).step_by(4) {
-            let bs = edge_bs(pic, sps, rpl, x0 + i, y0 - 1, x0 + i, y0, same_slice);
-            if let Some(slot) = pic.bs_h_mut((x0 + i) as usize, y0 as usize) {
-                *slot = bs;
+        // FFmpeg's boundary_upper: an edge on a CTB boundary is skipped when
+        // the neighbouring CTB is in another slice and the slice's loop
+        // filter across slices flag is clear (or across another tile with
+        // loop_filter_across_tiles_enabled_flag clear). filter.c:779-789.
+        let mut do_edge = true;
+        let mut same_slice = true;
+        if (y0 & (ctb_size - 1)) == 0 {
+            let up = ctb_rs - sps.ctb_width as usize;
+            let slice_edge = pic.tab_slice_address.get(ctb_rs) != pic.tab_slice_address.get(up);
+            if slice_edge {
+                same_slice = false;
+                if !lfase {
+                    do_edge = false;
+                }
+            }
+            if no_tile_filter && tile_addr(up) != tile_addr(ctb_rs) {
+                do_edge = false;
+            }
+        }
+        if do_edge {
+            for i in (0..size).step_by(4) {
+                let bs = edge_bs(pic, sps, rpl, x0 + i, y0 - 1, x0 + i, y0, same_slice);
+                if let Some(slot) = pic.bs_h_mut((x0 + i) as usize, y0 as usize) {
+                    *slot = bs;
+                }
             }
         }
     }
     if x0 > 0 && (x0 & 7) == 0 {
-        for i in (0..size).step_by(4) {
-            let bs = edge_bs(pic, sps, rpl, x0 - 1, y0 + i, x0, y0 + i, same_slice);
-            if let Some(slot) = pic.bs_v_mut(x0 as usize, (y0 + i) as usize) {
-                *slot = bs;
+        // FFmpeg's boundary_left (filter.c:818-830), same rules as above.
+        let mut do_edge = true;
+        let mut same_slice = true;
+        if (x0 & (ctb_size - 1)) == 0 {
+            let left = ctb_rs - 1;
+            let slice_edge = pic.tab_slice_address.get(ctb_rs) != pic.tab_slice_address.get(left);
+            if slice_edge {
+                same_slice = false;
+                if !lfase {
+                    do_edge = false;
+                }
+            }
+            if no_tile_filter && tile_addr(left) != tile_addr(ctb_rs) {
+                do_edge = false;
+            }
+        }
+        if do_edge {
+            for i in (0..size).step_by(4) {
+                let bs = edge_bs(pic, sps, rpl, x0 - 1, y0 + i, x0, y0 + i, same_slice);
+                if let Some(slot) = pic.bs_v_mut(x0 as usize, (y0 + i) as usize) {
+                    *slot = bs;
+                }
             }
         }
     }
