@@ -25,9 +25,14 @@ pixels.
 
 ## Overall parity
 
-Current: **133/227** bit-exact vectors (2026-12-07, verified on main after
-`2d7af9c`). Previously documented: 90/227, 87/227 and 83/227 at `5af2515`.
-The progression below is recorded at the commits named in each step.
+Current: **222/227** bit-exact vectors (97.8%, 2026-12-08) with the reference
+flags `-reinit_filter 0 -noautorotate -an`. Earlier current values were
+192/227 at `fda94c8`, 133/227 after `2d7af9c`, and 90/227, 87/227 and 83/227 at
+`5af2515`. The progression below is recorded at the commits named in each step.
+The 5 remaining are `tile_row_order_damaged.hevc` (no deterministic reference
+oracle), `two_first_slice.mp4` (truncated; Oxmpeg 30 vs reference 34 frames) and
+three vectors the reference itself cannot decode (`hdr10plus-padded-1f.mp4`,
+`EXT_A_ericsson_3.bit`, `TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
 `cbf_cr_cb_TUDepth_4_circle.h265`, and two trivial 384-byte constant

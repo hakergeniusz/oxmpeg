@@ -1,14 +1,16 @@
 # Oxmpeg Progress
 
-## Current Status (2026-11-28)
+## Current Status (2026-12-08)
 
-Measured at HEAD `bfa97e3` with a freshly built binary. See [STATUS.md](STATUS.md)
+Latest verified measurements (2026-12-08). See [STATUS.md](STATUS.md)
 for the authoritative compact table and the evidence links.
 
-- H.264, four suites: **201/283** vectors BITEXACT
+- H.264, four suites: **208/283** vectors BITEXACT
 - H.264 FATE CAVLC: **50/52** (two FMO vectors produce no frames in either decoder)
 - H.264 FATE CABAC: **27/27** progressive conformance files BITEXACT
-- H.264 JVT-AVC_V1: **80/135**; JVT-FR-EXT: **44/69**
+- H.264 JVT-AVC_V1: **87/135**; JVT-FR-EXT: **44/69**
+- H.264 encoder (native): IDR+P, I16x16, P16x16/P8x8, CAVLC, in-loop deblock;
+  I4x4/I8x8 and CABAC are on branches
 - H.264 interlaced: PAFF field pairing and field-view MC landed as a bounded step
   with documented trade-offs. The MBAFF 4:2:0 chroma AC NNZ fix at `03bb296`
   made `CAMACI3_Sony_C` frame 0 byte-exact and lifted JVT-AVC_V1 to 79/135,
@@ -16,12 +18,18 @@ for the authoritative compact table and the evidence links.
   fix at `63c7725` cleared all 100864 zero luma samples in `FREXT02_JVC_C` frame 0
   and lifted JVT-AVC_V1 to 80/135 (four-suite 201/283). Full MBAFF/PAFF pixel
   parity remains open; see `PAFF_RESEARCH.md` Appendices Q, AB and S.
-- HEVC, native port: **83/227** conformance vectors BITEXACT. Fixes at
+- HEVC, native port: **222/227** (97.8%) conformance vectors BITEXACT with the
+  reference flags `-reinit_filter 0 -noautorotate -an`. Fixes at
   `754f2dc`, `d2dcd9b`, `56eccce`, `55a5a5a`, `d4e05cd`, `bfb0b7c`, `9eba107`
-  and `5af2515` lifted 32 -> 34 -> 40 -> 54 -> 72 -> 78 -> 80 -> 82 -> 83.
+  and `5af2515` lifted 32 -> 34 -> 40 -> 54 -> 72 -> 78 -> 80 -> 82 -> 83;
+  later fixes recorded in `HEVC_GAPS.md` took it through 192/227 to the
+  2026-12-08 sweep.
 - VP9: **226/226** vectors BITEXACT (0 FAIL, 0 zero-frame, 0 errors). Wave 10's
   cat6 fix lifted 220/226 to 222/226, wave 14's 4:2:2 sub-8x8 chroma MV fix to
   225/226, and wave 15's scaled MC plus bicubic output scaler to 226/226.
+- AV1 FATE: **4/4** tests pass (`tests/fate/tests/fate_av1.rs`)
+- Opus: max 1 LSB vs libopus, 105.8 dB SNR on Bad Apple; SILK RFC vectors
+  bit-exact
 - WAV/PCM pipeline: byte-identical to FFmpeg 8.0.1 across all FATE suite samples
 - Audio via symphonia: 28 decoders, 10 demuxers, SNR-verified lossy codecs
 - **Video player:** GPU-accelerated via wgpu+winit, 24fps 0-drop 1080p playback,
@@ -83,17 +91,19 @@ Single-threaded gap: oxmpeg is **12x slower** than FFmpeg (scalar Rust vs C+NEON
 
 ## Next Steps (open gaps)
 
-- **H.264 interlaced (82 of 283 vectors still non-matching).** All 25 remaining
+- **H.264 interlaced (75 of 283 vectors still non-matching).** All 25 remaining
   JVT-FR-EXT failures are field-coded (`field_order=tt`). Three measured
   clusters: even-row frame-mode intra with only the first MB column written
   (`FREXT02_JVC_C`, traced to `zeros_left < 0` and a missing field/frame left
   remap), odd-row bottom-field inter (`HCAFF1_HHI_B`, mvd `[1,0]` vs `[1,-2]`),
   and high-depth 4:2:2 residual. See `STATUS.md` and `PAFF_RESEARCH.md`.
-- **HEVC (144 of 227 vectors still non-matching).** Classified clusters: 77
-  inter prediction / MV / reference propagation, 74 bitstream / DPB / output
-  format, 24 deblock + SAO. Temporal candidates are now aligned after the MV
-  table fix; cross-component prediction needs more measured refinement before
-  any gate change. See `HEVC_GAPS.md`.
+- **HEVC (5 of 227 vectors still non-matching).** `tile_row_order_damaged.hevc`
+  (no deterministic reference oracle), `two_first_slice.mp4` (truncated;
+  Oxmpeg 30 vs reference 34 frames), and three vectors the reference itself
+  cannot decode (`hdr10plus-padded-1f.mp4`, `EXT_A_ericsson_3.bit`,
+  `TSUNEQBD_A_MAIN10_Technicolor_2.bit`). Older classified clusters (77 inter
+  prediction / MV / reference propagation, 74 bitstream / DPB / output format,
+  24 deblock + SAO) are kept in `HEVC_GAPS.md` as history.
 - **VP9 parity complete.** All 226 vectors are bit-exact. The resize vector
   needed both scaled MC and an FFmpeg-compatible `SWS_BICUBIC` output scaler in
   framecrc and the CLI, implemented at `73059c2`. See `VP9_GAPS.md`.
