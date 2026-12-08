@@ -177,7 +177,10 @@ fn restore_pcm_boundary_strengths(pic: &mut Picture, sps: &Sps, rpl: &[RefPicLis
                 continue;
             }
             seen.push((x0, y0, log2_cb));
-            boundary_strengths(pic, sps, rpl, x0, y0, log2_cb, true, Some(pps));
+            let ctb = ((y0 as usize >> sps.log2_ctb_size) * sps.ctb_width as usize)
+                + (x0 as usize >> sps.log2_ctb_size);
+            let rpl_ctb = pic.tab_rpl.get(ctb).copied().unwrap_or(*rpl);
+            boundary_strengths(pic, sps, &rpl_ctb, x0, y0, log2_cb, true, Some(pps));
         }
     }
 }
@@ -821,6 +824,13 @@ pub fn boundary_strengths(
     let size = 1i32 << log2_trafo_size;
     let mut boundary_upper = y0 > 0 && (y0 & 7) == 0;
     let mut boundary_left = x0 > 0 && (x0 & 7) == 0;
+    // FFmpeg compares the current slice's RPL with the neighbour slice's own
+    // RPL on slice edges (filter.c:790, 831). Same list content is equivalent
+    // to its pointer comparison for the outcome.
+    let mut rpl_upper = *rpl;
+    let mut same_upper = same_slice;
+    let mut rpl_left = *rpl;
+    let mut same_left = same_slice;
     // FFmpeg's ff_hevc_deblocking_boundary_strengths(): the edge between two
     // CTBs is not filtered when it is a slice boundary and the slice header
     // disables filtering across slices, or a tile boundary and the PPS
@@ -850,6 +860,10 @@ pub fn boundary_strengths(
             {
                 boundary_upper = false;
             }
+            if slice_edge && let Some(r) = pic.tab_rpl.get(up) {
+                rpl_upper = *r;
+                same_upper = rpl_upper == *rpl;
+            }
         }
         if boundary_left && x0 % ctb_size == 0 {
             let cur = cur_ctb(x0, y0);
@@ -862,11 +876,25 @@ pub fn boundary_strengths(
             {
                 boundary_left = false;
             }
+            if slice_edge && let Some(r) = pic.tab_rpl.get(left) {
+                rpl_left = *r;
+                same_left = rpl_left == *rpl;
+            }
         }
     }
     if boundary_upper {
         for i in (0..size).step_by(4) {
-            let bs = edge_bs(pic, sps, rpl, x0 + i, y0 - 1, x0 + i, y0, same_slice);
+            let bs = edge_bs(
+                pic,
+                sps,
+                rpl,
+                &rpl_upper,
+                x0 + i,
+                y0 - 1,
+                x0 + i,
+                y0,
+                same_upper,
+            );
             if let Some(slot) = pic.bs_h_mut((x0 + i) as usize, y0 as usize) {
                 *slot = bs;
             }
@@ -874,7 +902,17 @@ pub fn boundary_strengths(
     }
     if boundary_left {
         for i in (0..size).step_by(4) {
-            let bs = edge_bs(pic, sps, rpl, x0 - 1, y0 + i, x0, y0 + i, same_slice);
+            let bs = edge_bs(
+                pic,
+                sps,
+                rpl,
+                &rpl_left,
+                x0 - 1,
+                y0 + i,
+                x0,
+                y0 + i,
+                same_left,
+            );
             if let Some(slot) = pic.bs_v_mut(x0 as usize, (y0 + i) as usize) {
                 *slot = bs;
             }
@@ -925,6 +963,7 @@ fn edge_bs(
     pic: &Picture,
     sps: &Sps,
     rpl: &[RefPicList; 2],
+    rpl_neigh: &[RefPicList; 2],
     xp: i32,
     yp: i32,
     xq: i32,
@@ -947,7 +986,9 @@ fn edge_bs(
     if same_slice && mvf_equal(*p, *q) {
         return 0;
     }
-    boundary_strength(*p, *q, rpl)
+    // q is the current block, p the neighbour: FFmpeg passes
+    // boundary_strength(curr, neigh, rpl, neigh_rpl) in that order.
+    boundary_strength(*q, *p, rpl, rpl_neigh)
 }
 
 /// Boundary strength for TU internal boundaries of inter TUs.
@@ -975,7 +1016,7 @@ fn internal_edge_bs(
     if mvf_equal(*p, *q) {
         0
     } else {
-        boundary_strength(*p, *q, rpl)
+        boundary_strength(*p, *q, rpl, rpl)
     }
 }
 
@@ -992,25 +1033,31 @@ fn mvf_equal(a: MvField, b: MvField) -> bool {
 /// FFmpeg compares the reference POCs from the slice RPL, not the raw
 /// reference indices. A BI/BI pair whose L0 and L1 references are swapped
 /// still gets bs=0 when the cross MV deltas are all below four quarter pels.
-fn boundary_strength(curr: MvField, neigh: MvField, rpl: &[RefPicList; 2]) -> u8 {
+fn boundary_strength(
+    curr: MvField,
+    neigh: MvField,
+    rpl: &[RefPicList; 2],
+    neigh_rpl: &[RefPicList; 2],
+) -> u8 {
     let mv_diff = |a: Mv, b: Mv| {
         (i32::from(a.x) - i32::from(b.x)).abs() >= 4 || (i32::from(a.y) - i32::from(b.y)).abs() >= 4
     };
-    let poc = |list: usize, idx: i8| -> i32 {
+    let poc_in = |lists: &[RefPicList; 2], list: usize, idx: i8| -> i32 {
         if idx < 0 {
             return i32::MIN;
         }
-        rpl[list]
+        lists[list]
             .list
             .get(idx as usize)
             .copied()
             .unwrap_or(i32::MIN)
     };
+    let poc = |list: usize, idx: i8| poc_in(rpl, list, idx);
     if curr.pred_flag == PredFlag::BI && neigh.pred_flag == PredFlag::BI {
         let c0 = poc(0, curr.ref_idx[0]);
         let c1 = poc(1, curr.ref_idx[1]);
-        let n0 = poc(0, neigh.ref_idx[0]);
-        let n1 = poc(1, neigh.ref_idx[1]);
+        let n0 = poc_in(neigh_rpl, 0, neigh.ref_idx[0]);
+        let n1 = poc_in(neigh_rpl, 1, neigh.ref_idx[1]);
         if c0 == n0 && c0 == c1 && n0 == n1 {
             // All four references point at the same picture. FFmpeg's
             // boundary_strength() (filter.c:702-709) requires both the direct
@@ -1039,7 +1086,7 @@ fn boundary_strength(curr: MvField, neigh: MvField, rpl: &[RefPicList; 2]) -> u8
     if curr.pred_flag != PredFlag::BI && neigh.pred_flag != PredFlag::BI {
         let i = usize::from(curr.pred_flag == PredFlag::L1);
         let j = usize::from(neigh.pred_flag == PredFlag::L1);
-        if poc(i, curr.ref_idx[i]) == poc(j, neigh.ref_idx[j]) {
+        if poc(i, curr.ref_idx[i]) == poc_in(neigh_rpl, j, neigh.ref_idx[j]) {
             if mv_diff(curr.mv[i], neigh.mv[j]) {
                 return 1;
             }
