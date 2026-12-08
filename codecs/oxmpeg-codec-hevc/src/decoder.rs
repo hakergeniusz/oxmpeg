@@ -86,6 +86,10 @@ pub struct HevcDecoder {
     sub_qp_y: i32,
     /// FFmpeg's `lc->sub.qPy_pred`: QP prediction state, also persistent.
     sub_qpy_pred: i32,
+    /// FFmpeg's `s->slice_idx`: RPL index of the current slice segment.
+    slice_idx: usize,
+    /// FFmpeg's `s->collocated_ref`, carried across dependent segments.
+    slice_collocated: Option<FrameRef>,
 }
 
 /// `ff_hevc_is_hvcc()` from hevc.h: distinguish an ISO/IEC 14496-15 hvcC
@@ -142,6 +146,8 @@ impl HevcDecoder {
             intra: None,
             sub_qp_y: 0,
             sub_qpy_pred: 0,
+            slice_idx: 0,
+            slice_collocated: None,
         })
     }
 
@@ -344,6 +350,11 @@ impl HevcDecoder {
         } else if self.cur_ref.is_none() {
             return Err(Error::InvalidData);
         }
+        // FFmpeg hevcdec.c:3887: each independent segment gets its own RPL
+        // entry; dependent segments share the previous one.
+        if !first_slice && !sh.dependent_slice_segment_flag {
+            self.slice_idx += 1;
+        }
 
         self.decode_slice_data(rbsp, &sh, &sps, &pps).map_err(|e| {
             trace!(error = ?e, pps_id, sps_id, poc = sh.poc, "HEVC decode_slice_data failed");
@@ -383,6 +394,8 @@ impl HevcDecoder {
         self.sub_cabac = None;
         self.common_cabac = None;
         self.intra = None;
+        self.slice_idx = 0;
+        self.slice_collocated = None;
         // FFmpeg's hevc_frame_start: a new sequence begins at an IDR/BLA
         // picture (or after an end-of-sequence). Only then are all pending
         // output frames drained (output_frames(0, 0, no_output_flag)).
@@ -548,11 +561,14 @@ impl HevcDecoder {
     ) -> Result<()> {
         let handle = self.cur_ref.ok_or(Error::Bug)?;
         let start_ctb = sh.slice_ctb_addr_rs as usize;
+        let slice_idx = self.slice_idx;
 
         // Build reference lists for inter slices (FFmpeg's ff_hevc_slice_rpl).
+        // FFmpeg only runs it for independent segments; dependent segments
+        // inherit the previous segment's list and collocated picture.
         let mut rpl = [RefPicList::default(), RefPicList::default()];
-        let mut collocated = None;
-        if sh.slice_type != SliceType::I {
+        let mut collocated = self.slice_collocated;
+        if sh.slice_type != SliceType::I && !sh.dependent_slice_segment_flag {
             let params = SliceRplParams {
                 sh,
                 pps_curr_pic_ref_enabled_flag: pps.pps_curr_pic_ref_enabled_flag,
@@ -561,13 +577,13 @@ impl HevcDecoder {
                 ctb_count: sps.ctb_size as usize,
                 ctb_addr_rs_to_ts: &pps.tile.ctb_addr_rs_to_ts,
                 slice_segment_addr: sh.slice_segment_addr,
-                slice_idx: 0,
+                slice_idx,
             };
             let slot = handle.slot;
             let rps = self.dpb.rps;
             if let Some(frame) = self.dpb.frame_mut(slot) {
-                if frame.nb_rpl_elems() == 0 {
-                    frame.rpl.resize(1, [RefPicList::default(); 2]);
+                if frame.nb_rpl_elems() <= slice_idx {
+                    frame.rpl.resize(slice_idx + 1, [RefPicList::default(); 2]);
                 }
                 collocated = match slice_rpl(frame, &rps, &params) {
                     Ok(c) => c,
@@ -576,8 +592,13 @@ impl HevcDecoder {
                         return Err(e);
                     }
                 };
-                rpl = frame.rpl[0];
             }
+            self.slice_collocated = collocated;
+        }
+        if let Some(frame) = self.dpb.frame(handle.slot)
+            && let Some(r) = frame.rpl.get(slice_idx)
+        {
+            rpl = *r;
         }
 
         let geo = RefGeometry::from_ps(sps, pps);
@@ -639,6 +660,16 @@ impl HevcDecoder {
         // Temporarily remove the current picture from the store so it can be
         // borrowed mutably while the store is borrowed for reference frames.
         let mut picture = self.pictures.remove(handle).ok_or(Error::Bug)?;
+        // FFmpeg's init_slice_rpl() maps every CTB of this slice segment to the
+        // segment's RPL (`frame->rpl_tab`); deblocking across slice edges reads
+        // each side's list through it.
+        for ts in start_ts..sps.ctb_size as usize {
+            if let Some(&rs) = pps.tile.ctb_addr_ts_to_rs.get(ts)
+                && let Some(slot) = picture.tab_rpl.get_mut(rs.max(0) as usize)
+            {
+                *slot = rpl;
+            }
+        }
         let mut decoder = CtuDecoder {
             sps,
             pps,

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use oxmpeg_codec_hevc_dsp::sao::SaoParams;
-use oxmpeg_codec_hevc_refs::{FrameRef, MvFieldTable};
+use oxmpeg_codec_hevc_refs::{FrameRef, MvFieldTable, RefPicList};
 
 /// Padding around each plane, in samples. The luma 8-tap filter needs three
 /// samples on each side; `PAD = 16` leaves headroom for deblocking and SAO.
@@ -46,6 +46,9 @@ pub struct Picture {
     /// Per-PU motion-vector fields (FFmpeg's `tab_mvf`).
     pub tab_mvf: MvFieldTable,
     pub tab_slice_address: Vec<i32>,
+    /// Per-CTB `[L0, L1]` reference lists (FFmpeg's `rpl_tab`), used by
+    /// deblocking at slice boundaries where each side has its own RPL.
+    pub tab_rpl: Vec<[RefPicList; 2]>,
     pub sao: Vec<SaoParams>,
     pub deblock_tc: Vec<i32>,
     pub deblock_beta: Vec<i32>,
@@ -127,6 +130,7 @@ impl Picture {
             min_pu_width,
             tab_mvf: MvFieldTable::new(min_pu_width, min_pu_height),
             tab_slice_address: vec![-1; ctb_count],
+            tab_rpl: vec![[RefPicList::default(); 2]; ctb_count],
             sao: vec![SaoParams::default(); ctb_count],
             deblock_tc: vec![0; ctb_count],
             deblock_beta: vec![0; ctb_count],
