@@ -1,6 +1,6 @@
 //! Encode a raw YUV 4:2:0 8-bit file into an Annex B H.264 stream.
 //!
-//! Usage: `encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop]`
+//! Usage: `encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop] [entropy]`
 
 use std::env;
 use std::fs;
@@ -27,9 +27,10 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 5 || args.len() > 7 {
+    if args.len() < 5 || args.len() > 8 {
         return Err(
-            "usage: encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop]".into(),
+            "usage: encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop] [entropy]"
+                .into(),
         );
     }
     let width: u32 = args[2].parse()?;
@@ -56,6 +57,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(gop) = args.get(6) {
         builder.options.set("gop", gop.clone());
+    }
+    if let Some(entropy) = args.get(7) {
+        builder.options.set("entropy", entropy.clone());
     }
     let mut encoder = H264Encoder::new(&builder)?;
 

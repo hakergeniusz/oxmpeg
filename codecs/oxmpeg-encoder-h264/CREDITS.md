@@ -49,4 +49,27 @@ Specification-level facts used, all cited inline in the code:
   including 8.4.1.1 for P_Skip) and 8.4.2 (inter prediction and
   interpolation).
 
+## CABAC entropy coding
+
+CABAC coding was added on top of the same specification-only approach:
+
+- The arithmetic encoder (`src/cabac.rs`) implements the M-coder of
+  ITU-T H.264 9.3.4 (binary arithmetic encoding, bypass coding, terminate and
+  the byte output/carry propagation process). It was validated by
+  round-tripping bins through Oxmpeg's own CABAC decoder
+  (`oxmpeg-codec-h264`), which is the FFmpeg-derived LGPL code described
+  above.
+- The context-modelled syntax (`src/cabac_syntax.rs`) mirrors the context
+  index derivations of H.264 9.3.2 and of the same Oxmpeg decoder: `mb_type`,
+  `mb_skip_flag`, `intra_chroma_pred_mode`, `coded_block_pattern`,
+  `mvd`, `mb_qp_delta` and the residual significance maps. The CABAC context
+  initialization tables are the ones already transcribed in
+  `codecs/oxmpeg-codec-h264/src/cabac_tables.rs`, i.e. FFmpeg's
+  `h264_cabac.c` tables under LGPL-2.1-or-later.
+- The [H.264/AVC reference software JM](https://www.itu.int/) 19.0 was read as
+  a cross-check for the encoder-side bookkeeping of the arithmetic coder. It
+  is distributed by the ITU-T for research use under a permissive "as is"
+  disclaimer (not GPL, no copyleft). No code was copied; the Rust encoder is
+  an independent implementation of clause 9.3.4.
+
 No GPL-derived material is present in this crate.

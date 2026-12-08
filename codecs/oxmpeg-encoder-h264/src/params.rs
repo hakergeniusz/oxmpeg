@@ -1,8 +1,9 @@
 //! Sequence and picture parameter set syntax writers (H.264 7.3.2.1, 7.3.2.2).
 //!
 //! The encoder emits one SPS and one PPS for the whole session: Baseline
-//! profile, 4:2:0 8-bit, CAVLC, one slice group, no weighted prediction and
-//! deblocking filter control present in the slice header.
+//! profile with CAVLC or Main profile with CABAC, 4:2:0 8-bit, one slice
+//! group, no weighted prediction and deblocking filter control present in the
+//! slice header.
 
 use crate::bitwriter::BitWriter;
 
@@ -45,6 +46,8 @@ pub struct EncoderParams {
     pub crop: Option<[u32; 4]>,
     /// H.264 level signalled in the SPS.
     pub level_idc: u8,
+    /// Code slices with CABAC (Main profile) instead of CAVLC (Baseline).
+    pub cabac: bool,
 }
 
 impl EncoderParams {
@@ -97,13 +100,15 @@ impl EncoderParams {
             mb_height,
             crop,
             level_idc: Self::level_idc(mb_width, mb_height),
+            cabac: false,
         })
     }
 
     /// The SPS RBSP (without the NAL header), `seq_parameter_set_rbsp()`.
     pub fn sps_rbsp(&self) -> Vec<u8> {
         let mut bw = BitWriter::with_capacity(16);
-        bw.put_bits(66, 8); // profile_idc: Baseline
+        // CABAC needs Main profile; CAVLC stays Baseline.
+        bw.put_bits(if self.cabac { 77 } else { 66 }, 8); // profile_idc
         // constraint_set0..5_flag = 0, reserved_zero_2bits = 0
         bw.put_bits(0, 8);
         bw.put_bits(u32::from(self.level_idc), 8);
@@ -136,7 +141,7 @@ impl EncoderParams {
         let mut bw = BitWriter::with_capacity(8);
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_ue(0); // seq_parameter_set_id
-        bw.put_bit(false); // entropy_coding_mode_flag: CAVLC
+        bw.put_bit(self.cabac); // entropy_coding_mode_flag
         bw.put_bit(false); // bottom_field_pic_order_in_frame_present_flag
         bw.put_ue(0); // num_slice_groups_minus1
         bw.put_ue(0); // num_ref_idx_l0_default_active_minus1
@@ -196,6 +201,18 @@ mod tests {
         assert!(!pps.entropy_coding_mode_flag);
         assert!(pps.deblocking_filter_parameters_present);
         assert_eq!(pps.num_ref_idx_l0_default_active, 1);
+    }
+
+    #[test]
+    fn cabac_parameter_sets_roundtrip() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.cabac = true;
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert_eq!(sps.profile_idc, 77); // Main
+        let mut sps_list: [Option<oxmpeg_codec_h264::sps::Sps>; 32] = Default::default();
+        sps_list[0] = Some(sps);
+        let pps = parse_pps(&params.pps_rbsp(), &sps_list).unwrap();
+        assert!(pps.entropy_coding_mode_flag);
     }
 
     #[test]

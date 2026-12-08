@@ -1,0 +1,730 @@
+//! CABAC macroblock syntax writer for the H.264 encoder.
+//!
+//! Context index derivations mirror the decoder in
+//! `oxmpeg-codec-h264::cabac` (itself a port of FFmpeg's h264_cabac.c), so the
+//! encoder drives exactly the contexts the decoder reads back.
+//!
+//! This writer covers the syntax the encoder emits for 4:2:0 8-bit frames
+//! with 4x4 transforms: `mb_skip_flag`, `mb_type` (I_16x16 and the P
+//! partitions the encoder produces), `intra_chroma_pred_mode`,
+//! `ref_idx`/`mvd` (single reference), `coded_block_pattern`,
+//! `mb_qp_delta` and the residual significance maps.
+
+use oxmpeg_codec_h264::cabac_tables::{
+    COEFF_ABS_LEVEL_M1_OFFSET, COEFF_ABS_LEVEL_TRANSITION, COEFF_ABS_LEVEL1_CTX,
+    COEFF_ABS_LEVELGT1_CTX, LAST_COEFF_FLAG_OFFSET, SIGNIFICANT_COEFF_FLAG_OFFSET,
+};
+
+use crate::cabac::{CabacCheckpoint, CabacWriter, init_contexts};
+
+/// H.264 block categories (`ctxBlockCat`, Table 9-42) for 4:2:0 8-bit.
+pub const CAT_LUMA_DC: usize = 0;
+pub const CAT_LUMA_AC: usize = 1;
+pub const CAT_LUMA_4X4: usize = 2;
+pub const CAT_CHROMA_DC: usize = 3;
+pub const CAT_CHROMA_AC: usize = 4;
+
+/// CBF context base offsets per block category (FFmpeg h264_cabac.c:1564).
+const CBF_CTX_BASE: [usize; 5] = [85, 89, 93, 97, 101];
+
+/// Neighbour non-zero-count view over the encoder's picture-wide arrays.
+///
+/// The arrays are indexed by 4x4 block position in the picture, which makes
+/// the left/top neighbour of a block a plain index step (matching the
+/// decoder's raster-indexed `Macroblock::non_zero_count`).
+pub struct NnzView<'a> {
+    pub luma: &'a [u8],
+    pub cb: &'a [u8],
+    pub cr: &'a [u8],
+    pub luma_width: usize,
+    pub chroma_width: usize,
+}
+
+/// What a coded-block-flag belongs to, for context derivation.
+#[derive(Clone, Copy)]
+enum Cbf {
+    LumaDc,
+    ChromaDc(usize),
+    /// 4x4 block index: 0..15 luma, 16..19 Cb, 20..23 Cr.
+    Block(usize),
+}
+
+/// Saved CABAC slice state for rate-distortion trials.
+#[derive(Clone)]
+pub struct SliceCheckpoint {
+    writer: CabacCheckpoint,
+    ctx: [u8; 1024],
+    last_qp: i32,
+    last_delta: i32,
+    mb: usize,
+    mb_skip: bool,
+    mb_intra16x16_or_pcm: bool,
+    mb_intra: bool,
+    chroma_pred_mode: u8,
+    cbp: u32,
+    abs_mvd: [u8; 2],
+}
+
+/// CABAC state for one slice: arithmetic writer, adaptive contexts and the
+/// neighbour information the context derivations read.
+pub struct CabacSlice {
+    pub writer: CabacWriter,
+    ctx: [u8; 1024],
+    mb_width: usize,
+    /// QP of the last coded macroblock (for `mb_qp_delta`).
+    last_qp: i32,
+    /// Last coded `mb_qp_delta` (context 60/61 selection).
+    last_delta: i32,
+    /// Per-MB skip flag.
+    mb_skip: Vec<bool>,
+    /// Per-MB flag: `mb_type` was I_16x16 or I_PCM.
+    mb_intra16x16_or_pcm: Vec<bool>,
+    /// Per-MB intra flag.
+    mb_intra: Vec<bool>,
+    /// Per-MB `intra_chroma_pred_mode`.
+    chroma_pred_mode: Vec<u8>,
+    /// Per-MB CBP, decoder layout: bits 0-3 luma 8x8, bits 4-5 chroma,
+    /// bits 6-7 chroma DC coded, bit 8 luma DC coded.
+    cbp: Vec<u32>,
+    /// Per-MB absolute MVD (all 4x4 blocks of one macroblock share it).
+    abs_mvd: Vec<[u8; 2]>,
+}
+
+impl CabacSlice {
+    /// Create the CABAC state for one slice (H.264 9.3.1.1).
+    pub fn new(
+        mb_width: usize,
+        mb_height: usize,
+        qp: u8,
+        is_intra: bool,
+        cabac_init_idc: u32,
+    ) -> Self {
+        let total = mb_width * mb_height;
+        Self {
+            writer: CabacWriter::new(),
+            ctx: init_contexts(i32::from(qp), is_intra, cabac_init_idc),
+            mb_width,
+            last_qp: i32::from(qp),
+            last_delta: 0,
+            mb_skip: vec![false; total],
+            mb_intra16x16_or_pcm: vec![false; total],
+            mb_intra: vec![false; total],
+            chroma_pred_mode: vec![0; total],
+            cbp: vec![0; total],
+            abs_mvd: vec![[0; 2]; total],
+        }
+    }
+
+    /// Save the arithmetic engine, context and current-MB neighbour state for
+    /// a trial encoding.
+    pub fn checkpoint(&mut self, mb_x: usize, mb_y: usize) -> SliceCheckpoint {
+        let writer = self.writer.checkpoint();
+        let mb = mb_y * self.mb_width + mb_x;
+        SliceCheckpoint {
+            writer,
+            ctx: self.ctx,
+            last_qp: self.last_qp,
+            last_delta: self.last_delta,
+            mb,
+            mb_skip: self.mb_skip[mb],
+            mb_intra16x16_or_pcm: self.mb_intra16x16_or_pcm[mb],
+            mb_intra: self.mb_intra[mb],
+            chroma_pred_mode: self.chroma_pred_mode[mb],
+            cbp: self.cbp[mb],
+            abs_mvd: self.abs_mvd[mb],
+        }
+    }
+
+    /// Restore a checkpoint taken by [`Self::checkpoint`].
+    pub fn rollback(&mut self, checkpoint: SliceCheckpoint) {
+        self.writer.rollback(checkpoint.writer);
+        self.ctx = checkpoint.ctx;
+        self.last_qp = checkpoint.last_qp;
+        self.last_delta = checkpoint.last_delta;
+        let mb = checkpoint.mb;
+        self.mb_skip[mb] = checkpoint.mb_skip;
+        self.mb_intra16x16_or_pcm[mb] = checkpoint.mb_intra16x16_or_pcm;
+        self.mb_intra[mb] = checkpoint.mb_intra;
+        self.chroma_pred_mode[mb] = checkpoint.chroma_pred_mode;
+        self.cbp[mb] = checkpoint.cbp;
+        self.abs_mvd[mb] = checkpoint.abs_mvd;
+    }
+
+    /// Approximate coded size in bits, for rate-distortion decisions.
+    pub fn bits_written(&self) -> usize {
+        self.writer.bits_written()
+    }
+
+    /// Code `end_of_slice_flag` after a macroblock (H.264 9.3.2.5).
+    pub fn end_of_slice(&mut self, end: bool) {
+        self.writer.encode_terminate(end);
+    }
+
+    /// Finish the arithmetic code word and return the slice data bytes.
+    pub fn finish(self) -> Vec<u8> {
+        self.writer.finish()
+    }
+
+    /// Neighbour CBP with the decoder's unavailable defaults
+    /// (FFmpeg h264_mvpred.h: fill_decode_caches).
+    fn neighbor_cbp(&self, mb_x: usize, mb_y: usize, dx: isize, dy: isize, is_intra: bool) -> u32 {
+        let default = if is_intra { 0x7CF } else { 0x00F };
+        let x = mb_x as isize + dx;
+        let y = mb_y as isize + dy;
+        if x < 0 || y < 0 {
+            return default;
+        }
+        self.cbp[y as usize * self.mb_width + x as usize]
+    }
+
+    /// Left and top non-zero counts of a 4x4 block, in picture coordinates.
+    fn nz_neighbors(
+        &self,
+        block_idx: usize,
+        nnz: &NnzView,
+        unavail: u8,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> (u8, u8) {
+        if block_idx < 16 {
+            let x = mb_x * 4 + block_idx % 4;
+            let y = mb_y * 4 + block_idx / 4;
+            let w = nnz.luma_width;
+            let a = if x > 0 {
+                nnz.luma[y * w + x - 1]
+            } else {
+                unavail
+            };
+            let b = if y > 0 {
+                nnz.luma[(y - 1) * w + x]
+            } else {
+                unavail
+            };
+            (a, b)
+        } else {
+            let rel = block_idx - 16;
+            let plane = rel / 4;
+            let i = rel % 4;
+            let x = mb_x * 2 + i % 2;
+            let y = mb_y * 2 + i / 2;
+            let arr = if plane == 0 { nnz.cb } else { nnz.cr };
+            let w = nnz.chroma_width;
+            let a = if x > 0 { arr[y * w + x - 1] } else { unavail };
+            let b = if y > 0 { arr[(y - 1) * w + x] } else { unavail };
+            (a, b)
+        }
+    }
+
+    /// Code one `coded_block_flag` and return `has_coeff`.
+    #[allow(clippy::too_many_arguments)]
+    fn cbf(
+        &mut self,
+        cat: usize,
+        what: Cbf,
+        nnz: &NnzView,
+        is_intra: bool,
+        mb_x: usize,
+        mb_y: usize,
+        has_coeff: bool,
+    ) -> bool {
+        let mut c = 0usize;
+        match what {
+            Cbf::LumaDc => {
+                if self.neighbor_cbp(mb_x, mb_y, -1, 0, is_intra) & 0x100 != 0 {
+                    c += 1;
+                }
+                if self.neighbor_cbp(mb_x, mb_y, 0, -1, is_intra) & 0x100 != 0 {
+                    c += 2;
+                }
+            }
+            Cbf::ChromaDc(plane) => {
+                let shift = 6 + plane;
+                if (self.neighbor_cbp(mb_x, mb_y, -1, 0, is_intra) >> shift) & 1 != 0 {
+                    c += 1;
+                }
+                if (self.neighbor_cbp(mb_x, mb_y, 0, -1, is_intra) >> shift) & 1 != 0 {
+                    c += 2;
+                }
+            }
+            Cbf::Block(block_idx) => {
+                let unavail = if is_intra { 64 } else { 0 };
+                let (a, b) = self.nz_neighbors(block_idx, nnz, unavail, mb_x, mb_y);
+                if a > 0 {
+                    c += 1;
+                }
+                if b > 0 {
+                    c += 2;
+                }
+            }
+        }
+        self.writer
+            .encode_bin(&mut self.ctx[CBF_CTX_BASE[cat] + c], has_coeff);
+        has_coeff
+    }
+
+    /// Code a residual block's significance map and coefficient levels.
+    ///
+    /// `levels` holds the coefficients in significance-map (scan) order;
+    /// `max_coeff` is the number of positions (H.264 9.3.2.3).
+    pub fn residual(&mut self, cat: usize, levels: &[i32], max_coeff: usize) -> u8 {
+        let sig_base = SIGNIFICANT_COEFF_FLAG_OFFSET[cat] as usize;
+        let last_base = LAST_COEFF_FLAG_OFFSET[cat] as usize;
+        let abs_base = COEFF_ABS_LEVEL_M1_OFFSET[cat] as usize;
+
+        let mut last_sig = 0usize;
+        let mut nonzero = 0usize;
+        for p in 0..max_coeff {
+            if levels[p] != 0 {
+                last_sig = p;
+                nonzero += 1;
+            }
+        }
+        debug_assert!(nonzero > 0, "residual coded with no coefficients");
+
+        // Significance map: significant_coeff_flag then last_coeff_flag, with
+        // the last scan position implied (H.264 9.3.2.3).
+        let mut positions = [0usize; 16];
+        let mut count = 0usize;
+        for p in 0..max_coeff - 1 {
+            let nz = levels[p] != 0;
+            self.writer.encode_bin(&mut self.ctx[sig_base + p], nz);
+            if nz {
+                positions[count] = p;
+                count += 1;
+                let is_last = p == last_sig;
+                self.writer
+                    .encode_bin(&mut self.ctx[last_base + p], is_last);
+                if is_last {
+                    break;
+                }
+            }
+        }
+        if last_sig == max_coeff - 1 {
+            positions[count] = last_sig;
+            count += 1;
+        }
+
+        // Coefficient levels, from the last significant position backwards.
+        let mut node_ctx = 0usize;
+        for i in (0..count).rev() {
+            let level = levels[positions[i]];
+            let abs = level.unsigned_abs();
+            let ctx1 = abs_base + COEFF_ABS_LEVEL1_CTX[node_ctx] as usize;
+            if abs == 1 {
+                self.writer.encode_bin(&mut self.ctx[ctx1], false);
+                node_ctx = COEFF_ABS_LEVEL_TRANSITION[0][node_ctx] as usize;
+            } else {
+                self.writer.encode_bin(&mut self.ctx[ctx1], true);
+                let ctx_gt1 = abs_base + COEFF_ABS_LEVELGT1_CTX[0][node_ctx] as usize;
+                node_ctx = COEFF_ABS_LEVEL_TRANSITION[1][node_ctx] as usize;
+                let mut val = 2u32;
+                while val < 15 && val < abs {
+                    self.writer.encode_bin(&mut self.ctx[ctx_gt1], true);
+                    val += 1;
+                }
+                if val < 15 {
+                    self.writer.encode_bin(&mut self.ctx[ctx_gt1], false);
+                } else {
+                    // Exp-Golomb suffix for levels >= 15 (H.264 9.3.2.3).
+                    let v = abs - 14;
+                    let j = 31 - v.leading_zeros();
+                    for _ in 0..j {
+                        self.writer.encode_bypass(true);
+                    }
+                    self.writer.encode_bypass(false);
+                    for k in (0..j).rev() {
+                        self.writer.encode_bypass((v >> k) & 1 != 0);
+                    }
+                }
+            }
+            self.writer.encode_bypass(level < 0);
+        }
+        count as u8
+    }
+
+    /// Code luma DC coefficients of an I_16x16 macroblock (cat 0).
+    pub fn luma_dc(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        nnz: &NnzView,
+        is_intra: bool,
+        levels: &[i32; 16],
+    ) -> u8 {
+        let has = levels.iter().any(|&l| l != 0);
+        if !self.cbf(CAT_LUMA_DC, Cbf::LumaDc, nnz, is_intra, mb_x, mb_y, has) {
+            return 0;
+        }
+        self.residual(CAT_LUMA_DC, levels, 16)
+    }
+
+    /// Code luma AC coefficients of one 4x4 block of an I_16x16 macroblock
+    /// (cat 1).
+    pub fn luma_ac(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        nnz: &NnzView,
+        is_intra: bool,
+        block_idx: usize,
+        levels: &[i32; 15],
+    ) -> u8 {
+        let has = levels.iter().any(|&l| l != 0);
+        if !self.cbf(
+            CAT_LUMA_AC,
+            Cbf::Block(block_idx),
+            nnz,
+            is_intra,
+            mb_x,
+            mb_y,
+            has,
+        ) {
+            return 0;
+        }
+        self.residual(CAT_LUMA_AC, levels, 15)
+    }
+
+    /// Code one 4x4 luma block of a non-I_16x16 macroblock (cat 2).
+    pub fn luma_4x4(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        nnz: &NnzView,
+        is_intra: bool,
+        block_idx: usize,
+        levels: &[i32; 16],
+    ) -> u8 {
+        let has = levels.iter().any(|&l| l != 0);
+        if !self.cbf(
+            CAT_LUMA_4X4,
+            Cbf::Block(block_idx),
+            nnz,
+            is_intra,
+            mb_x,
+            mb_y,
+            has,
+        ) {
+            return 0;
+        }
+        self.residual(CAT_LUMA_4X4, levels, 16)
+    }
+
+    /// Code chroma DC coefficients of one plane (cat 3).
+    pub fn chroma_dc(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        nnz: &NnzView,
+        is_intra: bool,
+        plane: usize,
+        levels: &[i32; 4],
+    ) -> bool {
+        let has = levels.iter().any(|&l| l != 0);
+        if !self.cbf(
+            CAT_CHROMA_DC,
+            Cbf::ChromaDc(plane),
+            nnz,
+            is_intra,
+            mb_x,
+            mb_y,
+            has,
+        ) {
+            return false;
+        }
+        self.residual(CAT_CHROMA_DC, levels, 4);
+        true
+    }
+
+    /// Code one chroma AC block (cat 4). `block_idx` is 16 + 4 * plane + i.
+    pub fn chroma_ac(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        nnz: &NnzView,
+        is_intra: bool,
+        block_idx: usize,
+        levels: &[i32; 15],
+    ) -> u8 {
+        let has = levels.iter().any(|&l| l != 0);
+        if !self.cbf(
+            CAT_CHROMA_AC,
+            Cbf::Block(block_idx),
+            nnz,
+            is_intra,
+            mb_x,
+            mb_y,
+            has,
+        ) {
+            return 0;
+        }
+        self.residual(CAT_CHROMA_AC, levels, 15)
+    }
+
+    /// Code `mb_qp_delta` for the given macroblock QP.
+    pub fn qp_delta(&mut self, qp: i32) {
+        let delta = qp - self.last_qp;
+        let ctx0 = usize::from(self.last_delta != 0);
+        if delta == 0 {
+            self.writer.encode_bin(&mut self.ctx[60 + ctx0], false);
+        } else {
+            self.writer.encode_bin(&mut self.ctx[60 + ctx0], true);
+            let val = if delta > 0 {
+                (2 * delta - 1) as u32
+            } else {
+                (-2 * delta) as u32
+            };
+            let mut ctx = 2usize;
+            for _ in 1..val {
+                self.writer.encode_bin(&mut self.ctx[60 + ctx], true);
+                ctx = 3;
+            }
+            self.writer.encode_bin(&mut self.ctx[60 + ctx], false);
+        }
+        self.last_delta = delta;
+        self.last_qp = qp;
+    }
+
+    /// Code `mb_skip_flag` of a P macroblock.
+    pub fn p_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool) {
+        let mut c = 0usize;
+        if mb_x > 0 && !self.mb_skip[mb_y * self.mb_width + mb_x - 1] {
+            c += 1;
+        }
+        if mb_y > 0 && !self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
+            c += 1;
+        }
+        self.writer.encode_bin(&mut self.ctx[11 + c], skip);
+    }
+
+    /// Code the intra/inter decision and P_L0_16x16 `mb_type` of a P slice.
+    pub fn p_inter_16x16(&mut self) {
+        self.writer.encode_bin(&mut self.ctx[14], false); // inter
+        self.writer.encode_bin(&mut self.ctx[15], false); // 16x16 or 8x8
+        self.writer.encode_bin(&mut self.ctx[16], false); // 16x16
+    }
+
+    /// Code the intra/inter decision of a P slice and the intra `mb_type`.
+    pub fn p_intra(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        pred_mode: u8,
+        chroma_cbp: u32,
+        luma_cbp: bool,
+    ) {
+        self.writer.encode_bin(&mut self.ctx[14], true); // intra
+        self.intra_mb_type(mb_x, mb_y, 17, false, pred_mode, chroma_cbp, luma_cbp);
+    }
+
+    /// Code `mb_type` for an intra macroblock.
+    ///
+    /// `ctx_base` is 3 in I slices and 17 in P slices; `intra_slice` selects
+    /// the neighbour-dependent context for the I_4x4 vs I_16x16 decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn intra_mb_type(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        ctx_base: usize,
+        intra_slice: bool,
+        pred_mode: u8,
+        chroma_cbp: u32,
+        luma_cbp: bool,
+    ) {
+        if intra_slice {
+            let mut c = 0usize;
+            if mb_x > 0 && self.mb_intra16x16_or_pcm[mb_y * self.mb_width + mb_x - 1] {
+                c += 1;
+            }
+            if mb_y > 0 && self.mb_intra16x16_or_pcm[(mb_y - 1) * self.mb_width + mb_x] {
+                c += 1;
+            }
+            self.writer.encode_bin(&mut self.ctx[ctx_base + c], true); // not I_4x4
+            self.writer.encode_terminate(false); // not I_PCM
+        } else {
+            self.writer.encode_bin(&mut self.ctx[ctx_base], true); // not I_4x4
+            self.writer.encode_terminate(false); // not I_PCM
+        }
+
+        let intra_offset = usize::from(intra_slice);
+        let s = ctx_base + if intra_slice { 3 } else { 1 };
+        self.writer.encode_bin(&mut self.ctx[s], luma_cbp);
+        self.writer.encode_bin(&mut self.ctx[s + 1], chroma_cbp > 0);
+        if chroma_cbp > 0 {
+            self.writer
+                .encode_bin(&mut self.ctx[s + 1 + intra_offset], chroma_cbp == 2);
+        }
+        self.writer
+            .encode_bin(&mut self.ctx[s + 2 + intra_offset], pred_mode & 2 != 0);
+        self.writer
+            .encode_bin(&mut self.ctx[s + 2 + 2 * intra_offset], pred_mode & 1 != 0);
+    }
+
+    /// Code `intra_chroma_pred_mode`.
+    pub fn chroma_pred_mode(&mut self, mb_x: usize, mb_y: usize, mode: u8) {
+        let mut c = 0usize;
+        if mb_x > 0 && self.chroma_pred_mode[mb_y * self.mb_width + mb_x - 1] != 0 {
+            c += 1;
+        }
+        if mb_y > 0 && self.chroma_pred_mode[(mb_y - 1) * self.mb_width + mb_x] != 0 {
+            c += 1;
+        }
+        self.writer.encode_bin(&mut self.ctx[64 + c], mode != 0);
+        if mode != 0 {
+            self.writer.encode_bin(&mut self.ctx[67], mode != 1);
+            if mode != 1 {
+                self.writer.encode_bin(&mut self.ctx[67], mode == 3);
+            }
+        }
+    }
+
+    /// Code luma CBP of an inter macroblock.
+    pub fn cbp_luma(&mut self, mb_x: usize, mb_y: usize, cbp_luma: u32, is_intra: bool) {
+        let a = self.neighbor_cbp(mb_x, mb_y, -1, 0, is_intra);
+        let b = self.neighbor_cbp(mb_x, mb_y, 0, -1, is_intra);
+        let mut coded = 0u32;
+        // Bit 0: left from bit 1 of a, top from bit 2 of b.
+        let c = usize::from(a & 0x02 == 0) + 2 * usize::from(b & 0x04 == 0);
+        let bin = cbp_luma & 1 != 0;
+        self.writer.encode_bin(&mut self.ctx[73 + c], bin);
+        coded |= u32::from(bin);
+        // Bit 1: left from bit 0 of coded, top from bit 3 of b.
+        let c = usize::from(coded & 0x01 == 0) + 2 * usize::from(b & 0x08 == 0);
+        let bin = cbp_luma & 2 != 0;
+        self.writer.encode_bin(&mut self.ctx[73 + c], bin);
+        coded |= u32::from(bin) << 1;
+        // Bit 2: left from bit 3 of a, top from bit 0 of coded.
+        let c = usize::from(a & 0x08 == 0) + 2 * usize::from(coded & 0x01 == 0);
+        let bin = cbp_luma & 4 != 0;
+        self.writer.encode_bin(&mut self.ctx[73 + c], bin);
+        coded |= u32::from(bin) << 2;
+        // Bit 3: left from bit 2 of coded, top from bit 1 of coded.
+        let c = usize::from(coded & 0x04 == 0) + 2 * usize::from(coded & 0x02 == 0);
+        let bin = cbp_luma & 8 != 0;
+        self.writer.encode_bin(&mut self.ctx[73 + c], bin);
+    }
+
+    /// Code chroma CBP of an inter macroblock.
+    pub fn cbp_chroma(&mut self, mb_x: usize, mb_y: usize, cbp_chroma: u32, is_intra: bool) {
+        let a = (self.neighbor_cbp(mb_x, mb_y, -1, 0, is_intra) >> 4) & 0x03;
+        let b = (self.neighbor_cbp(mb_x, mb_y, 0, -1, is_intra) >> 4) & 0x03;
+
+        let mut c = 0usize;
+        if a > 0 {
+            c += 1;
+        }
+        if b > 0 {
+            c += 2;
+        }
+        self.writer
+            .encode_bin(&mut self.ctx[77 + c], cbp_chroma > 0);
+        if cbp_chroma == 0 {
+            return;
+        }
+        let mut c = 4usize;
+        if a == 2 {
+            c += 1;
+        }
+        if b == 2 {
+            c += 2;
+        }
+        self.writer
+            .encode_bin(&mut self.ctx[77 + c], cbp_chroma == 2);
+    }
+
+    /// Code `mvd` of one P_L0_16x16 partition (single reference list).
+    pub fn mvd(&mut self, mb_x: usize, mb_y: usize, mvd: [i32; 2]) {
+        let left = if mb_x > 0 {
+            let i = mb_y * self.mb_width + mb_x - 1;
+            if self.mb_intra[i] {
+                [0u8; 2]
+            } else {
+                self.abs_mvd[i]
+            }
+        } else {
+            [0u8; 2]
+        };
+        let top = if mb_y > 0 {
+            let i = (mb_y - 1) * self.mb_width + mb_x;
+            if self.mb_intra[i] {
+                [0u8; 2]
+            } else {
+                self.abs_mvd[i]
+            }
+        } else {
+            [0u8; 2]
+        };
+        let amvd = [
+            i32::from(left[0]) + i32::from(top[0]),
+            i32::from(left[1]) + i32::from(top[1]),
+        ];
+        self.mvd_component(40, amvd[0], mvd[0]);
+        self.mvd_component(47, amvd[1], mvd[1]);
+    }
+
+    /// Code one MVD component with its context (FFmpeg h264_cabac.c:1506).
+    fn mvd_component(&mut self, ctx_base: usize, amvd: i32, value: i32) {
+        // amvd <= 2 -> +2, 3..=32 -> +1, >= 33 -> +0.
+        let offset = (((amvd - 3) >> 31) + ((amvd - 33) >> 31) + 2) as usize;
+        let abs = value.unsigned_abs();
+
+        if abs == 0 {
+            self.writer
+                .encode_bin(&mut self.ctx[ctx_base + offset], false);
+            return;
+        }
+        self.writer
+            .encode_bin(&mut self.ctx[ctx_base + offset], true);
+
+        let mut ctx = ctx_base + 3;
+        let mut v = 1u32;
+        while v < 9 && v < abs {
+            self.writer.encode_bin(&mut self.ctx[ctx], true);
+            if v < 4 {
+                ctx += 1;
+            }
+            v += 1;
+        }
+        if v >= 9 {
+            // Exp-Golomb suffix of (abs - 1): unary ones, zero, then low bits.
+            let val = abs - 1;
+            let j = 31 - val.leading_zeros() - 3;
+            for _ in 0..j {
+                self.writer.encode_bypass(true);
+            }
+            self.writer.encode_bypass(false);
+            for k in (0..(j + 3)).rev() {
+                self.writer.encode_bypass((val >> k) & 1 != 0);
+            }
+        } else {
+            self.writer.encode_bin(&mut self.ctx[ctx], false);
+        }
+        self.writer.encode_bypass(value < 0);
+    }
+
+    /// Record the CABAC neighbour state of a finished macroblock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_mb(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        skip: bool,
+        intra16x16_or_pcm: bool,
+        intra: bool,
+        chroma_pred: u8,
+        cbp: u32,
+        abs_mvd: [u8; 2],
+    ) {
+        let i = mb_y * self.mb_width + mb_x;
+        self.mb_skip[i] = skip;
+        self.mb_intra16x16_or_pcm[i] = intra16x16_or_pcm;
+        self.mb_intra[i] = intra;
+        self.chroma_pred_mode[i] = chroma_pred;
+        self.cbp[i] = cbp;
+        self.abs_mvd[i] = abs_mvd;
+        if skip {
+            // The decoder resets last_qscale_diff on skipped macroblocks.
+            self.last_delta = 0;
+        }
+    }
+}

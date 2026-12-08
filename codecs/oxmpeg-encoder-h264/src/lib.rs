@@ -1,4 +1,5 @@
-//! H.264/AVC Baseline encoder for oxmpeg.
+//! H.264/AVC encoder for oxmpeg: Baseline CAVLC by default, Main profile
+//! CABAC with the `entropy=cabac` option.
 //!
 //! Pictures are coded as single-slice IDR I pictures or P pictures. The first
 //! picture is an IDR; later pictures are P pictures (unless the `gop` option
@@ -37,10 +38,15 @@
 //!   it wins the rate-distortion comparison against I_16x16.
 //! - `gop` (default 0): distance between IDR pictures; 0 keeps a single IDR
 //!   at the start and codes everything else as P pictures.
+//! - `entropy` (`cavlc` or `cabac`, default `cavlc`): CABAC switches the SPS to
+//!   Main profile and the PPS to arithmetic coding. I_PCM is only available
+//!   with CAVLC.
 
 #![forbid(unsafe_code)]
 
 mod bitwriter;
+mod cabac;
+mod cabac_syntax;
 mod cavlc;
 mod encoder;
 mod mb;
