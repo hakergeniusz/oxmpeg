@@ -66,14 +66,13 @@ fn expand_short_term(
     curr_pic_num: i64,
     max_pic_num: i64,
 ) -> Vec<RefListEntry> {
-    let mut out = Vec::new();
-    let opposite = structure ^ 3;
-    for (idx, e) in dpb.entries.iter().enumerate() {
-        let Some(e) = e else { continue };
-        if e.status != RefStatus::ShortTerm {
-            continue;
-        }
-        if structure == 3 {
+    if structure == 3 {
+        let mut out = Vec::new();
+        for (idx, e) in dpb.entries.iter().enumerate() {
+            let Some(e) = e else { continue };
+            if e.status != RefStatus::ShortTerm {
+                continue;
+            }
             if e.ref_mask & 3 == 3 {
                 out.push(RefListEntry {
                     dpb_idx: idx,
@@ -81,36 +80,160 @@ fn expand_short_term(
                     pic_num: wrap_pic_num(e.frame_num as i64, curr_pic_num, max_pic_num),
                 });
             }
-        } else {
-            if e.ref_mask & structure != 0 {
-                out.push(RefListEntry {
-                    dpb_idx: idx,
-                    parity: structure,
-                    pic_num: wrap_pic_num(2 * e.frame_num as i64 + 1, curr_pic_num, max_pic_num),
-                });
+        }
+        return out;
+    }
+
+    // Field picture: reproduce FFmpeg build_def_list() (h264_refs.c:77). It
+    // walks the short-term list most-recent-first and alternates one
+    // current-parity match with one opposite-parity match:
+    //   cur[0], opp[0], cur[1], opp[1], ...
+    // The order defines what each ref_idx in the bitstream names, so the
+    // expanded fields must NOT be sorted by PicNum afterwards.
+    let mut pictures: Vec<(i64, usize)> = dpb
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            let e = e.as_ref()?;
+            if e.status != RefStatus::ShortTerm {
+                return None;
             }
-            if e.ref_mask & opposite != 0 {
-                out.push(RefListEntry {
-                    dpb_idx: idx,
-                    parity: opposite,
-                    pic_num: wrap_pic_num(2 * e.frame_num as i64, curr_pic_num, max_pic_num),
-                });
-            }
+            Some((
+                wrap_pic_num(2 * e.frame_num as i64, curr_pic_num, max_pic_num),
+                idx,
+            ))
+        })
+        .collect();
+    // Most recent first, matching FFmpeg's short_ref order.
+    pictures.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+    let mut cur = Vec::new();
+    let mut opp = Vec::new();
+    for (base, idx) in pictures {
+        let Some(e) = dpb.get(idx) else { continue };
+        if e.ref_mask & structure != 0 {
+            cur.push(RefListEntry {
+                dpb_idx: idx,
+                parity: structure,
+                pic_num: base + 1,
+            });
+        }
+        if e.ref_mask & (structure ^ 3) != 0 {
+            opp.push(RefListEntry {
+                dpb_idx: idx,
+                parity: structure ^ 3,
+                pic_num: base,
+            });
+        }
+    }
+    let mut out = Vec::with_capacity(cur.len() + opp.len());
+    for i in 0..cur.len().max(opp.len()) {
+        if let Some(e) = cur.get(i) {
+            out.push(*e);
+        }
+        if let Some(e) = opp.get(i) {
+            out.push(*e);
         }
     }
     out
+}
+
+/// B-slice field reference lists, matching FFmpeg `h264_initialise_ref_list()`.
+///
+/// FFmpeg sorts the short-term *pictures* by POC (`add_sorted`), then lets
+/// `build_def_list()` alternate a current-parity field copy with an
+/// opposite-parity one per picture. Field POCs must not be sorted directly:
+/// a complementary pair is one picture there, keyed by its frame POC.
+fn expand_short_term_b_field(
+    dpb: &Dpb,
+    current_poc: i32,
+    structure: u8,
+    _max_pic_num: i64,
+) -> (Vec<RefListEntry>, Vec<RefListEntry>) {
+    let mut pics: Vec<(i32, i64, usize)> = dpb
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            let e = e.as_ref()?;
+            if e.status != RefStatus::ShortTerm {
+                return None;
+            }
+            Some((e.poc, 2 * e.frame_num as i64, idx))
+        })
+        .collect();
+    // FFmpeg short_ref order: most recent first. Stable POC sorts below keep
+    // this order among equal POCs.
+    pics.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+
+    let mut before: Vec<(i32, i64, usize)> = pics
+        .iter()
+        .filter(|p| p.0 <= current_poc)
+        .copied()
+        .collect();
+    before.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut after: Vec<(i32, i64, usize)> =
+        pics.iter().filter(|p| p.0 > current_poc).copied().collect();
+    after.sort_by_key(|a| a.0);
+
+    let interleave = |order: &[(i32, i64, usize)]| -> Vec<RefListEntry> {
+        let mut cur = Vec::new();
+        let mut opp = Vec::new();
+        for &(_, base, idx) in order {
+            let Some(e) = dpb.get(idx) else { continue };
+            if e.ref_mask & structure != 0 {
+                cur.push(RefListEntry {
+                    dpb_idx: idx,
+                    parity: structure,
+                    pic_num: base + 1,
+                });
+            }
+            if e.ref_mask & (structure ^ 3) != 0 {
+                opp.push(RefListEntry {
+                    dpb_idx: idx,
+                    parity: structure ^ 3,
+                    pic_num: base,
+                });
+            }
+        }
+        let mut out = Vec::with_capacity(cur.len() + opp.len());
+        for i in 0..cur.len().max(opp.len()) {
+            if let Some(e) = cur.get(i) {
+                out.push(*e);
+            }
+            if let Some(e) = opp.get(i) {
+                out.push(*e);
+            }
+        }
+        out
+    };
+
+    let list0_order: Vec<(i32, i64, usize)> = before.iter().chain(after.iter()).copied().collect();
+    let list1_order: Vec<(i32, i64, usize)> = after.iter().chain(before.iter()).copied().collect();
+    (interleave(&list0_order), interleave(&list1_order))
 }
 
 /// Expand the DPB's long-term references into field entries.
 fn expand_long_term(dpb: &Dpb, structure: u8) -> Vec<RefListEntry> {
     let mut out = Vec::new();
     let opposite = structure ^ 3;
-    for (idx, e) in dpb.entries.iter().enumerate() {
-        let Some(e) = e else { continue };
-        if e.status != RefStatus::LongTerm {
-            continue;
-        }
-        if structure == 3 {
+    let mut entries: Vec<(u32, usize)> = dpb
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            let e = e.as_ref()?;
+            if e.status != RefStatus::LongTerm {
+                return None;
+            }
+            Some((e.long_term_frame_idx, idx))
+        })
+        .collect();
+    entries.sort_by_key(|&(lt, idx)| (lt, idx));
+    if structure == 3 {
+        for (_, idx) in entries {
+            let Some(e) = dpb.get(idx) else { continue };
             if e.ref_mask & 3 == 3 {
                 out.push(RefListEntry {
                     dpb_idx: idx,
@@ -118,21 +241,36 @@ fn expand_long_term(dpb: &Dpb, structure: u8) -> Vec<RefListEntry> {
                     pic_num: e.long_term_frame_idx as i64,
                 });
             }
-        } else {
-            if e.ref_mask & structure != 0 {
-                out.push(RefListEntry {
-                    dpb_idx: idx,
-                    parity: structure,
-                    pic_num: 2 * e.long_term_frame_idx as i64 + 1,
-                });
-            }
-            if e.ref_mask & opposite != 0 {
-                out.push(RefListEntry {
-                    dpb_idx: idx,
-                    parity: opposite,
-                    pic_num: 2 * e.long_term_frame_idx as i64,
-                });
-            }
+        }
+        return out;
+    }
+    // Field picture: same build_def_list() alternation as the short-term
+    // list, over the long-term index order (FFmpeg h->long_ref[0..16]).
+    let mut cur = Vec::new();
+    let mut opp = Vec::new();
+    for (lt, idx) in entries {
+        let Some(e) = dpb.get(idx) else { continue };
+        if e.ref_mask & structure != 0 {
+            cur.push(RefListEntry {
+                dpb_idx: idx,
+                parity: structure,
+                pic_num: 2 * lt as i64 + 1,
+            });
+        }
+        if e.ref_mask & opposite != 0 {
+            opp.push(RefListEntry {
+                dpb_idx: idx,
+                parity: opposite,
+                pic_num: 2 * lt as i64,
+            });
+        }
+    }
+    for i in 0..cur.len().max(opp.len()) {
+        if let Some(e) = cur.get(i) {
+            out.push(*e);
+        }
+        if let Some(e) = opp.get(i) {
+            out.push(*e);
         }
     }
     out
@@ -176,10 +314,13 @@ pub fn build_ref_list_p(
     };
 
     let mut short_term = expand_short_term(dpb, structure, curr_pic_num, max_pic_num);
-    short_term.sort_by_key(|e| std::cmp::Reverse(e.pic_num));
-
     let mut long_term = expand_long_term(dpb, structure);
-    long_term.sort_by_key(|e| e.pic_num);
+    // Field lists keep the build_def_list() alternation order from the
+    // expanders; only frame lists are ordered by PicNum.
+    if structure == 3 {
+        short_term.sort_by_key(|e| std::cmp::Reverse(e.pic_num));
+        long_term.sort_by_key(|e| e.pic_num);
+    }
 
     let mut list: Vec<RefListEntry> = short_term.into_iter().chain(long_term).collect();
 
@@ -229,35 +370,50 @@ pub fn build_ref_list_b(
         2 * max_frame_num as i64
     };
 
-    let mut entries = expand_short_term(dpb, structure, curr_pic_num, max_pic_num);
-    // B-slices order by POC, not pic_num. Sorting by pic_num inside expand
-    // is harmless here because we re-sort below.
-    let mut st_before: Vec<RefListEntry> = Vec::new();
-    let mut st_after: Vec<RefListEntry> = Vec::new();
-    for e in entries.drain(..) {
-        let poc = entry_poc(dpb, &e);
-        if poc <= current_poc {
-            st_before.push(e);
-        } else {
-            st_after.push(e);
-        }
-    }
-    st_before.sort_by_key(|e| std::cmp::Reverse(entry_poc(dpb, e)));
-    st_after.sort_by_key(|e| entry_poc(dpb, e));
-
     let mut long_term = expand_long_term(dpb, structure);
-    long_term.sort_by_key(|e| e.pic_num);
+    if structure == 3 {
+        long_term.sort_by_key(|e| e.pic_num);
+    }
 
-    let mut list0: Vec<RefListEntry> = st_before
+    let (short0, short1) = if structure == 3 {
+        let mut entries = expand_short_term(dpb, structure, curr_pic_num, max_pic_num);
+        // B-slices order by POC, not pic_num. Sorting by pic_num inside expand
+        // is harmless here because we re-sort below.
+        let mut st_before: Vec<RefListEntry> = Vec::new();
+        let mut st_after: Vec<RefListEntry> = Vec::new();
+        for e in entries.drain(..) {
+            let poc = entry_poc(dpb, &e);
+            if poc <= current_poc {
+                st_before.push(e);
+            } else {
+                st_after.push(e);
+            }
+        }
+        st_before.sort_by_key(|e| std::cmp::Reverse(entry_poc(dpb, e)));
+        st_after.sort_by_key(|e| entry_poc(dpb, e));
+        let l0: Vec<RefListEntry> = st_before
+            .iter()
+            .copied()
+            .chain(st_after.iter().copied())
+            .collect();
+        let l1: Vec<RefListEntry> = st_after
+            .iter()
+            .copied()
+            .chain(st_before.iter().copied())
+            .collect();
+        (l0, l1)
+    } else {
+        expand_short_term_b_field(dpb, current_poc, structure, max_pic_num)
+    };
+
+    let mut list0: Vec<RefListEntry> = short0
         .iter()
         .copied()
-        .chain(st_after.iter().copied())
         .chain(long_term.iter().copied())
         .collect();
-    let mut list1: Vec<RefListEntry> = st_after
+    let mut list1: Vec<RefListEntry> = short1
         .iter()
         .copied()
-        .chain(st_before.iter().copied())
         .chain(long_term.iter().copied())
         .collect();
 
@@ -1174,6 +1330,31 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].parity, 1);
         assert_eq!(list[0].pic_num, 10); // even => opposite field
+    }
+
+    #[test]
+    fn test_field_ref_list_matches_build_def_list_interleave() {
+        // FFmpeg h264_refs.c build_def_list() walks the short-term list most
+        // recent first and alternates current-parity / opposite-parity copies.
+        // With a completed previous pair and the current picture's top field
+        // already decoded, the bottom-field list must start with the previous
+        // picture's bottom field, not the current picture's top field.
+        let mut dpb = Dpb::new(4);
+        let mut prev = make_entry(5, 10, RefStatus::ShortTerm);
+        prev.field_poc = [10, 11];
+        prev.ref_mask = 3;
+        dpb.store(prev);
+        let mut cur = make_entry(6, 12, RefStatus::ShortTerm);
+        cur.field_poc = [12, i32::MAX];
+        cur.ref_mask = 1; // top field decoded, bottom not yet
+        dpb.store(cur);
+
+        let mut hdr = default_slice_header();
+        hdr.num_ref_idx_l0_active = 3;
+        let list = build_ref_list_p(&dpb, &hdr, 6, 16, 2);
+
+        let got: Vec<(u8, i64)> = list.iter().map(|e| (e.parity, e.pic_num)).collect();
+        assert_eq!(got, vec![(2, 11), (1, 12), (1, 10)]);
     }
 
     #[test]
