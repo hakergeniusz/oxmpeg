@@ -2151,22 +2151,24 @@ fn mc_block(
         )
     };
 
-    let luma_origin = |mv: Mv| -> (usize, usize) {
+    let luma_origin = |mv: Mv| -> (i64, i64) {
         (
-            (crate::picture::PAD as i32 + x0 + (i32::from(mv.x) >> 2)).max(0) as usize,
-            (crate::picture::PAD as i32 + y0 + (i32::from(mv.y) >> 2)).max(0) as usize,
+            i64::from(crate::picture::PAD as i32 + x0 + (i32::from(mv.x) >> 2)),
+            i64::from(crate::picture::PAD as i32 + y0 + (i32::from(mv.y) >> 2)),
         )
     };
-    let chroma_origin = |mv: Mv| -> (usize, usize) {
+    let chroma_origin = |mv: Mv| -> (i64, i64) {
         (
-            (crate::picture::PAD as i32
-                + (x0 >> sps.hshift[1])
-                + (i32::from(mv.x) >> (2 + sps.hshift[1])))
-                .max(0) as usize,
-            (crate::picture::PAD as i32
-                + (y0 >> sps.vshift[1])
-                + (i32::from(mv.y) >> (2 + sps.vshift[1])))
-                .max(0) as usize,
+            i64::from(
+                crate::picture::PAD as i32
+                    + (x0 >> sps.hshift[1])
+                    + (i32::from(mv.x) >> (2 + sps.hshift[1])),
+            ),
+            i64::from(
+                crate::picture::PAD as i32
+                    + (y0 >> sps.vshift[1])
+                    + (i32::from(mv.y) >> (2 + sps.vshift[1])),
+            ),
         )
     };
 
