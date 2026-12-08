@@ -26,6 +26,7 @@ use oxmpeg_codec_hevc_refs::{
 };
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::frame::{Frame, FrameData, FramePlane, PictureType};
+use oxmpeg_core::packet::PacketSideDataType;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::{CodecId, Error, MediaType, Result};
 
@@ -156,6 +157,25 @@ impl HevcDecoder {
             sub: None,
             alpha_out: VecDeque::new(),
         })
+    }
+
+    /// Replace the parameter sets after a mid-stream extradata update
+    /// (`AV_PKT_DATA_NEW_EXTRADATA`, e.g. a multi-stsd MP4 track switching to
+    /// another sample description).
+    fn reload_extradata(&mut self, data: &[u8]) -> Result<()> {
+        self.ps.decode_extradata(data)?;
+        // `ff_hevc_is_hvcc()` (hevc.h), inlined: the PS crate does not
+        // re-export its local helper.
+        let is_hvcc =
+            data.len() >= 23 && (data[0] == 1 || (data[0] == 0 && (data[1] != 0 || data[2] > 1)));
+        if is_hvcc {
+            self.nal_length_size = ((data[21] & 3) as usize) + 1;
+        }
+        // The SPS id is often unchanged; treat the next picture as a new
+        // sequence anyway so the DPB drops its references (FFmpeg does the
+        // same when the SPS pointer changes in hevc_frame_start).
+        self.last_sps_id = None;
+        Ok(())
     }
 
     /// Feed one packet (an access unit in HEVC) through the decoder.
@@ -2924,6 +2944,13 @@ impl Decoder for HevcDecoder {
     fn send_packet(&mut self, packet: Option<&oxmpeg_core::packet::Packet>) -> Result<()> {
         match packet {
             Some(p) => {
+                if let Some(sd) = p
+                    .side_data
+                    .iter()
+                    .find(|s| s.data_type == PacketSideDataType::NewExtradata)
+                {
+                    self.reload_extradata(&sd.data)?;
+                }
                 let pts = p.pts;
                 self.decode_packet(p.data.data(), pts)
             }

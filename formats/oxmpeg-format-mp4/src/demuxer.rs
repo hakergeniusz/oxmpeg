@@ -13,7 +13,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
-use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
@@ -30,6 +30,7 @@ use crate::boxes;
 // ---------------------------------------------------------------------------
 
 /// Pre-computed per-sample entry for O(1) packet reads.
+#[derive(Clone)]
 struct SampleEntry {
     /// Byte offset in the file.
     offset: u64,
@@ -43,6 +44,8 @@ struct SampleEntry {
     duration: u32,
     /// Whether this sample is a sync (keyframe) sample.
     is_keyframe: bool,
+    /// Index into the track's stsd entries (stsc sample_description_index).
+    desc_index: u32,
 }
 
 /// Build the flat sample index from the parsed sample table boxes.
@@ -79,6 +82,7 @@ fn build_sample_index(
                 cts_offset: 0,
                 duration: delta,
                 is_keyframe: false,
+                desc_index: 0,
             });
             dts += delta as i64;
         }
@@ -110,9 +114,12 @@ fn build_sample_index(
         // Find which stsc entry applies to this chunk.
         // The last entry whose first_chunk <= chunk_1indexed wins.
         let mut samples_in_chunk = 0u32;
+        let mut desc_index = 0u32;
         for entry in stsc.iter().rev() {
             if entry.0 <= chunk_1indexed {
                 samples_in_chunk = entry.1;
+                // stsc's sample_description_index is 1-based.
+                desc_index = entry.2.saturating_sub(1);
                 break;
             }
         }
@@ -131,6 +138,7 @@ fn build_sample_index(
             };
             samples[sample_idx].offset = chunk_offset + offset_in_chunk;
             samples[sample_idx].size = size;
+            samples[sample_idx].desc_index = desc_index;
             offset_in_chunk += size as u64;
             sample_idx += 1;
         }
@@ -164,7 +172,7 @@ struct TrackParseState {
     duration: u64,
     width: u32,
     height: u32,
-    stsd_entry: Option<boxes::StsdEntry>,
+    stsd_entries: Vec<boxes::StsdEntry>,
     stts: Vec<(u32, u32)>,
     stsc: Vec<(u32, u32, u32)>,
     fixed_sample_size: u32,
@@ -182,7 +190,7 @@ impl TrackParseState {
             duration: 0,
             width: 0,
             height: 0,
-            stsd_entry: None,
+            stsd_entries: Vec::new(),
             stts: Vec::new(),
             stsc: Vec::new(),
             fixed_sample_size: 0,
@@ -211,6 +219,10 @@ struct Mp4TrackState {
     samples: Vec<SampleEntry>,
     current_sample: usize,
     timescale: u32,
+    /// Sample descriptions of the track, indexed by stsc desc_index.
+    stsd_entries: Vec<boxes::StsdEntry>,
+    /// Description used by the last packet, to detect an extradata reload.
+    last_desc_index: Option<u32>,
 }
 
 pub struct Mp4Demuxer {
@@ -283,7 +295,7 @@ impl Demuxer for Mp4Demuxer {
             }
 
             let stream_index = streams.len();
-            let stsd = match &tps.stsd_entry {
+            let stsd = match tps.stsd_entries.first() {
                 Some(e) => e,
                 None => continue,
             };
@@ -353,6 +365,8 @@ impl Demuxer for Mp4Demuxer {
                 samples,
                 current_sample: 0,
                 timescale: tps.timescale,
+                stsd_entries: tps.stsd_entries.clone(),
+                last_desc_index: None,
             });
         }
 
@@ -400,7 +414,7 @@ impl Demuxer for Mp4Demuxer {
 
         let track_idx = best_track.ok_or(Error::Eof)?;
         let track = &mut self.tracks[track_idx];
-        let sample = &track.samples[track.current_sample];
+        let sample = track.samples[track.current_sample].clone();
 
         // Seek to sample position and read data
         io.seek(sample.offset)?;
@@ -415,6 +429,19 @@ impl Demuxer for Mp4Demuxer {
         pkt.pos = sample.offset as i64;
         if sample.is_keyframe {
             pkt.flags = PacketFlags::KEY;
+        }
+        // A new sample description means new codec configuration: hand it to
+        // the decoder as FFmpeg's AV_PKT_DATA_NEW_EXTRADATA.
+        if track.last_desc_index != Some(sample.desc_index) {
+            track.last_desc_index = Some(sample.desc_index);
+            if let Some(entry) = track.stsd_entries.get(sample.desc_index as usize)
+                && !entry.extradata.is_empty()
+            {
+                pkt.side_data.push(PacketSideData {
+                    data_type: PacketSideDataType::NewExtradata,
+                    data: entry.extradata.clone(),
+                });
+            }
         }
 
         track.current_sample += 1;
@@ -599,7 +626,7 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
 
         match &header.box_type {
             b"stsd" => {
-                tps.stsd_entry = Some(boxes::parse_stsd(io, payload_size)?);
+                tps.stsd_entries = boxes::parse_stsd(io, payload_size)?;
             }
             b"stts" => {
                 tps.stts = boxes::parse_stts(io)?;

@@ -200,6 +200,7 @@ pub fn parse_hdlr(io: &mut BufferedIo, payload_remaining: u64) -> Result<Hdlr> {
 // Sample description (stsd) — avc1 + avcC, mp4a + esds
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct StsdEntry {
     pub fourcc: [u8; 4],
     /// For video: width, height
@@ -212,39 +213,45 @@ pub struct StsdEntry {
     pub extradata: Vec<u8>,
 }
 
-pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<StsdEntry> {
+pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEntry>> {
     let (_version, _flags) = read_full_box_header(io)?;
     let entry_count = io.read_u32be()?;
     if entry_count == 0 {
         return Err(Error::InvalidData);
     }
 
-    // Read the first sample entry (we only support single sample description)
-    let entry_header = read_box_header(io)?;
-    let fourcc = entry_header.box_type;
-    let entry_payload = entry_header.payload_size().unwrap_or(0);
+    // A track may switch between several sample descriptions (multi-stsd);
+    // every entry carries its own codec configuration, which the demuxer
+    // sends as new extradata when stsc selects a different one.
+    let mut entries = Vec::with_capacity(entry_count as usize);
+    for _ in 0..entry_count {
+        let entry_header = read_box_header(io)?;
+        let fourcc = entry_header.box_type;
+        let entry_payload = entry_header.payload_size().unwrap_or(0);
 
-    match &fourcc {
-        b"avc1" | b"avc3" => parse_avc1_entry(io, fourcc, entry_payload),
-        b"hev1" | b"hvc1" => parse_hev1_entry(io, fourcc, entry_payload),
-        b"av01" => parse_av01_entry(io, fourcc, entry_payload),
-        b"mp4a" => parse_mp4a_entry(io, fourcc, entry_payload),
-        b"opus" | b"Opus" => parse_opus_entry(io, fourcc, entry_payload),
-        _ => {
-            // Unknown codec — skip the entry
-            if entry_payload > 0 {
-                io.skip(entry_payload)?;
+        entries.push(match &fourcc {
+            b"avc1" | b"avc3" => parse_avc1_entry(io, fourcc, entry_payload)?,
+            b"hev1" | b"hvc1" => parse_hev1_entry(io, fourcc, entry_payload)?,
+            b"av01" => parse_av01_entry(io, fourcc, entry_payload)?,
+            b"mp4a" => parse_mp4a_entry(io, fourcc, entry_payload)?,
+            b"opus" | b"Opus" => parse_opus_entry(io, fourcc, entry_payload)?,
+            _ => {
+                // Unknown codec - skip the entry
+                if entry_payload > 0 {
+                    io.skip(entry_payload)?;
+                }
+                StsdEntry {
+                    fourcc,
+                    width: 0,
+                    height: 0,
+                    channel_count: 0,
+                    sample_rate: 0,
+                    extradata: Vec::new(),
+                }
             }
-            Ok(StsdEntry {
-                fourcc,
-                width: 0,
-                height: 0,
-                channel_count: 0,
-                sample_rate: 0,
-                extradata: Vec::new(),
-            })
-        }
+        });
     }
+    Ok(entries)
 }
 
 fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
