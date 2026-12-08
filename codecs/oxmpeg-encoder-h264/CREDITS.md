@@ -40,6 +40,9 @@ P-picture coding was added later and introduces no third-party code either:
 - The motion search (integer-pel full search around the predictor followed by
   quarter-pel refinement, SAD scored) is a textbook block-matching search
   written for this crate from the specification.
+- P_8x8 partitions reuse the same decoder MV-context lookup
+  (`get_neighbors_slice`) for each 8x8 partition; the sub-macroblock syntax
+  follows H.264 7.3.4 and 8.4.1.3.
 
 Specification-level facts used, all cited inline in the code:
 

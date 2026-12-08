@@ -28,6 +28,10 @@ const P_SLICE_INTRA_OFFSET: u32 = 5;
 /// Macroblock type `P_L0_16x16` in a P slice (H.264 Table 7-13).
 const MB_TYPE_P_L0_16X16: u32 = 0;
 
+/// Macroblock type `P_8x8` in a P slice (H.264 Table 7-13): four 8x8
+/// sub-macroblock partitions, each with its own `sub_mb_type` and MV.
+const MB_TYPE_P_8X8: u32 = 3;
+
 /// H.264 block scan order (`i8x8 * 4 + i4x4`) mapped to the raster index
 /// (`i4x4_y * 4 + i4x4_x`) of the 4x4 luma block (H.264 6.4.3).
 const SCAN_TO_RASTER: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
@@ -149,6 +153,9 @@ struct MbState {
     nnz_luma: [u8; 16],
     nnz_cb: [u8; 4],
     nnz_cr: [u8; 4],
+    /// Motion vectors and reference indices of the sixteen 4x4 blocks.
+    mv: [[i16; 2]; 16],
+    ref_idx: [i8; 16],
     last_qp: i32,
 }
 
@@ -186,10 +193,14 @@ pub struct MbCoder {
     pic_height: u32,
     /// `lambda^2` of the rate-distortion cost `bits + ssd / lambda^2`.
     lambda2: f64,
+    /// Whether P_8x8 partitions are considered for P macroblocks.
+    p8x8: bool,
+    /// Whether a P_8x8 macroblock was selected since the coder was created.
+    used_p8x8: bool,
 }
 
 impl MbCoder {
-    pub fn new(mb_width: usize, mb_height: usize, qp: u8) -> Self {
+    pub fn new(mb_width: usize, mb_height: usize, qp: u8, p8x8: bool) -> Self {
         let cqp = chroma_qp(qp);
         let lambda = 0.85 * 2f64.powf((f64::from(qp) - 12.0) / 6.0);
         Self {
@@ -211,7 +222,14 @@ impl MbCoder {
             pic_width: (mb_width * 16) as u32,
             pic_height: (mb_height * 16) as u32,
             lambda2: lambda * lambda,
+            p8x8,
+            used_p8x8: false,
         }
+    }
+
+    /// Whether any macroblock so far was coded as P_8x8.
+    pub fn used_p8x8(&self) -> bool {
+        self.used_p8x8
     }
 
     /// Non-zero count of the 4x4 luma block to the left of / above `(x4, y4)`.
@@ -793,7 +811,8 @@ impl MbCoder {
         // Skip candidate: prediction only, roughly one bit of skip_run.
         let skip_ssd = self.predicted_ssd(source, reference, mb_x, mb_y, skip_mv);
         let mut best_cost = 1.0 + skip_ssd as f64 / self.lambda2;
-        let mut best_mode = 0u8; // 0 = skip, 1 = inter, 2 = intra, 3 = PCM
+        let mut best_mode = 0u8; // 0 = skip, 1 = inter 16x16, 2 = intra, 3 = PCM, 4 = P_8x8
+        let mut best_ssd = skip_ssd;
 
         // P_L0_16x16 trial.
         let state = self.save_state(bw, recon, mb_x, mb_y);
@@ -805,6 +824,7 @@ impl MbCoder {
         if inter_cost < best_cost {
             best_cost = inter_cost;
             best_mode = 1;
+            best_ssd = inter_ssd;
         }
 
         // I_16x16 trial, with the I_PCM fallback.
@@ -820,7 +840,28 @@ impl MbCoder {
             intra_pcm = true;
         }
         if intra_cost < best_cost {
+            best_cost = intra_cost;
             best_mode = if intra_pcm { 3 } else { 2 };
+            best_ssd = if intra_pcm { 0 } else { intra_ssd };
+        }
+
+        // P_8x8 trial: four 8x8 partitions with their own MVs.
+        let mut p8_mvs = [[0i16; 2]; 4];
+        if self.p8x8 {
+            let state = self.save_state(bw, recon, mb_x, mb_y);
+            let start = bw.bits_written();
+            p8_mvs = self.plan_p8x8(source, reference, mb_x, mb_y, best_mv);
+            let p8_ssd = self.write_p8x8(bw, source, recon, reference, mb_x, mb_y, &p8_mvs);
+            let p8_bits = bw.bits_written() - start;
+            self.restore_state(bw, recon, mb_x, mb_y, state);
+            let p8_cost = p8_bits as f64 + p8_ssd as f64 / self.lambda2;
+            // At a fixed QP a rate-distortion win that reconstructs worse
+            // would lower PSNR, so only take P_8x8 when it also reduces the
+            // reconstruction error against the best mode so far.
+            if p8_cost < best_cost && p8_ssd < best_ssd {
+                best_mode = 4;
+                self.used_p8x8 = true;
+            }
         }
 
         if best_mode == 0 {
@@ -840,6 +881,9 @@ impl MbCoder {
             2 => {
                 self.write_i16x16(bw, source, recon, mb_x, mb_y, P_SLICE_INTRA_OFFSET);
                 self.set_mv_intra(mb_x, mb_y);
+            }
+            4 => {
+                self.write_p8x8(bw, source, recon, reference, mb_x, mb_y, &p8_mvs);
             }
             _ => {
                 self.write_pcm(bw, source, recon, mb_x, mb_y, P_SLICE_INTRA_OFFSET);
@@ -1027,8 +1071,13 @@ impl MbCoder {
             nnz_luma: [0u8; 16],
             nnz_cb: [0u8; 4],
             nnz_cr: [0u8; 4],
+            mv: [[0i16; 2]; 16],
+            ref_idx: [0i8; 16],
             last_qp: self.last_qp,
         };
+        for blk in 0..16 {
+            (state.mv[blk], state.ref_idx[blk]) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
+        }
         let x = mb_x * 16;
         let y = mb_y * 16;
         for j in 0..16 {
@@ -1094,11 +1143,20 @@ impl MbCoder {
                 self.nnz_cr[idx] = state.nnz_cr[y2 * 2 + x2];
             }
         }
+        for blk in 0..16 {
+            self.mv_ctx.set(
+                mb_x as u32,
+                mb_y as u32,
+                blk,
+                state.mv[blk],
+                state.ref_idx[blk],
+            );
+        }
         self.last_qp = state.last_qp;
     }
 
-    /// Codes one P_L0_16x16 macroblock: motion compensation, luma and chroma
-    /// residual coding, and the inter macroblock syntax. Returns the squared
+    /// Codes one P_L0_16x16 macroblock: motion compensation, the inter
+    /// macroblock header and the residual syntax. Returns the squared
     /// reconstruction error.
     // Same natural grouping as [`Self::encode_p_mb`]: pictures, position, MV.
     #[allow(clippy::too_many_arguments)]
@@ -1114,6 +1172,197 @@ impl MbCoder {
     ) -> u64 {
         self.mc_mb(recon, reference, mb_x, mb_y, mv);
 
+        bw.put_ue(MB_TYPE_P_L0_16X16);
+        let n = self
+            .mv_ctx
+            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        bw.put_se(i32::from(mv[0]) - i32::from(mvp[0]));
+        bw.put_se(i32::from(mv[1]) - i32::from(mvp[1]));
+
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y)
+    }
+
+    /// Median motion-vector predictor for one 8x8 partition of a P_8x8
+    /// macroblock (H.264 8.4.1.3). Partitions are coded in raster order, so
+    /// earlier partitions of the same macroblock are already in the MV
+    /// context and act as neighbours.
+    fn p8x8_mvp(&self, mb_x: usize, mb_y: usize, i8x8: usize) -> [i16; 2] {
+        let part_x = (i8x8 % 2) as u32 * 2;
+        let part_y = (i8x8 / 2) as u32 * 2;
+        let n =
+            self.mv_ctx
+                .get_neighbors_slice(mb_x as u32, mb_y as u32, part_x, part_y, 2, None, 0);
+        mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        )
+    }
+
+    /// Stores one MV for all four 4x4 blocks of the 8x8 partition `i8x8`.
+    fn set_mv_8x8(&mut self, mb_x: usize, mb_y: usize, i8x8: usize, mv: [i16; 2]) {
+        let part_x = (i8x8 % 2) as u32 * 2;
+        let part_y = (i8x8 / 2) as u32 * 2;
+        for by in part_y..part_y + 2 {
+            for bx in part_x..part_x + 2 {
+                self.mv_ctx
+                    .set(mb_x as u32, mb_y as u32, (bx + by * 4) as usize, mv, 0);
+            }
+        }
+    }
+
+    /// Chooses one MV per 8x8 partition of a P_8x8 macroblock. Each partition
+    /// is searched with its median predictor and the 16x16 decision as merge
+    /// candidates, and the result is stored in the MV context immediately so
+    /// the next partition predicts from it, exactly like the decoder.
+    fn plan_p8x8(
+        &mut self,
+        source: &PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        seed: [i16; 2],
+    ) -> [[i16; 2]; 4] {
+        let mut mvs = [[0i16; 2]; 4];
+        for (i, mv) in mvs.iter_mut().enumerate() {
+            let mvp = self.p8x8_mvp(mb_x, mb_y, i);
+            let predictors: &[[i16; 2]] = if seed == mvp { &[mvp] } else { &[mvp, seed] };
+            *mv = self.me.search_block(
+                source,
+                reference,
+                mb_x * 16 + (i % 2) * 8,
+                mb_y * 16 + (i / 2) * 8,
+                8,
+                8,
+                predictors,
+                self.luma_stride,
+                self.pic_width,
+                self.pic_height,
+            );
+            self.set_mv_8x8(mb_x, mb_y, i, *mv);
+        }
+        mvs
+    }
+
+    /// Motion compensation of one `w`x`h` luma partition at 4x4-block offset
+    /// `(part_x, part_y)` into `recon`, with the co-located chroma block.
+    // Same natural grouping as [`Self::encode_p_mb`]: pictures, position, MV.
+    #[allow(clippy::too_many_arguments)]
+    fn mc_partition(
+        &mut self,
+        recon: &mut PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        part_x: usize,
+        part_y: usize,
+        w: usize,
+        h: usize,
+        mv: [i16; 2],
+    ) {
+        let (px, py, dx, dy) =
+            mv_to_ref_pos_luma(mv, mb_x as u32, mb_y as u32, part_x as u32, part_y as u32);
+        let offset = (mb_y * 16 + part_y * 4) * self.luma_stride + mb_x * 16 + part_x * 4;
+        mc_luma(
+            &mut recon.luma[offset..],
+            self.luma_stride,
+            &reference.luma,
+            self.luma_stride,
+            px,
+            py,
+            dx,
+            dy,
+            w,
+            h,
+            self.pic_width,
+            self.pic_height,
+            &mut self.mc_scratch,
+        );
+
+        let (cx, cy, cdx, cdy) =
+            mv_to_ref_pos_chroma(mv, mb_x as u32, mb_y as u32, part_x as u32, part_y as u32);
+        let chroma_offset = (mb_y * 8 + part_y * 2) * self.chroma_stride + mb_x * 8 + part_x * 2;
+        for plane in 0..2 {
+            let (dst, src) = if plane == 0 {
+                (&mut recon.cb, &reference.cb)
+            } else {
+                (&mut recon.cr, &reference.cr)
+            };
+            mc_chroma(
+                &mut dst[chroma_offset..],
+                self.chroma_stride,
+                src,
+                self.chroma_stride,
+                cx,
+                cy,
+                cdx,
+                cdy,
+                w / 2,
+                h / 2,
+                self.pic_width / 2,
+                self.pic_height / 2,
+            );
+        }
+    }
+
+    /// Codes one P_8x8 macroblock: four 8x8 partitions with their own MVs,
+    /// `sub_mb_type` syntax, per-partition MVDs and the shared residual.
+    // Same natural grouping as [`Self::encode_p_mb`]: pictures, position, MVs.
+    #[allow(clippy::too_many_arguments)]
+    fn write_p8x8(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mvs: &[[i16; 2]; 4],
+    ) -> u64 {
+        // Prediction for all four partitions.
+        for (i, &mv) in mvs.iter().enumerate() {
+            self.mc_partition(
+                recon,
+                reference,
+                mb_x,
+                mb_y,
+                (i % 2) * 2,
+                (i / 2) * 2,
+                8,
+                8,
+                mv,
+            );
+        }
+
+        // Syntax: mb_type, four sub_mb_type values (all 8x8), then one MVD
+        // per partition. There is no ref_idx field: the PPS default of one
+        // active reference makes it implicit.
+        bw.put_ue(MB_TYPE_P_8X8);
+        for _ in 0..4 {
+            bw.put_ue(0); // sub_mb_type: P_L0_8x8
+        }
+        for (i, &mv) in mvs.iter().enumerate() {
+            let mvp = self.p8x8_mvp(mb_x, mb_y, i);
+            bw.put_se(i32::from(mv[0]) - i32::from(mvp[0]));
+            bw.put_se(i32::from(mv[1]) - i32::from(mvp[1]));
+            self.set_mv_8x8(mb_x, mb_y, i, mv);
+        }
+
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y)
+    }
+
+    /// Codes the luma and chroma residual of an inter macroblock whose
+    /// prediction is already in `recon`, writes the coded block pattern and
+    /// the QP delta, and returns the squared reconstruction error.
+    fn write_inter_residual(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> u64 {
         let x = mb_x * 16;
         let y = mb_y * 16;
         let stride = self.luma_stride;
@@ -1165,17 +1414,6 @@ impl MbCoder {
 
         // Chroma residual and reconstruction; the prediction is in recon.
         let chroma = self.code_chroma(source, recon, mb_x, mb_y);
-
-        // Macroblock syntax.
-        bw.put_ue(MB_TYPE_P_L0_16X16);
-        let n = self
-            .mv_ctx
-            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
-        let mvp = mvpred::predict_mv(
-            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
-        );
-        bw.put_se(i32::from(mv[0]) - i32::from(mvp[0]));
-        bw.put_se(i32::from(mv[1]) - i32::from(mvp[1]));
 
         let cbp = luma_cbp | (chroma.cbp << 4);
         write_cbp_inter(bw, cbp);
