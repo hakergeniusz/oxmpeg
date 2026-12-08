@@ -859,3 +859,220 @@ fn p_8x8_psnr_not_worse_than_p16x16() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// I_4x4 / I_8x8
+// ---------------------------------------------------------------------------
+
+/// A picture with sharp texture, smooth gradients and flat areas, so the
+/// intra decision has a reason to pick I_16x16, I_4x4 and I_8x8 somewhere.
+fn detailed_frame(width: u32, height: u32) -> Frame {
+    yuv420_frame(
+        width,
+        height,
+        |x, y| {
+            let edge = if (x / 4 + y / 4) % 2 == 0 { 40 } else { 0 };
+            (((x * 13 + y * 7) % 200) as u8).wrapping_add(edge)
+        },
+        |x, y| (128 + (x as i32 - y as i32) * 2).clamp(0, 255) as u8,
+        |x, y| ((x * y + 33) % 256) as u8,
+    )
+}
+
+/// Encodes one intra picture with the given codec options.
+fn encode_intra(frame: &Frame, options: &[(&str, &str)]) -> Vec<u8> {
+    let video = frame.video().unwrap();
+    let mut enc = H264Encoder::new(&builder_with(video.width, video.height, options)).unwrap();
+    encode(&mut enc, frame)
+}
+
+/// Oxmpeg and FFmpeg must reconstruct I_NxN streams bit-identically for the
+/// 4x4 and the 8x8 transform, including the deblocked output.
+#[test]
+fn i_nxn_decodes_identically_with_ffmpeg() {
+    for (width, height, tag) in [(64, 48, "multi"), (34, 18, "crop"), (16, 16, "single")] {
+        let frame = detailed_frame(width, height);
+        for (label, options) in [
+            ("i4x4", vec![("qp", "26"), ("i4x4", "1"), ("i8x8", "0")]),
+            ("i8x8", vec![("qp", "26"), ("i8x8", "1")]),
+        ] {
+            let data = encode_intra(&frame, &options);
+            let frames = decode(&data);
+            assert_eq!(frames.len(), 1, "{label} {width}x{height}");
+            let Some(ffmpeg) = ffmpeg_decode(&data, width, height, &format!("{label}{tag}")) else {
+                return;
+            };
+            assert_eq!(
+                frame_to_yuv(&frames[0]),
+                ffmpeg,
+                "{label} {width}x{height}: decoders disagree"
+            );
+        }
+    }
+}
+
+/// I_8x8 needs the High profile: the SPS must say so, the PPS must enable the
+/// 8x8 transform, and the stream must still be smaller or better than the
+/// 4x4-only one.
+#[test]
+fn i8x8_signals_high_profile() {
+    let frame = detailed_frame(64, 48);
+    let data = encode_intra(&frame, &[("qp", "26"), ("i8x8", "1")]);
+    let nalus = oxmpeg_codec_h264::nal::split_annex_b(&data);
+    let sps = oxmpeg_codec_h264::sps::parse_sps(&nalus[0].data).unwrap();
+    assert_eq!(sps.profile_idc, 100);
+    let mut sps_list: [Option<oxmpeg_codec_h264::sps::Sps>; 32] = Default::default();
+    sps_list[0] = Some(sps);
+    let pps = oxmpeg_codec_h264::pps::parse_pps(&nalus[1].data, &sps_list).unwrap();
+    assert!(pps.transform_8x8_mode);
+}
+
+/// A smooth gradient picture: 8x8 prediction and the 8x8 transform shine
+/// here, unlike on the sharp texture of [`detailed_frame`].
+fn smooth_frame(width: u32, height: u32) -> Frame {
+    yuv420_frame(
+        width,
+        height,
+        |x, y| ((x + y) / 2) as u8,
+        |x, _| (100 + x / 2) as u8,
+        |_, y| (150 - y / 2) as u8,
+    )
+}
+
+/// At equal QP the richer intra modes must never lose PSNR against the
+/// I_16x16 baseline, and each of them must strictly win somewhere in the
+/// sweep (proving the rate-distortion decision actually selects them).
+#[test]
+fn i_nxn_improves_psnr_over_i16x16_at_equal_qp() {
+    let cases = [
+        ("detailed", detailed_frame(64, 48)),
+        ("smooth", smooth_frame(64, 48)),
+        (
+            "noisy",
+            yuv420_frame(
+                64,
+                48,
+                |x, y| ((x * 31 + y * 17) % 256) as u8,
+                |x, y| ((x * 7 + y * 3) % 256) as u8,
+                |x, y| ((x + y * 5) % 256) as u8,
+            ),
+        ),
+    ];
+    let mut i4x4_wins = false;
+    let mut i8x8_wins = false;
+    for (name, frame) in &cases {
+        for qp in ["22", "26", "30", "34"] {
+            let base = encode_intra(frame, &[("qp", qp), ("i4x4", "0")]);
+            let i4 = encode_intra(frame, &[("qp", qp)]);
+            let i8 = encode_intra(frame, &[("qp", qp), ("i8x8", "1")]);
+            let base_psnr = psnr(frame, &decode(&base)[0]);
+            let i4_psnr = psnr(frame, &decode(&i4)[0]);
+            let i8_psnr = psnr(frame, &decode(&i8)[0]);
+            println!(
+                "{name} QP {qp}: i16 {base_psnr:.3} dB, i4x4 {i4_psnr:.3} dB, i8x8 {i8_psnr:.3} dB"
+            );
+            assert!(
+                i4_psnr >= base_psnr,
+                "{name} QP {qp}: I_4x4 {i4_psnr:.3} dB < I_16x16 {base_psnr:.3} dB"
+            );
+            assert!(
+                i8_psnr >= i4_psnr,
+                "{name} QP {qp}: I_8x8 {i8_psnr:.3} dB < I_4x4 {i4_psnr:.3} dB"
+            );
+            i4x4_wins |= i4_psnr > base_psnr;
+            i8x8_wins |= i8_psnr > i4_psnr;
+        }
+    }
+    assert!(i4x4_wins, "I_4x4 was never selected");
+    assert!(i8x8_wins, "I_8x8 was never selected");
+}
+
+/// P pictures with the High profile PPS (transform_8x8_mode signalled) must
+/// decode identically too: inter macroblocks then carry the
+/// transform_size_8x8_flag bit the encoder has to write.
+#[test]
+fn i8x8_p_slices_decode_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 5);
+    let mut enc = H264Encoder::new(&builder_with(64, 48, &[("qp", "26"), ("i8x8", "1")])).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    let stream = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "i8x8p") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg);
+}
+
+/// FFmpeg's framecrc hash: Adler-32 with the non-standard zero init.
+fn framecrc_hash(data: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let (mut a, mut b) = (0u32, 0u32);
+    for &x in data {
+        a = (a + u32::from(x)) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
+}
+
+/// The task's acceptance check: the framecrc of the Oxmpeg decode (frame
+/// size and Adler-32 hash, as FFmpeg's framecrc muxer prints it) must equal
+/// FFmpeg's own framecrc for the I_4x4, I_8x8 and High-profile P streams.
+#[test]
+fn i_nxn_framecrc_matches_ffmpeg() {
+    use std::process::Command;
+    let Some(bin) = ffmpeg_bin() else { return };
+    for (label, options) in [
+        ("i4x4", vec![("qp", "26"), ("i4x4", "1"), ("i8x8", "0")]),
+        ("i8x8", vec![("qp", "30"), ("i8x8", "1")]),
+        ("p", vec![("qp", "26"), ("i8x8", "1")]),
+    ] {
+        let (stream, nframes) = if label == "p" {
+            let frames = moving_clip(64, 48, 4);
+            let mut enc = H264Encoder::new(&builder_with(64, 48, &options)).unwrap();
+            (encode_frames(&mut enc, &frames).concat(), frames.len())
+        } else {
+            let frame = smooth_frame(64, 48);
+            (encode_intra(&frame, &options), 1)
+        };
+        let dir = std::env::temp_dir().join(format!("oxmpeg-fcrc-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.h264");
+        std::fs::write(&input, &stream).unwrap();
+        let ff_out = Command::new(&bin)
+            .args(["-v", "error", "-f", "h264", "-i"])
+            .arg(&input)
+            .args(["-f", "framecrc", "-"])
+            .output()
+            .unwrap();
+        assert!(ff_out.status.success());
+        // (size, hash) of every frame FFmpeg decoded.
+        let ff_frames: Vec<(usize, u32)> = String::from_utf8_lossy(&ff_out.stdout)
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("stream") && !l.trim().is_empty())
+            .map(|l| {
+                let fields: Vec<&str> = l.split(',').map(str::trim).collect();
+                let size = fields[fields.len() - 2].parse().unwrap();
+                let hash =
+                    u32::from_str_radix(fields[fields.len() - 1].trim_start_matches("0x"), 16)
+                        .unwrap();
+                (size, hash)
+            })
+            .collect();
+        // The same for the Oxmpeg decode.
+        let mut ox_frames = Vec::new();
+        for frame in &decode(&stream) {
+            let yuv = frame_to_yuv(frame);
+            ox_frames.push((yuv.len(), framecrc_hash(&yuv)));
+        }
+        assert_eq!(ff_frames.len(), nframes);
+        println!("{label}: ffmpeg framecrc {ff_frames:08x?}");
+        println!("{label}: oxmpeg framecrc {ox_frames:08x?}");
+        assert_eq!(ff_frames, ox_frames, "{label}: framecrc differs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

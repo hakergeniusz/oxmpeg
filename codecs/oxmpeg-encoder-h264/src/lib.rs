@@ -4,14 +4,16 @@
 //! picture is an IDR; later pictures are P pictures (unless the `gop` option
 //! asks for periodic IDRs) that reference the previous reconstruction.
 //!
-//! Intra macroblocks are coded as I_16x16 (H.264 7.3.4): intra 16x16
-//! prediction (V/H/DC/plane) chosen by SAD, a 4x4 integer transform of the
-//! prediction residual, quantization, the luma/chroma DC Hadamard transforms
-//! and CAVLC residual coding. I_PCM remains available as a per-macroblock
-//! fallback (and as a forced mode), which keeps the encoder lossless when
-//! selected.
+//! Intra macroblocks are coded as I_16x16, I_4x4, I_8x8 or I_PCM (H.264
+//! 7.3.4), chosen per macroblock by rate-distortion: intra 16x16 prediction
+//! (V/H/DC/plane) with the luma DC Hadamard, or I_NxN with a per-block mode
+//! decision over the nine Intra_4x4 / Intra_8x8 modes (most-probable-mode
+//! syntax) and the 4x4 or 8x8 luma transform, plus the 8x8 intra chroma
+//! prediction. Residuals are quantized, coded with CAVLC. I_PCM remains
+//! available as a per-macroblock fallback (and as a forced mode), which keeps
+//! the encoder lossless when selected.
 //!
-//! P macroblocks are P_Skip, P_L0_16x16, P_8x8 or I_16x16, chosen by a
+//! P macroblocks are P_Skip, P_L0_16x16, P_8x8 or intra, chosen by a
 //! rate-distortion comparison. Inter partitions use integer-pel full search
 //! around the median MV predictor followed by quarter-pel refinement (SAD
 //! against the reconstructed reference), median MV prediction with MVD
@@ -34,9 +36,13 @@
 //!
 //! - `qp` (0..=51, default 26): picture quantization parameter.
 //! - `intra` (`i16x16` or `pcm`, default `i16x16`): force every macroblock to
-//!   I_PCM for lossless output (all pictures are then IDR).
+//!   I_PCM for lossless output (all pictures are then IDR), or restrict the
+//!   intra coder to I_16x16.
+//! - `i4x4` (default on): let the intra decision also try I_4x4.
+//! - `i8x8` (default off): let the intra decision also try I_8x8. This signals
+//!   the High profile SPS and the PPS `transform_8x8_mode_flag`.
 //! - `pcm_fallback` (default on): allow a macroblock to switch to I_PCM when
-//!   it wins the rate-distortion comparison against I_16x16.
+//!   it wins the rate-distortion comparison against other intra modes.
 //! - `gop` (default 0): distance between IDR pictures; 0 keeps a single IDR
 //!   at the start and codes everything else as P pictures.
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
