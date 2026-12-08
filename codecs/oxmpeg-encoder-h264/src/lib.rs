@@ -41,6 +41,9 @@
 //!   at the start and codes everything else as P pictures.
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
 //!   partitions (P_8x8) when that wins the rate-distortion comparison.
+//! - `deblock` (default on): run the in-loop deblocking filter and signal it
+//!   in the slice header. Forced I_PCM mode always disables it to stay
+//!   lossless.
 
 #![forbid(unsafe_code)]
 

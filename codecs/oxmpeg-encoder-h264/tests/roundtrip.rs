@@ -799,6 +799,47 @@ fn p_8x8_decodes_identically_with_ffmpeg() {
     assert_eq!(oxmpeg, ffmpeg);
 }
 
+/// The in-loop deblocking filter must be signalled, change the decoded
+/// picture, and never lower PSNR at equal QP.
+#[test]
+fn deblocking_improves_psnr_at_equal_qp() {
+    let frames = moving_clip(64, 48, 8);
+    let mut changed_pixels = false;
+    for qp in ["22", "26", "34", "42"] {
+        let mut on = H264Encoder::new(&builder_with(64, 48, &[("qp", qp)])).unwrap();
+        let on_packets = encode_frames(&mut on, &frames);
+        let mut off =
+            H264Encoder::new(&builder_with(64, 48, &[("qp", qp), ("deblock", "0")])).unwrap();
+        let off_packets = encode_frames(&mut off, &frames);
+
+        let on_decoded = decode(&on_packets.concat());
+        let off_decoded = decode(&off_packets.concat());
+        changed_pixels |= on_decoded
+            .iter()
+            .zip(&off_decoded)
+            .any(|(a, b)| frame_to_yuv(a) != frame_to_yuv(b));
+
+        // The filtered stream must also decode identically in FFmpeg.
+        if let Some(ffmpeg) =
+            ffmpeg_decode_frames(&on_packets.concat(), 64, 48, frames.len(), "deblock")
+        {
+            let mut oxmpeg = Vec::new();
+            for frame in &on_decoded {
+                oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+            }
+            assert_eq!(oxmpeg, ffmpeg, "QP {qp}: decoders disagree");
+        }
+
+        let on_psnr = mean_psnr(&frames, &on_decoded);
+        let off_psnr = mean_psnr(&frames, &off_decoded);
+        assert!(
+            on_psnr >= off_psnr,
+            "QP {qp}: deblocked {on_psnr:.3} dB < unfiltered {off_psnr:.3} dB"
+        );
+    }
+    assert!(changed_pixels, "deblocking must alter the decoded picture");
+}
+
 /// At equal QP the P_8x8 chain must never lose PSNR against the P_16x16
 /// baseline: the picture-level fallback keeps the better reconstruction.
 #[test]

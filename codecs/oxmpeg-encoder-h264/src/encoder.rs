@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
 use oxmpeg_codec::encoder::{Encoder, EncoderBuilder, EncoderDescriptor};
 use oxmpeg_codec::registry::EncoderFactory;
+use oxmpeg_codec_h264::deblock::{self, MbDeblockInfo, PictureBuffer, SliceDeblockParams};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{Frame, VideoFrameData};
@@ -69,6 +70,8 @@ pub struct H264Encoder {
     gop: u32,
     /// Whether P macroblocks may use 8x8 partitions (P_8x8).
     p8x8: bool,
+    /// Whether the in-loop deblocking filter runs (and is signalled).
+    deblock: bool,
     /// Pictures encoded so far.
     frame_index: u32,
     /// `frame_num` of the next picture (H.264 7.4.3).
@@ -108,6 +111,7 @@ impl H264Encoder {
         };
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
         let p8x8 = builder.options.get_bool("p8x8").unwrap_or(true);
+        let deblock = builder.options.get_bool("deblock").unwrap_or(true);
         let gop = match builder.options.get_i64("gop") {
             Some(gop) if gop >= 0 => u32::try_from(gop).map_err(|_| Error::InvalidArgument)?,
             Some(_) => return Err(Error::InvalidArgument),
@@ -124,6 +128,7 @@ impl H264Encoder {
             idr_pic_id: 0,
             gop,
             p8x8,
+            deblock,
             frame_index: 0,
             frame_num: 0,
             poc_lsb: 0,
@@ -158,7 +163,27 @@ impl H264Encoder {
         bw.put_bit(false); // no_output_of_prior_pics_flag
         bw.put_bit(false); // long_term_reference_flag
         bw.put_se(i32::from(self.qp) - SLICE_QP_BASE); // slice_qp_delta
-        bw.put_ue(1); // disable_deblocking_filter_idc: filter disabled
+        self.put_deblocking_header(bw);
+    }
+
+    /// Whether the in-loop deblocking filter runs for this session.
+    ///
+    /// Forced I_PCM mode always disables it: I_PCM is documented as lossless,
+    /// and the deblocking filter would modify the reconstructed samples.
+    fn deblock_enabled(&self) -> bool {
+        self.deblock && !self.force_pcm
+    }
+
+    /// `disable_deblocking_filter_idc` and the offset fields that follow it
+    /// (H.264 7.3.3).
+    fn put_deblocking_header(&self, bw: &mut BitWriter) {
+        if !self.deblock_enabled() {
+            bw.put_ue(1); // disable_deblocking_filter_idc: filter disabled
+        } else {
+            bw.put_ue(0); // disable_deblocking_filter_idc: filter enabled
+            bw.put_se(0); // slice_alpha_c0_offset_div2
+            bw.put_se(0); // slice_beta_offset_div2
+        }
     }
 
     /// Slice header for a non-IDR P slice with one active reference and no
@@ -174,11 +199,11 @@ impl H264Encoder {
         // dec_ref_pic_marking(), IdrPicFlag = 0: sliding window
         bw.put_bit(false); // adaptive_ref_pic_marking_mode_flag
         bw.put_se(i32::from(self.qp) - SLICE_QP_BASE); // slice_qp_delta
-        bw.put_ue(1); // disable_deblocking_filter_idc: filter disabled
+        self.put_deblocking_header(bw);
     }
 
     /// One IDR I picture: every macroblock is I_16x16 or I_PCM.
-    fn i_slice_rbsp(&self, picture: &mut Picture) -> Vec<u8> {
+    fn i_slice_rbsp(&self, picture: &mut Picture) -> (Vec<u8>, Vec<MbDeblockInfo>) {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
@@ -203,35 +228,41 @@ impl H264Encoder {
             }
         }
         bw.rbsp_trailing_bits();
-        bw.into_bytes()
+        (bw.into_bytes(), coder.deblock_info())
     }
 
     /// One P picture: every macroblock is P_Skip, P_L0_16x16, P_8x8 or intra,
-    /// with skip runs coded as `mb_skip_run` (H.264 7.3.4).
+    /// with skip runs coded as `mb_skip_run` (H.264 7.3.4). Returns the slice
+    /// RBSP and the deblock info of the reconstruction that was kept.
     ///
     /// When P_8x8 is enabled and selected somewhere, the picture is coded a
     /// second time without 8x8 partitions and the reconstruction with the
     /// lower squared error is kept: at a fixed QP, a rate-distortion win that
     /// reconstructs worse would lower PSNR.
-    fn p_slice_rbsp(&self, picture: &mut Picture) -> Vec<u8> {
+    fn p_slice_rbsp(&self, picture: &mut Picture) -> (Vec<u8>, Vec<MbDeblockInfo>) {
         let recon_start = picture.recon.clone();
-        let (rbsp_p8x8, ssd_p8x8, used_p8x8) = self.p_slice_pass(picture, self.p8x8);
+        let (rbsp_p8x8, ssd_p8x8, used_p8x8, info_p8x8) = self.p_slice_pass(picture, self.p8x8);
         if !self.p8x8 || !used_p8x8 {
-            return rbsp_p8x8;
+            return (rbsp_p8x8, info_p8x8);
         }
         let recon_p8x8 = picture.recon.clone();
         picture.recon = recon_start;
-        let (rbsp_16x16, ssd_16x16, _) = self.p_slice_pass(picture, false);
+        let (rbsp_16x16, ssd_16x16, _, info_16x16) = self.p_slice_pass(picture, false);
         if ssd_16x16 < ssd_p8x8 {
-            return rbsp_16x16;
+            return (rbsp_16x16, info_16x16);
         }
         picture.recon = recon_p8x8;
-        rbsp_p8x8
+        (rbsp_p8x8, info_p8x8)
     }
 
     /// One coding pass over a P picture, returning the slice RBSP, the
-    /// squared reconstruction error and whether P_8x8 was used.
-    fn p_slice_pass(&self, picture: &mut Picture, allow_p8x8: bool) -> (Vec<u8>, u64, bool) {
+    /// squared reconstruction error, whether P_8x8 was used and the per-MB
+    /// deblock info.
+    fn p_slice_pass(
+        &self,
+        picture: &mut Picture,
+        allow_p8x8: bool,
+    ) -> (Vec<u8>, u64, bool, Vec<MbDeblockInfo>) {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
@@ -267,7 +298,51 @@ impl H264Encoder {
         }
         bw.rbsp_trailing_bits();
         let ssd = self.visible_ssd(&picture.source, &picture.recon);
-        (bw.into_bytes(), ssd, coder.used_p8x8())
+        (
+            bw.into_bytes(),
+            ssd,
+            coder.used_p8x8(),
+            coder.deblock_info(),
+        )
+    }
+
+    /// Applies the in-loop deblocking filter to a reconstructed picture.
+    ///
+    /// The decoder's own implementation runs over a `PictureBuffer`, so the
+    /// planes are moved into one (same stride: macroblock width times 16/8)
+    /// and back. `SliceDeblockParams::default()` is exactly what the emitted
+    /// slice header signals: filter enabled, zero alpha/beta offsets, no
+    /// chroma QP offset, 8-bit.
+    fn deblock_picture(&self, recon: &mut PaddedPlanes, mb_info: &[MbDeblockInfo]) {
+        let mb_width = self.params.mb_width;
+        let mb_height = self.params.mb_height;
+        let mut pic = PictureBuffer {
+            y: std::mem::take(&mut recon.luma),
+            u: std::mem::take(&mut recon.cb),
+            v: std::mem::take(&mut recon.cr),
+            y_stride: mb_width as usize * 16,
+            uv_stride: mb_width as usize * 8,
+            width: mb_width * 16,
+            height: mb_height * 16,
+            mb_width,
+            mb_height,
+            ..PictureBuffer::empty()
+        };
+        let slice_params = [SliceDeblockParams::default()];
+        let slice_table = vec![0u16; mb_info.len()];
+        for mb_y in 0..mb_height {
+            deblock::deblock_row(
+                &mut pic,
+                mb_info,
+                &slice_table,
+                &slice_params,
+                mb_y,
+                mb_width,
+            );
+        }
+        recon.luma = pic.y;
+        recon.cb = pic.u;
+        recon.cr = pic.v;
     }
 
     /// Squared error between source and reconstruction over the visible
@@ -307,19 +382,19 @@ impl H264Encoder {
         let mut data = Vec::with_capacity(
             self.sps_rbsp.len() + self.pps_rbsp.len() + 64 + picture.source.luma.len() / 8,
         );
-        let slice_rbsp = if is_idr {
+        let (slice_rbsp, mb_info) = if is_idr {
             data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_SPS, &self.sps_rbsp));
             data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_PPS, &self.pps_rbsp));
-            let rbsp = self.i_slice_rbsp(&mut picture);
+            let coded = self.i_slice_rbsp(&mut picture);
             self.idr_pic_id ^= 1;
             self.frame_num = 1;
             self.poc_lsb = 2;
-            rbsp
+            coded
         } else {
-            let rbsp = self.p_slice_rbsp(&mut picture);
+            let coded = self.p_slice_rbsp(&mut picture);
             self.frame_num = (self.frame_num + 1) % MAX_FRAME_NUM;
             self.poc_lsb = (self.poc_lsb + 2) % MAX_FRAME_NUM;
-            rbsp
+            coded
         };
         data.extend_from_slice(&nal_to_annexb(
             2,
@@ -332,6 +407,13 @@ impl H264Encoder {
         ));
 
         self.frame_index += 1;
+        // In-loop deblocking: the reference for later pictures is the
+        // filtered reconstruction, exactly what a decoder stores. The
+        // picture's own intra prediction already ran on the unfiltered
+        // samples, matching the decoder's one-row-delayed filtering.
+        if self.deblock_enabled() {
+            self.deblock_picture(&mut picture.recon, &mb_info);
+        }
         self.reference = Some(picture.recon);
 
         let mut packet = Packet::from_slice(&data);
@@ -420,3 +502,175 @@ impl EncoderFactory for H264EncoderFactory {
 }
 
 inventory::submit!(&H264EncoderFactory as &dyn EncoderFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_codec::decoder::{CodecParameters, Decoder};
+    use oxmpeg_codec_h264::decoder::H264Decoder;
+    use oxmpeg_core::buffer::Buffer;
+    use oxmpeg_core::frame::{Frame, FramePlane};
+
+    /// One plane of the synthetic test picture: dimensions plus a sample
+    /// generator `f(x, y, t)`.
+    type PlanePattern = (u32, u32, fn(u32, u32, u32) -> u8);
+
+    /// A deterministic YUV 4:2:0 test picture that pans with `t`, so P
+    /// pictures see real motion and a mix of skip, inter and intra MBs.
+    fn test_frame(width: u32, height: u32, t: u32) -> Frame {
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        let video = frame.video_mut().unwrap();
+        let planes: [PlanePattern; 3] = [
+            (width, height, |x, y, t| {
+                (x.wrapping_mul(7) ^ y.wrapping_mul(13) ^ t.wrapping_mul(29) ^ ((x + t) * (y + 1)))
+                    as u8
+            }),
+            (width / 2, height / 2, |x, y, t| {
+                (x * 3 + y * 5 + t * 11) as u8
+            }),
+            (width / 2, height / 2, |x, y, t| (x + y * 2 + t * 7) as u8),
+        ];
+        for (w, h, f) in planes {
+            let mut data = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    data.push(f(x, y, t));
+                }
+            }
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize: w as usize,
+            });
+        }
+        frame
+    }
+
+    /// Encodes five pictures at QP 40 (where the deblocking filter is
+    /// active), returning the decoded frames and the encoder's reference
+    /// reconstruction after each picture.
+    fn encode_and_decode(deblock: bool) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
+        const W: u32 = 48;
+        const H: u32 = 32;
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = W;
+        builder.height = H;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("qp", "40");
+        if !deblock {
+            builder.options.set("deblock", "0");
+        }
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        let mut dec =
+            H264Decoder::new(CodecParameters::new(CodecId::H264, MediaType::Video)).unwrap();
+
+        let mut packets = Vec::new();
+        let mut references = Vec::new();
+        for t in 0..5u32 {
+            let frame = test_frame(W, H, t);
+            let packet = enc.encode_frame(&frame).unwrap();
+            let mut pkt = Packet::from_slice(packet.data.data());
+            pkt.pts = i64::from(t);
+            packets.push(pkt);
+            references.push(enc.reference.clone().unwrap());
+        }
+
+        let mut decoded = Vec::new();
+        for pkt in &packets {
+            dec.send_packet(Some(pkt)).unwrap();
+            while let Ok(frame) = dec.receive_frame() {
+                decoded.push(frame);
+            }
+        }
+        dec.send_packet(None).unwrap();
+        while let Ok(frame) = dec.receive_frame() {
+            decoded.push(frame);
+        }
+        assert_eq!(decoded.len(), references.len());
+        (decoded, references, W, H)
+    }
+
+    /// The three planes of a decoded frame as tightly packed yuv420p.
+    fn packed(frame: &Frame) -> Vec<u8> {
+        let video = frame.video().unwrap();
+        let mut out = Vec::new();
+        for plane_idx in 0..3usize {
+            let plane = &video.planes[plane_idx];
+            let (w, h) = if plane_idx == 0 {
+                (video.width as usize, video.height as usize)
+            } else {
+                (
+                    video.width.div_ceil(2) as usize,
+                    video.height.div_ceil(2) as usize,
+                )
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    out.push(plane.buffer.data()[plane.offset + y * plane.linesize + x]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Compare one decoded frame with the encoder's reference reconstruction.
+    fn assert_reference_matches(
+        frame: &Frame,
+        reference: &PaddedPlanes,
+        t: usize,
+        width: u32,
+        height: u32,
+    ) {
+        let luma_stride = (width as usize).div_ceil(16) * 16;
+        let chroma_stride = luma_stride / 2;
+        let video = frame.video().unwrap();
+        let plane = &video.planes[0];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let d = plane.buffer.data()[plane.offset + y * plane.linesize + x];
+                assert_eq!(
+                    d,
+                    reference.luma[y * luma_stride + x],
+                    "frame {t} luma ({x},{y})"
+                );
+            }
+        }
+        for (plane_idx, source) in [(1usize, &reference.cb), (2, &reference.cr)] {
+            let plane = &video.planes[plane_idx];
+            for y in 0..(height / 2) as usize {
+                for x in 0..(width / 2) as usize {
+                    let d = plane.buffer.data()[plane.offset + y * plane.linesize + x];
+                    assert_eq!(
+                        d,
+                        source[y * chroma_stride + x],
+                        "frame {t} plane {plane_idx} ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The encoder's reference reconstruction (deblocked in-loop) must equal
+    /// what the decoder reconstructs from the same bitstream, picture by
+    /// picture: that is what keeps P pictures predicting from the samples the
+    /// decoder sees. Checked with the filter on and off.
+    #[test]
+    fn deblocked_reference_matches_decoder_reconstruction() {
+        let (on_decoded, on_refs, width, height) = encode_and_decode(true);
+        let (off_decoded, off_refs, _, _) = encode_and_decode(false);
+
+        // The filter must actually alter this content, otherwise the
+        // comparison would be vacuous.
+        let changed = on_decoded
+            .iter()
+            .zip(&off_decoded)
+            .any(|(a, b)| packed(a) != packed(b));
+        assert!(changed, "deblocking did not alter the decoded picture");
+
+        for (decoded, references) in [(&on_decoded, &on_refs), (&off_decoded, &off_refs)] {
+            for (t, (frame, reference)) in decoded.iter().zip(references).enumerate() {
+                assert_reference_matches(frame, reference, t, width, height);
+            }
+        }
+    }
+}

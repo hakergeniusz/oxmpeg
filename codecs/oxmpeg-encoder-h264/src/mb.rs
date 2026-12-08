@@ -2,6 +2,7 @@
 //! decision, forward transform, quantization, reconstruction and CAVLC
 //! residual syntax. I_PCM stays available as a fallback.
 
+use oxmpeg_codec_h264::deblock::MbDeblockInfo;
 use oxmpeg_codec_h264::dequant::{self, Dequant4Table};
 use oxmpeg_codec_h264::idct;
 use oxmpeg_codec_h264::intra_pred;
@@ -197,6 +198,9 @@ pub struct MbCoder {
     p8x8: bool,
     /// Whether a P_8x8 macroblock was selected since the coder was created.
     used_p8x8: bool,
+    /// Whether each macroblock (raster order) was coded intra. The in-loop
+    /// deblocking filter needs it for the boundary strength of MB edges.
+    is_intra: Vec<bool>,
 }
 
 impl MbCoder {
@@ -224,12 +228,59 @@ impl MbCoder {
             lambda2: lambda * lambda,
             p8x8,
             used_p8x8: false,
+            is_intra: vec![false; mb_width * mb_height],
         }
     }
 
     /// Whether any macroblock so far was coded as P_8x8.
     pub fn used_p8x8(&self) -> bool {
         self.used_p8x8
+    }
+
+    /// Per-macroblock information for the in-loop deblocking filter, in
+    /// raster order (H.264 8.7).
+    ///
+    /// Mirrors the decoder's `store_deblock_info`: the non-zero counts come
+    /// from the same CAVLC totals the bitstream carries, and inter blocks
+    /// report their motion vector and reference picture. There is one
+    /// reference picture, so every valid reference index maps to DPB index 0
+    /// (the decoder compares DPB indices for equality, so the value itself
+    /// only has to be consistent within the picture).
+    pub fn deblock_info(&self) -> Vec<MbDeblockInfo> {
+        let mb_count = self.is_intra.len();
+        let mut infos = Vec::with_capacity(mb_count);
+        for mb_idx in 0..mb_count {
+            let mb_x = mb_idx % self.mb_width;
+            let mb_y = mb_idx / self.mb_width;
+            let is_intra = self.is_intra[mb_idx];
+            let mut info = MbDeblockInfo {
+                is_intra,
+                qp: self.qp,
+                list_count: 1,
+                ..MbDeblockInfo::default()
+            };
+            for y4 in 0..4 {
+                for x4 in 0..4 {
+                    let blk = y4 * 4 + x4;
+                    info.non_zero_count[blk] =
+                        self.nnz_luma[(mb_y * 4 + y4) * self.mb_width * 4 + mb_x * 4 + x4];
+                    if !is_intra {
+                        let (mv, ref_idx) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
+                        info.mv[blk] = mv;
+                        info.ref_poc[blk] = if ref_idx >= 0 { 0 } else { i32::MIN };
+                    }
+                }
+            }
+            for y2 in 0..2 {
+                for x2 in 0..2 {
+                    let blk = (mb_y * 2 + y2) * self.mb_width * 2 + mb_x * 2 + x2;
+                    info.non_zero_count[16 + y2 * 2 + x2] = self.nnz_cb[blk];
+                    info.non_zero_count[20 + y2 * 2 + x2] = self.nnz_cr[blk];
+                }
+            }
+            infos.push(info);
+        }
+        infos
     }
 
     /// Non-zero count of the 4x4 luma block to the left of / above `(x4, y4)`.
@@ -315,6 +366,8 @@ impl MbCoder {
         mb_y: usize,
         pcm: PcmMode,
     ) {
+        // An I slice has no inter macroblock types.
+        self.is_intra[mb_y * self.mb_width + mb_x] = true;
         if pcm == PcmMode::Force {
             self.write_pcm(bw, source, recon, mb_x, mb_y, 0);
             return;
@@ -780,10 +833,12 @@ impl MbCoder {
         pcm: PcmMode,
         skip_run: u32,
     ) -> u32 {
+        self.is_intra[mb_y * self.mb_width + mb_x] = false;
         if pcm == PcmMode::Force {
             bw.put_ue(skip_run);
             self.write_pcm(bw, source, recon, mb_x, mb_y, P_SLICE_INTRA_OFFSET);
             self.set_mv_intra(mb_x, mb_y);
+            self.is_intra[mb_y * self.mb_width + mb_x] = true;
             return 0;
         }
 
@@ -870,6 +925,9 @@ impl MbCoder {
             self.set_mv(mb_x, mb_y, skip_mv);
             return skip_run + 1;
         }
+        // Modes 2 (I_16x16) and 3 (I_PCM) are intra; 1 (P_L0_16x16) and
+        // 4 (P_8x8) are inter.
+        self.is_intra[mb_y * self.mb_width + mb_x] = matches!(best_mode, 2 | 3);
 
         // A coded macroblock ends the current skip run.
         bw.put_ue(skip_run);
