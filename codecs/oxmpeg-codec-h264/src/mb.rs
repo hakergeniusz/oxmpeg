@@ -3810,15 +3810,37 @@ fn apply_mc_bi_partition(
     let ref_l0 = &ref_pics[(ref_idx_l0.max(0) as usize).min(ref_pics.len() - 1)];
     let ref_l1 = &ref_pics_l1[(ref_idx_l1.max(0) as usize).min(ref_pics_l1.len() - 1)];
 
-    // Await L1 reference progress (L0 is awaited inside apply_mc_partition)
-    let dst_y_await = (mb_y * 16 + px_offset_y) as i32;
+    // Await L1 reference progress (L0 is awaited inside apply_mc_partition).
+    // A field reference is addressed in field rows: doubled stride, bottom
+    // field one linesize in, and the MB row halved (FFmpeg pic_as_field()).
+    let field_view_l1 = ref_l1.is_field() && ctx.mb_field;
+    let ref_mb_y_l1 = if field_view_l1 { mb_y / 2 } else { mb_y };
+    let dst_y_l1 = (ref_mb_y_l1 * 16 + px_offset_y) as i32;
     let mvy_l1 = mv_l1[1] as i32;
-    let ref_y_bottom_l1 = dst_y_await + (mvy_l1 >> 2) + block_h as i32 + 3;
+    let ref_y_bottom_l1 = dst_y_l1 + (mvy_l1 >> 2) + block_h as i32 + 3;
     let needed_row_l1 = (ref_y_bottom_l1.max(0) as u32 / 16).min(ref_l1.mb_height() - 1);
-    ref_l1.wait_for_mb_row(needed_row_l1 as i32);
+    let self_field_ref_l1 = Arc::ptr_eq(&ref_l1.pic, ctx.pic.shared()) && ref_l1.is_field();
+    if !self_field_ref_l1 {
+        ref_l1.wait_for_mb_row(needed_row_l1 as i32);
+    }
 
     // SAFETY: wait_for_row guarantees the needed rows are published.
     let rp_l1 = unsafe { ref_l1.data() };
+    let field_luma_offset_l1 = if field_view_l1 && ref_l1.parity == 2 {
+        rp_l1.y_stride
+    } else {
+        0
+    };
+    let ref_luma_stride_l1 = if field_view_l1 {
+        rp_l1.y_stride * 2
+    } else {
+        rp_l1.y_stride
+    };
+    let ref_luma_height_l1 = if field_view_l1 {
+        rp_l1.height / 2
+    } else {
+        rp_l1.height
+    };
 
     // MC L0 into destination
     apply_mc_partition(
@@ -3834,16 +3856,16 @@ fn apply_mc_bi_partition(
     );
 
     // MC L1 into temp buffers, then average with destination.
-    // Use frame-mode coordinates for reference lookup, field-aware offsets for destination.
+    // Reference coordinates are field-relative for field MBs; destination
+    // offsets stay field-aware.
     let dst_x = (mb_x * 16 + px_offset_x) as i32;
-    let dst_y = (mb_y * 16 + px_offset_y) as i32;
     let mb_field = ctx.mb_field;
 
     // Luma L1
     let mvx1 = mv_l1[0] as i32;
     let mvy1 = mv_l1[1] as i32;
     let l1_ref_x = dst_x + (mvx1 >> 2);
-    let l1_ref_y = dst_y + (mvy1 >> 2);
+    let l1_ref_y = dst_y_l1 + (mvy1 >> 2);
     let l1_dx = (mvx1 & 3) as u8;
     let l1_dy = (mvy1 & 3) as u8;
 
@@ -3852,8 +3874,8 @@ fn apply_mc_bi_partition(
     mc::mc_luma(
         tmp_y,
         block_w,
-        &rp_l1.y,
-        rp_l1.y_stride,
+        &rp_l1.y[field_luma_offset_l1..],
+        ref_luma_stride_l1,
         l1_ref_x,
         l1_ref_y,
         l1_dx,
@@ -3861,7 +3883,7 @@ fn apply_mc_bi_partition(
         block_w,
         block_h,
         rp_l1.width,
-        rp_l1.height,
+        ref_luma_height_l1,
         &mut ctx.mc_scratch,
     );
 
@@ -3927,25 +3949,30 @@ fn apply_mc_bi_partition(
         return;
     }
 
-    // Frame-mode coordinates for reference lookup
+    // Frame/field-mode coordinates for reference lookup
     let chroma_dst_x = (mb_x * 8 + px_offset_x / 2) as i32;
     let chroma_dst_y = if chroma422 {
-        (mb_y * 16 + px_offset_y) as i32
+        (ref_mb_y_l1 * 16 + px_offset_y) as i32
     } else {
-        (mb_y * 8 + px_offset_y / 2) as i32
+        (ref_mb_y_l1 * 8 + px_offset_y / 2) as i32
     };
-    // See apply_mc: 4:2:2 chroma uses quarter-pel vertical precision.
+    // See apply_mc: 4:2:2 chroma uses quarter-pel vertical precision, and
+    // 4:2:0 field MBs offset the chroma MV by the field-parity mismatch.
+    let mut cmvy1 = mvy1;
+    if !chroma422 && ctx.mb_field && ctx.pic.chroma_format_idc == 1 {
+        cmvy1 += 2 * ((mb_y & 1) as i32 - (ref_l1.parity as i32 - 1));
+    }
     let chroma_ref_x = chroma_dst_x + (mvx1 >> 3);
     let chroma_ref_y = if chroma422 {
-        chroma_dst_y + (mvy1 >> 2)
+        chroma_dst_y + (cmvy1 >> 2)
     } else {
-        chroma_dst_y + (mvy1 >> 3)
+        chroma_dst_y + (cmvy1 >> 3)
     };
     let chroma_dx = (mvx1 & 7) as u8;
     let chroma_dy = if chroma422 {
-        ((mvy1 << 1) & 7) as u8
+        ((cmvy1 << 1) & 7) as u8
     } else {
-        (mvy1 & 7) as u8
+        (cmvy1 & 7) as u8
     };
 
     // Field-aware destination offset
@@ -3959,7 +3986,19 @@ fn apply_mc_bi_partition(
         chroma_mb_off + chroma_y_off as usize * chroma_dst_stride + (px_offset_x / 2) as usize;
 
     let chroma_pic_w = rp_l1.width / 2;
-    let chroma_pic_h = if chroma422 {
+    let field_chroma_offset_l1 = if field_view_l1 && ref_l1.parity == 2 {
+        rp_l1.uv_stride
+    } else {
+        0
+    };
+    let ref_chroma_stride_l1 = if field_view_l1 {
+        rp_l1.uv_stride * 2
+    } else {
+        rp_l1.uv_stride
+    };
+    let chroma_pic_h = if field_view_l1 && !chroma422 {
+        rp_l1.height / 4
+    } else if chroma422 && !field_view_l1 {
         rp_l1.height
     } else {
         rp_l1.height / 2
@@ -3981,8 +4020,8 @@ fn apply_mc_bi_partition(
         mc::mc_chroma(
             tmp_u,
             chroma_w,
-            &rp_l1.u,
-            rp_l1.uv_stride,
+            &rp_l1.u[field_chroma_offset_l1..],
+            ref_chroma_stride_l1,
             chroma_ref_x,
             chroma_ref_y,
             chroma_dx,
@@ -3997,8 +4036,8 @@ fn apply_mc_bi_partition(
         mc::mc_chroma(
             tmp_v,
             chroma_w,
-            &rp_l1.v,
-            rp_l1.uv_stride,
+            &rp_l1.v[field_chroma_offset_l1..],
+            ref_chroma_stride_l1,
             chroma_ref_x,
             chroma_ref_y,
             chroma_dx,
@@ -4070,8 +4109,8 @@ fn apply_mc_bi_partition(
         mc::mc_chroma_avg(
             &mut ctx.pic.u[chroma_off..],
             chroma_dst_stride,
-            &rp_l1.u,
-            rp_l1.uv_stride,
+            &rp_l1.u[field_chroma_offset_l1..],
+            ref_chroma_stride_l1,
             chroma_ref_x,
             chroma_ref_y,
             chroma_dx,
@@ -4084,8 +4123,8 @@ fn apply_mc_bi_partition(
         mc::mc_chroma_avg(
             &mut ctx.pic.v[chroma_off..],
             chroma_dst_stride,
-            &rp_l1.v,
-            rp_l1.uv_stride,
+            &rp_l1.v[field_chroma_offset_l1..],
+            ref_chroma_stride_l1,
             chroma_ref_x,
             chroma_ref_y,
             chroma_dx,
