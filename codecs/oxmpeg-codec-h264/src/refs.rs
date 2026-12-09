@@ -670,7 +670,18 @@ fn sliding_window_mark(
     current_frame_num: u32,
     max_frame_num: u32,
 ) {
-    let num_st = dpb.num_short_term();
+    // The second field of a PAFF pair is already in the short-term list (the
+    // first field was marked when the pair started), so it must not count as
+    // a new buffer: FFmpeg skips the sliding window entirely for it
+    // (h264_refs.c:595 `!(FIELD_PICTURE(h) && !h->first_field &&
+    // h->cur_pic_ptr->reference)`). Counting it here would evict one live
+    // reference too early.
+    let current_already_short = current_dpb_idx
+        .and_then(|i| dpb.get(i))
+        .is_some_and(|e| e.status == RefStatus::ShortTerm);
+    let num_st = dpb
+        .num_short_term()
+        .saturating_sub(usize::from(current_already_short));
     let num_lt = dpb.num_long_term();
 
     if num_st > 0 && (num_st + num_lt) as u32 >= max_num_ref_frames.max(1) {
