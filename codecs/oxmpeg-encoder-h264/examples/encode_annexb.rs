@@ -1,6 +1,9 @@
 //! Encode a raw YUV 4:2:0 8-bit file into an Annex B H.264 stream.
 //!
-//! Usage: `encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop]`
+//! Usage: `encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop] [key=value ...]`
+//!
+//! Trailing `key=value` arguments set any encoder option, e.g. `p8x8=0` or
+//! `i8x8=1`.
 
 use std::env;
 use std::fs;
@@ -27,9 +30,10 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 5 || args.len() > 7 {
+    if args.len() < 5 {
         return Err(
-            "usage: encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop]".into(),
+            "usage: encode_annexb <input.yuv> <width> <height> <output.h264> [qp] [gop] [key=value ...]"
+                .into(),
         );
     }
     let width: u32 = args[2].parse()?;
@@ -51,11 +55,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     builder.width = width;
     builder.height = height;
     builder.pixel_format = PixelFormat::Yuv420p;
-    if let Some(qp) = args.get(5) {
+    if let Some(qp) = args.get(5).filter(|a| !a.contains('=')) {
         builder.options.set("qp", qp.clone());
     }
-    if let Some(gop) = args.get(6) {
+    if let Some(gop) = args.get(6).filter(|a| !a.contains('=')) {
         builder.options.set("gop", gop.clone());
+    }
+    for arg in &args[5..] {
+        let Some((key, value)) = arg.split_once('=') else {
+            continue;
+        };
+        builder.options.set(key, value);
     }
     let mut encoder = H264Encoder::new(&builder)?;
 
