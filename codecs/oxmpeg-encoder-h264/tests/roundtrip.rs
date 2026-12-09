@@ -1017,6 +1017,129 @@ fn p_8x8_psnr_not_worse_than_p16x16() {
 }
 
 // ---------------------------------------------------------------------------
+// P_16x8 / P_8x16
+// ---------------------------------------------------------------------------
+
+/// A clip of 8-row (or 8-column) bands that translate in opposite directions,
+/// so 16x8 partitions (horizontal bands) or 8x16 partitions (vertical bands)
+/// fit far better than a single 16x16 motion vector.
+fn band_motion_clip(width: u32, height: u32, frames: usize, horizontal: bool) -> Vec<Frame> {
+    let texture =
+        |u: i32, v: i32| (u.wrapping_mul(37) ^ v.wrapping_mul(101) ^ (u * v).rem_euclid(17)) as u8;
+    (0..frames)
+        .map(|t| {
+            let t = t as i32 * 2;
+            yuv420_frame(
+                width,
+                height,
+                |x, y| {
+                    let (x, y) = (x as i32, y as i32);
+                    // Adjacent bands move in opposite directions, so every
+                    // macroblock's two halves disagree.
+                    let (dx, dy) = if horizontal {
+                        (if (y.div_euclid(8)) % 2 == 0 { t } else { -t }, 0)
+                    } else {
+                        (0, if (x.div_euclid(8)) % 2 == 0 { t } else { -t })
+                    };
+                    texture(x - dx, y - dy)
+                },
+                |_, _| 128,
+                |_, _| 128,
+            )
+        })
+        .collect()
+}
+
+/// Encodes `frames` at the same QP with P_8x8 off and 16x8/8x16 either on or
+/// off, returning both Annex B streams.
+fn encode_with_and_without_p16x8(
+    frames: &[Frame],
+    width: u32,
+    height: u32,
+    qp: &str,
+    extra: &[(&str, &str)],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut on = vec![("qp", qp), ("p8x8", "0")];
+    on.extend_from_slice(extra);
+    let mut enc = H264Encoder::new(&builder_with(width, height, &on)).unwrap();
+    let with = encode_frames(&mut enc, frames).concat();
+    let mut off = on.clone();
+    off.push(("p16x8", "0"));
+    let mut enc = H264Encoder::new(&builder_with(width, height, &off)).unwrap();
+    let without = encode_frames(&mut enc, frames).concat();
+    (with, without)
+}
+
+#[test]
+fn p_16x8_partitions_are_selected_and_roundtrip() {
+    for horizontal in [true, false] {
+        let frames = band_motion_clip(48, 32, 5, horizontal);
+        let (stream, baseline) = encode_with_and_without_p16x8(&frames, 48, 32, "26", &[]);
+        assert_ne!(
+            stream, baseline,
+            "16x8/8x16 must be selected (horizontal bands: {horizontal})"
+        );
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len());
+        for (i, frame) in decoded.iter().enumerate() {
+            let quality = psnr(&frames[i], frame);
+            assert!(quality > 30.0, "frame {i}: PSNR {quality:.3} dB");
+        }
+    }
+}
+
+#[test]
+fn p_16x8_decodes_identically_with_ffmpeg() {
+    // Both layouts, both entropy coders, the i8x8 transform flag path and a
+    // non-macroblock-aligned size (34x18 exercises the padded reference).
+    for (horizontal, extra) in [
+        (true, &[][..]),
+        (false, &[][..]),
+        (true, &[("entropy", "cabac")][..]),
+        (false, &[("entropy", "cabac")][..]),
+        (false, &[("i8x8", "1")][..]),
+    ] {
+        let frames = band_motion_clip(34, 18, 5, horizontal);
+        let (stream, baseline) = encode_with_and_without_p16x8(&frames, 34, 18, "26", extra);
+        assert_ne!(stream, baseline, "16x8/8x16 must be selected for {extra:?}");
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len());
+        let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 34, 18, frames.len(), "p16x8") else {
+            return;
+        };
+        let mut oxmpeg = Vec::new();
+        for frame in &decoded {
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(oxmpeg, ffmpeg, "decoders disagree for {extra:?}");
+    }
+}
+
+/// At equal QP, enabling 16x8/8x16 partitions must never lose PSNR against the
+/// P_16x16-only baseline: the picture-level fallback keeps the better
+/// reconstruction.
+#[test]
+fn p_16x8_psnr_not_worse_than_p16x16() {
+    for horizontal in [true, false] {
+        let frames = band_motion_clip(48, 32, 5, horizontal);
+        for qp in ["18", "26", "34"] {
+            let (stream, baseline) = encode_with_and_without_p16x8(&frames, 48, 32, qp, &[]);
+            let decoded = decode(&stream);
+            let decoded_baseline = decode(&baseline);
+            let with = mean_psnr(&frames[1..], &decoded[1..]);
+            let without = mean_psnr(&frames[1..], &decoded_baseline[1..]);
+            eprintln!(
+                "QP {qp} horizontal={horizontal}: 16x8/8x16 {with:.3} dB vs P16x16 {without:.3} dB"
+            );
+            assert!(
+                with >= without,
+                "QP {qp} horizontal={horizontal}: 16x8/8x16 {with:.3} dB < P_16x16 {without:.3} dB"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // I_4x4 / I_8x8
 // ---------------------------------------------------------------------------
 

@@ -16,14 +16,16 @@
 //! available as a per-macroblock fallback (and as a forced mode), which keeps
 //! the encoder lossless when selected.
 //!
-//! P macroblocks are P_Skip, P_L0_16x16, P_8x8 or intra, chosen by a
-//! rate-distortion comparison. Inter partitions use integer-pel full search
-//! around the median MV predictor followed by quarter-pel refinement (SAD
-//! against the reconstructed reference), median MV prediction with MVD
-//! coding, and CAVLC residual coding; P_Skip merges the motion vector from
-//! its neighbours. P_8x8 codes four 8x8 partitions, each with its own MV
-//! predicted from the 8x8 grid (earlier partitions of the same macroblock
-//! are neighbours), `sub_mb_type` syntax and a shared residual.
+//! P macroblocks are P_Skip, P_L0_16x16, P_16x8, P_8x16, P_8x8 or intra,
+//! chosen by a rate-distortion comparison. Inter partitions use integer-pel
+//! full search around the median MV predictor followed by quarter-pel
+//! refinement (SAD against the reconstructed reference), median MV prediction
+//! with MVD coding, and CAVLC residual coding; P_Skip merges the motion vector
+//! from its neighbours. P_16x8 and P_8x16 code two partitions with their own
+//! MVs and the directional predictors of H.264 8.4.1.3.2. P_8x8 codes four
+//! 8x8 partitions, each with its own MV predicted from the 8x8 grid (earlier
+//! partitions of the same macroblock are neighbours), `sub_mb_type` syntax
+//! and a shared residual.
 //!
 //! The closed-loop reconstruction reuses the H.264 decoder's IDCT,
 //! dequantization, intra prediction and motion compensation kernels, so the
@@ -59,13 +61,16 @@
 //!   at the start and codes everything else as P pictures.
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
 //!   partitions (P_8x8) when that wins the rate-distortion comparison.
+//! - `p16x8` (default on): allow P macroblocks to split into two 16x8 or two
+//!   8x16 partitions, each with its own motion vector, when that wins the
+//!   rate-distortion comparison.
 //! - `deblock` (default on): run the in-loop deblocking filter and signal it
 //!   in the slice header. Forced I_PCM mode always disables it to stay
 //!   lossless.
 //! - `entropy` (`cavlc` or `cabac`, default `cavlc`): CABAC switches the SPS to
 //!   Main profile and the PPS to arithmetic coding. I_PCM is only available
-//!   with CAVLC, and CABAC coding uses the I_16x16 / P_L0_16x16 decision
-//!   only (no I_NxN, P_8x8 or I_PCM modes, no 8x8 transform).
+//!   with CAVLC, and CABAC coding uses the I_16x16 / P_L0_16x16 / P_16x8 /
+//!   P_8x16 decision only (no I_NxN, P_8x8 or I_PCM modes, no 8x8 transform).
 
 #![forbid(unsafe_code)]
 
