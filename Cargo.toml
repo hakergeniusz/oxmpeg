@@ -112,6 +112,7 @@ oxmpeg-scale = { path = "crates/oxmpeg-scale", version = "0.2.0" }
 oxmpeg-codec-pcm = { path = "codecs/oxmpeg-codec-pcm", version = "0.2.0" }
 oxmpeg-format-wav = { path = "formats/oxmpeg-format-wav", version = "0.2.0" }
 oxmpeg-codec-h264 = { path = "codecs/oxmpeg-codec-h264", version = "0.2.0" }
+oxmpeg-encoder-h264 = { path = "codecs/oxmpeg-encoder-h264", version = "0.2.0" }
 oxmpeg-format-h264 = { path = "formats/oxmpeg-format-h264", version = "0.2.0" }
 oxmpeg-format-mp4 = { path = "formats/oxmpeg-format-mp4", version = "0.2.0" }
 oxmpeg-symphonia = { path = "adapters/oxmpeg-symphonia", version = "0.2.0" }

@@ -37,7 +37,16 @@
 //!
 //! Set through `EncoderBuilder::options` (`CodecOptions`):
 //!
-//! - `qp` (0..=51, default 26): picture quantization parameter.
+//! - `qp` (0..=51, default 26): picture quantization parameter. With a
+//!   target bitrate (below) this is the base QP rate control adjusts around.
+//! - `bitrate` / `target_bitrate` (bits/s; `EncoderBuilder::bit_rate` wins
+//!   when set): enable bitrate-based rate control (see `rate_control`): each
+//!   picture's QP moves by `clamp(3*log2(ema_bits/target_bits), -6, 6)`
+//!   applied integrally after each picture, where the target is
+//!   bitrate/framerate and the error uses an exponential moving average
+//!   (alpha 1/4) of coded picture sizes.
+//! - `framerate` / `fps` (e.g. `30` or `30000/1001`): frame rate for the
+//!   bits-per-frame target. Falls back to a `1/N` builder time base, then 25.
 //! - `intra` (`i16x16` or `pcm`, default `i16x16`): force every macroblock to
 //!   I_PCM for lossless output (all pictures are then IDR), or restrict the
 //!   intra coder to I_16x16.
@@ -70,7 +79,9 @@ mod me;
 mod nal;
 mod params;
 mod picture;
+mod rate_control;
 mod transform;
 
 pub use encoder::H264Encoder;
 pub use params::EncoderParams;
+pub use rate_control::RateControl;

@@ -2446,6 +2446,7 @@ dependencies = [
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-core",
+ "oxmpeg-encoder-h264",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",

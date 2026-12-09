@@ -534,6 +534,139 @@ fn miscellaneous_flags_are_parsed() {
 }
 
 #[test]
+fn rawvideo_input_options_are_input_scoped() {
+    let opts = ok(&[
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "-s",
+        "64x48",
+        "-framerate",
+        "30",
+        "-i",
+        "in.yuv",
+        "-c:v",
+        "h264",
+        "-b:v",
+        "100k",
+        "-y",
+        "out.h264",
+    ]);
+    assert_eq!(opts.input_format.as_deref(), Some("rawvideo"));
+    assert_eq!(opts.input_pixel_format.as_deref(), Some("yuv420p"));
+    assert_eq!(opts.input_video_size, Some((64, 48)));
+    assert_eq!(opts.frame_rate.as_deref(), Some("30"));
+    assert_eq!(opts.video_codec.as_deref(), Some("h264"));
+    assert_eq!(opts.bitrate_video, Some(100_000));
+    assert_eq!(opts.output.as_deref(), Some("out.h264"));
+    assert!(
+        opts.scoped_options
+            .iter()
+            .any(|o| { o.key == "-f" && o.scope == OptionScope::Input(0) })
+    );
+    // An output -f still names the output format.
+    let opts = ok(&["-i", "in.mp4", "-f", "matroska", "out.mkv"]);
+    assert_eq!(opts.format.as_deref(), Some("matroska"));
+    assert_eq!(opts.input_format, None);
+    // Bad sizes are parse errors, like bad frame rates.
+    let msg = err(&["-s", "64", "-i", "in.yuv", "out.h264"]);
+    assert!(msg.contains("video size"), "{msg}");
+    let msg = err(&["-video_size", "0x48", "-i", "in.yuv", "out.h264"]);
+    assert!(msg.contains("video size"), "{msg}");
+}
+
+/// End-to-end raw YUV -> H.264 through the CLI binary: `-f rawvideo`
+/// with `-s`/`-pix_fmt`/`-framerate` before `-i`, then `-c:v h264 -b:v`.
+#[test]
+fn rawvideo_to_h264_end_to_end() {
+    use oxmpeg_codec::decoder::{CodecParameters, Decoder};
+    use oxmpeg_codec_h264::decoder::H264Decoder;
+    use oxmpeg_core::codec_id::CodecId;
+    use oxmpeg_core::media_type::MediaType;
+    use oxmpeg_core::packet::Packet;
+    use std::process::Command;
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const FRAMES: u32 = 4;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-raw-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.yuv");
+    let output = dir.join("out.h264");
+    let mut raw = Vec::new();
+    for t in 0..FRAMES {
+        for y in 0..H {
+            for x in 0..W {
+                raw.push((x * 3 + y * 5 + t * 7) as u8);
+            }
+        }
+        for _plane in 0..2 {
+            for y in 0..(H / 2) {
+                for x in 0..(W / 2) {
+                    raw.push((x * 2 + y + t * 5) as u8);
+                }
+            }
+        }
+    }
+    std::fs::write(&input, &raw).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            "32x32",
+            "-framerate",
+            "25",
+            "-i",
+        ])
+        .arg(&input)
+        .args(["-c:v", "h264", "-b:v", "40k", "-y"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Achieved video bitrate"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The output is Annex B H.264: SPS, PPS, IDR first, then P slices.
+    let data = std::fs::read(&output).unwrap();
+    let nalus = oxmpeg_codec_h264::nal::split_annex_b(&data);
+    let types: Vec<_> = nalus.iter().map(|n| n.nal_type).collect();
+    use oxmpeg_codec_h264::nal::NalUnitType;
+    assert_eq!(types[0], NalUnitType::Sps);
+    assert_eq!(types[1], NalUnitType::Pps);
+    assert_eq!(types[2], NalUnitType::Idr);
+    assert_eq!(
+        types.iter().filter(|t| **t == NalUnitType::Slice).count(),
+        FRAMES as usize - 1
+    );
+
+    // And it decodes back to the requested number of pictures.
+    let mut dec = H264Decoder::new(CodecParameters::new(CodecId::H264, MediaType::Video)).unwrap();
+    let mut pkt = Packet::from_slice(&data);
+    pkt.pts = 0;
+    dec.send_packet(Some(&pkt)).unwrap();
+    dec.send_packet(None).unwrap();
+    let mut decoded = 0;
+    while dec.receive_frame().is_ok() {
+        decoded += 1;
+    }
+    assert_eq!(decoded, FRAMES);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn parse_errors_are_reported_instead_of_exiting() {
     let missing_i = err(&["-i"]);
     assert!(missing_i.contains("-i"), "{missing_i}");

@@ -20,6 +20,7 @@ oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
 oxmpeg-codec-pcm = { workspace = true }
 oxmpeg-codec-h264 = { workspace = true }
+oxmpeg-encoder-h264 = { workspace = true }
 oxmpeg-format-wav = { workspace = true }
 oxmpeg-format-h264 = { workspace = true }
 oxmpeg-format-mp4 = { workspace = true }

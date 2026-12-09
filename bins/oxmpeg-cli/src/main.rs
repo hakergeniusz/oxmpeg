@@ -9,6 +9,7 @@
 //   oxmpeg-cli -i a.mp4 -i b.mp4 -map 1:v:0 -c copy out.mkv (multi-input mapping)
 //   oxmpeg-cli -i in.mp4 -filter_complex '[0:v]hflip[v]' -map '[v]' out.mp4
 //   oxmpeg-cli -ss 1 -t 2 -vf hflip -i input.mp4 out.mp4 (time window + filters)
+//   oxmpeg-cli -f rawvideo -pix_fmt yuv420p -s 64x48 -framerate 30 -i in.yuv -c:v h264 -b:v 100k out.h264 (encode raw YUV)
 //   oxmpeg-cli -codecs / -formats                        (list registered codecs/formats)
 //
 // Reference: FFmpeg fftools/ffmpeg_opt.c option table, opt_map() and
@@ -40,6 +41,7 @@ use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
+use oxmpeg_encoder_h264 as _;
 use oxmpeg_ffv1_oxideav as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
@@ -78,11 +80,13 @@ use oxmpeg_vorbis_enc as _;
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
 use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
 use oxmpeg_codec::registry as codec_registry;
+use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
-use oxmpeg_core::frame::Frame;
+use oxmpeg_core::frame::{Frame, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
+use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::{Rational, reduce, rescale_q};
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_filter_graph::{FilterLinkConfig, Graph};
@@ -202,6 +206,12 @@ pub struct CliOptions {
     pub audio_disabled: bool,
     pub subtitle_disabled: bool,
     // Time / rate / mapping / filters
+    /// Input-side `-f` (rawvideo): names the demuxer of the next `-i` file.
+    pub input_format: Option<String>,
+    /// `-pix_fmt` / `-pixel_format` of a rawvideo input.
+    pub input_pixel_format: Option<String>,
+    /// `-s` / `-video_size` of a rawvideo input.
+    pub input_video_size: Option<(u32, u32)>,
     pub seek_us: Option<i64>,
     pub duration_us: Option<i64>,
     pub frame_rate: Option<String>,
@@ -249,6 +259,9 @@ impl CliOptions {
             video_disabled: false,
             audio_disabled: false,
             subtitle_disabled: false,
+            input_format: None,
+            input_pixel_format: None,
+            input_video_size: None,
             seek_us: None,
             duration_us: None,
             frame_rate: None,
@@ -387,8 +400,15 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
 
             "-f" | "-format" => {
                 let value = take_value!(arg);
-                opts.record(scope_at(args, i, input_index), arg, &value);
-                opts.format = Some(value);
+                let scope = scope_at(args, i, input_index);
+                opts.record(scope, arg, &value);
+                // Before `-i` this names the input format (rawvideo);
+                // after the last `-i` it is the output format.
+                if matches!(scope, OptionScope::Input(_)) {
+                    opts.input_format = Some(value);
+                } else {
+                    opts.format = Some(value);
+                }
             }
 
             "-b:v" | "-vb" | "-b" => {
@@ -458,14 +478,30 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                 }
             }
 
-            "-r" => {
+            "-r" | "-framerate" => {
                 let value = take_value!(arg);
                 opts.record(scope_at(args, i, input_index), arg, &value);
                 if let Err(e) = parse_frame_rate(&value) {
-                    opts.fail(format!("Invalid frame rate for option -r: {e}"));
+                    opts.fail(format!("Invalid frame rate for option {arg}: {e}"));
                     return opts;
                 }
                 opts.frame_rate = Some(value);
+            }
+            "-s" | "-video_size" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match parse_video_size(&value) {
+                    Ok(size) => opts.input_video_size = Some(size),
+                    Err(e) => {
+                        opts.fail(format!("Invalid video size for option {arg}: {e}"));
+                        return opts;
+                    }
+                }
+            }
+            "-pix_fmt" | "-pixel_format" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                opts.input_pixel_format = Some(value);
             }
             "-ss" => {
                 let value = take_value!(arg);
@@ -791,6 +827,18 @@ pub fn parse_time(s: &str) -> Result<i64, String> {
     }
     let us = us.round() as i64;
     Ok(if negative { -us } else { us })
+}
+
+/// Parse `-video_size` values such as `64x48` (rawvideo input option).
+pub fn parse_video_size(s: &str) -> Result<(u32, u32), String> {
+    let s = s.trim();
+    let (w, h) = s.split_once('x').ok_or_else(|| format!("'{s}'"))?;
+    let w: u32 = w.trim().parse().map_err(|_| format!("'{s}'"))?;
+    let h: u32 = h.trim().parse().map_err(|_| format!("'{s}'"))?;
+    if w == 0 || h == 0 {
+        return Err(format!("'{s}'"));
+    }
+    Ok((w, h))
 }
 
 /// Parse `-r` values such as `30`, `30000/1001` or `29.97`.
@@ -1202,13 +1250,21 @@ fn print_usage() {
     println!("  -c:v, -vcodec <codec>  select video encoder ('copy' to remux video)");
     println!("  -c:a, -acodec <codec>  select audio encoder ('copy' to remux audio)");
     println!("  -c:s, -scodec <codec>  select subtitle codec (subtitles not supported yet)");
-    println!("  -f <format>            force output container format");
+    println!(
+        "  -f <format>            force format: before -i the input demuxer (rawvideo), after it the output container"
+    );
     println!("  -b:v, -vb <bitrate>    video bitrate (e.g. 2M, 500k)");
     println!("  -b:a, -ab <bitrate>    audio bitrate");
     println!("  -q:v, -crf <value>     video quality (passed to the encoder)");
     println!("  -preset <name>         encoder preset");
     println!("  -threads <n|auto>      encoder thread count");
-    println!("  -r <rate>              output frame rate (N, N/D or N.N)");
+    println!("Raw input options (before -i):");
+    println!("  -f rawvideo            input is raw video frames (needs -video_size)");
+    println!("  -s, -video_size <W>x<H> raw frame dimensions");
+    println!("  -pix_fmt <fmt>         raw pixel format (yuv420p only)");
+    println!(
+        "  -r, -framerate <rate>  output frame rate (N, N/D or N.N); before -i, the raw input rate"
+    );
     println!("  -frames:v, -vframes <n> stop after n video frames");
     println!(
         "  -vf <chain>            video filter chain (hflip,vflip,crop,transpose,pad,fps,format)"
@@ -1225,6 +1281,9 @@ fn print_usage() {
     println!("  oxmpeg-cli -i input.mp4 -c copy -y output.mkv");
     println!("  oxmpeg-cli -ss 1 -t 2 -vf hflip -i input.mp4 out.mp4");
     println!("  oxmpeg-cli -i input.mp4 -map 0:a:0 -c:a pcm_s16le out.wav");
+    println!(
+        "  oxmpeg-cli -f rawvideo -pix_fmt yuv420p -s 64x48 -framerate 30 -i in.yuv -c:v h264 -b:v 100k -y out.h264"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1562,6 +1621,164 @@ fn print_stats(enabled: bool, frames: u64, packets: u64, started: Instant, time_
     );
 }
 
+/// Encode a raw YUV 4:2:0 file (-f rawvideo, see the usage text) to an
+/// Annex B H.264 stream.
+///
+/// There is no rawvideo demuxer in the format registry, so frames are read
+/// straight from the input file and packets written straight to the output;
+/// the encoder itself comes from the registry, so -c:v / -b:v / -q:v / codec
+/// options behave as on the transcode path. Only yuv420p input is supported
+/// (the H.264 encoder's pixel format), and the output is always Annex B.
+fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
+    use std::io::{Read as _, Write as _};
+
+    if opts.inputs.len() != 1 {
+        return Err(Error::Other(
+            "rawvideo input needs exactly one -i file".into(),
+        ));
+    }
+    if opts.copy_video {
+        return Err(Error::Other(
+            "stream copy (-c:v copy) is meaningless for rawvideo input".into(),
+        ));
+    }
+    let (width, height) = opts.input_video_size.ok_or_else(|| {
+        Error::Other("rawvideo input requires -video_size WxH (and -pix_fmt yuv420p)".into())
+    })?;
+    let pixel_format = match opts.input_pixel_format.as_deref() {
+        None | Some("yuv420p") => PixelFormat::Yuv420p,
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "rawvideo pixel format '{other}' is not supported (only yuv420p)"
+            )));
+        }
+    };
+    let fps = match &opts.frame_rate {
+        Some(rate) => {
+            parse_frame_rate(rate).map_err(|e| Error::Other(format!("Invalid frame rate: {e}")))?
+        }
+        None => Rational::new(25, 1),
+    };
+    if !opts.video_filters.is_empty() {
+        eprintln!("Warning: -vf is ignored for rawvideo input");
+    }
+
+    let codec_id = match &opts.video_codec {
+        Some(name) => CodecId::from_name(name)
+            .ok_or_else(|| Error::Other(format!("Unknown video codec: '{name}'")))?,
+        None => CodecId::H264,
+    };
+    if codec_id != CodecId::H264 {
+        return Err(Error::Other(format!(
+            "rawvideo input can only be encoded to H.264, not '{}'",
+            codec_id.name()
+        )));
+    }
+
+    let output_path = opts.output.as_deref().unwrap();
+    // The H.264 muxer is Annex B only (no container): refuse a container
+    // format instead of silently writing an elementary stream into it.
+    if let Some(ref f) = opts.format
+        && f != "h264"
+    {
+        return Err(Error::Other(format!(
+            "rawvideo input currently produces Annex B H.264 only, not '{f}'"
+        )));
+    }
+
+    let mut enc_builder = EncoderBuilder::new(codec_id, MediaType::Video);
+    enc_builder.width = width;
+    enc_builder.height = height;
+    enc_builder.pixel_format = pixel_format;
+    enc_builder.time_base = fps.invert();
+    if let Some(br) = opts.bitrate_video {
+        enc_builder.bit_rate = br;
+    }
+    for (key, value) in &opts.codec_options {
+        enc_builder.options.set(key, value);
+    }
+    // The rate controller works in bits per frame, so hand it the exact
+    // input frame rate rather than a derived time base.
+    enc_builder
+        .options
+        .set("framerate", format!("{}/{}", fps.num, fps.den));
+    let mut encoder = enc_builder.open()?;
+
+    let input_path = &opts.inputs[0];
+    let chroma_w = width.div_ceil(2) as usize;
+    let chroma_h = height.div_ceil(2) as usize;
+    let frame_size = width as usize * height as usize + 2 * chroma_w * chroma_h;
+    let file_len = std::fs::metadata(input_path)
+        .map_err(|e| Error::Other(format!("Cannot stat '{input_path}': {e}")))?
+        .len();
+    if file_len == 0 || !file_len.is_multiple_of(frame_size as u64) {
+        return Err(Error::Other(format!(
+            "input '{input_path}' size {file_len} is not a multiple of the {frame_size}-byte yuv420p frame"
+        )));
+    }
+    // Stream frame by frame: raw inputs can be much larger than memory.
+    let mut input = std::io::BufReader::new(
+        std::fs::File::open(input_path)
+            .map_err(|e| Error::Other(format!("Cannot open '{input_path}': {e}")))?,
+    );
+
+    let mut output = std::fs::File::create(output_path)
+        .map_err(|e| Error::Other(format!("Cannot create '{output_path}': {e}")))?;
+    let frame_limit = opts.frames_video.unwrap_or(u64::MAX);
+    let mut frames_out = 0u64;
+    let mut bytes_out = 0u64;
+    let write_packet = |packet: &Packet, output: &mut std::fs::File| -> oxmpeg_core::Result<()> {
+        output
+            .write_all(packet.data.data())
+            .map_err(|e| Error::Other(format!("Cannot write '{output_path}': {e}")))
+    };
+    let mut raw = vec![0u8; frame_size];
+    while frames_out < frame_limit {
+        match input.read_exact(&mut raw) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(Error::Other(format!("Cannot read '{input_path}': {e}"))),
+        }
+        let mut frame = Frame::new_video(width, height, pixel_format);
+        frame.pts = frames_out as i64;
+        frame.duration = 1;
+        frame.time_base = fps.invert();
+        let video = frame.video_mut().unwrap();
+        let y_size = width as usize * height as usize;
+        let c_size = chroma_w * chroma_h;
+        for (data, linesize) in [
+            (&raw[..y_size], width as usize),
+            (&raw[y_size..y_size + c_size], chroma_w),
+            (&raw[y_size + c_size..], chroma_w),
+        ] {
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(data),
+                offset: 0,
+                linesize,
+            });
+        }
+        encoder.send_frame(Some(&frame))?;
+        while let Ok(packet) = encoder.receive_packet() {
+            write_packet(&packet, &mut output)?;
+            bytes_out += packet.data.data().len() as u64;
+        }
+        frames_out += 1;
+    }
+    encoder.send_frame(None)?;
+    while let Ok(packet) = encoder.receive_packet() {
+        write_packet(&packet, &mut output)?;
+        bytes_out += packet.data.data().len() as u64;
+    }
+
+    eprintln!("Output: {output_path}");
+    eprintln!("  Video: {frames_out} frames");
+    if frames_out > 0 {
+        let achieved = bytes_out as f64 * 8.0 * fps.to_f64() / frames_out as f64;
+        eprintln!("  Achieved video bitrate: {achieved:.0} bit/s");
+    }
+    Ok(())
+}
+
 fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
     let output_path = opts.output.as_deref().unwrap();
 
@@ -1575,6 +1792,18 @@ fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
                 " Use -y to overwrite."
             }
         )));
+    }
+
+    // Raw YUV input has no demuxer in the format registry; encode it
+    // directly (see cmd_encode_rawvideo).
+    if opts.input_format.as_deref() == Some("rawvideo") {
+        return cmd_encode_rawvideo(opts);
+    }
+    if opts.input_video_size.is_some() || opts.input_pixel_format.is_some() {
+        return Err(Error::Other(
+            "-s / -video_size and -pix_fmt are only supported for rawvideo input (-f rawvideo)"
+                .into(),
+        ));
     }
 
     // Open all inputs.
