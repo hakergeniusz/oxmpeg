@@ -1175,12 +1175,51 @@ fn framecrc_hash(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
+/// (frame size, framecrc Adler-32 hash) of every frame FFmpeg decodes
+/// from an Annex B H.264 `stream`, via `ffmpeg -f framecrc -`.
+fn ffmpeg_framecrc(bin: &str, stream: &[u8], tag: &str) -> Vec<(usize, u32)> {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-fcrc-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.h264");
+    std::fs::write(&input, stream).unwrap();
+    let ff_out = Command::new(bin)
+        .args(["-v", "error", "-f", "h264", "-i"])
+        .arg(&input)
+        .args(["-f", "framecrc", "-"])
+        .output()
+        .unwrap();
+    assert!(ff_out.status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+    String::from_utf8_lossy(&ff_out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("stream") && !l.trim().is_empty())
+        .map(|l| {
+            let fields: Vec<&str> = l.split(',').map(str::trim).collect();
+            let size = fields[fields.len() - 2].parse().unwrap();
+            let hash =
+                u32::from_str_radix(fields[fields.len() - 1].trim_start_matches("0x"), 16).unwrap();
+            (size, hash)
+        })
+        .collect()
+}
+
+/// The same framecrc lines from the Oxmpeg H.264 decoder.
+fn oxmpeg_framecrc(stream: &[u8]) -> Vec<(usize, u32)> {
+    decode(stream)
+        .iter()
+        .map(|frame| {
+            let yuv = frame_to_yuv(frame);
+            (yuv.len(), framecrc_hash(&yuv))
+        })
+        .collect()
+}
+
 /// The task's acceptance check: the framecrc of the Oxmpeg decode (frame
 /// size and Adler-32 hash, as FFmpeg's framecrc muxer prints it) must equal
 /// FFmpeg's own framecrc for the I_4x4, I_8x8 and High-profile P streams.
 #[test]
 fn i_nxn_framecrc_matches_ffmpeg() {
-    use std::process::Command;
     let Some(bin) = ffmpeg_bin() else { return };
     for (label, options) in [
         ("i4x4", vec![("qp", "26"), ("i4x4", "1"), ("i8x8", "0")]),
@@ -1195,40 +1234,71 @@ fn i_nxn_framecrc_matches_ffmpeg() {
             let frame = smooth_frame(64, 48);
             (encode_intra(&frame, &options), 1)
         };
-        let dir = std::env::temp_dir().join(format!("oxmpeg-fcrc-{label}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("in.h264");
-        std::fs::write(&input, &stream).unwrap();
-        let ff_out = Command::new(&bin)
-            .args(["-v", "error", "-f", "h264", "-i"])
-            .arg(&input)
-            .args(["-f", "framecrc", "-"])
-            .output()
-            .unwrap();
-        assert!(ff_out.status.success());
-        // (size, hash) of every frame FFmpeg decoded.
-        let ff_frames: Vec<(usize, u32)> = String::from_utf8_lossy(&ff_out.stdout)
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("stream") && !l.trim().is_empty())
-            .map(|l| {
-                let fields: Vec<&str> = l.split(',').map(str::trim).collect();
-                let size = fields[fields.len() - 2].parse().unwrap();
-                let hash =
-                    u32::from_str_radix(fields[fields.len() - 1].trim_start_matches("0x"), 16)
-                        .unwrap();
-                (size, hash)
-            })
-            .collect();
-        // The same for the Oxmpeg decode.
-        let mut ox_frames = Vec::new();
-        for frame in &decode(&stream) {
-            let yuv = frame_to_yuv(frame);
-            ox_frames.push((yuv.len(), framecrc_hash(&yuv)));
-        }
+        let ff_frames = ffmpeg_framecrc(&bin, &stream, label);
+        let ox_frames = oxmpeg_framecrc(&stream);
         assert_eq!(ff_frames.len(), nframes);
         println!("{label}: ffmpeg framecrc {ff_frames:08x?}");
         println!("{label}: oxmpeg framecrc {ox_frames:08x?}");
         assert_eq!(ff_frames, ox_frames, "{label}: framecrc differs");
-        let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Rate control
+// ---------------------------------------------------------------------------
+
+/// Target bitrate in bits/s for the rate-control test, and the frame rate the
+/// controller splits it into bits per frame.
+const RC_TARGET_BPS: u64 = 600_000;
+const RC_FPS: f64 = 30.0;
+
+/// Bitrate-based rate control must land near the requested average bitrate
+/// on a real moving clip, keep quality reasonable, and produce a stream that
+/// both decoders decode identically (framecrc).
+#[test]
+fn rate_control_hits_target_bitrate_and_matches_ffmpeg_framecrc() {
+    let frames = moving_clip(96, 64, 60);
+    let mut enc = H264Encoder::new(&builder_with(
+        96,
+        64,
+        &[
+            ("qp", "26"),
+            ("bitrate", &RC_TARGET_BPS.to_string()),
+            ("framerate", "30"),
+        ],
+    ))
+    .unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    let total: usize = packets.iter().map(Vec::len).sum();
+    let achieved = total as f64 * 8.0 * RC_FPS / frames.len() as f64;
+    let ratio = achieved / RC_TARGET_BPS as f64;
+
+    let stream: Vec<u8> = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let psnr_db = mean_psnr(&frames, &decoded);
+    println!(
+        "rate control: target {RC_TARGET_BPS} bit/s, achieved {achieved:.0} bit/s (ratio {ratio:.3}), mean PSNR {psnr_db:.2} dB, final QP {}",
+        enc.current_qp()
+    );
+    // Stated tolerance: within 15% of the target over the clip.
+    assert!(
+        (0.85..=1.15).contains(&ratio),
+        "achieved {achieved:.0} bit/s vs target {RC_TARGET_BPS} bit/s: ratio {ratio:.3}"
+    );
+    // Rate control must not destroy the picture: the synthetic clip at
+    // 96x64 and 600 kbit/s stays well above 25 dB.
+    assert!(psnr_db > 25.0, "mean PSNR {psnr_db:.2} dB is too low");
+    // Fixed-QP sessions report no rate-control state.
+    let mut fixed = H264Encoder::new(&builder_with(96, 64, &[("qp", "26")])).unwrap();
+    let _ = encode_frames(&mut fixed, &frames[..3]);
+    assert_eq!(fixed.target_bitrate(), None);
+    assert_eq!(fixed.achieved_bitrate(), None);
+
+    let Some(bin) = ffmpeg_bin() else { return };
+    let ff_frames = ffmpeg_framecrc(&bin, &stream, "rc");
+    let ox_frames = oxmpeg_framecrc(&stream);
+    println!("rc: ffmpeg framecrc {ff_frames:08x?}");
+    println!("rc: oxmpeg framecrc {ox_frames:08x?}");
+    assert_eq!(ff_frames, ox_frames, "rate-control framecrc differs");
 }

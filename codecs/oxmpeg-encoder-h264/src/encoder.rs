@@ -30,6 +30,7 @@ use crate::nal::{
 };
 use crate::params::EncoderParams;
 use crate::picture::PaddedPlanes;
+use crate::rate_control::{RateControl, resolve_bitrate, resolve_fps};
 
 /// Default quantization parameter.
 const DEFAULT_QP: u8 = 26;
@@ -63,8 +64,15 @@ impl Picture {
 /// H.264 Baseline encoder producing Annex B IDR and P pictures.
 pub struct H264Encoder {
     params: EncoderParams,
-    /// Picture quantization parameter.
+    /// Picture quantization parameter for the next picture. With rate
+    /// control this is recomputed from the base QP before every picture.
     qp: u8,
+    /// Requested target bitrate in bits/s; `None` keeps the QP fixed.
+    target_bitrate: Option<u64>,
+    /// Frame rate the bitrate target is split into bits per frame.
+    frame_rate: f64,
+    /// Bitrate rate controller, when a target bitrate was requested.
+    rate_control: Option<RateControl>,
     /// Code every macroblock as I_PCM (lossless, all pictures IDR).
     force_pcm: bool,
     /// Allow the rate-distortion I_PCM fallback for I_16x16 macroblocks.
@@ -152,6 +160,12 @@ impl H264Encoder {
         // I_8x8 transform and with it the High profile stay CAVLC-only.
         let i8x8 = i8x8 && !cabac;
 
+        // Rate control (see rate_control.rs): a target bitrate turns the
+        // fixed `qp` into the base QP the controller adjusts around.
+        let target_bitrate = resolve_bitrate(builder)?;
+        let frame_rate = resolve_fps(builder)?;
+        let rate_control = target_bitrate.map(|br| RateControl::new(br, frame_rate, qp));
+
         let mut params = params;
         params.high_profile = i8x8;
         params.cabac = cabac;
@@ -160,6 +174,9 @@ impl H264Encoder {
         Ok(Self {
             params,
             qp,
+            target_bitrate,
+            frame_rate,
+            rate_control,
             force_pcm,
             pcm_fallback,
             cabac,
@@ -512,7 +529,29 @@ impl H264Encoder {
         ssd
     }
 
+    /// QP currently in effect for the next picture.
+    pub fn current_qp(&self) -> u8 {
+        self.qp
+    }
+
+    /// Requested target bitrate in bits/s, if rate control is enabled.
+    pub fn target_bitrate(&self) -> Option<u64> {
+        self.target_bitrate
+    }
+
+    /// Mean bitrate actually produced so far, in bits/s, if rate control is
+    /// enabled and at least one picture has been coded.
+    pub fn achieved_bitrate(&self) -> Option<f64> {
+        let rc = self.rate_control.as_ref()?;
+        rc.achieved_bitrate(self.frame_rate)
+    }
+
     fn encode_frame(&mut self, frame: &Frame) -> Result<Packet> {
+        // Rate control sets this picture's QP from the sizes of the pictures
+        // coded so far; the first picture keeps the base QP.
+        if let Some(rc) = &self.rate_control {
+            self.qp = rc.qp_for_next();
+        }
         let video = frame.video().ok_or(Error::InvalidData)?;
         if video.width != self.params.width || video.height != self.params.height {
             return Err(Error::InvalidArgument);
@@ -561,6 +600,12 @@ impl H264Encoder {
 
         self.frame_index += 1;
         self.reference = Some(picture.recon);
+
+        // The coded size includes parameter sets on IDR pictures, as it
+        // would in the stream a muxer writes.
+        if let Some(rc) = &mut self.rate_control {
+            rc.record((data.len() * 8) as u64);
+        }
 
         let mut packet = Packet::from_slice(&data);
         packet.pts = frame.pts;
