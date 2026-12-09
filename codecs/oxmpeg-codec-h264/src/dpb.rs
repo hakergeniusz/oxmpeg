@@ -69,6 +69,10 @@ pub struct DpbEntry {
     /// POCs of L1 references used during this frame's decode.
     /// Used for temporal direct mode L1 fallback when colocated L0 ref < 0.
     pub ref_poc_l1: Vec<i32>,
+    /// Per-field reference POCs (FFmpeg H264Picture.ref_poc[field][list]),
+    /// indexed [field parity 0=top, 1=bottom]. Values are field POCs.
+    pub ref_poc_field_l0: [Vec<i32>; 2],
+    pub ref_poc_field_l1: [Vec<i32>; 2],
 }
 
 // ---------------------------------------------------------------------------
@@ -167,6 +171,8 @@ impl Dpb {
             needs_output: false,
             ref_poc_l0: Vec::new(),
             ref_poc_l1: Vec::new(),
+            ref_poc_field_l0: [Vec::new(), Vec::new()],
+            ref_poc_field_l1: [Vec::new(), Vec::new()],
         };
         self.store(entry)
     }
@@ -415,6 +421,8 @@ mod tests {
             needs_output: true,
             ref_poc_l0: Vec::new(),
             ref_poc_l1: Vec::new(),
+            ref_poc_field_l0: [Vec::new(), Vec::new()],
+            ref_poc_field_l1: [Vec::new(), Vec::new()],
         }
     }
 

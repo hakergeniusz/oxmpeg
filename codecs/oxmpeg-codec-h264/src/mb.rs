@@ -445,6 +445,29 @@ pub struct FrameDecodeContext {
     pub cur_l1_ref_dpb: Vec<usize>,
     /// Current picture POC (for temporal direct dist_scale_factor).
     pub cur_poc: i32,
+    /// Current slice parity: 0 = top field, 1 = bottom field, 2 = frame.
+    pub field_parity: u8,
+    /// Field POC of the colocated L1[0] field (FFmpeg ref_list[1][0].poc).
+    pub col_field_poc: i32,
+    /// Colocated picture reference POCs per field parity and list.
+    pub col_ref_field_poc_l0: [Vec<i32>; 2],
+    pub col_ref_field_poc_l1: [Vec<i32>; 2],
+    /// Row offset to the colocated MB for the current field parity
+    /// (FFmpeg H264SliceContext.col_fieldoff).
+    pub col_fieldoff: i32,
+    /// Field POCs of the L0 reference entries (FFmpeg ref_list[0][i].poc).
+    pub cur_l0_ref_field_poc: Vec<i32>,
+    /// FFmpeg dist_scale_factor per L0 reference.
+    pub dist_scale_factor: Vec<i32>,
+    /// FFmpeg map_col_to_list0[list][ref] mapping col ref_idx to current L0.
+    pub map_col_to_list0: [Vec<i32>; 2],
+    /// Field POCs of the current picture (FFmpeg H264Picture.field_poc;
+    /// i32::MAX = field not decoded yet).
+    pub cur_field_poc: [i32; 2],
+    /// Per-field reference POCs of the current picture's slices, accumulated
+    /// across the field pair (FFmpeg H264Picture.ref_poc[field][list]).
+    pub cur_ref_poc_field_l0: [Vec<i32>; 2],
+    pub cur_ref_poc_field_l1: [Vec<i32>; 2],
     /// Pre-computed implicit weights for weighted_bipred_idc=2.
     /// `implicit_weight[ref0][ref1]` = w0 weight for biweight formula.
     /// w1 = 64 - w0, log2_denom = 5, offset = 0.
@@ -616,6 +639,17 @@ impl FrameDecodeContext {
             cur_l1_ref_poc: Vec::new(),
             cur_l1_ref_dpb: Vec::new(),
             cur_poc: 0,
+            field_parity: 2,
+            col_field_poc: 0,
+            col_ref_field_poc_l0: [Vec::new(), Vec::new()],
+            col_ref_field_poc_l1: [Vec::new(), Vec::new()],
+            col_fieldoff: 0,
+            cur_l0_ref_field_poc: Vec::new(),
+            dist_scale_factor: Vec::new(),
+            map_col_to_list0: [Vec::new(), Vec::new()],
+            cur_field_poc: [i32::MAX, i32::MAX],
+            cur_ref_poc_field_l0: [Vec::new(), Vec::new()],
+            cur_ref_poc_field_l1: [Vec::new(), Vec::new()],
             implicit_weight: Vec::new(),
             last_qscale_diff: 0,
             slice_deblock_params: Vec::new(),
@@ -1514,6 +1548,15 @@ fn decode_inter_mb(
             trace!(mb_x, mb_y, mvp = ?mvp, mvd = ?mb.mvd_l0[0], mv = ?mv, "16x16 MV");
 
             let ref_pic = &ref_pics[ref_idx.min(ref_pics.len() - 1)];
+            trace!(
+                mb_x,
+                mb_y,
+                ref_idx,
+                ref_pics_len = ref_pics.len(),
+                ref_parity = ref_pic.parity,
+                ref_poc = ref_pic.poc,
+                "16x16 ref"
+            );
             apply_mc_partition(ctx, ref_pic, mb_x, mb_y, 0, 0, 16, 16, mv);
             if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                 apply_weight_p(ctx, slice_hdr, mb_x, mb_y, 0, 0, 16, 16, ref_idx);
@@ -2450,6 +2493,7 @@ pub fn decode_b_skip_mb(
             pred_temporal_direct(ctx, mb_x, mb_y)
         };
 
+        trace!(mb_x, mb_y, direct_spatial = slice_hdr.direct_spatial_mv_pred_flag, direct = ?direct, "B skip direct");
         for (i4, &(mv_l0, ref_l0, mv_l1, ref_l1)) in direct.iter().enumerate() {
             let bx = (i4 % 4) as u32;
             let by = (i4 / 4) as u32;
@@ -2696,6 +2740,7 @@ fn decode_b_inter_mb(
                         n.b_avail, n.c_avail,
                     ),
                 };
+                trace!(mb_x, mb_y, part, list = 0, ref_idx = ref_l0, mvp = ?mvp, mvd = ?mb.mvd_l0[part], mv_a = ?n.mv_a, ref_a = n.ref_a, a_avail = n.a_avail, mv_b = ?n.mv_b, ref_b = n.ref_b, b_avail = n.b_avail, mv_c = ?n.mv_c, ref_c = n.ref_c, c_avail = n.c_avail, "B part MV");
                 [
                     mvp[0].wrapping_add(mb.mvd_l0[part][0]),
                     mvp[1].wrapping_add(mb.mvd_l0[part][1]),
@@ -2757,6 +2802,7 @@ fn decode_b_inter_mb(
                         n.b_avail, n.c_avail,
                     ),
                 };
+                trace!(mb_x, mb_y, part, list = 1, ref_idx = ref_l1, mvp = ?mvp, mvd = ?mb.mvd_l1[part], mv_a = ?n.mv_a, ref_a = n.ref_a, a_avail = n.a_avail, mv_b = ?n.mv_b, ref_b = n.ref_b, b_avail = n.b_avail, mv_c = ?n.mv_c, ref_c = n.ref_c, c_avail = n.c_avail, "B part MV");
                 [
                     mvp[0].wrapping_add(mb.mvd_l1[part][0]),
                     mvp[1].wrapping_add(mb.mvd_l1[part][1]),
@@ -3479,9 +3525,22 @@ fn pred_temporal_direct(
     mb_x: u32,
     mb_y: u32,
 ) -> [([i16; 2], i8, [i16; 2], i8); 16] {
-    let mb_idx = (mb_y * ctx.mb_width + mb_x) as usize;
+    let is_field = ctx.field_parity < 2;
+    // FFmpeg h264_direct.c: mb_y += col_fieldoff for field pictures.
+    let col_mb_y = if is_field {
+        (mb_y as i32 + ctx.col_fieldoff).max(0) as u32
+    } else {
+        mb_y
+    };
+    let mb_idx = (col_mb_y * ctx.mb_width + mb_x) as usize;
     let col_is_intra = ctx.col_mb_intra.get(mb_idx).copied().unwrap_or(true);
     let blk_base = mb_idx * 16;
+    trace!(mb_x, mb_y, field_parity = ctx.field_parity, col_fieldoff = ctx.col_fieldoff,
+        col_field_poc = ctx.col_field_poc, cur_field_poc = ?ctx.cur_field_poc,
+        cur_l0_ref_field_poc = ?ctx.cur_l0_ref_field_poc, col_ref_field_poc_l0 = ?ctx.col_ref_field_poc_l0,
+        dist_scale_factor = ?ctx.dist_scale_factor, map_col_to_list0 = ?ctx.map_col_to_list0,
+        col_is_intra, col_ref = ?&ctx.col_ref[blk_base..(blk_base+16).min(ctx.col_ref.len())],
+        col_mv = ?&ctx.col_mv[blk_base..(blk_base+16).min(ctx.col_mv.len())], "TMPDIRECT");
 
     let mut results = [([0i16; 2], 0i8, [0i16; 2], 0i8); 16];
 
@@ -3504,6 +3563,21 @@ fn pred_temporal_direct(
         ((tb * tx + 32) >> 6).clamp(-1024, 1023)
     };
 
+    // Field pictures use FFmpeg's precomputed dist_scale_factor /
+    // map_col_to_list0 instead of the frame-domain POC search.
+    let field_direct = |list: usize, idx: i32| -> (usize, i32) {
+        let l0_ref = ctx.map_col_to_list0[list]
+            .get(idx.max(0) as usize)
+            .copied()
+            .unwrap_or(0);
+        let scale = ctx
+            .dist_scale_factor
+            .get(l0_ref as usize)
+            .copied()
+            .unwrap_or(256);
+        (l0_ref as usize, scale)
+    };
+
     if ctx.direct_8x8_inference_flag {
         // Per-8x8 block: ref uses 8x8 grid positions (top-left of each 8x8),
         // MV uses FFmpeg's x8*3 + y8*3*4 positions matching h264_direct.c
@@ -3520,8 +3594,8 @@ fn pred_temporal_direct(
                 .unwrap_or(-1);
 
             // FFmpeg h264_direct.c: if L0 ref >= 0, use it; else fall back to L1.
-            // If both are < 0, the block is intra → zero MV, ref 0.
-            let (col_ref_poc_val, col_mv) = if col_ref_idx_l0 >= 0 {
+            // If both are < 0, the block is intra -> zero MV, ref 0.
+            let (col_ref_poc_val, col_mv, used_list, used_idx) = if col_ref_idx_l0 >= 0 {
                 let poc = ctx
                     .col_ref_poc_l0
                     .get(col_ref_idx_l0 as usize)
@@ -3532,7 +3606,7 @@ fn pred_temporal_direct(
                     .get(blk_base + MV_POS[i8x8])
                     .copied()
                     .unwrap_or([0, 0]);
-                (poc, mv)
+                (poc, mv, 0usize, col_ref_idx_l0 as i32)
             } else {
                 let col_ref_idx_l1 = ctx
                     .col_ref_l1
@@ -3556,18 +3630,21 @@ fn pred_temporal_direct(
                     .get(blk_base + MV_POS[i8x8])
                     .copied()
                     .unwrap_or([0, 0]);
-                (poc, mv)
+                (poc, mv, 1usize, col_ref_idx_l1 as i32)
             };
 
-            // Map colocated ref POC to current L0 index
-            let l0_ref = ctx
-                .cur_l0_ref_poc
-                .iter()
-                .position(|&poc| poc == col_ref_poc_val)
-                .unwrap_or(0);
-
-            let l0_ref_poc = ctx.cur_l0_ref_poc.get(l0_ref).copied().unwrap_or(0);
-            let scale = compute_scale(l0_ref_poc, col_ref_poc_val);
+            let (l0_ref, scale) = if is_field {
+                field_direct(used_list, used_idx)
+            } else {
+                // Map colocated ref POC to current L0 index
+                let l0_ref = ctx
+                    .cur_l0_ref_poc
+                    .iter()
+                    .position(|&poc| poc == col_ref_poc_val)
+                    .unwrap_or(0);
+                let l0_ref_poc = ctx.cur_l0_ref_poc.get(l0_ref).copied().unwrap_or(0);
+                (l0_ref, compute_scale(l0_ref_poc, col_ref_poc_val))
+            };
 
             let mv_l0 = [
                 ((scale * col_mv[0] as i32 + 128) >> 8) as i16,
@@ -3586,14 +3663,14 @@ fn pred_temporal_direct(
             let col_ref_idx_l0 = ctx.col_ref.get(col_blk).copied().unwrap_or(-1);
 
             // L1 fallback: if colocated L0 ref < 0, use L1 ref and MV
-            let (col_ref_poc_val, col_mv) = if col_ref_idx_l0 >= 0 {
+            let (col_ref_poc_val, col_mv, used_list, used_idx) = if col_ref_idx_l0 >= 0 {
                 let poc = ctx
                     .col_ref_poc_l0
                     .get(col_ref_idx_l0 as usize)
                     .copied()
                     .unwrap_or(ctx.col_poc);
                 let mv = ctx.col_mv.get(col_blk).copied().unwrap_or([0, 0]);
-                (poc, mv)
+                (poc, mv, 0usize, col_ref_idx_l0 as i32)
             } else {
                 let col_ref_idx_l1 = ctx.col_ref_l1.get(col_blk).copied().unwrap_or(-1);
                 if col_ref_idx_l1 < 0 {
@@ -3606,17 +3683,20 @@ fn pred_temporal_direct(
                     .copied()
                     .unwrap_or(ctx.col_poc);
                 let mv = ctx.col_mv_l1.get(col_blk).copied().unwrap_or([0, 0]);
-                (poc, mv)
+                (poc, mv, 1usize, col_ref_idx_l1 as i32)
             };
 
-            let l0_ref = ctx
-                .cur_l0_ref_poc
-                .iter()
-                .position(|&poc| poc == col_ref_poc_val)
-                .unwrap_or(0);
-
-            let l0_ref_poc = ctx.cur_l0_ref_poc.get(l0_ref).copied().unwrap_or(0);
-            let scale = compute_scale(l0_ref_poc, col_ref_poc_val);
+            let (l0_ref, scale) = if is_field {
+                field_direct(used_list, used_idx)
+            } else {
+                let l0_ref = ctx
+                    .cur_l0_ref_poc
+                    .iter()
+                    .position(|&poc| poc == col_ref_poc_val)
+                    .unwrap_or(0);
+                let l0_ref_poc = ctx.cur_l0_ref_poc.get(l0_ref).copied().unwrap_or(0);
+                (l0_ref, compute_scale(l0_ref_poc, col_ref_poc_val))
+            };
 
             let mv_l0 = [
                 ((scale * col_mv[0] as i32 + 128) >> 8) as i16,

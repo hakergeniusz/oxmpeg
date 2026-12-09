@@ -48,6 +48,23 @@ pub(crate) struct SliceWorkUnit {
     pub col_ref_poc_l1: Vec<i32>,
     pub implicit_weight: Vec<Vec<i32>>,
     pub cur_poc: i32,
+    /// Field POCs of the current picture (FFmpeg H264Picture.field_poc).
+    pub cur_field_poc: [i32; 2],
+    /// Current slice parity: 0 = top field, 1 = bottom field, 2 = frame.
+    pub field_parity: u8,
+    /// Field POC of the colocated L1[0] field (FFmpeg ref_list[1][0].poc).
+    pub col_field_poc: i32,
+    /// Colocated picture reference POCs per field parity and list.
+    pub col_ref_field_poc_l0: [Vec<i32>; 2],
+    pub col_ref_field_poc_l1: [Vec<i32>; 2],
+    /// Row offset to the colocated MB (FFmpeg H264SliceContext.col_fieldoff).
+    pub col_fieldoff: i32,
+    /// Field POCs of the L0 reference entries (FFmpeg ref_list[0][i].poc).
+    pub cur_l0_ref_field_poc: Vec<i32>,
+    /// FFmpeg dist_scale_factor per L0 reference.
+    pub dist_scale_factor: Vec<i32>,
+    /// FFmpeg map_col_to_list0[list][ref].
+    pub map_col_to_list0: [Vec<i32>; 2],
     /// MB address where the next slice starts (or total_mbs for the last slice).
     /// Used to terminate the decode loop at slice boundaries for parallel decode.
     pub next_slice_first_mb: u32,
@@ -226,6 +243,15 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
         fdc.col_ref_poc_l1 = slice.col_ref_poc_l1;
         fdc.implicit_weight = slice.implicit_weight;
         fdc.cur_poc = slice.cur_poc;
+        fdc.cur_field_poc = slice.cur_field_poc;
+        fdc.field_parity = slice.field_parity;
+        fdc.col_field_poc = slice.col_field_poc;
+        fdc.col_ref_field_poc_l0 = slice.col_ref_field_poc_l0;
+        fdc.col_ref_field_poc_l1 = slice.col_ref_field_poc_l1;
+        fdc.col_fieldoff = slice.col_fieldoff;
+        fdc.cur_l0_ref_field_poc = slice.cur_l0_ref_field_poc;
+        fdc.dist_scale_factor = slice.dist_scale_factor;
+        fdc.map_col_to_list0 = slice.map_col_to_list0;
 
         let _ = H264Decoder::decode_slice_into(
             &slice.rbsp,
