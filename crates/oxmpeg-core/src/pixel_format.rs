@@ -87,6 +87,24 @@ pub enum PixelFormat {
     /// planar YUV 4:4:0, 24bpp, 12-bit per component, big-endian.
     /// Matches FFmpeg's `AV_PIX_FMT_YUV440P12BE`.
     Yuv440p12be = 152,
+    /// planar gray, 9-bit per component, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_GRAY9LE` (libavutil/pixfmt.h).
+    Gray9le = 173,
+    /// planar gray, 10-bit per component, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_GRAY10LE`.
+    Gray10le = 168,
+    /// planar gray, 12-bit per component, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_GRAY12LE`.
+    Gray12le = 166,
+    /// planar YUV 4:2:0, 13.5bpp, 9-bit per component, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_YUV420P9LE`.
+    Yuv420p9le = 60,
+    /// planar YUV 4:2:2, 18bpp, 9-bit per component, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_YUV422P9LE`.
+    Yuv422p9le = 70,
+    /// planar YUV 4:4:4, 27bpp, 9-bit per component, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_YUV444P9LE`.
+    Yuv444p9le = 66,
 }
 
 impl PixelFormat {
@@ -139,6 +157,12 @@ impl PixelFormat {
             PixelFormat::Yuv440p10be => "yuv440p10be",
             PixelFormat::Yuv440p12le => "yuv440p12le",
             PixelFormat::Yuv440p12be => "yuv440p12be",
+            PixelFormat::Gray9le => "gray9le",
+            PixelFormat::Gray10le => "gray10le",
+            PixelFormat::Gray12le => "gray12le",
+            PixelFormat::Yuv420p9le => "yuv420p9le",
+            PixelFormat::Yuv422p9le => "yuv422p9le",
+            PixelFormat::Yuv444p9le => "yuv444p9le",
         }
     }
 }

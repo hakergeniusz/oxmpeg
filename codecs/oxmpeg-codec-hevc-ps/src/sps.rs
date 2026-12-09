@@ -244,21 +244,28 @@ impl Sps {
     }
 }
 
-/// `map_pixel_format()` from `ps.c`, restricted to the pixel formats present
-/// in oxmpeg-core. `chroma_format_idc == 0` is monochrome.
+/// `map_pixel_format()` from `ps.c`. FFmpeg accepts bit depths 8, 9, 10 and
+/// 12 for every chroma format (`chroma_format_idc == 0` is monochrome).
 pub fn map_pixel_format(chroma_format_idc: u32, bit_depth: u32) -> Option<PixelFormat> {
     match (bit_depth, chroma_format_idc) {
         (8, 0) => Some(PixelFormat::Gray8),
         (8, 1) => Some(PixelFormat::Yuv420p),
         (8, 2) => Some(PixelFormat::Yuv422p),
         (8, 3) => Some(PixelFormat::Yuv444p),
+        (9, 0) => Some(PixelFormat::Gray9le),
+        (9, 1) => Some(PixelFormat::Yuv420p9le),
+        (9, 2) => Some(PixelFormat::Yuv422p9le),
+        (9, 3) => Some(PixelFormat::Yuv444p9le),
+        (10, 0) => Some(PixelFormat::Gray10le),
         (10, 1) => Some(PixelFormat::Yuv420p10le),
         (10, 2) => Some(PixelFormat::Yuv422p10le),
         (10, 3) => Some(PixelFormat::Yuv444p10le),
+        (12, 0) => Some(PixelFormat::Gray12le),
         (12, 1) => Some(PixelFormat::Yuv420p12le),
         (12, 2) => Some(PixelFormat::Yuv422p12le),
         (12, 3) => Some(PixelFormat::Yuv444p12le),
-        // Core does not yet expose 9-bit, 12-bit monochrome or the 16-bit variants.
+        // FFmpeg rejects every other depth (14/16 included) in
+        // map_pixel_format(); None keeps the same outcome at this layer.
         _ => None,
     }
 }

@@ -693,6 +693,10 @@ pub fn parse_slice_header(rbsp: &[u8], ctx: &SliceContext<'_>) -> Result<SliceHe
             return Err(Error::InvalidData);
         }
         sh.num_entry_point_offsets = num as usize;
+        // FFmpeg frees and reallocates entry_point_offset for every slice
+        // segment (hevcdec.c), so a dependent segment must not inherit the
+        // previous segment's offsets through the header clone above.
+        sh.entry_point_offset.clear();
         if num > 0 {
             let offset_len = br.read_ue()? + 1;
             if !(1..=32).contains(&offset_len) {

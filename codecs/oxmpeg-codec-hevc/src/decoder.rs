@@ -3078,14 +3078,9 @@ impl HevcDecoder {
         // (`cur_frame->pps->sps`), not from the latest parameter set: after a
         // new SPS arrives, pending pictures must keep their format.
         let pic = self.pictures.get(handle)?;
-        pic.pix_fmt
-            .or(match (pic.chroma_format_idc, pic.bit_depth) {
-                (0, 8) => Some(PixelFormat::Gray8),
-                (1, 8) => Some(PixelFormat::Yuv420p),
-                (1, 10) => Some(PixelFormat::Yuv420p10le),
-                (3, 12) => Some(PixelFormat::Yuv444p12le),
-                _ => None,
-            })
+        pic.pix_fmt.or_else(|| {
+            oxmpeg_codec_hevc_ps::map_pixel_format(pic.chroma_format_idc, pic.bit_depth as u32)
+        })
     }
     fn pic_crop(&self, handle: FrameRef) -> (u32, u32, u32, u32) {
         // FFmpeg crops with the window of the picture's own SPS; the most
