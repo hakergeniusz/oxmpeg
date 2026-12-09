@@ -1172,6 +1172,30 @@ impl H264Decoder {
                 }
 
                 if paff_continuation {
+                    // FFmpeg marks each field at its own field end
+                    // (ff_h264_execute_ref_pic_marking), so by the time this
+                    // second field's reference lists are built the first
+                    // field's marking has already run and may have evicted a
+                    // short-term reference. Apply that marking now with the
+                    // first field's header; the pair completion below then
+                    // behaves like FFmpeg's second-field marking, which skips
+                    // the sliding window (h264_refs.c:595).
+                    if let Some(idx) = self.current_dpb_idx
+                        && let Some(top_hdr) = self.current_last_hdr.clone()
+                        && !top_hdr.adaptive_ref_pic_marking
+                        && !self.current_is_idr
+                    {
+                        let max_frame_num = 1u32 << sps.log2_max_frame_num;
+                        refs::mark_reference(
+                            &mut self.dpb,
+                            &top_hdr,
+                            false,
+                            top_hdr.frame_num,
+                            max_frame_num,
+                            sps.max_num_ref_frames,
+                            Some(idx),
+                        );
+                    }
                     // The top field is already decoded. Make its DPB slot a
                     // short-term reference with a top-only mask: ref_mask=3
                     // would let the bottom field reference its own unwritten
