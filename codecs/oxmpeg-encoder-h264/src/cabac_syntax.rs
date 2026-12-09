@@ -62,7 +62,7 @@ pub struct SliceCheckpoint {
     mb_intra: bool,
     chroma_pred_mode: u8,
     cbp: u32,
-    abs_mvd: [u8; 2],
+    abs_mvd: [[u8; 2]; 16],
 }
 
 /// CABAC state for one slice: arithmetic writer, adaptive contexts and the
@@ -86,8 +86,9 @@ pub struct CabacSlice {
     /// Per-MB CBP, decoder layout: bits 0-3 luma 8x8, bits 4-5 chroma,
     /// bits 6-7 chroma DC coded, bit 8 luma DC coded.
     cbp: Vec<u32>,
-    /// Per-MB absolute MVD (all 4x4 blocks of one macroblock share it).
-    abs_mvd: Vec<[u8; 2]>,
+    /// Per-4x4-block absolute MVD of the current picture, in the decoder's
+    /// scan8 cache semantics: a partition fills its whole block rectangle.
+    abs_mvd: Vec<[[u8; 2]; 16]>,
 }
 
 impl CabacSlice {
@@ -111,7 +112,7 @@ impl CabacSlice {
             mb_intra: vec![false; total],
             chroma_pred_mode: vec![0; total],
             cbp: vec![0; total],
-            abs_mvd: vec![[0; 2]; total],
+            abs_mvd: vec![[[0; 2]; 16]; total],
         }
     }
 
@@ -496,11 +497,24 @@ impl CabacSlice {
         self.writer.encode_bin(&mut self.ctx[11 + c], skip);
     }
 
-    /// Code the intra/inter decision and P_L0_16x16 `mb_type` of a P slice.
-    pub fn p_inter_16x16(&mut self) {
+    /// Code the intra/inter decision and the inter `mb_type` of a P slice.
+    ///
+    /// `mb_type` is the H.264 Table 7-13 value: 0 = P_L0_16x16,
+    /// 1 = P_L0_L0_16x8, 2 = P_L0_L0_8x16, 3 = P_8x8. The binarization is the
+    /// decoder's (Table 9-34): one bin for intra/inter, one for the
+    /// 16x16/8x8 group, then one bin selecting within the group.
+    pub fn p_inter_type(&mut self, mb_type: u32) {
         self.writer.encode_bin(&mut self.ctx[14], false); // inter
-        self.writer.encode_bin(&mut self.ctx[15], false); // 16x16 or 8x8
-        self.writer.encode_bin(&mut self.ctx[16], false); // 16x16
+        match mb_type {
+            0 | 3 => {
+                self.writer.encode_bin(&mut self.ctx[15], false); // 16x16 or 8x8
+                self.writer.encode_bin(&mut self.ctx[16], mb_type == 3);
+            }
+            _ => {
+                self.writer.encode_bin(&mut self.ctx[15], true); // 16x8 or 8x16
+                self.writer.encode_bin(&mut self.ctx[17], mb_type == 1); // 16x8 vs 8x16
+            }
+        }
     }
 
     /// Code the intra/inter decision of a P slice and the intra `mb_type`.
@@ -632,25 +646,26 @@ impl CabacSlice {
             .encode_bin(&mut self.ctx[77 + c], cbp_chroma == 2);
     }
 
-    /// Code `mvd` of one P_L0_16x16 partition (single reference list).
-    pub fn mvd(&mut self, mb_x: usize, mb_y: usize, mvd: [i32; 2]) {
-        let left = if mb_x > 0 {
-            let i = mb_y * self.mb_width + mb_x - 1;
-            if self.mb_intra[i] {
-                [0u8; 2]
-            } else {
-                self.abs_mvd[i]
-            }
+    /// Code one MVD of a P partition whose top-left 4x4 block is
+    /// `(blk_x, blk_y)` within the macroblock (single reference list).
+    ///
+    /// The context is derived from the left and top neighbours exactly like
+    /// the decoder's scan8 cache: within the macroblock the previously coded
+    /// partitions are already stored, across the boundary the neighbouring
+    /// macroblock's blocks are read.
+    pub fn mvd(&mut self, mb_x: usize, mb_y: usize, blk_x: usize, blk_y: usize, mvd: [i32; 2]) {
+        let mb = mb_y * self.mb_width + mb_x;
+        let left = if blk_x > 0 {
+            self.abs_mvd[mb][blk_x - 1 + blk_y * 4]
+        } else if mb_x > 0 {
+            self.abs_mvd[mb - 1][3 + blk_y * 4]
         } else {
             [0u8; 2]
         };
-        let top = if mb_y > 0 {
-            let i = (mb_y - 1) * self.mb_width + mb_x;
-            if self.mb_intra[i] {
-                [0u8; 2]
-            } else {
-                self.abs_mvd[i]
-            }
+        let top = if blk_y > 0 {
+            self.abs_mvd[mb][blk_x + (blk_y - 1) * 4]
+        } else if mb_y > 0 {
+            self.abs_mvd[mb - self.mb_width][blk_x + 12]
         } else {
             [0u8; 2]
         };
@@ -660,6 +675,28 @@ impl CabacSlice {
         ];
         self.mvd_component(40, amvd[0], mvd[0]);
         self.mvd_component(47, amvd[1], mvd[1]);
+    }
+
+    /// Stores the absolute MVD of one coded partition over its 4x4 block
+    /// rectangle, so later partitions of the same macroblock predict their
+    /// MVD contexts from it (the decoder fills its cache the same way).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_abs_mvd(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        blk_x: usize,
+        blk_y: usize,
+        w4: usize,
+        h4: usize,
+        abs_mvd: [u8; 2],
+    ) {
+        let mb = mb_y * self.mb_width + mb_x;
+        for by in blk_y..blk_y + h4 {
+            for bx in blk_x..blk_x + w4 {
+                self.abs_mvd[mb][bx + by * 4] = abs_mvd;
+            }
+        }
     }
 
     /// Code one MVD component with its context (FFmpeg h264_cabac.c:1506).
@@ -703,6 +740,9 @@ impl CabacSlice {
     }
 
     /// Record the CABAC neighbour state of a finished macroblock.
+    ///
+    /// `abs_mvd` fills the MVD cache of every 4x4 block when given; partition
+    /// coders that already stored per-partition values pass `None`.
     #[allow(clippy::too_many_arguments)]
     pub fn update_mb(
         &mut self,
@@ -713,7 +753,7 @@ impl CabacSlice {
         intra: bool,
         chroma_pred: u8,
         cbp: u32,
-        abs_mvd: [u8; 2],
+        abs_mvd: Option<[u8; 2]>,
     ) {
         let i = mb_y * self.mb_width + mb_x;
         self.mb_skip[i] = skip;
@@ -721,7 +761,9 @@ impl CabacSlice {
         self.mb_intra[i] = intra;
         self.chroma_pred_mode[i] = chroma_pred;
         self.cbp[i] = cbp;
-        self.abs_mvd[i] = abs_mvd;
+        if let Some(abs_mvd) = abs_mvd {
+            self.abs_mvd[i] = [abs_mvd; 16];
+        }
         if skip {
             // The decoder resets last_qscale_diff on skipped macroblocks.
             self.last_delta = 0;

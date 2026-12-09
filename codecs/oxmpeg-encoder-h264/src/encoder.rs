@@ -85,6 +85,8 @@ pub struct H264Encoder {
     cabac: bool,
     /// Whether P macroblocks may use 8x8 partitions (P_8x8).
     p8x8: bool,
+    /// Whether P macroblocks may use 16x8 / 8x16 partitions.
+    p16x8: bool,
     /// Whether P_8x8 partitions may be split into 8x4, 4x8 or 4x4
     /// sub-partitions by rate-distortion comparison.
     p8x8_sub: bool,
@@ -139,6 +141,7 @@ impl H264Encoder {
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
         let p8x8 = builder.options.get_bool("p8x8").unwrap_or(true);
         let p8x8_sub = builder.options.get_bool("p8x8_sub").unwrap_or(true);
+        let p16x8 = builder.options.get_bool("p16x8").unwrap_or(true);
         let deblock = builder.options.get_bool("deblock").unwrap_or(true);
         let gop = match builder.options.get_i64("gop") {
             Some(gop) if gop >= 0 => u32::try_from(gop).map_err(|_| Error::InvalidArgument)?,
@@ -183,6 +186,7 @@ impl H264Encoder {
             idr_pic_id: 0,
             gop,
             p8x8,
+            p16x8,
             p8x8_sub,
             deblock,
             intra: IntraModes { i4x4, i8x8 },
@@ -283,6 +287,7 @@ impl H264Encoder {
             self.qp,
             self.p8x8,
             self.p8x8_sub,
+            self.p16x8,
             self.intra,
             self.transform_8x8_mode,
         );
@@ -342,12 +347,29 @@ impl H264Encoder {
     /// drift the reference without paying for itself on later pictures.
     fn p_slice_rbsp(&self, picture: &mut Picture, filter: bool) -> (Vec<u8>, Vec<MbDeblockInfo>) {
         let recon_start = picture.recon.clone();
-        let (rbsp, used_p8x8, info) = self.p_slice_pass(picture, self.p8x8, false, filter);
+        let (rbsp, used_p8x8, used_p16x8, info) =
+            self.p_slice_pass(picture, self.p8x8, false, self.p16x8, filter);
         let mut best = (rbsp, picture.recon.clone(), info);
         let mut best_ssd = self.visible_ssd(&picture.source, &best.1);
+        // At a fixed QP, a rate-distortion partition win that reconstructs
+        // worse would lower PSNR. Fall back to the coarser coding whenever it
+        // reconstructs better: first without 8x8 partitions, then without
+        // 16x8/8x16 as well (plain 16x16 inter).
+        let mut best_used_p16x8 = used_p16x8;
         if self.p8x8 && used_p8x8 {
             picture.recon = recon_start.clone();
-            let (rbsp, _, info) = self.p_slice_pass(picture, false, false, filter);
+            let (rbsp, _, used16, info) =
+                self.p_slice_pass(picture, false, false, self.p16x8, filter);
+            let ssd = self.visible_ssd(&picture.source, &picture.recon);
+            if ssd < best_ssd {
+                best_ssd = ssd;
+                best = (rbsp, picture.recon.clone(), info);
+                best_used_p16x8 = used16;
+            }
+        }
+        if self.p16x8 && best_used_p16x8 {
+            picture.recon = recon_start.clone();
+            let (rbsp, _, _, info) = self.p_slice_pass(picture, false, false, false, filter);
             let ssd = self.visible_ssd(&picture.source, &picture.recon);
             if ssd < best_ssd {
                 best_ssd = ssd;
@@ -356,7 +378,7 @@ impl H264Encoder {
         }
         if self.p8x8_sub && used_p8x8 {
             picture.recon = recon_start;
-            let (rbsp, _, info) = self.p_slice_pass(picture, true, true, filter);
+            let (rbsp, _, _, info) = self.p_slice_pass(picture, true, true, self.p16x8, filter);
             let recon = picture.recon.clone();
             let ssd = self.visible_ssd(&picture.source, &recon);
             let ssd_out = self.deblocked_ssd(&picture.source, &recon, &info, filter);
@@ -395,8 +417,9 @@ impl H264Encoder {
         picture: &mut Picture,
         allow_p8x8: bool,
         sub_p8x8: bool,
+        allow_p16x8: bool,
         filter: bool,
-    ) -> (Vec<u8>, bool, Vec<MbDeblockInfo>) {
+    ) -> (Vec<u8>, bool, bool, Vec<MbDeblockInfo>) {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
@@ -408,6 +431,7 @@ impl H264Encoder {
             self.qp,
             allow_p8x8,
             sub_p8x8,
+            allow_p16x8,
             self.intra,
             self.transform_8x8_mode,
         );
@@ -442,7 +466,7 @@ impl H264Encoder {
             }
             let mut data = bw.into_bytes();
             data.extend(cabac.finish());
-            return (data, false, coder.deblock_info());
+            return (data, false, coder.used_p16x8(), coder.deblock_info());
         }
         let mut skip_run = 0u32;
         for mb_y in 0..self.params.mb_height as usize {
@@ -463,7 +487,12 @@ impl H264Encoder {
             bw.put_ue(skip_run);
         }
         bw.rbsp_trailing_bits();
-        (bw.into_bytes(), coder.used_p8x8(), coder.deblock_info())
+        (
+            bw.into_bytes(),
+            coder.used_p8x8(),
+            coder.used_p16x8(),
+            coder.deblock_info(),
+        )
     }
 
     /// Applies the in-loop deblocking filter to a reconstructed picture.
