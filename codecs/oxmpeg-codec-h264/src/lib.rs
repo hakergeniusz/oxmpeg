@@ -14,6 +14,7 @@ pub mod cavlc_tables;
 pub mod deblock;
 pub mod decoder;
 pub mod dequant;
+pub mod direct;
 pub mod dpb;
 pub mod fmo;
 pub mod hires;

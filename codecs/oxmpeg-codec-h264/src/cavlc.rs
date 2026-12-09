@@ -629,6 +629,12 @@ pub struct Macroblock {
     pub ref_idx_l0: [i8; 4],
     /// Reference indices for list 1 (4 entries for 4 partitions).
     pub ref_idx_l1: [i8; 4],
+    /// Raw reference indices for list 0, in FFmpeg's field-domain ref_cache
+    /// convention (MBAFF field MBs store a doubled index). Stored into the
+    /// colocated picture for direct prediction.
+    pub ref_idx_raw_l0: [i8; 4],
+    /// Raw reference indices for list 1.
+    pub ref_idx_raw_l1: [i8; 4],
     /// Motion vector differences for list 0.
     /// 16 entries: 4 partitions x up to 4 sub-partitions, each [dx, dy].
     pub mvd_l0: [[i16; 2]; 16],
@@ -672,6 +678,8 @@ impl Default for Macroblock {
             sub_mb_type: [0; 4],
             ref_idx_l0: [-1; 4],
             ref_idx_l1: [-1; 4],
+            ref_idx_raw_l0: [-1; 4],
+            ref_idx_raw_l1: [-1; 4],
             mvd_l0: [[0; 2]; 16],
             mvd_l1: [[0; 2]; 16],
             partition_count: 0,
@@ -1022,14 +1030,20 @@ pub fn decode_mb_cavlc(
         match mb.mb_type {
             0 => {
                 // P_L0_16x16: one ref_idx, one mvd
-                mb.ref_idx_l0[0] = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
+                let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
+                mb.ref_idx_l0[0] = r;
+                mb.ref_idx_raw_l0[0] = r;
                 mb.mvd_l0[0][0] = get_se_golomb(br)? as i16;
                 mb.mvd_l0[0][1] = get_se_golomb(br)? as i16;
             }
             1 | 2 => {
                 // P_L0_L0_16x8 / P_L0_L0_8x16: two ref_idx, two mvd
-                mb.ref_idx_l0[0] = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
-                mb.ref_idx_l0[1] = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
+                let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
+                mb.ref_idx_l0[0] = r;
+                mb.ref_idx_raw_l0[0] = r;
+                let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
+                mb.ref_idx_l0[1] = r;
+                mb.ref_idx_raw_l0[1] = r;
                 mb.mvd_l0[0][0] = get_se_golomb(br)? as i16;
                 mb.mvd_l0[0][1] = get_se_golomb(br)? as i16;
                 mb.mvd_l0[1][0] = get_se_golomb(br)? as i16;
@@ -1059,7 +1073,9 @@ pub fn decode_mb_cavlc(
                     num_ref_idx_l0_active
                 };
                 for i in 0..4 {
-                    mb.ref_idx_l0[i] = read_ref_idx(br, ref_count)? as i8;
+                    let r = read_ref_idx(br, ref_count)? as i8;
+                    mb.ref_idx_l0[i] = r;
+                    mb.ref_idx_raw_l0[i] = r;
                 }
 
                 // mvd for each sub-partition
@@ -1110,7 +1126,9 @@ pub fn decode_mb_cavlc(
                 }
                 let info = &B_SUB_MB_TYPE_INFO[mb.sub_mb_type[i] as usize];
                 if info.2 {
-                    mb.ref_idx_l0[i] = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
+                    let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
+                    mb.ref_idx_l0[i] = r;
+                    mb.ref_idx_raw_l0[i] = r;
                 }
             }
             // Parse ref_idx L1 for each 8x8 partition that uses L1
@@ -1120,7 +1138,9 @@ pub fn decode_mb_cavlc(
                 }
                 let info = &B_SUB_MB_TYPE_INFO[mb.sub_mb_type[i] as usize];
                 if info.3 {
-                    mb.ref_idx_l1[i] = read_ref_idx(br, _num_ref_idx_l1_active)? as i8;
+                    let r = read_ref_idx(br, _num_ref_idx_l1_active)? as i8;
+                    mb.ref_idx_l1[i] = r;
+                    mb.ref_idx_raw_l1[i] = r;
                 }
             }
             // Parse mvd L0 for each sub-partition
@@ -1162,13 +1182,17 @@ pub fn decode_mb_cavlc(
             // Parse ref_idx L0 for all partitions that use L0
             for p in 0..part_count {
                 if mb.b_list_flags[p][0] {
-                    mb.ref_idx_l0[p] = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
+                    let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
+                    mb.ref_idx_l0[p] = r;
+                    mb.ref_idx_raw_l0[p] = r;
                 }
             }
             // Parse ref_idx L1 for all partitions that use L1
             for p in 0..part_count {
                 if mb.b_list_flags[p][1] {
-                    mb.ref_idx_l1[p] = read_ref_idx(br, _num_ref_idx_l1_active)? as i8;
+                    let r = read_ref_idx(br, _num_ref_idx_l1_active)? as i8;
+                    mb.ref_idx_l1[p] = r;
+                    mb.ref_idx_raw_l1[p] = r;
                 }
             }
             // Parse mvd L0 for all partitions that use L0
@@ -1257,6 +1281,17 @@ pub fn decode_mb_cavlc(
             mb_field,
             chroma_format_idc,
         )?;
+    }
+
+    // Raw reference indices default to the parsed (frame-domain for CAVLC)
+    // value when the parser did not record a separate raw index.
+    for k in 0..4 {
+        if mb.ref_idx_raw_l0[k] < 0 {
+            mb.ref_idx_raw_l0[k] = mb.ref_idx_l0[k];
+        }
+        if mb.ref_idx_raw_l1[k] < 0 {
+            mb.ref_idx_raw_l1[k] = mb.ref_idx_l1[k];
+        }
     }
 
     Ok(mb)
