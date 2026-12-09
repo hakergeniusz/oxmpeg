@@ -1,0 +1,24 @@
+[package]
+name = "oxmpeg-encoder-hevc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "HEVC/H.265 intra encoder for oxmpeg"
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-codec-hevc = { workspace = true }
+oxmpeg-codec-hevc-cabac = { workspace = true }
+oxmpeg-codec-hevc-ps = { workspace = true }
+
+[lints]
+workspace = true
