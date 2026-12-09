@@ -112,6 +112,13 @@ fn format_info(format: PixelFormat) -> FormatInfo {
         // 16-bit single plane (step 2); endianness is irrelevant because the
         // flip copies each sample's bytes verbatim.
         PixelFormat::Gray16be | PixelFormat::Gray16le => FormatInfo::new([2, 0, 0, 0], 0, 0),
+        PixelFormat::Gray9le | PixelFormat::Gray10le | PixelFormat::Gray12le => {
+            FormatInfo::new([2, 0, 0, 0], 0, 0)
+        }
+        // Planar 9-bit 4:2:0/4:2:2/4:4:4 (HEVC), stored in 16 bits.
+        PixelFormat::Yuv420p9le => FormatInfo::new([2, 2, 2, 0], 1, 1),
+        PixelFormat::Yuv422p9le => FormatInfo::new([2, 2, 2, 0], 1, 0),
+        PixelFormat::Yuv444p9le => FormatInfo::new([2, 2, 2, 0], 0, 0),
         // Planar 4:2:0, 10-bit stored in 16 bits (step 2).
         PixelFormat::Yuv420p10le | PixelFormat::Yuv420p10be => FormatInfo::new([2, 2, 2, 0], 1, 1),
         // Planar 4:2:2 / 4:4:4, 10-bit (H.264 FRext).
