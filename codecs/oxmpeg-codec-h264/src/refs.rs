@@ -673,7 +673,18 @@ fn sliding_window_mark(
     let num_st = dpb.num_short_term();
     let num_lt = dpb.num_long_term();
 
-    if num_st > 0 && (num_st + num_lt) as u32 >= max_num_ref_frames.max(1) {
+    // FFmpeg h264_refs.c:generate_sliding_window_mmcos() skips the sliding
+    // window on the second field of a complementary pair:
+    //   !(FIELD_PICTURE(h) && !h->first_field && h->cur_pic_ptr->reference)
+    // The pair's first field is already a short-term reference here, so it is
+    // counted in num_st. Excluding it reproduces the first-field check FFmpeg
+    // performs before adding the current picture.
+    let current_already_ref = current_dpb_idx
+        .and_then(|idx| dpb.get(idx))
+        .is_some_and(|e| e.status == RefStatus::ShortTerm);
+    let effective_st = num_st.saturating_sub(current_already_ref as usize);
+
+    if effective_st > 0 && (effective_st + num_lt) as u32 >= max_num_ref_frames.max(1) {
         // Find the short-term ref with smallest FrameNumWrap.
         // FrameNumWrap = frame_num - MaxFrameNum if frame_num > current_frame_num
         //              = frame_num               otherwise
@@ -1114,6 +1125,36 @@ mod tests {
 
         assert!(dpb.find_short_term(2).is_none());
         assert!(dpb.find_short_term(12).is_some());
+    }
+
+    #[test]
+    fn test_sliding_window_skips_second_field_of_pair() {
+        // Second field of a complementary pair: its first field is already a
+        // short-term reference, so the current picture is counted in the DPB
+        // but must not trigger eviction (FFmpeg h264_refs.c:602 skips the
+        // sliding window for the second field).
+        let mut dpb = Dpb::new(8);
+        dpb.store(make_entry(2, 4, RefStatus::ShortTerm)).unwrap();
+        dpb.store(make_entry(5, 10, RefStatus::ShortTerm)).unwrap();
+        dpb.store(make_entry(8, 16, RefStatus::ShortTerm)).unwrap();
+        dpb.store(make_entry(10, 20, RefStatus::ShortTerm)).unwrap();
+        let cur_idx = dpb.store(make_entry(12, 24, RefStatus::ShortTerm)).unwrap();
+        dpb.get_mut(cur_idx).unwrap().ref_mask = 1;
+
+        let hdr = SliceHeader {
+            adaptive_ref_pic_marking: false,
+            ..Default::default()
+        };
+        mark_reference(&mut dpb, &hdr, false, 12, 256, 5, Some(cur_idx));
+
+        // effective_st = 5 - 1 = 4 < 5: nothing evicted.
+        assert!(dpb.find_short_term(2).is_some());
+        assert_eq!(dpb.num_short_term(), 5);
+
+        // With max 4 the pair still counts once: oldest is evicted.
+        mark_reference(&mut dpb, &hdr, false, 12, 256, 4, Some(cur_idx));
+        assert!(dpb.find_short_term(2).is_none());
+        assert_eq!(dpb.num_short_term(), 4);
     }
 
     #[test]
