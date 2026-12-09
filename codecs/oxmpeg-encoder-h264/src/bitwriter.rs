@@ -4,6 +4,23 @@
 //! 7.2). This writer keeps the partially filled byte so that syntax elements
 //! of arbitrary bit length can be appended without intermediate buffers.
 
+/// Bit length of the `ue(v)` code [`BitWriter::put_ue`] writes.
+pub fn ue_len(value: u32) -> u32 {
+    let code = u64::from(value) + 1;
+    let len = 64 - code.leading_zeros();
+    2 * len - 1
+}
+
+/// Bit length of the `se(v)` code [`BitWriter::put_se`] writes.
+pub fn se_len(value: i32) -> u32 {
+    let k = if value > 0 {
+        2 * i64::from(value) - 1
+    } else {
+        -2 * i64::from(value)
+    };
+    ue_len(k as u32)
+}
+
 /// Saved writer state for [`BitWriter::rollback`].
 #[derive(Debug, Clone, Copy)]
 pub struct BitWriterCheckpoint {
@@ -208,6 +225,20 @@ mod tests {
         bw.put_bits(0xAB, 8);
         bw.rbsp_trailing_bits();
         assert_eq!(bw.into_bytes(), vec![0xAB, 0x80]);
+    }
+
+    #[test]
+    fn golomb_lengths_match_written_bits() {
+        for value in [0u32, 1, 2, 3, 25, 1024, 1_000_000, u32::MAX / 2] {
+            let mut bw = BitWriter::default();
+            bw.put_ue(value);
+            assert_eq!(bw.bits_written() as u32, ue_len(value), "ue({value})");
+        }
+        for value in [0i32, 1, -1, 2, -2, 100, -100, 32767, -32768] {
+            let mut bw = BitWriter::default();
+            bw.put_se(value);
+            assert_eq!(bw.bits_written() as u32, se_len(value), "se({value})");
+        }
     }
 
     #[test]

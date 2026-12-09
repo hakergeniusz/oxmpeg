@@ -40,6 +40,10 @@ const SLICE_QP_BASE: i32 = 26;
 /// `log2_max_frame_num_minus4 = 0` and `log2_max_pic_order_cnt_lsb_minus4 = 0`.
 const MAX_FRAME_NUM: u32 = 16;
 
+/// A refined P_8x8 picture must reconstruct at least this percentage better
+/// (after deblocking) than the plain P_8x8 choice to be kept.
+const REFINE_MARGIN_PCT: u64 = 95;
+
 /// One picture being encoded: the padded source and the reconstructed samples
 /// that prediction reads from.
 struct Picture {
@@ -70,6 +74,9 @@ pub struct H264Encoder {
     gop: u32,
     /// Whether P macroblocks may use 8x8 partitions (P_8x8).
     p8x8: bool,
+    /// Whether P_8x8 partitions may be split into 8x4, 4x8 or 4x4
+    /// sub-partitions by rate-distortion comparison.
+    p8x8_sub: bool,
     /// Whether the in-loop deblocking filter runs (and is signalled).
     deblock: bool,
     /// Intra modes offered to the rate-distortion decision.
@@ -120,6 +127,7 @@ impl H264Encoder {
         let i8x8 = !restricted && builder.options.get_bool("i8x8").unwrap_or(false);
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
         let p8x8 = builder.options.get_bool("p8x8").unwrap_or(true);
+        let p8x8_sub = builder.options.get_bool("p8x8_sub").unwrap_or(true);
         let deblock = builder.options.get_bool("deblock").unwrap_or(true);
         let gop = match builder.options.get_i64("gop") {
             Some(gop) if gop >= 0 => u32::try_from(gop).map_err(|_| Error::InvalidArgument)?,
@@ -139,6 +147,7 @@ impl H264Encoder {
             idr_pic_id: 0,
             gop,
             p8x8,
+            p8x8_sub,
             deblock,
             intra: IntraModes { i4x4, i8x8 },
             transform_8x8_mode: i8x8,
@@ -165,7 +174,7 @@ impl H264Encoder {
     }
 
     /// Slice header for an IDR I slice (H.264 7.3.3).
-    fn slice_header_idr(&self, bw: &mut BitWriter) {
+    fn slice_header_idr(&self, bw: &mut BitWriter, filter: bool) {
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(7); // slice_type: I, and all slices of the picture have this type
         bw.put_ue(0); // pic_parameter_set_id
@@ -176,10 +185,10 @@ impl H264Encoder {
         bw.put_bit(false); // no_output_of_prior_pics_flag
         bw.put_bit(false); // long_term_reference_flag
         bw.put_se(i32::from(self.qp) - SLICE_QP_BASE); // slice_qp_delta
-        self.put_deblocking_header(bw);
+        self.put_deblocking_header(bw, filter);
     }
 
-    /// Whether the in-loop deblocking filter runs for this session.
+    /// Whether the in-loop deblocking filter may run for this session.
     ///
     /// Forced I_PCM mode always disables it: I_PCM is documented as lossless,
     /// and the deblocking filter would modify the reconstructed samples.
@@ -189,8 +198,8 @@ impl H264Encoder {
 
     /// `disable_deblocking_filter_idc` and the offset fields that follow it
     /// (H.264 7.3.3).
-    fn put_deblocking_header(&self, bw: &mut BitWriter) {
-        if !self.deblock_enabled() {
+    fn put_deblocking_header(&self, bw: &mut BitWriter, filter: bool) {
+        if !filter {
             bw.put_ue(1); // disable_deblocking_filter_idc: filter disabled
         } else {
             bw.put_ue(0); // disable_deblocking_filter_idc: filter enabled
@@ -201,7 +210,7 @@ impl H264Encoder {
 
     /// Slice header for a non-IDR P slice with one active reference and no
     /// list modification (H.264 7.3.3).
-    fn slice_header_p(&self, bw: &mut BitWriter) {
+    fn slice_header_p(&self, bw: &mut BitWriter, filter: bool) {
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(0); // slice_type: P, and all slices of the picture have this type
         bw.put_ue(0); // pic_parameter_set_id
@@ -212,21 +221,22 @@ impl H264Encoder {
         // dec_ref_pic_marking(), IdrPicFlag = 0: sliding window
         bw.put_bit(false); // adaptive_ref_pic_marking_mode_flag
         bw.put_se(i32::from(self.qp) - SLICE_QP_BASE); // slice_qp_delta
-        self.put_deblocking_header(bw);
+        self.put_deblocking_header(bw, filter);
     }
 
     /// One IDR I picture: every macroblock is I_16x16 or I_PCM.
-    fn i_slice_rbsp(&self, picture: &mut Picture) -> (Vec<u8>, Vec<MbDeblockInfo>) {
+    fn i_slice_rbsp(&self, picture: &mut Picture, filter: bool) -> (Vec<u8>, Vec<MbDeblockInfo>) {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_idr(&mut bw);
+        self.slice_header_idr(&mut bw, filter);
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
             self.params.mb_height as usize,
             self.qp,
             self.p8x8,
+            self.p8x8_sub,
             self.intra,
             self.transform_8x8_mode,
         );
@@ -250,44 +260,80 @@ impl H264Encoder {
     /// with skip runs coded as `mb_skip_run` (H.264 7.3.4). Returns the slice
     /// RBSP and the deblock info of the reconstruction that was kept.
     ///
-    /// When P_8x8 is enabled and selected somewhere, the picture is coded a
-    /// second time without 8x8 partitions and the reconstruction with the
-    /// lower squared error is kept: at a fixed QP, a rate-distortion win that
-    /// reconstructs worse would lower PSNR.
-    fn p_slice_rbsp(&self, picture: &mut Picture) -> (Vec<u8>, Vec<MbDeblockInfo>) {
+    /// When P_8x8 is enabled and selected somewhere, the picture is also coded
+    /// without 8x8 partitions and the reconstruction with the lower squared
+    /// error is kept: at a fixed QP, a rate-distortion win that reconstructs
+    /// worse would lower PSNR. Sub-partition refinement then has to beat that
+    /// choice by a margin on the deblocked output, because a marginal win can
+    /// drift the reference without paying for itself on later pictures.
+    fn p_slice_rbsp(&self, picture: &mut Picture, filter: bool) -> (Vec<u8>, Vec<MbDeblockInfo>) {
         let recon_start = picture.recon.clone();
-        let (rbsp_p8x8, ssd_p8x8, used_p8x8, info_p8x8) = self.p_slice_pass(picture, self.p8x8);
-        if !self.p8x8 || !used_p8x8 {
-            return (rbsp_p8x8, info_p8x8);
+        let (rbsp, used_p8x8, info) = self.p_slice_pass(picture, self.p8x8, false, filter);
+        let mut best = (rbsp, picture.recon.clone(), info);
+        let mut best_ssd = self.visible_ssd(&picture.source, &best.1);
+        if self.p8x8 && used_p8x8 {
+            picture.recon = recon_start.clone();
+            let (rbsp, _, info) = self.p_slice_pass(picture, false, false, filter);
+            let ssd = self.visible_ssd(&picture.source, &picture.recon);
+            if ssd < best_ssd {
+                best_ssd = ssd;
+                best = (rbsp, picture.recon.clone(), info);
+            }
         }
-        let recon_p8x8 = picture.recon.clone();
-        picture.recon = recon_start;
-        let (rbsp_16x16, ssd_16x16, _, info_16x16) = self.p_slice_pass(picture, false);
-        if ssd_16x16 < ssd_p8x8 {
-            return (rbsp_16x16, info_16x16);
+        if self.p8x8_sub && used_p8x8 {
+            picture.recon = recon_start;
+            let (rbsp, _, info) = self.p_slice_pass(picture, true, true, filter);
+            let recon = picture.recon.clone();
+            let ssd = self.visible_ssd(&picture.source, &recon);
+            let ssd_out = self.deblocked_ssd(&picture.source, &recon, &info, filter);
+            let best_out = self.deblocked_ssd(&picture.source, &best.1, &best.2, filter);
+            // Both the pre-filter error and the deblocked output must improve,
+            // the latter by a margin.
+            if ssd < best_ssd && ssd_out * 100 < best_out * REFINE_MARGIN_PCT {
+                best = (rbsp, recon, info);
+            }
         }
-        picture.recon = recon_p8x8;
-        (rbsp_p8x8, info_p8x8)
+        picture.recon = best.1;
+        (best.0, best.2)
     }
 
-    /// One coding pass over a P picture, returning the slice RBSP, the
-    /// squared reconstruction error, whether P_8x8 was used and the per-MB
-    /// deblock info.
+    /// Squared error of the reconstruction after in-loop deblocking, i.e. of
+    /// the picture a decoder outputs.
+    fn deblocked_ssd(
+        &self,
+        source: &PaddedPlanes,
+        recon: &PaddedPlanes,
+        mb_info: &[MbDeblockInfo],
+        filter: bool,
+    ) -> u64 {
+        if !filter {
+            return self.visible_ssd(source, recon);
+        }
+        let mut filtered = recon.clone();
+        self.deblock_picture(&mut filtered, mb_info);
+        self.visible_ssd(source, &filtered)
+    }
+
+    /// One coding pass over a P picture, returning the slice RBSP, whether
+    /// P_8x8 was used and the per-MB deblock info.
     fn p_slice_pass(
         &self,
         picture: &mut Picture,
         allow_p8x8: bool,
-    ) -> (Vec<u8>, u64, bool, Vec<MbDeblockInfo>) {
+        sub_p8x8: bool,
+        filter: bool,
+    ) -> (Vec<u8>, bool, Vec<MbDeblockInfo>) {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_p(&mut bw);
+        self.slice_header_p(&mut bw, filter);
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
             self.params.mb_height as usize,
             self.qp,
             allow_p8x8,
+            sub_p8x8,
             self.intra,
             self.transform_8x8_mode,
         );
@@ -314,13 +360,7 @@ impl H264Encoder {
             bw.put_ue(skip_run);
         }
         bw.rbsp_trailing_bits();
-        let ssd = self.visible_ssd(&picture.source, &picture.recon);
-        (
-            bw.into_bytes(),
-            ssd,
-            coder.used_p8x8(),
-            coder.deblock_info(),
-        )
+        (bw.into_bytes(), coder.used_p8x8(), coder.deblock_info())
     }
 
     /// Applies the in-loop deblocking filter to a reconstructed picture.
@@ -399,20 +439,30 @@ impl H264Encoder {
         let mut data = Vec::with_capacity(
             self.sps_rbsp.len() + self.pps_rbsp.len() + 64 + picture.source.luma.len() / 8,
         );
-        let (slice_rbsp, mb_info) = if is_idr {
+        if is_idr {
             data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_SPS, &self.sps_rbsp));
             data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_PPS, &self.pps_rbsp));
-            let coded = self.i_slice_rbsp(&mut picture);
+        }
+        let filter = self.deblock_enabled();
+        let (slice_rbsp, mb_info) = if is_idr {
+            let coded = self.i_slice_rbsp(&mut picture, filter);
             self.idr_pic_id ^= 1;
             self.frame_num = 1;
             self.poc_lsb = 2;
             coded
         } else {
-            let coded = self.p_slice_rbsp(&mut picture);
+            let coded = self.p_slice_rbsp(&mut picture, filter);
             self.frame_num = (self.frame_num + 1) % MAX_FRAME_NUM;
             self.poc_lsb = (self.poc_lsb + 2) % MAX_FRAME_NUM;
             coded
         };
+        // In-loop deblocking: the reference for later pictures is the
+        // filtered reconstruction, exactly what a decoder stores. The
+        // picture's own intra prediction already ran on the unfiltered
+        // samples, matching the decoder's one-row-delayed filtering.
+        if filter {
+            self.deblock_picture(&mut picture.recon, &mb_info);
+        }
         data.extend_from_slice(&nal_to_annexb(
             2,
             if is_idr {
@@ -424,13 +474,6 @@ impl H264Encoder {
         ));
 
         self.frame_index += 1;
-        // In-loop deblocking: the reference for later pictures is the
-        // filtered reconstruction, exactly what a decoder stores. The
-        // picture's own intra prediction already ran on the unfiltered
-        // samples, matching the decoder's one-row-delayed filtering.
-        if self.deblock_enabled() {
-            self.deblock_picture(&mut picture.recon, &mb_info);
-        }
         self.reference = Some(picture.recon);
 
         let mut packet = Packet::from_slice(&data);

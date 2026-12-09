@@ -15,7 +15,7 @@ use oxmpeg_codec_h264::mc::{
 use oxmpeg_codec_h264::mvpred::{self, MvContext};
 use oxmpeg_codec_h264::tables::{ZIGZAG_SCAN_4X4, ZIGZAG_SCAN_8X8_CAVLC};
 
-use crate::bitwriter::{BitWriter, BitWriterCheckpoint};
+use crate::bitwriter::{BitWriter, BitWriterCheckpoint, se_len, ue_len};
 use crate::cavlc::{write_cbp_inter, write_cbp_intra4x4, write_residual_block};
 use crate::me::MotionEstimator;
 use crate::picture::PaddedPlanes;
@@ -35,6 +35,62 @@ const MB_TYPE_P_L0_16X16: u32 = 0;
 /// Macroblock type `P_8x8` in a P slice (H.264 Table 7-13): four 8x8
 /// sub-macroblock partitions, each with its own `sub_mb_type` and MV.
 const MB_TYPE_P_8X8: u32 = 3;
+
+/// Sub-partitions of one 8x8 partition per `sub_mb_type` of a P slice
+/// (H.264 Table 7-17), in coding order, as `(x4, y4, w4, h4)` offsets in 4x4
+/// blocks relative to the partition.
+const SUB_MB_PARTITIONS: [&[(u8, u8, u8, u8)]; 4] = [
+    &[(0, 0, 2, 2)],                                           // P_L0_8x8
+    &[(0, 0, 2, 1), (0, 1, 2, 1)],                             // P_L0_8x4
+    &[(0, 0, 1, 2), (1, 0, 1, 2)],                             // P_L0_4x8
+    &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)], // P_L0_4x4
+];
+
+/// One coded sub-partition of a P_8x8 8x8 partition.
+#[derive(Debug, Clone, Copy)]
+struct SubPart {
+    /// Position and size in 4x4 luma blocks, relative to the 8x8 partition.
+    x4: u8,
+    y4: u8,
+    w4: u8,
+    h4: u8,
+    mv: [i16; 2],
+}
+
+impl SubPart {
+    const EMPTY: Self = Self {
+        x4: 0,
+        y4: 0,
+        w4: 2,
+        h4: 2,
+        mv: [0, 0],
+    };
+}
+
+/// The chosen coding of one 8x8 partition: its `sub_mb_type` and the
+/// sub-partitions with their motion vectors.
+#[derive(Debug, Clone, Copy)]
+struct PartitionPlan {
+    sub_mb_type: u8,
+    parts: [SubPart; 4],
+    count: usize,
+}
+
+impl PartitionPlan {
+    const EMPTY: Self = Self {
+        sub_mb_type: 0,
+        parts: [SubPart::EMPTY; 4],
+        count: 1,
+    };
+
+    fn parts(&self) -> &[SubPart] {
+        &self.parts[..self.count]
+    }
+}
+
+/// Saved motion-vector context of one macroblock: `(mv, ref_idx)` of its
+/// sixteen 4x4 blocks.
+type MvState = ([[i16; 2]; 16], [i8; 16]);
 
 /// H.264 block scan order (`i8x8 * 4 + i4x4`) mapped to the raster index
 /// (`i4x4_y * 4 + i4x4_x`) of the 4x4 luma block (H.264 6.4.3).
@@ -358,6 +414,9 @@ pub struct MbCoder {
     lambda2: f64,
     /// Whether P_8x8 partitions are considered for P macroblocks.
     p8x8: bool,
+    /// Whether P_8x8 partitions may be split further into 8x4, 4x8 or 4x4
+    /// sub-partitions by rate-distortion comparison.
+    p8x8_sub: bool,
     /// Whether a P_8x8 macroblock was selected since the coder was created.
     used_p8x8: bool,
     /// Intra modes offered to the rate-distortion decision.
@@ -381,6 +440,7 @@ impl MbCoder {
         mb_height: usize,
         qp: u8,
         p8x8: bool,
+        p8x8_sub: bool,
         intra: IntraModes,
         transform_8x8_mode: bool,
     ) -> Self {
@@ -408,6 +468,7 @@ impl MbCoder {
             pic_height: (mb_height * 16) as u32,
             lambda2: lambda * lambda,
             p8x8,
+            p8x8_sub,
             used_p8x8: false,
             intra,
             transform_8x8_mode,
@@ -1627,22 +1688,27 @@ impl MbCoder {
             best_ssd = intra_ssd;
         }
 
-        // P_8x8 trial: four 8x8 partitions with their own MVs.
-        let mut p8_mvs = [[0i16; 2]; 4];
-        if self.p8x8 {
-            let state = self.save_state(bw, recon, mb_x, mb_y);
-            let start = bw.bits_written();
-            p8_mvs = self.plan_p8x8(source, reference, mb_x, mb_y, best_mv);
-            let p8_ssd = self.write_p8x8(bw, source, recon, reference, mb_x, mb_y, &p8_mvs);
-            let p8_bits = bw.bits_written() - start;
-            self.restore_state(bw, recon, mb_x, mb_y, state);
-            let p8_cost = p8_bits as f64 + p8_ssd as f64 / self.lambda2;
-            // At a fixed QP a rate-distortion win that reconstructs worse
-            // would lower PSNR, so only take P_8x8 when it also reduces the
-            // reconstruction error against the best mode so far.
-            if p8_cost < best_cost && p8_ssd < best_ssd {
-                best_mode = 4;
-                self.used_p8x8 = true;
+        // P_8x8 trial: four 8x8 partitions. Sub-partitions only refine a
+        // P_8x8 decision that already wins with plain 8x8 partitions, so a
+        // marginal split cannot drag the picture below the 16x16 coding.
+        let mut p8_plans = [PartitionPlan::EMPTY; 4];
+        if self.p8x8
+            && let (p8_cost, p8_ssd, plans) =
+                self.try_p8x8(bw, source, recon, reference, mb_x, mb_y, best_mv, false)
+            && p8_cost < best_cost
+            && p8_ssd < best_ssd
+        {
+            best_mode = 4;
+            best_ssd = p8_ssd;
+            p8_plans = plans;
+            self.used_p8x8 = true;
+            if self.p8x8_sub
+                && let (cost, ssd, plans) =
+                    self.try_p8x8(bw, source, recon, reference, mb_x, mb_y, best_mv, true)
+                && cost < p8_cost
+                && ssd < best_ssd
+            {
+                p8_plans = plans;
             }
         }
 
@@ -1669,7 +1735,7 @@ impl MbCoder {
                 self.set_mv_intra(mb_x, mb_y);
             }
             4 => {
-                self.write_p8x8(bw, source, recon, reference, mb_x, mb_y, &p8_mvs);
+                self.write_p8x8(bw, source, recon, reference, mb_x, mb_y, &p8_plans);
             }
             5 => {
                 self.write_i4x4(bw, source, recon, mb_x, mb_y, P_SLICE_INTRA_OFFSET);
@@ -1996,40 +2062,74 @@ impl MbCoder {
         bw.put_se(i32::from(mv[0]) - i32::from(mvp[0]));
         bw.put_se(i32::from(mv[1]) - i32::from(mvp[1]));
 
-        self.write_inter_residual(bw, source, recon, mb_x, mb_y)
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
     }
 
-    /// Median motion-vector predictor for one 8x8 partition of a P_8x8
-    /// macroblock (H.264 8.4.1.3). Partitions are coded in raster order, so
-    /// earlier partitions of the same macroblock are already in the MV
-    /// context and act as neighbours.
-    fn p8x8_mvp(&self, mb_x: usize, mb_y: usize, i8x8: usize) -> [i16; 2] {
-        let part_x = (i8x8 % 2) as u32 * 2;
-        let part_y = (i8x8 / 2) as u32 * 2;
-        let n =
-            self.mv_ctx
-                .get_neighbors_slice(mb_x as u32, mb_y as u32, part_x, part_y, 2, None, 0);
+    /// Median motion-vector predictor for one sub-partition of a P_8x8
+    /// macroblock (H.264 8.4.1.3). Sub-partitions are coded in raster order,
+    /// so earlier ones are already in the MV context and act as neighbours.
+    fn p8x8_mvp_at(&self, mb_x: usize, mb_y: usize, x4: usize, y4: usize, w4: usize) -> [i16; 2] {
+        let n = self.mv_ctx.get_neighbors_slice(
+            mb_x as u32,
+            mb_y as u32,
+            x4 as u32,
+            y4 as u32,
+            w4 as u32,
+            None,
+            0,
+        );
         mvpred::predict_mv(
             n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
         )
     }
 
-    /// Stores one MV for all four 4x4 blocks of the 8x8 partition `i8x8`.
-    fn set_mv_8x8(&mut self, mb_x: usize, mb_y: usize, i8x8: usize, mv: [i16; 2]) {
-        let part_x = (i8x8 % 2) as u32 * 2;
-        let part_y = (i8x8 / 2) as u32 * 2;
-        for by in part_y..part_y + 2 {
-            for bx in part_x..part_x + 2 {
+    /// Stores one MV for every 4x4 block of the `w4`x`h4` sub-partition at
+    /// `(x4, y4)`.
+    #[allow(clippy::too_many_arguments)]
+    fn set_mv_block(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        x4: usize,
+        y4: usize,
+        w4: usize,
+        h4: usize,
+        mv: [i16; 2],
+    ) {
+        for by in y4..y4 + h4 {
+            for bx in x4..x4 + w4 {
                 self.mv_ctx
-                    .set(mb_x as u32, mb_y as u32, (bx + by * 4) as usize, mv, 0);
+                    .set(mb_x as u32, mb_y as u32, bx + by * 4, mv, 0);
             }
         }
     }
 
-    /// Chooses one MV per 8x8 partition of a P_8x8 macroblock. Each partition
-    /// is searched with its median predictor and the 16x16 decision as merge
-    /// candidates, and the result is stored in the MV context immediately so
-    /// the next partition predicts from it, exactly like the decoder.
+    fn save_mv(&self, mb_x: usize, mb_y: usize) -> MvState {
+        let mut state = ([[0i16; 2]; 16], [0i8; 16]);
+        for blk in 0..16 {
+            (state.0[blk], state.1[blk]) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
+        }
+        state
+    }
+
+    fn restore_mv(&mut self, mb_x: usize, mb_y: usize, state: MvState) {
+        for blk in 0..16 {
+            self.mv_ctx
+                .set(mb_x as u32, mb_y as u32, blk, state.0[blk], state.1[blk]);
+        }
+    }
+
+    /// Chooses the sub-partition layout and MVs of every 8x8 partition of a
+    /// P_8x8 macroblock.
+    ///
+    /// Each 8x8 partition is refined on its own: the four `sub_mb_type`s
+    /// (8x8, 8x4, 4x8, 4x4) are compared by rate-distortion,
+    /// `ssd + lambda^2 * bits`, where the bits are the `sub_mb_type` code plus
+    /// the MVDs against the median predictors the decoder will derive. The
+    /// 16x16 decision and the plain 8x8 MV seed every search, so a split is
+    /// only taken when it predicts better or much cheaper. MVs are committed
+    /// in coding order so the next partition predicts from them, exactly like
+    /// the decoder.
     fn plan_p8x8(
         &mut self,
         source: &PaddedPlanes,
@@ -2037,26 +2137,223 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
         seed: [i16; 2],
-    ) -> [[i16; 2]; 4] {
-        let mut mvs = [[0i16; 2]; 4];
-        for (i, mv) in mvs.iter_mut().enumerate() {
-            let mvp = self.p8x8_mvp(mb_x, mb_y, i);
-            let predictors: &[[i16; 2]] = if seed == mvp { &[mvp] } else { &[mvp, seed] };
-            *mv = self.me.search_block(
-                source,
-                reference,
-                mb_x * 16 + (i % 2) * 8,
-                mb_y * 16 + (i / 2) * 8,
-                8,
-                8,
-                predictors,
-                self.luma_stride,
-                self.pic_width,
-                self.pic_height,
-            );
-            self.set_mv_8x8(mb_x, mb_y, i, *mv);
+        sub: bool,
+    ) -> [PartitionPlan; 4] {
+        let mut plans = [PartitionPlan::EMPTY; 4];
+        for i in 0..4 {
+            let part_x = (i % 2) * 2;
+            let part_y = (i / 2) * 2;
+            let candidates = if sub { 4 } else { 1 };
+            let mut best = PartitionPlan::EMPTY;
+            let mut best_cost = f64::MAX;
+            let mut parent = [0i16; 2];
+            for sub_type in 0..candidates {
+                let layout = SUB_MB_PARTITIONS[sub_type];
+                let state = self.save_mv(mb_x, mb_y);
+                let mut parts = [SubPart::EMPTY; 4];
+                let mut ssd = 0u64;
+                let mut bits = ue_len(sub_type as u32);
+                for (k, &(dx, dy, w4, h4)) in layout.iter().enumerate() {
+                    let x4 = part_x + dx as usize;
+                    let y4 = part_y + dy as usize;
+                    let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, w4 as usize);
+                    // The sub-partition's own predictor gets the full search;
+                    // the parent 8x8 MV and the 16x16 decision are merged.
+                    let mut predictors = [[0i16; 2]; 3];
+                    let mut count = 0;
+                    let extra = if sub_type == 0 {
+                        &[mvp][..]
+                    } else {
+                        &[parent][..]
+                    };
+                    for cand in [mvp, seed].into_iter().chain(extra.iter().copied()) {
+                        if !predictors[..count].contains(&cand) {
+                            predictors[count] = cand;
+                            count += 1;
+                        }
+                    }
+                    let mv = self.me.search_block(
+                        source,
+                        reference,
+                        mb_x * 16 + x4 * 4,
+                        mb_y * 16 + y4 * 4,
+                        w4 as usize * 4,
+                        h4 as usize * 4,
+                        &predictors[..count],
+                        self.luma_stride,
+                        self.pic_width,
+                        self.pic_height,
+                    );
+                    self.set_mv_block(mb_x, mb_y, x4, y4, w4 as usize, h4 as usize, mv);
+                    ssd += self.sub_part_ssd(
+                        source,
+                        reference,
+                        mb_x,
+                        mb_y,
+                        x4,
+                        y4,
+                        w4 as usize,
+                        h4 as usize,
+                        mv,
+                    );
+                    bits += se_len(i32::from(mv[0]) - i32::from(mvp[0]))
+                        + se_len(i32::from(mv[1]) - i32::from(mvp[1]));
+                    parts[k] = SubPart {
+                        x4: dx,
+                        y4: dy,
+                        w4,
+                        h4,
+                        mv,
+                    };
+                }
+                self.restore_mv(mb_x, mb_y, state);
+                if sub_type == 0 {
+                    parent = parts[0].mv;
+                }
+                let cost = ssd as f64 + self.lambda2 * f64::from(bits);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best = PartitionPlan {
+                        sub_mb_type: sub_type as u8,
+                        parts,
+                        count: layout.len(),
+                    };
+                }
+            }
+            // Commit the winner so the next partition predicts from it.
+            for part in best.parts() {
+                self.set_mv_block(
+                    mb_x,
+                    mb_y,
+                    part_x + part.x4 as usize,
+                    part_y + part.y4 as usize,
+                    part.w4 as usize,
+                    part.h4 as usize,
+                    part.mv,
+                );
+            }
+            plans[i] = best;
         }
-        mvs
+        plans
+    }
+
+    /// One P_8x8 trial: plans the partitions (optionally refined into
+    /// sub-partitions), writes the macroblock to measure its bit cost and
+    /// reconstruction error, then rolls the state back. Returns
+    /// `(cost, ssd, plans)`.
+    // Same natural grouping as [`Self::encode_p_mb`]: pictures, position, MV.
+    #[allow(clippy::too_many_arguments)]
+    fn try_p8x8(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        seed: [i16; 2],
+        sub: bool,
+    ) -> (f64, u64, [PartitionPlan; 4]) {
+        let state = self.save_state(bw, recon, mb_x, mb_y);
+        // plan_p8x8 commits its MVs as it goes so later partitions predict
+        // from them. Rewind that before measuring the bit cost: the final
+        // write starts from the same clean context the decoder sees, and a
+        // trial that measured MVDs against already-coded later partitions
+        // would undercount them.
+        let mv_state = self.save_mv(mb_x, mb_y);
+        let start = bw.bits_written();
+        let plans = self.plan_p8x8(source, reference, mb_x, mb_y, seed, sub);
+        self.restore_mv(mb_x, mb_y, mv_state);
+        let ssd = self.write_p8x8(bw, source, recon, reference, mb_x, mb_y, &plans);
+        let bits = bw.bits_written() - start;
+        self.restore_state(bw, recon, mb_x, mb_y, state);
+        (bits as f64 + ssd as f64 / self.lambda2, ssd, plans)
+    }
+
+    /// Squared error of the motion-compensated prediction of one sub-partition
+    /// (luma plus co-located chroma), without touching the reconstruction.
+    #[allow(clippy::too_many_arguments)]
+    fn sub_part_ssd(
+        &mut self,
+        source: &PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        x4: usize,
+        y4: usize,
+        w4: usize,
+        h4: usize,
+        mv: [i16; 2],
+    ) -> u64 {
+        let w = w4 * 4;
+        let h = h4 * 4;
+        let mut pred = [0u8; 256];
+        let (px, py, dx, dy) =
+            mv_to_ref_pos_luma(mv, mb_x as u32, mb_y as u32, x4 as u32, y4 as u32);
+        mc_luma(
+            &mut pred,
+            w,
+            &reference.luma,
+            self.luma_stride,
+            px,
+            py,
+            dx,
+            dy,
+            w,
+            h,
+            self.pic_width,
+            self.pic_height,
+            &mut self.mc_scratch,
+        );
+        let x = mb_x * 16 + x4 * 4;
+        let y = mb_y * 16 + y4 * 4;
+        let mut ssd = 0u64;
+        for j in 0..h {
+            for i in 0..w {
+                ssd += u64::from(
+                    source.luma[(y + j) * self.luma_stride + x + i].abs_diff(pred[j * w + i]),
+                )
+                .pow(2);
+            }
+        }
+        let cw = w / 2;
+        let ch = h / 2;
+        let (cx, cy, cdx, cdy) =
+            mv_to_ref_pos_chroma(mv, mb_x as u32, mb_y as u32, x4 as u32, y4 as u32);
+        let ox = mb_x * 8 + x4 * 2;
+        let oy = mb_y * 8 + y4 * 2;
+        for plane in 0..2 {
+            let mut cpred = [0u8; 64];
+            let (ref_plane, src_plane) = if plane == 0 {
+                (&reference.cb, &source.cb)
+            } else {
+                (&reference.cr, &source.cr)
+            };
+            mc_chroma(
+                &mut cpred,
+                cw,
+                ref_plane,
+                self.chroma_stride,
+                cx,
+                cy,
+                cdx,
+                cdy,
+                cw,
+                ch,
+                self.pic_width / 2,
+                self.pic_height / 2,
+            );
+            for j in 0..ch {
+                for i in 0..cw {
+                    ssd += u64::from(
+                        src_plane[(oy + j) * self.chroma_stride + ox + i]
+                            .abs_diff(cpred[j * cw + i]),
+                    )
+                    .pow(2);
+                }
+            }
+        }
+        ssd
     }
 
     /// Motion compensation of one `w`x`h` luma partition at 4x4-block offset
@@ -2120,8 +2417,8 @@ impl MbCoder {
         }
     }
 
-    /// Codes one P_8x8 macroblock: four 8x8 partitions with their own MVs,
-    /// `sub_mb_type` syntax, per-partition MVDs and the shared residual.
+    /// Codes one P_8x8 macroblock: four 8x8 partitions, each with its own
+    /// `sub_mb_type` and sub-partition MVs, the MVDs and the shared residual.
     // Same natural grouping as [`Self::encode_p_mb`]: pictures, position, MVs.
     #[allow(clippy::too_many_arguments)]
     fn write_p8x8(
@@ -2132,43 +2429,68 @@ impl MbCoder {
         reference: &PaddedPlanes,
         mb_x: usize,
         mb_y: usize,
-        mvs: &[[i16; 2]; 4],
+        plans: &[PartitionPlan; 4],
     ) -> u64 {
-        // Prediction for all four partitions.
-        for (i, &mv) in mvs.iter().enumerate() {
-            self.mc_partition(
-                recon,
-                reference,
-                mb_x,
-                mb_y,
-                (i % 2) * 2,
-                (i / 2) * 2,
-                8,
-                8,
-                mv,
-            );
+        // Prediction for all sub-partitions.
+        for (i, plan) in plans.iter().enumerate() {
+            let part_x = (i % 2) * 2;
+            let part_y = (i / 2) * 2;
+            for part in plan.parts() {
+                self.mc_partition(
+                    recon,
+                    reference,
+                    mb_x,
+                    mb_y,
+                    part_x + part.x4 as usize,
+                    part_y + part.y4 as usize,
+                    part.w4 as usize * 4,
+                    part.h4 as usize * 4,
+                    part.mv,
+                );
+            }
         }
 
-        // Syntax: mb_type, four sub_mb_type values (all 8x8), then one MVD
-        // per partition. There is no ref_idx field: the PPS default of one
-        // active reference makes it implicit.
+        // Syntax: mb_type, four sub_mb_type values, then the MVDs of every
+        // sub-partition in coding order. There is no ref_idx field: the PPS
+        // default of one active reference makes it implicit.
         bw.put_ue(MB_TYPE_P_8X8);
-        for _ in 0..4 {
-            bw.put_ue(0); // sub_mb_type: P_L0_8x8
+        for plan in plans {
+            bw.put_ue(u32::from(plan.sub_mb_type));
         }
-        for (i, &mv) in mvs.iter().enumerate() {
-            let mvp = self.p8x8_mvp(mb_x, mb_y, i);
-            bw.put_se(i32::from(mv[0]) - i32::from(mvp[0]));
-            bw.put_se(i32::from(mv[1]) - i32::from(mvp[1]));
-            self.set_mv_8x8(mb_x, mb_y, i, mv);
+        for (i, plan) in plans.iter().enumerate() {
+            let part_x = (i % 2) * 2;
+            let part_y = (i / 2) * 2;
+            for part in plan.parts() {
+                let x4 = part_x + part.x4 as usize;
+                let y4 = part_y + part.y4 as usize;
+                let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, part.w4 as usize);
+                bw.put_se(i32::from(part.mv[0]) - i32::from(mvp[0]));
+                bw.put_se(i32::from(part.mv[1]) - i32::from(mvp[1]));
+                self.set_mv_block(
+                    mb_x,
+                    mb_y,
+                    x4,
+                    y4,
+                    part.w4 as usize,
+                    part.h4 as usize,
+                    part.mv,
+                );
+            }
         }
 
-        self.write_inter_residual(bw, source, recon, mb_x, mb_y)
+        let dct8x8_allowed = plans.iter().all(|plan| plan.sub_mb_type == 0);
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y, dct8x8_allowed)
     }
 
     /// Codes the luma and chroma residual of an inter macroblock whose
     /// prediction is already in `recon`, writes the coded block pattern and
     /// the QP delta, and returns the squared reconstruction error.
+    ///
+    /// `dct8x8_allowed` mirrors the decoder's condition for reading the
+    /// `transform_size_8x8_flag` bit of an inter macroblock: the PPS enables
+    /// the 8x8 transform and every sub-macroblock partition is 8x8
+    /// (H.264 7.3.5.3.1). The encoder codes the residual 4x4 only, so the bit
+    /// is always 0, but it must be present exactly when the decoder reads it.
     fn write_inter_residual(
         &mut self,
         bw: &mut BitWriter,
@@ -2176,6 +2498,7 @@ impl MbCoder {
         recon: &mut PaddedPlanes,
         mb_x: usize,
         mb_y: usize,
+        dct8x8_allowed: bool,
     ) -> u64 {
         let x = mb_x * 16;
         let y = mb_y * 16;
@@ -2231,7 +2554,7 @@ impl MbCoder {
 
         let cbp = luma_cbp | (chroma.cbp << 4);
         write_cbp_inter(bw, cbp);
-        if self.transform_8x8_mode && (cbp & 0x0F) != 0 {
+        if self.transform_8x8_mode && (cbp & 0x0F) != 0 && dct8x8_allowed {
             bw.put_bit(false); // transform_size_8x8_flag: inter uses 4x4 here
         }
         if cbp != 0 {
