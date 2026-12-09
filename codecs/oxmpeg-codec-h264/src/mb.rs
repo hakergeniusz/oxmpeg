@@ -433,13 +433,15 @@ pub struct FrameDecodeContext {
     pub col_ref_poc_l1: Vec<i32>,
     /// Current frame's L0 ref POCs (for temporal direct dist_scale_factor).
     pub cur_l0_ref_poc: Vec<i32>,
-    /// Current frame's L0 ref DPB indices (for deblocking ref identity).
-    /// DPB index uniquely identifies a picture even when POC collides
-    /// (e.g., after MMCO-5 Reset).
+    /// Current frame's L0 reference identities for deblocking:
+    /// DPB slot * 4 + field parity (1 top, 2 bottom, 3 frame). Matches
+    /// FFmpeg's ref2frm value, which distinguishes the two fields of a pair
+    /// even though they share a DPB slot.
     pub cur_l0_ref_dpb: Vec<usize>,
     /// Current frame's L1 ref POCs (for implicit weighted bipred).
     pub cur_l1_ref_poc: Vec<i32>,
-    /// Current frame's L1 ref DPB indices (for deblocking ref identity).
+    /// Current frame's L1 reference identities for deblocking:
+    /// DPB slot * 4 + field parity (see cur_l0_ref_dpb).
     pub cur_l1_ref_dpb: Vec<usize>,
     /// Current picture POC (for temporal direct dist_scale_factor).
     pub cur_poc: i32,
@@ -722,16 +724,17 @@ fn store_deblock_info(
     let mut deblock_ref_poc_l1 = [i32::MIN; 16];
     if !is_intra && mb_idx_base + 16 <= ctx.mv_ctx.mv.len() {
         deblock_mv.copy_from_slice(&ctx.mv_ctx.mv[mb_idx_base..mb_idx_base + 16]);
-        // Convert ref_idx to DPB index for deblocking ref identity comparison.
-        // DPB index uniquely identifies a picture regardless of slice type,
-        // ensuring consistent bS computation at P/B slice boundaries and
-        // correct behavior with MMCO-5 (where POC can collide).
+        // Convert ref_idx to a global reference identity for deblocking:
+        // DPB slot * 4 + field parity, mirroring FFmpeg's ref2frm value
+        // (4 * frame_id + (reference & 3)). The DPB slot alone is not enough:
+        // a field picture's list contains the top and bottom field of the same
+        // frame as distinct entries, and FFmpeg's bS treats them as different.
         for (blk, id) in deblock_ref_poc.iter_mut().enumerate() {
             let ri = ctx.mv_ctx.ref_idx[mb_idx_base + blk];
             *id = if ri >= 0 {
                 ctx.cur_l0_ref_dpb
                     .get(ri as usize)
-                    .map(|&dpb_idx| dpb_idx as i32)
+                    .map(|&v| v as i32)
                     .unwrap_or(i32::MIN)
             } else {
                 i32::MIN
@@ -744,7 +747,7 @@ fn store_deblock_info(
                 *id = if ri >= 0 {
                     ctx.cur_l1_ref_dpb
                         .get(ri as usize)
-                        .map(|&dpb_idx| dpb_idx as i32)
+                        .map(|&v| v as i32)
                         .unwrap_or(i32::MIN)
                 } else {
                     i32::MIN

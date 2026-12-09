@@ -1228,7 +1228,15 @@ impl H264Decoder {
                             .iter()
                             .filter_map(|entry| self.dpb.get(entry.dpb_idx).map(|e| e.poc))
                             .collect();
-                        fdc.cur_l0_ref_dpb = self.ref_list_l0.iter().map(|e| e.dpb_idx).collect();
+                        // Encode DPB slot and field parity: the loop filter compares
+                        // reference identity, and a field picture's list holds both
+                        // fields of a pair as separate entries (FFmpeg ref2frm =
+                        // 4 * frame_id + (reference & 3)).
+                        fdc.cur_l0_ref_dpb = self
+                            .ref_list_l0
+                            .iter()
+                            .map(|e| e.dpb_idx * 4 + e.parity as usize)
+                            .collect();
                     } else {
                         fdc.cur_l0_ref_poc.clear();
                         fdc.cur_l0_ref_dpb.clear();
@@ -1239,7 +1247,11 @@ impl H264Decoder {
                             .iter()
                             .filter_map(|entry| self.dpb.get(entry.dpb_idx).map(|e| e.poc))
                             .collect();
-                        fdc.cur_l1_ref_dpb = self.ref_list_l1.iter().map(|e| e.dpb_idx).collect();
+                        fdc.cur_l1_ref_dpb = self
+                            .ref_list_l1
+                            .iter()
+                            .map(|e| e.dpb_idx * 4 + e.parity as usize)
+                            .collect();
                     } else {
                         fdc.cur_l1_ref_poc.clear();
                         fdc.cur_l1_ref_dpb.clear();
