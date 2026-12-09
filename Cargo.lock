@@ -2639,6 +2639,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-encoder-hevc"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-hevc",
+ "oxmpeg-codec-hevc-cabac",
+ "oxmpeg-codec-hevc-ps",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-fate"
 version = "0.2.0"
 dependencies = [

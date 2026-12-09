@@ -11,6 +11,7 @@ members = [
     "formats/oxmpeg-format-hevc",
     "codecs/oxmpeg-codec-pcm",
     "codecs/oxmpeg-encoder-h264",
+    "codecs/oxmpeg-encoder-hevc",
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
     "formats/oxmpeg-format-h264",
