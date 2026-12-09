@@ -1122,6 +1122,12 @@ pub fn decode_macroblock(
     ref_pics_l1: &[RefPic],
 ) -> Result<Macroblock> {
     // 1. Parse macroblock syntax via CAVLC
+    //
+    // MBAFF field MBs code a doubled reference index (FFmpeg h264_cavlc.c:866
+    // `ref_count << MB_MBAFF`), spanning both field views of every reference.
+    // Parse with the doubled count, then halve back to the frame index the MC
+    // path uses; `ref_raw_l0/l1` keeps the raw field index.
+    let field_refs = ctx.mb_field && ctx.is_mbaff;
     let mut mb = decode_mb_cavlc(
         br,
         slice_hdr.slice_type,
@@ -1130,13 +1136,23 @@ pub fn decode_macroblock(
         mb_x,
         mb_y,
         ctx.mb_width,
-        slice_hdr.num_ref_idx_l0_active,
-        slice_hdr.num_ref_idx_l1_active,
+        slice_hdr.num_ref_idx_l0_active << u32::from(field_refs),
+        slice_hdr.num_ref_idx_l1_active << u32::from(field_refs),
         ctx.direct_8x8_inference_flag,
         ctx.decode_chroma,
         ctx.mb_field,
         _sps.chroma_format_idc,
     )?;
+    if field_refs {
+        for i in 0..4 {
+            if mb.ref_idx_l0[i] >= 0 {
+                mb.ref_idx_l0[i] >>= 1;
+            }
+            if mb.ref_idx_l1[i] >= 0 {
+                mb.ref_idx_l1[i] >>= 1;
+            }
+        }
+    }
 
     // 2. Apply entropy-agnostic processing
     apply_macroblock(
@@ -2520,13 +2536,20 @@ pub fn decode_b_skip_mb(
                     4,
                     mv_l0,
                     ref_l0,
+                    0,
                     mv_l1,
                     ref_l1,
+                    0,
                     slice_hdr,
                 );
             } else if use_l0 {
-                let ref_pic = &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)];
-                apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l0);
+                let ref_pic = mc_ref_view(
+                    ctx,
+                    &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)],
+                    0,
+                    mb_y,
+                );
+                apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l0);
                 if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                     apply_weight_list(
                         ctx,
@@ -2542,8 +2565,13 @@ pub fn decode_b_skip_mb(
                     );
                 }
             } else if use_l1 {
-                let ref_pic = &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)];
-                apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l1);
+                let ref_pic = mc_ref_view(
+                    ctx,
+                    &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)],
+                    0,
+                    mb_y,
+                );
+                apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l1);
                 if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                     apply_weight_list(
                         ctx,
@@ -2627,13 +2655,20 @@ fn decode_b_inter_mb(
                     4,
                     mv_l0,
                     ref_l0,
+                    0,
                     mv_l1,
                     ref_l1,
+                    0,
                     slice_hdr,
                 );
             } else if use_l0 {
-                let ref_pic = &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)];
-                apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l0);
+                let ref_pic = mc_ref_view(
+                    ctx,
+                    &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)],
+                    0,
+                    mb_y,
+                );
+                apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l0);
                 if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                     apply_weight_list(
                         ctx,
@@ -2649,8 +2684,13 @@ fn decode_b_inter_mb(
                     );
                 }
             } else if use_l1 {
-                let ref_pic = &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)];
-                apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l1);
+                let ref_pic = mc_ref_view(
+                    ctx,
+                    &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)],
+                    0,
+                    mb_y,
+                );
+                apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l1);
                 if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                     apply_weight_list(
                         ctx,
@@ -2839,13 +2879,20 @@ fn decode_b_inter_mb(
                     ph,
                     mv_l0,
                     ref_l0,
+                    mb.ref_raw_l0[part],
                     mv_l1,
                     ref_l1,
+                    mb.ref_raw_l1[part],
                     slice_hdr,
                 );
             } else if uses_l0 && !ref_pics.is_empty() {
-                let ref_pic = &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)];
-                apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, pw, ph, mv_l0);
+                let ref_pic = mc_ref_view(
+                    ctx,
+                    &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)],
+                    mb.ref_raw_l0[part],
+                    mb_y,
+                );
+                apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, pw, ph, mv_l0);
                 if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                     apply_weight_list(
                         ctx,
@@ -2861,8 +2908,13 @@ fn decode_b_inter_mb(
                     );
                 }
             } else if uses_l1 && !ref_pics_l1.is_empty() {
-                let ref_pic = &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)];
-                apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, pw, ph, mv_l1);
+                let ref_pic = mc_ref_view(
+                    ctx,
+                    &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)],
+                    mb.ref_raw_l1[part],
+                    mb_y,
+                );
+                apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, pw, ph, mv_l1);
                 if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                     apply_weight_list(
                         ctx,
@@ -2949,13 +3001,20 @@ fn decode_b_8x8_mb(
                             4,
                             mv_l0,
                             ref_l0,
+                            0,
                             mv_l1,
                             ref_l1,
+                            0,
                             slice_hdr,
                         );
                     } else if use_l0 {
-                        let ref_pic = &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)];
-                        apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l0);
+                        let ref_pic = mc_ref_view(
+                            ctx,
+                            &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)],
+                            0,
+                            mb_y,
+                        );
+                        apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l0);
                         if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                             apply_weight_list(
                                 ctx,
@@ -2971,8 +3030,13 @@ fn decode_b_8x8_mb(
                             );
                         }
                     } else if use_l1 {
-                        let ref_pic = &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)];
-                        apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l1);
+                        let ref_pic = mc_ref_view(
+                            ctx,
+                            &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)],
+                            0,
+                            mb_y,
+                        );
+                        apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, 4, 4, mv_l1);
                         if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                             apply_weight_list(
                                 ctx,
@@ -3177,13 +3241,20 @@ fn decode_b_8x8_mb(
                         ph,
                         mv_l0,
                         ref_l0,
+                        mb.ref_raw_l0[part],
                         mv_l1,
                         ref_l1,
+                        mb.ref_raw_l1[part],
                         slice_hdr,
                     );
                 } else if uses_l0 && !ref_pics.is_empty() {
-                    let ref_pic = &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)];
-                    apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, pw, ph, mv_l0);
+                    let ref_pic = mc_ref_view(
+                        ctx,
+                        &ref_pics[(ref_l0 as usize).min(ref_pics.len() - 1)],
+                        mb.ref_raw_l0[part],
+                        mb_y,
+                    );
+                    apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, pw, ph, mv_l0);
                     if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                         apply_weight_list(
                             ctx,
@@ -3199,8 +3270,13 @@ fn decode_b_8x8_mb(
                         );
                     }
                 } else if uses_l1 && !ref_pics_l1.is_empty() {
-                    let ref_pic = &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)];
-                    apply_mc_partition(ctx, ref_pic, mb_x, mb_y, px_x, px_y, pw, ph, mv_l1);
+                    let ref_pic = mc_ref_view(
+                        ctx,
+                        &ref_pics_l1[(ref_l1 as usize).min(ref_pics_l1.len() - 1)],
+                        mb.ref_raw_l1[part],
+                        mb_y,
+                    );
+                    apply_mc_partition(ctx, &ref_pic, mb_x, mb_y, px_x, px_y, pw, ph, mv_l1);
                     if slice_hdr.use_weight || slice_hdr.use_weight_chroma {
                         apply_weight_list(
                             ctx,
@@ -3855,12 +3931,24 @@ fn apply_mc_bi_partition(
     block_h: usize,
     mv_l0: [i16; 2],
     ref_idx_l0: i8,
+    ref_raw_l0: i8,
     mv_l1: [i16; 2],
     ref_idx_l1: i8,
+    ref_raw_l1: i8,
     slice_hdr: &SliceHeader,
 ) {
-    let ref_l0 = &ref_pics[(ref_idx_l0.max(0) as usize).min(ref_pics.len() - 1)];
-    let ref_l1 = &ref_pics_l1[(ref_idx_l1.max(0) as usize).min(ref_pics_l1.len() - 1)];
+    let ref_l0 = mc_ref_view(
+        ctx,
+        &ref_pics[(ref_idx_l0.max(0) as usize).min(ref_pics.len() - 1)],
+        ref_raw_l0,
+        mb_y,
+    );
+    let ref_l1 = mc_ref_view(
+        ctx,
+        &ref_pics_l1[(ref_idx_l1.max(0) as usize).min(ref_pics_l1.len() - 1)],
+        ref_raw_l1,
+        mb_y,
+    );
 
     // Await L1 reference progress (L0 is awaited inside apply_mc_partition).
     // A field reference is addressed in field rows: doubled stride, bottom
@@ -3897,7 +3985,7 @@ fn apply_mc_bi_partition(
     // MC L0 into destination
     apply_mc_partition(
         ctx,
-        ref_l0,
+        &ref_l0,
         mb_x,
         mb_y,
         px_offset_x,
