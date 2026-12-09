@@ -7,7 +7,7 @@
 // Reference: ITU-T H.264 Sections 8.2.4 (list construction) and
 // 8.2.5 (reference picture marking), FFmpeg libavcodec/h264_refs.c
 
-use tracing::debug;
+use tracing::{debug, trace};
 
 use crate::dpb::{Dpb, RefStatus};
 use crate::slice::{MmcoOp, RefPicListModification, SliceHeader};
@@ -211,7 +211,10 @@ fn expand_short_term_b_field(
 
     let list0_order: Vec<(i32, i64, usize)> = before.iter().chain(after.iter()).copied().collect();
     let list1_order: Vec<(i32, i64, usize)> = after.iter().chain(before.iter()).copied().collect();
-    (interleave(&list0_order), interleave(&list1_order))
+    let l0 = interleave(&list0_order);
+    let l1 = interleave(&list1_order);
+    trace!(current_poc, structure, ?pics, ?before, ?after, l0 = ?l0.iter().map(|e| (e.dpb_idx, e.parity, e.pic_num)).collect::<Vec<_>>(), l1 = ?l1.iter().map(|e| (e.dpb_idx, e.parity, e.pic_num)).collect::<Vec<_>>(), "B field list built");
+    (l0, l1)
 }
 
 /// Expand the DPB's long-term references into field entries.
@@ -539,6 +542,10 @@ fn apply_ref_pic_list_modification(
 ) {
     let mask = max_pic_num - 1;
     let mut pred_pic_num = current_pic_num;
+    trace!(
+        ?mods,
+        structure, current_pic_num, max_ref_count, "REFMOD start"
+    );
 
     for (index, modification) in mods.iter().enumerate() {
         match modification.idc {
@@ -553,6 +560,13 @@ fn apply_ref_pic_list_modification(
                 if let Some(entry) = find_ref_entry(dpb, pred_pic_num, structure, false) {
                     reorder_list(list, entry, index, max_ref_count);
                 }
+                trace!(
+                    index,
+                    idc = modification.idc,
+                    val = modification.val,
+                    pred_pic_num,
+                    "REFMOD step"
+                );
             }
             2 => {
                 if let Some(entry) = find_ref_entry(dpb, modification.val as i64, structure, true) {
@@ -663,7 +677,7 @@ pub fn mark_reference(
 ///
 /// Removes the short-term reference with the smallest FrameNumWrap value,
 /// where FrameNumWrap handles wrap-around relative to current_frame_num.
-fn sliding_window_mark(
+pub(crate) fn sliding_window_mark(
     dpb: &mut Dpb,
     max_num_ref_frames: u32,
     current_dpb_idx: Option<usize>,
@@ -673,7 +687,31 @@ fn sliding_window_mark(
     let num_st = dpb.num_short_term();
     let num_lt = dpb.num_long_term();
 
-    if num_st > 0 && (num_st + num_lt) as u32 >= max_num_ref_frames.max(1) {
+    trace!(
+        current_frame_num,
+        num_st,
+        num_lt,
+        max_num_ref_frames,
+        current_dpb_idx,
+        current_status = ?current_dpb_idx.and_then(|i| dpb.get(i)).map(|e| e.status),
+        "sliding window mark"
+    );
+
+    // FFmpeg generate_sliding_window_mmcos() (h264_refs.c) runs before the
+    // current picture is added to short_ref, and skips the second field of a
+    // complementary pair:
+    //   !(FIELD_PICTURE(h) && !h->first_field && h->cur_pic_ptr->reference)
+    // A field pair shares one DPB entry here and is marked once, after both
+    // fields, with the bottom field's start having already marked the entry
+    // ShortTerm (top-only ref_mask). Excluding the current entry reproduces
+    // both: the pair counts the same as FFmpeg's pre-insertion state, and the
+    // complementary field never evicts twice.
+    let current_is_st = current_dpb_idx
+        .and_then(|idx| dpb.get(idx))
+        .is_some_and(|e| e.status == RefStatus::ShortTerm);
+    let num_st_others = num_st.saturating_sub(usize::from(current_is_st));
+
+    if num_st_others > 0 && (num_st_others + num_lt) as u32 >= max_num_ref_frames.max(1) {
         // Find the short-term ref with smallest FrameNumWrap.
         // FrameNumWrap = frame_num - MaxFrameNum if frame_num > current_frame_num
         //              = frame_num               otherwise
@@ -701,6 +739,12 @@ fn sliding_window_mark(
             }
         }
         if let Some(idx) = oldest_idx {
+            trace!(
+                evicted_idx = idx,
+                evicted_frame_num = dpb.get(idx).map(|e| e.frame_num),
+                evicted_poc = dpb.get(idx).map(|e| e.poc),
+                "sliding window evict"
+            );
             dpb.mark_unused(idx);
         }
     }
@@ -987,6 +1031,8 @@ mod tests {
             needs_output: false,
             ref_poc_l0: Vec::new(),
             ref_poc_l1: Vec::new(),
+            ref_poc_field_l0: [Vec::new(), Vec::new()],
+            ref_poc_field_l1: [Vec::new(), Vec::new()],
         }
     }
 

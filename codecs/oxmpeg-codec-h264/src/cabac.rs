@@ -2884,6 +2884,9 @@ pub fn decode_mb_cabac(
         is_intra4x4 = mb.is_intra4x4,
         is_intra16x16 = mb.is_intra16x16,
         is_pcm = mb.is_pcm,
+        cabac_low = reader.low,
+        cabac_range = reader.range,
+        cabac_pos = reader.pos,
         "CABAC decoded MB"
     );
 

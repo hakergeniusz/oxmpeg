@@ -230,6 +230,10 @@ pub struct H264Decoder {
     prev_poc_lsb: u32,
     /// Computed POC for the current picture.
     current_poc: i32,
+    /// Top/bottom field POCs of the current picture (i32::MAX = unknown).
+    /// Mirrors FFmpeg H264Picture.field_poc; only the field being decoded is
+    /// set for field pictures.
+    current_field_poc: [i32; 2],
     /// nal_ref_idc of the current picture (non-zero = reference).
     current_nal_ref_idc: u8,
     /// POC type 1/2 state: frame_num_offset for wrap detection.
@@ -485,6 +489,7 @@ impl H264Decoder {
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
             current_poc: 0,
+            current_field_poc: [i32::MAX, i32::MAX],
             current_nal_ref_idc: 0,
             frame_num_offset: 0,
             prev_frame_num_offset: 0,
@@ -608,7 +613,13 @@ impl H264Decoder {
         if is_idr {
             self.prev_poc_msb = 0;
             self.prev_poc_lsb = 0;
-            return hdr.pic_order_cnt_lsb as i32;
+            let poc = hdr.pic_order_cnt_lsb as i32;
+            let mut field_poc = [poc, poc];
+            if !hdr.field_pic_flag {
+                field_poc[1] += hdr.delta_pic_order_cnt_bottom;
+            }
+            self.set_current_field_poc(hdr, field_poc);
+            return poc;
         }
 
         let max_poc_lsb = 1u32 << sps.log2_max_poc_lsb;
@@ -627,7 +638,26 @@ impl H264Decoder {
             self.prev_poc_msb
         };
 
-        poc_msb + poc_lsb as i32
+        let poc = poc_msb + poc_lsb as i32;
+        let mut field_poc = [poc, poc];
+        if !hdr.field_pic_flag {
+            field_poc[1] += hdr.delta_pic_order_cnt_bottom;
+        }
+        self.set_current_field_poc(hdr, field_poc);
+        poc
+    }
+
+    /// Record the current picture's field POCs (FFmpeg h264_parse.c
+    /// ff_h264_init_poc): for a field picture only the decoded field's entry
+    /// is set, the complementary field keeps i32::MAX.
+    fn set_current_field_poc(&mut self, hdr: &SliceHeader, field_poc: [i32; 2]) {
+        if !hdr.field_pic_flag {
+            self.current_field_poc = field_poc;
+        } else if hdr.bottom_field_flag {
+            self.current_field_poc = [i32::MAX, field_poc[1]];
+        } else {
+            self.current_field_poc = [field_poc[0], i32::MAX];
+        }
     }
 
     /// Compute frame_num_offset, handling wrap when frame_num < prev_frame_num.
@@ -648,18 +678,19 @@ impl H264Decoder {
     /// Compute POC for poc_type == 2.
     ///
     /// Reference: FFmpeg h264_parse.c:344-352.
-    fn compute_poc_type2(&self, frame_num: u32, nal_ref_idc: u8) -> i32 {
+    fn compute_poc_type2(&mut self, frame_num: u32, nal_ref_idc: u8) -> i32 {
         let mut poc = 2 * (self.frame_num_offset + frame_num as i32);
         if nal_ref_idc == 0 {
             poc -= 1;
         }
+        self.current_field_poc = [poc, poc];
         poc
     }
 
     /// Compute POC for poc_type == 1.
     ///
     /// Reference: FFmpeg h264_parse.c:308-343.
-    fn compute_poc_type1(&self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i32 {
+    fn compute_poc_type1(&mut self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i32 {
         let abs_frame_num = if sps.num_ref_frames_in_poc_cycle != 0 {
             let mut afn = self.frame_num_offset + hdr.frame_num as i32;
             if nal_ref_idc == 0 && afn > 0 {
@@ -691,11 +722,13 @@ impl H264Decoder {
 
         // field_poc[0] and field_poc[1], take min for frame POC
         let field_poc_0 = expectedpoc + hdr.delta_pic_order_cnt[0] as i64;
-        let field_poc_1 = field_poc_0
-            + sps.offset_for_top_to_bottom_field as i64
-            + hdr.delta_pic_order_cnt[1] as i64;
+        let mut field_poc_1 = field_poc_0 + sps.offset_for_top_to_bottom_field as i64;
+        if !hdr.field_pic_flag {
+            field_poc_1 += hdr.delta_pic_order_cnt[1] as i64;
+        }
 
         // For frame mode, POC is min of both fields
+        self.set_current_field_poc(hdr, [field_poc_0 as i32, field_poc_1 as i32]);
         (field_poc_0.min(field_poc_1)) as i32
     }
 
@@ -861,6 +894,8 @@ impl H264Decoder {
                 needs_output: false,
                 ref_poc_l0: Vec::new(),
                 ref_poc_l1: Vec::new(),
+                ref_poc_field_l0: [Vec::new(), Vec::new()],
+                ref_poc_field_l1: [Vec::new(), Vec::new()],
             };
 
             // Make room if DPB is full
@@ -942,6 +977,16 @@ impl H264Decoder {
                     &self.pps_list,
                 )?;
 
+                trace!(
+                    field_pic = hdr.field_pic_flag,
+                    bottom = hdr.bottom_field_flag,
+                    poc_lsb = hdr.pic_order_cnt_lsb,
+                    first_mb = hdr.first_mb_in_slice,
+                    frame_num = hdr.frame_num,
+                    slice_type = ?hdr.slice_type,
+                    "SLICE header parsed"
+                );
+
                 // Look up PPS and SPS for this slice (clone to avoid borrow conflicts)
                 let pps = self.pps_list[hdr.pps_id as usize]
                     .clone()
@@ -1004,6 +1049,24 @@ impl H264Decoder {
                     hdr.first_mb_in_slice == 0 && !paff_continuation
                 };
                 let is_first_slice_of_picture = starts_new_picture;
+
+                if paff_continuation && hdr.field_pic_flag && hdr.bottom_field_flag {
+                    // The complementary bottom field never runs the picture-start
+                    // POC computation. Derive its field POC with the POC state
+                    // left by the top field (FFmpeg recomputes per slice).
+                    match sps.poc_type {
+                        0 => {
+                            self.current_field_poc[1] =
+                                self.prev_poc_msb + hdr.pic_order_cnt_lsb as i32;
+                        }
+                        2 => {
+                            self.current_field_poc[1] = self.current_field_poc[0];
+                        }
+                        _ => {
+                            self.current_field_poc[1] = self.current_field_poc[0];
+                        }
+                    }
+                }
 
                 // Check if this starts a new frame
                 if starts_new_picture {
@@ -1072,6 +1135,15 @@ impl H264Decoder {
                         self.current_poc = self.compute_poc_type2(hdr.frame_num, nalu.nal_ref_idc);
                     }
 
+                    trace!(
+                        poc = self.current_poc,
+                        field_poc = ?self.current_field_poc,
+                        field_pic = hdr.field_pic_flag,
+                        bottom = hdr.bottom_field_flag,
+                        poc_lsb = hdr.pic_order_cnt_lsb,
+                        "POC computed"
+                    );
+
                     // Early DPB insertion (Phase 3): store a placeholder so
                     // later frames can find this picture in ref lists. MC will
                     // wait_for_row() until the needed rows are decoded.
@@ -1111,6 +1183,26 @@ impl H264Decoder {
                         entry.status = RefStatus::ShortTerm;
                         entry.ref_mask = 1;
                     }
+                    // FFmpeg marks references at the end of every field, so the
+                    // top field's sliding window already ran before this
+                    // bottom field builds its reference list (h264_refs.c
+                    // generate_sliding_window_mmcos). Doing it only at pair end
+                    // would leave one extra picture visible to the bottom field.
+                    if !is_idr {
+                        let top_explicit = self
+                            .current_last_hdr
+                            .as_ref()
+                            .is_some_and(|h| h.adaptive_ref_pic_marking);
+                        if !top_explicit && let Some(idx) = self.current_dpb_idx {
+                            refs::sliding_window_mark(
+                                &mut self.dpb,
+                                sps.max_num_ref_frames,
+                                Some(idx),
+                                hdr.frame_num,
+                                1u32 << sps.log2_max_frame_num,
+                            );
+                        }
+                    }
                     if let Some(fdc) = self.current_fdc.as_mut() {
                         // The top field is not decoded yet at parse time (the
                         // frame is dispatched later), so progress is published
@@ -1127,6 +1219,10 @@ impl H264Decoder {
                 // reference list; I-slices clear the lists.
                 if hdr.slice_type.is_p() {
                     let max_frame_num = 1u32 << sps.log2_max_frame_num;
+                    trace!(
+                        dpb = ?self.dpb.entries.iter().enumerate().filter_map(|(i, e)| e.as_ref().map(|e| (i, e.poc, e.frame_num, e.status, e.ref_mask))).collect::<Vec<_>>(),
+                        "DPB state at slice"
+                    );
                     self.ref_list_l0 = refs::build_ref_list_p(
                         &self.dpb,
                         &hdr,
@@ -1218,6 +1314,20 @@ impl H264Decoder {
                         self.ref_list_l0.iter().filter_map(to_ref_pic).collect();
                     let ref_pic_list_l1: Vec<RefPic> =
                         self.ref_list_l1.iter().filter_map(to_ref_pic).collect();
+                    {
+                        // Accumulate per-field ref POC lists for the field pair
+                        // (FFmpeg H264Picture.ref_poc[field][list]).
+                        let l0: Vec<i32> = ref_pic_list.iter().map(|r| r.poc).collect();
+                        let l1: Vec<i32> = ref_pic_list_l1.iter().map(|r| r.poc).collect();
+                        if hdr.field_pic_flag {
+                            let par = usize::from(hdr.bottom_field_flag);
+                            fdc.cur_ref_poc_field_l0[par] = l0;
+                            fdc.cur_ref_poc_field_l1[par] = l1;
+                        } else {
+                            fdc.cur_ref_poc_field_l0 = [l0.clone(), l0];
+                            fdc.cur_ref_poc_field_l1 = [l1.clone(), l1];
+                        }
+                    }
 
                     // Set per-slice DPB-derived state on the FDC, then snapshot
                     // into SliceWorkUnit. Use std::mem::take to move large vectors
@@ -1269,6 +1379,8 @@ impl H264Decoder {
                             fdc.col_poc = entry.poc;
                             fdc.col_ref_poc_l0 = entry.ref_poc_l0.clone();
                             fdc.col_ref_poc_l1 = entry.ref_poc_l1.clone();
+                            fdc.col_ref_field_poc_l0 = entry.ref_poc_field_l0.clone();
+                            fdc.col_ref_field_poc_l1 = entry.ref_poc_field_l1.clone();
                             fdc.col_l1_is_long_term =
                                 entry.status == crate::dpb::RefStatus::LongTerm;
                         }
@@ -1278,8 +1390,75 @@ impl H264Decoder {
                         if pps.weighted_bipred_idc == 2 {
                             fdc.compute_implicit_weights();
                         }
+
+                        // Field-aware temporal direct inputs (FFmpeg
+                        // h264_direct.c ff_h264_direct_ref_list_init +
+                        // ff_h264_direct_dist_scale_factor).
+                        if hdr.slice_type.is_b() && !ref_pic_list_l1.is_empty() {
+                            let col_parity = self.ref_list_l1[0].parity;
+                            fdc.col_field_poc = ref_pic_list_l1[0].poc;
+                            fdc.col_fieldoff = if hdr.field_pic_flag
+                                && (u32::from(col_parity) & u32::from(field_structure)) == 0
+                            {
+                                2 * col_parity as i32 - 3
+                            } else {
+                                0
+                            };
+                            fdc.cur_l0_ref_field_poc = ref_pic_list.iter().map(|r| r.poc).collect();
+                            let cur_field_poc = if hdr.field_pic_flag {
+                                self.current_field_poc[usize::from(hdr.bottom_field_flag)]
+                            } else {
+                                self.current_field_poc[0]
+                            };
+                            fdc.dist_scale_factor = ref_pic_list
+                                .iter()
+                                .map(|r| {
+                                    let poc0 = r.poc;
+                                    let td = (fdc.col_field_poc - poc0).clamp(-128, 127);
+                                    if td == 0 {
+                                        256
+                                    } else {
+                                        let tb = (cur_field_poc - poc0).clamp(-128, 127);
+                                        let tx = (16384 + (td.abs() >> 1)) / td;
+                                        ((tb * tx + 32) >> 6).clamp(-1024, 1023)
+                                    }
+                                })
+                                .collect();
+                            // map_col_to_list0 (fill_colmap, field pictures).
+                            let colfield = usize::from((col_parity & 1) ^ 1);
+                            let mut map0 = vec![0i32; 16 + 32];
+                            let mut map1 = vec![0i32; 16 + 32];
+                            for (mi, col_list) in [
+                                &fdc.col_ref_field_poc_l0[colfield],
+                                &fdc.col_ref_field_poc_l1[colfield],
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let map = if mi == 0 { &mut map0 } else { &mut map1 };
+                                for (old_ref, &cpoc) in col_list.iter().enumerate() {
+                                    if let Some(j) =
+                                        fdc.cur_l0_ref_field_poc.iter().position(|&p| p == cpoc)
+                                    {
+                                        map[old_ref] = j as i32;
+                                    }
+                                }
+                            }
+                            fdc.map_col_to_list0 = [map0, map1];
+                        }
                     }
 
+                    if hdr.slice_type.is_b() {
+                        for (i, entry) in self.ref_list_l1.iter().enumerate() {
+                            trace!(
+                                i,
+                                dpb_idx = entry.dpb_idx,
+                                parity = entry.parity,
+                                pic_num = entry.pic_num,
+                                "ref_pic_list L1 entry"
+                            );
+                        }
+                    }
                     if hdr.slice_type.is_p() || hdr.slice_type.is_b() {
                         for entry in &self.ref_list_l0 {
                             if let Some(e) = self.dpb.get(entry.dpb_idx) {
@@ -1298,8 +1477,10 @@ impl H264Decoder {
                                 trace!(
                                     frame_num = self.frame_num,
                                     dpb_idx = entry.dpb_idx,
+                                    parity = entry.parity,
                                     ref_frame_num = e.frame_num,
                                     ref_poc = e.poc,
+                                    field_poc = ?e.field_poc,
                                     status = ?e.status,
                                     row128 = ?row128,
                                     "ref_pic_list L0 entry"
@@ -1307,6 +1488,12 @@ impl H264Decoder {
                             }
                         }
                     }
+
+                    fdc.field_parity = if hdr.field_pic_flag {
+                        u8::from(hdr.bottom_field_flag)
+                    } else {
+                        2
+                    };
 
                     // Snapshot per-slice state into SliceWorkUnit.
                     // Use take() for large vectors to avoid double-cloning:
@@ -1335,6 +1522,15 @@ impl H264Decoder {
                         col_ref_poc_l1: std::mem::take(&mut fdc.col_ref_poc_l1),
                         implicit_weight: std::mem::take(&mut fdc.implicit_weight),
                         cur_poc: fdc.cur_poc,
+                        cur_field_poc: self.current_field_poc,
+                        field_parity: fdc.field_parity,
+                        col_field_poc: fdc.col_field_poc,
+                        col_ref_field_poc_l0: std::mem::take(&mut fdc.col_ref_field_poc_l0),
+                        col_ref_field_poc_l1: std::mem::take(&mut fdc.col_ref_field_poc_l1),
+                        col_fieldoff: fdc.col_fieldoff,
+                        cur_l0_ref_field_poc: std::mem::take(&mut fdc.cur_l0_ref_field_poc),
+                        dist_scale_factor: std::mem::take(&mut fdc.dist_scale_factor),
+                        map_col_to_list0: std::mem::take(&mut fdc.map_col_to_list0),
                         next_slice_first_mb: 0, // computed in finish_current_frame
                     });
 
@@ -1691,6 +1887,7 @@ impl H264Decoder {
             .iter()
             .filter_map(|entry| self.dpb.get(entry.dpb_idx).map(|e| e.poc))
             .collect();
+
         let ref_poc_l1: Vec<i32> = in_flight
             .ref_list_l1
             .iter()
@@ -1708,12 +1905,29 @@ impl H264Decoder {
                 ref_poc_l0,
                 ref_poc_l1,
             );
+            if let Some(e) = self.dpb.get_mut(idx) {
+                let fp = in_flight.fdc.cur_field_poc;
+                if fp[0] != i32::MAX {
+                    e.field_poc[0] = fp[0];
+                }
+                if fp[1] != i32::MAX {
+                    e.field_poc[1] = fp[1];
+                }
+                for par in 0..2 {
+                    if !in_flight.fdc.cur_ref_poc_field_l0[par].is_empty() {
+                        e.ref_poc_field_l0[par] = in_flight.fdc.cur_ref_poc_field_l0[par].clone();
+                    }
+                    if !in_flight.fdc.cur_ref_poc_field_l1[par].is_empty() {
+                        e.ref_poc_field_l1[par] = in_flight.fdc.cur_ref_poc_field_l1[par].clone();
+                    }
+                }
+            }
             Some(idx)
         } else {
             let entry = DpbEntry {
                 pic: in_flight.fdc.pic.into_shared(),
                 poc: in_flight.poc,
-                field_poc: [in_flight.poc, in_flight.poc],
+                field_poc: in_flight.fdc.cur_field_poc,
                 ref_mask: 0,
                 frame_num: in_flight.frame_num_h264,
                 status: RefStatus::Unused,
@@ -1726,6 +1940,8 @@ impl H264Decoder {
                 needs_output: false,
                 ref_poc_l0,
                 ref_poc_l1,
+                ref_poc_field_l0: in_flight.fdc.cur_ref_poc_field_l0.clone(),
+                ref_poc_field_l1: in_flight.fdc.cur_ref_poc_field_l1.clone(),
             };
 
             if self.dpb.is_full() {
