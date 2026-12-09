@@ -19,7 +19,7 @@ use crate::dequant::{self, Dequant4Table, Dequant8Table};
 use crate::idct;
 use crate::intra_pred;
 use crate::mc;
-use crate::mvpred::{self, MvContext};
+use crate::mvpred::{self, MbaffMap, MvContext, NeighborInfo};
 use crate::pps::Pps;
 use crate::shared_picture::{BufferPool, PicHandle, PictureFormat, RefPic};
 use crate::slice::{SliceHeader, SliceType};
@@ -629,6 +629,69 @@ impl FrameDecodeContext {
             bi_scratch_v: [0u8; 128],
             postpone_deblock: false,
         }
+    }
+
+    /// MBAFF field/frame context for MV-prediction neighbour lookups.
+    ///
+    /// FFmpeg's fill_decode_caches maps neighbour MVs into the current MB's
+    /// domain (MAP_MVS) before pred_motion runs; MvContext needs the current
+    /// field mode, the per-MB field flags and whether this is an MBAFF frame.
+    fn mbaff_map(&self) -> MbaffMap<'_> {
+        MbaffMap {
+            mb_field_flags: &self.mb_field_flag,
+            curr_field: self.mb_field,
+            frame_mbaff: self.is_mbaff,
+        }
+    }
+
+    /// Neighbour lookup for MV prediction (list 0, slice-aware).
+    #[allow(clippy::too_many_arguments)]
+    fn neighbors_slice(
+        &self,
+        mb_x: u32,
+        mb_y: u32,
+        blk_x: u32,
+        blk_y: u32,
+        part_width: u32,
+        slice_table: Option<&[u16]>,
+        current_slice: u16,
+    ) -> NeighborInfo {
+        self.mv_ctx.get_neighbors_slice_mapped(
+            mb_x,
+            mb_y,
+            blk_x,
+            blk_y,
+            part_width,
+            slice_table,
+            current_slice,
+            self.mbaff_map(),
+        )
+    }
+
+    /// Neighbour lookup for MV prediction of an arbitrary list.
+    #[allow(clippy::too_many_arguments)]
+    fn neighbors_list(
+        &self,
+        mb_x: u32,
+        mb_y: u32,
+        blk_x: u32,
+        blk_y: u32,
+        part_width: u32,
+        slice_table: Option<&[u16]>,
+        current_slice: u16,
+        list: u8,
+    ) -> NeighborInfo {
+        self.mv_ctx.get_neighbors_list_mapped(
+            mb_x,
+            mb_y,
+            blk_x,
+            blk_y,
+            part_width,
+            slice_table,
+            current_slice,
+            list,
+            self.mbaff_map(),
+        )
     }
 
     /// Compute implicit weights for weighted_bipred_idc=2.
@@ -1479,7 +1542,7 @@ fn decode_inter_mb(
         0 => {
             // P_L0_16x16: one 16x16 partition
             let ref_idx = mb.ref_idx_l0[0].max(0) as usize;
-            let n = ctx.mv_ctx.get_neighbors_slice(
+            let n = ctx.neighbors_slice(
                 mb_x,
                 mb_y,
                 0,
@@ -1529,7 +1592,7 @@ fn decode_inter_mb(
             for part in 0..2u32 {
                 let ref_idx = mb.ref_idx_l0[part as usize].max(0) as usize;
                 let blk_y = part * 2; // 0 for top, 2 for bottom
-                let n = ctx.mv_ctx.get_neighbors_slice(
+                let n = ctx.neighbors_slice(
                     mb_x,
                     mb_y,
                     0,
@@ -1584,7 +1647,7 @@ fn decode_inter_mb(
             for part in 0..2u32 {
                 let ref_idx = mb.ref_idx_l0[part as usize].max(0) as usize;
                 let blk_x = part * 2; // 0 for left, 2 for right
-                let n = ctx.mv_ctx.get_neighbors_slice(
+                let n = ctx.neighbors_slice(
                     mb_x,
                     mb_y,
                     blk_x,
@@ -1642,7 +1705,7 @@ fn decode_inter_mb(
                 match sub_type {
                     0 => {
                         // 8x8 sub-partition
-                        let n = ctx.mv_ctx.get_neighbors_slice(
+                        let n = ctx.neighbors_slice(
                             mb_x,
                             mb_y,
                             part_x,
@@ -1719,7 +1782,7 @@ fn decode_inter_mb(
                         // 8x4 sub-partition: two 8x4 blocks
                         for sub in 0..2u32 {
                             let sub_y = part_y + sub;
-                            let n = ctx.mv_ctx.get_neighbors_slice(
+                            let n = ctx.neighbors_slice(
                                 mb_x,
                                 mb_y,
                                 part_x,
@@ -1792,7 +1855,7 @@ fn decode_inter_mb(
                         // 4x8 sub-partition: two 4x8 blocks
                         for sub in 0..2u32 {
                             let sub_x = part_x + sub;
-                            let n = ctx.mv_ctx.get_neighbors_slice(
+                            let n = ctx.neighbors_slice(
                                 mb_x,
                                 mb_y,
                                 sub_x,
@@ -1866,7 +1929,7 @@ fn decode_inter_mb(
                         for sub in 0..4u32 {
                             let sub_x = part_x + (sub % 2);
                             let sub_y = part_y + (sub / 2);
-                            let n = ctx.mv_ctx.get_neighbors_slice(
+                            let n = ctx.neighbors_slice(
                                 mb_x,
                                 mb_y,
                                 sub_x,
@@ -2340,7 +2403,7 @@ pub fn decode_skip_mb(
         }
     } else {
         // Compute skip MV from neighbors
-        let n = ctx.mv_ctx.get_neighbors_slice(
+        let n = ctx.neighbors_slice(
             mb_x,
             mb_y,
             0,
@@ -2655,7 +2718,7 @@ fn decode_b_inter_mb(
 
             // Compute L0 MV
             let mv_l0 = if uses_l0 {
-                let n = ctx.mv_ctx.get_neighbors_slice(
+                let n = ctx.neighbors_slice(
                     mb_x,
                     mb_y,
                     blk_x,
@@ -2715,7 +2778,7 @@ fn decode_b_inter_mb(
 
             // Compute L1 MV using L1 neighbor context
             let mv_l1 = if uses_l1 {
-                let n = ctx.mv_ctx.get_neighbors_list(
+                let n = ctx.neighbors_list(
                     mb_x,
                     mb_y,
                     blk_x,
@@ -2980,7 +3043,7 @@ fn decode_b_8x8_mb(
 
                 // Compute L0 MV
                 let mv_l0 = if uses_l0 {
-                    let n = ctx.mv_ctx.get_neighbors_slice(
+                    let n = ctx.neighbors_slice(
                         mb_x,
                         mb_y,
                         sub_blk_x,
@@ -3036,7 +3099,7 @@ fn decode_b_8x8_mb(
 
                 // Compute L1 MV
                 let mv_l1 = if uses_l1 {
-                    let n = ctx.mv_ctx.get_neighbors_list(
+                    let n = ctx.neighbors_list(
                         mb_x,
                         mb_y,
                         sub_blk_x,
@@ -3293,7 +3356,7 @@ fn pred_spatial_direct(
     // If ref >= 0, compute MV via median prediction matching the selected ref.
     // Reference: FFmpeg h264_direct.c lines 224-267
     for list in 0..2u8 {
-        let n = ctx.mv_ctx.get_neighbors_list(
+        let n = ctx.neighbors_list(
             mb_x,
             mb_y,
             0,
