@@ -327,8 +327,12 @@ fn main() {
                     }
                     let decoder = decoders[si].as_mut().unwrap();
                     if let Err(e) = decoder.send_packet(Some(&packet)) {
+                        // FFmpeg's CLI treats a decode error as non-fatal
+                        // (ffmpeg_dec.c): log it, drop the packet and keep
+                        // feeding the decoder. The frames still buffered in
+                        // the decoder are flushed at EOF.
                         eprintln!("Error decoding packet for stream {si}: {e}");
-                        std::process::exit(1);
+                        continue;
                     }
                     drain_frames(
                         decoder.as_mut(),
@@ -511,8 +515,10 @@ fn drain_frames(
             Err(Error::Again) => break,
             Err(Error::Eof) => break,
             Err(e) => {
+                // Same non-fatal policy as send: FFmpeg's CLI reports the
+                // decode error and keeps going with the next packet.
                 eprintln!("Error receiving frame from stream {si}: {e}");
-                std::process::exit(1);
+                break;
             }
         }
     }
