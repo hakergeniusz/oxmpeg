@@ -1260,6 +1260,19 @@ fn ref_to_frame(ref_raw: i32, halve: bool) -> i8 {
     }
 }
 
+/// Store a decoded reference index: frame-domain for motion compensation
+/// and the raw FFmpeg field-domain value for the colocated picture.
+#[inline]
+fn store_ref_idx(mb: &mut Macroblock, list: usize, part: usize, raw: i32, halve: bool) {
+    if list == 0 {
+        mb.ref_idx_l0[part] = ref_to_frame(raw, halve);
+        mb.ref_idx_raw_l0[part] = raw as i8;
+    } else {
+        mb.ref_idx_l1[part] = ref_to_frame(raw, halve);
+        mb.ref_idx_raw_l1[part] = raw as i8;
+    }
+}
+
 /// Check if a cache position refers to a direct-mode neighbor MB.
 /// Col 3 → left MB, row 0 → top MB, anything else → intra-MB (not direct).
 fn is_cache_pos_direct(cache: &CabacDecodeCache, pos: usize) -> bool {
@@ -2460,7 +2473,7 @@ pub fn decode_mb_cabac(
                 let mut ref_raw = 0i32;
                 if ref_count_l0 > 1 {
                     ref_raw = decode_cabac_mb_ref(reader, state, cache, 0, SCAN8[0], false);
-                    mb.ref_idx_l0[0] = ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                    store_ref_idx(&mut mb, 0, 0, ref_raw, mb_field && frame_mbaff);
                 } else {
                     mb.ref_idx_l0[0] = 0;
                 }
@@ -2476,8 +2489,7 @@ pub fn decode_mb_cabac(
                     let mut ref_raw = 0i32;
                     if ref_count_l0 > 1 {
                         ref_raw = decode_cabac_mb_ref(reader, state, cache, 0, scan8_n, false);
-                        mb.ref_idx_l0[part as usize] =
-                            ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                        store_ref_idx(&mut mb, 0, part as usize, ref_raw, mb_field && frame_mbaff);
                     } else {
                         mb.ref_idx_l0[part as usize] = 0;
                     }
@@ -2497,8 +2509,7 @@ pub fn decode_mb_cabac(
                     let mut ref_raw = 0i32;
                     if ref_count_l0 > 1 {
                         ref_raw = decode_cabac_mb_ref(reader, state, cache, 0, scan8_n, false);
-                        mb.ref_idx_l0[part as usize] =
-                            ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                        store_ref_idx(&mut mb, 0, part as usize, ref_raw, mb_field && frame_mbaff);
                     } else {
                         mb.ref_idx_l0[part as usize] = 0;
                     }
@@ -2526,7 +2537,7 @@ pub fn decode_mb_cabac(
                     let mut ref_raw = 0i32;
                     if ref_count > 1 {
                         ref_raw = decode_cabac_mb_ref(reader, state, cache, 0, SCAN8[i * 4], false);
-                        mb.ref_idx_l0[i] = ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                        store_ref_idx(&mut mb, 0, i, ref_raw, mb_field && frame_mbaff);
                     } else {
                         mb.ref_idx_l0[i] = 0;
                     }
@@ -2593,7 +2604,7 @@ pub fn decode_mb_cabac(
                 let mut ref_raw = 0i32;
                 if info.2 && ref_count_l0 > 1 {
                     ref_raw = decode_cabac_mb_ref(reader, state, cache, 0, SCAN8[i * 4], true);
-                    mb.ref_idx_l0[i] = ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                    store_ref_idx(&mut mb, 0, i, ref_raw, mb_field && frame_mbaff);
                 } else if info.2 {
                     mb.ref_idx_l0[i] = 0;
                 }
@@ -2615,7 +2626,7 @@ pub fn decode_mb_cabac(
                 let mut ref_raw = 0i32;
                 if info.3 && ref_count_l1 > 1 {
                     ref_raw = decode_cabac_mb_ref(reader, state, cache, 1, SCAN8[i * 4], true);
-                    mb.ref_idx_l1[i] = ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                    store_ref_idx(&mut mb, 1, i, ref_raw, mb_field && frame_mbaff);
                 } else if info.3 {
                     mb.ref_idx_l1[i] = 0;
                 }
@@ -2693,16 +2704,17 @@ pub fn decode_mb_cabac(
         } else {
             // Non-8x8 B-slice partitions
             let part_count = mb.partition_count as usize;
+            let b_part_size = mb.b_part_size;
             // Scan8 positions for B partitions
             let ref_scan8 = |p: usize| -> usize {
-                match mb.b_part_size {
+                match b_part_size {
                     1 => SCAN8[p * 8], // 16x8
                     2 => SCAN8[p * 4], // 8x16
                     _ => SCAN8[0],     // 16x16
                 }
             };
             let part_dims = |_p: usize| -> (usize, usize) {
-                match mb.b_part_size {
+                match b_part_size {
                     1 => (4, 2), // 16x8
                     2 => (2, 4), // 8x16
                     _ => (4, 4), // 16x16
@@ -2716,7 +2728,7 @@ pub fn decode_mb_cabac(
                     let mut ref_raw = 0i32;
                     if ref_count_l0 > 1 {
                         ref_raw = decode_cabac_mb_ref(reader, state, cache, 0, scan8_n, true);
-                        mb.ref_idx_l0[p] = ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                        store_ref_idx(&mut mb, 0, p, ref_raw, mb_field && frame_mbaff);
                     } else {
                         mb.ref_idx_l0[p] = 0;
                     }
@@ -2731,7 +2743,7 @@ pub fn decode_mb_cabac(
                     let mut ref_raw = 0i32;
                     if ref_count_l1 > 1 {
                         ref_raw = decode_cabac_mb_ref(reader, state, cache, 1, scan8_n, true);
-                        mb.ref_idx_l1[p] = ref_to_frame(ref_raw, mb_field && frame_mbaff);
+                        store_ref_idx(&mut mb, 1, p, ref_raw, mb_field && frame_mbaff);
                     } else {
                         mb.ref_idx_l1[p] = 0;
                     }
@@ -2889,6 +2901,17 @@ pub fn decode_mb_cabac(
         cabac_pos = reader.pos,
         "CABAC decoded MB"
     );
+
+    // Raw reference indices default to the parsed value when no separate raw
+    // index was decoded (single-reference partitions).
+    for k in 0..4 {
+        if mb.ref_idx_raw_l0[k] < 0 && mb.ref_idx_l0[k] >= 0 {
+            mb.ref_idx_raw_l0[k] = mb.ref_idx_l0[k];
+        }
+        if mb.ref_idx_raw_l1[k] < 0 && mb.ref_idx_l1[k] >= 0 {
+            mb.ref_idx_raw_l1[k] = mb.ref_idx_l1[k];
+        }
+    }
 
     Ok(mb)
 }
