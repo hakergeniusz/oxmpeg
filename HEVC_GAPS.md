@@ -951,3 +951,34 @@ Full 227-vector sweep with the shared script unchanged: 221/227, same 5
 reference errors and the same `tile_row_order_damaged.hevc` failure as before,
 so no regression. Adding `-noautorotate -an` for dv84.mov to the sweep
 reference command counts it as a pass: 222/227.
+
+## 2026-12-09: damaged-stream vectors depend on FFmpeg's recycled buffers
+
+`hevc/two_first_slice.mp4` and `hevc/tile_row_order_damaged.hevc` fail on
+FFmpeg error concealment, not on a decoder difference, and their reference
+output is not a well-defined decode result.
+
+`two_first_slice.mp4` is truncated: the last video sample needs 37843 bytes
+but only 4881 remain, so its first NAL length (8248) exceeds the data. FFmpeg's
+CLI drops that packet and flushes at EOF. Before that, the IDR slice itself is
+corrupt: FFmpeg decodes the same CABAC bins up to CU (1808,208) and then reads
+`cu_qp_delta -27` (outside [-26,25]), logs "Skipping invalid undecodable
+NALU: 19" and outputs the partially decoded IDR. Oxmpeg's CU trace matches
+FFmpeg for the first 4916 CUs, then Oxmpeg kept decoding garbage until
+`CABAC_MAX_BIN` at CTB 138. After `c6ece4b` (the FATE harness no longer
+treats a decoder error as fatal, mirroring ffmpeg CLI), Oxmpeg emits the same
+34 frames and the first 30 CRCs match; the last 4 differ because FFmpeg's
+concealed IDR takes its missing CTBs from a recycled frame buffer (measured:
+all 391 missing CTBs plus chroma of output frame 30 are byte-identical to
+output frame 16).
+
+That content depends on FFmpeg's AVBufferPool history and thread count: frame
+30 is `0x7d8cccbb` with auto threads (12 cores), `0x5a9f05ae` with
+`-threads 1` and `0x3736cf1b` with `-threads 2`. `tile_row_order_damaged.hevc`
+likewise emits 5 frames with auto threads but 6 with `-threads 1`. Oxmpeg
+initializes undecoded planes to mid-gray and has no frame-buffer pool, so
+matching would require porting FFmpeg's pool and its threading timing.
+
+Both vectors should be treated like the vectors where FFmpeg itself fails
+(reference-dependent), not as decoder conformance targets. Full sweep after
+`c6ece4b`: 222/227, same pass set as the baseline.
