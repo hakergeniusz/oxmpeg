@@ -19,6 +19,13 @@ fn builder(width: u32, height: u32) -> EncoderBuilder {
     b
 }
 
+/// Builder forcing lossless I_PCM coding.
+fn pcm_builder(width: u32, height: u32) -> EncoderBuilder {
+    let mut b = builder(width, height);
+    b.options.set("intra", "pcm");
+    b
+}
+
 /// Append one plane filled by `f(x, y)`, tightly packed.
 fn push_plane(
     video: &mut oxmpeg_core::frame::VideoFrameData,
@@ -116,7 +123,7 @@ fn idr_pcm_single_ctb_roundtrips_losslessly() {
         |x, y| (x + y) as u8,
         |x, y| (x * 3 + y) as u8,
     );
-    let mut enc = HevcEncoder::new(&builder(16, 16)).unwrap();
+    let mut enc = HevcEncoder::new(&pcm_builder(16, 16)).unwrap();
     let data = encode(&mut enc, &frame);
     let frames = decode(&data);
     assert_eq!(frames.len(), 1);
@@ -133,7 +140,7 @@ fn idr_pcm_multi_ctb_roundtrips_losslessly() {
         |x, y| (128 + x as i32 - y as i32).clamp(0, 255) as u8,
         |x, y| ((x * y) % 256) as u8,
     );
-    let mut enc = HevcEncoder::new(&builder(64, 48)).unwrap();
+    let mut enc = HevcEncoder::new(&pcm_builder(64, 48)).unwrap();
     let data = encode(&mut enc, &frame);
     let frames = decode(&data);
     assert_eq!(frames.len(), 1);
@@ -150,7 +157,7 @@ fn idr_pcm_wide_picture_roundtrips_losslessly() {
         |x, y| (200 - x - y) as u8,
         |x, y| (x ^ y) as u8,
     );
-    let mut enc = HevcEncoder::new(&builder(176, 144)).unwrap();
+    let mut enc = HevcEncoder::new(&pcm_builder(176, 144)).unwrap();
     let data = encode(&mut enc, &frame);
     let frames = decode(&data);
     assert_eq!(frames.len(), 1);
@@ -213,4 +220,152 @@ fn frame_size_mismatch_is_rejected() {
 fn non_ctb_multiple_dimensions_are_rejected() {
     assert!(HevcEncoder::new(&builder(24, 16)).is_err());
     assert!(HevcEncoder::new(&builder(16, 24)).is_err());
+}
+
+/// PSNR (dB) of the visible luma plane against the source.
+fn luma_psnr(input: &Frame, decoded: &Frame) -> f64 {
+    let a = input.video().unwrap();
+    let b = decoded.video().unwrap();
+    let pa = &a.planes[0];
+    let pb = &b.planes[0];
+    let sa = pa.buffer.data();
+    let sb = pb.buffer.data();
+    let mut sse = 0f64;
+    for y in 0..a.height as usize {
+        for x in 0..a.width as usize {
+            let d = f64::from(sa[pa.offset + y * pa.linesize + x])
+                - f64::from(sb[pb.offset + y * pb.linesize + x]);
+            sse += d * d;
+        }
+    }
+    let mse = sse / f64::from(a.width * a.height);
+    10.0 * (255.0f64 * 255.0 / mse).log10()
+}
+
+#[test]
+fn lossy_intra_quality_tracks_qp() {
+    let frame = yuv420_frame(
+        176,
+        144,
+        |x, y| ((x * 3 + y * 5) % 256) as u8,
+        |x, y| (128 + x as i32 - y as i32).clamp(0, 255) as u8,
+        |x, y| (x ^ y) as u8,
+    );
+    let mut prev = f64::INFINITY;
+    for qp in [8, 16, 26, 34, 42] {
+        let mut b = builder(176, 144);
+        b.options.set("qp", qp.to_string());
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let data = encode(&mut enc, &frame);
+        let frames = decode(&data);
+        let psnr = luma_psnr(&frame, &frames[0]);
+        eprintln!("QP {qp}: luma PSNR {psnr:.2} dB");
+        assert!(
+            psnr < prev + 0.01,
+            "QP {qp}: PSNR {psnr} did not drop from {prev}"
+        );
+        assert!(psnr > 25.0, "QP {qp}: PSNR {psnr} too low");
+        prev = psnr;
+    }
+}
+
+/// The pinned FFmpeg binary, when available (`OXMPEG_FFMPEG` overrides).
+fn ffmpeg_bin() -> Option<String> {
+    use std::process::Command;
+    let bin = std::env::var("OXMPEG_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
+    if Command::new(&bin).arg("-version").output().is_err() {
+        eprintln!("ffmpeg not found, skipping cross-decoder check");
+        return None;
+    }
+    Some(bin)
+}
+
+/// Decode `frames` pictures of `annexb` with FFmpeg into raw yuv420p.
+fn ffmpeg_decode_frames(
+    annexb: &[u8],
+    width: u32,
+    height: u32,
+    frames: usize,
+    tag: &str,
+) -> Option<Vec<u8>> {
+    use std::process::Command;
+    let bin = ffmpeg_bin()?;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-hevc-enc-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.hevc");
+    let output = dir.join("out.yuv");
+    std::fs::write(&input, annexb).unwrap();
+    let out = Command::new(&bin)
+        .args(["-v", "error", "-y", "-f", "hevc", "-i"])
+        .arg(&input)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ffmpeg failed to decode the stream");
+    let raw = std::fs::read(&output).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let expected = (width * height * 3 / 2) as usize * frames;
+    assert_eq!(raw.len(), expected, "unexpected FFmpeg output size");
+    Some(raw)
+}
+
+/// The three planes of a decoded frame as tightly packed yuv420p.
+fn frame_to_yuv(frame: &Frame) -> Vec<u8> {
+    let video = frame.video().unwrap();
+    let mut out = Vec::new();
+    for plane_idx in 0..3 {
+        let (w, h) = match plane_idx {
+            0 => (video.width as usize, video.height as usize),
+            _ => (
+                video.width.div_ceil(2) as usize,
+                video.height.div_ceil(2) as usize,
+            ),
+        };
+        let plane = &video.planes[plane_idx];
+        let data = plane.buffer.data();
+        for y in 0..h {
+            for x in 0..w {
+                out.push(data[plane.offset + y * plane.linesize + x]);
+            }
+        }
+    }
+    out
+}
+
+/// Oxmpeg's decoder and FFmpeg must reconstruct the intra stream
+/// bit-identically (equal frames imply equal framecrc).
+#[test]
+fn intra_stream_decodes_identically_with_ffmpeg() {
+    let frames = [
+        yuv420_frame(
+            64,
+            48,
+            |x, y| ((x * 5 + y * 11) % 256) as u8,
+            |x, y| (128 + x as i32 - y as i32).clamp(0, 255) as u8,
+            |x, y| (x ^ y) as u8,
+        ),
+        yuv420_frame(
+            64,
+            48,
+            |x, y| ((x * 9 + y * 3) % 256) as u8,
+            |x, y| (x + 2 * y) as u8,
+            |x, y| (200 - x - y) as u8,
+        ),
+    ];
+    let mut enc = HevcEncoder::new(&builder(64, 48)).unwrap();
+    let mut stream = Vec::new();
+    for frame in &frames {
+        stream.extend_from_slice(&encode(&mut enc, frame));
+    }
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "intra") else {
+        return;
+    };
+    assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
 }
