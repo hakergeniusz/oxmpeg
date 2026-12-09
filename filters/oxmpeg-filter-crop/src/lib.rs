@@ -110,11 +110,18 @@ fn format_info(format: PixelFormat) -> FormatInfo {
         }
         PixelFormat::Pal8 => FormatInfo::new(0, 0, [1, 0, 0, 0], true),
         PixelFormat::Gray16be | PixelFormat::Gray16le => FormatInfo::new(0, 0, [2, 0, 0, 0], false),
+        PixelFormat::Gray9le | PixelFormat::Gray10le | PixelFormat::Gray12le => {
+            FormatInfo::new(0, 0, [2, 0, 0, 0], false)
+        }
         PixelFormat::Rgb48be | PixelFormat::Rgb48le => FormatInfo::new(0, 0, [6, 0, 0, 0], false),
         PixelFormat::Yuv420p10le
         | PixelFormat::Yuv420p10be
         | PixelFormat::Yuv420p16le
         | PixelFormat::Yuv420p16be => FormatInfo::new(1, 1, [2, 2, 2, 0], false),
+        // 9-bit planar 4:2:0/4:2:2/4:4:4 (HEVC).
+        PixelFormat::Yuv420p9le => FormatInfo::new(1, 1, [2, 2, 2, 0], false),
+        PixelFormat::Yuv422p9le => FormatInfo::new(1, 0, [2, 2, 2, 0], false),
+        PixelFormat::Yuv444p9le => FormatInfo::new(0, 0, [2, 2, 2, 0], false),
         // 10-bit 4:2:2/4:4:4 (H.264 FRext).
         PixelFormat::Yuv422p10le | PixelFormat::Yuv422p10be => {
             FormatInfo::new(1, 0, [2, 2, 2, 0], false)

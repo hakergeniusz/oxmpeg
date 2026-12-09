@@ -123,7 +123,12 @@ impl YuvGeometry {
             // Gray has no chroma planes; the plane count below marks it
             // single-plane so only Y is written.
             PixelFormat::Gray8 => (0, 0, 1),
+            PixelFormat::Gray9le | PixelFormat::Gray10le | PixelFormat::Gray12le => (0, 0, 2),
             PixelFormat::Gray16le | PixelFormat::Gray16be => (0, 0, 2),
+            // 9-bit planar 4:2:0/4:2:2/4:4:4 (HEVC), 16-bit containers.
+            PixelFormat::Yuv420p9le => (1, 1, 2),
+            PixelFormat::Yuv422p9le => (1, 0, 2),
+            PixelFormat::Yuv444p9le => (0, 0, 2),
             // Newly added planar variants (e.g. yuv422p12le) are derived from
             // the FFmpeg-style format name below.
             _ => {

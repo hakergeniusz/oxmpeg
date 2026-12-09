@@ -615,11 +615,11 @@ pub fn parse_pps(rbsp: &[u8], sps: &Sps) -> Result<Pps> {
     if pps.tiles_enabled_flag {
         let num_tile_columns_minus1 = br.read_ue()?;
         let num_tile_rows_minus1 = br.read_ue()?;
-        if num_tile_columns_minus1 >= sps.ctb_width
-            || num_tile_rows_minus1 >= sps.ctb_height
-            || num_tile_columns_minus1 as usize >= 20
-            || num_tile_rows_minus1 as usize >= 22
-        {
+        // FFmpeg (ps.c) only bounds the counts by the CTB geometry:
+        // num_tile_columns_minus1 < ctb_width and num_tile_rows_minus1 <
+        // ctb_height. The tile tables here are dynamically sized, so there is
+        // no fixed HEVC_MAX_TILE_COLUMNS/ROWS cap to enforce.
+        if num_tile_columns_minus1 >= sps.ctb_width || num_tile_rows_minus1 >= sps.ctb_height {
             return Err(Error::InvalidData);
         }
         pps.num_tile_columns = num_tile_columns_minus1 as usize + 1;
