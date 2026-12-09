@@ -263,6 +263,59 @@ pub struct MvContext {
     pub field_top: bool,
 }
 
+/// MBAFF field/frame context for mapping neighbour MVs into the current
+/// macroblock's motion-vector domain.
+///
+/// Reference: FFmpeg h264_mvpred.h MAP_MVS / MAP_F2F / FIX_MV_MBAFF.
+#[derive(Clone, Copy, Default)]
+pub struct MbaffMap<'a> {
+    /// Per-MB field-decoding flags, indexed by macroblock address.
+    pub mb_field_flags: &'a [bool],
+    /// Current MB is field-coded.
+    pub curr_field: bool,
+    /// Frame picture with MBAFF enabled (FFmpeg FRAME_MBAFF). False for
+    /// pure PAFF field pictures, where no mapping is applied.
+    pub frame_mbaff: bool,
+}
+
+/// Map one neighbour MV into the current MB's field/frame domain.
+///
+/// FFmpeg's MAP_F2F keeps the caches in the current MB's domain: when the
+/// current MB is field-coded it halves a frame neighbour's vertical MV, and
+/// when the current MB is frame-coded it doubles a field neighbour's.
+/// Same-MB blocks and MBs outside the picture are left untouched.
+///
+/// The ref-index half of MAP_F2F is not reproduced: Oxmpeg stores reference
+/// indices in frame domain (`ref_to_frame`), while FFmpeg compares them in
+/// field domain, so doubling/halving here would compare across domains.
+fn map_mbaff_neighbor_mv(
+    mv: &mut [i16; 2],
+    ref_idx: &mut i8,
+    mb_width: u32,
+    curr_mb: (u32, u32),
+    nb_mb: (u32, u32),
+    map: MbaffMap<'_>,
+) {
+    if !map.frame_mbaff || nb_mb == curr_mb {
+        return;
+    }
+    // FFmpeg maps only cache entries with a valid reference (ref >= 0);
+    // LIST_NOT_USED (-1) and PART_NOT_AVAILABLE (-2) are skipped.
+    if *ref_idx < 0 {
+        return;
+    }
+    let nb_field = map
+        .mb_field_flags
+        .get((nb_mb.1 * mb_width + nb_mb.0) as usize)
+        .copied()
+        .unwrap_or(false);
+    if map.curr_field && !nb_field {
+        mv[1] /= 2;
+    } else if !map.curr_field && nb_field {
+        mv[1] = mv[1].wrapping_mul(2);
+    }
+}
+
 /// Map a 4x4 block index (0..16, raster scan of 4x4 sub-blocks within MB)
 /// to (blk_x, blk_y) within the MB, where each unit is one 4x4 block.
 ///
@@ -522,7 +575,17 @@ impl MvContext {
         blk_y: u32,
         part_width: u32,
     ) -> NeighborInfo {
-        self.get_neighbors_impl(mb_x, mb_y, blk_x, blk_y, part_width, None, 0, 0)
+        self.get_neighbors_impl(
+            mb_x,
+            mb_y,
+            blk_x,
+            blk_y,
+            part_width,
+            None,
+            0,
+            0,
+            MbaffMap::default(),
+        )
     }
 
     /// Get neighbors for a specific list (0 = L0, 1 = L1).
@@ -548,6 +611,7 @@ impl MvContext {
             slice_table,
             current_slice,
             list,
+            MbaffMap::default(),
         )
     }
 
@@ -573,6 +637,62 @@ impl MvContext {
             slice_table,
             current_slice,
             0,
+            MbaffMap::default(),
+        )
+    }
+
+    /// Like `get_neighbors_slice` but applies FFmpeg's MBAFF field/frame
+    /// MV mapping (MAP_MVS) to neighbours from other macroblocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_neighbors_slice_mapped(
+        &self,
+        mb_x: u32,
+        mb_y: u32,
+        blk_x: u32,
+        blk_y: u32,
+        part_width: u32,
+        slice_table: Option<&[u16]>,
+        current_slice: u16,
+        map: MbaffMap<'_>,
+    ) -> NeighborInfo {
+        self.get_neighbors_impl(
+            mb_x,
+            mb_y,
+            blk_x,
+            blk_y,
+            part_width,
+            slice_table,
+            current_slice,
+            0,
+            map,
+        )
+    }
+
+    /// Like `get_neighbors_list` but applies FFmpeg's MBAFF field/frame
+    /// MV mapping (MAP_MVS) to neighbours from other macroblocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_neighbors_list_mapped(
+        &self,
+        mb_x: u32,
+        mb_y: u32,
+        blk_x: u32,
+        blk_y: u32,
+        part_width: u32,
+        slice_table: Option<&[u16]>,
+        current_slice: u16,
+        list: u8,
+        map: MbaffMap<'_>,
+    ) -> NeighborInfo {
+        self.get_neighbors_impl(
+            mb_x,
+            mb_y,
+            blk_x,
+            blk_y,
+            part_width,
+            slice_table,
+            current_slice,
+            list,
+            map,
         )
     }
 
@@ -591,6 +711,7 @@ impl MvContext {
         slice_table: Option<&[u16]>,
         current_slice: u16,
         list: u8,
+        map: MbaffMap<'_>,
     ) -> NeighborInfo {
         let same_slice = |nb_mb_x: u32, nb_mb_y: u32| -> bool {
             match slice_table {
@@ -612,7 +733,15 @@ impl MvContext {
                     (mb_x - 1, 3)
                 };
                 let blk_idx = (a_blk_x + blk_y * 4) as usize;
-                let (mv, r) = self.get_for_list(nb_mb_x, mb_y, blk_idx, list);
+                let (mut mv, mut r) = self.get_for_list(nb_mb_x, mb_y, blk_idx, list);
+                map_mbaff_neighbor_mv(
+                    &mut mv,
+                    &mut r,
+                    self.mb_width,
+                    (mb_x, mb_y),
+                    (nb_mb_x, mb_y),
+                    map,
+                );
                 (mv, r, true)
             } else {
                 ([0, 0], -1, false)
@@ -635,7 +764,10 @@ impl MvContext {
                 return None;
             }
             let blk = ((abs_x % 4) + (abs_y % 4) * 4) as usize;
-            Some(self.get_for_list(abs_x as u32 / 4, abs_y as u32 / 4, blk, list))
+            let nb_mb = (abs_x as u32 / 4, abs_y as u32 / 4);
+            let (mut mv, mut r) = self.get_for_list(nb_mb.0, nb_mb.1, blk, list);
+            map_mbaff_neighbor_mv(&mut mv, &mut r, self.mb_width, (mb_x, mb_y), nb_mb, map);
+            Some((mv, r))
         };
 
         // Neighbor B (top)
@@ -648,7 +780,15 @@ impl MvContext {
                     (top_mb_y(mb_y).unwrap(), 3)
                 };
                 let blk_idx = (blk_x + b_blk_y * 4) as usize;
-                let (mv, r) = self.get_for_list(mb_x, nb_mb_y, blk_idx, list);
+                let (mut mv, mut r) = self.get_for_list(mb_x, nb_mb_y, blk_idx, list);
+                map_mbaff_neighbor_mv(
+                    &mut mv,
+                    &mut r,
+                    self.mb_width,
+                    (mb_x, mb_y),
+                    (mb_x, nb_mb_y),
+                    map,
+                );
                 (mv, r, true)
             } else {
                 ([0, 0], -1, false)
@@ -690,7 +830,15 @@ impl MvContext {
                 let target_blk_y = abs_cr_y as u32 % 4;
                 let blk_idx = (target_blk_x + target_blk_y * 4) as usize;
                 let is_same_mb = target_mb_x == mb_x && target_mb_y == mb_y;
-                let (mv, r) = self.get_for_list(target_mb_x, target_mb_y, blk_idx, list);
+                let (mut mv, mut r) = self.get_for_list(target_mb_x, target_mb_y, blk_idx, list);
+                map_mbaff_neighbor_mv(
+                    &mut mv,
+                    &mut r,
+                    self.mb_width,
+                    (mb_x, mb_y),
+                    (target_mb_x, target_mb_y),
+                    map,
+                );
                 // Same-MB + PART_NOT_AVAILABLE means not yet decoded → fall through to D
                 if is_same_mb && r == Self::PART_NOT_AVAILABLE {
                     // Fall through to D (top-left)
@@ -1045,5 +1193,60 @@ mod tests {
         assert!(n.c_avail);
         assert_eq!(n.mv_c, [5, 6]);
         assert_eq!(n.ref_c, 2);
+    }
+
+    #[test]
+    fn test_mbaff_mv_map_frame_to_field() {
+        // Current MB is field-coded, left neighbour is frame-coded: FFmpeg
+        // MAP_F2F halves the neighbour's vertical MV.
+        let mut ctx = MvContext::new(2, 2);
+        ctx.set(0, 0, 3, [10, 4], 0);
+        let map = MbaffMap {
+            mb_field_flags: &[false, true, false, false],
+            curr_field: true,
+            frame_mbaff: true,
+        };
+        let n = ctx.get_neighbors_slice_mapped(1, 0, 0, 0, 4, None, 0, map);
+        assert_eq!(n.mv_a, [10, 2]);
+        assert_eq!(n.ref_a, 0);
+    }
+
+    #[test]
+    fn test_mbaff_mv_map_field_to_frame() {
+        // Current MB is frame-coded, left neighbour is field-coded: the
+        // neighbour's vertical MV doubles.
+        let mut ctx = MvContext::new(2, 2);
+        ctx.set(0, 0, 3, [10, 4], 0);
+        let map = MbaffMap {
+            mb_field_flags: &[true, false, false, false],
+            curr_field: false,
+            frame_mbaff: true,
+        };
+        let n = ctx.get_neighbors_slice_mapped(1, 0, 0, 0, 4, None, 0, map);
+        assert_eq!(n.mv_a, [10, 8]);
+    }
+
+    #[test]
+    fn test_mbaff_mv_map_skips_paff_and_same_mb() {
+        let mut ctx = MvContext::new(2, 2);
+        ctx.set(0, 0, 3, [10, 4], 0);
+        // frame_mbaff = false (PAFF): no mapping even with a field mismatch.
+        let paff = MbaffMap {
+            mb_field_flags: &[false, false, false, false],
+            curr_field: true,
+            frame_mbaff: false,
+        };
+        let n = ctx.get_neighbors_slice_mapped(1, 0, 0, 0, 4, None, 0, paff);
+        assert_eq!(n.mv_a, [10, 4]);
+
+        // Same-MB neighbour: already in the current MB's domain, no mapping.
+        ctx.set(1, 0, 0, [6, 8], 0);
+        let map = MbaffMap {
+            mb_field_flags: &[false, true, false, false],
+            curr_field: true,
+            frame_mbaff: true,
+        };
+        let n = ctx.get_neighbors_slice_mapped(1, 0, 1, 0, 2, None, 0, map);
+        assert_eq!(n.mv_a, [6, 8]);
     }
 }
