@@ -3,7 +3,8 @@
 //!
 //! The encoder emits one VPS, SPS and PPS for the whole session: Main
 //! profile, 8-bit 4:2:0, a 16x16 CTB that is also the minimum coding block,
-//! PCM enabled with a 16x16 PCM block, one sub-layer and no VUI.
+//! 4x4..16x16 transform blocks with no intra transform split, PCM enabled
+//! with a 16x16 PCM block, one sub-layer and no VUI.
 
 use crate::bitwriter::BitWriter;
 
@@ -149,10 +150,10 @@ impl EncoderParams {
         bw.put_ue(0); // sps_max_latency_increase_plus1[0]
         bw.put_ue(CTB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3
         bw.put_ue(0); // log2_diff_max_min_luma_coding_block_size
-        bw.put_ue(0); // log2_min_luma_transform_block_size_minus2
-        bw.put_ue(0); // log2_diff_max_min_luma_transform_block_size
+        bw.put_ue(0); // log2_min_luma_transform_block_size_minus2: 4x4
+        bw.put_ue(2); // log2_diff_max_min_luma_transform_block_size: 16x16
         bw.put_ue(0); // max_transform_hierarchy_depth_inter
-        bw.put_ue(0); // max_transform_hierarchy_depth_intra
+        bw.put_ue(0); // max_transform_hierarchy_depth_intra: the TU never splits
         bw.put_bit(false); // scaling_list_enabled_flag
         bw.put_bit(false); // amp_enabled_flag
         bw.put_bit(false); // sample_adaptive_offset_enabled_flag
@@ -235,6 +236,9 @@ mod tests {
         assert_eq!(sps.height, 240);
         assert_eq!(sps.log2_ctb_size, CTB_LOG2);
         assert_eq!(sps.log2_min_cb_size, CTB_LOG2);
+        assert_eq!(sps.log2_min_tb_size, 2);
+        assert_eq!(sps.log2_max_trafo_size, 4);
+        assert_eq!(sps.max_transform_hierarchy_depth_intra, 0);
         assert!(sps.pcm_enabled);
         assert_eq!(sps.pcm.log2_min_pcm_cb_size, CTB_LOG2);
         assert_eq!(sps.pcm.log2_max_pcm_cb_size, CTB_LOG2);

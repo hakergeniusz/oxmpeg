@@ -13,10 +13,6 @@
 
 use crate::bitwriter::BitWriter;
 
-/// `part_mode` context init values (contexts 0..3) from `init_values[0]`
-/// (I slice), H.265 Table 9-5.
-pub const PART_MODE_INIT: [u8; 4] = [184, 154, 154, 154];
-
 // Table values are generated data; keep them one-per-line as extracted.
 #[rustfmt::skip]
 pub const LPS_RANGE: [u8; 512] = [
@@ -91,6 +87,7 @@ pub fn init_context(init_value: u8, slice_qp: i32) -> u8 {
 /// Arithmetic encoding engine state (H.265 9.3.5.2).
 ///
 /// `state` values are the 7-bit CABAC context models `(pStateIdx << 1) | valMPS`.
+#[derive(Clone)]
 pub struct CabacEncoder {
     /// `ivlLow`: low end of the current interval.
     low: u32,
@@ -167,6 +164,33 @@ impl CabacEncoder {
         self.renorm(out);
     }
 
+    /// `EncodeBypass` (H.265 9.3.5.7): one equiprobable bin, the mirror of the
+    /// decoder's `get_cabac_bypass`. `ivlLow` is kept in a 10-bit window; the
+    /// three cases below emit the resolved bit, a zero, or a pending bit that
+    /// a later carry may flip.
+    pub fn encode_bypass(&mut self, out: &mut BitWriter, bin: bool) {
+        self.low <<= 1;
+        if bin {
+            self.low += self.range;
+        }
+        if self.low >= 1024 {
+            self.low -= 1024;
+            self.put_bit(out, true);
+        } else if self.low < 512 {
+            self.put_bit(out, false);
+        } else {
+            self.low -= 512;
+            self.outstanding += 1;
+        }
+    }
+
+    /// A run of equiprobable bins, most significant bit first.
+    pub fn encode_bypass_bits(&mut self, out: &mut BitWriter, value: u32, count: u32) {
+        for i in (0..count).rev() {
+            self.encode_bypass(out, (value >> i) & 1 != 0);
+        }
+    }
+
     /// `EncodeTerminate` (H.265 9.3.5.6): `pcm_flag`,
     /// `end_of_slice_segment_flag` and `end_of_subset_one_bit`.
     pub fn encode_terminate(&mut self, out: &mut BitWriter, bin: bool) {
@@ -209,7 +233,7 @@ mod tests {
 
         let mut out = BitWriter::default();
         let mut enc = CabacEncoder::new();
-        let mut state = init_context(PART_MODE_INIT[0], 26);
+        let mut state = init_context(184, 26);
         enc.encode_bin(&mut out, &mut state, true);
         enc.encode_terminate(&mut out, true);
         out.byte_align_zero();
@@ -226,17 +250,227 @@ mod tests {
     }
 
     #[test]
+    fn bypass_after_corner_prefix_run() {
+        use oxmpeg_codec_hevc_cabac::{Cabac, HEVC_CONTEXTS, INIT_VALUES};
+
+        let mut out = BitWriter::default();
+        let mut enc = CabacEncoder::new();
+        let mut ctx: [u8; HEVC_CONTEXTS] = [0; HEVC_CONTEXTS];
+        for (i, &v) in INIT_VALUES[0].iter().enumerate() {
+            ctx[i] = init_context(v, 26);
+        }
+        // The seven x-prefix bins of a 16x16 last position (15, 15).
+        for c in [59usize, 59, 60, 60, 61, 61, 62] {
+            enc.encode_bin(&mut out, &mut ctx[c], true);
+        }
+        enc.encode_bypass(&mut out, true);
+        enc.encode_bypass(&mut out, true);
+        enc.encode_bin(&mut out, &mut ctx[77], true);
+        enc.encode_terminate(&mut out, true);
+        out.byte_align_zero();
+        let bytes = out.into_bytes();
+
+        let mut dec = Cabac::new(&bytes).unwrap();
+        dec.init_state(0, 26);
+        for (i, c) in [59usize, 59, 60, 60, 61, 61, 62].iter().enumerate() {
+            assert_eq!(dec.get_cabac(*c), 1, "ctx bin {i} c {c}");
+        }
+        assert_eq!(dec.get_cabac_bypass(), 1, "bypass 0");
+        assert_eq!(dec.get_cabac_bypass(), 1, "bypass 1");
+        assert_eq!(dec.get_cabac(77), 1, "context after bypass");
+    }
+
+    #[test]
+    fn bypass_after_long_context_run() {
+        use oxmpeg_codec_hevc_cabac::{Cabac, HEVC_CONTEXTS, INIT_VALUES};
+
+        for run in [1usize, 2, 3, 5, 7, 9, 12] {
+            for &bit in &[true, false] {
+                let mut out = BitWriter::default();
+                let mut enc = CabacEncoder::new();
+                let mut ctx: [u8; HEVC_CONTEXTS] = [0; HEVC_CONTEXTS];
+                for (i, &v) in INIT_VALUES[0].iter().enumerate() {
+                    ctx[i] = init_context(v, 26);
+                }
+                for _ in 0..run {
+                    enc.encode_bin(&mut out, &mut ctx[59], true);
+                }
+                enc.encode_bypass(&mut out, bit);
+                enc.encode_bypass(&mut out, !bit);
+                enc.encode_terminate(&mut out, true);
+                out.byte_align_zero();
+                let bytes = out.into_bytes();
+
+                let mut dec = Cabac::new(&bytes).unwrap();
+                dec.init_state(0, 26);
+                for i in 0..run {
+                    assert_eq!(dec.get_cabac(59), 1, "run {run} ctx bin {i}");
+                }
+                assert_eq!(dec.get_cabac_bypass() != 0, bit, "run {run} bypass 0");
+                assert_eq!(dec.get_cabac_bypass() != 0, !bit, "run {run} bypass 1");
+            }
+        }
+    }
+
+    #[test]
+    fn context_bins_stress() {
+        use oxmpeg_codec_hevc_cabac::{Cabac, HEVC_CONTEXTS, INIT_VALUES};
+
+        let mut seed = 0x9E37_79B9u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        for trial in 0..300 {
+            let mut out = BitWriter::default();
+            let mut enc = CabacEncoder::new();
+            let mut ctx: [u8; HEVC_CONTEXTS] = [0; HEVC_CONTEXTS];
+            for (i, &v) in INIT_VALUES[0].iter().enumerate() {
+                ctx[i] = init_context(v, 26);
+            }
+            let mut model: Vec<(usize, bool)> = Vec::new();
+            for _ in 0..48 {
+                let bin = rand() & 1 == 1;
+                let c = (rand() as usize) % 90;
+                enc.encode_bin(&mut out, &mut ctx[c], bin);
+                model.push((c, bin));
+            }
+            enc.encode_terminate(&mut out, true);
+            out.byte_align_zero();
+            let bytes = out.into_bytes();
+
+            let mut dec = Cabac::new(&bytes).unwrap();
+            dec.init_state(0, 26);
+            for (i, (c, bin)) in model.iter().enumerate() {
+                assert_eq!(
+                    dec.get_cabac(*c) != 0,
+                    *bin,
+                    "trial {trial} bin {i} ctx {c}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_stress_interleaved_with_context_bins() {
+        use oxmpeg_codec_hevc_cabac::{Cabac, HEVC_CONTEXTS, INIT_VALUES};
+
+        let mut seed = 0x1234_5678u32;
+        let mut rand = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        for trial in 0..200 {
+            let mut out = BitWriter::default();
+            let mut enc = CabacEncoder::new();
+            let mut ctx: [u8; HEVC_CONTEXTS] = [0; HEVC_CONTEXTS];
+            for (i, &v) in INIT_VALUES[0].iter().enumerate() {
+                ctx[i] = init_context(v, 26);
+            }
+            let mut model: Vec<(Option<usize>, bool)> = Vec::new();
+            for _ in 0..48 {
+                let bin = rand() & 1 == 1;
+                if rand() % 3 == 0 {
+                    enc.encode_bypass(&mut out, bin);
+                    model.push((None, bin));
+                } else {
+                    let c = (rand() as usize) % 40;
+                    enc.encode_bin(&mut out, &mut ctx[c], bin);
+                    model.push((Some(c), bin));
+                }
+            }
+            enc.encode_terminate(&mut out, true);
+            out.byte_align_zero();
+            let bytes = out.into_bytes();
+
+            let mut dec = Cabac::new(&bytes).unwrap();
+            dec.init_state(0, 26);
+            for (i, (c, bin)) in model.iter().enumerate() {
+                let got = match c {
+                    Some(c) => dec.get_cabac(*c) != 0,
+                    None => dec.get_cabac_bypass() != 0,
+                };
+                assert_eq!(got, *bin, "trial {trial} bin {i} ctx {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_after_context_bins_roundtrips() {
+        use oxmpeg_codec_hevc_cabac::Cabac;
+
+        let mut out = BitWriter::default();
+        let mut enc = CabacEncoder::new();
+        let mut state = init_context(184, 26);
+        // Move the range away from its initial 510 before the bypass run.
+        enc.encode_bin(&mut out, &mut state, true);
+        enc.encode_bin(&mut out, &mut state, false);
+        let bits = [true, false, true, true, false, false, true, false];
+        for &bit in &bits {
+            enc.encode_bypass(&mut out, bit);
+        }
+        enc.encode_bin(&mut out, &mut state, true);
+        enc.encode_terminate(&mut out, true);
+        out.byte_align_zero();
+        let bytes = out.into_bytes();
+
+        let mut dec = Cabac::new(&bytes).unwrap();
+        dec.init_state(0, 26);
+        assert_eq!(
+            dec.get_cabac(oxmpeg_codec_hevc_cabac::ctx::PART_MODE_OFFSET),
+            1
+        );
+        assert_eq!(
+            dec.get_cabac(oxmpeg_codec_hevc_cabac::ctx::PART_MODE_OFFSET),
+            0
+        );
+        for (i, &bit) in bits.iter().enumerate() {
+            assert_eq!(dec.get_cabac_bypass() != 0, bit, "bypass bin {i}");
+        }
+        assert_eq!(
+            dec.get_cabac(oxmpeg_codec_hevc_cabac::ctx::PART_MODE_OFFSET),
+            1
+        );
+        assert_ne!(dec.get_cabac_terminate(), 0);
+    }
+
+    #[test]
+    fn bypass_bins_roundtrip_through_decoder() {
+        use oxmpeg_codec_hevc_cabac::Cabac;
+
+        let bits = [
+            true, false, true, true, false, false, true, false, true, true, true, false, false,
+            true, false, false, true, true, false, true,
+        ];
+        let mut out = BitWriter::default();
+        let mut enc = CabacEncoder::new();
+        for &bit in &bits {
+            enc.encode_bypass(&mut out, bit);
+        }
+        enc.encode_terminate(&mut out, true);
+        out.byte_align_zero();
+        let bytes = out.into_bytes();
+
+        let mut dec = Cabac::new(&bytes).unwrap();
+        dec.init_state(0, 26);
+        for (i, &bit) in bits.iter().enumerate() {
+            assert_eq!(dec.get_cabac_bypass() != 0, bit, "bypass bin {i}");
+        }
+        assert_ne!(dec.get_cabac_terminate(), 0);
+    }
+
+    #[test]
     fn pcm_samples_are_byte_aligned_raw_data() {
         let mut out = BitWriter::default();
         let mut enc = CabacEncoder::new();
-        let mut state = init_context(PART_MODE_INIT[0], 26);
+        let mut state = init_context(184, 26);
         enc.encode_bin(&mut out, &mut state, true);
         enc.encode_terminate(&mut out, true);
         out.byte_align_zero();
         let pcm_start = {
             let mut probe = BitWriter::default();
             let mut enc2 = CabacEncoder::new();
-            let mut s2 = init_context(PART_MODE_INIT[0], 26);
+            let mut s2 = init_context(184, 26);
             enc2.encode_bin(&mut probe, &mut s2, true);
             enc2.encode_terminate(&mut probe, true);
             probe.byte_align_zero();
