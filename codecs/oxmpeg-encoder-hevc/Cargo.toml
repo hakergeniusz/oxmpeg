@@ -14,12 +14,13 @@ oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
 oxmpeg-codec-hevc-cabac = { workspace = true }
 oxmpeg-codec-hevc-dsp = { workspace = true }
+oxmpeg-codec-hevc-ps = { workspace = true }
+oxmpeg-codec-hevc-refs = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 oxmpeg-codec-hevc = { workspace = true }
-oxmpeg-codec-hevc-ps = { workspace = true }
 
 [lints]
 workspace = true

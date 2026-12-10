@@ -21,6 +21,7 @@ mod bitwriter;
 mod cabac;
 mod coeff;
 mod encoder;
+mod inter;
 mod intra;
 mod nal;
 mod params;
