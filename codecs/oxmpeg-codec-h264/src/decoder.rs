@@ -1111,6 +1111,25 @@ impl H264Decoder {
                         entry.status = RefStatus::ShortTerm;
                         entry.ref_mask = 1;
                     }
+                    // FFmpeg marks every field picture at its end, so the top
+                    // field's MMCO / sliding-window bookkeeping is already
+                    // visible when the bottom field's reference list is
+                    // built. Oxmpeg parses both fields before decoding them,
+                    // so run the first field's marking here.
+                    if !is_idr
+                        && let Some(top_hdr) = self.current_last_hdr.clone()
+                        && let Some(idx) = self.current_dpb_idx
+                    {
+                        let max_frame_num = 1u32 << sps.log2_max_frame_num;
+                        refs::mark_first_field(
+                            &mut self.dpb,
+                            &top_hdr,
+                            hdr.frame_num,
+                            max_frame_num,
+                            sps.max_num_ref_frames,
+                            Some(idx),
+                        );
+                    }
                     if let Some(fdc) = self.current_fdc.as_mut() {
                         // The top field is not decoded yet at parse time (the
                         // frame is dispatched later), so progress is published
@@ -1512,6 +1531,9 @@ impl H264Decoder {
             self.next_dispatch_id += 1;
 
             let pkt_pts = self.current_pts;
+            let second_field = slices
+                .iter()
+                .any(|s| s.hdr.field_pic_flag && !s.hdr.bottom_field_flag);
             self.pool.submit(Box::new(FrameWork {
                 fdc,
                 slices,
@@ -1526,6 +1548,7 @@ impl H264Decoder {
                 ref_list_l1,
                 dpb_idx,
                 pkt_pts,
+                second_field,
             }));
 
             self.in_flight_queue.push_back(InFlightFrame {
@@ -1774,6 +1797,7 @@ impl H264Decoder {
                 max_frame_num,
                 sps_max_refs,
                 Some(dpb_idx),
+                in_flight.second_field,
             );
             // FFmpeg h264_refs.c: `cur_pic_ptr->reference |= picture_structure`
             // at each field's field end. A PAFF picture that completes with its
