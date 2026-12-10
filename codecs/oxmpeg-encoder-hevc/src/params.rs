@@ -44,6 +44,12 @@ pub struct EncoderParams {
     pub ctb_height: u32,
     /// `general_level_idc` signalled in the PTL.
     pub level_idc: u8,
+    /// In-loop deblocking filter enabled in the PPS.
+    pub deblock: bool,
+    /// `pps_beta_offset_div2` (doubled into the slice header's beta offset).
+    pub deblock_beta_div2: i32,
+    /// `pps_tc_offset_div2` (doubled into the slice header's tc offset).
+    pub deblock_tc_div2: i32,
 }
 
 impl EncoderParams {
@@ -80,6 +86,9 @@ impl EncoderParams {
             ctb_width: width / CTB_SIZE,
             ctb_height: height / CTB_SIZE,
             level_idc: Self::level_idc(width, height),
+            deblock: true,
+            deblock_beta_div2: 0,
+            deblock_tc_div2: 0,
         })
     }
 
@@ -206,7 +215,11 @@ impl EncoderParams {
         bw.put_bit(false); // pps_loop_filter_across_slices_enabled_flag
         bw.put_bit(true); // deblocking_filter_control_present_flag
         bw.put_bit(false); // deblocking_filter_override_enabled_flag
-        bw.put_bit(true); // pps_deblocking_filter_disabled_flag
+        bw.put_bit(!self.deblock); // pps_deblocking_filter_disabled_flag
+        if self.deblock {
+            bw.put_se(self.deblock_beta_div2); // pps_beta_offset_div2
+            bw.put_se(self.deblock_tc_div2); // pps_tc_offset_div2
+        }
         bw.put_bit(false); // pps_scaling_list_data_present_flag
         bw.put_bit(false); // lists_modification_present_flag
         bw.put_ue(0); // log2_parallel_merge_level_minus2
@@ -264,7 +277,26 @@ mod tests {
         let pps = parse_pps(&params.pps_rbsp(), &sps).unwrap();
         assert_eq!(pps.pps_id, 0);
         assert_eq!(pps.sps_id, 0);
+        assert!(!pps.disable_dbf);
+        assert_eq!(pps.beta_offset, 0);
+        assert_eq!(pps.tc_offset, 0);
+    }
+
+    #[test]
+    fn pps_deblock_can_be_disabled_and_offset() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.deblock = false;
+        let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
+        let pps = parse_pps(&params.pps_rbsp(), &sps).unwrap();
         assert!(pps.disable_dbf);
+
+        params.deblock = true;
+        params.deblock_beta_div2 = 3;
+        params.deblock_tc_div2 = -2;
+        let pps = parse_pps(&params.pps_rbsp(), &sps).unwrap();
+        assert!(!pps.disable_dbf);
+        assert_eq!(pps.beta_offset, 6);
+        assert_eq!(pps.tc_offset, -4);
     }
 
     #[test]

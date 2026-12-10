@@ -28,6 +28,8 @@ use std::collections::VecDeque;
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
 use oxmpeg_codec::encoder::{Encoder, EncoderBuilder, EncoderDescriptor};
 use oxmpeg_codec::registry::EncoderFactory;
+use oxmpeg_codec_hevc::filter::{boundary_strengths, filter_picture};
+use oxmpeg_codec_hevc::picture::{PAD as HEVC_PAD, Picture as HevcPicture};
 use oxmpeg_codec_hevc_cabac::ScanType;
 use oxmpeg_codec_hevc_cabac::tables::{HEVC_CONTEXTS, INIT_VALUES, ctx};
 use oxmpeg_codec_hevc_ps::{Pps, SliceHeader, SliceType, Sps, parse_pps, parse_sps};
@@ -143,6 +145,9 @@ struct SliceSetup<'a> {
     /// Previous reconstructed picture, the single L0 reference.
     reference: Option<&'a RefPicture>,
     geo: &'a RefGeometry,
+    /// Parsed SPS/PPS of the stream being written (for deblocking).
+    sps: &'a Sps,
+    pps: &'a Pps,
     sh: SliceHeader,
     rpl: [RefPicList; 2],
 }
@@ -169,8 +174,14 @@ struct SliceCoder<'a> {
     /// Per minimum-CB skip flags (decoder's `skip_flag`).
     skip_flags: Vec<u8>,
     geo: &'a RefGeometry,
+    sps: &'a Sps,
+    pps: &'a Pps,
     sh: SliceHeader,
     min_cb_width: usize,
+    /// Per minimum-TB luma CBF (decoder's `cbf_luma`).
+    cbf_luma: Vec<u8>,
+    /// Per minimum-PU PCM map (decoder's `is_pcm`).
+    is_pcm: Vec<u8>,
 }
 
 impl<'a> SliceCoder<'a> {
@@ -186,6 +197,8 @@ impl<'a> SliceCoder<'a> {
         let min_pu_height = setup.params.height as usize >> 3;
         let min_cb_width = setup.params.width as usize >> CTB_LOG2;
         let min_cb_height = setup.params.height as usize >> CTB_LOG2;
+        let min_tb_width = setup.sps.min_tb_width as usize;
+        let min_tb_height = setup.sps.min_tb_height as usize;
         Self {
             params: setup.params,
             planes: setup.planes,
@@ -204,8 +217,12 @@ impl<'a> SliceCoder<'a> {
             mvf: MvFieldTable::new(min_pu_width, min_pu_height),
             skip_flags: vec![0u8; min_cb_width * min_cb_height],
             geo: setup.geo,
+            sps: setup.sps,
+            pps: setup.pps,
             sh: setup.sh,
             min_cb_width,
+            cbf_luma: vec![0u8; min_tb_width * min_tb_height],
+            is_pcm: vec![0u8; (min_pu_width + 1) * (min_pu_height + 1)],
         }
     }
 
@@ -239,10 +256,94 @@ impl<'a> SliceCoder<'a> {
                 self.cabac.encode_terminate(&mut self.bw, ctb == ctb_count);
             }
         }
+        if !self.sh.disable_deblocking_filter_flag {
+            self.apply_deblock();
+        }
         // rbsp_slice_segment_trailing_bits(): the terminate-1 flush already
         // wrote the stop bit; only alignment zeros remain.
         self.bw.byte_align_zero();
         std::mem::take(&mut self.bw).into_bytes()
+    }
+
+    /// Run the decoder's in-loop deblocking filter over this picture's
+    /// reconstruction.
+    ///
+    /// Deblocking is normative and reads the reconstructed samples plus the
+    /// per-4x4 boundary strengths, so the encoder rebuilds the tables the
+    /// decoder derives while parsing this picture (QP, CU depth, skip and PCM
+    /// maps, luma CBF, motion fields) and then calls the decoder's own
+    /// `boundary_strengths` + `filter_picture`. The filtered samples are both
+    /// the output reconstruction and the reference for the next picture, so
+    /// encoder and decoder stay bit-identical.
+    fn apply_deblock(&mut self) {
+        let sps = self.sps;
+        let pps = self.pps;
+        let width = self.pic.widths[0];
+        let height = self.pic.heights[0];
+        let ctb_count = (sps.ctb_width * sps.ctb_height) as usize;
+        let mut dpic = HevcPicture::new(
+            self.sh.poc,
+            width,
+            height,
+            8,
+            sps.chroma_format_idc,
+            sps.min_cb_width as usize,
+            sps.min_cb_height as usize,
+            sps.min_tb_width as usize,
+            sps.min_tb_height as usize,
+            sps.min_pu_width as usize,
+            sps.min_pu_height as usize,
+            ctb_count,
+        );
+        for c in 0..3 {
+            let (pw, ph) = dpic.plane_size[c];
+            for y in 0..ph {
+                let src = &self.pic.planes[c][y * self.pic.widths[c]..][..pw];
+                let dst = (y + HEVC_PAD) * dpic.stride[c] + HEVC_PAD;
+                dpic.planes[c][dst..dst + pw].copy_from_slice(src);
+            }
+        }
+        dpic.qp_y_tab.fill(self.qp);
+        dpic.skip_flag.copy_from_slice(&self.skip_flags);
+        dpic.cbf_luma.copy_from_slice(&self.cbf_luma);
+        dpic.is_pcm.copy_from_slice(&self.is_pcm);
+        dpic.tab_mvf = self.mvf.clone();
+        dpic.tab_slice_address.fill(0);
+        dpic.tab_rpl.fill(self.rpl);
+        dpic.deblock_beta.fill(self.sh.beta_offset);
+        dpic.deblock_tc.fill(self.sh.tc_offset);
+        dpic.deblock_disabled
+            .fill(u8::from(self.sh.disable_deblocking_filter_flag));
+        dpic.filter_slice_edges
+            .fill(self.sh.slice_loop_filter_across_slices_enabled_flag);
+
+        // One 16x16 CU with one 16x16 TU per CTB, so the decoder derives
+        // boundary strengths exactly once per CTB, at the CTB size.
+        for ctb_y in 0..sps.ctb_height {
+            for ctb_x in 0..sps.ctb_width {
+                boundary_strengths(
+                    &mut dpic,
+                    sps,
+                    &self.rpl,
+                    (ctb_x * CTB_SIZE) as i32,
+                    (ctb_y * CTB_SIZE) as i32,
+                    CTB_LOG2,
+                    true,
+                    Some(pps),
+                );
+            }
+        }
+        filter_picture(&mut dpic, sps, pps, &self.rpl)
+            .expect("valid deblock parameters for this picture");
+
+        for c in 0..3 {
+            let (pw, ph) = dpic.plane_size[c];
+            for y in 0..ph {
+                let src = (y + HEVC_PAD) * dpic.stride[c] + HEVC_PAD;
+                let filtered = &dpic.planes[c][src..src + pw];
+                self.pic.planes[c][y * self.pic.widths[c]..][..pw].copy_from_slice(filtered);
+            }
+        }
     }
 
     /// One IDR intra coding tree block: a single unsplit coding unit.
@@ -289,7 +390,7 @@ impl<'a> SliceCoder<'a> {
         } = coding;
         self.encode_luma_mode(x0, y0, luma_mode);
         self.encode_chroma_mode(chroma_idx);
-        self.encode_residual_tree(&luma, &cb, &cr, false);
+        self.encode_residual_tree(x0, y0, &luma, &cb, &cr, false);
 
         // Reconstruction: the decoder predicts each plane before adding its
         // residual, so store the final samples for all three planes.
@@ -476,7 +577,7 @@ impl<'a> SliceCoder<'a> {
                     self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, !all_zero);
                 }
                 if use_merge || !all_zero {
-                    self.encode_residual_tree(&luma, &cb, &cr, true);
+                    self.encode_residual_tree(x0, y0, &luma, &cb, &cr, true);
                 }
                 self.store_inter(x0, y0, &luma.recon, &cb.recon, &cr.recon);
             }
@@ -659,6 +760,20 @@ impl<'a> SliceCoder<'a> {
                 }
             }
         }
+        // hls_pcm_sample() marks the PCM CU in is_pcm when the SPS says
+        // pcm_loop_filter_disabled, so deblock and SAO leave it untouched.
+        if self.sps.pcm.pcm_loop_filter_disabled {
+            let log2_min_pu = self.sps.log2_min_pu_size;
+            for y in 0..CTB_SIZE as usize {
+                for x in 0..CTB_SIZE as usize {
+                    let px = (x0 + x) >> log2_min_pu;
+                    let py = (y0 + y) >> log2_min_pu;
+                    if let Some(v) = self.is_pcm.get_mut(py * self.min_pu_width + px) {
+                        *v = 1;
+                    }
+                }
+            }
+        }
         for j in 0..2 {
             for i in 0..2 {
                 let idx = ((y0 >> 3) + j) * self.min_pu_width + (x0 >> 3) + i;
@@ -815,6 +930,8 @@ impl<'a> SliceCoder<'a> {
     /// guarantee by only entering the tree with a nonzero luma residual.
     fn encode_residual_tree(
         &mut self,
+        x0: usize,
+        y0: usize,
         luma: &CodedBlock,
         cb: &CodedBlock,
         cr: &CodedBlock,
@@ -833,6 +950,9 @@ impl<'a> SliceCoder<'a> {
         }
         if let Some(info) = luma.info {
             self.encode_residual_block(&luma.levels, &info, 0, LUMA_LOG2);
+            // hls_transform_tree() marks every minimum TB of a luma TU with
+            // a coded residual; deblocking reads this map for its bs=1 test.
+            self.mark_cbf_luma(x0, y0);
         }
         for (c_idx, block) in [(1usize, cb), (2usize, cr)] {
             if let Some(info) = block.info {
@@ -860,6 +980,23 @@ impl<'a> SliceCoder<'a> {
             },
             info,
         );
+    }
+
+    /// Mark the minimum-TB luma CBF map over one coded luma TU, mirroring the
+    /// decoder's `hls_transform_tree` fill of `pic.cbf_luma`.
+    fn mark_cbf_luma(&mut self, x0: usize, y0: usize) {
+        let min_tb_log2 = self.sps.log2_min_tb_size;
+        let n = 1usize << (LUMA_LOG2 - min_tb_log2);
+        let tx = x0 >> min_tb_log2;
+        let ty = y0 >> min_tb_log2;
+        let stride = self.sps.min_tb_width as usize;
+        for j in 0..n {
+            for i in 0..n {
+                if let Some(v) = self.cbf_luma.get_mut((ty + j) * stride + tx + i) {
+                    *v = 1;
+                }
+            }
+        }
     }
 
     /// merge_idx: truncated unary, first bin context-coded.
@@ -962,7 +1099,6 @@ fn code_block(src: &[u8], stride: usize, pred: &[u16], log2: u32, qp: i32) -> Co
 pub struct HevcEncoder {
     params: EncoderParams,
     sps: Sps,
-    #[allow(dead_code)]
     pps: Pps,
     geo: RefGeometry,
     qp: i32,
@@ -993,7 +1129,12 @@ impl HevcEncoder {
         ) {
             return Err(Error::InvalidArgument);
         }
-        let params = EncoderParams::new(builder.width, builder.height)?;
+        let mut params = EncoderParams::new(builder.width, builder.height)?;
+        params.deblock = builder.options.get_bool("deblock").unwrap_or(true);
+        let offset =
+            |key: &str| -> i32 { builder.options.get_i64(key).unwrap_or(0).clamp(-6, 6) as i32 };
+        params.deblock_beta_div2 = offset("deblock_beta");
+        params.deblock_tc_div2 = offset("deblock_tc");
         let qp = match builder.options.get_i64("qp") {
             Some(qp) => i32::try_from(qp.clamp(0, 51)).map_err(|_| Error::InvalidArgument)?,
             None => DEFAULT_QP,
@@ -1041,6 +1182,21 @@ impl HevcEncoder {
         bw.put_se(self.qp - 26); // slice_qp_delta (init_qp_minus26 = 0)
         bw.byte_alignment();
 
+        // The decoder derives these from the PPS: deblocking_filter_override
+        // is disabled, so the slice inherits the PPS filter settings.
+        let sh = SliceHeader {
+            first_slice_in_pic_flag: true,
+            slice_type: SliceType::I,
+            slice_qp: self.qp,
+            slice_qp_delta: self.qp - 26,
+            disable_deblocking_filter_flag: self.pps.disable_dbf,
+            beta_offset: self.pps.beta_offset,
+            tc_offset: self.pps.tc_offset,
+            slice_loop_filter_across_slices_enabled_flag: self
+                .pps
+                .seq_loop_filter_across_slices_enabled_flag,
+            ..Default::default()
+        };
         let (slice_data, recon) = {
             let mut writer = SliceCoder::new(
                 SliceSetup {
@@ -1052,7 +1208,9 @@ impl HevcEncoder {
                     p_slice: false,
                     reference: None,
                     geo: &self.geo,
-                    sh: SliceHeader::default(),
+                    sps: &self.sps,
+                    pps: &self.pps,
+                    sh,
                     rpl: [RefPicList::default(); 2],
                 },
                 ctb_count,
@@ -1093,6 +1251,12 @@ impl HevcEncoder {
             max_num_merge_cand: MAX_MERGE_CAND,
             slice_qp: self.qp,
             slice_qp_delta: self.qp - 26,
+            disable_deblocking_filter_flag: self.pps.disable_dbf,
+            beta_offset: self.pps.beta_offset,
+            tc_offset: self.pps.tc_offset,
+            slice_loop_filter_across_slices_enabled_flag: self
+                .pps
+                .seq_loop_filter_across_slices_enabled_flag,
             ..Default::default()
         };
 
@@ -1120,6 +1284,8 @@ impl HevcEncoder {
                     p_slice: true,
                     reference: Some(&reference),
                     geo: &self.geo,
+                    sps: &self.sps,
+                    pps: &self.pps,
                     sh,
                     rpl,
                 },
@@ -1309,15 +1475,9 @@ mod tests {
         );
     }
 
-    /// The encoder's prediction-loop reconstruction must equal the samples
-    /// the decoder produces, sample for sample, on a multi-CTB picture.
-    #[test]
-    fn reconstruction_matches_decoder() {
-        let f = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
-        let mut enc = HevcEncoder::new(&builder(64, 48, 26)).unwrap();
-        let data = encode_packet(&mut enc, &f);
-        let dec = decode(&data);
-        let recon = enc.last_recon.as_ref().unwrap();
+    /// Compare the decoded visible samples with the encoder's last
+    /// reconstruction, plane by plane.
+    fn assert_recon_matches(dec: &Frame, recon: &[Vec<u8>; 3]) {
         let v = dec.video().unwrap();
         for c in 0..3 {
             let p = &v.planes[c];
@@ -1333,6 +1493,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The encoder's prediction-loop reconstruction must equal the samples
+    /// the decoder produces, sample for sample, on a multi-CTB picture.
+    #[test]
+    fn reconstruction_matches_decoder() {
+        let f = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let mut enc = HevcEncoder::new(&builder(64, 48, 26)).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// The same bit-identity must hold for an inter picture, whose
+    /// reconstruction depends on the deblocked reference picture.
+    #[test]
+    fn p_slice_reconstruction_matches_decoder() {
+        let f1 = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let f2 = frame(64, 48, |x, y| ((x * 9 + y * 3 + 7) % 256) as u8);
+        let mut enc = HevcEncoder::new(&builder(64, 48, 34)).unwrap();
+        let mut stream = encode_packet(&mut enc, &f1);
+        stream.extend_from_slice(&encode_packet(&mut enc, &f2));
+        let params = CodecParameters::new(CodecId::Hevc, MediaType::Video);
+        let mut dec = HevcDecoder::new(params).unwrap();
+        let mut pkt = oxmpeg_core::packet::Packet::from_slice(&stream);
+        pkt.pts = 0;
+        dec.send_packet(Some(&pkt)).unwrap();
+        dec.send_packet(None).unwrap();
+        let mut last = None;
+        while let Ok(f) = dec.receive_frame() {
+            last = Some(f);
+        }
+        let dec = last.expect("both pictures decoded");
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
     }
 
     /// A lower QP must reconstruct closer to the source than a higher one.
