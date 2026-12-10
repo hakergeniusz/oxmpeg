@@ -2649,6 +2649,7 @@ dependencies = [
  "oxmpeg-codec-hevc-cabac",
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
+ "oxmpeg-codec-hevc-refs",
  "oxmpeg-core",
  "tracing",
 ]

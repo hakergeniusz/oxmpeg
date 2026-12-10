@@ -441,14 +441,19 @@ impl HevcDecoder {
             )
             || self.last_eos
             || sps_changed;
-        if new_sequence {
-            self.flush_outputs(sh.no_output_of_prior_pics_flag)?;
+        // FFmpeg clears the reference flags only for an IDR picture or a
+        // changed SPS (hevc_frame_start: IS_IDR / l->sps != sps), not for
+        // every new sequence: a packet opening the stream (last_eos = 1)
+        // must keep the references of its own earlier pictures.
+        if sps_changed {
+            self.dpb.clear_refs();
+            self.last_sps = Some(sps.clone());
+        }
+        if nal_type.is_idr() {
             self.dpb.clear_refs();
         }
-        // FFmpeg's set_sps path: a new SPS object clears the reference flags,
-        // drains pending output as a new sequence and rebinds the format.
-        if sps_changed {
-            self.last_sps = Some(sps.clone());
+        if new_sequence {
+            self.flush_outputs(sh.no_output_of_prior_pics_flag)?;
         }
 
         trace!(

@@ -165,13 +165,15 @@ fn idr_pcm_wide_picture_roundtrips_losslessly() {
 }
 
 #[test]
-fn consecutive_idr_pictures_decode() {
+fn consecutive_pictures_decode() {
     let frame = yuv420_frame(32, 16, |x, y| (x + y) as u8, |_, _| 2, |_, _| 3);
     let mut enc = HevcEncoder::new(&builder(32, 16)).unwrap();
     let first = encode(&mut enc, &frame);
     let second = encode(&mut enc, &frame);
-    assert_eq!(decode(&first).len(), 1);
-    assert_eq!(decode(&second).len(), 1);
+    // The first picture is an IDR, the second a P picture referencing it.
+    let mut stream = first.clone();
+    stream.extend_from_slice(&second);
+    assert_eq!(decode(&stream).len(), 2);
 }
 
 #[test]
@@ -368,4 +370,122 @@ fn intra_stream_decodes_identically_with_ffmpeg() {
         return;
     };
     assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
+}
+
+/// A moving clip: frame `t` is shifted by (2t, t) against frame 0.
+fn moving_clip(width: u32, height: u32, n: usize) -> Vec<Frame> {
+    (0..n)
+        .map(|t| {
+            let (dx, dy) = (2 * t as u32, t as u32);
+            yuv420_frame(
+                width,
+                height,
+                |x, y| (((x + dx) * 3 + (y + dy) * 5) % 256) as u8,
+                |x, y| (128 + (x + dx) as i32 - (y + dy) as i32).clamp(0, 255) as u8,
+                |x, y| (((x + dx) ^ (y + dy)) % 256) as u8,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn p_slice_multi_frame_roundtrips() {
+    let frames = moving_clip(64, 48, 4);
+    let mut enc = HevcEncoder::new(&builder(64, 48)).unwrap();
+    let packets: Vec<Vec<u8>> = frames.iter().map(|f| encode(&mut enc, f)).collect();
+    // Only the first packet repeats the parameter sets.
+    for packet in &packets[1..] {
+        let types: Vec<_> = oxmpeg_codec_hevc_ps::annex_b_split(packet)
+            .into_iter()
+            .map(|nal| {
+                oxmpeg_codec_hevc_ps::parse_nal_header(nal)
+                    .unwrap()
+                    .0
+                    .nal_unit_type
+            })
+            .collect();
+        assert_eq!(types, vec![oxmpeg_codec_hevc_ps::NalUnitType::TrailR]);
+    }
+    let stream: Vec<u8> = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    for (i, frame) in decoded.iter().enumerate() {
+        let psnr = luma_psnr(&frames[i], frame);
+        eprintln!("frame {i}: luma PSNR {psnr:.2} dB");
+        assert!(psnr > 25.0, "frame {i}: PSNR {psnr:.2} dB");
+    }
+}
+
+/// At equal QP, P pictures must beat all-intra on moving content.
+#[test]
+fn p_slice_improves_psnr_over_all_intra() {
+    let frames = moving_clip(64, 48, 5);
+    for qp in [26, 34] {
+        let mut b = builder(64, 48);
+        b.options.set("qp", qp.to_string());
+        let mut inter = HevcEncoder::new(&b).unwrap();
+        let inter_stream: Vec<u8> = frames.iter().flat_map(|f| encode(&mut inter, f)).collect();
+        let inter_decoded = decode(&inter_stream);
+        // All-intra: a fresh encoder per picture makes each one an IDR.
+        let mut intra_stream = Vec::new();
+        for f in &frames {
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            intra_stream.extend(encode(&mut enc, f));
+        }
+        let intra_decoded = decode(&intra_stream);
+        let mean = |fs: &[Frame]| -> f64 {
+            fs.iter()
+                .skip(1)
+                .zip(frames.iter().skip(1))
+                .map(|(d, s)| luma_psnr(s, d))
+                .sum::<f64>()
+                / (fs.len() - 1) as f64
+        };
+        let inter_psnr = mean(&inter_decoded);
+        let intra_psnr = mean(&intra_decoded);
+        eprintln!("QP {qp}: P-chain {inter_psnr:.2} dB, all-intra {intra_psnr:.2} dB");
+        assert!(
+            inter_psnr > intra_psnr,
+            "QP {qp}: P-chain {inter_psnr:.2} dB must beat all-intra {intra_psnr:.2} dB"
+        );
+    }
+}
+
+/// A 3-frame IPP stream: Oxmpeg's decoder and FFmpeg must reconstruct every
+/// picture bit-identically, and P-frame PSNR is reported at several QPs.
+#[test]
+fn ipp_stream_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 3);
+    let mut enc = HevcEncoder::new(&builder(64, 48)).unwrap();
+    let mut stream = Vec::new();
+    for frame in &frames {
+        stream.extend_from_slice(&encode(&mut enc, frame));
+    }
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), 3);
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, 3, "ipp") else {
+        return;
+    };
+    assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
+
+    for qp in [16i64, 26, 34] {
+        let mut b = builder(64, 48);
+        b.options.set("qp", qp.to_string());
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let mut stream = Vec::new();
+        for frame in &frames {
+            stream.extend_from_slice(&encode(&mut enc, frame));
+        }
+        let decoded = decode(&stream);
+        for (i, frame) in decoded.iter().enumerate().skip(1) {
+            eprintln!(
+                "QP {qp} P-frame {i}: luma PSNR {:.2} dB",
+                luma_psnr(&frames[i], frame)
+            );
+        }
+    }
 }

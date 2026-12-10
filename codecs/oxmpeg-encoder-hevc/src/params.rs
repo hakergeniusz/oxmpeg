@@ -118,7 +118,8 @@ impl EncoderParams {
         bw.put_bits(0xFFFF, 16); // vps_reserved_0xffff_16bits
         self.profile_tier_level(&mut bw);
         bw.put_bit(false); // vps_sub_layer_ordering_info_present_flag
-        bw.put_ue(0); // vps_max_dec_pic_buffering_minus1[0]
+        // One reference picture plus the current one must fit the DPB.
+        bw.put_ue(2); // vps_max_dec_pic_buffering_minus1[0]
         bw.put_ue(0); // vps_max_num_reorder_pics[0]
         bw.put_ue(0); // vps_max_latency_increase_plus1[0]
         bw.put_bits(0, 6); // vps_max_layer_id
@@ -145,7 +146,7 @@ impl EncoderParams {
         bw.put_ue(0); // bit_depth_chroma_minus8
         bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
         bw.put_bit(false); // sps_sub_layer_ordering_info_present_flag
-        bw.put_ue(0); // sps_max_dec_pic_buffering_minus1[0]
+        bw.put_ue(2); // sps_max_dec_pic_buffering_minus1[0]
         bw.put_ue(0); // sps_max_num_reorder_pics[0]
         bw.put_ue(0); // sps_max_latency_increase_plus1[0]
         bw.put_ue(CTB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3
@@ -163,7 +164,12 @@ impl EncoderParams {
         bw.put_ue(CTB_LOG2 - 3); // log2_min_pcm_luma_coding_block_size_minus3
         bw.put_ue(0); // log2_diff_max_min_pcm_luma_coding_block_size
         bw.put_bit(true); // pcm_loop_filter_disabled_flag
-        bw.put_ue(0); // num_short_term_ref_pic_sets
+        // One short-term RPS: the previous picture (delta POC 1, used).
+        bw.put_ue(1); // num_short_term_ref_pic_sets
+        bw.put_ue(1); // num_negative_pics
+        bw.put_ue(0); // num_positive_pics
+        bw.put_ue(0); // delta_poc_s0_minus1[0]
+        bw.put_bit(true); // used_by_curr_pic_s0_flag[0]
         bw.put_bit(false); // long_term_ref_pics_present_flag
         bw.put_bit(false); // sps_temporal_mvp_enabled_flag
         bw.put_bit(false); // strong_intra_smoothing_enabled_flag
@@ -245,6 +251,10 @@ mod tests {
         assert_eq!(sps.bit_depth, 8);
         assert_eq!(sps.ptl.profile_idc, 1);
         assert_eq!(sps.ptl.level_idc, u32::from(params.level_idc));
+        assert_eq!(sps.st_rps.len(), 1);
+        assert_eq!(sps.st_rps[0].num_negative_pics, 1);
+        assert_eq!(sps.st_rps[0].delta_poc[0], -1);
+        assert_eq!(sps.st_rps[0].used & 1, 1);
     }
 
     #[test]

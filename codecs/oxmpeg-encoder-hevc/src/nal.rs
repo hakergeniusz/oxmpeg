@@ -8,6 +8,7 @@
 const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
 /// NAL unit types used by the encoder (H.265 Table 7-1).
+pub const NAL_TYPE_TRAIL_R: u8 = 1;
 pub const NAL_TYPE_IDR_W_RADL: u8 = 19;
 pub const NAL_TYPE_VPS: u8 = 32;
 pub const NAL_TYPE_SPS: u8 = 33;
