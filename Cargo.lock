@@ -2318,6 +2318,7 @@ dependencies = [
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
+ "oxmpeg-codec-aac",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
@@ -2433,6 +2434,7 @@ dependencies = [
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
+ "oxmpeg-codec-aac",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
@@ -2459,6 +2461,7 @@ dependencies = [
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
+ "oxmpeg-format-adts",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -2494,6 +2497,17 @@ dependencies = [
  "bitflags 2.13.2",
  "inventory",
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-aac"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2825,6 +2839,18 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-adts"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-aac",
+ "oxmpeg-core",
+ "oxmpeg-format",
  "tracing",
 ]
 
