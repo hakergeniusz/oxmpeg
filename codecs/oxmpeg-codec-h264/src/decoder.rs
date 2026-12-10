@@ -1364,11 +1364,7 @@ impl H264Decoder {
                     // into SliceWorkUnit. Use std::mem::take to move large vectors
                     // (col_mv etc.) into the SliceWorkUnit without double-cloning.
                     if hdr.slice_type.is_p() || hdr.slice_type.is_b() {
-                        fdc.cur_l0_ref_poc = self
-                            .ref_list_l0
-                            .iter()
-                            .filter_map(|entry| self.dpb.get(entry.dpb_idx).map(|e| e.poc))
-                            .collect();
+                        fdc.cur_l0_ref_poc = ref_pic_list.iter().map(|r| r.poc).collect();
                         // Encode DPB slot and field parity: the loop filter compares
                         // reference identity, and a field picture's list holds both
                         // fields of a pair as separate entries (FFmpeg ref2frm =
@@ -1383,11 +1379,7 @@ impl H264Decoder {
                         fdc.cur_l0_ref_dpb.clear();
                     }
                     if hdr.slice_type.is_b() {
-                        fdc.cur_l1_ref_poc = self
-                            .ref_list_l1
-                            .iter()
-                            .filter_map(|entry| self.dpb.get(entry.dpb_idx).map(|e| e.poc))
-                            .collect();
+                        fdc.cur_l1_ref_poc = ref_pic_list_l1.iter().map(|r| r.poc).collect();
                         fdc.cur_l1_ref_dpb = self
                             .ref_list_l1
                             .iter()
@@ -1506,6 +1498,10 @@ impl H264Decoder {
                         } else {
                             self.current_poc
                         };
+                        // FFmpeg implicit_weight_table() uses the decoded field's
+                        // POC for field pictures (h264_slice.c:710-727); frame
+                        // pictures use the picture POC.
+                        fdc.cur_poc = cur_direct_poc;
                         direct::init_direct_ref(
                             &fdc.col,
                             &mut fdc.dct,

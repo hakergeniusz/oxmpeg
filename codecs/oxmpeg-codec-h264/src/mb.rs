@@ -796,6 +796,13 @@ impl FrameDecodeContext {
                 }
             }
         }
+        trace!(
+            cur_poc,
+            l0 = ?self.cur_l0_ref_poc,
+            l1 = ?self.cur_l1_ref_poc,
+            weights = ?weights,
+            "implicit weight table"
+        );
         self.implicit_weight = weights;
     }
 }
