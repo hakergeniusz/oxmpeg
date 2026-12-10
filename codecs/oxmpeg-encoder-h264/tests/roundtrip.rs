@@ -552,6 +552,258 @@ fn cabac_mixed_inter_intra_decodes_identically_with_ffmpeg() {
     );
 }
 
+/// CABAC-coded I_NxN: the mode decision must select I_4x4 and I_8x8, and both
+/// decoders must reconstruct them bit-identically.
+#[test]
+fn cabac_i_nxn_decodes_identically_with_ffmpeg() {
+    for (width, height, tag) in [(64, 48, "multi"), (34, 18, "crop"), (16, 16, "single")] {
+        let frame = detailed_frame(width, height);
+        for (label, options) in [
+            (
+                "i4x4",
+                vec![
+                    ("qp", "26"),
+                    ("entropy", "cabac"),
+                    ("i4x4", "1"),
+                    ("i8x8", "0"),
+                ],
+            ),
+            (
+                "i8x8",
+                vec![("qp", "26"), ("entropy", "cabac"), ("i8x8", "1")],
+            ),
+        ] {
+            let data = encode_intra(&frame, &options);
+            let frames = decode(&data);
+            assert_eq!(frames.len(), 1, "{label} {width}x{height}");
+            let Some(ffmpeg) = ffmpeg_decode(&data, width, height, &format!("cabac-{label}{tag}"))
+            else {
+                return;
+            };
+            assert_eq!(
+                frame_to_yuv(&frames[0]),
+                ffmpeg,
+                "{label} {width}x{height}: decoders disagree"
+            );
+        }
+    }
+}
+
+/// The CABAC intra decision must actually select I_4x4 and I_8x8: disabling
+/// each mode changes the stream, and the richer mode never lowers PSNR at
+/// equal QP.
+#[test]
+fn cabac_i_nxn_modes_are_selected() {
+    let mut i4x4_wins = false;
+    let mut i8x8_wins = false;
+    for (name, frame) in [
+        ("detailed", detailed_frame(64, 48)),
+        ("smooth", smooth_frame(64, 48)),
+    ] {
+        for qp in ["22", "26", "30", "34"] {
+            let base = encode_intra(&frame, &[("qp", qp), ("entropy", "cabac"), ("i4x4", "0")]);
+            let i4 = encode_intra(
+                &frame,
+                &[
+                    ("qp", qp),
+                    ("entropy", "cabac"),
+                    ("i4x4", "1"),
+                    ("i8x8", "0"),
+                ],
+            );
+            let i8 = encode_intra(&frame, &[("qp", qp), ("entropy", "cabac"), ("i8x8", "1")]);
+            let base_psnr = psnr(&frame, &decode(&base)[0]);
+            let i4_psnr = psnr(&frame, &decode(&i4)[0]);
+            let i8_psnr = psnr(&frame, &decode(&i8)[0]);
+            println!(
+                "{name} QP {qp}: i16 {base_psnr:.3} dB, i4x4 {i4_psnr:.3} dB, i8x8 {i8_psnr:.3} dB"
+            );
+            assert!(
+                i4_psnr >= base_psnr,
+                "{name} QP {qp}: I_4x4 {i4_psnr:.3} dB < I_16x16 {base_psnr:.3} dB"
+            );
+            // The rate-distortion choice may trade a fraction of a dB for rate.
+            assert!(
+                i8_psnr >= i4_psnr - 0.25,
+                "{name} QP {qp}: I_8x8 {i8_psnr:.3} dB < I_4x4 {i4_psnr:.3} dB"
+            );
+            i4x4_wins |= i4 != base;
+            // The 8x8 transform flag alone cannot change the reconstruction,
+            // so a PSNR win proves I_8x8 was selected somewhere.
+            i8x8_wins |= i8_psnr > i4_psnr;
+        }
+    }
+    assert!(i4x4_wins, "I_4x4 was never selected");
+    assert!(i8x8_wins, "I_8x8 was never selected");
+}
+
+/// CABAC-coded P_8x8 partitions (8x8, 8x4, 4x8 and 4x4 sub-partitions) must
+/// round-trip and match FFmpeg.
+#[test]
+fn cabac_p8x8_decodes_identically_with_ffmpeg() {
+    let frames = partitioned_motion_clip(48, 32, 5);
+    let with = {
+        let mut enc =
+            H264Encoder::new(&builder_with(48, 32, &[("qp", "26"), ("entropy", "cabac")])).unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    let without = {
+        let mut enc = H264Encoder::new(&builder_with(
+            48,
+            32,
+            &[("qp", "26"), ("entropy", "cabac"), ("p8x8", "0")],
+        ))
+        .unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    assert_ne!(with, without, "P_8x8 must be selected on this clip");
+    let decoded = decode(&with);
+    assert_eq!(decoded.len(), frames.len());
+    for (i, frame) in decoded.iter().enumerate() {
+        assert!(psnr(&frames[i], frame) > 30.0, "frame {i}");
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&with, 48, 32, frames.len(), "cabac-p8x8") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg);
+}
+
+/// P_8x8 sub-partition coverage: `OX_FORCE_MODE=3` and `OX_FORCE_SUB=t`
+/// force every 8x8 partition to sub-partition type `t` (8x8, 8x4, 4x8, 4x4),
+/// and both decoders must agree. Run once per type from the shell; without
+/// the variables it checks the default plan.
+#[test]
+fn cabac_p8x8_sub_partitions_match_ffmpeg() {
+    let frames = partitioned_motion_clip(48, 32, 5);
+    // i8x8 = 1 also signals transform_8x8_flag for 8x8 partitions while
+    // suppressing it when a partition is split, so both PPS configurations
+    // must round-trip.
+    for i8x8 in ["0", "1"] {
+        let mut enc = H264Encoder::new(&builder_with(
+            48,
+            32,
+            &[("qp", "26"), ("entropy", "cabac"), ("i8x8", i8x8)],
+        ))
+        .unwrap();
+        let stream = encode_frames(&mut enc, &frames).concat();
+        // Printed so the forced runs can be checked to produce distinct streams.
+        println!(
+            "cabac-p8x8-sub i8x8={i8x8}: {} bytes, hash {:08x}",
+            stream.len(),
+            framecrc_hash(&stream)
+        );
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len());
+        let tag = format!("cabac-p8x8-sub{i8x8}");
+        let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 48, 32, frames.len(), &tag) else {
+            return;
+        };
+        let mut ours = Vec::new();
+        for frame in &decoded {
+            ours.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(ours, ffmpeg, "i8x8={i8x8}");
+    }
+}
+
+/// CABAC intra I_NxN in P slices: `OX_FORCE_MODE=p45` alternates forced
+/// I_4x4 and I_8x8 macroblocks (High profile, so the 8x8 transform is
+/// signalled), exercising `p_intra_nxn`, the transform flag, the intra mode
+/// syntax and the residual in a P slice. Both decoders must agree. Run with
+/// the variable set from the shell; the stream hash is printed so the forced
+/// run can be checked to differ from the default.
+#[test]
+fn cabac_p_slice_i_nxn_decodes_identically_with_ffmpeg() {
+    let frames = partitioned_motion_clip(48, 32, 5);
+    let mut enc = H264Encoder::new(&builder_with(
+        48,
+        32,
+        &[
+            ("qp", "26"),
+            ("entropy", "cabac"),
+            ("i8x8", "1"),
+            ("p8x8", "0"),
+        ],
+    ))
+    .unwrap();
+    let stream = encode_frames(&mut enc, &frames).concat();
+    println!(
+        "cabac-p-nxn: {} bytes, hash {:08x}",
+        stream.len(),
+        framecrc_hash(&stream)
+    );
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 48, 32, frames.len(), "cabac-p-nxn") else {
+        return;
+    };
+    let mut ours = Vec::new();
+    for frame in &decoded {
+        ours.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(ours, ffmpeg);
+}
+
+/// The CABAC extension's acceptance check: the framecrc of the Oxmpeg decode
+/// (frame size and Adler-32 hash) must equal FFmpeg's own for streams using
+/// I_4x4, I_8x8 and P_8x8.
+#[test]
+fn cabac_extension_framecrc_matches_ffmpeg() {
+    let Some(bin) = ffmpeg_bin() else { return };
+    let intra = smooth_frame(64, 48);
+    let p_frames = partitioned_motion_clip(48, 32, 4);
+    let p_stream = {
+        let mut enc =
+            H264Encoder::new(&builder_with(48, 32, &[("qp", "26"), ("entropy", "cabac")])).unwrap();
+        encode_frames(&mut enc, &p_frames).concat()
+    };
+    // High profile CABAC: I_NxN in P slices plus the inter
+    // transform_size_8x8_flag every coded inter macroblock then carries.
+    let p_high_stream = {
+        let mut enc = H264Encoder::new(&builder_with(
+            48,
+            32,
+            &[("qp", "26"), ("entropy", "cabac"), ("i8x8", "1")],
+        ))
+        .unwrap();
+        encode_frames(&mut enc, &p_frames).concat()
+    };
+    let cases = [
+        (
+            "i4x4",
+            encode_intra(
+                &intra,
+                &[
+                    ("qp", "26"),
+                    ("entropy", "cabac"),
+                    ("i4x4", "1"),
+                    ("i8x8", "0"),
+                ],
+            ),
+            1,
+        ),
+        (
+            "i8x8",
+            encode_intra(&intra, &[("qp", "30"), ("entropy", "cabac"), ("i8x8", "1")]),
+            1,
+        ),
+        ("p8x8", p_stream, p_frames.len()),
+        ("p_high", p_high_stream, p_frames.len()),
+    ];
+    for (label, stream, nframes) in cases {
+        let ff_frames = ffmpeg_framecrc(&bin, &stream, label);
+        let ox_frames = oxmpeg_framecrc(&stream);
+        assert_eq!(ff_frames.len(), nframes, "{label}");
+        println!("{label}: ffmpeg framecrc {ff_frames:08x?}");
+        println!("{label}: oxmpeg framecrc {ox_frames:08x?}");
+        assert_eq!(ff_frames, ox_frames, "{label}: framecrc differs");
+    }
+}
+
 /// The quantizer must work at both ends of the H.264 QP range.
 #[test]
 fn i16x16_qp_extremes_roundtrip() {
