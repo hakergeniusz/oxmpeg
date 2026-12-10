@@ -61,6 +61,20 @@ pub struct DpbEntry {
     pub ref_info_l1: Vec<i8>,
     /// Per-MB intra flag (true if the MB was decoded as intra).
     pub mb_intra: Vec<bool>,
+    /// True when the picture is an MBAFF frame.
+    pub mbaff: bool,
+    /// Per-MB field (interlaced) flag.
+    pub mb_field: Vec<bool>,
+    /// Per-MB classification bits (subset of FFmpeg's MB_TYPE_*).
+    pub mb_kind: Vec<u8>,
+    /// Per-8x8 raw L0 reference indices (FFmpeg `ref_index[0]` domain).
+    pub raw_l0: Vec<i8>,
+    /// Per-8x8 raw L1 reference indices.
+    pub raw_l1: Vec<i8>,
+    /// Encoded L0 reference POCs of this picture: `4 * frame_num + (ref & 3)`.
+    pub ref_enc_l0: Vec<i32>,
+    /// Encoded L1 reference POCs.
+    pub ref_enc_l1: Vec<i32>,
     /// Whether this picture is needed for output (not yet displayed).
     pub needs_output: bool,
     /// POCs of L0 references used during this frame's decode.
@@ -73,8 +87,32 @@ pub struct DpbEntry {
     /// indexed [field parity 0=top, 1=bottom]. Values are field POCs.
     pub ref_poc_field_l0: [Vec<i32>; 2],
     pub ref_poc_field_l1: [Vec<i32>; 2],
+    /// Per-field encoded reference POCs (FFmpeg H264Picture.ref_poc[field][list]),
+    /// values 4 * frame_num + (reference & 3); fill_colmap matches on them.
+    pub ref_enc_field_l0: [Vec<i32>; 2],
+    pub ref_enc_field_l1: [Vec<i32>; 2],
 }
 
+/// Per-picture motion data captured when a picture leaves the decoder and is
+/// stored in the DPB, so that later B slices can use it as the colocated
+/// reference for direct prediction.
+#[derive(Default)]
+pub struct PictureMbData {
+    pub mv_info: Vec<[i16; 2]>,
+    pub ref_info: Vec<i8>,
+    pub mv_info_l1: Vec<[i16; 2]>,
+    pub ref_info_l1: Vec<i8>,
+    pub mb_intra: Vec<bool>,
+    /// Top/bottom field POCs (FFmpeg `H264Picture.field_poc`).
+    pub field_poc: [i32; 2],
+    pub mbaff: bool,
+    pub mb_field: Vec<bool>,
+    pub mb_kind: Vec<u8>,
+    pub raw_l0: Vec<i8>,
+    pub raw_l1: Vec<i8>,
+    pub ref_enc_l0: Vec<i32>,
+    pub ref_enc_l1: Vec<i32>,
+}
 // ---------------------------------------------------------------------------
 // Dpb
 // ---------------------------------------------------------------------------
@@ -168,11 +206,20 @@ impl Dpb {
             mv_info_l1: Vec::new(),
             ref_info_l1: Vec::new(),
             mb_intra: Vec::new(),
+            mbaff: false,
+            mb_field: Vec::new(),
+            mb_kind: Vec::new(),
+            raw_l0: Vec::new(),
+            raw_l1: Vec::new(),
+            ref_enc_l0: Vec::new(),
+            ref_enc_l1: Vec::new(),
             needs_output: false,
             ref_poc_l0: Vec::new(),
             ref_poc_l1: Vec::new(),
             ref_poc_field_l0: [Vec::new(), Vec::new()],
             ref_poc_field_l1: [Vec::new(), Vec::new()],
+            ref_enc_field_l0: [Vec::new(), Vec::new()],
+            ref_enc_field_l1: [Vec::new(), Vec::new()],
         };
         self.store(entry)
     }
@@ -181,24 +228,27 @@ impl Dpb {
     ///
     /// Fills in MV data, reference info, and sets the reference status.
     /// Called from `complete_in_flight` instead of `store()`.
-    #[allow(clippy::too_many_arguments)]
     pub fn finalize_entry(
         &mut self,
         idx: usize,
-        mv_info: Vec<[i16; 2]>,
-        ref_info: Vec<i8>,
-        mv_info_l1: Vec<[i16; 2]>,
-        ref_info_l1: Vec<i8>,
-        mb_intra: Vec<bool>,
+        data: PictureMbData,
         ref_poc_l0: Vec<i32>,
         ref_poc_l1: Vec<i32>,
     ) {
         if let Some(entry) = self.get_mut(idx) {
-            entry.mv_info = mv_info;
-            entry.ref_info = ref_info;
-            entry.mv_info_l1 = mv_info_l1;
-            entry.ref_info_l1 = ref_info_l1;
-            entry.mb_intra = mb_intra;
+            entry.mv_info = data.mv_info;
+            entry.ref_info = data.ref_info;
+            entry.mv_info_l1 = data.mv_info_l1;
+            entry.ref_info_l1 = data.ref_info_l1;
+            entry.mb_intra = data.mb_intra;
+            entry.field_poc = data.field_poc;
+            entry.mbaff = data.mbaff;
+            entry.mb_field = data.mb_field;
+            entry.mb_kind = data.mb_kind;
+            entry.raw_l0 = data.raw_l0;
+            entry.raw_l1 = data.raw_l1;
+            entry.ref_enc_l0 = data.ref_enc_l0;
+            entry.ref_enc_l1 = data.ref_enc_l1;
             entry.ref_poc_l0 = ref_poc_l0;
             entry.ref_poc_l1 = ref_poc_l1;
         }
@@ -418,11 +468,20 @@ mod tests {
             mv_info_l1: vec![[0i16; 2]; 16],
             ref_info_l1: vec![-1i8; 16],
             mb_intra: vec![false; 1],
+            mbaff: false,
+            mb_field: vec![false; 1],
+            mb_kind: vec![0; 1],
+            raw_l0: vec![-1; 4],
+            raw_l1: vec![-1; 4],
+            ref_enc_l0: Vec::new(),
+            ref_enc_l1: Vec::new(),
             needs_output: true,
             ref_poc_l0: Vec::new(),
             ref_poc_l1: Vec::new(),
             ref_poc_field_l0: [Vec::new(), Vec::new()],
             ref_poc_field_l1: [Vec::new(), Vec::new()],
+            ref_enc_field_l0: [Vec::new(), Vec::new()],
+            ref_enc_field_l1: [Vec::new(), Vec::new()],
         }
     }
 

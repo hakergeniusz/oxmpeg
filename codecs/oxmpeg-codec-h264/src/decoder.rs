@@ -25,7 +25,8 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use tracing::{debug, trace, warn};
 
 use crate::deblock::{self, PictureBuffer};
-use crate::dpb::{Dpb, DpbEntry, RefStatus};
+use crate::direct;
+use crate::dpb::{Dpb, DpbEntry, PictureMbData, RefStatus};
 use crate::mb::{self, FrameDecodeContext};
 use crate::nal::{NalUnit, NalUnitType, split_annex_b, split_nalff};
 use crate::pps::{Pps, parse_pps};
@@ -689,6 +690,7 @@ impl H264Decoder {
 
     /// Compute POC for poc_type == 1.
     ///
+    /// Returns the top/bottom field POCs; the frame POC is their minimum.
     /// Reference: FFmpeg h264_parse.c:308-343.
     fn compute_poc_type1(&mut self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i32 {
         let abs_frame_num = if sps.num_ref_frames_in_poc_cycle != 0 {
@@ -720,7 +722,7 @@ impl H264Decoder {
             0
         };
 
-        // field_poc[0] and field_poc[1], take min for frame POC
+        // field_poc[0] and field_poc[1]; the frame POC is their minimum.
         let field_poc_0 = expectedpoc + hdr.delta_pic_order_cnt[0] as i64;
         let mut field_poc_1 = field_poc_0 + sps.offset_for_top_to_bottom_field as i64;
         if !hdr.field_pic_flag {
@@ -891,11 +893,20 @@ impl H264Decoder {
                 mv_info_l1: vec![[0i16; 2]; total_4x4],
                 ref_info_l1: vec![-1i8; total_4x4],
                 mb_intra: vec![true; (mb_w * mb_h) as usize],
+                mbaff: false,
+                mb_field: vec![false; (mb_w * mb_h) as usize],
+                mb_kind: vec![direct::MBK_INTRA; (mb_w * mb_h) as usize],
+                raw_l0: Vec::new(),
+                raw_l1: Vec::new(),
+                ref_enc_l0: Vec::new(),
+                ref_enc_l1: Vec::new(),
                 needs_output: false,
                 ref_poc_l0: Vec::new(),
                 ref_poc_l1: Vec::new(),
                 ref_poc_field_l0: [Vec::new(), Vec::new()],
                 ref_poc_field_l1: [Vec::new(), Vec::new()],
+                ref_enc_field_l0: [Vec::new(), Vec::new()],
+                ref_enc_field_l1: [Vec::new(), Vec::new()],
             };
 
             // Make room if DPB is full
@@ -1164,9 +1175,13 @@ impl H264Decoder {
                         }
                         if let Some(ref fdc) = self.current_fdc {
                             let shared = fdc.pic.shared().clone();
-                            self.current_dpb_idx =
-                                self.dpb
-                                    .store_placeholder(shared, self.current_poc, hdr.frame_num);
+                            self.current_dpb_idx = self.dpb.store_placeholder_fields(
+                                shared,
+                                self.current_poc,
+                                self.current_field_poc,
+                                0,
+                                hdr.frame_num,
+                            );
                         }
                     }
                 }
@@ -1318,13 +1333,30 @@ impl H264Decoder {
                         // (FFmpeg H264Picture.ref_poc[field][list]).
                         let l0: Vec<i32> = ref_pic_list.iter().map(|r| r.poc).collect();
                         let l1: Vec<i32> = ref_pic_list_l1.iter().map(|r| r.poc).collect();
+                        // Encoded form matched by fill_colmap: 4 * frame_num +
+                        // (reference & 3), indexed like FFmpeg ref_poc[field][list].
+                        let enc = |list: &[RefListEntry], dpb: &Dpb| -> Vec<i32> {
+                            list.iter()
+                                .map(|e| {
+                                    dpb.get(e.dpb_idx)
+                                        .map(|d| 4 * d.frame_num as i32 + (e.parity & 3) as i32)
+                                        .unwrap_or(0)
+                                })
+                                .collect()
+                        };
+                        let l0_enc = enc(&self.ref_list_l0, &self.dpb);
+                        let l1_enc = enc(&self.ref_list_l1, &self.dpb);
                         if hdr.field_pic_flag {
                             let par = usize::from(hdr.bottom_field_flag);
                             fdc.cur_ref_poc_field_l0[par] = l0;
                             fdc.cur_ref_poc_field_l1[par] = l1;
+                            fdc.cur_ref_enc_field_l0[par] = l0_enc;
+                            fdc.cur_ref_enc_field_l1[par] = l1_enc;
                         } else {
                             fdc.cur_ref_poc_field_l0 = [l0.clone(), l0];
                             fdc.cur_ref_poc_field_l1 = [l1.clone(), l1];
+                            fdc.cur_ref_enc_field_l0 = [l0_enc.clone(), l0_enc];
+                            fdc.cur_ref_enc_field_l1 = [l1_enc.clone(), l1_enc];
                         }
                     }
 
@@ -1366,24 +1398,124 @@ impl H264Decoder {
                         fdc.cur_l1_ref_dpb.clear();
                     }
 
+                    // Current picture POC is used by direct mode and implicit
+                    // weights; keep it set for every slice so traces and MB
+                    // classification can rely on it.
+                    fdc.cur_poc = self.current_poc;
+
                     // Populate colocated info from L1[0] for direct mode
                     if hdr.slice_type.is_b() && !self.ref_list_l1.is_empty() {
-                        let l1_0_dpb_idx = self.ref_list_l1[0].dpb_idx;
+                        let l1_0 = &self.ref_list_l1[0];
+                        let l1_0_dpb_idx = l1_0.dpb_idx;
                         if let Some(entry) = self.dpb.get(l1_0_dpb_idx) {
-                            fdc.col_mv = entry.mv_info.clone();
-                            fdc.col_ref = entry.ref_info.clone();
-                            fdc.col_mv_l1 = entry.mv_info_l1.clone();
-                            fdc.col_ref_l1 = entry.ref_info_l1.clone();
-                            fdc.col_mb_intra = entry.mb_intra.clone();
-                            fdc.col_poc = entry.poc;
-                            fdc.col_ref_poc_l0 = entry.ref_poc_l0.clone();
-                            fdc.col_ref_poc_l1 = entry.ref_poc_l1.clone();
                             fdc.col_ref_field_poc_l0 = entry.ref_poc_field_l0.clone();
                             fdc.col_ref_field_poc_l1 = entry.ref_poc_field_l1.clone();
-                            fdc.col_l1_is_long_term =
-                                entry.status == crate::dpb::RefStatus::LongTerm;
+                            let col_poc = if l1_0.parity == 3 {
+                                entry.poc
+                            } else {
+                                entry.field_poc[(l1_0.parity - 1) as usize]
+                            };
+                            fdc.col = crate::mb::ColPic {
+                                poc: col_poc,
+                                field_poc: entry.field_poc,
+                                frame_num: entry.frame_num,
+                                mbaff: entry.mbaff,
+                                reference: l1_0.parity,
+                                long_ref: entry.status == RefStatus::LongTerm,
+                                mv_l0: entry.mv_info.clone(),
+                                mv_l1: entry.mv_info_l1.clone(),
+                                ref_l0: entry.ref_info.clone(),
+                                ref_l1: entry.ref_info_l1.clone(),
+                                raw_l0: entry.raw_l0.clone(),
+                                raw_l1: entry.raw_l1.clone(),
+                                mb_intra: entry.mb_intra.clone(),
+                                mb_field: entry.mb_field.clone(),
+                                mb_kind: entry.mb_kind.clone(),
+                                ref_enc_l0: entry.ref_enc_l0.clone(),
+                                ref_enc_l1: entry.ref_enc_l1.clone(),
+                                ref_enc_field_l0: entry.ref_enc_field_l0.clone(),
+                                ref_enc_field_l1: entry.ref_enc_field_l1.clone(),
+                            };
                         }
-                        fdc.cur_poc = self.current_poc;
+
+                        // Direct-mode inputs: encoded current L0 list, field
+                        // POCs and long-term flags (h264_direct.c).
+                        fdc.dct.picture_structure = field_structure;
+                        fdc.dct.cur_field_poc = self.current_field_poc;
+                        // FFmpeg H264Ref.poc: pic_as_field() gives a field
+                        // reference its own field POC (h264_refs.c:47), and
+                        // that only happens for FIELD_PICTURE; MBAFF frames
+                        // keep frame POCs even for single-field entries.
+                        fdc.dct.l0_poc = self
+                            .ref_list_l0
+                            .iter()
+                            .map(|e| {
+                                self.dpb
+                                    .get(e.dpb_idx)
+                                    .map(|d| {
+                                        if hdr.field_pic_flag && e.parity != 3 {
+                                            d.field_poc[(e.parity - 1) as usize]
+                                        } else {
+                                            d.poc
+                                        }
+                                    })
+                                    .unwrap_or(0)
+                            })
+                            .collect();
+                        fdc.dct.l0_field_poc = self
+                            .ref_list_l0
+                            .iter()
+                            .map(|e| {
+                                self.dpb
+                                    .get(e.dpb_idx)
+                                    .map(|d| d.field_poc)
+                                    .unwrap_or([0, 0])
+                            })
+                            .collect();
+                        fdc.dct.l0_long = self
+                            .ref_list_l0
+                            .iter()
+                            .map(|e| {
+                                self.dpb
+                                    .get(e.dpb_idx)
+                                    .map(|d| d.status == RefStatus::LongTerm)
+                                    .unwrap_or(false)
+                            })
+                            .collect();
+                        fdc.dct.l0_enc = self
+                            .ref_list_l0
+                            .iter()
+                            .map(|e| {
+                                self.dpb
+                                    .get(e.dpb_idx)
+                                    .map(|d| 4 * d.frame_num as i32 + (e.parity & 3) as i32)
+                                    .unwrap_or(0)
+                            })
+                            .collect();
+                        let mut enc_field = Vec::with_capacity(2 * fdc.dct.l0_enc.len());
+                        for enc in &fdc.dct.l0_enc {
+                            for rfield in 0..2 {
+                                enc_field.push((enc & !3) + rfield + 1);
+                            }
+                        }
+                        fdc.dct.l0_enc_field = enc_field;
+                        // ff_h264_direct_dist_scale_factor uses the current
+                        // field's POC for field pictures, the frame POC otherwise.
+                        let cur_direct_poc = if hdr.field_pic_flag {
+                            self.current_field_poc[usize::from(hdr.bottom_field_flag)]
+                        } else {
+                            self.current_poc
+                        };
+                        direct::init_direct_ref(
+                            &fdc.col,
+                            &mut fdc.dct,
+                            fdc.is_mbaff,
+                            hdr.slice_type.is_b(),
+                            hdr.direct_spatial_mv_pred_flag,
+                            cur_direct_poc,
+                            self.ref_list_l0.len(),
+                            self.ref_list_l1.len(),
+                        );
 
                         // Pre-compute implicit weights for weighted_bipred_idc=2
                         if pps.weighted_bipred_idc == 2 {
@@ -1510,15 +1642,8 @@ impl H264Decoder {
                         cur_l0_ref_dpb: std::mem::take(&mut fdc.cur_l0_ref_dpb),
                         cur_l1_ref_poc: std::mem::take(&mut fdc.cur_l1_ref_poc),
                         cur_l1_ref_dpb: std::mem::take(&mut fdc.cur_l1_ref_dpb),
-                        col_mv: std::mem::take(&mut fdc.col_mv),
-                        col_ref: std::mem::take(&mut fdc.col_ref),
-                        col_mv_l1: std::mem::take(&mut fdc.col_mv_l1),
-                        col_ref_l1: std::mem::take(&mut fdc.col_ref_l1),
-                        col_mb_intra: std::mem::take(&mut fdc.col_mb_intra),
-                        col_poc: fdc.col_poc,
-                        col_l1_is_long_term: fdc.col_l1_is_long_term,
-                        col_ref_poc_l0: std::mem::take(&mut fdc.col_ref_poc_l0),
-                        col_ref_poc_l1: std::mem::take(&mut fdc.col_ref_poc_l1),
+                        col: std::mem::take(&mut fdc.col),
+                        dct: std::mem::take(&mut fdc.dct),
                         implicit_weight: std::mem::take(&mut fdc.implicit_weight),
                         cur_poc: fdc.cur_poc,
                         cur_field_poc: self.current_field_poc,
@@ -1716,6 +1841,7 @@ impl H264Decoder {
                 deblock_enabled,
                 sequence_id: seq_id,
                 poc,
+                field_poc: self.current_field_poc,
                 frame_num_h264,
                 nal_ref_idc,
                 is_idr,
@@ -1839,8 +1965,23 @@ impl H264Decoder {
         let mb_height = in_flight.fdc.mb_height;
         let total_blocks = (mb_width * mb_height * 16) as usize;
 
-        let (mv_info, ref_info, mv_info_l1, ref_info_l1, mb_intra) = {
+        // Encoded reference POCs (FFmpeg `cur_pic.ref_poc`): 4 * frame_num +
+        // (reference & 3), the domain `fill_colmap` matches on.
+        let ref_enc = |list: &[RefListEntry], dpb: &crate::dpb::Dpb| -> Vec<i32> {
+            list.iter()
+                .map(|entry| {
+                    dpb.get(entry.dpb_idx)
+                        .map(|e| 4 * e.frame_num as i32 + (entry.parity & 3) as i32)
+                        .unwrap_or(0)
+                })
+                .collect()
+        };
+        let ref_enc_l0 = ref_enc(&in_flight.ref_list_l0, &self.dpb);
+        let ref_enc_l1 = ref_enc(&in_flight.ref_list_l1, &self.dpb);
+
+        let data = {
             let fdc = &in_flight.fdc;
+
             let mv_info = if fdc.mv_ctx.mv.len() == total_blocks {
                 fdc.mv_ctx.mv.clone()
             } else {
@@ -1882,7 +2023,29 @@ impl H264Decoder {
             }
 
             let mb_intra: Vec<bool> = fdc.mb_info.iter().map(|info| info.is_intra).collect();
-            (mv_info, ref_info, mv_info_l1, ref_info_l1, mb_intra)
+            // Raw (FFmpeg field-domain) reference indices are plumbed through
+            // `fdc.mb_raw_l0/l1`, but storing them measured worse on MBAFF
+            // vectors (MR9_BT_B 21 -> 37 bad frames): the surrounding ref-list
+            // conventions are still frame-domain. Keep them empty so direct
+            // prediction uses the frame-domain fallback until the field ref
+            // model is complete. See direct.rs `ColView::ref_at`.
+            let (raw_l0, raw_l1) = (Vec::new(), Vec::new());
+            let _ = &fdc.mb_raw_l0;
+            PictureMbData {
+                mv_info,
+                ref_info,
+                mv_info_l1,
+                ref_info_l1,
+                mb_intra,
+                field_poc: in_flight.field_poc,
+                mbaff: fdc.is_mbaff,
+                mb_field: fdc.mb_field_flag.clone(),
+                mb_kind: fdc.mb_kind.clone(),
+                raw_l0,
+                raw_l1,
+                ref_enc_l0,
+                ref_enc_l1,
+            }
         };
 
         let ref_poc_l0: Vec<i32> = in_flight
@@ -1898,16 +2061,7 @@ impl H264Decoder {
             .collect();
 
         let dpb_idx = if let Some(idx) = in_flight.dpb_idx {
-            self.dpb.finalize_entry(
-                idx,
-                mv_info,
-                ref_info,
-                mv_info_l1,
-                ref_info_l1,
-                mb_intra,
-                ref_poc_l0,
-                ref_poc_l1,
-            );
+            self.dpb.finalize_entry(idx, data, ref_poc_l0, ref_poc_l1);
             if let Some(e) = self.dpb.get_mut(idx) {
                 let fp = in_flight.fdc.cur_field_poc;
                 if fp[0] != i32::MAX {
@@ -1923,6 +2077,12 @@ impl H264Decoder {
                     if !in_flight.fdc.cur_ref_poc_field_l1[par].is_empty() {
                         e.ref_poc_field_l1[par] = in_flight.fdc.cur_ref_poc_field_l1[par].clone();
                     }
+                    if !in_flight.fdc.cur_ref_enc_field_l0[par].is_empty() {
+                        e.ref_enc_field_l0[par] = in_flight.fdc.cur_ref_enc_field_l0[par].clone();
+                    }
+                    if !in_flight.fdc.cur_ref_enc_field_l1[par].is_empty() {
+                        e.ref_enc_field_l1[par] = in_flight.fdc.cur_ref_enc_field_l1[par].clone();
+                    }
                 }
             }
             Some(idx)
@@ -1935,16 +2095,25 @@ impl H264Decoder {
                 frame_num: in_flight.frame_num_h264,
                 status: RefStatus::Unused,
                 long_term_frame_idx: 0,
-                mv_info,
-                ref_info,
-                mv_info_l1,
-                ref_info_l1,
-                mb_intra,
+                mv_info: data.mv_info,
+                ref_info: data.ref_info,
+                mv_info_l1: data.mv_info_l1,
+                ref_info_l1: data.ref_info_l1,
+                mb_intra: data.mb_intra,
+                mbaff: data.mbaff,
+                mb_field: data.mb_field,
+                mb_kind: data.mb_kind,
+                raw_l0: data.raw_l0,
+                raw_l1: data.raw_l1,
+                ref_enc_l0: data.ref_enc_l0,
+                ref_enc_l1: data.ref_enc_l1,
                 needs_output: false,
                 ref_poc_l0,
                 ref_poc_l1,
                 ref_poc_field_l0: in_flight.fdc.cur_ref_poc_field_l0.clone(),
                 ref_poc_field_l1: in_flight.fdc.cur_ref_poc_field_l1.clone(),
+                ref_enc_field_l0: in_flight.fdc.cur_ref_enc_field_l0.clone(),
+                ref_enc_field_l1: in_flight.fdc.cur_ref_enc_field_l1.clone(),
             };
 
             if self.dpb.is_full() {

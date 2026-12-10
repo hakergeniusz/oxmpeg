@@ -37,15 +37,8 @@ pub(crate) struct SliceWorkUnit {
     pub cur_l0_ref_dpb: Vec<usize>,
     pub cur_l1_ref_poc: Vec<i32>,
     pub cur_l1_ref_dpb: Vec<usize>,
-    pub col_mv: Vec<[i16; 2]>,
-    pub col_ref: Vec<i8>,
-    pub col_mv_l1: Vec<[i16; 2]>,
-    pub col_ref_l1: Vec<i8>,
-    pub col_mb_intra: Vec<bool>,
-    pub col_poc: i32,
-    pub col_l1_is_long_term: bool,
-    pub col_ref_poc_l0: Vec<i32>,
-    pub col_ref_poc_l1: Vec<i32>,
+    pub col: crate::mb::ColPic,
+    pub dct: crate::mb::DirectCtx,
     pub implicit_weight: Vec<Vec<i32>>,
     pub cur_poc: i32,
     /// Field POCs of the current picture (FFmpeg H264Picture.field_poc).
@@ -78,6 +71,8 @@ pub(crate) struct FrameWork {
     pub sequence_id: u64,
     // InFlightDecode metadata
     pub poc: i32,
+    /// Top/bottom field POCs of the picture (FFmpeg `H264Picture.field_poc`).
+    pub field_poc: [i32; 2],
     pub frame_num_h264: u32,
     pub nal_ref_idc: u8,
     pub is_idr: bool,
@@ -102,6 +97,7 @@ pub(crate) struct FrameResult {
 pub(crate) struct InFlightDecode {
     pub fdc: FrameDecodeContext,
     pub poc: i32,
+    pub field_poc: [i32; 2],
     pub frame_num_h264: u32,
     pub nal_ref_idc: u8,
     pub is_idr: bool,
@@ -237,15 +233,8 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
         fdc.cur_l0_ref_dpb = slice.cur_l0_ref_dpb;
         fdc.cur_l1_ref_poc = slice.cur_l1_ref_poc;
         fdc.cur_l1_ref_dpb = slice.cur_l1_ref_dpb;
-        fdc.col_mv = slice.col_mv;
-        fdc.col_ref = slice.col_ref;
-        fdc.col_mv_l1 = slice.col_mv_l1;
-        fdc.col_ref_l1 = slice.col_ref_l1;
-        fdc.col_mb_intra = slice.col_mb_intra;
-        fdc.col_poc = slice.col_poc;
-        fdc.col_l1_is_long_term = slice.col_l1_is_long_term;
-        fdc.col_ref_poc_l0 = slice.col_ref_poc_l0;
-        fdc.col_ref_poc_l1 = slice.col_ref_poc_l1;
+        fdc.col = slice.col;
+        fdc.dct = slice.dct;
         fdc.implicit_weight = slice.implicit_weight;
         fdc.cur_poc = slice.cur_poc;
         fdc.cur_field_poc = slice.cur_field_poc;
@@ -305,6 +294,7 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
     Box::new(InFlightDecode {
         fdc,
         poc: fw.poc,
+        field_poc: fw.field_poc,
         frame_num_h264: fw.frame_num_h264,
         nal_ref_idc: fw.nal_ref_idc,
         is_idr: fw.is_idr,

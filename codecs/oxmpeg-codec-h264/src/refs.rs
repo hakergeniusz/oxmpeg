@@ -1378,11 +1378,20 @@ mod tests {
             mv_info_l1: vec![[0i16; 2]; 16],
             ref_info_l1: vec![-1i8; 16],
             mb_intra: vec![false; 1],
+            mbaff: false,
+            mb_field: vec![false; 1],
+            mb_kind: vec![0; 1],
+            raw_l0: Vec::new(),
+            raw_l1: Vec::new(),
+            ref_enc_l0: Vec::new(),
+            ref_enc_l1: Vec::new(),
             needs_output: false,
             ref_poc_l0: Vec::new(),
             ref_poc_l1: Vec::new(),
             ref_poc_field_l0: [Vec::new(), Vec::new()],
             ref_poc_field_l1: [Vec::new(), Vec::new()],
+            ref_enc_field_l0: [Vec::new(), Vec::new()],
+            ref_enc_field_l1: [Vec::new(), Vec::new()],
         }
     }
 

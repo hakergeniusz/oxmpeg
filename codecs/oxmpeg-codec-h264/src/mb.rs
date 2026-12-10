@@ -16,6 +16,7 @@ use tracing::{debug, trace};
 use crate::cavlc::{Macroblock, NeighborContext, decode_mb_cavlc};
 use crate::deblock::{MbDeblockInfo, PictureBuffer, SliceDeblockParams};
 use crate::dequant::{self, Dequant4Table, Dequant8Table};
+use crate::direct;
 use crate::idct;
 use crate::intra_pred;
 use crate::mc;
@@ -377,6 +378,104 @@ pub fn mbaff_skip_neighbors(
 // Frame-level decode context
 // ---------------------------------------------------------------------------
 
+/// Colocated picture data from L1[0], used by B-slice direct prediction.
+///
+/// Mirrors the fields of FFmpeg's `H264Picture` that `h264_direct.c` reads:
+/// per-4x4 motion vectors, 8x8 reference indices (raw and frame-domain),
+/// per-MB type classification, and the reference POC tables.
+#[derive(Default, Clone)]
+pub struct ColPic {
+    /// Effective POC of the L1[0] reference entry.
+    pub poc: i32,
+    /// Top/bottom field POCs of the colocated picture.
+    pub field_poc: [i32; 2],
+    /// frame_num of the colocated picture.
+    pub frame_num: u32,
+    /// True when the colocated picture is an MBAFF frame.
+    pub mbaff: bool,
+    /// Parity of the L1[0] list entry: 1 top, 2 bottom, 3 frame.
+    pub reference: u8,
+    /// True when L1[0] is a long-term reference.
+    pub long_ref: bool,
+    /// Per-4x4 L0 motion vectors (FFmpeg `motion_val[0]` layout).
+    pub mv_l0: Vec<[i16; 2]>,
+    /// Per-4x4 L1 motion vectors.
+    pub mv_l1: Vec<[i16; 2]>,
+    /// Per-4x4 L0 reference indices (frame domain).
+    pub ref_l0: Vec<i8>,
+    /// Per-4x4 L1 reference indices (frame domain).
+    pub ref_l1: Vec<i8>,
+    /// Per-8x8 raw L0 reference indices (FFmpeg `ref_index[0]` layout).
+    pub raw_l0: Vec<i8>,
+    /// Per-8x8 raw L1 reference indices.
+    pub raw_l1: Vec<i8>,
+    /// Per-MB intra flag.
+    pub mb_intra: Vec<bool>,
+    /// Per-MB field (interlaced) flag.
+    pub mb_field: Vec<bool>,
+    /// Per-MB classification bits (`direct::MBK_*`).
+    pub mb_kind: Vec<u8>,
+    /// Encoded L0 reference POCs: `4 * frame_num + (reference & 3)`.
+    pub ref_enc_l0: Vec<i32>,
+    /// Encoded L1 reference POCs.
+    pub ref_enc_l1: Vec<i32>,
+    /// Per-field encoded L0 reference POCs (FFmpeg ref_poc[field][0]).
+    pub ref_enc_field_l0: [Vec<i32>; 2],
+    /// Per-field encoded L1 reference POCs.
+    pub ref_enc_field_l1: [Vec<i32>; 2],
+}
+
+/// Per-slice direct-mode state, mirroring FFmpeg's `H264SliceContext` fields
+/// consumed by `h264_direct.c`.
+#[derive(Clone)]
+pub struct DirectCtx {
+    /// Current picture top/bottom field POCs.
+    pub cur_field_poc: [i32; 2],
+    /// Current picture structure: 1 top field, 2 bottom field, 3 frame.
+    pub picture_structure: u8,
+    /// Field of the colocated picture chosen for a frame current MB.
+    pub col_parity: usize,
+    /// Row offset for colocated field/frame mismatch.
+    pub col_fieldoff: isize,
+    /// Map from colocated refs to current L0 refs (frame view).
+    pub map_col_to_list0: [[i32; 48]; 2],
+    /// Map from colocated refs to current L0 refs (field view, per field).
+    pub map_col_to_list0_field: [[[i32; 48]; 2]; 2],
+    /// Temporal distance scale factor per current L0 ref.
+    pub dist_scale_factor: [i32; 32],
+    /// Temporal distance scale factor per field view.
+    pub dist_scale_factor_field: [[i32; 32]; 2],
+    /// Frame POCs of the current L0 references.
+    pub l0_poc: Vec<i32>,
+    /// Field POCs of the current L0 references.
+    pub l0_field_poc: Vec<[i32; 2]>,
+    /// Encoded current L0 refs: `4 * frame_num + (reference & 3)`.
+    pub l0_enc: Vec<i32>,
+    /// Encoded current L0 field entries (`[16 + 2*i + r]` layout).
+    pub l0_enc_field: Vec<i32>,
+    /// True when the current L0 ref is a long-term reference.
+    pub l0_long: Vec<bool>,
+}
+
+impl Default for DirectCtx {
+    fn default() -> Self {
+        Self {
+            cur_field_poc: [0; 2],
+            picture_structure: 3,
+            col_parity: 1,
+            col_fieldoff: 0,
+            map_col_to_list0: [[0; 48]; 2],
+            map_col_to_list0_field: [[[0; 48]; 2]; 2],
+            dist_scale_factor: [0; 32],
+            dist_scale_factor_field: [[0; 32]; 2],
+            l0_poc: Vec::new(),
+            l0_field_poc: Vec::new(),
+            l0_enc: Vec::new(),
+            l0_enc_field: Vec::new(),
+            l0_long: Vec::new(),
+        }
+    }
+}
 /// Frame-level decode context.
 pub struct FrameDecodeContext {
     pub pic: PicHandle,
@@ -406,31 +505,23 @@ pub struct FrameDecodeContext {
     pub slice_table: Vec<u16>,
     /// Current slice number (incremented per slice within a frame).
     pub current_slice: u16,
-    /// Colocated L0 motion vectors from L1[0] reference frame (for spatial direct).
-    pub col_mv: Vec<[i16; 2]>,
-    /// Colocated L0 reference indices from L1[0] reference frame.
-    pub col_ref: Vec<i8>,
-    /// Colocated L1 MVs from L1[0] reference frame (fallback when col L0 ref < 0).
-    pub col_mv_l1: Vec<[i16; 2]>,
-    /// Colocated L1 reference indices from L1[0] reference frame.
-    pub col_ref_l1: Vec<i8>,
-    /// Per-MB intra flag from L1[0] reference frame.
-    pub col_mb_intra: Vec<bool>,
+    /// Colocated picture data from L1[0], for B-slice direct prediction.
+    pub col: ColPic,
+    /// Per-slice direct-mode state (maps, scale factors, field views).
+    pub dct: DirectCtx,
+    /// Per-MB classification bits for this picture (stored into the DPB for
+    /// later use as colocated picture). See `direct::MBK_*`.
+    pub mb_kind: Vec<u8>,
+    /// Per-8x8 raw reference indices for this picture (4 per MB, L0/L1).
+    /// Raw = FFmpeg's field-domain `ref_index` values for MBAFF field MBs.
+    pub mb_raw_l0: Vec<i8>,
+    pub mb_raw_l1: Vec<i8>,
+    /// Classification of the last direct-mode MB (from `direct::pred_direct`).
+    pub direct_mb_kind: u8,
     /// PPS constrained_intra_pred flag: inter neighbor pixels unavailable for intra prediction.
     pub constrained_intra_pred: bool,
     /// SPS direct_8x8_inference_flag: when false, spatial direct uses 4x4 col blocks.
     pub direct_8x8_inference_flag: bool,
-    /// POC of colocated frame (L1[0]), for temporal direct mode.
-    pub col_poc: i32,
-    /// True if the colocated picture (L1[0]) is a long-term reference.
-    /// When true, FFmpeg disables the col_zero_flag optimization in spatial
-    /// direct mode (h264_direct.c:374,405,443).
-    pub col_l1_is_long_term: bool,
-    /// L0 ref POCs stored from the colocated frame, for temporal direct mode.
-    /// Maps col_ref[blk] → ref_poc_l0[col_ref[blk]] → POC.
-    pub col_ref_poc_l0: Vec<i32>,
-    /// L1 ref POCs stored from the colocated frame, for temporal direct L1 fallback.
-    pub col_ref_poc_l1: Vec<i32>,
     /// Current frame's L0 ref POCs (for temporal direct dist_scale_factor).
     pub cur_l0_ref_poc: Vec<i32>,
     /// Current frame's L0 reference identities for deblocking:
@@ -468,6 +559,10 @@ pub struct FrameDecodeContext {
     /// across the field pair (FFmpeg H264Picture.ref_poc[field][list]).
     pub cur_ref_poc_field_l0: [Vec<i32>; 2],
     pub cur_ref_poc_field_l1: [Vec<i32>; 2],
+    /// Per-field encoded reference POCs of the current picture's slices
+    /// (FFmpeg H264Picture.ref_poc[field][list], 4 * frame_num + (reference & 3)).
+    pub cur_ref_enc_field_l0: [Vec<i32>; 2],
+    pub cur_ref_enc_field_l1: [Vec<i32>; 2],
     /// Pre-computed implicit weights for weighted_bipred_idc=2.
     /// `implicit_weight[ref0][ref1]` = w0 weight for biweight formula.
     /// w1 = 64 - w0, log2_denom = 5, offset = 0.
@@ -623,17 +718,14 @@ impl FrameDecodeContext {
             mv_ctx: MvContext::new(mb_width, mb_height),
             slice_table: vec![u16::MAX; total_mbs],
             current_slice: 0,
-            col_mv: Vec::new(),
-            col_ref: Vec::new(),
-            col_mv_l1: Vec::new(),
-            col_ref_l1: Vec::new(),
-            col_mb_intra: Vec::new(),
-            col_l1_is_long_term: false,
+            col: ColPic::default(),
+            dct: DirectCtx::default(),
+            mb_kind: vec![0u8; total_mbs],
+            mb_raw_l0: vec![-1i8; total_mbs * 4],
+            mb_raw_l1: vec![-1i8; total_mbs * 4],
+            direct_mb_kind: 0,
             constrained_intra_pred: pps.constrained_intra_pred,
             direct_8x8_inference_flag: sps.direct_8x8_inference_flag,
-            col_poc: 0,
-            col_ref_poc_l0: Vec::new(),
-            col_ref_poc_l1: Vec::new(),
             cur_l0_ref_poc: Vec::new(),
             cur_l0_ref_dpb: Vec::new(),
             cur_l1_ref_poc: Vec::new(),
@@ -650,6 +742,8 @@ impl FrameDecodeContext {
             cur_field_poc: [i32::MAX, i32::MAX],
             cur_ref_poc_field_l0: [Vec::new(), Vec::new()],
             cur_ref_poc_field_l1: [Vec::new(), Vec::new()],
+            cur_ref_enc_field_l0: [Vec::new(), Vec::new()],
+            cur_ref_enc_field_l1: [Vec::new(), Vec::new()],
             implicit_weight: Vec::new(),
             last_qscale_diff: 0,
             slice_deblock_params: Vec::new(),
@@ -720,6 +814,26 @@ fn finalize_skip_mb(ctx: &mut FrameDecodeContext, mb_x: u32, mb_y: u32, is_b_sli
     let mb_idx = (mb_y * ctx.mb_width + mb_x) as usize;
     ctx.slice_table[mb_idx] = ctx.current_slice;
     ctx.mb_field_flag[mb_idx] = ctx.mb_field;
+    // Colocated classification for later direct prediction. B skips use the
+    // partition type derived by the direct call; P skips are always 16x16
+    // (FFmpeg MB_TYPE_16x16 | P0L0 | P1L0 | SKIP).
+    ctx.mb_kind[mb_idx] = (if is_b_slice {
+        ctx.direct_mb_kind
+    } else {
+        direct::MBK_16X16
+    }) | if ctx.mb_field || ctx.dct.picture_structure != 3 {
+        direct::MBK_INTERLACED
+    } else {
+        0
+    };
+    trace!(
+        mb_x,
+        mb_y,
+        poc = ctx.cur_poc,
+        kind = ctx.mb_kind[mb_idx],
+        "MB_KIND_SKIP"
+    );
+
     let nz = [0u8; 40];
     let modes = if ctx.constrained_intra_pred {
         [-1i8; 16] // unavailable for constrained intra prediction
@@ -1381,6 +1495,53 @@ pub fn apply_macroblock(
     ctx.slice_table[mb_idx] = ctx.current_slice;
     ctx.transform_8x8[mb_idx] = mb.transform_size_8x8_flag;
     ctx.mb_field_flag[mb_idx] = ctx.mb_field;
+    // Colocated classification for later direct prediction, matching the
+    // MB_TYPE_* bits FFmpeg stores in cur_pic.mb_type.
+    let part = if mb.is_intra {
+        direct::MBK_INTRA
+    } else if slice_hdr.slice_type.is_b() {
+        match mb.b_part_size {
+            0 => direct::MBK_16X16,
+            1 => direct::MBK_16X8,
+            2 => direct::MBK_8X16,
+            _ => direct::MBK_8X8,
+        }
+    } else {
+        match mb.mb_type {
+            0 => direct::MBK_16X16,
+            1 => direct::MBK_16X8,
+            2 => direct::MBK_8X16,
+            _ => direct::MBK_8X8,
+        }
+    };
+    let uses_direct = mb.is_direct
+        || (slice_hdr.slice_type.is_b() && mb.b_part_size == 3 && mb.sub_mb_type.contains(&0));
+    ctx.mb_kind[mb_idx] = if uses_direct {
+        ctx.direct_mb_kind
+    } else {
+        part
+    } | if ctx.mb_field || ctx.dct.picture_structure != 3 {
+        direct::MBK_INTERLACED
+    } else {
+        0
+    };
+    if !uses_direct {
+        // Raw reference indices in FFmpeg's ref_index domain.
+        for k in 0..4 {
+            ctx.mb_raw_l0[mb_idx * 4 + k] = mb.ref_idx_raw_l0[k];
+            ctx.mb_raw_l1[mb_idx * 4 + k] = mb.ref_idx_raw_l1[k];
+        }
+    }
+    trace!(
+        mb_x,
+        mb_y,
+        poc = ctx.cur_poc,
+        kind = ctx.mb_kind[mb_idx],
+        uses_direct,
+        part,
+        "MB_KIND"
+    );
+
     ctx.neighbor_ctx.update_after_mb(
         mb_x,
         &mb.non_zero_count,
@@ -2487,14 +2648,21 @@ pub fn decode_b_skip_mb(
         }
     } else {
         // Compute direct MVs per 4x4 block
-        let direct = if slice_hdr.direct_spatial_mv_pred_flag {
-            pred_spatial_direct(ctx, mb_x, mb_y)
-        } else {
-            pred_temporal_direct(ctx, mb_x, mb_y)
-        };
+        let direct = direct::pred_direct(
+            ctx,
+            mb_x,
+            mb_y,
+            slice_hdr.direct_spatial_mv_pred_flag,
+            false,
+            [true; 4],
+        );
+        ctx.direct_mb_kind = direct.mb_kind;
+        let mb_idx = (mb_y * ctx.mb_width + mb_x) as usize;
+        ctx.mb_raw_l0[mb_idx * 4..mb_idx * 4 + 4].copy_from_slice(&direct.raw_l0);
+        ctx.mb_raw_l1[mb_idx * 4..mb_idx * 4 + 4].copy_from_slice(&direct.raw_l1);
 
         trace!(mb_x, mb_y, direct_spatial = slice_hdr.direct_spatial_mv_pred_flag, direct = ?direct, "B skip direct");
-        for (i4, &(mv_l0, ref_l0, mv_l1, ref_l1)) in direct.iter().enumerate() {
+        for (i4, &(mv_l0, ref_l0, mv_l1, ref_l1)) in direct.blocks.iter().enumerate() {
             let bx = (i4 % 4) as u32;
             let by = (i4 / 4) as u32;
             let use_l0 = ref_l0 >= 0;
@@ -2592,16 +2760,23 @@ fn decode_b_inter_mb(
 
     if mb.is_direct {
         // B_Direct_16x16: dispatch based on direct_spatial_mv_pred_flag
-        let direct = if slice_hdr.direct_spatial_mv_pred_flag {
-            pred_spatial_direct(ctx, mb_x, mb_y)
-        } else {
-            pred_temporal_direct(ctx, mb_x, mb_y)
-        };
+        let direct = direct::pred_direct(
+            ctx,
+            mb_x,
+            mb_y,
+            slice_hdr.direct_spatial_mv_pred_flag,
+            false,
+            [true; 4],
+        );
+        ctx.direct_mb_kind = direct.mb_kind;
+        let mb_idx = (mb_y * ctx.mb_width + mb_x) as usize;
+        ctx.mb_raw_l0[mb_idx * 4..mb_idx * 4 + 4].copy_from_slice(&direct.raw_l0);
+        ctx.mb_raw_l1[mb_idx * 4..mb_idx * 4 + 4].copy_from_slice(&direct.raw_l1);
 
         // Apply MC per 4x4 block. Adjacent blocks with identical MVs could be
         // coalesced into larger partitions, but for correctness (especially
         // when direct_8x8_inference_flag=0) we apply per-4x4.
-        for (i4, &(mv_l0, ref_l0, mv_l1, ref_l1)) in direct.iter().enumerate() {
+        for (i4, &(mv_l0, ref_l0, mv_l1, ref_l1)) in direct.blocks.iter().enumerate() {
             let bx = (i4 % 4) as u32;
             let by = (i4 / 4) as u32;
             let use_l0 = ref_l0 >= 0 && !ref_pics.is_empty();
@@ -2905,15 +3080,30 @@ fn decode_b_8x8_mb(
     // 8x8 partition layout: [0]=(0,0), [1]=(2,0), [2]=(0,2), [3]=(2,2) in 4x4-block units
     const PART_XY: [(u32, u32); 4] = [(0, 0), (2, 0), (0, 2), (2, 2)];
 
-    // Pre-compute spatial direct for all 4 8x8 blocks (needed if any sub_mb_type==0).
-    // Neighbor computation is MB-level so results are valid for all partitions.
+    // Pre-compute direct prediction for all 4 8x8 blocks (needed if any
+    // sub_mb_type is B_Direct_8x8). Neighbor computation is MB-level so the
+    // results are valid for all partitions.
     let has_direct = mb.sub_mb_type.contains(&0);
+    let sub_direct = [
+        mb.sub_mb_type[0] == 0,
+        mb.sub_mb_type[1] == 0,
+        mb.sub_mb_type[2] == 0,
+        mb.sub_mb_type[3] == 0,
+    ];
     let direct = if has_direct {
-        Some(if slice_hdr.direct_spatial_mv_pred_flag {
-            pred_spatial_direct(ctx, mb_x, mb_y)
-        } else {
-            pred_temporal_direct(ctx, mb_x, mb_y)
-        })
+        let d = direct::pred_direct(
+            ctx,
+            mb_x,
+            mb_y,
+            slice_hdr.direct_spatial_mv_pred_flag,
+            true,
+            sub_direct,
+        );
+        ctx.direct_mb_kind = d.mb_kind;
+        let mb_idx = (mb_y * ctx.mb_width + mb_x) as usize;
+        ctx.mb_raw_l0[mb_idx * 4..mb_idx * 4 + 4].copy_from_slice(&d.raw_l0);
+        ctx.mb_raw_l1[mb_idx * 4..mb_idx * 4 + 4].copy_from_slice(&d.raw_l1);
+        Some(d)
     } else {
         None
     };
@@ -2927,7 +3117,7 @@ fn decode_b_8x8_mb(
             for by in blk_y..blk_y + 2 {
                 for bx in blk_x..blk_x + 2 {
                     let i4 = (bx + by * 4) as usize;
-                    let (mv_l0, ref_l0, mv_l1, ref_l1) = d[i4];
+                    let (mv_l0, ref_l0, mv_l1, ref_l1) = d.blocks[i4];
                     let use_l0 = ref_l0 >= 0 && !ref_pics.is_empty();
                     let use_l1 = ref_l1 >= 0 && !ref_pics_l1.is_empty();
                     let px_x = bx * 4;
@@ -2993,6 +3183,10 @@ fn decode_b_8x8_mb(
         } else {
             // Non-direct 8x8 sub-partition with per-sub-partition MC.
             // Sub-partition layout: 0→8x8, 1→8x4, 2→4x8, 3→4x4
+            // Colocated raw refs: non-direct groups keep their parsed indices.
+            let midx = (mb_y * ctx.mb_width + mb_x) as usize;
+            ctx.mb_raw_l0[midx * 4 + part] = mb.ref_idx_raw_l0[part];
+            ctx.mb_raw_l1[midx * 4 + part] = mb.ref_idx_raw_l1[part];
             let info = &B_SUB_MB_TYPE_INFO[sub_type as usize];
             let sub_count = info.0 as usize;
             let part_size = info.1;
@@ -3311,404 +3505,6 @@ fn add_b_residual(
         }
     }
     decode_chroma_inter(ctx, mb, mb_x, mb_y, chroma_qp);
-}
-
-/// Spatial direct prediction for a B-frame macroblock, returning per-8x8-block results.
-///
-/// Derives L0 and L1 MVs from neighbors per H.264 spec 8.4.1.2.3.
-/// Returns 4 tuples (mv_l0, ref_l0, mv_l1, ref_l1), one per 8x8 partition:
-/// [0]=top-left, [1]=top-right, [2]=bottom-left, [3]=bottom-right.
-///
-/// The col_zero_flag optimization is applied per-8x8-block, checking the
-/// colocated reference frame's L0 ref_idx and MV at the corner of each 8x8.
-///
-/// Reference: FFmpeg h264_direct.c:pred_spatial_direct_motion (lines 199-484)
-///
-/// Returns per-4x4 block results (16 entries in raster order).
-/// When direct_8x8_inference_flag=1, each 8x8 group of four has identical values.
-/// When direct_8x8_inference_flag=0, each 4x4 may differ (col_zero_flag per-4x4).
-fn pred_spatial_direct(
-    ctx: &FrameDecodeContext,
-    mb_x: u32,
-    mb_y: u32,
-) -> [([i16; 2], i8, [i16; 2], i8); 16] {
-    let mut ref_idx = [-1i8; 2];
-    let mut mv = [[0i16; 2]; 2];
-
-    // For each list: ref = min(left_ref, top_ref, topright_ref) using unsigned comparison.
-    // If ref >= 0, compute MV via median prediction matching the selected ref.
-    // Reference: FFmpeg h264_direct.c lines 224-267
-    for list in 0..2u8 {
-        let n = ctx.mv_ctx.get_neighbors_list(
-            mb_x,
-            mb_y,
-            0,
-            0,
-            4,
-            Some(&ctx.slice_table),
-            ctx.current_slice,
-            list,
-        );
-
-        let ref_a_u = if n.a_avail { n.ref_a as u8 } else { u8::MAX };
-        let ref_b_u = if n.b_avail { n.ref_b as u8 } else { u8::MAX };
-        let ref_c_u = if n.c_avail { n.ref_c as u8 } else { u8::MAX };
-
-        let min_ref_u = ref_a_u.min(ref_b_u).min(ref_c_u);
-        let r = if min_ref_u == u8::MAX {
-            -1i8
-        } else {
-            min_ref_u as i8
-        };
-        ref_idx[list as usize] = r;
-
-        if r >= 0 {
-            mv[list as usize] = mvpred::predict_mv(
-                n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, r, n.a_avail, n.b_avail,
-                n.c_avail,
-            );
-        }
-        // else: mv stays [0, 0], ref stays -1
-    }
-
-    // If both refs negative, set both to 0 (use both lists with zero MV).
-    // Reference: FFmpeg h264_direct.c lines 268-273
-    if ref_idx[0] < 0 && ref_idx[1] < 0 {
-        ref_idx[0] = 0;
-        ref_idx[1] = 0;
-    }
-
-    let base = (mv[0], ref_idx[0], mv[1], ref_idx[1]);
-
-    // Fast path: if both MVs are zero, skip col_zero_flag check.
-    // Reference: FFmpeg h264_direct.c lines 275-284
-    if mv[0] == [0, 0] && mv[1] == [0, 0] {
-        return [base; 16];
-    }
-
-    // Col_zero_flag optimization: check the colocated block in the L1[0] reference.
-    // If colocated ref_idx=0 and |mv| <= 1, suppress the spatial MV for lists
-    // where ref == 0.
-    // Reference: FFmpeg h264_direct.c lines 424-477
-    let mb_idx = (mb_y * ctx.mb_width + mb_x) as usize;
-    let col_is_intra = ctx.col_mb_intra.get(mb_idx).copied().unwrap_or(true);
-
-    let mut results = [base; 16];
-
-    // FFmpeg h264_direct.c:374,405,443: col_zero_flag is only applied when
-    // L1[0] is NOT a long-term reference. When it IS long-term, skip the
-    // col_zero_flag optimization entirely (keep the spatial MV as-is).
-    if !col_is_intra && !ctx.col_ref.is_empty() && !ctx.col_l1_is_long_term {
-        let blk_base = mb_idx * 16;
-
-        if ctx.direct_8x8_inference_flag {
-            // Per-8x8: one colocated MV per 8x8 block
-            // REF_CORNERS: top-left 4x4 of each 8x8 (for ref)
-            const REF_CORNERS: [usize; 4] = [0, 2, 8, 10];
-            // MV_CORNERS: bottom-right 4x4 of each 8x8 (for MV)
-            const MV_CORNERS: [usize; 4] = [0, 3, 12, 15];
-            // 4x4 indices within each 8x8 in raster order
-            const BLOCK_8X8_TO_4X4: [[usize; 4]; 4] =
-                [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]];
-
-            for i8 in 0..4 {
-                let col_ref0 = ctx
-                    .col_ref
-                    .get(blk_base + REF_CORNERS[i8])
-                    .copied()
-                    .unwrap_or(-1);
-
-                // col_zero_flag: check colocated L0 ref first, fall back to L1.
-                // Reference: FFmpeg h264_direct.c lines 443-447
-                //   (l1ref0[i8] == 0 || (l1ref0[i8] < 0 && l1ref1[i8] == 0))
-                let col_mv_to_check = if col_ref0 == 0 {
-                    // Colocated L0 ref is 0: use L0 MV
-                    Some(
-                        ctx.col_mv
-                            .get(blk_base + MV_CORNERS[i8])
-                            .copied()
-                            .unwrap_or([0, 0]),
-                    )
-                } else if col_ref0 < 0 {
-                    // Colocated L0 ref not used: check L1 ref
-                    let col_ref1 = ctx
-                        .col_ref_l1
-                        .get(blk_base + REF_CORNERS[i8])
-                        .copied()
-                        .unwrap_or(-1);
-                    if col_ref1 == 0 {
-                        // L1 ref is 0: use L1 MV
-                        Some(
-                            ctx.col_mv_l1
-                                .get(blk_base + MV_CORNERS[i8])
-                                .copied()
-                                .unwrap_or([0, 0]),
-                        )
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(col_mv_val) = col_mv_to_check
-                    && col_mv_val[0].abs() <= 1
-                    && col_mv_val[1].abs() <= 1
-                {
-                    let mut a = mv[0];
-                    let mut b = mv[1];
-                    if ref_idx[0] == 0 {
-                        a = [0, 0];
-                    }
-                    if ref_idx[1] == 0 {
-                        b = [0, 0];
-                    }
-                    for &b4 in &BLOCK_8X8_TO_4X4[i8] {
-                        results[b4] = (a, ref_idx[0], b, ref_idx[1]);
-                    }
-                }
-            }
-        } else {
-            // Per-4x4: each 4x4 block gets its own colocated check
-            // Reference: FFmpeg h264_direct.c lines 460-477 (IS_SUB_8X8 else branch)
-            for (i4, result) in results.iter_mut().enumerate() {
-                let col_ref0 = ctx.col_ref.get(blk_base + i4).copied().unwrap_or(-1);
-
-                // col_zero_flag: check colocated L0 ref first, fall back to L1.
-                // Reference: FFmpeg h264_direct.c lines 443-447
-                let col_mv_to_check = if col_ref0 == 0 {
-                    Some(ctx.col_mv.get(blk_base + i4).copied().unwrap_or([0, 0]))
-                } else if col_ref0 < 0 {
-                    let col_ref1 = ctx.col_ref_l1.get(blk_base + i4).copied().unwrap_or(-1);
-                    if col_ref1 == 0 {
-                        Some(ctx.col_mv_l1.get(blk_base + i4).copied().unwrap_or([0, 0]))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(col_mv_val) = col_mv_to_check
-                    && col_mv_val[0].abs() <= 1
-                    && col_mv_val[1].abs() <= 1
-                {
-                    let mut a = mv[0];
-                    let mut b = mv[1];
-                    if ref_idx[0] == 0 {
-                        a = [0, 0];
-                    }
-                    if ref_idx[1] == 0 {
-                        b = [0, 0];
-                    }
-                    *result = (a, ref_idx[0], b, ref_idx[1]);
-                }
-            }
-        }
-    }
-
-    results
-}
-
-/// Temporal direct prediction for a B-frame macroblock.
-///
-/// Derives L0 and L1 MVs by scaling the colocated MB's MV from L1[0].
-/// Formula: L0_MV = (scale * col_mv + 128) >> 8
-///          L1_MV = L0_MV - col_mv
-/// where scale = 256 * (cur_poc - l0_ref_poc) / (col_poc - col_ref_poc)
-///
-/// Returns per-4x4 block results matching pred_spatial_direct's format.
-///
-/// Reference: FFmpeg h264_direct.c:pred_temp_direct_motion (lines 486-718)
-fn pred_temporal_direct(
-    ctx: &FrameDecodeContext,
-    mb_x: u32,
-    mb_y: u32,
-) -> [([i16; 2], i8, [i16; 2], i8); 16] {
-    let is_field = ctx.field_parity < 2;
-    // FFmpeg h264_direct.c: mb_y += col_fieldoff for field pictures.
-    let col_mb_y = if is_field {
-        (mb_y as i32 + ctx.col_fieldoff).max(0) as u32
-    } else {
-        mb_y
-    };
-    let mb_idx = (col_mb_y * ctx.mb_width + mb_x) as usize;
-    let col_is_intra = ctx.col_mb_intra.get(mb_idx).copied().unwrap_or(true);
-    let blk_base = mb_idx * 16;
-    trace!(mb_x, mb_y, field_parity = ctx.field_parity, col_fieldoff = ctx.col_fieldoff,
-        col_field_poc = ctx.col_field_poc, cur_field_poc = ?ctx.cur_field_poc,
-        cur_l0_ref_field_poc = ?ctx.cur_l0_ref_field_poc, col_ref_field_poc_l0 = ?ctx.col_ref_field_poc_l0,
-        dist_scale_factor = ?ctx.dist_scale_factor, map_col_to_list0 = ?ctx.map_col_to_list0,
-        col_is_intra, col_ref = ?&ctx.col_ref[blk_base..(blk_base+16).min(ctx.col_ref.len())],
-        col_mv = ?&ctx.col_mv[blk_base..(blk_base+16).min(ctx.col_mv.len())], "TMPDIRECT");
-
-    let mut results = [([0i16; 2], 0i8, [0i16; 2], 0i8); 16];
-
-    // For intra colocated, all MVs are zero with ref_idx 0
-    if col_is_intra || ctx.col_ref.is_empty() {
-        return results;
-    }
-
-    // Precompute dist_scale_factor for each L0 ref
-    // scale = clip(256 * td / tb, -1024, 1023) where
-    //   tb = clip(cur_poc - l0_ref_poc, -128, 127)
-    //   td = clip(col_poc - col_ref_poc, -128, 127)
-    let compute_scale = |l0_ref_poc: i32, col_ref_poc_val: i32| -> i32 {
-        let tb = (ctx.cur_poc - l0_ref_poc).clamp(-128, 127);
-        let td = (ctx.col_poc - col_ref_poc_val).clamp(-128, 127);
-        if td == 0 {
-            return 256;
-        }
-        let tx = (16384 + (td.abs() >> 1)) / td;
-        ((tb * tx + 32) >> 6).clamp(-1024, 1023)
-    };
-
-    // Field pictures use FFmpeg's precomputed dist_scale_factor /
-    // map_col_to_list0 instead of the frame-domain POC search.
-    let field_direct = |list: usize, idx: i32| -> (usize, i32) {
-        let l0_ref = ctx.map_col_to_list0[list]
-            .get(idx.max(0) as usize)
-            .copied()
-            .unwrap_or(0);
-        let scale = ctx
-            .dist_scale_factor
-            .get(l0_ref as usize)
-            .copied()
-            .unwrap_or(256);
-        (l0_ref as usize, scale)
-    };
-
-    if ctx.direct_8x8_inference_flag {
-        // Per-8x8 block: ref uses 8x8 grid positions (top-left of each 8x8),
-        // MV uses FFmpeg's x8*3 + y8*3*4 positions matching h264_direct.c
-        const REF_POS: [usize; 4] = [0, 2, 8, 10];
-        const MV_POS: [usize; 4] = [0, 3, 12, 15];
-        const FILL: [[usize; 4]; 4] =
-            [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]];
-
-        for i8x8 in 0..4 {
-            let col_ref_idx_l0 = ctx
-                .col_ref
-                .get(blk_base + REF_POS[i8x8])
-                .copied()
-                .unwrap_or(-1);
-
-            // FFmpeg h264_direct.c: if L0 ref >= 0, use it; else fall back to L1.
-            // If both are < 0, the block is intra -> zero MV, ref 0.
-            let (col_ref_poc_val, col_mv, used_list, used_idx) = if col_ref_idx_l0 >= 0 {
-                let poc = ctx
-                    .col_ref_poc_l0
-                    .get(col_ref_idx_l0 as usize)
-                    .copied()
-                    .unwrap_or(ctx.col_poc);
-                let mv = ctx
-                    .col_mv
-                    .get(blk_base + MV_POS[i8x8])
-                    .copied()
-                    .unwrap_or([0, 0]);
-                (poc, mv, 0usize, col_ref_idx_l0 as i32)
-            } else {
-                let col_ref_idx_l1 = ctx
-                    .col_ref_l1
-                    .get(blk_base + REF_POS[i8x8])
-                    .copied()
-                    .unwrap_or(-1);
-                if col_ref_idx_l1 < 0 {
-                    // Intra sub-block: zero MV, ref 0
-                    for &blk in &FILL[i8x8] {
-                        results[blk] = ([0, 0], 0, [0, 0], 0);
-                    }
-                    continue;
-                }
-                let poc = ctx
-                    .col_ref_poc_l1
-                    .get(col_ref_idx_l1 as usize)
-                    .copied()
-                    .unwrap_or(ctx.col_poc);
-                let mv = ctx
-                    .col_mv_l1
-                    .get(blk_base + MV_POS[i8x8])
-                    .copied()
-                    .unwrap_or([0, 0]);
-                (poc, mv, 1usize, col_ref_idx_l1 as i32)
-            };
-
-            let (l0_ref, scale) = if is_field {
-                field_direct(used_list, used_idx)
-            } else {
-                // Map colocated ref POC to current L0 index
-                let l0_ref = ctx
-                    .cur_l0_ref_poc
-                    .iter()
-                    .position(|&poc| poc == col_ref_poc_val)
-                    .unwrap_or(0);
-                let l0_ref_poc = ctx.cur_l0_ref_poc.get(l0_ref).copied().unwrap_or(0);
-                (l0_ref, compute_scale(l0_ref_poc, col_ref_poc_val))
-            };
-
-            let mv_l0 = [
-                ((scale * col_mv[0] as i32 + 128) >> 8) as i16,
-                ((scale * col_mv[1] as i32 + 128) >> 8) as i16,
-            ];
-            let mv_l1 = [mv_l0[0] - col_mv[0], mv_l0[1] - col_mv[1]];
-
-            for &blk in &FILL[i8x8] {
-                results[blk] = (mv_l0, l0_ref as i8, mv_l1, 0);
-            }
-        }
-    } else {
-        // Per-4x4 block
-        for (blk, result) in results.iter_mut().enumerate() {
-            let col_blk = blk_base + blk;
-            let col_ref_idx_l0 = ctx.col_ref.get(col_blk).copied().unwrap_or(-1);
-
-            // L1 fallback: if colocated L0 ref < 0, use L1 ref and MV
-            let (col_ref_poc_val, col_mv, used_list, used_idx) = if col_ref_idx_l0 >= 0 {
-                let poc = ctx
-                    .col_ref_poc_l0
-                    .get(col_ref_idx_l0 as usize)
-                    .copied()
-                    .unwrap_or(ctx.col_poc);
-                let mv = ctx.col_mv.get(col_blk).copied().unwrap_or([0, 0]);
-                (poc, mv, 0usize, col_ref_idx_l0 as i32)
-            } else {
-                let col_ref_idx_l1 = ctx.col_ref_l1.get(col_blk).copied().unwrap_or(-1);
-                if col_ref_idx_l1 < 0 {
-                    *result = ([0, 0], 0, [0, 0], 0);
-                    continue;
-                }
-                let poc = ctx
-                    .col_ref_poc_l1
-                    .get(col_ref_idx_l1 as usize)
-                    .copied()
-                    .unwrap_or(ctx.col_poc);
-                let mv = ctx.col_mv_l1.get(col_blk).copied().unwrap_or([0, 0]);
-                (poc, mv, 1usize, col_ref_idx_l1 as i32)
-            };
-
-            let (l0_ref, scale) = if is_field {
-                field_direct(used_list, used_idx)
-            } else {
-                let l0_ref = ctx
-                    .cur_l0_ref_poc
-                    .iter()
-                    .position(|&poc| poc == col_ref_poc_val)
-                    .unwrap_or(0);
-                let l0_ref_poc = ctx.cur_l0_ref_poc.get(l0_ref).copied().unwrap_or(0);
-                (l0_ref, compute_scale(l0_ref_poc, col_ref_poc_val))
-            };
-
-            let mv_l0 = [
-                ((scale * col_mv[0] as i32 + 128) >> 8) as i16,
-                ((scale * col_mv[1] as i32 + 128) >> 8) as i16,
-            ];
-            let mv_l1 = [mv_l0[0] - col_mv[0], mv_l0[1] - col_mv[1]];
-
-            *result = (mv_l0, l0_ref as i8, mv_l1, 0);
-        }
-    }
-
-    results
 }
 
 /// Apply weighted prediction for a P-slice partition (luma + chroma).
