@@ -23,9 +23,34 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: false
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y nasm libasound2-dev
+      # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
+      # boot without the Ubuntu archive in apt's sources, so nasm and
+      # libasound2-dev cannot be located. Re-add the archive when the packages
+      # are unknown, then retry update/install.
+      - name: Install native dependencies
+        run: |
+          packages="nasm libasound2-dev"
+          sudo apt-get update || true
+          missing=0
+          for pkg in $packages; do
+            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
+          done
+          if [ "$missing" -eq 1 ]; then
+            . /etc/os-release
+            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
+          EOF
+          fi
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y $packages; then
+              exit 0
+            fi
+            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -42,9 +67,34 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: false
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y nasm libasound2-dev
+      # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
+      # boot without the Ubuntu archive in apt's sources, so nasm and
+      # libasound2-dev cannot be located. Re-add the archive when the packages
+      # are unknown, then retry update/install.
+      - name: Install native dependencies
+        run: |
+          packages="nasm libasound2-dev"
+          sudo apt-get update || true
+          missing=0
+          for pkg in $packages; do
+            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
+          done
+          if [ "$missing" -eq 1 ]; then
+            . /etc/os-release
+            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
+          EOF
+          fi
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y $packages; then
+              exit 0
+            fi
+            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
@@ -100,8 +150,28 @@ jobs:
       # one crate at a time, but workspace deps can still pull it in.
       - name: Install native dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y nasm libasound2-dev
+          packages="nasm libasound2-dev"
+          sudo apt-get update || true
+          missing=0
+          for pkg in $packages; do
+            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
+          done
+          if [ "$missing" -eq 1 ]; then
+            . /etc/os-release
+            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
+          EOF
+          fi
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y $packages; then
+              exit 0
+            fi
+            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -120,9 +190,34 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: false
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y nasm libasound2-dev ffmpeg
+      # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
+      # boot without the Ubuntu archive in apt's sources, so nasm,
+      # libasound2-dev and ffmpeg cannot be located. Re-add the archive when the
+      # packages are unknown, then retry update/install.
+      - name: Install native dependencies
+        run: |
+          packages="nasm libasound2-dev ffmpeg"
+          sudo apt-get update || true
+          missing=0
+          for pkg in $packages; do
+            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
+          done
+          if [ "$missing" -eq 1 ]; then
+            . /etc/os-release
+            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
+          EOF
+          fi
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y $packages; then
+              exit 0
+            fi
+            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -157,6 +252,17 @@ jobs:
             --check-snapshot \
             --snapshot-dir test_suites/baselines \
             2>&1 | tee /tmp/fate-results.txt
+          # --check-snapshot exits 0 when every vector was skipped (missing
+          # samples, missing FFmpeg, missing baseline), which would make this
+          # gate green without testing anything. Require real results.
+          python3 - <<'PY'
+          import re, sys
+          text = open("/tmp/fate-results.txt", encoding="utf-8", errors="replace").read()
+          tested = len(re.findall(r"^  (?:MATCH|FAIL|ERROR) ", text, re.M))
+          if tested == 0:
+              sys.exit("FATE regression check tested no vectors (samples missing or FFmpeg unavailable)")
+          print(f"FATE regression: {tested} vectors tested")
+          PY
 
       - name: Post summary
         if: always()
@@ -166,7 +272,7 @@ jobs:
           if [ -f /tmp/fate-results.txt ]; then
             cat /tmp/fate-results.txt >> "$GITHUB_STEP_SUMMARY"
           else
-            echo 'No results (build or download may have failed)' >> "$GITHUB_STEP_SUMMARY"
+            echo "No results: the regression step produced no output (outcome: ${{ steps.regression.outcome }}). Check the failing step above." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
@@ -189,9 +295,34 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: false
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y nasm libasound2-dev
+      # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
+      # boot without the Ubuntu archive in apt's sources, so nasm and
+      # libasound2-dev cannot be located. Re-add the archive when the packages
+      # are unknown, then retry update/install.
+      - name: Install native dependencies
+        run: |
+          packages="nasm libasound2-dev"
+          sudo apt-get update || true
+          missing=0
+          for pkg in $packages; do
+            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
+          done
+          if [ "$missing" -eq 1 ]; then
+            . /etc/os-release
+            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
+          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
+          EOF
+          fi
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y $packages; then
+              exit 0
+            fi
+            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -206,8 +337,9 @@ jobs:
       - name: Build oxmpeg-framecrc
         run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
 
+      # No continue-on-error: a failed download used to leave the regression
+      # gate green with every vector skipped.
       - name: Download JVT vectors
-        continue-on-error: true
         timeout-minutes: 10
         run: python3 scripts/fetch_jvt.py --jobs 8
 
@@ -222,6 +354,17 @@ jobs:
             --check-snapshot \
             --snapshot-dir test_suites/baselines \
             2>&1 | tee /tmp/jvt-results.txt
+          # --check-snapshot exits 0 when every vector was skipped (missing
+          # vectors, missing baseline), which would make this gate green
+          # without testing anything. Require real results.
+          python3 - <<'PY'
+          import re, sys
+          text = open("/tmp/jvt-results.txt", encoding="utf-8", errors="replace").read()
+          tested = len(re.findall(r"^  (?:MATCH|FAIL|ERROR) ", text, re.M))
+          if tested == 0:
+              sys.exit("JVT regression check tested no vectors (vectors missing?)")
+          print(f"JVT regression: {tested} vectors tested")
+          PY
 
       - name: Post summary
         if: always()
@@ -231,6 +374,6 @@ jobs:
           if [ -f /tmp/jvt-results.txt ]; then
             cat /tmp/jvt-results.txt >> "$GITHUB_STEP_SUMMARY"
           else
-            echo 'No results (build or download may have failed)' >> "$GITHUB_STEP_SUMMARY"
+            echo "No results: the regression step produced no output (outcome: ${{ steps.regression.outcome }}). Check the failing step above." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo '```' >> "$GITHUB_STEP_SUMMARY"
