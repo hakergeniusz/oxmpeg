@@ -1,0 +1,902 @@
+//! AAC-LC decoder core, ported from FFmpeg `libavcodec/aac/aacdec.c`
+//! (`decode_frame_ga`, `decode_cpe`, `ff_aac_decode_ics`, `decode_pce`,
+//! `parse_adts_frame_header`), `aacdec_dsp_template.c` (stereo tools) and
+//! `libavcodec/mpeg4audio.c` (AudioSpecificConfig).
+
+use std::collections::VecDeque;
+
+use crate::adts::parse_adts_header;
+use crate::bitreader::BitReader;
+use crate::ics::{
+    AacProfile, INTENSITY_BT, INTENSITY_BT2, Ics, NOISE_BT, Pulse, decode_band_types,
+    decode_ics_info, decode_pulses, decode_scalefactors, dequant_scalefactors,
+};
+use crate::imdct::imdct_and_windowing;
+use crate::spectral::decode_spectrum_and_dequant;
+use crate::tns::{Tns, apply_tns, decode_tns};
+use crate::windows::MPEG4_SAMPLE_RATES;
+use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
+use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
+use oxmpeg_codec::registry::DecoderFactory;
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_core::sample_format::SampleFormat;
+
+const TYPE_SCE: u8 = 0;
+const TYPE_CPE: u8 = 1;
+const TYPE_CCE: u8 = 2;
+const TYPE_LFE: u8 = 3;
+const TYPE_DSE: u8 = 4;
+const TYPE_PCE: u8 = 5;
+const TYPE_FIL: u8 = 6;
+const TYPE_END: u8 = 7;
+
+const AAC_CHANNEL_OFF: u8 = 0;
+const AAC_CHANNEL_FRONT: u8 = 1;
+const AAC_CHANNEL_SIDE: u8 = 2;
+const AAC_CHANNEL_BACK: u8 = 3;
+const AAC_CHANNEL_LFE: u8 = 4;
+const AAC_CHANNEL_CC: u8 = 5;
+
+/// `MAX_ELEM_ID` slots per element type. Element ids are 4-bit in the
+/// bitstream; the extra room matches FFmpeg's remapping table.
+const MAX_ELEM_ID: usize = 16;
+
+/// Number of samples in one AAC-LC frame.
+pub const FRAME_SAMPLES: usize = 1024;
+
+/// Per-channel decoder state (`SingleChannelElement` without SBR/USAC/LTP).
+#[derive(Clone)]
+pub struct SingleChannel {
+    pub ics: Ics,
+    pub tns: Tns,
+    pub band_type: [u8; 128],
+    pub sfo: [i32; 128],
+    pub sf: [f32; 128],
+    pub coeffs: [f32; 1024],
+    pub saved: [f32; 1536],
+}
+
+impl Default for SingleChannel {
+    fn default() -> Self {
+        Self {
+            ics: Ics::default(),
+            tns: Tns::default(),
+            band_type: [0; 128],
+            sfo: [0; 128],
+            sf: [0.0; 128],
+            coeffs: [0.0; 1024],
+            saved: [0.0; 1536],
+        }
+    }
+}
+
+/// Channel pair state (`ChannelElement` for a CPE).
+#[derive(Clone)]
+pub struct ChannelPair {
+    pub ch: [SingleChannel; 2],
+    pub ms_mask: [bool; 128],
+    pub max_sfb_ste: usize,
+}
+
+impl Default for ChannelPair {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChannelPair {
+    fn new() -> Self {
+        Self {
+            ch: [SingleChannel::default(), SingleChannel::default()],
+            ms_mask: [false; 128],
+            max_sfb_ste: 0,
+        }
+    }
+}
+
+/// Which decoded channel feeds an output plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelRef {
+    Sce(usize),
+    Cpe(usize, usize),
+    Lfe(usize),
+}
+
+/// Native AAC-LC decoder.
+pub struct AacDecoder {
+    sample_rate: u32,
+    sampling_index: usize,
+    object_type: u8,
+    chan_config: u8,
+    layout: ChannelLayout,
+    sce: Vec<Option<Box<SingleChannel>>>,
+    cpe: Vec<Option<Box<ChannelPair>>>,
+    lfe: Vec<Option<Box<SingleChannel>>>,
+    pce_layout: Vec<(u8, u8, u8)>,
+    random_state: u32,
+    output_queue: VecDeque<Frame>,
+    draining: bool,
+    time_base: Rational,
+    codec_descriptor: CodecDescriptor,
+}
+
+impl Default for AacDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AacDecoder {
+    /// Create a decoder with default configuration; packets must then carry
+    /// ADTS headers or an AudioSpecificConfig must be supplied through
+    /// `CodecParameters::extradata` before decoding.
+    pub fn new() -> Self {
+        Self {
+            sample_rate: 0,
+            sampling_index: 0,
+            object_type: 0,
+            chan_config: 0,
+            layout: ChannelLayout::unspec(0),
+            sce: (0..MAX_ELEM_ID).map(|_| None).collect(),
+            cpe: (0..MAX_ELEM_ID).map(|_| None).collect(),
+            lfe: (0..MAX_ELEM_ID).map(|_| None).collect(),
+            pce_layout: Vec::new(),
+            random_state: 0x1f2e3d4c,
+            output_queue: VecDeque::new(),
+            draining: false,
+            time_base: Rational::new(0, 1),
+            codec_descriptor: CodecDescriptor {
+                id: CodecId::Aac,
+                media_type: MediaType::Audio,
+                name: "aac",
+                long_name: "AAC (Advanced Audio Coding)",
+                properties: CodecProperties::LOSSY,
+                profiles: &[],
+            },
+        }
+    }
+
+    /// Create from codec parameters (mirrors `ff_aac_decode_init`).
+    pub fn from_params(params: &CodecParameters) -> Result<Self> {
+        let mut this = Self::new();
+        this.time_base = params.time_base;
+        if !params.extradata.is_empty() {
+            this.parse_audio_specific_config(&params.extradata)?;
+        } else if params.sample_rate > 0 {
+            this.sample_rate = params.sample_rate;
+            this.sampling_index = sample_rate_index(params.sample_rate);
+            this.chan_config = 0;
+        }
+        Ok(this)
+    }
+
+    /// Parse an MPEG-4 AudioSpecificConfig (`decode_audio_specific_config`).
+    fn parse_audio_specific_config(&mut self, data: &[u8]) -> Result<()> {
+        let mut br = BitReader::new(data);
+        let object_type = get_object_type(&mut br);
+        let sample_rate = get_sample_rate(&mut br);
+        let sampling_index = sample_rate_index(sample_rate);
+        let chan_config = br.get_bits(4) as u8;
+
+        // HE-AAC explicit signaling: extension sample rate then a new AOT.
+        // SBR/PS are out of scope for this AAC-LC track.
+        if object_type == 5 || object_type == 29 {
+            let _ext = get_sample_rate(&mut br);
+            let _core = get_object_type(&mut br);
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        if object_type != 2 && object_type != 1 && object_type != 4 {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        self.object_type = object_type as u8;
+        self.sample_rate = sample_rate;
+        self.sampling_index = sampling_index;
+        self.chan_config = chan_config;
+        if chan_config == 1 {
+            self.layout = ChannelLayout::mono();
+        } else if chan_config == 2 {
+            self.layout = ChannelLayout::stereo();
+        } else if chan_config != 0 {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        Ok(())
+    }
+
+    /// Reconfigure for an ADTS channel configuration (`ff_aac_set_default_channel_config`
+    /// restricted to the 1-2 channel layouts this decoder outputs).
+    fn setup_channel_config(&mut self, chan_config: u8) -> Result<()> {
+        self.chan_config = chan_config;
+        match chan_config {
+            0 => Ok(()),
+            1 => {
+                self.layout = ChannelLayout::mono();
+                Ok(())
+            }
+            2 => {
+                self.layout = ChannelLayout::stereo();
+                Ok(())
+            }
+            _ => Err(Error::PatchwelcomeNotImplemented),
+        }
+    }
+
+    fn decode_ics(
+        sce: &mut SingleChannel,
+        br: &mut BitReader<'_>,
+        common_window: bool,
+        sampling_index: usize,
+        profile: AacProfile,
+        random_state: &mut u32,
+    ) -> Result<()> {
+        let mut pulse = Pulse::default();
+        let mut pulse_present = false;
+
+        let global_gain = br.get_bits(8);
+        if !common_window {
+            decode_ics_info(br, &mut sce.ics, sampling_index, profile)?;
+        }
+        tracing::trace!(bit = br.bits_count(), "before section data");
+        decode_band_types(br, &sce.ics, &mut sce.band_type)?;
+        tracing::trace!(bit = br.bits_count(), "before scalefactors");
+        decode_scalefactors(br, &sce.ics, &sce.band_type, &mut sce.sfo, global_gain)?;
+        dequant_scalefactors(&sce.ics, &sce.band_type, &sce.sfo, &mut sce.sf);
+        tracing::trace!(
+            global_gain,
+            bit = br.bits_count(),
+            tns = sce.tns.present,
+            band_types = ?&sce.band_type[..sce.ics.num_window_groups * sce.ics.max_sfb],
+            sfo = ?&sce.sfo[..sce.ics.num_window_groups * sce.ics.max_sfb],
+            "ics payload"
+        );
+
+        if br.get_bit() {
+            if sce.ics.window_sequence[0] == crate::ics::EIGHT_SHORT_SEQUENCE {
+                return Err(Error::InvalidData);
+            }
+            decode_pulses(br, &mut pulse, sce.ics.swb_offset, sce.ics.num_swb)?;
+            pulse_present = true;
+        }
+        sce.tns.present = br.get_bit();
+        if sce.tns.present {
+            decode_tns(br, &mut sce.tns, &sce.ics, profile)?;
+        }
+        if br.get_bit() {
+            decode_gain_control(br, &sce.ics);
+        }
+
+        decode_spectrum_and_dequant(
+            br,
+            pulse_present.then_some(&pulse),
+            &sce.ics,
+            &sce.band_type,
+            &sce.sf,
+            &mut sce.coeffs,
+            random_state,
+        )?;
+        Ok(())
+    }
+
+    fn decode_cpe(&mut self, id: usize, br: &mut BitReader<'_>) -> Result<()> {
+        let cpe = self.cpe[id].get_or_insert_with(|| Box::new(ChannelPair::new()));
+        let profile = AacProfile::from_object_type(self.object_type);
+        let sampling_index = self.sampling_index;
+
+        let common_window = br.get_bit();
+        let mut ms_present = 0usize;
+        if common_window {
+            decode_ics_info(br, &mut cpe.ch[0].ics, sampling_index, profile)?;
+            let kb = cpe.ch[1].ics.use_kb_window[0];
+            cpe.ch[1].ics = cpe.ch[0].ics.clone();
+            cpe.ch[1].ics.use_kb_window[1] = kb;
+            ms_present = br.get_bits(2) as usize;
+            if ms_present == 3 {
+                return Err(Error::InvalidData);
+            } else if ms_present != 0 {
+                let max_idx = cpe.ch[0].ics.num_window_groups * cpe.ch[0].ics.max_sfb;
+                cpe.max_sfb_ste = cpe.ch[0].ics.max_sfb;
+                if ms_present == 1 {
+                    for idx in 0..max_idx {
+                        cpe.ms_mask[idx] = br.get_bit();
+                    }
+                } else if ms_present == 2 {
+                    cpe.ms_mask[..max_idx].fill(true);
+                }
+            }
+        }
+
+        // Split the borrow: decode each channel with the pair's state.
+        let random_state = &mut self.random_state;
+        let ChannelPair { ch, .. } = cpe.as_mut();
+        Self::decode_ics(
+            &mut ch[0],
+            br,
+            common_window,
+            sampling_index,
+            profile,
+            random_state,
+        )?;
+        Self::decode_ics(
+            &mut ch[1],
+            br,
+            common_window,
+            sampling_index,
+            profile,
+            random_state,
+        )?;
+
+        if common_window && ms_present != 0 {
+            apply_mid_side_stereo(cpe);
+        }
+        apply_intensity_stereo(cpe, ms_present);
+        Ok(())
+    }
+
+    /// Parse one raw_data_block (`decode_frame_ga`) and queue the PCM frame.
+    fn decode_ga(&mut self, br: &mut BitReader<'_>, packet: &Packet) -> Result<()> {
+        let mut present: Vec<(u8, usize)> = Vec::new();
+        let mut audio_found = false;
+        let mut pce_found = false;
+        let payload_alignment = br.bits_count();
+
+        loop {
+            let elem_type = br.get_bits(3) as u8;
+            if elem_type == TYPE_END {
+                break;
+            }
+            let elem_id = br.get_bits(4) as usize;
+            tracing::trace!(elem_type, elem_id, bit = br.bits_count(), "element");
+
+            if elem_type != TYPE_PCE && self.layout.nb_channels == 0 && self.chan_config == 0 {
+                // FFmpeg requires a configured layout unless a PCE configures it.
+                return Err(Error::InvalidData);
+            }
+
+            match elem_type {
+                TYPE_SCE => {
+                    let random_state = &mut self.random_state;
+                    let sce =
+                        self.sce[elem_id].get_or_insert_with(|| Box::new(SingleChannel::default()));
+                    Self::decode_ics(
+                        sce,
+                        br,
+                        false,
+                        self.sampling_index,
+                        AacProfile::from_object_type(self.object_type),
+                        random_state,
+                    )?;
+                    present.push((TYPE_SCE, elem_id));
+                    audio_found = true;
+                }
+                TYPE_CPE => {
+                    self.decode_cpe(elem_id, br)?;
+                    present.push((TYPE_CPE, elem_id));
+                    audio_found = true;
+                }
+                TYPE_LFE => {
+                    let random_state = &mut self.random_state;
+                    let sce =
+                        self.lfe[elem_id].get_or_insert_with(|| Box::new(SingleChannel::default()));
+                    Self::decode_ics(
+                        sce,
+                        br,
+                        false,
+                        self.sampling_index,
+                        AacProfile::from_object_type(self.object_type),
+                        random_state,
+                    )?;
+                    present.push((TYPE_LFE, elem_id));
+                    audio_found = true;
+                }
+                TYPE_DSE => skip_data_stream_element(br)?,
+                TYPE_PCE => {
+                    if pce_found {
+                        return Err(Error::InvalidData);
+                    }
+                    let tags = decode_pce(br, &mut self.pce_layout, payload_alignment)?;
+                    self.apply_pce_layout(tags)?;
+                    pce_found = true;
+                }
+                TYPE_FIL => {
+                    let mut cnt = elem_id;
+                    if elem_id == 15 {
+                        cnt += br.get_bits(8) as usize - 1;
+                    }
+                    if br.bits_left() < 8 * cnt as isize {
+                        return Err(Error::InvalidData);
+                    }
+                    while cnt > 0 {
+                        cnt -= decode_extension_payload(br, cnt)?;
+                    }
+                }
+                TYPE_CCE => return Err(Error::PatchwelcomeNotImplemented),
+                _ => return Err(Error::InvalidData),
+            }
+
+            if br.bits_left() < 3 {
+                return Err(Error::InvalidData);
+            }
+        }
+
+        if !audio_found {
+            return Ok(());
+        }
+
+        // Map decoded elements to output channels in decode order.
+        let mut refs: Vec<ChannelRef> = Vec::new();
+        for &(ty, id) in &present {
+            match ty {
+                TYPE_SCE => refs.push(ChannelRef::Sce(id)),
+                TYPE_CPE => {
+                    refs.push(ChannelRef::Cpe(id, 0));
+                    refs.push(ChannelRef::Cpe(id, 1));
+                }
+                TYPE_LFE => refs.push(ChannelRef::Lfe(id)),
+                _ => {}
+            }
+        }
+        if refs.is_empty() || refs.len() > 2 {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        let layout = if refs.len() == 1 {
+            ChannelLayout::mono()
+        } else {
+            ChannelLayout::stereo()
+        };
+
+        let mut planes = Vec::with_capacity(refs.len());
+        for r in &refs {
+            let sce: &mut SingleChannel = match *r {
+                ChannelRef::Sce(id) => self.sce[id].as_mut().unwrap(),
+                ChannelRef::Cpe(id, ch) => &mut self.cpe[id].as_mut().unwrap().ch[ch],
+                ChannelRef::Lfe(id) => self.lfe[id].as_mut().unwrap(),
+            };
+            if sce.tns.present {
+                apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
+            }
+            let out = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
+            let mut bytes = Vec::with_capacity(FRAME_SAMPLES * 4);
+            for s in &out {
+                bytes.extend_from_slice(&s.to_ne_bytes());
+            }
+            planes.push(FramePlane {
+                buffer: Buffer::from_slice(&bytes),
+                offset: 0,
+                linesize: FRAME_SAMPLES * 4,
+            });
+        }
+
+        let mut frame = Frame::new_audio(
+            FRAME_SAMPLES as u32,
+            SampleFormat::Fltp,
+            self.sample_rate,
+            layout,
+        );
+        frame.pts = packet.pts;
+        frame.pkt_dts = packet.dts;
+        frame.best_effort_timestamp = packet.pts;
+        frame.duration = FRAME_SAMPLES as i64;
+        frame.time_base = self.time_base;
+        if let FrameData::Audio(audio) = &mut frame.data {
+            audio.planes = planes;
+        }
+        self.output_queue.push_back(frame);
+        Ok(())
+    }
+
+    /// Apply an in-band PCE layout (`ff_aac_output_configure` restricted to
+    /// mono/stereo).
+    fn apply_pce_layout(&mut self, tags: usize) -> Result<()> {
+        let mut channels = 0usize;
+        for &(ty, _id, pos) in &self.pce_layout[..tags] {
+            if pos != AAC_CHANNEL_OFF && pos != AAC_CHANNEL_CC {
+                channels += 1 + usize::from(ty == TYPE_CPE);
+            }
+        }
+        self.chan_config = 0;
+        match channels {
+            1 => self.layout = ChannelLayout::mono(),
+            2 => self.layout = ChannelLayout::stereo(),
+            _ => return Err(Error::PatchwelcomeNotImplemented),
+        }
+        Ok(())
+    }
+}
+
+impl Decoder for AacDecoder {
+    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<()> {
+        let packet = match packet {
+            None => {
+                self.draining = true;
+                return Ok(());
+            }
+            Some(p) => p,
+        };
+        self.draining = false;
+        let data = packet.data.data();
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        let mut pos = 0usize;
+        loop {
+            let mut br = BitReader::new(&data[pos..]);
+            if br.show_bits(12) == 0xfff {
+                let hdr = parse_adts_header(&mut br).ok_or(Error::InvalidData)?;
+                if hdr.object_type != 2 && hdr.object_type != 1 && hdr.object_type != 4 {
+                    return Err(Error::PatchwelcomeNotImplemented);
+                }
+                if hdr.chan_config != 0 {
+                    self.setup_channel_config(hdr.chan_config)?;
+                }
+                self.sampling_index = hdr.sampling_index as usize;
+                self.object_type = hdr.object_type;
+                self.sample_rate = hdr.sample_rate;
+                if !hdr.crc_absent {
+                    br.skip_bits(16);
+                }
+                self.decode_ga(&mut br, packet)?;
+                pos += hdr.frame_length;
+            } else {
+                if self.sample_rate == 0 || self.object_type == 0 {
+                    return Err(Error::InvalidData);
+                }
+                self.decode_ga(&mut br, packet)?;
+                pos = data.len();
+            }
+            if pos >= data.len() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn receive_frame(&mut self) -> Result<Frame> {
+        if let Some(frame) = self.output_queue.pop_front() {
+            return Ok(frame);
+        }
+        if self.draining {
+            Err(Error::Eof)
+        } else {
+            Err(Error::Again)
+        }
+    }
+
+    fn flush(&mut self) {
+        self.output_queue.clear();
+        self.draining = false;
+        for sce in self.sce.iter_mut().flatten() {
+            sce.saved = [0.0; 1536];
+        }
+        for cpe in self.cpe.iter_mut().flatten() {
+            cpe.ch[0].saved = [0.0; 1536];
+            cpe.ch[1].saved = [0.0; 1536];
+        }
+        for lfe in self.lfe.iter_mut().flatten() {
+            lfe.saved = [0.0; 1536];
+        }
+        self.random_state = 0x1f2e3d4c;
+    }
+
+    fn descriptor(&self) -> &CodecDescriptor {
+        &self.codec_descriptor
+    }
+}
+
+impl std::fmt::Debug for AacDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AacDecoder")
+            .field("sample_rate", &self.sample_rate)
+            .field("object_type", &self.object_type)
+            .field("chan_config", &self.chan_config)
+            .finish()
+    }
+}
+
+/// `get_object_type` from `libavcodec/mpeg4audio.c`.
+fn get_object_type(br: &mut BitReader<'_>) -> u32 {
+    let mut object_type = br.get_bits(5);
+    if object_type == 31 {
+        object_type = 32 + br.get_bits(6);
+    }
+    object_type
+}
+
+/// `get_sample_rate` from `libavcodec/mpeg4audio.c`.
+fn get_sample_rate(br: &mut BitReader<'_>) -> u32 {
+    let index = br.get_bits(4) as usize;
+    if index == 0x0f {
+        br.get_bits(24)
+    } else {
+        MPEG4_SAMPLE_RATES[index.min(15)]
+    }
+}
+
+/// `ff_aac_sample_rate_idx` from `libavcodec/aac.h`.
+pub fn sample_rate_index(rate: u32) -> usize {
+    if rate >= 92017 {
+        0
+    } else if rate >= 75132 {
+        1
+    } else if rate >= 55426 {
+        2
+    } else if rate >= 46009 {
+        3
+    } else if rate >= 37566 {
+        4
+    } else if rate >= 27713 {
+        5
+    } else if rate >= 23004 {
+        6
+    } else if rate >= 18783 {
+        7
+    } else if rate >= 13856 {
+        8
+    } else if rate >= 11502 {
+        9
+    } else if rate >= 9391 {
+        10
+    } else {
+        11
+    }
+}
+
+/// `skip_data_stream_element` (table 4.10).
+fn skip_data_stream_element(br: &mut BitReader<'_>) -> Result<()> {
+    let byte_align = br.get_bit();
+    let mut count = br.get_bits(8) as usize;
+    if count == 255 {
+        count += br.get_bits(8) as usize;
+    }
+    if byte_align {
+        br.align();
+    }
+    if br.bits_left() < 8 * count as isize {
+        return Err(Error::InvalidData);
+    }
+    br.skip_bits(8 * count);
+    Ok(())
+}
+
+/// `decode_gain_control`: parse and discard gain control data.
+fn decode_gain_control(br: &mut BitReader<'_>, ics: &Ics) {
+    // {wd_num, wd_test, aloc_size} per window sequence.
+    const GAIN_MODE: [[usize; 3]; 4] = [[1, 0, 5], [2, 1, 2], [8, 0, 2], [2, 1, 5]];
+    let mode = ics.window_sequence[0] as usize;
+    let max_band = br.get_bits(2);
+    for _bd in 0..max_band {
+        for wd in 0..GAIN_MODE[mode][0] {
+            let adjust_num = br.get_bits(3);
+            for _ad in 0..adjust_num {
+                let bits = 4 + if wd == 0 && GAIN_MODE[mode][1] != 0 {
+                    4
+                } else {
+                    GAIN_MODE[mode][2]
+                };
+                br.skip_bits(bits);
+            }
+        }
+    }
+}
+
+/// Skip one extension payload, returning the number of bytes consumed
+/// (`decode_extension_payload`). SBR/PS payloads are skipped, not decoded.
+fn decode_extension_payload(br: &mut BitReader<'_>, cnt: usize) -> Result<usize> {
+    let ext_type = br.get_bits(4);
+    match ext_type {
+        // EXT_SBR_DATA_CRC, EXT_SBR_DATA: out of scope (documented).
+        0xe | 0xd => br.skip_bits(8 * cnt - 4),
+        // EXT_FILL, EXT_FILL_DATA, EXT_DATA_ELEMENT, EXT_DYNAMIC_RANGE and
+        // anything unknown: the payload does not affect the PCM output.
+        _ => br.skip_bits(8 * cnt - 4),
+    }
+    Ok(cnt)
+}
+
+/// `decode_pce` (table 4.2). Fills `layout` with `(type, id, position)` tags
+/// and returns the number of tags.
+fn decode_pce(
+    br: &mut BitReader<'_>,
+    layout: &mut Vec<(u8, u8, u8)>,
+    byte_align_ref: usize,
+) -> Result<usize> {
+    layout.clear();
+    br.skip_bits(2); // object_type
+    let _sampling_index = br.get_bits(4);
+    let num_front = br.get_bits(4) as usize;
+    let num_side = br.get_bits(4) as usize;
+    let num_back = br.get_bits(4) as usize;
+    let num_lfe = br.get_bits(2) as usize;
+    let num_assoc_data = br.get_bits(3) as usize;
+    let num_cc = br.get_bits(4) as usize;
+
+    if br.get_bit() {
+        br.skip_bits(4); // mono_mixdown_tag
+    }
+    if br.get_bit() {
+        br.skip_bits(4); // stereo_mixdown_tag
+    }
+    if br.get_bit() {
+        br.skip_bits(3); // mixdown_coeff_index and pseudo_surround
+    }
+
+    if br.bits_left()
+        < (5 * (num_front + num_side + num_back + num_cc) + 4 * (num_lfe + num_assoc_data + num_cc))
+            as isize
+    {
+        return Err(Error::InvalidData);
+    }
+
+    let read_map = |br: &mut BitReader<'_>,
+                    layout: &mut Vec<(u8, u8, u8)>,
+                    n: usize,
+                    pos: u8,
+                    force_ty: Option<u8>| {
+        for _ in 0..n {
+            let ty = match pos {
+                AAC_CHANNEL_LFE => TYPE_LFE,
+                AAC_CHANNEL_CC => {
+                    br.skip_bits(1);
+                    TYPE_CCE
+                }
+                _ => match force_ty {
+                    Some(ty) => ty,
+                    None if br.get_bit() => TYPE_CPE,
+                    None => TYPE_SCE,
+                },
+            };
+            let id = br.get_bits(4) as u8;
+            layout.push((ty, id, pos));
+        }
+    };
+
+    read_map(br, layout, num_front, AAC_CHANNEL_FRONT, None);
+    read_map(br, layout, num_side, AAC_CHANNEL_SIDE, None);
+    read_map(br, layout, num_back, AAC_CHANNEL_BACK, None);
+    read_map(br, layout, num_lfe, AAC_CHANNEL_LFE, Some(TYPE_LFE));
+    br.skip_bits(4 * num_assoc_data);
+    read_map(br, layout, num_cc, AAC_CHANNEL_CC, Some(TYPE_CCE));
+
+    // relative_align_get_bits()
+    let n = byte_align_ref.wrapping_sub(br.bits_count()) & 7;
+    if n != 0 {
+        br.skip_bits(n);
+    }
+
+    let comment_len = br.get_bits(8) as usize * 8;
+    if br.bits_left() < comment_len as isize {
+        return Err(Error::InvalidData);
+    }
+    br.skip_bits(comment_len);
+    Ok(layout.len())
+}
+
+/// `apply_mid_side_stereo` from `aacdec_dsp_template.c`.
+fn apply_mid_side_stereo(cpe: &mut ChannelPair) {
+    let ics = cpe.ch[0].ics.clone();
+    let offsets = ics.swb_offset;
+    let mut base = 0usize;
+    for g in 0..ics.num_window_groups {
+        for sfb in 0..cpe.max_sfb_ste {
+            let idx = g * cpe.max_sfb_ste + sfb;
+            if cpe.ms_mask[idx]
+                && cpe.ch[0].band_type[idx] < NOISE_BT
+                && cpe.ch[1].band_type[idx] < NOISE_BT
+            {
+                let off = offsets[sfb] as usize;
+                let len = offsets[sfb + 1] as usize - off;
+                for group in 0..ics.group_len[g] {
+                    let start = base + group * 128 + off;
+                    for i in 0..len {
+                        let a = cpe.ch[0].coeffs[start + i];
+                        let b = cpe.ch[1].coeffs[start + i];
+                        cpe.ch[0].coeffs[start + i] = a + b;
+                        cpe.ch[1].coeffs[start + i] = a - b;
+                    }
+                }
+            }
+        }
+        base += ics.group_len[g] * 128;
+    }
+}
+
+/// `apply_intensity_stereo` from `aacdec_dsp_template.c`.
+fn apply_intensity_stereo(cpe: &mut ChannelPair, ms_present: usize) {
+    let ics = cpe.ch[1].ics.clone();
+    let offsets = ics.swb_offset;
+    let mut base = 0usize;
+    for g in 0..ics.num_window_groups {
+        for sfb in 0..ics.max_sfb {
+            let idx = g * ics.max_sfb + sfb;
+            let bt = cpe.ch[1].band_type[idx];
+            if bt == INTENSITY_BT || bt == INTENSITY_BT2 {
+                let mut c = -1 + 2 * (bt as i32 - 14);
+                if ms_present != 0 {
+                    c *= 1 - 2 * i32::from(cpe.ms_mask[idx]);
+                }
+                let scale = c as f32 * cpe.ch[1].sf[idx];
+                let off = offsets[sfb] as usize;
+                let len = offsets[sfb + 1] as usize - off;
+                for group in 0..ics.group_len[g] {
+                    let start = base + group * 128 + off;
+                    for i in 0..len {
+                        cpe.ch[1].coeffs[start + i] = cpe.ch[0].coeffs[start + i] * scale;
+                    }
+                }
+            }
+        }
+        base += ics.group_len[g] * 128;
+    }
+}
+
+/// Decoder factory (native implementation, priority 100).
+struct AacNativeDecoderFactory;
+
+impl DecoderFactory for AacNativeDecoderFactory {
+    fn descriptor(&self) -> &DecoderDescriptor {
+        static DESC: DecoderDescriptor = DecoderDescriptor {
+            codec_id: CodecId::Aac,
+            name: "aac",
+            long_name: "AAC (Advanced Audio Coding)",
+            media_type: MediaType::Audio,
+            capabilities: CodecCapabilities::DR1,
+            properties: CodecProperties::LOSSY,
+            priority: 100,
+        };
+        &DESC
+    }
+
+    fn create(&self, params: CodecParameters) -> Result<Box<dyn Decoder>> {
+        Ok(Box::new(AacDecoder::from_params(&params)?))
+    }
+}
+
+inventory::submit!(&AacNativeDecoderFactory as &dyn DecoderFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_core::media_type::MediaType;
+
+    #[test]
+    fn asc_lc_44100_stereo() {
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.extradata = vec![0x12, 0x10];
+        let dec = AacDecoder::from_params(&params).unwrap();
+        assert_eq!(dec.object_type, 2);
+        assert_eq!(dec.sample_rate, 44100);
+        assert_eq!(dec.sampling_index, 4);
+        assert_eq!(dec.chan_config, 2);
+        assert_eq!(dec.layout.nb_channels, 2);
+    }
+
+    #[test]
+    fn asc_lc_22050_mono() {
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.extradata = vec![0x13, 0x88];
+        let dec = AacDecoder::from_params(&params).unwrap();
+        assert_eq!(dec.sample_rate, 22050);
+        assert_eq!(dec.sampling_index, 7);
+        assert_eq!(dec.chan_config, 1);
+        assert_eq!(dec.layout.nb_channels, 1);
+    }
+
+    #[test]
+    fn sample_rate_index_matches_ffmpeg_thresholds() {
+        assert_eq!(sample_rate_index(96000), 0);
+        assert_eq!(sample_rate_index(44100), 4);
+        assert_eq!(sample_rate_index(22050), 7);
+        assert_eq!(sample_rate_index(8000), 11);
+    }
+
+    #[test]
+    fn factory_is_registered() {
+        assert!(oxmpeg_codec::registry::find_decoder(CodecId::Aac).is_some());
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "oxmpeg-format-adts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ADTS (AAC) raw bitstream demuxer (FFmpeg libavformat/aacdec.c)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-codec-aac = { workspace = true }
+oxmpeg-format = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

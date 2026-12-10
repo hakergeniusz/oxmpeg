@@ -1,0 +1,71 @@
+# oxmpeg-codec-aac
+
+Native, pure-Rust AAC-LC decoder for oxmpeg, ported from FFmpeg's
+`libavcodec/aac/` decoder (LGPL-2.1-or-later), not translated by a tool.
+
+## Scope
+
+- MPEG-4 AAC Low Complexity (`object_type == 2`), 1024-sample frames.
+- Mono and stereo output (one or two channels), planar f32 (`fltp`).
+- ADTS framing (parsed in-band, like `aac_decode_frame_int`) or raw access
+  units with an AudioSpecificConfig in `CodecParameters::extradata`.
+- Elements: SCE, CPE, LFE, PCE, DSE, FIL (extension payloads are skipped).
+- Tools: section data, scalefactor Huffman, spectral codebooks 1-11
+  (including escape sequences), pulse, TNS, mid/side stereo, intensity
+  stereo, long/short window sequences with the sine and Kaiser-Bessel
+  windows.
+
+Out of scope for this track (rejected explicitly, never silently mis-decoded):
+SBR/PS (HE-AAC), LTP, AAC Main prediction, coupling (CCE), more than two
+output channels, and the 960/768/480/512 frame-length families.
+
+## Port plan / module map
+
+| Rust module | FFmpeg source |
+|---|---|
+| `bitreader.rs` | `libavcodec/get_bits.h` semantics (zero-padded overread) |
+| `adts.rs` | `libavcodec/adts_header.c` (`ff_adts_header_parse`) |
+| `tables.rs` | `libavcodec/aactab.c` (Huffman codebooks, SWB offsets, TNS maps) via `tools/gen_tables.py` |
+| `huffman.rs` | `ff_vlc_init_tables_sparse` decode semantics, including the packed `ff_aac_codebook_vector_idx` symbols |
+| `ics.rs` | `aacdec.c` (`decode_ics_info`, `decode_band_types`, `decode_scalefactors`, `decode_pulses`) and `dequant_scalefactors` |
+| `spectral.rs` | `aacdec_proc_template.c` (`decode_spectrum_and_dequant`) + `aacdec_float.c` (`VMUL*`) |
+| `tns.rs` | `aacdec.c` (`ff_aac_decode_tns`), `aacdec_dsp_template.c` (`apply_tns`), `lpc_functions.h` |
+| `imdct.rs` | `aacdec_dsp_template.c` (`imdct_and_windowing`), `libavutil/tx_template.c` (MDCT scale/phase) |
+| `decoder.rs` | `aacdec.c` (`decode_frame_ga`, `decode_cpe`, `ff_aac_decode_ics`, `decode_pce`, `parse_adts_frame_header`) |
+| `windows.rs` | `aactab.c` (`aac_tableinit`), `sinewin_tablegen.h`, `kbdwin.c`, `cbrt_tablegen*.h` |
+
+The IMDCT is the mathematically defined middle-half IMDCT
+`out[j] = scale * sum_k in[k] * cos(pi/n * (n + j + 0.5) * (k + 0.5))`
+with `scale = -1 / (n * 32768)`, which was verified sample-by-sample against
+`libavutil`'s `av_tx` float MDCT.  It currently evaluates the sum with a
+cosine recurrence (O(n^2) per transform); replacing it with an FFT-based
+transform is the main remaining performance work.
+
+## Parity status
+
+Measured against an FFmpeg 8.0 build from the pinned source tree
+(`ffmpeg_g`, float AAC decoder):
+
+| Fixture | Max sample delta | SNR |
+|---|---|---|
+| mono, 44.1 kHz, 96 kbit/s | 1.788e-07 | 139.18 dB |
+| stereo, 44.1 kHz, 192 kbit/s | 1.788e-07 | 139.41 dB |
+
+The residual is float rounding: FFmpeg's FFT runs in f32 while this IMDCT
+accumulates in f64.
+
+## Tests
+
+```sh
+cargo test -p oxmpeg-codec-aac
+```
+
+`tests/parity.rs` decodes committed ADTS fixtures and compares against the
+reference PCM produced by FFmpeg (`tools/gen_fixtures.sh` regenerates both).
+Unit tests cover the bit reader, Huffman trees, ADTS headers, ICS parsing,
+windowing and the IMDCT.
+
+## License
+
+LGPL-2.1-or-later, like the rest of oxmpeg.  Table values are the
+ISO/IEC 14496-3 codebooks (see `tools/gen_tables.py`).

@@ -75,6 +75,8 @@
 // Ensure implementation crates are linked for inventory registration.
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "aac")]
+use oxmpeg_codec_aac as _;
 #[cfg(feature = "h264")]
 use oxmpeg_codec_h264 as _;
 #[cfg(feature = "pcm")]

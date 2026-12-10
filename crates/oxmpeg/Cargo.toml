@@ -13,6 +13,7 @@ readme = "README.md"
 [features]
 default = ["h264", "pcm", "wav", "h264-format", "mp4", "symphonia"]
 h264 = ["dep:oxmpeg-codec-h264"]
+aac = ["dep:oxmpeg-codec-aac"]
 pcm = ["dep:oxmpeg-codec-pcm"]
 wav = ["dep:oxmpeg-format-wav"]
 h264-format = ["dep:oxmpeg-format-h264"]
@@ -20,7 +21,7 @@ mp4 = ["dep:oxmpeg-format-mp4"]
 symphonia = ["dep:oxmpeg-symphonia"]
 rav1e = ["dep:oxmpeg-rav1e"]
 
-full = ["dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc"]
+full = ["dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-aac", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc"]
 
 [dependencies]
 # Framework crates (always present)
@@ -34,6 +35,7 @@ oxmpeg-scale = { workspace = true }
 # Implementation crates — linked for inventory registration at link time.
 # Each is optional so users can slim the binary by disabling unused formats.
 oxmpeg-codec-h264 = { workspace = true, optional = true }
+oxmpeg-codec-aac = { workspace = true, optional = true }
 oxmpeg-codec-pcm = { workspace = true, optional = true }
 oxmpeg-format-wav = { workspace = true, optional = true }
 oxmpeg-format-h264 = { workspace = true, optional = true }
