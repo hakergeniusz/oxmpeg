@@ -15,6 +15,7 @@ members = [
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
     "formats/oxmpeg-format-h264",
+    "formats/oxmpeg-format-adts",
     "formats/oxmpeg-format-mp4",
     "codecs/oxmpeg-codec-vp9",
     "formats/oxmpeg-format-ivf",
@@ -58,6 +59,7 @@ members = [
     "codecs/oxmpeg-bsf-hevc-mp4toannexb",
     "codecs/oxmpeg-bsf-aac-adtstoasc",
     "codecs/oxmpeg-codec-flac-native",
+    "codecs/oxmpeg-codec-aac",
     "codecs/oxmpeg-codec-mpegvideo",
     "codecs/oxmpeg-codec-mpeg12",
     "codecs/oxmpeg-codec-vp8",
@@ -193,6 +195,7 @@ oxmpeg-bsf-h264-mp4toannexb = { path = "codecs/oxmpeg-bsf-h264-mp4toannexb", ver
 oxmpeg-bsf-hevc-mp4toannexb = { path = "codecs/oxmpeg-bsf-hevc-mp4toannexb", version = "0.2.0" }
 oxmpeg-bsf-aac-adtstoasc = { path = "codecs/oxmpeg-bsf-aac-adtstoasc", version = "0.2.0" }
 oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.2.0" }
+oxmpeg-codec-aac = { path = "codecs/oxmpeg-codec-aac", version = "0.2.0" }
 oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.2.0" }
 oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.2.0" }
 oxmpeg-codec-vp8 = { path = "codecs/oxmpeg-codec-vp8", version = "0.2.0" }
@@ -203,3 +206,4 @@ oxmpeg-codec-hevc-refs = { path = "codecs/oxmpeg-codec-hevc-refs", version = "0.
 oxmpeg-codec-hevc = { path = "codecs/oxmpeg-codec-hevc", version = "0.2.0" }
 oxmpeg-limits = { path = "crates/oxmpeg-limits", version = "0.2.0" }
 oxmpeg-format-hevc = { path = "formats/oxmpeg-format-hevc", version = "0.2.0" }
+oxmpeg-format-adts = { path = "formats/oxmpeg-format-adts", version = "0.2.0" }

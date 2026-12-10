@@ -19,10 +19,12 @@ oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
 oxmpeg-codec-pcm = { workspace = true }
+oxmpeg-codec-aac = { workspace = true }
 oxmpeg-codec-h264 = { workspace = true }
 oxmpeg-encoder-h264 = { workspace = true }
 oxmpeg-format-wav = { workspace = true }
 oxmpeg-format-h264 = { workspace = true }
+oxmpeg-format-adts = { workspace = true }
 oxmpeg-format-mp4 = { workspace = true }
 oxmpeg-symphonia = { workspace = true }
 oxmpeg-rav1d = { workspace = true }
