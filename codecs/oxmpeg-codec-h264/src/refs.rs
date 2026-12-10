@@ -54,6 +54,24 @@ fn wrap_pic_num(pic_num: i64, curr_pic_num: i64, max_pic_num: i64) -> i64 {
     }
 }
 
+/// Split a (possibly field-doubled) PicNum into frame number and target
+/// field structure, mirroring FFmpeg `pic_num_extract` (h264_refs.c:255).
+///
+/// For field pictures an odd PicNum names the field with the current
+/// picture's parity and an even one names the opposite field.
+fn pic_num_extract(pic_num: i64, structure: u8) -> (u32, u8) {
+    if structure == 3 {
+        (pic_num as u32, 3)
+    } else {
+        let target = if pic_num & 1 != 0 {
+            structure
+        } else {
+            structure ^ 3
+        };
+        ((pic_num >> 1) as u32, target)
+    }
+}
+
 /// Expand the DPB's short-term references into field entries.
 ///
 /// Frame pictures (structure 3) only accept full-frame refs (`ref_mask == 3`).
@@ -326,6 +344,15 @@ pub fn build_ref_list_p(
     }
 
     let mut list: Vec<RefListEntry> = short_term.into_iter().chain(long_term).collect();
+    trace!(
+        structure,
+        cur_fn = current_frame_num,
+        kind = "P",
+        list_idx = 0,
+        stage = "initial",
+        entries = %fmt_ref_list(dpb, &list),
+        "H264 ref list"
+    );
 
     // Pad BEFORE modification (matching FFmpeg h264_refs.c:181-182).
     let max_refs = slice_hdr.num_ref_idx_l0_active as usize;
@@ -348,6 +375,13 @@ pub fn build_ref_list_p(
 
     list.truncate(max_refs);
     replace_null_entries(&mut list, available_len);
+    trace!(
+        structure,
+        cur_fn = current_frame_num,
+        list_idx = 0,
+        entries = %fmt_ref_list(dpb, &list),
+        "H264 ref list"
+    );
     list
 }
 
@@ -425,6 +459,25 @@ pub fn build_ref_list_b(
         list1.swap(0, 1);
     }
 
+    trace!(
+        structure,
+        cur_fn = slice_hdr.frame_num,
+        kind = "B",
+        list_idx = 0,
+        stage = "initial",
+        entries = %fmt_ref_list(dpb, &list0),
+        "H264 ref list"
+    );
+    trace!(
+        structure,
+        cur_fn = slice_hdr.frame_num,
+        kind = "B",
+        list_idx = 1,
+        stage = "initial",
+        entries = %fmt_ref_list(dpb, &list1),
+        "H264 ref list"
+    );
+
     let max_l0 = slice_hdr.num_ref_idx_l0_active as usize;
     let max_l1 = slice_hdr.num_ref_idx_l1_active as usize;
     let l0_avail = list0.len();
@@ -469,6 +522,21 @@ pub fn build_ref_list_b(
     replace_null_entries(&mut list0, l0_avail);
     replace_null_entries(&mut list1, l1_avail);
 
+    trace!(
+        structure,
+        cur_fn = slice_hdr.frame_num,
+        list_idx = 0,
+        entries = %fmt_ref_list(dpb, &list0),
+        "H264 ref list"
+    );
+    trace!(
+        structure,
+        cur_fn = slice_hdr.frame_num,
+        list_idx = 1,
+        entries = %fmt_ref_list(dpb, &list1),
+        "H264 ref list"
+    );
+
     (list0, list1)
 }
 
@@ -484,6 +552,39 @@ fn replace_null_entries(list: &mut [RefListEntry], available_len: usize) {
             }
         }
     }
+}
+
+/// Render a reference list for tracing, resolving entries against the DPB.
+fn fmt_ref_list(dpb: &Dpb, list: &[RefListEntry]) -> String {
+    let mut s = String::new();
+    for (k, e) in list.iter().enumerate() {
+        if e.is_null() {
+            s.push_str(&format!("[{k}]NULL "));
+            continue;
+        }
+        match dpb.get(e.dpb_idx) {
+            Some(d) => {
+                let st = match d.status {
+                    RefStatus::ShortTerm => "ST".to_string(),
+                    RefStatus::LongTerm => format!("LT{}", d.long_term_frame_idx),
+                    RefStatus::Unused => "UN".to_string(),
+                };
+                s.push_str(&format!(
+                    "[{k}]idx{} p{} id{} fn{} {} rm{} fp{},{} ",
+                    e.dpb_idx,
+                    e.parity,
+                    e.pic_num,
+                    d.frame_num,
+                    st,
+                    d.ref_mask,
+                    d.field_poc[0],
+                    d.field_poc[1]
+                ));
+            }
+            None => s.push_str(&format!("[{k}]MISSING ")),
+        }
+    }
+    s
 }
 
 /// Find a DPB reference matching a (possibly field-encoded) pic_num.
@@ -598,6 +699,25 @@ fn reorder_list(list: &mut [RefListEntry], entry: RefListEntry, target_pos: usiz
 // Reference picture marking
 // ---------------------------------------------------------------------------
 
+/// Per-picture inputs to reference marking.
+///
+/// Bundled so `mark_reference` stays within clippy's argument limit.
+pub struct MarkParams {
+    /// IDR picture: clear the reference state instead of MMCO/sliding.
+    pub is_idr: bool,
+    /// FrameNum of the picture being marked.
+    pub current_frame_num: u32,
+    /// `1 << log2_max_frame_num`.
+    pub max_frame_num: u32,
+    /// SPS `max_num_ref_frames`.
+    pub max_num_ref_frames: u32,
+    /// DPB slot of the picture being marked.
+    pub current_dpb_idx: Option<usize>,
+    /// Second field of a PAFF pair: the pair is already referenced, so the
+    /// sliding window is skipped (FFmpeg generate_sliding_window_mmcos).
+    pub second_field: bool,
+}
+
 /// Apply reference picture marking.
 ///
 /// For IDR: clear all references, mark current as short-term (or long-term
@@ -609,15 +729,31 @@ fn reorder_list(list: &mut [RefListEntry], entry: RefListEntry, target_pos: usiz
 /// Reference: FFmpeg `ff_h264_execute_ref_pic_marking`.
 /// Returns `true` if MMCO-5 (Reset) was applied (caller must reset
 /// `prev_frame_num_h264` to 0 and update POC state).
-pub fn mark_reference(
-    dpb: &mut Dpb,
-    slice_hdr: &SliceHeader,
-    is_idr: bool,
-    current_frame_num: u32,
-    max_frame_num: u32,
-    max_num_ref_frames: u32,
-    current_dpb_idx: Option<usize>,
-) -> bool {
+pub fn mark_reference(dpb: &mut Dpb, slice_hdr: &SliceHeader, params: MarkParams) -> bool {
+    let MarkParams {
+        is_idr,
+        current_frame_num,
+        max_frame_num,
+        max_num_ref_frames,
+        current_dpb_idx,
+        second_field,
+    } = params;
+    let structure = if slice_hdr.field_pic_flag {
+        if slice_hdr.bottom_field_flag { 2 } else { 1 }
+    } else {
+        3
+    };
+    trace!(
+        is_idr,
+        adaptive = slice_hdr.adaptive_ref_pic_marking,
+        mmco = slice_hdr.mmco_ops.len(),
+        current_frame_num,
+        current_dpb_idx,
+        structure,
+        second_field,
+        state = %fmt_dpb(dpb),
+        "mark_reference"
+    );
     if is_idr {
         // Clear all entries except the current one. The current entry
         // was just stored with RefStatus::Unused and needs to survive
@@ -659,9 +795,12 @@ pub fn mark_reference(
             max_frame_num,
             current_dpb_idx,
             max_num_ref_frames,
+            structure,
         );
         had_reset
-    } else {
+    } else if !second_field {
+        // FFmpeg generate_sliding_window_mmcos() skips the sliding window for
+        // the second field of a reference field pair (h264_refs.c:591).
         sliding_window_mark(
             dpb,
             max_num_ref_frames,
@@ -670,6 +809,106 @@ pub fn mark_reference(
             max_frame_num,
         );
         false
+    } else {
+        false
+    }
+}
+
+/// Apply the reference marking of the first field of a PAFF pair.
+///
+/// Both fields of a pair are parsed before either is decoded, so the first
+/// field's MMCO/sliding-window bookkeeping must run while the second field's
+/// header is parsed to be visible to its reference-list construction. FFmpeg
+/// marks at the end of every field picture (h264_refs.c
+/// ff_h264_execute_ref_pic_marking); `first_field` is true there, so the
+/// sliding window is not suppressed.
+pub fn mark_first_field(
+    dpb: &mut Dpb,
+    slice_hdr: &SliceHeader,
+    current_frame_num: u32,
+    max_frame_num: u32,
+    max_num_ref_frames: u32,
+    current_dpb_idx: Option<usize>,
+) {
+    trace!(
+        adaptive = slice_hdr.adaptive_ref_pic_marking,
+        mmco = slice_hdr.mmco_ops.len(),
+        current_frame_num,
+        current_dpb_idx,
+        state = %fmt_dpb(dpb),
+        "mark_first_field"
+    );
+    if slice_hdr.adaptive_ref_pic_marking {
+        apply_mmco(
+            dpb,
+            &slice_hdr.mmco_ops,
+            current_frame_num,
+            max_frame_num,
+            current_dpb_idx,
+            max_num_ref_frames,
+            1, // first field of a PAFF pair is the top field
+        );
+    } else {
+        sliding_window_first_field(
+            dpb,
+            max_num_ref_frames,
+            current_dpb_idx,
+            current_frame_num,
+            max_frame_num,
+        );
+    }
+}
+
+/// Sliding window marking at the first field of a pair.
+///
+/// FFmpeg generates the sliding-window MMCOs before inserting the current
+/// picture into `short_ref`, so the current entry is excluded from the count
+/// and from the eviction candidates.
+fn sliding_window_first_field(
+    dpb: &mut Dpb,
+    max_num_ref_frames: u32,
+    current_dpb_idx: Option<usize>,
+    current_frame_num: u32,
+    max_frame_num: u32,
+) {
+    let is_current = |i: usize| Some(i) == current_dpb_idx;
+    let num_st = dpb
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| {
+            !is_current(*i) && matches!(e, Some(entry) if entry.status == RefStatus::ShortTerm)
+        })
+        .count();
+    let num_lt = dpb.num_long_term();
+
+    if num_st > 0 && (num_st + num_lt) as u32 >= max_num_ref_frames.max(1) {
+        let frame_num_wrap = |fn_: u32| -> i64 {
+            if fn_ > current_frame_num {
+                fn_ as i64 - max_frame_num as i64
+            } else {
+                fn_ as i64
+            }
+        };
+        let mut oldest_idx: Option<usize> = None;
+        let mut oldest_wrap = i64::MAX;
+        for (i, entry) in dpb.entries.iter().enumerate() {
+            if is_current(i) {
+                continue;
+            }
+            if let Some(e) = entry
+                && e.status == RefStatus::ShortTerm
+            {
+                let wrap = frame_num_wrap(e.frame_num);
+                if wrap < oldest_wrap {
+                    oldest_wrap = wrap;
+                    oldest_idx = Some(i);
+                }
+            }
+        }
+        if let Some(idx) = oldest_idx {
+            dpb.mark_unused(idx);
+        }
     }
 }
 
@@ -780,7 +1019,31 @@ pub fn sliding_window_mark_gap(
     );
 }
 
+/// Render the DPB reference state for tracing.
+fn fmt_dpb(dpb: &Dpb) -> String {
+    let mut s = String::new();
+    for (i, e) in dpb.entries.iter().enumerate() {
+        if let Some(e) = e {
+            let st = match e.status {
+                RefStatus::ShortTerm => "ST".to_string(),
+                RefStatus::LongTerm => format!("LT{}", e.long_term_frame_idx),
+                RefStatus::Unused => "UN".to_string(),
+            };
+            s.push_str(&format!(
+                "[{i}]fn{} {} rm{} poc{} fp{},{} ",
+                e.frame_num, st, e.ref_mask, e.poc, e.field_poc[0], e.field_poc[1]
+            ));
+        }
+    }
+    s
+}
+
 /// Apply Memory Management Control Operations (MMCO).
+///
+/// `structure` is the current picture structure (1 = top field, 2 = bottom
+/// field, 3 = frame). MMCO pic numbers are doubled for field pictures and
+/// the parity selects which field of a reference picture an operation
+/// targets (H.264 8.2.5.3, FFmpeg `pic_num_extract`).
 fn apply_mmco(
     dpb: &mut Dpb,
     ops: &[MmcoOp],
@@ -788,8 +1051,28 @@ fn apply_mmco(
     max_frame_num: u32,
     current_dpb_idx: Option<usize>,
     max_num_ref_frames: u32,
+    structure: u8,
 ) {
     let mut current_marked = false;
+    let curr_pic_num: i64 = if structure == 3 {
+        current_frame_num as i64
+    } else {
+        2 * current_frame_num as i64 + 1
+    };
+    let max_pic_num: i64 = if structure == 3 {
+        max_frame_num as i64
+    } else {
+        2 * max_frame_num as i64
+    };
+    trace!(
+        current_frame_num,
+        max_frame_num,
+        current_dpb_idx,
+        structure,
+        ops = ?ops,
+        state = %fmt_dpb(dpb),
+        "MMCO apply"
+    );
 
     // Pre-mark the current picture as ShortTerm before running MMCO ops.
     // FFmpeg does this in h264_refs.c by setting reference = PICT_FRAME
@@ -801,7 +1084,7 @@ fn apply_mmco(
         && entry.status == RefStatus::Unused
     {
         entry.status = RefStatus::ShortTerm;
-        entry.ref_mask = 3;
+        entry.ref_mask |= structure;
     }
 
     for op in ops {
@@ -811,29 +1094,62 @@ fn apply_mmco(
             MmcoOp::ShortTermUnused {
                 difference_of_pic_nums_minus1,
             } => {
-                let pic_num = current_frame_num.wrapping_sub(difference_of_pic_nums_minus1 + 1)
-                    % max_frame_num;
-                let found = dpb.find_short_term(pic_num);
+                let pic_num = (curr_pic_num - (*difference_of_pic_nums_minus1 as i64 + 1))
+                    & (max_pic_num - 1);
+                let (target_fn, target_struct) = pic_num_extract(pic_num, structure);
+                let found = dpb.find_short_term(target_fn);
+                let mut removed = false;
                 if let Some(idx) = found {
-                    dpb.mark_unused(idx);
+                    if let Some(entry) = dpb.get_mut(idx) {
+                        entry.ref_mask &= !target_struct;
+                        removed = entry.ref_mask == 0;
+                    }
+                    if removed {
+                        dpb.mark_unused(idx);
+                    }
                 }
                 debug!(
                     op = "SHORT_UNUSED",
                     pic_num,
+                    target_fn,
+                    target_struct,
                     found = found.is_some(),
+                    removed,
                     "MMCO"
                 );
             }
 
             MmcoOp::LongTermUnused { long_term_pic_num } => {
-                let found = dpb.find_long_term(*long_term_pic_num);
+                // FFmpeg pic_num_extract(): LongTermPicNum is doubled for
+                // field pictures, and the parity names the field.
+                let (target_idx, target_struct) = if structure == 3 {
+                    (*long_term_pic_num, 3u8)
+                } else {
+                    let s = if long_term_pic_num & 1 != 0 {
+                        structure
+                    } else {
+                        structure ^ 3
+                    };
+                    (*long_term_pic_num >> 1, s)
+                };
+                let found = dpb.find_long_term(target_idx);
+                let mut removed = false;
                 if let Some(idx) = found {
-                    dpb.mark_unused(idx);
+                    if let Some(entry) = dpb.get_mut(idx) {
+                        entry.ref_mask &= !target_struct;
+                        removed = entry.ref_mask == 0;
+                    }
+                    if removed {
+                        dpb.mark_unused(idx);
+                    }
                 }
                 debug!(
                     op = "LT_UNUSED",
                     long_term_pic_num,
+                    target_idx,
+                    target_struct,
                     found = found.is_some(),
+                    removed,
                     "MMCO"
                 );
             }
@@ -842,22 +1158,28 @@ fn apply_mmco(
                 difference_of_pic_nums_minus1,
                 long_term_frame_idx,
             } => {
-                let pic_num = current_frame_num.wrapping_sub(difference_of_pic_nums_minus1 + 1)
-                    % max_frame_num;
-                if let Some(old_lt) = dpb.find_long_term(*long_term_frame_idx) {
-                    dpb.mark_unused(old_lt);
-                }
-                let found = dpb.find_short_term(pic_num);
-                if let Some(idx) = found
-                    && let Some(entry) = dpb.get_mut(idx)
-                {
-                    entry.status = RefStatus::LongTerm;
-                    entry.ref_mask = 3;
-                    entry.long_term_frame_idx = *long_term_frame_idx;
+                let pic_num = (curr_pic_num - (*difference_of_pic_nums_minus1 as i64 + 1))
+                    & (max_pic_num - 1);
+                // FFmpeg moves the whole short-term picture (both fields)
+                // regardless of the parity encoded in pic_num.
+                let (target_fn, _) = pic_num_extract(pic_num, structure);
+                let found = dpb.find_short_term(target_fn);
+                if found.is_some() {
+                    if let Some(old_lt) = dpb.find_long_term(*long_term_frame_idx) {
+                        // remove_long(h, long_arg, 0) clears every field.
+                        dpb.mark_unused(old_lt);
+                    }
+                    if let Some(idx) = found
+                        && let Some(entry) = dpb.get_mut(idx)
+                    {
+                        entry.status = RefStatus::LongTerm;
+                        entry.long_term_frame_idx = *long_term_frame_idx;
+                    }
                 }
                 debug!(
                     op = "SHORT_TO_LONG",
                     pic_num,
+                    target_fn,
                     long_term_frame_idx,
                     found = found.is_some(),
                     "MMCO"
@@ -913,10 +1235,21 @@ fn apply_mmco(
             MmcoOp::CurrentToLongTerm {
                 long_term_frame_idx,
             } => {
-                // Remove any existing long-term ref at the target index
-                // (FFmpeg h264_refs.c:681-704).
+                // FFmpeg h264_refs.c MMCO_LONG:
+                //   if (cur_pic_ptr->long_ref)
+                //       for all j with long_ref[j] == cur: remove_long(j, 0);
+                //   if (long_ref[long_arg] != cur) { remove_long(long_arg, 0); assign; }
+                //   cur_pic_ptr->reference |= picture_structure;
+                if let Some(idx) = current_dpb_idx
+                    && let Some(entry) = dpb.get_mut(idx)
+                    && entry.status == RefStatus::LongTerm
+                {
+                    // remove_long(j, 0) clears every field of the picture.
+                    entry.ref_mask = 0;
+                    entry.status = RefStatus::Unused;
+                }
                 if let Some(old_lt) = dpb.find_long_term(*long_term_frame_idx)
-                    && old_lt != current_dpb_idx.unwrap_or(usize::MAX)
+                    && Some(old_lt) != current_dpb_idx
                 {
                     dpb.mark_unused(old_lt);
                 }
@@ -924,8 +1257,8 @@ fn apply_mmco(
                     && let Some(entry) = dpb.get_mut(idx)
                 {
                     entry.status = RefStatus::LongTerm;
-                    entry.ref_mask = 3;
                     entry.long_term_frame_idx = *long_term_frame_idx;
+                    entry.ref_mask |= structure;
                 }
                 current_marked = true;
                 debug!(op = "CUR_TO_LONG", long_term_frame_idx, "MMCO");
@@ -939,7 +1272,7 @@ fn apply_mmco(
         && entry.status == RefStatus::Unused
     {
         entry.status = RefStatus::ShortTerm;
-        entry.ref_mask = 3;
+        entry.ref_mask |= structure;
     }
 
     // Post-MMCO DPB overflow check (FFmpeg h264_refs.c:764-788).
@@ -989,6 +1322,7 @@ fn apply_mmco(
             }
         }
     }
+    trace!(state = %fmt_dpb(dpb), "MMCO post state");
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,6 +1336,22 @@ mod tests {
     use crate::dpb::DpbEntry;
     use crate::shared_picture::SharedPicture;
     use crate::slice::SliceType;
+
+    fn mark_params(
+        current_frame_num: u32,
+        max_frame_num: u32,
+        max_num_ref_frames: u32,
+        current_dpb_idx: Option<usize>,
+    ) -> MarkParams {
+        MarkParams {
+            is_idr: false,
+            current_frame_num,
+            max_frame_num,
+            max_num_ref_frames,
+            current_dpb_idx,
+            second_field: false,
+        }
+    }
 
     fn make_entry(frame_num: u32, poc: i32, status: RefStatus) -> DpbEntry {
         DpbEntry {
@@ -1156,7 +1506,7 @@ mod tests {
         };
 
         let new_idx = dpb.store(make_entry(12, 24, RefStatus::Unused)).unwrap();
-        mark_reference(&mut dpb, &hdr, false, 12, 256, 4, Some(new_idx));
+        mark_reference(&mut dpb, &hdr, mark_params(12, 256, 4, Some(new_idx)));
 
         assert!(dpb.find_short_term(2).is_none());
         assert!(dpb.find_short_term(12).is_some());
@@ -1178,7 +1528,14 @@ mod tests {
             ..Default::default()
         };
 
-        mark_reference(&mut dpb, &hdr, true, 0, 256, 4, Some(new_idx));
+        mark_reference(
+            &mut dpb,
+            &hdr,
+            MarkParams {
+                is_idr: true,
+                ..mark_params(0, 256, 4, Some(new_idx))
+            },
+        );
 
         assert_eq!(dpb.num_refs(), 1);
         assert!(dpb.find_short_term(0).is_some());
@@ -1197,7 +1554,14 @@ mod tests {
             ..Default::default()
         };
 
-        mark_reference(&mut dpb, &hdr, true, 0, 256, 4, Some(new_idx));
+        mark_reference(
+            &mut dpb,
+            &hdr,
+            MarkParams {
+                is_idr: true,
+                ..mark_params(0, 256, 4, Some(new_idx))
+            },
+        );
 
         let entry = dpb.get(new_idx).unwrap();
         assert_eq!(entry.status, RefStatus::LongTerm);
@@ -1217,7 +1581,7 @@ mod tests {
             MmcoOp::End,
         ];
 
-        apply_mmco(&mut dpb, &ops, 7, 256, None, 16);
+        apply_mmco(&mut dpb, &ops, 7, 256, None, 16, 3);
 
         assert!(dpb.find_short_term(5).is_none());
         assert!(dpb.find_short_term(3).is_some());
@@ -1235,7 +1599,7 @@ mod tests {
             MmcoOp::End,
         ];
 
-        apply_mmco(&mut dpb, &ops, 5, 256, Some(idx), 16);
+        apply_mmco(&mut dpb, &ops, 5, 256, Some(idx), 16, 3);
 
         let entry = dpb.get(idx).unwrap();
         assert_eq!(entry.status, RefStatus::LongTerm);
@@ -1255,7 +1619,7 @@ mod tests {
             MmcoOp::End,
         ];
 
-        apply_mmco(&mut dpb, &ops, 5, 256, None, 16);
+        apply_mmco(&mut dpb, &ops, 5, 256, None, 16, 3);
 
         assert!(dpb.find_short_term(3).is_none());
         let lt_idx = dpb.find_long_term(2).unwrap();
@@ -1273,7 +1637,7 @@ mod tests {
         let cur_idx = dpb.store(cur).unwrap();
 
         let ops = vec![MmcoOp::Reset, MmcoOp::End];
-        apply_mmco(&mut dpb, &ops, 3, 256, Some(cur_idx), 16);
+        apply_mmco(&mut dpb, &ops, 3, 256, Some(cur_idx), 16, 3);
 
         assert!(dpb.find_short_term(1).is_none());
         assert!(dpb.find_short_term(2).is_none());
@@ -1305,7 +1669,7 @@ mod tests {
             MmcoOp::End,
         ];
 
-        apply_mmco(&mut dpb, &ops, 5, 256, None, 16);
+        apply_mmco(&mut dpb, &ops, 5, 256, None, 16, 3);
 
         assert!(dpb.find_long_term(0).is_some());
         assert!(dpb.find_long_term(1).is_some());
@@ -1327,7 +1691,7 @@ mod tests {
             MmcoOp::End,
         ];
 
-        apply_mmco(&mut dpb, &ops, 5, 256, None, 16);
+        apply_mmco(&mut dpb, &ops, 5, 256, None, 16, 3);
 
         assert_eq!(dpb.num_long_term(), 0);
     }

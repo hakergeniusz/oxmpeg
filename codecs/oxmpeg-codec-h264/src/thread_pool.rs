@@ -87,6 +87,9 @@ pub(crate) struct FrameWork {
     pub dpb_idx: Option<usize>,
     /// Packet PTS from the demuxer, propagated to the output frame.
     pub pkt_pts: i64,
+    /// True when this picture is the second field of a PAFF pair (the pair's
+    /// first field is already marked as a reference).
+    pub second_field: bool,
 }
 
 /// Result of a completed frame decode.
@@ -108,6 +111,8 @@ pub(crate) struct InFlightDecode {
     pub dpb_idx: Option<usize>,
     /// Packet PTS from the demuxer, propagated to the output frame.
     pub pkt_pts: i64,
+    /// True when this picture is the second field of a PAFF pair.
+    pub second_field: bool,
 }
 
 /// Persistent thread pool for frame decode workers.
@@ -308,6 +313,7 @@ fn decode_frame_sequential(fw: FrameWork) -> Box<InFlightDecode> {
         ref_list_l1: fw.ref_list_l1,
         dpb_idx: fw.dpb_idx,
         pkt_pts: fw.pkt_pts,
+        second_field: fw.second_field,
     })
 }
 
