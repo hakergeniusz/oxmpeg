@@ -16,8 +16,9 @@ use crate::cavlc_tables::{
 use crate::pps::Pps;
 use crate::slice::SliceType;
 use crate::tables::{
-    B_MB_TYPE_INFO, B_SUB_MB_TYPE_INFO, GOLOMB_TO_INTER_CBP, GOLOMB_TO_INTER_CBP_GRAY,
-    GOLOMB_TO_INTRA4X4_CBP, GOLOMB_TO_INTRA4X4_CBP_GRAY, ZIGZAG_SCAN_8X8_CAVLC,
+    B_MB_TYPE_INFO, B_SUB_MB_TYPE_INFO, FIELD_SCAN_8X8_CAVLC, GOLOMB_TO_INTER_CBP,
+    GOLOMB_TO_INTER_CBP_GRAY, GOLOMB_TO_INTRA4X4_CBP, GOLOMB_TO_INTRA4X4_CBP_GRAY,
+    ZIGZAG_SCAN_8X8_CAVLC,
 };
 
 // ---------------------------------------------------------------------------
@@ -1401,10 +1402,19 @@ fn decode_residual_blocks(
         // 8x8 transform (High profile CAVLC): decode 4 sub-blocks of 16 coefficients
         // per 8x8 block, placing into the 64-element buffer via sub-scan table.
         // Reference: FFmpeg h264_cavlc.c:634-645 (decode_luma_residual, IS_8x8DCT path)
+        //
+        // Field MBs use the field sub-scan (h264_slice.c field_scan8x8_cavlc),
+        // frame MBs the frame zigzag sub-scan. FFmpeg selects between them by
+        // IS_INTERLACED at h264_cavlc.c:1114-1120.
+        let scan_8x8: &[[u8; 16]; 4] = if mb_field {
+            &FIELD_SCAN_8X8_CAVLC
+        } else {
+            &ZIGZAG_SCAN_8X8_CAVLC
+        };
         for i8x8 in 0..4 {
             if cbp & (1 << i8x8) != 0 {
                 let buf = &mut mb.luma_8x8_coeffs[i8x8];
-                for (i4x4, sub_scan) in ZIGZAG_SCAN_8X8_CAVLC.iter().enumerate() {
+                for (i4x4, sub_scan) in scan_8x8.iter().enumerate() {
                     let scan_idx = i8x8 * 4 + i4x4;
                     let raster_idx = SCAN_TO_RASTER[scan_idx];
                     let nc = compute_nc(raster_idx, mb_x, neighbor, &mb.non_zero_count, false);
