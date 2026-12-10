@@ -4,15 +4,17 @@
 //! `oxmpeg-codec-h264::cabac` (itself a port of FFmpeg's h264_cabac.c), so the
 //! encoder drives exactly the contexts the decoder reads back.
 //!
-//! This writer covers the syntax the encoder emits for 4:2:0 8-bit frames
-//! with 4x4 transforms: `mb_skip_flag`, `mb_type` (I_16x16 and the P
-//! partitions the encoder produces), `intra_chroma_pred_mode`,
-//! `ref_idx`/`mvd` (single reference), `coded_block_pattern`,
-//! `mb_qp_delta` and the residual significance maps.
+//! This writer covers the syntax the encoder emits for 4:2:0 8-bit frames:
+//! `mb_skip_flag`, `mb_type` (I_16x16, I_NxN and the P partitions the encoder
+//! produces), `transform_size_8x8_flag`, intra prediction modes,
+//! `intra_chroma_pred_mode`, P `sub_mb_type`, `ref_idx`/`mvd` (single
+//! reference), `coded_block_pattern`, `mb_qp_delta` and the residual
+//! significance maps for 4x4 and 8x8 luma blocks.
 
 use oxmpeg_codec_h264::cabac_tables::{
     COEFF_ABS_LEVEL_M1_OFFSET, COEFF_ABS_LEVEL_TRANSITION, COEFF_ABS_LEVEL1_CTX,
-    COEFF_ABS_LEVELGT1_CTX, LAST_COEFF_FLAG_OFFSET, SIGNIFICANT_COEFF_FLAG_OFFSET,
+    COEFF_ABS_LEVELGT1_CTX, LAST_COEFF_FLAG_OFFSET, LAST_COEFF_FLAG_OFFSET_8X8,
+    SIGNIFICANT_COEFF_FLAG_OFFSET, SIGNIFICANT_COEFF_FLAG_OFFSET_8X8,
 };
 
 use crate::cabac::{CabacCheckpoint, CabacWriter, init_contexts};
@@ -23,6 +25,7 @@ pub const CAT_LUMA_AC: usize = 1;
 pub const CAT_LUMA_4X4: usize = 2;
 pub const CAT_CHROMA_DC: usize = 3;
 pub const CAT_CHROMA_AC: usize = 4;
+pub const CAT_LUMA_8X8: usize = 5;
 
 /// CBF context base offsets per block category (FFmpeg h264_cabac.c:1564).
 const CBF_CTX_BASE: [usize; 5] = [85, 89, 93, 97, 101];
@@ -62,7 +65,8 @@ pub struct SliceCheckpoint {
     mb_intra: bool,
     chroma_pred_mode: u8,
     cbp: u32,
-    abs_mvd: [[u8; 2]; 16],
+    mvd_blocks: [[u8; 2]; 16],
+    mvd_cache: [[u8; 2]; 40],
 }
 
 /// CABAC state for one slice: arithmetic writer, adaptive contexts and the
@@ -86,9 +90,11 @@ pub struct CabacSlice {
     /// Per-MB CBP, decoder layout: bits 0-3 luma 8x8, bits 4-5 chroma,
     /// bits 6-7 chroma DC coded, bit 8 luma DC coded.
     cbp: Vec<u32>,
-    /// Per-4x4-block absolute MVD of the current picture, in the decoder's
-    /// scan8 cache semantics: a partition fills its whole block rectangle.
-    abs_mvd: Vec<[[u8; 2]; 16]>,
+    /// Per-MB MVD neighbour context, sixteen 4x4 blocks in raster order.
+    mvd_blocks: Vec<[u8; 2]>,
+    /// scan8-style MVD cache of the macroblock being coded (row 1 col 4 is
+    /// the first block, row 0 and column 3 hold the neighbour borders).
+    mvd_cache: [[u8; 2]; 40],
 }
 
 impl CabacSlice {
@@ -112,7 +118,8 @@ impl CabacSlice {
             mb_intra: vec![false; total],
             chroma_pred_mode: vec![0; total],
             cbp: vec![0; total],
-            abs_mvd: vec![[[0; 2]; 16]; total],
+            mvd_blocks: vec![[0; 2]; total * 16],
+            mvd_cache: [[0; 2]; 40],
         }
     }
 
@@ -132,7 +139,8 @@ impl CabacSlice {
             mb_intra: self.mb_intra[mb],
             chroma_pred_mode: self.chroma_pred_mode[mb],
             cbp: self.cbp[mb],
-            abs_mvd: self.abs_mvd[mb],
+            mvd_blocks: self.mvd_blocks[mb * 16..(mb + 1) * 16].try_into().unwrap(),
+            mvd_cache: self.mvd_cache,
         }
     }
 
@@ -148,7 +156,8 @@ impl CabacSlice {
         self.mb_intra[mb] = checkpoint.mb_intra;
         self.chroma_pred_mode[mb] = checkpoint.chroma_pred_mode;
         self.cbp[mb] = checkpoint.cbp;
-        self.abs_mvd[mb] = checkpoint.abs_mvd;
+        self.mvd_blocks[mb * 16..(mb + 1) * 16].copy_from_slice(&checkpoint.mvd_blocks);
+        self.mvd_cache = checkpoint.mvd_cache;
     }
 
     /// Approximate coded size in bits, for rate-distortion decisions.
@@ -266,11 +275,14 @@ impl CabacSlice {
     /// Code a residual block's significance map and coefficient levels.
     ///
     /// `levels` holds the coefficients in significance-map (scan) order;
-    /// `max_coeff` is the number of positions (H.264 9.3.2.3).
+    /// `max_coeff` is the number of positions (H.264 9.3.2.3). For the 8x8
+    /// luma category (5) the significance contexts are remapped through the
+    /// 8x8 offset tables, exactly like the decoder.
     pub fn residual(&mut self, cat: usize, levels: &[i32], max_coeff: usize) -> u8 {
         let sig_base = SIGNIFICANT_COEFF_FLAG_OFFSET[cat] as usize;
         let last_base = LAST_COEFF_FLAG_OFFSET[cat] as usize;
         let abs_base = COEFF_ABS_LEVEL_M1_OFFSET[cat] as usize;
+        let is_8x8 = cat == CAT_LUMA_8X8;
 
         let mut last_sig = 0usize;
         let mut nonzero = 0usize;
@@ -284,17 +296,26 @@ impl CabacSlice {
 
         // Significance map: significant_coeff_flag then last_coeff_flag, with
         // the last scan position implied (H.264 9.3.2.3).
-        let mut positions = [0usize; 16];
+        let mut positions = [0usize; 64];
         let mut count = 0usize;
         for p in 0..max_coeff - 1 {
             let nz = levels[p] != 0;
-            self.writer.encode_bin(&mut self.ctx[sig_base + p], nz);
+            let sig_ctx = if is_8x8 {
+                sig_base + SIGNIFICANT_COEFF_FLAG_OFFSET_8X8[p] as usize
+            } else {
+                sig_base + p
+            };
+            self.writer.encode_bin(&mut self.ctx[sig_ctx], nz);
             if nz {
                 positions[count] = p;
                 count += 1;
                 let is_last = p == last_sig;
-                self.writer
-                    .encode_bin(&mut self.ctx[last_base + p], is_last);
+                let last_ctx = if is_8x8 {
+                    last_base + LAST_COEFF_FLAG_OFFSET_8X8[p] as usize
+                } else {
+                    last_base + p
+                };
+                self.writer.encode_bin(&mut self.ctx[last_ctx], is_last);
                 if is_last {
                     break;
                 }
@@ -408,6 +429,14 @@ impl CabacSlice {
             return 0;
         }
         self.residual(CAT_LUMA_4X4, levels, 16)
+    }
+
+    /// Code one 8x8 luma block of a non-I_16x16 macroblock (cat 5).
+    ///
+    /// In 4:2:0 there is no `coded_block_flag` for cat 5: the CBP bit is the
+    /// only gate (FFmpeg h264_cabac.c:1859). `levels` is in 8x8 scan order.
+    pub fn luma_8x8(&mut self, levels: &[i32; 64]) -> u8 {
+        self.residual(CAT_LUMA_8X8, levels, 64)
     }
 
     /// Code chroma DC coefficients of one plane (cat 3).
@@ -530,6 +559,56 @@ impl CabacSlice {
         self.intra_mb_type(mb_x, mb_y, 17, false, pred_mode, chroma_cbp, luma_cbp);
     }
 
+    /// Neighbour context of the I_NxN/I_16x16 `mb_type` bin (H.264
+    /// 9.3.3.1.1.3): count the neighbours signalled as I_16x16 or I_PCM.
+    fn intra_mb_type_ctx(&self, mb_x: usize, mb_y: usize, intra_slice: bool) -> usize {
+        if !intra_slice {
+            return 0;
+        }
+        let mut c = 0usize;
+        if mb_x > 0 && self.mb_intra16x16_or_pcm[mb_y * self.mb_width + mb_x - 1] {
+            c += 1;
+        }
+        if mb_y > 0 && self.mb_intra16x16_or_pcm[(mb_y - 1) * self.mb_width + mb_x] {
+            c += 1;
+        }
+        c
+    }
+
+    /// Code the I_NxN `mb_type` bin (0 selects I_4x4, or I_8x8 when the 8x8
+    /// transform flag is set).
+    pub fn intra_nxn(&mut self, mb_x: usize, mb_y: usize, ctx_base: usize, intra_slice: bool) {
+        let c = self.intra_mb_type_ctx(mb_x, mb_y, intra_slice);
+        self.writer.encode_bin(&mut self.ctx[ctx_base + c], false);
+    }
+
+    /// Code the intra/inter decision and I_NxN `mb_type` bin of a P slice.
+    pub fn p_intra_nxn(&mut self) {
+        self.writer.encode_bin(&mut self.ctx[14], true); // intra
+        self.writer.encode_bin(&mut self.ctx[17], false); // I_4x4/I_8x8
+    }
+
+    /// Code one Intra_4x4/Intra_8x8 prediction mode (FFmpeg
+    /// h264_cabac.c:1373-1385). `predicted` is the most probable mode.
+    pub fn intra_pred_mode(&mut self, predicted: u8, mode: u8) {
+        if mode == predicted {
+            self.writer.encode_bin(&mut self.ctx[68], true);
+            return;
+        }
+        self.writer.encode_bin(&mut self.ctx[68], false);
+        let mut rem = if mode < predicted { mode } else { mode - 1 };
+        for _ in 0..3 {
+            self.writer.encode_bin(&mut self.ctx[69], rem & 1 != 0);
+            rem >>= 1;
+        }
+    }
+
+    /// Code `transform_size_8x8_flag` (context 399 + neighbour flags).
+    pub fn transform_size(&mut self, neighbor_ts: usize, flag: bool) {
+        self.writer
+            .encode_bin(&mut self.ctx[399 + neighbor_ts], flag);
+    }
+
     /// Code `mb_type` for an intra macroblock.
     ///
     /// `ctx_base` is 3 in I slices and 17 in P slices; `intra_slice` selects
@@ -545,20 +624,9 @@ impl CabacSlice {
         chroma_cbp: u32,
         luma_cbp: bool,
     ) {
-        if intra_slice {
-            let mut c = 0usize;
-            if mb_x > 0 && self.mb_intra16x16_or_pcm[mb_y * self.mb_width + mb_x - 1] {
-                c += 1;
-            }
-            if mb_y > 0 && self.mb_intra16x16_or_pcm[(mb_y - 1) * self.mb_width + mb_x] {
-                c += 1;
-            }
-            self.writer.encode_bin(&mut self.ctx[ctx_base + c], true); // not I_4x4
-            self.writer.encode_terminate(false); // not I_PCM
-        } else {
-            self.writer.encode_bin(&mut self.ctx[ctx_base], true); // not I_4x4
-            self.writer.encode_terminate(false); // not I_PCM
-        }
+        let c = self.intra_mb_type_ctx(mb_x, mb_y, intra_slice);
+        self.writer.encode_bin(&mut self.ctx[ctx_base + c], true); // not I_4x4
+        self.writer.encode_terminate(false); // not I_PCM
 
         let intra_offset = usize::from(intra_slice);
         let s = ctx_base + if intra_slice { 3 } else { 1 };
@@ -572,6 +640,28 @@ impl CabacSlice {
             .encode_bin(&mut self.ctx[s + 2 + intra_offset], pred_mode & 2 != 0);
         self.writer
             .encode_bin(&mut self.ctx[s + 2 + 2 * intra_offset], pred_mode & 1 != 0);
+    }
+
+    /// Code the intra/inter decision and P_8x8 `mb_type` of a P slice.
+    pub fn p_inter_8x8(&mut self) {
+        self.writer.encode_bin(&mut self.ctx[14], false); // inter
+        self.writer.encode_bin(&mut self.ctx[15], false); // 16x16 or 8x8
+        self.writer.encode_bin(&mut self.ctx[16], true); // 8x8
+    }
+
+    /// Code one P `sub_mb_type` (H.264 Table 9-39, FFmpeg h264_cabac.c:1449-1458).
+    pub fn p_sub_mb_type(&mut self, sub_mb_type: u8) {
+        if sub_mb_type == 0 {
+            self.writer.encode_bin(&mut self.ctx[21], true); // 8x8
+            return;
+        }
+        self.writer.encode_bin(&mut self.ctx[21], false);
+        if sub_mb_type == 1 {
+            self.writer.encode_bin(&mut self.ctx[22], false); // 8x4
+            return;
+        }
+        self.writer.encode_bin(&mut self.ctx[22], true);
+        self.writer.encode_bin(&mut self.ctx[23], sub_mb_type == 2); // 4x8 vs 4x4
     }
 
     /// Code `intra_chroma_pred_mode`.
@@ -646,61 +736,71 @@ impl CabacSlice {
             .encode_bin(&mut self.ctx[77 + c], cbp_chroma == 2);
     }
 
-    /// Code one MVD of a P partition whose top-left 4x4 block is
-    /// `(blk_x, blk_y)` within the macroblock (single reference list).
-    ///
-    /// The context is derived from the left and top neighbours exactly like
-    /// the decoder's scan8 cache: within the macroblock the previously coded
-    /// partitions are already stored, across the boundary the neighbouring
-    /// macroblock's blocks are read.
-    pub fn mvd(&mut self, mb_x: usize, mb_y: usize, blk_x: usize, blk_y: usize, mvd: [i32; 2]) {
-        let mb = mb_y * self.mb_width + mb_x;
-        let left = if blk_x > 0 {
-            self.abs_mvd[mb][blk_x - 1 + blk_y * 4]
-        } else if mb_x > 0 {
-            self.abs_mvd[mb - 1][3 + blk_y * 4]
-        } else {
-            [0u8; 2]
-        };
-        let top = if blk_y > 0 {
-            self.abs_mvd[mb][blk_x + (blk_y - 1) * 4]
-        } else if mb_y > 0 {
-            self.abs_mvd[mb - self.mb_width][blk_x + 12]
-        } else {
-            [0u8; 2]
-        };
-        let amvd = [
-            i32::from(left[0]) + i32::from(top[0]),
-            i32::from(left[1]) + i32::from(top[1]),
-        ];
-        self.mvd_component(40, amvd[0], mvd[0]);
-        self.mvd_component(47, amvd[1], mvd[1]);
-    }
-
-    /// Stores the absolute MVD of one coded partition over its 4x4 block
-    /// rectangle, so later partitions of the same macroblock predict their
-    /// MVD contexts from it (the decoder fills its cache the same way).
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_abs_mvd(
-        &mut self,
-        mb_x: usize,
-        mb_y: usize,
-        blk_x: usize,
-        blk_y: usize,
-        w4: usize,
-        h4: usize,
-        abs_mvd: [u8; 2],
-    ) {
-        let mb = mb_y * self.mb_width + mb_x;
-        for by in blk_y..blk_y + h4 {
-            for bx in blk_x..blk_x + w4 {
-                self.abs_mvd[mb][bx + by * 4] = abs_mvd;
+    /// Initialize the MVD context cache for one inter macroblock, mirroring
+    /// the decoder's `fill_decode_caches` (FFmpeg h264_mvpred.h:764-796):
+    /// the left column comes from the left neighbour's right column, the top
+    /// row from the top neighbour's bottom row, and intra neighbours
+    /// contribute zeros.
+    pub fn begin_inter_mb(&mut self, mb_x: usize, mb_y: usize) {
+        self.mvd_cache = [[0; 2]; 40];
+        if mb_y > 0 {
+            let top = (mb_y - 1) * self.mb_width + mb_x;
+            if !self.mb_intra[top] {
+                for col in 0..4 {
+                    self.mvd_cache[4 + col] = self.mvd_blocks[top * 16 + 12 + col];
+                }
+            }
+        }
+        if mb_x > 0 {
+            let left = mb_y * self.mb_width + mb_x - 1;
+            if !self.mb_intra[left] {
+                for row in 0..4 {
+                    self.mvd_cache[(1 + row) * 8 + 3] = self.mvd_blocks[left * 16 + row * 4 + 3];
+                }
             }
         }
     }
 
-    /// Code one MVD component with its context (FFmpeg h264_cabac.c:1506).
-    fn mvd_component(&mut self, ctx_base: usize, amvd: i32, value: i32) {
+    /// Code the MVD of one inter partition and fill its blocks in the
+    /// context cache (FFmpeg DECODE_CABAC_MB_MVD, h264_cabac.c:1543-1556).
+    /// `(x4, y4, w4, h4)` is the partition in 4x4 luma blocks.
+    pub fn partition_mvd(&mut self, x4: usize, y4: usize, w4: usize, h4: usize, mvd: [i32; 2]) {
+        let pos = 12 + x4 + y4 * 8;
+        let left = self.mvd_cache[pos - 1];
+        let top = self.mvd_cache[pos - 8];
+        let amvd = [
+            i32::from(left[0]) + i32::from(top[0]),
+            i32::from(left[1]) + i32::from(top[1]),
+        ];
+        let abs_x = self.mvd_component(40, amvd[0], mvd[0]);
+        let abs_y = self.mvd_component(47, amvd[1], mvd[1]);
+        let abs = [abs_x, abs_y];
+        for by in y4..y4 + h4 {
+            for bx in x4..x4 + w4 {
+                self.mvd_cache[(1 + by) * 8 + 4 + bx] = abs;
+            }
+        }
+    }
+
+    /// Store the MVD context of a finished inter macroblock.
+    pub fn end_inter_mb(&mut self, mb_x: usize, mb_y: usize) {
+        let mb = mb_y * self.mb_width + mb_x;
+        for raster in 0..16 {
+            self.mvd_blocks[mb * 16 + raster] =
+                self.mvd_cache[(1 + raster / 4) * 8 + 4 + raster % 4];
+        }
+    }
+
+    /// Code `mvd` of one P_L0_16x16 partition (single reference list).
+    pub fn mvd(&mut self, mb_x: usize, mb_y: usize, mvd: [i32; 2]) {
+        self.begin_inter_mb(mb_x, mb_y);
+        self.partition_mvd(0, 0, 4, 4, mvd);
+        self.end_inter_mb(mb_x, mb_y);
+    }
+
+    /// Code one MVD component with its context (FFmpeg h264_cabac.c:1506),
+    /// returning the absolute value for the neighbour cache (capped at 70).
+    fn mvd_component(&mut self, ctx_base: usize, amvd: i32, value: i32) -> u8 {
         // amvd <= 2 -> +2, 3..=32 -> +1, >= 33 -> +0.
         let offset = (((amvd - 3) >> 31) + ((amvd - 33) >> 31) + 2) as usize;
         let abs = value.unsigned_abs();
@@ -708,7 +808,7 @@ impl CabacSlice {
         if abs == 0 {
             self.writer
                 .encode_bin(&mut self.ctx[ctx_base + offset], false);
-            return;
+            return 0;
         }
         self.writer
             .encode_bin(&mut self.ctx[ctx_base + offset], true);
@@ -737,6 +837,7 @@ impl CabacSlice {
             self.writer.encode_bin(&mut self.ctx[ctx], false);
         }
         self.writer.encode_bypass(value < 0);
+        abs.min(70) as u8
     }
 
     /// Record the CABAC neighbour state of a finished macroblock.
@@ -753,7 +854,6 @@ impl CabacSlice {
         intra: bool,
         chroma_pred: u8,
         cbp: u32,
-        abs_mvd: Option<[u8; 2]>,
     ) {
         let i = mb_y * self.mb_width + mb_x;
         self.mb_skip[i] = skip;
@@ -761,12 +861,15 @@ impl CabacSlice {
         self.mb_intra[i] = intra;
         self.chroma_pred_mode[i] = chroma_pred;
         self.cbp[i] = cbp;
-        if let Some(abs_mvd) = abs_mvd {
-            self.abs_mvd[i] = [abs_mvd; 16];
-        }
         if skip {
             // The decoder resets last_qscale_diff on skipped macroblocks.
             self.last_delta = 0;
+        }
+        if skip || intra {
+            // The decoder's MVD table holds zeros for skipped and intra
+            // macroblocks (write_back_motion); neighbours only read it for
+            // inter ones.
+            self.mvd_blocks[i * 16..(i + 1) * 16].fill([0; 2]);
         }
     }
 }

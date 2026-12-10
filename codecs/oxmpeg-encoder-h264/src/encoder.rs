@@ -158,10 +158,6 @@ impl H264Encoder {
             // I_PCM in CABAC slices is not implemented by this encoder.
             return Err(Error::InvalidArgument);
         }
-        // CABAC coding here covers the 4x4-transform modes only (see the
-        // cabac_syntax module), so it always signals the Main profile: the
-        // I_8x8 transform and with it the High profile stay CAVLC-only.
-        let i8x8 = i8x8 && !cabac;
 
         // Rate control (see rate_control.rs): a target bitrate turns the
         // fixed `qp` into the base QP the controller adjusts around.
@@ -274,7 +270,7 @@ impl H264Encoder {
         }
     }
 
-    /// One IDR I picture: every macroblock is I_16x16 or I_PCM.
+    /// One IDR I picture: every macroblock is I_16x16, I_4x4, I_8x8 or I_PCM.
     fn i_slice_rbsp(&self, picture: &mut Picture, filter: bool) -> (Vec<u8>, Vec<MbDeblockInfo>) {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
@@ -466,7 +462,12 @@ impl H264Encoder {
             }
             let mut data = bw.into_bytes();
             data.extend(cabac.finish());
-            return (data, false, coder.used_p16x8(), coder.deblock_info());
+            return (
+                data,
+                coder.used_p8x8(),
+                coder.used_p16x8(),
+                coder.deblock_info(),
+            );
         }
         let mut skip_run = 0u32;
         for mb_y in 0..self.params.mb_height as usize {

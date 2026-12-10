@@ -11,8 +11,7 @@
 //! decision over the nine Intra_4x4 / Intra_8x8 modes (most-probable-mode
 //! syntax) and the 4x4 or 8x8 luma transform, plus the 8x8 intra chroma
 //! prediction. Residuals are quantized and coded with CAVLC, or with CABAC
-//! when `entropy=cabac` is set (I_16x16 / P_L0_16x16 decision only).
-//! I_PCM remains
+//! when `entropy=cabac` is set. I_PCM remains
 //! available as a per-macroblock fallback (and as a forced mode), which keeps
 //! the encoder lossless when selected.
 //!
@@ -68,9 +67,9 @@
 //!   in the slice header. Forced I_PCM mode always disables it to stay
 //!   lossless.
 //! - `entropy` (`cavlc` or `cabac`, default `cavlc`): CABAC switches the SPS to
-//!   Main profile and the PPS to arithmetic coding. I_PCM is only available
-//!   with CAVLC, and CABAC coding uses the I_16x16 / P_L0_16x16 / P_16x8 /
-//!   P_8x16 decision only (no I_NxN, P_8x8 or I_PCM modes, no 8x8 transform).
+//!   Main profile (High when `i8x8` is on) and the PPS to arithmetic coding.
+//!   I_PCM is only available with CAVLC, and CABAC coding covers the
+//!   I_16x16 / I_NxN / P_L0_16x16 / P_16x8 / P_8x16 / P_8x8 decisions.
 
 #![forbid(unsafe_code)]
 
