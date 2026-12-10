@@ -55,6 +55,25 @@ pub const ZIGZAG_SCAN_8X8_CAVLC: [[u8; 16]; 4] = [
     [16, 10, 25, 5, 33, 34, 6, 28, 56, 36, 23, 51, 45, 46, 54, 63],
 ];
 
+/// CAVLC sub-scan table for 8x8 blocks in field macroblocks: 4 sub-scans of 16.
+///
+/// Interlaced (field) counterpart of [`ZIGZAG_SCAN_8X8_CAVLC`], used for the
+/// luma residual of field MBs with the 8x8 transform. From FFmpeg
+/// field_scan8x8_cavlc in h264_slice.c (non-transposed variant, same
+/// convention as the zigzag table above).
+pub const FIELD_SCAN_8X8_CAVLC: [[u8; 16]; 4] = [
+    // Sub-scan 0 (indices 0-15)
+    [0, 9, 2, 56, 18, 26, 34, 27, 35, 28, 36, 29, 45, 7, 54, 39],
+    // Sub-scan 1 (indices 16-31)
+    [
+        8, 24, 25, 33, 41, 11, 42, 12, 43, 13, 44, 14, 53, 15, 62, 47,
+    ],
+    // Sub-scan 2 (indices 32-47)
+    [16, 32, 40, 10, 49, 4, 50, 5, 51, 6, 52, 22, 61, 38, 23, 55],
+    // Sub-scan 3 (indices 48-63)
+    [1, 17, 48, 3, 57, 19, 58, 20, 59, 21, 60, 37, 30, 46, 31, 63],
+];
+
 /// Maximum QP supported by FFmpeg's high bit-depth tables.
 ///
 /// From FFmpeg `libavcodec/h264.h`:
@@ -479,5 +498,28 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&s| s), "not all positions covered");
+    }
+
+    #[test]
+    fn field_scan_8x8_cavlc_covers_all_64() {
+        // All 4 sub-scans together must cover positions 0..63 exactly once.
+        let mut seen = [false; 64];
+        for sub in &FIELD_SCAN_8X8_CAVLC {
+            for &pos in sub {
+                assert!(pos < 64, "position {pos} out of range");
+                assert!(!seen[pos as usize], "position {pos} appears twice");
+                seen[pos as usize] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "not all positions covered");
+    }
+
+    #[test]
+    fn field_scan_8x8_cavlc_differs_from_frame_zigzag() {
+        // Third coefficient of sub-scan 0: field scan hits (col 2, row 0) = 2,
+        // frame zigzag hits (col 1, row 2) = 17. Guards against using the frame
+        // sub-scan for field MBs.
+        assert_eq!(FIELD_SCAN_8X8_CAVLC[0][2], 2);
+        assert_eq!(ZIGZAG_SCAN_8X8_CAVLC[0][2], 17);
     }
 }
