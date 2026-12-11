@@ -3,7 +3,10 @@
 //! `libavutil/float_dsp.c` (`vector_fmul_window`).
 //!
 //! The transform computes the middle `n` samples of the `2n`-point IMDCT,
-//! exactly the samples FFmpeg's `av_tx` MDCT returns for length `n`.
+//! exactly the samples FFmpeg's `av_tx` MDCT returns for length `n`.  The
+//! FFT-based path follows `libavutil/tx_template.c` (`ff_tx_mdct_inv`):
+//! fold to n/2 complex samples, pre-twiddle, complex FFT of size n/2,
+//! post-twiddle and unfold.
 
 use crate::ics::{
     EIGHT_SHORT_SEQUENCE, Ics, LONG_START_SEQUENCE, LONG_STOP_SEQUENCE, ONLY_LONG_SEQUENCE,
@@ -20,10 +23,115 @@ pub fn imdct_scale(n: usize) -> f64 {
     -1.0 / (n as f64 * 32768.0)
 }
 
+/// Longest IMDCT length the fixed stack scratch supports.  AAC-LC uses 1024
+/// (long blocks) and 128 (short blocks).
+const MAX_IMDCT: usize = 1024;
+
+/// In-place radix-2 complex FFT, inverse sign (`e^{+2 pi i q s / N}`) and
+/// unnormalised.  This plays the role of the sub-transform FFmpeg's
+/// `ff_tx_mdct_inv` initialises with `inv = 1` (`libavutil/tx_template.c`).
+fn fft_inverse(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert_eq!(im.len(), n);
+    debug_assert!(n.is_power_of_two());
+
+    // Bit-reversal permutation.
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    // Butterfly stages, twiddles by recurrence from the exact stage angle.
+    let mut len = 2;
+    while len <= n {
+        let half = len / 2;
+        let angle = 2.0 * std::f64::consts::PI / len as f64;
+        let (step_im, step_re) = angle.sin_cos();
+        for start in (0..n).step_by(len) {
+            let (mut tw_re, mut tw_im) = (1.0f64, 0.0f64);
+            for k in 0..half {
+                let (ar, ai) = (re[start + k], im[start + k]);
+                let (br, bi) = (re[start + k + half], im[start + k + half]);
+                let tr = br * tw_re - bi * tw_im;
+                let ti = br * tw_im + bi * tw_re;
+                re[start + k] = ar + tr;
+                im[start + k] = ai + ti;
+                re[start + k + half] = ar - tr;
+                im[start + k + half] = ai - ti;
+                let next_re = tw_re * step_re - tw_im * step_im;
+                tw_im = tw_re * step_im + tw_im * step_re;
+                tw_re = next_re;
+            }
+        }
+        len <<= 1;
+    }
+}
+
 /// Middle-half inverse MDCT of `input` (length n), written to `out`.
 ///
 /// `out[j] = scale * sum_k input[k] * cos(pi/n * (n + j + 0.5) * (k + 0.5))`
+///
+/// Uses the same decomposition as FFmpeg's `ff_tx_mdct_inv`
+/// (`libavutil/tx_template.c`): fold the input into a complex sequence of
+/// length n/2, pre-twiddle, one complex FFT of size n/2, post-twiddle and
+/// unfold.  `n` must be a power of two.
 pub fn imdct(input: &[f32], out: &mut [f32]) {
+    let n = input.len();
+    debug_assert_eq!(out.len(), n);
+    assert!(
+        n.is_power_of_two() && (4..=MAX_IMDCT).contains(&n),
+        "unsupported IMDCT length {n}"
+    );
+    let m = n / 2;
+    let scale = imdct_scale(n);
+
+    let mut re = [0.0f64; MAX_IMDCT / 2];
+    let mut im = [0.0f64; MAX_IMDCT / 2];
+
+    // Fold the symmetric halves into m complex samples and pre-twiddle:
+    // u[s] = (x[n-1-2s] + i x[2s]) * e^{i pi s / (2m)}.
+    let step_angle = std::f64::consts::PI / (2 * m) as f64;
+    let (step_im, step_re) = step_angle.sin_cos();
+    let (mut tw_re, mut tw_im) = (1.0f64, 0.0f64);
+    for s in 0..m {
+        let a = input[2 * s] as f64;
+        let b = input[n - 1 - 2 * s] as f64;
+        re[s] = b * tw_re - a * tw_im;
+        im[s] = b * tw_im + a * tw_re;
+        let next_re = tw_re * step_re - tw_im * step_im;
+        tw_im = tw_re * step_im + tw_im * step_re;
+        tw_re = next_re;
+    }
+
+    fft_inverse(&mut re[..m], &mut im[..m]);
+
+    // Post-twiddle and unfold: bin q feeds out[2q] and out[n-1-2q] through
+    // w[q] = e^{i pi (q + 1/4) / (2m)}.
+    let (s0, c0) = (std::f64::consts::PI / (8 * m) as f64).sin_cos();
+    let (mut tw_re, mut tw_im) = (c0, s0);
+    for q in 0..m {
+        let v_re = re[q] * tw_re - im[q] * tw_im;
+        let v_im = re[q] * tw_im + im[q] * tw_re;
+        out[2 * q] = (scale * v_re) as f32;
+        out[n - 1 - 2 * q] = (-scale * v_im) as f32;
+        let next_re = tw_re * step_re - tw_im * step_im;
+        tw_im = tw_re * step_im + tw_im * step_re;
+        tw_re = next_re;
+    }
+}
+
+/// Naive O(n^2) reference implementation of [`imdct`], kept for tests.
+#[cfg(test)]
+fn imdct_naive(input: &[f32], out: &mut [f32]) {
     let n = input.len();
     debug_assert_eq!(out.len(), n);
     let nf = n as f64;
@@ -138,8 +246,17 @@ pub fn imdct_and_windowing(
 mod tests {
     use super::*;
 
-    fn naive(input: &[f32], out: &mut [f32]) {
-        imdct(input, out);
+    /// Deterministic pseudo-random signal in [-1, 1] (no external rand dep).
+    fn pseudo_random(len: usize, seed: u64) -> Vec<f32> {
+        let mut v = seed;
+        (0..len)
+            .map(|_| {
+                v = v
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((v >> 33) as f64 / (1u64 << 31) as f64 - 1.0) as f32
+            })
+            .collect()
     }
 
     #[test]
@@ -147,11 +264,57 @@ mod tests {
         let mut input = [0.0f32; 16];
         input[0] = 1.0;
         let mut out = [0.0f32; 16];
-        naive(&input, &mut out);
+        imdct_naive(&input, &mut out);
         for (j, &v) in out.iter().enumerate() {
             let want = (std::f64::consts::PI * ((16 + j) as f64 + 0.5) * 0.5 / 16.0).cos()
                 * imdct_scale(16);
             assert!((v as f64 - want).abs() < 1e-6, "j={j} got={v} want={want}");
+        }
+    }
+
+    #[test]
+    fn fft_imdct_matches_naive() {
+        for &n in &[16usize, 128, 1024] {
+            for (name, input) in [
+                ("zero", vec![0.0f32; n]),
+                ("random", pseudo_random(n, 12345 + n as u64)),
+            ] {
+                let mut want = vec![0.0f32; n];
+                imdct_naive(&input, &mut want);
+                let mut got = vec![0.0f32; n];
+                imdct(&input, &mut got);
+                let max_err = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                println!("n={n} {name}: max abs error {max_err:.3e}");
+                assert!(max_err < 1e-9, "n={n} {name}: max abs error {max_err}");
+            }
+        }
+    }
+
+    #[test]
+    fn fft_inverse_matches_dft() {
+        let n = 64;
+        let input = pseudo_random(n, 99);
+        let mut re: Vec<f64> = input.iter().map(|&x| x as f64).collect();
+        let mut im = vec![0.0f64; n];
+        fft_inverse(&mut re, &mut im);
+        for q in 0..n {
+            let (mut want_re, mut want_im) = (0.0f64, 0.0f64);
+            for (s, &x) in input.iter().enumerate() {
+                let angle = 2.0 * std::f64::consts::PI * ((q * s) % n) as f64 / n as f64;
+                let (sin, cos) = angle.sin_cos();
+                want_re += x as f64 * cos;
+                want_im += x as f64 * sin;
+            }
+            assert!(
+                (re[q] - want_re).abs() < 1e-10 && (im[q] - want_im).abs() < 1e-10,
+                "q={q}: got ({}, {}) want ({want_re}, {want_im})",
+                re[q],
+                im[q]
+            );
         }
     }
 
@@ -163,6 +326,46 @@ mod tests {
         for (i, v) in kbd_long_1024().iter().enumerate() {
             println!("KBD1024 {i} {:08x}", v.to_bits());
         }
+    }
+
+    /// Repeated-IMDCT timing benchmark.  Ignored by default; run with
+    /// `cargo test --release -p oxmpeg-codec-aac imdct_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing benchmark, run in release with --ignored --nocapture"]
+    fn imdct_timing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn bench<F: Fn(&[f32], &mut [f32])>(name: &str, f: F) {
+            for &(n, iters) in &[(1024usize, 200usize), (128, 20000)] {
+                let input: Vec<f32> = (0..n)
+                    .map(|i| (i as f64 * 0.37).sin() as f32 + 0.3 * (i as f64 * 1.7).cos() as f32)
+                    .collect();
+                let mut out = vec![0.0f32; n];
+                for _ in 0..10 {
+                    f(&input, &mut out);
+                }
+                let mut times: Vec<f64> = (0..5)
+                    .map(|_| {
+                        let t = Instant::now();
+                        for _ in 0..iters {
+                            f(black_box(&input), black_box(&mut out));
+                        }
+                        t.elapsed().as_secs_f64() / iters as f64
+                    })
+                    .collect();
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                println!(
+                    "{name} n={n}: median {:.3} us/call (min {:.3}, max {:.3})",
+                    times[2] * 1e6,
+                    times[0] * 1e6,
+                    times[4] * 1e6
+                );
+            }
+        }
+
+        bench("fft", imdct);
+        bench("naive", imdct_naive);
     }
 
     #[test]
