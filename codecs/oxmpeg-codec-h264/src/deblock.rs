@@ -3206,4 +3206,256 @@ mod tests {
         assert_eq!(pic_row.u, pic_frame.u, "U plane mismatch in MBAFF");
         assert_eq!(pic_row.v, pic_frame.v, "V plane mismatch in MBAFF");
     }
+
+    // --- Slice-boundary handling with disable_deblocking_filter_idc = 2 ---
+
+    /// Luma with a step at every 4-pixel column edge and constant along rows:
+    /// every vertical edge has bS > 0 and passes the threshold checks, while
+    /// horizontal edges see a flat neighbourhood and are left untouched.
+    fn make_pic_xstep_4x3() -> PictureBuffer {
+        let mut pic = make_pic_4x3();
+        let w = pic.width as usize;
+        let h = pic.height as usize;
+        for row in 0..h {
+            for col in 0..w {
+                pic.y[row * w + col] = ((col / 4) * 3) as u8;
+            }
+        }
+        pic
+    }
+
+    /// Row counterpart of `make_pic_xstep_4x3`: every horizontal edge is
+    /// filterable, vertical edges are flat.
+    fn make_pic_ystep_4x3() -> PictureBuffer {
+        let mut pic = make_pic_4x3();
+        let w = pic.width as usize;
+        let h = pic.height as usize;
+        for row in 0..h {
+            for col in 0..w {
+                pic.y[row * w + col] = ((row / 4) * 3) as u8;
+            }
+        }
+        pic
+    }
+
+    /// MB info where every MB at or past `boundary` (column when `vertical`,
+    /// row otherwise) belongs to slice 1 with
+    /// disable_deblocking_filter_idc = 2. Slice 0 keeps idc = 0.
+    fn make_mb_info_sliced(
+        mb_w: u32,
+        mb_h: u32,
+        vertical: bool,
+        boundary: u32,
+    ) -> (Vec<MbDeblockInfo>, Vec<u16>, Vec<SliceDeblockParams>) {
+        let (mb_info, mut slice_table, mut slice_params) = make_mb_info_intra(mb_w, mb_h);
+        for mb_y in 0..mb_h {
+            for mb_x in 0..mb_w {
+                let pos = if vertical { mb_x } else { mb_y };
+                if pos >= boundary {
+                    slice_table[(mb_y * mb_w + mb_x) as usize] = 1;
+                }
+            }
+        }
+        slice_params.push(SliceDeblockParams {
+            disable_deblocking_filter_idc: 2,
+            ..slice_params[0].clone()
+        });
+        (mb_info, slice_table, slice_params)
+    }
+
+    fn column(pic: &PictureBuffer, x: usize, mb_y: u32) -> Vec<u8> {
+        let stride = pic.y_stride;
+        (0..16)
+            .map(|r| pic.y[(mb_y as usize * 16 + r) * stride + x])
+            .collect()
+    }
+
+    fn row(pic: &PictureBuffer, y: usize, mb_x: u32) -> Vec<u8> {
+        let stride = pic.y_stride;
+        let start = y * stride + mb_x as usize * 16;
+        pic.y[start..start + 16].to_vec()
+    }
+
+    /// idc 2 across a vertical slice boundary: the inter-slice MB edge is
+    /// skipped while the internal edges of both neighbouring MBs are still
+    /// filtered.
+    #[test]
+    fn deblock_idc2_skips_cross_slice_vertical_edge() {
+        let mb_w = 4u32;
+        let mb_h = 3u32;
+        let orig = make_pic_xstep_4x3();
+        let (mb_info, slice_table, slice_params) = make_mb_info_sliced(mb_w, mb_h, true, 2);
+
+        let mut pic = orig.clone();
+        deblock_frame(&mut pic, &mb_info, &slice_table, &slice_params, false);
+
+        // Same picture without a slice boundary: there the x = 32 edge is
+        // filtered, proving the assertions below are not vacuous.
+        let no_boundary = vec![0u16; (mb_w * mb_h) as usize];
+        let mut pic_same = orig.clone();
+        deblock_frame(&mut pic_same, &mb_info, &no_boundary, &slice_params, false);
+
+        for mb_y in 0..mb_h {
+            // p0/q0 of the left edge of MB column 2 (x = 32) are only written
+            // by that edge.
+            for x in [31usize, 32] {
+                assert_eq!(
+                    column(&pic, x, mb_y),
+                    column(&orig, x, mb_y),
+                    "cross-slice vertical edge was filtered at x={x} mb_y={mb_y}"
+                );
+                assert_ne!(
+                    column(&pic_same, x, mb_y),
+                    column(&orig, x, mb_y),
+                    "same-slice vertical edge should be filtered at x={x} mb_y={mb_y}"
+                );
+            }
+            // Internal edges: column 1 edge 3 (x = 28) writes x = 27 and
+            // column 2 edge 1 (x = 36) writes x = 35.
+            for x in [27usize, 35] {
+                assert_ne!(
+                    column(&pic, x, mb_y),
+                    column(&orig, x, mb_y),
+                    "internal edge was not filtered at x={x} mb_y={mb_y}"
+                );
+            }
+        }
+    }
+
+    /// idc 2 across a horizontal slice boundary: the inter-slice MB edge is
+    /// skipped while the internal edges of both neighbouring MBs are still
+    /// filtered.
+    #[test]
+    fn deblock_idc2_skips_cross_slice_horizontal_edge() {
+        let mb_w = 4u32;
+        let mb_h = 3u32;
+        let orig = make_pic_ystep_4x3();
+        let (mb_info, slice_table, slice_params) = make_mb_info_sliced(mb_w, mb_h, false, 1);
+
+        let mut pic = orig.clone();
+        deblock_frame(&mut pic, &mb_info, &slice_table, &slice_params, false);
+
+        let no_boundary = vec![0u16; (mb_w * mb_h) as usize];
+        let mut pic_same = orig.clone();
+        deblock_frame(&mut pic_same, &mb_info, &no_boundary, &slice_params, false);
+
+        for mb_x in 0..mb_w {
+            // p0/q0 of the top edge of MB row 1 (y = 16) are only written by
+            // that edge.
+            for y in [15usize, 16] {
+                assert_eq!(
+                    row(&pic, y, mb_x),
+                    row(&orig, y, mb_x),
+                    "cross-slice horizontal edge was filtered at y={y} mb_x={mb_x}"
+                );
+                assert_ne!(
+                    row(&pic_same, y, mb_x),
+                    row(&orig, y, mb_x),
+                    "same-slice horizontal edge should be filtered at y={y} mb_x={mb_x}"
+                );
+            }
+            // Internal edges: MB row 0 edge 3 (y = 12) writes y = 11 and
+            // MB row 1 edge 1 (y = 20) writes y = 19.
+            for y in [11usize, 19] {
+                assert_ne!(
+                    row(&pic, y, mb_x),
+                    row(&orig, y, mb_x),
+                    "internal edge was not filtered at y={y} mb_x={mb_x}"
+                );
+            }
+        }
+    }
+
+    /// MBAFF pair-row path with an idc 2 slice boundary between pair rows:
+    /// row-by-row deblocking matches whole-frame deblocking, the inter-slice
+    /// edge is skipped and internal edges are still filtered.
+    #[test]
+    fn deblock_row_mbaff_idc2_cross_slice() {
+        let mb_w = 4u32;
+        let mb_h = 4u32;
+        let w = (mb_w * 16) as usize;
+        let h = (mb_h * 16) as usize;
+        let cw = (mb_w * 8) as usize;
+        let ch = (mb_h * 8) as usize;
+        let mut y = vec![128u8; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                y[row * w + col] = ((row / 4) * 3) as u8;
+            }
+        }
+        let orig = PictureBuffer {
+            y,
+            u: vec![128; cw * ch],
+            v: vec![128; cw * ch],
+            y_stride: w,
+            uv_stride: cw,
+            width: w as u32,
+            height: h as u32,
+            mb_width: mb_w,
+            mb_height: mb_h,
+            ..PictureBuffer::empty()
+        };
+        // Pair row 1 (MB rows 2 and 3) is slice 1 with idc 2.
+        let (mb_info, slice_table, slice_params) = make_mb_info_sliced(mb_w, mb_h, false, 2);
+
+        let mut pic_frame = orig.clone();
+        deblock_frame(&mut pic_frame, &mb_info, &slice_table, &slice_params, true);
+
+        let mut pic_row = orig.clone();
+        for pair_row in 0..(mb_h / 2) {
+            deblock_row_mbaff(
+                &mut pic_row,
+                &mb_info,
+                &slice_table,
+                &slice_params,
+                pair_row,
+                mb_w,
+            );
+        }
+
+        assert_eq!(
+            pic_row.y, pic_frame.y,
+            "Y plane mismatch in MBAFF deblock_row with a slice boundary"
+        );
+        assert_eq!(pic_row.u, pic_frame.u, "U plane mismatch in MBAFF");
+        assert_eq!(pic_row.v, pic_frame.v, "V plane mismatch in MBAFF");
+
+        // Same picture without a slice boundary.
+        let no_boundary = vec![0u16; (mb_w * mb_h) as usize];
+        let mut pic_same = orig.clone();
+        for pair_row in 0..(mb_h / 2) {
+            deblock_row_mbaff(
+                &mut pic_same,
+                &mb_info,
+                &no_boundary,
+                &slice_params,
+                pair_row,
+                mb_w,
+            );
+        }
+
+        for mb_x in 0..mb_w {
+            for y in [31usize, 32] {
+                assert_eq!(
+                    row(&pic_row, y, mb_x),
+                    row(&orig, y, mb_x),
+                    "cross-slice MBAFF edge was filtered at y={y} mb_x={mb_x}"
+                );
+                assert_ne!(
+                    row(&pic_same, y, mb_x),
+                    row(&orig, y, mb_x),
+                    "same-slice MBAFF edge should be filtered at y={y} mb_x={mb_x}"
+                );
+            }
+            // Internal edges: MB row 1 edge 3 (y = 28) writes y = 27 and
+            // MB row 2 edge 1 (y = 36) writes y = 35.
+            for y in [27usize, 35] {
+                assert_ne!(
+                    row(&pic_row, y, mb_x),
+                    row(&orig, y, mb_x),
+                    "internal MBAFF edge was not filtered at y={y} mb_x={mb_x}"
+                );
+            }
+        }
+    }
 }
