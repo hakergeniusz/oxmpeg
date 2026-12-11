@@ -91,6 +91,31 @@ fn paff_frame_mb_addr(hdr: &SliceHeader, first_mb: u32, mb_width: u32) -> u32 {
     field_y * 2 * mb_width + field_x + u32::from(hdr.bottom_field_flag) * mb_width
 }
 
+/// Whether a slice starts a new slice index.
+///
+/// `current_slice` numbers slices for neighbor availability (`slice_table`)
+/// and per-slice deblock parameters (`slice_deblock_params`). FMO pictures can
+/// start at any `first_mb_in_slice`, so there the picture-start flag decides.
+/// Otherwise a slice that is not the first of the picture starts a new index.
+///
+/// A PAFF bottom field continues the top field's `FrameDecodeContext` with
+/// `first_mb_in_slice == 0`, but it is still a new slice (FFmpeg increments
+/// `h->current_slice` for every slice): reusing the top field's last index
+/// would overwrite its deblock parameters and let `slice_table` give both
+/// fields the same id, missing an idc 2 boundary between them.
+fn slice_advances_index(
+    fmo_involved: bool,
+    is_first_slice_of_picture: bool,
+    first_mb_in_slice: u32,
+    paff_continuation: bool,
+) -> bool {
+    if fmo_involved {
+        !is_first_slice_of_picture
+    } else {
+        first_mb_in_slice > 0 || paff_continuation
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Threading configuration
 // ---------------------------------------------------------------------------
@@ -1283,11 +1308,12 @@ impl H264Decoder {
                     // The first slice of a picture starts at 0; continuations
                     // increment. FMO pictures can start at first_mb != 0, so
                     // there the picture-start flag decides instead.
-                    if fmo_involved {
-                        if !is_first_slice_of_picture {
-                            fdc.current_slice += 1;
-                        }
-                    } else if hdr.first_mb_in_slice > 0 {
+                    if slice_advances_index(
+                        fmo_involved,
+                        is_first_slice_of_picture,
+                        hdr.first_mb_in_slice,
+                        paff_continuation,
+                    ) {
                         fdc.current_slice += 1;
                     }
 
@@ -3924,6 +3950,22 @@ mod tests {
 
         // Should return Eof
         assert_eq!(decoder.receive_frame().unwrap_err(), Error::Eof);
+    }
+
+    #[test]
+    fn slice_index_advances_per_slice_and_per_field() {
+        // Progressive picture: the first slice keeps index 0, every later
+        // slice starts a new one.
+        assert!(!slice_advances_index(false, true, 0, false));
+        assert!(slice_advances_index(false, false, 17, false));
+        // PAFF bottom field: first_mb_in_slice is 0 but the slice continues
+        // the top field's FrameDecodeContext. It must get its own index, or it
+        // overwrites the top field's last slice deblock params and slice_table
+        // cannot tell the fields apart at an idc 2 boundary (F-1).
+        assert!(slice_advances_index(false, false, 0, true));
+        // FMO: slices may start anywhere, so the picture-start flag decides.
+        assert!(!slice_advances_index(true, true, 40, false));
+        assert!(slice_advances_index(true, false, 0, false));
     }
 
     #[test]
