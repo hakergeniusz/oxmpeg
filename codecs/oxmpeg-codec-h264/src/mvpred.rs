@@ -295,6 +295,22 @@ pub fn blk_idx_to_xy(blk_idx: usize) -> (u32, u32) {
 }
 
 impl MvContext {
+    /// Clear per-MB neighbour state at the start of a slice decode.
+    ///
+    /// FFmpeg's picture-level caches start as PART_NOT_AVAILABLE for every
+    /// block of a picture, so a block that has not been decoded yet can never
+    /// be mistaken for a decoded neighbour. Without this, values from an
+    /// earlier picture leak into the prediction of the current one.
+    pub fn reset(&mut self) {
+        self.mv.fill([0, 0]);
+        self.mv_l1.fill([0, 0]);
+        self.ref_idx.fill(Self::PART_NOT_AVAILABLE);
+        self.ref_idx_l1.fill(Self::PART_NOT_AVAILABLE);
+        self.ref_raw_l0.fill(Self::PART_NOT_AVAILABLE);
+        self.ref_raw_l1.fill(Self::PART_NOT_AVAILABLE);
+        self.mb_field.fill(false);
+    }
+
     /// Create a new MvContext for a frame of the given MB dimensions.
     /// Sentinel for "block not yet decoded" (matches FFmpeg's PART_NOT_AVAILABLE = -2).
     /// Distinguishes from ref=-1 which means "list not used" (LIST_NOT_USED).
@@ -389,6 +405,39 @@ impl MvContext {
             r >>= 1;
         }
         (out, r)
+    }
+
+    /// Raw (own-domain) list-0 reference index of a 4x4 block.
+    pub fn raw_ref_l0(&self, block_idx: usize) -> i8 {
+        self.ref_raw_l0[block_idx]
+    }
+
+    /// Raw (own-domain) list-1 reference index of a 4x4 block.
+    pub fn raw_ref_l1(&self, block_idx: usize) -> i8 {
+        self.ref_raw_l1[block_idx]
+    }
+
+    /// Debug: trace the raw per-4x4 MV and reference index of one MB.
+    pub fn trace_mb_raw(&self, mb_x: u32, mb_y: u32, poc: i32) {
+        let base = self.linear_idx(mb_x, mb_y, 0);
+        for blk in 0..16usize {
+            let idx = base + blk;
+            tracing::trace!(
+                mb_x,
+                mb_y,
+                blk,
+                poc,
+                ref_raw = self.ref_raw_l0[idx],
+                ref_frame = self.ref_idx[idx],
+                mv_x = self.mv[idx][0],
+                mv_y = self.mv[idx][1],
+                ref_raw_l1 = self.ref_raw_l1[idx],
+                ref_frame_l1 = self.ref_idx_l1[idx],
+                mv_x_l1 = self.mv_l1[idx][0],
+                mv_y_l1 = self.mv_l1[idx][1],
+                "MVBLK"
+            );
+        }
     }
 
     /// Set the MV and ref_idx for a 4x4 block (list 0).
@@ -677,76 +726,6 @@ impl MvContext {
         )
     }
 
-    /// FFmpeg `fetch_diagonal_mv()` MBAFF remap of the diagonal neighbour
-    /// (SET_DIAG_MV, h264_mvpred.h:182-193).
-    ///
-    /// Used only when the plain top-right slot is PART_NOT_AVAILABLE. When the
-    /// left pair differs in field/frame coding from the current MB, FFmpeg
-    /// derives the diagonal MV and reference from the MB below the remapped
-    /// left MB (frame current / field left) or from the left MB itself with a
-    /// field MV rescale (field current / frame left), instead of the usual
-    /// top-left fallback.
-    #[allow(clippy::too_many_arguments)]
-    fn diag_mbaff_remap(
-        &self,
-        mb_y: u32,
-        blk_x: u32,
-        blk_y: u32,
-        list: u8,
-        left_top: Option<usize>,
-        left_bot: Option<usize>,
-        left_available: bool,
-    ) -> Option<([i16; 2], i8)> {
-        if !self.is_mbaff || blk_x != 0 || blk_y < 1 || !left_available {
-            return None;
-        }
-        let mb_stride = self.mb_width as usize;
-        let mb_count = mb_stride * self.mb_height as usize;
-        let left_top = left_top?;
-        // IS_INTERLACED(left_type[0]): field flag of the remapped left MB.
-        let left_type_field = self.mb_field.get(left_top).copied().unwrap_or(false);
-        let (xy, y4) = if !self.field_top && left_type_field {
-            // !MB_FIELD && IS_INTERLACED(left_type[0])
-            (left_top + mb_stride, (mb_y & 1) * 2 + u32::from(blk_y == 3))
-        } else if self.field_top && !left_type_field {
-            // MB_FIELD && !IS_INTERLACED(left_type[0]); i >= 36 selects LBOT.
-            let left_xy = if blk_y == 3 { left_bot? } else { left_top };
-            (left_xy, if blk_y & 1 == 1 { 1 } else { 3 })
-        } else {
-            return None;
-        };
-        if xy >= mb_count {
-            return None;
-        }
-        let base = xy * 16;
-        let idx = base + 3 + y4 as usize * 4;
-        let (mv, raw) = if list == 0 {
-            (self.mv[idx], self.ref_raw_l0[idx])
-        } else {
-            (self.mv_l1[idx], self.ref_raw_l1[idx])
-        };
-        if raw < 0 {
-            // FFmpeg: !USES_LIST(mb_type, list) -> LIST_NOT_USED, zero MV.
-            return Some(([0, 0], -1));
-        }
-        // FFmpeg reads ref_index[4 * xy + 1 + (y4 & ~1)]: the 8x8 index is 1
-        // or 3, whose top-left 4x4 block is 2 or 10.
-        let k8 = 1 + (y4 & !1) as usize;
-        let ref_idx = base + 8 * (k8 >> 1) + 2 * (k8 & 1);
-        let r = if list == 0 {
-            self.ref_raw_l0[ref_idx]
-        } else {
-            self.ref_raw_l1[ref_idx]
-        };
-        Some(if !self.field_top {
-            // MV_OP = *2, REF_OP = >>1
-            ([mv[0], mv[1].wrapping_mul(2)], r >> 1)
-        } else {
-            // MV_OP = /2, REF_OP = *2
-            ([mv[0], mv[1] / 2], r.wrapping_mul(2))
-        })
-    }
-
     /// Unified neighbor lookup for both L0 and L1.
     ///
     /// `list` selects which MV/ref_idx arrays to read: 0 = L0, 1 = L1.
@@ -939,27 +918,74 @@ impl MvContext {
 
         // C = top-right (blk_x + part_width, blk_y - 1); if that slot is
         // PART_NOT_AVAILABLE, fall back to D = top-left
-        // (fetch_diagonal_mv, h264_mvpred.h:196-215).
-        let c_slot = cache_at(blk_x as i32 + part_width as i32, blk_y as i32 - 1);
-        let c_slot = c_slot.filter(|&(_, r)| r != Self::PART_NOT_AVAILABLE);
-        let (mv_c, ref_c, c_avail) = match c_slot {
-            Some((mv, r)) => (mv, r, true),
-            None => match self.diag_mbaff_remap(
-                mb_y,
-                blk_x,
-                blk_y,
-                list,
-                left_top,
-                left_bot,
-                matches!(cache_at(-1, 0), Some((_, r)) if r != Self::PART_NOT_AVAILABLE),
-            ) {
-                Some((mv, r)) => (mv, r, true),
-                None => match cache_at(blk_x as i32 - 1, blk_y as i32 - 1) {
-                    Some((mv, r)) => (mv, r, true),
-                    None => ([0, 0], -1, false),
-                },
-            },
+        // (fetch_diagonal_mv, h264_mvpred.h:196-218).
+        //
+        // MBAFF special case: when the left MB is in the opposite field/frame
+        // mode, FFmpeg reads the diagonal MV straight from the stored picture
+        // (motion_val/ref_index of a specific MB) and rescales it, instead of
+        // using the top-left cache entry.
+        let raw_at = |i: usize, blk: usize| -> ([i16; 2], i8) {
+            let idx = i * 16 + blk;
+            if list == 0 {
+                (self.mv[idx], self.ref_raw_l0[idx])
+            } else {
+                (self.mv_l1[idx], self.ref_raw_l1[idx])
+            }
         };
+        // Stored reference index of the k-th 8x8 block (ref_index layout).
+        let ref8_at = |i: usize, k: usize| -> i8 {
+            let (_, r) = raw_at(i, (k / 2) * 8 + (k % 2) * 2);
+            r
+        };
+        let (mv_c, ref_c, c_avail) =
+            match cache_at(blk_x as i32 + part_width as i32, blk_y as i32 - 1)
+                .filter(|&(_, r)| r != Self::PART_NOT_AVAILABLE)
+            {
+                Some((mv, r)) => (mv, r, true),
+                None => {
+                    let mut special: Option<([i16; 2], i8)> = None;
+                    if self.is_mbaff
+                        && blk_x == 0
+                        && blk_y >= 1
+                        && matches!(cache_at(-1, 0), Some((_, r)) if r != Self::PART_NOT_AVAILABLE)
+                        && left_top.is_some()
+                    {
+                        let ltop = left_top.unwrap_or(0);
+                        let left_interlaced = self.mb_field.get(ltop).copied().unwrap_or(false);
+                        if !self.field_top && left_interlaced {
+                            // Frame current over field left: read the bottom
+                            // MB of the left pair, scaled up.
+                            let xy = ltop + mb_stride;
+                            if xy < mb_count {
+                                let y4 = (mb_y as usize & 1) * 2 + usize::from(blk_y >= 3);
+                                let (mv, _) = raw_at(xy, y4 * 4 + 3);
+                                special = Some((
+                                    [mv[0], mv[1].wrapping_mul(2)],
+                                    ref8_at(xy, 1 + (y4 & !1)) >> 1,
+                                ));
+                            }
+                        } else if self.field_top && !left_interlaced {
+                            // Field current over frame left: read the left MB
+                            // selected by the block row, scaled down.
+                            let xy = if blk_y >= 3 { left_bot } else { left_top };
+                            if let Some(xy) = xy.filter(|&i| i < mb_count) {
+                                let i_pos = 12 + 8 * blk_y as usize + blk_x as usize;
+                                let y4 = (i_pos >> 2) & 3;
+                                let (mv, _) = raw_at(xy, y4 * 4 + 3);
+                                special =
+                                    Some(([mv[0], mv[1] / 2], ref8_at(xy, 1 + (y4 & !1)) * 2));
+                            }
+                        }
+                    }
+                    match special {
+                        Some((mv, r)) => (mv, r, true),
+                        None => match cache_at(blk_x as i32 - 1, blk_y as i32 - 1) {
+                            Some((mv, r)) => (mv, r, true),
+                            None => ([0, 0], -1, false),
+                        },
+                    }
+                }
+            };
 
         NeighborInfo {
             mv_a,

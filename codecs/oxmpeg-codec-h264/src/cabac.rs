@@ -918,6 +918,14 @@ pub fn decode_cabac_field_decoding_flag(
     if above_pair_is_field {
         ctx += 1;
     }
+    trace!(
+        ctx,
+        st = state[70 + ctx],
+        low = reader.low(),
+        range = reader.range(),
+        pos = reader.pos(),
+        "FIELD_BIN"
+    );
     reader.get_cabac(&mut state[70 + ctx]) != 0
 }
 
@@ -957,6 +965,16 @@ pub fn decode_cabac_mb_skip(
         ctx += 13;
     }
 
+    trace!(
+        ctx,
+        left = ?left_idx,
+        top = ?top_idx,
+        st = state[11 + ctx as usize],
+        low = reader.low(),
+        range = reader.range(),
+        pos = reader.pos(),
+        "SKIP_BIN"
+    );
     reader.get_cabac(&mut state[11 + ctx as usize])
 }
 
