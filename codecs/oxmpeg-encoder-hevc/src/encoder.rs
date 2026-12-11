@@ -32,6 +32,7 @@ use oxmpeg_codec_hevc::filter::{boundary_strengths, filter_picture};
 use oxmpeg_codec_hevc::picture::{PAD as HEVC_PAD, Picture as HevcPicture};
 use oxmpeg_codec_hevc_cabac::ScanType;
 use oxmpeg_codec_hevc_cabac::tables::{HEVC_CONTEXTS, INIT_VALUES, ctx};
+use oxmpeg_codec_hevc_dsp::sao::{SaoParams, SaoType};
 use oxmpeg_codec_hevc_ps::{Pps, SliceHeader, SliceType, Sps, parse_pps, parse_sps};
 use oxmpeg_codec_hevc_refs::{
     L0, Mv, MvField, MvFieldTable, NeighbourCtbFlags, PredFlag, RefGeometry, RefPicList,
@@ -53,6 +54,7 @@ use crate::nal::{
     NAL_TYPE_IDR_W_RADL, NAL_TYPE_PPS, NAL_TYPE_SPS, NAL_TYPE_TRAIL_R, NAL_TYPE_VPS, nal_to_annexb,
 };
 use crate::params::{CTB_SIZE, EncoderParams};
+use crate::sao::{self, SaoPlan};
 use crate::transform::{self, chroma_qp};
 
 /// Chroma samples per CTB side for 4:2:0.
@@ -150,6 +152,8 @@ struct SliceSetup<'a> {
     pps: &'a Pps,
     sh: SliceHeader,
     rpl: [RefPicList; 2],
+    /// SAO parameters to code and apply, `None` for the analysis pass.
+    sao: Option<SaoPlan>,
 }
 
 /// Per-picture coding state of the slice data writer.
@@ -182,6 +186,8 @@ struct SliceCoder<'a> {
     cbf_luma: Vec<u8>,
     /// Per minimum-PU PCM map (decoder's `is_pcm`).
     is_pcm: Vec<u8>,
+    /// SAO parameters to code and apply, `None` for the analysis pass.
+    sao: Option<SaoPlan>,
 }
 
 impl<'a> SliceCoder<'a> {
@@ -223,6 +229,7 @@ impl<'a> SliceCoder<'a> {
             min_cb_width,
             cbf_luma: vec![0u8; min_tb_width * min_tb_height],
             is_pcm: vec![0u8; (min_pu_width + 1) * (min_pu_height + 1)],
+            sao: setup.sao,
         }
     }
 
@@ -247,6 +254,7 @@ impl<'a> SliceCoder<'a> {
             for ctb_x in 0..self.params.ctb_width {
                 let x0 = ctb_x as usize * CTB_SIZE as usize;
                 let y0 = ctb_y as usize * CTB_SIZE as usize;
+                self.write_sao_params(ctb as usize, ctb_x > 0, ctb_y > 0);
                 if self.p_slice {
                     self.encode_ctb_p(x0, y0);
                 } else {
@@ -256,8 +264,8 @@ impl<'a> SliceCoder<'a> {
                 self.cabac.encode_terminate(&mut self.bw, ctb == ctb_count);
             }
         }
-        if !self.sh.disable_deblocking_filter_flag {
-            self.apply_deblock();
+        if !self.sh.disable_deblocking_filter_flag || self.sao.is_some() {
+            self.apply_filters();
         }
         // rbsp_slice_segment_trailing_bits(): the terminate-1 flush already
         // wrote the stop bit; only alignment zeros remain.
@@ -265,17 +273,19 @@ impl<'a> SliceCoder<'a> {
         std::mem::take(&mut self.bw).into_bytes()
     }
 
-    /// Run the decoder's in-loop deblocking filter over this picture's
-    /// reconstruction.
+    /// Run the decoder's in-loop filters over this picture's reconstruction:
+    /// deblocking, then sample adaptive offset.
     ///
     /// Deblocking is normative and reads the reconstructed samples plus the
     /// per-4x4 boundary strengths, so the encoder rebuilds the tables the
     /// decoder derives while parsing this picture (QP, CU depth, skip and PCM
     /// maps, luma CBF, motion fields) and then calls the decoder's own
-    /// `boundary_strengths` + `filter_picture`. The filtered samples are both
-    /// the output reconstruction and the reference for the next picture, so
+    /// `boundary_strengths` + `filter_picture`. SAO parameters chosen for this
+    /// picture are handed to the same filter, which applies them after
+    /// deblocking exactly like the decoder. The filtered samples are both the
+    /// output reconstruction and the reference for the next picture, so
     /// encoder and decoder stay bit-identical.
-    fn apply_deblock(&mut self) {
+    fn apply_filters(&mut self) {
         let sps = self.sps;
         let pps = self.pps;
         let width = self.pic.widths[0];
@@ -316,21 +326,28 @@ impl<'a> SliceCoder<'a> {
             .fill(u8::from(self.sh.disable_deblocking_filter_flag));
         dpic.filter_slice_edges
             .fill(self.sh.slice_loop_filter_across_slices_enabled_flag);
+        if let Some(plan) = &self.sao {
+            dpic.sao.clone_from(plan);
+        }
 
         // One 16x16 CU with one 16x16 TU per CTB, so the decoder derives
-        // boundary strengths exactly once per CTB, at the CTB size.
-        for ctb_y in 0..sps.ctb_height {
-            for ctb_x in 0..sps.ctb_width {
-                boundary_strengths(
-                    &mut dpic,
-                    sps,
-                    &self.rpl,
-                    (ctb_x * CTB_SIZE) as i32,
-                    (ctb_y * CTB_SIZE) as i32,
-                    CTB_LOG2,
-                    true,
-                    Some(pps),
-                );
+        // boundary strengths exactly once per CTB, at the CTB size. With
+        // deblocking disabled the strengths stay zero and the deblock pass of
+        // `filter_picture` is a no-op, but SAO still has to run.
+        if !self.sh.disable_deblocking_filter_flag {
+            for ctb_y in 0..sps.ctb_height {
+                for ctb_x in 0..sps.ctb_width {
+                    boundary_strengths(
+                        &mut dpic,
+                        sps,
+                        &self.rpl,
+                        (ctb_x * CTB_SIZE) as i32,
+                        (ctb_y * CTB_SIZE) as i32,
+                        CTB_LOG2,
+                        true,
+                        Some(pps),
+                    );
+                }
             }
         }
         filter_picture(&mut dpic, sps, pps, &self.rpl)
@@ -343,6 +360,134 @@ impl<'a> SliceCoder<'a> {
                 let filtered = &dpic.planes[c][src..src + pw];
                 self.pic.planes[c][y * self.pic.widths[c]..][..pw].copy_from_slice(filtered);
             }
+        }
+    }
+
+    /// Choose SAO parameters per CTB and component from the deblocked
+    /// reconstruction against the source, minimising distortion plus a rate
+    /// penalty. PCM CTBs are left unfiltered: the decoder restores their
+    /// samples around SAO anyway.
+    fn decide_sao(&self) -> SaoPlan {
+        let ctb_width = self.params.ctb_width as usize;
+        let ctb_height = self.params.ctb_height as usize;
+        let luma_stride = self.params.width as usize;
+        let chroma_stride = luma_stride / 2;
+        let ctb = CTB_SIZE as usize;
+        let lambda2 = self.lambda2();
+        let mut plan = vec![SaoParams::default(); ctb_width * ctb_height];
+        for ctb_y in 0..ctb_height {
+            for ctb_x in 0..ctb_width {
+                let rs = ctb_y * ctb_width + ctb_x;
+                let x0 = ctb_x * ctb;
+                let y0 = ctb_y * ctb;
+                if self.is_pcm[(y0 >> 3) * self.min_pu_width + (x0 >> 3)] != 0 {
+                    continue;
+                }
+                let region = |c: usize, x0: usize, y0: usize, size: usize| sao::Region {
+                    rec: &self.pic.planes[c],
+                    rec_stride: self.pic.widths[c],
+                    rec_width: self.pic.widths[c],
+                    rec_height: self.pic.heights[c],
+                    src: match c {
+                        0 => &self.planes.luma,
+                        1 => &self.planes.cb,
+                        _ => &self.planes.cr,
+                    },
+                    src_stride: if c == 0 { luma_stride } else { chroma_stride },
+                    x0,
+                    y0,
+                    width: size.min(self.pic.widths[c] - x0),
+                    height: size.min(self.pic.heights[c] - y0),
+                };
+                let luma = region(0, x0, y0, ctb);
+                let cb = region(1, x0 / 2, y0 / 2, CHROMA_CTB);
+                let cr = region(2, x0 / 2, y0 / 2, CHROMA_CTB);
+                let mut params = SaoParams::default();
+                sao::decide_luma(&luma, lambda2).write_into(&mut params, 0);
+                let (cb_choice, cr_choice) = sao::decide_chroma(&cb, &cr, lambda2);
+                cb_choice.write_into(&mut params, 1);
+                cr_choice.write_into(&mut params, 2);
+                for c in 0..3 {
+                    params
+                        .compute_offset_vals(c, 0)
+                        .expect("valid SAO component index");
+                }
+                plan[rs] = params;
+            }
+        }
+        plan
+    }
+
+    /// `sao_param()` (H.265 7.3.8.3) for one CTB, from the pre-decided plan.
+    ///
+    /// Merge flags are written when the decided parameters equal the left or
+    /// upper CTB's; a merged CTB then codes no further syntax.
+    fn write_sao_params(&mut self, rs: usize, left: bool, up: bool) {
+        let ctb_width = self.params.ctb_width as usize;
+        let (cur, left_params, up_params) = match &self.sao {
+            Some(plan) => (
+                plan[rs].clone(),
+                (left && !rs.is_multiple_of(ctb_width)).then(|| plan[rs - 1].clone()),
+                (up && rs / ctb_width > 0).then(|| plan[rs - ctb_width].clone()),
+            ),
+            None => return,
+        };
+        let flags = self.sh.slice_sample_adaptive_offset_flag;
+        let mut merge_left = false;
+        let mut merge_up = false;
+        if flags[0] || flags[1] {
+            if let Some(l) = left_params {
+                merge_left = cur == l;
+                self.encode_bin(ctx::SAO_MERGE_FLAG_OFFSET, merge_left);
+            }
+            if let Some(u) = up_params
+                && !merge_left
+            {
+                merge_up = cur == u;
+                self.encode_bin(ctx::SAO_MERGE_FLAG_OFFSET, merge_up);
+            }
+        }
+        if merge_left || merge_up {
+            return;
+        }
+        for c_idx in 0..3 {
+            if !flags[c_idx] {
+                continue;
+            }
+            let sao_type = cur.type_idx[c_idx];
+            if c_idx != 2 {
+                let coded = sao_type != SaoType::NotApplied;
+                self.encode_bin(ctx::SAO_TYPE_IDX_OFFSET, coded);
+                if coded {
+                    self.encode_bypass(sao_type == SaoType::Edge);
+                }
+            }
+            if sao_type == SaoType::NotApplied {
+                continue;
+            }
+            for i in 0..4 {
+                self.write_sao_offset_abs(cur.offset_abs[c_idx][i]);
+            }
+            if sao_type == SaoType::Band {
+                for i in 0..4 {
+                    if cur.offset_abs[c_idx][i] != 0 {
+                        self.encode_bypass(cur.offset_sign[c_idx][i] != 0);
+                    }
+                }
+                self.encode_bypass_bits(u32::from(cur.band_position[c_idx]), 5);
+            } else if c_idx != 2 {
+                self.encode_bypass_bits(u32::from(cur.eo_class[c_idx]), 2);
+            }
+        }
+    }
+
+    /// Truncated-unary `sao_offset_abs` (cMax 7 at 8 bits).
+    fn write_sao_offset_abs(&mut self, value: i32) {
+        for _ in 0..value {
+            self.encode_bypass(true);
+        }
+        if value < sao::MAX_OFFSET {
+            self.encode_bypass(false);
         }
     }
 
@@ -1141,6 +1286,8 @@ impl HevcEncoder {
         };
         let force_pcm = matches!(builder.options.get("intra"), Some("pcm")) || qp <= 0;
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
+        // SAO is pointless on lossless PCM-only sessions.
+        params.sao = builder.options.get_bool("sao").unwrap_or(true) && !force_pcm;
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
@@ -1179,6 +1326,10 @@ impl HevcEncoder {
         bw.put_bit(false); // no_output_of_prior_pics_flag (IRAP)
         bw.put_ue(0); // slice_pic_parameter_set_id
         bw.put_ue(2); // slice_type: I
+        if self.params.sao {
+            bw.put_bit(true); // slice_sao_luma_flag
+            bw.put_bit(true); // slice_sao_chroma_flag
+        }
         bw.put_se(self.qp - 26); // slice_qp_delta (init_qp_minus26 = 0)
         bw.byte_alignment();
 
@@ -1189,6 +1340,7 @@ impl HevcEncoder {
             slice_type: SliceType::I,
             slice_qp: self.qp,
             slice_qp_delta: self.qp - 26,
+            slice_sample_adaptive_offset_flag: [self.params.sao; 3],
             disable_deblocking_filter_flag: self.pps.disable_dbf,
             beta_offset: self.pps.beta_offset,
             tc_offset: self.pps.tc_offset,
@@ -1197,24 +1349,34 @@ impl HevcEncoder {
                 .seq_loop_filter_across_slices_enabled_flag,
             ..Default::default()
         };
-        let (slice_data, recon) = {
-            let mut writer = SliceCoder::new(
-                SliceSetup {
-                    params: &self.params,
-                    planes,
-                    qp: self.qp,
-                    force_pcm: self.force_pcm,
-                    pcm_fallback: self.pcm_fallback,
-                    p_slice: false,
-                    reference: None,
-                    geo: &self.geo,
-                    sps: &self.sps,
-                    pps: &self.pps,
-                    sh,
-                    rpl: [RefPicList::default(); 2],
-                },
-                ctb_count,
-            );
+        let make_setup = |sao_plan: Option<SaoPlan>| SliceSetup {
+            params: &self.params,
+            planes,
+            qp: self.qp,
+            force_pcm: self.force_pcm,
+            pcm_fallback: self.pcm_fallback,
+            p_slice: false,
+            reference: None,
+            geo: &self.geo,
+            sps: &self.sps,
+            pps: &self.pps,
+            sh: sh.clone(),
+            rpl: [RefPicList::default(); 2],
+            sao: sao_plan,
+        };
+        let (slice_data, recon) = if self.params.sao {
+            // Analysis pass without SAO syntax, then a final pass that codes
+            // the parameters chosen from the deblocked reconstruction.
+            let plan = {
+                let mut probe = SliceCoder::new(make_setup(None), ctb_count);
+                let _ = probe.encode_picture();
+                probe.decide_sao()
+            };
+            let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
+            let data = writer.encode_picture();
+            (data, writer.pic)
+        } else {
+            let mut writer = SliceCoder::new(make_setup(None), ctb_count);
             let data = writer.encode_picture();
             (data, writer.pic)
         };
@@ -1251,6 +1413,7 @@ impl HevcEncoder {
             max_num_merge_cand: MAX_MERGE_CAND,
             slice_qp: self.qp,
             slice_qp_delta: self.qp - 26,
+            slice_sample_adaptive_offset_flag: [self.params.sao; 3],
             disable_deblocking_filter_flag: self.pps.disable_dbf,
             beta_offset: self.pps.beta_offset,
             tc_offset: self.pps.tc_offset,
@@ -1268,29 +1431,43 @@ impl HevcEncoder {
         bw.put_bits((poc & 15) as u32, 4); // slice_pic_order_cnt_lsb
         bw.put_bit(true); // short_term_ref_pic_set_sps_flag
         // One short-term RPS in the SPS: no short_term_ref_pic_set_idx bits.
+        if self.params.sao {
+            bw.put_bit(true); // slice_sao_luma_flag
+            bw.put_bit(true); // slice_sao_chroma_flag
+        }
         bw.put_bit(false); // num_ref_idx_active_override_flag (PPS default 1)
         bw.put_ue(0); // five_minus_max_num_merge_cand
         bw.put_se(self.qp - 26); // slice_qp_delta
         bw.byte_alignment();
 
-        let (slice_data, recon) = {
-            let mut writer = SliceCoder::new(
-                SliceSetup {
-                    params: &self.params,
-                    planes,
-                    qp: self.qp,
-                    force_pcm: false,
-                    pcm_fallback: false,
-                    p_slice: true,
-                    reference: Some(&reference),
-                    geo: &self.geo,
-                    sps: &self.sps,
-                    pps: &self.pps,
-                    sh,
-                    rpl,
-                },
-                ctb_count,
-            );
+        let make_setup = |sao_plan: Option<SaoPlan>| SliceSetup {
+            params: &self.params,
+            planes,
+            qp: self.qp,
+            force_pcm: false,
+            pcm_fallback: false,
+            p_slice: true,
+            reference: Some(&reference),
+            geo: &self.geo,
+            sps: &self.sps,
+            pps: &self.pps,
+            sh: sh.clone(),
+            rpl,
+            sao: sao_plan,
+        };
+        let (slice_data, recon) = if self.params.sao {
+            // Analysis pass without SAO syntax, then a final pass that codes
+            // the parameters chosen from the deblocked reconstruction.
+            let plan = {
+                let mut probe = SliceCoder::new(make_setup(None), ctb_count);
+                let _ = probe.encode_picture();
+                probe.decide_sao()
+            };
+            let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
+            let data = writer.encode_picture();
+            (data, writer.pic)
+        } else {
+            let mut writer = SliceCoder::new(make_setup(None), ctb_count);
             let data = writer.encode_picture();
             (data, writer.pic)
         };
@@ -1565,5 +1742,73 @@ mod tests {
             errors[1],
             errors[0]
         );
+    }
+
+    /// SAO is in-loop: the encoder's filtered reconstruction must equal the
+    /// decoder's output and must not increase the error at equal QP.
+    #[test]
+    fn sao_reduces_reconstruction_error() {
+        let f = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let mut errors = Vec::new();
+        for sao in ["0", "1"] {
+            let mut b = builder(64, 48, 26);
+            b.options.set("sao", sao);
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let data = encode_packet(&mut enc, &f);
+            let dec = decode(&data);
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+            let v = dec.video().unwrap();
+            let src = f.video().unwrap();
+            let mut sse = 0u64;
+            for c in 0..3 {
+                let p = &v.planes[c];
+                let sp = &src.planes[c];
+                let bytes = p.buffer.data();
+                let sbytes = sp.buffer.data();
+                let shift = usize::from(c > 0);
+                let w = (v.width as usize) >> shift;
+                let h = (v.height as usize) >> shift;
+                for y in 0..h {
+                    for x in 0..w {
+                        let a = i64::from(sbytes[sp.offset + y * sp.linesize + x]);
+                        let d = a - i64::from(bytes[p.offset + y * p.linesize + x]);
+                        sse += (d * d) as u64;
+                    }
+                }
+            }
+            errors.push(sse);
+        }
+        assert!(
+            errors[1] <= errors[0],
+            "SAO increased SSE: {} -> {}",
+            errors[0],
+            errors[1]
+        );
+    }
+
+    /// SAO must still run (and match the decoder) when deblocking is off.
+    #[test]
+    fn sao_without_deblock_matches_decoder() {
+        let f = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let mut b = builder(64, 48, 26);
+        b.options.set("deblock", "0");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// SAO and PCM fallback in the same picture: PCM CTBs are restored by the
+    /// decoder's SAO pass, the others are filtered, and the encoder's
+    /// reconstruction must follow both rules.
+    #[test]
+    fn sao_with_pcm_fallback_matches_decoder() {
+        let f = frame(64, 48, |x, y| ((x * 37 + y * 17) % 256) as u8);
+        let mut b = builder(64, 48, 1);
+        b.options.set("pcm_fallback", "1");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
     }
 }

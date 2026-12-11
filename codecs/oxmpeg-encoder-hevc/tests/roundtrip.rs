@@ -489,3 +489,49 @@ fn ipp_stream_decodes_identically_with_ffmpeg() {
         }
     }
 }
+
+/// SAO must not lower quality at equal QP, and both settings must decode
+/// bit-identically with Oxmpeg and FFmpeg.
+#[test]
+fn sao_improves_or_preserves_psnr() {
+    let frames = moving_clip(64, 48, 3);
+    for qp in [16i64, 26, 34] {
+        let mut psnr = Vec::new();
+        for sao in [false, true] {
+            let mut b = builder(64, 48);
+            b.options.set("qp", qp.to_string());
+            b.options.set("sao", if sao { "1" } else { "0" });
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let mut stream = Vec::new();
+            for frame in &frames {
+                stream.extend_from_slice(&encode(&mut enc, frame));
+            }
+            let decoded = decode(&stream);
+            assert_eq!(decoded.len(), frames.len());
+            let mean = decoded
+                .iter()
+                .zip(&frames)
+                .map(|(d, s)| luma_psnr(s, d))
+                .sum::<f64>()
+                / frames.len() as f64;
+            eprintln!("QP {qp} sao={sao}: mean luma PSNR {mean:.2} dB");
+            // Bit-identical reconstruction with FFmpeg is stronger than a
+            // framecrc comparison of the two decoders.
+            let mut oxmpeg = Vec::new();
+            for frame in &decoded {
+                oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+            }
+            let tag = format!("sao-{qp}-{sao}");
+            if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+                assert_eq!(oxmpeg, ffmpeg, "QP {qp} sao={sao}: decoders differ");
+            }
+            psnr.push(mean);
+        }
+        assert!(
+            psnr[1] >= psnr[0] - 1e-9,
+            "QP {qp}: SAO lowered PSNR ({:.3} -> {:.3})",
+            psnr[0],
+            psnr[1]
+        );
+    }
+}
