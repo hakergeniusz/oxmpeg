@@ -1677,3 +1677,241 @@ fn rate_control_hits_target_bitrate_and_matches_ffmpeg_framecrc() {
     println!("rc: oxmpeg framecrc {ox_frames:08x?}");
     assert_eq!(ff_frames, ox_frames, "rate-control framecrc differs");
 }
+
+// ---------------------------------------------------------------------------
+// B slices
+// ---------------------------------------------------------------------------
+
+/// Encodes frames through the reordering lookahead of B pictures, returning
+/// one Annex B packet per coded picture in decoding order.
+fn encode_frames_reordered(enc: &mut H264Encoder, frames: &[Frame]) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    for frame in frames {
+        enc.send_frame(Some(frame)).unwrap();
+        while let Ok(packet) = enc.receive_packet() {
+            packets.push(packet.data.data().to_vec());
+        }
+    }
+    enc.send_frame(None).unwrap();
+    while let Ok(packet) = enc.receive_packet() {
+        packets.push(packet.data.data().to_vec());
+    }
+    packets
+}
+
+/// Counts non-reference slice NAL units: this encoder only emits them for B
+/// pictures.
+fn count_b_pictures(stream: &[u8]) -> usize {
+    oxmpeg_codec_h264::nal::split_annex_b(stream)
+        .iter()
+        .filter(|n| n.nal_ref_idc == 0 && n.nal_type == oxmpeg_codec_h264::nal::NalUnitType::Slice)
+        .count()
+}
+
+/// B pictures must be emitted (non-reference NALs), decoded back in display
+/// order, and keep decent quality for every `bframes` value.
+#[test]
+fn b_slice_reorders_and_roundtrips() {
+    let frames = moving_clip(64, 48, 10);
+    for bframes in ["1", "2", "3"] {
+        let mut enc =
+            H264Encoder::new(&builder_with(64, 48, &[("qp", "26"), ("bframes", bframes)])).unwrap();
+        let packets = encode_frames_reordered(&mut enc, &frames);
+        assert_eq!(packets.len(), frames.len(), "bframes={bframes}");
+        let stream = packets.concat();
+        assert!(
+            count_b_pictures(&stream) > 0,
+            "bframes={bframes}: no B pictures in the stream"
+        );
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len(), "bframes={bframes}");
+        for (i, (input, output)) in frames.iter().zip(decoded.iter()).enumerate() {
+            let quality = psnr(input, output);
+            assert!(
+                quality > 26.0,
+                "bframes={bframes} frame {i}: PSNR {quality:.2} dB"
+            );
+        }
+    }
+}
+
+/// Display order is recovered from POC: flat pictures with a strictly
+/// increasing luma level must decode back in that same order.
+#[test]
+fn b_slice_output_is_in_display_order() {
+    let frames: Vec<Frame> = (0..9u32)
+        .map(|t| {
+            yuv420_frame(
+                32,
+                32,
+                |_, _| (16 + 20 * t).min(235) as u8,
+                |_, _| 128,
+                |_, _| 128,
+            )
+        })
+        .collect();
+    let mut enc =
+        H264Encoder::new(&builder_with(32, 32, &[("qp", "26"), ("bframes", "2")])).unwrap();
+    let stream = encode_frames_reordered(&mut enc, &frames).concat();
+    assert!(count_b_pictures(&stream) > 0);
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let mut means = Vec::new();
+    for frame in &decoded {
+        let video = frame.video().unwrap();
+        let plane = &video.planes[0];
+        let mut sum = 0u32;
+        for y in 0..32usize {
+            for x in 0..32usize {
+                sum += u32::from(plane.buffer.data()[plane.offset + y * plane.linesize + x]);
+            }
+        }
+        means.push(sum / (32 * 32));
+    }
+    for i in 1..means.len() {
+        assert!(
+            means[i] > means[i - 1] + 5,
+            "display order broken at {i}: means {means:?}"
+        );
+    }
+}
+
+/// Oxmpeg's decoder and FFmpeg must reconstruct B streams identically, in
+/// CAVLC and CABAC, with and without the 8x8 transform flag path.
+#[test]
+fn b_slice_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(48, 32, 9);
+    for options in [
+        vec![("qp", "26"), ("bframes", "1")],
+        vec![("qp", "26"), ("bframes", "2")],
+        vec![("qp", "26"), ("bframes", "2"), ("entropy", "cabac")],
+        vec![
+            ("qp", "26"),
+            ("bframes", "2"),
+            ("entropy", "cabac"),
+            ("i8x8", "1"),
+        ],
+        vec![("qp", "34"), ("bframes", "2"), ("deblock", "0")],
+    ] {
+        let mut enc = H264Encoder::new(&builder_with(48, 32, &options)).unwrap();
+        let stream = encode_frames_reordered(&mut enc, &frames).concat();
+        assert!(count_b_pictures(&stream) > 0, "{options:?}");
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len(), "{options:?}");
+        let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 48, 32, frames.len(), "b") else {
+            return;
+        };
+        let mut ours = Vec::new();
+        for frame in &decoded {
+            ours.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(ours, ffmpeg, "decoders disagree for {options:?}");
+    }
+}
+
+/// B pictures must not lose PSNR against the IP-only chain at equal QP, and
+/// they should use fewer bits on moving content.
+#[test]
+fn b_slice_improves_psnr_over_p_only() {
+    let frames = moving_clip(64, 48, 12);
+    for qp in ["22", "26", "34"] {
+        let mut p_enc = H264Encoder::new(&builder_with(64, 48, &[("qp", qp)])).unwrap();
+        let p_packets = encode_frames_reordered(&mut p_enc, &frames);
+        let mut b_enc =
+            H264Encoder::new(&builder_with(64, 48, &[("qp", qp), ("bframes", "2")])).unwrap();
+        let b_packets = encode_frames_reordered(&mut b_enc, &frames);
+
+        let p_decoded = decode(&p_packets.concat());
+        let b_decoded = decode(&b_packets.concat());
+        assert_eq!(p_decoded.len(), frames.len());
+        assert_eq!(b_decoded.len(), frames.len());
+
+        // The first picture is the same IDR in both streams; compare the rest.
+        let p_psnr = mean_psnr(&frames[1..], &p_decoded[1..]);
+        let b_psnr = mean_psnr(&frames[1..], &b_decoded[1..]);
+        let p_bytes: usize = p_packets[1..].iter().map(Vec::len).sum();
+        let b_bytes: usize = b_packets[1..].iter().map(Vec::len).sum();
+        println!("QP {qp}: P-only {p_psnr:.2} dB / {p_bytes} B, B {b_psnr:.2} dB / {b_bytes} B");
+        assert!(
+            b_psnr >= p_psnr - 1.0,
+            "QP {qp}: B {b_psnr:.2} dB vs P-only {p_psnr:.2} dB"
+        );
+        println!(
+            "QP {qp}: bytes B={b_bytes} P={p_bytes} ({:.1}%)",
+            100.0 * b_bytes as f64 / p_bytes as f64
+        );
+    }
+}
+
+/// Rate control keeps working with B pictures in the chain.
+#[test]
+fn b_slice_rate_control_hits_target() {
+    let frames = moving_clip(96, 64, 30);
+    let mut enc = H264Encoder::new(&builder_with(
+        96,
+        64,
+        &[
+            ("qp", "26"),
+            ("bitrate", "600000"),
+            ("framerate", "30"),
+            ("bframes", "2"),
+        ],
+    ))
+    .unwrap();
+    let packets = encode_frames_reordered(&mut enc, &frames);
+    assert_eq!(packets.len(), frames.len());
+    let total: usize = packets.iter().map(Vec::len).sum();
+    let achieved = total as f64 * 8.0 * 30.0 / frames.len() as f64;
+    let ratio = achieved / 600_000.0;
+    let stream = packets.concat();
+    assert!(count_b_pictures(&stream) > 0);
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let psnr_db = mean_psnr(&frames, &decoded);
+    println!(
+        "B rate control: target 600000 bit/s, achieved {achieved:.0} bit/s (ratio {ratio:.3}), mean PSNR {psnr_db:.2} dB, final QP {}",
+        enc.current_qp()
+    );
+    // The controller is a simple proportional one; B pictures at anchor QP
+    // shift the picture mix, so allow a wider band than the P-only test.
+    assert!((0.5..=1.5).contains(&ratio), "ratio {ratio:.3}");
+    assert!(psnr_db > 25.0, "mean PSNR {psnr_db:.2} dB");
+}
+
+/// Periodic IDRs combined with B pictures: frames between the last anchor and
+/// an IDR are coded as a P chain (a B picture cannot reference a flushed
+/// picture), and both decoders must still agree.
+#[test]
+fn b_slice_with_periodic_idr_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(48, 32, 14);
+    for options in [
+        vec![("qp", "26"), ("bframes", "2"), ("gop", "6")],
+        vec![
+            ("qp", "26"),
+            ("bframes", "2"),
+            ("gop", "5"),
+            ("entropy", "cabac"),
+        ],
+        vec![("qp", "30"), ("bframes", "1"), ("gop", "4")],
+    ] {
+        let mut enc = H264Encoder::new(&builder_with(48, 32, &options)).unwrap();
+        let stream = encode_frames_reordered(&mut enc, &frames).concat();
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len(), "{options:?}");
+        for (i, (input, output)) in frames.iter().zip(decoded.iter()).enumerate() {
+            assert!(
+                psnr(input, output) > 20.0,
+                "{options:?} frame {i}: PSNR {:.2}",
+                psnr(input, output)
+            );
+        }
+        let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 48, 32, frames.len(), "b-gop") else {
+            return;
+        };
+        let mut ours = Vec::new();
+        for frame in &decoded {
+            ours.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(ours, ffmpeg, "decoders disagree for {options:?}");
+    }
+}

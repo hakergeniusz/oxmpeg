@@ -1,9 +1,11 @@
 //! H.264/AVC encoder for oxmpeg: Baseline CAVLC by default, Main profile
 //! CABAC with the `entropy=cabac` option.
 //!
-//! Pictures are coded as single-slice IDR I pictures or P pictures. The first
-//! picture is an IDR; later pictures are P pictures (unless the `gop` option
-//! asks for periodic IDRs) that reference the previous reconstruction.
+//! Pictures are coded as single-slice IDR I pictures, P pictures, or (with
+//! the `bframes` option) B pictures. The first picture is an IDR; later
+//! pictures are P pictures (unless the `gop` option asks for periodic IDRs)
+//! that reference the previous reconstruction, with B pictures between them
+//! when enabled.
 //!
 //! Intra macroblocks are coded as I_16x16, I_4x4, I_8x8 or I_PCM (H.264
 //! 7.3.4), chosen per macroblock by rate-distortion: intra 16x16 prediction
@@ -57,7 +59,17 @@
 //! - `pcm_fallback` (default on): allow a macroblock to switch to I_PCM when
 //!   it wins the rate-distortion comparison against other intra modes.
 //! - `gop` (default 0): distance between IDR pictures; 0 keeps a single IDR
-//!   at the start and codes everything else as P pictures.
+//!   at the start and codes everything else as P pictures. With B pictures
+//!   enabled an IDR lands on the first reference picture whose display index
+//!   is a multiple of `gop`, and the frames between the previous reference
+//!   and it are coded as a P chain (a B picture cannot reference a picture
+//!   the IDR flushes).
+//! - `bframes` (0..=3, default 0): number of B pictures between reference
+//!   pictures. B macroblocks are B_Skip / B_Direct_16x16 (spatial direct),
+//!   B_L0_16x16, B_Bi_16x16 or intra, chosen by rate-distortion. B pictures
+//!   are not references and are output in display order by `pic_order_cnt`.
+//! - `b_qp_offset` (-12..=12, default 2): QP added to B pictures, which do not
+//!   propagate their error, so they can be coded coarser than their anchors.
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
 //!   partitions (P_8x8) when that wins the rate-distortion comparison.
 //! - `p16x8` (default on): allow P macroblocks to split into two 16x8 or two
@@ -69,7 +81,8 @@
 //! - `entropy` (`cavlc` or `cabac`, default `cavlc`): CABAC switches the SPS to
 //!   Main profile (High when `i8x8` is on) and the PPS to arithmetic coding.
 //!   I_PCM is only available with CAVLC, and CABAC coding covers the
-//!   I_16x16 / I_NxN / P_L0_16x16 / P_16x8 / P_8x16 / P_8x8 decisions.
+//!   I_16x16 / I_NxN / P_L0_16x16 / P_16x8 / P_8x16 / P_8x8 decisions plus
+//!   the B direct / B_L0_16x16 / B_Bi_16x16 decisions.
 
 #![forbid(unsafe_code)]
 
