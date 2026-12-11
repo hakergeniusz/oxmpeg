@@ -937,6 +937,69 @@ fn deblock_nnz(info: &MbDeblockInfo, block_idx: usize) -> u8 {
     }
 }
 
+/// Neighbor macroblock indices for deblocking, with FFmpeg's MBAFF remapping.
+///
+/// In an MBAFF frame a pair is stored as two stacked MBs (the top MB holds the
+/// even lines of a field-coded pair, the bottom MB the odd lines), so the MB
+/// above or left of the current one is not always `mb_y - 1` / `mb_x - 1`:
+/// which of the two stacked MBs is the real neighbor depends on the
+/// field/frame coding of both sides. Mirrors FFmpeg `fill_filter_caches`
+/// (libavcodec/h264_slice.c:2402-2417).
+#[derive(Clone, Copy)]
+struct DeblockNeighbors {
+    /// MB above (adjusted); `None` when there is no row above.
+    top: Option<usize>,
+    /// Left neighbor for the top half of the edge (adjusted).
+    left_top: Option<usize>,
+    /// Left neighbor for the bottom half of the edge (adjusted).
+    left_bot: Option<usize>,
+}
+
+#[inline]
+fn deblock_neighbors(
+    mb_info: &[MbDeblockInfo],
+    mb_x: u32,
+    mb_y: u32,
+    mb_width: u32,
+) -> DeblockNeighbors {
+    let mb_idx = (mb_y * mb_width + mb_x) as usize;
+    let cur_field = mb_info[mb_idx].mb_field;
+    let stride = mb_width as isize;
+
+    // FFmpeg: top_xy = mb_xy - (mb_stride << MB_FIELD(sl))
+    let mut top = mb_idx as isize - stride * if cur_field { 2 } else { 1 };
+    let mut left_top = mb_idx as isize - 1;
+    let mut left_bot = left_top;
+
+    // Top MB of the pair: a field-coded MB only has a same-field neighbor
+    // above when that pair is field-coded too; otherwise the MB directly above
+    // is the neighbor. (FFmpeg reads mb_type[top_xy] even at the frame border;
+    // we guard the out-of-range row, where the edge is not filtered anyway.)
+    if mb_y & 1 == 0 && cur_field && top >= 0 && !mb_info[top as usize].mb_field {
+        top += stride;
+    }
+    if mb_x > 0 {
+        let left_field = mb_info[mb_idx - 1].mb_field;
+        if mb_y & 1 == 1 {
+            // Bottom MB of the pair: the top half of the edge borders the
+            // field above the left MB when the modes differ.
+            if left_field != cur_field {
+                left_top -= stride;
+            }
+        } else if left_field != cur_field {
+            // Top MB of the pair: the bottom half of the edge borders the MB
+            // below the left one.
+            left_bot += stride;
+        }
+    }
+
+    DeblockNeighbors {
+        top: (mb_y > 0 && top >= 0).then_some(top as usize),
+        left_top: (mb_x > 0).then_some(left_top as usize),
+        left_bot: (mb_x > 0 && (left_bot as usize) < mb_info.len()).then_some(left_bot as usize),
+    }
+}
+
 /// Compute boundary strengths for all 4 luma edges of a macroblock.
 ///
 /// `is_vertical`: true = vertical edges (left neighbor), false = horizontal edges (above neighbor).
@@ -960,14 +1023,8 @@ fn compute_luma_bs(
     // FFmpeg h264_loopfilter.c:723: mvy_limit = IS_INTERLACED(mb_type) ? 2 : 4
     let mvy_limit: u16 = if cur.mb_field { 2 } else { 4 };
 
-    // For field MBs in MBAFF, the above neighbor is 2*mb_width away (same field
-    // of the pair above), not 1*mb_width (other field of same pair).
-    // FFmpeg: top_xy = mb_xy - (mb_stride << MB_FIELD(sl))
-    let above_stride = if cur.mb_field {
-        2 * mb_width as usize
-    } else {
-        mb_width as usize
-    };
+    // MBAFF-aware top/left neighbors (FFmpeg fill_filter_caches).
+    let nbr = deblock_neighbors(mb_info, mb_x, mb_y, mb_width);
 
     // Compute bS for all four edges even on 8x8-transform MBs. FFmpeg
     // h264_loopfilter.c:631 keeps the internal 4-pixel edges for 4:2:2
@@ -979,8 +1036,13 @@ fn compute_luma_bs(
 
         // For edge 0, the P block is in the neighboring macroblock.
         // Skip if there is no such neighbor.
-        let has_above = if cur.mb_field { mb_y >= 2 } else { mb_y > 0 };
-        if is_mb_edge && (if is_vertical { mb_x == 0 } else { !has_above }) {
+        if is_mb_edge
+            && (if is_vertical {
+                mb_x == 0
+            } else {
+                nbr.top.is_none()
+            })
+        {
             continue;
         }
 
@@ -1003,8 +1065,9 @@ fn compute_luma_bs(
             // P block: one step in the opposite direction.
             let (p_intra, p_nnz, p_ref, p_mv, p_ref_l1, p_mv_l1) = if is_mb_edge {
                 if is_vertical {
-                    // P is in the left macroblock, rightmost column
-                    let left = &mb_info[mb_idx - 1];
+                    // P is in the left macroblock, rightmost column.
+                    // FFmpeg uses left_xy[LTOP] for the cache (fill_filter_caches).
+                    let left = &mb_info[nbr.left_top.expect("left neighbor at mb_x > 0")];
                     let p_idx = luma_block_idx(3, q_by);
                     (
                         left.is_intra,
@@ -1016,8 +1079,9 @@ fn compute_luma_bs(
                     )
                 } else {
                     // P is in the above macroblock, bottom row.
-                    // For field MBs: above = same field of pair above (2*mb_width away).
-                    let above = &mb_info[mb_idx - above_stride];
+                    // The MBAFF remapping selects the same-field MB or the MB
+                    // directly above (deblock_neighbors).
+                    let above = &mb_info[nbr.top.expect("top neighbor at mb_y > 0")];
                     let p_idx = luma_block_idx(q_bx, 3);
                     (
                         above.is_intra,
@@ -1049,7 +1113,7 @@ fn compute_luma_bs(
             // In MBAFF: vertical (dir=0) edges always get bS=4; horizontal (dir=1)
             // edges get bS=3 when either MB is interlaced.
             let is_interlaced_edge = if is_mb_edge && !is_vertical {
-                let neighbor_field = mb_info[mb_idx - above_stride].mb_field;
+                let neighbor_field = mb_info[nbr.top.expect("top neighbor at mb_y > 0")].mb_field;
                 cur.mb_field || neighbor_field
             } else {
                 false
@@ -1058,7 +1122,7 @@ fn compute_luma_bs(
             // FFmpeg h264_loopfilter.c:557-559: horizontal inter MB boundary
             // with mixed interlace modes → bS=1, skip MV check.
             if is_mb_edge && !is_vertical && !p_intra && !q_intra {
-                let neighbor_field = mb_info[mb_idx - above_stride].mb_field;
+                let neighbor_field = mb_info[nbr.top.expect("top neighbor at mb_y > 0")].mb_field;
                 if cur.mb_field != neighbor_field {
                     *bs_val = 1;
                     continue;
@@ -1274,18 +1338,19 @@ fn compute_mbaff_vert_bs(
         [2, 2, 2, 2, 3, 3, 3, 3]
     };
 
+    // MBAFF-aware left neighbors (FFmpeg fill_filter_caches).
+    let nbr = deblock_neighbors(mb_info, mb_idx as u32 % mb_width, mb_y, mb_width);
+
     // j selects which neighbor MB (top=0 or bottom=1 of the left pair)
-    // FFmpeg: j = MB_FIELD ? i>>2 : i&1
+    // FFmpeg: j = MB_FIELD ? i>>2 : i&1, LEFT(j) = j
     for i in 0..8usize {
         let j = if cur_mb_field { i >> 2 } else { i & 1 };
 
         // Left neighbor MB: top (j=0) or bottom (j=1) of the left pair
         let left_mb_idx = if j == 0 {
-            // Top of left pair: (mb_y & !1) * mb_width + (mb_x - 1)
-            ((mb_y & !1) * mb_width + (mb_idx as u32 % mb_width) - 1) as usize
+            nbr.left_top.expect("left neighbor at mb_x > 0")
         } else {
-            // Bottom of left pair: (mb_y | 1) * mb_width + (mb_x - 1)
-            ((mb_y | 1) * mb_width + (mb_idx as u32 % mb_width) - 1) as usize
+            nbr.left_bot.expect("left neighbor at mb_x > 0")
         };
 
         let left = &mb_info[left_mb_idx];
@@ -1358,11 +1423,14 @@ fn deblock_mbaff_first_vert_edge(
     if mb_x == 0 {
         return false;
     }
-    let left_top_idx = ((mb_y & !1) * mb_width + mb_x - 1) as usize;
-    let left_bot_idx = ((mb_y | 1) * mb_width + mb_x - 1) as usize;
+    // FFmpeg filter_mb uses sl->left_mb_xy[LEFT(j)]: the top/bottom field MBs
+    // of the left pair, remapped by fill_filter_caches for MBAFF.
+    let nbr = deblock_neighbors(mb_info, mb_x, mb_y, mb_width);
+    let left_top_idx = nbr.left_top.expect("left neighbor at mb_x > 0");
+    let left_bot_idx = nbr.left_bot.expect("left neighbor at mb_x > 0");
 
     // Check if left pair has a different interlace mode
-    // (use top-of-left-pair's field flag as representative of the pair)
+    // (FFmpeg: IS_INTERLACED(mb_type ^ sl->left_type[LTOP]))
     let left_field = mb_info[left_top_idx].mb_field;
     if !(cur.mb_field ^ left_field) {
         return false; // Same interlace mode, no special handling needed
@@ -1559,8 +1627,11 @@ fn deblock_mbaff_horiz_edge0(
     let above_top_idx = ((mb_y - 2) * mb_width + mb_x) as usize;
     let above_bot_idx = ((mb_y - 1) * mb_width + mb_x) as usize;
 
-    // The above pair must be interlaced (field-mode)
-    if !mb_info[above_top_idx].mb_field {
+    // The above pair must be interlaced (field-mode).
+    // FFmpeg tests IS_INTERLACED(mbm_type & ~mb_type) with mbm_type = top_type,
+    // i.e. the MBAFF-remapped MB above (fill_filter_caches).
+    let top_idx = deblock_neighbors(mb_info, mb_x, mb_y, mb_width).top;
+    if !top_idx.is_some_and(|t| mb_info[t].mb_field) {
         return false;
     }
 
@@ -1760,25 +1831,20 @@ fn deblock_mb(
         pic.chroma_format_idc == 2,
     );
 
-    // For field MBs in MBAFF, the above neighbor is 2*mb_width away (same field
-    // of pair above). For frame MBs, it's 1*mb_width (standard).
-    let above_stride = if cur_mb_field {
-        2 * mb_width as usize
-    } else {
-        mb_width as usize
-    };
-    let has_above = if cur_mb_field { mb_y >= 2 } else { mb_y > 0 };
+    // MBAFF-aware top/left neighbors (FFmpeg fill_filter_caches).
+    let nbr = deblock_neighbors(mb_info, mb_x, mb_y, mb_width);
+    let has_above = nbr.top.is_some();
 
     // For idc == 2, determine which neighbors are in a different slice.
     // Neighbors in different slices are treated as unavailable (bS=0 for that edge).
     let cur_slice = slice_table[mb_idx];
     let left_available = if params.disable_deblocking_filter_idc == 2 && mb_x > 0 {
-        slice_table[mb_idx - 1] == cur_slice
+        slice_table[nbr.left_bot.expect("left neighbor at mb_x > 0")] == cur_slice
     } else {
         mb_x > 0
     };
     let top_available = if params.disable_deblocking_filter_idc == 2 && has_above {
-        slice_table[mb_idx - above_stride] == cur_slice
+        slice_table[nbr.top.expect("top neighbor")] == cur_slice
     } else {
         has_above
     };
@@ -1864,7 +1930,7 @@ fn deblock_mb(
                 let neighbor_qp = if is_vertical && mb_x > 0 {
                     Some(mb_info[mb_idx - 1].qp)
                 } else if !is_vertical && has_above {
-                    Some(mb_info[mb_idx - above_stride].qp)
+                    Some(mb_info[nbr.top.expect("top neighbor")].qp)
                 } else {
                     None
                 };
@@ -1925,7 +1991,7 @@ fn deblock_mb(
                         Some(chroma_qp(mb_info[mb_idx - 1].qp, offset, bit_depth_luma))
                     } else if !is_vertical && has_above {
                         Some(chroma_qp(
-                            mb_info[mb_idx - above_stride].qp,
+                            mb_info[nbr.top.expect("top neighbor")].qp,
                             offset,
                             bit_depth_luma,
                         ))

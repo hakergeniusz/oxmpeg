@@ -87,9 +87,10 @@ struct ColView<'a> {
     col: &'a ColPic,
     w: usize,
     base_mb: usize,
-    /// 8x8 row stride with FFmpeg's per-row MB padding removed
-    /// (`b8_stride` minus `4` per MB row).
-    b8_v: usize,
+    /// FFmpeg's `b8_stride`: 8x8 row step used on the padded `ref_index`
+    /// array (2 normally, 0 for the field-row remap, `2 + 4 * mb_stride`
+    /// for the field view of a frame).
+    b8: usize,
     b4: usize,
     /// FFmpeg's `l1ref0 += 2` for odd pair rows when `b8_stride == 0`.
     ref_off: usize,
@@ -99,20 +100,30 @@ struct ColView<'a> {
 
 impl ColView<'_> {
     /// Read a raw reference index in FFmpeg's 8x8 domain.
+    ///
+    /// FFmpeg indexes `ref_index` from the *padded* MB address
+    /// (`&ref_index[4 * mb_xy]` with `mb_xy = mb_x + mb_y * mb_stride`,
+    /// `mb_stride = mb_width + 1`), so the flat index is decomposed with the
+    /// padded row width before mapping back to a real MB.
     fn ref_at(&self, list: usize, x8: usize, y8: usize) -> i8 {
-        let o8 = x8 + y8 * self.b8_v + self.ref_off;
-        let mb_off = o8 / (4 * self.w);
-        let rem = o8 % (4 * self.w);
-        let target = self.base_mb + mb_off;
+        let o8 = x8 + y8 * self.b8 + self.ref_off;
+        let mb_x = self.base_mb % self.w;
+        let mb_y = self.base_mb / self.w;
+        let padded_w = 4 * (self.w + 1);
+        let within = 4 * mb_x + o8;
+        let row = mb_y + within / padded_w;
+        let rem = within % padded_w;
+        let target = row * self.w + rem / 4;
+        let blk = rem % 4;
         let raw = if list == 0 {
             &self.col.raw_l0
         } else {
             &self.col.raw_l1
         };
         if raw.is_empty() {
-            // Fall back to the per-4x4 (frame-domain) indices: 8x8 `rem`
+            // Fall back to the per-4x4 (frame-domain) indices: 8x8 `blk`
             // within the MB maps to its top-left 4x4 block.
-            let idx = target * 16 + 8 * (rem >> 1) + 2 * (rem & 1);
+            let idx = target * 16 + 8 * (blk >> 1) + 2 * (blk & 1);
             let refs = if list == 0 {
                 &self.col.ref_l0
             } else {
@@ -120,7 +131,7 @@ impl ColView<'_> {
             };
             refs.get(idx).copied().unwrap_or(-1)
         } else {
-            raw.get(target * 4 + rem).copied().unwrap_or(-1)
+            raw.get(target * 4 + blk).copied().unwrap_or(-1)
         }
     }
 
@@ -279,7 +290,7 @@ fn setup_col_view<'a>(
         mb_xy = mb_y * w + mb_x as usize;
         mb_type_col[0] = base_kind_at(ctx, mb_xy);
         mb_type_col[1] = base_kind_at(ctx, mb_xy + w);
-        b8 = 2 + 4 * w;
+        b8 = 2 + 4 * (w + 1);
         b4 *= 6;
         let i0 = mb_type_col[0] & MBK_INTERLACED != 0;
         let i1 = mb_type_col[1] & MBK_INTERLACED != 0;
@@ -300,13 +311,7 @@ fn setup_col_view<'a>(
             col,
             w,
             base_mb: mb_xy,
-            b8_v: if b8 == 0 {
-                0
-            } else if b8 == 2 {
-                2
-            } else {
-                4 * w + 2
-            },
+            b8,
             b4,
             ref_off,
             mv_y4_off,
@@ -740,8 +745,9 @@ fn pred_temp_direct_motion(
 /// compares as `> 33` in the unsigned check at h264_direct.c:426/461.
 const X264_BUILD_GT_33: bool = true;
 
-// Experiment switch: convert MBAFF field-domain refs to frame indices for MC.
-const CONVERT_FIELD_REFS: bool = false;
+// Convert MBAFF field-domain refs to frame indices for MC: ref_pics holds
+// one entry per frame, while the direct maps work in FFmpeg's raw field domain.
+const CONVERT_FIELD_REFS: bool = true;
 
 /// Median prediction of the matching reference (h264_direct.c:245-266).
 fn mvpred_median(n: &crate::mvpred::NeighborInfo, r: i8) -> [i16; 2] {

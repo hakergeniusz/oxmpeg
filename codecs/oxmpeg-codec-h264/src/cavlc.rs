@@ -819,6 +819,8 @@ pub fn decode_mb_cavlc(
     direct_8x8_inference_flag: bool,
     decode_chroma: bool,
     mb_field: bool,
+    // MBAFF field MB: ref_idx range is doubled (FFmpeg ref_count << MB_MBAFF).
+    mbaff: bool,
     chroma_format_idc: u8,
 ) -> Result<Macroblock> {
     let mut mb = Macroblock::default();
@@ -1032,7 +1034,7 @@ pub fn decode_mb_cavlc(
             0 => {
                 // P_L0_16x16: one ref_idx, one mvd
                 let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
-                mb.ref_idx_l0[0] = r;
+                mb.ref_idx_l0[0] = if mbaff { r >> 1 } else { r };
                 mb.ref_idx_raw_l0[0] = r;
                 mb.mvd_l0[0][0] = get_se_golomb(br)? as i16;
                 mb.mvd_l0[0][1] = get_se_golomb(br)? as i16;
@@ -1040,10 +1042,10 @@ pub fn decode_mb_cavlc(
             1 | 2 => {
                 // P_L0_L0_16x8 / P_L0_L0_8x16: two ref_idx, two mvd
                 let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
-                mb.ref_idx_l0[0] = r;
+                mb.ref_idx_l0[0] = if mbaff { r >> 1 } else { r };
                 mb.ref_idx_raw_l0[0] = r;
                 let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
-                mb.ref_idx_l0[1] = r;
+                mb.ref_idx_l0[1] = if mbaff { r >> 1 } else { r };
                 mb.ref_idx_raw_l0[1] = r;
                 mb.mvd_l0[0][0] = get_se_golomb(br)? as i16;
                 mb.mvd_l0[0][1] = get_se_golomb(br)? as i16;
@@ -1075,7 +1077,7 @@ pub fn decode_mb_cavlc(
                 };
                 for i in 0..4 {
                     let r = read_ref_idx(br, ref_count)? as i8;
-                    mb.ref_idx_l0[i] = r;
+                    mb.ref_idx_l0[i] = if mbaff { r >> 1 } else { r };
                     mb.ref_idx_raw_l0[i] = r;
                 }
 
@@ -1128,7 +1130,7 @@ pub fn decode_mb_cavlc(
                 let info = &B_SUB_MB_TYPE_INFO[mb.sub_mb_type[i] as usize];
                 if info.2 {
                     let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
-                    mb.ref_idx_l0[i] = r;
+                    mb.ref_idx_l0[i] = if mbaff { r >> 1 } else { r };
                     mb.ref_idx_raw_l0[i] = r;
                 }
             }
@@ -1140,7 +1142,7 @@ pub fn decode_mb_cavlc(
                 let info = &B_SUB_MB_TYPE_INFO[mb.sub_mb_type[i] as usize];
                 if info.3 {
                     let r = read_ref_idx(br, _num_ref_idx_l1_active)? as i8;
-                    mb.ref_idx_l1[i] = r;
+                    mb.ref_idx_l1[i] = if mbaff { r >> 1 } else { r };
                     mb.ref_idx_raw_l1[i] = r;
                 }
             }
@@ -1184,7 +1186,7 @@ pub fn decode_mb_cavlc(
             for p in 0..part_count {
                 if mb.b_list_flags[p][0] {
                     let r = read_ref_idx(br, num_ref_idx_l0_active)? as i8;
-                    mb.ref_idx_l0[p] = r;
+                    mb.ref_idx_l0[p] = if mbaff { r >> 1 } else { r };
                     mb.ref_idx_raw_l0[p] = r;
                 }
             }
@@ -1192,7 +1194,7 @@ pub fn decode_mb_cavlc(
             for p in 0..part_count {
                 if mb.b_list_flags[p][1] {
                     let r = read_ref_idx(br, _num_ref_idx_l1_active)? as i8;
-                    mb.ref_idx_l1[p] = r;
+                    mb.ref_idx_l1[p] = if mbaff { r >> 1 } else { r };
                     mb.ref_idx_raw_l1[p] = r;
                 }
             }
