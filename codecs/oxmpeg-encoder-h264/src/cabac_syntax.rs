@@ -61,12 +61,13 @@ pub struct SliceCheckpoint {
     last_delta: i32,
     mb: usize,
     mb_skip: bool,
+    mb_direct: bool,
     mb_intra16x16_or_pcm: bool,
     mb_intra: bool,
     chroma_pred_mode: u8,
     cbp: u32,
-    mvd_blocks: [[u8; 2]; 16],
-    mvd_cache: [[u8; 2]; 40],
+    mvd_blocks: [[[u8; 2]; 16]; 2],
+    mvd_cache: [[[u8; 2]; 40]; 2],
 }
 
 /// CABAC state for one slice: arithmetic writer, adaptive contexts and the
@@ -81,6 +82,9 @@ pub struct CabacSlice {
     last_delta: i32,
     /// Per-MB skip flag.
     mb_skip: Vec<bool>,
+    /// Per-MB flag: the macroblock used B direct prediction (including
+    /// B_Skip, which is direct mode by definition).
+    mb_direct: Vec<bool>,
     /// Per-MB flag: `mb_type` was I_16x16 or I_PCM.
     mb_intra16x16_or_pcm: Vec<bool>,
     /// Per-MB intra flag.
@@ -90,11 +94,13 @@ pub struct CabacSlice {
     /// Per-MB CBP, decoder layout: bits 0-3 luma 8x8, bits 4-5 chroma,
     /// bits 6-7 chroma DC coded, bit 8 luma DC coded.
     cbp: Vec<u32>,
-    /// Per-MB MVD neighbour context, sixteen 4x4 blocks in raster order.
-    mvd_blocks: Vec<[u8; 2]>,
-    /// scan8-style MVD cache of the macroblock being coded (row 1 col 4 is
-    /// the first block, row 0 and column 3 hold the neighbour borders).
-    mvd_cache: [[u8; 2]; 40],
+    /// Per-MB MVD neighbour context, sixteen 4x4 blocks in raster order,
+    /// for lists 0 and 1.
+    mvd_blocks: [Vec<[u8; 2]>; 2],
+    /// scan8-style MVD caches of the macroblock being coded (row 1 col 4 is
+    /// the first block, row 0 and column 3 hold the neighbour borders), one
+    /// per reference list.
+    mvd_cache: [[[u8; 2]; 40]; 2],
 }
 
 impl CabacSlice {
@@ -114,12 +120,13 @@ impl CabacSlice {
             last_qp: i32::from(qp),
             last_delta: 0,
             mb_skip: vec![false; total],
+            mb_direct: vec![false; total],
             mb_intra16x16_or_pcm: vec![false; total],
             mb_intra: vec![false; total],
             chroma_pred_mode: vec![0; total],
             cbp: vec![0; total],
-            mvd_blocks: vec![[0; 2]; total * 16],
-            mvd_cache: [[0; 2]; 40],
+            mvd_blocks: [vec![[0; 2]; total * 16], vec![[0; 2]; total * 16]],
+            mvd_cache: [[[0; 2]; 40]; 2],
         }
     }
 
@@ -135,11 +142,19 @@ impl CabacSlice {
             last_delta: self.last_delta,
             mb,
             mb_skip: self.mb_skip[mb],
+            mb_direct: self.mb_direct[mb],
             mb_intra16x16_or_pcm: self.mb_intra16x16_or_pcm[mb],
             mb_intra: self.mb_intra[mb],
             chroma_pred_mode: self.chroma_pred_mode[mb],
             cbp: self.cbp[mb],
-            mvd_blocks: self.mvd_blocks[mb * 16..(mb + 1) * 16].try_into().unwrap(),
+            mvd_blocks: [
+                self.mvd_blocks[0][mb * 16..(mb + 1) * 16]
+                    .try_into()
+                    .unwrap(),
+                self.mvd_blocks[1][mb * 16..(mb + 1) * 16]
+                    .try_into()
+                    .unwrap(),
+            ],
             mvd_cache: self.mvd_cache,
         }
     }
@@ -152,11 +167,15 @@ impl CabacSlice {
         self.last_delta = checkpoint.last_delta;
         let mb = checkpoint.mb;
         self.mb_skip[mb] = checkpoint.mb_skip;
+        self.mb_direct[mb] = checkpoint.mb_direct;
         self.mb_intra16x16_or_pcm[mb] = checkpoint.mb_intra16x16_or_pcm;
         self.mb_intra[mb] = checkpoint.mb_intra;
         self.chroma_pred_mode[mb] = checkpoint.chroma_pred_mode;
         self.cbp[mb] = checkpoint.cbp;
-        self.mvd_blocks[mb * 16..(mb + 1) * 16].copy_from_slice(&checkpoint.mvd_blocks);
+        for list in 0..2 {
+            self.mvd_blocks[list][mb * 16..(mb + 1) * 16]
+                .copy_from_slice(&checkpoint.mvd_blocks[list]);
+        }
         self.mvd_cache = checkpoint.mvd_cache;
     }
 
@@ -526,6 +545,94 @@ impl CabacSlice {
         self.writer.encode_bin(&mut self.ctx[11 + c], skip);
     }
 
+    /// Code `mb_skip_flag` of a B macroblock (contexts 24-26).
+    pub fn b_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool) {
+        let mut c = 0usize;
+        if mb_x > 0 && !self.mb_skip[mb_y * self.mb_width + mb_x - 1] {
+            c += 1;
+        }
+        if mb_y > 0 && !self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
+            c += 1;
+        }
+        self.writer.encode_bin(&mut self.ctx[24 + c], skip);
+    }
+
+    /// Neighbour context of the B `mb_type` first bin (H.264 9.3.3.1.1.4):
+    /// count the neighbours that are neither direct nor skipped.
+    fn b_type_ctx(&self, mb_x: usize, mb_y: usize) -> usize {
+        let mut c = 0usize;
+        if mb_x > 0 {
+            let i = mb_y * self.mb_width + mb_x - 1;
+            if !self.mb_direct[i] && !self.mb_skip[i] {
+                c += 1;
+            }
+        }
+        if mb_y > 0 {
+            let i = (mb_y - 1) * self.mb_width + mb_x;
+            if !self.mb_direct[i] && !self.mb_skip[i] {
+                c += 1;
+            }
+        }
+        c
+    }
+
+    /// Code `mb_type` B_Direct_16x16.
+    pub fn b_direct_type(&mut self, mb_x: usize, mb_y: usize) {
+        let c = self.b_type_ctx(mb_x, mb_y);
+        self.writer.encode_bin(&mut self.ctx[27 + c], false);
+    }
+
+    /// Code `mb_type` B_L0_16x16.
+    pub fn b_l0_16x16(&mut self, mb_x: usize, mb_y: usize) {
+        let c = self.b_type_ctx(mb_x, mb_y);
+        self.writer.encode_bin(&mut self.ctx[27 + c], true);
+        self.writer.encode_bin(&mut self.ctx[30], false);
+        self.writer.encode_bin(&mut self.ctx[32], false);
+    }
+
+    /// Code `mb_type` B_Bi_16x16.
+    pub fn b_bi_16x16(&mut self, mb_x: usize, mb_y: usize) {
+        let c = self.b_type_ctx(mb_x, mb_y);
+        self.writer.encode_bin(&mut self.ctx[27 + c], true);
+        self.writer.encode_bin(&mut self.ctx[30], true);
+        self.writer.encode_bin(&mut self.ctx[31], false);
+        self.writer.encode_bin(&mut self.ctx[32], false);
+        self.writer.encode_bin(&mut self.ctx[32], false);
+        self.writer.encode_bin(&mut self.ctx[32], false);
+    }
+
+    /// Code the intra escape of the B `mb_type` binarization: the four-bit
+    /// value 13 (1101) selects an intra macroblock.
+    fn b_intra_escape(&mut self, mb_x: usize, mb_y: usize) {
+        let c = self.b_type_ctx(mb_x, mb_y);
+        self.writer.encode_bin(&mut self.ctx[27 + c], true);
+        self.writer.encode_bin(&mut self.ctx[30], true);
+        self.writer.encode_bin(&mut self.ctx[31], true);
+        self.writer.encode_bin(&mut self.ctx[32], true);
+        self.writer.encode_bin(&mut self.ctx[32], false);
+        self.writer.encode_bin(&mut self.ctx[32], true);
+    }
+
+    /// Code a B-slice intra I_16x16 macroblock type.
+    pub fn b_intra_16x16(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        pred_mode: u8,
+        chroma_cbp: u32,
+        luma_cbp: bool,
+    ) {
+        self.b_intra_escape(mb_x, mb_y);
+        self.intra_mb_type(mb_x, mb_y, 32, false, pred_mode, chroma_cbp, luma_cbp);
+    }
+
+    /// Code a B-slice I_NxN macroblock type (the I_4x4 vs I_16x16 bin; the
+    /// 8x8 transform flag that follows distinguishes I_8x8).
+    pub fn b_intra_nxn(&mut self, mb_x: usize, mb_y: usize) {
+        self.b_intra_escape(mb_x, mb_y);
+        self.writer.encode_bin(&mut self.ctx[32], false);
+    }
+
     /// Code the intra/inter decision and the inter `mb_type` of a P slice.
     ///
     /// `mb_type` is the H.264 Table 7-13 value: 0 = P_L0_16x16,
@@ -742,20 +849,23 @@ impl CabacSlice {
     /// row from the top neighbour's bottom row, and intra neighbours
     /// contribute zeros.
     pub fn begin_inter_mb(&mut self, mb_x: usize, mb_y: usize) {
-        self.mvd_cache = [[0; 2]; 40];
-        if mb_y > 0 {
-            let top = (mb_y - 1) * self.mb_width + mb_x;
-            if !self.mb_intra[top] {
-                for col in 0..4 {
-                    self.mvd_cache[4 + col] = self.mvd_blocks[top * 16 + 12 + col];
+        self.mvd_cache = [[[0; 2]; 40]; 2];
+        for list in 0..2 {
+            if mb_y > 0 {
+                let top = (mb_y - 1) * self.mb_width + mb_x;
+                if !self.mb_intra[top] {
+                    for col in 0..4 {
+                        self.mvd_cache[list][4 + col] = self.mvd_blocks[list][top * 16 + 12 + col];
+                    }
                 }
             }
-        }
-        if mb_x > 0 {
-            let left = mb_y * self.mb_width + mb_x - 1;
-            if !self.mb_intra[left] {
-                for row in 0..4 {
-                    self.mvd_cache[(1 + row) * 8 + 3] = self.mvd_blocks[left * 16 + row * 4 + 3];
+            if mb_x > 0 {
+                let left = mb_y * self.mb_width + mb_x - 1;
+                if !self.mb_intra[left] {
+                    for row in 0..4 {
+                        self.mvd_cache[list][(1 + row) * 8 + 3] =
+                            self.mvd_blocks[list][left * 16 + row * 4 + 3];
+                    }
                 }
             }
         }
@@ -764,10 +874,18 @@ impl CabacSlice {
     /// Code the MVD of one inter partition and fill its blocks in the
     /// context cache (FFmpeg DECODE_CABAC_MB_MVD, h264_cabac.c:1543-1556).
     /// `(x4, y4, w4, h4)` is the partition in 4x4 luma blocks.
-    pub fn partition_mvd(&mut self, x4: usize, y4: usize, w4: usize, h4: usize, mvd: [i32; 2]) {
+    pub fn partition_mvd(
+        &mut self,
+        list: usize,
+        x4: usize,
+        y4: usize,
+        w4: usize,
+        h4: usize,
+        mvd: [i32; 2],
+    ) {
         let pos = 12 + x4 + y4 * 8;
-        let left = self.mvd_cache[pos - 1];
-        let top = self.mvd_cache[pos - 8];
+        let left = self.mvd_cache[list][pos - 1];
+        let top = self.mvd_cache[list][pos - 8];
         let amvd = [
             i32::from(left[0]) + i32::from(top[0]),
             i32::from(left[1]) + i32::from(top[1]),
@@ -777,7 +895,7 @@ impl CabacSlice {
         let abs = [abs_x, abs_y];
         for by in y4..y4 + h4 {
             for bx in x4..x4 + w4 {
-                self.mvd_cache[(1 + by) * 8 + 4 + bx] = abs;
+                self.mvd_cache[list][(1 + by) * 8 + 4 + bx] = abs;
             }
         }
     }
@@ -785,16 +903,18 @@ impl CabacSlice {
     /// Store the MVD context of a finished inter macroblock.
     pub fn end_inter_mb(&mut self, mb_x: usize, mb_y: usize) {
         let mb = mb_y * self.mb_width + mb_x;
-        for raster in 0..16 {
-            self.mvd_blocks[mb * 16 + raster] =
-                self.mvd_cache[(1 + raster / 4) * 8 + 4 + raster % 4];
+        for list in 0..2 {
+            for raster in 0..16 {
+                self.mvd_blocks[list][mb * 16 + raster] =
+                    self.mvd_cache[list][(1 + raster / 4) * 8 + 4 + raster % 4];
+            }
         }
     }
 
     /// Code `mvd` of one P_L0_16x16 partition (single reference list).
     pub fn mvd(&mut self, mb_x: usize, mb_y: usize, mvd: [i32; 2]) {
         self.begin_inter_mb(mb_x, mb_y);
-        self.partition_mvd(0, 0, 4, 4, mvd);
+        self.partition_mvd(0, 0, 0, 4, 4, mvd);
         self.end_inter_mb(mb_x, mb_y);
     }
 
@@ -850,6 +970,7 @@ impl CabacSlice {
         mb_x: usize,
         mb_y: usize,
         skip: bool,
+        direct: bool,
         intra16x16_or_pcm: bool,
         intra: bool,
         chroma_pred: u8,
@@ -857,6 +978,7 @@ impl CabacSlice {
     ) {
         let i = mb_y * self.mb_width + mb_x;
         self.mb_skip[i] = skip;
+        self.mb_direct[i] = direct;
         self.mb_intra16x16_or_pcm[i] = intra16x16_or_pcm;
         self.mb_intra[i] = intra;
         self.chroma_pred_mode[i] = chroma_pred;
@@ -869,7 +991,9 @@ impl CabacSlice {
             // The decoder's MVD table holds zeros for skipped and intra
             // macroblocks (write_back_motion); neighbours only read it for
             // inter ones.
-            self.mvd_blocks[i * 16..(i + 1) * 16].fill([0; 2]);
+            for list in 0..2 {
+                self.mvd_blocks[list][i * 16..(i + 1) * 16].fill([0; 2]);
+            }
         }
     }
 }

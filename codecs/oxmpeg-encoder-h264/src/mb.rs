@@ -7,10 +7,12 @@
 
 use oxmpeg_codec_h264::deblock::MbDeblockInfo;
 use oxmpeg_codec_h264::dequant::{self, Dequant4Table, Dequant8Table};
+use oxmpeg_codec_h264::direct::{MBK_8X8, MBK_8X16, MBK_16X8, MBK_16X16, MBK_INTRA};
 use oxmpeg_codec_h264::idct;
 use oxmpeg_codec_h264::intra_pred;
 use oxmpeg_codec_h264::mc::{
-    McScratch, mc_chroma, mc_luma, mv_to_ref_pos_chroma, mv_to_ref_pos_luma,
+    McScratch, avg_pixels_inplace, mc_chroma, mc_chroma_avg, mc_luma, mv_to_ref_pos_chroma,
+    mv_to_ref_pos_luma,
 };
 use oxmpeg_codec_h264::mvpred::{self, MvContext};
 use oxmpeg_codec_h264::tables::{ZIGZAG_SCAN_4X4, ZIGZAG_SCAN_8X8, ZIGZAG_SCAN_8X8_CAVLC};
@@ -44,6 +46,20 @@ const MB_TYPE_P_L0_8X16: u32 = 2;
 /// Macroblock type `P_8x8` in a P slice (H.264 Table 7-13): four 8x8
 /// sub-macroblock partitions, each with its own `sub_mb_type` and MV.
 const MB_TYPE_P_8X8: u32 = 3;
+
+/// Intra macroblock types are offset by this much in a B slice (H.264
+/// Table 7-14): the 23 B inter types come first.
+const B_SLICE_INTRA_OFFSET: u32 = 23;
+
+/// Macroblock type `B_Direct_16x16` in a B slice (H.264 Table 7-14).
+const MB_TYPE_B_DIRECT_16X16: u32 = 0;
+
+/// Macroblock type `B_L0_16x16` in a B slice (H.264 Table 7-14).
+const MB_TYPE_B_L0_16X16: u32 = 1;
+
+/// Macroblock type `B_Bi_16x16` in a B slice (H.264 Table 7-14): average of
+/// one list-0 and one list-1 prediction.
+const MB_TYPE_B_BI_16X16: u32 = 3;
 
 /// Sub-partitions of one 8x8 partition per `sub_mb_type` of a P slice
 /// (H.264 Table 7-17), in coding order, as `(x4, y4, w4, h4)` offsets in 4x4
@@ -101,8 +117,26 @@ impl PartitionPlan {
 }
 
 /// Saved motion-vector context of one macroblock: `(mv, ref_idx)` of its
-/// sixteen 4x4 blocks.
-type MvState = ([[i16; 2]; 16], [i8; 16]);
+/// sixteen 4x4 blocks, for both reference lists.
+type MvState = ([[i16; 2]; 16], [i8; 16], [[i16; 2]; 16], [i8; 16]);
+
+/// Per-4x4 direct prediction of one B macroblock: `(mv L0, ref L0, mv L1,
+/// ref L1)` for each block in raster order.
+type DirectBlocks = [([i16; 2], i8, [i16; 2], i8); 16];
+
+/// Motion data of one coded reference picture, captured for B-slice direct
+/// mode. It mirrors what the decoder keeps in its `ColPic`: per-4x4 list-0
+/// motion vectors and reference indices, per-8x8 raw reference indices, and
+/// the per-macroblock partition classification of `direct::MBK_*`.
+#[derive(Debug, Clone, Default)]
+pub struct ColocatedPic {
+    /// Per 4x4 block: (list-0 motion vector, list-0 reference index).
+    pub blocks_l0: Vec<([i16; 2], i8)>,
+    /// Per 8x8 block: raw list-0 reference index (FFmpeg's `ref_index`).
+    pub raw_l0: Vec<i8>,
+    /// Per macroblock: `direct::MBK_*` classification.
+    pub kind: Vec<u8>,
+}
 
 /// H.264 block scan order (`i8x8 * 4 + i4x4`) mapped to the raster index
 /// (`i4x4_y * 4 + i4x4_x`) of the 4x4 luma block (H.264 6.4.3).
@@ -366,6 +400,15 @@ enum IntraKind {
     Pcm,
 }
 
+/// Slice context of the CABAC intra `mb_type` binarization: I slices use
+/// context base 3, P slices 17, B slices 32 after the B escape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntraCtx {
+    I,
+    P,
+    B,
+}
+
 /// Saved encoder state around a trial macroblock encoding, so the
 /// rate-distortion comparison can try several modes and keep one.
 struct MbState {
@@ -379,6 +422,9 @@ struct MbState {
     /// Motion vectors and reference indices of the sixteen 4x4 blocks.
     mv: [[i16; 2]; 16],
     ref_idx: [i8; 16],
+    /// Same for list 1 (B slices).
+    mv_l1: [[i16; 2]; 16],
+    ref_idx_l1: [i8; 16],
     last_qp: i32,
     /// `transform_size_8x8_flag` of the macroblock.
     transform_8x8: bool,
@@ -508,6 +554,10 @@ pub struct MbCoder {
     /// Whether each macroblock (raster order) was coded intra. The in-loop
     /// deblocking filter needs it for the boundary strength of MB edges.
     is_intra: Vec<bool>,
+    /// Partition classification of each macroblock (raster order), in the
+    /// decoder's `direct::MBK_*` domain: it is what later B pictures'
+    /// direct mode reads from this picture.
+    mb_kind: Vec<u8>,
     /// Whether each macroblock used the 8x8 luma transform.
     transform_8x8: Vec<bool>,
     /// Intra_4x4 prediction mode of every 4x4 luma block in raster order
@@ -561,6 +611,7 @@ impl MbCoder {
             intra,
             transform_8x8_mode,
             is_intra: vec![false; mb_width * mb_height],
+            mb_kind: vec![MBK_INTRA; mb_width * mb_height],
             transform_8x8: vec![false; mb_width * mb_height],
             // Decoders treat a neighbour that is not I_NxN as Intra_4x4 DC
             // when constrained_intra_pred_flag is 0 (this stream signals 0).
@@ -578,16 +629,47 @@ impl MbCoder {
         self.used_p16x8
     }
 
+    /// Captures this picture's motion data for a later B picture's direct
+    /// mode: list-0 MVs and reference indices per 4x4 block, raw list-0
+    /// references per 8x8 block and the per-MB partition classification.
+    pub fn snapshot_colocated(&self) -> ColocatedPic {
+        let mb_height = self.mv_ctx.mb_height as usize;
+        let mb_count = self.mb_width * mb_height;
+        let mut blocks_l0 = Vec::with_capacity(mb_count * 16);
+        let mut raw_l0 = vec![-1i8; mb_count * 4];
+        for mb_y in 0..mb_height {
+            for mb_x in 0..self.mb_width {
+                let idx = mb_y * self.mb_width + mb_x;
+                for blk in 0..16 {
+                    blocks_l0.push(self.mv_ctx.get(mb_x as u32, mb_y as u32, blk));
+                }
+                if !self.is_intra[idx] {
+                    for g in 0..4usize {
+                        // Top-left 4x4 block of the 8x8 partition.
+                        let blk = (g / 2) * 8 + (g % 2) * 2;
+                        raw_l0[idx * 4 + g] = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk).1;
+                    }
+                }
+            }
+        }
+        ColocatedPic {
+            blocks_l0,
+            raw_l0,
+            kind: self.mb_kind.clone(),
+        }
+    }
+
     /// Per-macroblock information for the in-loop deblocking filter, in
     /// raster order (H.264 8.7).
     ///
     /// Mirrors the decoder's `store_deblock_info`: the non-zero counts come
     /// from the same CAVLC totals the bitstream carries, and inter blocks
-    /// report their motion vector and reference picture. There is one
-    /// reference picture, so every valid reference index maps to DPB index 0
-    /// (the decoder compares DPB indices for equality, so the value itself
-    /// only has to be consistent within the picture).
-    pub fn deblock_info(&self) -> Vec<MbDeblockInfo> {
+    /// report their motion vector and reference picture. For P pictures every
+    /// valid reference index maps to identity 0 (the decoder compares
+    /// reference identities for equality, so the value itself only has to be
+    /// consistent within the picture). `b_refs` supplies `[L0, L1]`
+    /// identities for a B picture, where the two lists are distinct pictures.
+    pub fn deblock_info(&self, b_refs: Option<[i32; 2]>) -> Vec<MbDeblockInfo> {
         let mb_count = self.is_intra.len();
         let mut infos = Vec::with_capacity(mb_count);
         for mb_idx in 0..mb_count {
@@ -598,7 +680,7 @@ impl MbCoder {
             let mut info = MbDeblockInfo {
                 is_intra,
                 qp: self.qp,
-                list_count: 1,
+                list_count: if b_refs.is_some() { 2 } else { 1 },
                 transform_8x8,
                 ..MbDeblockInfo::default()
             };
@@ -610,7 +692,17 @@ impl MbCoder {
                     if !is_intra {
                         let (mv, ref_idx) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
                         info.mv[blk] = mv;
-                        info.ref_poc[blk] = if ref_idx >= 0 { 0 } else { i32::MIN };
+                        info.ref_poc[blk] = if ref_idx >= 0 {
+                            b_refs.map_or(0, |r| r[0])
+                        } else {
+                            i32::MIN
+                        };
+                        if let Some(ids) = b_refs {
+                            let (mv_l1, ref_idx_l1) =
+                                self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
+                            info.mv_l1[blk] = mv_l1;
+                            info.ref_poc_l1[blk] = if ref_idx_l1 >= 0 { ids[1] } else { i32::MIN };
+                        }
                     }
                 }
             }
@@ -724,6 +816,7 @@ impl MbCoder {
     ) {
         // An I slice has no inter macroblock types.
         self.is_intra[mb_y * self.mb_width + mb_x] = true;
+        self.mb_kind[mb_y * self.mb_width + mb_x] = MBK_INTRA;
         self.transform_8x8[mb_y * self.mb_width + mb_x] = false;
         if pcm == PcmMode::Force {
             self.write_pcm(bw, source, recon, mb_x, mb_y, 0);
@@ -1940,6 +2033,13 @@ impl MbCoder {
         // Modes 2 (I_16x16), 3 (I_PCM), 5 (I_4x4) and 6 (I_8x8) are intra;
         // 1 (P_L0_16x16), 4 (P_8x8), 7 (P_16x8) and 8 (P_8x16) are inter.
         self.is_intra[mb_y * self.mb_width + mb_x] = matches!(best_mode, 2 | 3 | 5 | 6);
+        self.mb_kind[mb_y * self.mb_width + mb_x] = match best_mode {
+            0 | 1 => MBK_16X16,
+            7 => MBK_16X8,
+            8 => MBK_8X16,
+            4 => MBK_8X8,
+            _ => MBK_INTRA,
+        };
 
         // A coded macroblock ends the current skip run.
         bw.put_ue(skip_run);
@@ -1987,10 +2087,13 @@ impl MbCoder {
     }
 
     /// Marks a macroblock as intra in the motion-vector context: H.264
-    /// 8.4.1.3.1 treats intra neighbours as unused list entries.
+    /// 8.4.1.3.1 treats intra neighbours as unused list entries. Both lists
+    /// are set, matching the decoder's fill for intra macroblocks.
     fn set_mv_intra(&mut self, mb_x: usize, mb_y: usize) {
         for blk in 0..16 {
             self.mv_ctx.set(mb_x as u32, mb_y as u32, blk, [0, 0], -1);
+            self.mv_ctx
+                .set_l1(mb_x as u32, mb_y as u32, blk, [0, 0], -1);
         }
     }
 
@@ -2004,33 +2107,56 @@ impl MbCoder {
         mb_y: usize,
         mv: [i16; 2],
     ) {
-        let (px, py, dx, dy) = mv_to_ref_pos_luma(mv, mb_x as u32, mb_y as u32, 0, 0);
-        let offset = mb_y * 16 * self.luma_stride + mb_x * 16;
+        self.mc_partition(recon, reference, mb_x, mb_y, 0, 0, 16, 16, mv);
+    }
+
+    /// Averages the list-1 prediction of one partition into `recon`, which
+    /// already holds the list-0 prediction, with the decoder's rounding
+    /// `(a + b + 1) >> 1` (unweighted bi-prediction).
+    #[allow(clippy::too_many_arguments)]
+    fn mc_partition_avg(
+        &mut self,
+        recon: &mut PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        x4: usize,
+        y4: usize,
+        w: usize,
+        h: usize,
+        mv: [i16; 2],
+    ) {
+        let mut tmp = [0u8; 256];
+        let (px, py, dx, dy) =
+            mv_to_ref_pos_luma(mv, mb_x as u32, mb_y as u32, x4 as u32, y4 as u32);
         mc_luma(
-            &mut recon.luma[offset..],
-            self.luma_stride,
+            &mut tmp,
+            w,
             &reference.luma,
             self.luma_stride,
             px,
             py,
             dx,
             dy,
-            16,
-            16,
+            w,
+            h,
             self.pic_width,
             self.pic_height,
             &mut self.mc_scratch,
         );
+        let offset = (mb_y * 16 + y4 * 4) * self.luma_stride + mb_x * 16 + x4 * 4;
+        avg_pixels_inplace(&mut recon.luma[offset..], self.luma_stride, &tmp, w, w, h);
 
-        let (cx, cy, cdx, cdy) = mv_to_ref_pos_chroma(mv, mb_x as u32, mb_y as u32, 0, 0);
-        let chroma_offset = mb_y * 8 * self.chroma_stride + mb_x * 8;
+        let (cx, cy, cdx, cdy) =
+            mv_to_ref_pos_chroma(mv, mb_x as u32, mb_y as u32, x4 as u32, y4 as u32);
+        let chroma_offset = (mb_y * 8 + y4 * 2) * self.chroma_stride + mb_x * 8 + x4 * 2;
         for plane in 0..2 {
             let (dst, src) = if plane == 0 {
                 (&mut recon.cb, &reference.cb)
             } else {
                 (&mut recon.cr, &reference.cr)
             };
-            mc_chroma(
+            mc_chroma_avg(
                 &mut dst[chroma_offset..],
                 self.chroma_stride,
                 src,
@@ -2039,12 +2165,25 @@ impl MbCoder {
                 cy,
                 cdx,
                 cdy,
-                8,
-                8,
+                w / 2,
+                h / 2,
                 self.pic_width / 2,
                 self.pic_height / 2,
             );
         }
+    }
+
+    /// Averages the list-1 prediction of a whole 16x16 macroblock into
+    /// `recon`, which already holds the list-0 prediction.
+    fn mc_mb_avg(
+        &mut self,
+        recon: &mut PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mv: [i16; 2],
+    ) {
+        self.mc_partition_avg(recon, reference, mb_x, mb_y, 0, 0, 16, 16, mv);
     }
 
     /// Squared error of the motion-compensated prediction (luma and chroma)
@@ -2253,12 +2392,16 @@ impl MbCoder {
             nnz_cr: [0u8; 4],
             mv: [[0i16; 2]; 16],
             ref_idx: [0i8; 16],
+            mv_l1: [[0i16; 2]; 16],
+            ref_idx_l1: [0i8; 16],
             last_qp: self.last_qp,
             transform_8x8: self.transform_8x8[mb_y * self.mb_width + mb_x],
             modes: [0u8; 16],
         };
         for blk in 0..16 {
             (state.mv[blk], state.ref_idx[blk]) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
+            (state.mv_l1[blk], state.ref_idx_l1[blk]) =
+                self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
         }
         let x = mb_x * 16;
         let y = mb_y * 16;
@@ -2339,6 +2482,13 @@ impl MbCoder {
                 blk,
                 state.mv[blk],
                 state.ref_idx[blk],
+            );
+            self.mv_ctx.set_l1(
+                mb_x as u32,
+                mb_y as u32,
+                blk,
+                state.mv_l1[blk],
+                state.ref_idx_l1[blk],
             );
         }
         self.last_qp = state.last_qp;
@@ -2626,9 +2776,10 @@ impl MbCoder {
     }
 
     fn save_mv(&self, mb_x: usize, mb_y: usize) -> MvState {
-        let mut state = ([[0i16; 2]; 16], [0i8; 16]);
+        let mut state = ([[0i16; 2]; 16], [0i8; 16], [[0i16; 2]; 16], [0i8; 16]);
         for blk in 0..16 {
             (state.0[blk], state.1[blk]) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
+            (state.2[blk], state.3[blk]) = self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
         }
         state
     }
@@ -2637,6 +2788,8 @@ impl MbCoder {
         for blk in 0..16 {
             self.mv_ctx
                 .set(mb_x as u32, mb_y as u32, blk, state.0[blk], state.1[blk]);
+            self.mv_ctx
+                .set_l1(mb_x as u32, mb_y as u32, blk, state.2[blk], state.3[blk]);
         }
     }
 
@@ -3167,6 +3320,7 @@ impl MbCoder {
         mb_y: usize,
     ) {
         self.is_intra[mb_y * self.mb_width + mb_x] = true;
+        self.mb_kind[mb_y * self.mb_width + mb_x] = MBK_INTRA;
         self.transform_8x8[mb_y * self.mb_width + mb_x] = false;
 
         // I_16x16 trial.
@@ -3174,7 +3328,7 @@ impl MbCoder {
         let start = cabac.bits_written();
         let state = self.save_samples(recon, mb_x, mb_y);
         let i16 = self.code_i16x16(source, recon, mb_x, mb_y);
-        self.write_i16x16_cabac(cabac, mb_x, mb_y, &i16, false);
+        self.write_i16x16_cabac(cabac, mb_x, mb_y, &i16, IntraCtx::I);
         let bits = cabac.bits_written() - start;
         self.restore_samples(recon, mb_x, mb_y, state);
         cabac.rollback(checkpoint);
@@ -3187,7 +3341,7 @@ impl MbCoder {
             let start = cabac.bits_written();
             let state = self.save_samples(recon, mb_x, mb_y);
             let coded = self.code_i4x4(source, recon, mb_x, mb_y);
-            self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, false);
+            self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::I);
             let bits = cabac.bits_written() - start;
             self.restore_samples(recon, mb_x, mb_y, state);
             cabac.rollback(checkpoint);
@@ -3204,7 +3358,7 @@ impl MbCoder {
             let start = cabac.bits_written();
             let state = self.save_samples(recon, mb_x, mb_y);
             let coded = self.code_i8x8(source, recon, mb_x, mb_y);
-            self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, false);
+            self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::I);
             let bits = cabac.bits_written() - start;
             self.restore_samples(recon, mb_x, mb_y, state);
             cabac.rollback(checkpoint);
@@ -3217,16 +3371,16 @@ impl MbCoder {
         match best_kind {
             0 => {
                 let coded = self.code_i16x16(source, recon, mb_x, mb_y);
-                self.write_i16x16_cabac(cabac, mb_x, mb_y, &coded, false);
+                self.write_i16x16_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::I);
                 self.mark_dc_modes(mb_x, mb_y);
             }
             1 => {
                 let coded = self.code_i4x4(source, recon, mb_x, mb_y);
-                self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, false);
+                self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::I);
             }
             _ => {
                 let coded = self.code_i8x8(source, recon, mb_x, mb_y);
-                self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, false);
+                self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::I);
             }
         }
     }
@@ -3238,13 +3392,15 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
         coded: &I16Coded,
-        p_slice: bool,
+        ctx: IntraCtx,
     ) {
         let luma_cbp = coded.luma_cbp != 0;
-        if p_slice {
-            cabac.p_intra(mb_x, mb_y, coded.pred_mode, coded.chroma.cbp, luma_cbp);
-        } else {
-            cabac.intra_mb_type(
+        match ctx {
+            IntraCtx::P => cabac.p_intra(mb_x, mb_y, coded.pred_mode, coded.chroma.cbp, luma_cbp),
+            IntraCtx::B => {
+                cabac.b_intra_16x16(mb_x, mb_y, coded.pred_mode, coded.chroma.cbp, luma_cbp)
+            }
+            IntraCtx::I => cabac.intra_mb_type(
                 mb_x,
                 mb_y,
                 3,
@@ -3252,7 +3408,7 @@ impl MbCoder {
                 coded.pred_mode,
                 coded.chroma.cbp,
                 luma_cbp,
-            );
+            ),
         }
         cabac.chroma_pred_mode(mb_x, mb_y, coded.chroma_mode);
         cabac.qp_delta(i32::from(self.qp));
@@ -3296,7 +3452,7 @@ impl MbCoder {
         if dc_nz > 0 {
             cbp |= 0x100;
         }
-        cabac.update_mb(mb_x, mb_y, false, true, true, coded.chroma_mode, cbp);
+        cabac.update_mb(mb_x, mb_y, false, false, true, true, coded.chroma_mode, cbp);
     }
 
     /// Codes one I_4x4 macroblock with CABAC.
@@ -3306,12 +3462,12 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
         coded: &I4Coded,
-        p_slice: bool,
+        ctx: IntraCtx,
     ) {
-        if p_slice {
-            cabac.p_intra_nxn();
-        } else {
-            cabac.intra_nxn(mb_x, mb_y, 3, true);
+        match ctx {
+            IntraCtx::P => cabac.p_intra_nxn(),
+            IntraCtx::B => cabac.b_intra_nxn(mb_x, mb_y),
+            IntraCtx::I => cabac.intra_nxn(mb_x, mb_y, 3, true),
         }
         if self.transform_8x8_mode {
             let ts = self.neighbor_transform_size(mb_x, mb_y);
@@ -3349,6 +3505,7 @@ impl MbCoder {
             mb_y,
             false,
             false,
+            false,
             true,
             coded.chroma_mode,
             stored_cbp,
@@ -3363,12 +3520,12 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
         coded: &I8Coded,
-        p_slice: bool,
+        ctx: IntraCtx,
     ) {
-        if p_slice {
-            cabac.p_intra_nxn();
-        } else {
-            cabac.intra_nxn(mb_x, mb_y, 3, true);
+        match ctx {
+            IntraCtx::P => cabac.p_intra_nxn(),
+            IntraCtx::B => cabac.b_intra_nxn(mb_x, mb_y),
+            IntraCtx::I => cabac.intra_nxn(mb_x, mb_y, 3, true),
         }
         if self.transform_8x8_mode {
             let ts = self.neighbor_transform_size(mb_x, mb_y);
@@ -3411,6 +3568,7 @@ impl MbCoder {
         cabac.update_mb(
             mb_x,
             mb_y,
+            false,
             false,
             false,
             true,
@@ -3507,7 +3665,7 @@ impl MbCoder {
             &coded.chroma,
         );
 
-        cabac.update_mb(mb_x, mb_y, false, false, false, 0, stored_cbp);
+        cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         coded.ssd
     }
 
@@ -3611,6 +3769,7 @@ impl MbCoder {
                 i32::from(part.mv[1]) - i32::from(mvp[1]),
             ];
             cabac.partition_mvd(
+                0,
                 part.x4 as usize,
                 part.y4 as usize,
                 part.w4 as usize,
@@ -3638,7 +3797,7 @@ impl MbCoder {
             coded.luma_cbp,
             &coded.chroma,
         );
-        cabac.update_mb(mb_x, mb_y, false, false, false, 0, stored_cbp);
+        cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
 
@@ -3724,7 +3883,7 @@ impl MbCoder {
                     i32::from(part.mv[0]) - i32::from(mvp[0]),
                     i32::from(part.mv[1]) - i32::from(mvp[1]),
                 ];
-                cabac.partition_mvd(x4, y4, part.w4 as usize, part.h4 as usize, mvd);
+                cabac.partition_mvd(0, x4, y4, part.w4 as usize, part.h4 as usize, mvd);
                 self.set_mv_block(
                     mb_x,
                     mb_y,
@@ -3770,7 +3929,7 @@ impl MbCoder {
             self.clear_nnz(mb_x, mb_y);
         }
 
-        cabac.update_mb(mb_x, mb_y, false, false, false, 0, stored_cbp);
+        cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
 
@@ -3837,7 +3996,7 @@ impl MbCoder {
         let start = cabac.bits_written();
         let state = self.save_samples(recon, mb_x, mb_y);
         let intra = self.code_i16x16(source, recon, mb_x, mb_y);
-        self.write_i16x16_cabac(cabac, mb_x, mb_y, &intra, true);
+        self.write_i16x16_cabac(cabac, mb_x, mb_y, &intra, IntraCtx::P);
         let intra_bits = cabac.bits_written() - start;
         self.restore_samples(recon, mb_x, mb_y, state);
         cabac.rollback(checkpoint);
@@ -3895,7 +4054,7 @@ impl MbCoder {
             let start = cabac.bits_written();
             let state = self.save_samples(recon, mb_x, mb_y);
             let coded = self.code_i4x4(source, recon, mb_x, mb_y);
-            self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, true);
+            self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::P);
             let bits = cabac.bits_written() - start;
             self.restore_samples(recon, mb_x, mb_y, state);
             cabac.rollback(checkpoint);
@@ -3913,7 +4072,7 @@ impl MbCoder {
             let start = cabac.bits_written();
             let state = self.save_samples(recon, mb_x, mb_y);
             let coded = self.code_i8x8(source, recon, mb_x, mb_y);
-            self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, true);
+            self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::P);
             let bits = cabac.bits_written() - start;
             self.restore_samples(recon, mb_x, mb_y, state);
             cabac.rollback(checkpoint);
@@ -3970,10 +4129,18 @@ impl MbCoder {
             self.clear_nnz(mb_x, mb_y);
             self.set_mv(mb_x, mb_y, skip_mv);
             self.mark_dc_modes(mb_x, mb_y);
-            cabac.update_mb(mb_x, mb_y, true, false, false, 0, 0);
+            cabac.update_mb(mb_x, mb_y, true, false, false, false, 0, 0);
+            self.mb_kind[mb_y * self.mb_width + mb_x] = MBK_16X16;
             return skip_ssd;
         }
         cabac.p_skip(mb_x, mb_y, false);
+        self.mb_kind[mb_y * self.mb_width + mb_x] = match best_mode {
+            1 => MBK_16X16,
+            3 => MBK_8X8,
+            6 => MBK_16X8,
+            7 => MBK_8X16,
+            _ => MBK_INTRA,
+        };
         match best_mode {
             1 => {
                 let ssd =
@@ -3984,7 +4151,7 @@ impl MbCoder {
             }
             2 => {
                 let intra = self.code_i16x16(source, recon, mb_x, mb_y);
-                self.write_i16x16_cabac(cabac, mb_x, mb_y, &intra, true);
+                self.write_i16x16_cabac(cabac, mb_x, mb_y, &intra, IntraCtx::P);
                 self.is_intra[mb_y * self.mb_width + mb_x] = true;
                 self.set_mv_intra(mb_x, mb_y);
                 self.mark_dc_modes(mb_x, mb_y);
@@ -3999,7 +4166,7 @@ impl MbCoder {
             }
             4 => {
                 let coded = self.code_i4x4(source, recon, mb_x, mb_y);
-                self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, true);
+                self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::P);
                 self.is_intra[mb_y * self.mb_width + mb_x] = true;
                 self.set_mv_intra(mb_x, mb_y);
                 coded.ssd
@@ -4013,8 +4180,849 @@ impl MbCoder {
             }
             _ => {
                 let coded = self.code_i8x8(source, recon, mb_x, mb_y);
-                self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, true);
+                self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::P);
                 self.is_intra[mb_y * self.mb_width + mb_x] = true;
+                self.set_mv_intra(mb_x, mb_y);
+                coded.ssd
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // B macroblocks
+    // ------------------------------------------------------------------
+
+    /// Median predictor over the neighbours that carry reference `r`
+    /// (FFmpeg h264_direct.c mvpred_median).
+    fn median_matching(n: &mvpred::NeighborInfo, r: i8) -> [i16; 2] {
+        fn mid_pred(a: i16, b: i16, c: i16) -> i16 {
+            let (a, b, c) = (a as i32, b as i32, c as i32);
+            (a + b + c - a.min(b).min(c) - a.max(b).max(c)) as i16
+        }
+        let match_count =
+            i32::from(n.ref_a == r) + i32::from(n.ref_b == r) + i32::from(n.ref_c == r);
+        if match_count > 1 {
+            [
+                mid_pred(n.mv_a[0], n.mv_b[0], n.mv_c[0]),
+                mid_pred(n.mv_a[1], n.mv_b[1], n.mv_c[1]),
+            ]
+        } else if n.ref_a == r {
+            n.mv_a
+        } else if n.ref_b == r {
+            n.mv_b
+        } else {
+            n.mv_c
+        }
+    }
+
+    /// Raw list-`list` reference index of 8x8 partition `(x8, y8)` in the
+    /// colocated picture, in the decoder's `ColView::ref_at` domain.
+    fn col_ref(col: &ColocatedPic, mb_addr: usize, list: usize, x8: usize, y8: usize) -> i8 {
+        if list == 0 {
+            col.raw_l0
+                .get(mb_addr * 4 + y8 * 2 + x8)
+                .copied()
+                .unwrap_or(-1)
+        } else {
+            // The colocated picture is always a P picture here: its list 1
+            // is unused, exactly like the decoder's zeroed motion_val[1].
+            -1
+        }
+    }
+
+    /// 4x4-block motion vector of `list` at `(x4, y4)` in the colocated
+    /// picture (decoder `ColView::mv_at` for frame pictures).
+    fn col_mv(col: &ColocatedPic, mb_addr: usize, list: usize, x4: usize, y4: usize) -> [i16; 2] {
+        if list == 0 {
+            col.blocks_l0
+                .get(mb_addr * 16 + y4 * 4 + x4)
+                .map(|b| b.0)
+                .unwrap_or([0, 0])
+        } else {
+            [0, 0]
+        }
+    }
+
+    /// Spatial direct prediction of one B macroblock. Mirrors the
+    /// progressive-frame subset of the decoder's `h264_direct.c` port:
+    /// reference/MV from the neighbours, then colocated zero-motion checks.
+    fn derive_direct(&self, col: &ColocatedPic, mb_x: usize, mb_y: usize) -> (DirectBlocks, u8) {
+        fn fill_2x2(
+            out: &mut [([i16; 2], i8, [i16; 2], i8); 16],
+            i8_idx: usize,
+            mv0: [i16; 2],
+            r0: i8,
+            mv1: [i16; 2],
+            r1: i8,
+        ) {
+            let x8 = i8_idx & 1;
+            let y8 = i8_idx >> 1;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    out[(y8 * 2 + dy) * 4 + x8 * 2 + dx] = (mv0, r0, mv1, r1);
+                }
+            }
+        }
+
+        let mut out = [([0i16; 2], -1i8, [0i16; 2], -1i8); 16];
+        let mut ref_idx = [-1i8; 2];
+        let mut mv = [[0i16; 2]; 2];
+        for list in 0..2u8 {
+            let n =
+                self.mv_ctx
+                    .get_neighbors_list(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0, list);
+            let left_ref = if n.a_avail { n.ref_a } else { -2 };
+            let top_ref = if n.b_avail { n.ref_b } else { -2 };
+            let refc = if n.c_avail { n.ref_c } else { -2 };
+            let r = (left_ref as u8).min(top_ref as u8).min(refc as u8) as i8;
+            if r >= 0 {
+                ref_idx[list as usize] = r;
+                mv[list as usize] = Self::median_matching(&n, r);
+            }
+        }
+        if ref_idx[0] < 0 && ref_idx[1] < 0 {
+            ref_idx = [0, 0];
+        }
+        if mv[0] == [0, 0] && mv[1] == [0, 0] {
+            for b in out.iter_mut() {
+                *b = ([0, 0], ref_idx[0], [0, 0], ref_idx[1]);
+            }
+            return (out, MBK_16X16);
+        }
+
+        let mb_addr = mb_y * self.mb_width + mb_x;
+        let col_kind = col.kind.get(mb_addr).copied().unwrap_or(MBK_INTRA);
+        let col_intra = col_kind & MBK_INTRA != 0;
+        // direct_8x8_inference_flag is set in this stream's SPS, so the
+        // decoder keeps sub_8x8 true and the colocated 16x8/8x16 partition
+        // falls through to the per-8x8 path.
+        if col_kind & (MBK_16X16 | MBK_INTRA) != 0 {
+            let mut a = mv[0];
+            let mut b = mv[1];
+            let near = |m: [i16; 2]| m[0].abs() <= 1 && m[1].abs() <= 1;
+            if !col_intra
+                && ((Self::col_ref(col, mb_addr, 0, 0, 0) == 0
+                    && near(Self::col_mv(col, mb_addr, 0, 0, 0)))
+                    || (Self::col_ref(col, mb_addr, 0, 0, 0) < 0
+                        && Self::col_ref(col, mb_addr, 1, 0, 0) == 0
+                        && near(Self::col_mv(col, mb_addr, 1, 0, 0))))
+            {
+                a = [0, 0];
+                b = [0, 0];
+                if ref_idx[0] > 0 {
+                    a = mv[0];
+                }
+                if ref_idx[1] > 0 {
+                    b = mv[1];
+                }
+            }
+            for blk in out.iter_mut() {
+                *blk = (a, ref_idx[0], b, ref_idx[1]);
+            }
+            return (out, MBK_16X16);
+        }
+
+        // Per-8x8 derivation with the colocated zero-motion override.
+        let mut n = 0;
+        for i8_idx in 0..4 {
+            let x8 = i8_idx & 1;
+            let y8 = i8_idx >> 1;
+            fill_2x2(&mut out, i8_idx, mv[0], ref_idx[0], mv[1], ref_idx[1]);
+            let r0 = Self::col_ref(col, mb_addr, 0, x8, y8);
+            if !col_intra && (r0 == 0 || (r0 < 0 && Self::col_ref(col, mb_addr, 1, x8, y8) == 0)) {
+                let l1mv = if r0 == 0 { 0 } else { 1 };
+                let m = Self::col_mv(col, mb_addr, l1mv, x8 * 3, y8 * 3);
+                if m[0].abs() <= 1 && m[1].abs() <= 1 {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let b = &mut out[(y8 * 2 + dy) * 4 + x8 * 2 + dx];
+                            if ref_idx[0] == 0 {
+                                b.0 = [0, 0];
+                            }
+                            if ref_idx[1] == 0 {
+                                b.2 = [0, 0];
+                            }
+                        }
+                    }
+                    n += 4;
+                }
+            }
+        }
+        let kind = if n & 15 == 0 { MBK_16X16 } else { MBK_8X8 };
+        (out, kind)
+    }
+
+    /// Reconstructs one B macroblock from direct-mode blocks: list-0
+    /// prediction, then list-1 prediction averaged in where used.
+    fn recon_direct(
+        &mut self,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        blocks: &DirectBlocks,
+        mb_x: usize,
+        mb_y: usize,
+    ) {
+        for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
+            let x4 = i4 % 4;
+            let y4 = i4 / 4;
+            if r0 >= 0 {
+                self.mc_partition(recon, past, mb_x, mb_y, x4, y4, 4, 4, mv0);
+            }
+            if r1 >= 0 {
+                if r0 >= 0 {
+                    self.mc_partition_avg(recon, future, mb_x, mb_y, x4, y4, 4, 4, mv1);
+                } else {
+                    self.mc_partition(recon, future, mb_x, mb_y, x4, y4, 4, 4, mv1);
+                }
+            }
+        }
+    }
+
+    /// Stores the two reference-list contexts of one 4x4 block.
+    fn set_mv_l1(&mut self, mb_x: usize, mb_y: usize, mv: [i16; 2], ref_idx: i8) {
+        for blk in 0..16 {
+            self.mv_ctx
+                .set_l1(mb_x as u32, mb_y as u32, blk, mv, ref_idx);
+        }
+    }
+
+    /// CAVLC `B_Direct_16x16`: syntax and residual after direct prediction.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b_direct_cavlc(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        blocks: &DirectBlocks,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> u64 {
+        self.recon_direct(recon, past, future, blocks, mb_x, mb_y);
+        bw.put_ue(MB_TYPE_B_DIRECT_16X16);
+        for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
+            self.mv_ctx.set(mb_x as u32, mb_y as u32, i4, mv0, r0);
+            self.mv_ctx.set_l1(mb_x as u32, mb_y as u32, i4, mv1, r1);
+        }
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
+    }
+
+    /// CAVLC `B_L0_16x16`: list-0 prediction from the past reference.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b_l0_cavlc(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mv: [i16; 2],
+    ) -> u64 {
+        self.mc_mb(recon, past, mb_x, mb_y, mv);
+        bw.put_ue(MB_TYPE_B_L0_16X16);
+        let n = self
+            .mv_ctx
+            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        bw.put_se(i32::from(mv[0]) - i32::from(mvp[0]));
+        bw.put_se(i32::from(mv[1]) - i32::from(mvp[1]));
+        self.set_mv(mb_x, mb_y, mv);
+        self.set_mv_l1(mb_x, mb_y, [0, 0], -1);
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
+    }
+
+    /// CAVLC `B_Bi_16x16`: average of one list-0 and one list-1 prediction.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b_bi_cavlc(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mv0: [i16; 2],
+        mv1: [i16; 2],
+    ) -> u64 {
+        self.mc_mb(recon, past, mb_x, mb_y, mv0);
+        self.mc_mb_avg(recon, future, mb_x, mb_y, mv1);
+        bw.put_ue(MB_TYPE_B_BI_16X16);
+        let n = self
+            .mv_ctx
+            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        bw.put_se(i32::from(mv0[0]) - i32::from(mvp[0]));
+        bw.put_se(i32::from(mv0[1]) - i32::from(mvp[1]));
+        self.set_mv(mb_x, mb_y, mv0);
+        // List-1 MVD is predicted after the list-0 context was stored, like
+        // the decoder does.
+        let n1 = self
+            .mv_ctx
+            .get_neighbors_list(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0, 1);
+        let mvp1 = mvpred::predict_mv(
+            n1.mv_a, n1.mv_b, n1.mv_c, n1.ref_a, n1.ref_b, n1.ref_c, 0, n1.a_avail, n1.b_avail,
+            n1.c_avail,
+        );
+        bw.put_se(i32::from(mv1[0]) - i32::from(mvp1[0]));
+        bw.put_se(i32::from(mv1[1]) - i32::from(mvp1[1]));
+        self.set_mv_l1(mb_x, mb_y, mv1, 0);
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
+    }
+
+    /// Encodes one macroblock of a B slice with CAVLC, choosing between
+    /// B_Skip, B_Direct_16x16, B_L0_16x16 and intra by rate-distortion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_b_mb(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        col: &ColocatedPic,
+        mb_x: usize,
+        mb_y: usize,
+        pcm: PcmMode,
+        skip_run: u32,
+    ) -> u32 {
+        let mb_idx = mb_y * self.mb_width + mb_x;
+        self.is_intra[mb_idx] = false;
+        self.transform_8x8[mb_idx] = false;
+        if pcm == PcmMode::Force {
+            bw.put_ue(skip_run);
+            self.write_pcm(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET);
+            self.set_mv_intra(mb_x, mb_y);
+            self.is_intra[mb_idx] = true;
+            self.mb_kind[mb_idx] = MBK_INTRA;
+            return 0;
+        }
+
+        let (blocks, direct_kind) = self.derive_direct(col, mb_x, mb_y);
+
+        // B_Skip: direct prediction without residual.
+        let mut best_cost;
+        let mut best_mode;
+        {
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let mv_state = self.save_mv(mb_x, mb_y);
+            self.recon_direct(recon, past, future, &blocks, mb_x, mb_y);
+            let ssd = self.mb_ssd(source, recon, mb_x, mb_y);
+            self.restore_samples(recon, mb_x, mb_y, state);
+            self.restore_mv(mb_x, mb_y, mv_state);
+            best_cost = 1.0 + ssd as f64 / self.lambda2;
+            best_mode = 0u8;
+        }
+
+        // B_Direct_16x16 trial.
+        {
+            let state = self.save_state(bw, recon, mb_x, mb_y);
+            let start = bw.bits_written();
+            let ssd =
+                self.write_b_direct_cavlc(bw, source, recon, past, future, &blocks, mb_x, mb_y);
+            let bits = bw.bits_written() - start;
+            self.restore_state(bw, recon, mb_x, mb_y, state);
+            let cost = bits as f64 + ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 1;
+            }
+        }
+
+        // B_L0_16x16 trial.
+        let n = self
+            .mv_ctx
+            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        let l0_mv = self.me.search(
+            source,
+            past,
+            mb_x,
+            mb_y,
+            mvp,
+            self.luma_stride,
+            self.pic_width,
+            self.pic_height,
+        );
+        {
+            let state = self.save_state(bw, recon, mb_x, mb_y);
+            let start = bw.bits_written();
+            let ssd = self.write_b_l0_cavlc(bw, source, recon, past, mb_x, mb_y, l0_mv);
+            let bits = bw.bits_written() - start;
+            self.restore_state(bw, recon, mb_x, mb_y, state);
+            let cost = bits as f64 + ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 2;
+            }
+        }
+
+        // B_Bi_16x16 trial: average of the two references.
+        let n1 = self
+            .mv_ctx
+            .get_neighbors_list(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0, 1);
+        let mvp1 = mvpred::predict_mv(
+            n1.mv_a, n1.mv_b, n1.mv_c, n1.ref_a, n1.ref_b, n1.ref_c, 0, n1.a_avail, n1.b_avail,
+            n1.c_avail,
+        );
+        let l1_mv = self.me.search(
+            source,
+            future,
+            mb_x,
+            mb_y,
+            mvp1,
+            self.luma_stride,
+            self.pic_width,
+            self.pic_height,
+        );
+        {
+            let state = self.save_state(bw, recon, mb_x, mb_y);
+            let start = bw.bits_written();
+            let ssd =
+                self.write_b_bi_cavlc(bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv);
+            let bits = bw.bits_written() - start;
+            self.restore_state(bw, recon, mb_x, mb_y, state);
+            let cost = bits as f64 + ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 7;
+            }
+        }
+
+        // Intra trial.
+        let (intra_cost, intra_kind, _) =
+            self.choose_intra(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET, pcm);
+        if intra_cost < best_cost {
+            best_mode = match intra_kind {
+                IntraKind::I16x16 => 3,
+                IntraKind::Pcm => 4,
+                IntraKind::I4x4 => 5,
+                IntraKind::I8x8 => 6,
+            };
+        }
+
+        if best_mode == 0 {
+            self.recon_direct(recon, past, future, &blocks, mb_x, mb_y);
+            self.clear_nnz(mb_x, mb_y);
+            for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
+                self.mv_ctx.set(mb_x as u32, mb_y as u32, i4, mv0, r0);
+                self.mv_ctx.set_l1(mb_x as u32, mb_y as u32, i4, mv1, r1);
+            }
+            self.mark_dc_modes(mb_x, mb_y);
+            self.mb_kind[mb_idx] = direct_kind;
+            return skip_run + 1;
+        }
+        bw.put_ue(skip_run);
+        match best_mode {
+            1 => {
+                self.write_b_direct_cavlc(bw, source, recon, past, future, &blocks, mb_x, mb_y);
+                self.mb_kind[mb_idx] = direct_kind;
+            }
+            2 => {
+                self.write_b_l0_cavlc(bw, source, recon, past, mb_x, mb_y, l0_mv);
+                self.mb_kind[mb_idx] = MBK_16X16;
+            }
+            7 => {
+                self.write_b_bi_cavlc(bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv);
+                self.mb_kind[mb_idx] = MBK_16X16;
+            }
+            3 => {
+                self.write_i16x16(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET);
+                self.set_mv_intra(mb_x, mb_y);
+                self.is_intra[mb_idx] = true;
+                self.mb_kind[mb_idx] = MBK_INTRA;
+            }
+            5 => {
+                self.write_i4x4(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET);
+                self.set_mv_intra(mb_x, mb_y);
+                self.is_intra[mb_idx] = true;
+                self.mb_kind[mb_idx] = MBK_INTRA;
+            }
+            6 => {
+                self.write_i8x8(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET);
+                self.set_mv_intra(mb_x, mb_y);
+                self.is_intra[mb_idx] = true;
+                self.mb_kind[mb_idx] = MBK_INTRA;
+            }
+            _ => {
+                self.write_pcm(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET);
+                self.set_mv_intra(mb_x, mb_y);
+                self.is_intra[mb_idx] = true;
+                self.mb_kind[mb_idx] = MBK_INTRA;
+            }
+        }
+        if !matches!(best_mode, 5 | 6) {
+            self.mark_dc_modes(mb_x, mb_y);
+        }
+        0
+    }
+
+    /// CABAC `B_Direct_16x16`: syntax and residual after direct prediction.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b_direct_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        blocks: &DirectBlocks,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> u64 {
+        self.recon_direct(recon, past, future, blocks, mb_x, mb_y);
+        cabac.b_direct_type(mb_x, mb_y);
+        for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
+            self.mv_ctx.set(mb_x as u32, mb_y as u32, i4, mv0, r0);
+            self.mv_ctx.set_l1(mb_x as u32, mb_y as u32, i4, mv1, r1);
+        }
+        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+        let stored_cbp = self.write_inter_residual_cabac(
+            cabac,
+            mb_x,
+            mb_y,
+            &coded.levels,
+            coded.luma_cbp,
+            &coded.chroma,
+        );
+        cabac.update_mb(mb_x, mb_y, false, true, false, false, 0, stored_cbp);
+        self.mb_ssd(source, recon, mb_x, mb_y)
+    }
+
+    /// CABAC `B_L0_16x16`: list-0 prediction from the past reference.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b_l0_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mv: [i16; 2],
+    ) -> u64 {
+        self.mc_mb(recon, past, mb_x, mb_y, mv);
+        cabac.b_l0_16x16(mb_x, mb_y);
+        let n = self
+            .mv_ctx
+            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        let mvd = [
+            i32::from(mv[0]) - i32::from(mvp[0]),
+            i32::from(mv[1]) - i32::from(mvp[1]),
+        ];
+        cabac.begin_inter_mb(mb_x, mb_y);
+        cabac.partition_mvd(0, 0, 0, 4, 4, mvd);
+        cabac.end_inter_mb(mb_x, mb_y);
+        self.set_mv(mb_x, mb_y, mv);
+        self.set_mv_l1(mb_x, mb_y, [0, 0], -1);
+        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+        let stored_cbp = self.write_inter_residual_cabac(
+            cabac,
+            mb_x,
+            mb_y,
+            &coded.levels,
+            coded.luma_cbp,
+            &coded.chroma,
+        );
+        cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
+        self.mb_ssd(source, recon, mb_x, mb_y)
+    }
+
+    /// CABAC `B_Bi_16x16`: average of one list-0 and one list-1 prediction.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b_bi_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mv0: [i16; 2],
+        mv1: [i16; 2],
+    ) -> u64 {
+        self.mc_mb(recon, past, mb_x, mb_y, mv0);
+        self.mc_mb_avg(recon, future, mb_x, mb_y, mv1);
+        cabac.b_bi_16x16(mb_x, mb_y);
+
+        let n = self
+            .mv_ctx
+            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        let mvd0 = [
+            i32::from(mv0[0]) - i32::from(mvp[0]),
+            i32::from(mv0[1]) - i32::from(mvp[1]),
+        ];
+        cabac.begin_inter_mb(mb_x, mb_y);
+        cabac.partition_mvd(0, 0, 0, 4, 4, mvd0);
+        self.set_mv(mb_x, mb_y, mv0);
+
+        let n1 = self
+            .mv_ctx
+            .get_neighbors_list(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0, 1);
+        let mvp1 = mvpred::predict_mv(
+            n1.mv_a, n1.mv_b, n1.mv_c, n1.ref_a, n1.ref_b, n1.ref_c, 0, n1.a_avail, n1.b_avail,
+            n1.c_avail,
+        );
+        let mvd1 = [
+            i32::from(mv1[0]) - i32::from(mvp1[0]),
+            i32::from(mv1[1]) - i32::from(mvp1[1]),
+        ];
+        cabac.partition_mvd(1, 0, 0, 4, 4, mvd1);
+        cabac.end_inter_mb(mb_x, mb_y);
+        self.set_mv_l1(mb_x, mb_y, mv1, 0);
+
+        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+        let stored_cbp = self.write_inter_residual_cabac(
+            cabac,
+            mb_x,
+            mb_y,
+            &coded.levels,
+            coded.luma_cbp,
+            &coded.chroma,
+        );
+        cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
+        self.mb_ssd(source, recon, mb_x, mb_y)
+    }
+
+    /// Encodes one macroblock of a B slice with CABAC.
+    // Same natural grouping as [`Self::encode_b_mb`]: pictures, position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_b_mb_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        col: &ColocatedPic,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> u64 {
+        let mb_idx = mb_y * self.mb_width + mb_x;
+        self.is_intra[mb_idx] = false;
+        self.transform_8x8[mb_idx] = false;
+
+        let (blocks, direct_kind) = self.derive_direct(col, mb_x, mb_y);
+
+        // B_Skip: direct prediction without residual.
+        let mut best_cost;
+        let mut best_mode;
+        {
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let mv_state = self.save_mv(mb_x, mb_y);
+            self.recon_direct(recon, past, future, &blocks, mb_x, mb_y);
+            let ssd = self.mb_ssd(source, recon, mb_x, mb_y);
+            self.restore_samples(recon, mb_x, mb_y, state);
+            self.restore_mv(mb_x, mb_y, mv_state);
+            best_cost = 1.0 + ssd as f64 / self.lambda2;
+            best_mode = 0u8;
+        }
+
+        // B_Direct_16x16 trial.
+        {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let mv_state = self.save_mv(mb_x, mb_y);
+            let ssd =
+                self.write_b_direct_cabac(cabac, source, recon, past, future, &blocks, mb_x, mb_y);
+            let bits = cabac.bits_written() - start;
+            self.restore_mv(mb_x, mb_y, mv_state);
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let cost = bits as f64 + ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 1;
+            }
+        }
+
+        // B_L0_16x16 trial.
+        let n = self
+            .mv_ctx
+            .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        let l0_mv = self.me.search(
+            source,
+            past,
+            mb_x,
+            mb_y,
+            mvp,
+            self.luma_stride,
+            self.pic_width,
+            self.pic_height,
+        );
+        {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let mv_state = self.save_mv(mb_x, mb_y);
+            let ssd = self.write_b_l0_cabac(cabac, source, recon, past, mb_x, mb_y, l0_mv);
+            let bits = cabac.bits_written() - start;
+            self.restore_mv(mb_x, mb_y, mv_state);
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let cost = bits as f64 + ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 2;
+            }
+        }
+
+        // B_Bi_16x16 trial: average of the two references.
+        let n1 = self
+            .mv_ctx
+            .get_neighbors_list(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0, 1);
+        let mvp1 = mvpred::predict_mv(
+            n1.mv_a, n1.mv_b, n1.mv_c, n1.ref_a, n1.ref_b, n1.ref_c, 0, n1.a_avail, n1.b_avail,
+            n1.c_avail,
+        );
+        let l1_mv = self.me.search(
+            source,
+            future,
+            mb_x,
+            mb_y,
+            mvp1,
+            self.luma_stride,
+            self.pic_width,
+            self.pic_height,
+        );
+        {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let mv_state = self.save_mv(mb_x, mb_y);
+            let ssd =
+                self.write_b_bi_cabac(cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv);
+            let bits = cabac.bits_written() - start;
+            self.restore_mv(mb_x, mb_y, mv_state);
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let cost = bits as f64 + ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 7;
+            }
+        }
+
+        // Intra trials: I_16x16 first, then I_4x4 / I_8x8.
+        {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let coded = self.code_i16x16(source, recon, mb_x, mb_y);
+            self.write_i16x16_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::B);
+            let bits = cabac.bits_written() - start;
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let cost = bits as f64 + coded.ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 3;
+            }
+        }
+        if self.intra.i4x4 {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let coded = self.code_i4x4(source, recon, mb_x, mb_y);
+            self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::B);
+            let bits = cabac.bits_written() - start;
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let cost = bits as f64 + coded.ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 4;
+            }
+        }
+        if self.intra.i8x8 && self.transform_8x8_mode {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let coded = self.code_i8x8(source, recon, mb_x, mb_y);
+            self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::B);
+            let bits = cabac.bits_written() - start;
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let cost = bits as f64 + coded.ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_mode = 5;
+            }
+        }
+
+        if best_mode == 0 {
+            cabac.b_skip(mb_x, mb_y, true);
+            self.recon_direct(recon, past, future, &blocks, mb_x, mb_y);
+            self.clear_nnz(mb_x, mb_y);
+            for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
+                self.mv_ctx.set(mb_x as u32, mb_y as u32, i4, mv0, r0);
+                self.mv_ctx.set_l1(mb_x as u32, mb_y as u32, i4, mv1, r1);
+            }
+            self.mark_dc_modes(mb_x, mb_y);
+            cabac.update_mb(mb_x, mb_y, true, true, false, false, 0, 0);
+            self.mb_kind[mb_idx] = direct_kind;
+            return self.mb_ssd(source, recon, mb_x, mb_y);
+        }
+        cabac.b_skip(mb_x, mb_y, false);
+        match best_mode {
+            1 => {
+                let ssd = self
+                    .write_b_direct_cabac(cabac, source, recon, past, future, &blocks, mb_x, mb_y);
+                self.mb_kind[mb_idx] = direct_kind;
+                self.mark_dc_modes(mb_x, mb_y);
+                ssd
+            }
+            2 => {
+                let ssd = self.write_b_l0_cabac(cabac, source, recon, past, mb_x, mb_y, l0_mv);
+                self.mb_kind[mb_idx] = MBK_16X16;
+                self.mark_dc_modes(mb_x, mb_y);
+                ssd
+            }
+            7 => {
+                let ssd = self
+                    .write_b_bi_cabac(cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv);
+                self.mb_kind[mb_idx] = MBK_16X16;
+                self.mark_dc_modes(mb_x, mb_y);
+                ssd
+            }
+            3 => {
+                let intra = self.code_i16x16(source, recon, mb_x, mb_y);
+                self.write_i16x16_cabac(cabac, mb_x, mb_y, &intra, IntraCtx::B);
+                self.is_intra[mb_idx] = true;
+                self.set_mv_intra(mb_x, mb_y);
+                self.mark_dc_modes(mb_x, mb_y);
+                intra.ssd
+            }
+            4 => {
+                let coded = self.code_i4x4(source, recon, mb_x, mb_y);
+                self.write_i4x4_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::B);
+                self.is_intra[mb_idx] = true;
+                self.set_mv_intra(mb_x, mb_y);
+                coded.ssd
+            }
+            _ => {
+                let coded = self.code_i8x8(source, recon, mb_x, mb_y);
+                self.write_i8x8_cabac(cabac, mb_x, mb_y, &coded, IntraCtx::B);
+                self.is_intra[mb_idx] = true;
                 self.set_mv_intra(mb_x, mb_y);
                 coded.ssd
             }
