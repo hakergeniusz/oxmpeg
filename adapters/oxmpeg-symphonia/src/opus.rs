@@ -16,8 +16,11 @@ use crate::decoder::trim_frame;
 
 /// Opus decoder wrapper using the `rusty-opus` crate.
 ///
-/// Opus always decodes at 48 kHz internally. The rusty-opus crate supports
-/// output at 8/12/16/24/48 kHz. We decode to f32 at the stream's sample rate.
+/// Opus always decodes at 48 kHz: that is the codec's internal rate and the
+/// rate FFmpeg's Opus decoders output. rusty-opus can additionally downsample
+/// to 8/12/16/24 kHz, but a container's declared rate (Matroska
+/// `SamplingFrequency`, the OpusHead input rate) describes the signal that was
+/// encoded, not the decoded PCM, so it must not select the decoder rate.
 struct OpusDecoderWrapper {
     inner: rusty_opus::OpusDecoder,
     pending_packets: VecDeque<Packet>,
@@ -60,21 +63,21 @@ impl OpusDecoderWrapper {
         }
         let channels = channels.max(1);
 
-        let sample_rate = if params.sample_rate > 0 {
-            params.sample_rate
-        } else {
-            48000 // Opus default
-        };
+        // Opus always decodes at 48 kHz, whatever rate the container declares.
+        // FFmpeg's native Opus decoder hardcodes the frame rate to 48000, and
+        // its libopus wrapper rounds a declared rate up to a supported one
+        // (44.1 kHz -> 48 kHz). rusty-opus rejects everything except
+        // 8/12/16/24/48 kHz, so passing a 44.1 kHz container rate through made
+        // the decoder fail to open.
+        let sample_rate = 48_000;
 
-        // RFC 7845 OpusHead: bytes 10..12 hold the pre-skip in 48 kHz samples.
-        // Convert to the requested output rate (the decoder resamples there).
-        let pre_skip_48k = if params.extradata.len() >= 12 && &params.extradata[..8] == b"OpusHead"
-        {
+        // RFC 7845 OpusHead: bytes 10..12 hold the pre-skip in 48 kHz samples,
+        // independent of any rate the container declares.
+        let pre_skip = if params.extradata.len() >= 12 && &params.extradata[..8] == b"OpusHead" {
             u16::from_le_bytes([params.extradata[10], params.extradata[11]]) as u32
         } else {
             0
         };
-        let pre_skip = ((pre_skip_48k as u64 * sample_rate as u64) / 48_000) as u32;
 
         let inner = rusty_opus::OpusDecoder::new(sample_rate as i32, channels)
             .map_err(|e| Error::Other(format!("rusty-opus init: {e}")))?;
@@ -266,5 +269,56 @@ mod tests {
         let params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
         let decoder = OpusDecoderWrapper::new(params).expect("decoder init");
         assert_eq!(decoder.pre_skip, 0);
+    }
+
+    /// A container may declare a rate rusty-opus cannot decode at (44.1 kHz is
+    /// the classic case). The decoder must still open at Opus's 48 kHz, and the
+    /// pre-skip, which RFC 7845 defines in 48 kHz samples, must not be rescaled
+    /// to the declared rate.
+    #[test]
+    fn declared_44100_rate_opens_at_48k() {
+        let mut extradata = b"OpusHead".to_vec();
+        extradata.extend_from_slice(&[1, 1]); // version, channels
+        extradata.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+        extradata.extend_from_slice(&44_100u32.to_le_bytes()); // input rate
+        extradata.extend_from_slice(&[0, 0, 0]); // gain, mapping family
+
+        let mut params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
+        params.extradata = extradata;
+        params.sample_rate = 44_100;
+
+        let decoder = OpusDecoderWrapper::new(params).expect("decoder init at declared 44.1 kHz");
+        assert_eq!(decoder.sample_rate, 48_000);
+        assert_eq!(decoder.pre_skip, 312);
+    }
+
+    /// Decoded PCM is labelled with the rate it actually has (48 kHz), not the
+    /// rate the container declared, so gapless trim and downstream muxers stay
+    /// consistent.
+    #[test]
+    fn decoded_frames_are_48k_for_a_44100_declared_stream() {
+        let mut params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
+        params.sample_rate = 44_100;
+        params.channel_layout = ChannelLayout::mono();
+        let mut decoder = OpusDecoderWrapper::new(params).expect("decoder init");
+
+        let mut encoder = rusty_opus::OpusEncoder::new(48_000, 1, rusty_opus::Application::Audio)
+            .expect("test encoder");
+        let input = vec![0.1f32; 960]; // 20 ms at 48 kHz
+        let mut packet = vec![0u8; 4000];
+        let len = encoder.encode(&input, 960, &mut packet).expect("encode");
+
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&packet[..len]);
+        decoder.send_packet(Some(&pkt)).expect("send");
+        let frame = decoder.receive_frame().expect("decode");
+
+        match frame.data {
+            FrameData::Audio(audio) => {
+                assert_eq!(audio.sample_rate, 48_000);
+                assert_eq!(audio.nb_samples, 960);
+            }
+            FrameData::Video(_) => panic!("expected an audio frame"),
+        }
     }
 }
