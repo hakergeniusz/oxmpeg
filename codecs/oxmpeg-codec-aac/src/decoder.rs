@@ -12,6 +12,7 @@ use crate::ics::{
     decode_ics_info, decode_pulses, decode_scalefactors, dequant_scalefactors,
 };
 use crate::imdct::imdct_and_windowing;
+use crate::sbr::Sbr;
 use crate::spectral::decode_spectrum_and_dequant;
 use crate::tns::{Tns, apply_tns, decode_tns};
 use crate::windows::MPEG4_SAMPLE_RATES;
@@ -101,14 +102,6 @@ impl ChannelPair {
     }
 }
 
-/// Which decoded channel feeds an output plane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChannelRef {
-    Sce(usize),
-    Cpe(usize, usize),
-    Lfe(usize),
-}
-
 /// Native AAC-LC decoder.
 pub struct AacDecoder {
     sample_rate: u32,
@@ -119,6 +112,12 @@ pub struct AacDecoder {
     sce: Vec<Option<Box<SingleChannel>>>,
     cpe: Vec<Option<Box<ChannelPair>>>,
     lfe: Vec<Option<Box<SingleChannel>>>,
+    /// Per-element SBR contexts, indexed by `elem_type * MAX_ELEM_ID + id`.
+    sbr: Vec<Option<Box<Sbr>>>,
+    /// Output rate of the SBR extension (0 until known).
+    ext_sample_rate: u32,
+    /// SBR is present (explicitly signalled or found in-band).
+    sbr_active: bool,
     pce_layout: Vec<(u8, u8, u8)>,
     random_state: u32,
     output_queue: VecDeque<Frame>,
@@ -147,6 +146,9 @@ impl AacDecoder {
             sce: (0..MAX_ELEM_ID).map(|_| None).collect(),
             cpe: (0..MAX_ELEM_ID).map(|_| None).collect(),
             lfe: (0..MAX_ELEM_ID).map(|_| None).collect(),
+            sbr: (0..4 * MAX_ELEM_ID).map(|_| None).collect(),
+            ext_sample_rate: 0,
+            sbr_active: false,
             pce_layout: Vec::new(),
             random_state: 0x1f2e3d4c,
             output_queue: VecDeque::new(),
@@ -180,17 +182,18 @@ impl AacDecoder {
     /// Parse an MPEG-4 AudioSpecificConfig (`decode_audio_specific_config`).
     fn parse_audio_specific_config(&mut self, data: &[u8]) -> Result<()> {
         let mut br = BitReader::new(data);
-        let object_type = get_object_type(&mut br);
+        let mut object_type = get_object_type(&mut br);
         let sample_rate = get_sample_rate(&mut br);
         let sampling_index = sample_rate_index(sample_rate);
         let chan_config = br.get_bits(4) as u8;
 
         // HE-AAC explicit signaling: extension sample rate then a new AOT.
-        // SBR/PS are out of scope for this AAC-LC track.
         if object_type == 5 || object_type == 29 {
-            let _ext = get_sample_rate(&mut br);
-            let _core = get_object_type(&mut br);
-            return Err(Error::PatchwelcomeNotImplemented);
+            let ext_sample_rate = get_sample_rate(&mut br);
+            let core_object_type = get_object_type(&mut br);
+            self.ext_sample_rate = ext_sample_rate;
+            self.sbr_active = true;
+            object_type = core_object_type;
         }
         if object_type != 2 && object_type != 1 && object_type != 4 {
             return Err(Error::PatchwelcomeNotImplemented);
@@ -205,6 +208,41 @@ impl AacDecoder {
             self.layout = ChannelLayout::stereo();
         } else if chan_config != 0 {
             return Err(Error::PatchwelcomeNotImplemented);
+        }
+
+        // GASpecificConfig for the AAC-LC family: frameLengthFlag,
+        // dependsOnCoreCoder (+ coreCoderDelay), extensionFlag.
+        br.skip_bits(1);
+        if br.get_bit() {
+            br.skip_bits(14);
+        }
+        br.skip_bits(1);
+
+        // syncExtensionType scan for SBR/PS after the core config.
+        if !self.sbr_active {
+            while br.bits_left() > 15 {
+                if br.show_bits(11) == 0x2b7 {
+                    br.skip_bits(11);
+                    let ext_object_type = get_object_type(&mut br);
+                    if ext_object_type == 5 && br.get_bit() {
+                        // sbrPresentFlag
+                        let rate = get_sample_rate(&mut br);
+                        if rate == self.sample_rate {
+                            // FFmpeg treats an equal rate as implicit SBR.
+                            self.sbr_active = false;
+                        } else {
+                            self.sbr_active = true;
+                            self.ext_sample_rate = rate;
+                        }
+                    }
+                    if br.bits_left() > 11 && br.get_bits(11) == 0x548 {
+                        // psPresentFlag: Parametric Stereo is out of scope.
+                        br.skip_bits(1);
+                    }
+                    break;
+                }
+                br.skip_bits(1);
+            }
         }
         Ok(())
     }
@@ -344,6 +382,8 @@ impl AacDecoder {
         let mut audio_found = false;
         let mut pce_found = false;
         let payload_alignment = br.bits_count();
+        // Last channel element seen, for SBR extension payloads.
+        let mut che_prev: Option<(u8, usize)> = None;
 
         loop {
             let elem_type = br.get_bits(3) as u8;
@@ -412,11 +452,15 @@ impl AacDecoder {
                         return Err(Error::InvalidData);
                     }
                     while cnt > 0 {
-                        cnt -= decode_extension_payload(br, cnt)?;
+                        cnt -= self.decode_extension_payload(br, cnt, che_prev)?;
                     }
                 }
                 TYPE_CCE => return Err(Error::PatchwelcomeNotImplemented),
                 _ => return Err(Error::InvalidData),
+            }
+
+            if elem_type < TYPE_DSE {
+                che_prev = Some((elem_type, elem_id));
             }
 
             if br.bits_left() < 3 {
@@ -428,66 +472,131 @@ impl AacDecoder {
             return Ok(());
         }
 
-        // Map decoded elements to output channels in decode order.
-        let mut refs: Vec<ChannelRef> = Vec::new();
+        let multiplier = usize::from(self.sbr_active && self.ext_sample_rate > self.sample_rate);
+        let samples = FRAME_SAMPLES << multiplier;
+        let downsampled = self.sbr_active
+            && self.ext_sample_rate != 0
+            && self.ext_sample_rate < 2 * self.sample_rate;
+
+        let mut planes: Vec<FramePlane> = Vec::new();
         for &(ty, id) in &present {
             match ty {
-                TYPE_SCE => refs.push(ChannelRef::Sce(id)),
-                TYPE_CPE => {
-                    refs.push(ChannelRef::Cpe(id, 0));
-                    refs.push(ChannelRef::Cpe(id, 1));
+                TYPE_SCE => {
+                    let sce = self.sce[id].as_mut().unwrap();
+                    if sce.tns.present {
+                        apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
+                    }
+                    let mut core = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
+                    if self.sbr_active {
+                        let mut up = vec![0.0f32; samples];
+                        let sbr = self.sbr[id].get_or_insert_with(|| Box::new(Sbr::new()));
+                        sbr.apply(TYPE_SCE, &mut [&mut core], &mut [&mut up[..]], downsampled);
+                        planes.push(plane_from_samples(&up));
+                    } else {
+                        planes.push(plane_from_samples(&core));
+                    }
                 }
-                TYPE_LFE => refs.push(ChannelRef::Lfe(id)),
+                TYPE_CPE => {
+                    let cpe = self.cpe[id].as_mut().unwrap();
+                    let mut core = [[0.0f32; FRAME_SAMPLES]; 2];
+                    for ch in 0..2 {
+                        let sce = &mut cpe.ch[ch];
+                        if sce.tns.present {
+                            apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
+                        }
+                        core[ch] = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
+                    }
+                    if self.sbr_active {
+                        let mut up0 = vec![0.0f32; samples];
+                        let mut up1 = vec![0.0f32; samples];
+                        let sbr =
+                            self.sbr[MAX_ELEM_ID + id].get_or_insert_with(|| Box::new(Sbr::new()));
+                        let [c0, c1] = &mut core;
+                        sbr.apply(
+                            TYPE_CPE,
+                            &mut [c0, c1],
+                            &mut [&mut up0[..], &mut up1[..]],
+                            downsampled,
+                        );
+                        planes.push(plane_from_samples(&up0));
+                        planes.push(plane_from_samples(&up1));
+                    } else {
+                        planes.push(plane_from_samples(&core[0]));
+                        planes.push(plane_from_samples(&core[1]));
+                    }
+                }
+                TYPE_LFE => {
+                    let sce = self.lfe[id].as_mut().unwrap();
+                    if sce.tns.present {
+                        apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
+                    }
+                    let core = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
+                    planes.push(plane_from_samples(&core));
+                }
                 _ => {}
             }
         }
-        if refs.is_empty() || refs.len() > 2 {
+        if planes.is_empty() || planes.len() > 2 {
             return Err(Error::PatchwelcomeNotImplemented);
         }
-        let layout = if refs.len() == 1 {
+        let layout = if planes.len() == 1 {
             ChannelLayout::mono()
         } else {
             ChannelLayout::stereo()
         };
 
-        let mut planes = Vec::with_capacity(refs.len());
-        for r in &refs {
-            let sce: &mut SingleChannel = match *r {
-                ChannelRef::Sce(id) => self.sce[id].as_mut().unwrap(),
-                ChannelRef::Cpe(id, ch) => &mut self.cpe[id].as_mut().unwrap().ch[ch],
-                ChannelRef::Lfe(id) => self.lfe[id].as_mut().unwrap(),
-            };
-            if sce.tns.present {
-                apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
-            }
-            let out = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
-            let mut bytes = Vec::with_capacity(FRAME_SAMPLES * 4);
-            for s in &out {
-                bytes.extend_from_slice(&s.to_ne_bytes());
-            }
-            planes.push(FramePlane {
-                buffer: Buffer::from_slice(&bytes),
-                offset: 0,
-                linesize: FRAME_SAMPLES * 4,
-            });
-        }
-
         let mut frame = Frame::new_audio(
-            FRAME_SAMPLES as u32,
+            samples as u32,
             SampleFormat::Fltp,
-            self.sample_rate,
+            self.sample_rate << multiplier,
             layout,
         );
         frame.pts = packet.pts;
         frame.pkt_dts = packet.dts;
         frame.best_effort_timestamp = packet.pts;
-        frame.duration = FRAME_SAMPLES as i64;
+        frame.duration = samples as i64;
         frame.time_base = self.time_base;
         if let FrameData::Audio(audio) = &mut frame.data {
             audio.planes = planes;
         }
         self.output_queue.push_back(frame);
         Ok(())
+    }
+
+    /// Decode one extension payload, returning the number of bytes consumed
+    /// (`decode_extension_payload`).  SBR payloads are decoded into the
+    /// element that preceded the FIL element; PS and other payloads are
+    /// skipped.
+    fn decode_extension_payload(
+        &mut self,
+        br: &mut BitReader<'_>,
+        cnt: usize,
+        che_prev: Option<(u8, usize)>,
+    ) -> Result<usize> {
+        let ext_type = br.get_bits(4);
+        tracing::trace!(ext_type, cnt, ?che_prev, "extension payload");
+        match ext_type {
+            // EXT_SBR_DATA_CRC, EXT_SBR_DATA
+            0xe | 0xd => {
+                let crc = ext_type == 0xe;
+                match che_prev {
+                    Some((ty @ (TYPE_SCE | TYPE_CPE), id)) => {
+                        self.sbr_active = true;
+                        if self.ext_sample_rate == 0 {
+                            self.ext_sample_rate = 2 * self.sample_rate;
+                        }
+                        let slot = ty as usize * MAX_ELEM_ID + id;
+                        let sbr = self.sbr[slot].get_or_insert_with(|| Box::new(Sbr::new()));
+                        sbr.decode_extension(br, crc, cnt, ty, self.sample_rate);
+                    }
+                    _ => br.skip_bits(8 * cnt - 4),
+                }
+            }
+            // EXT_FILL, EXT_FILL_DATA, EXT_DATA_ELEMENT, EXT_DYNAMIC_RANGE and
+            // anything unknown: skipped as in the C decoder.
+            _ => br.skip_bits(8 * cnt - 4),
+        }
+        Ok(cnt)
     }
 
     /// Apply an in-band PCE layout (`ff_aac_output_configure` restricted to
@@ -580,6 +689,9 @@ impl Decoder for AacDecoder {
         }
         for lfe in self.lfe.iter_mut().flatten() {
             lfe.saved = [0.0; 1536];
+        }
+        for sbr in self.sbr.iter_mut().flatten() {
+            sbr.reset();
         }
         self.random_state = 0x1f2e3d4c;
     }
@@ -685,18 +797,17 @@ fn decode_gain_control(br: &mut BitReader<'_>, ics: &Ics) {
     }
 }
 
-/// Skip one extension payload, returning the number of bytes consumed
-/// (`decode_extension_payload`). SBR/PS payloads are skipped, not decoded.
-fn decode_extension_payload(br: &mut BitReader<'_>, cnt: usize) -> Result<usize> {
-    let ext_type = br.get_bits(4);
-    match ext_type {
-        // EXT_SBR_DATA_CRC, EXT_SBR_DATA: out of scope (documented).
-        0xe | 0xd => br.skip_bits(8 * cnt - 4),
-        // EXT_FILL, EXT_FILL_DATA, EXT_DATA_ELEMENT, EXT_DYNAMIC_RANGE and
-        // anything unknown: the payload does not affect the PCM output.
-        _ => br.skip_bits(8 * cnt - 4),
+/// Build a float audio plane from decoded samples.
+fn plane_from_samples(samples: &[f32]) -> FramePlane {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for s in samples {
+        bytes.extend_from_slice(&s.to_ne_bytes());
     }
-    Ok(cnt)
+    FramePlane {
+        buffer: Buffer::from_slice(&bytes),
+        offset: 0,
+        linesize: samples.len() * 4,
+    }
 }
 
 /// `decode_pce` (table 4.2). Fills `layout` with `(type, id, position)` tags
