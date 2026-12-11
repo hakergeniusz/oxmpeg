@@ -336,6 +336,21 @@ impl MvContext {
         (self.mv_l1[idx], self.ref_idx_l1[idx])
     }
 
+    /// Raw (own-domain) reference index of a 4x4 block, list 0.
+    ///
+    /// This is FFmpeg's `ref_cache` value before MAP_F2F: field-domain for
+    /// field-coded MBAFF MBs, frame-domain otherwise. FFmpeg writes exactly
+    /// these values to `ref_index` (`write_back_motion_list`), which direct
+    /// prediction reads back through `l1ref0`/`l1ref1`.
+    pub fn raw_l0(&self, mb_x: u32, mb_y: u32, blk_idx: usize) -> i8 {
+        self.ref_raw_l0[self.linear_idx(mb_x, mb_y, blk_idx)]
+    }
+
+    /// Raw (own-domain) reference index of a 4x4 block, list 1.
+    pub fn raw_l1(&self, mb_x: u32, mb_y: u32, blk_idx: usize) -> i8 {
+        self.ref_raw_l1[self.linear_idx(mb_x, mb_y, blk_idx)]
+    }
+
     /// Get the MV and ref_idx for a 4x4 block from list `list` (0 = L0, 1 = L1).
     #[inline(always)]
     fn get_for_list(&self, mb_x: u32, mb_y: u32, blk_idx: usize, list: u8) -> ([i16; 2], i8) {
@@ -714,7 +729,10 @@ impl MvContext {
             // FFmpeg: !USES_LIST(mb_type, list) -> LIST_NOT_USED, zero MV.
             return Some(([0, 0], -1));
         }
-        let ref_idx = base + 1 + ((y4 & !1) as usize) * 4;
+        // FFmpeg reads ref_index[4 * xy + 1 + (y4 & ~1)]: the 8x8 index is 1
+        // or 3, whose top-left 4x4 block is 2 or 10.
+        let k8 = 1 + (y4 & !1) as usize;
+        let ref_idx = base + 8 * (k8 >> 1) + 2 * (k8 & 1);
         let r = if list == 0 {
             self.ref_raw_l0[ref_idx]
         } else {
@@ -923,6 +941,7 @@ impl MvContext {
         // PART_NOT_AVAILABLE, fall back to D = top-left
         // (fetch_diagonal_mv, h264_mvpred.h:196-215).
         let c_slot = cache_at(blk_x as i32 + part_width as i32, blk_y as i32 - 1);
+        let c_slot = c_slot.filter(|&(_, r)| r != Self::PART_NOT_AVAILABLE);
         let (mv_c, ref_c, c_avail) = match c_slot {
             Some((mv, r)) => (mv, r, true),
             None => match self.diag_mbaff_remap(

@@ -645,7 +645,9 @@ fn pred_temp_direct_motion(
                 ref0 as i8,
                 [
                     (mx - mv_col[0] as i32) as i16,
-                    (my - mv_col[1] as i32) as i16,
+                    // FFmpeg subtracts the field-scaled `my_col`, not the raw
+                    // vertical colocated MV (h264_direct.c:655).
+                    (my - my_col) as i16,
                 ],
                 0,
             );
