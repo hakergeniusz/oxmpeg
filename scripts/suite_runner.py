@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oxmpeg_utils import atomic_write_text, find_ffmpeg_binary, find_oxmpeg_binary, run_framecrc
+from oxmpeg_utils import atomic_write_text, pin_run_binaries, run_framecrc
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_DIR = ROOT / "test_suites" / "h264"
@@ -345,50 +345,50 @@ def main():
     profile_filter = set(args.profiles.split(",")) if args.profiles else None
     snapshot_dir = args.snapshot_dir or DEFAULT_SNAPSHOT_DIR
 
-    # Find binaries
-    oxmpeg_bin = find_oxmpeg_binary()
-    ffmpeg_bin = None
+    # Pin the binaries for this run: the shared target dir may be rebuilt by
+    # another agent at any moment, so every vector must run against a copy.
     needs_ffmpeg = any(s.comparison == "framecrc" for s in selected.values())
-    if needs_ffmpeg:
-        ffmpeg_bin = find_ffmpeg_binary()
+    with pin_run_binaries(need_ffmpeg=needs_ffmpeg) as pins:
+        oxmpeg_bin = pins.oxmpeg.path
+        ffmpeg_bin = pins.ffmpeg.path if pins.ffmpeg else None
 
-    # Run suites
-    grand_match = grand_fail = grand_error = grand_skip = 0
-    any_regression = False
+        # Run suites
+        grand_match = grand_fail = grand_error = grand_skip = 0
+        any_regression = False
 
-    for slug, suite in selected.items():
-        results = run_suite(
-            suite, oxmpeg_bin, ffmpeg_bin,
-            format_filter=format_filter,
-            profile_filter=profile_filter,
-            check_snapshot=args.check_snapshot,
-            snapshot_dir=snapshot_dir,
-        )
+        for slug, suite in selected.items():
+            results = run_suite(
+                suite, oxmpeg_bin, ffmpeg_bin,
+                format_filter=format_filter,
+                profile_filter=profile_filter,
+                check_snapshot=args.check_snapshot,
+                snapshot_dir=snapshot_dir,
+            )
 
-        m, f, e, s = print_results(suite, results, args.verbose)
-        grand_match += m
-        grand_fail += f
-        grand_error += e
-        grand_skip += s
+            m, f, e, s = print_results(suite, results, args.verbose)
+            grand_match += m
+            grand_fail += f
+            grand_error += e
+            grand_skip += s
 
-        if args.save_snapshot:
-            save_snapshot(suite.name, results, snapshot_dir=snapshot_dir)
+            if args.save_snapshot:
+                save_snapshot(suite.name, results, snapshot_dir=snapshot_dir)
 
-        # Regression detection: compare tested results against baseline
-        if args.check_snapshot and results:
-            tested_names = {r.name for r in results if r.status != "SKIP"}
-            now_passing = {r.name for r in results if r.status == "MATCH"}
-            baseline = tested_names - now_passing  # vectors that were in baseline but didn't pass
-            if baseline:
-                any_regression = True
-                print(f"\n  REGRESSIONS in {suite.name}:")
-                for name in sorted(baseline):
-                    print(f"    - {name}")
+            # Regression detection: compare tested results against baseline
+            if args.check_snapshot and results:
+                tested_names = {r.name for r in results if r.status != "SKIP"}
+                now_passing = {r.name for r in results if r.status == "MATCH"}
+                baseline = tested_names - now_passing  # vectors that were in baseline but didn't pass
+                if baseline:
+                    any_regression = True
+                    print(f"\n  REGRESSIONS in {suite.name}:")
+                    for name in sorted(baseline):
+                        print(f"    - {name}")
 
-    # Grand total
-    tested = grand_match + grand_fail + grand_error
-    if len(selected) > 1 and tested > 0:
-        print(f"\nTOTAL: {grand_match}/{tested} MATCH across {len(selected)} suites")
+        # Grand total
+        tested = grand_match + grand_fail + grand_error
+        if len(selected) > 1 and tested > 0:
+            print(f"\nTOTAL: {grand_match}/{tested} MATCH across {len(selected)} suites")
 
     # With --check-snapshot, only fail on regressions (not known failures)
     if args.check_snapshot:

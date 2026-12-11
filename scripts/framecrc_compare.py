@@ -43,19 +43,23 @@ CONFORMANCE_FILES = [
 ]
 
 
-def compare_one(input_path, oxmpeg_bin, no_deblock=False, pixel_detail=False):
+def compare_one(input_path, oxmpeg_bin, no_deblock=False, pixel_detail=False,
+                ffmpeg_bin=None):
     """Compare framecrc for a single file. Returns (total, matching, diff_frame_indices, plane_info).
 
     'total' is the number of frames compared (min of both counts).
     When frame counts differ, the extra frames from the longer output are
     counted as diffs so that 0-oxmpeg-frame / N-ffmpeg-frame mismatches are
     never silently reported as BITEXACT.
+
+    ffmpeg_bin overrides the reference decoder (default: 'ffmpeg' from PATH);
+    runners pass a pinned copy so a concurrent rebuild cannot swap it.
     """
     env = {"OXMPEG_NO_DEBLOCK": "1"} if no_deblock else {}
 
     oxmpeg_crcs = run_framecrc([str(oxmpeg_bin), str(input_path)], env=env)
 
-    ffmpeg_cmd = ["ffmpeg", "-bitexact"]
+    ffmpeg_cmd = [str(ffmpeg_bin) if ffmpeg_bin else "ffmpeg", "-bitexact"]
     if no_deblock:
         ffmpeg_cmd += ["-skip_loop_filter", "all"]
     ffmpeg_cmd += ["-i", str(input_path), "-f", "framecrc", "-"]
@@ -83,7 +87,7 @@ def compare_one(input_path, oxmpeg_bin, no_deblock=False, pixel_detail=False):
         pixel_diffs = [i for i in diffs if i < comparable]
         if pixel_diffs:
             plane_info = pixel_plane_analysis(
-                input_path, oxmpeg_bin, no_deblock, pixel_diffs
+                input_path, oxmpeg_bin, no_deblock, pixel_diffs, ffmpeg_bin
             )
 
     return total, matching, diffs, plane_info
@@ -116,7 +120,7 @@ def probe_pix_fmt(input_path):
     return lines[0] if lines else None
 
 
-def pixel_plane_analysis(input_path, oxmpeg_bin, no_deblock, diff_frames):
+def pixel_plane_analysis(input_path, oxmpeg_bin, no_deblock, diff_frames, ffmpeg_bin=None):
     """Decode raw YUV and compare Y/U/V planes for differing frames.
 
     Only 8-bit 4:2:0 is analysed: decode_yuv() asks FFmpeg for yuv420p, so
@@ -142,7 +146,7 @@ def pixel_plane_analysis(input_path, oxmpeg_bin, no_deblock, diff_frames):
     frame_size = y_size + 2 * uv_size
 
     wd = decode_yuv(input_path, "oxmpeg", no_deblock=no_deblock, oxmpeg_bin=oxmpeg_bin)
-    fd = decode_yuv(input_path, "ffmpeg", no_deblock=no_deblock)
+    fd = decode_yuv(input_path, "ffmpeg", no_deblock=no_deblock, ffmpeg_bin=ffmpeg_bin)
 
     min_len = min(len(wd), len(fd))
     results = []

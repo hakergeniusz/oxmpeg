@@ -26,12 +26,13 @@ Requires:
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oxmpeg_utils import atomic_write_text, find_oxmpeg_binary
+from oxmpeg_utils import atomic_write_text, pin_run_binaries
 from framecrc_compare import compare_one
 
 
@@ -125,50 +126,60 @@ def run_full(
     cabac: bool = False,
 ) -> tuple[list[str], list[tuple[str, int, int]]]:
     """Run conformance on all files. Returns (passing, diffs)."""
-    oxmpeg_bin = find_oxmpeg_binary()
     known_passing = load_snapshot(cabac=cabac) if quick else set()
 
     passing = []
     diffs = []
     skipped = 0
 
+    # This runner hashes PATH ffmpeg as its reference; pin whatever it would use.
+    ffmpeg_path = shutil.which("ffmpeg")
     file_list = PROGRESSIVE_CABAC_FILES if cabac else PROGRESSIVE_CAVLC_FILES
-    for fname in file_list:
-        fpath = Path(fate_dir) / fname
-        if not fpath.exists():
-            skipped += 1
-            continue
+    with pin_run_binaries(
+        need_ffmpeg=bool(ffmpeg_path),
+        ffmpeg_bin=Path(ffmpeg_path) if ffmpeg_path else None,
+    ) as pins:
+        oxmpeg_bin = pins.oxmpeg.path
+        ffmpeg_bin = pins.ffmpeg.path if pins.ffmpeg else None
 
-        try:
-            total, matching, diff_frames, _ = compare_one(
-                fpath, oxmpeg_bin, no_deblock=no_deblock,
-            )
-        except Exception as e:
-            diffs.append((fname, -1, -1))
-            print(f"  ERROR     {fname}: {e}", file=sys.stderr)
-            continue
+        for fname in file_list:
+            fpath = Path(fate_dir) / fname
+            if not fpath.exists():
+                skipped += 1
+                continue
 
-        if not diff_frames:
-            passing.append(fname)
-            print(f"  BITEXACT  {fname} ({total} frames)")
-        else:
-            match_str = f"{matching}/{total}"
-            diffs.append((fname, matching, total))
-            print(f"  DIFF      {fname} ({match_str} match, {len(diff_frames)} differ)")
+            try:
+                total, matching, diff_frames, _ = compare_one(
+                    fpath, oxmpeg_bin, no_deblock=no_deblock,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+            except Exception as e:
+                diffs.append((fname, -1, -1))
+                print(f"  ERROR     {fname}: {e}", file=sys.stderr)
+                continue
 
-            if quick and fname in known_passing:
-                print(f"\n  REGRESSION DETECTED: {fname} was passing!")
-                return passing, diffs
-
-        # Triage mode: also test without deblock for DIFF files
-        if triage and diff_frames and not no_deblock:
-            total_nd, matching_nd, diff_nd, _ = compare_one(
-                fpath, oxmpeg_bin, no_deblock=True,
-            )
-            if not diff_nd:
-                print(f"    (no-deblock: BITEXACT)")
+            if not diff_frames:
+                passing.append(fname)
+                print(f"  BITEXACT  {fname} ({total} frames)")
             else:
-                print(f"    (no-deblock: {matching_nd}/{total_nd})")
+                match_str = f"{matching}/{total}"
+                diffs.append((fname, matching, total))
+                print(f"  DIFF      {fname} ({match_str} match, {len(diff_frames)} differ)")
+
+                if quick and fname in known_passing:
+                    print(f"\n  REGRESSION DETECTED: {fname} was passing!")
+                    return passing, diffs
+
+            # Triage mode: also test without deblock for DIFF files
+            if triage and diff_frames and not no_deblock:
+                total_nd, matching_nd, diff_nd, _ = compare_one(
+                    fpath, oxmpeg_bin, no_deblock=True,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                if not diff_nd:
+                    print(f"    (no-deblock: BITEXACT)")
+                else:
+                    print(f"    (no-deblock: {matching_nd}/{total_nd})")
 
     if skipped:
         print(f"\n  ({skipped} files not found in {fate_dir})")
