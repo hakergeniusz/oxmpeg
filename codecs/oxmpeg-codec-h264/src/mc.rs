@@ -3124,6 +3124,161 @@ mod tests {
         assert_eq!(dst[1], 35);
     }
 
+    /// Exhaustive rounding/edge matrix for the 8-bit luma MC kernel.
+    ///
+    /// The oracle is a literal transcription of FFmpeg `h264qpel_template.c`:
+    /// the 6-tap lowpass is `(s0+s1)*20 - (s-1+s2)*5 + (s-2+s3)`, half-pel
+    /// output is `CLIP((v+16)>>5)`, the 2D HV pass is unshifted horizontally
+    /// and `CLIP((v+512)>>10)` vertically, and quarter-pel positions average
+    /// with `(a+b+1)>>1`. FFmpeg runs the kernels on an `emulated_edge_mc`
+    /// buffer, so every tap read here is clamped to the 40x40 picture.
+    #[test]
+    fn mc_luma_edge_matrix() {
+        const W: usize = 40;
+        const H: usize = 40;
+        let reference: Vec<u8> = (0..H)
+            .flat_map(|y| (0..W).map(move |x| ((x * 37 + y * 53) ^ (x * y * 7)) as u8))
+            .collect();
+
+        // Per-pixel clamped reference read (emulated_edge_mc equivalent).
+        let rd = |x: i32, y: i32| -> i32 {
+            let cx = x.clamp(0, W as i32 - 1) as usize;
+            let cy = y.clamp(0, H as i32 - 1) as usize;
+            reference[cy * W + cx] as i32
+        };
+        let clip = |v: i32| v.clamp(0, 255);
+        // h264_qpel*_h_lowpass: taps s[i-2..=i+3] on one row.
+        let h_raw = |bx: i32, by: i32, i: i32, j: i32| -> i32 {
+            (rd(bx + i, by + j) + rd(bx + i + 1, by + j)) * 20
+                - (rd(bx + i - 1, by + j) + rd(bx + i + 2, by + j)) * 5
+                + (rd(bx + i - 2, by + j) + rd(bx + i + 3, by + j))
+        };
+        // h264_qpel*_v_lowpass: taps s[j-2..=j+3] on one column.
+        let v_raw = |bx: i32, by: i32, i: i32, j: i32| -> i32 {
+            (rd(bx + i, by + j) + rd(bx + i, by + j + 1)) * 20
+                - (rd(bx + i, by + j - 1) + rd(bx + i, by + j + 2)) * 5
+                + (rd(bx + i, by + j - 2) + rd(bx + i, by + j + 3))
+        };
+        // op_put: a = CLIP((b + 16) >> 5).
+        let h_put = |bx: i32, by: i32, i: i32, j: i32| clip((h_raw(bx, by, i, j) + 16) >> 5) as u8;
+        let v_put = |bx: i32, by: i32, i: i32, j: i32| clip((v_raw(bx, by, i, j) + 16) >> 5) as u8;
+        // hv_lowpass: horizontal pass unshifted into tmp, vertical op2_put
+        // `a = CLIP((b + 512) >> 10)`. The second pass at output row j reads
+        // tmp rows j..j+5, where tmp row k is the horizontal filter of
+        // source row (by - 2 + k).
+        let hv_put = |bx: i32, by: i32, i: i32, j: i32| -> u8 {
+            let t = |k: i32| h_raw(bx, by - 2 + j + k, i, 0);
+            clip((t(0) - 5 * t(1) + 20 * t(2) + 20 * t(3) - 5 * t(4) + t(5) + 512) >> 10) as u8
+        };
+        // rnd_avg_pixel4: (a + b + 1) >> 1.
+        let l2 = |a: u8, b: u8| ((a as u32 + b as u32 + 1) >> 1) as u8;
+
+        // FFmpeg qpel position table, indexed by (dx, dy) = (mx & 3, my & 3).
+        let expect = |bx: i32, by: i32, dx: u8, dy: u8, i: i32, j: i32| -> u8 {
+            let full = |xo: i32, yo: i32| rd(bx + i + xo, by + j + yo) as u8;
+            match (dx, dy) {
+                (0, 0) => full(0, 0),
+                (1, 0) => l2(full(0, 0), h_put(bx, by, i, j)),
+                (2, 0) => h_put(bx, by, i, j),
+                (3, 0) => l2(full(1, 0), h_put(bx, by, i, j)),
+                (0, 1) => l2(full(0, 0), v_put(bx, by, i, j)),
+                (0, 2) => v_put(bx, by, i, j),
+                (0, 3) => l2(full(0, 1), v_put(bx, by, i, j)),
+                (1, 1) => l2(h_put(bx, by, i, j), v_put(bx, by, i, j)),
+                (3, 1) => l2(h_put(bx, by, i, j), v_put(bx + 1, by, i, j)),
+                (1, 3) => l2(h_put(bx, by + 1, i, j), v_put(bx, by, i, j)),
+                (3, 3) => l2(h_put(bx, by + 1, i, j), v_put(bx + 1, by, i, j)),
+                (2, 2) => hv_put(bx, by, i, j),
+                (2, 1) => l2(h_put(bx, by, i, j), hv_put(bx, by, i, j)),
+                (2, 3) => l2(h_put(bx, by + 1, i, j), hv_put(bx, by, i, j)),
+                (1, 2) => l2(v_put(bx, by, i, j), hv_put(bx, by, i, j)),
+                (3, 2) => l2(v_put(bx + 1, by, i, j), hv_put(bx, by, i, j)),
+                _ => unreachable!("dx/dy are 0..4"),
+            }
+        };
+
+        let sizes = [(4, 4), (4, 8), (8, 4), (8, 8), (16, 16), (16, 8), (8, 16)];
+        // Border ring: negative taps, the first/last interior pixels, and
+        // just past the right/bottom edge.
+        let ring = [-3, -2, -1, 0, 1, 2, 18, 19, 20, 38, 39, 40];
+        let mut scratch = McScratch::new();
+        let mut mismatches: Vec<String> = Vec::new();
+        for dx in 0..4u8 {
+            for dy in 0..4u8 {
+                for &(w, h) in &sizes {
+                    for &ref_x in &ring {
+                        for &ref_y in &ring {
+                            let mut dst = vec![0u8; w * h];
+                            mc_luma(
+                                &mut dst,
+                                w,
+                                &reference,
+                                W,
+                                ref_x,
+                                ref_y,
+                                dx,
+                                dy,
+                                w,
+                                h,
+                                W as u32,
+                                H as u32,
+                                &mut scratch,
+                            );
+                            for j in 0..h {
+                                for i in 0..w {
+                                    let got = dst[j * w + i];
+                                    let want = expect(ref_x, ref_y, dx, dy, i as i32, j as i32);
+                                    if got != want {
+                                        mismatches.push(format!(
+                                            "(dx={dx},dy={dy},w={w},h={h},ref_x={ref_x},ref_y={ref_y},pixel=({i},{j}),got={got},want={want})"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} MC mismatches, first {}:\n{}",
+            mismatches.len(),
+            mismatches.len().min(20),
+            mismatches[..mismatches.len().min(20)].join("\n")
+        );
+
+        // Anchor constants extracted from ffmpeg_g (/var/cache/zstd5/ffmpeg-src-w61)
+        // with gdb: a 4x4 block at (-1,-1) fed through emulated_edge_mc_8, then
+        // put_h264_qpel4_mc33_8_c / put_h264_qpel4_mc22_8_c. This pins the
+        // oracle itself to real FFmpeg output for the most edge-y case.
+        let anchor_mc33: [(usize, usize, u8); 8] = [
+            (0, 0, 0),
+            (3, 0, 99),
+            (1, 1, 68),
+            (3, 1, 136),
+            (2, 2, 139),
+            (0, 3, 139),
+            (1, 3, 172),
+            (3, 3, 133),
+        ];
+        for &(i, j, want) in &anchor_mc33 {
+            assert_eq!(
+                expect(-1, -1, 3, 3, i as i32, j as i32),
+                want,
+                "oracle mc33 anchor at ({i},{j})"
+            );
+        }
+        let anchor_mc22: [(usize, usize, u8); 4] = [(0, 0, 0), (3, 0, 89), (1, 2, 95), (3, 3, 182)];
+        for &(i, j, want) in &anchor_mc22 {
+            assert_eq!(
+                expect(-1, -1, 2, 2, i as i32, j as i32),
+                want,
+                "oracle mc22 anchor at ({i},{j})"
+            );
+        }
+    }
+
     #[test]
     fn test_filter6_known_values() {
         // Direct test of filter6.

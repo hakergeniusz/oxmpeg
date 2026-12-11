@@ -631,6 +631,7 @@ pub fn reconstruct_inter_mb_hires(
 ) {
     let max_pixel = ctx.pic.max_pixel() as i32;
     let chroma422 = ctx.pic.chroma_format_idc == 2;
+    let chroma420 = ctx.pic.chroma_format_idc == 1;
     let ctx_field = ctx.mb_field;
     let self_pic = Arc::clone(ctx.pic.shared());
     let mut luma = [0u16; 16];
@@ -725,19 +726,26 @@ pub fn reconstruct_inter_mb_hires(
             };
             let rp = unsafe { ref_pic.data() };
             let src = if plane == 0 { &rp.u16 } else { &rp.v16 };
+            // FFmpeg h264_mb.c:289-293: for 4:2:0 field MBs the chroma MV is
+            // offset when predicting from a field of opposite parity
+            // (`pic->reference` is 1 top, 2 bottom, 3 frame). The offset feeds
+            // both the integer row and the 1/8-pel phase below. The 8-bit path
+            // does the same in mb.rs.
+            let my = mv[1] as i32
+                + if chroma420 && ctx_field {
+                    2 * ((mb_y & 1) as i32 - (ref_pic.parity as i32 - 1))
+                } else {
+                    0
+                };
             // 4:2:2 chroma is full-resolution vertically: reference row
             // uses `my >> 2` and the 1/8-pel phase is `(my << 1) & 7`
             // (FFmpeg h264_mb.c mc_dir_part, ysh = 3 - (chroma_idc == 2)).
             let chroma_ref_y = if chroma422 {
-                c_dst_y + (mv[1] as i32 >> 2)
+                c_dst_y + (my >> 2)
             } else {
-                c_dst_y + (mv[1] as i32 >> 3)
+                c_dst_y + (my >> 3)
             };
-            let chroma_dy = if chroma422 {
-                (mv[1] as i32) << 1 & 7
-            } else {
-                mv[1] as i32 & 7
-            };
+            let chroma_dy = if chroma422 { (my << 1) & 7 } else { my & 7 };
             let field_chroma_offset = if field_view && ref_pic.parity == 2 {
                 rp.uv_stride
             } else {
