@@ -2021,10 +2021,11 @@ impl H264Decoder {
             let mb_intra: Vec<bool> = fdc.mb_info.iter().map(|info| info.is_intra).collect();
             // Raw (FFmpeg field-domain) reference indices are plumbed through
             // `fdc.mb_raw_l0/l1`, but storing them measured worse on MBAFF
-            // vectors (MR9_BT_B 21 -> 37 bad frames): the surrounding ref-list
-            // conventions are still frame-domain. Keep them empty so direct
-            // prediction uses the frame-domain fallback until the field ref
-            // model is complete. See direct.rs `ColView::ref_at`.
+            // vectors (MR9_BT_B 21 -> 37 bad frames, full suite 240 -> 174):
+            // the surrounding ref-list conventions are still frame-domain.
+            // Keep them empty so direct prediction uses the frame-domain
+            // fallback until the field ref model is complete. See direct.rs
+            // `ColView::ref_at`.
             let (raw_l0, raw_l1) = (Vec::new(), Vec::new());
             let _ = &fdc.mb_raw_l0;
             PictureMbData {
@@ -2250,6 +2251,8 @@ impl H264Decoder {
     ) -> Result<u32> {
         fdc.qp = hdr.slice_qp as u8;
         fdc.last_qscale_diff = 0; // H.264 spec: prevMbQpDelta = 0 at slice start
+        // Neighbour caches persist across MBs like FFmpeg's per-picture
+        // motion_val/ref_index arrays; availability checks guard stale entries.
 
         if pps.entropy_coding_mode_flag {
             Self::decode_slice_cabac(rbsp, hdr, sps, pps, fdc, ref_pics, ref_pics_l1)
@@ -3426,6 +3429,7 @@ impl H264Decoder {
                         } else {
                             mb::decode_skip_mb(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1);
                         }
+                        fdc.mv_ctx.trace_mb_raw(mb_x, cur_y, fdc.cur_poc);
                         post_decode_mb_hires(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1, None);
                         fdc.last_qscale_diff = 0;
 
@@ -3536,6 +3540,7 @@ impl H264Decoder {
                 )?;
 
                 mb::apply_macroblock(fdc, &mut mb, hdr, pps, mb_x, cur_y, ref_pics, ref_pics_l1)?;
+                fdc.mv_ctx.trace_mb_raw(mb_x, cur_y, fdc.cur_poc);
                 post_decode_mb_hires(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1, Some(&mut mb));
 
                 cache.write_back(cabac_nb, mb_idx);

@@ -854,6 +854,33 @@ fn finalize_skip_mb(ctx: &mut FrameDecodeContext, mb_x: u32, mb_y: u32, is_b_sli
     store_deblock_info(ctx, mb_idx, false, is_b_slice, qp, [0; 40], 0, false);
 }
 
+/// Deblock reference identity of one 4x4 block, mirroring FFmpeg's ref2frm
+/// value `4 * frame_id + (reference & 3)`.
+///
+/// `entry` is the DPB entry encoded the same way (`dpb * 4 + parity`). For
+/// frame-coded MBs the entry parity is the reference picture parity (3 for a
+/// frame, 1/2 for a field). Field-coded MBAFF MBs address the field views
+/// `ref_list[16 + 2*i + p]` selected by `(16 + raw_ref) ^ (mb_y & 1)`, whose
+/// `reference` is always the field parity `p + 1`; using the parent frame
+/// parity would make the two fields of one frame compare equal and drop
+/// boundary strengths FFmpeg computes as 1.
+fn deblock_ref_id(entry: usize, raw: i8, mb_idx: usize, ctx: &FrameDecodeContext) -> i32 {
+    let frame_id = entry / 4;
+    let parent_parity = entry % 4;
+    let parity = if ctx.mb_field && ctx.is_mbaff {
+        // FFmpeg ref2frm for MBAFF indexes ref_list[16 + raw] (h264_slice.c:
+        // 2068-2071): field views always carry reference TOP/BOTTOM (1/2), so
+        // the identity is 4 * frame_id + (raw & 1) + 1. The (16 + ref) ^
+        // (mb_y & 1) view selection happens later in hl_motion and never
+        // reaches ref_index, which is written before the remap.
+        let _ = mb_idx;
+        1 + (raw as usize & 1)
+    } else {
+        parent_parity
+    };
+    (frame_id * 4 + parity) as i32
+}
+
 /// Store `MbDeblockInfo` for the deblocking filter after decoding a macroblock.
 ///
 /// Copies the current MV and ref_idx from `mv_ctx` into `mb_info[mb_idx]`,
@@ -886,10 +913,11 @@ fn store_deblock_info(
         // frame as distinct entries, and FFmpeg's bS treats them as different.
         for (blk, id) in deblock_ref_poc.iter_mut().enumerate() {
             let ri = ctx.mv_ctx.ref_idx[mb_idx_base + blk];
+            let raw = ctx.mv_ctx.raw_ref_l0(mb_idx_base + blk);
             *id = if ri >= 0 {
                 ctx.cur_l0_ref_dpb
                     .get(ri as usize)
-                    .map(|&v| v as i32)
+                    .map(|&v| deblock_ref_id(v, raw, mb_idx, ctx))
                     .unwrap_or(i32::MIN)
             } else {
                 i32::MIN
@@ -899,10 +927,11 @@ fn store_deblock_info(
             deblock_mv_l1.copy_from_slice(&ctx.mv_ctx.mv_l1[mb_idx_base..mb_idx_base + 16]);
             for (blk, id) in deblock_ref_poc_l1.iter_mut().enumerate() {
                 let ri = ctx.mv_ctx.ref_idx_l1[mb_idx_base + blk];
+                let raw = ctx.mv_ctx.raw_ref_l1(mb_idx_base + blk);
                 *id = if ri >= 0 {
                     ctx.cur_l1_ref_dpb
                         .get(ri as usize)
-                        .map(|&v| v as i32)
+                        .map(|&v| deblock_ref_id(v, raw, mb_idx, ctx))
                         .unwrap_or(i32::MIN)
                 } else {
                     i32::MIN
@@ -3093,6 +3122,12 @@ fn decode_b_inter_mb(
 
             let part_width_4x4 = (pw / 4) as u32;
 
+            // MVP comparison uses FFmpeg's raw ref_cache domain (field index
+            // for MBAFF field MBs); ref_l0/ref_l1 select the reference picture
+            // in the frame domain.
+            let ref_l0_raw = mb.ref_idx_raw_l0[part].max(0);
+            let ref_l1_raw = mb.ref_idx_raw_l1[part].max(0);
+
             // Compute L0 MV
             let mv_l0 = if uses_l0 {
                 let n = ctx.mv_ctx.get_neighbors_slice(
@@ -3112,7 +3147,7 @@ fn decode_b_inter_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        ref_l0,
+                        ref_l0_raw,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,
@@ -3125,14 +3160,14 @@ fn decode_b_inter_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        ref_l0,
+                        ref_l0_raw,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,
                         part == 0,
                     ),
                     _ => mvpred::predict_mv(
-                        n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_l0, n.a_avail,
+                        n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_l0_raw, n.a_avail,
                         n.b_avail, n.c_avail,
                     ),
                 };
@@ -3177,7 +3212,7 @@ fn decode_b_inter_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        ref_l1,
+                        ref_l1_raw,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,
@@ -3190,14 +3225,14 @@ fn decode_b_inter_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        ref_l1,
+                        ref_l1_raw,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,
                         part == 0,
                     ),
                     _ => mvpred::predict_mv(
-                        n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_l1, n.a_avail,
+                        n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_l1_raw, n.a_avail,
                         n.b_avail, n.c_avail,
                     ),
                 };
@@ -3511,8 +3546,16 @@ fn decode_b_8x8_mb(
                         ctx.current_slice,
                     );
                     let mvp = mvpred::predict_mv(
-                        n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_l0, n.a_avail,
-                        n.b_avail, n.c_avail,
+                        n.mv_a,
+                        n.mv_b,
+                        n.mv_c,
+                        n.ref_a,
+                        n.ref_b,
+                        n.ref_c,
+                        mb.ref_idx_raw_l0[part].max(0),
+                        n.a_avail,
+                        n.b_avail,
+                        n.c_avail,
                     );
                     trace!(
                         mb_x,
@@ -3575,8 +3618,16 @@ fn decode_b_8x8_mb(
                         1,
                     );
                     let mvp = mvpred::predict_mv(
-                        n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_l1, n.a_avail,
-                        n.b_avail, n.c_avail,
+                        n.mv_a,
+                        n.mv_b,
+                        n.mv_c,
+                        n.ref_a,
+                        n.ref_b,
+                        n.ref_c,
+                        mb.ref_idx_raw_l1[part].max(0),
+                        n.a_avail,
+                        n.b_avail,
+                        n.c_avail,
                     );
                     trace!(
                         mb_x,

@@ -765,11 +765,27 @@ fn filter_mb_edge_luma<P: Pixel>(
             if cur_bs < 4 {
                 let tc0 = get_tc0(qp, alpha_offset, cur_bs) << bit_shift;
                 if let Some((new_p0, new_p1, new_q0, new_q1)) =
-                    filter_normal_luma(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
+                    filter_normal_luma::<P>(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
                 {
+                    let np0: i32 = new_p0.to_i32();
+                    let np1: i32 = new_p1.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    let nq1: i32 = new_q1.to_i32();
                     trace!(
                         mb_x,
-                        mb_y, is_vertical, edge, i, d, tc0, "DEBLOCK_PIXEL_OUT"
+                        mb_y,
+                        is_vertical,
+                        edge,
+                        i,
+                        d,
+                        tc0,
+                        base,
+                        stride,
+                        np0,
+                        np1,
+                        nq0,
+                        nq1,
+                        "DEBLOCK_PIXEL_OUT"
                     );
                     // SAFETY: same bounds proof as reads above.
                     unsafe {
@@ -789,9 +805,31 @@ fn filter_mb_edge_luma<P: Pixel>(
                     q3 = (*pp.add(off + 3 * step)).to_i32();
                 }
                 if let Some((new_p0, new_p1, new_p2, new_q0, new_q1, new_q2)) =
-                    filter_strong_luma(p0, p1, p2, p3, q0, q1, q2, q3, alpha, beta)
+                    filter_strong_luma::<P>(p0, p1, p2, p3, q0, q1, q2, q3, alpha, beta)
                 {
-                    trace!(mb_x, mb_y, is_vertical, edge, i, d, "DEBLOCK_PIXEL_OUT");
+                    let np0: i32 = new_p0.to_i32();
+                    let np1: i32 = new_p1.to_i32();
+                    let np2: i32 = new_p2.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    let nq1: i32 = new_q1.to_i32();
+                    let nq2: i32 = new_q2.to_i32();
+                    trace!(
+                        mb_x,
+                        mb_y,
+                        is_vertical,
+                        edge,
+                        i,
+                        d,
+                        base,
+                        stride,
+                        np0,
+                        np1,
+                        np2,
+                        nq0,
+                        nq1,
+                        nq2,
+                        "DEBLOCK_PIXEL_OUT strong"
+                    );
                     // SAFETY: same bounds proof as reads above.
                     unsafe {
                         let pp = plane.as_mut_ptr();
@@ -889,6 +927,24 @@ fn filter_mb_edge_chroma<P: Pixel>(
             let q0 = plane[off].to_i32();
             let q1 = plane[off + step].to_i32();
 
+            trace!(
+                is_vertical,
+                edge,
+                i,
+                d,
+                cur_bs,
+                p0,
+                p1,
+                q0,
+                q1,
+                alpha,
+                beta,
+                qp,
+                base,
+                stride,
+                "DEBLOCK_CHROMA_IN"
+            );
+
             if cur_bs < 4 {
                 // FFmpeg filter_mb_edgecv passes tc0_table[index][bs] + 1 to
                 // h264_loop_filter_chroma, which computes
@@ -896,13 +952,23 @@ fn filter_mb_edge_chroma<P: Pixel>(
                 // tc = (tc0_table << bit_shift) + 1 at all bit depths.
                 let tc = (get_tc0(qp, alpha_offset, cur_bs) << bit_shift) + 1;
                 if let Some((new_p0, new_q0)) =
-                    filter_normal_chroma(p0, p1, q0, q1, alpha, beta, tc)
+                    filter_normal_chroma::<P>(p0, p1, q0, q1, alpha, beta, tc)
                 {
+                    let np0: i32 = new_p0.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    trace!(is_vertical, edge, i, d, tc, np0, nq0, "DEBLOCK_CHROMA_OUT");
                     plane[off - step] = new_p0;
                     plane[off] = new_q0;
                 }
-            } else if let Some((new_p0, new_q0)) = filter_strong_chroma(p0, p1, q0, q1, alpha, beta)
+            } else if let Some((new_p0, new_q0)) =
+                filter_strong_chroma::<P>(p0, p1, q0, q1, alpha, beta)
             {
+                let np0: i32 = new_p0.to_i32();
+                let nq0: i32 = new_q0.to_i32();
+                trace!(
+                    is_vertical,
+                    edge, i, d, np0, nq0, "DEBLOCK_CHROMA_OUT strong"
+                );
                 plane[off - step] = new_p0;
                 plane[off] = new_q0;
             }
@@ -981,14 +1047,13 @@ fn deblock_neighbors(
     if mb_x > 0 {
         let left_field = mb_info[mb_idx - 1].mb_field;
         if mb_y & 1 == 1 {
-            // Bottom MB of the pair: the top half of the edge borders the
-            // field above the left MB when the modes differ.
+            // Bottom MB (FFmpeg h264_mvpred.h:521-533): both halves start at
+            // the top MB of the left pair; only a field-coded current MB reads
+            // the bottom one.
             if left_field != cur_field {
                 left_top -= stride;
             }
         } else if left_field != cur_field {
-            // Top MB of the pair: the bottom half of the edge borders the MB
-            // below the left one.
             left_bot += stride;
         }
     }
@@ -1228,8 +1293,16 @@ fn filter_mbaff_edge_luma<P: Pixel>(
             if cur_bs < 4 {
                 let tc0 = get_tc0(qp, alpha_offset, cur_bs);
                 if let Some((new_p0, new_p1, new_q0, new_q1)) =
-                    filter_normal_luma(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
+                    filter_normal_luma::<P>(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
                 {
+                    let np0: i32 = new_p0.to_i32();
+                    let np1: i32 = new_p1.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    let nq1: i32 = new_q1.to_i32();
+                    trace!(
+                        off,
+                        stride, cur_bs, tc0, np0, np1, nq0, nq1, "DEBLOCK_MBAFF_OUT"
+                    );
                     plane[off - 1] = new_p0;
                     plane[off - 2] = new_p1;
                     plane[off] = new_q0;
@@ -1239,8 +1312,18 @@ fn filter_mbaff_edge_luma<P: Pixel>(
                 let p3 = plane[off - 4].to_i32();
                 let q3 = plane[off + 3].to_i32();
                 if let Some((new_p0, new_p1, new_p2, new_q0, new_q1, new_q2)) =
-                    filter_strong_luma(p0, p1, p2, p3, q0, q1, q2, q3, alpha, beta)
+                    filter_strong_luma::<P>(p0, p1, p2, p3, q0, q1, q2, q3, alpha, beta)
                 {
+                    let np0: i32 = new_p0.to_i32();
+                    let np1: i32 = new_p1.to_i32();
+                    let np2: i32 = new_p2.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    let nq1: i32 = new_q1.to_i32();
+                    let nq2: i32 = new_q2.to_i32();
+                    trace!(
+                        off,
+                        stride, cur_bs, np0, np1, np2, nq0, nq1, nq2, "DEBLOCK_MBAFF_OUT strong"
+                    );
                     plane[off - 1] = new_p0;
                     plane[off - 2] = new_p1;
                     plane[off - 3] = new_p2;
@@ -1368,30 +1451,9 @@ fn compute_mbaff_vert_bs(
         let nbr_row = neighbor_block_row[i];
         let nbr_nnz = deblock_nnz(left, luma_block_idx(3, nbr_row));
 
-        if cur_nnz != 0 || nbr_nnz != 0 {
-            bs[i] = 2;
-        } else {
-            // MV check — use NNZ-based bS=1 minimum, skip MV check for simplicity
-            // The MV check is complex for mixed-mode and rarely matters vs NNZ.
-            // Use bS=1 conservatively for non-zero MV difference.
-            let cur_blk = luma_block_idx(0, cur_block_row);
-            let nbr_blk = luma_block_idx(3, nbr_row);
-            let mvy_limit: u16 = if cur.mb_field { 2 } else { 4 };
-            if check_mv(
-                cur.ref_poc[cur_blk],
-                left.ref_poc[nbr_blk],
-                cur.mv[cur_blk],
-                left.mv[nbr_blk],
-                cur.ref_poc_l1[cur_blk],
-                left.ref_poc_l1[nbr_blk],
-                cur.mv_l1[cur_blk],
-                left.mv_l1[nbr_blk],
-                cur.list_count,
-                mvy_limit,
-            ) {
-                bs[i] = 1;
-            }
-        }
+        // FFmpeg h264_loopfilter.c:779: bS = 1 + !!(nnz_q | nnz_p); the mixed
+        // first edge never runs the MV check, so bS is at least 1.
+        bs[i] = 1 + u8::from(cur_nnz != 0 || nbr_nnz != 0);
     }
 
     bs
@@ -2169,6 +2231,20 @@ pub fn deblock_frame(
             });
         }
     });
+
+    if std::env::var_os("OX_DUMP_DEBLOCK").is_some() {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/var/cache/zstd5/vec2/run3/plane_dump.bin")
+        {
+            let _ = f.write_all(&pic.y);
+            let _ = f.write_all(&pic.u);
+            let _ = f.write_all(&pic.v);
+            let _ = f.write_all(format!("YSIZE {}", pic.y.len()).as_bytes());
+        }
+    }
 }
 
 /// Deblock a single MB row (progressive, non-MBAFF).
@@ -2221,6 +2297,20 @@ pub fn deblock_row_mbaff(
                 slice_table,
                 slice_params,
             );
+        }
+    }
+
+    if std::env::var_os("OX_DUMP_DEBLOCK").is_some() {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/var/cache/zstd5/vec2/run3/plane_dump.bin")
+        {
+            let _ = f.write_all(format!("PAIRROW {} YSIZE {}\n", pair_row, pic.y.len()).as_bytes());
+            let _ = f.write_all(&pic.y);
+            let _ = f.write_all(&pic.u);
+            let _ = f.write_all(&pic.v);
         }
     }
 }
