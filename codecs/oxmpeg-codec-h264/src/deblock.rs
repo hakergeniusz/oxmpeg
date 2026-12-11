@@ -1185,11 +1185,14 @@ fn compute_luma_bs(
             };
 
             // FFmpeg h264_loopfilter.c:557-559: horizontal inter MB boundary
-            // with mixed interlace modes → bS=1, skip MV check.
+            // with mixed interlace modes → bS=1, skip MV check. FFmpeg only
+            // sets mv_done=1 there; the NNZ check below still runs and raises
+            // bS to 2 when either side has non-zero coefficients
+            // (h264_loopfilter.c:648-660).
             if is_mb_edge && !is_vertical && !p_intra && !q_intra {
                 let neighbor_field = mb_info[nbr.top.expect("top neighbor at mb_y > 0")].mb_field;
                 if cur.mb_field != neighbor_field {
-                    *bs_val = 1;
+                    *bs_val = if p_nnz != 0 || q_nnz != 0 { 2 } else { 1 };
                     continue;
                 }
             }
@@ -1736,23 +1739,9 @@ fn deblock_mbaff_horiz_edge0(
                 if cur_nnz != 0 || above_nnz != 0 {
                     *bs_val = 2;
                 } else {
-                    let cur_blk = luma_block_idx(i, 0);
-                    let above_blk = luma_block_idx(i, 3);
-                    let mvy_limit: u16 = if cur.mb_field { 2 } else { 4 };
-                    if check_mv(
-                        cur.ref_poc[cur_blk],
-                        above.ref_poc[above_blk],
-                        cur.mv[cur_blk],
-                        above.mv[above_blk],
-                        cur.ref_poc_l1[cur_blk],
-                        above.ref_poc_l1[above_blk],
-                        cur.mv_l1[cur_blk],
-                        above.mv_l1[above_blk],
-                        cur.list_count,
-                        mvy_limit,
-                    ) {
-                        *bs_val = 1;
-                    }
+                    // FFmpeg h264_loopfilter.c:521-529: bS = 1 + !!(nnz),
+                    // with no MV check on this special edge.
+                    *bs_val = 1;
                 }
             }
         }
