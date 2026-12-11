@@ -15,6 +15,32 @@
 //!
 //! The encoder plugs into the oxmpeg codec registry through
 //! [`oxmpeg_codec::encoder::Encoder`], like every other encoder.
+//!
+//! # Options
+//!
+//! Set through `EncoderBuilder::options` (`CodecOptions`):
+//!
+//! - `qp` (0..=51, default 26): picture quantization parameter. With a
+//!   target bitrate (below) this is the base QP rate control adjusts around.
+//! - `bitrate` / `target_bitrate` (bits/s; `EncoderBuilder::bit_rate` wins
+//!   when set): enable bitrate-based rate control (see `rate_control`): each
+//!   picture's QP moves by `clamp(3*log2(ema_bits/target_bits), -6, 6)`
+//!   applied integrally after each picture, where the target is
+//!   bitrate/framerate and the error uses an exponential moving average
+//!   (alpha 1/4) of coded picture sizes.
+//! - `framerate` / `fps` (e.g. `30` or `30000/1001`): frame rate for the
+//!   bits-per-frame target. Falls back to a `1/N` builder time base, then 25.
+//! - `i_qp_offset` (-12..=12, default -2): QP offset applied to IDR pictures
+//!   under rate control; they are references for every later picture.
+//! - `vbv_maxrate` / `maxrate` and `vbv_bufsize` / `bufsize` (bits/s and
+//!   bits): optional soft VBV constraint under rate control. A low buffer
+//!   raises QP before the leaky bucket underflows.
+//! - `deblock` (default on): run the in-loop deblocking filter.
+//! - `sao` (default on): enable sample adaptive offset.
+//! - `pcm_fallback` (default on): let a CTB switch to I_PCM when it wins the
+//!   rate-distortion comparison.
+//! - `intra` (`pcm`): force every CTB to I_PCM (lossless output, all IDR).
+
 #![forbid(unsafe_code)]
 
 mod bitwriter;
@@ -25,8 +51,10 @@ mod inter;
 mod intra;
 mod nal;
 mod params;
+mod rate_control;
 mod sao;
 mod transform;
 
 pub use encoder::HevcEncoder;
 pub use params::EncoderParams;
+pub use rate_control::RateControl;

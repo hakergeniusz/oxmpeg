@@ -535,3 +535,124 @@ fn sao_improves_or_preserves_psnr() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Rate control
+// ---------------------------------------------------------------------------
+
+/// Encode every frame, returning one Annex B packet per coded picture in
+/// coding order.
+fn encode_frames(enc: &mut HevcEncoder, frames: &[Frame]) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    for frame in frames {
+        enc.send_frame(Some(frame)).unwrap();
+        while let Ok(packet) = enc.receive_packet() {
+            packets.push(packet.data.data().to_vec());
+        }
+    }
+    enc.send_frame(None).unwrap();
+    while let Ok(packet) = enc.receive_packet() {
+        packets.push(packet.data.data().to_vec());
+    }
+    packets
+}
+
+/// Mean luma PSNR over all pictures.
+fn mean_luma_psnr(frames: &[Frame], decoded: &[Frame]) -> f64 {
+    decoded
+        .iter()
+        .zip(frames)
+        .map(|(d, s)| luma_psnr(s, d))
+        .sum::<f64>()
+        / frames.len() as f64
+}
+
+/// Bitrate-based rate control must land near the requested average bitrate
+/// on a moving clip and produce a stream both decoders reconstruct
+/// identically (framecrc).
+#[test]
+fn rate_control_hits_target_bitrate_and_matches_ffmpeg_framecrc() {
+    let frames = moving_clip(64, 48, 30);
+    let fps = 25.0;
+    for target in [150_000u64, 300_000] {
+        let mut b = builder(64, 48);
+        b.options.set("bitrate", target.to_string());
+        b.options.set("framerate", "25");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let packets = encode_frames(&mut enc, &frames);
+        let total: usize = packets.iter().map(Vec::len).sum();
+        let achieved = total as f64 * 8.0 * fps / frames.len() as f64;
+        let ratio = achieved / target as f64;
+        eprintln!(
+            "rate control: target {target} bit/s, achieved {achieved:.0} bit/s (ratio {ratio:.3}), last QP {}",
+            enc.current_qp()
+        );
+        assert_eq!(enc.target_bitrate(), Some(target));
+        // Stated tolerance: within 25% of the target over a short clip.
+        assert!(
+            (0.75..=1.25).contains(&ratio),
+            "achieved {achieved:.0} bit/s vs target {target} bit/s: ratio {ratio:.3}"
+        );
+        let stream: Vec<u8> = packets.concat();
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len());
+        let psnr = mean_luma_psnr(&frames, &decoded);
+        eprintln!("rate control: mean luma PSNR {psnr:.2} dB");
+        assert!(psnr > 25.0, "mean PSNR {psnr:.2} dB is too low");
+
+        let mut oxmpeg = Vec::new();
+        for frame in &decoded {
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        let tag = format!("rc-{target}");
+        if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+            assert_eq!(oxmpeg, ffmpeg, "target {target}: decoders differ");
+        }
+    }
+}
+
+/// The soft VBV constraint must still hit a feasible target and decode
+/// identically with both decoders.
+#[test]
+fn vbv_rate_control_hits_target_and_matches_ffmpeg_framecrc() {
+    let frames = moving_clip(64, 48, 30);
+    let fps = 25.0;
+    let target = 300_000u64;
+    let mut b = builder(64, 48);
+    b.options.set("bitrate", target.to_string());
+    b.options.set("framerate", "25");
+    b.options.set("vbv_maxrate", target.to_string());
+    b.options.set("vbv_bufsize", "60000");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    let total: usize = packets.iter().map(Vec::len).sum();
+    let achieved = total as f64 * 8.0 * fps / frames.len() as f64;
+    let ratio = achieved / target as f64;
+    eprintln!("vbv rate control: target {target}, achieved {achieved:.0} (ratio {ratio:.3})");
+    assert!(
+        (0.75..=1.25).contains(&ratio),
+        "achieved {achieved:.0} bit/s vs target {target} bit/s: ratio {ratio:.3}"
+    );
+    let stream: Vec<u8> = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "vbv") {
+        assert_eq!(oxmpeg, ffmpeg, "VBV stream: decoders differ");
+    }
+}
+
+/// Without a bitrate target nothing changes: fixed QP and no rate-control
+/// state, exactly the pre-rate-control behaviour.
+#[test]
+fn fixed_qp_session_reports_no_rate_control() {
+    let frame = yuv420_frame(64, 48, |x, y| (x + y) as u8, |_, _| 2, |_, _| 3);
+    let mut enc = HevcEncoder::new(&builder(64, 48)).unwrap();
+    let _ = encode(&mut enc, &frame);
+    assert_eq!(enc.target_bitrate(), None);
+    assert_eq!(enc.achieved_bitrate(), None);
+    assert_eq!(enc.current_qp(), 26);
+}

@@ -1,6 +1,9 @@
 //! Encode a raw YUV 4:2:0 8-bit file into an Annex B HEVC stream.
 //!
-//! Usage: `encode_annexb <input.yuv> <width> <height> <output.hevc>`
+//! Usage: `encode_annexb <input.yuv> <width> <height> <output.hevc> [key=value ...]`
+//!
+//! Trailing `key=value` pairs are codec options of the HEVC encoder, e.g.
+//! `qp=26`, `bitrate=600000 framerate=25`, `vbv_bufsize=240000`.
 
 use std::env;
 use std::fs;
@@ -27,8 +30,11 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 5 {
-        return Err("usage: encode_annexb <input.yuv> <width> <height> <output.hevc>".into());
+    if args.len() < 5 {
+        return Err(
+            "usage: encode_annexb <input.yuv> <width> <height> <output.hevc> [key=value ...]"
+                .into(),
+        );
     }
     let width: u32 = args[2].parse()?;
     let height: u32 = args[3].parse()?;
@@ -49,6 +55,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     builder.width = width;
     builder.height = height;
     builder.pixel_format = PixelFormat::Yuv420p;
+    for option in &args[5..] {
+        let (key, value) = option
+            .split_once('=')
+            .ok_or_else(|| format!("option '{option}' is not key=value"))?;
+        builder.options.set(key, value);
+    }
     let mut encoder = HevcEncoder::new(&builder)?;
 
     let mut output = fs::File::create(&args[4])?;
@@ -78,6 +90,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     encoder.send_frame(None)?;
     while let Ok(packet) = encoder.receive_packet() {
         output.write_all(packet.data.data())?;
+    }
+    if let (Some(target), Some(achieved)) = (encoder.target_bitrate(), encoder.achieved_bitrate()) {
+        eprintln!(
+            "target {target} bit/s, achieved {achieved:.0} bit/s, last QP {}",
+            encoder.current_qp()
+        );
     }
     Ok(())
 }
