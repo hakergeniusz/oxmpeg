@@ -25,6 +25,7 @@ mod inter;
 mod intra;
 mod nal;
 mod params;
+mod sao;
 mod transform;
 
 pub use encoder::HevcEncoder;
