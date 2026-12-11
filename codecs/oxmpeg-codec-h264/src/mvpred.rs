@@ -261,6 +261,22 @@ pub struct MvContext {
     /// MB row above in the same field is two frame MB rows up, matching
     /// FFmpeg's `top_xy = mb_xy - (mb_stride << MB_FIELD(sl))`.
     pub field_top: bool,
+    /// Per-MB field-coding flag recorded when the MB's blocks are written.
+    /// Neighbour MVs are stored in their MB's own domain, so reading across a
+    /// field/frame boundary needs FFmpeg's MAP_F2F vertical rescale
+    /// (h264_mvpred.h:917-927): field MBs count half the frame rows.
+    pub mb_field: Vec<bool>,
+    /// FFmpeg `FRAME_MBAFF(h)`: frame picture with macroblock-adaptive
+    /// field/frame coding. Pure PAFF field pictures and progressive pictures
+    /// are false.
+    pub is_mbaff: bool,
+    /// Raw (own-domain) reference index per 4x4 block, mirroring FFmpeg's
+    /// `ref_cache` before MAP_F2F: field-domain for field-coded MBAFF MBs,
+    /// frame-domain otherwise. `ref_idx` keeps the frame-domain value used by
+    /// motion compensation and the colocated picture.
+    ref_raw_l0: Vec<i8>,
+    /// Raw reference index per 4x4 block, list 1.
+    ref_raw_l1: Vec<i8>,
 }
 
 /// Map a 4x4 block index (0..16, raster scan of 4x4 sub-blocks within MB)
@@ -294,6 +310,10 @@ impl MvContext {
             mb_width,
             mb_height,
             field_top: false,
+            mb_field: vec![false; (mb_width * mb_height) as usize],
+            is_mbaff: false,
+            ref_raw_l0: vec![Self::PART_NOT_AVAILABLE; total_blocks],
+            ref_raw_l1: vec![Self::PART_NOT_AVAILABLE; total_blocks],
         }
     }
 
@@ -320,25 +340,91 @@ impl MvContext {
     #[inline(always)]
     fn get_for_list(&self, mb_x: u32, mb_y: u32, blk_idx: usize, list: u8) -> ([i16; 2], i8) {
         let idx = self.linear_idx(mb_x, mb_y, blk_idx);
-        if list == 0 {
-            (self.mv[idx], self.ref_idx[idx])
+        let (mv, raw) = if list == 0 {
+            (self.mv[idx], self.ref_raw_l0[idx])
         } else {
-            (self.mv_l1[idx], self.ref_idx_l1[idx])
+            (self.mv_l1[idx], self.ref_raw_l1[idx])
+        };
+        let nb_idx = (mb_y * self.mb_width + mb_x) as usize;
+        let nb_field = self.mb_field.get(nb_idx).copied().unwrap_or(false);
+        self.map_f2f(nb_field, mv, raw)
+    }
+
+    /// Convert a neighbour's reference index and MV into the current MB's
+    /// domain, exactly like FFmpeg's MAP_F2F (h264_mvpred.h:919-938).
+    ///
+    /// In an MBAFF picture a field-coded MB numbers references per field
+    /// while a frame-coded MB numbers them per frame, so crossing the
+    /// boundary doubles (current field) or halves (current frame) the index
+    /// and rescales the vertical MV. FFmpeg only maps entries whose
+    /// `ref_cache` is >= 0: `PART_NOT_AVAILABLE` and `LIST_NOT_USED` keep
+    /// their zero MV. `FRAME_MBAFF` gates the whole remap.
+    #[inline]
+    fn map_f2f(&self, nb_field: bool, mv: [i16; 2], raw_ref: i8) -> ([i16; 2], i8) {
+        if !self.is_mbaff || nb_field == self.field_top || raw_ref < 0 {
+            return (mv, raw_ref);
         }
+        let mut out = mv;
+        let mut r = raw_ref;
+        if self.field_top {
+            out[1] /= 2;
+            r = r.wrapping_mul(2);
+        } else {
+            out[1] = out[1].wrapping_mul(2);
+            r >>= 1;
+        }
+        (out, r)
     }
 
     /// Set the MV and ref_idx for a 4x4 block (list 0).
+    ///
+    /// Stores the frame-domain index for both the reference and the raw
+    /// (prediction-domain) value; callers that know the raw MBAFF field index
+    /// use [`Self::set_raw`] instead.
     pub fn set(&mut self, mb_x: u32, mb_y: u32, blk_idx: usize, mv: [i16; 2], ref_idx: i8) {
+        self.set_raw(mb_x, mb_y, blk_idx, mv, ref_idx, ref_idx);
+    }
+
+    /// Set the MV, frame-domain ref_idx and raw (own-domain) ref_idx for a
+    /// 4x4 block (list 0). The raw value feeds FFmpeg-style MAP_F2F neighbour
+    /// mapping; for frame-coded MBs it equals the frame index.
+    pub fn set_raw(
+        &mut self,
+        mb_x: u32,
+        mb_y: u32,
+        blk_idx: usize,
+        mv: [i16; 2],
+        ref_idx: i8,
+        ref_raw: i8,
+    ) {
         let idx = self.linear_idx(mb_x, mb_y, blk_idx);
         self.mv[idx] = mv;
         self.ref_idx[idx] = ref_idx;
+        self.ref_raw_l0[idx] = ref_raw;
+        self.mb_field[(mb_y * self.mb_width + mb_x) as usize] = self.field_top;
     }
 
     /// Set the MV and ref_idx for a 4x4 block (list 1).
     pub fn set_l1(&mut self, mb_x: u32, mb_y: u32, blk_idx: usize, mv: [i16; 2], ref_idx: i8) {
+        self.set_l1_raw(mb_x, mb_y, blk_idx, mv, ref_idx, ref_idx);
+    }
+
+    /// Set the MV, frame-domain ref_idx and raw ref_idx for a 4x4 block
+    /// (list 1).
+    pub fn set_l1_raw(
+        &mut self,
+        mb_x: u32,
+        mb_y: u32,
+        blk_idx: usize,
+        mv: [i16; 2],
+        ref_idx: i8,
+        ref_raw: i8,
+    ) {
         let idx = self.linear_idx(mb_x, mb_y, blk_idx);
         self.mv_l1[idx] = mv;
         self.ref_idx_l1[idx] = ref_idx;
+        self.ref_raw_l1[idx] = ref_raw;
+        self.mb_field[(mb_y * self.mb_width + mb_x) as usize] = self.field_top;
     }
 
     /// Get neighbor A (left) for a block at position (blk_x, blk_y) within
@@ -576,6 +662,73 @@ impl MvContext {
         )
     }
 
+    /// FFmpeg `fetch_diagonal_mv()` MBAFF remap of the diagonal neighbour
+    /// (SET_DIAG_MV, h264_mvpred.h:182-193).
+    ///
+    /// Used only when the plain top-right slot is PART_NOT_AVAILABLE. When the
+    /// left pair differs in field/frame coding from the current MB, FFmpeg
+    /// derives the diagonal MV and reference from the MB below the remapped
+    /// left MB (frame current / field left) or from the left MB itself with a
+    /// field MV rescale (field current / frame left), instead of the usual
+    /// top-left fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn diag_mbaff_remap(
+        &self,
+        mb_y: u32,
+        blk_x: u32,
+        blk_y: u32,
+        list: u8,
+        left_top: Option<usize>,
+        left_bot: Option<usize>,
+        left_available: bool,
+    ) -> Option<([i16; 2], i8)> {
+        if !self.is_mbaff || blk_x != 0 || blk_y < 1 || !left_available {
+            return None;
+        }
+        let mb_stride = self.mb_width as usize;
+        let mb_count = mb_stride * self.mb_height as usize;
+        let left_top = left_top?;
+        // IS_INTERLACED(left_type[0]): field flag of the remapped left MB.
+        let left_type_field = self.mb_field.get(left_top).copied().unwrap_or(false);
+        let (xy, y4) = if !self.field_top && left_type_field {
+            // !MB_FIELD && IS_INTERLACED(left_type[0])
+            (left_top + mb_stride, (mb_y & 1) * 2 + u32::from(blk_y == 3))
+        } else if self.field_top && !left_type_field {
+            // MB_FIELD && !IS_INTERLACED(left_type[0]); i >= 36 selects LBOT.
+            let left_xy = if blk_y == 3 { left_bot? } else { left_top };
+            (left_xy, if blk_y & 1 == 1 { 1 } else { 3 })
+        } else {
+            return None;
+        };
+        if xy >= mb_count {
+            return None;
+        }
+        let base = xy * 16;
+        let idx = base + 3 + y4 as usize * 4;
+        let (mv, raw) = if list == 0 {
+            (self.mv[idx], self.ref_raw_l0[idx])
+        } else {
+            (self.mv_l1[idx], self.ref_raw_l1[idx])
+        };
+        if raw < 0 {
+            // FFmpeg: !USES_LIST(mb_type, list) -> LIST_NOT_USED, zero MV.
+            return Some(([0, 0], -1));
+        }
+        let ref_idx = base + 1 + ((y4 & !1) as usize) * 4;
+        let r = if list == 0 {
+            self.ref_raw_l0[ref_idx]
+        } else {
+            self.ref_raw_l1[ref_idx]
+        };
+        Some(if !self.field_top {
+            // MV_OP = *2, REF_OP = >>1
+            ([mv[0], mv[1].wrapping_mul(2)], r >> 1)
+        } else {
+            // MV_OP = /2, REF_OP = *2
+            ([mv[0], mv[1] / 2], r.wrapping_mul(2))
+        })
+    }
+
     /// Unified neighbor lookup for both L0 and L1.
     ///
     /// `list` selects which MV/ref_idx arrays to read: 0 = L0, 1 = L1.
@@ -592,172 +745,201 @@ impl MvContext {
         current_slice: u16,
         list: u8,
     ) -> NeighborInfo {
-        let same_slice = |nb_mb_x: u32, nb_mb_y: u32| -> bool {
-            match slice_table {
-                None => true,
-                Some(st) => {
-                    let idx = (nb_mb_y * self.mb_width + nb_mb_x) as usize;
-                    idx < st.len() && st[idx] == current_slice
-                }
-            }
-        };
+        let mb_idx = (mb_y * self.mb_width + mb_x) as usize;
+        let mb_stride = self.mb_width as usize;
+        let mb_count = mb_stride * self.mb_height as usize;
 
-        // Neighbor A (left)
-        let (mv_a, ref_a, a_avail) = {
-            let a_ok = blk_x > 0 || (mb_x > 0 && same_slice(mb_x - 1, mb_y));
-            if a_ok {
-                let (nb_mb_x, a_blk_x) = if blk_x > 0 {
-                    (mb_x, blk_x - 1)
-                } else {
-                    (mb_x - 1, 3)
-                };
-                let blk_idx = (a_blk_x + blk_y * 4) as usize;
-                let (mv, r) = self.get_for_list(nb_mb_x, mb_y, blk_idx, list);
-                (mv, r, true)
-            } else {
-                ([0, 0], -1, false)
-            }
-        };
-
-        // MB row above in the same field: two rows up for field MBs.
-        let top_mb_y =
-            |y: u32| -> Option<u32> { y.checked_sub(if self.field_top { 2 } else { 1 }) };
-
-        // Fetch a 4x4 block by absolute block coordinates. The C/D fallback
-        // below computes field-aware absolute coordinates, so the fetch must
-        // use the same ones instead of re-deriving them from (mb_x, mb_y).
-        let fetch_block = |abs_x: i32, abs_y: i32| -> Option<([i16; 2], i8)> {
-            if abs_x < 0
-                || abs_y < 0
-                || abs_x >= self.mb_width as i32 * 4
-                || abs_y >= self.mb_height as i32 * 4
-            {
+        let avail = |idx: Option<usize>| -> Option<usize> {
+            let i = idx?;
+            if i >= mb_count {
                 return None;
             }
-            let blk = ((abs_x % 4) + (abs_y % 4) * 4) as usize;
-            Some(self.get_for_list(abs_x as u32 / 4, abs_y as u32 / 4, blk, list))
-        };
-
-        // Neighbor B (top)
-        let (mv_b, ref_b, b_avail) = {
-            let b_ok = blk_y > 0 || top_mb_y(mb_y).is_some_and(|y| same_slice(mb_x, y));
-            if b_ok {
-                let (nb_mb_y, b_blk_y) = if blk_y > 0 {
-                    (mb_y, blk_y - 1)
-                } else {
-                    (top_mb_y(mb_y).unwrap(), 3)
-                };
-                let blk_idx = (blk_x + b_blk_y * 4) as usize;
-                let (mv, r) = self.get_for_list(mb_x, nb_mb_y, blk_idx, list);
-                (mv, r, true)
-            } else {
-                ([0, 0], -1, false)
+            match slice_table {
+                None => Some(i),
+                Some(st) => (st.get(i).copied() == Some(current_slice)).then_some(i),
             }
         };
 
-        // Neighbor C (top-right, falling back to D=top-left)
-        let (mv_c, ref_c, c_avail) = {
-            let cr_x = blk_x + part_width;
-            let abs_cr_x = mb_x as i32 * 4 + cr_x as i32;
-            // Field MBs: the block above is in the same field two MB rows up.
-            let abs_cr_y = if blk_y == 0 {
-                top_mb_y(mb_y).map_or(-1, |y| y as i32 * 4 + 3)
-            } else {
-                mb_y as i32 * 4 + (blk_y - 1) as i32
-            };
-
-            let c_mb_ok = if abs_cr_x >= 0
-                && abs_cr_y >= 0
-                && abs_cr_x < self.mb_width as i32 * 4
-                && abs_cr_y < self.mb_height as i32 * 4
-            {
-                let c_mb_x = abs_cr_x as u32 / 4;
-                let c_mb_y = abs_cr_y as u32 / 4;
-                let is_same_mb = c_mb_x == mb_x && c_mb_y == mb_y;
-                let is_past = c_mb_y < mb_y || (c_mb_y == mb_y && c_mb_x <= mb_x);
-                is_same_mb || (is_past && (slice_table.is_none() || same_slice(c_mb_x, c_mb_y)))
-            } else {
-                false
-            };
-
-            if c_mb_ok {
-                // Inline C→D fallback with slice-boundary awareness.
-                // When C is same-MB but PART_NOT_AVAILABLE (not yet decoded),
-                // fall back to D (top-left). D must also be in the same slice.
-                let target_mb_x = abs_cr_x as u32 / 4;
-                let target_mb_y = abs_cr_y as u32 / 4;
-                let target_blk_x = abs_cr_x as u32 % 4;
-                let target_blk_y = abs_cr_y as u32 % 4;
-                let blk_idx = (target_blk_x + target_blk_y * 4) as usize;
-                let is_same_mb = target_mb_x == mb_x && target_mb_y == mb_y;
-                let (mv, r) = self.get_for_list(target_mb_x, target_mb_y, blk_idx, list);
-                // Same-MB + PART_NOT_AVAILABLE means not yet decoded → fall through to D
-                if is_same_mb && r == Self::PART_NOT_AVAILABLE {
-                    // Fall through to D (top-left)
-                    let dl_x = blk_x.wrapping_sub(1);
-                    let dl_y = blk_y.wrapping_sub(1);
-                    let abs_dl_x = mb_x as i32 * 4 + dl_x as i32;
-                    let abs_dl_y = if blk_y == 0 {
-                        top_mb_y(mb_y).map_or(-1, |y| y as i32 * 4 + 3)
+        // --- Left neighbours and left block remap (fill_decode_neighbors) ---
+        // FFmpeg h264_mvpred.h:509-540. In MBAFF the left pair may be
+        // addressed as a whole pair or split per field, and the 4x4 block
+        // rows of the left MB are remapped by left_block_options[].
+        let mut left_top = (mb_x > 0).then(|| mb_idx - 1);
+        let mut left_bot = left_top;
+        let mut left_block: [usize; 4] = [0, 1, 2, 3];
+        let left_field = left_top
+            .and_then(|i| self.mb_field.get(i).copied())
+            .unwrap_or(false);
+        if self.is_mbaff && mb_x > 0 {
+            let curr_field = self.field_top;
+            if mb_y & 1 == 1 {
+                if left_field != curr_field {
+                    let top_of_left = (mb_idx > mb_stride).then(|| mb_idx - mb_stride - 1);
+                    left_top = top_of_left;
+                    left_bot = top_of_left;
+                    if curr_field {
+                        left_bot = top_of_left.map(|i| i + mb_stride);
+                        left_block = [0, 2, 0, 2]; // left_block_options[3]
                     } else {
-                        mb_y as i32 * 4 + dl_y as i32
+                        left_block = [2, 2, 3, 3]; // left_block_options[1]
+                    }
+                }
+            } else if left_field != curr_field {
+                if curr_field {
+                    left_bot = Some(mb_idx - 1 + mb_stride);
+                    left_block = [0, 2, 0, 2]; // left_block_options[3]
+                } else {
+                    left_block = [0, 0, 1, 1]; // left_block_options[2]
+                }
+            }
+        }
+
+        // --- Top, top-right and top-left neighbours ---
+        // top_xy = mb_xy - (mb_stride << MB_FIELD(sl)); a field MB at the top
+        // of an MBAFF pair shifts down when the pair above is frame coded.
+        let top_base = mb_idx as isize - ((mb_stride as isize) << (self.field_top as isize));
+        let mut top_xy = top_base;
+        let mut topleft_xy = top_base - 1;
+        let mut topright_xy = top_base + 1;
+        let mut topleft_partition = -1isize;
+        if self.is_mbaff {
+            if mb_y & 1 == 1 && left_field != self.field_top && !self.field_top {
+                topleft_xy += mb_stride as isize;
+                topleft_partition = 0;
+            }
+            if self.field_top && mb_y & 1 == 0 {
+                let is_field_mb = |idx: isize| -> bool {
+                    idx >= 0
+                        && (idx as usize) < mb_count
+                        && self.mb_field.get(idx as usize).copied().unwrap_or(false)
+                };
+                if top_xy >= 0 && !is_field_mb(top_xy) {
+                    top_xy += mb_stride as isize;
+                }
+                if topright_xy >= 0 && !is_field_mb(topright_xy) {
+                    topright_xy += mb_stride as isize;
+                }
+                if topleft_xy >= 0 && !is_field_mb(topleft_xy) {
+                    topleft_xy += mb_stride as isize;
+                }
+            }
+        }
+
+        // Logical cache position: (col, row), row -1 = MB row above, rows
+        // 0..3 = current MB, col -1 = left column, col 4 = top-right corner
+        // (FFmpeg scan8 layout). Neighbour reads go through get_for_list,
+        // which applies MAP_F2F.
+        let cache_at = |col: i32, row: i32| -> Option<([i16; 2], i8)> {
+            if row >= 0 {
+                if row >= 4 {
+                    return None;
+                }
+                if (0..4).contains(&col) {
+                    // Already-decoded block of the current MB: same domain,
+                    // no MAP_F2F.
+                    let blk = (col + row * 4) as usize;
+                    let idx = mb_idx * 16 + blk;
+                    let raw = if list == 0 {
+                        self.ref_raw_l0[idx]
+                    } else {
+                        self.ref_raw_l1[idx]
                     };
-                    let d_ok = abs_dl_x >= 0
-                        && abs_dl_y >= 0
-                        && abs_dl_x < self.mb_width as i32 * 4
-                        && abs_dl_y < self.mb_height as i32 * 4
-                        && {
-                            let d_mb_x = abs_dl_x as u32 / 4;
-                            let d_mb_y = abs_dl_y as u32 / 4;
-                            // D within the current MB is always same-slice
-                            (d_mb_x == mb_x && d_mb_y == mb_y)
-                                || slice_table.is_none()
-                                || same_slice(d_mb_x, d_mb_y)
-                        };
-                    if d_ok {
-                        match fetch_block(abs_dl_x, abs_dl_y) {
-                            Some((mv, r)) => (mv, r, true),
-                            None => ([0, 0], -1, false),
-                        }
+                    if raw == Self::PART_NOT_AVAILABLE {
+                        return None;
+                    }
+                    let mv = if list == 0 {
+                        self.mv[idx]
                     } else {
-                        ([0, 0], -1, false)
-                    }
-                } else {
-                    (mv, r, true)
+                        self.mv_l1[idx]
+                    };
+                    return Some((mv, raw));
                 }
-            } else {
-                // C not available — try D (top-left fallback)
-                let dl_x = blk_x.wrapping_sub(1);
-                let dl_y = blk_y.wrapping_sub(1);
-                let abs_dl_x = mb_x as i32 * 4 + dl_x as i32;
-                let abs_dl_y = if blk_y == 0 {
-                    top_mb_y(mb_y).map_or(-1, |y| y as i32 * 4 + 3)
-                } else {
-                    mb_y as i32 * 4 + dl_y as i32
-                };
-
-                let d_mb_ok = if abs_dl_x >= 0
-                    && abs_dl_y >= 0
-                    && abs_dl_x < self.mb_width as i32 * 4
-                    && abs_dl_y < self.mb_height as i32 * 4
-                {
-                    let d_mb_x = abs_dl_x as u32 / 4;
-                    let d_mb_y = abs_dl_y as u32 / 4;
-                    let is_same_mb = d_mb_x == mb_x && d_mb_y == mb_y;
-                    is_same_mb || (slice_table.is_none() || same_slice(d_mb_x, d_mb_y))
-                } else {
-                    false
-                };
-
-                if d_mb_ok {
-                    match fetch_block(abs_dl_x, abs_dl_y) {
-                        Some((mv, r)) => (mv, r, true),
-                        None => ([0, 0], -1, false),
+                if col == -1 {
+                    let r = row as usize;
+                    let si = avail(if r < 2 { left_top } else { left_bot })?;
+                    let blk = 3 + 4 * left_block[r];
+                    return Some(self.get_for_list(
+                        (si % mb_stride) as u32,
+                        (si / mb_stride) as u32,
+                        blk,
+                        list,
+                    ));
+                }
+                // Same-row MB to the right has not been decoded yet.
+                return None;
+            }
+            if row == -1 {
+                if col == -1 {
+                    // No left padding column: x==0 has no top-left MB.
+                    if mb_x == 0 {
+                        return None;
                     }
-                } else {
-                    ([0, 0], -1, false)
+                    let si = avail((topleft_xy >= 0).then_some(topleft_xy as usize))?;
+                    let blk = if topleft_partition == 0 { 7 } else { 15 };
+                    return Some(self.get_for_list(
+                        (si % mb_stride) as u32,
+                        (si / mb_stride) as u32,
+                        blk,
+                        list,
+                    ));
+                }
+                if (0..4).contains(&col) {
+                    let si = avail((top_xy >= 0).then_some(top_xy as usize))?;
+                    return Some(self.get_for_list(
+                        (si % mb_stride) as u32,
+                        (si / mb_stride) as u32,
+                        (col + 12) as usize,
+                        list,
+                    ));
+                }
+                if col == 4 {
+                    // No right padding column: last column has no top-right MB.
+                    if mb_x + 1 >= self.mb_width {
+                        return None;
+                    }
+                    let si = avail((topright_xy >= 0).then_some(topright_xy as usize))?;
+                    return Some(self.get_for_list(
+                        (si % mb_stride) as u32,
+                        (si / mb_stride) as u32,
+                        12,
+                        list,
+                    ));
                 }
             }
+            None
+        };
+
+        let (mv_a, ref_a, a_avail) = match cache_at(blk_x as i32 - 1, blk_y as i32) {
+            Some((mv, r)) => (mv, r, true),
+            None => ([0, 0], -1, false),
+        };
+
+        let (mv_b, ref_b, b_avail) = match cache_at(blk_x as i32, blk_y as i32 - 1) {
+            Some((mv, r)) => (mv, r, true),
+            None => ([0, 0], -1, false),
+        };
+
+        // C = top-right (blk_x + part_width, blk_y - 1); if that slot is
+        // PART_NOT_AVAILABLE, fall back to D = top-left
+        // (fetch_diagonal_mv, h264_mvpred.h:196-215).
+        let c_slot = cache_at(blk_x as i32 + part_width as i32, blk_y as i32 - 1);
+        let (mv_c, ref_c, c_avail) = match c_slot {
+            Some((mv, r)) => (mv, r, true),
+            None => match self.diag_mbaff_remap(
+                mb_y,
+                blk_x,
+                blk_y,
+                list,
+                left_top,
+                left_bot,
+                matches!(cache_at(-1, 0), Some((_, r)) if r != Self::PART_NOT_AVAILABLE),
+            ) {
+                Some((mv, r)) => (mv, r, true),
+                None => match cache_at(blk_x as i32 - 1, blk_y as i32 - 1) {
+                    Some((mv, r)) => (mv, r, true),
+                    None => ([0, 0], -1, false),
+                },
+            },
         };
 
         NeighborInfo {
