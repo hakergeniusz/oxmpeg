@@ -63,8 +63,8 @@ pub struct DpbEntry {
     pub mb_intra: Vec<bool>,
     /// True when the picture is an MBAFF frame.
     pub mbaff: bool,
-    /// True when the picture was decoded as separate fields (FFmpeg
-    /// `H264Picture.field_picture`).
+    /// True when the picture was coded as separate fields (FFmpeg
+    /// H264Picture.field_picture: picture_structure != PICT_FRAME).
     pub field_picture: bool,
     /// Per-MB field (interlaced) flag.
     pub mb_field: Vec<bool>,
@@ -109,7 +109,6 @@ pub struct PictureMbData {
     /// Top/bottom field POCs (FFmpeg `H264Picture.field_poc`).
     pub field_poc: [i32; 2],
     pub mbaff: bool,
-    /// True when the picture was decoded as separate fields.
     pub field_picture: bool,
     pub mb_field: Vec<bool>,
     pub mb_kind: Vec<u8>,

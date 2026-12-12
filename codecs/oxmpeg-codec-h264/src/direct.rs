@@ -261,6 +261,9 @@ fn setup_col_view<'a>(
     let mut mb_type_col = [0u8; 2];
 
     let col = &ctx.col;
+    // FFmpeg h264_direct.c:286 tests H264Picture.field_picture of the
+    // colocated picture, not the parity of the selected list entry: an
+    // MBAFF frame referenced through a single-field entry is still a frame.
     let col_pic_field = col.field_picture;
     let base_kind = base_kind_at(ctx, mb_xy);
     let col_mb_interlaced = base_kind & MBK_INTERLACED != 0;
