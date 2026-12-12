@@ -666,6 +666,108 @@ fn rawvideo_to_h264_end_to_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// End-to-end raw YUV -> HEVC through the CLI binary with a bitrate target
+/// and VBV limits: rate control must produce an Annex B stream the HEVC
+/// decoder reads back to the requested number of pictures.
+#[test]
+fn rawvideo_to_hevc_rate_controlled_end_to_end() {
+    use oxmpeg_codec::decoder::{CodecParameters, Decoder};
+    use oxmpeg_codec_hevc::HevcDecoder;
+    use oxmpeg_core::codec_id::CodecId;
+    use oxmpeg_core::media_type::MediaType;
+    use oxmpeg_core::packet::Packet;
+    use std::process::Command;
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const FRAMES: u32 = 4;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-hevc-raw-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.yuv");
+    let output = dir.join("out.hevc");
+    let mut raw = Vec::new();
+    for t in 0..FRAMES {
+        for y in 0..H {
+            for x in 0..W {
+                raw.push((x * 3 + y * 5 + t * 7) as u8);
+            }
+        }
+        for _plane in 0..2 {
+            for y in 0..(H / 2) {
+                for x in 0..(W / 2) {
+                    raw.push((x * 2 + y + t * 5) as u8);
+                }
+            }
+        }
+    }
+    std::fs::write(&input, &raw).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            "32x32",
+            "-framerate",
+            "25",
+            "-i",
+        ])
+        .arg(&input)
+        .args([
+            "-c:v", "hevc", "-b:v", "40k", "-maxrate", "40k", "-bufsize", "8000", "-f", "hevc",
+            "-y",
+        ])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Achieved video bitrate"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The output is Annex B HEVC: VPS, SPS, PPS, IDR first, then TRAIL_R.
+    let data = std::fs::read(&output).unwrap();
+    let types: Vec<_> = oxmpeg_codec_hevc_ps::annex_b_split(&data)
+        .into_iter()
+        .map(|nal| {
+            oxmpeg_codec_hevc_ps::parse_nal_header(nal)
+                .unwrap()
+                .0
+                .nal_unit_type
+        })
+        .collect();
+    use oxmpeg_codec_hevc_ps::NalUnitType;
+    assert_eq!(types[0], NalUnitType::Vps);
+    assert_eq!(types[1], NalUnitType::Sps);
+    assert_eq!(types[2], NalUnitType::Pps);
+    assert_eq!(types[3], NalUnitType::IdrWRadl);
+    assert_eq!(
+        types.iter().filter(|t| **t == NalUnitType::TrailR).count(),
+        FRAMES as usize - 1
+    );
+
+    // And it decodes back to the requested number of pictures.
+    let mut dec = HevcDecoder::new(CodecParameters::new(CodecId::Hevc, MediaType::Video)).unwrap();
+    let mut pkt = Packet::from_slice(&data);
+    pkt.pts = 0;
+    dec.send_packet(Some(&pkt)).unwrap();
+    dec.send_packet(None).unwrap();
+    let mut decoded = 0;
+    while dec.receive_frame().is_ok() {
+        decoded += 1;
+    }
+    assert_eq!(decoded, FRAMES);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn parse_errors_are_reported_instead_of_exiting() {
     let missing_i = err(&["-i"]);

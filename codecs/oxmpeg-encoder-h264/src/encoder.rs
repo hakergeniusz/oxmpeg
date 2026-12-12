@@ -1,12 +1,17 @@
 //! H.264/AVC encoder: single-slice IDR I pictures followed by P pictures
-//! that predict from the previous reconstruction, with CAVLC (Baseline or
-//! High profile) or CABAC (Main profile) entropy coding.
+//! that predict from the previous reconstruction and, with the `bframes`
+//! option, B pictures between them, with CAVLC (Baseline or High profile) or
+//! CABAC (Main profile) entropy coding.
 //!
 //! The first picture is an IDR I picture; later pictures are P pictures
 //! unless the `gop` option asks for periodic IDRs. P macroblocks are coded as
 //! P_Skip, P_L0_16x16 or I_16x16 (with an I_PCM fallback), chosen by a
-//! rate-distortion comparison. Parameter sets are repeated before every IDR
-//! picture so each IDR is independently decodable. Output is Annex B
+//! rate-distortion comparison. With `bframes > 0` the encoder buffers one
+//! GOP of lookahead, codes each reference picture first and then the B
+//! pictures between it and the previous reference: B macroblocks are B_Skip
+//! (direct), B_Direct_16x16 (spatial direct), B_L0_16x16, B_Bi_16x16 or
+//! intra. B pictures are not references. Parameter sets are repeated before
+//! every IDR picture so each IDR is independently decodable. Output is Annex B
 //! (start-code delimited NAL units).
 
 use std::collections::VecDeque;
@@ -24,7 +29,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 
 use crate::bitwriter::BitWriter;
 use crate::cabac_syntax::CabacSlice;
-use crate::mb::{IntraModes, MbCoder, PcmMode};
+use crate::mb::{ColocatedPic, IntraModes, MbCoder, PcmMode};
 use crate::nal::{
     NAL_TYPE_IDR, NAL_TYPE_NON_IDR, NAL_TYPE_PPS, NAL_TYPE_SPS, nal_to_annexb, nal_to_raw,
 };
@@ -42,9 +47,20 @@ const SLICE_QP_BASE: i32 = 26;
 /// `log2_max_frame_num_minus4 = 0` and `log2_max_pic_order_cnt_lsb_minus4 = 0`.
 const MAX_FRAME_NUM: u32 = 16;
 
+/// pic_order_cnt_lsb modulus: the SPS signals `log2_max_pic_order_cnt_lsb_minus4 = 0`.
+const MAX_POC_LSB: u32 = 16;
+
 /// A refined P_8x8 picture must reconstruct at least this percentage better
 /// (after deblocking) than the plain P_8x8 choice to be kept.
 const REFINE_MARGIN_PCT: u64 = 95;
+
+/// Which picture type one coded picture is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PicKind {
+    I,
+    P,
+    B,
+}
 
 /// One picture being encoded: the padded source and the reconstructed samples
 /// that prediction reads from.
@@ -96,15 +112,30 @@ pub struct H264Encoder {
     intra: IntraModes,
     /// Whether the High profile PPS `transform_8x8_mode_flag` is signalled.
     transform_8x8_mode: bool,
-    /// Pictures encoded so far.
-    frame_index: u32,
-    /// `frame_num` of the next picture (H.264 7.4.3).
+    /// `frame_num` of the next reference picture (H.264 7.4.3).
     frame_num: u32,
-    /// `pic_order_cnt_lsb` of the next picture.
-    poc_lsb: u32,
-    /// Reconstruction of the previous picture, the P-slice reference.
+    /// Number of B pictures between reference pictures (0 disables B).
+    bframes: u32,
+    /// QP offset applied to B pictures, which are not references.
+    b_qp_offset: i32,
+    /// Input pictures buffered in display order, with their display index.
+    buffer: VecDeque<(Frame, u32)>,
+    /// Display index of the next input picture.
+    next_display: u32,
+    /// Display index of the next reference (anchor) picture to code.
+    next_anchor: u32,
+    /// Display indices of the B pictures queued after the current anchor.
+    b_queue: VecDeque<u32>,
+    /// Display index of the most recent IDR picture, where POC restarts.
+    idr_display_base: u32,
+    /// Reconstruction of the anchor before `reference`: the past reference
+    /// of the B pictures being coded.
+    past_reference: Option<PaddedPlanes>,
+    /// Motion data of `reference`, the colocated picture of direct mode.
+    colocated: Option<ColocatedPic>,
+    /// Reconstruction of the most recent reference picture. B pictures use
+    /// it as their future reference; P pictures predict from it.
     reference: Option<PaddedPlanes>,
-    pending: VecDeque<Frame>,
     draining: bool,
     /// Parameter set RBSPs, written once per session.
     sps_rbsp: Vec<u8>,
@@ -148,6 +179,22 @@ impl H264Encoder {
             Some(_) => return Err(Error::InvalidArgument),
             None => 0,
         };
+        let bframes = match builder.options.get_i64("bframes") {
+            Some(b) if (0..=3).contains(&b) => {
+                u32::try_from(b).map_err(|_| Error::InvalidArgument)?
+            }
+            Some(_) => return Err(Error::InvalidArgument),
+            None => 0,
+        };
+        let mut b_qp_offset = builder.options.get_i64("b_qp_offset").unwrap_or(2);
+        if !(-12..=12).contains(&b_qp_offset) {
+            return Err(Error::InvalidArgument);
+        }
+        // Forced I_PCM codes every picture as an IDR: no B reordering.
+        let bframes = if force_pcm { 0 } else { bframes };
+        if bframes == 0 {
+            b_qp_offset = 0;
+        }
 
         let cabac = match builder.options.get("entropy") {
             Some("cavlc") | None => false,
@@ -168,6 +215,8 @@ impl H264Encoder {
         let mut params = params;
         params.high_profile = i8x8;
         params.cabac = cabac;
+        // A B picture keeps both anchors in the DPB while it decodes.
+        params.num_ref_frames = if bframes > 0 { 2 } else { 1 };
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
         Ok(Self {
@@ -187,11 +236,17 @@ impl H264Encoder {
             deblock,
             intra: IntraModes { i4x4, i8x8 },
             transform_8x8_mode: i8x8,
-            frame_index: 0,
             frame_num: 0,
-            poc_lsb: 0,
+            bframes,
+            b_qp_offset: b_qp_offset as i32,
+            buffer: VecDeque::new(),
+            next_display: 0,
+            next_anchor: 0,
+            b_queue: VecDeque::new(),
+            idr_display_base: 0,
+            past_reference: None,
+            colocated: None,
             reference: None,
-            pending: VecDeque::new(),
             draining: false,
             sps_rbsp,
             pps_rbsp,
@@ -246,16 +301,36 @@ impl H264Encoder {
 
     /// Slice header for a non-IDR P slice with one active reference and no
     /// list modification (H.264 7.3.3).
-    fn slice_header_p(&self, bw: &mut BitWriter, filter: bool) {
+    fn slice_header_p(&self, bw: &mut BitWriter, filter: bool, poc_lsb: u32) {
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(0); // slice_type: P, and all slices of the picture have this type
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(self.frame_num, 4); // frame_num
-        bw.put_bits(self.poc_lsb, 4); // pic_order_cnt_lsb
+        bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
         bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default (1)
         bw.put_bit(false); // ref_pic_list_modification_flag_l0
         // dec_ref_pic_marking(), IdrPicFlag = 0: sliding window
         bw.put_bit(false); // adaptive_ref_pic_marking_mode_flag
+        if self.cabac {
+            bw.put_ue(0); // cabac_init_idc: P/B init table 0
+        }
+        bw.put_se(i32::from(self.qp) - SLICE_QP_BASE); // slice_qp_delta
+        self.put_deblocking_header(bw, filter);
+    }
+
+    /// Slice header for a non-reference B slice (H.264 7.3.3): spatial direct
+    /// prediction, the PPS default of one reference per list and no list
+    /// modification. `nal_ref_idc` is 0, so there is no `dec_ref_pic_marking`.
+    fn slice_header_b(&self, bw: &mut BitWriter, filter: bool, poc_lsb: u32) {
+        bw.put_ue(0); // first_mb_in_slice
+        bw.put_ue(1); // slice_type: B
+        bw.put_ue(0); // pic_parameter_set_id
+        bw.put_bits(self.frame_num, 4); // frame_num
+        bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
+        bw.put_bit(true); // direct_spatial_mv_pred_flag
+        bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default (1, 1)
+        bw.put_bit(false); // ref_pic_list_modification_flag_l0
+        bw.put_bit(false); // ref_pic_list_modification_flag_l1
         if self.cabac {
             bw.put_ue(0); // cabac_init_idc: P/B init table 0
         }
@@ -313,7 +388,7 @@ impl H264Encoder {
             }
             let mut data = bw.into_bytes();
             data.extend(cabac.finish());
-            return (data, coder.deblock_info());
+            return (data, coder.deblock_info(None));
         }
         for mb_y in 0..self.params.mb_height as usize {
             for mb_x in 0..self.params.mb_width as usize {
@@ -328,7 +403,7 @@ impl H264Encoder {
             }
         }
         bw.rbsp_trailing_bits();
-        (bw.into_bytes(), coder.deblock_info())
+        (bw.into_bytes(), coder.deblock_info(None))
     }
 
     /// One P picture: every macroblock is P_Skip, P_L0_16x16, P_8x8 or intra,
@@ -341,11 +416,16 @@ impl H264Encoder {
     /// worse would lower PSNR. Sub-partition refinement then has to beat that
     /// choice by a margin on the deblocked output, because a marginal win can
     /// drift the reference without paying for itself on later pictures.
-    fn p_slice_rbsp(&self, picture: &mut Picture, filter: bool) -> (Vec<u8>, Vec<MbDeblockInfo>) {
+    fn p_slice_rbsp(
+        &self,
+        picture: &mut Picture,
+        filter: bool,
+        poc_lsb: u32,
+    ) -> (Vec<u8>, Vec<MbDeblockInfo>, ColocatedPic) {
         let recon_start = picture.recon.clone();
-        let (rbsp, used_p8x8, used_p16x8, info) =
-            self.p_slice_pass(picture, self.p8x8, false, self.p16x8, filter);
-        let mut best = (rbsp, picture.recon.clone(), info);
+        let (rbsp, used_p8x8, used_p16x8, info, col) =
+            self.p_slice_pass(picture, self.p8x8, false, self.p16x8, filter, poc_lsb);
+        let mut best = (rbsp, picture.recon.clone(), info, col);
         let mut best_ssd = self.visible_ssd(&picture.source, &best.1);
         // At a fixed QP, a rate-distortion partition win that reconstructs
         // worse would lower PSNR. Fall back to the coarser coding whenever it
@@ -354,27 +434,29 @@ impl H264Encoder {
         let mut best_used_p16x8 = used_p16x8;
         if self.p8x8 && used_p8x8 {
             picture.recon = recon_start.clone();
-            let (rbsp, _, used16, info) =
-                self.p_slice_pass(picture, false, false, self.p16x8, filter);
+            let (rbsp, _, used16, info, col) =
+                self.p_slice_pass(picture, false, false, self.p16x8, filter, poc_lsb);
             let ssd = self.visible_ssd(&picture.source, &picture.recon);
             if ssd < best_ssd {
                 best_ssd = ssd;
-                best = (rbsp, picture.recon.clone(), info);
+                best = (rbsp, picture.recon.clone(), info, col);
                 best_used_p16x8 = used16;
             }
         }
         if self.p16x8 && best_used_p16x8 {
             picture.recon = recon_start.clone();
-            let (rbsp, _, _, info) = self.p_slice_pass(picture, false, false, false, filter);
+            let (rbsp, _, _, info, col) =
+                self.p_slice_pass(picture, false, false, false, filter, poc_lsb);
             let ssd = self.visible_ssd(&picture.source, &picture.recon);
             if ssd < best_ssd {
                 best_ssd = ssd;
-                best = (rbsp, picture.recon.clone(), info);
+                best = (rbsp, picture.recon.clone(), info, col);
             }
         }
         if self.p8x8_sub && used_p8x8 {
             picture.recon = recon_start;
-            let (rbsp, _, _, info) = self.p_slice_pass(picture, true, true, self.p16x8, filter);
+            let (rbsp, _, _, info, col) =
+                self.p_slice_pass(picture, true, true, self.p16x8, filter, poc_lsb);
             let recon = picture.recon.clone();
             let ssd = self.visible_ssd(&picture.source, &recon);
             let ssd_out = self.deblocked_ssd(&picture.source, &recon, &info, filter);
@@ -382,11 +464,11 @@ impl H264Encoder {
             // Both the pre-filter error and the deblocked output must improve,
             // the latter by a margin.
             if ssd < best_ssd && ssd_out * 100 < best_out * REFINE_MARGIN_PCT {
-                best = (rbsp, recon, info);
+                best = (rbsp, recon, info, col);
             }
         }
         picture.recon = best.1;
-        (best.0, best.2)
+        (best.0, best.2, best.3)
     }
 
     /// Squared error of the reconstruction after in-loop deblocking, i.e. of
@@ -408,6 +490,7 @@ impl H264Encoder {
 
     /// One coding pass over a P picture, returning the slice RBSP, whether
     /// P_8x8 was used and the per-MB deblock info.
+    #[allow(clippy::too_many_arguments)]
     fn p_slice_pass(
         &self,
         picture: &mut Picture,
@@ -415,11 +498,12 @@ impl H264Encoder {
         sub_p8x8: bool,
         allow_p16x8: bool,
         filter: bool,
-    ) -> (Vec<u8>, bool, bool, Vec<MbDeblockInfo>) {
+        poc_lsb: u32,
+    ) -> (Vec<u8>, bool, bool, Vec<MbDeblockInfo>, ColocatedPic) {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_p(&mut bw, filter);
+        self.slice_header_p(&mut bw, filter, poc_lsb);
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
@@ -466,7 +550,8 @@ impl H264Encoder {
                 data,
                 coder.used_p8x8(),
                 coder.used_p16x8(),
-                coder.deblock_info(),
+                coder.deblock_info(None),
+                coder.snapshot_colocated(),
             );
         }
         let mut skip_run = 0u32;
@@ -492,8 +577,105 @@ impl H264Encoder {
             bw.into_bytes(),
             coder.used_p8x8(),
             coder.used_p16x8(),
-            coder.deblock_info(),
+            coder.deblock_info(None),
+            coder.snapshot_colocated(),
         )
+    }
+
+    /// One B picture: every macroblock is B_Skip, B_Direct_16x16, B_L0_16x16
+    /// or intra, chosen by rate-distortion. The picture is not a reference, so
+    /// it is not stored for later pictures.
+    fn b_slice_rbsp(
+        &self,
+        picture: &mut Picture,
+        filter: bool,
+        poc_lsb: u32,
+    ) -> (Vec<u8>, Vec<MbDeblockInfo>) {
+        let past = self
+            .past_reference
+            .as_ref()
+            .expect("a B picture is only coded between two references");
+        let future = self
+            .reference
+            .as_ref()
+            .expect("a B picture is only coded after its future reference");
+        let col = self
+            .colocated
+            .as_ref()
+            .expect("a B picture is only coded after a P anchor");
+        // Deblock reference identities: the two lists point at distinct
+        // pictures, so any two distinct values reproduce the decoder's
+        // equality comparisons.
+        let ref_ids = Some([0i32, 1]);
+
+        let mut bw = BitWriter::with_capacity(
+            16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
+        );
+        self.slice_header_b(&mut bw, filter, poc_lsb);
+        let pcm = self.pcm_mode();
+        let mut coder = MbCoder::new(
+            self.params.mb_width as usize,
+            self.params.mb_height as usize,
+            self.qp,
+            self.p8x8,
+            self.p8x8_sub,
+            self.p16x8,
+            self.intra,
+            self.transform_8x8_mode,
+        );
+        if self.cabac {
+            Self::cabac_align(&mut bw);
+            let mut cabac = CabacSlice::new(
+                self.params.mb_width as usize,
+                self.params.mb_height as usize,
+                self.qp,
+                false,
+                0,
+            );
+            let total = self.params.mb_width * self.params.mb_height;
+            let mut coded = 0;
+            for mb_y in 0..self.params.mb_height as usize {
+                for mb_x in 0..self.params.mb_width as usize {
+                    coder.encode_b_mb_cabac(
+                        &mut cabac,
+                        &picture.source,
+                        &mut picture.recon,
+                        past,
+                        future,
+                        col,
+                        mb_x,
+                        mb_y,
+                    );
+                    coded += 1;
+                    cabac.end_of_slice(coded == total);
+                }
+            }
+            let mut data = bw.into_bytes();
+            data.extend(cabac.finish());
+            return (data, coder.deblock_info(ref_ids));
+        }
+        let mut skip_run = 0u32;
+        for mb_y in 0..self.params.mb_height as usize {
+            for mb_x in 0..self.params.mb_width as usize {
+                skip_run = coder.encode_b_mb(
+                    &mut bw,
+                    &picture.source,
+                    &mut picture.recon,
+                    past,
+                    future,
+                    col,
+                    mb_x,
+                    mb_y,
+                    pcm,
+                    skip_run,
+                );
+            }
+        }
+        if skip_run > 0 {
+            bw.put_ue(skip_run);
+        }
+        bw.rbsp_trailing_bits();
+        (bw.into_bytes(), coder.deblock_info(ref_ids))
     }
 
     /// Applies the in-loop deblocking filter to a reconstructed picture.
@@ -576,20 +758,98 @@ impl H264Encoder {
         rc.achieved_bitrate(self.frame_rate)
     }
 
-    fn encode_frame(&mut self, frame: &Frame) -> Result<Packet> {
+    /// `pic_order_cnt_lsb` of a picture at `display`, counted from the last
+    /// IDR in display order (POC type 0, two per display frame).
+    fn poc_lsb(&self, display: u32) -> u32 {
+        (2 * (display - self.idr_display_base)) % MAX_POC_LSB
+    }
+
+    /// Whether a reference picture at `display` starts a new IDR period.
+    fn is_idr_at(&self, display: u32) -> bool {
+        self.force_pcm
+            || self.reference.is_none()
+            || (self.gop > 0 && display.is_multiple_of(self.gop))
+    }
+
+    /// Pops the next picture in decoding order, if enough lookahead is
+    /// buffered: reference pictures are coded first, then the B pictures
+    /// between the previous reference and them.
+    fn next_scheduled(&mut self) -> Option<(Frame, PicKind, u32)> {
+        // B pictures queued after the current anchor.
+        if let Some(&d) = self.b_queue.front()
+            && let Some(pos) = self.buffer.iter().position(|(_, i)| *i == d)
+        {
+            self.b_queue.pop_front();
+            return self
+                .buffer
+                .remove(pos)
+                .map(|(frame, index)| (frame, PicKind::B, index));
+        }
+        // The next reference picture.
+        if let Some(pos) = self.buffer.iter().position(|(_, i)| *i == self.next_anchor) {
+            let d = self.next_anchor;
+            if self.is_idr_at(d) && self.bframes > 0 {
+                // Frames between the previous anchor and the IDR cannot be B
+                // pictures: the IDR flushes the reference they would need, so
+                // code them as a P chain before it.
+                if let Some(front) = self.buffer.front().map(|(_, i)| *i).filter(|i| *i < d) {
+                    let (frame, _) = self.buffer.pop_front().unwrap();
+                    return Some((frame, PicKind::P, front));
+                }
+            }
+            let (frame, _) = self.buffer.remove(pos).unwrap();
+            let kind = if self.is_idr_at(d) {
+                PicKind::I
+            } else {
+                PicKind::P
+            };
+            self.next_anchor = d + self.bframes + 1;
+            if kind == PicKind::I {
+                // The B pictures before the IDR were coded as a P chain.
+                self.b_queue.clear();
+            } else {
+                for k in (1..=self.bframes).rev() {
+                    self.b_queue.push_back(d - k);
+                }
+            }
+            return Some((frame, kind, d));
+        }
+        // Draining: code whatever remains in display order.
+        if self.draining {
+            return self
+                .buffer
+                .pop_front()
+                .map(|(frame, index)| (frame, PicKind::P, index));
+        }
+        None
+    }
+
+    /// Codes one picture of the given kind at display index `display`.
+    fn code_picture(&mut self, frame: &Frame, kind: PicKind, display: u32) -> Result<Packet> {
         // Rate control sets this picture's QP from the sizes of the pictures
         // coded so far; the first picture keeps the base QP.
         if let Some(rc) = &self.rate_control {
             self.qp = rc.qp_for_next();
         }
+        // B pictures are not references: a coarser QP spends fewer bits
+        // without propagating the error.
+        let picture_qp = if kind == PicKind::B {
+            (i32::from(self.qp) + self.b_qp_offset).clamp(0, 51) as u8
+        } else {
+            self.qp
+        };
+        let saved_qp = self.qp;
+        self.qp = picture_qp;
         let video = frame.video().ok_or(Error::InvalidData)?;
         if video.width != self.params.width || video.height != self.params.height {
             return Err(Error::InvalidArgument);
         }
         let mut picture = Picture::new(video, self.params.mb_width, self.params.mb_height)?;
-        let is_idr = self.force_pcm
-            || self.reference.is_none()
-            || (self.gop > 0 && self.frame_index.is_multiple_of(self.gop));
+        let is_idr = kind == PicKind::I;
+        if is_idr {
+            self.idr_display_base = display;
+        }
+        let poc_lsb = self.poc_lsb(display);
 
         let mut data = Vec::with_capacity(
             self.sps_rbsp.len() + self.pps_rbsp.len() + 64 + picture.source.luma.len() / 8,
@@ -599,17 +859,20 @@ impl H264Encoder {
             data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_PPS, &self.pps_rbsp));
         }
         let filter = self.deblock_enabled();
-        let (slice_rbsp, mb_info) = if is_idr {
-            let coded = self.i_slice_rbsp(&mut picture, filter);
-            self.idr_pic_id ^= 1;
-            self.frame_num = 1;
-            self.poc_lsb = 2;
-            coded
-        } else {
-            let coded = self.p_slice_rbsp(&mut picture, filter);
-            self.frame_num = (self.frame_num + 1) % MAX_FRAME_NUM;
-            self.poc_lsb = (self.poc_lsb + 2) % MAX_FRAME_NUM;
-            coded
+        let (slice_rbsp, mb_info) = match kind {
+            PicKind::I => {
+                let coded = self.i_slice_rbsp(&mut picture, filter);
+                self.idr_pic_id ^= 1;
+                self.frame_num = 1;
+                coded
+            }
+            PicKind::P => {
+                let (rbsp, info, colocated) = self.p_slice_rbsp(&mut picture, filter, poc_lsb);
+                self.colocated = Some(colocated);
+                self.frame_num = (self.frame_num + 1) % MAX_FRAME_NUM;
+                (rbsp, info)
+            }
+            PicKind::B => self.b_slice_rbsp(&mut picture, filter, poc_lsb),
         };
         // In-loop deblocking: the reference for later pictures is the
         // filtered reconstruction, exactly what a decoder stores. The
@@ -618,8 +881,13 @@ impl H264Encoder {
         if filter {
             self.deblock_picture(&mut picture.recon, &mb_info);
         }
+        let nal_ref_idc = match kind {
+            PicKind::I => 3,
+            PicKind::P => 2,
+            PicKind::B => 0,
+        };
         data.extend_from_slice(&nal_to_annexb(
-            2,
+            nal_ref_idc,
             if is_idr {
                 NAL_TYPE_IDR
             } else {
@@ -628,8 +896,10 @@ impl H264Encoder {
             &slice_rbsp,
         ));
 
-        self.frame_index += 1;
-        self.reference = Some(picture.recon);
+        if kind != PicKind::B {
+            self.past_reference = self.reference.take();
+            self.reference = Some(picture.recon);
+        }
 
         // The coded size includes parameter sets on IDR pictures, as it
         // would in the stream a muxer writes.
@@ -637,6 +907,7 @@ impl H264Encoder {
             rc.record((data.len() * 8) as u64);
         }
 
+        self.qp = saved_qp;
         let mut packet = Packet::from_slice(&data);
         packet.pts = frame.pts;
         packet.dts = frame.pts;
@@ -648,13 +919,22 @@ impl H264Encoder {
         };
         Ok(packet)
     }
+
+    /// Test helper: code one picture immediately (B pictures disabled).
+    #[cfg(test)]
+    fn encode_frame(&mut self, frame: &Frame) -> Result<Packet> {
+        self.send_frame(Some(frame))?;
+        self.receive_packet()
+    }
 }
 
 impl Encoder for H264Encoder {
     fn send_frame(&mut self, frame: Option<&Frame>) -> Result<()> {
         match frame {
             Some(frame) => {
-                self.pending.push_back(frame.clone());
+                let display = self.next_display;
+                self.next_display += 1;
+                self.buffer.push_back((frame.clone(), display));
                 Ok(())
             }
             None => {
@@ -665,9 +945,10 @@ impl Encoder for H264Encoder {
     }
 
     fn receive_packet(&mut self) -> Result<Packet> {
-        if let Some(frame) = self.pending.pop_front() {
-            self.encode_frame(&frame)
-        } else if self.draining {
+        if let Some((frame, kind, display)) = self.next_scheduled() {
+            return self.code_picture(&frame, kind, display);
+        }
+        if self.draining {
             Err(Error::Eof)
         } else {
             Err(Error::Again)
@@ -675,7 +956,11 @@ impl Encoder for H264Encoder {
     }
 
     fn flush(&mut self) {
-        self.pending.clear();
+        self.buffer.clear();
+        self.b_queue.clear();
+        self.past_reference = None;
+        self.colocated = None;
+        self.next_anchor = self.next_display;
         self.draining = false;
     }
 

@@ -3111,6 +3111,19 @@ fn decode_b_inter_mb(
             } else {
                 -1
             };
+            // MV prediction matches against neighbor refs in the MB's own
+            // (raw) domain: FFmpeg compares `ref_idx` with the MAP_F2F-mapped
+            // `ref_cache`. MC below still uses the frame-domain ref_l0/ref_l1.
+            let pred_raw_l0 = if uses_l0 {
+                mb.ref_idx_raw_l0[part].max(0)
+            } else {
+                -1
+            };
+            let pred_raw_l1 = if uses_l1 {
+                mb.ref_idx_raw_l1[part].max(0)
+            } else {
+                -1
+            };
 
             // Compute partition geometry
             let (blk_x, blk_y, pw, ph) = match part_size {
@@ -3121,12 +3134,6 @@ fn decode_b_inter_mb(
             };
 
             let part_width_4x4 = (pw / 4) as u32;
-
-            // MVP comparison uses FFmpeg's raw ref_cache domain (field index
-            // for MBAFF field MBs); ref_l0/ref_l1 select the reference picture
-            // in the frame domain.
-            let ref_l0_raw = mb.ref_idx_raw_l0[part].max(0);
-            let ref_l1_raw = mb.ref_idx_raw_l1[part].max(0);
 
             // Compute L0 MV
             let mv_l0 = if uses_l0 {
@@ -3147,7 +3154,7 @@ fn decode_b_inter_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        ref_l0_raw,
+                        pred_raw_l0,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,
@@ -3160,18 +3167,26 @@ fn decode_b_inter_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        ref_l0_raw,
+                        pred_raw_l0,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,
                         part == 0,
                     ),
                     _ => mvpred::predict_mv(
-                        n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_l0_raw, n.a_avail,
-                        n.b_avail, n.c_avail,
+                        n.mv_a,
+                        n.mv_b,
+                        n.mv_c,
+                        n.ref_a,
+                        n.ref_b,
+                        n.ref_c,
+                        pred_raw_l0,
+                        n.a_avail,
+                        n.b_avail,
+                        n.c_avail,
                     ),
                 };
-                trace!(mb_x, mb_y, part, list = 0, ref_idx = ref_l0, mvp = ?mvp, mvd = ?mb.mvd_l0[part], mv_a = ?n.mv_a, ref_a = n.ref_a, a_avail = n.a_avail, mv_b = ?n.mv_b, ref_b = n.ref_b, b_avail = n.b_avail, mv_c = ?n.mv_c, ref_c = n.ref_c, c_avail = n.c_avail, "B part MV");
+                trace!(mb_x, mb_y, part, list = 0, ref_idx = pred_raw_l0, mvp = ?mvp, mvd = ?mb.mvd_l0[part], mv_a = ?n.mv_a, ref_a = n.ref_a, a_avail = n.a_avail, mv_b = ?n.mv_b, ref_b = n.ref_b, b_avail = n.b_avail, mv_c = ?n.mv_c, ref_c = n.ref_c, c_avail = n.c_avail, "B part MV");
                 [
                     mvp[0].wrapping_add(mb.mvd_l0[part][0]),
                     mvp[1].wrapping_add(mb.mvd_l0[part][1]),
@@ -3212,7 +3227,7 @@ fn decode_b_inter_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        ref_l1_raw,
+                        pred_raw_l1,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,
@@ -3225,18 +3240,26 @@ fn decode_b_inter_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        ref_l1_raw,
+                        pred_raw_l1,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,
                         part == 0,
                     ),
                     _ => mvpred::predict_mv(
-                        n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_l1_raw, n.a_avail,
-                        n.b_avail, n.c_avail,
+                        n.mv_a,
+                        n.mv_b,
+                        n.mv_c,
+                        n.ref_a,
+                        n.ref_b,
+                        n.ref_c,
+                        pred_raw_l1,
+                        n.a_avail,
+                        n.b_avail,
+                        n.c_avail,
                     ),
                 };
-                trace!(mb_x, mb_y, part, list = 1, ref_idx = ref_l1, mvp = ?mvp, mvd = ?mb.mvd_l1[part], mv_a = ?n.mv_a, ref_a = n.ref_a, a_avail = n.a_avail, mv_b = ?n.mv_b, ref_b = n.ref_b, b_avail = n.b_avail, mv_c = ?n.mv_c, ref_c = n.ref_c, c_avail = n.c_avail, "B part MV");
+                trace!(mb_x, mb_y, part, list = 1, ref_idx = pred_raw_l1, mvp = ?mvp, mvd = ?mb.mvd_l1[part], mv_a = ?n.mv_a, ref_a = n.ref_a, a_avail = n.a_avail, mv_b = ?n.mv_b, ref_b = n.ref_b, b_avail = n.b_avail, mv_c = ?n.mv_c, ref_c = n.ref_c, c_avail = n.c_avail, "B part MV");
                 [
                     mvp[0].wrapping_add(mb.mvd_l1[part][0]),
                     mvp[1].wrapping_add(mb.mvd_l1[part][1]),
@@ -3518,6 +3541,18 @@ fn decode_b_8x8_mb(
             } else {
                 -1
             };
+            // Prediction matches in the MB's own (raw) ref domain, like
+            // FFmpeg's `ref_idx` vs MAP_F2F-mapped `ref_cache`.
+            let pred_raw_l0 = if uses_l0 {
+                mb.ref_idx_raw_l0[part].max(0)
+            } else {
+                -1
+            };
+            let pred_raw_l1 = if uses_l1 {
+                mb.ref_idx_raw_l1[part].max(0)
+            } else {
+                -1
+            };
 
             // Sub-partition geometry: (dx, dy, w, h) in 4x4-block units
             let sub_parts: &[(u32, u32, u32, u32)] = match part_size {
@@ -3552,7 +3587,7 @@ fn decode_b_8x8_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        mb.ref_idx_raw_l0[part].max(0),
+                        pred_raw_l0,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,
@@ -3624,7 +3659,7 @@ fn decode_b_8x8_mb(
                         n.ref_a,
                         n.ref_b,
                         n.ref_c,
-                        mb.ref_idx_raw_l1[part].max(0),
+                        pred_raw_l1,
                         n.a_avail,
                         n.b_avail,
                         n.c_avail,

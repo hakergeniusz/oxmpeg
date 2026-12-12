@@ -7,6 +7,12 @@
 # All agents share one Cargo target dir (disk is limited: /home is ~96% full).
 # TMPDIR and snapshot dirs are per-agent so fixed filenames in FATE tests and
 # non-atomic snapshot writers cannot collide across processes.
+#
+# Because the target dir is shared, a suite run must never measure whatever
+# binary happens to be there "now": suite_runner/conformance_full/regression_check
+# pin their binaries under TMPDIR first (scripts/oxmpeg_utils.py), recording the
+# path and MD5 in the log. Rebuilds take /var/cache/zstd5/.build-slot.lock at
+# nice 19 / idle io, so concurrent agents do not swap binaries mid-measurement.
 
 if [ -z "${1:-}" ] && [ -z "${OXMPEG_AGENT_ID:-}" ]; then
     echo "usage: source scripts/agent_env.sh <agent-id>" >&2

@@ -2019,15 +2019,23 @@ impl H264Decoder {
             }
 
             let mb_intra: Vec<bool> = fdc.mb_info.iter().map(|info| info.is_intra).collect();
-            // Raw (FFmpeg field-domain) reference indices are plumbed through
-            // `fdc.mb_raw_l0/l1`, but storing them measured worse on MBAFF
-            // vectors (MR9_BT_B 21 -> 37 bad frames, full suite 240 -> 174):
-            // the surrounding ref-list conventions are still frame-domain.
-            // Keep them empty so direct prediction uses the frame-domain
-            // fallback until the field ref model is complete. See direct.rs
-            // `ColView::ref_at`.
-            let (raw_l0, raw_l1) = (Vec::new(), Vec::new());
-            let _ = &fdc.mb_raw_l0;
+            // FFmpeg's `ref_index` domain, at the four 8x8 positions
+            // `write_back_motion_list` stores: the raw (pre-MAP_F2F) ref of the
+            // top-left 4x4 block. Field-coded MBAFF MBs keep their field-domain
+            // numbering; every other MB is frame-domain. Taking it from the MV
+            // context covers skip MBs too, unlike `fdc.mb_raw_l0`.
+            let total_mbs = (mb_width * mb_height) as usize;
+            let mut raw_l0 = vec![-1i8; total_mbs * 4];
+            let mut raw_l1 = vec![-1i8; total_mbs * 4];
+            for m in 0..total_mbs {
+                let mx = (m % mb_width as usize) as u32;
+                let my = (m / mb_width as usize) as u32;
+                for k in 0..4usize {
+                    let blk = 8 * (k >> 1) + 2 * (k & 1);
+                    raw_l0[m * 4 + k] = fdc.mv_ctx.raw_l0(mx, my, blk);
+                    raw_l1[m * 4 + k] = fdc.mv_ctx.raw_l1(mx, my, blk);
+                }
+            }
             PictureMbData {
                 mv_info,
                 ref_info,

@@ -54,6 +54,9 @@ use crate::nal::{
     NAL_TYPE_IDR_W_RADL, NAL_TYPE_PPS, NAL_TYPE_SPS, NAL_TYPE_TRAIL_R, NAL_TYPE_VPS, nal_to_annexb,
 };
 use crate::params::{CTB_SIZE, EncoderParams};
+use crate::rate_control::{
+    RateControl, resolve_bitrate, resolve_fps, resolve_i_qp_offset, resolve_vbv,
+};
 use crate::sao::{self, SaoPlan};
 use crate::transform::{self, chroma_qp};
 
@@ -1247,6 +1250,10 @@ pub struct HevcEncoder {
     pps: Pps,
     geo: RefGeometry,
     qp: i32,
+    /// Requested target bitrate in bits/s; `None` keeps the QP fixed.
+    target_bitrate: Option<u64>,
+    /// Bitrate rate controller, when a target bitrate was requested.
+    rate_control: Option<RateControl>,
     force_pcm: bool,
     pcm_fallback: bool,
     /// POC of the next picture.
@@ -1286,6 +1293,24 @@ impl HevcEncoder {
         };
         let force_pcm = matches!(builder.options.get("intra"), Some("pcm")) || qp <= 0;
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
+        // Rate control (see rate_control.rs): a target bitrate turns the
+        // fixed `qp` into the base QP the controller adjusts around.
+        let target_bitrate = resolve_bitrate(builder)?;
+        let rate_control = match target_bitrate {
+            Some(bitrate) => {
+                let mut rc = RateControl::new(
+                    bitrate,
+                    resolve_fps(builder)?,
+                    qp,
+                    resolve_i_qp_offset(builder),
+                );
+                if let Some(vbv) = resolve_vbv(builder, bitrate)? {
+                    rc = rc.with_vbv(vbv);
+                }
+                Some(rc)
+            }
+            None => None,
+        };
         // SAO is pointless on lossless PCM-only sessions.
         params.sao = builder.options.get_bool("sao").unwrap_or(true) && !force_pcm;
         let vps_rbsp = params.vps_rbsp();
@@ -1302,6 +1327,8 @@ impl HevcEncoder {
             pps,
             geo,
             qp,
+            target_bitrate,
+            rate_control,
             force_pcm,
             pcm_fallback,
             poc: 0,
@@ -1314,6 +1341,23 @@ impl HevcEncoder {
             sps_rbsp,
             pps_rbsp,
         })
+    }
+
+    /// QP of the last coded picture: the rate controller's choice when rate
+    /// control is enabled, the fixed `qp` otherwise.
+    pub fn current_qp(&self) -> i32 {
+        self.qp
+    }
+
+    /// Requested target bitrate in bits/s, if rate control is enabled.
+    pub fn target_bitrate(&self) -> Option<u64> {
+        self.target_bitrate
+    }
+
+    /// Mean bitrate actually produced so far, in bits/s, if rate control is
+    /// enabled and at least one picture has been coded.
+    pub fn achieved_bitrate(&self) -> Option<f64> {
+        self.rate_control.as_ref()?.achieved_bitrate()
     }
 
     /// Slice header (H.265 7.3.6.1) for an IDR I slice, followed by the CABAC
@@ -1490,6 +1534,11 @@ impl HevcEncoder {
         }
         let planes = PackedPlanes::from_frame(video)?;
         let idr = self.reference.is_none() || self.force_pcm;
+        // Rate control picks this picture's QP from the sizes of the
+        // pictures coded so far; the first picture keeps the base QP.
+        if let Some(rc) = &self.rate_control {
+            self.qp = rc.qp_for_picture(idr);
+        }
         let (slice_rbsp, nal_type) = if idr {
             (self.idr_slice_rbsp(&planes), NAL_TYPE_IDR_W_RADL)
         } else {
@@ -1508,6 +1557,12 @@ impl HevcEncoder {
             data.extend_from_slice(&nal_to_annexb(NAL_TYPE_PPS, &self.pps_rbsp));
         }
         data.extend_from_slice(&nal_to_annexb(nal_type, &slice_rbsp));
+
+        // The coded size includes parameter sets on IDR pictures, as it
+        // would in the stream a muxer writes.
+        if let Some(rc) = &mut self.rate_control {
+            rc.record((data.len() as u64) * 8);
+        }
 
         let mut packet = Packet::from_slice(&data);
         packet.pts = frame.pts;

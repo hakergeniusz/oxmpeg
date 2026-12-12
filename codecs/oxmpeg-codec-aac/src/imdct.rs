@@ -129,13 +129,16 @@ pub fn imdct(input: &[f32], out: &mut [f32]) {
     }
 }
 
-/// Naive O(n^2) reference implementation of [`imdct`], kept for tests.
-#[cfg(test)]
-fn imdct_naive(input: &[f32], out: &mut [f32]) {
+/// Middle-half inverse MDCT with an explicit output scale.
+///
+/// FFmpeg's `av_tx` MDCT output is `-scale_param / len` times the raw cosine
+/// sum, so callers pass `scale_param / -len` here.  Used by the SBR QMF banks
+/// with the scales FFmpeg hands to `av_tx_init`.
+pub fn imdct_scaled(input: &[f32], out: &mut [f32], scale: f32) {
     let n = input.len();
     debug_assert_eq!(out.len(), n);
     let nf = n as f64;
-    let scale = imdct_scale(n);
+    let scale = scale as f64;
     for (j, o) in out.iter_mut().enumerate() {
         let theta = std::f64::consts::PI * ((n + j) as f64 + 0.5) / nf;
         let c = theta.cos();
@@ -150,6 +153,12 @@ fn imdct_naive(input: &[f32], out: &mut [f32]) {
         }
         *o = (sum * scale) as f32;
     }
+}
+
+/// Naive O(n^2) reference implementation of [`imdct`], kept for tests.
+#[cfg(test)]
+fn imdct_naive(input: &[f32], out: &mut [f32]) {
+    imdct_scaled(input, out, imdct_scale(input.len()) as f32);
 }
 
 /// FFmpeg `vector_fmul_window` on a `2 * len` destination slice.

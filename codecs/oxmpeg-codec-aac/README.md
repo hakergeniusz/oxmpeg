@@ -6,17 +6,21 @@ Native, pure-Rust AAC-LC decoder for oxmpeg, ported from FFmpeg's
 ## Scope
 
 - MPEG-4 AAC Low Complexity (`object_type == 2`), 1024-sample frames.
+- HE-AAC v1 (SBR): in-band SBR extension payloads and explicit
+  `object_type == 5` / sync-extension signalling, 32-band QMF analysis and
+  synthesis, single- and dual-rate headers, envelopes, noise floors,
+  patching and HF adjustment.  Parametric Stereo (PS) payloads are skipped.
 - Mono and stereo output (one or two channels), planar f32 (`fltp`).
 - ADTS framing (parsed in-band, like `aac_decode_frame_int`) or raw access
   units with an AudioSpecificConfig in `CodecParameters::extradata`.
-- Elements: SCE, CPE, LFE, PCE, DSE, FIL (extension payloads are skipped).
+- Elements: SCE, CPE, LFE, PCE, DSE, FIL.
 - Tools: section data, scalefactor Huffman, spectral codebooks 1-11
   (including escape sequences), pulse, TNS, mid/side stereo, intensity
   stereo, long/short window sequences with the sine and Kaiser-Bessel
   windows.
 
 Out of scope for this track (rejected explicitly, never silently mis-decoded):
-SBR/PS (HE-AAC), LTP, AAC Main prediction, coupling (CCE), more than two
+PS (HE-AAC v2), LTP, AAC Main prediction, coupling (CCE), more than two
 output channels, and the 960/768/480/512 frame-length families.
 
 ## Port plan / module map
@@ -31,7 +35,9 @@ output channels, and the 960/768/480/512 frame-length families.
 | `spectral.rs` | `aacdec_proc_template.c` (`decode_spectrum_and_dequant`) + `aacdec_float.c` (`VMUL*`) |
 | `tns.rs` | `aacdec.c` (`ff_aac_decode_tns`), `aacdec_dsp_template.c` (`apply_tns`), `lpc_functions.h` |
 | `imdct.rs` | `aacdec_dsp_template.c` (`imdct_and_windowing`), `libavutil/tx_template.c` (MDCT scale/phase) |
-| `decoder.rs` | `aacdec.c` (`decode_frame_ga`, `decode_cpe`, `ff_aac_decode_ics`, `decode_pce`, `parse_adts_frame_header`) |
+| `decoder.rs` | `aacdec.c` (`decode_frame_ga`, `decode_cpe`, `ff_aac_decode_ics`, `decode_pce`, `parse_adts_frame_header`, `decode_extension_payload`) |
+| `sbr.rs` | `aacsbr.c`, `aacsbr_template.c` (float paths), `sbrdsp.c`, `sbr.h` |
+| `sbr_tables.rs` | `aacsbrdata.h`, `sbrdsp_template.c`, `aac/aacdec_tab.c` (SBR QMF windows, noise and Huffman tables) via `tools/gen_sbr_tables.py` |
 | `windows.rs` | `aactab.c` (`aac_tableinit`), `sinewin_tablegen.h`, `kbdwin.c`, `cbrt_tablegen*.h` |
 
 The IMDCT is the mathematically defined middle-half IMDCT
@@ -50,9 +56,13 @@ Measured against an FFmpeg 8.0 build from the pinned source tree
 |---|---|---|
 | mono, 44.1 kHz, 96 kbit/s | 1.788e-07 | 139.18 dB |
 | stereo, 44.1 kHz, 192 kbit/s | 1.788e-07 | 139.41 dB |
+| HE-AAC, 22.05 kHz core + SBR (Nero sample) | - | 21.7 dB |
 
-The residual is float rounding: FFmpeg's FFT runs in f32 while this IMDCT
-accumulates in f64.
+The residual for AAC-LC is float rounding: FFmpeg's FFT runs in f32 while
+this IMDCT accumulates in f64.  The HE-AAC figure comes from
+`tests/he_aac.rs`, which self-skips unless the sample and its reference
+decode exist locally; the SBR QMF still leaves a measurable lowband error
+that is under investigation.
 
 ## Tests
 
