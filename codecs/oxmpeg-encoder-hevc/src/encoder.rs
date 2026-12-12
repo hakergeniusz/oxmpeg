@@ -3,7 +3,8 @@
 //! The first picture is a single-slice IDR_W_RADL intra picture; later
 //! pictures are single-slice P pictures that predict from the previous
 //! reconstruction (one L0 reference, signalled by the SPS short-term RPS).
-//! Pictures are made of 16x16 CTBs, each one unsplit 16x16 coding unit:
+//! Pictures are made of 16x16 or 32x32 CTBs (SPS-signalled), each one
+//! recursively split into coding units down to 8x8:
 //!
 //! - intra CUs are 2Nx2N with one 16x16 luma transform block and two 8x8
 //!   chroma transform blocks (`max_transform_hierarchy_depth_intra = 0`),
@@ -53,19 +54,15 @@ use crate::intra::{self, Picture};
 use crate::nal::{
     NAL_TYPE_IDR_W_RADL, NAL_TYPE_PPS, NAL_TYPE_SPS, NAL_TYPE_TRAIL_R, NAL_TYPE_VPS, nal_to_annexb,
 };
-use crate::params::{CTB_SIZE, EncoderParams};
+use crate::params::{DEFAULT_CTB_LOG2, EncoderParams};
 use crate::rate_control::{
     RateControl, resolve_bitrate, resolve_fps, resolve_i_qp_offset, resolve_vbv,
 };
 use crate::sao::{self, SaoPlan};
 use crate::transform::{self, chroma_qp};
 
-/// Chroma samples per CTB side for 4:2:0.
-const CHROMA_CTB: usize = CTB_SIZE as usize / 2;
 /// Quantiser used when the caller sets no `qp` option.
 const DEFAULT_QP: i32 = 26;
-/// `log2` of the CTB size.
-const CTB_LOG2: u32 = 4;
 /// Maximum number of merge candidates (`five_minus_max_num_merge_cand = 0`).
 const MAX_MERGE_CAND: u32 = 5;
 
@@ -337,14 +334,16 @@ impl<'a> SliceCoder<'a> {
     /// Code the whole picture's slice data and return the RBSP bytes.
     fn encode_picture(&mut self) -> Vec<u8> {
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
+        let ctb_size = self.params.ctb_size();
+        let ctb_log2 = self.params.ctb_log2;
         let mut ctb = 0u32;
         for ctb_y in 0..self.params.ctb_height {
             for ctb_x in 0..self.params.ctb_width {
-                let x0 = ctb_x as usize * CTB_SIZE as usize;
-                let y0 = ctb_y as usize * CTB_SIZE as usize;
+                let x0 = ctb_x as usize * ctb_size;
+                let y0 = ctb_y as usize * ctb_size;
                 self.write_sao_params(ctb as usize, ctb_x > 0, ctb_y > 0);
                 if self.p_slice {
-                    self.encode_coding_tree(x0, y0, CTB_LOG2, 0);
+                    self.encode_coding_tree(x0, y0, ctb_log2, 0);
                 } else {
                     self.encode_ctb_i(x0, y0);
                 }
@@ -461,7 +460,8 @@ impl<'a> SliceCoder<'a> {
         let ctb_height = self.params.ctb_height as usize;
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        let ctb = CTB_SIZE as usize;
+        let ctb = self.params.ctb_size();
+        let chroma_ctb = ctb / 2;
         let lambda2 = self.lambda2();
         let mut plan = vec![SaoParams::default(); ctb_width * ctb_height];
         for ctb_y in 0..ctb_height {
@@ -490,8 +490,8 @@ impl<'a> SliceCoder<'a> {
                     height: size.min(self.pic.heights[c] - y0),
                 };
                 let luma = region(0, x0, y0, ctb);
-                let cb = region(1, x0 / 2, y0 / 2, CHROMA_CTB);
-                let cr = region(2, x0 / 2, y0 / 2, CHROMA_CTB);
+                let cb = region(1, x0 / 2, y0 / 2, chroma_ctb);
+                let cr = region(2, x0 / 2, y0 / 2, chroma_ctb);
                 let mut params = SaoParams::default();
                 sao::decide_luma(&luma, lambda2).write_into(&mut params, 0);
                 let (cb_choice, cr_choice) = sao::decide_chroma(&cb, &cr, lambda2);
@@ -583,13 +583,64 @@ impl<'a> SliceCoder<'a> {
 
     /// One IDR intra coding tree block.
     fn encode_ctb_i(&mut self, x0: usize, y0: usize) {
+        let ctb_log2 = self.sps.log2_ctb_size;
         if self.force_pcm || self.qp <= 0 {
-            self.encode_pcm(x0, y0);
-            self.set_ct_depth(x0, y0, CTB_LOG2, 0);
-            self.cu_events.push((x0, y0, CTB_LOG2));
+            self.encode_pcm_tree(x0, y0, ctb_log2, 0);
             return;
         }
-        self.encode_coding_tree(x0, y0, CTB_LOG2, 0);
+        self.encode_coding_tree(x0, y0, ctb_log2, 0);
+    }
+
+    /// Forced I_PCM coding tree: code PCM at the largest allowed CU that fits
+    /// the picture, splitting down to the 8x8 minimum CB at picture edges.
+    fn encode_pcm_tree(&mut self, x0: usize, y0: usize, log2: u32, depth: u32) {
+        let size = 1usize << log2;
+        let inside =
+            x0 + size <= self.params.width as usize && y0 + size <= self.params.height as usize;
+        let pcm_allowed =
+            log2 >= self.sps.pcm.log2_min_pcm_cb_size && log2 <= self.sps.pcm.log2_max_pcm_cb_size;
+        let min_cb = self.sps.log2_min_cb_size;
+        let split = !(inside && pcm_allowed);
+        if log2 == min_cb {
+            // 16-aligned pictures always land here fully inside with PCM
+            // allowed; fall back to normal intra coding if that ever changes.
+            if inside && pcm_allowed {
+                self.encode_pcm(x0, y0, log2);
+                self.set_ct_depth(x0, y0, log2, depth as u8);
+                self.cu_events.push((x0, y0, log2));
+            } else {
+                self.encode_cu(x0, y0, log2, depth);
+            }
+            return;
+        }
+        if log2 > min_cb {
+            if inside {
+                let left_deeper =
+                    x0 > 0 && u32::from(self.ct_depth_at(x0 as isize - 1, y0 as isize)) > depth;
+                let above_deeper =
+                    y0 > 0 && u32::from(self.ct_depth_at(x0 as isize, y0 as isize - 1)) > depth;
+                self.encode_bin(
+                    ctx::SPLIT_CODING_UNIT_FLAG_OFFSET
+                        + left_deeper as usize
+                        + above_deeper as usize,
+                    split,
+                );
+            } else {
+                debug_assert!(split);
+            }
+        }
+        if !split {
+            self.encode_pcm(x0, y0, log2);
+            self.set_ct_depth(x0, y0, log2, depth as u8);
+            self.cu_events.push((x0, y0, log2));
+            return;
+        }
+        let half = size >> 1;
+        for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+            if x0 + dx < self.params.width as usize && y0 + dy < self.params.height as usize {
+                self.encode_pcm_tree(x0 + dx, y0 + dy, log2 - 1, depth + 1);
+            }
+        }
     }
 
     /// Recursive coding quadtree (H.265 7.3.8.4) with a rate-distortion
@@ -598,6 +649,22 @@ impl<'a> SliceCoder<'a> {
     /// parse state (CABAC engine and contexts, bits, reconstruction and
     /// neighbour maps), so their costs are exact and the loser is discarded.
     fn encode_coding_tree(&mut self, x0: usize, y0: usize, log2: u32, depth: u32) {
+        let size = 1usize << log2;
+        // Picture edges: a CU that does not fit the picture is split without
+        // a flag (H.265 7.3.8.4) and children entirely outside are not coded,
+        // exactly like the decoder quadtree. Dimensions are multiples of the
+        // minimum CB, so a minimum CB is always wholly inside.
+        if log2 > self.sps.log2_min_cb_size
+            && (x0 + size > self.params.width as usize || y0 + size > self.params.height as usize)
+        {
+            let half = size >> 1;
+            for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+                if x0 + dx < self.params.width as usize && y0 + dy < self.params.height as usize {
+                    self.encode_coding_tree(x0 + dx, y0 + dy, log2 - 1, depth + 1);
+                }
+            }
+            return;
+        }
         if log2 == self.sps.log2_min_cb_size {
             self.encode_cu(x0, y0, log2, depth);
             return;
@@ -661,8 +728,8 @@ impl<'a> SliceCoder<'a> {
             log2 >= self.sps.pcm.log2_min_pcm_cb_size && log2 <= self.sps.pcm.log2_max_pcm_cb_size;
         // I_PCM fallback: 8 bits per sample against the residual's distortion
         // and rate. `lambda^2 = 0.85 * 2^((qp-12)/3)`.
-        if pcm_allowed && self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr) {
-            self.encode_pcm(x0, y0);
+        if pcm_allowed && self.pcm_fallback && self.prefer_pcm(x0, y0, log2, &luma, &cb, &cr) {
+            self.encode_pcm(x0, y0, log2);
             return;
         }
 
@@ -735,22 +802,24 @@ impl<'a> SliceCoder<'a> {
     fn encode_cu_p(&mut self, x0: usize, y0: usize, log2: u32) {
         let size = 1usize << log2;
         let csize = size >> 1;
-        let x_ctb = (x0 / CTB_SIZE as usize) as i32;
-        let y_ctb = (y0 / CTB_SIZE as usize) as i32;
+        let ctb_log2 = self.sps.log2_ctb_size;
+        let ctb_size = 1usize << ctb_log2;
+        let x_ctb = (x0 / ctb_size) as i32;
+        let y_ctb = (y0 / ctb_size) as i32;
         let flags = self.ctb_flags(x_ctb, y_ctb);
         let na = set_neighbour_available(
             x0 as i32,
             y0 as i32,
             size as i32,
             size as i32,
-            CTB_LOG2,
+            ctb_log2,
             flags,
         );
         let log2_min_cb = self.sps.log2_min_cb_size;
         let x_cb = x0 >> log2_min_cb;
         let y_cb = y0 >> log2_min_cb;
-        let left_avail = flags.ctb_left_flag || (x0 & (CTB_SIZE as usize - 1)) != 0;
-        let up_avail = flags.ctb_up_flag || (y0 & (CTB_SIZE as usize - 1)) != 0;
+        let left_avail = flags.ctb_left_flag || (x0 & (ctb_size - 1)) != 0;
+        let up_avail = flags.ctb_up_flag || (y0 & (ctb_size - 1)) != 0;
         let left_skip = left_avail && self.skip_at(x_cb, y_cb, -1, 0);
         let above_skip = up_avail && self.skip_at(x_cb, y_cb, 0, -1);
         let skip_inc = left_skip as usize + above_skip as usize;
@@ -973,7 +1042,8 @@ impl<'a> SliceCoder<'a> {
             ctb_up_right_flag: y_ctb > 0 && rs + 1 >= ctb_width,
             ctb_up_left_flag: x_ctb > 0 && y_ctb > 0 && rs > ctb_width,
             end_of_tiles_x: self.params.width as i32,
-            end_of_tiles_y: ((y_ctb + 1) * CTB_SIZE as i32).min(self.params.height as i32),
+            end_of_tiles_y: ((y_ctb + 1) * (1i32 << self.sps.log2_ctb_size))
+                .min(self.params.height as i32),
         }
     }
 
@@ -1080,14 +1150,16 @@ impl<'a> SliceCoder<'a> {
         0.85 * 2f64.powf((f64::from(self.qp) - 12.0) / 3.0)
     }
 
-    /// Rate-distortion choice of I_PCM over transform-coded intra for one CTB.
+    /// Rate-distortion choice of I_PCM over transform-coded intra for one CU.
     ///
     /// PCM costs 8 bits per sample and reconstructs exactly; the intra path
     /// costs its nonzero coefficients and leaves `sse` behind.
+    #[allow(clippy::too_many_arguments)] // one CU's position, size and three coded planes
     fn prefer_pcm(
         &self,
         x0: usize,
         y0: usize,
+        log2: u32,
         luma: &CodedBlock,
         cb: &CodedBlock,
         cr: &CodedBlock,
@@ -1095,43 +1167,54 @@ impl<'a> SliceCoder<'a> {
         let stride = self.params.width as usize;
         let cstride = stride / 2;
         let c = y0 / 2 * cstride + x0 / 2;
+        let size = 1usize << log2;
+        let csize = size >> 1;
         let mut sse = intra::sse(
             &self.planes.luma[y0 * stride + x0..],
             stride,
             &luma.recon,
-            CTB_SIZE as usize,
-        ) + intra::sse(&self.planes.cb[c..], cstride, &cb.recon, CHROMA_CTB)
-            + intra::sse(&self.planes.cr[c..], cstride, &cr.recon, CHROMA_CTB);
+            size,
+        ) + intra::sse(&self.planes.cb[c..], cstride, &cb.recon, csize)
+            + intra::sse(&self.planes.cr[c..], cstride, &cr.recon, csize);
         sse = sse.max(1);
         let nz = |b: &CodedBlock| b.levels.iter().filter(|&&v| v != 0).count() as u64;
         let bits = 24 + 2 * (nz(luma) + nz(cb) + nz(cr));
         let lambda2 = 0.85 * 2f64.powf((f64::from(self.qp) - 12.0) / 3.0);
-        let pcm_cost = lambda2 * (8.0 * 384.0 + 16.0);
+        let samples = (size * size + 2 * csize * csize) as f64;
+        let pcm_cost = lambda2 * (8.0 * samples + 16.0);
         let intra_cost = sse as f64 + lambda2 * bits as f64;
         pcm_cost < intra_cost
     }
 
     /// I_PCM fallback (H.265 7.3.8.7): no prediction, no transform.
-    fn encode_pcm(&mut self, x0: usize, y0: usize) {
-        self.encode_bin(ctx::PART_MODE_OFFSET, true);
+    ///
+    /// `part_mode` is only present for intra CUs at the minimum CB size
+    /// (7.3.8.5); larger PCM CUs code `pcm_flag` straight after the split
+    /// decision.
+    fn encode_pcm(&mut self, x0: usize, y0: usize, log2: u32) {
+        if log2 == self.sps.log2_min_cb_size {
+            self.encode_bin(ctx::PART_MODE_OFFSET, true);
+        }
         self.cabac.encode_terminate(&mut self.bw, true);
         self.bw.byte_align_zero();
-        self.put_pcm_samples(x0, y0);
+        self.put_pcm_samples(x0, y0, log2);
         // The PCM samples were raw bytes; re-arm the engine.
         self.cabac = CabacEncoder::new();
         // hls_pcm_sample(): the CU's samples are the source; the mode map is
         // reset to DC by intra_defaults().
+        let size = 1usize << log2;
+        let csize = size >> 1;
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        for y in 0..CTB_SIZE as usize {
-            for x in 0..CTB_SIZE as usize {
+        for y in 0..size {
+            for x in 0..size {
                 let v = self.planes.luma[(y0 + y) * luma_stride + x0 + x];
                 self.pic.set_sample(0, x0 + x, y0 + y, u16::from(v));
             }
         }
         for (c_idx, plane) in [(1usize, &self.planes.cb), (2usize, &self.planes.cr)] {
-            for y in 0..CHROMA_CTB {
-                for x in 0..CHROMA_CTB {
+            for y in 0..csize {
+                for x in 0..csize {
                     let v = plane[(y0 / 2 + y) * chroma_stride + x0 / 2 + x];
                     self.pic
                         .set_sample(c_idx, x0 / 2 + x, y0 / 2 + y, u16::from(v));
@@ -1142,8 +1225,8 @@ impl<'a> SliceCoder<'a> {
         // pcm_loop_filter_disabled, so deblock and SAO leave it untouched.
         if self.sps.pcm.pcm_loop_filter_disabled {
             let log2_min_pu = self.sps.log2_min_pu_size;
-            for y in 0..CTB_SIZE as usize {
-                for x in 0..CTB_SIZE as usize {
+            for y in 0..size {
+                for x in 0..size {
                     let px = (x0 + x) >> log2_min_pu;
                     let py = (y0 + y) >> log2_min_pu;
                     if let Some(v) = self.is_pcm.get_mut(py * self.min_pu_width + px) {
@@ -1153,7 +1236,7 @@ impl<'a> SliceCoder<'a> {
             }
         }
         let min_pu = self.sps.log2_min_pu_size;
-        let n = (CTB_SIZE as usize) >> min_pu;
+        let n = size >> min_pu;
         for j in 0..n {
             for i in 0..n {
                 let idx = ((y0 >> min_pu) + j) * self.min_pu_width + (x0 >> min_pu) + i;
@@ -1165,19 +1248,21 @@ impl<'a> SliceCoder<'a> {
     }
 
     /// `pcm_sample()` (H.265 7.3.8.7): luma block, then Cb and Cr blocks.
-    fn put_pcm_samples(&mut self, x0: usize, y0: usize) {
+    fn put_pcm_samples(&mut self, x0: usize, y0: usize, log2: u32) {
+        let size = 1usize << log2;
+        let csize = size >> 1;
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
-        for y in 0..CTB_SIZE as usize {
+        for y in 0..size {
             let row = (y0 + y) * luma_stride + x0;
-            for &sample in &self.planes.luma[row..row + CTB_SIZE as usize] {
+            for &sample in &self.planes.luma[row..row + size] {
                 self.bw.put_bits(u32::from(sample), 8);
             }
         }
         for plane in [&self.planes.cb, &self.planes.cr] {
-            for y in 0..CHROMA_CTB {
+            for y in 0..csize {
                 let row = (y0 / 2 + y) * chroma_stride + x0 / 2;
-                for &sample in &plane[row..row + CHROMA_CTB] {
+                for &sample in &plane[row..row + csize] {
                     self.bw.put_bits(u32::from(sample), 8);
                 }
             }
@@ -1186,10 +1271,8 @@ impl<'a> SliceCoder<'a> {
 
     /// CTB neighbour flags of the CTB containing `(x0, y0)`.
     fn na_flags(&self, x0: usize, y0: usize) -> NeighbourCtbFlags {
-        self.ctb_flags(
-            (x0 / CTB_SIZE as usize) as i32,
-            (y0 / CTB_SIZE as usize) as i32,
-        )
+        let ctb_size = self.params.ctb_size();
+        self.ctb_flags((x0 / ctb_size) as i32, (y0 / ctb_size) as i32)
     }
 
     /// Pick the luma mode among all 35 by SAD, then refine the best few by
@@ -1292,6 +1375,7 @@ impl<'a> SliceCoder<'a> {
             &self.ipm,
             self.min_pu_width,
             self.sps.log2_min_pu_size,
+            self.sps.log2_ctb_size,
             x0,
             y0,
             y0 > 0,
@@ -1587,7 +1671,14 @@ impl HevcEncoder {
         ) {
             return Err(Error::InvalidArgument);
         }
-        let mut params = EncoderParams::new(builder.width, builder.height)?;
+        // CTB size option: 16 or 32 luma samples (default in `params`).
+        let ctb_log2 = match builder.options.get_i64("ctb") {
+            Some(16) => 4,
+            Some(32) => 5,
+            Some(_) => return Err(Error::InvalidArgument),
+            None => DEFAULT_CTB_LOG2,
+        };
+        let mut params = EncoderParams::with_ctb_log2(builder.width, builder.height, ctb_log2)?;
         params.deblock = builder.options.get_bool("deblock").unwrap_or(true);
         let offset =
             |key: &str| -> i32 { builder.options.get_i64(key).unwrap_or(0).clamp(-6, 6) as i32 };
@@ -2197,6 +2288,75 @@ mod tests {
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
         assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// 32x32 CTBs (partial at the picture edges here: 64x48 is 2x2 CTBs with
+    /// the last row 16 samples high) must reconstruct exactly like the decoder.
+    #[test]
+    fn ctb32_reconstruction_matches_decoder() {
+        let f = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let mut b = builder(64, 48, 26);
+        b.options.set("ctb", "32");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// The 32x32 CTB inter path (32x32 CUs are allowed up to the CTB size).
+    #[test]
+    fn ctb32_p_slice_reconstruction_matches_decoder() {
+        let f1 = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let f2 = frame(64, 48, |x, y| ((x * 9 + y * 3 + 7) % 256) as u8);
+        let mut b = builder(64, 48, 34);
+        b.options.set("ctb", "32");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let dec = encode_decode_sequence(&mut enc, &[&f1, &f2]);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// The 16x16 CTB configuration stays available and correct.
+    #[test]
+    fn ctb16_option_still_reconstructs_like_decoder() {
+        let f = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let mut b = builder(64, 48, 26);
+        b.options.set("ctb", "16");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// Forced PCM with 32x32 CTBs mixes 32x32 and 16x16 PCM CUs at the partial
+    /// CTB edges; every sample still roundtrips losslessly.
+    #[test]
+    fn ctb32_forced_pcm_roundtrips_losslessly() {
+        let f = frame(64, 48, |x, y| ((x * 37 + y * 17) % 256) as u8);
+        let mut b = builder(64, 48, 26);
+        b.options.set("intra", "pcm");
+        b.options.set("ctb", "32");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        let v = dec.video().unwrap();
+        let src = f.video().unwrap();
+        for c in 0..3 {
+            let p = &v.planes[c];
+            let sp = &src.planes[c];
+            let shift = usize::from(c > 0);
+            let w = (v.width as usize) >> shift;
+            let h = (v.height as usize) >> shift;
+            for y in 0..h {
+                for x in 0..w {
+                    assert_eq!(
+                        p.buffer.data()[p.offset + y * p.linesize + x],
+                        sp.buffer.data()[sp.offset + y * sp.linesize + x],
+                        "plane {c} ({x},{y})"
+                    );
+                }
+            }
+        }
     }
 
     /// SAO and PCM fallback in the same picture: PCM CTBs are restored by the

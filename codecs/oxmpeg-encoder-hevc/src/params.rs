@@ -2,18 +2,25 @@
 //! (H.265 7.3.2.1, 7.3.2.2, 7.3.2.3 and 7.3.3).
 //!
 //! The encoder emits one VPS, SPS and PPS for the whole session: Main
-//! profile, 8-bit 4:2:0, a 16x16 CTB that may split once into 8x8 coding
-//! blocks, 4x4..16x16 transform blocks with no intra transform split, PCM
-//! enabled with a 16x16 PCM block, one sub-layer and no VUI.
+//! profile, 8-bit 4:2:0, a configurable 16x16 or 32x32 CTB that may split down
+//! to 8x8 coding blocks, 4x4..CTB transform blocks with no transform split at
+//! the chosen CU size, PCM enabled from 16x16 up to the CTB size, one
+//! sub-layer and no VUI.
 
 use crate::bitwriter::BitWriter;
 
-/// The CTB size in luma samples: 16, the smallest HEVC coding tree block.
-pub const CTB_SIZE: u32 = 16;
-/// `log2(CTB_SIZE)`.
-pub const CTB_LOG2: u32 = 4;
-/// `log2` of the minimum coding block size (8), so a CTB can split once.
+/// `log2` of the minimum coding block size (8).
 pub const MIN_CB_LOG2: u32 = 3;
+/// Smallest supported CTB `log2`: 16x16.
+pub const MIN_CTB_LOG2: u32 = 4;
+/// Largest supported CTB `log2`: 32x32.
+pub const MAX_CTB_LOG2: u32 = 5;
+/// Smallest PCM CU `log2`: 16x16. PCM below the CTB size only appears at
+/// partial CTB edges, and 16x16 keeps the PCM syntax on the well-tested path.
+pub const MIN_PCM_LOG2: u32 = 4;
+/// Default CTB `log2` when the caller does not choose one: 32x32, measured
+/// better than 16x16 in BD-rate at equal QP.
+pub const DEFAULT_CTB_LOG2: u32 = 5;
 
 /// `(general_level_idc, MaxLumaPs)` from H.265 Table A.8, in increasing order.
 /// Level 1b is not a HEVC level; the table starts at level 1.
@@ -40,9 +47,11 @@ pub struct EncoderParams {
     pub width: u32,
     /// Coded picture height in luma samples (a multiple of 16).
     pub height: u32,
-    /// Width in CTBs.
+    /// `log2` of the CTB size (16x16 or 32x32).
+    pub ctb_log2: u32,
+    /// Width in CTBs (ceil: the last CTB column may be partial).
     pub ctb_width: u32,
-    /// Height in CTBs.
+    /// Height in CTBs (ceil: the last CTB row may be partial).
     pub ctb_height: u32,
     /// `general_level_idc` signalled in the PTL.
     pub level_idc: u8,
@@ -71,30 +80,49 @@ impl EncoderParams {
             .map_or(186, |&(level_idc, _)| level_idc)
     }
 
-    /// Validate the picture size and derive the CTB geometry.
+    /// Validate the picture size and derive the CTB geometry with the
+    /// default CTB size.
+    pub fn new(width: u32, height: u32) -> oxmpeg_core::Result<Self> {
+        Self::with_ctb_log2(width, height, DEFAULT_CTB_LOG2)
+    }
+
+    /// Validate the picture size and derive the CTB geometry for a chosen CTB
+    /// size.
     ///
     /// The coded picture is exactly the visible picture: dimensions must be
-    /// multiples of the 16x16 CTB, so no conformance window is written.
-    pub fn new(width: u32, height: u32) -> oxmpeg_core::Result<Self> {
+    /// multiples of 16, so no conformance window is written and the last CTB
+    /// row/column may be partial.
+    pub fn with_ctb_log2(width: u32, height: u32, ctb_log2: u32) -> oxmpeg_core::Result<Self> {
         use oxmpeg_core::Error;
+        // 16-aligned sizes: the PCM path codes 16x16 CUs at picture edges,
+        // so every edge CU can still be I_PCM at any CTB size.
+        let edge = 1u32 << MIN_PCM_LOG2;
         if width == 0
             || height == 0
-            || !width.is_multiple_of(CTB_SIZE)
-            || !height.is_multiple_of(CTB_SIZE)
+            || !width.is_multiple_of(edge)
+            || !height.is_multiple_of(edge)
+            || !(MIN_CTB_LOG2..=MAX_CTB_LOG2).contains(&ctb_log2)
         {
             return Err(Error::InvalidArgument);
         }
+        let ctb_size = 1u32 << ctb_log2;
         Ok(Self {
             width,
             height,
-            ctb_width: width / CTB_SIZE,
-            ctb_height: height / CTB_SIZE,
+            ctb_log2,
+            ctb_width: width.div_ceil(ctb_size),
+            ctb_height: height.div_ceil(ctb_size),
             level_idc: Self::level_idc(width, height),
             deblock: true,
             deblock_beta_div2: 0,
             deblock_tc_div2: 0,
             sao: true,
         })
+    }
+
+    /// The CTB side in luma samples.
+    pub fn ctb_size(&self) -> usize {
+        1usize << self.ctb_log2
     }
 
     /// `profile_tier_level( profilePresentFlag = 1, maxNumSubLayersMinus1 = 0 )`
@@ -164,9 +192,9 @@ impl EncoderParams {
         bw.put_ue(0); // sps_max_num_reorder_pics[0]
         bw.put_ue(0); // sps_max_latency_increase_plus1[0]
         bw.put_ue(MIN_CB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3
-        bw.put_ue(CTB_LOG2 - MIN_CB_LOG2); // log2_diff_max_min_luma_coding_block_size
+        bw.put_ue(self.ctb_log2 - MIN_CB_LOG2); // log2_diff_max_min_luma_coding_block_size
         bw.put_ue(0); // log2_min_luma_transform_block_size_minus2: 4x4
-        bw.put_ue(2); // log2_diff_max_min_luma_transform_block_size: 16x16
+        bw.put_ue(self.ctb_log2 - 2); // log2_diff_max_min_luma_transform_block_size
         bw.put_ue(0); // max_transform_hierarchy_depth_inter
         bw.put_ue(0); // max_transform_hierarchy_depth_intra: the TU never splits
         bw.put_bit(false); // scaling_list_enabled_flag
@@ -175,8 +203,8 @@ impl EncoderParams {
         bw.put_bit(true); // pcm_enabled_flag
         bw.put_bits(7, 4); // pcm_sample_bit_depth_luma_minus1
         bw.put_bits(7, 4); // pcm_sample_bit_depth_chroma_minus1
-        bw.put_ue(CTB_LOG2 - 3); // log2_min_pcm_luma_coding_block_size_minus3
-        bw.put_ue(0); // log2_diff_max_min_pcm_luma_coding_block_size
+        bw.put_ue(MIN_PCM_LOG2 - 3); // log2_min_pcm_luma_coding_block_size_minus3
+        bw.put_ue(self.ctb_log2 - MIN_PCM_LOG2); // log2_diff_max_min_pcm_luma_coding_block_size
         bw.put_bit(true); // pcm_loop_filter_disabled_flag
         // One short-term RPS: the previous picture (delta POC 1, used).
         bw.put_ue(1); // num_short_term_ref_pic_sets
@@ -258,15 +286,15 @@ mod tests {
         assert_eq!(sps.chroma_format_idc, 1);
         assert_eq!(sps.width, 320);
         assert_eq!(sps.height, 240);
-        assert_eq!(sps.log2_ctb_size, CTB_LOG2);
+        assert_eq!(sps.log2_ctb_size, params.ctb_log2);
         assert_eq!(sps.log2_min_cb_size, MIN_CB_LOG2);
         assert_eq!(sps.log2_min_tb_size, 2);
-        assert_eq!(sps.log2_max_trafo_size, 4);
+        assert_eq!(sps.log2_max_trafo_size, params.ctb_log2);
         assert_eq!(sps.max_transform_hierarchy_depth_intra, 0);
         assert!(sps.sao_enabled);
         assert!(sps.pcm_enabled);
-        assert_eq!(sps.pcm.log2_min_pcm_cb_size, CTB_LOG2);
-        assert_eq!(sps.pcm.log2_max_pcm_cb_size, CTB_LOG2);
+        assert_eq!(sps.pcm.log2_min_pcm_cb_size, MIN_PCM_LOG2);
+        assert_eq!(sps.pcm.log2_max_pcm_cb_size, params.ctb_log2);
         assert_eq!(sps.bit_depth, 8);
         assert_eq!(sps.ptl.profile_idc, 1);
         assert_eq!(sps.ptl.level_idc, u32::from(params.level_idc));
@@ -323,10 +351,26 @@ mod tests {
     }
 
     #[test]
-    fn non_ctb_multiple_dimensions_rejected() {
+    fn dimensions_must_be_16_multiples() {
         assert!(EncoderParams::new(0, 16).is_err());
         assert!(EncoderParams::new(24, 16).is_err());
-        assert!(EncoderParams::new(16, 8).is_err());
+        assert!(EncoderParams::new(16, 24).is_err());
         assert!(EncoderParams::new(16, 16).is_ok());
+        assert!(EncoderParams::new(64, 48).is_ok());
+    }
+
+    #[test]
+    fn ctb32_geometry_uses_ceil_and_signals_everything() {
+        let params = EncoderParams::with_ctb_log2(64, 48, 5).unwrap();
+        assert_eq!((params.ctb_width, params.ctb_height), (2, 2));
+        let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
+        assert_eq!(sps.log2_ctb_size, 5);
+        assert_eq!(sps.log2_max_trafo_size, 5);
+        assert_eq!(sps.ctb_width, 2);
+        assert_eq!(sps.ctb_height, 2);
+        assert_eq!(sps.pcm.log2_min_pcm_cb_size, MIN_PCM_LOG2);
+        assert_eq!(sps.pcm.log2_max_pcm_cb_size, 5);
+        assert!(EncoderParams::with_ctb_log2(64, 48, 3).is_err());
+        assert!(EncoderParams::with_ctb_log2(64, 48, 6).is_err());
     }
 }
