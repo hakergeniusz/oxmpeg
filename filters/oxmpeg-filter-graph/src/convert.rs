@@ -1,0 +1,648 @@
+//! Conversion filters that graph negotiation inserts automatically.
+//!
+//! FFmpeg's `query_formats()` inserts the filter named by the negotiation
+//! merger (`AVFilterFormatsMerger.conversion_filter`) whenever two linked
+//! filters have no common format: `scale` for pixel formats, `aresample` for
+//! sample formats, sample rates and channel layouts (libavfilter/formats.c).
+//! This module implements the two converters under those same names so
+//! [`crate::Graph::config`] can do the same insertion.
+//!
+//! Reuse from the rest of the workspace:
+//! - video pixel conversion goes through `oxmpeg-scale` (the
+//!   `dcv-color-primitives` wrapper, libswscale's counterpart);
+//! - audio sample-format conversion uses
+//!   [`oxmpeg_core::sample_format::convert_samples`] (swresample semantics) and
+//!   sample-rate conversion uses `oxmpeg-resample` (rubato).
+//!
+//! Every conversion filter has exactly one input and one output pad of its
+//! media type. Options are not parsed from strings: the graph constructs the
+//! instances with the negotiated target, like FFmpeg's auto-inserted filters
+//! receive their options from the graph's `scale_sws_opts`/`aresample_swr_opts`.
+
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::frame::{AudioFrameData, Frame, FrameData, FramePlane};
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::sample_format::{SampleFormat, convert_samples};
+use oxmpeg_filter::formats::{FilterFormats, FormatsConfig};
+use oxmpeg_filter::registry::FilterFactory;
+use oxmpeg_filter::{
+    Filter, FilterDescriptor, FilterFlags, FilterPadDescriptor, FilterPadDirection,
+};
+use oxmpeg_resample::{Quality, Resampler};
+
+static VIDEO_IN: [FilterPadDescriptor; 1] = [FilterPadDescriptor {
+    name: "default",
+    media_type: MediaType::Video,
+    direction: FilterPadDirection::Input,
+}];
+static VIDEO_OUT: [FilterPadDescriptor; 1] = [FilterPadDescriptor {
+    name: "default",
+    media_type: MediaType::Video,
+    direction: FilterPadDirection::Output,
+}];
+static AUDIO_IN: [FilterPadDescriptor; 1] = [FilterPadDescriptor {
+    name: "default",
+    media_type: MediaType::Audio,
+    direction: FilterPadDirection::Input,
+}];
+static AUDIO_OUT: [FilterPadDescriptor; 1] = [FilterPadDescriptor {
+    name: "default",
+    media_type: MediaType::Audio,
+    direction: FilterPadDirection::Output,
+}];
+
+/// FFmpeg: `scale` in libavfilter/vf_scale.c.
+static SCALE_DESC: FilterDescriptor = FilterDescriptor {
+    name: "scale",
+    description: "Scale the input video size and/or convert the image format.",
+    inputs: &VIDEO_IN,
+    outputs: &VIDEO_OUT,
+    flags: FilterFlags::empty(),
+};
+
+/// FFmpeg: `aresample` in libavfilter/af_aresample.c.
+static ARESAMPLE_DESC: FilterDescriptor = FilterDescriptor {
+    name: "aresample",
+    description: "Resample audio data.",
+    inputs: &AUDIO_IN,
+    outputs: &AUDIO_OUT,
+    flags: FilterFlags::empty(),
+};
+
+/// Sample formats representable by oxmpeg; all of them convert through
+/// [`convert_samples`].
+const ALL_SAMPLE_FORMATS: &[SampleFormat] = &[
+    SampleFormat::U8,
+    SampleFormat::S16,
+    SampleFormat::S32,
+    SampleFormat::Flt,
+    SampleFormat::Dbl,
+    SampleFormat::U8p,
+    SampleFormat::S16p,
+    SampleFormat::S32p,
+    SampleFormat::Fltp,
+    SampleFormat::Dblp,
+    SampleFormat::S64,
+    SampleFormat::S64p,
+];
+
+/// Pixel formats the graph's `scale` converter can convert between, in
+/// preference order.
+const CONVERTIBLE_PIXEL_FORMATS: &[PixelFormat] = &[
+    PixelFormat::Yuv420p,
+    PixelFormat::Nv12,
+    PixelFormat::Rgb24,
+    PixelFormat::Bgr24,
+    PixelFormat::Rgba,
+    PixelFormat::Bgra,
+    PixelFormat::Argb,
+];
+
+pub(crate) fn supported_pixel_formats() -> Vec<PixelFormat> {
+    CONVERTIBLE_PIXEL_FORMATS
+        .iter()
+        .copied()
+        .filter(|&format| {
+            CONVERTIBLE_PIXEL_FORMATS
+                .iter()
+                .any(|&other| oxmpeg_scale::is_supported(format, other))
+        })
+        .collect()
+}
+
+/// Pixel formats a frame may arrive in when the output is `dst`.
+pub(crate) fn convertible_to(dst: PixelFormat) -> Vec<PixelFormat> {
+    let mut formats: Vec<PixelFormat> = supported_pixel_formats()
+        .into_iter()
+        .filter(|&src| oxmpeg_scale::is_supported(src, dst))
+        .collect();
+    if !formats.contains(&dst) {
+        formats.push(dst);
+    }
+    formats
+}
+
+/// Pick the (input, output) pixel format pair for an auto-inserted `scale`.
+///
+/// Prefers the first format of the source list that can reach the first
+/// format of the destination list, mirroring FFmpeg's habit of keeping the
+/// upstream preference when picking a format.
+pub(crate) fn choose_pixel_conversion(
+    src: &FilterFormats,
+    dst: &FilterFormats,
+) -> Option<(PixelFormat, PixelFormat)> {
+    let src_list = if src.is_any() {
+        supported_pixel_formats()
+    } else {
+        src.to_pixels()
+    };
+    let dst_list = if dst.is_any() {
+        supported_pixel_formats()
+    } else {
+        dst.to_pixels()
+    };
+    for &in_fmt in &src_list {
+        for &out_fmt in &dst_list {
+            if oxmpeg_scale::is_supported(in_fmt, out_fmt) {
+                return Some((in_fmt, out_fmt));
+            }
+        }
+    }
+    None
+}
+
+/// Pick the output sample format for an auto-inserted `aresample`.
+pub(crate) fn choose_sample_format(dst: &FilterFormats) -> Option<SampleFormat> {
+    if dst.is_any() {
+        Some(SampleFormat::S16)
+    } else {
+        dst.to_samples().first().copied()
+    }
+}
+
+/// Sample rate implied by an audio link's time base.
+///
+/// FFmpeg audio links always have `time_base == 1/sample_rate`
+/// (`avfilter_graph_config_links`), so the destination link's time base is
+/// the sample rate the rest of the graph expects. Links with a non-audio-style
+/// time base (numerator != 1 or an implausibly small denominator) carry no
+/// hint.
+pub(crate) fn sample_rate_hint(media_type: MediaType, num: i32, den: i32) -> Option<u32> {
+    if media_type != MediaType::Audio || num != 1 {
+        return None;
+    }
+    let rate = u32::try_from(den).ok()?;
+    (rate >= 1000).then_some(rate)
+}
+
+// ---------------------------------------------------------------------------
+// scale
+// ---------------------------------------------------------------------------
+
+/// Video format converter, the filter auto-inserted for pixel formats.
+///
+/// Geometry scaling is not auto-inserted: [`oxmpeg_filter::graph::FilterLinkConfig`]
+/// carries no dimensions, so there is nothing to scale to. `oxmpeg-filter-scale`
+/// owns the swscale-compatible bicubic scaler for callers that know the target
+/// size; this filter only converts the pixel format through `oxmpeg-scale`.
+pub(crate) struct ScaleFilter {
+    dst_format: Option<PixelFormat>,
+}
+
+impl ScaleFilter {
+    pub(crate) fn new(dst_format: Option<PixelFormat>) -> Self {
+        Self { dst_format }
+    }
+}
+
+impl Filter for ScaleFilter {
+    fn descriptor(&self) -> &FilterDescriptor {
+        &SCALE_DESC
+    }
+
+    fn activate(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn query_formats(&self, cfg: &mut FormatsConfig) -> Result<()> {
+        match self.dst_format {
+            Some(dst) => {
+                cfg.inputs[0].formats = FilterFormats::from_pixels(convertible_to(dst));
+                cfg.outputs[0].formats = FilterFormats::from_pixels([dst]);
+            }
+            None => {
+                let formats = supported_pixel_formats();
+                cfg.inputs[0].formats = FilterFormats::from_pixels(formats.iter().copied());
+                cfg.outputs[0].formats = FilterFormats::from_pixels(formats);
+            }
+        }
+        Ok(())
+    }
+
+    fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
+        let Some(dst) = self.dst_format else {
+            return Ok(vec![frame]);
+        };
+        let video = frame.video().ok_or(Error::InvalidData)?;
+        if video.format == dst {
+            return Ok(vec![frame]);
+        }
+        Ok(vec![oxmpeg_scale::convert_frame(&frame, dst)?])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// aresample
+// ---------------------------------------------------------------------------
+
+/// Audio converter, the filter auto-inserted for sample formats, sample rates
+/// and channel layouts.
+///
+/// Sample-rate conversion uses `oxmpeg-resample`; timestamps are passed
+/// through unchanged (not rescaled) and channel-layout conversion is not
+/// implemented yet.
+pub(crate) struct AResampleFilter {
+    dst_format: Option<SampleFormat>,
+    /// Sample rate expected downstream, from the destination link's time base.
+    dst_rate: Option<u32>,
+    resampler: Option<Resampler>,
+    /// Format/layout/rate of the last input, used to emit the resampler tail.
+    last_input: Option<AudioTailInfo>,
+}
+
+#[derive(Clone)]
+struct AudioTailInfo {
+    format: SampleFormat,
+    sample_rate: u32,
+    channels: usize,
+    pts: i64,
+}
+
+impl AResampleFilter {
+    pub(crate) fn new(dst_format: Option<SampleFormat>, dst_rate: Option<u32>) -> Self {
+        Self {
+            dst_format,
+            dst_rate,
+            resampler: None,
+            last_input: None,
+        }
+    }
+
+    fn resample(&mut self, frame: &Frame, dst_rate: u32) -> Result<Option<Frame>> {
+        let audio = frame.audio().ok_or(Error::InvalidData)?;
+        let in_rate = audio.sample_rate;
+        let channels = channel_count(audio);
+        let interleaved = read_interleaved_f32(audio)?;
+        self.last_input = Some(AudioTailInfo {
+            format: audio.format,
+            sample_rate: in_rate,
+            channels,
+            pts: frame.pts,
+        });
+        let resampler = match &mut self.resampler {
+            Some(resampler)
+                if resampler.from_rate() == in_rate && resampler.to_rate() == dst_rate =>
+            {
+                resampler
+            }
+            _ => self.resampler.insert(Resampler::new(
+                in_rate,
+                dst_rate,
+                channels,
+                Quality::Normal,
+            )?),
+        };
+        let out = resampler.process(&interleaved)?;
+        if out.is_empty() {
+            // rubato buffers until a full chunk is available; the tail is
+            // emitted by `flush()`.
+            return Ok(None);
+        }
+        let mut converted = frame.clone();
+        let planes = write_interleaved_f32(&out, audio.format, channels);
+        let nb_samples = u32::try_from(out.len() / channels).map_err(|_| Error::InvalidData)?;
+        let mut data = audio.clone();
+        data.planes = planes;
+        data.nb_samples = nb_samples;
+        data.sample_rate = dst_rate;
+        converted.data = FrameData::Audio(data);
+        Ok(Some(converted))
+    }
+}
+
+impl Filter for AResampleFilter {
+    fn descriptor(&self) -> &FilterDescriptor {
+        &ARESAMPLE_DESC
+    }
+
+    fn activate(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn query_formats(&self, cfg: &mut FormatsConfig) -> Result<()> {
+        let all = FilterFormats::from_samples(ALL_SAMPLE_FORMATS.iter().copied());
+        cfg.inputs[0].formats = all.clone();
+        cfg.outputs[0].formats = match self.dst_format {
+            Some(dst) => FilterFormats::from_samples([dst]),
+            None => all,
+        };
+        Ok(())
+    }
+
+    fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
+        if !frame.is_audio() {
+            return Err(Error::InvalidData);
+        }
+        let mut current = frame;
+        if let Some(rate) = self.dst_rate {
+            let in_rate = current.audio().ok_or(Error::InvalidData)?.sample_rate;
+            if in_rate != rate {
+                match self.resample(&current, rate)? {
+                    Some(resampled) => current = resampled,
+                    // The frame was consumed into the resampler's input
+                    // buffer; its samples come out through `flush()`.
+                    None => return Ok(Vec::new()),
+                }
+            }
+        }
+        let Some(dst) = self.dst_format else {
+            return Ok(vec![current]);
+        };
+        let audio = current.audio().ok_or(Error::InvalidData)?;
+        if audio.format == dst {
+            return Ok(vec![current]);
+        }
+        Ok(vec![convert_audio_format(&current, dst)?])
+    }
+
+    fn flush(&mut self) -> Result<Vec<Frame>> {
+        let Some(resampler) = &mut self.resampler else {
+            return Ok(Vec::new());
+        };
+        let tail = resampler.flush()?;
+        let Some(info) = self.last_input.clone() else {
+            return Ok(Vec::new());
+        };
+        if tail.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut frame = Frame::new_audio(
+            0,
+            info.format,
+            info.sample_rate,
+            oxmpeg_core::channel_layout::ChannelLayout::unspec(info.channels as i32),
+        );
+        frame.pts = info.pts;
+        let planes = write_interleaved_f32(&tail, info.format, info.channels);
+        let nb_samples =
+            u32::try_from(tail.len() / info.channels).map_err(|_| Error::InvalidData)?;
+        if let Some(audio) = frame.audio_mut() {
+            audio.planes = planes;
+            audio.nb_samples = nb_samples;
+            audio.sample_rate = resampler.to_rate();
+        }
+        // The tail is routed downstream like any other frame, so it must
+        // already be in the format negotiated on this converter's output pad.
+        if let Some(dst) = self.dst_format
+            && frame.audio().is_some_and(|audio| audio.format != dst)
+        {
+            frame = convert_audio_format(&frame, dst)?;
+        }
+        Ok(vec![frame])
+    }
+}
+
+/// Number of channels of an audio frame.
+fn channel_count(audio: &AudioFrameData) -> usize {
+    if audio.channel_layout.nb_channels > 0 {
+        return audio.channel_layout.nb_channels as usize;
+    }
+    if audio.format.is_planar() {
+        audio.planes.len().max(1)
+    } else {
+        1
+    }
+}
+
+/// Byte slice of one audio plane, honoring the plane offset and stride.
+fn plane_bytes(plane: &FramePlane, len: usize) -> Result<&[u8]> {
+    let start = plane.offset;
+    let end = start.checked_add(len).ok_or(Error::InvalidData)?;
+    plane
+        .buffer
+        .data()
+        .get(start..end)
+        .ok_or(Error::InvalidData)
+}
+
+/// Read one packed sample as normalized f32, matching the normalization used
+/// by `oxmpeg_core::sample_format::convert_samples`.
+fn read_sample_f32(bytes: &[u8], format: SampleFormat) -> f32 {
+    let packed = format.packed();
+    match packed {
+        SampleFormat::U8 => (bytes[0] as i8) as f32 / 128.0,
+        SampleFormat::S16 => i16::from_ne_bytes([bytes[0], bytes[1]]) as f32 / 32768.0,
+        SampleFormat::S32 => {
+            i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 2147483648.0
+        }
+        SampleFormat::S64 => {
+            i64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]) as f32
+                / 9223372036854775808.0
+        }
+        SampleFormat::Flt => f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        SampleFormat::Dbl => f64::from_ne_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]) as f32,
+        _ => 0.0,
+    }
+}
+
+/// Append one normalized f32 sample in the target format, matching the
+/// rounding of `oxmpeg_core::sample_format`'s float writer.
+fn push_sample_f32(value: f32, format: SampleFormat, out: &mut Vec<u8>) {
+    let value = value as f64;
+    match format.packed() {
+        SampleFormat::U8 => out.push((value * 128.0 + 128.0).round().clamp(0.0, 255.0) as u8),
+        SampleFormat::S16 => out.extend_from_slice(
+            &((value * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_ne_bytes(),
+        ),
+        SampleFormat::S32 => out.extend_from_slice(
+            &((value * 2147483648.0)
+                .round()
+                .clamp(-2147483648.0, 2147483647.0) as i32)
+                .to_ne_bytes(),
+        ),
+        SampleFormat::S64 => {
+            let x = (value * 9223372036854775808.0).round();
+            out.extend_from_slice(
+                &(x.clamp(-9223372036854775808.0, 9223372036854775807.0) as i64).to_ne_bytes(),
+            );
+        }
+        SampleFormat::Flt => out.extend_from_slice(&(value as f32).to_ne_bytes()),
+        SampleFormat::Dbl => out.extend_from_slice(&value.to_ne_bytes()),
+        _ => {}
+    }
+}
+
+/// Deinterleave a frame into interleaved f32 samples.
+fn read_interleaved_f32(audio: &AudioFrameData) -> Result<Vec<f32>> {
+    let format = audio.format;
+    let bytes = format.bytes_per_sample();
+    if bytes == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let channels = channel_count(audio);
+    let nb_samples = audio.nb_samples as usize;
+    let mut out = Vec::with_capacity(nb_samples * channels);
+    for sample in 0..nb_samples {
+        for channel in 0..channels {
+            let plane_index = if format.is_planar() { channel } else { 0 };
+            let plane = audio.planes.get(plane_index).ok_or(Error::InvalidData)?;
+            let sample_index = if format.is_planar() {
+                sample
+            } else {
+                sample * channels + channel
+            };
+            let offset = sample_index * bytes;
+            let data = plane_bytes(plane, offset + bytes)?;
+            out.push(read_sample_f32(&data[offset..], format));
+        }
+    }
+    Ok(out)
+}
+
+/// Build planes for interleaved f32 samples in the target format.
+fn write_interleaved_f32(
+    samples: &[f32],
+    format: SampleFormat,
+    channels: usize,
+) -> Vec<FramePlane> {
+    let bytes = format.bytes_per_sample();
+    let nb_samples = samples.len() / channels;
+    if format.is_planar() {
+        (0..channels)
+            .map(|channel| {
+                let mut data = Vec::with_capacity(nb_samples * bytes);
+                for sample in 0..nb_samples {
+                    push_sample_f32(samples[sample * channels + channel], format, &mut data);
+                }
+                FramePlane {
+                    buffer: Buffer::from_slice(&data),
+                    offset: 0,
+                    linesize: data.len(),
+                }
+            })
+            .collect()
+    } else {
+        let mut data = Vec::with_capacity(samples.len() * bytes);
+        for &sample in samples {
+            push_sample_f32(sample, format, &mut data);
+        }
+        vec![FramePlane {
+            buffer: Buffer::from_slice(&data),
+            offset: 0,
+            linesize: data.len(),
+        }]
+    }
+}
+
+/// Convert an audio frame's sample format (and only that) using
+/// [`convert_samples`], including planar <-> packed layout changes.
+fn convert_audio_format(frame: &Frame, dst: SampleFormat) -> Result<Frame> {
+    let audio = frame.audio().ok_or(Error::InvalidData)?;
+    let src = audio.format;
+    let channels = channel_count(audio);
+    let nb_samples = audio.nb_samples as usize;
+    let in_bytes = src.bytes_per_sample();
+    let out_bytes = dst.bytes_per_sample();
+    if in_bytes == 0 || out_bytes == 0 {
+        return Err(Error::InvalidArgument);
+    }
+
+    let planes: Vec<FramePlane> = if src.is_planar() == dst.is_planar() {
+        let per_plane = if src.is_planar() {
+            nb_samples * in_bytes
+        } else {
+            nb_samples * channels * in_bytes
+        };
+        audio
+            .planes
+            .iter()
+            .map(|plane| {
+                let converted = convert_samples(plane_bytes(plane, per_plane)?, src, dst);
+                Ok(FramePlane {
+                    buffer: Buffer::from_slice(&converted),
+                    offset: 0,
+                    linesize: converted.len(),
+                })
+            })
+            .collect::<Result<_>>()?
+    } else if src.is_planar() {
+        // planar -> packed: convert each channel, then interleave.
+        let per_plane = nb_samples * in_bytes;
+        let converted: Vec<Vec<u8>> = audio
+            .planes
+            .iter()
+            .map(|plane| Ok(convert_samples(plane_bytes(plane, per_plane)?, src, dst)))
+            .collect::<Result<_>>()?;
+        let mut data = vec![0u8; nb_samples * channels * out_bytes];
+        for sample in 0..nb_samples {
+            for channel in 0..channels {
+                let offset = (sample * channels + channel) * out_bytes;
+                data[offset..offset + out_bytes].copy_from_slice(
+                    &converted[channel][sample * out_bytes..(sample + 1) * out_bytes],
+                );
+            }
+        }
+        vec![FramePlane {
+            buffer: Buffer::from_slice(&data),
+            offset: 0,
+            linesize: data.len(),
+        }]
+    } else {
+        // packed -> planar: convert once, then deinterleave.
+        let plane = audio.planes.first().ok_or(Error::InvalidData)?;
+        let converted = convert_samples(
+            plane_bytes(plane, nb_samples * channels * in_bytes)?,
+            src,
+            dst,
+        );
+        (0..channels)
+            .map(|channel| {
+                let mut data = Vec::with_capacity(nb_samples * out_bytes);
+                for sample in 0..nb_samples {
+                    let offset = (sample * channels + channel) * out_bytes;
+                    data.extend_from_slice(&converted[offset..offset + out_bytes]);
+                }
+                FramePlane {
+                    buffer: Buffer::from_slice(&data),
+                    offset: 0,
+                    linesize: data.len(),
+                }
+            })
+            .collect()
+    };
+
+    let mut out = frame.clone();
+    let mut data = audio.clone();
+    data.planes = planes;
+    data.format = dst;
+    out.data = FrameData::Audio(data);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Registration
+// ---------------------------------------------------------------------------
+
+struct ScaleFactory;
+
+impl FilterFactory for ScaleFactory {
+    fn descriptor(&self) -> &FilterDescriptor {
+        &SCALE_DESC
+    }
+
+    fn create(&self) -> Result<Box<dyn Filter>> {
+        Ok(Box::new(ScaleFilter::new(None)))
+    }
+}
+
+inventory::submit!(&ScaleFactory as &dyn FilterFactory);
+
+struct AResampleFactory;
+
+impl FilterFactory for AResampleFactory {
+    fn descriptor(&self) -> &FilterDescriptor {
+        &ARESAMPLE_DESC
+    }
+
+    fn create(&self) -> Result<Box<dyn Filter>> {
+        Ok(Box::new(AResampleFilter::new(None, None)))
+    }
+}
+
+inventory::submit!(&AResampleFactory as &dyn FilterFactory);

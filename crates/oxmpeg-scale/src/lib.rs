@@ -91,6 +91,20 @@ fn is_conversion_supported(src: dcp::PixelFormat, dst: dcp::PixelFormat) -> bool
     )
 }
 
+/// Whether a conversion between two pixel formats is supported.
+///
+/// Same-format frames are always accepted for the formats dcv understands
+/// (they pass through unchanged); everything else follows the dcp conversion
+/// table used by [`Converter::new`].
+pub fn is_supported(src: PixelFormat, dst: PixelFormat) -> bool {
+    match (to_dcp_pixel_format(src), to_dcp_pixel_format(dst)) {
+        (Some(src_dcp), Some(dst_dcp)) => {
+            src_dcp as i32 == dst_dcp as i32 || is_conversion_supported(src_dcp, dst_dcp)
+        }
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Converter
 // ---------------------------------------------------------------------------

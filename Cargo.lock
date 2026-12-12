@@ -2804,6 +2804,8 @@ dependencies = [
  "inventory",
  "oxmpeg-core",
  "oxmpeg-filter",
+ "oxmpeg-resample",
+ "oxmpeg-scale",
 ]
 
 [[package]]
