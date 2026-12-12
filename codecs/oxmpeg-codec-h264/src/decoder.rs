@@ -894,6 +894,7 @@ impl H264Decoder {
                 ref_info_l1: vec![-1i8; total_4x4],
                 mb_intra: vec![true; (mb_w * mb_h) as usize],
                 mbaff: false,
+                field_picture: false,
                 mb_field: vec![false; (mb_w * mb_h) as usize],
                 mb_kind: vec![direct::MBK_INTRA; (mb_w * mb_h) as usize],
                 raw_l0: Vec::new(),
@@ -1181,6 +1182,7 @@ impl H264Decoder {
                                 self.current_field_poc,
                                 0,
                                 hdr.frame_num,
+                                hdr.field_pic_flag,
                             );
                         }
                     }
@@ -1412,6 +1414,7 @@ impl H264Decoder {
                                 field_poc: entry.field_poc,
                                 frame_num: entry.frame_num,
                                 mbaff: entry.mbaff,
+                                field_picture: entry.field_picture,
                                 reference: l1_0.parity,
                                 long_ref: entry.status == RefStatus::LongTerm,
                                 mv_l0: entry.mv_info.clone(),
@@ -2044,6 +2047,7 @@ impl H264Decoder {
                 mb_intra,
                 field_poc: in_flight.field_poc,
                 mbaff: fdc.is_mbaff,
+                field_picture: in_flight.last_hdr.field_pic_flag,
                 mb_field: fdc.mb_field_flag.clone(),
                 mb_kind: fdc.mb_kind.clone(),
                 raw_l0,
@@ -2106,6 +2110,7 @@ impl H264Decoder {
                 ref_info_l1: data.ref_info_l1,
                 mb_intra: data.mb_intra,
                 mbaff: data.mbaff,
+                field_picture: data.field_picture,
                 mb_field: data.mb_field,
                 mb_kind: data.mb_kind,
                 raw_l0: data.raw_l0,
