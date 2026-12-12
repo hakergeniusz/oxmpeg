@@ -93,6 +93,11 @@ implementation of RFC 6716. Measured 2026-12-07 against libopus
 - Hybrid mode: 101-108 dB
 - All 12 vectors: at least 98 dB
 
+These figures are the quantization floor of the 16-bit WAV output, not
+decoder error. Comparing the float (f32) outputs directly gives 136-161 dB
+whole-file, a worst non-silent 20 ms frame above 110 dB, and a maximum
+sample error of about 1e-7.
+
 The previous `opus-decoder` 0.1.1 crate measured 78-87 dB on CELT and
 43-58 dB on hybrid. Its hybrid CELT synthesis diverged in the high band
 even though the range decoder consumed exactly the same bits as libopus
