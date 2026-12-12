@@ -160,6 +160,8 @@ struct SubPart {
     w4: u8,
     h4: u8,
     mv: [i16; 2],
+    /// Index into the slice's list 0.
+    ref_idx: u8,
 }
 
 impl SubPart {
@@ -169,6 +171,7 @@ impl SubPart {
         w4: 2,
         h4: 2,
         mv: [0, 0],
+        ref_idx: 0,
     };
 }
 
@@ -452,6 +455,33 @@ fn sad_block(src: &[u8], stride: usize, x: usize, y: usize, pred: &[u8], n: usiz
     sum
 }
 
+/// Estimated bits of one `ref_idx` code: CAVLC uses te(v) with two active
+/// references and ue(v) above, and the CABAC unary bins are close enough for a
+/// rate-distortion decision.
+fn ref_idx_cost(ref_idx: u8, count: usize) -> u32 {
+    if count <= 1 {
+        0
+    } else if count == 2 {
+        1
+    } else {
+        ue_len(u32::from(ref_idx))
+    }
+}
+
+/// Writes one CAVLC `ref_idx` (H.264 7.3.5.1, decoder `read_ref_idx`):
+/// absent with one active reference, one inverted bit with two (`te(v)`),
+/// ue(v) above.
+fn write_ref_idx(bw: &mut BitWriter, ref_idx: u8, count: usize) {
+    if count <= 1 {
+        return;
+    }
+    if count == 2 {
+        bw.put_bit(ref_idx == 0);
+    } else {
+        bw.put_ue(u32::from(ref_idx));
+    }
+}
+
 /// Merges the left and top neighbour non-zero counts into nC (H.264 9.2.1).
 fn merge_nc(left: Option<u8>, top: Option<u8>) -> i32 {
     match (left, top) {
@@ -678,6 +708,11 @@ pub struct MbCoder {
     b16x8: bool,
     /// Whether B_L1_16x16 (list-1 only) is considered for B macroblocks.
     b_l1: bool,
+    /// Number of active list-0 reference pictures of the slice (1 unless the
+    /// slice header overrides the PPS default).
+    ref_count_l0: usize,
+    /// Highest list-0 reference index any partition selected so far.
+    max_ref_l0: u8,
     /// Whether B direct prediction is spatial (the slice header flag).
     direct_spatial: bool,
     /// POCs feeding temporal direct: current B picture, colocated reference
@@ -753,6 +788,8 @@ impl MbCoder {
             b8x8,
             b16x8,
             b_l1,
+            ref_count_l0: 1,
+            max_ref_l0: 0,
             direct_spatial: true,
             direct_pocs: [0; 3],
             used_p8x8: false,
@@ -766,6 +803,16 @@ impl MbCoder {
             // when constrained_intra_pred_flag is 0 (this stream signals 0).
             intra_modes: vec![2; mb_width * 4 * mb_height * 4],
         }
+    }
+
+    /// Sets the number of active list-0 references of the slice.
+    pub fn set_ref_count(&mut self, count: usize) {
+        self.ref_count_l0 = count;
+    }
+
+    /// Highest list-0 reference index any partition selected so far.
+    pub fn max_ref_l0(&self) -> u8 {
+        self.max_ref_l0
     }
 
     /// Whether any macroblock so far was coded as P_8x8.
@@ -813,12 +860,12 @@ impl MbCoder {
     ///
     /// Mirrors the decoder's `store_deblock_info`: the non-zero counts come
     /// from the same CAVLC totals the bitstream carries, and inter blocks
-    /// report their motion vector and reference picture. For P pictures every
-    /// valid reference index maps to identity 0 (the decoder compares
-    /// reference identities for equality, so the value itself only has to be
-    /// consistent within the picture). `b_refs` supplies `[L0, L1]`
-    /// identities for a B picture, where the two lists are distinct pictures.
-    pub fn deblock_info(&self, b_refs: Option<[i32; 2]>) -> Vec<MbDeblockInfo> {
+    /// report their motion vector and reference picture. `ref_pocs` maps a
+    /// reference index to a picture identity for each list: the decoder
+    /// compares them for equality (same reference -> boundary strength drops),
+    /// so they must be the actual reference POCs. List 1 empty means a P
+    /// (single list) picture.
+    pub fn deblock_info(&self, ref_pocs: [&[i32]; 2]) -> Vec<MbDeblockInfo> {
         let mb_count = self.is_intra.len();
         let mut infos = Vec::with_capacity(mb_count);
         for mb_idx in 0..mb_count {
@@ -829,7 +876,7 @@ impl MbCoder {
             let mut info = MbDeblockInfo {
                 is_intra,
                 qp: self.qp,
-                list_count: if b_refs.is_some() { 2 } else { 1 },
+                list_count: if ref_pocs[1].is_empty() { 1 } else { 2 },
                 transform_8x8,
                 ..MbDeblockInfo::default()
             };
@@ -842,16 +889,17 @@ impl MbCoder {
                         let (mv, ref_idx) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
                         info.mv[blk] = mv;
                         info.ref_poc[blk] = if ref_idx >= 0 {
-                            b_refs.map_or(0, |r| r[0])
+                            ref_pocs[0].get(ref_idx as usize).copied().unwrap_or(0)
                         } else {
                             i32::MIN
                         };
-                        if let Some(ids) = b_refs {
-                            let (mv_l1, ref_idx_l1) =
-                                self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
-                            info.mv_l1[blk] = mv_l1;
-                            info.ref_poc_l1[blk] = if ref_idx_l1 >= 0 { ids[1] } else { i32::MIN };
-                        }
+                        let (mv_l1, ref_idx_l1) = self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
+                        info.mv_l1[blk] = mv_l1;
+                        info.ref_poc_l1[blk] = if ref_idx_l1 >= 0 {
+                            ref_pocs[1].get(ref_idx_l1 as usize).copied().unwrap_or(0)
+                        } else {
+                            i32::MIN
+                        };
                     }
                 }
             }
@@ -2051,6 +2099,45 @@ impl MbCoder {
     /// `skip_run` is the number of skipped macroblocks accumulated since the
     /// last coded one; the returned value is the updated run, which the caller
     /// flushes at the end of the slice (H.264 7.3.4 `mb_skip_run`).
+    /// Chooses the reference index and motion vector of a P_L0_16x16
+    /// partition: every list entry is searched with its own ref-aware MV
+    /// predictor and scored by `ssd + lambda^2 * bits(ref_idx)`.
+    fn choose_p16_ref(
+        &mut self,
+        source: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
+        mb_x: usize,
+        mb_y: usize,
+        n: &mvpred::NeighborInfo,
+    ) -> (u8, [i16; 2]) {
+        let mut best = (0u8, [0i16; 2]);
+        let mut best_cost = f64::MAX;
+        for (r, reference) in refs.iter().enumerate() {
+            let mvp = mvpred::predict_mv(
+                n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, r as i8, n.a_avail, n.b_avail,
+                n.c_avail,
+            );
+            let mv = self.me.search(
+                source,
+                reference,
+                mb_x,
+                mb_y,
+                mvp,
+                self.luma_stride,
+                self.pic_width,
+                self.pic_height,
+            );
+            let ssd = self.predicted_ssd(source, reference, mb_x, mb_y, mv);
+            let cost = ssd as f64 / self.lambda2 + f64::from(ref_idx_cost(r as u8, refs.len()));
+            if cost < best_cost {
+                best_cost = cost;
+                best = (r as u8, mv);
+            }
+        }
+        self.max_ref_l0 = self.max_ref_l0.max(best.0);
+        best
+    }
+
     // A P macroblock needs the bit writer, the source, the reconstruction, the
     // reference picture, its position, the PCM policy and the skip run; H.264
     // macroblock coding has no smaller natural grouping.
@@ -2060,7 +2147,7 @@ impl MbCoder {
         bw: &mut BitWriter,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         pcm: PcmMode,
@@ -2078,26 +2165,13 @@ impl MbCoder {
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
-        let mvp = mvpred::predict_mv(
-            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
-        );
         let skip_mv = mvpred::predict_mv_skip_full(
             n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, n.a_avail, n.b_avail, n.c_avail,
         );
-
-        let best_mv = self.me.search(
-            source,
-            reference,
-            mb_x,
-            mb_y,
-            mvp,
-            self.luma_stride,
-            self.pic_width,
-            self.pic_height,
-        );
+        let (p16_ref, best_mv) = self.choose_p16_ref(source, refs, mb_x, mb_y, &n);
 
         // Skip candidate: prediction only, roughly one bit of skip_run.
-        let skip_ssd = self.predicted_ssd(source, reference, mb_x, mb_y, skip_mv);
+        let skip_ssd = self.predicted_ssd(source, refs[0], mb_x, mb_y, skip_mv);
         let mut best_cost = 1.0 + skip_ssd as f64 / self.lambda2;
         let mut best_mode = 0u8; // 0 = skip, 1 = inter 16x16, 2 = intra, 3 = PCM, 4 = P_8x8
         let mut best_ssd = skip_ssd;
@@ -2105,7 +2179,16 @@ impl MbCoder {
         // P_L0_16x16 trial.
         let state = self.save_state(bw, recon, mb_x, mb_y);
         let start = bw.bits_written();
-        let inter_ssd = self.write_p16x16(bw, source, recon, reference, mb_x, mb_y, best_mv);
+        let inter_ssd = self.write_p16x16(
+            bw,
+            source,
+            recon,
+            refs[p16_ref as usize],
+            mb_x,
+            mb_y,
+            best_mv,
+            p16_ref,
+        );
         let inter_bits = bw.bits_written() - start;
         self.restore_state(bw, recon, mb_x, mb_y, state);
         let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
@@ -2122,7 +2205,7 @@ impl MbCoder {
         if self.p16x8 {
             for split in [true, false] {
                 let (cost, ssd, parts) =
-                    self.try_p16(bw, source, recon, reference, mb_x, mb_y, best_mv, split);
+                    self.try_p16(bw, source, recon, refs, mb_x, mb_y, best_mv, split);
                 if cost < best_cost {
                     best_cost = cost;
                     best_mode = if split { 7 } else { 8 };
@@ -2154,7 +2237,7 @@ impl MbCoder {
         let mut p8_plans = [PartitionPlan::EMPTY; 4];
         if self.p8x8
             && let (p8_cost, p8_ssd, plans) =
-                self.try_p8x8(bw, source, recon, reference, mb_x, mb_y, best_mv, false)
+                self.try_p8x8(bw, source, recon, refs, mb_x, mb_y, best_mv, false)
             && p8_cost < best_cost
             && p8_ssd < best_ssd
         {
@@ -2164,7 +2247,7 @@ impl MbCoder {
             self.used_p8x8 = true;
             if self.p8x8_sub
                 && let (cost, ssd, plans) =
-                    self.try_p8x8(bw, source, recon, reference, mb_x, mb_y, best_mv, true)
+                    self.try_p8x8(bw, source, recon, refs, mb_x, mb_y, best_mv, true)
                 && cost < p8_cost
                 && ssd < best_ssd
             {
@@ -2173,9 +2256,9 @@ impl MbCoder {
         }
 
         if best_mode == 0 {
-            self.mc_mb(recon, reference, mb_x, mb_y, skip_mv);
+            self.mc_mb(recon, refs[0], mb_x, mb_y, skip_mv);
             self.clear_nnz(mb_x, mb_y);
-            self.set_mv(mb_x, mb_y, skip_mv);
+            self.set_mv(mb_x, mb_y, skip_mv, 0);
             self.mark_dc_modes(mb_x, mb_y);
             return skip_run + 1;
         }
@@ -2194,15 +2277,24 @@ impl MbCoder {
         bw.put_ue(skip_run);
         match best_mode {
             1 => {
-                self.write_p16x16(bw, source, recon, reference, mb_x, mb_y, best_mv);
-                self.set_mv(mb_x, mb_y, best_mv);
+                self.write_p16x16(
+                    bw,
+                    source,
+                    recon,
+                    refs[p16_ref as usize],
+                    mb_x,
+                    mb_y,
+                    best_mv,
+                    p16_ref,
+                );
+                self.set_mv(mb_x, mb_y, best_mv, p16_ref as i8);
             }
             2 => {
                 self.write_i16x16(bw, source, recon, mb_x, mb_y, P_SLICE_INTRA_OFFSET);
                 self.set_mv_intra(mb_x, mb_y);
             }
             4 => {
-                self.write_p8x8(bw, source, recon, reference, mb_x, mb_y, &p8_plans);
+                self.write_p8x8(bw, source, recon, refs, mb_x, mb_y, &p8_plans);
             }
             5 => {
                 self.write_i4x4(bw, source, recon, mb_x, mb_y, P_SLICE_INTRA_OFFSET);
@@ -2213,9 +2305,7 @@ impl MbCoder {
                 self.set_mv_intra(mb_x, mb_y);
             }
             7 | 8 => {
-                self.write_p16(
-                    bw, source, recon, reference, mb_x, mb_y, &p16_parts, p16_split,
-                );
+                self.write_p16(bw, source, recon, refs, mb_x, mb_y, &p16_parts, p16_split);
             }
             _ => {
                 self.write_pcm(bw, source, recon, mb_x, mb_y, P_SLICE_INTRA_OFFSET);
@@ -2229,9 +2319,9 @@ impl MbCoder {
     }
 
     /// Records one motion vector for all sixteen 4x4 blocks of a macroblock.
-    fn set_mv(&mut self, mb_x: usize, mb_y: usize, mv: [i16; 2]) {
+    fn set_mv(&mut self, mb_x: usize, mb_y: usize, mv: [i16; 2], ref_idx: i8) {
         for blk in 0..16 {
-            self.mv_ctx.set(mb_x as u32, mb_y as u32, blk, mv, 0);
+            self.mv_ctx.set(mb_x as u32, mb_y as u32, blk, mv, ref_idx);
         }
     }
 
@@ -2688,15 +2778,26 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
         mv: [i16; 2],
+        ref_idx: u8,
     ) -> u64 {
         self.mc_mb(recon, reference, mb_x, mb_y, mv);
 
         bw.put_ue(MB_TYPE_P_L0_16X16);
+        write_ref_idx(bw, ref_idx, self.ref_count_l0);
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
         let mvp = mvpred::predict_mv(
-            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+            n.mv_a,
+            n.mv_b,
+            n.mv_c,
+            n.ref_a,
+            n.ref_b,
+            n.ref_c,
+            ref_idx as i8,
+            n.a_avail,
+            n.b_avail,
+            n.c_avail,
         );
         bw.put_se(i32::from(mv[0]) - i32::from(mvp[0]));
         bw.put_se(i32::from(mv[1]) - i32::from(mvp[1]));
@@ -2718,6 +2819,7 @@ impl MbCoder {
         w4: usize,
         split_16x8: bool,
         first: bool,
+        ref_idx: i8,
     ) -> [i16; 2] {
         let n = self.mv_ctx.get_neighbors_slice(
             mb_x as u32,
@@ -2730,12 +2832,12 @@ impl MbCoder {
         );
         if split_16x8 {
             mvpred::predict_mv_16x8(
-                n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail,
+                n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_idx, n.a_avail, n.b_avail,
                 n.c_avail, first,
             )
         } else {
             mvpred::predict_mv_8x16(
-                n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail,
+                n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_idx, n.a_avail, n.b_avail,
                 n.c_avail, first,
             )
         }
@@ -2750,12 +2852,13 @@ impl MbCoder {
     fn plan_p16(
         &mut self,
         source: &PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         seed: [i16; 2],
         split_16x8: bool,
     ) -> [SubPart; 2] {
+        let reference = refs[0];
         let mut parts = [SubPart::EMPTY; 2];
         for (i, part) in parts.iter_mut().enumerate() {
             // 16x8: top then bottom half; 8x16: left then right half.
@@ -2764,7 +2867,7 @@ impl MbCoder {
             } else {
                 (i * 2, 0, 2, 4)
             };
-            let mvp = self.p_part_mvp(mb_x, mb_y, x4, y4, w4, split_16x8, i == 0);
+            let mvp = self.p_part_mvp(mb_x, mb_y, x4, y4, w4, split_16x8, i == 0, 0);
             let mut predictors = [[0i16; 2]; 2];
             predictors[0] = mvp;
             let count = if seed == mvp {
@@ -2785,13 +2888,14 @@ impl MbCoder {
                 self.pic_width,
                 self.pic_height,
             );
-            self.set_mv_block(mb_x, mb_y, x4, y4, w4, h4, mv);
+            self.set_mv_block(mb_x, mb_y, x4, y4, w4, h4, mv, 0);
             *part = SubPart {
                 x4: x4 as u8,
                 y4: y4 as u8,
                 w4: w4 as u8,
                 h4: h4 as u8,
                 mv,
+                ref_idx: 0,
             };
         }
         parts
@@ -2807,12 +2911,13 @@ impl MbCoder {
         bw: &mut BitWriter,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         parts: &[SubPart; 2],
         split_16x8: bool,
     ) -> u64 {
+        let reference = refs[0];
         for part in parts {
             self.mc_partition(
                 recon,
@@ -2832,6 +2937,10 @@ impl MbCoder {
         } else {
             MB_TYPE_P_L0_8X16
         });
+        // One ref_idx per partition, all of them before any MVD.
+        for _ in parts {
+            write_ref_idx(bw, 0, self.ref_count_l0);
+        }
         for (i, part) in parts.iter().enumerate() {
             let mvp = self.p_part_mvp(
                 mb_x,
@@ -2841,6 +2950,7 @@ impl MbCoder {
                 part.w4 as usize,
                 split_16x8,
                 i == 0,
+                0,
             );
             bw.put_se(i32::from(part.mv[0]) - i32::from(mvp[0]));
             bw.put_se(i32::from(part.mv[1]) - i32::from(mvp[1]));
@@ -2852,6 +2962,7 @@ impl MbCoder {
                 part.w4 as usize,
                 part.h4 as usize,
                 part.mv,
+                part.ref_idx as i8,
             );
         }
 
@@ -2868,7 +2979,7 @@ impl MbCoder {
         bw: &mut BitWriter,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         seed: [i16; 2],
@@ -2877,9 +2988,9 @@ impl MbCoder {
         let state = self.save_state(bw, recon, mb_x, mb_y);
         let mv_state = self.save_mv(mb_x, mb_y);
         let start = bw.bits_written();
-        let parts = self.plan_p16(source, reference, mb_x, mb_y, seed, split_16x8);
+        let parts = self.plan_p16(source, refs, mb_x, mb_y, seed, split_16x8);
         self.restore_mv(mb_x, mb_y, mv_state);
-        let ssd = self.write_p16(bw, source, recon, reference, mb_x, mb_y, &parts, split_16x8);
+        let ssd = self.write_p16(bw, source, recon, refs, mb_x, mb_y, &parts, split_16x8);
         let bits = bw.bits_written() - start;
         self.restore_state(bw, recon, mb_x, mb_y, state);
         (bits as f64 + ssd as f64 / self.lambda2, ssd, parts)
@@ -2888,7 +2999,15 @@ impl MbCoder {
     /// Median motion-vector predictor for one sub-partition of a P_8x8
     /// macroblock (H.264 8.4.1.3). Sub-partitions are coded in raster order,
     /// so earlier ones are already in the MV context and act as neighbours.
-    fn p8x8_mvp_at(&self, mb_x: usize, mb_y: usize, x4: usize, y4: usize, w4: usize) -> [i16; 2] {
+    fn p8x8_mvp_at(
+        &self,
+        mb_x: usize,
+        mb_y: usize,
+        x4: usize,
+        y4: usize,
+        w4: usize,
+        ref_idx: i8,
+    ) -> [i16; 2] {
         let n = self.mv_ctx.get_neighbors_slice(
             mb_x as u32,
             mb_y as u32,
@@ -2899,7 +3018,8 @@ impl MbCoder {
             0,
         );
         mvpred::predict_mv(
-            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, ref_idx, n.a_avail, n.b_avail,
+            n.c_avail,
         )
     }
 
@@ -2915,11 +3035,12 @@ impl MbCoder {
         w4: usize,
         h4: usize,
         mv: [i16; 2],
+        ref_idx: i8,
     ) {
         for by in y4..y4 + h4 {
             for bx in x4..x4 + w4 {
                 self.mv_ctx
-                    .set(mb_x as u32, mb_y as u32, bx + by * 4, mv, 0);
+                    .set(mb_x as u32, mb_y as u32, bx + by * 4, mv, ref_idx);
             }
         }
     }
@@ -2956,12 +3077,13 @@ impl MbCoder {
     fn plan_p8x8(
         &mut self,
         source: &PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         seed: [i16; 2],
         sub: bool,
     ) -> [PartitionPlan; 4] {
+        let reference = refs[0];
         let mut plans = [PartitionPlan::EMPTY; 4];
         for i in 0..4 {
             let part_x = (i % 2) * 2;
@@ -2986,7 +3108,7 @@ impl MbCoder {
                 for (k, &(dx, dy, w4, h4)) in layout.iter().enumerate() {
                     let x4 = part_x + dx as usize;
                     let y4 = part_y + dy as usize;
-                    let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, w4 as usize);
+                    let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, w4 as usize, 0);
                     // The sub-partition's own predictor gets the full search;
                     // the parent 8x8 MV and the 16x16 decision are merged.
                     let mut predictors = [[0i16; 2]; 3];
@@ -3014,7 +3136,7 @@ impl MbCoder {
                         self.pic_width,
                         self.pic_height,
                     );
-                    self.set_mv_block(mb_x, mb_y, x4, y4, w4 as usize, h4 as usize, mv);
+                    self.set_mv_block(mb_x, mb_y, x4, y4, w4 as usize, h4 as usize, mv, 0);
                     ssd += self.sub_part_ssd(
                         source,
                         reference,
@@ -3034,6 +3156,7 @@ impl MbCoder {
                         w4,
                         h4,
                         mv,
+                        ref_idx: 0,
                     };
                 }
                 self.restore_mv(mb_x, mb_y, state);
@@ -3060,6 +3183,7 @@ impl MbCoder {
                     part.w4 as usize,
                     part.h4 as usize,
                     part.mv,
+                    part.ref_idx as i8,
                 );
             }
             plans[i] = best;
@@ -3078,7 +3202,7 @@ impl MbCoder {
         bw: &mut BitWriter,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         seed: [i16; 2],
@@ -3092,9 +3216,9 @@ impl MbCoder {
         // would undercount them.
         let mv_state = self.save_mv(mb_x, mb_y);
         let start = bw.bits_written();
-        let plans = self.plan_p8x8(source, reference, mb_x, mb_y, seed, sub);
+        let plans = self.plan_p8x8(source, refs, mb_x, mb_y, seed, sub);
         self.restore_mv(mb_x, mb_y, mv_state);
-        let ssd = self.write_p8x8(bw, source, recon, reference, mb_x, mb_y, &plans);
+        let ssd = self.write_p8x8(bw, source, recon, refs, mb_x, mb_y, &plans);
         let bits = bw.bits_written() - start;
         self.restore_state(bw, recon, mb_x, mb_y, state);
         (bits as f64 + ssd as f64 / self.lambda2, ssd, plans)
@@ -3256,11 +3380,12 @@ impl MbCoder {
         bw: &mut BitWriter,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         plans: &[PartitionPlan; 4],
     ) -> u64 {
+        let reference = refs[0];
         // Prediction for all sub-partitions.
         for (i, plan) in plans.iter().enumerate() {
             let part_x = (i % 2) * 2;
@@ -3280,12 +3405,14 @@ impl MbCoder {
             }
         }
 
-        // Syntax: mb_type, four sub_mb_type values, then the MVDs of every
-        // sub-partition in coding order. There is no ref_idx field: the PPS
-        // default of one active reference makes it implicit.
+        // Syntax: mb_type, four sub_mb_type values, one ref_idx per 8x8
+        // partition, then the MVDs of every sub-partition in coding order.
         bw.put_ue(MB_TYPE_P_8X8);
         for plan in plans {
             bw.put_ue(u32::from(plan.sub_mb_type));
+        }
+        for _ in plans {
+            write_ref_idx(bw, 0, self.ref_count_l0);
         }
         for (i, plan) in plans.iter().enumerate() {
             let part_x = (i % 2) * 2;
@@ -3293,7 +3420,7 @@ impl MbCoder {
             for part in plan.parts() {
                 let x4 = part_x + part.x4 as usize;
                 let y4 = part_y + part.y4 as usize;
-                let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, part.w4 as usize);
+                let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, part.w4 as usize, 0);
                 bw.put_se(i32::from(part.mv[0]) - i32::from(mvp[0]));
                 bw.put_se(i32::from(part.mv[1]) - i32::from(mvp[1]));
                 self.set_mv_block(
@@ -3304,6 +3431,7 @@ impl MbCoder {
                     part.w4 as usize,
                     part.h4 as usize,
                     part.mv,
+                    0,
                 );
             }
         }
@@ -3789,6 +3917,7 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
         mv: [i16; 2],
+        ref_idx: u8,
     ) -> u64 {
         let coded = self.code_p16x16(source, recon, reference, mb_x, mb_y, mv);
 
@@ -3797,13 +3926,27 @@ impl MbCoder {
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
         let mvp = mvpred::predict_mv(
-            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+            n.mv_a,
+            n.mv_b,
+            n.mv_c,
+            n.ref_a,
+            n.ref_b,
+            n.ref_c,
+            ref_idx as i8,
+            n.a_avail,
+            n.b_avail,
+            n.c_avail,
         );
         let mvd = [
             i32::from(mv[0]) - i32::from(mvp[0]),
             i32::from(mv[1]) - i32::from(mvp[1]),
         ];
-        cabac.mvd(mb_x, mb_y, mvd);
+        cabac.begin_inter_mb(mb_x, mb_y);
+        if self.ref_count_l0 > 1 {
+            cabac.partition_ref(0, 0, 0, 4, 4, ref_idx);
+        }
+        cabac.partition_mvd(0, 0, 0, 4, 4, mvd);
+        cabac.end_inter_mb(mb_x, mb_y);
 
         let stored_cbp = self.write_inter_residual_cabac(
             cabac,
@@ -3877,12 +4020,13 @@ impl MbCoder {
         cabac: &mut CabacSlice,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         parts: &[SubPart; 2],
         split_16x8: bool,
     ) -> u64 {
+        let reference = refs[0];
         for part in parts {
             self.mc_partition(
                 recon,
@@ -3903,6 +4047,18 @@ impl MbCoder {
             MB_TYPE_P_L0_8X16
         });
         cabac.begin_inter_mb(mb_x, mb_y);
+        if self.ref_count_l0 > 1 {
+            for part in parts.iter() {
+                cabac.partition_ref(
+                    0,
+                    part.x4 as usize,
+                    part.y4 as usize,
+                    part.w4 as usize,
+                    part.h4 as usize,
+                    0,
+                );
+            }
+        }
         for (i, part) in parts.iter().enumerate() {
             let mvp = self.p_part_mvp(
                 mb_x,
@@ -3912,6 +4068,7 @@ impl MbCoder {
                 part.w4 as usize,
                 split_16x8,
                 i == 0,
+                0,
             );
             let mvd = [
                 i32::from(part.mv[0]) - i32::from(mvp[0]),
@@ -3933,6 +4090,7 @@ impl MbCoder {
                 part.w4 as usize,
                 part.h4 as usize,
                 part.mv,
+                0,
             );
         }
         cabac.end_inter_mb(mb_x, mb_y);
@@ -3958,7 +4116,7 @@ impl MbCoder {
         cabac: &mut CabacSlice,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         seed: [i16; 2],
@@ -3968,11 +4126,9 @@ impl MbCoder {
         let start = cabac.bits_written();
         let state = self.save_samples(recon, mb_x, mb_y);
         let mv_state = self.save_mv(mb_x, mb_y);
-        let parts = self.plan_p16(source, reference, mb_x, mb_y, seed, split_16x8);
+        let parts = self.plan_p16(source, refs, mb_x, mb_y, seed, split_16x8);
         self.restore_mv(mb_x, mb_y, mv_state);
-        let ssd = self.write_p16_cabac(
-            cabac, source, recon, reference, mb_x, mb_y, &parts, split_16x8,
-        );
+        let ssd = self.write_p16_cabac(cabac, source, recon, refs, mb_x, mb_y, &parts, split_16x8);
         let bits = cabac.bits_written() - start;
         self.restore_samples(recon, mb_x, mb_y, state);
         self.restore_mv(mb_x, mb_y, mv_state);
@@ -3989,11 +4145,12 @@ impl MbCoder {
         cabac: &mut CabacSlice,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
         plans: &[PartitionPlan; 4],
     ) -> u64 {
+        let reference = refs[0];
         // Prediction for all sub-partitions.
         for (i, plan) in plans.iter().enumerate() {
             let part_x = (i % 2) * 2;
@@ -4021,13 +4178,18 @@ impl MbCoder {
         // MVDs in sub-partition coding order; the CABAC context cache sees
         // earlier partitions of this macroblock as neighbours.
         cabac.begin_inter_mb(mb_x, mb_y);
+        if self.ref_count_l0 > 1 {
+            for i in 0..plans.len() {
+                cabac.partition_ref(0, (i % 2) * 2, (i / 2) * 2, 2, 2, 0);
+            }
+        }
         for (i, plan) in plans.iter().enumerate() {
             let part_x = (i % 2) * 2;
             let part_y = (i / 2) * 2;
             for part in plan.parts() {
                 let x4 = part_x + part.x4 as usize;
                 let y4 = part_y + part.y4 as usize;
-                let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, part.w4 as usize);
+                let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, part.w4 as usize, 0);
                 let mvd = [
                     i32::from(part.mv[0]) - i32::from(mvp[0]),
                     i32::from(part.mv[1]) - i32::from(mvp[1]),
@@ -4041,6 +4203,7 @@ impl MbCoder {
                     part.w4 as usize,
                     part.h4 as usize,
                     part.mv,
+                    0,
                 );
             }
         }
@@ -4092,7 +4255,7 @@ impl MbCoder {
         cabac: &mut CabacSlice,
         source: &PaddedPlanes,
         recon: &mut PaddedPlanes,
-        reference: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
         mb_x: usize,
         mb_y: usize,
     ) -> u64 {
@@ -4101,24 +4264,12 @@ impl MbCoder {
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
-        let mvp = mvpred::predict_mv(
-            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
-        );
         let skip_mv = mvpred::predict_mv_skip_full(
             n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, n.a_avail, n.b_avail, n.c_avail,
         );
-        let best_mv = self.me.search(
-            source,
-            reference,
-            mb_x,
-            mb_y,
-            mvp,
-            self.luma_stride,
-            self.pic_width,
-            self.pic_height,
-        );
+        let (p16_ref, best_mv) = self.choose_p16_ref(source, refs, mb_x, mb_y, &n);
 
-        let skip_ssd = self.predicted_ssd(source, reference, mb_x, mb_y, skip_mv);
+        let skip_ssd = self.predicted_ssd(source, refs[0], mb_x, mb_y, skip_mv);
         let mut best_cost = 1.0 + skip_ssd as f64 / self.lambda2;
         let mut best_ssd = skip_ssd;
         // 0 = skip, 1 = P_L0_16x16, 2 = I_16x16, 3 = P_8x8, 4 = I_4x4, 5 = I_8x8.
@@ -4128,8 +4279,16 @@ impl MbCoder {
         let checkpoint = cabac.checkpoint(mb_x, mb_y);
         let start = cabac.bits_written();
         let state = self.save_samples(recon, mb_x, mb_y);
-        let inter_ssd =
-            self.write_p16x16_cabac(cabac, source, recon, reference, mb_x, mb_y, best_mv);
+        let inter_ssd = self.write_p16x16_cabac(
+            cabac,
+            source,
+            recon,
+            refs[p16_ref as usize],
+            mb_x,
+            mb_y,
+            best_mv,
+            p16_ref,
+        );
         let inter_bits = cabac.bits_written() - start;
         self.restore_samples(recon, mb_x, mb_y, state);
         cabac.rollback(checkpoint);
@@ -4165,9 +4324,9 @@ impl MbCoder {
             let start = cabac.bits_written();
             let state = self.save_samples(recon, mb_x, mb_y);
             let mv_state = self.save_mv(mb_x, mb_y);
-            let plans = self.plan_p8x8(source, reference, mb_x, mb_y, best_mv, false);
+            let plans = self.plan_p8x8(source, refs, mb_x, mb_y, best_mv, false);
             self.restore_mv(mb_x, mb_y, mv_state);
-            let p8_ssd = self.write_p8x8_cabac(cabac, source, recon, reference, mb_x, mb_y, &plans);
+            let p8_ssd = self.write_p8x8_cabac(cabac, source, recon, refs, mb_x, mb_y, &plans);
             let p8_bits = cabac.bits_written() - start;
             self.restore_mv(mb_x, mb_y, mv_state);
             self.restore_samples(recon, mb_x, mb_y, state);
@@ -4182,10 +4341,9 @@ impl MbCoder {
                     let start = cabac.bits_written();
                     let state = self.save_samples(recon, mb_x, mb_y);
                     let mv_state = self.save_mv(mb_x, mb_y);
-                    let plans = self.plan_p8x8(source, reference, mb_x, mb_y, best_mv, true);
+                    let plans = self.plan_p8x8(source, refs, mb_x, mb_y, best_mv, true);
                     self.restore_mv(mb_x, mb_y, mv_state);
-                    let ssd =
-                        self.write_p8x8_cabac(cabac, source, recon, reference, mb_x, mb_y, &plans);
+                    let ssd = self.write_p8x8_cabac(cabac, source, recon, refs, mb_x, mb_y, &plans);
                     let bits = cabac.bits_written() - start;
                     self.restore_mv(mb_x, mb_y, mv_state);
                     self.restore_samples(recon, mb_x, mb_y, state);
@@ -4237,7 +4395,7 @@ impl MbCoder {
         if self.p16x8 {
             for split in [true, false] {
                 let (cost, _, parts) =
-                    self.try_p16_cabac(cabac, source, recon, reference, mb_x, mb_y, best_mv, split);
+                    self.try_p16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, split);
                 if cost < best_cost {
                     best_cost = cost;
                     best_mode = if split { 6 } else { 7 };
@@ -4268,15 +4426,15 @@ impl MbCoder {
             // trial disabled) needs plans the trial did not produce.
             let mv_state = self.save_mv(mb_x, mb_y);
             let sub = self.p8x8_sub || forced_sub_type().is_some();
-            p8_plans = self.plan_p8x8(source, reference, mb_x, mb_y, best_mv, sub);
+            p8_plans = self.plan_p8x8(source, refs, mb_x, mb_y, best_mv, sub);
             self.restore_mv(mb_x, mb_y, mv_state);
         }
 
         if best_mode == 0 {
             cabac.p_skip(mb_x, mb_y, true);
-            self.mc_mb(recon, reference, mb_x, mb_y, skip_mv);
+            self.mc_mb(recon, refs[0], mb_x, mb_y, skip_mv);
             self.clear_nnz(mb_x, mb_y);
-            self.set_mv(mb_x, mb_y, skip_mv);
+            self.set_mv(mb_x, mb_y, skip_mv, 0);
             self.mark_dc_modes(mb_x, mb_y);
             cabac.update_mb(mb_x, mb_y, true, false, false, false, 0, 0);
             self.mb_kind[mb_y * self.mb_width + mb_x] = MBK_16X16;
@@ -4292,9 +4450,17 @@ impl MbCoder {
         };
         match best_mode {
             1 => {
-                let ssd =
-                    self.write_p16x16_cabac(cabac, source, recon, reference, mb_x, mb_y, best_mv);
-                self.set_mv(mb_x, mb_y, best_mv);
+                let ssd = self.write_p16x16_cabac(
+                    cabac,
+                    source,
+                    recon,
+                    refs[p16_ref as usize],
+                    mb_x,
+                    mb_y,
+                    best_mv,
+                    p16_ref,
+                );
+                self.set_mv(mb_x, mb_y, best_mv, p16_ref as i8);
                 self.mark_dc_modes(mb_x, mb_y);
                 ssd
             }
@@ -4307,8 +4473,7 @@ impl MbCoder {
                 intra.ssd
             }
             3 => {
-                let ssd =
-                    self.write_p8x8_cabac(cabac, source, recon, reference, mb_x, mb_y, &p8_plans);
+                let ssd = self.write_p8x8_cabac(cabac, source, recon, refs, mb_x, mb_y, &p8_plans);
                 self.used_p8x8 = true;
                 self.mark_dc_modes(mb_x, mb_y);
                 ssd
@@ -4322,7 +4487,7 @@ impl MbCoder {
             }
             6 | 7 => {
                 let ssd = self.write_p16_cabac(
-                    cabac, source, recon, reference, mb_x, mb_y, &p16_parts, p16_split,
+                    cabac, source, recon, refs, mb_x, mb_y, &p16_parts, p16_split,
                 );
                 self.mark_dc_modes(mb_x, mb_y);
                 ssd
@@ -5150,7 +5315,7 @@ impl MbCoder {
         );
         bw.put_se(i32::from(mv[0]) - i32::from(mvp[0]));
         bw.put_se(i32::from(mv[1]) - i32::from(mvp[1]));
-        self.set_mv(mb_x, mb_y, mv);
+        self.set_mv(mb_x, mb_y, mv, 0);
         self.set_mv_l1(mb_x, mb_y, [0, 0], -1);
         self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
     }
@@ -5170,7 +5335,7 @@ impl MbCoder {
         self.mc_mb(recon, future, mb_x, mb_y, mv);
         bw.put_ue(MB_TYPE_B_L1_16X16);
         // List 0 is unused: the decoder stores it as zero MV, reference -1.
-        self.set_mv(mb_x, mb_y, [0, 0]);
+        self.set_mv(mb_x, mb_y, [0, 0], 0);
         for blk in 0..16 {
             self.mv_ctx.set(mb_x as u32, mb_y as u32, blk, [0, 0], -1);
         }
@@ -5211,7 +5376,7 @@ impl MbCoder {
         );
         bw.put_se(i32::from(mv0[0]) - i32::from(mvp[0]));
         bw.put_se(i32::from(mv0[1]) - i32::from(mvp[1]));
-        self.set_mv(mb_x, mb_y, mv0);
+        self.set_mv(mb_x, mb_y, mv0, 0);
         // List-1 MVD is predicted after the list-0 context was stored, like
         // the decoder does.
         let n1 = self
@@ -5610,7 +5775,7 @@ impl MbCoder {
         cabac.begin_inter_mb(mb_x, mb_y);
         cabac.partition_mvd(0, 0, 0, 4, 4, mvd);
         cabac.end_inter_mb(mb_x, mb_y);
-        self.set_mv(mb_x, mb_y, mv);
+        self.set_mv(mb_x, mb_y, mv, 0);
         self.set_mv_l1(mb_x, mb_y, [0, 0], -1);
         let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
         let stored_cbp = self.write_inter_residual_cabac(
@@ -5655,7 +5820,7 @@ impl MbCoder {
         ];
         cabac.begin_inter_mb(mb_x, mb_y);
         cabac.partition_mvd(0, 0, 0, 4, 4, mvd0);
-        self.set_mv(mb_x, mb_y, mv0);
+        self.set_mv(mb_x, mb_y, mv0, 0);
 
         let n1 = self
             .mv_ctx

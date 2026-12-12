@@ -68,6 +68,8 @@ pub struct SliceCheckpoint {
     cbp: u32,
     mvd_blocks: [[[u8; 2]; 16]; 2],
     mvd_cache: [[[u8; 2]; 40]; 2],
+    ref_blocks: [[i8; 4]; 2],
+    ref_cache: [[i8; 40]; 2],
 }
 
 /// CABAC state for one slice: arithmetic writer, adaptive contexts and the
@@ -101,6 +103,12 @@ pub struct CabacSlice {
     /// the first block, row 0 and column 3 hold the neighbour borders), one
     /// per reference list.
     mvd_cache: [[[u8; 2]; 40]; 2],
+    /// Per-MB reference indices (four 8x8 partitions per list), the decoder's
+    /// persistent `ref_cache` layout.
+    ref_blocks: [Vec<i8>; 2],
+    /// scan8-style ref cache of the macroblock being coded, for the CABAC
+    /// `ref_idx` context (H.264 9.3.3.1.1.5).
+    ref_cache: [[i8; 40]; 2],
 }
 
 impl CabacSlice {
@@ -127,6 +135,8 @@ impl CabacSlice {
             cbp: vec![0; total],
             mvd_blocks: [vec![[0; 2]; total * 16], vec![[0; 2]; total * 16]],
             mvd_cache: [[[0; 2]; 40]; 2],
+            ref_blocks: [vec![-1; total * 4], vec![-1; total * 4]],
+            ref_cache: [[-1; 40]; 2],
         }
     }
 
@@ -156,6 +166,11 @@ impl CabacSlice {
                     .unwrap(),
             ],
             mvd_cache: self.mvd_cache,
+            ref_blocks: [
+                self.ref_blocks[0][mb * 4..(mb + 1) * 4].try_into().unwrap(),
+                self.ref_blocks[1][mb * 4..(mb + 1) * 4].try_into().unwrap(),
+            ],
+            ref_cache: self.ref_cache,
         }
     }
 
@@ -175,8 +190,11 @@ impl CabacSlice {
         for list in 0..2 {
             self.mvd_blocks[list][mb * 16..(mb + 1) * 16]
                 .copy_from_slice(&checkpoint.mvd_blocks[list]);
+            self.ref_blocks[list][mb * 4..(mb + 1) * 4]
+                .copy_from_slice(&checkpoint.ref_blocks[list]);
         }
         self.mvd_cache = checkpoint.mvd_cache;
+        self.ref_cache = checkpoint.ref_cache;
     }
 
     /// Approximate coded size in bits, for rate-distortion decisions.
@@ -909,6 +927,35 @@ impl CabacSlice {
     /// contribute zeros.
     pub fn begin_inter_mb(&mut self, mb_x: usize, mb_y: usize) {
         self.mvd_cache = [[[0; 2]; 40]; 2];
+        // Ref cache borders from the neighbours (FFmpeg h264_mvpred.h:764-796);
+        // intra neighbours contribute LIST_NOT_USED.
+        self.ref_cache = [[-1; 40]; 2];
+        for list in 0..2 {
+            if mb_y > 0 {
+                let top = (mb_y - 1) * self.mb_width + mb_x;
+                if !self.mb_intra[top] {
+                    let r2 = self.ref_blocks[list][top * 4 + 2];
+                    let r3 = self.ref_blocks[list][top * 4 + 3];
+                    self.ref_cache[list][4] = r2;
+                    self.ref_cache[list][5] = r2;
+                    self.ref_cache[list][6] = r3;
+                    self.ref_cache[list][7] = r3;
+                }
+            }
+            if mb_x > 0 {
+                let left = mb_y * self.mb_width + mb_x - 1;
+                if !self.mb_intra[left] {
+                    let r1 = self.ref_blocks[list][left * 4 + 1];
+                    let r3 = self.ref_blocks[list][left * 4 + 3];
+                    for row in 0..2 {
+                        self.ref_cache[list][(1 + row) * 8 + 3] = r1;
+                    }
+                    for row in 2..4 {
+                        self.ref_cache[list][(1 + row) * 8 + 3] = r3;
+                    }
+                }
+            }
+        }
         for list in 0..2 {
             if mb_y > 0 {
                 let top = (mb_y - 1) * self.mb_width + mb_x;
@@ -926,6 +973,37 @@ impl CabacSlice {
                             self.mvd_blocks[list][left * 16 + row * 4 + 3];
                     }
                 }
+            }
+        }
+    }
+
+    /// Code the `ref_idx` of one inter partition and fill its 8x8 region in
+    /// the ref context cache (H.264 9.3.3.1.1.5, decoder
+    /// `decode_cabac_mb_ref`). `(x4, y4, w4, h4)` is the partition in 4x4 luma
+    /// blocks; the context counts left/top neighbours with a non-zero index.
+    pub fn partition_ref(
+        &mut self,
+        list: usize,
+        x4: usize,
+        y4: usize,
+        w4: usize,
+        h4: usize,
+        ref_idx: u8,
+    ) {
+        let pos = 12 + x4 + y4 * 8;
+        let ref_a = i32::from(self.ref_cache[list][pos - 1]);
+        let ref_b = i32::from(self.ref_cache[list][pos - 8]);
+        let mut ctx = usize::from(ref_a > 0) + 2 * usize::from(ref_b > 0);
+        let mut v = 0u32;
+        while v < u32::from(ref_idx) {
+            self.writer.encode_bin(&mut self.ctx[54 + ctx], true);
+            v += 1;
+            ctx = (ctx >> 2) + 4;
+        }
+        self.writer.encode_bin(&mut self.ctx[54 + ctx], false);
+        for by in y4..y4 + h4 {
+            for bx in x4..x4 + w4 {
+                self.ref_cache[list][(1 + by) * 8 + 4 + bx] = ref_idx as i8;
             }
         }
     }
@@ -962,19 +1040,17 @@ impl CabacSlice {
     /// Store the MVD context of a finished inter macroblock.
     pub fn end_inter_mb(&mut self, mb_x: usize, mb_y: usize) {
         let mb = mb_y * self.mb_width + mb_x;
+        // Top-left 4x4 position of each 8x8 partition in the scan8 layout.
+        const PART_POS: [usize; 4] = [12, 14, 28, 30];
         for list in 0..2 {
             for raster in 0..16 {
                 self.mvd_blocks[list][mb * 16 + raster] =
                     self.mvd_cache[list][(1 + raster / 4) * 8 + 4 + raster % 4];
             }
+            for (g, &pos) in PART_POS.iter().enumerate() {
+                self.ref_blocks[list][mb * 4 + g] = self.ref_cache[list][pos];
+            }
         }
-    }
-
-    /// Code `mvd` of one P_L0_16x16 partition (single reference list).
-    pub fn mvd(&mut self, mb_x: usize, mb_y: usize, mvd: [i32; 2]) {
-        self.begin_inter_mb(mb_x, mb_y);
-        self.partition_mvd(0, 0, 0, 4, 4, mvd);
-        self.end_inter_mb(mb_x, mb_y);
     }
 
     /// Code one MVD component with its context (FFmpeg h264_cabac.c:1506),
@@ -1053,6 +1129,12 @@ impl CabacSlice {
             for list in 0..2 {
                 self.mvd_blocks[list][i * 16..(i + 1) * 16].fill([0; 2]);
             }
+        }
+        if skip {
+            // The decoder's update_mvd_ref_skip: list 0 uses reference 0,
+            // list 1 is unused.
+            self.ref_blocks[0][i * 4..(i + 1) * 4].fill(0);
+            self.ref_blocks[1][i * 4..(i + 1) * 4].fill(-1);
         }
     }
 }
