@@ -57,6 +57,9 @@ const MB_TYPE_B_DIRECT_16X16: u32 = 0;
 /// Macroblock type `B_L0_16x16` in a B slice (H.264 Table 7-14).
 const MB_TYPE_B_L0_16X16: u32 = 1;
 
+/// Macroblock type `B_L1_16x16` in a B slice (H.264 Table 7-14).
+const MB_TYPE_B_L1_16X16: u32 = 2;
+
 /// Macroblock type `B_Bi_16x16` in a B slice (H.264 Table 7-14): average of
 /// one list-0 and one list-1 prediction.
 const MB_TYPE_B_BI_16X16: u32 = 3;
@@ -70,6 +73,80 @@ const SUB_MB_PARTITIONS: [&[(u8, u8, u8, u8)]; 4] = [
     &[(0, 0, 1, 2), (1, 0, 1, 2)],                             // P_L0_4x8
     &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)], // P_L0_4x4
 ];
+
+/// Sub-partitions of one 8x8 partition per B `sub_mb_type` (H.264
+/// Table 7-18), in coding order, as `(x4, y4, w4, h4)` offsets in 4x4 blocks
+/// relative to the partition. Index 0 (B_Direct_8x8) is coded by the direct
+/// path and never through this table.
+const B_SUB_MB_PARTITIONS: [&[(u8, u8, u8, u8)]; 13] = [
+    &[(0, 0, 2, 2)],                                           // B_Direct_8x8
+    &[(0, 0, 2, 2)],                                           // B_L0_8x8
+    &[(0, 0, 2, 2)],                                           // B_L1_8x8
+    &[(0, 0, 2, 2)],                                           // B_Bi_8x8
+    &[(0, 0, 2, 1), (0, 1, 2, 1)],                             // B_L0_8x4
+    &[(0, 0, 1, 2), (1, 0, 1, 2)],                             // B_L0_4x8
+    &[(0, 0, 2, 1), (0, 1, 2, 1)],                             // B_L1_8x4
+    &[(0, 0, 1, 2), (1, 0, 1, 2)],                             // B_L1_4x8
+    &[(0, 0, 2, 1), (0, 1, 2, 1)],                             // B_Bi_8x4
+    &[(0, 0, 1, 2), (1, 0, 1, 2)],                             // B_Bi_4x8
+    &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)], // B_L0_4x4
+    &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)], // B_L1_4x4
+    &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)], // B_Bi_4x4
+];
+
+/// Which reference lists each B `sub_mb_type` uses (H.264 Table 7-18), as
+/// `(list 0, list 1)`.
+const B_SUB_LISTS: [(bool, bool); 13] = [
+    (true, true),  // B_Direct_8x8
+    (true, false), // B_L0_8x8
+    (false, true), // B_L1_8x8
+    (true, true),  // B_Bi_8x8
+    (true, false), // B_L0_8x4
+    (true, false), // B_L0_4x8
+    (false, true), // B_L1_8x4
+    (false, true), // B_L1_4x8
+    (true, true),  // B_Bi_8x4
+    (true, true),  // B_Bi_4x8
+    (true, false), // B_L0_4x4
+    (false, true), // B_L1_4x4
+    (true, true),  // B_Bi_4x4
+];
+
+/// Per-partition list use tried for B_16x8 / B_8x16: both list 0, both
+/// list 1, both bi-predicted.
+const B16_LISTS: [[(bool, bool); 2]; 3] = [
+    [(true, false), (true, false)],
+    [(false, true), (false, true)],
+    [(true, true), (true, true)],
+];
+
+/// `mb_type` of a B_16x8 (`split_16x8`) or B_8x16 macroblock for the given
+/// per-partition list use (H.264 Table 7-14). The 8x16 type of a list
+/// combination is always one more than its 16x8 type.
+fn b16_mb_type(split_16x8: bool, lists: [(bool, bool); 2]) -> u32 {
+    let code = |l: (bool, bool)| match l {
+        (true, false) => 0usize,
+        (false, true) => 1,
+        _ => 2,
+    };
+    const TABLE: [[u32; 3]; 3] = [[4, 8, 12], [10, 6, 14], [16, 18, 20]];
+    let mb_type = TABLE[code(lists[0])][code(lists[1])];
+    if split_16x8 { mb_type } else { mb_type + 1 }
+}
+
+/// Temporal-direct MV scaling factor (FFmpeg `get_scale_factor`,
+/// h264_direct.c:32-55) for the current B picture (`poc`), the colocated
+/// reference picture (`poc1`) and the list-0 (past) reference (`poc0`).
+fn temporal_scale(poc: i32, poc1: i32, poc0: i32) -> i32 {
+    let td = (poc1 - poc0).clamp(-128, 127);
+    if td == 0 {
+        256
+    } else {
+        let tb = (poc - poc0).clamp(-128, 127);
+        let tx = (16384 + (td.abs() >> 1)) / td;
+        ((tb * tx + 32) >> 6).clamp(-1024, 1023)
+    }
+}
 
 /// One coded partition of a P macroblock: its position and size in 4x4 luma
 /// blocks (relative to the 8x8 partition for P_8x8, or the macroblock for
@@ -112,6 +189,59 @@ impl PartitionPlan {
     };
 
     fn parts(&self) -> &[SubPart] {
+        &self.parts[..self.count]
+    }
+}
+
+/// One coded sub-partition of a B macroblock: its geometry in 4x4 luma
+/// blocks, the motion vectors of both reference lists and the MVDs the
+/// syntax carries, filled in the decoder's derivation order.
+#[derive(Debug, Clone, Copy)]
+struct BPart {
+    x4: u8,
+    y4: u8,
+    w4: u8,
+    h4: u8,
+    mv0: [i16; 2],
+    mvd0: [i16; 2],
+    mv1: [i16; 2],
+    mvd1: [i16; 2],
+    use_l0: bool,
+    use_l1: bool,
+}
+
+impl BPart {
+    const EMPTY: Self = Self {
+        x4: 0,
+        y4: 0,
+        w4: 2,
+        h4: 2,
+        mv0: [0, 0],
+        mvd0: [0, 0],
+        mv1: [0, 0],
+        mvd1: [0, 0],
+        use_l0: false,
+        use_l1: false,
+    };
+}
+
+/// The chosen coding of one 8x8 partition of a B_8x8 macroblock: its
+/// `sub_mb_type` and the sub-partitions with both lists' MVs and MVDs.
+#[derive(Debug, Clone, Copy)]
+struct BPlan8 {
+    sub_mb_type: u8,
+    parts: [BPart; 4],
+    count: usize,
+}
+
+impl BPlan8 {
+    const EMPTY: Self = Self {
+        sub_mb_type: 1,
+        parts: [BPart::EMPTY; 4],
+        count: 1,
+    };
+
+    fn parts(&self) -> &[BPart] {
         &self.parts[..self.count]
     }
 }
@@ -542,6 +672,17 @@ pub struct MbCoder {
     /// Whether P_8x8 partitions may be split further into 8x4, 4x8 or 4x4
     /// sub-partitions by rate-distortion comparison.
     p8x8_sub: bool,
+    /// Whether B_8x8 partitions are considered for B macroblocks.
+    b8x8: bool,
+    /// Whether B_16x8 and B_8x16 partitions are considered for B macroblocks.
+    b16x8: bool,
+    /// Whether B_L1_16x16 (list-1 only) is considered for B macroblocks.
+    b_l1: bool,
+    /// Whether B direct prediction is spatial (the slice header flag).
+    direct_spatial: bool,
+    /// POCs feeding temporal direct: current B picture, colocated reference
+    /// picture and past reference picture.
+    direct_pocs: [i32; 3],
     /// Whether a P_8x8 macroblock was selected since the coder was created.
     used_p8x8: bool,
     /// Whether a P_16x8 or P_8x16 macroblock was selected since the coder
@@ -579,6 +720,9 @@ impl MbCoder {
         p16x8: bool,
         intra: IntraModes,
         transform_8x8_mode: bool,
+        b8x8: bool,
+        b16x8: bool,
+        b_l1: bool,
     ) -> Self {
         let cqp = chroma_qp(qp);
         let lambda = 0.85 * 2f64.powf((f64::from(qp) - 12.0) / 6.0);
@@ -606,6 +750,11 @@ impl MbCoder {
             p8x8,
             p16x8,
             p8x8_sub,
+            b8x8,
+            b16x8,
+            b_l1,
+            direct_spatial: true,
+            direct_pocs: [0; 3],
             used_p8x8: false,
             used_p16x8: false,
             intra,
@@ -4247,6 +4396,9 @@ impl MbCoder {
     /// progressive-frame subset of the decoder's `h264_direct.c` port:
     /// reference/MV from the neighbours, then colocated zero-motion checks.
     fn derive_direct(&self, col: &ColocatedPic, mb_x: usize, mb_y: usize) -> (DirectBlocks, u8) {
+        if !self.direct_spatial {
+            return self.derive_direct_temporal(col, mb_x, mb_y);
+        }
         fn fill_2x2(
             out: &mut [([i16; 2], i8, [i16; 2], i8); 16],
             i8_idx: usize,
@@ -4352,6 +4504,62 @@ impl MbCoder {
         (out, kind)
     }
 
+    /// Sets the slice's direct prediction mode and the POCs temporal direct
+    /// scales with.
+    pub fn set_direct(&mut self, spatial: bool, pocs: [i32; 3]) {
+        self.direct_spatial = spatial;
+        self.direct_pocs = pocs;
+    }
+
+    /// Temporal direct prediction of one B macroblock
+    /// (`direct_spatial_mv_pred_flag = 0`) for the progressive,
+    /// one-reference-per-list case: scale the colocated picture's list-0 MV
+    /// onto this B picture and split it between list 0 (past) and list 1
+    /// (future), as the decoder's `pred_temp_direct_motion` does.
+    fn derive_direct_temporal(
+        &self,
+        col: &ColocatedPic,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> (DirectBlocks, u8) {
+        let mut out = [([0i16; 2], 0i8, [0i16; 2], 0i8); 16];
+        let mb_addr = mb_y * self.mb_width + mb_x;
+        let col_kind = col.kind.get(mb_addr).copied().unwrap_or(MBK_INTRA);
+        let col_intra = col_kind & MBK_INTRA != 0;
+        let scale = temporal_scale(
+            self.direct_pocs[0],
+            self.direct_pocs[1],
+            self.direct_pocs[2],
+        );
+        if col_kind & MBK_16X16 != 0 || col_intra {
+            let mv_col = if col_intra {
+                [0i16; 2]
+            } else {
+                Self::col_mv(col, mb_addr, 0, 0, 0)
+            };
+            let mx = ((scale * i32::from(mv_col[0]) + 128) >> 8) as i16;
+            let my = ((scale * i32::from(mv_col[1]) + 128) >> 8) as i16;
+            for blk in out.iter_mut() {
+                *blk = ([mx, my], 0, [mx - mv_col[0], my - mv_col[1]], 0);
+            }
+            return (out, MBK_16X16);
+        }
+        for i8_idx in 0..4 {
+            let x8 = i8_idx & 1;
+            let y8 = i8_idx >> 1;
+            let mv_col = Self::col_mv(col, mb_addr, 0, x8 * 3, y8 * 3);
+            let mx = ((scale * i32::from(mv_col[0]) + 128) >> 8) as i16;
+            let my = ((scale * i32::from(mv_col[1]) + 128) >> 8) as i16;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    out[(y8 * 2 + dy) * 4 + x8 * 2 + dx] =
+                        ([mx, my], 0, [mx - mv_col[0], my - mv_col[1]], 0);
+                }
+            }
+        }
+        (out, MBK_8X8)
+    }
+
     /// Reconstructs one B macroblock from direct-mode blocks: list-0
     /// prediction, then list-1 prediction averaged in where used.
     fn recon_direct(
@@ -4385,6 +4593,517 @@ impl MbCoder {
             self.mv_ctx
                 .set_l1(mb_x as u32, mb_y as u32, blk, mv, ref_idx);
         }
+    }
+
+    /// Stores one MV in reference list `list` for every 4x4 block of the
+    /// `w4`x`h4` sub-partition at `(x4, y4)`.
+    #[allow(clippy::too_many_arguments)]
+    fn set_mv_block_list(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        x4: usize,
+        y4: usize,
+        w4: usize,
+        h4: usize,
+        mv: [i16; 2],
+        ref_idx: i8,
+        list: usize,
+    ) {
+        for by in y4..y4 + h4 {
+            for bx in x4..x4 + w4 {
+                if list == 0 {
+                    self.mv_ctx
+                        .set(mb_x as u32, mb_y as u32, bx + by * 4, mv, ref_idx);
+                } else {
+                    self.mv_ctx
+                        .set_l1(mb_x as u32, mb_y as u32, bx + by * 4, mv, ref_idx);
+                }
+            }
+        }
+    }
+
+    /// Median (or directional, for 16x8 / 8x16) MV predictor of one B
+    /// sub-partition of `list` (H.264 8.4.1.3), from the context built so far.
+    #[allow(clippy::too_many_arguments)]
+    fn b_part_mvp(
+        &self,
+        mb_x: usize,
+        mb_y: usize,
+        x4: usize,
+        y4: usize,
+        w4: usize,
+        h4: usize,
+        list: usize,
+    ) -> [i16; 2] {
+        let n = if list == 0 {
+            self.mv_ctx.get_neighbors_slice(
+                mb_x as u32,
+                mb_y as u32,
+                x4 as u32,
+                y4 as u32,
+                w4 as u32,
+                None,
+                0,
+            )
+        } else {
+            self.mv_ctx.get_neighbors_list(
+                mb_x as u32,
+                mb_y as u32,
+                x4 as u32,
+                y4 as u32,
+                w4 as u32,
+                None,
+                0,
+                1,
+            )
+        };
+        if w4 == 4 && h4 == 2 {
+            mvpred::predict_mv_16x8(
+                n.mv_a,
+                n.mv_b,
+                n.mv_c,
+                n.ref_a,
+                n.ref_b,
+                n.ref_c,
+                0,
+                n.a_avail,
+                n.b_avail,
+                n.c_avail,
+                y4 == 0,
+            )
+        } else if w4 == 2 && h4 == 4 {
+            mvpred::predict_mv_8x16(
+                n.mv_a,
+                n.mv_b,
+                n.mv_c,
+                n.ref_a,
+                n.ref_b,
+                n.ref_c,
+                0,
+                n.a_avail,
+                n.b_avail,
+                n.c_avail,
+                x4 == 0,
+            )
+        } else {
+            mvpred::predict_mv(
+                n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail,
+                n.c_avail,
+            )
+        }
+    }
+
+    /// Searches one B sub-partition of `list` and stores its MV in the
+    /// context, returning `(mv, mvd)` against the predictor the decoder
+    /// will derive at this point.
+    #[allow(clippy::too_many_arguments)]
+    fn b_part_search(
+        &mut self,
+        source: &PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        x4: usize,
+        y4: usize,
+        w4: usize,
+        h4: usize,
+        list: usize,
+        seed: [i16; 2],
+    ) -> ([i16; 2], [i16; 2]) {
+        let mvp = self.b_part_mvp(mb_x, mb_y, x4, y4, w4, h4, list);
+        let mut predictors = [[0i16; 2]; 2];
+        predictors[0] = mvp;
+        let count = if seed == mvp {
+            1
+        } else {
+            predictors[1] = seed;
+            2
+        };
+        let mv = self.me.search_block(
+            source,
+            reference,
+            mb_x * 16 + x4 * 4,
+            mb_y * 16 + y4 * 4,
+            w4 * 4,
+            h4 * 4,
+            &predictors[..count],
+            self.luma_stride,
+            self.pic_width,
+            self.pic_height,
+        );
+        self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, mv, 0, list);
+        (mv, [mv[0] - mvp[0], mv[1] - mvp[1]])
+    }
+
+    /// Squared error of one B sub-partition's reconstruction against the
+    /// source (luma and the co-located chroma), over the sub-partition only.
+    fn b_part_ssd(
+        &self,
+        source: &PaddedPlanes,
+        recon: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        part: &BPart,
+    ) -> u64 {
+        let x = mb_x * 16 + part.x4 as usize * 4;
+        let y = mb_y * 16 + part.y4 as usize * 4;
+        let w = part.w4 as usize * 4;
+        let h = part.h4 as usize * 4;
+        let mut ssd = 0u64;
+        for j in 0..h {
+            for i in 0..w {
+                let idx = (y + j) * self.luma_stride + x + i;
+                ssd += u64::from(source.luma[idx].abs_diff(recon.luma[idx])).pow(2);
+            }
+        }
+        let cx = mb_x * 8 + part.x4 as usize * 2;
+        let cy = mb_y * 8 + part.y4 as usize * 2;
+        for j in 0..h / 2 {
+            for i in 0..w / 2 {
+                let idx = (cy + j) * self.chroma_stride + cx + i;
+                ssd += u64::from(source.cb[idx].abs_diff(recon.cb[idx])).pow(2);
+                ssd += u64::from(source.cr[idx].abs_diff(recon.cr[idx])).pow(2);
+            }
+        }
+        ssd
+    }
+
+    /// Squared error of one B sub-partition's prediction (both lists,
+    /// averaged when bi-predicted) without keeping the reconstruction
+    /// changes.
+    #[allow(clippy::too_many_arguments)]
+    fn b_part_pred_ssd(
+        &mut self,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        part: &BPart,
+    ) -> u64 {
+        let state = self.save_samples(recon, mb_x, mb_y);
+        self.b_part_predict(recon, past, future, mb_x, mb_y, part);
+        let ssd = self.b_part_ssd(source, recon, mb_x, mb_y, part);
+        self.restore_samples(recon, mb_x, mb_y, state);
+        ssd
+    }
+
+    /// Writes the prediction of one B sub-partition into `recon`: list 0,
+    /// then list 1 averaged in (or alone) where used.
+    fn b_part_predict(
+        &mut self,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        part: &BPart,
+    ) {
+        let (x4, y4, w4, h4) = (
+            part.x4 as usize,
+            part.y4 as usize,
+            part.w4 as usize,
+            part.h4 as usize,
+        );
+        if part.use_l0 {
+            self.mc_partition(recon, past, mb_x, mb_y, x4, y4, w4 * 4, h4 * 4, part.mv0);
+        }
+        if part.use_l1 {
+            if part.use_l0 {
+                self.mc_partition_avg(recon, future, mb_x, mb_y, x4, y4, w4 * 4, h4 * 4, part.mv1);
+            } else {
+                self.mc_partition(recon, future, mb_x, mb_y, x4, y4, w4 * 4, h4 * 4, part.mv1);
+            }
+        }
+    }
+
+    /// Plans the two partitions of a B_16x8 (`split_16x8`) or B_8x16
+    /// macroblock for the given per-partition list use: each list is
+    /// searched in the decoder's derivation order (part 0 list 0, part 0
+    /// list 1, part 1 list 0, part 1 list 1), so every MVD is against the
+    /// predictor the decoder will compute.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_b16(
+        &mut self,
+        source: &PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        seed0: [i16; 2],
+        seed1: [i16; 2],
+        split_16x8: bool,
+        lists: [(bool, bool); 2],
+    ) -> [BPart; 2] {
+        let mut parts = [BPart::EMPTY; 2];
+        for (i, part) in parts.iter_mut().enumerate() {
+            let (x4, y4, w4, h4) = if split_16x8 {
+                (0, i * 2, 4, 2)
+            } else {
+                (i * 2, 0, 2, 4)
+            };
+            let (use_l0, use_l1) = lists[i];
+            *part = BPart {
+                x4: x4 as u8,
+                y4: y4 as u8,
+                w4: w4 as u8,
+                h4: h4 as u8,
+                use_l0,
+                use_l1,
+                ..BPart::EMPTY
+            };
+            if use_l0 {
+                let (mv, mvd) =
+                    self.b_part_search(source, past, mb_x, mb_y, x4, y4, w4, h4, 0, seed0);
+                part.mv0 = mv;
+                part.mvd0 = mvd;
+            } else {
+                self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, [0, 0], -1, 0);
+            }
+            if use_l1 {
+                let (mv, mvd) =
+                    self.b_part_search(source, future, mb_x, mb_y, x4, y4, w4, h4, 1, seed1);
+                part.mv1 = mv;
+                part.mvd1 = mvd;
+            } else {
+                self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, [0, 0], -1, 1);
+            }
+        }
+        parts
+    }
+
+    /// Chooses the sub-partition layout and MVs of every 8x8 partition of a
+    /// B_8x8 macroblock, the same way [`Self::plan_p8x8`] does for P: each
+    /// 8x8 partition compares its `sub_mb_type` candidates by
+    /// `ssd + lambda^2 * bits`, with the MVD bits against the predictors the
+    /// decoder derives. `sub` allows 8x4 / 4x8 / 4x4 sub-partitions.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_b8x8(
+        &mut self,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        seed0: [i16; 2],
+        seed1: [i16; 2],
+        sub: bool,
+    ) -> [BPlan8; 4] {
+        let mut plans = [BPlan8::EMPTY; 4];
+        for i in 0..4 {
+            let part_x = (i % 2) * 2;
+            let part_y = (i / 2) * 2;
+            let mut best = BPlan8::EMPTY;
+            let mut best_cost = f64::MAX;
+            let candidates = if sub {
+                match forced_sub_type() {
+                    Some(t) => t..=t,
+                    None => 1..=12usize,
+                }
+            } else {
+                1..=3usize
+            };
+            for sub_type in candidates {
+                let sub_type = sub_type as u8;
+                let layout = B_SUB_MB_PARTITIONS[sub_type as usize];
+                let (use_l0, use_l1) = B_SUB_LISTS[sub_type as usize];
+                let state = self.save_mv(mb_x, mb_y);
+                let mut parts = [BPart::EMPTY; 4];
+                let mut ssd = 0u64;
+                let mut bits = ue_len(u32::from(sub_type));
+                for (k, &(dx, dy, w4, h4)) in layout.iter().enumerate() {
+                    let x4 = part_x + dx as usize;
+                    let y4 = part_y + dy as usize;
+                    let mut part = BPart {
+                        x4: x4 as u8,
+                        y4: y4 as u8,
+                        w4,
+                        h4,
+                        use_l0,
+                        use_l1,
+                        ..BPart::EMPTY
+                    };
+                    if use_l0 {
+                        let (mv, mvd) = self.b_part_search(
+                            source,
+                            past,
+                            mb_x,
+                            mb_y,
+                            x4,
+                            y4,
+                            w4 as usize,
+                            h4 as usize,
+                            0,
+                            seed0,
+                        );
+                        part.mv0 = mv;
+                        part.mvd0 = mvd;
+                        bits += se_len(i32::from(mvd[0])) + se_len(i32::from(mvd[1]));
+                    } else {
+                        self.set_mv_block_list(
+                            mb_x,
+                            mb_y,
+                            x4,
+                            y4,
+                            w4 as usize,
+                            h4 as usize,
+                            [0, 0],
+                            -1,
+                            0,
+                        );
+                    }
+                    if use_l1 {
+                        let (mv, mvd) = self.b_part_search(
+                            source,
+                            future,
+                            mb_x,
+                            mb_y,
+                            x4,
+                            y4,
+                            w4 as usize,
+                            h4 as usize,
+                            1,
+                            seed1,
+                        );
+                        part.mv1 = mv;
+                        part.mvd1 = mvd;
+                        bits += se_len(i32::from(mvd[0])) + se_len(i32::from(mvd[1]));
+                    } else {
+                        self.set_mv_block_list(
+                            mb_x,
+                            mb_y,
+                            x4,
+                            y4,
+                            w4 as usize,
+                            h4 as usize,
+                            [0, 0],
+                            -1,
+                            1,
+                        );
+                    }
+                    ssd += self.b_part_pred_ssd(source, recon, past, future, mb_x, mb_y, &part);
+                    parts[k] = part;
+                }
+                self.restore_mv(mb_x, mb_y, state);
+                let cost = ssd as f64 + self.lambda2 * f64::from(bits);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best = BPlan8 {
+                        sub_mb_type: sub_type,
+                        parts,
+                        count: layout.len(),
+                    };
+                }
+            }
+            // Commit the winner so the next partition predicts from it.
+            for part in best.parts() {
+                self.commit_b_part(mb_x, mb_y, part);
+            }
+            plans[i] = best;
+        }
+        plans
+    }
+
+    /// Codes one B_16x8 / B_8x16 macroblock with CAVLC: prediction, `mb_type`,
+    /// the MVDs in syntax order and the shared residual.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b16_cavlc(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mb_type: u32,
+        parts: &[BPart; 2],
+    ) -> u64 {
+        for part in parts {
+            self.b_part_predict(recon, past, future, mb_x, mb_y, part);
+        }
+        bw.put_ue(mb_type);
+        for part in parts.iter().filter(|p| p.use_l0) {
+            bw.put_se(i32::from(part.mvd0[0]));
+            bw.put_se(i32::from(part.mvd0[1]));
+        }
+        for part in parts.iter().filter(|p| p.use_l1) {
+            bw.put_se(i32::from(part.mvd1[0]));
+            bw.put_se(i32::from(part.mvd1[1]));
+        }
+        for part in parts {
+            self.commit_b_part(mb_x, mb_y, part);
+        }
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
+    }
+
+    /// Stores a B sub-partition's MVs in the motion context (unused lists as
+    /// the decoder leaves them: zero MV, reference -1).
+    fn commit_b_part(&mut self, mb_x: usize, mb_y: usize, part: &BPart) {
+        let (x4, y4, w4, h4) = (
+            part.x4 as usize,
+            part.y4 as usize,
+            part.w4 as usize,
+            part.h4 as usize,
+        );
+        if part.use_l0 {
+            self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, part.mv0, 0, 0);
+        } else {
+            self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, [0, 0], -1, 0);
+        }
+        if part.use_l1 {
+            self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, part.mv1, 0, 1);
+        } else {
+            self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, [0, 0], -1, 1);
+        }
+    }
+
+    /// Codes one B_8x8 macroblock with CAVLC: `mb_type` 22, the four
+    /// `sub_mb_type`s, the MVDs in syntax order and the shared residual.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b8x8_cavlc(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        plans: &[BPlan8; 4],
+    ) -> u64 {
+        for plan in plans {
+            for part in plan.parts() {
+                self.b_part_predict(recon, past, future, mb_x, mb_y, part);
+            }
+        }
+        bw.put_ue(22); // B_8x8
+        for plan in plans {
+            bw.put_ue(u32::from(plan.sub_mb_type));
+        }
+        for plan in plans {
+            for part in plan.parts().iter().filter(|p| p.use_l0) {
+                bw.put_se(i32::from(part.mvd0[0]));
+                bw.put_se(i32::from(part.mvd0[1]));
+            }
+        }
+        for plan in plans {
+            for part in plan.parts().iter().filter(|p| p.use_l1) {
+                bw.put_se(i32::from(part.mvd1[0]));
+                bw.put_se(i32::from(part.mvd1[1]));
+            }
+        }
+        for plan in plans {
+            for part in plan.parts() {
+                self.commit_b_part(mb_x, mb_y, part);
+            }
+        }
+        // Sub-8x8 partitions disallow the 8x8 transform (H.264 7.4.5).
+        let dct8x8_allowed = plans.iter().all(|plan| plan.sub_mb_type <= 3);
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y, dct8x8_allowed)
     }
 
     /// CAVLC `B_Direct_16x16`: syntax and residual after direct prediction.
@@ -4436,6 +5155,37 @@ impl MbCoder {
         self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
     }
 
+    /// CAVLC `B_L1_16x16`: list-1 prediction from the future reference.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b_l1_cavlc(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mv: [i16; 2],
+    ) -> u64 {
+        self.mc_mb(recon, future, mb_x, mb_y, mv);
+        bw.put_ue(MB_TYPE_B_L1_16X16);
+        // List 0 is unused: the decoder stores it as zero MV, reference -1.
+        self.set_mv(mb_x, mb_y, [0, 0]);
+        for blk in 0..16 {
+            self.mv_ctx.set(mb_x as u32, mb_y as u32, blk, [0, 0], -1);
+        }
+        let n = self
+            .mv_ctx
+            .get_neighbors_list(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0, 1);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        bw.put_se(i32::from(mv[0]) - i32::from(mvp[0]));
+        bw.put_se(i32::from(mv[1]) - i32::from(mvp[1]));
+        self.set_mv_l1(mb_x, mb_y, mv, 0);
+        self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
+    }
+
     /// CAVLC `B_Bi_16x16`: average of one list-0 and one list-1 prediction.
     #[allow(clippy::too_many_arguments)]
     fn write_b_bi_cavlc(
@@ -4477,8 +5227,66 @@ impl MbCoder {
         self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
     }
 
+    /// One B_16x8 / B_8x16 trial: plans both partitions for `lists`, writes
+    /// the macroblock to measure its bit cost and reconstruction error, then
+    /// rolls the state back. Returns `(cost, ssd, parts, mb_type)`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_b16_cavlc(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        seed0: [i16; 2],
+        seed1: [i16; 2],
+        split_16x8: bool,
+        lists: [(bool, bool); 2],
+    ) -> (f64, u64, [BPart; 2], u32) {
+        let state = self.save_state(bw, recon, mb_x, mb_y);
+        let start = bw.bits_written();
+        let parts = self.plan_b16(
+            source, past, future, mb_x, mb_y, seed0, seed1, split_16x8, lists,
+        );
+        let mb_type = b16_mb_type(split_16x8, lists);
+        let ssd =
+            self.write_b16_cavlc(bw, source, recon, past, future, mb_x, mb_y, mb_type, &parts);
+        let bits = bw.bits_written() - start;
+        self.restore_state(bw, recon, mb_x, mb_y, state);
+        (bits as f64 + ssd as f64 / self.lambda2, ssd, parts, mb_type)
+    }
+
+    /// One B_8x8 trial: plans the four 8x8 partitions (optionally with
+    /// sub-partitions), writes the macroblock to measure its bit cost and
+    /// reconstruction error, then rolls the state back.
+    #[allow(clippy::too_many_arguments)]
+    fn try_b8x8_cavlc(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        seed0: [i16; 2],
+        seed1: [i16; 2],
+        sub: bool,
+    ) -> (f64, u64, [BPlan8; 4]) {
+        let state = self.save_state(bw, recon, mb_x, mb_y);
+        let start = bw.bits_written();
+        let plans = self.plan_b8x8(source, recon, past, future, mb_x, mb_y, seed0, seed1, sub);
+        let ssd = self.write_b8x8_cavlc(bw, source, recon, past, future, mb_x, mb_y, &plans);
+        let bits = bw.bits_written() - start;
+        self.restore_state(bw, recon, mb_x, mb_y, state);
+        (bits as f64 + ssd as f64 / self.lambda2, ssd, plans)
+    }
+
     /// Encodes one macroblock of a B slice with CAVLC, choosing between
-    /// B_Skip, B_Direct_16x16, B_L0_16x16 and intra by rate-distortion.
+    /// B_Skip, B_Direct_16x16, B_L0/L1/Bi 16x16, B_16x8, B_8x16, B_8x8
+    /// (with sub-partitions) and intra by rate-distortion.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_b_mb(
         &mut self,
@@ -4598,6 +5406,61 @@ impl MbCoder {
             }
         }
 
+        // B_L1_16x16 trial.
+        if self.b_l1 {
+            let state = self.save_state(bw, recon, mb_x, mb_y);
+            let start = bw.bits_written();
+            let ssd = self.write_b_l1_cavlc(bw, source, recon, future, mb_x, mb_y, l1_mv);
+            let bits = bw.bits_written() - start;
+            self.restore_state(bw, recon, mb_x, mb_y, state);
+            let cost = bits as f64 + ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 8;
+            }
+        }
+
+        // B_16x8 / B_8x16 trials: two partitions, each using L0, L1 or Bi.
+        let mut best_parts16 = [BPart::EMPTY; 2];
+        let mut best_mb_type16 = 0u32;
+        if self.b16x8 {
+            for split in [true, false] {
+                for lists in B16_LISTS {
+                    let (cost, _, parts, mb_type) = self.try_b16_cavlc(
+                        bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, split, lists,
+                    );
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_mode = if split { 9 } else { 10 };
+                        best_parts16 = parts;
+                        best_mb_type16 = mb_type;
+                    }
+                }
+            }
+        }
+
+        // B_8x8 trial: four 8x8 partitions; sub-partitions only refine a
+        // B_8x8 decision that already wins, like P_8x8.
+        let mut best_plans8 = [BPlan8::EMPTY; 4];
+        if self.b8x8
+            && let (cost, _, plans) = self.try_b8x8_cavlc(
+                bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, false,
+            )
+            && cost < best_cost
+        {
+            best_cost = cost;
+            best_mode = 11;
+            best_plans8 = plans;
+            if self.p8x8_sub
+                && let (cost, _, plans) = self.try_b8x8_cavlc(
+                    bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, true,
+                )
+                && cost < best_cost
+            {
+                best_plans8 = plans;
+            }
+        }
+
         // Intra trial.
         let (intra_cost, intra_kind, _) =
             self.choose_intra(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET, pcm);
@@ -4634,6 +5497,28 @@ impl MbCoder {
             7 => {
                 self.write_b_bi_cavlc(bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv);
                 self.mb_kind[mb_idx] = MBK_16X16;
+            }
+            8 => {
+                self.write_b_l1_cavlc(bw, source, recon, future, mb_x, mb_y, l1_mv);
+                self.mb_kind[mb_idx] = MBK_16X16;
+            }
+            9 | 10 => {
+                self.write_b16_cavlc(
+                    bw,
+                    source,
+                    recon,
+                    past,
+                    future,
+                    mb_x,
+                    mb_y,
+                    best_mb_type16,
+                    &best_parts16,
+                );
+                self.mb_kind[mb_idx] = if best_mode == 9 { MBK_16X8 } else { MBK_8X16 };
+            }
+            11 => {
+                self.write_b8x8_cavlc(bw, source, recon, past, future, mb_x, mb_y, &best_plans8);
+                self.mb_kind[mb_idx] = MBK_8X8;
             }
             3 => {
                 self.write_i16x16(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET);
@@ -4800,7 +5685,240 @@ impl MbCoder {
         self.mb_ssd(source, recon, mb_x, mb_y)
     }
 
-    /// Encodes one macroblock of a B slice with CABAC.
+    /// CABAC `B_L1_16x16`: list-1 prediction from the future reference.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b_l1_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mv: [i16; 2],
+    ) -> u64 {
+        self.mc_mb(recon, future, mb_x, mb_y, mv);
+        cabac.b_inter_type(mb_x, mb_y, 2);
+        for blk in 0..16 {
+            self.mv_ctx.set(mb_x as u32, mb_y as u32, blk, [0, 0], -1);
+        }
+        let n = self
+            .mv_ctx
+            .get_neighbors_list(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0, 1);
+        let mvp = mvpred::predict_mv(
+            n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
+        );
+        let mvd = [
+            i32::from(mv[0]) - i32::from(mvp[0]),
+            i32::from(mv[1]) - i32::from(mvp[1]),
+        ];
+        cabac.begin_inter_mb(mb_x, mb_y);
+        cabac.partition_mvd(1, 0, 0, 4, 4, mvd);
+        cabac.end_inter_mb(mb_x, mb_y);
+        self.set_mv_l1(mb_x, mb_y, mv, 0);
+        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+        let stored_cbp = self.write_inter_residual_cabac(
+            cabac,
+            mb_x,
+            mb_y,
+            &coded.levels,
+            coded.luma_cbp,
+            &coded.chroma,
+        );
+        cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
+        self.mb_ssd(source, recon, mb_x, mb_y)
+    }
+
+    /// CABAC B_16x8 / B_8x16: prediction, `mb_type`, the MVDs of both lists
+    /// and the shared residual.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b16_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        mb_type: u32,
+        parts: &[BPart; 2],
+    ) -> u64 {
+        for part in parts {
+            self.b_part_predict(recon, past, future, mb_x, mb_y, part);
+        }
+        cabac.b_inter_type(mb_x, mb_y, mb_type);
+        cabac.begin_inter_mb(mb_x, mb_y);
+        for part in parts.iter().filter(|p| p.use_l0) {
+            cabac.partition_mvd(
+                0,
+                part.x4 as usize,
+                part.y4 as usize,
+                part.w4 as usize,
+                part.h4 as usize,
+                [i32::from(part.mvd0[0]), i32::from(part.mvd0[1])],
+            );
+        }
+        for part in parts.iter().filter(|p| p.use_l1) {
+            cabac.partition_mvd(
+                1,
+                part.x4 as usize,
+                part.y4 as usize,
+                part.w4 as usize,
+                part.h4 as usize,
+                [i32::from(part.mvd1[0]), i32::from(part.mvd1[1])],
+            );
+        }
+        cabac.end_inter_mb(mb_x, mb_y);
+        for part in parts {
+            self.commit_b_part(mb_x, mb_y, part);
+        }
+        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+        let stored_cbp = self.write_inter_residual_cabac(
+            cabac,
+            mb_x,
+            mb_y,
+            &coded.levels,
+            coded.luma_cbp,
+            &coded.chroma,
+        );
+        cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
+        self.mb_ssd(source, recon, mb_x, mb_y)
+    }
+
+    /// CABAC B_8x8: `mb_type` 22, the four `sub_mb_type`s, both lists' MVDs
+    /// and the shared residual.
+    #[allow(clippy::too_many_arguments)]
+    fn write_b8x8_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        plans: &[BPlan8; 4],
+    ) -> u64 {
+        for plan in plans {
+            for part in plan.parts() {
+                self.b_part_predict(recon, past, future, mb_x, mb_y, part);
+            }
+        }
+        cabac.b_inter_type(mb_x, mb_y, 22);
+        for plan in plans {
+            cabac.b_sub_mb_type(plan.sub_mb_type);
+        }
+        cabac.begin_inter_mb(mb_x, mb_y);
+        for plan in plans {
+            for part in plan.parts().iter().filter(|p| p.use_l0) {
+                cabac.partition_mvd(
+                    0,
+                    part.x4 as usize,
+                    part.y4 as usize,
+                    part.w4 as usize,
+                    part.h4 as usize,
+                    [i32::from(part.mvd0[0]), i32::from(part.mvd0[1])],
+                );
+            }
+        }
+        for plan in plans {
+            for part in plan.parts().iter().filter(|p| p.use_l1) {
+                cabac.partition_mvd(
+                    1,
+                    part.x4 as usize,
+                    part.y4 as usize,
+                    part.w4 as usize,
+                    part.h4 as usize,
+                    [i32::from(part.mvd1[0]), i32::from(part.mvd1[1])],
+                );
+            }
+        }
+        cabac.end_inter_mb(mb_x, mb_y);
+        for plan in plans {
+            for part in plan.parts() {
+                self.commit_b_part(mb_x, mb_y, part);
+            }
+        }
+        let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+        let stored_cbp = self.write_inter_residual_cabac(
+            cabac,
+            mb_x,
+            mb_y,
+            &coded.levels,
+            coded.luma_cbp,
+            &coded.chroma,
+        );
+        cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
+        self.mb_ssd(source, recon, mb_x, mb_y)
+    }
+
+    /// One B_16x8 / B_8x16 trial with CABAC; rolls the state back and
+    /// returns `(cost, parts, mb_type)`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_b16_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        seed0: [i16; 2],
+        seed1: [i16; 2],
+        split_16x8: bool,
+        lists: [(bool, bool); 2],
+    ) -> (f64, [BPart; 2], u32) {
+        let checkpoint = cabac.checkpoint(mb_x, mb_y);
+        let start = cabac.bits_written();
+        let state = self.save_samples(recon, mb_x, mb_y);
+        let mv_state = self.save_mv(mb_x, mb_y);
+        let parts = self.plan_b16(
+            source, past, future, mb_x, mb_y, seed0, seed1, split_16x8, lists,
+        );
+        let mb_type = b16_mb_type(split_16x8, lists);
+        let ssd = self.write_b16_cabac(
+            cabac, source, recon, past, future, mb_x, mb_y, mb_type, &parts,
+        );
+        let bits = cabac.bits_written() - start;
+        self.restore_mv(mb_x, mb_y, mv_state);
+        self.restore_samples(recon, mb_x, mb_y, state);
+        cabac.rollback(checkpoint);
+        (bits as f64 + ssd as f64 / self.lambda2, parts, mb_type)
+    }
+
+    /// One B_8x8 trial with CABAC; rolls the state back and returns
+    /// `(cost, plans)`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_b8x8_cabac(
+        &mut self,
+        cabac: &mut CabacSlice,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        seed0: [i16; 2],
+        seed1: [i16; 2],
+        sub: bool,
+    ) -> (f64, [BPlan8; 4]) {
+        let checkpoint = cabac.checkpoint(mb_x, mb_y);
+        let start = cabac.bits_written();
+        let state = self.save_samples(recon, mb_x, mb_y);
+        let mv_state = self.save_mv(mb_x, mb_y);
+        let plans = self.plan_b8x8(source, recon, past, future, mb_x, mb_y, seed0, seed1, sub);
+        let ssd = self.write_b8x8_cabac(cabac, source, recon, past, future, mb_x, mb_y, &plans);
+        let bits = cabac.bits_written() - start;
+        self.restore_mv(mb_x, mb_y, mv_state);
+        self.restore_samples(recon, mb_x, mb_y, state);
+        cabac.rollback(checkpoint);
+        (bits as f64 + ssd as f64 / self.lambda2, plans)
+    }
+
+    /// Encodes one macroblock of a B slice with CABAC, choosing between the
+    /// same modes as the CAVLC path.
     // Same natural grouping as [`Self::encode_b_mb`]: pictures, position.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_b_mb_cabac(
@@ -4923,6 +6041,64 @@ impl MbCoder {
             }
         }
 
+        // B_L1_16x16 trial.
+        if self.b_l1 {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let mv_state = self.save_mv(mb_x, mb_y);
+            let ssd = self.write_b_l1_cabac(cabac, source, recon, future, mb_x, mb_y, l1_mv);
+            let bits = cabac.bits_written() - start;
+            self.restore_mv(mb_x, mb_y, mv_state);
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let cost = bits as f64 + ssd as f64 / self.lambda2;
+            if cost < best_cost {
+                best_cost = cost;
+                best_mode = 8;
+            }
+        }
+
+        // B_16x8 / B_8x16 trials.
+        let mut best_parts16 = [BPart::EMPTY; 2];
+        let mut best_mb_type16 = 0u32;
+        if self.b16x8 {
+            for split in [true, false] {
+                for lists in B16_LISTS {
+                    let (cost, parts, mb_type) = self.try_b16_cabac(
+                        cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, split, lists,
+                    );
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_mode = if split { 9 } else { 10 };
+                        best_parts16 = parts;
+                        best_mb_type16 = mb_type;
+                    }
+                }
+            }
+        }
+
+        // B_8x8 trial, refined into sub-partitions when it wins.
+        let mut best_plans8 = [BPlan8::EMPTY; 4];
+        if self.b8x8
+            && let (cost, plans) = self.try_b8x8_cabac(
+                cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, false,
+            )
+            && cost < best_cost
+        {
+            best_cost = cost;
+            best_mode = 11;
+            best_plans8 = plans;
+            if self.p8x8_sub
+                && let (cost, plans) = self.try_b8x8_cabac(
+                    cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, true,
+                )
+                && cost < best_cost
+            {
+                best_plans8 = plans;
+            }
+        }
+
         // Intra trials: I_16x16 first, then I_4x4 / I_8x8.
         {
             let checkpoint = cabac.checkpoint(mb_x, mb_y);
@@ -5001,6 +6177,43 @@ impl MbCoder {
                 let ssd = self
                     .write_b_bi_cabac(cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv);
                 self.mb_kind[mb_idx] = MBK_16X16;
+                self.mark_dc_modes(mb_x, mb_y);
+                ssd
+            }
+            8 => {
+                let ssd = self.write_b_l1_cabac(cabac, source, recon, future, mb_x, mb_y, l1_mv);
+                self.mb_kind[mb_idx] = MBK_16X16;
+                self.mark_dc_modes(mb_x, mb_y);
+                ssd
+            }
+            9 | 10 => {
+                let ssd = self.write_b16_cabac(
+                    cabac,
+                    source,
+                    recon,
+                    past,
+                    future,
+                    mb_x,
+                    mb_y,
+                    best_mb_type16,
+                    &best_parts16,
+                );
+                self.mb_kind[mb_idx] = if best_mode == 9 { MBK_16X8 } else { MBK_8X16 };
+                self.mark_dc_modes(mb_x, mb_y);
+                ssd
+            }
+            11 => {
+                let ssd = self.write_b8x8_cabac(
+                    cabac,
+                    source,
+                    recon,
+                    past,
+                    future,
+                    mb_x,
+                    mb_y,
+                    &best_plans8,
+                );
+                self.mb_kind[mb_idx] = MBK_8X8;
                 self.mark_dc_modes(mb_x, mb_y);
                 ssd
             }

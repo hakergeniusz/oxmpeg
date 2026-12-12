@@ -582,23 +582,82 @@ impl CabacSlice {
         self.writer.encode_bin(&mut self.ctx[27 + c], false);
     }
 
-    /// Code `mb_type` B_L0_16x16.
-    pub fn b_l0_16x16(&mut self, mb_x: usize, mb_y: usize) {
+    /// Code a B-slice inter `mb_type` (H.264 Table 7-14, 1..=22) with the
+    /// decoder's binarization (Table 9-34).
+    pub fn b_inter_type(&mut self, mb_x: usize, mb_y: usize, mb_type: u32) {
         let c = self.b_type_ctx(mb_x, mb_y);
         self.writer.encode_bin(&mut self.ctx[27 + c], true);
-        self.writer.encode_bin(&mut self.ctx[30], false);
-        self.writer.encode_bin(&mut self.ctx[32], false);
+        match mb_type {
+            1 | 2 => {
+                self.writer.encode_bin(&mut self.ctx[30], false);
+                self.writer.encode_bin(&mut self.ctx[32], mb_type == 2);
+            }
+            _ => {
+                self.writer.encode_bin(&mut self.ctx[30], true);
+                // Four-bit code read as `bits` by the decoder.
+                let bits = match mb_type {
+                    22 => 15u32,
+                    11 => 14,
+                    3..=10 => mb_type - 3,
+                    _ => (mb_type + 4) >> 1,
+                };
+                self.writer.encode_bin(&mut self.ctx[31], bits & 8 != 0);
+                self.writer.encode_bin(&mut self.ctx[32], bits & 4 != 0);
+                self.writer.encode_bin(&mut self.ctx[32], bits & 2 != 0);
+                self.writer.encode_bin(&mut self.ctx[32], bits & 1 != 0);
+                // mb_types 12..=21 carry one extra bit of the extended code.
+                if (12..=21).contains(&mb_type) {
+                    self.writer
+                        .encode_bin(&mut self.ctx[32], (mb_type + 4) & 1 != 0);
+                }
+            }
+        }
+    }
+
+    /// Code `mb_type` B_L0_16x16.
+    pub fn b_l0_16x16(&mut self, mb_x: usize, mb_y: usize) {
+        self.b_inter_type(mb_x, mb_y, 1);
     }
 
     /// Code `mb_type` B_Bi_16x16.
     pub fn b_bi_16x16(&mut self, mb_x: usize, mb_y: usize) {
-        let c = self.b_type_ctx(mb_x, mb_y);
-        self.writer.encode_bin(&mut self.ctx[27 + c], true);
-        self.writer.encode_bin(&mut self.ctx[30], true);
-        self.writer.encode_bin(&mut self.ctx[31], false);
-        self.writer.encode_bin(&mut self.ctx[32], false);
-        self.writer.encode_bin(&mut self.ctx[32], false);
-        self.writer.encode_bin(&mut self.ctx[32], false);
+        self.b_inter_type(mb_x, mb_y, 3);
+    }
+
+    /// Code one B `sub_mb_type` (H.264 Table 7-18, FFmpeg h264_cabac.c:1459).
+    pub fn b_sub_mb_type(&mut self, sub_mb_type: u8) {
+        if sub_mb_type == 0 {
+            self.writer.encode_bin(&mut self.ctx[36], false);
+            return;
+        }
+        self.writer.encode_bin(&mut self.ctx[36], true);
+        if sub_mb_type <= 2 {
+            self.writer.encode_bin(&mut self.ctx[37], false);
+            self.writer.encode_bin(&mut self.ctx[39], sub_mb_type == 2);
+            return;
+        }
+        self.writer.encode_bin(&mut self.ctx[37], true);
+        match sub_mb_type {
+            3..=6 => {
+                self.writer.encode_bin(&mut self.ctx[38], false);
+                let v = sub_mb_type - 3;
+                self.writer.encode_bin(&mut self.ctx[39], v & 2 != 0);
+                self.writer.encode_bin(&mut self.ctx[39], v & 1 != 0);
+            }
+            7..=10 => {
+                self.writer.encode_bin(&mut self.ctx[38], true);
+                self.writer.encode_bin(&mut self.ctx[39], false);
+                let v = sub_mb_type - 7;
+                self.writer.encode_bin(&mut self.ctx[39], v & 2 != 0);
+                self.writer.encode_bin(&mut self.ctx[39], v & 1 != 0);
+            }
+            _ => {
+                // 11 or 12: the 4x4 bi-prediction tail.
+                self.writer.encode_bin(&mut self.ctx[38], true);
+                self.writer.encode_bin(&mut self.ctx[39], true);
+                self.writer.encode_bin(&mut self.ctx[39], sub_mb_type == 12);
+            }
+        }
     }
 
     /// Code the intra escape of the B `mb_type` binarization: the four-bit

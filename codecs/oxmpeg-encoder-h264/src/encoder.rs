@@ -35,7 +35,7 @@ use crate::nal::{
 };
 use crate::params::EncoderParams;
 use crate::picture::PaddedPlanes;
-use crate::rate_control::{RateControl, resolve_bitrate, resolve_fps};
+use crate::rate_control::{PictureKind, RateControl, resolve_bitrate, resolve_fps};
 
 /// Default quantization parameter.
 const DEFAULT_QP: u8 = 26;
@@ -106,6 +106,15 @@ pub struct H264Encoder {
     /// Whether P_8x8 partitions may be split into 8x4, 4x8 or 4x4
     /// sub-partitions by rate-distortion comparison.
     p8x8_sub: bool,
+    /// Whether B pictures use spatial direct prediction (the default) or
+    /// temporal direct (`direct_spatial_mv_pred_flag = 0`).
+    direct_spatial: bool,
+    /// Whether B_8x8 partitions are considered for B macroblocks.
+    b8x8: bool,
+    /// Whether B_16x8 and B_8x16 partitions are considered for B macroblocks.
+    b16x8: bool,
+    /// Whether B_L1_16x16 (list-1 only) is considered for B macroblocks.
+    b_l1: bool,
     /// Whether the in-loop deblocking filter runs (and is signalled).
     deblock: bool,
     /// Intra modes offered to the rate-distortion decision.
@@ -136,7 +145,16 @@ pub struct H264Encoder {
     /// Reconstruction of the most recent reference picture. B pictures use
     /// it as their future reference; P pictures predict from it.
     reference: Option<PaddedPlanes>,
+    /// Exact picture order count of `reference` (2 per display frame since
+    /// the last IDR), used by temporal direct prediction.
+    reference_poc: i32,
+    /// Exact picture order count of `past_reference`.
+    past_reference_poc: i32,
     draining: bool,
+    /// Every coded picture's deblocked reconstruction with its display
+    /// index, in decoding order, for tests that compare against the decoder.
+    #[cfg(test)]
+    coded_recons: Vec<(u32, PaddedPlanes)>,
     /// Parameter set RBSPs, written once per session.
     sps_rbsp: Vec<u8>,
     pps_rbsp: Vec<u8>,
@@ -173,6 +191,14 @@ impl H264Encoder {
         let p8x8 = builder.options.get_bool("p8x8").unwrap_or(true);
         let p8x8_sub = builder.options.get_bool("p8x8_sub").unwrap_or(true);
         let p16x8 = builder.options.get_bool("p16x8").unwrap_or(true);
+        let b8x8 = builder.options.get_bool("b8x8").unwrap_or(true);
+        let b16x8 = builder.options.get_bool("b16x8").unwrap_or(true);
+        let b_l1 = builder.options.get_bool("b_l1").unwrap_or(true);
+        let direct_spatial = match builder.options.get("direct") {
+            Some("temporal") => false,
+            Some("spatial") | None => true,
+            Some(_) => return Err(Error::InvalidArgument),
+        };
         let deblock = builder.options.get_bool("deblock").unwrap_or(true);
         let gop = match builder.options.get_i64("gop") {
             Some(gop) if gop >= 0 => u32::try_from(gop).map_err(|_| Error::InvalidArgument)?,
@@ -210,7 +236,7 @@ impl H264Encoder {
         // fixed `qp` into the base QP the controller adjusts around.
         let target_bitrate = resolve_bitrate(builder)?;
         let frame_rate = resolve_fps(builder)?;
-        let rate_control = target_bitrate.map(|br| RateControl::new(br, frame_rate, qp));
+        let rate_control = target_bitrate.map(|br| RateControl::new(br, frame_rate, qp, bframes));
 
         let mut params = params;
         params.high_profile = i8x8;
@@ -233,6 +259,10 @@ impl H264Encoder {
             p8x8,
             p16x8,
             p8x8_sub,
+            b8x8,
+            b16x8,
+            b_l1,
+            direct_spatial,
             deblock,
             intra: IntraModes { i4x4, i8x8 },
             transform_8x8_mode: i8x8,
@@ -247,7 +277,11 @@ impl H264Encoder {
             past_reference: None,
             colocated: None,
             reference: None,
+            reference_poc: 0,
+            past_reference_poc: 0,
             draining: false,
+            #[cfg(test)]
+            coded_recons: Vec::new(),
             sps_rbsp,
             pps_rbsp,
         })
@@ -327,7 +361,7 @@ impl H264Encoder {
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(self.frame_num, 4); // frame_num
         bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
-        bw.put_bit(true); // direct_spatial_mv_pred_flag
+        bw.put_bit(self.direct_spatial); // direct_spatial_mv_pred_flag
         bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default (1, 1)
         bw.put_bit(false); // ref_pic_list_modification_flag_l0
         bw.put_bit(false); // ref_pic_list_modification_flag_l1
@@ -361,6 +395,9 @@ impl H264Encoder {
             self.p16x8,
             self.intra,
             self.transform_8x8_mode,
+            self.b8x8,
+            self.b16x8,
+            self.b_l1,
         );
         if self.cabac {
             Self::cabac_align(&mut bw);
@@ -514,6 +551,9 @@ impl H264Encoder {
             allow_p16x8,
             self.intra,
             self.transform_8x8_mode,
+            self.b8x8,
+            self.b16x8,
+            self.b_l1,
         );
         let reference = self
             .reference
@@ -590,6 +630,7 @@ impl H264Encoder {
         picture: &mut Picture,
         filter: bool,
         poc_lsb: u32,
+        poc: i32,
     ) -> (Vec<u8>, Vec<MbDeblockInfo>) {
         let past = self
             .past_reference
@@ -622,6 +663,13 @@ impl H264Encoder {
             self.p16x8,
             self.intra,
             self.transform_8x8_mode,
+            self.b8x8,
+            self.b16x8,
+            self.b_l1,
+        );
+        coder.set_direct(
+            self.direct_spatial,
+            [poc, self.reference_poc, self.past_reference_poc],
         );
         if self.cabac {
             Self::cabac_align(&mut bw);
@@ -826,10 +874,16 @@ impl H264Encoder {
 
     /// Codes one picture of the given kind at display index `display`.
     fn code_picture(&mut self, frame: &Frame, kind: PicKind, display: u32) -> Result<Packet> {
+        let rc_kind = match kind {
+            PicKind::I => PictureKind::I,
+            PicKind::P => PictureKind::P,
+            PicKind::B => PictureKind::B,
+        };
         // Rate control sets this picture's QP from the sizes of the pictures
-        // coded so far; the first picture keeps the base QP.
+        // coded so far and this picture type's share of the budget; the first
+        // picture keeps the base QP.
         if let Some(rc) = &self.rate_control {
-            self.qp = rc.qp_for_next();
+            self.qp = rc.qp_for_picture(rc_kind);
         }
         // B pictures are not references: a coarser QP spends fewer bits
         // without propagating the error.
@@ -850,6 +904,10 @@ impl H264Encoder {
             self.idr_display_base = display;
         }
         let poc_lsb = self.poc_lsb(display);
+        // Exact POC (2 per display frame from the last IDR), which the
+        // decoder reconstructs from the LSB and wraps; temporal direct needs
+        // the un-wrapped differences.
+        let poc = 2 * (display - self.idr_display_base) as i32;
 
         let mut data = Vec::with_capacity(
             self.sps_rbsp.len() + self.pps_rbsp.len() + 64 + picture.source.luma.len() / 8,
@@ -872,7 +930,7 @@ impl H264Encoder {
                 self.frame_num = (self.frame_num + 1) % MAX_FRAME_NUM;
                 (rbsp, info)
             }
-            PicKind::B => self.b_slice_rbsp(&mut picture, filter, poc_lsb),
+            PicKind::B => self.b_slice_rbsp(&mut picture, filter, poc_lsb, poc),
         };
         // In-loop deblocking: the reference for later pictures is the
         // filtered reconstruction, exactly what a decoder stores. The
@@ -881,6 +939,8 @@ impl H264Encoder {
         if filter {
             self.deblock_picture(&mut picture.recon, &mb_info);
         }
+        #[cfg(test)]
+        self.coded_recons.push((display, picture.recon.clone()));
         let nal_ref_idc = match kind {
             PicKind::I => 3,
             PicKind::P => 2,
@@ -898,13 +958,15 @@ impl H264Encoder {
 
         if kind != PicKind::B {
             self.past_reference = self.reference.take();
+            self.past_reference_poc = self.reference_poc;
             self.reference = Some(picture.recon);
+            self.reference_poc = poc;
         }
 
         // The coded size includes parameter sets on IDR pictures, as it
         // would in the stream a muxer writes.
         if let Some(rc) = &mut self.rate_control {
-            rc.record((data.len() * 8) as u64);
+            rc.record_picture((data.len() * 8) as u64, rc_kind);
         }
 
         self.qp = saved_qp;
@@ -1199,6 +1261,169 @@ mod tests {
             for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                 assert_reference_matches(frame, reference, t, width, height);
             }
+        }
+    }
+
+    /// A textured picture with strong per-frame change (the roundtrip
+    /// tests' moving content shape), where B partitions get selected.
+    fn gen_frame(width: u32, height: u32, t: u32) -> Frame {
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        let video = frame.video_mut().unwrap();
+        for (w, h, plane) in [
+            (width, height, 0u32),
+            (width / 2, height / 2, 1),
+            (width / 2, height / 2, 2),
+        ] {
+            let mut data = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let value = match plane {
+                        0 => (x * 7 + y * 13 + t * 29 + (x + t) * (y + 1)) as u8,
+                        1 => (x * 3 + y * 5 + t * 11 + 17) as u8,
+                        _ => (x + y * 2 + t * 7 + 34) as u8,
+                    };
+                    data.push(value);
+                }
+            }
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize: w as usize,
+            });
+        }
+        frame
+    }
+
+    /// Encodes `frames` with `options`, returning the packets and the
+    /// encoder's reconstruction of every picture, sorted by display index.
+    fn encode_and_collect(
+        frames: &[Frame],
+        width: u32,
+        height: u32,
+        options: &[(&str, &str)],
+    ) -> (Vec<Packet>, Vec<(u32, PaddedPlanes)>) {
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = width;
+        builder.height = height;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        for (key, value) in options {
+            builder.options.set(*key, *value);
+        }
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        let mut packets = Vec::new();
+        for frame in frames {
+            enc.send_frame(Some(frame)).unwrap();
+            while let Ok(packet) = enc.receive_packet() {
+                packets.push(packet);
+            }
+        }
+        enc.send_frame(None).unwrap();
+        while let Ok(packet) = enc.receive_packet() {
+            packets.push(packet);
+        }
+        let mut recons = enc.coded_recons.clone();
+        recons.sort_by_key(|(display, _)| *display);
+        (packets, recons)
+    }
+
+    /// Decodes `packets` with oxmpeg's own H.264 decoder.
+    fn decode_packets(packets: &[Packet]) -> Vec<Frame> {
+        let mut dec =
+            H264Decoder::new(CodecParameters::new(CodecId::H264, MediaType::Video)).unwrap();
+        let mut decoded = Vec::new();
+        for packet in packets {
+            let mut pkt = Packet::from_slice(packet.data.data());
+            pkt.pts = packet.pts;
+            dec.send_packet(Some(&pkt)).unwrap();
+            while let Ok(frame) = dec.receive_frame() {
+                decoded.push(frame);
+            }
+        }
+        dec.send_packet(None).unwrap();
+        while let Ok(frame) = dec.receive_frame() {
+            decoded.push(frame);
+        }
+        decoded
+    }
+
+    /// Every coded picture, B pictures included, must reconstruct exactly
+    /// what the decoder reconstructs from the emitted syntax: this is what
+    /// proves the encoder's MV prediction and syntax order match the spec.
+    #[test]
+    fn b_picture_reconstruction_matches_decoder() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames: Vec<Frame> = (0..12u32).map(|t| gen_frame(W, H, t)).collect();
+        // The new B partition tools must be selected on this clip, otherwise
+        // the comparison below would not cover them.
+        let (baseline, _) = encode_and_collect(
+            &frames,
+            W,
+            H,
+            &[
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("b8x8", "0"),
+                ("b16x8", "0"),
+            ],
+        );
+        let mut base_stream = Vec::new();
+        for p in &baseline {
+            base_stream.extend_from_slice(p.data.data());
+        }
+        for options in [
+            vec![("qp", "26"), ("bframes", "2")],
+            vec![("qp", "26"), ("bframes", "3")],
+            vec![("qp", "26"), ("bframes", "2"), ("entropy", "cabac")],
+            vec![("qp", "26"), ("bframes", "2"), ("direct", "temporal")],
+            vec![
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("entropy", "cabac"),
+                ("direct", "temporal"),
+            ],
+        ] {
+            let (packets, recons) = encode_and_collect(&frames, W, H, &options);
+            let mut stream = Vec::new();
+            for p in &packets {
+                stream.extend_from_slice(p.data.data());
+            }
+            assert_ne!(
+                stream, base_stream,
+                "{options:?}: B partitions must be used"
+            );
+            let decoded = decode_packets(&packets);
+            assert_eq!(decoded.len(), recons.len(), "{options:?}");
+            for (t, (frame, (_, recon))) in decoded.iter().zip(&recons).enumerate() {
+                assert_reference_matches(frame, recon, t, W, H);
+            }
+            let mut psnr_sum = 0.0;
+            for (source, decoded) in frames.iter().zip(&decoded) {
+                let mut mse = 0.0;
+                let mut count = 0u64;
+                let a = source.video().unwrap();
+                let b = decoded.video().unwrap();
+                for (plane_idx, (pa, pb)) in a.planes.iter().zip(&b.planes).enumerate() {
+                    let (w, h) = if plane_idx == 0 {
+                        (a.width as usize, a.height as usize)
+                    } else {
+                        (a.width.div_ceil(2) as usize, a.height.div_ceil(2) as usize)
+                    };
+                    for y in 0..h {
+                        for x in 0..w {
+                            let d = i32::from(pa.buffer.data()[pa.offset + y * pa.linesize + x])
+                                - i32::from(pb.buffer.data()[pb.offset + y * pb.linesize + x]);
+                            mse += f64::from(d * d);
+                            count += 1;
+                        }
+                    }
+                }
+                mse /= count as f64;
+                psnr_sum += 10.0 * (255.0 * 255.0 / mse).log10();
+            }
+            let mean = psnr_sum / frames.len() as f64;
+            println!("{options:?}: mean PSNR {mean:.2} dB");
+            assert!(mean > 34.0, "{options:?}: mean PSNR {mean:.2} dB");
         }
     }
 }

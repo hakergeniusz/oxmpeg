@@ -1,13 +1,15 @@
 //! Bitrate-based rate control for the H.264 encoder.
 //!
-//! VBV-lite model: the target for one picture is
-//! `target_bits_per_frame = bitrate / framerate`. Picture sizes feed an
-//! exponential moving average (alpha 1/4, so an IDR spike decays over a
-//! few pictures instead of pinning the QP). After each picture the QP is
-//! adjusted integrally by the log-domain error of that average:
+//! VBV-lite model with per-picture-type allocation: a picture's share of
+//! the frame budget is `PICTURE_WEIGHT` times the average picture of the
+//! current B-frame mix, so I pictures may spend the most, B pictures the
+//! least. The QP handed out for a picture is the anchor QP shifted by
+//! `-6 * log2(share)` (bits scale as `2^(-qp/6)`), and the size fed back is
+//! normalized to the average picture, so the anchor tracks the target
+//! regardless of which picture type just finished:
 //!
 //! ```text
-//! qp += clamp(K * log2(ema_bits / target_bits_per_frame), -6, +6)
+//! qp += clamp(K * log2(ema_normalized_bits / target_bits_per_frame), -6, +6)
 //! ```
 //!
 //! clamped to 0..=51, with K = 3. Integral action drives the long-run
@@ -28,6 +30,29 @@ pub const MAX_QP_STEP: f64 = 6.0;
 pub const EMA_ALPHA: f64 = 0.25;
 /// Assumed frame rate when neither an option nor a usable time base says so.
 pub const DEFAULT_FPS: f64 = 25.0;
+
+/// Which picture type one coded picture is, for the bit allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureKind {
+    I,
+    P,
+    B,
+}
+
+/// Relative bit cost of one picture type (I, P, B), before normalization
+/// by the mix average. Reference pictures carry the quality forward, B
+/// pictures only themselves, so they get the smallest share.
+pub const PICTURE_WEIGHT: [f64; 3] = [1.5, 1.0, 0.6];
+
+impl PictureKind {
+    fn index(self) -> usize {
+        match self {
+            PictureKind::I => 0,
+            PictureKind::P => 1,
+            PictureKind::B => 2,
+        }
+    }
+}
 
 /// Parse a frame-rate option value: `30`, `29.97` or `30000/1001`.
 pub fn parse_fps(value: &str) -> Result<f64> {
@@ -91,6 +116,9 @@ pub fn resolve_fps(builder: &EncoderBuilder) -> Result<f64> {
 #[derive(Debug, Clone)]
 pub struct RateControl {
     target_bits_per_frame: f64,
+    /// Weight of one average picture in the current B-frame mix: the
+    /// weighted mean of a P picture and its B pictures.
+    mix_weight: f64,
     /// QP state before rounding, integral in the log-domain error.
     current_qp: f64,
     ema_bits: Option<f64>,
@@ -99,9 +127,14 @@ pub struct RateControl {
 }
 
 impl RateControl {
-    pub fn new(bitrate_bps: u64, fps: f64, base_qp: u8) -> Self {
+    /// `bframes` is the number of B pictures between references; it sets
+    /// the average picture weight the per-type shares are normalized by.
+    pub fn new(bitrate_bps: u64, fps: f64, base_qp: u8, bframes: u32) -> Self {
+        let mix_weight =
+            (PICTURE_WEIGHT[1] + f64::from(bframes) * PICTURE_WEIGHT[2]) / f64::from(bframes + 1);
         Self {
             target_bits_per_frame: bitrate_bps as f64 / fps,
+            mix_weight,
             current_qp: f64::from(base_qp),
             ema_bits: None,
             frames: 0,
@@ -109,24 +142,44 @@ impl RateControl {
         }
     }
 
-    /// QP for the next picture: the base QP until the first measurement.
-    pub fn qp_for_next(&self) -> u8 {
-        self.current_qp.round().clamp(0.0, 51.0) as u8
+    /// Bit target of one picture of `kind`: its share of the frame budget.
+    pub fn picture_target(&self, kind: PictureKind) -> f64 {
+        self.target_bits_per_frame * PICTURE_WEIGHT[kind.index()] / self.mix_weight
     }
 
-    /// Record one coded picture of `bits` bits and adjust the QP.
+    /// QP for the next picture of `kind`: the base QP until the first
+    /// measurement, then the anchor shifted by the picture's bit share.
+    pub fn qp_for_picture(&self, kind: PictureKind) -> u8 {
+        let share = PICTURE_WEIGHT[kind.index()] / self.mix_weight;
+        let offset = -6.0 * share.log2();
+        (self.current_qp + offset).round().clamp(0.0, 51.0) as u8
+    }
+
+    /// QP for the next picture, assuming an average (P) picture.
+    pub fn qp_for_next(&self) -> u8 {
+        self.qp_for_picture(PictureKind::P)
+    }
+
+    /// Record one coded picture of `bits` bits and adjust the anchor QP.
     pub fn record(&mut self, bits: u64) {
-        let bits = bits as f64;
+        self.record_picture(bits, PictureKind::P);
+    }
+
+    /// Record one coded picture of `kind` of `bits` bits and adjust the
+    /// anchor QP: the size is normalized to an average picture first, so a
+    /// cheap B picture does not drag the whole stream's QP down.
+    pub fn record_picture(&mut self, bits: u64, kind: PictureKind) {
+        let normalized = bits as f64 * self.mix_weight / PICTURE_WEIGHT[kind.index()];
         let ema = match self.ema_bits {
-            None => bits,
-            Some(ema) => EMA_ALPHA * bits + (1.0 - EMA_ALPHA) * ema,
+            None => normalized,
+            Some(ema) => EMA_ALPHA * normalized + (1.0 - EMA_ALPHA) * ema,
         };
         self.ema_bits = Some(ema);
         let delta = (RC_GAIN * (ema.max(1.0) / self.target_bits_per_frame).log2())
             .clamp(-MAX_QP_STEP, MAX_QP_STEP);
         self.current_qp = (self.current_qp + delta).clamp(0.0, 51.0);
         self.frames += 1;
-        self.total_bits += bits as u64;
+        self.total_bits += bits;
     }
 
     /// Pictures recorded so far.
@@ -153,7 +206,7 @@ mod tests {
 
     #[test]
     fn first_picture_uses_base_qp() {
-        let rc = RateControl::new(100_000, 25.0, 26);
+        let rc = RateControl::new(100_000, 25.0, 26, 0);
         assert_eq!(rc.qp_for_next(), 26);
     }
 
@@ -161,11 +214,11 @@ mod tests {
     fn overspending_raises_qp_and_underspending_lowers_it() {
         // Target 4000 bits/frame. A 16000-bit moving average is 4x target:
         // delta = 3 * log2(4) = +6 QP (the per-step clamp bound).
-        let mut rc = RateControl::new(100_000, 25.0, 26);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
         rc.record(16_000);
         assert_eq!(rc.qp_for_next(), 32);
         // A 1000-bit average is 1/4 target: delta = -6 QP.
-        let mut rc = RateControl::new(100_000, 25.0, 26);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
         rc.record(1_000);
         assert_eq!(rc.qp_for_next(), 20);
     }
@@ -173,7 +226,7 @@ mod tests {
     #[test]
     fn adjustments_accumulate_integrally() {
         // Two consecutive 4x-target pictures move QP by 6 each time.
-        let mut rc = RateControl::new(100_000, 25.0, 26);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
         rc.record(16_000);
         rc.record(16_000);
         assert_eq!(rc.qp_for_next(), 38);
@@ -181,21 +234,21 @@ mod tests {
 
     #[test]
     fn on_target_keeps_qp() {
-        let mut rc = RateControl::new(100_000, 25.0, 30);
+        let mut rc = RateControl::new(100_000, 25.0, 30, 0);
         rc.record(4_000);
         assert_eq!(rc.qp_for_next(), 30);
     }
 
     #[test]
     fn qp_is_clamped_to_the_h264_range() {
-        let mut rc = RateControl::new(100_000, 25.0, 26);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
         rc.record(1_000_000_000);
         assert_eq!(rc.qp_for_next(), 32); // One clamped step first.
         for _ in 0..10 {
             rc.record(1_000_000_000);
         }
         assert_eq!(rc.qp_for_next(), 51);
-        let mut rc = RateControl::new(100_000, 25.0, 26);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
         rc.record(1);
         for _ in 0..10 {
             rc.record(1);
@@ -205,7 +258,7 @@ mod tests {
 
     #[test]
     fn moving_average_decays_an_idr_spike() {
-        let mut rc = RateControl::new(100_000, 25.0, 26);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
         rc.record(40_000); // IDR spike: 10x target.
         let after_spike = rc.qp_for_next();
         assert!(after_spike > 26);
@@ -220,6 +273,32 @@ mod tests {
         }
         assert_eq!(rc.qp_for_next(), settled);
         assert_eq!(rc.frames(), 51);
+    }
+
+    #[test]
+    fn picture_types_get_proportional_shares() {
+        // With two B pictures per anchor, B pictures get the highest QP
+        // (smallest share), I pictures the lowest.
+        let rc = RateControl::new(100_000, 25.0, 26, 2);
+        let i = rc.qp_for_picture(PictureKind::I);
+        let p = rc.qp_for_picture(PictureKind::P);
+        let b = rc.qp_for_picture(PictureKind::B);
+        assert!(i < p && p < b, "I {i} P {p} B {b}");
+        // One P and its two B pictures spend exactly three frame targets.
+        let mix =
+            (rc.picture_target(PictureKind::P) + 2.0 * rc.picture_target(PictureKind::B)) / 3.0;
+        assert!((mix - rc.target_bits_per_frame).abs() < 1e-9);
+    }
+
+    #[test]
+    fn b_picture_sizes_are_normalized_before_the_update() {
+        // The same raw size is a bigger overspend for a B picture (smaller
+        // budget), so it raises the anchor more than a P picture would.
+        let mut p = RateControl::new(100_000, 25.0, 26, 2);
+        p.record_picture(16_000, PictureKind::P);
+        let mut b = RateControl::new(100_000, 25.0, 26, 2);
+        b.record_picture(16_000, PictureKind::B);
+        assert!(b.current_qp > p.current_qp);
     }
 
     #[test]
