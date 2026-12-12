@@ -54,6 +54,14 @@ const MAX_POC_LSB: u32 = 16;
 /// (after deblocking) than the plain P_8x8 choice to be kept.
 const REFINE_MARGIN_PCT: u64 = 95;
 
+/// List order that puts the most used references first (ties keep DPB order),
+/// from per-reference 8x8-partition usage counts.
+fn usage_order(usage: &[u32; 8], count: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(usage[i]));
+    order
+}
+
 /// Which picture type one coded picture is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PicKind {
@@ -69,12 +77,39 @@ struct Picture {
     recon: PaddedPlanes,
 }
 
+/// Result of one P coding pass: the slice RBSP, which partitions were used,
+/// the deblock info and colocated snapshot of the reconstruction, the highest
+/// reference index and the list-0 reference usage.
+struct PSlicePass {
+    rbsp: Vec<u8>,
+    used_p8x8: bool,
+    used_p16x8: bool,
+    info: Vec<MbDeblockInfo>,
+    col: ColocatedPic,
+    max_ref: u8,
+    usage: [u32; 8],
+}
+
+/// One coded P picture candidate kept by the multi-pass decision.
+struct PSliceChoice {
+    rbsp: Vec<u8>,
+    recon: PaddedPlanes,
+    info: Vec<MbDeblockInfo>,
+    col: ColocatedPic,
+    max_ref: u8,
+    /// List-0 reference usage, which the order decision reads.
+    usage: [u32; 8],
+}
+
 /// One reconstructed reference picture in the encoder's DPB.
 struct RefPic {
     planes: PaddedPlanes,
     /// Exact picture order count, the identity the deblocking filter and
     /// list construction use.
     poc: i32,
+    /// `frame_num` of the picture (its PicNum), which
+    /// `ref_pic_list_modification` addresses references by.
+    frame_num: u32,
 }
 
 impl Picture {
@@ -353,10 +388,12 @@ impl H264Encoder {
         }
     }
 
-    /// Slice header for a non-IDR P slice: `num_refs` active list-0 references
-    /// and no list modification (the default order is the DPB order, most
-    /// recent first) (H.264 7.3.3).
-    fn slice_header_p(&self, bw: &mut BitWriter, filter: bool, poc_lsb: u32, num_refs: usize) {
+    /// Slice header for a non-IDR P slice with the given active list-0
+    /// references in coding order (H.264 7.3.3). When that order differs from
+    /// the default (DPB recency) order, `ref_pic_list_modification` reorders it
+    /// by PicNum.
+    fn slice_header_p(&self, bw: &mut BitWriter, filter: bool, poc_lsb: u32, refs: &[&RefPic]) {
+        let num_refs = refs.len();
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(0); // slice_type: P, and all slices of the picture have this type
         bw.put_ue(0); // pic_parameter_set_id
@@ -368,7 +405,33 @@ impl H264Encoder {
         } else {
             bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default (1)
         }
-        bw.put_bit(false); // ref_pic_list_modification_flag_l0
+        // ref_pic_list_modification (H.264 7.3.3.1): only when the chosen order
+        // is not the default list-0 initialization (8.2.4.2.1).
+        let identity = refs
+            .iter()
+            .enumerate()
+            .all(|(i, r)| std::ptr::eq(*r, &self.dpb[i]));
+        if identity {
+            bw.put_bit(false); // ref_pic_list_modification_flag_l0
+        } else {
+            bw.put_bit(true); // ref_pic_list_modification_flag_l0
+            tracing::debug!(
+                cur = self.frame_num,
+                order = ?refs.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
+                pocs = ?refs.iter().map(|r| r.poc).collect::<Vec<_>>(),
+                "RPLM signal l0"
+            );
+            // Each command is relative to the previous one's PicNum
+            // (picNumLXPred starts at CurrPicNum), modulo MaxPicNum
+            // (H.264 7.4.3, 8.2.4.2.2).
+            let mut pred = self.frame_num;
+            for r in refs {
+                bw.put_ue(0); // modification_of_pic_nums_idc: short-term, subtract
+                bw.put_ue(pred.wrapping_sub(r.frame_num).wrapping_sub(1) & (MAX_FRAME_NUM - 1)); // abs_diff_pic_num_minus1
+                pred = r.frame_num;
+            }
+            bw.put_ue(3); // end of ref_pic_list_modification
+        }
         // dec_ref_pic_marking(), IdrPicFlag = 0: sliding window
         bw.put_bit(false); // adaptive_ref_pic_marking_mode_flag
         if self.cabac {
@@ -505,53 +568,136 @@ impl H264Encoder {
         filter: bool,
         poc_lsb: u32,
     ) -> (Vec<u8>, Vec<MbDeblockInfo>, ColocatedPic, u8) {
+        let num_refs = self.p_ref_count();
+        let identity: Vec<usize> = (0..num_refs).collect();
+        let mut best = self.p_slice_choose(picture, &identity, filter, poc_lsb);
+        // Reference usage of that pass suggests a better list order: the most
+        // used reference first pays the shortest ref_idx and shares its MVs
+        // with the most neighbours. Reorder only when every active reference
+        // has a distinct PicNum, which ref_pic_list_modification needs to
+        // address them unambiguously.
+        let order = usage_order(&best.usage, num_refs);
+        if order != identity && self.ref_pic_nums_distinct(num_refs) {
+            let best_cost = self.slice_rd_cost(&picture.source, &best, filter);
+            let recon = picture.recon.clone();
+            let second = self.p_slice_choose(picture, &order, filter, poc_lsb);
+            if self.slice_rd_cost(&picture.source, &second, filter) < best_cost {
+                best = second;
+            } else {
+                picture.recon = recon;
+            }
+        }
+        picture.recon = best.recon;
+        (best.rbsp, best.info, best.col, best.max_ref)
+    }
+
+    /// The multi-pass P picture decision for one list-0 order: the full coding,
+    /// the coarser fallbacks, and the sub-partition refinement.
+    fn p_slice_choose(
+        &self,
+        picture: &mut Picture,
+        order: &[usize],
+        filter: bool,
+        poc_lsb: u32,
+    ) -> PSliceChoice {
         let recon_start = picture.recon.clone();
-        let (rbsp, used_p8x8, used_p16x8, info, col, max_ref) =
-            self.p_slice_pass(picture, self.p8x8, false, self.p16x8, filter, poc_lsb);
-        let mut best = (rbsp, picture.recon.clone(), info, col, max_ref);
-        let mut best_ssd = self.visible_ssd(&picture.source, &best.1);
+        let pass = self.p_slice_pass(
+            picture, self.p8x8, false, self.p16x8, filter, poc_lsb, order,
+        );
+        let mut best = PSliceChoice {
+            rbsp: pass.rbsp,
+            recon: picture.recon.clone(),
+            info: pass.info,
+            col: pass.col,
+            max_ref: pass.max_ref,
+            usage: pass.usage,
+        };
+        let mut best_ssd = self.visible_ssd(&picture.source, &best.recon);
         // At a fixed QP, a rate-distortion partition win that reconstructs
         // worse would lower PSNR. Fall back to the coarser coding whenever it
         // reconstructs better: first without 8x8 partitions, then without
         // 16x8/8x16 as well (plain 16x16 inter).
-        let mut best_used_p16x8 = used_p16x8;
-        if self.p8x8 && used_p8x8 {
+        let mut best_used_p16x8 = pass.used_p16x8;
+        if self.p8x8 && pass.used_p8x8 {
             picture.recon = recon_start.clone();
-            let (rbsp, _, used16, info, col, max_ref) =
-                self.p_slice_pass(picture, false, false, self.p16x8, filter, poc_lsb);
+            let fallback =
+                self.p_slice_pass(picture, false, false, self.p16x8, filter, poc_lsb, order);
             let ssd = self.visible_ssd(&picture.source, &picture.recon);
             if ssd < best_ssd {
                 best_ssd = ssd;
-                best = (rbsp, picture.recon.clone(), info, col, max_ref);
-                best_used_p16x8 = used16;
+                best_used_p16x8 = fallback.used_p16x8;
+                best = PSliceChoice {
+                    rbsp: fallback.rbsp,
+                    recon: picture.recon.clone(),
+                    info: fallback.info,
+                    col: fallback.col,
+                    max_ref: fallback.max_ref,
+                    usage: fallback.usage,
+                };
             }
         }
         if self.p16x8 && best_used_p16x8 {
             picture.recon = recon_start.clone();
-            let (rbsp, _, _, info, col, max_ref) =
-                self.p_slice_pass(picture, false, false, false, filter, poc_lsb);
+            let fallback = self.p_slice_pass(picture, false, false, false, filter, poc_lsb, order);
             let ssd = self.visible_ssd(&picture.source, &picture.recon);
             if ssd < best_ssd {
                 best_ssd = ssd;
-                best = (rbsp, picture.recon.clone(), info, col, max_ref);
+                best = PSliceChoice {
+                    rbsp: fallback.rbsp,
+                    recon: picture.recon.clone(),
+                    info: fallback.info,
+                    col: fallback.col,
+                    max_ref: fallback.max_ref,
+                    usage: fallback.usage,
+                };
             }
         }
-        if self.p8x8_sub && used_p8x8 {
+        if self.p8x8_sub && pass.used_p8x8 {
             picture.recon = recon_start;
-            let (rbsp, _, _, info, col, max_ref) =
-                self.p_slice_pass(picture, true, true, self.p16x8, filter, poc_lsb);
+            let refined =
+                self.p_slice_pass(picture, true, true, self.p16x8, filter, poc_lsb, order);
             let recon = picture.recon.clone();
             let ssd = self.visible_ssd(&picture.source, &recon);
-            let ssd_out = self.deblocked_ssd(&picture.source, &recon, &info, filter);
-            let best_out = self.deblocked_ssd(&picture.source, &best.1, &best.2, filter);
+            let ssd_out = self.deblocked_ssd(&picture.source, &recon, &refined.info, filter);
+            let best_out = self.deblocked_ssd(&picture.source, &best.recon, &best.info, filter);
             // Both the pre-filter error and the deblocked output must improve,
             // the latter by a margin.
             if ssd < best_ssd && ssd_out * 100 < best_out * REFINE_MARGIN_PCT {
-                best = (rbsp, recon, info, col, max_ref);
+                best = PSliceChoice {
+                    rbsp: refined.rbsp,
+                    recon,
+                    info: refined.info,
+                    col: refined.col,
+                    max_ref: refined.max_ref,
+                    usage: refined.usage,
+                };
             }
         }
-        picture.recon = best.1;
-        (best.0, best.2, best.3, best.4)
+        best
+    }
+
+    /// Rate-distortion cost of a coded P picture candidate:
+    /// `ssd + lambda^2 * bits`, with the same lambda the macroblock decisions
+    /// use, on the deblocked output a decoder reconstructs.
+    fn slice_rd_cost(&self, source: &PaddedPlanes, best: &PSliceChoice, filter: bool) -> f64 {
+        let ssd = self.deblocked_ssd(source, &best.recon, &best.info, filter);
+        let lambda = 0.85 * 2f64.powf((f64::from(self.qp) - 12.0) / 6.0);
+        ssd as f64 + lambda * lambda * (best.rbsp.len() as f64 * 8.0)
+    }
+
+    /// Whether the first `count` DPB entries have pairwise distinct
+    /// `frame_num` values, i.e. `ref_pic_list_modification` can address each
+    /// of them by PicNum.
+    fn ref_pic_nums_distinct(&self, count: usize) -> bool {
+        let mut seen = [false; MAX_FRAME_NUM as usize];
+        for r in self.dpb.iter().take(count) {
+            let n = (r.frame_num % MAX_FRAME_NUM) as usize;
+            if seen[n] {
+                return false;
+            }
+            seen[n] = true;
+        }
+        true
     }
 
     /// Squared error of the reconstruction after in-loop deblocking, i.e. of
@@ -571,8 +717,10 @@ impl H264Encoder {
         self.visible_ssd(source, &filtered)
     }
 
-    /// One coding pass over a P picture, returning the slice RBSP, whether
-    /// P_8x8 was used and the per-MB deblock info.
+    /// One coding pass over a P picture with list 0 in the given order (a
+    /// permutation of DPB indices), returning the slice RBSP, whether P_8x8
+    /// was used, the per-MB deblock info and the per-reference 8x8-partition
+    /// usage of the pass.
     #[allow(clippy::too_many_arguments)]
     fn p_slice_pass(
         &self,
@@ -582,14 +730,17 @@ impl H264Encoder {
         allow_p16x8: bool,
         filter: bool,
         poc_lsb: u32,
-    ) -> (Vec<u8>, bool, bool, Vec<MbDeblockInfo>, ColocatedPic, u8) {
+        order: &[usize],
+    ) -> PSlicePass {
         let num_refs = self.p_ref_count();
-        let refs: Vec<&PaddedPlanes> = self.dpb.iter().take(num_refs).map(|r| &r.planes).collect();
-        let pocs: Vec<i32> = self.dpb.iter().take(num_refs).map(|r| r.poc).collect();
+        debug_assert_eq!(order.len(), num_refs);
+        let ordered: Vec<&RefPic> = order.iter().map(|&i| &self.dpb[i]).collect();
+        let refs: Vec<&PaddedPlanes> = ordered.iter().map(|r| &r.planes).collect();
+        let pocs: Vec<i32> = ordered.iter().map(|r| r.poc).collect();
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_p(&mut bw, filter, poc_lsb, num_refs);
+        self.slice_header_p(&mut bw, filter, poc_lsb, &ordered);
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
@@ -626,20 +777,22 @@ impl H264Encoder {
                         mb_x,
                         mb_y,
                     );
+                    coder.note_mb_refs(mb_x, mb_y);
                     coded += 1;
                     cabac.end_of_slice(coded == total);
                 }
             }
             let mut data = bw.into_bytes();
             data.extend(cabac.finish());
-            return (
-                data,
-                coder.used_p8x8(),
-                coder.used_p16x8(),
-                coder.deblock_info([&pocs, &[]]),
-                coder.snapshot_colocated(&pocs),
-                coder.max_ref_l0(),
-            );
+            return PSlicePass {
+                rbsp: data,
+                used_p8x8: coder.used_p8x8(),
+                used_p16x8: coder.used_p16x8(),
+                info: coder.deblock_info([&pocs, &[]]),
+                col: coder.snapshot_colocated(&pocs),
+                max_ref: coder.max_ref_l0(),
+                usage: coder.ref_use(),
+            };
         }
         let mut skip_run = 0u32;
         for mb_y in 0..self.params.mb_height as usize {
@@ -654,20 +807,22 @@ impl H264Encoder {
                     pcm,
                     skip_run,
                 );
+                coder.note_mb_refs(mb_x, mb_y);
             }
         }
         if skip_run > 0 {
             bw.put_ue(skip_run);
         }
         bw.rbsp_trailing_bits();
-        (
-            bw.into_bytes(),
-            coder.used_p8x8(),
-            coder.used_p16x8(),
-            coder.deblock_info([&pocs, &[]]),
-            coder.snapshot_colocated(&pocs),
-            coder.max_ref_l0(),
-        )
+        PSlicePass {
+            rbsp: bw.into_bytes(),
+            used_p8x8: coder.used_p8x8(),
+            used_p16x8: coder.used_p16x8(),
+            info: coder.deblock_info([&pocs, &[]]),
+            col: coder.snapshot_colocated(&pocs),
+            max_ref: coder.max_ref_l0(),
+            usage: coder.ref_use(),
+        }
     }
 
     /// Reference lists of a B slice in the decoder's default order (H.264
@@ -986,6 +1141,9 @@ impl H264Encoder {
             data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_PPS, &self.pps_rbsp));
         }
         let filter = self.deblock_enabled();
+        // This picture's frame_num: the slice header writes it and the DPB
+        // entry keeps it as the PicNum ref_pic_list_modification addresses.
+        let pic_frame_num = self.frame_num;
         let (slice_rbsp, mb_info) = match kind {
             PicKind::I => {
                 let coded = self.i_slice_rbsp(&mut picture, filter);
@@ -1039,6 +1197,7 @@ impl H264Encoder {
             self.dpb.push_front(RefPic {
                 planes: picture.recon,
                 poc,
+                frame_num: pic_frame_num,
             });
             self.dpb.truncate(self.ref_capacity as usize);
         }

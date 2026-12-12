@@ -70,9 +70,11 @@
 //!   and it are coded as a P chain (a B picture cannot reference a picture
 //!   the IDR flushes).
 //! - `refs` (1..=8, default 1): reference frames kept in the DPB and activated
-//!   in P and B slices. Entries are the default list order (most recent first
-//!   for P; past-then-future for B list 0 and the reverse for list 1, H.264
-//!   8.2.4.2), so no `ref_pic_list_modification` is signalled.
+//!   in P and B slices. Entries start in the default list order (most recent
+//!   first for P; past-then-future for B list 0 and the reverse for list 1,
+//!   H.264 8.2.4.2). P slices then reorder list 0 by measured reference usage
+//!   when that wins the picture's rate-distortion cost, signalling the order
+//!   with `ref_pic_list_modification` (PicNum commands, H.264 7.3.3.1).
 //! - `bframes` (0..=3, default 0): number of B pictures between reference
 //!   pictures. B macroblocks are B_Skip / B_Direct_16x16 (spatial or temporal
 //!   direct), B_L0/L1/Bi_16x16, B_16x8, B_8x16, B_8x8 or intra, chosen by

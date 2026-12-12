@@ -764,6 +764,9 @@ pub struct MbCoder {
     ref_count_l1: usize,
     /// Highest list-0 reference index any partition selected so far.
     max_ref_l0: u8,
+    /// Per-reference count of 8x8 partitions committed to list 0 so far, used
+    /// to choose the slice's reference list order.
+    ref_use: [u32; 8],
     /// Whether B direct prediction is spatial (the slice header flag).
     direct_spatial: bool,
     /// POCs feeding temporal direct: current B picture and the colocated
@@ -842,6 +845,7 @@ impl MbCoder {
             ref_count_l0: 1,
             ref_count_l1: 1,
             max_ref_l0: 0,
+            ref_use: [0; 8],
             direct_spatial: true,
             direct_pocs: [0; 2],
             used_p8x8: false,
@@ -871,6 +875,27 @@ impl MbCoder {
     /// Highest list-0 reference index any partition selected so far.
     pub fn max_ref_l0(&self) -> u8 {
         self.max_ref_l0
+    }
+
+    /// Accumulates the list-0 references of the just-coded macroblock: one
+    /// count per 8x8 partition, read back from the motion context the
+    /// bitstream's prediction will use.
+    pub fn note_mb_refs(&mut self, mb_x: usize, mb_y: usize) {
+        for i in 0..4 {
+            let x8 = i % 2;
+            let y8 = i / 2;
+            let (_, ref_idx) = self
+                .mv_ctx
+                .get(mb_x as u32, mb_y as u32, x8 * 2 + y8 * 2 * 4);
+            if ref_idx >= 0 {
+                self.ref_use[ref_idx as usize] += 1;
+            }
+        }
+    }
+
+    /// Per-reference 8x8-partition usage counts of the coded macroblocks.
+    pub fn ref_use(&self) -> [u32; 8] {
+        self.ref_use
     }
 
     /// Whether any macroblock so far was coded as P_8x8.
