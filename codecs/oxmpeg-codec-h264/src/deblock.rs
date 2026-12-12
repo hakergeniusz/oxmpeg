@@ -1185,11 +1185,13 @@ fn compute_luma_bs(
             };
 
             // FFmpeg h264_loopfilter.c:557-559: horizontal inter MB boundary
-            // with mixed interlace modes → bS=1, skip MV check.
+            // with mixed interlace modes → bS baseline 1 and no MV check, but
+            // the nnz loop still runs afterwards (h264_loopfilter.c:568-580)
+            // and raises bS to 2 when either side has coefficients.
             if is_mb_edge && !is_vertical && !p_intra && !q_intra {
                 let neighbor_field = mb_info[nbr.top.expect("top neighbor at mb_y > 0")].mb_field;
                 if cur.mb_field != neighbor_field {
-                    *bs_val = 1;
+                    *bs_val = if p_nnz != 0 || q_nnz != 0 { 2 } else { 1 };
                     continue;
                 }
             }
