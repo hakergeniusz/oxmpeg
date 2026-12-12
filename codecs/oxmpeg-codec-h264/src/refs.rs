@@ -829,6 +829,7 @@ pub fn mark_first_field(
     max_frame_num: u32,
     max_num_ref_frames: u32,
     current_dpb_idx: Option<usize>,
+    structure: u8,
 ) {
     trace!(
         adaptive = slice_hdr.adaptive_ref_pic_marking,
@@ -846,7 +847,7 @@ pub fn mark_first_field(
             max_frame_num,
             current_dpb_idx,
             max_num_ref_frames,
-            1, // first field of a PAFF pair is the top field
+            structure,
         );
     } else {
         sliding_window_first_field(
