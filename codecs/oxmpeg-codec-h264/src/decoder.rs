@@ -194,6 +194,9 @@ pub struct H264Decoder {
     fmo_rejected: bool,
     /// NALFF length size for MP4/avcC-style streams (0 = Annex B).
     nalff_length_size: u8,
+    /// x264 build number from the SEI user data (-1 = unknown). Mirrors
+    /// FFmpeg h->x264_build; some 4:4:4 CABAC context rules depend on it.
+    x264_build: i32,
     /// Codec descriptor for the Decoder trait.
     codec_descriptor: CodecDescriptor,
     /// In-progress frame decode context for multi-slice frames.
@@ -506,6 +509,7 @@ impl H264Decoder {
             draining: false,
             fmo_rejected: false,
             nalff_length_size: 0,
+            x264_build: -1,
             codec_descriptor: CodecDescriptor {
                 id: CodecId::H264,
                 media_type: MediaType::Video,
@@ -1191,8 +1195,12 @@ impl H264Decoder {
                     );
 
                     // Start new frame context
-                    self.current_fdc =
-                        Some(FrameDecodeContext::new(&sps, &pps, Some(&self.buffer_pool)));
+                    self.current_fdc = Some(FrameDecodeContext::new(
+                        &sps,
+                        &pps,
+                        Some(&self.buffer_pool),
+                        self.x264_build,
+                    ));
                     if let Some(fdc) = self.current_fdc.as_mut() {
                         // Structure of this picture's first field (0 = frame
                         // picture). The worker decodes that field first and
@@ -1760,9 +1768,14 @@ impl H264Decoder {
                     self.current_fdc = Some(fdc);
                 }
             }
-            // SEI, AUD, Filler, and other NAL types are silently ignored.
-            NalUnitType::Sei
-            | NalUnitType::Aud
+            // SEI, AUD, Filler, and other NAL types are silently ignored,
+            // except the x264 build number, which some 4:4:4 context rules use.
+            NalUnitType::Sei => {
+                if let Some(build) = crate::sei::parse_sei(&nalu.data).x264_build {
+                    self.x264_build = build;
+                }
+            }
+            NalUnitType::Aud
             | NalUnitType::Filler
             | NalUnitType::EndSequence
             | NalUnitType::EndStream
@@ -2683,10 +2696,14 @@ impl H264Decoder {
         // This holds the bottom MB of the previous pair, which is the spatial
         // top neighbor of a field-mode bottom MB (FFmpeg: top_xy = mb_xy -
         // (mb_stride << MB_FIELD)).
+        // 4:4:4 chroma planes have 16 blocks each, so their top row is 4
+        // entries wide (FFmpeg non_zero_count stores 16 per plane); 4:2:0 and
+        // 4:2:2 use 2.
+        let chroma_nz_w = if sps.chroma_format_idc == 3 { 4 } else { 2 };
         let mut saved_top_modes_cavlc = [-1i8; 4];
         let mut saved_top_nz_luma_cavlc = [0u8; 4];
-        let mut saved_top_nz_cb_cavlc = [0u8; 2];
-        let mut saved_top_nz_cr_cavlc = [0u8; 2];
+        let mut saved_top_nz_cb_cavlc = [0u8; 4];
+        let mut saved_top_nz_cr_cavlc = [0u8; 4];
         // Snapshot taken right after the top MB of a pair is decoded. A
         // field-mode top MB in the next pair row uses the same-column top MB
         // two rows up (FFmpeg: top_xy = mb_xy - 2*mb_stride). Keep one
@@ -2694,13 +2711,13 @@ impl H264Decoder {
         // by every pair in a row and then feeds the wrong column next row.
         let mut pair_top_modes = vec![[-1i8; 4]; mb_width as usize];
         let mut pair_top_nz_luma = vec![[0u8; 4]; mb_width as usize];
-        let mut pair_top_nz_cb = vec![[0u8; 2]; mb_width as usize];
-        let mut pair_top_nz_cr = vec![[0u8; 2]; mb_width as usize];
+        let mut pair_top_nz_cb = vec![[0u8; 4]; mb_width as usize];
+        let mut pair_top_nz_cr = vec![[0u8; 4]; mb_width as usize];
         let mut pair_top_field = vec![false; mb_width as usize];
         let mut prev_pair_top_modes = [-1i8; 4];
         let mut prev_pair_top_nz_luma = [0u8; 4];
-        let mut prev_pair_top_nz_cb = [0u8; 2];
-        let mut prev_pair_top_nz_cr = [0u8; 2];
+        let mut prev_pair_top_nz_cb = [0u8; 4];
+        let mut prev_pair_top_nz_cr = [0u8; 4];
         let mut prev_pair_top_field = false;
 
         'pair_loop: loop {
@@ -2734,29 +2751,33 @@ impl H264Decoder {
                     }
                     // MBAFF: save top-row context before top MB overwrites it.
                     let base = mb_x as usize * 4;
-                    let base_chroma = mb_x as usize * 2;
+                    let base_chroma = mb_x as usize * chroma_nz_w;
                     saved_top_modes_cavlc
                         .copy_from_slice(&fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]);
                     saved_top_nz_luma_cavlc
                         .copy_from_slice(&fdc.neighbor_ctx.top_nz_luma[base..base + 4]);
-                    saved_top_nz_cb_cavlc
-                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + 2]);
-                    saved_top_nz_cr_cavlc
-                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + 2]);
+                    saved_top_nz_cb_cavlc[..chroma_nz_w].copy_from_slice(
+                        &fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + chroma_nz_w],
+                    );
+                    saved_top_nz_cr_cavlc[..chroma_nz_w].copy_from_slice(
+                        &fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + chroma_nz_w],
+                    );
                 } else {
                     // Snapshot the top MB of this pair right after it was
                     // decoded (skip or coded); the next pair's field-mode
                     // top MB may use it as the top neighbor.
                     let base = mb_x as usize * 4;
-                    let base_chroma = mb_x as usize * 2;
+                    let base_chroma = mb_x as usize * chroma_nz_w;
                     pair_top_modes[mb_x as usize]
                         .copy_from_slice(&fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]);
                     pair_top_nz_luma[mb_x as usize]
                         .copy_from_slice(&fdc.neighbor_ctx.top_nz_luma[base..base + 4]);
-                    pair_top_nz_cb[mb_x as usize]
-                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + 2]);
-                    pair_top_nz_cr[mb_x as usize]
-                        .copy_from_slice(&fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + 2]);
+                    pair_top_nz_cb[mb_x as usize][..chroma_nz_w].copy_from_slice(
+                        &fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + chroma_nz_w],
+                    );
+                    pair_top_nz_cr[mb_x as usize][..chroma_nz_w].copy_from_slice(
+                        &fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + chroma_nz_w],
+                    );
                     pair_top_field[mb_x as usize] = mb_field_decoding_flag;
                     // Save top's right edge, load bottom's left. Keep the
                     // previous pair's top right edge for LTOP remapping of
@@ -2778,15 +2799,15 @@ impl H264Decoder {
                     // intra4x4 modes.
                     if mb_field_decoding_flag {
                         let base = mb_x as usize * 4;
-                        let base_chroma = mb_x as usize * 2;
+                        let base_chroma = mb_x as usize * chroma_nz_w;
                         fdc.neighbor_ctx.top_intra4x4_mode[base..base + 4]
                             .copy_from_slice(&saved_top_modes_cavlc);
                         fdc.neighbor_ctx.top_nz_luma[base..base + 4]
                             .copy_from_slice(&saved_top_nz_luma_cavlc);
-                        fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + 2]
-                            .copy_from_slice(&saved_top_nz_cb_cavlc);
-                        fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + 2]
-                            .copy_from_slice(&saved_top_nz_cr_cavlc);
+                        fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + chroma_nz_w]
+                            .copy_from_slice(&saved_top_nz_cb_cavlc[..chroma_nz_w]);
+                        fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + chroma_nz_w]
+                            .copy_from_slice(&saved_top_nz_cr_cavlc[..chroma_nz_w]);
                     }
                 }
                 fdc.neighbor_ctx.top_available = cur_y > 0
@@ -2937,13 +2958,13 @@ impl H264Decoder {
                 // bottom MB kept in the persistent cache.
                 if mb_field_decoding_flag && cur_y & 1 == 0 && prev_pair_top_field {
                     let base = mb_x as usize * 4;
-                    let base_chroma = mb_x as usize * 2;
+                    let base_chroma = mb_x as usize * chroma_nz_w;
                     view.top_intra4x4_mode[base..base + 4].copy_from_slice(&prev_pair_top_modes);
                     view.top_nz_luma[base..base + 4].copy_from_slice(&prev_pair_top_nz_luma);
-                    view.top_nz_cb[base_chroma..base_chroma + 2]
-                        .copy_from_slice(&prev_pair_top_nz_cb);
-                    view.top_nz_cr[base_chroma..base_chroma + 2]
-                        .copy_from_slice(&prev_pair_top_nz_cr);
+                    view.top_nz_cb[base_chroma..base_chroma + chroma_nz_w]
+                        .copy_from_slice(&prev_pair_top_nz_cb[..chroma_nz_w]);
+                    view.top_nz_cr[base_chroma..base_chroma + chroma_nz_w]
+                        .copy_from_slice(&prev_pair_top_nz_cr[..chroma_nz_w]);
                     view.top_available = cur_y >= 2
                         && fdc.slice_table[(mb_addr - 2 * mb_width) as usize] == fdc.current_slice;
                 }
@@ -2964,7 +2985,7 @@ impl H264Decoder {
                 // write_back_non_zero_count/write_back_intra_pred_mode store
                 // the current MB in frame order regardless of field mode.
                 let base = mb_x as usize * 4;
-                let base_chroma = mb_x as usize * 2;
+                let base_chroma = mb_x as usize * chroma_nz_w;
                 fdc.neighbor_ctx.left_nz = updated.left_nz;
                 fdc.neighbor_ctx.left_intra4x4_mode = updated.left_intra4x4_mode;
                 fdc.neighbor_ctx.left_available = updated.left_available;
@@ -2972,10 +2993,10 @@ impl H264Decoder {
                     .copy_from_slice(&updated.top_intra4x4_mode[base..base + 4]);
                 fdc.neighbor_ctx.top_nz_luma[base..base + 4]
                     .copy_from_slice(&updated.top_nz_luma[base..base + 4]);
-                fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + 2]
-                    .copy_from_slice(&updated.top_nz_cb[base_chroma..base_chroma + 2]);
-                fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + 2]
-                    .copy_from_slice(&updated.top_nz_cr[base_chroma..base_chroma + 2]);
+                fdc.neighbor_ctx.top_nz_cb[base_chroma..base_chroma + chroma_nz_w]
+                    .copy_from_slice(&updated.top_nz_cb[base_chroma..base_chroma + chroma_nz_w]);
+                fdc.neighbor_ctx.top_nz_cr[base_chroma..base_chroma + chroma_nz_w]
+                    .copy_from_slice(&updated.top_nz_cr[base_chroma..base_chroma + chroma_nz_w]);
                 decode_result?;
                 post_decode_mb_hires(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1, None);
                 mbs_decoded += 1;
@@ -3073,6 +3094,7 @@ impl H264Decoder {
 
         // Initialize CABAC neighbor context
         let mut cabac_nb = CabacNeighborCtx::new(mb_width, mb_height);
+        cabac_nb.x264_build = fdc.x264_build;
 
         // Decode macroblocks. PAFF field MB addresses are in field rows;
         // reconstruction buffers use frame rows with doubled stride.
@@ -3180,6 +3202,7 @@ impl H264Decoder {
                             true,
                             false,
                             false,
+                            false,
                             // B-slice skipped MBs carry MB_TYPE_DIRECT2 (FFmpeg
                             // decode_mb_skip), so they count as direct neighbors.
                             hdr.slice_type.is_b(),
@@ -3269,6 +3292,7 @@ impl H264Decoder {
                     mb_idx,
                     false,
                     mb.is_intra16x16 || mb.is_pcm,
+                    mb.is_pcm,
                     mb.is_intra,
                     mb.is_direct,
                     mb.cbp,
@@ -3540,6 +3564,7 @@ impl H264Decoder {
                             true,
                             false,
                             false,
+                            false,
                             // B-slice skipped MBs carry MB_TYPE_DIRECT2 (FFmpeg
                             // decode_mb_skip), so they count as direct neighbors.
                             hdr.slice_type.is_b(),
@@ -3650,6 +3675,7 @@ impl H264Decoder {
                     mb_idx,
                     false,
                     mb.is_intra16x16 || mb.is_pcm,
+                    mb.is_pcm,
                     mb.is_intra,
                     mb.is_direct,
                     mb.cbp,

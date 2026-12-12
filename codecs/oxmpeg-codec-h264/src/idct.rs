@@ -82,7 +82,10 @@ impl IdctPixel for u16 {
     }
     #[inline]
     fn idct8_add(dst: &mut [Self], stride: usize, coeffs: &mut [i16; 64]) {
-        idct8x8_add_impl(dst, stride, coeffs);
+        // FFmpeg compiles the 8x8 IDCT template with `dctcoef = int32_t` for
+        // BIT_DEPTH > 8: the first butterfly pass can exceed i16 and must not
+        // be truncated before the second pass.
+        idct8x8_add_impl_wide(dst, stride, coeffs);
     }
     #[inline]
     fn idct8_dc_add(dst: &mut [Self], stride: usize, dc: &mut i16) {
@@ -382,6 +385,99 @@ fn idct8x8_add_impl<P: Pixel>(dst: &mut [P], stride: usize, coeffs: &mut [i16; 6
             + coeffs[i + 40] as i32
             + coeffs[i + 8] as i32
             + (coeffs[i + 8] as i32 >> 1);
+
+        let b1 = (a7 >> 2) + a1;
+        let b3 = a3 + (a5 >> 2);
+        let b5 = (a3 >> 2) - a5;
+        let b7 = a7 - (a1 >> 2);
+
+        // SAFETY: 7*stride+7 < dst.len() proven by the assert above; i<8.
+        unsafe {
+            let p = dst.as_mut_ptr();
+            *p.add(i) = P::from_i32((*p.add(i)).to_i32() + ((b0 + b7) >> 6));
+            *p.add(stride + i) = P::from_i32((*p.add(stride + i)).to_i32() + ((b2 + b5) >> 6));
+            *p.add(2 * stride + i) =
+                P::from_i32((*p.add(2 * stride + i)).to_i32() + ((b4 + b3) >> 6));
+            *p.add(3 * stride + i) =
+                P::from_i32((*p.add(3 * stride + i)).to_i32() + ((b6 + b1) >> 6));
+            *p.add(4 * stride + i) =
+                P::from_i32((*p.add(4 * stride + i)).to_i32() + ((b6 - b1) >> 6));
+            *p.add(5 * stride + i) =
+                P::from_i32((*p.add(5 * stride + i)).to_i32() + ((b4 - b3) >> 6));
+            *p.add(6 * stride + i) =
+                P::from_i32((*p.add(6 * stride + i)).to_i32() + ((b2 - b5) >> 6));
+            *p.add(7 * stride + i) =
+                P::from_i32((*p.add(7 * stride + i)).to_i32() + ((b0 - b7) >> 6));
+        }
+    }
+
+    *coeffs = [0i16; 64];
+}
+
+/// 8x8 IDCT with 32-bit intermediates, for high bit depths.
+///
+/// Mirrors [`idct8x8_add_impl`] but keeps the first pass in `i32`: FFmpeg's
+/// `ff_h264_idct8_add` uses `dctcoef = int32_t` when `BIT_DEPTH > 8`. The
+/// round trip through `i16` between passes overflows at 10-bit with large
+/// coefficients and saturates whole rows of the reconstructed block.
+fn idct8x8_add_impl_wide<P: Pixel>(dst: &mut [P], stride: usize, coeffs: &mut [i16; 64]) {
+    let mut c = [0i32; 64];
+    for (d, s) in c.iter_mut().zip(coeffs.iter()) {
+        *d = *s as i32;
+    }
+    // Add rounding bias
+    c[0] = c[0].wrapping_add(32);
+
+    // First pass: row transform with 32-bit intermediates.
+    for i in 0..8 {
+        let row = i * 8;
+        let a0 = c[row] + c[row + 4];
+        let a2 = c[row] - c[row + 4];
+        let a4 = (c[row + 2] >> 1) - c[row + 6];
+        let a6 = (c[row + 6] >> 1) + c[row + 2];
+
+        let b0 = a0 + a6;
+        let b2 = a2 + a4;
+        let b4 = a2 - a4;
+        let b6 = a0 - a6;
+
+        let a1 = -c[row + 3] + c[row + 5] - c[row + 7] - (c[row + 7] >> 1);
+        let a3 = c[row + 1] + c[row + 7] - c[row + 3] - (c[row + 3] >> 1);
+        let a5 = -c[row + 1] + c[row + 7] + c[row + 5] + (c[row + 5] >> 1);
+        let a7 = c[row + 3] + c[row + 5] + c[row + 1] + (c[row + 1] >> 1);
+
+        let b1 = (a7 >> 2) + a1;
+        let b3 = a3 + (a5 >> 2);
+        let b5 = (a3 >> 2) - a5;
+        let b7 = a7 - (a1 >> 2);
+
+        c[row] = b0 + b7;
+        c[row + 7] = b0 - b7;
+        c[row + 1] = b2 + b5;
+        c[row + 6] = b2 - b5;
+        c[row + 2] = b4 + b3;
+        c[row + 5] = b4 - b3;
+        c[row + 3] = b6 + b1;
+        c[row + 4] = b6 - b1;
+    }
+
+    // Second pass: column transform and add to destination.
+    assert!(7 * stride + 7 < dst.len());
+    for i in 0..8 {
+        let a0 = c[i] + c[i + 32];
+        let a2 = c[i] - c[i + 32];
+        let a4 = (c[i + 16] >> 1) - c[i + 48];
+        let a6 = (c[i + 48] >> 1) + c[i + 16];
+
+        let b0 = a0 + a6;
+        let b2 = a2 + a4;
+        let b4 = a2 - a4;
+        let b6 = a0 - a6;
+
+        let a1 = -c[i + 24] + c[i + 40] - c[i + 56] - (c[i + 56] >> 1);
+        let a3 = c[i + 8] + c[i + 56] - c[i + 24] - (c[i + 24] >> 1);
+        let a5 = -c[i + 8] + c[i + 56] + c[i + 40] + (c[i + 40] >> 1);
+        let a7 = c[i + 24] + c[i + 40] + c[i + 8] + (c[i + 8] >> 1);
 
         let b1 = (a7 >> 2) + a1;
         let b3 = a3 + (a5 >> 2);

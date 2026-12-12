@@ -358,6 +358,13 @@ pub struct CabacNeighborCtx {
     /// Used when the single-row NeighborContext buffer is wrong due to MBAFF pair overwrites.
     /// -1 if unavailable. Length = `mb_width * mb_height * 4`.
     pub intra4x4_modes_top: Vec<i8>,
+    /// Per-MB I_PCM flag (FFmpeg `IS_INTRA_PCM(mb_type)` of the neighbor).
+    /// The CHROMA444 8x8DCT coded-block-flag fixup uses 64 as the neighbour
+    /// NNZ only for I_PCM neighbours and 0 otherwise (h264_cabac.c:2380-2395).
+    pub mb_is_pcm: Vec<bool>,
+    /// x264 build number from SEI (-1 = unknown). FFmpeg's CHROMA444 8x8DCT
+    /// CBF fixup has a legacy branch for x264 builds before 151.
+    pub x264_build: i32,
 }
 
 impl CabacNeighborCtx {
@@ -368,6 +375,8 @@ impl CabacNeighborCtx {
             mb_width,
             mb_skip: vec![false; total_mbs],
             mb_type_intra16x16_or_pcm: vec![false; total_mbs],
+            mb_is_pcm: vec![false; total_mbs],
+            x264_build: -1,
             cbp: vec![0; total_mbs],
             chroma_pred_mode: vec![0; total_mbs],
             nz_count: vec![0; total_mbs * 48],
@@ -478,6 +487,7 @@ impl CabacNeighborCtx {
         mb_idx: usize,
         is_skip: bool,
         is_intra16x16_or_pcm: bool,
+        is_pcm: bool,
         is_intra: bool,
         is_direct: bool,
         cbp: u32,
@@ -487,6 +497,7 @@ impl CabacNeighborCtx {
     ) {
         self.mb_skip[mb_idx] = is_skip;
         self.mb_type_intra16x16_or_pcm[mb_idx] = is_intra16x16_or_pcm;
+        self.mb_is_pcm[mb_idx] = is_pcm;
         self.mb_intra[mb_idx] = is_intra;
         self.mb_direct[mb_idx] = is_direct;
         self.cbp[mb_idx] = cbp;
@@ -1889,7 +1900,10 @@ fn decode_cabac_residual(
 /// left neighbour is the cache slot `scan8[4*i8x8]-1` and the top neighbour
 /// is `scan8[4*i8x8]-8` (h264_cabac.c:1888 `ctx_cat`, get_cabac_cbf_ctx).
 /// In 4:4:4 the CHROMA444 8x8DCT fixup (h264_cabac.c:2349-2385) overwrites
-/// edge slots with 64/0 when the neighbour does not use 8x8DCT.
+/// edge slots with 64/0 when the neighbour does not use 8x8DCT: 64 only when
+/// the neighbour is I_PCM, 0 otherwise (FFmpeg's `x264_build >= 151` branch,
+/// which is also what FFmpeg uses when the stream has no x264 SEI, since
+/// x264_build defaults to -1 and the comparison is unsigned).
 #[allow(clippy::too_many_arguments)]
 fn get_8x8_cbf_nz(
     cabac_nb: &CabacNeighborCtx,
@@ -1917,7 +1931,10 @@ fn get_8x8_cbf_nz(
             if cabac_nb.transform_8x8[li] {
                 let remapped = LEFT_LUMA_NZ_ROW[left_block_option as usize][row] as usize;
                 cabac_nb.nz_count[li * 48 + p16 + remapped * 4 + 3]
-            } else if is_intra {
+            } else if (cabac_nb.x264_build as u32) < 151 {
+                // FFmpeg's legacy x264 branch keys on the current MB's type.
+                if is_intra { 64 } else { 0 }
+            } else if cabac_nb.mb_is_pcm[li] {
                 64
             } else {
                 0
@@ -1931,7 +1948,9 @@ fn get_8x8_cbf_nz(
     } else if let Some(ti) = top_idx {
         if cabac_nb.transform_8x8[ti] {
             cabac_nb.nz_count[ti * 48 + p16 + 12 + 2 * i8x8]
-        } else if is_intra {
+        } else if (cabac_nb.x264_build as u32) < 151 {
+            if is_intra { 64 } else { 0 }
+        } else if cabac_nb.mb_is_pcm[ti] {
             64
         } else {
             0

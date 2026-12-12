@@ -1712,7 +1712,11 @@ fn deblock_mbaff_first_vert_edge(
             let high_depth = pic.is_high_depth();
             if cur.mb_field {
                 if high_depth {
-                    let plane = if comp == 0 { &mut pic.u16 } else { &mut pic.v16 };
+                    let plane = if comp == 0 {
+                        &mut pic.u16
+                    } else {
+                        &mut pic.v16
+                    };
                     filter_mbaff_edge_luma(
                         plane,
                         luma_base,
@@ -1755,7 +1759,11 @@ fn deblock_mbaff_first_vert_edge(
             } else {
                 let double_stride = 2 * luma_stride;
                 if high_depth {
-                    let plane = if comp == 0 { &mut pic.u16 } else { &mut pic.v16 };
+                    let plane = if comp == 0 {
+                        &mut pic.u16
+                    } else {
+                        &mut pic.v16
+                    };
                     filter_mbaff_edge_luma(
                         plane,
                         luma_base,
@@ -1977,7 +1985,11 @@ fn deblock_mbaff_horiz_edge0(
                 // filter (FFmpeg h264_loopfilter.c:601-603 / 612-614
                 // filter_mb_edgev/h for chroma444), only the QP differs.
                 if pic.is_high_depth() {
-                    let plane = if comp == 0 { &mut pic.u16 } else { &mut pic.v16 };
+                    let plane = if comp == 0 {
+                        &mut pic.u16
+                    } else {
+                        &mut pic.v16
+                    };
                     filter_mb_edge_luma(
                         false, // horizontal
                         plane,
