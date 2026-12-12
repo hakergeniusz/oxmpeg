@@ -935,6 +935,104 @@ fn pred_chroma_8x8_dc<P: Pixel>(
     }
 }
 
+/// Mirror of FFmpeg `ff_h264_check_intra_pred_mode` (h264_parse.c:182-221).
+///
+/// `left_mask` keeps FFmpeg's per-4x4-block-row sample availability bits
+/// (0x8000 row 0, 0x2000 row 1, 0x80 row 2, 0x20 row 3). The returned mode
+/// may be a substitute DC variant: 4 = LEFT_DC, 5 = TOP_DC, 6 = DC_128 and
+/// 7-10 the "mad cow" MBAFF DC modes (only for chroma).
+pub fn check_intra_pred_mode(top_avail: bool, left_mask: u16, mode: u8, is_chroma: bool) -> u8 {
+    const TOP: [i8; 4] = [4, 1, -1, -1];
+    const LEFT: [i8; 5] = [5, -1, 2, -1, 6];
+    let mut m = mode as i8;
+    if !top_avail {
+        m = TOP.get(m as usize).copied().unwrap_or(-1);
+        if m < 0 {
+            return mode;
+        }
+    }
+    if left_mask & 0x8080 != 0x8080 {
+        if m as usize >= LEFT.len() {
+            return mode;
+        }
+        m = LEFT[m as usize];
+        if m < 0 {
+            return mode;
+        }
+        if is_chroma && left_mask & 0x8080 != 0 {
+            m = 7 + i8::from(left_mask & 0x8000 == 0) + 2 * i8::from(m == 6);
+        }
+    }
+    m as u8
+}
+
+/// Chroma prediction with FFmpeg's checked mode set (0-10).
+///
+/// Modes 0-6 are the bitstream modes plus the LEFT_DC / TOP_DC / DC_128
+/// substitutes; 7-10 are FFmpeg's "mad cow" DC variants for MBAFF with
+/// constrained intra prediction, which combine a base DC fill with a
+/// top-left or bottom quadrants override (h264pred_template.c:694-744).
+pub fn predict_chroma_8x8_checked<P: Pixel>(
+    dst: &mut [P],
+    stride: usize,
+    mode: u8,
+    top: &[P],
+    left: &[P],
+    top_left: P,
+) {
+    match mode {
+        0 => pred_chroma_8x8_dc(dst, stride, top, left, true, true),
+        1 => pred_chroma_8x8_horizontal(dst, stride, left),
+        2 => pred_chroma_8x8_vertical(dst, stride, top),
+        3 => pred_chroma_8x8_plane(dst, stride, top, left, top_left),
+        4 => pred_chroma_8x8_dc(dst, stride, top, left, false, true),
+        5 => pred_chroma_8x8_dc(dst, stride, top, left, true, false),
+        6 => pred_chroma_8x8_dc(dst, stride, top, left, false, false),
+        7 => {
+            pred_chroma_8x8_dc(dst, stride, top, left, true, false);
+            fill_4x4(dst, stride, 0, 0, dc4x4(top, Some(left)));
+        }
+        8 => {
+            pred_chroma_8x8_dc(dst, stride, top, left, true, true);
+            fill_4x4(dst, stride, 0, 0, dc4x4(top, None));
+        }
+        9 => {
+            pred_chroma_8x8_dc(dst, stride, top, left, false, true);
+            fill_4x4(dst, stride, 0, 4, P::from_i32(P::MID));
+            fill_4x4(dst, stride, 4, 4, P::from_i32(P::MID));
+        }
+        10 => {
+            pred_chroma_8x8_dc(dst, stride, top, left, false, true);
+            fill_4x4(dst, stride, 0, 0, P::from_i32(P::MID));
+            fill_4x4(dst, stride, 4, 0, P::from_i32(P::MID));
+        }
+        _ => {}
+    }
+}
+
+/// FFmpeg `pred4x4_dc` / `pred4x4_top_dc` DC value for one 4x4 block.
+fn dc4x4<P: Pixel>(top: &[P], left: Option<&[P]>) -> P {
+    let mut dc: u32 = 0;
+    for i in 0..4 {
+        dc += top[i].to_i32() as u32;
+        if let Some(l) = left {
+            dc += l[i].to_i32() as u32;
+        }
+    }
+    let shift = if left.is_some() { 3 } else { 2 };
+    let bias = if left.is_some() { 4 } else { 2 };
+    P::from_i32(((dc + bias) >> shift) as i32)
+}
+
+/// Fill a 4x4 sub-block at (x0, y0) with a constant value.
+fn fill_4x4<P: Pixel>(dst: &mut [P], stride: usize, x0: usize, y0: usize, value: P) {
+    for y in 0..4 {
+        for x in 0..4 {
+            dst[(y0 + y) * stride + x0 + x] = value;
+        }
+    }
+}
+
 /// Fill the 8x8 block as four 4x4 quadrants with the given DC values.
 fn fill_quadrants<P: Pixel>(
     dst: &mut [P],
