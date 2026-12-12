@@ -748,6 +748,10 @@ pub fn reconstruct_inter_mb_hires(
         let raster = block_to_raster(blk);
         let (mv0, ref0) = ctx.mv_ctx.get(mb_x, mb_y, raster);
         let (mv1, ref1) = ctx.mv_ctx.get_l1(mb_x, mb_y, raster);
+        // Own-domain reference indices; a field MB stores field indices here
+        // while `ref0`/`ref1` above are frame-domain list positions.
+        let raw0 = ctx.mv_ctx.raw_l0(mb_x, mb_y, raster);
+        let raw1 = ctx.mv_ctx.raw_l1(mb_x, mb_y, raster);
         let use_l0 = ref0 >= 0 && (ref0 as usize) < ref_pics.len();
         let use_l1 = ref1 >= 0 && (ref1 as usize) < ref_pics_l1.len();
         if !use_l0 && !use_l1 {
@@ -755,118 +759,130 @@ pub fn reconstruct_inter_mb_hires(
         }
 
         let dst_x = (mb_x * 16 + blk_x * 4) as i32;
-        // A field reference has `pic_as_field()` applied in FFmpeg: its stride
-        // is doubled, a bottom field starts one original line in, and the MV
-        // is relative to field rows. Mirror `mb::apply_mc_partition`.
-        let field_geometry = |ref_pic: &RefPic| {
-            let field_view = ref_pic.is_field() && ctx_field;
+        // FFmpeg applies `pic_as_field()` to every reference of a field-coded
+        // MBAFF MB, not just to field references: the stride is doubled, the
+        // viewed field starts one original line in for bottom parity, and the
+        // MV is relative to field rows (h264_mb_template.c:77-90,
+        // h264_mb.c:337-343). A frame entry is viewed as field
+        // `1 + ((raw ^ mb_y) & 1)`; a field entry keeps its own parity.
+        let field_geometry = |ref_pic: &RefPic, raw: i8| {
+            let field_view = ctx_field;
+            let view_parity = if ref_pic.is_field() {
+                ref_pic.parity
+            } else if raw >= 0 {
+                1 + ((raw as u32 ^ mb_y) & 1) as u8
+            } else {
+                1 + (mb_y & 1) as u8
+            };
             let ref_mb_y = if field_view { mb_y / 2 } else { mb_y };
-            (field_view, ref_mb_y)
+            (field_view, view_parity, ref_mb_y)
         };
 
-        let mc_luma_from = |ref_pic: &RefPic, mv: [i16; 2], plane: usize, out: &mut [u16; 16]| {
-            let (field_view, ref_mb_y) = field_geometry(ref_pic);
-            let ref_y = (ref_mb_y * 16 + blk_y * 4) as i32;
-            let mvy = mv[1] as i32;
-            // Quarter-pel MV; the 6-tap filter reads 2 above and 3 below.
-            let ref_y_bottom = ref_y + (mvy >> 2) + 4 + 3;
-            let needed_row = (ref_y_bottom.max(0) as u32 / 16).min(ref_pic.mb_height() - 1);
-            // A bottom field may reference the already-decoded top field of
-            // the same picture; waiting there would deadlock (FFmpeg
-            // h264_mb.c:60-70 skips the same check).
-            let self_field_ref = Arc::ptr_eq(&ref_pic.pic, &self_pic) && ref_pic.is_field();
-            if !self_field_ref {
-                ref_pic.wait_for_mb_row(needed_row as i32);
-            }
-            // SAFETY: self-field rows are complete before the bottom field
-            // starts; all other rows are guaranteed by wait_for_row.
-            let rp = unsafe { ref_pic.data() };
-            let field_luma_offset = if field_view && ref_pic.parity == 2 {
-                rp.y_stride
-            } else {
-                0
+        let mc_luma_from =
+            |ref_pic: &RefPic, mv: [i16; 2], raw: i8, plane: usize, out: &mut [u16; 16]| {
+                let (field_view, view_parity, ref_mb_y) = field_geometry(ref_pic, raw);
+                let ref_y = (ref_mb_y * 16 + blk_y * 4) as i32;
+                let mvy = mv[1] as i32;
+                // Quarter-pel MV; the 6-tap filter reads 2 above and 3 below.
+                let ref_y_bottom = ref_y + (mvy >> 2) + 4 + 3;
+                let needed_row = (ref_y_bottom.max(0) as u32 / 16).min(ref_pic.mb_height() - 1);
+                // A bottom field may reference the already-decoded top field of
+                // the same picture; waiting there would deadlock (FFmpeg
+                // h264_mb.c:60-70 skips the same check).
+                let self_field_ref = Arc::ptr_eq(&ref_pic.pic, &self_pic) && ref_pic.is_field();
+                if !self_field_ref {
+                    ref_pic.wait_for_mb_row(needed_row as i32);
+                }
+                // SAFETY: self-field rows are complete before the bottom field
+                // starts; all other rows are guaranteed by wait_for_row.
+                let rp = unsafe { ref_pic.data() };
+                let field_luma_offset = if field_view && view_parity == 2 {
+                    rp.y_stride
+                } else {
+                    0
+                };
+                let ref_luma_stride = if field_view {
+                    rp.y_stride * 2
+                } else {
+                    rp.y_stride
+                };
+                let ref_luma_height = if field_view { rp.height / 2 } else { rp.height };
+                mc::mc_luma_u16(
+                    out,
+                    4,
+                    &plane16(rp, plane)[field_luma_offset..],
+                    ref_luma_stride,
+                    dst_x + (mv[0] as i32 >> 2),
+                    ref_y + (mvy >> 2),
+                    (mv[0] as i32 & 3) as u8,
+                    (mvy & 3) as u8,
+                    4,
+                    4,
+                    rp.width,
+                    ref_luma_height,
+                    max_pixel,
+                );
             };
-            let ref_luma_stride = if field_view {
-                rp.y_stride * 2
-            } else {
-                rp.y_stride
-            };
-            let ref_luma_height = if field_view { rp.height / 2 } else { rp.height };
-            mc::mc_luma_u16(
-                out,
-                4,
-                &plane16(rp, plane)[field_luma_offset..],
-                ref_luma_stride,
-                dst_x + (mv[0] as i32 >> 2),
-                ref_y + (mvy >> 2),
-                (mv[0] as i32 & 3) as u8,
-                (mvy & 3) as u8,
-                4,
-                4,
-                rp.width,
-                ref_luma_height,
-                max_pixel,
-            );
-        };
 
         let cw = 2usize;
         let ch = if chroma422 { 4usize } else { 2usize };
-        let mc_chroma_from = |ref_pic: &RefPic, mv: [i16; 2], plane: usize, out: &mut [u16; 32]| {
-            let (field_view, ref_mb_y) = field_geometry(ref_pic);
-            let c_dst_x = (mb_x * 8 + blk_x * 2) as i32;
-            let c_dst_y = if chroma422 {
-                (ref_mb_y * 16 + blk_y * 4) as i32
-            } else {
-                (ref_mb_y * 8 + blk_y * 2) as i32
+        let mc_chroma_from =
+            |ref_pic: &RefPic, mv: [i16; 2], raw: i8, plane: usize, out: &mut [u16; 32]| {
+                let (field_view, view_parity, ref_mb_y) = field_geometry(ref_pic, raw);
+                let c_dst_x = (mb_x * 8 + blk_x * 2) as i32;
+                let c_dst_y = if chroma422 {
+                    (ref_mb_y * 16 + blk_y * 4) as i32
+                } else {
+                    (ref_mb_y * 8 + blk_y * 2) as i32
+                };
+                let rp = unsafe { ref_pic.data() };
+                let src = if plane == 0 { &rp.u16 } else { &rp.v16 };
+                // 4:2:2 chroma is full-resolution vertically: reference row
+                // uses `my >> 2` and the 1/8-pel phase is `(my << 1) & 7`
+                // (FFmpeg h264_mb.c mc_dir_part, ysh = 3 - (chroma_idc == 2)).
+                let chroma_ref_y = if chroma422 {
+                    c_dst_y + (mv[1] as i32 >> 2)
+                } else {
+                    c_dst_y + (mv[1] as i32 >> 3)
+                };
+                let chroma_dy = if chroma422 {
+                    (mv[1] as i32) << 1 & 7
+                } else {
+                    mv[1] as i32 & 7
+                };
+                let field_chroma_offset = if field_view && view_parity == 2 {
+                    rp.uv_stride
+                } else {
+                    0
+                };
+                let ref_chroma_stride = if field_view {
+                    rp.uv_stride * 2
+                } else {
+                    rp.uv_stride
+                };
+                let ref_chroma_height = if field_view && !chroma422 {
+                    rp.height / 4
+                } else if chroma422 && !field_view {
+                    rp.height
+                } else {
+                    rp.height / 2
+                };
+                mc::mc_chroma_u16(
+                    &mut out[..cw * ch],
+                    cw,
+                    &src[field_chroma_offset..],
+                    ref_chroma_stride,
+                    c_dst_x + (mv[0] as i32 >> 3),
+                    chroma_ref_y,
+                    (mv[0] as i32 & 7) as u8,
+                    chroma_dy as u8,
+                    cw,
+                    ch,
+                    rp.width / 2,
+                    ref_chroma_height,
+                    max_pixel,
+                );
             };
-            let rp = unsafe { ref_pic.data() };
-            let src = if plane == 0 { &rp.u16 } else { &rp.v16 };
-            // 4:2:2 chroma is full-resolution vertically: reference row
-            // uses `my >> 2` and the 1/8-pel phase is `(my << 1) & 7`
-            // (FFmpeg h264_mb.c mc_dir_part, ysh = 3 - (chroma_idc == 2)).
-            let chroma_ref_y = if chroma422 {
-                c_dst_y + (mv[1] as i32 >> 2)
-            } else {
-                c_dst_y + (mv[1] as i32 >> 3)
-            };
-            let chroma_dy = if chroma422 {
-                (mv[1] as i32) << 1 & 7
-            } else {
-                mv[1] as i32 & 7
-            };
-            let field_chroma_offset = if field_view && ref_pic.parity == 2 {
-                rp.uv_stride
-            } else {
-                0
-            };
-            let ref_chroma_stride = if field_view {
-                rp.uv_stride * 2
-            } else {
-                rp.uv_stride
-            };
-            let ref_chroma_height = if field_view && !chroma422 {
-                rp.height / 4
-            } else if chroma422 && !field_view {
-                rp.height
-            } else {
-                rp.height / 2
-            };
-            mc::mc_chroma_u16(
-                &mut out[..cw * ch],
-                cw,
-                &src[field_chroma_offset..],
-                ref_chroma_stride,
-                c_dst_x + (mv[0] as i32 >> 3),
-                chroma_ref_y,
-                (mv[0] as i32 & 7) as u8,
-                chroma_dy as u8,
-                cw,
-                ch,
-                rp.width / 2,
-                ref_chroma_height,
-                max_pixel,
-            );
-        };
 
         // Combine L0/L1 at full precision. Unweighted bi-prediction is the
         // rounded average; explicit weights use the slice's denom/offset.
@@ -939,10 +955,10 @@ pub fn reconstruct_inter_mb_hires(
         let plane_count = luma_style_plane_count(ctx.pic.chroma_format_idc);
         for p in 0..plane_count {
             if use_l0 {
-                mc_luma_from(&ref_pics[ref0 as usize], mv0, p, &mut luma);
+                mc_luma_from(&ref_pics[ref0 as usize], mv0, raw0, p, &mut luma);
             }
             if use_l1 {
-                mc_luma_from(&ref_pics_l1[ref1 as usize], mv1, p, &mut luma1);
+                mc_luma_from(&ref_pics_l1[ref1 as usize], mv1, raw1, p, &mut luma1);
             }
             let (luma_off, luma_stride) =
                 luma_block_offset(&ctx.pic, mb_x, mb_y, blk_x, blk_y, ctx.mb_field);
@@ -963,10 +979,16 @@ pub fn reconstruct_inter_mb_hires(
             inter_chroma_block_offset(&ctx.pic, mb_x, mb_y, blk_x, blk_y, ctx_field);
         for plane_idx in 0..2usize {
             if use_l0 {
-                mc_chroma_from(&ref_pics[ref0 as usize], mv0, plane_idx, &mut chroma);
+                mc_chroma_from(&ref_pics[ref0 as usize], mv0, raw0, plane_idx, &mut chroma);
             }
             if use_l1 {
-                mc_chroma_from(&ref_pics_l1[ref1 as usize], mv1, plane_idx, &mut chroma1);
+                mc_chroma_from(
+                    &ref_pics_l1[ref1 as usize],
+                    mv1,
+                    raw1,
+                    plane_idx,
+                    &mut chroma1,
+                );
             }
             let plane = if plane_idx == 0 {
                 &mut ctx.pic.u16
