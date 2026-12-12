@@ -7,11 +7,13 @@
 //! Merge and AMVP candidate derivation mirrors the decoder through
 //! `oxmpeg-codec-hevc-refs`.
 
-use oxmpeg_codec_hevc_dsp::inter::{McParams, uni_chroma, uni_luma};
+use oxmpeg_codec_hevc_dsp::inter::{
+    McParams, bi_chroma, bi_luma, put_chroma, put_luma, uni_chroma, uni_luma,
+};
 use oxmpeg_codec_hevc_ps::SliceHeader;
 use oxmpeg_codec_hevc_refs::{
-    L0, Mv, MvField, MvFieldTable, MvpParams, NeighbourAvailability, PartMode, RefGeometry,
-    RefPicList, luma_mv_merge_mode, luma_mv_mvp_mode,
+    L0, Mv, MvField, MvFieldTable, MvpParams, NeighbourAvailability, PartMode, PredFlag,
+    RefGeometry, RefPicList, TemporalCtx, luma_mv_merge_mode, luma_mv_mvp_mode,
 };
 
 use crate::intra::Picture;
@@ -119,34 +121,182 @@ pub fn mc_predict_luma(reference: &RefPicture, mv: Mv, block: Block) -> Vec<u16>
     luma
 }
 
-/// Full 4:2:0 MC of one PU: luma plus both chroma planes.
-pub fn mc_predict(reference: &RefPicture, mv: Mv, block: Block) -> PredBlock {
+/// Full 4:2:0 MC of one PU for a decoder-visible [`MvField`]: L0 or L1
+/// uni-prediction, or the averaged bi-prediction of both lists. `refs` are
+/// the active L0/L1 reference pictures at the field's reference indices.
+///
+/// The bi-prediction path mirrors the decoder's `mc_block` exactly: filter
+/// L0 into the 14-bit intermediate domain, then average with L1 (8.5.3.3.4).
+pub fn mc_predict_field(
+    refs: [Option<&RefPicture>; 2],
+    field: MvField,
+    block: Block,
+) -> Option<PredBlock> {
     let Block { x0, y0, w, h } = block;
-    let luma = mc_predict_luma(reference, mv, block);
     let (cw, ch) = (w / 2, h / 2);
-    // Chroma fractional part and integer origin (8.5.3.3.3): the 4:2:0
-    // shifts are hshift = vshift = 1, so the luma quarter-pel MV becomes a
-    // 1/8 chroma-pel position.
-    let mx = (i32::from(mv.x) & 7) as usize;
-    let my = (i32::from(mv.y) & 7) as usize;
-    let params = McParams::new(8, mx, my).expect("eighth-pel fractions are valid");
+    let mut luma = vec![0u16; w * h];
     let mut cb = vec![0u16; cw * ch];
     let mut cr = vec![0u16; cw * ch];
-    for (plane, dst) in [(1usize, &mut cb), (2usize, &mut cr)] {
-        uni_chroma(
-            dst,
-            cw,
-            &reference.planes[plane],
-            reference.strides[plane],
-            cw,
-            ch,
+    let luma_origin = |mv: Mv| {
+        (
+            (PAD + x0) as i64 + i64::from(mv.x >> 2),
+            (PAD + y0) as i64 + i64::from(mv.y >> 2),
+        )
+    };
+    let chroma_origin = |mv: Mv| {
+        (
             (PAD + x0 / 2) as i64 + i64::from(mv.x >> 3),
             (PAD + y0 / 2) as i64 + i64::from(mv.y >> 3),
-            params,
         )
-        .expect("reference picture is padded for every filter tap");
+    };
+    let luma_params = |mv: Mv| {
+        McParams::new(
+            8,
+            (i32::from(mv.x) & 3) as usize,
+            (i32::from(mv.y) & 3) as usize,
+        )
+        .expect("quarter-pel fractions are valid")
+    };
+    let chroma_params = |mv: Mv| {
+        McParams::new(
+            8,
+            (i32::from(mv.x) & 7) as usize,
+            (i32::from(mv.y) & 7) as usize,
+        )
+        .expect("eighth-pel fractions are valid")
+    };
+    let mv0 = field.mv[0];
+    let mv1 = field.mv[1];
+    match field.pred_flag {
+        PredFlag::L0 => {
+            let r0 = refs[0]?;
+            let (rx, ry) = luma_origin(mv0);
+            uni_luma(
+                &mut luma,
+                w,
+                &r0.planes[0],
+                r0.strides[0],
+                w,
+                h,
+                rx,
+                ry,
+                luma_params(mv0),
+            )
+            .ok()?;
+            for (plane, dst) in [(1usize, &mut cb), (2usize, &mut cr)] {
+                let (rx, ry) = chroma_origin(mv0);
+                uni_chroma(
+                    dst,
+                    cw,
+                    &r0.planes[plane],
+                    r0.strides[plane],
+                    cw,
+                    ch,
+                    rx,
+                    ry,
+                    chroma_params(mv0),
+                )
+                .ok()?;
+            }
+        }
+        PredFlag::L1 => {
+            let r1 = refs[1]?;
+            let (rx, ry) = luma_origin(mv1);
+            uni_luma(
+                &mut luma,
+                w,
+                &r1.planes[0],
+                r1.strides[0],
+                w,
+                h,
+                rx,
+                ry,
+                luma_params(mv1),
+            )
+            .ok()?;
+            for (plane, dst) in [(1usize, &mut cb), (2usize, &mut cr)] {
+                let (rx, ry) = chroma_origin(mv1);
+                uni_chroma(
+                    dst,
+                    cw,
+                    &r1.planes[plane],
+                    r1.strides[plane],
+                    cw,
+                    ch,
+                    rx,
+                    ry,
+                    chroma_params(mv1),
+                )
+                .ok()?;
+            }
+        }
+        PredFlag::BI => {
+            let r0 = refs[0]?;
+            let r1 = refs[1]?;
+            let (rx0, ry0) = luma_origin(mv0);
+            let (rx1, ry1) = luma_origin(mv1);
+            let mut first = vec![0i16; h * w];
+            put_luma(
+                &mut first,
+                w,
+                &r0.planes[0],
+                r0.strides[0],
+                w,
+                h,
+                rx0,
+                ry0,
+                luma_params(mv0),
+            )
+            .ok()?;
+            bi_luma(
+                &mut luma,
+                w,
+                &r1.planes[0],
+                r1.strides[0],
+                &first,
+                w,
+                w,
+                h,
+                rx1,
+                ry1,
+                luma_params(mv1),
+            )
+            .ok()?;
+            for (plane, dst) in [(1usize, &mut cb), (2usize, &mut cr)] {
+                let (rx0, ry0) = chroma_origin(mv0);
+                let (rx1, ry1) = chroma_origin(mv1);
+                let mut first = vec![0i16; ch * cw];
+                put_chroma(
+                    &mut first,
+                    cw,
+                    &r0.planes[plane],
+                    r0.strides[plane],
+                    cw,
+                    ch,
+                    rx0,
+                    ry0,
+                    chroma_params(mv0),
+                )
+                .ok()?;
+                bi_chroma(
+                    dst,
+                    cw,
+                    &r1.planes[plane],
+                    r1.strides[plane],
+                    &first,
+                    cw,
+                    cw,
+                    ch,
+                    rx1,
+                    ry1,
+                    chroma_params(mv1),
+                )
+                .ok()?;
+            }
+        }
+        _ => return None,
     }
-    PredBlock { luma, cb, cr }
+    Some(PredBlock { luma, cb, cr })
 }
 
 /// Sum of absolute differences of a luma block at an integer-pel offset.
@@ -278,6 +428,9 @@ pub struct MvCtx<'a> {
     pub mvf: &'a MvFieldTable,
     pub rpl: &'a [RefPicList; 2],
     pub sh: &'a SliceHeader,
+    /// Collocated context for the temporal candidate, when the slice enables
+    /// temporal MVP.
+    pub temporal: Option<&'a TemporalCtx<'a>>,
 }
 
 /// Merge candidate `idx` exactly as the decoder derives it for this PU.
@@ -298,29 +451,31 @@ pub fn merge_candidate(ctx: &MvCtx<'_>, x0: i32, y0: i32, idx: usize) -> MvField
         x0,
         y0,
         idx,
-        None,
+        ctx.temporal,
     )
 }
 
-/// The two AMVP candidates for L0, exactly as the decoder derives them.
-pub fn amvp_candidates(ctx: &MvCtx<'_>, x0: i32, y0: i32) -> [Mv; 2] {
+/// The two AMVP candidates for list `lx` at `ref_idx`, exactly as the decoder
+/// derives them.
+pub fn amvp_candidates(ctx: &MvCtx<'_>, x0: i32, y0: i32, lx: usize, ref_idx: i8) -> [Mv; 2] {
     let params = MvpParams {
         geo: ctx.geo,
         na: ctx.na,
         cur_mvf: ctx.mvf,
         cur_rpl: ctx.rpl,
         poc: ctx.sh.poc,
-        temporal: None,
+        temporal: ctx.temporal,
     };
     let mut out = [Mv::ZERO; 2];
     for (flag, slot) in out.iter_mut().enumerate() {
         let mut field = MvField {
             ref_idx: [0, 0],
-            pred_flag: oxmpeg_codec_hevc_refs::PredFlag::L0,
+            pred_flag: if lx == L0 { PredFlag::L0 } else { PredFlag::L1 },
             ..Default::default()
         };
-        luma_mv_mvp_mode(&params, x0, y0, 16, 16, &mut field, flag, L0);
-        *slot = field.mv[0];
+        field.ref_idx[lx] = ref_idx;
+        luma_mv_mvp_mode(&params, x0, y0, 16, 16, &mut field, flag, lx);
+        *slot = field.mv[lx];
     }
     out
 }

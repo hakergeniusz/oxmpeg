@@ -1,14 +1,20 @@
-//! HEVC / H.265 IDR intra encoder for oxmpeg.
+//! HEVC / H.265 encoder for oxmpeg: IDR intra, P and B pictures.
 //!
-//! Every picture is coded as a single-slice IDR_W_RADL picture of 16x16
-//! coding tree units, producing Annex B output with in-band VPS/SPS/PPS.
-//! Each CTB is one unsplit 16x16 coding unit coded as 2Nx2N intra with a
+//! Pictures are single-slice 16x16-CTU pictures, producing Annex B output
+//! with in-band VPS/SPS/PPS. The first picture is an IDR_W_RADL intra
+//! picture; later anchors are P pictures and, with the `bframes` option set,
+//! the pictures between two anchors are B pictures coded in a pyramid (the
+//! second B predicts from the first), with L0/L1 reference lists derived
+//! exactly like the decoder's `slice_rpl` and display-order output via the
+//! SPS reorder fields. Each CTB is one unsplit 16x16 coding unit coded as
+//! 2Nx2N intra, merge/skip or AMVP inter (L0, L1 or bi-predicted) with a
 //! single 16x16 luma transform block and two 8x8 chroma transform blocks
-//! (`max_transform_hierarchy_depth_intra = 0`). Luma and chroma prediction
-//! modes are chosen per CTB, residuals are forward-transformed, quantised
-//! and coded with the CABAC residual syntax of H.265 7.3.8.11, and the
-//! prediction loop reconstructs with the decoder's own inverse transform and
-//! intra prediction kernels so its samples match the decoder bit for bit.
+//! (`max_transform_hierarchy_depth_intra = 0`). Modes are chosen per CTB by
+//! rate-distortion cost, residuals are forward-transformed, quantised and
+//! coded with the CABAC residual syntax of H.265 7.3.8.11, and the
+//! prediction loop reconstructs with the decoder's own inverse transform,
+//! intra prediction and motion-compensation kernels so its samples match the
+//! decoder bit for bit.
 //!
 //! I_PCM (H.265 7.3.8.7) is kept as the lossless fallback: it is used for
 //! `qp = 0` and when the `intra = pcm` option is set.
@@ -22,6 +28,10 @@
 //!
 //! - `qp` (0..=51, default 26): picture quantization parameter. With a
 //!   target bitrate (below) this is the base QP rate control adjusts around.
+//! - `bframes` (0..=2, default 0): B pictures between two anchors. Nonzero
+//!   turns on IBBP coding with a B pyramid, two active reference entries per
+//!   list, temporal MVP and display reordering; 0 keeps the low-delay P
+//!   chain.
 //! - `bitrate` / `target_bitrate` (bits/s; `EncoderBuilder::bit_rate` wins
 //!   when set): enable bitrate-based rate control (see `rate_control`): each
 //!   picture's QP moves by `clamp(3*log2(ema_bits/target_bits), -6, 6)`
