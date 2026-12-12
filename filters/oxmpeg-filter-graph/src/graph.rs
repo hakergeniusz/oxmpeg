@@ -16,7 +16,7 @@ use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_filter::Filter;
-use oxmpeg_filter::formats::{FilterFormats, FormatsConfig};
+use oxmpeg_filter::formats::{FilterFormats, FilterGeometry, FormatsConfig};
 use oxmpeg_filter::graph::FilterLinkConfig;
 use oxmpeg_filter::registry::{filters, find_filter_by_name};
 
@@ -84,6 +84,8 @@ pub struct Graph {
     node_formats: Vec<FormatsConfig>,
     /// Format negotiated on each link, parallel to `links`.
     link_formats: Vec<Option<FilterFormats>>,
+    /// Geometry negotiated on each link, parallel to `links`.
+    link_geometries: Vec<Option<FilterGeometry>>,
     /// Frames produced by nodes with no output links (graph sinks).
     output_queue: VecDeque<Frame>,
     /// Number of conversion filters inserted during negotiation, used for
@@ -109,6 +111,7 @@ impl Graph {
             links: Vec::new(),
             node_formats: Vec::new(),
             link_formats: Vec::new(),
+            link_geometries: Vec::new(),
             output_queue: VecDeque::new(),
             converter_count: 0,
             auto_convert: true,
@@ -282,6 +285,7 @@ impl Graph {
         self.nodes[src].output_links.push(id);
         self.nodes[dst].input_links.push(id);
         self.link_formats.push(None);
+        self.link_geometries.push(None);
         Ok(id)
     }
 
@@ -392,12 +396,19 @@ impl Graph {
         // The bound stops a pathological graph from looping forever.
         const MAX_CONVERSIONS: usize = 64;
         let mut conversions = 0;
-        while let Some(link) = self.first_unmergeable_link()? {
+        loop {
+            // FFmpeg's avfilter_config_links(): a filter that keeps its input
+            // geometry hands it to its outputs, so a frame size travels along
+            // the chain before the next link is checked.
+            self.propagate_geometry();
+            let Some(link) = self.first_unresolved_link()? else {
+                break;
+            };
             if !self.auto_convert {
                 let link = &self.links[link];
                 return Err(Error::Other(format!(
-                    "The filters '{}' and '{}' do not have a common format and automatic \
-                     conversion is disabled.",
+                    "The filters '{}' and '{}' do not have a common format or geometry and \
+                     automatic conversion is disabled.",
                     self.nodes[link.src_node].instance_name,
                     self.nodes[link.dst_node].instance_name
                 )));
@@ -411,7 +422,8 @@ impl Graph {
             conversions += 1;
         }
 
-        let mut resolved = Vec::with_capacity(self.links.len());
+        let mut resolved_formats = Vec::with_capacity(self.links.len());
+        let mut resolved_geometry = Vec::with_capacity(self.links.len());
         for (index, link) in self.links.iter().enumerate() {
             let src_cfg = self
                 .node_formats
@@ -432,10 +444,31 @@ impl Graph {
                         link.dst_pad,
                     ))
                 })?;
-            resolved.push(formats);
+            let geometry = src_cfg
+                .negotiate_geometry_with(link.src_pad, dst_cfg, link.dst_pad)
+                .map_err(|e| {
+                    Error::Other(format!(
+                        "link {index} ({}:{} -> {}:{}): {e}",
+                        self.nodes[link.src_node].instance_name,
+                        link.src_pad,
+                        self.nodes[link.dst_node].instance_name,
+                        link.dst_pad,
+                    ))
+                })?
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "link {index} ({}:{} -> {}:{}): no common geometry",
+                        self.nodes[link.src_node].instance_name,
+                        link.src_pad,
+                        self.nodes[link.dst_node].instance_name,
+                        link.dst_pad,
+                    ))
+                })?;
+            resolved_formats.push(formats);
+            resolved_geometry.push(geometry);
         }
 
-        for (link, formats) in self.links.iter().zip(&resolved) {
+        for (link, formats) in self.links.iter().zip(&resolved_formats) {
             if let Some(pad) = self.node_formats[link.src_node]
                 .outputs
                 .get_mut(link.src_pad)
@@ -449,8 +482,67 @@ impl Graph {
                 pad.formats = formats.clone();
             }
         }
-        self.link_formats = resolved.into_iter().map(Some).collect();
+        self.link_formats = resolved_formats.into_iter().map(Some).collect();
+        self.link_geometries = resolved_geometry.into_iter().map(Some).collect();
         Ok(())
+    }
+
+    /// Merge geometry along links and hand it to pass-through filters.
+    ///
+    /// FFmpeg's `avfilter_config_links()` copies `width`/`height` from a
+    /// filter's input link to its output link unless the filter's
+    /// `config_props()` sets them itself. Here the same happens on the pad
+    /// constraints: an unconstrained output pad adopts the geometry of the
+    /// first input link whose two ends agree, transformed by
+    /// [`Filter::transform_geometry`]. Iterating to a fixed point lets one
+    /// value travel the whole chain; the graph is acyclic, so it terminates.
+    fn propagate_geometry(&mut self) {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for node_id in 0..self.nodes.len() {
+                let Some(input_geometry) = self.nodes[node_id]
+                    .input_links
+                    .iter()
+                    .filter_map(|&link_id| self.current_link_geometry(link_id))
+                    .next()
+                else {
+                    continue;
+                };
+                let transformed = self.nodes[node_id]
+                    .filter
+                    .transform_geometry(input_geometry);
+                if transformed.is_any() {
+                    continue;
+                }
+                for &link_id in &self.nodes[node_id].output_links {
+                    let out_pad = self.links[link_id].src_pad;
+                    let pad = &mut self.node_formats[node_id].outputs[out_pad];
+                    let before = pad.geometry;
+                    pad.geometry.fill_missing(transformed);
+                    changed |= pad.geometry != before;
+                }
+            }
+        }
+    }
+
+    /// Geometry the two ends of `link_id` currently agree on.
+    ///
+    /// `None` when the ends contradict each other (a scaler is needed) or
+    /// when the link does not exist.
+    fn current_link_geometry(&self, link_id: LinkId) -> Option<FilterGeometry> {
+        let link = self.links.get(link_id)?;
+        let src_pad = self
+            .node_formats
+            .get(link.src_node)?
+            .outputs
+            .get(link.src_pad)?;
+        let dst_pad = self
+            .node_formats
+            .get(link.dst_node)?
+            .inputs
+            .get(link.dst_pad)?;
+        src_pad.geometry.intersect(&dst_pad.geometry)
     }
 
     /// Run every node's `query_formats` against a fresh pad configuration.
@@ -462,10 +554,13 @@ impl Graph {
         Ok(())
     }
 
-    /// First link whose two ends have no format in common, i.e. the case where
+    /// First link whose two ends cannot be merged, i.e. the case where
     /// FFmpeg's merger `can_merge` callback returns 0 and a conversion filter
     /// is needed.
-    fn first_unmergeable_link(&self) -> Result<Option<LinkId>> {
+    ///
+    /// A link is unresolved when the format lists have no entry in common, or
+    /// (video only) when both ends fix a dimension to different values.
+    fn first_unresolved_link(&self) -> Result<Option<LinkId>> {
         for (index, link) in self.links.iter().enumerate() {
             let src_pad = self
                 .node_formats
@@ -478,6 +573,11 @@ impl Graph {
                 .and_then(|cfg| cfg.inputs.get(link.dst_pad))
                 .ok_or(Error::InvalidArgument)?;
             if src_pad.formats.intersect(&dst_pad.formats).is_empty() {
+                return Ok(Some(index));
+            }
+            if src_pad.media_type == MediaType::Video
+                && src_pad.geometry.intersect(&dst_pad.geometry).is_none()
+            {
                 return Ok(Some(index));
             }
         }
@@ -508,11 +608,34 @@ impl Graph {
             ))
         };
 
+        // A scaler can satisfy both ends of a geometry mismatch: its output
+        // takes the downstream requirement and keeps upstream dimensions the
+        // downstream leaves open (FFmpeg's scale defaults to the input size
+        // for unset w/h).
+        let src_geometry = self.node_formats[src_node].outputs[src_pad].geometry;
+        let dst_geometry = self.node_formats[dst_node].inputs[dst_pad].geometry;
+        let target_geometry = dst_geometry.or(src_geometry);
+
         let (filter_name, filter): (&str, Box<dyn Filter>) = match config.media_type {
             MediaType::Video => {
-                let (_, out_fmt) = convert::choose_pixel_conversion(&src_formats, &dst_formats)
-                    .ok_or_else(no_conversion)?;
-                ("scale", Box::new(convert::ScaleFilter::new(Some(out_fmt))))
+                let dst_format = if src_formats.intersect(&dst_formats).is_empty() {
+                    Some(
+                        convert::choose_pixel_conversion(&src_formats, &dst_formats)
+                            .map(|(_, out_fmt)| out_fmt)
+                            .ok_or_else(no_conversion)?,
+                    )
+                } else {
+                    None
+                };
+                (
+                    "scale",
+                    Box::new(convert::ScaleFilter::new(
+                        dst_format,
+                        target_geometry.width,
+                        target_geometry.height,
+                        target_geometry.sample_aspect_ratio,
+                    )),
+                )
             }
             MediaType::Audio => {
                 let out_fmt =
@@ -566,6 +689,11 @@ impl Graph {
     /// Format negotiated on link `link`, available after [`Self::config`].
     pub fn link_formats(&self, link: LinkId) -> Option<&FilterFormats> {
         self.link_formats.get(link)?.as_ref()
+    }
+
+    /// Geometry negotiated on link `link`, available after [`Self::config`].
+    pub fn link_geometry(&self, link: LinkId) -> Option<&FilterGeometry> {
+        self.link_geometries.get(link)?.as_ref()
     }
 
     /// Activate every filter instance once.

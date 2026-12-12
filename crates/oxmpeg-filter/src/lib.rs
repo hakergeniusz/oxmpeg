@@ -12,7 +12,7 @@ use oxmpeg_core::error::Result;
 use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 
-pub use formats::{FilterFormat, FilterFormats, FormatsConfig, PadFormats};
+pub use formats::{FilterFormat, FilterFormats, FilterGeometry, FormatsConfig, PadFormats};
 
 bitflags! {
     /// Filter flags.
@@ -82,6 +82,17 @@ pub trait Filter: Send {
     /// constrain formats (e.g. `format`, `fps`) override this method.
     fn query_formats(&self, _cfg: &mut FormatsConfig) -> Result<()> {
         Ok(())
+    }
+
+    /// Geometry this filter produces on its output pads for a given input
+    /// geometry.
+    ///
+    /// FFmpeg's `config_props()` callbacks propagate `AVFilterLink.width`,
+    /// `height` and `sample_aspect_ratio` from inputs to outputs; filters that
+    /// resize (transpose, scale, pad, crop) override this. The default keeps
+    /// the input geometry, which is correct for every pass-through filter.
+    fn transform_geometry(&self, input: crate::FilterGeometry) -> crate::FilterGeometry {
+        input
     }
 
     /// Drain frames buffered inside the filter at end of stream.

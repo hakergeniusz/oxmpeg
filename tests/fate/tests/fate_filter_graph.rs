@@ -15,8 +15,9 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_fate::fate_sample;
 use oxmpeg_filter_graph::{
-    Filter, FilterDescriptor, FilterFlags, FilterFormat, FilterFormats, FilterLinkConfig,
-    FilterPadDescriptor, FilterPadDirection, FormatsConfig, Graph, filters, find_filter_by_name,
+    Filter, FilterDescriptor, FilterFlags, FilterFormat, FilterFormats, FilterGeometry,
+    FilterLinkConfig, FilterPadDescriptor, FilterPadDirection, FormatsConfig, Graph, filters,
+    find_filter_by_name,
 };
 use oxmpeg_format::context::InputContext;
 
@@ -418,6 +419,134 @@ fn graph_round_trips_format_through_the_encoder_constraint() {
     ours.extend(plane_bytes(&out[0], 2, w.div_ceil(2), h.div_ceil(2)));
     let mae = mean_abs_diff(&ours, &reference);
     eprintln!("round trip yuv420p -> rgb24 -> yuv420p mean abs diff vs ffmpeg: {mae:.3}");
+    assert!(
+        mae < 8.0,
+        "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end: geometry negotiation inserts a scaler
+// ---------------------------------------------------------------------------
+
+static GEOMETRY_SINK_INPUTS: [FilterPadDescriptor; 1] = [FilterPadDescriptor {
+    name: "in",
+    media_type: MediaType::Video,
+    direction: FilterPadDirection::Input,
+}];
+static NO_OUTPUT_PADS: [FilterPadDescriptor; 0] = [];
+static GEOMETRY_SINK_DESCRIPTOR: FilterDescriptor = FilterDescriptor {
+    name: "geometry_sink",
+    description: "Test sink that only accepts a fixed frame size.",
+    inputs: &GEOMETRY_SINK_INPUTS,
+    outputs: &NO_OUTPUT_PADS,
+    flags: FilterFlags::empty(),
+};
+
+/// Test-only sink that requires an exact frame geometry, like an encoder or
+/// hardware filter with fixed dimensions.
+struct GeometrySink {
+    geometry: FilterGeometry,
+}
+
+impl Filter for GeometrySink {
+    fn descriptor(&self) -> &FilterDescriptor {
+        &GEOMETRY_SINK_DESCRIPTOR
+    }
+
+    fn activate(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn query_formats(&self, cfg: &mut FormatsConfig) -> Result<()> {
+        cfg.set_common_geometry(self.geometry);
+        Ok(())
+    }
+
+    fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
+        Ok(vec![frame])
+    }
+}
+
+#[test]
+fn graph_auto_scales_geometry_like_ffmpeg() {
+    let Some(path) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let frame = decode_first_frame(&path);
+    let (width, height) = {
+        let video = frame.video().expect("decoded video frame");
+        (video.width, video.height)
+    };
+    // Keep both dimensions even so yuv420p chroma stays exact.
+    let dst_w = (width / 2) & !1;
+    let dst_h = (height / 2) & !1;
+    assert!(dst_w > 0 && dst_h > 0);
+
+    // buffer(yuv420p, WxH) -> format(rgb24) -> format(yuv420p) -> sink(W/2xH/2):
+    // the sink fixes the geometry and the graph must insert a scaler, on top
+    // of the two format conversions of the rgb24 round trip.
+    let mut graph = Graph::new();
+    let src = graph
+        .add_node_with_options(
+            "src",
+            "buffer",
+            &[
+                ("pix_fmt", "yuv420p"),
+                ("video_size", &format!("{width}x{height}")),
+            ],
+        )
+        .unwrap();
+    let rgb = graph
+        .add_node_with_options("rgb", "format", &[("pix_fmts", "rgb24")])
+        .unwrap();
+    let fmt = graph
+        .add_node_with_options("fmt", "format", &[("pix_fmts", "yuv420p")])
+        .unwrap();
+    let sink = graph
+        .add_node(
+            "sink",
+            Box::new(GeometrySink {
+                geometry: FilterGeometry::new(dst_w, dst_h),
+            }),
+        )
+        .unwrap();
+    graph.link(src, 0, rgb, 0, VIDEO_CFG).unwrap();
+    graph.link(rgb, 0, fmt, 0, VIDEO_CFG).unwrap();
+    graph.link(fmt, 0, sink, 0, VIDEO_CFG).unwrap();
+    graph.config().unwrap();
+
+    // The scaler inserted for the geometry mismatch targets the sink size.
+    assert!(
+        graph.nodes().iter().enumerate().any(|(id, node)| {
+            node.filter_name == "scale"
+                && graph.node_formats(id).unwrap().outputs[0].geometry.width == Some(dst_w)
+        }),
+        "expected an auto scaler targeting {dst_w}x{dst_h}"
+    );
+
+    let out = graph.process(frame).unwrap();
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().expect("scaled video frame");
+    assert_eq!((video.width, video.height), (dst_w, dst_h));
+
+    let Some(reference) = ffmpeg_yuv420p(
+        &path,
+        &format!("format=rgb24,format=yuv420p,scale={dst_w}:{dst_h}"),
+    ) else {
+        eprintln!("SKIP: ffmpeg not available for the content comparison");
+        return;
+    };
+    let w = dst_w as usize;
+    let h = dst_h as usize;
+    let mut ours = plane_bytes(&out[0], 0, w, h);
+    ours.extend(plane_bytes(&out[0], 1, w.div_ceil(2), h.div_ceil(2)));
+    ours.extend(plane_bytes(&out[0], 2, w.div_ceil(2), h.div_ceil(2)));
+    let mae = mean_abs_diff(&ours, &reference);
+    eprintln!(
+        "auto geometry scale {width}x{height} -> {dst_w}x{dst_h} mean abs diff vs ffmpeg: {mae:.3}"
+    );
     assert!(
         mae < 8.0,
         "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"

@@ -21,7 +21,9 @@ pub use builtin::PassThrough;
 pub use graph::{Graph, Link, LinkId, Node, NodeId};
 // Re-exported so the FATE harness can query the registry without adding a
 // direct dependency on the framework crate.
-pub use oxmpeg_filter::formats::{FilterFormat, FilterFormats, FormatsConfig, PadFormats};
+pub use oxmpeg_filter::formats::{
+    FilterFormat, FilterFormats, FilterGeometry, FormatsConfig, PadFormats,
+};
 pub use oxmpeg_filter::graph::FilterLinkConfig;
 pub use oxmpeg_filter::registry::{FilterFactory, filters, find_filter_by_name};
 pub use oxmpeg_filter::{

@@ -2820,6 +2820,7 @@ dependencies = [
  "inventory",
  "oxmpeg-core",
  "oxmpeg-filter",
+ "oxmpeg-filter-scale",
  "oxmpeg-resample",
  "oxmpeg-scale",
 ]

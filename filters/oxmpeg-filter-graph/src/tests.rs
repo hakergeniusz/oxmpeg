@@ -13,7 +13,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
-use oxmpeg_filter::formats::{FilterFormat, FilterFormats, FormatsConfig};
+use oxmpeg_filter::formats::{FilterFormat, FilterFormats, FilterGeometry, FormatsConfig};
 use oxmpeg_filter::graph::FilterLinkConfig;
 
 use crate::{Graph, filters, find_filter_by_name};
@@ -39,6 +39,7 @@ struct DummyFilter {
     multiply: usize,
     drop_frames: bool,
     formats: Option<FilterFormats>,
+    geometry: Option<FilterGeometry>,
     tail: Option<i64>,
 }
 
@@ -51,6 +52,7 @@ impl DummyFilter {
             multiply: 1,
             drop_frames: false,
             formats: None,
+            geometry: None,
             tail: None,
         }
     }
@@ -77,6 +79,13 @@ impl DummyFilter {
         self
     }
 
+    /// Require a frame geometry on every pad, like a sink that only takes a
+    /// fixed size or a source that produces one.
+    fn with_geometry(mut self, geometry: FilterGeometry) -> Self {
+        self.geometry = Some(geometry);
+        self
+    }
+
     /// Emit one tail frame at EOS from `flush()`.
     fn with_tail(mut self, pts: i64) -> Self {
         self.tail = Some(pts);
@@ -100,6 +109,9 @@ impl oxmpeg_filter::Filter for DummyFilter {
             .fetch_add(1, Ordering::SeqCst);
         if let Some(formats) = &self.formats {
             cfg.set_common_formats(formats.clone());
+        }
+        if let Some(geometry) = self.geometry {
+            cfg.set_common_geometry(geometry);
         }
         Ok(())
     }
@@ -1085,6 +1097,205 @@ fn converter_instance_names_increment_across_links() {
     assert!(names.contains(&"auto_scale_1"), "{names:?}");
 }
 
+/// `width`x`height` yuv420p frame with a luma gradient and neutral chroma.
+fn solid_yuv420p_frame(width: u32, height: u32, pts: i64) -> Frame {
+    let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+    frame.pts = pts;
+    let chroma_w = width.div_ceil(2) as usize;
+    let chroma_h = height.div_ceil(2) as usize;
+    let y: Vec<u8> = (0..width as usize * height as usize)
+        .map(|i| (i * 3) as u8)
+        .collect();
+    let u = vec![96u8; chroma_w * chroma_h];
+    let v = vec![160u8; chroma_w * chroma_h];
+    if let Some(video) = frame.video_mut() {
+        video.planes = vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&y),
+                offset: 0,
+                linesize: width as usize,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&u),
+                offset: 0,
+                linesize: chroma_w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&v),
+                offset: 0,
+                linesize: chroma_w,
+            },
+        ];
+    }
+    frame
+}
+
+#[test]
+fn geometry_mismatch_inserts_scale_with_the_target_size() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S").with_geometry(FilterGeometry::new(352, 288)),
+            ),
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K").with_geometry(FilterGeometry::new(176, 144)),
+            ),
+        )
+        .unwrap();
+    let link = g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+
+    g.config().unwrap();
+    assert_eq!(g.nb_nodes(), 3, "one auto scale must be inserted");
+    let scale = g
+        .nodes()
+        .iter()
+        .position(|node| node.filter_name == "scale")
+        .expect("scale converter not inserted");
+    assert_eq!(g.nodes()[scale].instance_name, "auto_scale_0");
+    assert_eq!(
+        g.node_formats(scale).unwrap().outputs[0].geometry,
+        FilterGeometry::new(176, 144),
+        "the scaler must target the sink size"
+    );
+    assert_eq!(
+        g.link_geometry(link),
+        Some(&FilterGeometry::new(352, 288)),
+        "source link keeps the source size"
+    );
+    assert_eq!(
+        g.link_geometry(1),
+        Some(&FilterGeometry::new(176, 144)),
+        "sink link carries the sink size"
+    );
+
+    let out = g.process(solid_yuv420p_frame(352, 288, 7)).unwrap();
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!((video.width, video.height), (176, 144));
+    assert_eq!(out[0].pts, 7);
+}
+
+#[test]
+fn matching_geometry_does_not_insert_a_converter() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S").with_geometry(FilterGeometry::new(352, 288)),
+            ),
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K").with_geometry(FilterGeometry::new(352, 288)),
+            ),
+        )
+        .unwrap();
+    let link = g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+
+    g.config().unwrap();
+    assert_eq!(g.nb_nodes(), 2, "matching geometry needs no converter");
+    assert_eq!(g.link_geometry(link), Some(&FilterGeometry::new(352, 288)));
+}
+
+#[test]
+fn explicit_scale_geometry_is_not_duplicated() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S").with_geometry(FilterGeometry::new(352, 288)),
+            ),
+        )
+        .unwrap();
+    // A user-written scale already produces the size the sink wants.
+    let scale = g
+        .add_node_with_options(
+            "user_scale",
+            "scale",
+            &[("w", "176"), ("h", "144"), ("format", "yuv420p")],
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K").with_geometry(FilterGeometry::new(176, 144)),
+            ),
+        )
+        .unwrap();
+    g.link(src, 0, scale, 0, VIDEO_CFG).unwrap();
+    g.link(scale, 0, sink, 0, VIDEO_CFG).unwrap();
+
+    g.config().unwrap();
+    assert_eq!(g.nb_nodes(), 3, "no converter next to the explicit scale");
+    assert!(
+        !g.nodes()
+            .iter()
+            .any(|node| node.instance_name.starts_with("auto_scale")),
+        "an explicit scale must not be duplicated"
+    );
+
+    let out = g.process(solid_yuv420p_frame(352, 288, 0)).unwrap();
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!((video.width, video.height), (176, 144));
+    assert_eq!(video.format, PixelFormat::Yuv420p);
+}
+
+#[test]
+fn geometry_propagates_through_pass_through_filters() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(
+                DummyFilter::new(&DUMMY_V0O1, "S").with_geometry(FilterGeometry::new(352, 288)),
+            ),
+        )
+        .unwrap();
+    let null = g
+        .add_node("null", Box::new(DummyFilter::new(&DUMMY_V1O1, "N")))
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O0, "K").with_geometry(FilterGeometry::new(176, 144)),
+            ),
+        )
+        .unwrap();
+    g.link(src, 0, null, 0, VIDEO_CFG).unwrap();
+    g.link(null, 0, sink, 0, VIDEO_CFG).unwrap();
+
+    g.config().unwrap();
+    assert_eq!(g.nb_nodes(), 4, "one auto scale between null and the sink");
+    assert_eq!(
+        g.node_formats(sink).unwrap().inputs[0].geometry,
+        FilterGeometry::new(176, 144)
+    );
+    let out = g.process(solid_yuv420p_frame(352, 288, 1)).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (
+            out[0].video().unwrap().width,
+            out[0].video().unwrap().height
+        ),
+        (176, 144)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Buffer source options (libavfilter/buffersrc.c)
 // ---------------------------------------------------------------------------
@@ -1117,6 +1328,42 @@ fn buffer_source_options_restrict_negotiation() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].video().unwrap().format, PixelFormat::Rgb24);
     assert_eq!(out[0].pts, 3);
+}
+
+#[test]
+fn buffer_source_advertises_video_size_and_sar() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node_with_options(
+            "src",
+            "buffer",
+            &[
+                ("pix_fmt", "yuv420p"),
+                ("video_size", "352x288"),
+                ("sar", "2:1"),
+            ],
+        )
+        .unwrap();
+    let sink = g.add_node_by_name("sink", "buffersink").unwrap();
+    g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+
+    g.config().unwrap();
+    assert_eq!(
+        g.node_formats(src).unwrap().outputs[0].geometry,
+        FilterGeometry {
+            width: Some(352),
+            height: Some(288),
+            sample_aspect_ratio: Some(Rational::new(2, 1)),
+        }
+    );
+    assert_eq!(
+        g.link_geometry(0),
+        Some(&FilterGeometry {
+            width: Some(352),
+            height: Some(288),
+            sample_aspect_ratio: Some(Rational::new(2, 1)),
+        })
+    );
 }
 
 #[test]

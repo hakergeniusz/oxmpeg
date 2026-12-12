@@ -10,6 +10,7 @@
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
 
 use crate::{FilterDescriptor, FilterPadDescriptor, FilterPadDirection};
@@ -263,6 +264,96 @@ impl FilterFormats {
     }
 }
 
+/// Geometry constraint of a pad, mirroring the video fields of FFmpeg's
+/// `AVFilterLink` (`width`, `height`, `sample_aspect_ratio`).
+///
+/// FFmpeg negotiates these through each filter's `config_props()` callbacks
+/// rather than through `AVFilterFormats` lists; oxmpeg keeps them next to the
+/// format list of every pad so graph negotiation sees both at once. `None`
+/// means unconstrained; a filter that fixes a size (a buffer source, a scale
+/// filter, a sink with a required frame size) sets the fields it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FilterGeometry {
+    /// Required frame width, or `None` when any width is accepted.
+    pub width: Option<u32>,
+    /// Required frame height, or `None` when any height is accepted.
+    pub height: Option<u32>,
+    /// Required sample aspect ratio, or `None` when any is accepted.
+    pub sample_aspect_ratio: Option<Rational>,
+}
+
+impl FilterGeometry {
+    /// Unconstrained geometry: every dimension is accepted.
+    pub const fn any() -> Self {
+        Self {
+            width: None,
+            height: None,
+            sample_aspect_ratio: None,
+        }
+    }
+
+    /// Geometry that fixes a frame size and leaves the aspect ratio open.
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self {
+            width: Some(width),
+            height: Some(height),
+            sample_aspect_ratio: None,
+        }
+    }
+
+    /// Whether no dimension is constrained.
+    pub fn is_any(&self) -> bool {
+        self.width.is_none() && self.height.is_none() && self.sample_aspect_ratio.is_none()
+    }
+
+    /// Merge two constraints.
+    ///
+    /// A field constrained on one side only takes that value; a field
+    /// constrained on both sides must agree. Returns `None` when the two
+    /// constraints contradict each other, i.e. when a conversion filter (a
+    /// scaler) is needed between them.
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        Some(Self {
+            width: merge_field(self.width, other.width)?,
+            height: merge_field(self.height, other.height)?,
+            sample_aspect_ratio: merge_field(self.sample_aspect_ratio, other.sample_aspect_ratio)?,
+        })
+    }
+
+    /// Whether the two constraints are compatible.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.intersect(other).is_some()
+    }
+
+    /// Prefer `self`'s fields and fill the rest from `other`.
+    ///
+    /// Used to pick the target geometry of an inserted scaler: the downstream
+    /// requirement wins, and dimensions the downstream leaves open keep the
+    /// upstream value.
+    pub fn or(self, other: Self) -> Self {
+        Self {
+            width: self.width.or(other.width),
+            height: self.height.or(other.height),
+            sample_aspect_ratio: self.sample_aspect_ratio.or(other.sample_aspect_ratio),
+        }
+    }
+
+    /// Fill fields that are still unconstrained from `other`.
+    pub fn fill_missing(&mut self, other: Self) {
+        *self = self.or(other);
+    }
+}
+
+/// Merge one optional geometry field: equal values agree, one-sided values
+/// win, contradictory values conflict (`None`).
+fn merge_field<T: Copy + PartialEq>(a: Option<T>, b: Option<T>) -> Option<Option<T>> {
+    match (a, b) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(a), _) => Some(Some(a)),
+        (None, b) => Some(b),
+    }
+}
+
 impl From<Vec<FilterFormat>> for FilterFormats {
     fn from(formats: Vec<FilterFormat>) -> Self {
         Self::List(formats)
@@ -290,6 +381,9 @@ pub struct PadFormats {
     pub direction: FilterPadDirection,
     /// Supported pixel/sample formats on this pad.
     pub formats: FilterFormats,
+    /// Geometry supported on this pad (video pads only). Unconstrained by
+    /// default, like an FFmpeg link whose `width`/`height` are still zero.
+    pub geometry: FilterGeometry,
 }
 
 impl PadFormats {
@@ -310,6 +404,7 @@ impl FilterPadDescriptor {
             media_type: self.media_type,
             direction: self.direction,
             formats: FilterFormats::Any,
+            geometry: FilterGeometry::any(),
         }
     }
 }
@@ -402,6 +497,17 @@ impl FormatsConfig {
         self.set_common_formats(FilterFormats::from_samples(formats.iter().copied()));
     }
 
+    /// Apply a geometry constraint to every pad.
+    ///
+    /// Video filters that fix a frame size call this in `query_formats`;
+    /// audio pads keep an unconstrained geometry, so the call is harmless
+    /// for mixed filters.
+    pub fn set_common_geometry(&mut self, geometry: FilterGeometry) {
+        for pad in self.pads_mut() {
+            pad.geometry = geometry;
+        }
+    }
+
     /// Pick the common format between output pad `out_pad` and input pad
     /// `in_pad` of the same filter.
     ///
@@ -432,6 +538,35 @@ impl FormatsConfig {
             )));
         }
         Ok(common)
+    }
+
+    /// Merge the geometry constraints of two linked pads.
+    ///
+    /// Returns `Ok(None)` when both ends constrain the same dimension to
+    /// different values: unlike a format mismatch this is not an error,
+    /// because a scaler inserted on the link can satisfy both sides.
+    pub fn negotiate_geometry_with(
+        &self,
+        out_pad: usize,
+        other: &Self,
+        in_pad: usize,
+    ) -> Result<Option<FilterGeometry>> {
+        let output = self.outputs.get(out_pad).ok_or(Error::InvalidArgument)?;
+        let input = other.inputs.get(in_pad).ok_or(Error::InvalidArgument)?;
+        if output.media_type != input.media_type {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(output.geometry.intersect(&input.geometry))
+    }
+
+    /// Merge the geometry constraints of output pad `out_pad` and input pad
+    /// `in_pad` of this filter.
+    pub fn negotiate_geometry(
+        &self,
+        out_pad: usize,
+        in_pad: usize,
+    ) -> Result<Option<FilterGeometry>> {
+        self.negotiate_geometry_with(out_pad, self, in_pad)
     }
 }
 
