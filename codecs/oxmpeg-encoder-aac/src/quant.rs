@@ -59,6 +59,71 @@ pub fn find_min_book(maxval: f32, sf: i32) -> u8 {
     }
 }
 
+/// `ff_fast_powf`: `expf(logf(x) * y)`.
+pub fn fast_powf(x: f32, y: f32) -> f32 {
+    (x.ln() * y).exp()
+}
+
+/// `coef2minsf`: minimum scalefactor where the quantized coefficient does not
+/// clip.
+pub fn coef2minsf(coef: f32) -> u8 {
+    let v = (coef.log2() * 4.0 - 69.0 + SCALE_ONE_POS as f32 - SCALE_DIV_512 as f32) as i32;
+    v.clamp(0, 255) as u8
+}
+
+/// `find_form_factor`: weighted form factor of a band, used to prioritize
+/// tonal bands over noisy ones.
+pub fn find_form_factor(
+    group_len: usize,
+    swb_size: usize,
+    thresh: f32,
+    scaled: &[f32],
+    nzslope: f32,
+) -> f32 {
+    let iswb_size = 1.0 / swb_size as f32;
+    let iswb_sizem1 = 1.0 / (swb_size - 1) as f32;
+    let ethresh = thresh;
+    let mut form = 0.0f32;
+    let mut weight = 0.0f32;
+    for w2 in 0..group_len {
+        let mut e = 0.0f32;
+        let mut e2 = 0.0f32;
+        let mut var = 0.0f32;
+        let mut maxval = 0.0f32;
+        let mut nzl = 0.0f32;
+        for i in 0..swb_size {
+            let mut s = scaled[w2 * 128 + i].abs();
+            maxval = maxval.max(s);
+            e += s;
+            s *= s;
+            e2 += s;
+            // No hard non-zero-line count: below-threshold lines still add
+            // up towards band spectral power, so fall smoothly to zero.
+            if s >= ethresh {
+                nzl += 1.0;
+            } else if nzslope == 2.0 {
+                nzl += (s / ethresh) * (s / ethresh);
+            } else {
+                nzl += fast_powf(s / ethresh, nzslope);
+            }
+        }
+        if e2 > thresh {
+            e *= iswb_size;
+            // Compute variance.
+            for i in 0..swb_size {
+                let d = scaled[w2 * 128 + i].abs() - e;
+                var += d * d;
+            }
+            var = (var * iswb_sizem1).sqrt();
+            e2 *= iswb_size;
+            let frm = e / (e + 4.0 * var).min(maxval);
+            form += e2 * frm.sqrt() / nzl.max(0.5);
+            weight += e2;
+        }
+    }
+    if weight > 0.0 { form / weight } else { 1.0 }
+}
+
 /// `quantize_bands` from `aacencdsp.c`.
 #[allow(clippy::too_many_arguments)]
 pub fn quantize_bands(

@@ -1,35 +1,41 @@
 # oxmpeg-encoder-aac
 
 Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
-(`libavcodec/aacenc.c`, `aaccoder.c`, `aacenc_utils.h`, `aacenc_quantization*.h`,
-`aacencdsp.c`, `aacenctab.c`, `aactab.c`).
+(`libavcodec/aacenc.c`, `aaccoder.c`, `aaccoder_twoloop.h`,
+`aaccoder_trellis.h`, `aacpsy.c`, `aacenc_utils.h`,
+`aacenc_quantization*.h`, `aacencdsp.c`, `aacenctab.c`, `aactab.c`).
 
-## M1 scope
+## Scope (M2)
 
-The smallest decodable AAC-LC stream:
-
-- mono, 44.1 kHz, 128 kbit/s (CBR rate control);
-- long windows only (`ONLY_LONG_SEQUENCE`, sine window);
-- no TNS, PNS, M/S, intensity stereo, pulse or short windows;
-- quantizer: FFmpeg's `search_for_quantizers_fast` (`AAC_CODER_FAST`);
-- section data from a simple greedy sectioner instead of the trellis;
+- mono, 44.1 kHz, 128 kbit/s (ABR rate control with the psy bit reservoir);
+- all four window sequences (long, long start, eight short, long stop),
+  with the LAME-based window decision and energy-homogeneous grouping;
+- sine and KBD windows;
+- no TNS, PNS, M/S, intensity stereo or pulse;
+- quantizer: FFmpeg's `search_for_quantizers_twoloop` with the
+  `codebook_trellis_rate` sectioner;
+- 3GPP TS26.403-inspired psychoacoustic model (`src/psy3gpp.rs`), including
+  spreading, ATH, pre-echo control, hole avoidance, PE reduction,
+  linearization, the CBR mask ceiling and the virtual bit reservoir;
 - ADTS framing lives in `oxmpeg-format-adts-mux`, not here: like FFmpeg's
   encoder, this crate emits raw AAC access units.
 
-The psychoacoustic model is a documented temporary shim (`src/psy.rs`):
-`threshold = energy * 0.001258925` (the 3GPP initial threshold from
-`aacpsy.c`) and `spread = 1.0`. M2 replaces it with the ported model.
+The `search_for_quantizers_fast` coder is also ported and kept as an
+alternative entry point.
 
 ## Layout
 
 | File | Contents |
 |---|---|
-| `src/lib.rs` | encoder context, framing, rate control, registry entry |
+| `src/lib.rs` | encoder context, 3072-sample pump, windowing, rate control, registry entry |
 | `src/bitwriter.rs` | MSB-first bit writer (`PutBitContext` counterpart) |
 | `src/mdct.rs` | forward MDCT 1024/128 matching `av_tx` with scale 32768 |
+| `src/windows.rs` | sine and KBD window tables |
 | `src/quant.rs` | quantization helpers and band cost/encode template |
-| `src/coder.rs` | fast quantizer search, sections, scalefactors, spectral data |
-| `src/psy.rs` | temporary psychoacoustic shim |
+| `src/coder.rs` | channel element, fast quantizer, bitstream fields |
+| `src/twoloop.rs` | two-loop quantizer search and trellis sectioner |
+| `src/psy.rs` | LAME window decision and grouping |
+| `src/psy3gpp.rs` | 3GPP TS26.403-inspired psychoacoustic model |
 | `src/tables.rs` | generated constant tables (`tools/gen_tables.py`) |
 
 ## Verification
@@ -40,8 +46,15 @@ frame with `oxmpeg-codec-aac`. It pins the measured SNR against the source,
 checks the packet timeline and, when an FFmpeg binary is available, decodes the
 stream with FFmpeg and asserts a maximum sample delta below 1e-6.
 
-## Next (M2+)
+`tests/m2_short_windows.rs` covers the short-window infrastructure, the LAME
+window decisions on audiogen and a transient fixture, and cross-decodes the
+stream with both decoders.
 
-Stereo (CPE, M/S, intensity), short windows and window switching, the real
-3GPP psychoacoustic model, TNS, PNS, trellis sectioning, the FFT-based MDCT,
-and the full rate-control loop.
+`src/psy3gpp.rs`'s golden tests pin the psy model against vectors captured
+from the FFmpeg reference implementation (a small C harness driving
+`ff_psy_init` + `analyze` directly).
+
+## Next
+
+Stereo (CPE, M/S, intensity), TNS, PNS, the FFT-based MDCT, and profile
+validity work.

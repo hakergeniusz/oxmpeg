@@ -31,6 +31,7 @@ use oxmpeg_format_adts::AdtsDemuxer;
 use oxmpeg_format_adts_mux::AdtsMuxer;
 
 const SAMPLE_RATE: u32 = 44_100;
+
 const BIT_RATE: i64 = 128_000;
 
 /// Deterministic pseudo-random noise in [-1, 1] (LCG, no external state).

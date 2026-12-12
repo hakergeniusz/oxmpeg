@@ -4,11 +4,9 @@
 //! `encode_scale_factors`, `encode_spectral_coeffs`,
 //! `encode_individual_channel`, `adjust_frame_information`).
 //!
-//! Scope: mono, no TNS/PNS/M-S/I-S/pulse.  Sections are written by a simple
-//! greedy grouper instead of FFmpeg's trellis (`codebook_trellis_rate`); the
-//! bitstream is equally valid, only slightly less bit-efficient.  Short
-//! windows (8 x 128) and the four window sequences are supported; the
-//! scalefactor-band tables follow `ics.num_windows`.
+//! Scope: mono, no TNS/PNS/M-S/I-S/pulse.  Short windows (8 x 128) and the
+//! four window sequences are supported; the scalefactor-band tables follow
+//! `ics.num_windows`.  Sections are written by the trellis in `twoloop.rs`.
 
 use crate::bitwriter::BitWriter;
 use crate::quant::{abs_pow34, encode_band, find_max_val, find_min_book, quantize_band_cost};
@@ -16,6 +14,7 @@ use crate::tables::{
     SCALE_DIFF_ZERO, SCALE_MAX_DIFF, SCALE_ONE_POS, SCALEFACTOR_BITS, SCALEFACTOR_CODES,
     SWB_SIZES_128_44100, SWB_SIZES_1024_44100,
 };
+use crate::twoloop::codebook_trellis_rate;
 
 /// Window sequence: only long windows (2-bit field value 0).
 pub const ONLY_LONG_SEQUENCE: u8 = 0;
@@ -40,13 +39,6 @@ pub const NUM_SWB_LONG: usize = SWB_SIZES_1024_44100.len();
 /// (`NUM_SWB_128[4]`).
 pub const NUM_SWB_SHORT: usize = SWB_SIZES_128_44100.len();
 
-/// Maximum section length the 5-bit long-window section field can express
-/// without the escape value 31.
-const MAX_SECTION_LEN_LONG: usize = 30;
-/// Maximum section length the 3-bit short-window section field can express
-/// without the escape value 7.
-const MAX_SECTION_LEN_SHORT: usize = 6;
-
 /// One psychoacoustic band as far as the encoder needs it
 /// (`FFPsyBand` subset).
 #[derive(Debug, Clone, Copy, Default)]
@@ -57,6 +49,8 @@ pub struct PsyBand {
     pub threshold: f32,
     /// Tonality spread indicator in `[0, 2]`.
     pub spread: f32,
+    /// Perceptual entropy of the band converted to bits.
+    pub bits: f32,
 }
 
 /// `SingleChannelElement` subset used so far.
@@ -407,46 +401,14 @@ fn put_ics_info(bw: &mut BitWriter, sce: &SingleChannelElement) {
     }
 }
 
-/// Codebook written for band `g` of the group starting at window `w`.
-fn section_codebook(sce: &SingleChannelElement, w: usize, g: usize) -> u8 {
-    // Zeroed bands are coded with codebook 0 so the decoder reads no
-    // scalefactor for them.
-    if sce.zeroes[w * 16 + g] != 0 {
-        0
-    } else {
-        sce.band_type[w * 16 + g].max(1)
-    }
-}
-
-/// Section data (`encode_band_info` with a greedy sectioner).
-fn encode_band_info(bw: &mut BitWriter, sce: &SingleChannelElement) {
-    let max_len = if sce.window_sequence == EIGHT_SHORT_SEQUENCE {
-        MAX_SECTION_LEN_SHORT
-    } else {
-        MAX_SECTION_LEN_LONG
-    };
-    let len_bits = if sce.window_sequence == EIGHT_SHORT_SEQUENCE {
-        3
-    } else {
-        5
-    };
+/// Section data (`encode_band_info`): the trellis sectioner per window
+/// group, which also finalizes each band's codebook and zero flags.
+fn encode_band_info(bw: &mut BitWriter, sce: &mut SingleChannelElement) {
     let mut w = 0;
     while w < sce.num_windows {
-        let mut i = 0;
-        while i < sce.max_sfb {
-            let cb = section_codebook(sce, w, i);
-            let mut len = 1;
-            while i + len < sce.max_sfb && len < max_len {
-                if section_codebook(sce, w, i + len) != cb {
-                    break;
-                }
-                len += 1;
-            }
-            bw.put_bits(4, cb as u32);
-            bw.put_bits(len_bits, len as u32);
-            i += len;
-        }
-        w += sce.group_len[w] as usize;
+        let gl = sce.group_len[w] as usize;
+        codebook_trellis_rate(bw, sce, w, gl);
+        w += gl;
     }
 }
 
@@ -490,7 +452,7 @@ fn encode_spectral_coeffs(bw: &mut BitWriter, sce: &SingleChannelElement, lambda
             }
             let cb = sce.band_type[w * 16 + i].max(1);
             for w2 in 0..gl {
-                let off = start + w2 * 128;
+                let off = start + (w + w2) * 128;
                 encode_band(
                     bw,
                     &sce.coeffs[off..off + size],
@@ -508,7 +470,7 @@ fn encode_spectral_coeffs(bw: &mut BitWriter, sce: &SingleChannelElement, lambda
 
 /// `encode_individual_channel` for a mono SCE, including the 3-bit element
 /// header.
-pub fn encode_sce(bw: &mut BitWriter, sce: &SingleChannelElement, lambda: f32) {
+pub fn encode_sce(bw: &mut BitWriter, sce: &mut SingleChannelElement, lambda: f32) {
     bw.put_bits(3, 0); // TYPE_SCE
     bw.put_bits(4, 0); // element_instance_tag
     bw.put_bits(8, sce.sf_idx[0] as u32); // global_gain

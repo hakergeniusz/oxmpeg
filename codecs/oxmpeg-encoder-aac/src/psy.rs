@@ -8,12 +8,8 @@
 //! 3GPP model lands.
 
 use crate::coder::{
-    EIGHT_SHORT_SEQUENCE, LONG_START_SEQUENCE, LONG_STOP_SEQUENCE, MAX_SFB_PER_WINDOW,
-    ONLY_LONG_SEQUENCE, PsyBand, SingleChannelElement,
+    EIGHT_SHORT_SEQUENCE, LONG_START_SEQUENCE, LONG_STOP_SEQUENCE, ONLY_LONG_SEQUENCE,
 };
-
-/// 3GPP initial threshold-to-energy ratio (`aacpsy.c`, `calc_thr_3gpp`).
-pub const THRESHOLD_ENERGY_RATIO: f32 = 0.001258925;
 
 // LAME psy model constants (`aacpsy.c`).
 const PSY_LAME_FIR_LEN: usize = 21;
@@ -585,43 +581,9 @@ pub fn lame_window(state: &mut WindowState, la: Option<&[f32]>, prev_type: u8) -
     lame_apply(state, uselongblock, &attacks, prev_type, la.is_some())
 }
 
-/// Compute one [`PsyBand`] per (window, scalefactor band) slot.
-///
-/// The shim threshold is `energy * 0.001258925` (the initial 3GPP band
-/// threshold from `calc_thr_3gpp`) and the spread is 1.0 (no tonality).
-pub fn analyze_bands(sce: &SingleChannelElement, psy: &mut [PsyBand; 128]) {
-    for w in 0..sce.num_windows {
-        for g in 0..sce.num_swb {
-            let start = w * 128 + sce.swb_offset[g] as usize;
-            let end = w * 128 + sce.swb_offset[g + 1] as usize;
-            let energy: f32 = sce.coeffs[start..end].iter().map(|c| c * c).sum();
-            psy[w * 16 + g] = PsyBand {
-                energy,
-                threshold: energy * THRESHOLD_ENERGY_RATIO,
-                spread: 1.0,
-            };
-        }
-        for g in sce.num_swb..MAX_SFB_PER_WINDOW {
-            psy[w * 16 + g] = PsyBand::default();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn threshold_is_fraction_of_energy() {
-        let mut sce = SingleChannelElement::default();
-        sce.coeffs[0] = 2.0;
-        let mut bands = [PsyBand::default(); 128];
-        analyze_bands(&sce, &mut bands);
-        assert_eq!(bands[0].energy, 4.0);
-        assert_eq!(bands[0].threshold, 4.0 * THRESHOLD_ENERGY_RATIO);
-        assert_eq!(bands[0].spread, 1.0);
-        assert_eq!(bands[1].energy, 0.0);
-    }
 
     #[test]
     fn grouping_bits_pack_like_ffmpeg() {
