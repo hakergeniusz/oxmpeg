@@ -15,8 +15,8 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 
 ## Highlights
 
-- **Bit-exact verification:** 201/283 vectors are bit-exact across four H.264 suites, using FFmpeg framecrc for FATE and ITU reference MD5 for JVT (50/52 FATE CAVLC, 27/27 FATE CABAC, 80/135 JVT-AVC_V1, 44/69 JVT-FR-EXT). Two CAVLC FMO vectors produce no frames in either decoder; see `H264.md` for details.
-- **Native video decoders:** H.264 (77/77 decodable progressive FATE vectors bitexact), VP9 (226/226 vectors bit-exact), VP8, MPEG-1/2, FLAC, and HEVC (83/227 vectors bit-exact against FFmpeg; native port still in progress).
+- **Bit-exact verification:** 281/283 vectors are bit-exact across four H.264 suites, using FFmpeg framecrc for FATE and ITU reference MD5 for JVT (50/52 FATE CAVLC, 27/27 FATE CABAC, 135/135 JVT-AVC_V1, 69/69 JVT-FR-EXT). The two remaining CAVLC FMO vectors are a reference limitation: FFmpeg cannot decode FMO, while Oxmpeg matches the ITU/JM MD5s; see `H264.md` for details.
+- **Native video decoders:** H.264 (281/283 four-suite vectors bit-exact), VP9 (226/226 vectors bit-exact), VP8, MPEG-1/2, FLAC, and HEVC (222/227 vectors bit-exact against FFmpeg; the 5 remaining are reference limitations).
 - **Containers:** demuxers for WAV, IVF, MP4/MOV, Matroska/WebM, MPEG-TS, Ogg, FLV, AVI, and raw H.264/HEVC. Muxers for WAV, IVF, MP4/MOV, Matroska/WebM, MPEG-TS, and FLV.
 - **Bitstream filters:** H.264 and HEVC MP4-to-Annex B, and AAC ADTS-to-ASC, with registry-driven initialization.
 - **Filters:** a DAG-based filter graph with FFmpeg 8 style format negotiation, options, and EOF flush, plus crop, copy, format, fps, flip, pad, and transpose filters.
@@ -109,8 +109,8 @@ Codecs, formats, filters, and bitstream filters register themselves with `invent
 
 This is a development fork, not a drop-in FFmpeg replacement.
 
-- Pixel parity is incomplete for HEVC, H.264 High 10 4:2:0 and interlaced vectors, and parts of VP8 and VP9.
-- Encoding is limited to adapters such as `rav1e`; there are no native H.264 or HEVC encoders.
+- Pixel parity is incomplete only for reference-limited HEVC/H.264 vectors (see [STATUS.md](STATUS.md)) and parts of VP8.
+- Native H.264 and HEVC encoders exist alongside adapters such as `rav1e`.
 - Network protocols, hardware decoding, subtitles, and seeking in the player are not implemented.
 - Performance is well behind C FFmpeg, especially without SIMD on non-aarch64 targets.
 

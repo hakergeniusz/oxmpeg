@@ -1,23 +1,26 @@
 # Oxmpeg Progress
 
-## Current Status (2026-12-08)
+## Current Status (2026-12-12)
 
-Latest verified measurements (2026-12-08). See [STATUS.md](STATUS.md)
+Latest verified measurements (2026-12-12). See [STATUS.md](STATUS.md)
 for the authoritative compact table and the evidence links.
 
-- H.264, four suites: **208/283** vectors BITEXACT
-- H.264 FATE CAVLC: **50/52** (two FMO vectors produce no frames in either decoder)
+- H.264, four suites: **281/283** vectors BITEXACT
+- H.264 FATE CAVLC: **50/52** (FM2_SVA_B/C are FMO; the reference cannot decode
+  them, Oxmpeg matches the JM/ITU MD5s - reference limitation)
 - H.264 FATE CABAC: **27/27** progressive conformance files BITEXACT
-- H.264 JVT-AVC_V1: **87/135**; JVT-FR-EXT: **44/69**
-- H.264 encoder (native): IDR+P, I16x16, P16x16/P8x8, CAVLC, in-loop deblock;
-  I4x4/I8x8 and CABAC are on branches
+- H.264 JVT-AVC_V1: **135/135**; JVT-FR-EXT: **69/69**
+- H.264 encoder (native): I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock,
+  rate control, SATD ME, RD
+- HEVC encoder (native): intra/P/B, deblock, SAO, rate control
 - H.264 interlaced: PAFF field pairing and field-view MC landed as a bounded step
   with documented trade-offs. The MBAFF 4:2:0 chroma AC NNZ fix at `03bb296`
   made `CAMACI3_Sony_C` frame 0 byte-exact and lifted JVT-AVC_V1 to 79/135,
   with other frames still diverging independently. The MBAFF CAVLC field-neighbor
   fix at `63c7725` cleared all 100864 zero luma samples in `FREXT02_JVC_C` frame 0
-  and lifted JVT-AVC_V1 to 80/135 (four-suite 201/283). Full MBAFF/PAFF pixel
-  parity remains open; see `PAFF_RESEARCH.md` Appendices Q, AB and S.
+  and lifted JVT-AVC_V1 to 80/135 (four-suite 201/283). The JVT suites now
+  fully pass (JVT-AVC_V1 135/135, JVT-FR-EXT 69/69 at main `794441b`); see
+  `PAFF_RESEARCH.md` Appendices Q, AB and S.
 - HEVC, native port: **222/227** (97.8%) conformance vectors BITEXACT with the
   reference flags `-reinit_filter 0 -noautorotate -an`. Fixes at
   `754f2dc`, `d2dcd9b`, `56eccce`, `55a5a5a`, `d4e05cd`, `bfb0b7c`, `9eba107`
@@ -28,15 +31,16 @@ for the authoritative compact table and the evidence links.
   cat6 fix lifted 220/226 to 222/226, wave 14's 4:2:2 sub-8x8 chroma MV fix to
   225/226, and wave 15's scaled MC plus bicubic output scaler to 226/226.
 - AV1 FATE: **4/4** tests pass (`tests/fate/tests/fate_av1.rs`)
-- Opus: max 1 LSB vs libopus, 105.8 dB SNR on Bad Apple; SILK RFC vectors
-  bit-exact
+- Opus: SILK RFC vectors bit-exact vs libopus; CELT/hybrid f32 136-161 dB SNR
+  (the documented i16 figures, e.g. Bad Apple 105.8 dB, are the WAV
+  quantization floor)
 - WAV/PCM pipeline: byte-identical to FFmpeg 8.0.1 across all FATE suite samples
 - Audio via symphonia: 28 decoders, 10 demuxers, SNR-verified lossy codecs
 - **Video player:** GPU-accelerated via wgpu+winit, 24fps 0-drop 1080p playback,
   ffplay-style A/V sync (measured on v0.1.1; the workspace is now v0.2.0)
 
 Workspace gates pass: `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`, and 1236 workspace tests.
+`cargo clippy --workspace --all-targets -- -D warnings`, and 1477 workspace tests.
 CI is green on `bfa97e3`. Running suites requires both `TMPDIR=/var/cache/zstd5/tmp`
 and `CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/target-live`; see `AGENTS.md`.
 
