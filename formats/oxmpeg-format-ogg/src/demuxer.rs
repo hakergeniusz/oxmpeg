@@ -503,6 +503,8 @@ impl Demuxer for OggDemuxer {
             metadata: Metadata::new(),
             duration: 0,
             start_time: 0,
+            chapters: Vec::new(),
+            programs: Vec::new(),
         })
     }
 

@@ -751,6 +751,8 @@ impl Demuxer for FlvDemuxer {
             metadata: ctx.metadata,
             duration: ctx.duration,
             start_time: 0,
+            chapters: Vec::new(),
+            programs: Vec::new(),
         })
     }
 

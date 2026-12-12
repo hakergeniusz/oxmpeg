@@ -3,7 +3,7 @@ use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
 use tracing::debug;
 
-use crate::demuxer::{Demuxer, ProbeData, SeekFlags, Stream};
+use crate::demuxer::{Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream};
 use crate::io::{BufferedIo, FileIo};
 use crate::muxer::Muxer;
 use crate::registry;
@@ -16,6 +16,10 @@ pub struct InputContext {
     pub metadata: Metadata,
     pub duration: i64,
     pub start_time: i64,
+    /// Chapters declared by the container.
+    pub chapters: Vec<Chapter>,
+    /// Programs declared by the container.
+    pub programs: Vec<Program>,
 }
 
 impl InputContext {
@@ -55,6 +59,8 @@ impl InputContext {
             metadata: header.metadata,
             duration: header.duration,
             start_time: header.start_time,
+            chapters: header.chapters,
+            programs: header.programs,
         })
     }
 
@@ -148,6 +154,15 @@ impl OutputContext {
     /// metadata at creation time.
     pub fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
         self.muxer.set_metadata(key, value)
+    }
+
+    /// Forward chapters to the underlying muxer. Muxers that emit chapters in
+    /// their trailer (Matroska) accept them any time before [`Self::finish`];
+    /// muxers that need them in the header must receive them before the
+    /// header is written (FFmpeg's `avformat_write_header()` reads
+    /// `AVFormatContext->chapters`).
+    pub fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
+        self.muxer.set_chapters(chapters)
     }
 
     /// Write a single packet.

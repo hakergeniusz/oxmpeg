@@ -914,6 +914,8 @@ impl Demuxer for AviDemuxer {
             metadata,
             duration: 0,
             start_time: 0,
+            chapters: Vec::new(),
+            programs: Vec::new(),
         })
     }
 

@@ -397,6 +397,8 @@ impl Demuxer for Mp4Demuxer {
             metadata: Metadata::new(),
             duration,
             start_time: 0,
+            chapters: Vec::new(),
+            programs: Vec::new(),
         })
     }
 

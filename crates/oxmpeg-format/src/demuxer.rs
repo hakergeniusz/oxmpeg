@@ -82,12 +82,79 @@ impl Stream {
     }
 }
 
+/// A chapter entry, mirroring FFmpeg's `AVChapter`.
+///
+/// Chapters describe named time ranges of the presentation. `start` and `end`
+/// are expressed in `time_base` units; `end` may be [`oxmpeg_core::timestamp::NOPTS_VALUE`]
+/// when the container does not store an end time.
+#[derive(Debug, Clone)]
+pub struct Chapter {
+    /// Unique ID used to identify the chapter (FFmpeg's `AVChapter::id`).
+    pub id: i64,
+    /// Time base in which `start`/`end` are specified.
+    pub time_base: Rational,
+    /// Chapter start time in `time_base` units.
+    pub start: i64,
+    /// Chapter end time in `time_base` units, or `NOPTS_VALUE`.
+    pub end: i64,
+    /// Chapter metadata, e.g. the `title` key.
+    pub metadata: Metadata,
+}
+
+impl Chapter {
+    pub fn new(id: i64, time_base: Rational, start: i64, end: i64) -> Self {
+        Self {
+            id,
+            time_base,
+            start,
+            end,
+            metadata: Metadata::new(),
+        }
+    }
+
+    /// The chapter title stored under the `title` metadata key.
+    pub fn title(&self) -> Option<&str> {
+        self.metadata.get("title")
+    }
+
+    /// Set the chapter title metadata.
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.metadata.set("title", title);
+    }
+}
+
+/// A program within a container, mirroring the identifying fields of
+/// FFmpeg's `AVProgram`.
+///
+/// Programs group the elementary streams that belong together. MPEG-TS
+/// declares them in the PAT (program number -> PMT PID) and PMT (PCR PID and
+/// the elementary PIDs of the program).
+#[derive(Debug, Clone, Default)]
+pub struct Program {
+    /// Program ID (FFmpeg's `AVProgram::id`, the PAT program number).
+    pub id: u32,
+    /// Program number (FFmpeg's `AVProgram::program_num`).
+    pub program_num: u32,
+    /// PID carrying the program's PMT.
+    pub pmt_pid: u16,
+    /// PID carrying the program's PCR.
+    pub pcr_pid: u16,
+    /// Indices into [`DemuxerHeader::streams`] that belong to this program.
+    pub stream_indices: Vec<usize>,
+    /// Program metadata.
+    pub metadata: Metadata,
+}
+
 /// Result of reading a demuxer header.
 pub struct DemuxerHeader {
     pub streams: Vec<Stream>,
     pub metadata: Metadata,
     pub duration: i64,
     pub start_time: i64,
+    /// Chapters declared by the container, in container order.
+    pub chapters: Vec<Chapter>,
+    /// Programs declared by the container, in declaration order.
+    pub programs: Vec<Program>,
 }
 
 /// Demuxer trait — the main abstraction for all demuxers.

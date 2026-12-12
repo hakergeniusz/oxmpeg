@@ -242,6 +242,16 @@ pub const ID_TAG_NAME: u32 = 0x45A3;
 pub const ID_TAG_STRING: u32 = 0x4487;
 pub const ID_TARGETS: u32 = 0x63C0;
 pub const ID_TAG_TRACK_UID: u32 = 0x63C5;
+pub const ID_CHAPTERS: u32 = 0x1043A770;
+pub const ID_EDITION_ENTRY: u32 = 0x45B9;
+pub const ID_EDITION_FLAG_DEFAULT: u32 = 0x45DB;
+pub const ID_CHAPTER_ATOM: u32 = 0xB6;
+pub const ID_CHAPTER_UID: u32 = 0x73C4;
+pub const ID_CHAPTER_TIME_START: u32 = 0x91;
+pub const ID_CHAPTER_TIME_END: u32 = 0x92;
+pub const ID_CHAPTER_DISPLAY: u32 = 0x80;
+pub const ID_CHAP_STRING: u32 = 0x85;
+pub const ID_CHAP_LANGUAGE: u32 = 0x437C;
 
 #[cfg(test)]
 mod tests {
