@@ -1,10 +1,14 @@
 //! Luma motion estimation for P macroblocks.
 //!
 //! Integer-pel full search around each candidate predictor, scored by sum of
-//! absolute differences against the reconstructed reference picture,
-//! followed by quarter-pel refinement at the best integer position. The
-//! prediction itself comes from the decoder's motion-compensation kernels,
-//! so the encoder scores exactly the samples a decoder will reconstruct.
+//! absolute transformed differences (SATD: the 4x4 Hadamard of every 4x4
+//! sub-block, summed as absolute values) against the reconstructed reference
+//! picture, followed by quarter-pel refinement at the best integer position.
+//! The prediction itself comes from the decoder's motion-compensation
+//! kernels, so the encoder scores exactly the samples a decoder will
+//! reconstruct. SATD approximates the rate a residual costs after transform
+//! and quantization far better than SAD, which is why the H.264 reference
+//! software (JM) and x264 use it for motion search.
 //!
 //! Blocks are 16x16 (P_L0_16x16) or 8x8 (one partition of P_8x8). The first
 //! predictor is the median MV predictor and gets the full search range;
@@ -21,9 +25,21 @@ const SEARCH_RANGE: i32 = 8;
 /// Integer-pel search radius around secondary (merge) candidates.
 const MERGE_RADIUS: i32 = 2;
 
-/// Sum of absolute differences between a `w`x`h` source block and a tightly
-/// packed prediction.
-fn sad_block(
+/// 1D 4-point Hadamard butterfly, the same `H4` the luma-DC transform uses.
+fn hadamard1d_4(a: [i32; 4]) -> [i32; 4] {
+    [
+        a[0] + a[1] + a[2] + a[3],
+        a[0] + a[1] - a[2] - a[3],
+        a[0] - a[1] - a[2] + a[3],
+        a[0] - a[1] + a[2] - a[3],
+    ]
+}
+
+/// Sum of absolute transformed differences between a `w`x`h` source block
+/// and a tightly packed prediction: for every 4x4 sub-block, the sum of the
+/// absolute values of its 4x4 Hadamard coefficients. `w` and `h` are
+/// multiples of 4.
+fn satd_block(
     src: &[u8],
     stride: usize,
     x: usize,
@@ -33,9 +49,29 @@ fn sad_block(
     h: usize,
 ) -> u32 {
     let mut sum = 0u32;
-    for j in 0..h {
-        for i in 0..w {
-            sum += u32::from(src[(y + j) * stride + x + i].abs_diff(pred[j * w + i]));
+    for by in (0..h).step_by(4) {
+        for bx in (0..w).step_by(4) {
+            let mut block = [[0i32; 4]; 4];
+            for j in 0..4 {
+                for i in 0..4 {
+                    block[j][i] = i32::from(src[(y + by + j) * stride + x + bx + i])
+                        - i32::from(pred[(by + j) * w + bx + i]);
+                }
+            }
+            for row in &mut block {
+                *row = hadamard1d_4(*row);
+            }
+            for i in 0..4 {
+                let c = hadamard1d_4([block[0][i], block[1][i], block[2][i], block[3][i]]);
+                for (j, &v) in c.iter().enumerate() {
+                    block[j][i] = v;
+                }
+            }
+            for row in &block {
+                for &v in row {
+                    sum += v.unsigned_abs();
+                }
+            }
         }
     }
     sum
@@ -62,7 +98,7 @@ impl MotionEstimator {
     }
 
     /// Searches for the luma motion vector (quarter-pel units) of the 16x16
-    /// macroblock at `(mb_x, mb_y)` that minimizes SAD against `reference`.
+    /// macroblock at `(mb_x, mb_y)` that minimizes SATD against `reference`.
     ///
     /// `predictor` centres the integer search and `pic_width`/`pic_height`
     /// are the padded picture dimensions the decoder clamps MC to.
@@ -94,7 +130,7 @@ impl MotionEstimator {
 
     /// Searches for the luma motion vector (quarter-pel units) of the
     /// `w`x`h` block whose top-left luma sample is at `(x, y)`, minimizing
-    /// SAD against `reference`.
+    /// SATD against `reference`.
     ///
     /// Every predictor is tried as an integer-pel search centre: the first
     /// one with the full range, the rest with a small merge radius. The best
@@ -116,7 +152,7 @@ impl MotionEstimator {
         debug_assert!(w > 0 && h > 0 && w <= 16 && h <= 16);
         let base_x = x as i32;
         let base_y = y as i32;
-        let mut best_sad = u32::MAX;
+        let mut best_satd = u32::MAX;
         let mut best_x = base_x;
         let mut best_y = base_y;
         for (i, predictor) in predictors.iter().enumerate() {
@@ -141,9 +177,9 @@ impl MotionEstimator {
                         pic_height,
                         &mut self.scratch,
                     );
-                    let sad = sad_block(&source.luma, luma_stride, x, y, &self.pred, w, h);
-                    if sad < best_sad {
-                        best_sad = sad;
+                    let satd = satd_block(&source.luma, luma_stride, x, y, &self.pred, w, h);
+                    if satd < best_satd {
+                        best_satd = satd;
                         best_x = px;
                         best_y = py;
                     }
@@ -176,9 +212,9 @@ impl MotionEstimator {
                     pic_height,
                     &mut self.scratch,
                 );
-                let sad = sad_block(&source.luma, luma_stride, x, y, &self.pred, w, h);
-                if sad < best_sad {
-                    best_sad = sad;
+                let satd = satd_block(&source.luma, luma_stride, x, y, &self.pred, w, h);
+                if satd < best_satd {
+                    best_satd = satd;
                     best_dx = dx;
                     best_dy = dy;
                 }
@@ -218,7 +254,7 @@ mod tests {
         let source = plane(width, height, |x, y| f(x as i32 - 3, y as i32 + 2));
         let mut me = MotionEstimator::new();
         // Search the second macroblock so the whole window stays inside the
-        // picture and edge clamping cannot bias the SAD.
+        // picture and edge clamping cannot bias the SATD.
         let mv = me.search(
             &source,
             &reference,
