@@ -66,6 +66,7 @@ use oxmpeg_format_hevc as _;
 use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
+use oxmpeg_format_mp3_mux as _;
 use oxmpeg_format_mp4 as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
