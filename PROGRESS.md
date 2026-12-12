@@ -95,12 +95,10 @@ Single-threaded gap: oxmpeg is **12x slower** than FFmpeg (scalar Rust vs C+NEON
 
 ## Next Steps (open gaps)
 
-- **H.264 interlaced (75 of 283 vectors still non-matching).** All 25 remaining
-  JVT-FR-EXT failures are field-coded (`field_order=tt`). Three measured
-  clusters: even-row frame-mode intra with only the first MB column written
-  (`FREXT02_JVC_C`, traced to `zeros_left < 0` and a missing field/frame left
-  remap), odd-row bottom-field inter (`HCAFF1_HHI_B`, mvd `[1,0]` vs `[1,-2]`),
-  and high-depth 4:2:2 residual. See `STATUS.md` and `PAFF_RESEARCH.md`.
+- **H.264 decoder: 281/283** (CAVLC 50/52, CABAC 27/27, JVT-AVC_V1 135/135,
+  JVT-FR-EXT 69/69; measured at `10a2f8c`). The only 2 non-matching vectors are
+  FMO (`FM2_SVA_B/C`), where FFmpeg itself cannot decode them and Oxmpeg matches
+  the JM/ITU golden MD5s. See `STATUS.md`, `H264.md` and `PAFF_RESEARCH.md`.
 - **HEVC (5 of 227 vectors still non-matching).** `tile_row_order_damaged.hevc`
   (no deterministic reference oracle), `two_first_slice.mp4` (truncated;
   Oxmpeg 30 vs reference 34 frames), and three vectors the reference itself
@@ -111,7 +109,7 @@ Single-threaded gap: oxmpeg is **12x slower** than FFmpeg (scalar Rust vs C+NEON
 - **VP9 parity complete.** All 226 vectors are bit-exact. The resize vector
   needed both scaled MC and an FFmpeg-compatible `SWS_BICUBIC` output scaler in
   framecrc and the CLI, implemented at `73059c2`. See `VP9_GAPS.md`.
-- **VP9 probability adaptation** - `adapt_probs` is still not wired up between frames.
+- **VP9 probability adaptation** - done: `adapt_probs` runs between frames (`decoder.rs:519`); VP9 is 226/226 bit-exact.
 - **Player seek** - removed (was buggy), needs reimplementation with ffplay's serial mechanism.
 - **Speed** - MC and deblock dominate; the SSE2 lowpass and deblock hoist experiments
   showed no reproducible wall-clock win. See `PERF_PROFILE.md`.

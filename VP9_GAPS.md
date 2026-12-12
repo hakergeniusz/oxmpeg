@@ -1,6 +1,6 @@
 # VP9 remaining gaps
 
-## 10-bit and 12-bit vectors emit zero frames
+## 10-bit and 12-bit vectors emit zero frames (historical, resolved)
 
 Measured 2026-11-27 against FFmpeg at commit `f6d844c`.
 
@@ -43,13 +43,16 @@ plus new pixel format mappings. That is a staged project, not a one-line gate
 removal. Do not remove the early return without it: the output would be
 silently wrong.
 
-### Sweep status
+### Sweep status (historical)
 
-Current at HEAD `58d2c0c`: 226 local VP9 vectors, 215 bit-exact, 3 CRC
-differences, 8 zero-frame vectors (the high-depth set); see `STATUS.md`. At
-`8e13c1e` the sweep was 214 bit-exact, 4 CRC differences, 8 zero-frame
-vectors. The earlier 211 bit-exact / 7 CRC baseline was recorded before the
-`d7ac5ba` clipped-NNZ edge-context fix. No regressions.
+The numbers below are the pre-fix state. At `58d2c0c`: 226 local VP9 vectors,
+215 bit-exact, 3 CRC differences, 8 zero-frame vectors (the high-depth set). At
+`8e13c1e`: 214 bit-exact, 4 CRC differences, 8 zero-frame. The 211 bit-exact /
+7 CRC baseline predates the `d7ac5ba` clipped-NNZ edge-context fix.
+
+Current measured state: **226/226 bit-exact, 0 FAIL, 0 zero-frame, 0 error**,
+as recorded by the final section of this file ("VP9 full parity: resize vector
+fixed", `73059c2`) and in `STATUS.md`.
 
 ## Odd-size 210x202 divergence is upstream of the loop filter
 
