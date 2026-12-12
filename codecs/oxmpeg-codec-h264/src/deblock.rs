@@ -1278,6 +1278,13 @@ fn filter_mbaff_edge_luma<P: Pixel>(
         return;
     }
 
+    // FFmpeg's h264dsp loop-filter kernels scale alpha/beta/tc0 by
+    // 1 << (BIT_DEPTH - 8) at every bit depth (h264dsp_template.c:104-130),
+    // including the mbaff (inner_iters=2) variants used here.
+    let bit_shift = P::BITS as i32 - 8;
+    let alpha = alpha << bit_shift;
+    let beta = beta << bit_shift;
+
     // MBAFF luma: 4 bS groups × 2 pixels each = 8 pixels
     let mut off = pix_offset;
     for &cur_bs in bs.iter() {
@@ -1294,7 +1301,7 @@ fn filter_mbaff_edge_luma<P: Pixel>(
             let q2 = plane[off + 2].to_i32();
 
             if cur_bs < 4 {
-                let tc0 = get_tc0(qp, alpha_offset, cur_bs);
+                let tc0 = get_tc0(qp, alpha_offset, cur_bs) << bit_shift;
                 if let Some((new_p0, new_p1, new_q0, new_q1)) =
                     filter_normal_luma::<P>(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
                 {
@@ -1340,7 +1347,10 @@ fn filter_mbaff_edge_luma<P: Pixel>(
     }
 }
 
-/// MBAFF chroma edge filter (1 pixel per bS group × 4 groups = 4 pixels per call).
+/// MBAFF chroma edge filter (1 pixel per bS group × 4 groups = 4 pixels per call
+/// for 4:2:0; 2 pixels per group for 4:2:2, where the DSP picks the
+/// `h264_h_loop_filter_chroma422_mbaff` variant with inner_iters=2,
+/// h264dsp.c:119-132).
 #[allow(clippy::too_many_arguments)]
 fn filter_mbaff_edge_chroma<P: Pixel>(
     plane: &mut [P],
@@ -1350,35 +1360,128 @@ fn filter_mbaff_edge_chroma<P: Pixel>(
     qp: u8,
     alpha_offset: i32,
     beta_offset: i32,
+    chroma422: bool,
 ) {
     let (alpha, beta, _) = get_thresholds(qp, alpha_offset, beta_offset);
     if alpha == 0 || beta == 0 {
         return;
     }
 
-    // MBAFF chroma: 4 bS groups × 1 pixel each = 4 pixels
+    // Same BIT_DEPTH scaling as the luma variant (h264dsp_template.c:231-240).
+    let bit_shift = P::BITS as i32 - 8;
+    let alpha = alpha << bit_shift;
+    let beta = beta << bit_shift;
+
+    let inner_iters = if chroma422 { 2 } else { 1 };
+
+    // MBAFF chroma: 4 bS groups × inner_iters pixels each.
     let mut off = pix_offset;
     for &cur_bs in bs.iter() {
-        if cur_bs == 0 {
-            off += stride;
-            continue;
-        }
-        let p0 = plane[off - 1].to_i32();
-        let p1 = plane[off - 2].to_i32();
-        let q0 = plane[off].to_i32();
-        let q1 = plane[off + 1].to_i32();
+        for _d in 0..inner_iters {
+            if cur_bs == 0 {
+                off += stride;
+                continue;
+            }
+            let p0 = plane[off - 1].to_i32();
+            let p1 = plane[off - 2].to_i32();
+            let q0 = plane[off].to_i32();
+            let q1 = plane[off + 1].to_i32();
 
-        if cur_bs < 4 {
-            let tc = get_tc0(qp, alpha_offset, cur_bs) + 1;
-            if let Some((new_p0, new_q0)) = filter_normal_chroma(p0, p1, q0, q1, alpha, beta, tc) {
+            if cur_bs < 4 {
+                let tc = (get_tc0(qp, alpha_offset, cur_bs) << bit_shift) + 1;
+                if let Some((new_p0, new_q0)) =
+                    filter_normal_chroma(p0, p1, q0, q1, alpha, beta, tc)
+                {
+                    plane[off - 1] = new_p0;
+                    plane[off] = new_q0;
+                }
+            } else if let Some((new_p0, new_q0)) = filter_strong_chroma(p0, p1, q0, q1, alpha, beta)
+            {
                 plane[off - 1] = new_p0;
                 plane[off] = new_q0;
             }
-        } else if let Some((new_p0, new_q0)) = filter_strong_chroma(p0, p1, q0, q1, alpha, beta) {
-            plane[off - 1] = new_p0;
-            plane[off] = new_q0;
+            off += stride;
         }
-        off += stride;
+    }
+}
+
+/// Dispatch the MBAFF mixed-mode luma edge to the sample plane actually
+/// produced by the decoder: `y` for 8-bit, `y16` for high bit depth
+/// (the same split `deblock_mb` makes).
+fn filter_mbaff_luma(
+    pic: &mut PictureBuffer,
+    pix_offset: usize,
+    stride: usize,
+    bs: &[u8],
+    qp: u8,
+    alpha_offset: i32,
+    beta_offset: i32,
+) {
+    if pic.is_high_depth() {
+        filter_mbaff_edge_luma::<u16>(
+            &mut pic.y16,
+            pix_offset,
+            stride,
+            bs,
+            qp,
+            alpha_offset,
+            beta_offset,
+        );
+    } else {
+        filter_mbaff_edge_luma::<u8>(
+            &mut pic.y,
+            pix_offset,
+            stride,
+            bs,
+            qp,
+            alpha_offset,
+            beta_offset,
+        );
+    }
+}
+
+/// High-depth-aware counterpart of `filter_mbaff_edge_chroma` for the mixed-mode
+/// MBAFF edge handlers.
+#[allow(clippy::too_many_arguments)] // mirrors FFmpeg's edge filter parameter set
+fn filter_mbaff_chroma(
+    pic: &mut PictureBuffer,
+    comp: usize,
+    pix_offset: usize,
+    stride: usize,
+    bs: &[u8],
+    qp: u8,
+    alpha_offset: i32,
+    beta_offset: i32,
+) {
+    let chroma422 = pic.chroma_format_idc == 2;
+    if pic.is_high_depth() {
+        let plane = if comp == 0 {
+            &mut pic.u16
+        } else {
+            &mut pic.v16
+        };
+        filter_mbaff_edge_chroma(
+            plane,
+            pix_offset,
+            stride,
+            bs,
+            qp,
+            alpha_offset,
+            beta_offset,
+            chroma422,
+        );
+    } else {
+        let plane = if comp == 0 { &mut pic.u } else { &mut pic.v };
+        filter_mbaff_edge_chroma(
+            plane,
+            pix_offset,
+            stride,
+            bs,
+            qp,
+            alpha_offset,
+            beta_offset,
+            chroma422,
+        );
     }
 }
 
@@ -1526,13 +1629,6 @@ fn deblock_mbaff_first_vert_edge(
         cur.mb_field,
         pic.chroma_format_idc == 2,
     );
-    let (chroma_base_v, _) = deblock_chroma_offset(
-        frame_uv_stride,
-        mb_x,
-        mb_y,
-        cur.mb_field,
-        pic.chroma_format_idc == 2,
-    );
 
     // --- Luma ---
     // FFmpeg h264_loopfilter.c:794-831
@@ -1552,8 +1648,8 @@ fn deblock_mbaff_first_vert_edge(
 
     if cur.mb_field {
         // Current is field: two 8-row strips with field stride.
-        filter_mbaff_edge_luma(
-            &mut pic.y,
+        filter_mbaff_luma(
+            pic,
             luma_base,
             luma_stride,
             &bs_half0,
@@ -1561,8 +1657,8 @@ fn deblock_mbaff_first_vert_edge(
             alpha_c0_offset,
             beta_offset,
         );
-        filter_mbaff_edge_luma(
-            &mut pic.y,
+        filter_mbaff_luma(
+            pic,
             luma_base + 8 * luma_stride,
             luma_stride,
             &bs_half1,
@@ -1573,8 +1669,8 @@ fn deblock_mbaff_first_vert_edge(
     } else {
         // Current is frame: even/odd rows interleaved with 2x stride.
         let double_stride = 2 * luma_stride;
-        filter_mbaff_edge_luma(
-            &mut pic.y,
+        filter_mbaff_luma(
+            pic,
             luma_base,
             double_stride,
             &bs_half0,
@@ -1582,8 +1678,8 @@ fn deblock_mbaff_first_vert_edge(
             alpha_c0_offset,
             beta_offset,
         );
-        filter_mbaff_edge_luma(
-            &mut pic.y,
+        filter_mbaff_luma(
+            pic,
             luma_base + luma_stride,
             double_stride,
             &bs_half1,
@@ -1593,7 +1689,11 @@ fn deblock_mbaff_first_vert_edge(
         );
     }
 
-    // --- Chroma (4:2:0) ---
+    // --- Chroma ---
+    // FFmpeg filter_mb_mbaff_edgecv: for field MBs the second strip starts at
+    // 4*uvlinesize (4:2:0) or 8*uvlinesize (4:2:2); for frame MBs at
+    // 1*uvlinesize (h264_loopfilter.c:806-831).
+    let chroma422 = pic.chroma_format_idc == 2;
     for (comp, &offset) in chroma_qp_index_offset.iter().enumerate() {
         let chroma_qp_cur = chroma_qp(mb_qp, offset, bit_depth_luma);
         let cqp0 = avg_qp(
@@ -1605,25 +1705,22 @@ fn deblock_mbaff_first_vert_edge(
             chroma_qp(left_bot_qp, offset, bit_depth_luma),
         );
 
-        let (plane, base) = if comp == 0 {
-            (&mut pic.u, chroma_base_u)
-        } else {
-            (&mut pic.v, chroma_base_v)
-        };
-
         if cur.mb_field {
-            filter_mbaff_edge_chroma(
-                plane,
-                base,
+            filter_mbaff_chroma(
+                pic,
+                comp,
+                chroma_base_u,
                 chroma_stride,
                 &bs_half0,
                 cqp0,
                 alpha_c0_offset,
                 beta_offset,
             );
-            filter_mbaff_edge_chroma(
-                plane,
-                base + 4 * chroma_stride,
+            let second_strip = if chroma422 { 8 } else { 4 };
+            filter_mbaff_chroma(
+                pic,
+                comp,
+                chroma_base_u + second_strip * chroma_stride,
                 chroma_stride,
                 &bs_half1,
                 cqp1,
@@ -1632,18 +1729,20 @@ fn deblock_mbaff_first_vert_edge(
             );
         } else {
             let double_stride = 2 * chroma_stride;
-            filter_mbaff_edge_chroma(
-                plane,
-                base,
+            filter_mbaff_chroma(
+                pic,
+                comp,
+                chroma_base_u,
                 double_stride,
                 &bs_half0,
                 cqp0,
                 alpha_c0_offset,
                 beta_offset,
             );
-            filter_mbaff_edge_chroma(
-                plane,
-                base + chroma_stride,
+            filter_mbaff_chroma(
+                pic,
+                comp,
+                chroma_base_u + chroma_stride,
                 double_stride,
                 &bs_half1,
                 cqp1,
@@ -1710,13 +1809,6 @@ fn deblock_mbaff_horiz_edge0(
         cur.mb_field,
         pic.chroma_format_idc == 2,
     );
-    let (chroma_base_v, _) = deblock_chroma_offset(
-        frame_uv_stride,
-        mb_x,
-        mb_y,
-        cur.mb_field,
-        pic.chroma_format_idc == 2,
-    );
 
     let double_luma_stride = 2 * luma_stride;
     let double_chroma_stride = 2 * chroma_stride;
@@ -1750,19 +1842,35 @@ fn deblock_mbaff_horiz_edge0(
         let qp = avg_qp(cur.qp, above.qp);
 
         // Luma: filter at j*single_stride offset, using doubled stride
-        filter_mb_edge_luma(
-            false, // horizontal
-            &mut pic.y,
-            double_luma_stride,
-            luma_base + j * luma_stride,
-            0,
-            bs,
-            qp,
-            alpha_c0_offset,
-            beta_offset,
-            mb_x,
-            mb_y,
-        );
+        if pic.is_high_depth() {
+            filter_mb_edge_luma::<u16>(
+                false, // horizontal
+                &mut pic.y16,
+                double_luma_stride,
+                luma_base + j * luma_stride,
+                0,
+                bs,
+                qp,
+                alpha_c0_offset,
+                beta_offset,
+                mb_x,
+                mb_y,
+            );
+        } else {
+            filter_mb_edge_luma::<u8>(
+                false, // horizontal
+                &mut pic.y,
+                double_luma_stride,
+                luma_base + j * luma_stride,
+                0,
+                bs,
+                qp,
+                alpha_c0_offset,
+                beta_offset,
+                mb_x,
+                mb_y,
+            );
+        }
 
         // Chroma
         for (comp, &offset) in chroma_qp_index_offset.iter().enumerate() {
@@ -1770,23 +1878,39 @@ fn deblock_mbaff_horiz_edge0(
                 chroma_qp(cur.qp, offset, bit_depth_luma),
                 chroma_qp(above.qp, offset, bit_depth_luma),
             );
-            let (plane, base) = if comp == 0 {
-                (&mut pic.u, chroma_base_u)
+            if pic.is_high_depth() {
+                let plane = if comp == 0 {
+                    &mut pic.u16
+                } else {
+                    &mut pic.v16
+                };
+                filter_mb_edge_chroma::<u16>(
+                    false, // horizontal
+                    plane,
+                    double_chroma_stride,
+                    chroma_base_u + j * chroma_stride,
+                    0,
+                    bs,
+                    cqp,
+                    alpha_c0_offset,
+                    beta_offset,
+                    pic.chroma_format_idc == 2,
+                );
             } else {
-                (&mut pic.v, chroma_base_v)
-            };
-            filter_mb_edge_chroma(
-                false, // horizontal
-                plane,
-                double_chroma_stride,
-                base + j * chroma_stride,
-                0,
-                bs,
-                cqp,
-                alpha_c0_offset,
-                beta_offset,
-                pic.chroma_format_idc == 2,
-            );
+                let plane = if comp == 0 { &mut pic.u } else { &mut pic.v };
+                filter_mb_edge_chroma::<u8>(
+                    false, // horizontal
+                    plane,
+                    double_chroma_stride,
+                    chroma_base_u + j * chroma_stride,
+                    0,
+                    bs,
+                    cqp,
+                    alpha_c0_offset,
+                    beta_offset,
+                    pic.chroma_format_idc == 2,
+                );
+            }
         }
     }
 
