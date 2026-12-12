@@ -19,6 +19,7 @@ mod mdct;
 mod psy;
 mod quant;
 mod tables;
+mod windows;
 
 pub use coder::{
     EIGHT_SHORT_SEQUENCE, LONG_START_SEQUENCE, LONG_STOP_SEQUENCE, MAX_SFB_PER_WINDOW, MAX_WINDOWS,
@@ -26,10 +27,10 @@ pub use coder::{
     search_for_quantizers_fast,
 };
 pub use mdct::{MDCT_SCALE, mdct};
-pub use psy::{WindowInfo, WindowState, analyze_bands, window_3gpp};
+pub use psy::{WindowInfo, WindowState, analyze_bands, lame_window};
+pub use windows::window;
 
 use std::collections::VecDeque;
-use std::sync::OnceLock;
 
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
 use oxmpeg_codec::encoder::{Encoder, EncoderBuilder, EncoderDescriptor};
@@ -65,45 +66,20 @@ pub struct FrameLog {
     pub grouping: [u8; 8],
 }
 
-/// Sine window of length `n` (`ff_sine_window_init`):
-/// `sin((i + 0.5) * pi / (2n))`.
-fn sine_window(n: usize) -> &'static [f32] {
-    static W1024: OnceLock<[f32; FRAME_SIZE]> = OnceLock::new();
-    static W128: OnceLock<[f32; 128]> = OnceLock::new();
-    match n {
-        FRAME_SIZE => W1024.get_or_init(|| {
-            let mut w = [0.0f32; FRAME_SIZE];
-            for (i, v) in w.iter_mut().enumerate() {
-                let angle = (i as f64 + 0.5) * (std::f64::consts::PI / (2.0 * FRAME_SIZE as f64));
-                *v = (angle as f32).sin();
-            }
-            w
-        }),
-        128 => W128.get_or_init(|| {
-            let mut w = [0.0f32; 128];
-            for (i, v) in w.iter_mut().enumerate() {
-                let angle = (i as f64 + 0.5) * (std::f64::consts::PI / (2.0 * 128.0));
-                *v = (angle as f32).sin();
-            }
-            w
-        }),
-        _ => panic!("unsupported window length {n}"),
-    }
-}
-
 /// `apply_only_long_window`.
-fn apply_only_long_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32]) {
-    let window = sine_window(FRAME_SIZE);
+fn apply_only_long_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32], kb: [bool; 2]) {
+    let lwindow = window(FRAME_SIZE, kb[0]);
+    let pwindow = window(FRAME_SIZE, kb[1]);
     for i in 0..FRAME_SIZE {
-        out[i] = audio[i] * window[i];
-        out[FRAME_SIZE + i] = audio[FRAME_SIZE + i] * window[FRAME_SIZE - 1 - i];
+        out[i] = audio[i] * lwindow[i];
+        out[FRAME_SIZE + i] = audio[FRAME_SIZE + i] * pwindow[FRAME_SIZE - 1 - i];
     }
 }
 
 /// `apply_long_start_window`.
-fn apply_long_start_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32]) {
-    let lwindow = sine_window(FRAME_SIZE);
-    let swindow = sine_window(128);
+fn apply_long_start_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32], kb: [bool; 2]) {
+    let lwindow = window(FRAME_SIZE, kb[1]);
+    let swindow = window(128, kb[0]);
     for i in 0..FRAME_SIZE {
         out[i] = audio[i] * lwindow[i];
     }
@@ -115,9 +91,9 @@ fn apply_long_start_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32]) {
 }
 
 /// `apply_long_stop_window`.
-fn apply_long_stop_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32]) {
-    let lwindow = sine_window(FRAME_SIZE);
-    let swindow = sine_window(128);
+fn apply_long_stop_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32], kb: [bool; 2]) {
+    let lwindow = window(FRAME_SIZE, kb[0]);
+    let swindow = window(128, kb[1]);
     out[0..448].fill(0.0);
     for i in 0..128 {
         out[448 + i] = audio[448 + i] * swindow[i];
@@ -129,9 +105,9 @@ fn apply_long_stop_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32]) {
 }
 
 /// `apply_eight_short_window`.
-fn apply_eight_short_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32]) {
-    let swindow = sine_window(128);
-    let pwindow = sine_window(128);
+fn apply_eight_short_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32], kb: [bool; 2]) {
+    let swindow = window(128, kb[0]);
+    let pwindow = window(128, kb[1]);
     let mut inpos = 448;
     let mut outpos = 0;
     for w in 0..8 {
@@ -205,7 +181,11 @@ impl AacEncoder {
             lambda: INITIAL_LAMBDA,
             next_pts: 0,
             sce: Sce::default(),
-            window_state: WindowState::default(),
+            window_state: {
+                let mut ws = WindowState::default();
+                ws.set_bitrate(bit_rate, 1);
+                ws
+            },
             frame_log: Vec::new(),
         })
     }
@@ -323,14 +303,11 @@ impl AacEncoder {
     /// `la` is the block-switching lookahead (`samples + 1024 + 512`), `None`
     /// while draining.
     fn encode_frame(&mut self, cur: &[f32; FRAME_SIZE], la: Option<&[f32]>) -> Result<()> {
-        // Block switching (FFmpeg's psy window decision).
-        let chan_bitrate = self.bit_rate / self.channels as i64;
-        let attack_ratio = if chan_bitrate <= 16000 { 18.0 } else { 10.0 };
+        // Block switching (FFmpeg's LAME-based psy window decision).
         let prev_seq = self.sce.window_sequence;
-        let wi = psy::window_3gpp(&mut self.window_state, la, prev_seq, attack_ratio as f32);
-        // M2.1 applies sine windows only, so the stream must not claim KBD.
-        self.sce
-            .set_window(wi.window_type[0], [false; 2], wi.grouping);
+        let wi = psy::lame_window(&mut self.window_state, la, prev_seq);
+        let kb = [wi.window_shape != 0, self.sce.use_kb_window[0]];
+        self.sce.set_window(wi.window_type[0], kb, wi.grouping);
         self.frame_log.push(FrameLog {
             window_sequence: wi.window_type[0],
             grouping: wi.grouping,
@@ -344,11 +321,12 @@ impl AacEncoder {
             audio[2 * FRAME_SIZE..].copy_from_slice(&la[512..]);
         }
         let mut wbuf = [0.0f32; 2 * FRAME_SIZE];
+        let kb = self.sce.use_kb_window;
         match self.sce.window_sequence {
-            ONLY_LONG_SEQUENCE => apply_only_long_window(&mut wbuf, &audio),
-            LONG_START_SEQUENCE => apply_long_start_window(&mut wbuf, &audio),
-            EIGHT_SHORT_SEQUENCE => apply_eight_short_window(&mut wbuf, &audio),
-            _ => apply_long_stop_window(&mut wbuf, &audio),
+            ONLY_LONG_SEQUENCE => apply_only_long_window(&mut wbuf, &audio, kb),
+            LONG_START_SEQUENCE => apply_long_start_window(&mut wbuf, &audio, kb),
+            EIGHT_SHORT_SEQUENCE => apply_eight_short_window(&mut wbuf, &audio, kb),
+            _ => apply_long_stop_window(&mut wbuf, &audio, kb),
         }
         if self.sce.window_sequence == EIGHT_SHORT_SEQUENCE {
             for i in (0..FRAME_SIZE).step_by(128) {
@@ -450,6 +428,7 @@ impl Encoder for AacEncoder {
         self.sce
             .set_window(ONLY_LONG_SEQUENCE, [false; 2], [1, 0, 0, 0, 0, 0, 0, 0]);
         self.window_state.reset();
+        self.window_state.set_bitrate(self.bit_rate, self.channels);
         self.frame_log.clear();
     }
 }

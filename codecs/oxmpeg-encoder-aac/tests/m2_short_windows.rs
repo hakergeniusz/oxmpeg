@@ -328,3 +328,116 @@ fn m2_1_transient_fixture_uses_all_window_sequences_and_decodes() {
         );
     }
 }
+
+fn fixture_path() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audiogen_mono_44100.wav")
+}
+
+/// Minimal canonical PCM WAV reader (mono, 16-bit integer or 32-bit float).
+fn read_wav_mono(path: &Path) -> Vec<f32> {
+    let data = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert_eq!(&data[0..4], b"RIFF");
+    assert_eq!(&data[8..12], b"WAVE");
+    let mut pos = 12;
+    let mut channels = 0u16;
+    let mut tag = 0u16;
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body = &data[pos + 8..pos + 8 + size];
+        match id {
+            b"fmt " => {
+                tag = u16::from_le_bytes(body[0..2].try_into().unwrap());
+                channels = u16::from_le_bytes(body[2..4].try_into().unwrap());
+            }
+            b"data" => {
+                assert_eq!(channels, 1, "wav must be mono");
+                return match tag {
+                    1 => body
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes(c.try_into().unwrap()) as f32 / 32768.0)
+                        .collect(),
+                    3 => body
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect(),
+                    other => panic!("unsupported wav codec tag {other}"),
+                };
+            }
+            _ => {}
+        }
+        pos += 8 + size + size % 2;
+    }
+    panic!("no data chunk in wav file");
+}
+
+/// Native-decode SNR against the source, with the M1 gate's alignment.
+fn native_snr(input: &[f32], packets: &[Packet]) -> f64 {
+    let adts = mux(packets);
+    let native = demux_decode(&adts);
+    let skip = 1024usize;
+    let n = input.len().min(native.len()) - skip;
+    let mut signal = 0.0f64;
+    let mut noise = 0.0f64;
+    for i in 0..n {
+        let want = input[skip + i] as f64;
+        let got = native[skip + i] as f64;
+        signal += want * want;
+        noise += (got - want) * (got - want);
+    }
+    10.0 * (signal / noise).log10()
+}
+
+#[test]
+fn m2_2_lame_window_decisions_are_documented_and_snr_holds() {
+    // Audiogen: M1's baseline fixture. Measured M1 SNR 9.61 dB; M2.2 must not
+    // regress it.
+    let audiogen = read_wav_mono(&fixture_path());
+    let (packets, log) = encode(&audiogen);
+    let snr = native_snr(&audiogen, &packets);
+    let mut counts = [0usize; 4];
+    for l in &log {
+        counts[l.window_sequence as usize] += 1;
+    }
+    let groupings: std::collections::BTreeSet<[u8; 8]> = log
+        .iter()
+        .filter(|l| l.window_sequence == EIGHT_SHORT_SEQUENCE)
+        .map(|l| l.grouping)
+        .collect();
+    eprintln!(
+        "M2.2 audiogen: SNR {snr:.2} dB, sequences [only_long {}, long_start {}, short {}, long_stop {}], groupings {groupings:?}",
+        counts[0], counts[1], counts[2], counts[3]
+    );
+    assert!(
+        snr >= 9.5,
+        "SNR regressed vs the M1 baseline of 9.61 dB: {snr:.2} dB"
+    );
+
+    // Transient fixture: block switching must engage and grouping must cover
+    // every short frame.
+    let transient = transient_fixture();
+    let (packets_t, log_t) = encode(&transient);
+    let mut counts_t = [0usize; 4];
+    for l in &log_t {
+        counts_t[l.window_sequence as usize] += 1;
+    }
+    let groupings_t: std::collections::BTreeSet<[u8; 8]> = log_t
+        .iter()
+        .filter(|l| l.window_sequence == EIGHT_SHORT_SEQUENCE)
+        .map(|l| l.grouping)
+        .collect();
+    let snr_t = native_snr(&transient, &packets_t);
+    eprintln!(
+        "M2.2 transient: SNR {snr_t:.2} dB, sequences [only_long {}, long_start {}, short {}, long_stop {}], groupings {groupings_t:?}",
+        counts_t[0], counts_t[1], counts_t[2], counts_t[3]
+    );
+    assert!(counts_t[2] > 0, "no short frames on transient content");
+    assert!(counts_t[1] > 0, "no LONG_START frames on transient content");
+    assert!(counts_t[3] > 0, "no LONG_STOP frames on transient content");
+    for l in &log_t {
+        if l.window_sequence == EIGHT_SHORT_SEQUENCE {
+            let total: u32 = l.grouping.iter().map(|&g| g as u32).sum();
+            assert_eq!(total, 8);
+        }
+    }
+}
