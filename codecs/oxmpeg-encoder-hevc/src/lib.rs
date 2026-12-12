@@ -2,9 +2,11 @@
 //!
 //! Every picture is coded as a single-slice IDR_W_RADL picture of 16x16
 //! coding tree units, producing Annex B output with in-band VPS/SPS/PPS.
-//! Each CTB is one unsplit 16x16 coding unit coded as 2Nx2N intra with a
-//! single 16x16 luma transform block and two 8x8 chroma transform blocks
-//! (`max_transform_hierarchy_depth_intra = 0`). Luma and chroma prediction
+//! Each CTB is one unsplit 16x16 coding unit coded as 2Nx2N intra. The
+//! residual quadtree splits the 16x16 transform block into 8x8 blocks when
+//! that is rate-distortion cheaper (`max_transform_hierarchy_depth_intra =
+//! 1`, `tu_depth = 0` forces a single TU); chroma follows the same tree.
+//! Luma and chroma prediction
 //! modes are chosen per CTB, residuals are forward-transformed, quantised
 //! and coded with the CABAC residual syntax of H.265 7.3.8.11, and the
 //! prediction loop reconstructs with the decoder's own inverse transform and

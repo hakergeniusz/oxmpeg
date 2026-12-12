@@ -9,9 +9,12 @@
 use oxmpeg_codec_hevc_dsp::intra::{
     IntraFilterOptions, IntraNeighbors, IntraPredMode, intra_predict_with_neighbors,
 };
+use oxmpeg_codec_hevc_ps::Sps;
+use oxmpeg_codec_hevc_refs::RefGeometry;
 
 /// Reconstructed picture of the encoder's prediction loop. Planes hold 8-bit
 /// samples in `u16`, initialised to mid-grey like the decoder's `Picture`.
+#[derive(Clone)]
 pub struct Picture {
     pub planes: [Vec<u16>; 3],
     pub widths: [usize; 3],
@@ -67,9 +70,15 @@ impl Picture {
 /// Predict one transform block with the decoder's kernels.
 ///
 /// `x0`/`y0` are luma coordinates; chroma blocks are derived with the 4:2:0
-/// shifts. `log2_size` is the luma transform size.
+/// shifts. `log2_size` is the luma transform size. Availability mirrors
+/// `oxmpeg-codec-hevc`'s `intra_predict_tu` (and FFmpeg's `pred_template.c`),
+/// including the z-scan order checks that make the bottom-left / top-right
+/// neighbours of a split TU unavailable when they are decoded later.
+#[allow(clippy::too_many_arguments)] // mirrors the decoder's prediction call
 pub fn predict_tu(
     pic: &Picture,
+    sps: &Sps,
+    geo: &RefGeometry,
     c_idx: usize,
     x0: usize,
     y0: usize,
@@ -84,18 +93,61 @@ pub fn predict_tu(
     let width = pic.widths[c_idx];
     let height = pic.heights[c_idx];
 
-    // Availability mirrors the decoder for this encoder's geometry: a
-    // single slice and tile, so the tile ends are the picture edges, and
-    // `end_of_tiles_y` is capped at the current CTB row's end.
     let ctb = crate::params::CTB_SIZE as usize;
     let luma_size = 1usize << log2_size;
     let end_of_tiles_x = pic.widths[0];
     let end_of_tiles_y = ((y0 / ctb) * ctb + ctb).min(pic.heights[0]);
-    let up = !y0.is_multiple_of(ctb) || y0 >= ctb;
-    let left = !x0.is_multiple_of(ctb) || x0 >= ctb;
-    let up_left = up && left;
-    let up_right = up && x0 + luma_size < end_of_tiles_x;
-    let bottom_left = left && y0 + luma_size < end_of_tiles_y;
+    let x_ctb = x0 / ctb;
+    let y_ctb = y0 / ctb;
+    let x0b = x0 % ctb;
+    let y0b = y0 % ctb;
+    let up = y0 >= ctb || y0b != 0;
+    let left = x0 >= ctb || x0b != 0;
+    // set_neighbour_available(): up-right within the CTB follows the CTB
+    // flag; crossing the CTB boundary rightwards needs the up-right CTB
+    // (which z-scan order only guarantees when the TU touches the CTB top).
+    let ctb_width = pic.widths[0].div_ceil(ctb);
+    let rs = y_ctb * ctb_width + x_ctb;
+    let ctb_up_right_flag = y_ctb > 0 && rs + 1 >= ctb_width;
+    let up_right_sap = if x0b + luma_size == ctb {
+        ctb_up_right_flag && y0b == 0
+    } else {
+        up
+    };
+    let up_left = if x0b != 0 || y0b != 0 {
+        left && up
+    } else {
+        x0 >= ctb && y0 >= ctb
+    };
+    let mut up_right = up_right_sap && x0 + luma_size < end_of_tiles_x;
+    let mut bottom_left = left && y0 + luma_size < end_of_tiles_y;
+
+    // pred_template.c: the top-right / bottom-left samples must also precede
+    // the current block in z-scan order (they belong to TUs of this CTB that
+    // a split may decode later).
+    let hshift = if c_idx == 0 { 0 } else { sps.hshift[1] };
+    let vshift = if c_idx == 0 { 0 } else { sps.vshift[1] };
+    let x_tb = ((x0 as u32) >> sps.log2_min_tb_size) & sps.tb_mask;
+    let y_tb = ((y0 as u32) >> sps.log2_min_tb_size) & sps.tb_mask;
+    let size_in_tbs_h = (size << hshift as usize) >> sps.log2_min_tb_size;
+    let size_in_tbs_v = (size << vshift as usize) >> sps.log2_min_tb_size;
+    let spin = c_idx != 0 && size_in_tbs_v == 0 && ((2 * y0) & (1 << sps.log2_min_tb_size)) != 0;
+    let cur_tb = min_tb_addr_zs(geo, x_tb as i32, y_tb as i32);
+    up_right = up_right
+        && !spin
+        && cur_tb
+            > min_tb_addr_zs(
+                geo,
+                (x_tb as i32 + size_in_tbs_h as i32) & sps.tb_mask as i32,
+                y_tb as i32 - 1,
+            );
+    bottom_left = bottom_left
+        && cur_tb
+            > min_tb_addr_zs(
+                geo,
+                x_tb as i32 - 1,
+                (y_tb as i32 + size_in_tbs_v as i32 + spin as i32) & sps.tb_mask as i32,
+            );
 
     let top: Vec<u16> = if up {
         (0..size).map(|i| pic.sample(c_idx, x + i, y - 1)).collect()
@@ -115,7 +167,7 @@ pub fn predict_tu(
     } else {
         Vec::new()
     };
-    let bottom_left: Vec<u16> = if bottom_left {
+    let bottom_left_buf: Vec<u16> = if bottom_left {
         let n = (height.min(y + 2 * size) - (y + size)).min(size);
         (0..n)
             .map(|i| pic.sample(c_idx, x - 1, y + size + i))
@@ -129,7 +181,7 @@ pub fn predict_tu(
         top: up.then_some(top.as_slice()),
         top_right: (!top_right.is_empty()).then_some(top_right.as_slice()),
         left: left.then_some(left_buf.as_slice()),
-        bottom_left: (!bottom_left.is_empty()).then_some(bottom_left.as_slice()),
+        bottom_left: (!bottom_left_buf.is_empty()).then_some(bottom_left_buf.as_slice()),
     };
     let options = IntraFilterOptions {
         smoothing_disabled: false,
@@ -143,6 +195,21 @@ pub fn predict_tu(
     )
     .expect("valid block geometry");
     dst
+}
+
+/// FFmpeg's `MIN_TB_ADDR_ZS` with signed neighbours: negative coordinates
+/// land on the -1 sentinel border of the z-scan table.
+fn min_tb_addr_zs(geo: &RefGeometry, x: i32, y: i32) -> i32 {
+    let side = geo.tb_mask as usize + 2;
+    let (x, y) = (x + 1, y + 1);
+    if x < 0 || y < 0 {
+        -1
+    } else {
+        geo.min_tb_addr_zs_tab
+            .get(y as usize * side + x as usize)
+            .copied()
+            .unwrap_or(-1)
+    }
 }
 
 /// Sum of absolute differences between a source block and a prediction.
@@ -247,9 +314,13 @@ mod tests {
 
     #[test]
     fn flat_picture_predicts_flat() {
+        let params = crate::params::EncoderParams::new(32, 32).unwrap();
+        let sps = oxmpeg_codec_hevc_ps::parse_sps(&params.sps_rbsp(), 0).unwrap();
+        let pps = oxmpeg_codec_hevc_ps::parse_pps(&params.pps_rbsp(), &sps).unwrap();
+        let geo = RefGeometry::from_ps(&sps, &pps);
         let pic = Picture::new(32, 32);
         for mode in 0..35u8 {
-            let pred = predict_tu(&pic, 0, 16, 16, 4, mode);
+            let pred = predict_tu(&pic, &sps, &geo, 0, 16, 16, 4, mode);
             assert!(pred.iter().all(|&v| v == 128), "mode {mode}");
         }
     }
