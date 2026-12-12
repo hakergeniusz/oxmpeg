@@ -52,6 +52,9 @@ pub struct EncoderParams {
     pub deblock_tc_div2: i32,
     /// Sample adaptive offset enabled in the SPS.
     pub sao: bool,
+    /// Number of B pictures between two anchors (0 = P-only low delay).
+    /// Nonzero enables reordering, temporal MVP and a larger DPB in the SPS.
+    pub bframes: u32,
 }
 
 impl EncoderParams {
@@ -92,7 +95,19 @@ impl EncoderParams {
             deblock_beta_div2: 0,
             deblock_tc_div2: 0,
             sao: true,
+            bframes: 0,
         })
+    }
+
+    /// DPB size in pictures: references plus reorder depth plus the current
+    /// picture. B pictures need two anchors and two pending outputs.
+    fn max_dec_pic_buffering(&self) -> u32 {
+        if self.bframes > 0 { 5 } else { 3 }
+    }
+
+    /// Pictures held for display reordering.
+    fn max_num_reorder_pics(&self) -> u32 {
+        self.bframes.min(2)
     }
 
     /// `profile_tier_level( profilePresentFlag = 1, maxNumSubLayersMinus1 = 0 )`
@@ -130,9 +145,9 @@ impl EncoderParams {
         bw.put_bits(0xFFFF, 16); // vps_reserved_0xffff_16bits
         self.profile_tier_level(&mut bw);
         bw.put_bit(false); // vps_sub_layer_ordering_info_present_flag
-        // One reference picture plus the current one must fit the DPB.
-        bw.put_ue(2); // vps_max_dec_pic_buffering_minus1[0]
-        bw.put_ue(0); // vps_max_num_reorder_pics[0]
+        // References, reordered outputs and the current picture must fit.
+        bw.put_ue(self.max_dec_pic_buffering() - 1); // vps_max_dec_pic_buffering_minus1[0]
+        bw.put_ue(self.max_num_reorder_pics()); // vps_max_num_reorder_pics[0]
         bw.put_ue(0); // vps_max_latency_increase_plus1[0]
         bw.put_bits(0, 6); // vps_max_layer_id
         bw.put_ue(0); // vps_num_layer_sets_minus1
@@ -158,8 +173,8 @@ impl EncoderParams {
         bw.put_ue(0); // bit_depth_chroma_minus8
         bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
         bw.put_bit(false); // sps_sub_layer_ordering_info_present_flag
-        bw.put_ue(2); // sps_max_dec_pic_buffering_minus1[0]
-        bw.put_ue(0); // sps_max_num_reorder_pics[0]
+        bw.put_ue(self.max_dec_pic_buffering() - 1); // sps_max_dec_pic_buffering_minus1[0]
+        bw.put_ue(self.max_num_reorder_pics()); // sps_max_num_reorder_pics[0]
         bw.put_ue(0); // sps_max_latency_increase_plus1[0]
         bw.put_ue(CTB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3
         bw.put_ue(0); // log2_diff_max_min_luma_coding_block_size
@@ -183,7 +198,8 @@ impl EncoderParams {
         bw.put_ue(0); // delta_poc_s0_minus1[0]
         bw.put_bit(true); // used_by_curr_pic_s0_flag[0]
         bw.put_bit(false); // long_term_ref_pics_present_flag
-        bw.put_bit(false); // sps_temporal_mvp_enabled_flag
+        // Temporal MVP gives B slices their collocated merge/AMVP candidate.
+        bw.put_bit(self.bframes > 0); // sps_temporal_mvp_enabled_flag
         bw.put_bit(false); // strong_intra_smoothing_enabled_flag
         bw.put_bit(false); // vui_parameters_present_flag
         bw.put_bit(false); // sps_extension_present_flag
@@ -286,6 +302,24 @@ mod tests {
         assert_eq!(pps.tc_offset, 0);
         assert_eq!(pps.log2_sao_offset_scale_luma, 0);
         assert_eq!(pps.log2_sao_offset_scale_chroma, 0);
+    }
+
+    #[test]
+    fn b_frames_enable_reordering_and_temporal_mvp_in_the_sps() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.bframes = 2;
+        let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
+        assert!(sps.temporal_mvp_enabled);
+        assert_eq!(sps.temporal_layer[0].max_dec_pic_buffering, 5);
+        assert_eq!(sps.temporal_layer[0].num_reorder_pics, 2);
+        let vps = parse_vps(&params.vps_rbsp()).unwrap();
+        assert_eq!(vps.vps_max_dec_pic_buffering[0], 5);
+        assert_eq!(vps.vps_num_reorder_pics[0], 2);
+        // Default: no reordering, no temporal MVP.
+        let plain = EncoderParams::new(64, 48).unwrap();
+        let sps = parse_sps(&plain.sps_rbsp(), 0).unwrap();
+        assert!(!sps.temporal_mvp_enabled);
+        assert_eq!(sps.temporal_layer[0].num_reorder_pics, 0);
     }
 
     #[test]
