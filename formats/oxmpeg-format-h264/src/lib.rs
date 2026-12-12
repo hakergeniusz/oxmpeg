@@ -322,6 +322,8 @@ struct PendingAu {
     poc: Option<i32>,
     /// (frame_num, field_pic_flag, bottom_field_flag) of the first slice.
     frame_key: Option<(u32, bool, bool)>,
+    /// POC epoch: incremented at every IDR, which restarts picture order count.
+    epoch: u64,
     assigned: bool,
 }
 
@@ -357,6 +359,8 @@ struct H264Demuxer {
     au_frame_key: Option<(u32, bool, bool)>,
     /// POC state carried between pictures.
     poc_ctx: PocContext,
+    /// Current POC epoch; bumped at IDR pictures because POC restarts there.
+    poc_epoch: u64,
 }
 
 impl H264Demuxer {
@@ -378,6 +382,7 @@ impl H264Demuxer {
             au_poc: None,
             au_frame_key: None,
             poc_ctx: PocContext::default(),
+            poc_epoch: 0,
         }
     }
 
@@ -548,6 +553,12 @@ impl H264Demuxer {
                 break;
             }
         }
+        // An IDR restarts picture order count, so pictures queued before it
+        // belong to the previous POC epoch and must be displayed first.
+        if is_keyframe {
+            self.poc_epoch += 1;
+        }
+        let epoch = self.poc_epoch;
 
         let mut pkt = Packet::new();
         pkt.data = Buffer::from_slice(&data);
@@ -564,6 +575,7 @@ impl H264Demuxer {
             pkt,
             poc,
             frame_key,
+            epoch,
             assigned: false,
         });
         Ok(())
@@ -579,7 +591,8 @@ impl H264Demuxer {
     fn flush_ready(&mut self, force: bool) -> Option<Packet> {
         // Sort the unassigned AUs by POC and assign PTS to all but the last
         // `reorder_depth` of them. Those remaining AUs are the ones a future
-        // picture could still be reordered before.
+        // picture could still be reordered before. The epoch comes first so a
+        // POC restart at an IDR never reorders pictures across the boundary.
         let mut order: Vec<usize> = self
             .ready
             .iter()
@@ -587,7 +600,13 @@ impl H264Demuxer {
             .filter(|(_, au)| !au.assigned)
             .map(|(i, _)| i)
             .collect();
-        order.sort_by_key(|&i| (self.ready[i].poc.unwrap_or(i32::MAX), self.ready[i].pkt.dts));
+        order.sort_by_key(|&i| {
+            (
+                self.ready[i].epoch,
+                self.ready[i].poc.unwrap_or(i32::MAX),
+                self.ready[i].pkt.dts,
+            )
+        });
         let assignable = if force {
             order.len()
         } else {

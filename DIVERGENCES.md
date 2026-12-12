@@ -257,15 +257,23 @@ a per-position flat dequant variant.
 
 **FFmpeg**: The H.264 raw demuxer (`h264dec.c`) uses a full H.264 parser
 (`h264_parser.c`) to detect access unit boundaries, tracking frame_num,
-pic_order_cnt, and field_pic_flag changes.
+pic_order_cnt, and field_pic_flag changes. The parser splits an AU when a
+slice's `first_mb_in_slice` does not increase, when SEI/SPS/PPS/AUD NALs
+follow a slice, and it scans MMCO operations to detect POC resets.
 
-**Oxmpeg**: Uses a simplified AU boundary detection: AUD NALs, SPS/PPS/SEI NALs
-before slices, and `first_mb_in_slice == 0` (detected by checking if the first
-exp-golomb bit is '1'). This is correct for conformance test files but may
-mis-group NALs in streams with unusual NAL ordering.
+**Oxmpeg**: `formats/oxmpeg-format-h264` groups NALs into access units with
+the same NAL-type rules and `first_mb_in_slice` heuristic, and additionally
+parses each slice header to apply the H.264 7.4.1.2.3 "first VCL NAL unit of
+a primary coded picture" conditions (frame_num, PPS id, field flags,
+nal_ref_idc zero/non-zero, IDR flags, POC LSB and delta fields). PTS is
+assigned in POC order through a reorder buffer, complementary field pairs
+share one PTS, and POC epochs are separated at IDR pictures so a POC restart
+cannot reorder pictures across a GOP boundary. Remaining difference: MMCO5
+(`memory_management_control_operation == 5`) POC resets are not tracked, so
+display order around such a picture may differ from FFmpeg.
 
-**Impact**: Works correctly for FATE test files. May need parser-based grouping
-for real-world streams.
+**Impact**: Decoded framecrc (including PTS) matches FFmpeg on the H.264
+conformance suites (281/283, the 2 FMO vectors being reference-limited).
 
 ### framecrc video decode mode
 

@@ -23,6 +23,8 @@ use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_format::context::InputContext;
 
+mod common;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -385,6 +387,52 @@ fn fate_h264_demuxer_b_frame_pts() {
         framecrc_data(&oxmpeg),
         framecrc_data(&ffmpeg),
         "B-frame framecrc (including PTS) must match FFmpeg"
+    );
+}
+
+/// A second IDR restarts picture order count. Pictures queued before it must
+/// keep earlier presentation timestamps than anything after it.
+///
+/// Regression test: concatenating a B-frame stream with itself used to assign
+/// PTS 241 to the second IDR while pictures still pending from the first copy
+/// got 482..512, so display order jumped backwards.
+#[test]
+fn fate_h264_demuxer_idr_poc_reset() {
+    let path = conformance_file("src19td.IBP.264");
+    if !path.exists() {
+        return;
+    }
+
+    let data = std::fs::read(&path).expect("read conformance file");
+    let tmp = common::TempDir::new("h264_idr_poc_reset");
+    let doubled_path = tmp.path("doubled.264");
+    let mut doubled = data.clone();
+    doubled.extend_from_slice(&data);
+    std::fs::write(&doubled_path, &doubled).expect("write doubled stream");
+    let doubled_path = Path::new(&doubled_path);
+
+    let packets = read_packets(doubled_path);
+    assert_eq!(packets.len(), 514, "doubled stream packet count");
+    for (i, pkt) in packets.iter().enumerate() {
+        assert_eq!(pkt.dts, i as i64, "Packet {} DTS", i);
+    }
+    let mut pts_sorted: Vec<i64> = packets.iter().map(|p| p.pts).collect();
+    pts_sorted.sort_unstable();
+    assert_eq!(
+        pts_sorted,
+        (0..514).collect::<Vec<_>>(),
+        "PTS must stay dense and in display order across the second IDR"
+    );
+
+    let oxmpeg = oxmpeg_fate::run_oxmpeg_framecrc(doubled_path).expect("oxmpeg-framecrc failed");
+    let Some(ffmpeg) = oxmpeg_fate::run_ffmpeg_framecrc_video(doubled_path) else {
+        eprintln!("SKIP: ffmpeg not available for cross-validation");
+        return;
+    };
+    assert_eq!(
+        framecrc_data(&oxmpeg),
+        framecrc_data(&ffmpeg),
+        "doubled-stream framecrc (including PTS) must match FFmpeg"
     );
 }
 
