@@ -2485,6 +2485,19 @@ pub fn mc_luma_u16(
 ) {
     let pw = pic_width as i32;
     let ph = pic_height as i32;
+
+    // Interior fast path: the block plus its filter taps lies inside the
+    // reference plane, so no sample needs edge clamping.
+    if is_interior(ref_x, ref_y_pos, block_w, block_h, pw, ph, 3)
+        && mc_luma_u16_interior(
+            dst, dst_stride, ref_y, ref_stride, ref_x, ref_y_pos, dx, dy, block_w, block_h,
+            max_pixel,
+        )
+    {
+        return;
+    }
+
+    // Edge fallback: clamped per-sample reads.
     for j in 0..block_h {
         for i in 0..block_w {
             let x = ref_x + i as i32;
@@ -2551,6 +2564,256 @@ pub fn mc_luma_u16(
     }
 }
 
+/// Store `f(i, j)` into a `W`-wide block whose rows are `dst_stride` apart.
+#[inline(always)]
+fn fill_w<const W: usize, F: FnMut(usize, usize) -> u16>(
+    dst: &mut [u16],
+    dst_stride: usize,
+    block_h: usize,
+    mut f: F,
+) {
+    for j in 0..block_h {
+        for i in 0..W {
+            // SAFETY: callers guarantee dst holds block_h rows of dst_stride samples.
+            unsafe {
+                *dst.get_unchecked_mut(j * dst_stride + i) = f(i, j);
+            }
+        }
+    }
+}
+
+/// Integer sample at `(x, y)`; the caller guarantees it is in bounds.
+#[inline(always)]
+fn int16_at(src: &[u16], stride: usize, x: usize, y: usize) -> i32 {
+    // SAFETY: interior block.
+    unsafe { *src.get_unchecked(y * stride + x) as i32 }
+}
+
+/// Horizontal 6-tap half-pel at `(x, y)`; the taps are in bounds.
+#[inline(always)]
+fn h16_at(src: &[u16], stride: usize, x: usize, y: usize, max_pixel: i32) -> i32 {
+    // SAFETY: is_interior(tap_margin=3) keeps x-2..=x+3 on the row inside the plane.
+    unsafe {
+        let off = y * stride + x - 2;
+        let a = *src.get_unchecked(off) as i32;
+        let b = *src.get_unchecked(off + 1) as i32;
+        let c = *src.get_unchecked(off + 2) as i32;
+        let d = *src.get_unchecked(off + 3) as i32;
+        let e = *src.get_unchecked(off + 4) as i32;
+        let f = *src.get_unchecked(off + 5) as i32;
+        clip16((filter6(a, b, c, d, e, f) + 16) >> 5, max_pixel) as i32
+    }
+}
+
+/// Vertical 6-tap half-pel at `(x, y)`; the taps are in bounds.
+#[inline(always)]
+fn v16_at(src: &[u16], stride: usize, x: usize, y: usize, max_pixel: i32) -> i32 {
+    // SAFETY: is_interior(tap_margin=3) keeps y-2..=y+3 inside the plane.
+    unsafe {
+        let off = (y - 2) * stride + x;
+        let a = *src.get_unchecked(off) as i32;
+        let b = *src.get_unchecked(off + stride) as i32;
+        let c = *src.get_unchecked(off + 2 * stride) as i32;
+        let d = *src.get_unchecked(off + 3 * stride) as i32;
+        let e = *src.get_unchecked(off + 4 * stride) as i32;
+        let f = *src.get_unchecked(off + 5 * stride) as i32;
+        clip16((filter6(a, b, c, d, e, f) + 16) >> 5, max_pixel) as i32
+    }
+}
+
+/// 2D half-pel at `(x, y)`; the taps are in bounds.
+///
+/// The `pad` FFmpeg adds for BIT_DEPTH 10 (`h264qpel_template.c`) exists to
+/// keep the first-pass intermediates inside its `int16_t` temp buffer; in i32
+/// arithmetic it cancels exactly, so it is omitted here.
+#[inline(always)]
+fn hv16_at(src: &[u16], stride: usize, x: usize, y: usize, max_pixel: i32) -> i32 {
+    // SAFETY: is_interior(tap_margin=3) keeps x-2..=x+3 and y-2..=y+3 in bounds.
+    unsafe {
+        let base = (y - 2) * stride + x - 2;
+        let mut tmp = [0i32; 6];
+        for (k, t) in tmp.iter_mut().enumerate() {
+            let off = base + k * stride;
+            let a = *src.get_unchecked(off) as i32;
+            let b = *src.get_unchecked(off + 1) as i32;
+            let c = *src.get_unchecked(off + 2) as i32;
+            let d = *src.get_unchecked(off + 3) as i32;
+            let e = *src.get_unchecked(off + 4) as i32;
+            let f = *src.get_unchecked(off + 5) as i32;
+            *t = filter6(a, b, c, d, e, f);
+        }
+        let val = filter6(tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5]);
+        clip16((val + 512) >> 10, max_pixel) as i32
+    }
+}
+
+/// Interior luma kernel for a compile-time block width.
+///
+/// Each arm mirrors the half-pel pairing of FFmpeg's `H264_MC` macros
+/// (`mc10`..`mc33`): the output is the rounded average of the two neighbouring
+/// integer/half-pel positions.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_luma_u16_interior_w<const W: usize>(
+    dst: &mut [u16],
+    dst_stride: usize,
+    src: &[u16],
+    src_stride: usize,
+    ref_x: i32,
+    ref_y_pos: i32,
+    dx: u8,
+    dy: u8,
+    block_h: usize,
+    max_pixel: i32,
+) {
+    let sx = ref_x as usize;
+    let sy = ref_y_pos as usize;
+    let s = src_stride;
+    match (dx, dy) {
+        (0, 0) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            clip16(int16_at(src, s, sx + i, sy + j), max_pixel)
+        }),
+        (2, 0) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            h16_at(src, s, sx + i, sy + j, max_pixel) as u16
+        }),
+        (0, 2) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            v16_at(src, s, sx + i, sy + j, max_pixel) as u16
+        }),
+        (2, 2) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            hv16_at(src, s, sx + i, sy + j, max_pixel) as u16
+        }),
+        (1, 0) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                int16_at(src, s, x, y),
+                h16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (3, 0) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                int16_at(src, s, x + 1, y),
+                h16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (0, 1) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                int16_at(src, s, x, y),
+                v16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (0, 3) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                int16_at(src, s, x, y + 1),
+                v16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (1, 1) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                h16_at(src, s, x, y, max_pixel),
+                v16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (3, 1) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                h16_at(src, s, x, y, max_pixel),
+                v16_at(src, s, x + 1, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (1, 3) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                h16_at(src, s, x, y + 1, max_pixel),
+                v16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (3, 3) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                h16_at(src, s, x, y + 1, max_pixel),
+                v16_at(src, s, x + 1, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (2, 1) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                h16_at(src, s, x, y, max_pixel),
+                hv16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (2, 3) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                h16_at(src, s, x, y + 1, max_pixel),
+                hv16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (1, 2) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                v16_at(src, s, x, y, max_pixel),
+                hv16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        (3, 2) => fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let (x, y) = (sx + i, sy + j);
+            avg16(
+                v16_at(src, s, x + 1, y, max_pixel),
+                hv16_at(src, s, x, y, max_pixel),
+                max_pixel,
+            )
+        }),
+        _ => unreachable!("all 16 quarter-pel positions are covered"),
+    }
+}
+
+/// Dispatch the interior luma kernel on the block width.
+/// Returns false when the width has no specialization.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_luma_u16_interior(
+    dst: &mut [u16],
+    dst_stride: usize,
+    src: &[u16],
+    src_stride: usize,
+    ref_x: i32,
+    ref_y_pos: i32,
+    dx: u8,
+    dy: u8,
+    block_w: usize,
+    block_h: usize,
+    max_pixel: i32,
+) -> bool {
+    match block_w {
+        16 => mc_luma_u16_interior_w::<16>(
+            dst, dst_stride, src, src_stride, ref_x, ref_y_pos, dx, dy, block_h, max_pixel,
+        ),
+        8 => mc_luma_u16_interior_w::<8>(
+            dst, dst_stride, src, src_stride, ref_x, ref_y_pos, dx, dy, block_h, max_pixel,
+        ),
+        4 => mc_luma_u16_interior_w::<4>(
+            dst, dst_stride, src, src_stride, ref_x, ref_y_pos, dx, dy, block_h, max_pixel,
+        ),
+        _ => return false,
+    }
+    true
+}
+
 /// Eighth-pel chroma motion compensation for `u16` sample planes.
 ///
 /// Direct translation of FFmpeg's `h264chroma_template.c`: bilinear weights
@@ -2579,6 +2842,17 @@ pub fn mc_chroma_u16(
     let d = x * y;
     let pw = pic_width as i32;
     let ph = pic_height as i32;
+
+    // Bilinear reads at most one pixel past the block in each direction.
+    if is_interior(ref_x, ref_y_pos, block_w, block_h, pw, ph, 1)
+        && mc_chroma_u16_interior(
+            dst, dst_stride, ref_uv, ref_stride, ref_x, ref_y_pos, a, b, c, d, block_w, block_h,
+            max_pixel,
+        )
+    {
+        return;
+    }
+
     for j in 0..block_h {
         for i in 0..block_w {
             let px = ref_x + i as i32;
@@ -2599,6 +2873,97 @@ pub fn mc_chroma_u16(
             dst[j * dst_stride + i] = clip16((v + 32) >> 6, max_pixel);
         }
     }
+}
+
+/// Interior chroma bilinear kernel for a compile-time block width.
+///
+/// Mirrors FFmpeg's `h264chroma_template.c` weight selection: the four-tap
+/// bilinear when both fractions are non-zero, the two-tap form when only one
+/// is, and the pure copy when both are zero.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma_u16_interior_w<const W: usize>(
+    dst: &mut [u16],
+    dst_stride: usize,
+    src: &[u16],
+    src_stride: usize,
+    ref_x: i32,
+    ref_y_pos: i32,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    block_h: usize,
+    max_pixel: i32,
+) {
+    let sx = ref_x as usize;
+    let sy = ref_y_pos as usize;
+    let s = src_stride;
+    if d != 0 {
+        fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let off = (sy + j) * s + sx + i;
+            // SAFETY: is_interior(tap_margin=1) covers off..=off+s+1.
+            unsafe {
+                let v = a * (*src.get_unchecked(off) as i32)
+                    + b * (*src.get_unchecked(off + 1) as i32)
+                    + c * (*src.get_unchecked(off + s) as i32)
+                    + d * (*src.get_unchecked(off + s + 1) as i32);
+                clip16((v + 32) >> 6, max_pixel)
+            }
+        });
+    } else if b + c != 0 {
+        let e = b + c;
+        let step = if c != 0 { s } else { 1 };
+        fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let off = (sy + j) * s + sx + i;
+            // SAFETY: is_interior(tap_margin=1) covers off..=off+step.
+            unsafe {
+                let v = a * (*src.get_unchecked(off) as i32)
+                    + e * (*src.get_unchecked(off + step) as i32);
+                clip16((v + 32) >> 6, max_pixel)
+            }
+        });
+    } else {
+        fill_w::<W, _>(dst, dst_stride, block_h, |i, j| {
+            let off = (sy + j) * s + sx + i;
+            // SAFETY: is_interior; here a == 64, so (64*sample + 32) >> 6 == sample.
+            unsafe { clip16((a * (*src.get_unchecked(off) as i32) + 32) >> 6, max_pixel) }
+        });
+    }
+}
+
+/// Dispatch the interior chroma kernel on the block width.
+/// Returns false when the width has no specialization.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma_u16_interior(
+    dst: &mut [u16],
+    dst_stride: usize,
+    src: &[u16],
+    src_stride: usize,
+    ref_x: i32,
+    ref_y_pos: i32,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    block_w: usize,
+    block_h: usize,
+    max_pixel: i32,
+) -> bool {
+    match block_w {
+        8 => mc_chroma_u16_interior_w::<8>(
+            dst, dst_stride, src, src_stride, ref_x, ref_y_pos, a, b, c, d, block_h, max_pixel,
+        ),
+        4 => mc_chroma_u16_interior_w::<4>(
+            dst, dst_stride, src, src_stride, ref_x, ref_y_pos, a, b, c, d, block_h, max_pixel,
+        ),
+        2 => mc_chroma_u16_interior_w::<2>(
+            dst, dst_stride, src, src_stride, ref_x, ref_y_pos, a, b, c, d, block_h, max_pixel,
+        ),
+        _ => return false,
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
