@@ -91,6 +91,18 @@ fn paff_frame_mb_addr(hdr: &SliceHeader, first_mb: u32, mb_width: u32) -> u32 {
     field_y * 2 * mb_width + field_x + u32::from(hdr.bottom_field_flag) * mb_width
 }
 
+/// PicOrderCntMsb for POC type 0 (ITU-T H.264 8.2.1.1), given the state of
+/// the previously parsed (reference) picture. Mirrors FFmpeg ff_h264_init_poc.
+fn poc_msb_type0(max_poc_lsb: u32, prev_msb: i32, prev_lsb: u32, poc_lsb: u32) -> i32 {
+    if poc_lsb < prev_lsb && prev_lsb.wrapping_sub(poc_lsb) >= max_poc_lsb / 2 {
+        prev_msb + max_poc_lsb as i32
+    } else if poc_lsb > prev_lsb && poc_lsb.wrapping_sub(prev_lsb) > max_poc_lsb / 2 {
+        prev_msb - max_poc_lsb as i32
+    } else {
+        prev_msb
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Threading configuration
 // ---------------------------------------------------------------------------
@@ -229,6 +241,12 @@ pub struct H264Decoder {
     prev_poc_msb: i32,
     /// POC type 0 state: previous reference picture's pic_order_cnt_lsb.
     prev_poc_lsb: u32,
+    /// POC msb of the last parsed field of the current picture. FFmpeg runs
+    /// ff_h264_init_poc for every slice, so the complementary bottom field
+    /// continues from the top field's msb instead of the pair-level state.
+    cur_field_poc_msb: i32,
+    /// pic_order_cnt_lsb of the last parsed field of the current picture.
+    cur_field_poc_lsb: u32,
     /// Computed POC for the current picture.
     current_poc: i32,
     /// Top/bottom field POCs of the current picture (i32::MAX = unknown).
@@ -489,6 +507,8 @@ impl H264Decoder {
             current_frame_num_h264: 0,
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
+            cur_field_poc_msb: 0,
+            cur_field_poc_lsb: 0,
             current_poc: 0,
             current_field_poc: [i32::MAX, i32::MAX],
             current_nal_ref_idc: 0,
@@ -619,6 +639,8 @@ impl H264Decoder {
             if !hdr.field_pic_flag {
                 field_poc[1] += hdr.delta_pic_order_cnt_bottom;
             }
+            self.cur_field_poc_msb = 0;
+            self.cur_field_poc_lsb = hdr.pic_order_cnt_lsb;
             self.set_current_field_poc(hdr, field_poc);
             return poc;
         }
@@ -627,23 +649,15 @@ impl H264Decoder {
         let poc_lsb = hdr.pic_order_cnt_lsb;
 
         // Detect MSB wrap-around (spec 8-3)
-        let poc_msb = if poc_lsb < self.prev_poc_lsb
-            && (self.prev_poc_lsb.wrapping_sub(poc_lsb)) >= max_poc_lsb / 2
-        {
-            self.prev_poc_msb + max_poc_lsb as i32
-        } else if poc_lsb > self.prev_poc_lsb
-            && (poc_lsb.wrapping_sub(self.prev_poc_lsb)) > max_poc_lsb / 2
-        {
-            self.prev_poc_msb - max_poc_lsb as i32
-        } else {
-            self.prev_poc_msb
-        };
+        let poc_msb = poc_msb_type0(max_poc_lsb, self.prev_poc_msb, self.prev_poc_lsb, poc_lsb);
 
         let poc = poc_msb + poc_lsb as i32;
         let mut field_poc = [poc, poc];
         if !hdr.field_pic_flag {
             field_poc[1] += hdr.delta_pic_order_cnt_bottom;
         }
+        self.cur_field_poc_msb = poc_msb;
+        self.cur_field_poc_lsb = poc_lsb;
         self.set_current_field_poc(hdr, field_poc);
         poc
     }
@@ -1075,8 +1089,21 @@ impl H264Decoder {
                     // left by the top field (FFmpeg recomputes per slice).
                     match sps.poc_type {
                         0 => {
-                            self.current_field_poc[1] =
-                                self.prev_poc_msb + hdr.pic_order_cnt_lsb as i32;
+                            // FFmpeg ff_h264_init_poc runs for every slice: the
+                            // msb continues from the top field of this picture,
+                            // not from the pair-level prev state (which the
+                            // top field has not advanced yet).
+                            let lsb = hdr.pic_order_cnt_lsb;
+                            let max_poc_lsb = 1u32 << sps.log2_max_poc_lsb;
+                            let msb = poc_msb_type0(
+                                max_poc_lsb,
+                                self.cur_field_poc_msb,
+                                self.cur_field_poc_lsb,
+                                lsb,
+                            );
+                            self.current_field_poc[1] = msb + lsb as i32;
+                            self.cur_field_poc_msb = msb;
+                            self.cur_field_poc_lsb = lsb;
                         }
                         2 => {
                             self.current_field_poc[1] = self.current_field_poc[0];
@@ -2260,6 +2287,8 @@ impl H264Decoder {
             self.prev_frame_num_h264 = 0;
             self.prev_poc_msb = 0;
             self.prev_poc_lsb = 0;
+            self.cur_field_poc_msb = 0;
+            self.cur_field_poc_lsb = 0;
             self.prev_frame_num_offset = 0;
         }
     }
@@ -3895,6 +3924,8 @@ impl Decoder for H264Decoder {
         self.current_last_hdr = None;
         self.prev_poc_msb = 0;
         self.prev_poc_lsb = 0;
+        self.cur_field_poc_msb = 0;
+        self.cur_field_poc_lsb = 0;
         self.current_poc = 0;
         self.current_nal_ref_idc = 0;
         self.reorder_depth = 0;
@@ -3954,6 +3985,20 @@ mod tests {
         let params = make_params();
         let decoder = H264Decoder::new(params);
         assert!(decoder.is_ok());
+    }
+
+    #[test]
+    fn poc_msb_type0_wrap() {
+        // Same lsb region: msb unchanged.
+        assert_eq!(poc_msb_type0(256, 256, 2, 0), 256);
+        // Forward wrap across zero: prev lsb 254 -> 2.
+        assert_eq!(poc_msb_type0(256, 0, 254, 2), 256);
+        // Backward wrap: prev lsb 2 -> 254.
+        assert_eq!(poc_msb_type0(256, 256, 2, 254), 0);
+        // Exactly half the range counts as a forward wrap (>=) ...
+        assert_eq!(poc_msb_type0(256, 0, 128, 0), 256);
+        // ... but not a backward one (>).
+        assert_eq!(poc_msb_type0(256, 0, 0, 128), 0);
     }
 
     #[test]
