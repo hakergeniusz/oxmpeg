@@ -119,6 +119,73 @@ pub struct MbaffNeighbors {
     pub left_block_option: u8,
 }
 
+/// FFmpeg `fill_decode_caches` sample availability for an intra MB.
+///
+/// Returns `(top_available, left_mask)`. `left_mask` keeps FFmpeg's
+/// per-4x4-block-row bits: `0x8000` row 0, `0x2000` row 1, `0x80` row 2,
+/// `0x20` row 3. Chroma and I_16x16 test rows 0 and 2 through `0x8080`.
+///
+/// The MBAFF case is why a single availability boolean is not enough: when
+/// the left pair is coded in the other field/frame mode, a field-coded MB
+/// takes its rows 0-1 left context from the pair's top MB and rows 2-3 from
+/// the bottom MB (h264_mvpred.h:609-631), so FFmpeg can use samples that a
+/// whole-MB flag drops.
+fn intra_sample_avail(
+    ctx: &FrameDecodeContext,
+    nb: &MbaffNeighbors,
+    constrained: bool,
+) -> (bool, u16) {
+    let mb_width = ctx.mb_width as usize;
+    let intra_ok = |idx: usize| -> bool {
+        idx < ctx.mb_info.len() && (!constrained || ctx.mb_info[idx].is_intra)
+    };
+
+    let top = nb.top_idx.is_some_and(intra_ok);
+
+    let Some(ltop) = nb.left_idx else {
+        return (top, 0);
+    };
+    if !ctx.is_mbaff {
+        return (top, if intra_ok(ltop) { 0xFFFF } else { 0x5F5F });
+    }
+    let left_field = ctx.mb_field_flag.get(ltop).copied().unwrap_or(false);
+    if left_field != ctx.mb_field {
+        if ctx.mb_field {
+            // Current field, left frame: rows 0-1 read the left pair's top
+            // MB, rows 2-3 its bottom MB (h264_mvpred.h:611-617).
+            let mut mask = 0xFFFF;
+            if !intra_ok(ltop) {
+                mask &= 0x5FFF;
+            }
+            if let Some(lbot) = nb.left_idx_bot
+                && !intra_ok(lbot)
+            {
+                mask &= 0xFF5F;
+            }
+            (top, mask)
+        } else {
+            // Current frame, left field: FFmpeg requires both MBs of the
+            // left pair to be intra (h264_mvpred.h:620-626).
+            let below = ltop + mb_width;
+            let below_ok = below < ctx.mb_info.len()
+                && ctx.slice_table[below] == ctx.current_slice
+                && (!constrained || ctx.mb_info[below].is_intra);
+            (
+                top,
+                if intra_ok(ltop) && below_ok {
+                    0xFFFF
+                } else {
+                    0x5F5F
+                },
+            )
+        }
+    } else if intra_ok(ltop) {
+        (top, 0xFFFF)
+    } else {
+        (top, 0x5F5F)
+    }
+}
+
 /// Compute MBAFF-aware neighbor MB indices for context derivation.
 ///
 /// For progressive (`!is_mbaff`), returns simple indices.
@@ -1181,7 +1248,7 @@ fn decode_chroma(
     mb_y: u32,
     chroma_qp: [u8; 2],
     has_top: bool,
-    has_left: bool,
+    left_mask: u16,
 ) {
     let cbp_chroma = (mb.cbp >> 4) & 3;
     let chroma422 = ctx.pic.chroma_format_idc == 2;
@@ -1207,6 +1274,7 @@ fn decode_chroma(
         };
         let top: [u8; 8] = gather_top(plane_data, offset, c_stride);
         if chroma422 {
+            let has_left = left_mask & 0x8080 == 0x8080;
             let left: [u8; 16] = gather_left(plane_data, offset, c_stride, has_left);
             let top_left = gather_top_left(plane_data, offset, c_stride, has_top, has_left);
             intra_pred::predict_chroma_8x16(
@@ -1220,17 +1288,23 @@ fn decode_chroma(
                 has_left,
             );
         } else {
-            let left: [u8; 8] = gather_left(plane_data, offset, c_stride, has_left);
-            let top_left = gather_top_left(plane_data, offset, c_stride, has_top, has_left);
-            intra_pred::predict_chroma_8x8(
+            // FFmpeg checks the chroma mode against the sample-availability
+            // masks and substitutes DC variants (h264_cabac.c:2100-2104),
+            // including the MBAFF "mad cow" modes. The prediction itself
+            // always reads the neighbour samples; the checked mode decides
+            // which of them it may use.
+            let mode =
+                intra_pred::check_intra_pred_mode(has_top, left_mask, mb.chroma_pred_mode, true);
+            let left_any = left_mask != 0;
+            let left: [u8; 8] = gather_left(plane_data, offset, c_stride, left_any);
+            let top_left = gather_top_left(plane_data, offset, c_stride, has_top, left_any);
+            intra_pred::predict_chroma_8x8_checked(
                 &mut plane_data[offset..],
                 c_stride,
-                mb.chroma_pred_mode,
+                mode,
                 &top,
                 &left,
                 top_left,
-                has_top,
-                has_left,
             );
         }
 
@@ -1425,23 +1499,48 @@ pub fn apply_macroblock(
         &ctx.slice_table,
         ctx.current_slice,
     );
-    let mut has_top = nb.top_idx.is_some();
-    let mut has_left = nb.left_idx.is_some();
-
-    // Constrained intra prediction: inter neighbor pixels are unavailable
-    // for intra prediction (H.264 spec, FFmpeg h264_mvpred.h:598).
-    if ctx.constrained_intra_pred && (mb.is_intra4x4 || mb.is_intra16x16 || mb.is_pcm) {
-        if let Some(ti) = nb.top_idx
-            && !ctx.mb_info[ti].is_intra
-        {
-            has_top = false;
+    // FFmpeg fill_decode_caches sample availability: per-block-row left mask
+    // (MBAFF mixed field/frame pairs can keep the bottom half available) and
+    // a single top availability bit.
+    let (has_top, left_mask) = intra_sample_avail(ctx, &nb, ctx.constrained_intra_pred);
+    // Chroma / I_16x16 test the combined 0x8080 mask (block rows 0 and 2).
+    let has_left = left_mask & 0x8080 == 0x8080;
+    // FFmpeg topright_samples_available (h264_mvpred.h:636-639): 0xEEEA when
+    // the top row is available, 0x26EA otherwise, and 0xFBFF cleared when the
+    // top-right MB is not intra. One bit per 4x4 block, tested as
+    // (mask << scan_idx) & 0x8000.
+    let topright_mask: u16 = {
+        let mb_idx = (mb_y * ctx.mb_width + mb_x) as usize;
+        let stride = ctx.mb_width as usize;
+        let top_stride = if ctx.mb_field { 2 * stride } else { stride };
+        let mut m: u16 = if has_top { 0xEEEA } else { 0x26EA };
+        // FFmpeg topright_xy = top_xy + 1 with top_xy taken before the MBAFF
+        // top adjustment; the top MB of a field pair then steps one row down
+        // when that MB is frame-coded (h264_mvpred.h:529-537). There is no
+        // column guard: the index wraps into the next MB row like FFmpeg.
+        if mb_idx >= top_stride && mb_x + 1 < ctx.mb_width {
+            let mut tr = mb_idx - top_stride + 1;
+            if ctx.is_mbaff
+                && mb_y & 1 == 0
+                && ctx.mb_field
+                && tr < ctx.mb_field_flag.len()
+                && !ctx.mb_field_flag[tr]
+            {
+                tr += stride;
+            }
+            let ok = tr < ctx.mb_info.len()
+                && ctx.slice_table[tr] == ctx.current_slice
+                && (!ctx.constrained_intra_pred || ctx.mb_info[tr].is_intra);
+            if !ok {
+                m &= 0xFBFF;
+            }
+        } else {
+            // No top row, or the rightmost column: FFmpeg's topright_xy lands
+            // in the padding column, whose mb_type is always 0.
+            m &= 0xFBFF;
         }
-        if let Some(li) = nb.left_idx
-            && !ctx.mb_info[li].is_intra
-        {
-            has_left = false;
-        }
-    }
+        m
+    };
 
     trace!(
         mb_x,
@@ -1528,12 +1627,22 @@ pub fn apply_macroblock(
         crate::hires::decode_intra_mb_hires(ctx, mb, mb_x, mb_y, qp, c_qp, has_top, has_left);
     } else if mb.is_intra4x4 {
         if mb.transform_size_8x8_flag {
-            decode_intra8x8(ctx, mb, mb_x, mb_y, qp, c_qp, has_top, has_left);
+            decode_intra8x8(ctx, mb, mb_x, mb_y, qp, c_qp, has_top, left_mask);
         } else {
-            decode_intra4x4(ctx, mb, mb_x, mb_y, qp, c_qp, has_top, has_left);
+            decode_intra4x4(
+                ctx,
+                mb,
+                mb_x,
+                mb_y,
+                qp,
+                c_qp,
+                has_top,
+                left_mask,
+                topright_mask,
+            );
         }
     } else if mb.is_intra16x16 {
-        decode_intra16x16(ctx, mb, mb_x, mb_y, qp, c_qp, has_top, has_left);
+        decode_intra16x16(ctx, mb, mb_x, mb_y, qp, c_qp, has_top, left_mask);
     }
 
     // Intra MBs: set MV context to ref=-1 (LIST_NOT_USED), mv=[0,0].
@@ -4681,8 +4790,9 @@ fn decode_intra8x8(
     qp: u8,
     chroma_qp: [u8; 2],
     has_top: bool,
-    has_left: bool,
+    left_mask: u16,
 ) {
+    let has_left = left_mask & 0x8080 == 0x8080;
     let cbp_luma = mb.cbp & 0x0F;
 
     for i8x8 in 0..4usize {
@@ -4867,7 +4977,7 @@ fn decode_intra8x8(
     }
 
     // Decode chroma (same as 4x4)
-    decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, has_left);
+    decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, left_mask);
 }
 
 // Scan-to-raster mapping constant (re-exported from cavlc.rs for local use)
@@ -4886,9 +4996,14 @@ fn decode_intra4x4(
     qp: u8,
     chroma_qp: [u8; 2],
     has_top: bool,
-    has_left: bool,
+    left_mask: u16,
+    topright_mask: u16,
 ) {
     let cbp_luma = mb.cbp & 0x0F;
+    // FFmpeg check_intra4x4_pred_mode tests one mask bit per 4x4 block row
+    // (h264_parse.c:159-179): rows 0-1 come from the left pair's top MB,
+    // rows 2-3 from its bottom MB.
+    let left_rows: [bool; 4] = [0x8000u16, 0x2000, 0x80, 0x20].map(|m| left_mask & m != 0);
 
     // Raw neighbor pixels from frame buffer for MBAFF debugging.
     // Dumps the 16-pixel top row, left column, and top-left at MB-level
@@ -4903,7 +5018,7 @@ fn decode_intra4x4(
         } else {
             [0u8; 16]
         };
-        let raw_left: [u8; 16] = if has_left {
+        let raw_left: [u8; 16] = if left_rows.iter().any(|&b| b) {
             let mut l = [128u8; 16];
             for (i, lv) in l.iter_mut().enumerate() {
                 *lv = ctx.pic.y[mb_off + i * mb_str - 1];
@@ -4912,7 +5027,7 @@ fn decode_intra4x4(
         } else {
             [128u8; 16]
         };
-        let raw_tl = if has_top && has_left && mb_off >= mb_str {
+        let raw_tl = if has_top && left_rows.iter().any(|&b| b) && mb_off >= mb_str {
             ctx.pic.y[mb_off - mb_str - 1]
         } else {
             128
@@ -4931,56 +5046,17 @@ fn decode_intra4x4(
     for (block, &(blk_x, blk_y)) in BLOCK_INDEX_TO_XY.iter().enumerate() {
         let (offset, stride) = luma_block_offset(&ctx.pic, mb_x, mb_y, blk_x, blk_y, ctx.mb_field);
 
-        // Determine neighbor availability for this 4x4 block
+        // Determine neighbor availability for this 4x4 block.
+        // The left column availability is per 4x4 block row: FFmpeg's
+        // check_intra4x4_pred_mode masks are 0x8000/0x2000 (rows 0-1, from the
+        // left pair's top MB) and 0x80/0x20 (rows 2-3, from its bottom MB).
         let block_has_top = blk_y > 0 || has_top;
-        let block_has_left = blk_x > 0 || has_left;
+        let block_has_left = blk_x > 0 || left_rows[blk_y as usize];
 
-        // Top-right availability: available if the block at (blk_x+1, blk_y-1) exists
-        let block_has_top_right = if blk_y > 0 {
-            // Within the MB, top-right is available for blocks not at the right edge of an 8x8 group
-            blk_x < 3
-                && !(blk_x == 1 && blk_y == 1)
-                && !(blk_x == 1 && blk_y == 3)
-                && !(blk_x == 3 && blk_y == 1)
-                && !(blk_x == 3 && blk_y == 3)
-        } else if has_top {
-            // First row of blocks: top-right available from neighbor MB
-            if blk_x < 3 {
-                true
-            } else {
-                // blk_x == 3: top-right is from the MB to the upper-right.
-                // Must check slice_table (not just bounds) to handle MBAFF
-                // decode order where MB(x+1, y-1) may not be decoded yet.
-                //
-                // MBAFF field mode: the "row above" is from the previous
-                // pair row (2 MB-rows above), not the immediately adjacent
-                // MB row. The previous pair row is always fully decoded,
-                // so the check should use mb_y-2 instead of mb_y-1.
-                let tr_y_opt = if ctx.mb_field {
-                    // Field mode: above row is from previous pair row
-                    if mb_y >= 2 { Some(mb_y - 2) } else { None }
-                } else if mb_y > 0 {
-                    Some(mb_y - 1)
-                } else {
-                    None
-                };
-                if mb_x + 1 < ctx.mb_width
-                    && let Some(tr_y) = tr_y_opt
-                {
-                    let tr_idx = (tr_y * ctx.mb_width + mb_x + 1) as usize;
-                    let decoded = ctx.slice_table[tr_idx] == ctx.current_slice;
-                    if decoded && ctx.constrained_intra_pred {
-                        ctx.mb_info[tr_idx].is_intra
-                    } else {
-                        decoded
-                    }
-                } else {
-                    false
-                }
-            }
-        } else {
-            false
-        };
+        // Top-right availability: FFmpeg's topright_samples_available bit
+        // field, one bit per block tested with the scan-order block index
+        // (`(mask << i) & 0x8000`, h264_mb.c:678).
+        let block_has_top_right = ((topright_mask as u32) << block) & 0x8000 != 0;
 
         // Gather neighbor pixels using offset/stride (field-mode aware)
         let top = gather_top_luma(
@@ -5056,7 +5132,7 @@ fn decode_intra4x4(
     }
 
     // Decode chroma
-    decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, has_left);
+    decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, left_mask);
 }
 
 // ---------------------------------------------------------------------------
@@ -5072,8 +5148,10 @@ fn decode_intra16x16(
     qp: u8,
     chroma_qp: [u8; 2],
     has_top: bool,
-    has_left: bool,
+    left_mask: u16,
 ) {
+    // FFmpeg check_intra_pred_mode for I_16x16 tests the combined 0x8080 mask.
+    let has_left = left_mask & 0x8080 == 0x8080;
     // Apply 16x16 intra prediction
     let (offset, stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
 
@@ -5178,5 +5256,5 @@ fn decode_intra16x16(
     }
 
     // Decode chroma
-    decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, has_left);
+    decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, left_mask);
 }
