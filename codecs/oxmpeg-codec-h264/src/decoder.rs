@@ -2897,6 +2897,16 @@ impl H264Decoder {
                 inline_deblock_pair_row(fdc, mb_y / 2, mb_width, deblock_enabled);
                 mb_x = 0;
                 mb_y += 2;
+                // FFmpeg predict_field_decoding_flag (h264_slice.c:2630): the
+                // first pair of the next row inherits the field flag from its
+                // above MB when that one is in the same slice (the left MB check
+                // is the padding column at x=0 and never matches). The flag is
+                // only a prediction: a coded pair overwrites it from the stream.
+                if mb_y < mb_height {
+                    let above_idx = ((mb_y - 1) * mb_width) as usize;
+                    mb_field_decoding_flag = fdc.slice_table[above_idx] == fdc.current_slice
+                        && fdc.mb_field_flag[above_idx];
+                }
             }
         }
 
