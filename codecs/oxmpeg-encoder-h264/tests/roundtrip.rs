@@ -1927,45 +1927,42 @@ fn encode_b_stream(frames: &[Frame], width: u32, height: u32, options: &[(&str, 
 }
 
 /// Every B coding tool this encoder has must actually be selected on the
-/// test clips: disabling it changes the stream. (A mode that never wins
-/// would leave the stream byte-identical and its decode test vacuous.)
+/// test clips: disabling it changes at least one clip's stream. (A mode that
+/// never wins anywhere would leave the coverage test vacuous.)
 #[test]
 fn b_coding_tools_are_selected() {
-    let frames = moving_clip(64, 48, 10);
-    let base = [("qp", "26"), ("bframes", "2")];
-    let baseline = encode_b_stream(&frames, 64, 48, &base);
-    for (key, value) in [
-        ("b8x8", "0"),
-        ("b16x8", "0"),
-        ("b_l1", "0"),
-        ("p8x8_sub", "0"),
-        ("direct", "temporal"),
-    ] {
-        let mut options = base.to_vec();
-        options.push((key, value));
-        let stream = encode_b_stream(&frames, 64, 48, &options);
-        assert_ne!(
-            stream, baseline,
-            "{key}={value} must change the stream: the tool was never selected"
-        );
-    }
-    // The same tools on the CABAC path.
-    let cabac = [("qp", "26"), ("bframes", "2"), ("entropy", "cabac")];
-    let baseline = encode_b_stream(&frames, 64, 48, &cabac);
-    for (key, value) in [
-        ("b8x8", "0"),
-        ("b16x8", "0"),
-        ("b_l1", "0"),
-        ("p8x8_sub", "0"),
-        ("direct", "temporal"),
-    ] {
-        let mut options = cabac.to_vec();
-        options.push((key, value));
-        let stream = encode_b_stream(&frames, 64, 48, &options);
-        assert_ne!(
-            stream, baseline,
-            "CABAC {key}={value} must change the stream"
-        );
+    let clips = [
+        moving_clip(64, 48, 10),
+        partitioned_motion_clip(64, 48, 10),
+        band_motion_clip(64, 48, 10, false),
+    ];
+    for entropy in ["cavlc", "cabac"] {
+        let base = [("qp", "26"), ("bframes", "2"), ("entropy", entropy)];
+        let baselines: Vec<Vec<u8>> = clips
+            .iter()
+            .map(|clip| encode_b_stream(clip, 64, 48, &base))
+            .collect();
+        for (key, value) in [
+            ("b8x8", "0"),
+            ("b16x8", "0"),
+            ("b_l1", "0"),
+            ("b16mix", "0"),
+            ("b8dir", "0"),
+            ("b_weight", "1"),
+            ("p8x8_sub", "0"),
+            ("direct", "temporal"),
+        ] {
+            let mut options = base.to_vec();
+            options.push((key, value));
+            let changed = clips
+                .iter()
+                .zip(&baselines)
+                .any(|(clip, baseline)| encode_b_stream(clip, 64, 48, &options) != *baseline);
+            assert!(
+                changed,
+                "{entropy}: {key}={value} must change a stream: the tool was never selected"
+            );
+        }
     }
 }
 
@@ -2022,6 +2019,45 @@ fn b_temporal_direct_roundtrips() {
                 "bframes={bframes} frame {i}: PSNR {:.2}",
                 psnr(input, output)
             );
+        }
+    }
+}
+
+/// Mixed list use within one B_16x8 / B_8x16 partition pair and
+/// B_Direct_8x8 mixed with explicit sub types inside B_8x8 must decode
+/// identically in both decoders on the band clip, where the two halves of a
+/// macroblock move in opposite directions.
+#[test]
+fn b_mixed_partitions_decode_identically_with_ffmpeg() {
+    for horizontal in [true, false] {
+        let frames = band_motion_clip(64, 48, 10, horizontal);
+        for options in [
+            vec![("qp", "24"), ("bframes", "2")],
+            vec![("qp", "24"), ("bframes", "3")],
+            vec![("qp", "24"), ("bframes", "2"), ("entropy", "cabac")],
+            vec![("qp", "24"), ("bframes", "3"), ("entropy", "cabac")],
+            vec![("qp", "28"), ("bframes", "2"), ("direct", "temporal")],
+            vec![("qp", "24"), ("bframes", "2"), ("b_weight", "1")],
+            vec![
+                ("qp", "24"),
+                ("bframes", "3"),
+                ("entropy", "cabac"),
+                ("b_weight", "1"),
+            ],
+        ] {
+            let stream = encode_b_stream(&frames, 64, 48, &options);
+            assert!(count_b_pictures(&stream) > 0, "{options:?}");
+            let decoded = decode(&stream);
+            assert_eq!(decoded.len(), frames.len(), "{options:?}");
+            let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "b-mixed")
+            else {
+                return;
+            };
+            let mut ours = Vec::new();
+            for frame in &decoded {
+                ours.extend_from_slice(&frame_to_yuv(frame));
+            }
+            assert_eq!(ours, ffmpeg, "decoders disagree for {options:?}");
         }
     }
 }
