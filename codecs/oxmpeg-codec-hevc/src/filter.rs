@@ -129,6 +129,156 @@ pub fn filter_picture(
     Ok(())
 }
 
+/// Replay FFmpeg's incremental filtering for an incomplete picture.
+///
+/// FFmpeg deblocks and SAOs each CTB one CTB behind the decoder
+/// (`ff_hevc_hls_filters`, filter.c:1059), so a slice abandoned at CTB N
+/// leaves only the CTBs up to roughly N - ctb_width - 1 filtered and the
+/// rest untouched. Applying the same delayed schedule over the CTB ranges
+/// that were actually decoded (in decode order, from `Picture::slice_ranges`)
+/// reproduces FFmpeg's output, including its double-filtering quirks at
+/// slice and tile ends.
+pub fn filter_picture_partial(
+    pic: &mut Picture,
+    sps: &Sps,
+    pps: &Pps,
+    rpl: &[RefPicList; 2],
+) -> Result<()> {
+    restore_pcm_boundary_strengths(pic, sps, rpl, pps);
+    let comp_count = if sps.chroma_format_idc != 0 { 3 } else { 1 };
+    let mut sao_h = Vec::with_capacity(comp_count);
+    let mut sao_v = Vec::with_capacity(comp_count);
+    for c in 0..comp_count {
+        let (pw, ph) = pic.plane_size[c];
+        sao_h.push(vec![0u16; pw * 2 * sps.ctb_height as usize]);
+        sao_v.push(vec![0u16; ph * 2 * sps.ctb_width as usize]);
+    }
+    let ctb_size = 1i32 << sps.log2_ctb_size;
+    let ranges = std::mem::take(&mut pic.slice_ranges);
+    for (start, stop) in ranges {
+        for ts in start..stop {
+            let rs = pps
+                .tile
+                .ctb_addr_ts_to_rs
+                .get(ts as usize)
+                .copied()
+                .unwrap_or(ts as i32)
+                .max(0) as usize;
+            let x = (rs % sps.ctb_width as usize) as i32 * ctb_size;
+            let y = (rs / sps.ctb_width as usize) as i32 * ctb_size;
+            replay_filters(pic, sps, pps, &mut sao_h, &mut sao_v, x, y, rs)?;
+        }
+    }
+    Ok(())
+}
+
+/// FFmpeg's `ff_hevc_hls_filters()`: run the delayed filters around the CTB
+/// that was just decoded.
+#[allow(clippy::too_many_arguments)]
+fn replay_filters(
+    pic: &mut Picture,
+    sps: &Sps,
+    pps: &Pps,
+    sao_h: &mut [Vec<u16>],
+    sao_v: &mut [Vec<u16>],
+    x: i32,
+    y: i32,
+    trigger_rs: usize,
+) -> Result<()> {
+    let ctb_size = 1i32 << sps.log2_ctb_size;
+    let x_end = x >= sps.width as i32 - ctb_size;
+    let y_end = y >= sps.height as i32 - ctb_size;
+    if y > 0 && x > 0 {
+        replay_filter(
+            pic,
+            sps,
+            pps,
+            sao_h,
+            sao_v,
+            x - ctb_size,
+            y - ctb_size,
+            trigger_rs,
+        )?;
+    }
+    if y > 0 && x_end {
+        replay_filter(pic, sps, pps, sao_h, sao_v, x, y - ctb_size, trigger_rs)?;
+    }
+    if x > 0 && y_end {
+        replay_filter(pic, sps, pps, sao_h, sao_v, x - ctb_size, y, trigger_rs)?;
+    }
+    // hls_decode_entry()/hls_decode_entry_wpp() filter the last CTB of the
+    // picture once the decoder reaches it.
+    if x + ctb_size >= sps.width as i32 && y + ctb_size >= sps.height as i32 {
+        replay_filter(pic, sps, pps, sao_h, sao_v, x, y, trigger_rs)?;
+    }
+    Ok(())
+}
+
+/// FFmpeg's `ff_hevc_hls_filter()`: deblock one CTB, then run the delayed SAO.
+#[allow(clippy::too_many_arguments)]
+fn replay_filter(
+    pic: &mut Picture,
+    sps: &Sps,
+    pps: &Pps,
+    sao_h: &mut [Vec<u16>],
+    sao_v: &mut [Vec<u16>],
+    x: i32,
+    y: i32,
+    trigger_rs: usize,
+) -> Result<()> {
+    if x < 0 || y < 0 {
+        return Ok(());
+    }
+    let ctb_size = 1i32 << sps.log2_ctb_size;
+    let ctb = (y as usize >> sps.log2_ctb_size) * sps.ctb_width as usize
+        + (x as usize >> sps.log2_ctb_size);
+    // FFmpeg's deblocking_filter_CTB() uses the offsets of the slice bound to
+    // the local context, i.e. the CTB that triggered the delayed call, not
+    // the target CTB's own header.
+    let beta = pic.deblock_beta.get(trigger_rs).copied().unwrap_or(0);
+    let tc = pic.deblock_tc.get(trigger_rs).copied().unwrap_or(0);
+    let (left_beta, left_tc) = if ctb > 0 {
+        (pic.deblock_beta[ctb - 1], pic.deblock_tc[ctb - 1])
+    } else {
+        (0, 0)
+    };
+    deblock_ctb(pic, sps, pps, x, y, beta, tc, left_beta, left_tc)?;
+    if !sps.sao_enabled {
+        return Ok(());
+    }
+    // FFmpeg's SAO delay, ff_hevc_hls_filter() (filter.c:1030-1056).
+    let x_end = x >= sps.width as i32 - ctb_size;
+    let y_end = y >= sps.height as i32 - ctb_size;
+    let mut x_delay = ctb_size;
+    // Horizontal chroma deblocking leaves the last 8<<hshift luma columns of
+    // a 16x16 CTB to the next CTB, so EO classes 0/2 need two CTBs of delay.
+    if ctb_size == 16 && sps.hshift[1] != 0 {
+        x_delay = 2 * ctb_size;
+    }
+    let x_sao = x - x_delay;
+    if y > 0 && x_sao >= 0 {
+        sao_ctb(pic, sps, pps, sao_h, sao_v, x_sao, y - ctb_size)?;
+    }
+    if x_sao >= 0 && y_end {
+        sao_ctb(pic, sps, pps, sao_h, sao_v, x_sao, y)?;
+    }
+    if y > 0 && x_end {
+        let mut x0 = (x_sao + ctb_size).max(0);
+        while x0 <= x {
+            sao_ctb(pic, sps, pps, sao_h, sao_v, x0, y - ctb_size)?;
+            x0 += ctb_size;
+        }
+    }
+    if x_end && y_end {
+        let mut x0 = (x_sao + ctb_size).max(0);
+        while x0 <= x {
+            sao_ctb(pic, sps, pps, sao_h, sao_v, x0, y)?;
+            x0 += ctb_size;
+        }
+    }
+    Ok(())
+}
+
 /// FFmpeg's `hls_pcm_sample()` (hevcdec.c:1700) derives boundary strengths
 /// for I_PCM CUs before reading the PCM samples. Oxmpeg's `decode_pcm()`
 /// returns before the transform-tree path that normally calls

@@ -29,7 +29,7 @@ use oxmpeg_core::frame::{Frame, FrameData, FramePlane, PictureType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::{CodecId, Error, MediaType, Result};
 
-use crate::filter::{boundary_strengths, filter_picture};
+use crate::filter::{boundary_strengths, filter_picture, filter_picture_partial};
 use crate::intra::{IntraState, intra_defaults, intra_predict_tu, intra_prediction_unit};
 use crate::picture::{Picture, PictureStore};
 
@@ -200,10 +200,16 @@ impl HevcDecoder {
         // sub-decoder handles the auxiliary layer (alpha video).
         let mut other_layer = false;
         for nal in nals {
-            let (header, ebsp) = parse_nal_header(nal).map_err(|e| {
-                trace!(error = ?e, nal_len = nal.len(), "HEVC parse_nal_header failed");
-                e
-            })?;
+            let (header, ebsp) = match parse_nal_header(nal) {
+                Ok(v) => v,
+                Err(e) => {
+                    // FFmpeg's h2645_parse drops a NALU whose header cannot
+                    // be parsed ("Failed to parse header of NALU ... Skipping
+                    // NALU") and keeps processing the rest of the packet.
+                    trace!(error = ?e, nal_len = nal.len(), "HEVC parse_nal_header failed");
+                    continue;
+                }
+            };
             trace!(nal_type = ?header.nal_unit_type, nuh_layer_id = header.nuh_layer_id, nal_len = nal.len(), "HEVC nal");
             let rbsp = ebsp_to_rbsp(ebsp);
             if header.nuh_layer_id > self.layer_id {
@@ -226,11 +232,19 @@ impl HevcDecoder {
                     }
                 }
                 t if t.is_vcl() && header.nuh_layer_id == self.layer_id => {
-                    self.decode_slice(&rbsp, header.nal_unit_type, header.nuh_temporal_id_plus1)
-                        .map_err(|e| {
-                            trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
-                            e
-                        })?;
+                    if let Err(e) =
+                        self.decode_slice(&rbsp, header.nal_unit_type, header.nuh_temporal_id_plus1)
+                    {
+                        trace!(error = ?e, nal_type = ?t, "HEVC decode_slice failed");
+                        // FFmpeg's decode_nal_unit() fail path: an
+                        // undecodable NALU (AVERROR_INVALIDDATA without
+                        // AV_EF_EXPLODE) is skipped and the remaining NAL
+                        // units of the packet are still processed. Other
+                        // errors abort the packet.
+                        if !matches!(e, Error::InvalidData) {
+                            return Err(e);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -374,7 +388,14 @@ impl HevcDecoder {
         self.skipping_frame = false;
 
         if first_slice {
-            self.finish_frame()?;
+            // FFmpeg's decode_slice (hevcdec.c:4499-4506): a first slice
+            // arriving while a picture is still open in this packet is
+            // rejected ("Two slices reporting being the first in the same
+            // frame"). The open picture is kept and finished at the end of
+            // the packet; the rejected NALU is skipped.
+            if self.cur_ref.is_some() {
+                return Err(Error::InvalidData);
+            }
             self.start_frame(&sh, &sps, sps_id, nal_type).map_err(|e| {
                 trace!(error = ?e, pps_id, sps_id, poc = sh.poc, "HEVC start_frame failed");
                 e
@@ -388,10 +409,22 @@ impl HevcDecoder {
             self.slice_idx += 1;
         }
 
-        self.decode_slice_data(rbsp, &sh, &sps, &pps).map_err(|e| {
+        // Remember filter parameters before decoding: a slice that fails
+        // still leaves its already-decoded CTBs in the picture, and they are
+        // filtered with this picture's PPS/SPS (FFmpeg filters per CTB).
+        self.filter_pps = Some(pps.clone());
+        self.filter_sps = Some(sps.clone());
+        if let Err(e) = self.decode_slice_data(rbsp, &sh, &sps, &pps) {
             trace!(error = ?e, pps_id, sps_id, poc = sh.poc, "HEVC decode_slice_data failed");
-            e
-        })?;
+            // FFmpeg filters each CTB right after decoding it, so a slice
+            // abandoned mid-picture leaves only the already-filtered CTBs
+            // filtered. Remember the picture is incomplete so finish_frame
+            // replays that schedule instead of filtering everything.
+            if let Some(pic) = self.cur_ref.and_then(|h| self.pictures.get_mut(h)) {
+                pic.had_error = true;
+            }
+            return Err(e);
+        }
         self.slice_initialized = true;
 
         // 8.3.1: prevTid0Pic update.
@@ -613,7 +646,14 @@ impl HevcDecoder {
                 .and_then(|f| f.rpl.first().copied())
                 .unwrap_or_default();
             if let Some(pic) = self.pictures.get_mut(handle) {
-                filter_picture(pic, &sps, &pps, &rpl)?;
+                if pic.had_error {
+                    // FFmpeg filters per CTB during decode; an abandoned
+                    // slice leaves only a prefix filtered. Replay that
+                    // schedule instead of filtering the whole picture.
+                    filter_picture_partial(pic, &sps, &pps, &rpl)?;
+                } else {
+                    filter_picture(pic, &sps, &pps, &rpl)?;
+                }
             }
         }
         Ok(())
@@ -787,10 +827,6 @@ impl HevcDecoder {
         self.sub_cabac = Some(sub_cabac);
         decode_result?;
 
-        // Remember filter parameters for `finish_frame`.
-        self.filter_pps = Some(pps.clone());
-        self.filter_sps = Some(sps.clone());
-
         Ok(())
     }
 }
@@ -845,6 +881,7 @@ impl CtuDecoder<'_, '_> {
             .copied()
             .unwrap_or(0)
             .max(0) as usize;
+        let range_start = ts;
         while ts < ctb_count {
             let rs = self
                 .pps
@@ -891,10 +928,14 @@ impl CtuDecoder<'_, '_> {
                 }
             }
 
-            let more = self.decode_ctb(rs, x, y, ts).map_err(|e| {
-                trace!(error = ?e, ts, rs, x, y, "HEVC decode_ctb failed");
-                e
-            })?;
+            let more = match self.decode_ctb(rs, x, y, ts) {
+                Ok(more) => more,
+                Err(e) => {
+                    trace!(error = ?e, ts, rs, x, y, "HEVC decode_ctb failed");
+                    self.pic.slice_ranges.push((range_start as u32, ts as u32));
+                    return Err(e);
+                }
+            };
             ts += 1;
             // FFmpeg's ff_hevc_save_states(): publish the contexts after the
             // second CTB of a row (or every CTB when the row is two wide) so
@@ -911,6 +952,7 @@ impl CtuDecoder<'_, '_> {
                 break;
             }
         }
+        self.pic.slice_ranges.push((range_start as u32, ts as u32));
         Ok(())
     }
 
@@ -1923,6 +1965,13 @@ impl CtuDecoder<'_, '_> {
                 };
                 self.cu_qp_delta = if sign != 0 { -abs } else { abs };
                 self.is_cu_qp_delta_coded = true;
+                // FFmpeg's hls_transform_unit treats an out-of-range
+                // cu_qp_delta as a fatal slice syntax error (hevcdec.c:1361):
+                // the slice is abandoned before set_qPy.
+                let qp_bd = self.sps.qp_bd_offset as i32;
+                if self.cu_qp_delta < -(26 + qp_bd / 2) || self.cu_qp_delta > (25 + qp_bd / 2) {
+                    return Err(Error::InvalidData);
+                }
                 self.set_qp(cb_x_base, cb_y_base, log2_cb_size);
             }
             // FFmpeg's cbf_chroma includes the 4:2:2 second chroma components
