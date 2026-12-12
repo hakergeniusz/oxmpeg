@@ -4,9 +4,12 @@
 //! `ffmpeg -f matroska` reference (single PCM audio frame), and structural
 //! checks of CodecID / DocType entries for the other supported codecs.
 
+mod common;
+
 // Ensure both muxer registrations are linked into the test binary.
 use oxmpeg_format_matroska_mux as _;
 
+use common::TempDir;
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
@@ -82,13 +85,6 @@ const FFMPEG_PCM_MATROSKA: &[u8] = &[
     0xf7, 0x81, 0x01, 0xf1, 0x82, 0x01, 0x64, 0xf0, 0x81, 0x09,
 ];
 
-fn tmp_path(name: &str) -> String {
-    std::env::temp_dir()
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
-}
-
 fn pcm_stream() -> Stream {
     let mut params = CodecParameters::new(CodecId::PcmS16le, MediaType::Audio);
     params.sample_rate = 8000;
@@ -158,7 +154,8 @@ fn muxer_is_registered() {
 fn bitexact_against_ffmpeg_matroska() {
     let payload = first_simple_block_payload(FFMPEG_PCM_MATROSKA);
 
-    let path = tmp_path("oxmpeg_fate_matroska_mux_bitexact.mkv");
+    let tmp = TempDir::new("matroska_mux_bitexact");
+    let path = tmp.path("oxmpeg_fate_matroska_mux_bitexact.mkv");
     let mut out = OutputContext::create(&path, "matroska", &[pcm_stream()]).unwrap();
     let mut packet = Packet::from_slice(payload);
     packet.pts = 0;
@@ -183,8 +180,9 @@ fn track_entries_match_ffmpeg_codec_ids() {
         (CodecId::Av1, MediaType::Video, "V_AV1"),
         (CodecId::Aac, MediaType::Audio, "A_AAC"),
     ];
+    let tmp = TempDir::new("matroska_mux_codec_ids");
     for (codec_id, media_type, expected) in cases {
-        let path = tmp_path(&format!("oxmpeg_fate_matroska_mux_{}.mkv", codec_id.name()));
+        let path = tmp.path(&format!("oxmpeg_fate_matroska_mux_{}.mkv", codec_id.name()));
         let mut out = OutputContext::create(
             &path,
             "matroska",
@@ -213,7 +211,8 @@ fn track_entries_match_ffmpeg_codec_ids() {
 
 #[test]
 fn webm_uses_webm_doctype_without_crc() {
-    let path = tmp_path("oxmpeg_fate_matroska_mux_webm.webm");
+    let tmp = TempDir::new("matroska_mux_webm");
+    let path = tmp.path("oxmpeg_fate_matroska_mux_webm.webm");
     let mut out = OutputContext::create(
         &path,
         "webm",
