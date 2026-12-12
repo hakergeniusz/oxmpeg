@@ -15,5 +15,8 @@ oxmpeg-format = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+oxmpeg-symphonia = { workspace = true }
+
 [lints]
 workspace = true

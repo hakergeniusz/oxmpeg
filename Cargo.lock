@@ -2984,6 +2984,7 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "oxmpeg-symphonia",
  "tracing",
 ]
 
