@@ -54,6 +54,9 @@ pub struct EncoderParams {
     /// `max_num_ref_frames` signalled in the SPS: 1 for a P chain, 2 when B
     /// pictures keep both anchors in the DPB.
     pub num_ref_frames: u32,
+    /// `weighted_bipred_idc` signalled in the PPS: 2 when B pictures use
+    /// implicit weighted bi-prediction, 0 otherwise.
+    pub weighted_bipred_idc: u8,
 }
 
 impl EncoderParams {
@@ -109,6 +112,7 @@ impl EncoderParams {
             high_profile: false,
             cabac: false,
             num_ref_frames: 1,
+            weighted_bipred_idc: 0,
         })
     }
 
@@ -172,7 +176,7 @@ impl EncoderParams {
         bw.put_ue(0); // num_ref_idx_l0_default_active_minus1
         bw.put_ue(0); // num_ref_idx_l1_default_active_minus1
         bw.put_bit(false); // weighted_pred_flag
-        bw.put_bits(0, 2); // weighted_bipred_idc
+        bw.put_bits(u32::from(self.weighted_bipred_idc), 2); // weighted_bipred_idc
         bw.put_se(0); // pic_init_qp_minus26
         bw.put_se(0); // pic_init_qs_minus26
         bw.put_se(0); // chroma_qp_index_offset

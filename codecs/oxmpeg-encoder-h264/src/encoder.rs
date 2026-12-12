@@ -115,6 +115,13 @@ pub struct H264Encoder {
     b16x8: bool,
     /// Whether B_L1_16x16 (list-1 only) is considered for B macroblocks.
     b_l1: bool,
+    /// Whether B_16x8 / B_8x16 partitions may mix list uses.
+    b16mix: bool,
+    /// Whether B_8x8 sub types include B_Direct_8x8.
+    b8dir: bool,
+    /// Whether B pictures use implicit weighted bi-prediction
+    /// (`weighted_bipred_idc = 2`).
+    b_weight: bool,
     /// Whether the in-loop deblocking filter runs (and is signalled).
     deblock: bool,
     /// Intra modes offered to the rate-distortion decision.
@@ -194,6 +201,9 @@ impl H264Encoder {
         let b8x8 = builder.options.get_bool("b8x8").unwrap_or(true);
         let b16x8 = builder.options.get_bool("b16x8").unwrap_or(true);
         let b_l1 = builder.options.get_bool("b_l1").unwrap_or(true);
+        let b16mix = builder.options.get_bool("b16mix").unwrap_or(true);
+        let b8dir = builder.options.get_bool("b8dir").unwrap_or(true);
+        let b_weight = builder.options.get_bool("b_weight").unwrap_or(false);
         let direct_spatial = match builder.options.get("direct") {
             Some("temporal") => false,
             Some("spatial") | None => true,
@@ -243,6 +253,9 @@ impl H264Encoder {
         params.cabac = cabac;
         // A B picture keeps both anchors in the DPB while it decodes.
         params.num_ref_frames = if bframes > 0 { 2 } else { 1 };
+        // Implicit weighted bi-prediction derives its weights from the POC
+        // distances, so the PPS only has to signal the mode.
+        params.weighted_bipred_idc = if b_weight && bframes > 0 { 2 } else { 0 };
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
         Ok(Self {
@@ -262,6 +275,9 @@ impl H264Encoder {
             b8x8,
             b16x8,
             b_l1,
+            b16mix,
+            b8dir,
+            b_weight,
             direct_spatial,
             deblock,
             intra: IntraModes { i4x4, i8x8 },
@@ -398,6 +414,8 @@ impl H264Encoder {
             self.b8x8,
             self.b16x8,
             self.b_l1,
+            self.b16mix,
+            self.b8dir,
         );
         if self.cabac {
             Self::cabac_align(&mut bw);
@@ -554,6 +572,8 @@ impl H264Encoder {
             self.b8x8,
             self.b16x8,
             self.b_l1,
+            self.b16mix,
+            self.b8dir,
         );
         let reference = self
             .reference
@@ -666,11 +686,18 @@ impl H264Encoder {
             self.b8x8,
             self.b16x8,
             self.b_l1,
+            self.b16mix,
+            self.b8dir,
         );
         coder.set_direct(
             self.direct_spatial,
             [poc, self.reference_poc, self.past_reference_poc],
         );
+        coder.set_bi_weight(if self.b_weight {
+            MbCoder::implicit_bi_weight(poc, self.past_reference_poc, self.reference_poc)
+        } else {
+            32
+        });
         if self.cabac {
             Self::cabac_align(&mut bw);
             let mut cabac = CabacSlice::new(

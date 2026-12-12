@@ -112,11 +112,18 @@ const B_SUB_LISTS: [(bool, bool); 13] = [
     (true, true),  // B_Bi_4x4
 ];
 
-/// Per-partition list use tried for B_16x8 / B_8x16: both list 0, both
-/// list 1, both bi-predicted.
-const B16_LISTS: [[(bool, bool); 2]; 3] = [
+/// Per-partition list use tried for B_16x8 / B_8x16: every combination of
+/// list 0, list 1 and bi-prediction for each of the two partitions, each a
+/// distinct `mb_type` (H.264 Table 7-14).
+const B16_LISTS: [[(bool, bool); 2]; 9] = [
     [(true, false), (true, false)],
+    [(true, false), (false, true)],
+    [(true, false), (true, true)],
+    [(false, true), (true, false)],
     [(false, true), (false, true)],
+    [(false, true), (true, true)],
+    [(true, true), (true, false)],
+    [(true, true), (false, true)],
     [(true, true), (true, true)],
 ];
 
@@ -208,6 +215,9 @@ struct BPart {
     mvd1: [i16; 2],
     use_l0: bool,
     use_l1: bool,
+    /// `B_Direct_8x8`: the MVs come from direct prediction, so no MVD is
+    /// coded for this sub-partition (H.264 7.3.5).
+    is_direct: bool,
 }
 
 impl BPart {
@@ -222,6 +232,7 @@ impl BPart {
         mvd1: [0, 0],
         use_l0: false,
         use_l1: false,
+        is_direct: false,
     };
 }
 
@@ -678,6 +689,14 @@ pub struct MbCoder {
     b16x8: bool,
     /// Whether B_L1_16x16 (list-1 only) is considered for B macroblocks.
     b_l1: bool,
+    /// Whether B_16x8 / B_8x16 partitions may mix list uses (one partition
+    /// L0 while the other is L1 or Bi) instead of sharing one list choice.
+    b16mix: bool,
+    /// Whether B_8x8 sub types include B_Direct_8x8.
+    b8dir: bool,
+    /// Implicit weighted bi-prediction weight for list 0 (H.264 8.4.2.3.2):
+    /// `None` codes the plain rounded average.
+    bi_weight: Option<u8>,
     /// Whether B direct prediction is spatial (the slice header flag).
     direct_spatial: bool,
     /// POCs feeding temporal direct: current B picture, colocated reference
@@ -723,6 +742,8 @@ impl MbCoder {
         b8x8: bool,
         b16x8: bool,
         b_l1: bool,
+        b16mix: bool,
+        b8dir: bool,
     ) -> Self {
         let cqp = chroma_qp(qp);
         let lambda = 0.85 * 2f64.powf((f64::from(qp) - 12.0) / 6.0);
@@ -753,6 +774,9 @@ impl MbCoder {
             b8x8,
             b16x8,
             b_l1,
+            b16mix,
+            b8dir,
+            bi_weight: None,
             direct_spatial: true,
             direct_pocs: [0; 3],
             used_p8x8: false,
@@ -2294,7 +2318,20 @@ impl MbCoder {
             &mut self.mc_scratch,
         );
         let offset = (mb_y * 16 + y4 * 4) * self.luma_stride + mb_x * 16 + x4 * 4;
-        avg_pixels_inplace(&mut recon.luma[offset..], self.luma_stride, &tmp, w, w, h);
+        let weight = self.bi_weight;
+        if let Some(w0) = weight {
+            weighted_avg_inplace(
+                &mut recon.luma[offset..],
+                self.luma_stride,
+                &tmp,
+                w,
+                w,
+                h,
+                w0,
+            );
+        } else {
+            avg_pixels_inplace(&mut recon.luma[offset..], self.luma_stride, &tmp, w, w, h);
+        }
 
         let (cx, cy, cdx, cdy) =
             mv_to_ref_pos_chroma(mv, mb_x as u32, mb_y as u32, x4 as u32, y4 as u32);
@@ -2305,20 +2342,47 @@ impl MbCoder {
             } else {
                 (&mut recon.cr, &reference.cr)
             };
-            mc_chroma_avg(
-                &mut dst[chroma_offset..],
-                self.chroma_stride,
-                src,
-                self.chroma_stride,
-                cx,
-                cy,
-                cdx,
-                cdy,
-                w / 2,
-                h / 2,
-                self.pic_width / 2,
-                self.pic_height / 2,
-            );
+            if let Some(w0) = weight {
+                let mut ctmp = [0u8; 128];
+                mc_chroma(
+                    &mut ctmp,
+                    w / 2,
+                    src,
+                    self.chroma_stride,
+                    cx,
+                    cy,
+                    cdx,
+                    cdy,
+                    w / 2,
+                    h / 2,
+                    self.pic_width / 2,
+                    self.pic_height / 2,
+                );
+                weighted_avg_inplace(
+                    &mut dst[chroma_offset..],
+                    self.chroma_stride,
+                    &ctmp,
+                    w / 2,
+                    w / 2,
+                    h / 2,
+                    w0,
+                );
+            } else {
+                mc_chroma_avg(
+                    &mut dst[chroma_offset..],
+                    self.chroma_stride,
+                    src,
+                    self.chroma_stride,
+                    cx,
+                    cy,
+                    cdx,
+                    cdy,
+                    w / 2,
+                    h / 2,
+                    self.pic_width / 2,
+                    self.pic_height / 2,
+                );
+            }
         }
     }
 
@@ -4504,6 +4568,32 @@ impl MbCoder {
         (out, kind)
     }
 
+    /// Implicit bi-prediction weight for the two references (H.264
+    /// 8.4.2.3.2, FFmpeg `implicit_weight_table`): 64ths for list 0, with
+    /// list 1 taking the complement. 32 means unweighted.
+    pub fn implicit_bi_weight(cur_poc: i32, poc0: i32, poc1: i32) -> u8 {
+        if i64::from(poc0) + i64::from(poc1) == 2 * i64::from(cur_poc) {
+            return 32;
+        }
+        let td = (poc1 - poc0).clamp(-128, 127);
+        if td == 0 {
+            return 32;
+        }
+        let tb = (cur_poc - poc0).clamp(-128, 127);
+        let tx = (16384 + (td.abs() >> 1)) / td;
+        let dist_scale_factor = (tb * tx + 32) >> 8;
+        if (-64..=128).contains(&dist_scale_factor) {
+            (64 - dist_scale_factor) as u8
+        } else {
+            32
+        }
+    }
+
+    /// Sets the implicit weighted bi-prediction weight for this picture.
+    pub fn set_bi_weight(&mut self, w0: u8) {
+        self.bi_weight = (w0 != 32).then_some(w0);
+    }
+
     /// Sets the slice's direct prediction mode and the POCs temporal direct
     /// scales with.
     pub fn set_direct(&mut self, spatial: bool, pocs: [i32; 3]) {
@@ -4879,6 +4969,8 @@ impl MbCoder {
     /// 8x8 partition compares its `sub_mb_type` candidates by
     /// `ssd + lambda^2 * bits`, with the MVD bits against the predictors the
     /// decoder derives. `sub` allows 8x4 / 4x8 / 4x4 sub-partitions.
+    /// `B_Direct_8x8` (sub_mb_type 0) takes its MVs and references from
+    /// `blocks`, the macroblock's direct prediction.
     #[allow(clippy::too_many_arguments)]
     fn plan_b8x8(
         &mut self,
@@ -4891,6 +4983,7 @@ impl MbCoder {
         seed0: [i16; 2],
         seed1: [i16; 2],
         sub: bool,
+        blocks: &DirectBlocks,
     ) -> [BPlan8; 4] {
         let mut plans = [BPlan8::EMPTY; 4];
         for i in 0..4 {
@@ -4901,92 +4994,118 @@ impl MbCoder {
             let candidates = if sub {
                 match forced_sub_type() {
                     Some(t) => t..=t,
-                    None => 1..=12usize,
+                    None => 0..=12usize,
                 }
             } else {
-                1..=3usize
+                0..=3usize
             };
             for sub_type in candidates {
+                if sub_type == 0 && !self.b8dir {
+                    continue;
+                }
                 let sub_type = sub_type as u8;
-                let layout = B_SUB_MB_PARTITIONS[sub_type as usize];
-                let (use_l0, use_l1) = B_SUB_LISTS[sub_type as usize];
                 let state = self.save_mv(mb_x, mb_y);
                 let mut parts = [BPart::EMPTY; 4];
                 let mut ssd = 0u64;
                 let mut bits = ue_len(u32::from(sub_type));
-                for (k, &(dx, dy, w4, h4)) in layout.iter().enumerate() {
-                    let x4 = part_x + dx as usize;
-                    let y4 = part_y + dy as usize;
-                    let mut part = BPart {
-                        x4: x4 as u8,
-                        y4: y4 as u8,
-                        w4,
-                        h4,
-                        use_l0,
-                        use_l1,
+                let count = if sub_type == 0 {
+                    // B_Direct_8x8: the 8x8 partition's MVs and references are
+                    // the direct prediction, and no MVD is coded.
+                    let idx = (i / 2) * 8 + (i % 2) * 2;
+                    let (mv0, r0, mv1, r1) = blocks[idx];
+                    let part = BPart {
+                        x4: part_x as u8,
+                        y4: part_y as u8,
+                        w4: 2,
+                        h4: 2,
+                        mv0,
+                        mv1,
+                        use_l0: r0 >= 0,
+                        use_l1: r1 >= 0,
+                        is_direct: true,
                         ..BPart::EMPTY
                     };
-                    if use_l0 {
-                        let (mv, mvd) = self.b_part_search(
-                            source,
-                            past,
-                            mb_x,
-                            mb_y,
-                            x4,
-                            y4,
-                            w4 as usize,
-                            h4 as usize,
-                            0,
-                            seed0,
-                        );
-                        part.mv0 = mv;
-                        part.mvd0 = mvd;
-                        bits += se_len(i32::from(mvd[0])) + se_len(i32::from(mvd[1]));
-                    } else {
-                        self.set_mv_block_list(
-                            mb_x,
-                            mb_y,
-                            x4,
-                            y4,
-                            w4 as usize,
-                            h4 as usize,
-                            [0, 0],
-                            -1,
-                            0,
-                        );
-                    }
-                    if use_l1 {
-                        let (mv, mvd) = self.b_part_search(
-                            source,
-                            future,
-                            mb_x,
-                            mb_y,
-                            x4,
-                            y4,
-                            w4 as usize,
-                            h4 as usize,
-                            1,
-                            seed1,
-                        );
-                        part.mv1 = mv;
-                        part.mvd1 = mvd;
-                        bits += se_len(i32::from(mvd[0])) + se_len(i32::from(mvd[1]));
-                    } else {
-                        self.set_mv_block_list(
-                            mb_x,
-                            mb_y,
-                            x4,
-                            y4,
-                            w4 as usize,
-                            h4 as usize,
-                            [0, 0],
-                            -1,
-                            1,
-                        );
-                    }
                     ssd += self.b_part_pred_ssd(source, recon, past, future, mb_x, mb_y, &part);
-                    parts[k] = part;
-                }
+                    parts[0] = part;
+                    1
+                } else {
+                    let layout = B_SUB_MB_PARTITIONS[sub_type as usize];
+                    let (use_l0, use_l1) = B_SUB_LISTS[sub_type as usize];
+                    for (k, &(dx, dy, w4, h4)) in layout.iter().enumerate() {
+                        let x4 = part_x + dx as usize;
+                        let y4 = part_y + dy as usize;
+                        let mut part = BPart {
+                            x4: x4 as u8,
+                            y4: y4 as u8,
+                            w4,
+                            h4,
+                            use_l0,
+                            use_l1,
+                            ..BPart::EMPTY
+                        };
+                        if use_l0 {
+                            let (mv, mvd) = self.b_part_search(
+                                source,
+                                past,
+                                mb_x,
+                                mb_y,
+                                x4,
+                                y4,
+                                w4 as usize,
+                                h4 as usize,
+                                0,
+                                seed0,
+                            );
+                            part.mv0 = mv;
+                            part.mvd0 = mvd;
+                            bits += se_len(i32::from(mvd[0])) + se_len(i32::from(mvd[1]));
+                        } else {
+                            self.set_mv_block_list(
+                                mb_x,
+                                mb_y,
+                                x4,
+                                y4,
+                                w4 as usize,
+                                h4 as usize,
+                                [0, 0],
+                                -1,
+                                0,
+                            );
+                        }
+                        if use_l1 {
+                            let (mv, mvd) = self.b_part_search(
+                                source,
+                                future,
+                                mb_x,
+                                mb_y,
+                                x4,
+                                y4,
+                                w4 as usize,
+                                h4 as usize,
+                                1,
+                                seed1,
+                            );
+                            part.mv1 = mv;
+                            part.mvd1 = mvd;
+                            bits += se_len(i32::from(mvd[0])) + se_len(i32::from(mvd[1]));
+                        } else {
+                            self.set_mv_block_list(
+                                mb_x,
+                                mb_y,
+                                x4,
+                                y4,
+                                w4 as usize,
+                                h4 as usize,
+                                [0, 0],
+                                -1,
+                                1,
+                            );
+                        }
+                        ssd += self.b_part_pred_ssd(source, recon, past, future, mb_x, mb_y, &part);
+                        parts[k] = part;
+                    }
+                    layout.len()
+                };
                 self.restore_mv(mb_x, mb_y, state);
                 let cost = ssd as f64 + self.lambda2 * f64::from(bits);
                 if cost < best_cost {
@@ -4994,7 +5113,7 @@ impl MbCoder {
                     best = BPlan8 {
                         sub_mb_type: sub_type,
                         parts,
-                        count: layout.len(),
+                        count,
                     };
                 }
             }
@@ -5085,13 +5204,13 @@ impl MbCoder {
             bw.put_ue(u32::from(plan.sub_mb_type));
         }
         for plan in plans {
-            for part in plan.parts().iter().filter(|p| p.use_l0) {
+            for part in plan.parts().iter().filter(|p| p.use_l0 && !p.is_direct) {
                 bw.put_se(i32::from(part.mvd0[0]));
                 bw.put_se(i32::from(part.mvd0[1]));
             }
         }
         for plan in plans {
-            for part in plan.parts().iter().filter(|p| p.use_l1) {
+            for part in plan.parts().iter().filter(|p| p.use_l1 && !p.is_direct) {
                 bw.put_se(i32::from(part.mvd1[0]));
                 bw.put_se(i32::from(part.mvd1[1]));
             }
@@ -5274,10 +5393,13 @@ impl MbCoder {
         seed0: [i16; 2],
         seed1: [i16; 2],
         sub: bool,
+        blocks: &DirectBlocks,
     ) -> (f64, u64, [BPlan8; 4]) {
         let state = self.save_state(bw, recon, mb_x, mb_y);
         let start = bw.bits_written();
-        let plans = self.plan_b8x8(source, recon, past, future, mb_x, mb_y, seed0, seed1, sub);
+        let plans = self.plan_b8x8(
+            source, recon, past, future, mb_x, mb_y, seed0, seed1, sub, blocks,
+        );
         let ssd = self.write_b8x8_cavlc(bw, source, recon, past, future, mb_x, mb_y, &plans);
         let bits = bw.bits_written() - start;
         self.restore_state(bw, recon, mb_x, mb_y, state);
@@ -5426,6 +5548,9 @@ impl MbCoder {
         if self.b16x8 {
             for split in [true, false] {
                 for lists in B16_LISTS {
+                    if !self.b16mix && lists[0] != lists[1] {
+                        continue;
+                    }
                     let (cost, _, parts, mb_type) = self.try_b16_cavlc(
                         bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, split, lists,
                     );
@@ -5444,7 +5569,7 @@ impl MbCoder {
         let mut best_plans8 = [BPlan8::EMPTY; 4];
         if self.b8x8
             && let (cost, _, plans) = self.try_b8x8_cavlc(
-                bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, false,
+                bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, false, &blocks,
             )
             && cost < best_cost
         {
@@ -5453,7 +5578,7 @@ impl MbCoder {
             best_plans8 = plans;
             if self.p8x8_sub
                 && let (cost, _, plans) = self.try_b8x8_cavlc(
-                    bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, true,
+                    bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, true, &blocks,
                 )
                 && cost < best_cost
             {
@@ -5811,7 +5936,7 @@ impl MbCoder {
         }
         cabac.begin_inter_mb(mb_x, mb_y);
         for plan in plans {
-            for part in plan.parts().iter().filter(|p| p.use_l0) {
+            for part in plan.parts().iter().filter(|p| p.use_l0 && !p.is_direct) {
                 cabac.partition_mvd(
                     0,
                     part.x4 as usize,
@@ -5823,7 +5948,7 @@ impl MbCoder {
             }
         }
         for plan in plans {
-            for part in plan.parts().iter().filter(|p| p.use_l1) {
+            for part in plan.parts().iter().filter(|p| p.use_l1 && !p.is_direct) {
                 cabac.partition_mvd(
                     1,
                     part.x4 as usize,
@@ -5903,12 +6028,15 @@ impl MbCoder {
         seed0: [i16; 2],
         seed1: [i16; 2],
         sub: bool,
+        blocks: &DirectBlocks,
     ) -> (f64, [BPlan8; 4]) {
         let checkpoint = cabac.checkpoint(mb_x, mb_y);
         let start = cabac.bits_written();
         let state = self.save_samples(recon, mb_x, mb_y);
         let mv_state = self.save_mv(mb_x, mb_y);
-        let plans = self.plan_b8x8(source, recon, past, future, mb_x, mb_y, seed0, seed1, sub);
+        let plans = self.plan_b8x8(
+            source, recon, past, future, mb_x, mb_y, seed0, seed1, sub, blocks,
+        );
         let ssd = self.write_b8x8_cabac(cabac, source, recon, past, future, mb_x, mb_y, &plans);
         let bits = cabac.bits_written() - start;
         self.restore_mv(mb_x, mb_y, mv_state);
@@ -6065,6 +6193,9 @@ impl MbCoder {
         if self.b16x8 {
             for split in [true, false] {
                 for lists in B16_LISTS {
+                    if !self.b16mix && lists[0] != lists[1] {
+                        continue;
+                    }
                     let (cost, parts, mb_type) = self.try_b16_cabac(
                         cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, split, lists,
                     );
@@ -6082,7 +6213,7 @@ impl MbCoder {
         let mut best_plans8 = [BPlan8::EMPTY; 4];
         if self.b8x8
             && let (cost, plans) = self.try_b8x8_cabac(
-                cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, false,
+                cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, false, &blocks,
             )
             && cost < best_cost
         {
@@ -6091,7 +6222,7 @@ impl MbCoder {
             best_plans8 = plans;
             if self.p8x8_sub
                 && let (cost, plans) = self.try_b8x8_cabac(
-                    cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, true,
+                    cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, true, &blocks,
                 )
                 && cost < best_cost
             {
@@ -6264,6 +6395,28 @@ fn forced_sub_type() -> Option<usize> {
             .and_then(|v| v.parse().ok())
             .filter(|&t| t < 4)
     })
+}
+
+/// Weighted in-place average of a second prediction (H.264 8.4.2.3.2):
+/// `dst = (dst * w0 + pred2 * (64 - w0) + 32) >> 6`.
+fn weighted_avg_inplace(
+    dst: &mut [u8],
+    dst_stride: usize,
+    pred2: &[u8],
+    pred2_stride: usize,
+    w: usize,
+    h: usize,
+    w0: u8,
+) {
+    let w0 = u32::from(w0);
+    let w1 = 64 - w0;
+    for j in 0..h {
+        for i in 0..w {
+            let a = u32::from(dst[j * dst_stride + i]);
+            let b = u32::from(pred2[j * pred2_stride + i]);
+            dst[j * dst_stride + i] = ((a * w0 + b * w1 + 32) >> 6) as u8;
+        }
+    }
 }
 
 /// Copies the 16x16 luma and 8x8 chroma samples of one macroblock from
