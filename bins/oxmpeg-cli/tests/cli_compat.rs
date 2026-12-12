@@ -12,9 +12,16 @@ mod cli;
 
 use cli::{
     CliOptions, FilterChain, FilterComplexGraph, FilterSpec, MapTarget, OptionScope,
-    parse_args_from, parse_filter_chain, parse_filter_complex, parse_frame_rate, parse_map_spec,
-    parse_time,
+    aresample_rate, build_graph, parse_args_from, parse_filter_chain, parse_filter_complex,
+    parse_frame_rate, parse_map_spec, parse_time,
 };
+use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::frame::{Frame, FramePlane};
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_core::sample_format::SampleFormat;
+use oxmpeg_filter_graph::FilterFormat;
 
 fn args(tokens: &[&str]) -> Vec<String> {
     tokens.iter().map(|s| (*s).to_string()).collect()
@@ -782,4 +789,257 @@ fn parse_errors_are_reported_instead_of_exiting() {
     assert!(too_many.contains("Unexpected argument"), "{too_many}");
     let threads = err(&["-i", "in.mp4", "-threads", "many", "out.mkv"]);
     assert!(threads.contains("threads"), "{threads}");
+}
+
+// ---------------------------------------------------------------------------
+// Filter graph construction: config() and auto conversion in the CLI path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ar_option_is_parsed_and_scoped() {
+    let opts = ok(&["-i", "in.wav", "-ar", "8000", "out.wav"]);
+    assert_eq!(opts.sample_rate, Some(8000));
+    assert_eq!(opts.output_option("-ar"), Some("8000"));
+
+    let e = err(&["-i", "in.wav", "-ar", "nope", "out.wav"]);
+    assert!(e.contains("sample rate"), "{e}");
+    let e = err(&["-i", "in.wav", "-ar", "0", "out.wav"]);
+    assert!(e.contains("sample rate"), "{e}");
+
+    // -sample_rate is FFmpeg's long alias.
+    let opts = ok(&["-i", "in.wav", "-sample_rate", "16000", "out.wav"]);
+    assert_eq!(opts.sample_rate, Some(16000));
+}
+
+#[test]
+fn aresample_rate_reads_the_last_filter() {
+    assert_eq!(
+        aresample_rate(&parse_filter_chain("aresample=8000", false).unwrap()),
+        Some(8000)
+    );
+    assert_eq!(
+        aresample_rate(&parse_filter_chain("anull", false).unwrap()),
+        None
+    );
+    assert_eq!(
+        aresample_rate(&parse_filter_chain("aresample=8000,aresample=16000", false).unwrap()),
+        Some(16000)
+    );
+}
+
+/// 16x16 yuv420p frame with neutral chroma and allocated planes.
+fn yuv420p_frame(width: u32, height: u32) -> Frame {
+    let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+    let chroma_w = width.div_ceil(2) as usize;
+    let chroma_h = height.div_ceil(2) as usize;
+    let video = frame.video_mut().unwrap();
+    for (size, linesize) in [
+        (width as usize * height as usize, width as usize),
+        (chroma_w * chroma_h, chroma_w),
+        (chroma_w * chroma_h, chroma_w),
+    ] {
+        video.planes.push(FramePlane {
+            buffer: Buffer::from_slice(&vec![128u8; size]),
+            offset: 0,
+            linesize,
+        });
+    }
+    frame
+}
+
+#[test]
+fn build_graph_configures_negotiation_and_converts() {
+    let specs = parse_filter_chain("format=rgb24", true).unwrap();
+    let mut graph = build_graph(
+        &specs,
+        Rational::new(1, 25),
+        Rational::new(1, 25),
+        true,
+        FilterFormat::Pixel(PixelFormat::Yuv420p),
+    )
+    .unwrap()
+    .expect("graph");
+
+    assert!(
+        graph.nodes().iter().any(|node| node.filter_name == "scale"),
+        "buffer(yuv420p) -> format(rgb24) must insert scale"
+    );
+    let out = graph.process(yuv420p_frame(16, 16)).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].video().unwrap().format, PixelFormat::Rgb24);
+}
+
+#[test]
+fn build_graph_round_trips_to_the_encoder_format() {
+    // What build_pipeline appends for an H.264 encoder: the user chain asks
+    // for rgb24 and a trailing scale pins the encoder format yuv420p.
+    let specs = vec![
+        FilterSpec {
+            name: "format".into(),
+            args: vec![("pix_fmts".into(), "rgb24".into())],
+        },
+        FilterSpec {
+            name: "scale".into(),
+            args: vec![("format".into(), "yuv420p".into())],
+        },
+    ];
+    let mut graph = build_graph(
+        &specs,
+        Rational::new(1, 25),
+        Rational::new(1, 25),
+        true,
+        FilterFormat::Pixel(PixelFormat::Yuv420p),
+    )
+    .unwrap()
+    .expect("graph");
+
+    let scales = graph
+        .nodes()
+        .iter()
+        .filter(|node| node.filter_name == "scale")
+        .count();
+    assert_eq!(scales, 2, "yuv420p -> rgb24 -> yuv420p needs two scales");
+
+    let out = graph.process(yuv420p_frame(16, 16)).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].video().unwrap().format, PixelFormat::Yuv420p);
+}
+
+/// Stereo packed S16 frame with a deterministic ramp for the resampler.
+fn s16_stereo_frame(pts: i64, nb_samples: u32, sample_rate: u32) -> Frame {
+    let mut frame = Frame::new_audio(
+        nb_samples,
+        SampleFormat::S16,
+        sample_rate,
+        ChannelLayout::stereo(),
+    );
+    frame.pts = pts;
+    let mut data = Vec::with_capacity(nb_samples as usize * 4);
+    for i in 0..nb_samples as i32 {
+        for channel in 0..2i32 {
+            let value = ((i * 7 + channel * 1000) % 20000 - 10000) as i16;
+            data.extend_from_slice(&value.to_ne_bytes());
+        }
+    }
+    frame.audio_mut().unwrap().planes.push(FramePlane {
+        buffer: Buffer::from_slice(&data),
+        offset: 0,
+        linesize: data.len(),
+    });
+    frame
+}
+
+#[test]
+fn build_graph_resamples_audio_to_the_requested_rate() {
+    let specs = parse_filter_chain("anull,aresample=8000", false).unwrap();
+    let mut graph = build_graph(
+        &specs,
+        Rational::new(1, 48000),
+        Rational::new(1, 8000),
+        false,
+        FilterFormat::Sample(SampleFormat::S16),
+    )
+    .unwrap()
+    .expect("graph");
+
+    let out = graph.process(s16_stereo_frame(4800, 2048, 48000)).unwrap();
+    assert_eq!(out.len(), 1);
+    let audio = out[0].audio().unwrap();
+    assert_eq!(audio.sample_rate, 8000);
+    // 2048 samples at 48 kHz is ~341 samples at 8 kHz.
+    assert!(
+        (audio.nb_samples as i64 - 341).abs() <= 8,
+        "{} samples",
+        audio.nb_samples
+    );
+    // 4800 samples at 48 kHz is 100 ms, i.e. 800 samples at 8 kHz.
+    assert!(
+        (out[0].pts - 800).abs() <= 1,
+        "pts {} not rescaled",
+        out[0].pts
+    );
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end through the CLI binary: -af with a rate change
+// ---------------------------------------------------------------------------
+
+/// Write a canonical PCM WAV file (16-bit, interleaved).
+fn write_wav(path: &std::path::Path, rate: u32, channels: u16, samples: &[i16]) {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+    out.extend_from_slice(&(channels * 2).to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, out).unwrap();
+}
+
+/// Return (channels, sample rate, data size) of a WAV file.
+fn read_wav_info(bytes: &[u8]) -> (u16, u32, u32) {
+    let mut i = 12; // skip RIFF/WAVE
+    let mut channels = 0;
+    let mut rate = 0;
+    let mut data_len = 0;
+    while i + 8 <= bytes.len() {
+        let id = &bytes[i..i + 4];
+        let len = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
+        match id {
+            b"fmt " => {
+                channels = u16::from_le_bytes(bytes[i + 10..i + 12].try_into().unwrap());
+                rate = u32::from_le_bytes(bytes[i + 12..i + 16].try_into().unwrap());
+            }
+            b"data" => data_len = len as u32,
+            _ => {}
+        }
+        i += 8 + len + (len & 1);
+    }
+    (channels, rate, data_len)
+}
+
+#[test]
+fn cli_af_rate_change_works_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-ar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let output = dir.join("out.wav");
+
+    let samples: Vec<i16> = (0..4800)
+        .flat_map(|i| {
+            let value = ((i as f64 * 0.1).sin() * 8000.0) as i16;
+            [value, value]
+        })
+        .collect();
+    write_wav(&input, 48000, 2, &samples);
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-af", "anull,aresample=8000", "-c:a", "pcm_s16le", "-y"])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success(), "oxmpeg-cli failed");
+
+    let bytes = std::fs::read(&output).unwrap();
+    let (channels, rate, data_len) = read_wav_info(&bytes);
+    assert_eq!(channels, 2);
+    assert_eq!(rate, 8000, "output WAV must carry the resampled rate");
+    // 0.1 s at 8 kHz stereo 16-bit is 800 * 2 * 2 bytes.
+    assert!(
+        (data_len as i64 - 800 * 4).abs() < 64,
+        "data chunk {data_len} bytes"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -105,6 +105,59 @@ pub fn is_supported(src: PixelFormat, dst: PixelFormat) -> bool {
     }
 }
 
+/// Pixel formats representable by the dcv backend.
+const DCP_PIXEL_FORMATS: &[PixelFormat] = &[
+    PixelFormat::Yuv420p,
+    PixelFormat::Nv12,
+    PixelFormat::Rgb24,
+    PixelFormat::Bgr24,
+    PixelFormat::Rgba,
+    PixelFormat::Bgra,
+    PixelFormat::Argb,
+];
+
+/// Shortest chain of pixel formats converting `src` to `dst`, including both
+/// ends.
+///
+/// dcv supports only some direct conversions (it has RGB -> BGRA and BGRA ->
+/// I420, but no RGB -> I420), so a requested conversion may need intermediate
+/// formats. Breadth-first search over the formats the backend understands;
+/// `None` when no chain exists.
+pub fn conversion_path(src: PixelFormat, dst: PixelFormat) -> Option<Vec<PixelFormat>> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    if to_dcp_pixel_format(src).is_none() || to_dcp_pixel_format(dst).is_none() {
+        return None;
+    }
+    if src == dst {
+        return Some(vec![dst]);
+    }
+    let mut parents: HashMap<PixelFormat, PixelFormat> = HashMap::new();
+    let mut seen: HashSet<PixelFormat> = HashSet::from([src]);
+    let mut queue = VecDeque::from([src]);
+    while let Some(current) = queue.pop_front() {
+        for &next in DCP_PIXEL_FORMATS {
+            if seen.contains(&next) || !is_supported(current, next) {
+                continue;
+            }
+            seen.insert(next);
+            parents.insert(next, current);
+            if next == dst {
+                let mut path = vec![dst];
+                let mut node = dst;
+                while let Some(&parent) = parents.get(&node) {
+                    path.push(parent);
+                    node = parent;
+                }
+                path.reverse();
+                return Some(path);
+            }
+            queue.push_back(next);
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Converter
 // ---------------------------------------------------------------------------
@@ -339,12 +392,20 @@ impl Converter {
 // Convenience function
 // ---------------------------------------------------------------------------
 
-/// One-shot conversion: creates a temporary `Converter` and converts a single
-/// frame.
+/// One-shot conversion: finds a conversion chain and converts a single frame.
+///
+/// The chain has a single step when the backend supports the pair directly and
+/// goes through intermediate formats (e.g. RGB -> BGRA -> I420) otherwise.
 pub fn convert_frame(src: &Frame, dst_format: PixelFormat) -> Result<Frame> {
     let video = src.video().ok_or(Error::InvalidData)?;
-    let conv = Converter::new(video.format, dst_format, video.width, video.height)?;
-    conv.convert(src)
+    let path = conversion_path(video.format, dst_format).ok_or(Error::InvalidArgument)?;
+    let mut frame = src.clone();
+    for step in path.into_iter().skip(1) {
+        let video = frame.video().ok_or(Error::InvalidData)?;
+        let conv = Converter::new(video.format, step, video.width, video.height)?;
+        frame = conv.convert(&frame)?;
+    }
+    Ok(frame)
 }
 
 // ---------------------------------------------------------------------------
@@ -550,5 +611,67 @@ mod tests {
                 &dp.buffer.data()[dp.offset..]
             );
         }
+    }
+
+    #[test]
+    fn conversion_path_prefers_direct_conversions() {
+        assert_eq!(
+            conversion_path(PixelFormat::Yuv420p, PixelFormat::Rgb24),
+            Some(vec![PixelFormat::Yuv420p, PixelFormat::Rgb24])
+        );
+        assert_eq!(
+            conversion_path(PixelFormat::Bgr24, PixelFormat::Yuv420p),
+            Some(vec![PixelFormat::Bgr24, PixelFormat::Yuv420p])
+        );
+        assert_eq!(
+            conversion_path(PixelFormat::Nv12, PixelFormat::Nv12),
+            Some(vec![PixelFormat::Nv12])
+        );
+    }
+
+    #[test]
+    fn conversion_path_chains_unsupported_pairs() {
+        // dcv has no RGB -> I420, but RGB -> BGRA -> I420 works.
+        let path = conversion_path(PixelFormat::Rgb24, PixelFormat::Yuv420p).expect("path");
+        assert_eq!(path.first(), Some(&PixelFormat::Rgb24));
+        assert_eq!(path.last(), Some(&PixelFormat::Yuv420p));
+        assert!(path.len() >= 3, "{path:?}");
+        assert_eq!(path[1], PixelFormat::Bgra);
+    }
+
+    #[test]
+    fn conversion_path_rejects_unknown_formats() {
+        assert_eq!(
+            conversion_path(PixelFormat::Gray8, PixelFormat::Rgb24),
+            None
+        );
+        assert_eq!(
+            conversion_path(PixelFormat::Rgb24, PixelFormat::Gray8),
+            None
+        );
+    }
+
+    #[test]
+    fn convert_frame_chains_to_yuv420p() {
+        // A solid RGB frame converts to YUV 4:2:0 through an intermediate
+        // format; the result must have the I420 plane layout.
+        let w = 4u32;
+        let h = 2u32;
+        let data = vec![255u8; (w * h * 3) as usize];
+        let mut frame = make_i420_frame(w, h, 0, 0, 0);
+        {
+            let video = frame.video_mut().unwrap();
+            video.format = PixelFormat::Rgb24;
+            video.planes = vec![FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize: (w * 3) as usize,
+            }];
+        }
+        let dst = convert_frame(&frame, PixelFormat::Yuv420p).unwrap();
+        let video = dst.video().unwrap();
+        assert_eq!(video.format, PixelFormat::Yuv420p);
+        assert_eq!(video.planes.len(), 3);
+        assert_eq!((video.width, video.height), (w, h));
     }
 }

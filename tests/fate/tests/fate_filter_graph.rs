@@ -199,42 +199,6 @@ fn graph_config_negotiates_restricted_formats() {
 // End-to-end: decode a real file, auto-convert, compare with ffmpeg
 // ---------------------------------------------------------------------------
 
-static DECODED_SOURCE_OUTPUTS: [FilterPadDescriptor; 1] = [FilterPadDescriptor {
-    name: "out",
-    media_type: MediaType::Video,
-    direction: FilterPadDirection::Output,
-}];
-static DECODED_SOURCE_DESCRIPTOR: FilterDescriptor = FilterDescriptor {
-    name: "decoded_source",
-    description: "Test source that advertises the decoded frame's pixel format.",
-    inputs: &[],
-    outputs: &DECODED_SOURCE_OUTPUTS,
-    flags: FilterFlags::empty(),
-};
-
-/// Source node standing in for FFmpeg's `buffer` source configured with the
-/// decoded frame's pixel format: it declares yuv420p on its output pad.
-struct DecodedSource;
-
-impl Filter for DecodedSource {
-    fn descriptor(&self) -> &FilterDescriptor {
-        &DECODED_SOURCE_DESCRIPTOR
-    }
-
-    fn activate(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    fn query_formats(&self, cfg: &mut FormatsConfig) -> Result<()> {
-        cfg.outputs[0].formats = FilterFormats::from_pixels([PixelFormat::Yuv420p]);
-        Ok(())
-    }
-
-    fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
-        Ok(vec![frame])
-    }
-}
-
 /// Decode the first frame of a sample with the registered decoder.
 fn decode_first_frame(path: &std::path::Path) -> Frame {
     let mut input = InputContext::open(path.to_str().unwrap()).expect("open sample");
@@ -319,10 +283,13 @@ fn graph_auto_converts_decoded_frame_like_ffmpeg() {
     };
     assert_eq!(src_format, PixelFormat::Yuv420p);
 
-    // Same graph as `ffmpeg -vf format=rgb24`: the source declares yuv420p,
-    // the format filter requests rgb24, and the graph must insert scale.
+    // Same graph as `ffmpeg -vf format=rgb24`: the buffer source is
+    // configured with the decoded frame's pixel format, the format filter
+    // requests rgb24, and the graph must insert scale.
     let mut graph = Graph::new();
-    let src = graph.add_node("src", Box::new(DecodedSource)).unwrap();
+    let src = graph
+        .add_node_with_options("src", "buffer", &[("pix_fmt", "yuv420p")])
+        .unwrap();
     let fmt = graph
         .add_node_with_options("fmt", "format", &[("pix_fmts", "rgb24")])
         .unwrap();
@@ -357,4 +324,102 @@ fn graph_auto_converts_decoded_frame_like_ffmpeg() {
         "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"
     );
     eprintln!("auto scale yuv420p -> rgb24 mean abs diff vs ffmpeg: {mae:.3}");
+}
+
+/// Run ffmpeg on the sample through `chain`, returning raw yuv420p output.
+fn ffmpeg_yuv420p(path: &std::path::Path, chain: &str) -> Option<Vec<u8>> {
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            chain,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        eprintln!("ffmpeg failed: {}", String::from_utf8_lossy(&output.stderr));
+        return None;
+    }
+    Some(output.stdout)
+}
+
+/// Pack the visible pixels of one frame plane, dropping row padding.
+fn plane_bytes(frame: &Frame, plane: usize, row_len: usize, rows: usize) -> Vec<u8> {
+    let video = frame.video().expect("video frame");
+    let plane = &video.planes[plane];
+    let data = plane.buffer.data();
+    let mut out = Vec::with_capacity(row_len * rows);
+    for row in 0..rows {
+        let start = plane.offset + row * plane.linesize;
+        out.extend_from_slice(&data[start..start + row_len]);
+    }
+    out
+}
+
+#[test]
+fn graph_round_trips_format_through_the_encoder_constraint() {
+    let Some(path) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let frame = decode_first_frame(&path);
+    let (width, height) = {
+        let video = frame.video().expect("decoded video frame");
+        (video.width, video.height)
+    };
+
+    // The graph the CLI builds for `-vf format=rgb24` with an encoder that
+    // only takes yuv420p: buffer(yuv420p) -> format(rgb24) ->
+    // format(yuv420p, encoder) -> sink. Negotiation inserts two scales.
+    let mut graph = Graph::new();
+    let src = graph
+        .add_node_with_options("src", "buffer", &[("pix_fmt", "yuv420p")])
+        .unwrap();
+    let fmt = graph
+        .add_node_with_options("f0", "format", &[("pix_fmts", "rgb24")])
+        .unwrap();
+    let sink_fmt = graph
+        .add_node_with_options("sink_fmt", "format", &[("pix_fmts", "yuv420p")])
+        .unwrap();
+    let sink = graph.add_node_by_name("sink", "buffersink").unwrap();
+    graph.link(src, 0, fmt, 0, VIDEO_CFG).unwrap();
+    graph.link(fmt, 0, sink_fmt, 0, VIDEO_CFG).unwrap();
+    graph.link(sink_fmt, 0, sink, 0, VIDEO_CFG).unwrap();
+    graph.config().unwrap();
+
+    let scales = graph
+        .nodes()
+        .iter()
+        .filter(|node| node.filter_name == "scale")
+        .count();
+    assert_eq!(scales, 2, "expected yuv420p -> rgb24 -> yuv420p scales");
+
+    let out = graph.process(frame).unwrap();
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().expect("video frame");
+    assert_eq!(video.format, PixelFormat::Yuv420p);
+
+    let Some(reference) = ffmpeg_yuv420p(&path, "format=rgb24,format=yuv420p") else {
+        eprintln!("SKIP: ffmpeg not available for the content comparison");
+        return;
+    };
+    let w = width as usize;
+    let h = height as usize;
+    let mut ours = plane_bytes(&out[0], 0, w, h);
+    ours.extend(plane_bytes(&out[0], 1, w.div_ceil(2), h.div_ceil(2)));
+    ours.extend(plane_bytes(&out[0], 2, w.div_ceil(2), h.div_ceil(2)));
+    let mae = mean_abs_diff(&ours, &reference);
+    eprintln!("round trip yuv420p -> rgb24 -> yuv420p mean abs diff vs ffmpeg: {mae:.3}");
+    assert!(
+        mae < 8.0,
+        "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"
+    );
 }

@@ -165,6 +165,67 @@ impl PixelFormat {
             PixelFormat::Yuv444p9le => "yuv444p9le",
         }
     }
+
+    /// Parse a pixel format from its FFmpeg-style name (`av_get_pix_fmt()`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let format = match name {
+            "none" => PixelFormat::None,
+            "yuv420p" => PixelFormat::Yuv420p,
+            "yuyv422" => PixelFormat::Yuyv422,
+            "rgb24" => PixelFormat::Rgb24,
+            "bgr24" => PixelFormat::Bgr24,
+            "yuv422p" => PixelFormat::Yuv422p,
+            "yuv444p" => PixelFormat::Yuv444p,
+            "yuv410p" => PixelFormat::Yuv410p,
+            "yuv411p" => PixelFormat::Yuv411p,
+            "yuv440p" => PixelFormat::Yuv440p,
+            "gray8" => PixelFormat::Gray8,
+            "yuva420p" => PixelFormat::Yuva420p,
+            "monowhite" => PixelFormat::MonoWhite,
+            "monoblack" => PixelFormat::MonoBlack,
+            "pal8" => PixelFormat::Pal8,
+            "yuvj420p" => PixelFormat::Yuvj420p,
+            "yuvj422p" => PixelFormat::Yuvj422p,
+            "yuvj444p" => PixelFormat::Yuvj444p,
+            "uyvy422" => PixelFormat::Uyvy422,
+            "nv12" => PixelFormat::Nv12,
+            "nv21" => PixelFormat::Nv21,
+            "argb" => PixelFormat::Argb,
+            "rgba" => PixelFormat::Rgba,
+            "abgr" => PixelFormat::Abgr,
+            "bgra" => PixelFormat::Bgra,
+            "gray16be" => PixelFormat::Gray16be,
+            "gray16le" => PixelFormat::Gray16le,
+            "yuv420p16le" => PixelFormat::Yuv420p16le,
+            "yuv420p16be" => PixelFormat::Yuv420p16be,
+            "rgb48be" => PixelFormat::Rgb48be,
+            "rgb48le" => PixelFormat::Rgb48le,
+            "yuv422p10le" => PixelFormat::Yuv422p10le,
+            "yuv422p10be" => PixelFormat::Yuv422p10be,
+            "yuv444p10le" => PixelFormat::Yuv444p10le,
+            "yuv444p10be" => PixelFormat::Yuv444p10be,
+            "yuv420p10le" => PixelFormat::Yuv420p10le,
+            "yuv420p10be" => PixelFormat::Yuv420p10be,
+            "yuv420p12le" => PixelFormat::Yuv420p12le,
+            "yuv420p12be" => PixelFormat::Yuv420p12be,
+            "yuv422p12le" => PixelFormat::Yuv422p12le,
+            "yuv422p12be" => PixelFormat::Yuv422p12be,
+            "yuv444p12le" => PixelFormat::Yuv444p12le,
+            "yuv444p12be" => PixelFormat::Yuv444p12be,
+            "yuv440p10le" => PixelFormat::Yuv440p10le,
+            "yuv440p10be" => PixelFormat::Yuv440p10be,
+            "yuv440p12le" => PixelFormat::Yuv440p12le,
+            "yuv440p12be" => PixelFormat::Yuv440p12be,
+            "gray9le" => PixelFormat::Gray9le,
+            "gray10le" => PixelFormat::Gray10le,
+            "gray12le" => PixelFormat::Gray12le,
+            "yuv420p9le" => PixelFormat::Yuv420p9le,
+            "yuv422p9le" => PixelFormat::Yuv422p9le,
+            "yuv444p9le" => PixelFormat::Yuv444p9le,
+            _ => return None,
+        };
+        Some(format)
+    }
 }
 
 bitflags! {
