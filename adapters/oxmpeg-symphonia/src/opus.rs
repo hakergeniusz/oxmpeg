@@ -4,7 +4,7 @@ use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
 use oxmpeg_codec::registry::DecoderFactory;
 use oxmpeg_core::buffer::Buffer;
-use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::channel_layout::{Channel, ChannelLayout, ChannelOrder};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
@@ -14,6 +14,124 @@ use oxmpeg_core::sample_format::SampleFormat;
 
 use crate::decoder::trim_frame;
 
+/// Decoder backing: one plain mono/stereo Opus decoder for mapping family 0,
+/// or a multistream decoder for surround (families 1 and 255).
+enum InnerDecoder {
+    // OpusDecoder is ~11 KiB of state; box it so the enum stays small.
+    Single(Box<rusty_opus::OpusDecoder>),
+    Multistream(rusty_opus::multistream::OpusMSDecoder),
+}
+
+/// The fields of the RFC 7845 OpusHead identification header that select the
+/// decoder topology.
+struct OpusHead {
+    channels: usize,
+    mapping_family: u8,
+    streams: usize,
+    coupled_streams: usize,
+    mapping: Vec<u8>,
+}
+
+impl OpusHead {
+    /// Parse the header, or `None` if it is absent, truncated or malformed.
+    fn parse(extradata: &[u8]) -> Option<Self> {
+        if extradata.len() < 19 || &extradata[..8] != b"OpusHead" {
+            return None;
+        }
+        // RFC 7845 §5.1: the upper four bits are the major version; only 0
+        // is defined and a decoder must reject anything else.
+        if extradata[8] >> 4 != 0 {
+            return None;
+        }
+        let channels = extradata[9] as usize;
+        if channels == 0 {
+            return None;
+        }
+        let mapping_family = extradata[18];
+        let (streams, coupled_streams, mapping) = if mapping_family == 0 {
+            if channels > 2 {
+                return None;
+            }
+            (1, channels - 1, (0..channels as u8).collect())
+        } else {
+            if extradata.len() < 21 + channels {
+                return None;
+            }
+            (
+                extradata[19] as usize,
+                extradata[20] as usize,
+                extradata[21..21 + channels].to_vec(),
+            )
+        };
+        Some(Self {
+            channels,
+            mapping_family,
+            streams,
+            coupled_streams,
+            mapping,
+        })
+    }
+}
+
+/// `ff_vorbis_channel_layout_offsets` (FFmpeg `libavcodec/vorbis_data.c`):
+/// for each output channel in FFmpeg order, its index in Vorbis order.
+const VORBIS_CHANNEL_LAYOUT_OFFSETS: [&[u8]; 8] = [
+    &[0],
+    &[0, 1],
+    &[0, 2, 1],
+    &[0, 1, 2, 3],
+    &[0, 2, 1, 3, 4],
+    &[0, 2, 1, 5, 3, 4],
+    &[0, 2, 1, 6, 5, 3, 4],
+    &[0, 2, 1, 7, 5, 6, 3, 4],
+];
+
+/// FFmpeg's native channel layout for an Opus mapping-family-1 stream with
+/// `channels` channels, matching `ff_vorbis_ch_layouts` (vorbis_data.c).
+fn vorbis_channel_layout(channels: usize) -> Option<ChannelLayout> {
+    use Channel::*;
+    let channels_vec: &[Channel] = match channels {
+        1 => &[FrontCenter],
+        2 => &[FrontLeft, FrontRight],
+        3 => &[FrontLeft, FrontRight, FrontCenter],
+        4 => &[FrontLeft, FrontRight, BackLeft, BackRight],
+        5 => &[FrontLeft, FrontRight, FrontCenter, BackLeft, BackRight],
+        6 => &[
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+        ],
+        7 => &[
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+            BackCenter,
+        ],
+        8 => &[
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+            SideLeft,
+            SideRight,
+        ],
+        _ => return None,
+    };
+    Some(ChannelLayout {
+        order: ChannelOrder::Native,
+        nb_channels: channels as i32,
+        channels: channels_vec.to_vec(),
+    })
+}
+
 /// Opus decoder wrapper using the `rusty-opus` crate.
 ///
 /// Opus always decodes at 48 kHz: that is the codec's internal rate and the
@@ -21,8 +139,15 @@ use crate::decoder::trim_frame;
 /// to 8/12/16/24 kHz, but a container's declared rate (Matroska
 /// `SamplingFrequency`, the OpusHead input rate) describes the signal that was
 /// encoded, not the decoded PCM, so it must not select the decoder rate.
+///
+/// Surround Opus is coded as a channel-mapping family: an OpusHead with
+/// mapping family 1 (Vorbis order) or 255 (discrete) names a set of Opus
+/// streams, some coupled (stereo), plus a table mapping output channels onto
+/// them. Those go through `rusty_opus::multistream::OpusMSDecoder`.
 struct OpusDecoderWrapper {
-    inner: rusty_opus::OpusDecoder,
+    inner: InnerDecoder,
+    /// Multistream layout, kept so `flush` can rebuild the decoder.
+    ms_layout: Option<rusty_opus::multistream::ChannelLayout>,
     pending_packets: VecDeque<Packet>,
     drained: bool,
     sample_rate: u32,
@@ -43,24 +168,19 @@ struct OpusDecoderWrapper {
 
 impl OpusDecoderWrapper {
     fn new(params: CodecParameters) -> Result<Self> {
+        let head = OpusHead::parse(&params.extradata);
+
         // Determine channel count. Priority:
-        // 1. Explicit channel layout from container
-        // 2. Opus ID header in extradata (byte 9 = channel count, per RFC 7845)
+        // 1. Opus ID header in extradata (byte 9 = channel count, per RFC 7845)
+        // 2. Explicit channel layout from container
         // 3. Default to stereo (most common for Opus)
-        let channels = if params.channel_layout.nb_channels > 0 {
+        let channels = if let Some(head) = &head {
+            head.channels
+        } else if params.channel_layout.nb_channels > 0 {
             params.channel_layout.nb_channels as usize
-        } else if params.extradata.len() >= 10 && &params.extradata[..8] == b"OpusHead" {
-            params.extradata[9] as usize
         } else {
             2 // Opus default: stereo
         };
-        // rusty-opus supports 1 or 2 channels (mono/stereo).
-        // For surround, you'd need OpusMultistreamDecoder.
-        if channels > 2 {
-            return Err(Error::Other(format!(
-                "rusty-opus: only mono/stereo supported, got {channels} channels"
-            )));
-        }
         let channels = channels.max(1);
 
         // Opus always decodes at 48 kHz, whatever rate the container declares.
@@ -79,24 +199,86 @@ impl OpusDecoderWrapper {
             0
         };
 
-        let inner = rusty_opus::OpusDecoder::new(sample_rate as i32, channels)
-            .map_err(|e| Error::Other(format!("rusty-opus init: {e}")))?;
-
-        let max_frame = 5760 * channels;
-
-        // Use the resolved channel count for layout
-        let channel_layout = if params.channel_layout.nb_channels > 0 {
-            params.channel_layout
-        } else {
-            match channels {
-                1 => ChannelLayout::mono(),
-                2 => ChannelLayout::stereo(),
-                _ => ChannelLayout::unspec(channels as i32),
+        // Select the decoder topology from the OpusHead mapping family:
+        //  - 0: one mono/stereo stream (the original path);
+        //  - 1: Vorbis surround; OpusHead carries streams/coupled/mapping and
+        //    the channels are in Vorbis order, remapped here to FFmpeg order
+        //    exactly like libavcodec's `ff_opus_parse_extradata`;
+        //  - 255: discrete, application-defined mapping, used as-is.
+        let (inner, ms_layout, channel_layout) = match head {
+            Some(head) if head.mapping_family != 0 => {
+                if head.mapping_family != 1 && head.mapping_family != 255 {
+                    return Err(Error::Other(format!(
+                        "opus: unsupported channel mapping family {}",
+                        head.mapping_family
+                    )));
+                }
+                let mapping = if head.mapping_family == 1 {
+                    let offsets = VORBIS_CHANNEL_LAYOUT_OFFSETS
+                        .get(head.channels - 1)
+                        .ok_or_else(|| {
+                            Error::Other(format!(
+                                "opus: mapping family 1 supports 1-8 channels, got {}",
+                                head.channels
+                            ))
+                        })?;
+                    offsets.iter().map(|&o| head.mapping[o as usize]).collect()
+                } else {
+                    head.mapping.clone()
+                };
+                let layout = rusty_opus::multistream::ChannelLayout::new(
+                    head.channels,
+                    head.streams,
+                    head.coupled_streams,
+                    mapping,
+                )
+                .map_err(|e| Error::Other(format!("opus multistream layout: {e}")))?;
+                let inner = rusty_opus::multistream::OpusMSDecoder::with_layout(
+                    sample_rate as i32,
+                    layout.clone(),
+                )
+                .map_err(|e| Error::Other(format!("rusty-opus multistream init: {e}")))?;
+                let channel_layout = if head.mapping_family == 1 {
+                    vorbis_channel_layout(head.channels).expect("validated 1-8 channels")
+                } else if params.channel_layout.nb_channels as usize == head.channels {
+                    params.channel_layout
+                } else {
+                    ChannelLayout::unspec(head.channels as i32)
+                };
+                (
+                    InnerDecoder::Multistream(inner),
+                    Some(layout),
+                    channel_layout,
+                )
+            }
+            _ if channels <= 2 => {
+                let inner = rusty_opus::OpusDecoder::new(sample_rate as i32, channels)
+                    .map_err(|e| Error::Other(format!("rusty-opus init: {e}")))?;
+                let channel_layout = if params.channel_layout.nb_channels > 0 {
+                    params.channel_layout
+                } else {
+                    match channels {
+                        1 => ChannelLayout::mono(),
+                        _ => ChannelLayout::stereo(),
+                    }
+                };
+                (InnerDecoder::Single(Box::new(inner)), None, channel_layout)
+            }
+            // More than two channels without a usable OpusHead mapping: there
+            // is no way to know how streams map onto channels (FFmpeg and
+            // libopus reject this too).
+            _ => {
+                return Err(Error::Other(format!(
+                    "opus: {channels} channels require an OpusHead channel mapping"
+                )));
             }
         };
 
+        let max_frame = 5760 * channels;
+
         Ok(Self {
             inner,
+            ms_layout,
             pending_packets: VecDeque::new(),
             drained: false,
             sample_rate,
@@ -136,10 +318,11 @@ impl Decoder for OpusDecoderWrapper {
         if let Some(pkt) = self.pending_packets.pop_front() {
             let data = pkt.data.data();
 
-            let samples_per_channel = self
-                .inner
-                .decode(data, 5760, &mut self.decode_buf)
-                .map_err(|e| Error::Other(format!("rusty-opus decode: {e}")))?;
+            let samples_per_channel = match &mut self.inner {
+                InnerDecoder::Single(dec) => dec.decode(data, 5760, &mut self.decode_buf),
+                InnerDecoder::Multistream(dec) => dec.decode(data, 5760, &mut self.decode_buf),
+            }
+            .map_err(|e| Error::Other(format!("rusty-opus decode: {e}")))?;
 
             let total_samples = samples_per_channel * self.channels;
 
@@ -203,8 +386,19 @@ impl Decoder for OpusDecoderWrapper {
     }
 
     fn flush(&mut self) {
-        self.inner = rusty_opus::OpusDecoder::new(self.sample_rate as i32, self.channels)
-            .expect("opus decoder reinit");
+        self.inner = match &self.ms_layout {
+            Some(layout) => InnerDecoder::Multistream(
+                rusty_opus::multistream::OpusMSDecoder::with_layout(
+                    self.sample_rate as i32,
+                    layout.clone(),
+                )
+                .expect("opus multistream reinit"),
+            ),
+            None => InnerDecoder::Single(Box::new(
+                rusty_opus::OpusDecoder::new(self.sample_rate as i32, self.channels)
+                    .expect("opus decoder reinit"),
+            )),
+        };
         self.pending_packets.clear();
         self.drained = false;
         self.pre_skip_remaining = 0;
@@ -320,5 +514,245 @@ mod tests {
             }
             FrameData::Video(_) => panic!("expected an audio frame"),
         }
+    }
+
+    /// Build an OpusHead the way RFC 7845 lays it out.
+    fn opus_head(channels: u8, family: u8, table: &[u8]) -> Vec<u8> {
+        let mut h = b"OpusHead".to_vec();
+        h.push(1); // version
+        h.push(channels);
+        h.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+        h.extend_from_slice(&48_000u32.to_le_bytes()); // input rate
+        h.extend_from_slice(&0i16.to_le_bytes()); // gain
+        h.push(family);
+        h.extend_from_slice(table);
+        h
+    }
+
+    /// Clear the pre-skip so decode tests see the full decoded frame.
+    fn without_pre_skip(mut head: Vec<u8>) -> Vec<u8> {
+        head[10..12].copy_from_slice(&0u16.to_le_bytes());
+        head
+    }
+
+    fn params_with_head(head: Vec<u8>) -> CodecParameters {
+        let mut params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
+        params.extradata = head;
+        params.sample_rate = 48_000;
+        params
+    }
+
+    /// Family 0 implies the mono/stereo stream layout; families 1 and 255 read
+    /// streams, coupled streams and the mapping table from bytes 19 onward.
+    #[test]
+    fn opus_head_parses_mapping_families() {
+        let mono = OpusHead::parse(&opus_head(1, 0, &[])).expect("mono head");
+        assert_eq!(
+            (mono.channels, mono.streams, mono.coupled_streams),
+            (1, 1, 0)
+        );
+        assert_eq!(mono.mapping, vec![0]);
+
+        let stereo = OpusHead::parse(&opus_head(2, 0, &[])).expect("stereo head");
+        assert_eq!(
+            (stereo.channels, stereo.streams, stereo.coupled_streams),
+            (2, 1, 1)
+        );
+        assert_eq!(stereo.mapping, vec![0, 1]);
+
+        let five_one =
+            OpusHead::parse(&opus_head(6, 1, &[4, 2, 0, 4, 1, 2, 3, 5])).expect("5.1 head");
+        assert_eq!(five_one.mapping_family, 1);
+        assert_eq!(
+            (
+                five_one.channels,
+                five_one.streams,
+                five_one.coupled_streams
+            ),
+            (6, 4, 2)
+        );
+        assert_eq!(five_one.mapping, vec![0, 4, 1, 2, 3, 5]);
+
+        let discrete =
+            OpusHead::parse(&opus_head(4, 255, &[2, 0, 1, 255, 0, 1])).expect("255 head");
+        assert_eq!(discrete.mapping_family, 255);
+        assert_eq!(
+            (
+                discrete.channels,
+                discrete.streams,
+                discrete.coupled_streams
+            ),
+            (4, 2, 0)
+        );
+        assert_eq!(discrete.mapping, vec![1, 255, 0, 1]);
+
+        // Family 0 is only defined for 1-2 channels; a truncated mapping
+        // table and a zero channel count are malformed.
+        assert!(OpusHead::parse(&opus_head(6, 0, &[])).is_none());
+        assert!(OpusHead::parse(&opus_head(6, 1, &[4, 2, 0, 4, 1])).is_none());
+        assert!(OpusHead::parse(&opus_head(0, 0, &[])).is_none());
+        assert!(OpusHead::parse(b"OpusTags").is_none());
+    }
+
+    /// Family 1 is Vorbis channel order. The decoder must be built with the
+    /// mapping reordered to FFmpeg's native order (like
+    /// `ff_opus_parse_extradata`) and labelled with the matching layout.
+    #[test]
+    fn family1_5_1_uses_ffmpeg_channel_order() {
+        let decoder =
+            OpusDecoderWrapper::new(params_with_head(opus_head(6, 1, &[4, 2, 0, 4, 1, 2, 3, 5])))
+                .expect("5.1 decoder");
+        assert_eq!(decoder.channels, 6);
+        assert_eq!(decoder.channel_layout.nb_channels, 6);
+        assert_eq!(decoder.channel_layout.to_string(), "5.1");
+        let layout = decoder.ms_layout.expect("multistream layout");
+        assert_eq!(layout.nb_streams, 4);
+        assert_eq!(layout.nb_coupled_streams, 2);
+        // Vorbis [FL, FC, FR, BL, BR, LFE] -> FFmpeg [FL, FR, FC, LFE, BL, BR].
+        assert_eq!(layout.mapping, vec![0, 1, 4, 5, 2, 3]);
+        assert!(matches!(decoder.inner, InnerDecoder::Multistream(_)));
+    }
+
+    /// Family 255 keeps the application-defined mapping untouched, and a
+    /// container layout is only kept when it agrees on the channel count.
+    #[test]
+    fn family255_keeps_explicit_mapping() {
+        let decoder =
+            OpusDecoderWrapper::new(params_with_head(opus_head(4, 255, &[2, 0, 1, 255, 0, 1])))
+                .expect("discrete decoder");
+        assert_eq!(decoder.channels, 4);
+        assert_eq!(decoder.channel_layout.nb_channels, 4);
+        let layout = decoder.ms_layout.expect("multistream layout");
+        assert_eq!(layout.mapping, vec![1, 255, 0, 1]);
+        assert!(matches!(decoder.inner, InnerDecoder::Multistream(_)));
+    }
+
+    /// Without an OpusHead there is no channel mapping for more than two
+    /// channels, and unsupported families are rejected.
+    #[test]
+    fn unmapped_multichannel_is_rejected() {
+        let mut params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
+        params.channel_layout = ChannelLayout::surround_5_1();
+        assert!(OpusDecoderWrapper::new(params).is_err());
+
+        let ambisonic =
+            OpusDecoderWrapper::new(params_with_head(opus_head(4, 2, &[2, 2, 0, 1, 2, 3])));
+        assert!(ambisonic.is_err());
+    }
+
+    /// Decode a real multistream packet: 5.1 encoded by the rusty-opus
+    /// multistream encoder, decoded through the wrapper with a family-1
+    /// OpusHead. The channel amplitudes come back in FFmpeg order, which
+    /// proves both the remux and the Vorbis -> FFmpeg reorder.
+    #[test]
+    fn family1_5_1_decodes_multistream_packets() {
+        // Vorbis order is [FL, FC, FR, BL, BR, LFE]; distinct amplitudes
+        // identify each channel after the reorder.
+        let amps_vorbis = [0.4f32, 0.1, 0.3, 0.2, 0.05, 0.15];
+        let mut encoder = rusty_opus::multistream::OpusMSEncoder::new(
+            48_000,
+            6,
+            1,
+            rusty_opus::Application::Audio,
+        )
+        .expect("5.1 encoder");
+        let mut input = vec![0f32; 960 * 6];
+        for i in 0..960 {
+            let t = i as f32 / 48_000.0;
+            for (c, amp) in amps_vorbis.iter().enumerate() {
+                input[i * 6 + c] = amp * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            }
+        }
+        let packet = encoder.encode(&input, 960).expect("encode 5.1");
+
+        let mut decoder = OpusDecoderWrapper::new(params_with_head(without_pre_skip(opus_head(
+            6,
+            1,
+            &[4, 2, 0, 4, 1, 2, 3, 5],
+        ))))
+        .expect("5.1 decoder");
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&packet);
+        decoder.send_packet(Some(&pkt)).expect("send");
+        let frame = decoder.receive_frame().expect("decode");
+
+        let FrameData::Audio(audio) = frame.data else {
+            panic!("expected an audio frame");
+        };
+        assert_eq!(audio.nb_samples, 960);
+        assert_eq!(audio.channel_layout.nb_channels, 6);
+        let pcm: Vec<f32> = audio.planes[0]
+            .buffer
+            .data()
+            .chunks_exact(4)
+            .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        assert_eq!(pcm.len(), 960 * 6);
+
+        let rms: Vec<f32> = (0..6)
+            .map(|c| {
+                let sum: f32 = (0..960).map(|i| pcm[i * 6 + c] * pcm[i * 6 + c]).sum();
+                (sum / 960.0).sqrt()
+            })
+            .collect();
+        // FFmpeg order takes Vorbis channel offsets[ch] for output channel ch.
+        let offsets = VORBIS_CHANNEL_LAYOUT_OFFSETS[5];
+        for i in 0..6 {
+            for j in 0..6 {
+                let want_i = amps_vorbis[offsets[i] as usize];
+                let want_j = amps_vorbis[offsets[j] as usize];
+                if want_i > want_j + 0.05 {
+                    assert!(
+                        rms[i] > rms[j],
+                        "channel {i} (rms {}) should be louder than {j} (rms {})",
+                        rms[i],
+                        rms[j]
+                    );
+                }
+            }
+        }
+    }
+
+    /// Family 255 can name a channel as silent (mapping 255): it must be
+    /// zeroed while the mapped channel carries the decoded audio.
+    #[test]
+    fn family255_silent_channel_is_zeroed() {
+        let mut encoder = rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::Audio)
+            .expect("stereo encoder");
+        let input: Vec<f32> = (0..960)
+            .flat_map(|i| {
+                let s = 0.3 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin();
+                [s, -s]
+            })
+            .collect();
+        let mut packet = vec![0u8; 4000];
+        let len = encoder.encode(&input, 960, &mut packet).expect("encode");
+
+        // One coupled stream, output channel 0 takes its left channel and
+        // output channel 1 is silent.
+        let mut decoder = OpusDecoderWrapper::new(params_with_head(without_pre_skip(opus_head(
+            2,
+            255,
+            &[1, 1, 0, 255],
+        ))))
+        .expect("discrete decoder");
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&packet[..len]);
+        decoder.send_packet(Some(&pkt)).expect("send");
+        let frame = decoder.receive_frame().expect("decode");
+
+        let FrameData::Audio(audio) = frame.data else {
+            panic!("expected an audio frame");
+        };
+        let pcm: Vec<f32> = audio.planes[0]
+            .buffer
+            .data()
+            .chunks_exact(4)
+            .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let energy_left: f32 = (0..960).map(|i| pcm[i * 2].abs()).sum();
+        let energy_silent: f32 = (0..960).map(|i| pcm[i * 2 + 1].abs()).sum();
+        assert!(energy_left > 1.0, "mapped channel should carry audio");
+        assert_eq!(energy_silent, 0.0, "unmapped channel must be silent");
     }
 }
