@@ -715,9 +715,18 @@ fn filter_mb_edge_luma<P: Pixel>(
         );
     }
 
+    // FFmpeg h264_loopfilter.c:100-120 (filter_mb_edgev/h) selects the strong
+    // (intra) DSP kernel for the whole edge from bS[0] alone: once bS[0] >= 4
+    // and the edge is intra, the kernel ignores the remaining bS values and
+    // runs its own threshold checks on every pixel pair. bS=4 only occurs on
+    // MB-boundary edges, where FFmpeg always passes intra=1, so gating on
+    // bS[0] reproduces its `bS[0] < 4 || !intra` test.
+    let strong = bs[0] >= 4;
     for i in 0..4u8 {
         let cur_bs = bs[i as usize];
-        if cur_bs == 0 {
+        if !strong && !(1..=3).contains(&cur_bs) {
+            // Normal kernel: tc0_table[index][0] is -1 (kernel skips group),
+            // and bS=4 is unreachable in this path.
             continue;
         }
 
@@ -762,7 +771,7 @@ fn filter_mb_edge_luma<P: Pixel>(
                 "DEBLOCK_PIXEL_IN"
             );
 
-            if cur_bs < 4 {
+            if !strong {
                 let tc0 = get_tc0(qp, alpha_offset, cur_bs) << bit_shift;
                 if let Some((new_p0, new_p1, new_q0, new_q1)) =
                     filter_normal_luma::<P>(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
@@ -904,9 +913,13 @@ fn filter_mb_edge_chroma<P: Pixel>(
 
     let step = if is_vertical { 1 } else { stride };
 
+    // FFmpeg h264_loopfilter.c:122-142 (filter_mb_edgecv/ch) selects the strong
+    // (intra) chroma kernel for the whole edge from bS[0] alone, exactly like
+    // the luma variants above.
+    let strong = bs[0] >= 4;
     for i in 0..4u8 {
         let cur_bs = bs[i as usize];
-        if cur_bs == 0 {
+        if !strong && !(1..=3).contains(&cur_bs) {
             continue;
         }
 
@@ -945,7 +958,7 @@ fn filter_mb_edge_chroma<P: Pixel>(
                 "DEBLOCK_CHROMA_IN"
             );
 
-            if cur_bs < 4 {
+            if !strong {
                 // FFmpeg filter_mb_edgecv passes tc0_table[index][bs] + 1 to
                 // h264_loop_filter_chroma, which computes
                 // tc = ((tc0 - 1U) << (BIT_DEPTH - 8)) + 1. Net result:
@@ -1285,11 +1298,14 @@ fn filter_mbaff_edge_luma<P: Pixel>(
     let alpha = alpha << bit_shift;
     let beta = beta << bit_shift;
 
-    // MBAFF luma: 4 bS groups × 2 pixels each = 8 pixels
+    // MBAFF luma: 4 bS groups × 2 pixels each = 8 pixels.
+    // FFmpeg h264_loopfilter.c:144-165 (filter_mb_mbaff_edgev) has the same
+    // bS[0]-only strong-filter gating as the regular luma edges.
+    let strong = bs[0] >= 4;
     let mut off = pix_offset;
     for &cur_bs in bs.iter() {
         for _d in 0..2usize {
-            if cur_bs == 0 {
+            if !strong && !(1..=3).contains(&cur_bs) {
                 off += stride;
                 continue;
             }
@@ -1300,7 +1316,7 @@ fn filter_mbaff_edge_luma<P: Pixel>(
             let q1 = plane[off + 1].to_i32();
             let q2 = plane[off + 2].to_i32();
 
-            if cur_bs < 4 {
+            if !strong {
                 let tc0 = get_tc0(qp, alpha_offset, cur_bs) << bit_shift;
                 if let Some((new_p0, new_p1, new_q0, new_q1)) =
                     filter_normal_luma::<P>(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
@@ -1375,10 +1391,13 @@ fn filter_mbaff_edge_chroma<P: Pixel>(
     let inner_iters = if chroma422 { 2 } else { 1 };
 
     // MBAFF chroma: 4 bS groups × inner_iters pixels each.
+    // FFmpeg h264_loopfilter.c:167-188 (filter_mb_mbaff_edgecv) also gates the
+    // strong filter on bS[0] alone.
+    let strong = bs[0] >= 4;
     let mut off = pix_offset;
     for &cur_bs in bs.iter() {
         for _d in 0..inner_iters {
-            if cur_bs == 0 {
+            if !strong && !(1..=3).contains(&cur_bs) {
                 off += stride;
                 continue;
             }
@@ -1387,7 +1406,11 @@ fn filter_mbaff_edge_chroma<P: Pixel>(
             let q0 = plane[off].to_i32();
             let q1 = plane[off + 1].to_i32();
 
-            if cur_bs < 4 {
+            if !strong {
+                // FFmpeg filter_mb_mbaff_edgecv passes tc0_table[index][bs] + 1
+                // to the chroma kernel, which scales it as
+                // ((tc0 - 1U) << (BIT_DEPTH - 8)) + 1, i.e.
+                // (tc0_table << bit_shift) + 1 at all bit depths.
                 let tc = (get_tc0(qp, alpha_offset, cur_bs) << bit_shift) + 1;
                 if let Some((new_p0, new_q0)) =
                     filter_normal_chroma(p0, p1, q0, q1, alpha, beta, tc)
@@ -3620,5 +3643,95 @@ mod tests {
         );
         assert_eq!(pic_row.u, pic_frame.u, "U plane mismatch in MBAFF");
         assert_eq!(pic_row.v, pic_frame.v, "V plane mismatch in MBAFF");
+    }
+
+    // --- Intra strong-filter gating (FFmpeg h264_loopfilter.c:100-120) ---
+
+    #[test]
+    fn intra_strong_filter_ignores_per_group_bs() {
+        // FFmpeg gates the intra DSP on bS[0] alone: once bS[0] >= 4 the strong
+        // kernel filters every group and ignores bS[1..3]. A flat 100|104 step
+        // passes the strong-filter thresholds (QP 51: alpha=255, beta=18).
+        let mut y_data = vec![0u8; 32 * 16];
+        for row in 0..16 {
+            for col in 0..32 {
+                y_data[row * 32 + col] = if col < 16 { 100 } else { 104 };
+            }
+        }
+
+        let base_pic = make_pic_2x1(&y_data);
+        let mut pic_all = base_pic.clone();
+        let mut pic_first = base_pic;
+        filter_mb_edge_luma::<u8>(
+            true,
+            &mut pic_all.y,
+            pic_all.y_stride,
+            16,
+            0,
+            [4, 4, 4, 4],
+            51,
+            0,
+            0,
+            0,
+            0,
+        );
+        filter_mb_edge_luma::<u8>(
+            true,
+            &mut pic_first.y,
+            pic_first.y_stride,
+            16,
+            0,
+            [4, 0, 0, 0],
+            51,
+            0,
+            0,
+            0,
+            0,
+        );
+
+        assert_eq!(
+            pic_first.y, pic_all.y,
+            "bS[1..3] must not gate the intra strong filter"
+        );
+
+        // Group 1 (rows 4..8) is strong-filtered even though bS[1] == 0.
+        // Row 5 has p3..p0 = 100 and q0..q3 = 104:
+        //   p0' = (p2 + 2p1 + 2p0 + 2q0 + q1 + 4) >> 3 = 102
+        //   p1' = (p2 + p1 + p0 + q0 + 2) >> 2          = 101
+        //   p2' = (2p3 + 3p2 + p1 + p0 + q0 + 4) >> 3   = 101
+        //   q0' = (p1 + 2p0 + 2q0 + 2q1 + q2 + 4) >> 3  = 103
+        //   q1' = (p0 + q0 + q1 + q2 + 2) >> 2          = 103
+        //   q2' = (2q3 + 3q2 + q1 + q0 + p0 + 4) >> 3   = 104
+        let off = 5 * 32 + 16;
+        assert_eq!(pic_first.y[off - 1], 102);
+        assert_eq!(pic_first.y[off - 2], 101);
+        assert_eq!(pic_first.y[off - 3], 101);
+        assert_eq!(pic_first.y[off], 103);
+        assert_eq!(pic_first.y[off + 1], 103);
+        assert_eq!(pic_first.y[off + 2], 104);
+    }
+
+    // --- High-depth MBAFF chroma tc scaling (h264dsp_template.c:231-240) ---
+
+    #[test]
+    fn mbaff_chroma_normal_filter_high_depth_tc() {
+        // 10-bit: tc = (tc0_table << 2) + 1, not tc0_table + 1.
+        // QP=40 -> alpha = 80 << 2, beta = 13 << 2, tc0_table[40][1] = 5.
+        // p0=100, p1=90, q0=200, q1=210:
+        //   delta_raw = ((200-100)*4 + (90-210) + 4) >> 3 = 35
+        // Correct tc = 21 -> delta = 21 -> p0' = 121, q0' = 179.
+        // Truncated tc = 6 -> delta =  6 -> p0' = 106, q0' = 194.
+        let stride = 16usize;
+        let off = 2 * stride + 8;
+        let mut plane = vec![0u16; 16 * 16];
+        plane[off - 2] = 90;
+        plane[off - 1] = 100;
+        plane[off] = 200;
+        plane[off + 1] = 210;
+
+        filter_mbaff_edge_chroma::<u16>(&mut plane, off, stride, &[2, 0, 0, 0], 40, 0, 0, false);
+
+        assert_eq!(plane[off - 1], 121, "p0' must use tc = (tc0 << 2) + 1");
+        assert_eq!(plane[off], 179, "q0' must use tc = (tc0 << 2) + 1");
     }
 }
