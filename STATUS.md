@@ -1,6 +1,6 @@
 # Oxmpeg measured status
 
-Verified 2026-12-08. Counts are bit-exact framecrc matches against FFmpeg,
+Verified 2026-12-12. Counts are bit-exact framecrc matches against FFmpeg,
 except the JVT rows, which are MD5 matches against the ITU reference YUV, and
 rows stating an SNR. The HEVC sweep uses the reference flags
 `-reinit_filter 0 -noautorotate -an`. Research appendices keep their original
@@ -8,25 +8,27 @@ dates and commits; the numbers below are the current ones.
 
 | Area | Measured result | Details / gaps |
 |---|---|---|
-| H.264, four suites combined | **208/283** | [H264.md](H264.md) |
-| FATE CAVLC | 50/52 | Two FMO vectors yield no frames in either decoder; [H264_FMO_NOTES.md](H264_FMO_NOTES.md) |
+| H.264, four suites combined | **281/283** | [H264.md](H264.md) |
+| FATE CAVLC | 50/52 | FM2_SVA_B/C are FMO; FFmpeg cannot decode them (0 frames) while Oxmpeg matches the JM 19.0/ITU golden MD5s - a reference limitation; [H264_FMO_NOTES.md](H264_FMO_NOTES.md) |
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
-| JVT-AVC_V1 | 87/135 | [H264.md](H264.md) |
-| JVT-FR-EXT (FRext) | 44/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
-| H.264 encoder (native) | IDR+P, I16x16, P16x16/P8x8, CAVLC, in-loop deblock | I4x4/I8x8 and CABAC are on branches (`codecs/oxmpeg-encoder-h264`) |
-| HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
+| JVT-AVC_V1 | 135/135 | [H264.md](H264.md) |
+| JVT-FR-EXT (FRext) | 69/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
+| H.264 encoder (native) | I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock, rate control, SATD ME, RD | `codecs/oxmpeg-encoder-h264` |
+| HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; the 5 remaining are reference limitations; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
+| HEVC encoder (native) | Intra/P/B, deblock, SAO, rate control | `codecs/oxmpeg-encoder-hevc` |
 | VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
 | AV1 FATE | **4/4** | `tests/fate/tests/fate_av1.rs` |
-| Opus | SILK RFC vectors bit-exact with libopus; Bad Apple max 1 LSB, 105.8 dB SNR | Resampler notes in [DIVERGENCES.md](DIVERGENCES.md) |
+| Opus | SILK RFC vectors bit-exact with libopus; CELT/hybrid f32 136-161 dB SNR (the documented i16 figures, e.g. Bad Apple 105.8 dB, are the WAV quantization floor) | Resampler notes in [DIVERGENCES.md](DIVERGENCES.md) |
 
 ## Current caveats
 
 - JVT MD5 harness audited at `f5e17a2`: ITU golden YUV is byte-identical to
   FFmpeg `rawvideo` output for the sampled vectors, and Wedeo's `--raw-yuv`
   packing matches frame count, geometry, plane order and framecrc CRCs. The
-  failures are genuine decoded-pixel differences (e.g. CAMA1_TOSHIBA_B 91.26%
+  failures were genuine decoded-pixel differences (e.g. CAMA1_TOSHIBA_B 91.26%
   of bytes differ, CAMACI3_Sony_C 70.43%, HCAFF1_HHI_B 96.03%). Do not change
   `suite_runner.py`, `framecrc.rs` packing or the JSON `result` hashes.
+  All JVT vectors now pass (135/135 JVT-AVC_V1, 69/69 JVT-FR-EXT).
   Evidence: `/var/cache/zstd5/jvt-yuv-audit/`.
 - H.264 output-geometry audit at `01d6e14`: across all 283 vectors, width,
   height, frame size and pixel format always match; pts/timebase differences
@@ -40,10 +42,12 @@ dates and commits; the numbers below are the current ones.
   the top-field first row was double-deblocked (fixed at 056ffec),
   high-depth bottom fields now run `post_decode_mb_hires` with field semantics
   (9636f08), and `mark_complete()` is a temporary guard for self-reference
-  waits. Full interlaced parity is still open. See `PAFF_RESEARCH.md` Appendices
-  Q and S.
-- FMO is deliberately rejected: FFmpeg w62 rejects it too and emits zero
-  frames. The FM1_BT_B rejection-path hang was fixed at `d86b9d2`.
+  waits. The JVT interlaced suites now fully pass (main `794441b`). See
+  `PAFF_RESEARCH.md` Appendices Q and S.
+- FMO is decoded for progressive CAVLC pictures (`H264_FMO_NOTES.md`).
+  FFmpeg w62 rejects it and emits zero frames, so FM2_SVA_B/C are a reference
+  limitation (Oxmpeg's MD5s match JM 19.0/ITU golden). The FM1_BT_B
+  rejection-path hang was fixed at `d86b9d2`.
 - Two measured H.264 neighbor fixes are now integrated: the MBAFF 4:2:0
   chroma AC NNZ bottom-left fix (`03bb296`) made `CAMACI3_Sony_C` frame 0
   byte-exact and lifted 199/283 -> 200/283; the MBAFF CAVLC field-neighbor
@@ -83,9 +87,10 @@ dates and commits; the numbers below are the current ones.
   `TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
   `DSLICE_B_HHI_5.bit` has timed out occasionally under load but decodes
   normally when run directly on both decoders, so it is an environmental flake.
-- Older docs recording 3/227, 8/227, 211/226, 220/226, 222/226, 42/69,
-  197/283, 199/283, 200/283 or "PAFF not implemented" describe earlier
-  measurements or states; use the linked gap docs for the measured progression.
+- Older docs recording 3/227, 8/227, 211/226, 220/226, 222/226, 42/69, 44/69,
+  87/135, 197/283, 199/283, 200/283, 208/283 or "PAFF not implemented" describe
+  earlier measurements or states; use the linked gap docs for the measured
+  progression.
 
 ## JVT-AVC_V1 failure classification (2026-11-27)
 
