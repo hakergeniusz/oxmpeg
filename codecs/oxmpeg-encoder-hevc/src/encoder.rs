@@ -60,7 +60,8 @@ use crate::nal::{
 };
 use crate::params::{CTB_SIZE, EncoderParams};
 use crate::rate_control::{
-    RateControl, resolve_bitrate, resolve_fps, resolve_i_qp_offset, resolve_vbv,
+    PictureKind, RateControl, resolve_b_qp_offset, resolve_bitrate, resolve_fps,
+    resolve_i_qp_offset, resolve_vbv,
 };
 use crate::sao::{self, SaoPlan};
 use crate::transform::{self, chroma_qp};
@@ -1465,6 +1466,7 @@ impl HevcEncoder {
                     resolve_fps(builder)?,
                     qp,
                     resolve_i_qp_offset(builder),
+                    resolve_b_qp_offset(builder),
                 );
                 if let Some(vbv) = resolve_vbv(builder, bitrate)? {
                     rc = rc.with_vbv(vbv);
@@ -1888,7 +1890,12 @@ impl HevcEncoder {
         // Rate control picks this picture's QP from the sizes of the
         // pictures coded so far; the first picture keeps the base QP.
         if let Some(rc) = &self.rate_control {
-            self.qp = rc.qp_for_picture(idr);
+            let rc_kind = match kind {
+                SliceType::I => PictureKind::I,
+                SliceType::P => PictureKind::P,
+                SliceType::B => PictureKind::B,
+            };
+            self.qp = rc.qp_for_picture(rc_kind);
         }
         let (slice_rbsp, nal_type) = match kind {
             SliceType::I => (self.idr_slice_rbsp(&planes, poc), NAL_TYPE_IDR_W_RADL),
