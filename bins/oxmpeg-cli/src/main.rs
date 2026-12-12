@@ -2418,6 +2418,13 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     let mut output =
         OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
 
+    // FFmpeg copies chapters from the first input file that has them
+    // (ffmpeg_mux_init.c copy_chapters()). Muxers that emit chapters in their
+    // trailer accept them after the header has been written.
+    if let Some(input) = inputs.iter().find(|i| !i.chapters.is_empty()) {
+        output.set_chapters(&input.chapters)?;
+    }
+
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;
     for pipeline in &mut pipelines {
