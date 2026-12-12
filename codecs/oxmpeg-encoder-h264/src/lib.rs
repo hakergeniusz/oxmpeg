@@ -24,8 +24,10 @@
 //! refinement (SAD against the reconstructed reference), median MV prediction
 //! with MVD coding, and CAVLC residual coding; P_Skip merges the motion vector
 //! from its neighbours. With `refs > 1` the slice header overrides the active
-//! list-0 count, every partition codes `ref_idx`, and the 16x16 decision
-//! searches every reference with its own ref-aware MV predictor. P_16x8 and P_8x16 code two partitions with their own
+//! list-0 count, every partition codes `ref_idx`, and every partition type
+//! (16x16, 16x8, 8x16 and each 8x8 partition) searches every reference with
+//! its own ref-aware MV predictor, scored by `ssd + lambda^2 * (ref_idx + MVD
+//! bits)`. P_16x8 and P_8x16 code two partitions with their own
 //! MVs and the directional predictors of H.264 8.4.1.3.2. P_8x8 codes four
 //! 8x8 partitions, each with its own MV predicted from the 8x8 grid (earlier
 //! partitions of the same macroblock are neighbours), `sub_mb_type` syntax
@@ -68,13 +70,15 @@
 //!   and it are coded as a P chain (a B picture cannot reference a picture
 //!   the IDR flushes).
 //! - `refs` (1..=8, default 1): reference frames kept in the DPB and activated
-//!   in P slices. Entries are the default list order (most recent first), so
-//!   no `ref_pic_list_modification` is signalled. B pictures still use one
-//!   reference per list.
+//!   in P and B slices. Entries are the default list order (most recent first
+//!   for P; past-then-future for B list 0 and the reverse for list 1, H.264
+//!   8.2.4.2), so no `ref_pic_list_modification` is signalled.
 //! - `bframes` (0..=3, default 0): number of B pictures between reference
-//!   pictures. B macroblocks are B_Skip / B_Direct_16x16 (spatial direct),
-//!   B_L0_16x16, B_Bi_16x16 or intra, chosen by rate-distortion. B pictures
-//!   are not references and are output in display order by `pic_order_cnt`.
+//!   pictures. B macroblocks are B_Skip / B_Direct_16x16 (spatial or temporal
+//!   direct), B_L0/L1/Bi_16x16, B_16x8, B_8x16, B_8x8 or intra, chosen by
+//!   rate-distortion; every list entry is searched and coded with `ref_idx`.
+//!   B pictures are not references and are output in display order by
+//!   `pic_order_cnt`.
 //! - `b_qp_offset` (-12..=12, default 2): QP added to B pictures, which do not
 //!   propagate their error, so they can be coded coarser than their anchors.
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8

@@ -70,6 +70,8 @@ pub struct SliceCheckpoint {
     mvd_cache: [[[u8; 2]; 40]; 2],
     ref_blocks: [[i8; 4]; 2],
     ref_cache: [[i8; 40]; 2],
+    mb_is8x8: bool,
+    part_direct: [bool; 4],
 }
 
 /// CABAC state for one slice: arithmetic writer, adaptive contexts and the
@@ -109,6 +111,14 @@ pub struct CabacSlice {
     /// scan8-style ref cache of the macroblock being coded, for the CABAC
     /// `ref_idx` context (H.264 9.3.3.1.1.5).
     ref_cache: [[i8; 40]; 2],
+    /// Per-MB flag: the macroblock was B_8x8 (`mb_type` 22).
+    mb_is8x8: Vec<bool>,
+    /// Per-MB, per-8x8-partition flag: the partition is B_Direct_8x8 (or the
+    /// whole MB is direct). FFmpeg's `direct_table`.
+    part_direct: Vec<[bool; 4]>,
+    /// scan8-style direct-mode map of the macroblock being coded, used by the
+    /// B-slice `ref_idx` context (FFmpeg `h->direct_cache`).
+    direct_cache: [u8; 40],
 }
 
 impl CabacSlice {
@@ -137,7 +147,24 @@ impl CabacSlice {
             mvd_cache: [[[0; 2]; 40]; 2],
             ref_blocks: [vec![-1; total * 4], vec![-1; total * 4]],
             ref_cache: [[-1; 40]; 2],
+            mb_is8x8: vec![false; total],
+            part_direct: vec![[false; 4]; total],
+            direct_cache: [0; 40],
         }
+    }
+
+    /// Store the per-8x8 direct-mode flags of a coded MB (FFmpeg
+    /// `direct_table`), read by later B-slice `ref_idx` contexts.
+    pub fn store_direct_info(
+        &mut self,
+        mb_x: usize,
+        mb_y: usize,
+        is8x8: bool,
+        part_direct: [bool; 4],
+    ) {
+        let mb = mb_y * self.mb_width + mb_x;
+        self.mb_is8x8[mb] = is8x8;
+        self.part_direct[mb] = part_direct;
     }
 
     /// Save the arithmetic engine, context and current-MB neighbour state for
@@ -171,6 +198,8 @@ impl CabacSlice {
                 self.ref_blocks[1][mb * 4..(mb + 1) * 4].try_into().unwrap(),
             ],
             ref_cache: self.ref_cache,
+            mb_is8x8: self.mb_is8x8[mb],
+            part_direct: self.part_direct[mb],
         }
     }
 
@@ -195,6 +224,8 @@ impl CabacSlice {
         }
         self.mvd_cache = checkpoint.mvd_cache;
         self.ref_cache = checkpoint.ref_cache;
+        self.mb_is8x8[mb] = checkpoint.mb_is8x8;
+        self.part_direct[mb] = checkpoint.part_direct;
     }
 
     /// Approximate coded size in bits, for rate-distortion decisions.
@@ -930,6 +961,49 @@ impl CabacSlice {
         // Ref cache borders from the neighbours (FFmpeg h264_mvpred.h:764-796);
         // intra neighbours contribute LIST_NOT_USED.
         self.ref_cache = [[-1; 40]; 2];
+        // Direct-mode map for the B-slice ref_idx context (FFmpeg
+        // h264_mvpred.h:875-898): the current MB's 4x4 blocks are not direct,
+        // the borders describe the neighbours.
+        self.direct_cache.fill(0);
+        for row in 1..5 {
+            for col in 4..8 {
+                self.direct_cache[row * 8 + col] = 0x08;
+            }
+        }
+        if mb_y > 0 {
+            let top = (mb_y - 1) * self.mb_width + mb_x;
+            if self.mb_direct[top] {
+                self.direct_cache[4..8].fill(0x80);
+            } else if self.mb_is8x8[top] {
+                for (pos, part) in [(4usize, 2usize), (6, 3)] {
+                    self.direct_cache[pos] = if self.part_direct[top][part] {
+                        0x80
+                    } else {
+                        0x08
+                    };
+                }
+                self.direct_cache[5] = 0x08;
+                self.direct_cache[7] = 0x08;
+            } else {
+                self.direct_cache[4..8].fill(0x08);
+            }
+        }
+        if mb_x > 0 {
+            let left = mb_y * self.mb_width + mb_x - 1;
+            for (half, pos) in [(0usize, 11usize), (1, 27)] {
+                self.direct_cache[pos] = if self.mb_direct[left] {
+                    0x80
+                } else if self.mb_is8x8[left] {
+                    if self.part_direct[left][1 + half * 2] {
+                        0x80
+                    } else {
+                        0x08
+                    }
+                } else {
+                    0x08
+                };
+            }
+        }
         for list in 0..2 {
             if mb_y > 0 {
                 let top = (mb_y - 1) * self.mb_width + mb_x;
@@ -981,6 +1055,8 @@ impl CabacSlice {
     /// the ref context cache (H.264 9.3.3.1.1.5, decoder
     /// `decode_cabac_mb_ref`). `(x4, y4, w4, h4)` is the partition in 4x4 luma
     /// blocks; the context counts left/top neighbours with a non-zero index.
+    // list, geometry, value and slice kind: the decoder's own signature.
+    #[allow(clippy::too_many_arguments)]
     pub fn partition_ref(
         &mut self,
         list: usize,
@@ -989,11 +1065,19 @@ impl CabacSlice {
         w4: usize,
         h4: usize,
         ref_idx: u8,
+        is_b: bool,
     ) {
         let pos = 12 + x4 + y4 * 8;
         let ref_a = i32::from(self.ref_cache[list][pos - 1]);
         let ref_b = i32::from(self.ref_cache[list][pos - 8]);
-        let mut ctx = usize::from(ref_a > 0) + 2 * usize::from(ref_b > 0);
+        let mut ctx = if is_b {
+            // B slices discount direct-mode neighbours (FFmpeg
+            // h264_cabac.c:1485-1487).
+            usize::from(ref_a > 0 && self.direct_cache[pos - 1] & 0x80 == 0)
+                + 2 * usize::from(ref_b > 0 && self.direct_cache[pos - 8] & 0x80 == 0)
+        } else {
+            usize::from(ref_a > 0) + 2 * usize::from(ref_b > 0)
+        };
         let mut v = 0u32;
         while v < u32::from(ref_idx) {
             self.writer.encode_bin(&mut self.ctx[54 + ctx], true);
@@ -1135,6 +1219,13 @@ impl CabacSlice {
             // list 1 is unused.
             self.ref_blocks[0][i * 4..(i + 1) * 4].fill(0);
             self.ref_blocks[1][i * 4..(i + 1) * 4].fill(-1);
+        } else if direct {
+            // A B direct macroblock writes back its cache untouched: no ref
+            // bins were coded (LIST_NOT_USED) and the MVD cache holds zeros.
+            for list in 0..2 {
+                self.mvd_blocks[list][i * 16..(i + 1) * 16].fill([0; 2]);
+                self.ref_blocks[list][i * 4..(i + 1) * 4].fill(-1);
+            }
         }
     }
 }

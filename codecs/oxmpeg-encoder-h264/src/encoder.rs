@@ -29,7 +29,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 
 use crate::bitwriter::BitWriter;
 use crate::cabac_syntax::CabacSlice;
-use crate::mb::{ColocatedPic, IntraModes, MbCoder, PcmMode};
+use crate::mb::{BRefs, ColocatedPic, IntraModes, MbCoder, PcmMode};
 use crate::nal::{
     NAL_TYPE_IDR, NAL_TYPE_NON_IDR, NAL_TYPE_PPS, NAL_TYPE_SPS, nal_to_annexb, nal_to_raw,
 };
@@ -378,17 +378,31 @@ impl H264Encoder {
         self.put_deblocking_header(bw, filter);
     }
 
-    /// Slice header for a non-reference B slice (H.264 7.3.3): spatial direct
-    /// prediction, the PPS default of one reference per list and no list
-    /// modification. `nal_ref_idc` is 0, so there is no `dec_ref_pic_marking`.
-    fn slice_header_b(&self, bw: &mut BitWriter, filter: bool, poc_lsb: u32) {
+    /// Slice header for a non-reference B slice (H.264 7.3.3): the direct
+    /// prediction flag, the active reference counts of both lists and no list
+    /// modification (the default order is H.264 8.2.4.2.3/4).
+    /// `nal_ref_idc` is 0, so there is no `dec_ref_pic_marking`.
+    fn slice_header_b(
+        &self,
+        bw: &mut BitWriter,
+        filter: bool,
+        poc_lsb: u32,
+        num_l0: usize,
+        num_l1: usize,
+    ) {
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(1); // slice_type: B
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(self.frame_num, 4); // frame_num
         bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
         bw.put_bit(self.direct_spatial); // direct_spatial_mv_pred_flag
-        bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default (1, 1)
+        if num_l0 > 1 || num_l1 > 1 {
+            bw.put_bit(true); // num_ref_idx_active_override_flag
+            bw.put_ue(num_l0 as u32 - 1); // num_ref_idx_l0_active_minus1
+            bw.put_ue(num_l1 as u32 - 1); // num_ref_idx_l1_active_minus1
+        } else {
+            bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default
+        }
         bw.put_bit(false); // ref_pic_list_modification_flag_l0
         bw.put_bit(false); // ref_pic_list_modification_flag_l1
         if self.cabac {
@@ -623,7 +637,7 @@ impl H264Encoder {
                 coder.used_p8x8(),
                 coder.used_p16x8(),
                 coder.deblock_info([&pocs, &[]]),
-                coder.snapshot_colocated(),
+                coder.snapshot_colocated(&pocs),
                 coder.max_ref_l0(),
             );
         }
@@ -651,9 +665,30 @@ impl H264Encoder {
             coder.used_p8x8(),
             coder.used_p16x8(),
             coder.deblock_info([&pocs, &[]]),
-            coder.snapshot_colocated(),
+            coder.snapshot_colocated(&pocs),
             coder.max_ref_l0(),
         )
+    }
+
+    /// Reference lists of a B slice in the decoder's default order (H.264
+    /// 8.2.4.2.3/4): list 0 is the past references in descending POC order
+    /// followed by the future ones ascending, list 1 the reverse. Each list is
+    /// cut to the active count.
+    fn b_ref_lists(&self, poc: i32) -> (Vec<&RefPic>, Vec<&RefPic>) {
+        let num_refs = (self.refs_max as usize).min(self.dpb.len()).max(1);
+        let mut before: Vec<&RefPic> = self.dpb.iter().filter(|r| r.poc <= poc).collect();
+        before.sort_by_key(|r| std::cmp::Reverse(r.poc));
+        let mut after: Vec<&RefPic> = self.dpb.iter().filter(|r| r.poc > poc).collect();
+        after.sort_by_key(|r| r.poc);
+        let mut l0: Vec<&RefPic> = before.iter().chain(after.iter()).copied().collect();
+        let mut l1: Vec<&RefPic> = after.iter().chain(before.iter()).copied().collect();
+        // Avoid identical first entries in L0/L1 (decoder refs.rs, H.264 8.2.4.2.4).
+        if l0.len() > 1 && l0.len() == l1.len() && l0.iter().zip(&l1).all(|(a, b)| a.poc == b.poc) {
+            l1.swap(0, 1);
+        }
+        l0.truncate(num_refs);
+        l1.truncate(num_refs);
+        (l0, l1)
     }
 
     /// One B picture: every macroblock is B_Skip, B_Direct_16x16, B_L0_16x16
@@ -666,28 +701,24 @@ impl H264Encoder {
         poc_lsb: u32,
         poc: i32,
     ) -> (Vec<u8>, Vec<MbDeblockInfo>) {
-        let future = &self
-            .dpb
-            .front()
-            .expect("a B picture is only coded after its future reference")
-            .planes;
-        let past = &self
-            .dpb
-            .get(1)
-            .expect("a B picture is only coded between two references")
-            .planes;
+        let (list0, list1) = self.b_ref_lists(poc);
+        let refs0: Vec<&PaddedPlanes> = list0.iter().map(|r| &r.planes).collect();
+        let refs1: Vec<&PaddedPlanes> = list1.iter().map(|r| &r.planes).collect();
+        let pocs0: Vec<i32> = list0.iter().map(|r| r.poc).collect();
+        let pocs1: Vec<i32> = list1.iter().map(|r| r.poc).collect();
         let col = self
             .colocated
             .as_ref()
             .expect("a B picture is only coded after a P anchor");
-        // Deblock reference identities: list 0 points at the past anchor,
-        // list 1 at the future one.
-        let ref_ids = [&[self.dpb[1].poc][..], &[self.dpb[0].poc][..]];
+        // Deblock reference identities: the POC of each list entry.
+        let ref_ids = [&pocs0[..], &pocs1[..]];
+        let num_l0 = refs0.len();
+        let num_l1 = refs1.len();
 
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_b(&mut bw, filter, poc_lsb);
+        self.slice_header_b(&mut bw, filter, poc_lsb, num_l0, num_l1);
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
@@ -702,7 +733,14 @@ impl H264Encoder {
             self.b16x8,
             self.b_l1,
         );
-        coder.set_direct(self.direct_spatial, [poc, self.dpb[0].poc, self.dpb[1].poc]);
+        coder.set_ref_counts(num_l0, num_l1);
+        coder.set_direct(self.direct_spatial, poc, list1[0].poc);
+        let brefs = BRefs {
+            l0: &refs0,
+            l1: &refs1,
+            poc0: &pocs0,
+            poc1: &pocs1,
+        };
         if self.cabac {
             Self::cabac_align(&mut bw);
             let mut cabac = CabacSlice::new(
@@ -720,8 +758,7 @@ impl H264Encoder {
                         &mut cabac,
                         &picture.source,
                         &mut picture.recon,
-                        past,
-                        future,
+                        brefs,
                         col,
                         mb_x,
                         mb_y,
@@ -741,8 +778,7 @@ impl H264Encoder {
                     &mut bw,
                     &picture.source,
                     &mut picture.recon,
-                    past,
-                    future,
+                    brefs,
                     col,
                     mb_x,
                     mb_y,
@@ -1427,6 +1463,20 @@ mod tests {
                 ("qp", "26"),
                 ("bframes", "2"),
                 ("entropy", "cabac"),
+                ("direct", "temporal"),
+            ],
+            vec![("qp", "26"), ("bframes", "2"), ("refs", "2")],
+            vec![("qp", "26"), ("bframes", "2"), ("refs", "4")],
+            vec![
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("refs", "4"),
+                ("entropy", "cabac"),
+            ],
+            vec![
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("refs", "4"),
                 ("direct", "temporal"),
             ],
         ] {
