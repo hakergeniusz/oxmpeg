@@ -11,7 +11,7 @@
 mod cli;
 
 use cli::{
-    CliOptions, FilterChain, FilterComplexGraph, FilterSpec, MapTarget, OptionScope,
+    CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, MapTarget, OptionScope,
     aresample_rate, build_graph, parse_args_from, parse_filter_chain, parse_filter_complex,
     parse_frame_rate, parse_map_spec, parse_time,
 };
@@ -572,6 +572,15 @@ fn rawvideo_input_options_are_input_scoped() {
             .iter()
             .any(|o| { o.key == "-f" && o.scope == OptionScope::Input(0) })
     );
+
+    // -s after the last input is the output (encoder) frame size.
+    let opts = ok(&["-i", "in.h264", "-s", "176x144", "out.mkv"]);
+    assert_eq!(opts.output_video_size, Some((176, 144)));
+    assert_eq!(opts.input_video_size, None);
+    // -video_size stays the input-only alias.
+    let opts = ok(&["-video_size", "64x48", "-i", "in.yuv", "out.h264"]);
+    assert_eq!(opts.input_video_size, Some((64, 48)));
+    assert_eq!(opts.output_video_size, None);
     // An output -f still names the output format.
     let opts = ok(&["-i", "in.mp4", "-f", "matroska", "out.mkv"]);
     assert_eq!(opts.format.as_deref(), Some("matroska"));
@@ -856,6 +865,7 @@ fn build_graph_configures_negotiation_and_converts() {
         Rational::new(1, 25),
         true,
         FilterFormat::Pixel(PixelFormat::Yuv420p),
+        GraphGeometry::default(),
     )
     .unwrap()
     .expect("graph");
@@ -889,6 +899,7 @@ fn build_graph_round_trips_to_the_encoder_format() {
         Rational::new(1, 25),
         true,
         FilterFormat::Pixel(PixelFormat::Yuv420p),
+        GraphGeometry::default(),
     )
     .unwrap()
     .expect("graph");
@@ -938,6 +949,7 @@ fn build_graph_resamples_audio_to_the_requested_rate() {
         Rational::new(1, 8000),
         false,
         FilterFormat::Sample(SampleFormat::S16),
+        GraphGeometry::default(),
     )
     .unwrap()
     .expect("graph");
@@ -957,6 +969,60 @@ fn build_graph_resamples_audio_to_the_requested_rate() {
         (out[0].pts - 800).abs() <= 1,
         "pts {} not rescaled",
         out[0].pts
+    );
+}
+
+#[test]
+fn build_graph_negotiates_geometry_to_the_sink_size() {
+    // A 352x288 source feeding a 176x144 sink: the graph inserts a scaler.
+    let specs = parse_filter_chain("format=yuv420p", true).unwrap();
+    let mut graph = build_graph(
+        &specs,
+        Rational::new(1, 25),
+        Rational::new(1, 25),
+        true,
+        FilterFormat::Pixel(PixelFormat::Yuv420p),
+        GraphGeometry {
+            source: Some((352, 288)),
+            sink: Some((176, 144)),
+        },
+    )
+    .unwrap()
+    .expect("graph");
+
+    let scales = graph
+        .nodes()
+        .iter()
+        .filter(|node| node.filter_name == "scale")
+        .count();
+    assert_eq!(scales, 1, "one auto scaler for the size change");
+
+    let out = graph.process(yuv420p_frame(352, 288)).unwrap();
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!((video.width, video.height), (176, 144));
+}
+
+#[test]
+fn build_graph_does_not_scale_matching_geometry() {
+    let specs = parse_filter_chain("format=yuv420p", true).unwrap();
+    let graph = build_graph(
+        &specs,
+        Rational::new(1, 25),
+        Rational::new(1, 25),
+        true,
+        FilterFormat::Pixel(PixelFormat::Yuv420p),
+        GraphGeometry {
+            source: Some((352, 288)),
+            sink: Some((352, 288)),
+        },
+    )
+    .unwrap()
+    .expect("graph");
+
+    assert!(
+        !graph.nodes().iter().any(|node| node.filter_name == "scale"),
+        "matching geometry must not insert a scaler"
     );
 }
 

@@ -14,7 +14,9 @@ use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{Frame, FramePlane, VIDEO_MAX_PLANES};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
-pub use oxmpeg_filter::formats::{FilterFormat, FilterFormats, FormatsConfig, PadFormats};
+pub use oxmpeg_filter::formats::{
+    FilterFormat, FilterFormats, FilterGeometry, FormatsConfig, PadFormats,
+};
 use oxmpeg_filter::registry::FilterFactory;
 pub use oxmpeg_filter::registry::{create_filter_with_options, find_filter_by_name};
 use oxmpeg_filter::{
@@ -286,6 +288,19 @@ impl Filter for TransposeFilter {
         // format whose chroma shifts match. Both pads get the same list.
         cfg.set_common_pixel_formats(SUPPORTED_FORMATS);
         Ok(())
+    }
+
+    fn transform_geometry(&self, input: FilterGeometry) -> FilterGeometry {
+        // FFmpeg config_props_output(): outlink->w = inlink->h,
+        // outlink->h = inlink->w, and the sample aspect ratio is inverted.
+        FilterGeometry {
+            width: input.height,
+            height: input.width,
+            sample_aspect_ratio: input.sample_aspect_ratio.and_then(|sar| {
+                (sar.num > 0 && sar.den > 0)
+                    .then(|| oxmpeg_core::rational::Rational::new(sar.den, sar.num))
+            }),
+        }
     }
 
     fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {

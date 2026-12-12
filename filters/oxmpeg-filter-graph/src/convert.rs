@@ -24,8 +24,9 @@ use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{AudioFrameData, Frame, FrameData, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::{SampleFormat, convert_samples};
-use oxmpeg_filter::formats::{FilterFormats, FormatsConfig};
+use oxmpeg_filter::formats::{FilterFormats, FilterGeometry, FormatsConfig};
 use oxmpeg_filter::registry::FilterFactory;
 use oxmpeg_filter::{
     Filter, FilterDescriptor, FilterFlags, FilterPadDescriptor, FilterPadDirection,
@@ -181,19 +182,35 @@ pub(crate) fn sample_rate_hint(media_type: MediaType, num: i32, den: i32) -> Opt
 // scale
 // ---------------------------------------------------------------------------
 
-/// Video format converter, the filter auto-inserted for pixel formats.
+/// Video converter, the filter auto-inserted for pixel formats and geometry.
 ///
-/// Geometry scaling is not auto-inserted: [`oxmpeg_filter::graph::FilterLinkConfig`]
-/// carries no dimensions, so there is nothing to scale to. `oxmpeg-filter-scale`
-/// owns the swscale-compatible bicubic scaler for callers that know the target
-/// size; this filter only converts the pixel format through `oxmpeg-scale`.
+/// Pixel format conversion goes through `oxmpeg-scale` (the
+/// `dcv-color-primitives` wrapper). Geometry scaling reuses the
+/// swscale-compatible bicubic scaler in `oxmpeg-filter-scale`, which only
+/// handles 8-bit planar YUV 4:2:0; a frame of another format that needs
+/// resizing is converted to yuv420p first and back to the negotiated format
+/// afterwards, so the scaler's limited format support never silently drops
+/// the resize.
 pub(crate) struct ScaleFilter {
     dst_format: Option<PixelFormat>,
+    dst_width: Option<u32>,
+    dst_height: Option<u32>,
+    dst_sar: Option<Rational>,
 }
 
 impl ScaleFilter {
-    pub(crate) fn new(dst_format: Option<PixelFormat>) -> Self {
-        Self { dst_format }
+    pub(crate) fn new(
+        dst_format: Option<PixelFormat>,
+        dst_width: Option<u32>,
+        dst_height: Option<u32>,
+        dst_sar: Option<Rational>,
+    ) -> Self {
+        Self {
+            dst_format,
+            dst_width,
+            dst_height,
+            dst_sar,
+        }
     }
 }
 
@@ -218,18 +235,53 @@ impl Filter for ScaleFilter {
                 cfg.outputs[0].formats = FilterFormats::from_pixels(formats);
             }
         }
+        // The input accepts any geometry; the output is whatever the
+        // negotiation asked this instance to produce.
+        cfg.outputs[0].geometry = FilterGeometry {
+            width: self.dst_width,
+            height: self.dst_height,
+            sample_aspect_ratio: self.dst_sar,
+        };
         Ok(())
     }
 
     fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
-        let Some(dst) = self.dst_format else {
-            return Ok(vec![frame]);
-        };
+        let mut frame = frame;
         let video = frame.video().ok_or(Error::InvalidData)?;
-        if video.format == dst {
-            return Ok(vec![frame]);
+        let (cur_w, cur_h) = (video.width, video.height);
+
+        // Resize first, in yuv420p (the only format the swscale port scales),
+        // then convert to the negotiated format.
+        let target = match (self.dst_width, self.dst_height) {
+            (None, None) => None,
+            (width, height) => Some((width.unwrap_or(cur_w), height.unwrap_or(cur_h))),
+        };
+        if let Some((target_w, target_h)) = target
+            && (target_w, target_h) != (cur_w, cur_h)
+        {
+            let source_format = frame.video().ok_or(Error::InvalidData)?.format;
+            if source_format != PixelFormat::Yuv420p {
+                frame = oxmpeg_scale::convert_frame(&frame, PixelFormat::Yuv420p)?;
+            }
+            frame = oxmpeg_filter_scale::scale_frame(&frame, target_w, target_h)?;
+            if source_format != PixelFormat::Yuv420p {
+                let back = self.dst_format.unwrap_or(source_format);
+                frame = oxmpeg_scale::convert_frame(&frame, back)?;
+            }
         }
-        Ok(vec![oxmpeg_scale::convert_frame(&frame, dst)?])
+
+        if let Some(dst) = self.dst_format {
+            let video = frame.video().ok_or(Error::InvalidData)?;
+            if video.format != dst {
+                frame = oxmpeg_scale::convert_frame(&frame, dst)?;
+            }
+        }
+        if let Some(sar) = self.dst_sar
+            && let Some(video) = frame.video_mut()
+        {
+            video.sample_aspect_ratio = sar;
+        }
+        Ok(vec![frame])
     }
 }
 
@@ -649,13 +701,16 @@ impl FilterFactory for ScaleFactory {
     }
 
     fn create(&self) -> Result<Box<dyn Filter>> {
-        Ok(Box::new(ScaleFilter::new(None)))
+        Ok(Box::new(ScaleFilter::new(None, None, None, None)))
     }
 
     /// Options of FFmpeg's `scale` (`libavfilter/vf_scale.c`): `format` is
-    /// the output pixel format. The CLI appends it to pin the encoder format.
+    /// the output pixel format, `w`/`h` the output size. The CLI appends
+    /// `format` to pin the encoder format.
     fn create_with_options(&self, options: &[(&str, &str)]) -> Result<Box<dyn Filter>> {
         let mut dst_format = None;
+        let mut dst_width = None;
+        let mut dst_height = None;
         for (key, value) in options {
             match *key {
                 "format" | "pix_fmt" | "pix_fmts" => {
@@ -663,12 +718,25 @@ impl FilterFactory for ScaleFactory {
                         Error::Other(format!("Invalid pixel format '{value}' for scale"))
                     })?);
                 }
+                "w" | "width" => {
+                    dst_width =
+                        Some(value.parse::<u32>().map_err(|_| {
+                            Error::Other(format!("Invalid width '{value}' for scale"))
+                        })?);
+                }
+                "h" | "height" => {
+                    dst_height = Some(value.parse::<u32>().map_err(|_| {
+                        Error::Other(format!("Invalid height '{value}' for scale"))
+                    })?);
+                }
                 other => {
                     return Err(Error::Other(format!("Unrecognized scale option '{other}'")));
                 }
             }
         }
-        Ok(Box::new(ScaleFilter::new(dst_format)))
+        Ok(Box::new(ScaleFilter::new(
+            dst_format, dst_width, dst_height, None,
+        )))
     }
 }
 

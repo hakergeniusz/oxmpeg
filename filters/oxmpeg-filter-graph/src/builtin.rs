@@ -14,11 +14,12 @@ use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_filter::registry::FilterFactory;
 use oxmpeg_filter::{
-    Filter, FilterDescriptor, FilterFlags, FilterFormat, FilterFormats, FilterPadDescriptor,
-    FilterPadDirection, FormatsConfig,
+    Filter, FilterDescriptor, FilterFlags, FilterFormat, FilterFormats, FilterGeometry,
+    FilterPadDescriptor, FilterPadDirection, FormatsConfig,
 };
 
 static VIDEO_IN: [FilterPadDescriptor; 1] = [FilterPadDescriptor {
@@ -148,12 +149,24 @@ pub struct SourceBuffer {
     desc: &'static FilterDescriptor,
     /// `pix_fmt` (video) or `sample_fmt` (audio) from the buffer options.
     format: Option<FilterFormat>,
+    /// `video_size` / `width` / `height` / `sar` from the buffer options.
+    geometry: FilterGeometry,
 }
 
 impl SourceBuffer {
     /// A source buffer for `desc` that advertises `format` on its output pad.
     pub fn new(desc: &'static FilterDescriptor, format: Option<FilterFormat>) -> Self {
-        Self { desc, format }
+        Self {
+            desc,
+            format,
+            geometry: FilterGeometry::any(),
+        }
+    }
+
+    /// Advertise a frame geometry on the output pad.
+    pub fn with_geometry(mut self, geometry: FilterGeometry) -> Self {
+        self.geometry = geometry;
+        self
     }
 }
 
@@ -173,6 +186,7 @@ impl Filter for SourceBuffer {
         if let Some(format) = self.format {
             cfg.outputs[0].formats = FilterFormats::List(vec![format]);
         }
+        cfg.outputs[0].geometry = self.geometry;
         Ok(())
     }
 
@@ -193,9 +207,11 @@ impl FilterFactory for BufferFactory {
     }
 
     /// Options of FFmpeg's `buffer` source (`libavfilter/buffersrc.c`
-    /// `buffer_options`): `pix_fmt`, `video_size`, `time_base`, ...
+    /// `buffer_options`): `pix_fmt`, `video_size`/`width`/`height`,
+    /// `sar`/`pixel_aspect`, `time_base`, ...
     fn create_with_options(&self, options: &[(&str, &str)]) -> Result<Box<dyn Filter>> {
         let mut format = None;
+        let mut geometry = FilterGeometry::any();
         for (key, value) in options {
             match *key {
                 "pix_fmt" => {
@@ -203,9 +219,18 @@ impl FilterFactory for BufferFactory {
                         .ok_or_else(|| Error::Other(format!("Invalid pixel format '{value}'")))?;
                     format = Some(FilterFormat::Pixel(pixel));
                 }
-                // Accepted like FFmpeg's buffersrc, but oxmpeg negotiates no
-                // geometry and the link config already carries the time base.
-                "video_size" | "time_base" | "pixel_aspect" | "frame_rate" => {}
+                "video_size" => {
+                    let (width, height) = parse_video_size(value)?;
+                    geometry.width = Some(width);
+                    geometry.height = Some(height);
+                }
+                "width" => geometry.width = Some(parse_dimension(value, "width")?),
+                "height" => geometry.height = Some(parse_dimension(value, "height")?),
+                "sar" | "pixel_aspect" => {
+                    geometry.sample_aspect_ratio = Some(parse_aspect_ratio(value)?);
+                }
+                // The link config already carries the time base and frame rate.
+                "time_base" | "frame_rate" => {}
                 other => {
                     return Err(Error::Other(format!(
                         "Unrecognized buffer source option '{other}'"
@@ -213,7 +238,9 @@ impl FilterFactory for BufferFactory {
                 }
             }
         }
-        Ok(Box::new(SourceBuffer::new(&BUFFER_DESC, format)))
+        Ok(Box::new(
+            SourceBuffer::new(&BUFFER_DESC, format).with_geometry(geometry),
+        ))
     }
 }
 
@@ -258,7 +285,139 @@ impl FilterFactory for AudioBufferFactory {
 
 inventory::submit!(&AudioBufferFactory as &dyn FilterFactory);
 
-builtin_filter!(BufferSinkFactory, BUFFERSINK_DESC);
+/// Sink buffer (`buffersink`), mirroring `libavfilter/buffersink.c`.
+///
+/// Frames are collected by the graph at [`crate::Graph::pull`], so the filter
+/// only takes part in format negotiation. FFmpeg's buffersink exposes the
+/// supported format lists as options; oxmpeg additionally accepts
+/// `video_size` so the application (the CLI's encoder) can state the frame
+/// size it requires, which lets the graph insert a scaler when a filter chain
+/// changes dimensions.
+#[derive(Debug)]
+pub struct SinkBuffer {
+    desc: &'static FilterDescriptor,
+    geometry: FilterGeometry,
+}
+
+impl SinkBuffer {
+    /// A sink buffer for `desc` that accepts any geometry.
+    pub fn new(desc: &'static FilterDescriptor) -> Self {
+        Self {
+            desc,
+            geometry: FilterGeometry::any(),
+        }
+    }
+
+    /// Require a frame geometry on the input pad.
+    pub fn with_geometry(mut self, geometry: FilterGeometry) -> Self {
+        self.geometry = geometry;
+        self
+    }
+}
+
+impl Filter for SinkBuffer {
+    fn descriptor(&self) -> &FilterDescriptor {
+        self.desc
+    }
+
+    fn activate(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn query_formats(&self, cfg: &mut FormatsConfig) -> Result<()> {
+        if let Some(pad) = cfg.inputs.first_mut() {
+            pad.geometry = pad.geometry.or(self.geometry);
+        }
+        Ok(())
+    }
+
+    fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
+        Ok(vec![frame])
+    }
+}
+
+struct BufferSinkFactory;
+
+impl FilterFactory for BufferSinkFactory {
+    fn descriptor(&self) -> &FilterDescriptor {
+        &BUFFERSINK_DESC
+    }
+
+    fn create(&self) -> Result<Box<dyn Filter>> {
+        Ok(Box::new(SinkBuffer::new(&BUFFERSINK_DESC)))
+    }
+
+    /// Options of FFmpeg's `buffersink` (`libavfilter/buffersink.c`
+    /// `buffersink_options`) plus the oxmpeg-specific `video_size`.
+    fn create_with_options(&self, options: &[(&str, &str)]) -> Result<Box<dyn Filter>> {
+        let mut geometry = FilterGeometry::any();
+        for (key, value) in options {
+            match *key {
+                "video_size" => {
+                    let (width, height) = parse_video_size(value)?;
+                    geometry.width = Some(width);
+                    geometry.height = Some(height);
+                }
+                "width" => geometry.width = Some(parse_dimension(value, "width")?),
+                "height" => geometry.height = Some(parse_dimension(value, "height")?),
+                "sar" | "pixel_aspect" => {
+                    geometry.sample_aspect_ratio = Some(parse_aspect_ratio(value)?);
+                }
+                // FFmpeg's buffersink format-list options; negotiation derives
+                // the accepted formats from the linked filters here.
+                "pixel_formats" | "colorspaces" | "colorranges" | "chromalocations"
+                | "alphamodes" => {}
+                other => {
+                    return Err(Error::Other(format!(
+                        "Unrecognized buffer sink option '{other}'"
+                    )));
+                }
+            }
+        }
+        Ok(Box::new(
+            SinkBuffer::new(&BUFFERSINK_DESC).with_geometry(geometry),
+        ))
+    }
+}
+
+inventory::submit!(&BufferSinkFactory as &dyn FilterFactory);
+
 builtin_filter!(AudioBufferSinkFactory, ABUFFERSINK_DESC);
 builtin_filter!(NullFactory, NULL_DESC);
 builtin_filter!(AudioNullFactory, ANULL_DESC);
+
+/// Parse FFmpeg's `WxH` image-size syntax (`av_parse_video_size`).
+fn parse_video_size(value: &str) -> Result<(u32, u32)> {
+    let (width, height) = value
+        .split_once(['x', 'X'])
+        .ok_or_else(|| Error::Other(format!("Invalid video size '{value}'")))?;
+    Ok((
+        parse_dimension(width, "width")?,
+        parse_dimension(height, "height")?,
+    ))
+}
+
+/// Parse one positive dimension component.
+fn parse_dimension(value: &str, name: &str) -> Result<u32> {
+    value
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&dimension| dimension > 0)
+        .ok_or_else(|| Error::Other(format!("Invalid {name} '{value}'")))
+}
+
+/// Parse an FFmpeg rational: `num:den`, `num/den` or a plain integer.
+fn parse_aspect_ratio(value: &str) -> Result<Rational> {
+    let (num, den) = match value.split_once([':', '/']) {
+        Some((num, den)) => (num, den),
+        None => (value, "1"),
+    };
+    let invalid = || Error::Other(format!("Invalid sample aspect ratio '{value}'"));
+    let num = num.trim().parse::<i32>().map_err(|_| invalid())?;
+    let den = den.trim().parse::<i32>().map_err(|_| invalid())?;
+    if num <= 0 || den <= 0 {
+        return Err(invalid());
+    }
+    Ok(Rational::new(num, den))
+}

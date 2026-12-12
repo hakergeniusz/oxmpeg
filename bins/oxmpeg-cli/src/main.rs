@@ -219,6 +219,8 @@ pub struct CliOptions {
     pub input_pixel_format: Option<String>,
     /// `-s` / `-video_size` of a rawvideo input.
     pub input_video_size: Option<(u32, u32)>,
+    /// Output-scoped `-s`: the encoder frame size.
+    pub output_video_size: Option<(u32, u32)>,
     pub seek_us: Option<i64>,
     pub duration_us: Option<i64>,
     pub frame_rate: Option<String>,
@@ -271,6 +273,7 @@ impl CliOptions {
             input_format: None,
             input_pixel_format: None,
             input_video_size: None,
+            output_video_size: None,
             seek_us: None,
             duration_us: None,
             frame_rate: None,
@@ -524,9 +527,18 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             }
             "-s" | "-video_size" => {
                 let value = take_value!(arg);
-                opts.record(scope_at(args, i, input_index), arg, &value);
+                let scope = scope_at(args, i, input_index);
+                opts.record(scope, arg, &value);
                 match parse_video_size(&value) {
-                    Ok(size) => opts.input_video_size = Some(size),
+                    Ok(size) => {
+                        // FFmpeg's -s is also an output option (the encoder
+                        // frame size); -video_size is the input-only alias.
+                        if arg == "-s" && scope == OptionScope::Output {
+                            opts.output_video_size = Some(size);
+                        } else {
+                            opts.input_video_size = Some(size);
+                        }
+                    }
                     Err(e) => {
                         opts.fail(format!("Invalid video size for option {arg}: {e}"));
                         return opts;
@@ -1608,12 +1620,28 @@ fn packet_time_us(pkt: &Packet, stream: &Stream) -> Option<i64> {
     Some(rescale_q(ts, stream.time_base, Rational::new(1, 1_000_000)))
 }
 
+/// Frame geometry at the two ends of a filter graph.
+///
+/// The source size is what the decoder produces; the sink size is what the
+/// encoder requires. When they differ, graph negotiation inserts a scaler
+/// (FFmpeg's `configure_output_video_filter()` inserts `scaler_out` for the
+/// same reason).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphGeometry {
+    /// Frame size produced by the source, advertised as `buffer`'s
+    /// `video_size`.
+    pub source: Option<(u32, u32)>,
+    /// Frame size required by the sink, advertised as `buffersink`'s
+    /// `video_size`.
+    pub sink: Option<(u32, u32)>,
+}
+
 /// Build a linear graph: buffer -> filter -> ... -> buffersink.
 ///
 /// Mirrors FFmpeg's `configure_filtergraph()` (fftools/ffmpeg_filter.c):
-/// the buffer source is created with the decoded stream's format
-/// (`configure_input_video_filter` / `configure_input_audio_filter`) and
-/// `Graph::config()` negotiates formats and inserts converters
+/// the buffer source is created with the decoded stream's format and
+/// geometry (`configure_input_video_filter` / `configure_input_audio_filter`)
+/// and `Graph::config()` negotiates formats and inserts converters
 /// (`avfilter_graph_config`).
 ///
 /// `time_base` is used for the links inside the chain; `sink_time_base` for
@@ -1625,6 +1653,7 @@ pub fn build_graph(
     sink_time_base: Rational,
     video: bool,
     source_format: FilterFormat,
+    geometry: GraphGeometry,
 ) -> oxmpeg_core::Result<Option<Graph>> {
     if specs.is_empty() {
         return Ok(None);
@@ -1642,12 +1671,16 @@ pub fn build_graph(
         time_base,
     };
 
-    // AVBufferSrcParameters: the source advertises the stream's format so the
-    // graph can convert it when a filter wants something else.
-    let source_options: Vec<(&str, String)> = match source_format {
+    // AVBufferSrcParameters: the source advertises the stream's format and
+    // frame size so the graph can convert it when a filter wants something
+    // else (buffersrc's `pix_fmt` / `video_size` options).
+    let mut source_options: Vec<(&str, String)> = match source_format {
         FilterFormat::Pixel(pixel) => vec![("pix_fmt", pixel.name().to_string())],
         FilterFormat::Sample(sample) => vec![("sample_fmt", sample.name().to_string())],
     };
+    if video && let Some((width, height)) = geometry.source {
+        source_options.push(("video_size", format!("{width}x{height}")));
+    }
     let source_options: Vec<(&str, &str)> = source_options
         .iter()
         .map(|(key, value)| (*key, value.as_str()))
@@ -1665,7 +1698,21 @@ pub fn build_graph(
         prev = node;
     }
 
-    let sink = graph.add_node_by_name("sink", sink_name)?;
+    // The sink stands for the encoder, whose frame size is fixed: a filter
+    // chain that changes dimensions gets a scaler back to it.
+    let sink_options: Vec<(&str, String)> = if video {
+        geometry
+            .sink
+            .map(|(width, height)| vec![("video_size", format!("{width}x{height}"))])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let sink_options: Vec<(&str, &str)> = sink_options
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let sink = graph.add_node_with_options("sink", sink_name, &sink_options)?;
     graph.link(
         prev,
         0,
@@ -2059,7 +2106,13 @@ fn build_pipeline(
             let supported: Vec<PixelFormat> = codec_registry::find_encoder(out_codec_id)
                 .map(|factory| factory.descriptor().supported_pixel_formats.to_vec())
                 .unwrap_or_default();
-            let out_pixel_format = if video_filter_specs.is_empty() {
+            // FFmpeg: the encoder frame size is -s on the output, or the
+            // filtered stream's size when unset. This CLI has no dynamic
+            // encoder reconfiguration, so the sink always states it.
+            let input_size = (in_params.width, in_params.height);
+            let out_video_size = opts.output_video_size.unwrap_or(input_size);
+            let needs_graph = !video_filter_specs.is_empty() || out_video_size != input_size;
+            let out_pixel_format = if !needs_graph {
                 in_params.pixel_format
             } else {
                 let preferred = if supported.contains(&in_params.pixel_format) {
@@ -2078,6 +2131,10 @@ fn build_pipeline(
                     in_stream.time_base,
                     true,
                     FilterFormat::Pixel(in_params.pixel_format),
+                    GraphGeometry {
+                        source: Some(input_size),
+                        sink: Some(out_video_size),
+                    },
                 )?;
                 preferred
             };
@@ -2090,8 +2147,8 @@ fn build_pipeline(
             video_decoder = Some(dec);
 
             let mut enc_builder = EncoderBuilder::new(out_codec_id, MediaType::Video);
-            enc_builder.width = in_params.width;
-            enc_builder.height = in_params.height;
+            enc_builder.width = out_video_size.0;
+            enc_builder.height = out_video_size.1;
             enc_builder.pixel_format = out_pixel_format;
             enc_builder.time_base = in_stream.time_base;
             // Honor `EncoderBuilder::with_thread_count`; `-threads` also keeps
@@ -2126,8 +2183,8 @@ fn build_pipeline(
                 oxmpeg_codec::decoder::CodecParameters::new(out_codec_id, MediaType::Video);
             out_params.extradata = encoder_extradata.unwrap_or_default();
             out_params.time_base = in_stream.time_base;
-            out_params.width = in_params.width;
-            out_params.height = in_params.height;
+            out_params.width = out_video_size.0;
+            out_params.height = out_video_size.1;
             out_params.pixel_format = out_pixel_format;
             let mut out_stream = Stream::new(output_streams.len(), out_params);
             out_stream.time_base = in_stream.time_base;
@@ -2206,6 +2263,7 @@ fn build_pipeline(
                     rate_time_base(out_rate),
                     false,
                     FilterFormat::Sample(in_params.sample_format),
+                    GraphGeometry::default(),
                 )?;
                 preferred
             };
