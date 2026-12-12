@@ -393,6 +393,9 @@ pub struct ColPic {
     pub frame_num: u32,
     /// True when the colocated picture is an MBAFF frame.
     pub mbaff: bool,
+    /// True when the colocated picture was decoded as separate fields
+    /// (FFmpeg `H264Picture.field_picture`).
+    pub field_picture: bool,
     /// Parity of the L1[0] list entry: 1 top, 2 bottom, 3 frame.
     pub reference: u8,
     /// True when L1[0] is a long-term reference.

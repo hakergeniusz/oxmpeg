@@ -261,7 +261,7 @@ fn setup_col_view<'a>(
     let mut mb_type_col = [0u8; 2];
 
     let col = &ctx.col;
-    let col_pic_field = col.reference != 3; // L1[0] entry is a single field
+    let col_pic_field = col.field_picture;
     let base_kind = base_kind_at(ctx, mb_xy);
     let col_mb_interlaced = base_kind & MBK_INTERLACED != 0;
 
