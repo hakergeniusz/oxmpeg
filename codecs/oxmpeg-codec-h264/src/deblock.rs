@@ -1371,26 +1371,10 @@ fn compute_mbaff_vert_bs(
         if cur_nnz != 0 || nbr_nnz != 0 {
             bs[i] = 2;
         } else {
-            // MV check — use NNZ-based bS=1 minimum, skip MV check for simplicity
-            // The MV check is complex for mixed-mode and rarely matters vs NNZ.
-            // Use bS=1 conservatively for non-zero MV difference.
-            let cur_blk = luma_block_idx(0, cur_block_row);
-            let nbr_blk = luma_block_idx(3, nbr_row);
-            let mvy_limit: u16 = if cur.mb_field { 2 } else { 4 };
-            if check_mv(
-                cur.ref_poc[cur_blk],
-                left.ref_poc[nbr_blk],
-                cur.mv[cur_blk],
-                left.mv[nbr_blk],
-                cur.ref_poc_l1[cur_blk],
-                left.ref_poc_l1[nbr_blk],
-                cur.mv_l1[cur_blk],
-                left.mv_l1[nbr_blk],
-                cur.list_count,
-                mvy_limit,
-            ) {
-                bs[i] = 1;
-            }
+            // FFmpeg h264_loopfilter.c:770: `bS[i] = 1 + !!(...)`. The MBAFF
+            // first vertical edge never checks MVs/refs, so a zero-NNZ pair
+            // still filters with bS=1.
+            bs[i] = 1;
         }
     }
 
@@ -1674,23 +1658,10 @@ fn deblock_mbaff_horiz_edge0(
                 if cur_nnz != 0 || above_nnz != 0 {
                     *bs_val = 2;
                 } else {
-                    let cur_blk = luma_block_idx(i, 0);
-                    let above_blk = luma_block_idx(i, 3);
-                    let mvy_limit: u16 = if cur.mb_field { 2 } else { 4 };
-                    if check_mv(
-                        cur.ref_poc[cur_blk],
-                        above.ref_poc[above_blk],
-                        cur.mv[cur_blk],
-                        above.mv[above_blk],
-                        cur.ref_poc_l1[cur_blk],
-                        above.ref_poc_l1[above_blk],
-                        cur.mv_l1[cur_blk],
-                        above.mv_l1[above_blk],
-                        cur.list_count,
-                        mvy_limit,
-                    ) {
-                        *bs_val = 1;
-                    }
+                    // FFmpeg h264_loopfilter.c:507: `bS[i] = 1 + !!(...)`.
+                    // Like the first vertical edge, this MBAFF special edge
+                    // never checks MVs/refs.
+                    *bs_val = 1;
                 }
             }
         }

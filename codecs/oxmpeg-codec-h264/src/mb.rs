@@ -854,6 +854,40 @@ fn finalize_skip_mb(ctx: &mut FrameDecodeContext, mb_x: u32, mb_y: u32, is_b_sli
     store_deblock_info(ctx, mb_idx, false, is_b_slice, qp, [0; 40], 0, false);
 }
 
+/// FFmpeg's loop-filter reference identity for one 4x4 block.
+///
+/// `cur_l0_ref_dpb`/`cur_l1_ref_dpb` hold `dpb * 4 + parity`, with parity 3
+/// for a frame entry. In an MBAFF field MB the reference list is the doubled
+/// field list: FFmpeg's `ref2frm` maps the raw field index `2*frame + p` to
+/// `4*frame_id + (1 + p)`, so the top and bottom field of one frame are
+/// distinct identities. Oxmpeg's list keeps one entry per frame, so encode the
+/// field actually sampled, `1 + ((raw ^ mb_y) & 1)` (h264_mb_template.c:83-90,
+/// the same parity `field_view_parity` uses for MC). Without it both fields
+/// collapse to one identity and internal-edge bS falls to 0.
+fn field_ref_identity(
+    ctx: &FrameDecodeContext,
+    mb_idx: usize,
+    blk: usize,
+    id: i32,
+    list1: bool,
+) -> i32 {
+    if id < 0 || id & 3 != 3 || !ctx.is_mbaff || !ctx.mb_field {
+        return id;
+    }
+    let mb_x = mb_idx as u32 % ctx.mb_width;
+    let mb_y = mb_idx as u32 / ctx.mb_width;
+    let raw = if list1 {
+        ctx.mv_ctx.raw_l1(mb_x, mb_y, blk)
+    } else {
+        ctx.mv_ctx.raw_l0(mb_x, mb_y, blk)
+    };
+    if raw < 0 {
+        return id;
+    }
+    let parity = 1 + ((raw as u32 ^ mb_y) & 1) as i32;
+    (id & !3) | parity
+}
+
 /// Store `MbDeblockInfo` for the deblocking filter after decoding a macroblock.
 ///
 /// Copies the current MV and ref_idx from `mv_ctx` into `mb_info[mb_idx]`,
@@ -894,6 +928,7 @@ fn store_deblock_info(
             } else {
                 i32::MIN
             };
+            *id = field_ref_identity(ctx, mb_idx, blk, *id, false);
         }
         if is_b_slice {
             deblock_mv_l1.copy_from_slice(&ctx.mv_ctx.mv_l1[mb_idx_base..mb_idx_base + 16]);
@@ -907,6 +942,7 @@ fn store_deblock_info(
                 } else {
                     i32::MIN
                 };
+                *id = field_ref_identity(ctx, mb_idx, blk, *id, true);
             }
         }
     }
