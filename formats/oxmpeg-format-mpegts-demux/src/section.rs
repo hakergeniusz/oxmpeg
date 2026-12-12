@@ -101,6 +101,8 @@ impl SectionFilter {
 #[derive(Debug, Clone)]
 pub struct SectionHeader {
     pub tid: u8,
+    /// Table ID extension: transport_stream_id for PAT, program_number for PMT.
+    pub id: u16,
     pub version: u8,
     pub current_next: u8,
 }
@@ -113,6 +115,7 @@ pub fn parse_section_header(section: &[u8]) -> Option<SectionHeader> {
     }
     let end = section.len() - 4;
     let tid = *section.first()?;
+    let id = u16::from_be_bytes([*section.get(3)?, *section.get(4)?]);
     let val = *section.get(5)?;
     let version = (val >> 1) & 0x1f;
     let current_next = val & 0x01;
@@ -121,6 +124,7 @@ pub fn parse_section_header(section: &[u8]) -> Option<SectionHeader> {
     }
     Some(SectionHeader {
         tid,
+        id,
         version,
         current_next,
     })

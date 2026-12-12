@@ -1394,6 +1394,39 @@ fn cmd_probe(path: &str) -> oxmpeg_core::Result<()> {
         }
     }
 
+    if !ctx.chapters.is_empty() {
+        eprintln!("  Chapters:");
+        for (i, chapter) in ctx.chapters.iter().enumerate() {
+            let to_seconds =
+                |ts: i64| ts as f64 * chapter.time_base.num as f64 / chapter.time_base.den as f64;
+            if chapter.end == NOPTS_VALUE {
+                eprintln!("    Chapter #{i}: start {:.6}", to_seconds(chapter.start));
+            } else {
+                eprintln!(
+                    "    Chapter #{i}: start {:.6}, end {:.6}",
+                    to_seconds(chapter.start),
+                    to_seconds(chapter.end)
+                );
+            }
+            if !chapter.metadata.is_empty() {
+                eprintln!("      Metadata:");
+                for (key, value) in chapter.metadata.iter() {
+                    eprintln!("        {key:<15} : {value}");
+                }
+            }
+        }
+    }
+
+    for program in &ctx.programs {
+        eprintln!(
+            "  Program {} (PMT PID {:#x}, PCR PID {:#x})",
+            program.id, program.pmt_pid, program.pcr_pid
+        );
+        for &index in &program.stream_indices {
+            eprintln!("    Stream #0:{index}");
+        }
+    }
+
     Ok(())
 }
 
@@ -1907,6 +1940,13 @@ fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
 
     // Open output
     let mut output = OutputContext::create(output_path, &format_name, &output_streams)?;
+
+    // FFmpeg copies chapters from the first input file that has them
+    // (ffmpeg_mux_init.c copy_chapters()). Muxers that emit chapters in their
+    // trailer accept them after the header has been written.
+    if let Some(input) = inputs.iter().find(|i| !i.chapters.is_empty()) {
+        output.set_chapters(&input.chapters)?;
+    }
 
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;

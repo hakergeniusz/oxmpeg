@@ -28,7 +28,7 @@ use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::{Rational, rescale_q};
-use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
@@ -228,6 +228,7 @@ struct MatroskaMuxer {
     info_pos: u64,
     tracks_pos: u64,
     tags_pos: u64,
+    chapters_pos: u64,
     cues_pos: u64,
     end_pos: u64,
 
@@ -241,6 +242,7 @@ struct MatroskaMuxer {
     cluster_open: bool,
 
     cues: Vec<CuePoint>,
+    chapters: Vec<Chapter>,
     duration: i64,
     header_written: bool,
 }
@@ -257,6 +259,7 @@ impl MatroskaMuxer {
             info_pos: 0,
             tracks_pos: 0,
             tags_pos: 0,
+            chapters_pos: 0,
             cues_pos: 0,
             end_pos: 0,
             info_buf: Vec::new(),
@@ -268,6 +271,7 @@ impl MatroskaMuxer {
             cluster_pts: 0,
             cluster_open: false,
             cues: Vec::new(),
+            chapters: Vec::new(),
             duration: 0,
             header_written: false,
         }
@@ -455,6 +459,69 @@ impl MatroskaMuxer {
         (buf, duration_offsets)
     }
 
+    /// Build the Chapters master, or an empty buffer when no chapters are
+    /// configured. Mirrors FFmpeg's `mkv_write_chapters()`: times are rescaled
+    /// from the chapter time base to Matroska's 1/1e9 scale, UIDs are
+    /// regenerated when any chapter lacks a unique one, and the EditionEntry
+    /// is flagged default outside WebM.
+    fn build_chapters(&self) -> Result<Vec<u8>> {
+        if self.chapters.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut body = Vec::new();
+        if self.mode.write_crc() {
+            put_crc_placeholder(&mut body);
+        }
+
+        let mut edition = Vec::new();
+        if self.mode != Mode::Webm {
+            put_uint(&mut edition, ID_EDITION_FLAG_DEFAULT, 1);
+        }
+
+        // mkv_new_chapter_ids_needed(): regenerate every UID if one is zero
+        // or a duplicate.
+        let create_new_ids = self
+            .chapters
+            .iter()
+            .enumerate()
+            .any(|(i, c)| c.id == 0 || self.chapters[..i].iter().any(|prev| prev.id == c.id));
+
+        let scale = Rational::new(1, 1_000_000_000);
+        for (i, chapter) in self.chapters.iter().enumerate() {
+            let start = rescale_q(chapter.start, chapter.time_base, scale);
+            let end = rescale_q(chapter.end, chapter.time_base, scale);
+            if start < 0 || start > end || end < 0 {
+                return Err(Error::InvalidData);
+            }
+            let uid = if create_new_ids {
+                i as u64 + 1
+            } else {
+                chapter.id as u64
+            };
+            let mut atom = Vec::new();
+            put_uint(&mut atom, ID_CHAPTER_UID, uid);
+            put_uint(&mut atom, ID_CHAPTER_TIME_START, start as u64);
+            put_uint(&mut atom, ID_CHAPTER_TIME_END, end as u64);
+            if let Some(title) = chapter.metadata.get("title") {
+                let mut display = Vec::new();
+                put_binary(&mut display, ID_CHAP_STRING, title.as_bytes());
+                put_binary(&mut display, ID_CHAP_LANGUAGE, b"und");
+                put_id(&mut atom, ID_CHAPTER_DISPLAY);
+                put_length(&mut atom, display.len() as u64);
+                atom.extend_from_slice(&display);
+            }
+            put_id(&mut edition, ID_CHAPTER_ATOM);
+            put_length(&mut edition, atom.len() as u64);
+            edition.extend_from_slice(&atom);
+        }
+
+        put_id(&mut body, ID_EDITION_ENTRY);
+        put_length(&mut body, edition.len() as u64);
+        body.extend_from_slice(&edition);
+        Self::finish_crc(&mut body);
+        Ok(Self::wrap_master(ID_CHAPTERS, body))
+    }
+
     /// Format FFmpeg's duration string: `%02d:%02d:%012.9f`, padded to 19
     /// bytes with the trailing NUL that FFmpeg writes.
     fn duration_string(seconds: f64) -> [u8; DURATION_STRING_LENGTH] {
@@ -478,6 +545,9 @@ impl MatroskaMuxer {
         let mut entries = vec![(ID_INFO, self.info_pos), (ID_TRACKS, self.tracks_pos)];
         if self.seekable {
             entries.push((ID_TAGS, self.tags_pos));
+        }
+        if self.chapters_pos != 0 {
+            entries.push((ID_CHAPTERS, self.chapters_pos));
         }
         if !self.cues.is_empty() {
             entries.push((ID_CUES, self.cues_pos));
@@ -772,6 +842,15 @@ impl Muxer for MatroskaMuxer {
         self.flush_cluster(io)?;
         self.bind_cues_to_cluster();
 
+        // Chapters go out in the trailer, before Cues, exactly like
+        // mkv_write_chapters() in FFmpeg. The SeekHead entry for them is
+        // added when the SeekHead is rewritten below.
+        let chapters = self.build_chapters()?;
+        if !chapters.is_empty() {
+            self.chapters_pos = io.tell()?;
+            io.write_bytes(&chapters)?;
+        }
+
         if !self.seekable {
             // Non-seekable output cannot be patched: the Cluster is complete
             // and the Segment keeps its unknown size. FFmpeg also omits
@@ -840,6 +919,11 @@ impl Muxer for MatroskaMuxer {
             segment_size = end_pos - self.segment_content_start,
             "Matroska trailer written"
         );
+        Ok(())
+    }
+
+    fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
+        self.chapters = chapters.to_vec();
         Ok(())
     }
 }

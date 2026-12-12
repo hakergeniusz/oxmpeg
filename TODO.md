@@ -66,7 +66,7 @@ Remaining optimizations:
 - [x] **Buffer pool** — `BufferPool` for `PictureBuffer` reuse via `SharedPicture::Drop` reclaim.
 - [ ] **Error context** — add "where/why" info to errors. Currently errors are flat enums with no call-site context.
 - [ ] **Demuxer read_close** — the Demuxer trait has no cleanup method. Not critical (Rust's Drop handles most cases) but FFmpeg has it.
-- [ ] **Chapters/programs** — the DemuxerHeader has no chapter or program info. Needed for Matroska/MP4 chapter support.
+- [ ] **Chapters/programs** — `DemuxerHeader` now carries `chapters` and `programs`; Matroska chapters are demuxed (SeekHead lookup included) and muxed back, and MPEG-TS programs are exposed from PAT/PMT. Remaining: MP4 chapter support (`chpl` box or `udta` chapter track), and other chapter carriers (e.g. MP3 ID3, Ogg).
 - [ ] **find_stream_info equivalent** — for formats that need to read some packets before stream params are fully known.
 
 ## Crates to evaluate later

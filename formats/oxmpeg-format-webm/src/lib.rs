@@ -23,9 +23,10 @@ use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
+use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::{
-    Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
-    SeekFlags, Stream,
+    Chapter, Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX,
+    ProbeData, SeekFlags, Stream,
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
@@ -84,10 +85,32 @@ const DISCARD_PADDING: u32 = 0x75A2;
 const EBML_VOID: u32 = 0xEC;
 const EBML_CRC32: u32 = 0xBF;
 
-// Other top-level elements to skip
+// SeekHead
 const SEEK_HEAD: u32 = 0x114D_9B74;
-const CUES: u32 = 0x1C53_BB6B;
+const SEEK: u32 = 0x4DBB;
+const SEEK_ID: u32 = 0x53AB;
+const SEEK_POSITION: u32 = 0x53AC;
+
+// Chapters (matroska.h MATROSKA_ID_*)
 const CHAPTERS: u32 = 0x1043_A770;
+const EDITION_ENTRY: u32 = 0x45B9;
+const EDITION_UID: u32 = 0x45BC;
+const EDITION_FLAG_HIDDEN: u32 = 0x45BD;
+const EDITION_FLAG_DEFAULT: u32 = 0x45DB;
+const EDITION_FLAG_ORDERED: u32 = 0x45DD;
+const CHAPTER_ATOM: u32 = 0xB6;
+const CHAPTER_UID: u32 = 0x73C4;
+const CHAPTER_TIME_START: u32 = 0x91;
+const CHAPTER_TIME_END: u32 = 0x92;
+const CHAPTER_DISPLAY: u32 = 0x80;
+const CHAP_STRING: u32 = 0x85;
+const CHAP_LANGUAGE: u32 = 0x437C;
+const CHAP_COUNTRY: u32 = 0x437E;
+const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
+const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
+
+// Other top-level elements to skip
+const CUES: u32 = 0x1C53_BB6B;
 const TAGS: u32 = 0x1254_C367;
 const ATTACHMENTS: u32 = 0x1941_A469;
 
@@ -333,6 +356,34 @@ struct TrackInfo {
 }
 
 // ---------------------------------------------------------------------------
+// Chapter info parsed from the Chapters element
+// ---------------------------------------------------------------------------
+
+/// One `ChapterAtom` entry, mirroring FFmpeg's `MatroskaChapter`.
+#[derive(Debug, Clone)]
+struct MatroskaChapter {
+    /// ChapterTimeStart in nanoseconds, or `NOPTS_VALUE` when absent.
+    start: i64,
+    /// ChapterTimeEnd in nanoseconds, or `NOPTS_VALUE` when absent.
+    end: i64,
+    /// ChapterUID (0 when absent).
+    uid: u64,
+    /// Title from the first ChapterDisplay/ChapString pair.
+    title: Option<String>,
+}
+
+impl MatroskaChapter {
+    fn new() -> Self {
+        Self {
+            start: NOPTS_VALUE,
+            end: NOPTS_VALUE,
+            uid: 0,
+            title: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // WebM demuxer state
 // ---------------------------------------------------------------------------
 
@@ -350,6 +401,11 @@ struct WebmDemuxer {
     cluster_end: Option<u64>,
     /// Byte position of the end of the segment (None if unknown size).
     segment_end: Option<u64>,
+    /// (element ID, position relative to segment data start) pairs from the
+    /// SeekHead, used to find Chapters written after the clusters.
+    seek_entries: Vec<(u32, u64)>,
+    /// Chapters parsed from the Chapters element.
+    chapters: Vec<Chapter>,
 }
 
 impl WebmDemuxer {
@@ -361,6 +417,8 @@ impl WebmDemuxer {
             in_cluster: false,
             cluster_end: None,
             segment_end: None,
+            seek_entries: Vec::new(),
+            chapters: Vec::new(),
         }
     }
 
@@ -737,6 +795,192 @@ impl WebmDemuxer {
         Ok(())
     }
 
+    /// Parse the SeekHead element into (element ID, position relative to the
+    /// segment data start) pairs. Positions are used to find level-one
+    /// elements written after the clusters, like Chapters.
+    fn parse_seek_head(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+
+            if child_id != SEEK {
+                skip_element(io, child_size)?;
+                continue;
+            }
+            if child_size == SIZE_UNKNOWN {
+                return Err(Error::InvalidData);
+            }
+            let seek_end = io.tell()? + child_size;
+            let mut seek_id: Option<u32> = None;
+            let mut seek_position: Option<u64> = None;
+            while io.tell()? < seek_end {
+                let grandchild_id = read_element_id(io)?;
+                let grandchild_size = read_vint_size(io)?;
+                match grandchild_id {
+                    SEEK_ID => {
+                        if grandchild_size == 0 || grandchild_size > 4 {
+                            return Err(Error::InvalidData);
+                        }
+                        let bytes = io.read_up_to(grandchild_size as usize)?;
+                        if bytes.len() != grandchild_size as usize {
+                            return Err(Error::Eof);
+                        }
+                        let mut id = 0u32;
+                        for &b in &bytes {
+                            id = (id << 8) | u32::from(b);
+                        }
+                        seek_id = Some(id);
+                    }
+                    SEEK_POSITION => {
+                        seek_position = Some(read_uint(io, grandchild_size)?);
+                    }
+                    _ => skip_element(io, grandchild_size)?,
+                }
+            }
+            if let (Some(id), Some(position)) = (seek_id, seek_position) {
+                trace!(id, position, "SeekHead entry");
+                self.seek_entries.push((id, position));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse the Chapters master element and append the resulting chapters.
+    fn parse_chapters(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        let end = io.tell()? + size;
+        let mut entries: Vec<MatroskaChapter> = Vec::new();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            if child_id == EDITION_ENTRY {
+                self.parse_edition_entry(io, child_size, &mut entries)?;
+            } else {
+                skip_element(io, child_size)?;
+            }
+        }
+
+        // matroska_read_header(): only chapters with a start time, a non-zero
+        // UID and a strictly increasing start time become AVChapters. This
+        // drops nested atoms, which repeat their parent's start time.
+        let mut max_start = 0i64;
+        for entry in entries {
+            if entry.start == NOPTS_VALUE
+                || entry.uid == 0
+                || (max_start != 0 && entry.start <= max_start)
+            {
+                continue;
+            }
+            let start = entry.start;
+            self.add_chapter(entry);
+            max_start = start;
+        }
+
+        Ok(())
+    }
+
+    /// Parse one EditionEntry, collecting its direct ChapterAtom children.
+    fn parse_edition_entry(
+        &mut self,
+        io: &mut BufferedIo,
+        size: u64,
+        entries: &mut Vec<MatroskaChapter>,
+    ) -> Result<()> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                CHAPTER_ATOM => entries.push(self.parse_chapter_atom(io, child_size)?),
+                EDITION_UID | EDITION_FLAG_HIDDEN | EDITION_FLAG_DEFAULT | EDITION_FLAG_ORDERED => {
+                    skip_element(io, child_size)?
+                }
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse one ChapterAtom. Nested ChapterAtoms are skipped, matching
+    /// FFmpeg's `matroska_chapter_entry` syntax where they map to EBML_NONE.
+    fn parse_chapter_atom(&mut self, io: &mut BufferedIo, size: u64) -> Result<MatroskaChapter> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+        let mut chapter = MatroskaChapter::new();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                CHAPTER_TIME_START => chapter.start = read_uint(io, child_size)? as i64,
+                CHAPTER_TIME_END => chapter.end = read_uint(io, child_size)? as i64,
+                CHAPTER_UID => chapter.uid = read_uint(io, child_size)?,
+                CHAPTER_DISPLAY => self.parse_chapter_display(io, child_size, &mut chapter)?,
+                CHAPTER_FLAG_HIDDEN | CHAPTER_FLAG_ENABLED => skip_element(io, child_size)?,
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(chapter)
+    }
+
+    /// Parse a ChapterDisplay element into the chapter title.
+    fn parse_chapter_display(
+        &mut self,
+        io: &mut BufferedIo,
+        size: u64,
+        chapter: &mut MatroskaChapter,
+    ) -> Result<()> {
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                CHAP_STRING => chapter.title = Some(read_string(io, child_size)?),
+                CHAP_LANGUAGE | CHAP_COUNTRY => skip_element(io, child_size)?,
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(())
+    }
+
+    /// `avpriv_new_chapter()`: reject a chapter whose end precedes its start,
+    /// replace a chapter with the same ID, otherwise append.
+    fn add_chapter(&mut self, entry: MatroskaChapter) {
+        let id = entry.uid as i64;
+        if entry.end != NOPTS_VALUE && entry.start > entry.end {
+            warn!(
+                start = entry.start,
+                end = entry.end,
+                "chapter end time before start; dropping"
+            );
+            return;
+        }
+        // Matroska chapter times are nanoseconds; FFmpeg passes
+        // (AVRational){1, 1000000000} to avpriv_new_chapter().
+        let mut chapter = Chapter::new(id, Rational::new(1, 1_000_000_000), entry.start, entry.end);
+        if let Some(title) = entry.title {
+            chapter.set_title(title);
+        }
+        if let Some(existing) = self.chapters.iter_mut().find(|c| c.id == id) {
+            *existing = chapter;
+        } else {
+            self.chapters.push(chapter);
+        }
+    }
+
     /// Enter a cluster: parse the Cluster element header and extract the
     /// cluster timecode. After this, the IO position is at the first child
     /// element after the timecode (or at the start of child elements if no
@@ -826,7 +1070,19 @@ impl Demuxer for WebmDemuxer {
                     self.enter_cluster(io, child_size)?;
                     break;
                 }
-                SEEK_HEAD | CUES | CHAPTERS | TAGS | ATTACHMENTS => {
+                SEEK_HEAD => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    self.parse_seek_head(io, child_size)?;
+                }
+                CHAPTERS => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    self.parse_chapters(io, child_size)?;
+                }
+                CUES | TAGS | ATTACHMENTS => {
                     trace!(
                         id = child_id,
                         size = child_size,
@@ -859,6 +1115,23 @@ impl Demuxer for WebmDemuxer {
         if self.timecode_scale_ns == 0 {
             warn!("TimecodeScale is 0, invalid");
             return Err(Error::InvalidData);
+        }
+
+        // Chapters are commonly written after the clusters. Follow the
+        // SeekHead entry for them (FFmpeg's matroska_execute_seekhead()) and
+        // then resume after the cluster header we just parsed.
+        if self.chapters.is_empty()
+            && io.is_seekable()
+            && let Some(&(_, position)) = self.seek_entries.iter().find(|(id, _)| *id == CHAPTERS)
+        {
+            let resume = io.tell()?;
+            io.seek(seg_data_start + position)?;
+            let id = read_element_id(io)?;
+            let size = read_vint_size(io)?;
+            if id == CHAPTERS && size != SIZE_UNKNOWN {
+                self.parse_chapters(io, size)?;
+            }
+            io.seek(resume)?;
         }
 
         // 4. Build output streams.
@@ -925,6 +1198,8 @@ impl Demuxer for WebmDemuxer {
             metadata: Metadata::new(),
             duration: 0,
             start_time: 0,
+            chapters: std::mem::take(&mut self.chapters),
+            programs: Vec::new(),
         })
     }
 

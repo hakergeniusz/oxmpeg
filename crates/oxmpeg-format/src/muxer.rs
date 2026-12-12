@@ -7,7 +7,7 @@ use oxmpeg_core::packet::Packet;
 use oxmpeg_codec::bitstream_filter::{BitstreamFilter, create_initialized_bitstream_filter};
 use oxmpeg_codec::decoder::CodecParameters;
 
-use crate::demuxer::Stream;
+use crate::demuxer::{Chapter, Stream};
 use crate::io::BufferedIo;
 
 bitflags! {
@@ -57,6 +57,18 @@ pub trait Muxer: Send {
     /// [`Muxer::write_header`] runs.
     fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
         let _ = (key, value);
+        Ok(())
+    }
+
+    /// Set the chapters to write (FFmpeg's `AVFormatContext->chapters`, filled
+    /// by the `-map_chapters` mapping before `avformat_write_header()`).
+    ///
+    /// Additive default: a no-op, so every existing muxer compiles unchanged.
+    /// Muxers that write chapters override this and store them until the
+    /// header or trailer emits them; the Matroska muxer writes them in the
+    /// trailer, exactly like FFmpeg's `mkv_write_chapters()`.
+    fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
+        let _ = chapters;
         Ok(())
     }
 
