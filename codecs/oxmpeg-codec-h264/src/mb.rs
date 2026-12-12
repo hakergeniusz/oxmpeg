@@ -575,6 +575,10 @@ pub struct FrameDecodeContext {
     /// True if chroma planes exist (chroma_format_idc != 0).
     /// When false (monochrome), chroma bitstream data is absent and U/V planes are 128-filled.
     pub decode_chroma: bool,
+    /// FFmpeg's `decode_chroma` entropy flag: true only for 4:2:0/4:2:2.
+    /// In 4:4:4 the chroma syntax is coded with the luma residual syntax
+    /// (decode_luma_residual for p=1,2), so this is false there.
+    pub entropy_chroma: bool,
     /// True if the SPS has frame_mbs_only_flag=false (MBAFF capable).
     /// Used by `compute_mbaff_neighbors` to decide neighbor addressing.
     pub is_mbaff: bool,
@@ -611,6 +615,7 @@ impl FrameDecodeContext {
         let height = mb_height * 16;
 
         let decode_chroma = sps.chroma_format_idc != 0;
+        let entropy_chroma = matches!(sps.chroma_format_idc, 1 | 2);
         // Monochrome: fill U/V with 128 (mid-gray). FFmpeg outputs monochrome as
         // yuv420p with U/V=128, not gray8. Chroma prediction/MC on 128-filled planes
         // naturally produces 128, so no additional guards needed in reconstruction.
@@ -748,6 +753,7 @@ impl FrameDecodeContext {
             last_qscale_diff: 0,
             slice_deblock_params: Vec::new(),
             decode_chroma,
+            entropy_chroma,
             is_mbaff: !sps.frame_mbs_only_flag && sps.mb_aff,
             fmo_active: false,
             mb_field: false,
@@ -841,17 +847,17 @@ fn finalize_skip_mb(ctx: &mut FrameDecodeContext, mb_x: u32, mb_y: u32, is_b_sli
         "MB_KIND_SKIP"
     );
 
-    let nz = [0u8; 40];
+    let nz = [0u8; 48];
     let modes = if ctx.constrained_intra_pred {
         [-1i8; 16] // unavailable for constrained intra prediction
     } else {
         [2i8; 16] // DC_PRED for inter MBs
     };
     ctx.neighbor_ctx
-        .update_after_mb(mb_x, &nz, &modes, ctx.pic.chroma_format_idc == 2);
+        .update_after_mb(mb_x, &nz, &modes, ctx.pic.chroma_format_idc);
     ctx.neighbor_ctx.left_available = true;
     let qp = ctx.qp;
-    store_deblock_info(ctx, mb_idx, false, is_b_slice, qp, [0; 40], 0, false);
+    store_deblock_info(ctx, mb_idx, false, is_b_slice, qp, [0; 48], 0, false);
 }
 
 /// Deblock reference identity of one 4x4 block, mirroring FFmpeg's ref2frm
@@ -895,7 +901,7 @@ fn store_deblock_info(
     is_intra: bool,
     is_b_slice: bool,
     qp: u8,
-    non_zero_count: [u8; 40],
+    non_zero_count: [u8; 48],
     cbp: u8,
     is_cabac: bool,
 ) {
@@ -1333,7 +1339,7 @@ pub fn decode_macroblock(
         num_ref_l0,
         num_ref_l1,
         ctx.direct_8x8_inference_flag,
-        ctx.decode_chroma,
+        ctx.entropy_chroma,
         ctx.mb_field,
         mbaff,
         _sps.chroma_format_idc,
@@ -1463,16 +1469,40 @@ pub fn apply_macroblock(
                     mb.luma_coeffs[blk][sub_y * 4 + sub_x] as u8;
             }
         }
-        // Copy chroma samples (8x8 each) — skip for monochrome (U/V stay 128).
-        if ctx.decode_chroma {
+        // 4:4:4: Cb/Cr are full 16x16 luma-style planes.
+        if ctx.pic.chroma_format_idc == 3 {
+            for p in 1..3usize {
+                let plane = if p == 1 {
+                    &mut ctx.pic.u
+                } else {
+                    &mut ctx.pic.v
+                };
+                for y in 0..16u32 {
+                    for x in 0..16u32 {
+                        let blk = ((y / 4) * 4 + (x / 4)) as usize;
+                        let sub_y = (y % 4) as usize;
+                        let sub_x = (x % 4) as usize;
+                        plane[luma_base + y as usize * luma_stride + x as usize] =
+                            mb.luma_coeffs[p * 16 + blk][sub_y * 4 + sub_x] as u8;
+                    }
+                }
+            }
+        } else if ctx.decode_chroma {
+            // Copy chroma samples (8x8 each) — skip for monochrome (U/V stay 128).
             let (chroma_base, chroma_stride) = chroma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
+            // 4:2:0 has 8x8 chroma planes, 4:2:2 has 8x16.
+            let chroma_rows = if ctx.pic.chroma_format_idc == 2 {
+                16
+            } else {
+                8
+            };
             for plane_idx in 0..2usize {
                 let plane = if plane_idx == 0 {
                     &mut ctx.pic.u
                 } else {
                     &mut ctx.pic.v
                 };
-                for y in 0..8u32 {
+                for y in 0..chroma_rows {
                     for x in 0..8u32 {
                         let blk = ((y / 4) * 2 + (x / 4)) as usize;
                         let sub_y = (y % 4) as usize;
@@ -1620,7 +1650,7 @@ pub fn apply_macroblock(
         mb_x,
         &mb.non_zero_count,
         &intra4x4_modes,
-        ctx.pic.chroma_format_idc == 2,
+        ctx.pic.chroma_format_idc,
     );
     ctx.neighbor_ctx.left_available = true;
 
@@ -2295,7 +2325,7 @@ fn decode_inter_mb(
     // SP/SI inter MBs reconstruct through the SP process instead (8.5.2).
     let cbp_luma = mb.cbp & 0x0F;
     if sp_smb {
-        reconstruct_sp_luma_mb(ctx, &mb.luma_coeffs, slice_hdr, mb_x, mb_y, qp);
+        reconstruct_sp_luma_mb(ctx, &mb.luma_coeffs[..16], slice_hdr, mb_x, mb_y, qp);
     } else if cbp_luma != 0 {
         if mb.transform_size_8x8_flag {
             // 8x8 transform inter residual (High profile)
@@ -2378,6 +2408,8 @@ fn decode_inter_mb(
         }
     }
 
+    dequant_extra_444_planes(ctx, mb, chroma_qp);
+
     {
         let (luma_off, _stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
         let mut final_row0 = [0u8; 16];
@@ -2408,7 +2440,7 @@ fn is_sp_smb(ctx: &FrameDecodeContext, slice_hdr: &SliceHeader, mb: &Macroblock)
 /// residual levels, dequantize at QP_S and inverse transform (JM itrans_sp).
 fn reconstruct_sp_luma_mb(
     ctx: &mut FrameDecodeContext,
-    levels: &[[i16; 16]; 16],
+    levels: &[[i16; 16]],
     slice_hdr: &SliceHeader,
     mb_x: u32,
     mb_y: u32,
@@ -3817,6 +3849,48 @@ fn decode_b_8x8_mb(
     }
 }
 
+/// Dequantize the Cb/Cr residual of a 4:4:4 macroblock.
+///
+/// In 4:4:4 the chroma planes are coded with the luma residual syntax and
+/// reconstructed like luma with `qscale = chroma_qp[p-1]` and dequant table
+/// `[p]` (intra) or `[3+p]` (inter). The high-depth reconstruction in
+/// `hires.rs` reuses these dequantized coefficients, so the generic 8-bit
+/// pass must fill them even though it writes only the u8 luma plane.
+fn dequant_extra_444_planes(ctx: &mut FrameDecodeContext, mb: &mut Macroblock, chroma_qp: [u8; 2]) {
+    if ctx.pic.chroma_format_idc != 3 {
+        return;
+    }
+    let cbp_luma = mb.cbp & 0x0F;
+    if cbp_luma == 0 {
+        return;
+    }
+    for p in 1..3usize {
+        let qp = chroma_qp[p - 1] as usize;
+        if mb.transform_size_8x8_flag {
+            // cqm = 3 + p for inter Cb/Cr 8x8 (FFmpeg dequant8_coeff[cqm]).
+            let table = &ctx.dequant8.coeffs[3 + p][qp];
+            for i8x8 in 0..4 {
+                if cbp_luma & (1 << i8x8) != 0 {
+                    dequant::dequant_8x8(&mut mb.luma_8x8_coeffs[p * 4 + i8x8], table);
+                }
+            }
+        } else {
+            let table = &ctx.dequant4.coeffs[3 + p][qp];
+            for (block, &(blk_x, blk_y)) in BLOCK_INDEX_TO_XY.iter().enumerate() {
+                let group_8x8 = (blk_y / 2) * 2 + (blk_x / 2);
+                if cbp_luma & (1 << group_8x8) != 0 {
+                    let raster_idx = block_to_raster(block);
+                    dequant::dequant_4x4_wide(
+                        &mut mb.luma_coeffs32[p * 16 + raster_idx],
+                        &mb.luma_coeffs[p * 16 + raster_idx],
+                        table,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Add residual coefficients on top of B-frame MC prediction.
 #[allow(clippy::too_many_arguments)]
 fn add_b_residual(
@@ -3909,6 +3983,7 @@ fn add_b_residual(
             }
         }
     }
+    dequant_extra_444_planes(ctx, mb, chroma_qp);
     decode_chroma_inter(ctx, mb, mb_x, mb_y, chroma_qp);
 }
 
@@ -4491,6 +4566,10 @@ fn decode_chroma_inter(
     chroma_qp: [u8; 2],
 ) {
     let cbp_chroma = (mb.cbp >> 4) & 3;
+    if ctx.pic.chroma_format_idc == 3 {
+        // 4:4:4 chroma is reconstructed through the luma-style plane path.
+        return;
+    }
     let chroma422 = ctx.pic.chroma_format_idc == 2;
     let max_qp = 51 + ctx.pic.qp_bd_offset();
     let c_qps = chroma_qp.map(|qp| {
@@ -5046,7 +5125,7 @@ fn decode_intra16x16(
     // Luma DC: inverse Hadamard + dequant (i32 output to avoid i16 overflow)
     let qmul = dequant::dc_dequant_scale(&ctx.dequant4, 0, qp);
     let mut luma_dc_out = [0i32; 16];
-    idct::luma_dc_dequant_idct(&mut luma_dc_out, &mb.luma_dc, qmul);
+    idct::luma_dc_dequant_idct(&mut luma_dc_out, &mb.luma_dc[0], qmul);
 
     {
         trace!(mb_x, mb_y, dc_out = ?luma_dc_out, "intra16x16 luma DC Hadamard");

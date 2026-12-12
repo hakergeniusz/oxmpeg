@@ -152,10 +152,42 @@ impl NeighborContext {
     pub fn update_after_mb(
         &mut self,
         mb_x: u32,
-        nz: &[u8; 40],
+        nz: &[u8; 48],
         intra4x4_modes: &[i8; 16],
-        chroma422: bool,
+        chroma_format_idc: u8,
     ) {
+        if chroma_format_idc == 3 {
+            // 4:4:4: all three planes use the luma NNZ layout (FFmpeg's
+            // h->non_zero_count stores 16 entries per plane).
+            for p in 0..3usize {
+                let base = p * 16;
+                let dest = match p {
+                    0 => &mut self.top_nz_luma,
+                    1 => &mut self.top_nz_cb,
+                    _ => &mut self.top_nz_cr,
+                };
+                let luma_base = mb_x as usize * 4;
+                dest[luma_base] = nz[base + 12];
+                dest[luma_base + 1] = nz[base + 13];
+                dest[luma_base + 2] = nz[base + 14];
+                dest[luma_base + 3] = nz[base + 15];
+                self.left_nz[p * 4] = nz[base + 3];
+                self.left_nz[p * 4 + 1] = nz[base + 7];
+                self.left_nz[p * 4 + 2] = nz[base + 11];
+                self.left_nz[p * 4 + 3] = nz[base + 15];
+            }
+            // Intra4x4 prediction modes are shared by all three planes.
+            let mode_base = mb_x as usize * 4;
+            self.top_intra4x4_mode[mode_base] = intra4x4_modes[12];
+            self.top_intra4x4_mode[mode_base + 1] = intra4x4_modes[13];
+            self.top_intra4x4_mode[mode_base + 2] = intra4x4_modes[14];
+            self.top_intra4x4_mode[mode_base + 3] = intra4x4_modes[15];
+            self.left_intra4x4_mode[0] = intra4x4_modes[3];
+            self.left_intra4x4_mode[1] = intra4x4_modes[7];
+            self.left_intra4x4_mode[2] = intra4x4_modes[11];
+            self.left_intra4x4_mode[3] = intra4x4_modes[15];
+            return;
+        }
         // Luma: nz[0..15] in raster order (row-major 4x4)
         // Bottom row of luma (blk_y=3): indices 12, 13, 14, 15
         let luma_base = mb_x as usize * 4;
@@ -171,10 +203,10 @@ impl NeighborContext {
         self.left_nz[3] = nz[15];
 
         // Chroma non-zero counts. 4:2:2 has 8 blocks per plane (2x4);
-        // 4:2:0 has 4 (2x2). `nz.len() == 40` signals the FRext layout.
+        // 4:2:0 has 4 (2x2).
         let cb_base = mb_x as usize * 2;
         let cr_base = mb_x as usize * 2;
-        if chroma422 {
+        if chroma_format_idc == 2 {
             self.top_nz_cb[cb_base] = nz[22];
             self.top_nz_cb[cb_base + 1] = nz[23];
             for (i, &v) in [17usize, 19, 21, 23].iter().enumerate() {
@@ -246,8 +278,8 @@ pub fn compute_nc(
     block_idx: usize,
     mb_x: u32,
     neighbor: &NeighborContext,
-    nz_cache: &[u8; 40],
-    chroma422: bool,
+    nz_cache: &[u8; 48],
+    chroma_format_idc: u8,
 ) -> i32 {
     if block_idx < 16 {
         // Luma
@@ -272,9 +304,41 @@ pub fn compute_nc(
         };
 
         merge_nc(left, top)
+    } else if chroma_format_idc == 3 {
+        // 4:4:4: planes 1 and 2 use the luma neighbour layout. FFmpeg's
+        // non_zero_count_cache indexes these with scan8[16 + p*16 + i]
+        // (h264_mvpred.h fill_decode_caches).
+        let plane = block_idx / 16;
+        let raster = block_idx % 16;
+        let blk_x = (raster % 4) as u32;
+        let blk_y = (raster / 4) as u32;
+
+        let left = if blk_x > 0 {
+            Some(nz_cache[block_idx - 1] as i32)
+        } else if neighbor.left_available {
+            Some(neighbor.left_nz[plane * 4 + blk_y as usize] as i32)
+        } else {
+            None
+        };
+
+        let top = if blk_y > 0 {
+            Some(nz_cache[block_idx - 4] as i32)
+        } else if neighbor.top_available {
+            let top_nz = match plane {
+                0 => &neighbor.top_nz_luma,
+                1 => &neighbor.top_nz_cb,
+                _ => &neighbor.top_nz_cr,
+            };
+            Some(top_nz[mb_x as usize * 4 + blk_x as usize] as i32)
+        } else {
+            None
+        };
+
+        merge_nc(left, top)
     } else {
         // Chroma. 4:2:0: Cb=16..19, Cr=20..23 (2x2 blocks).
         // 4:2:2: Cb=16..23, Cr=24..31 (2x4 blocks).
+        let chroma422 = chroma_format_idc == 2;
         let (plane_base, cb_blocks) = if chroma422 {
             if block_idx < 24 {
                 (16usize, 8usize)
@@ -606,22 +670,25 @@ pub struct Macroblock {
     pub chroma_pred_mode: u8,
     /// Coded block pattern: bits 0-3 for luma 8x8, bits 4-5 for chroma.
     pub cbp: u32,
-    /// Luma coefficients for each 4x4 block (16 blocks, 16 coeffs each).
+    /// Luma-style coefficients for each 4x4 block: 3 planes x 16 blocks in
+    /// 4:4:4 (FFmpeg's `sl->mb`), 16 blocks for the luma plane otherwise.
     /// Coefficients are in scan order (zigzag or field scan applied separately).
-    pub luma_coeffs: [[i16; 16]; 16],
+    pub luma_coeffs: [[i16; 16]; 48],
     /// Dequantized luma coefficients at full precision for high bit depths.
     /// FFmpeg stores `dctcoef` as int32_t when BIT_DEPTH > 8; i16 storage wraps
     /// values such as 34496 at QP 33.
-    pub luma_coeffs32: [[i32; 16]; 16],
-    /// DC coefficients for Intra16x16 (16 entries, before inverse Hadamard).
-    pub luma_dc: [i16; 16],
+    pub luma_coeffs32: [[i32; 16]; 48],
+    /// DC coefficients for Intra16x16 per plane (16 entries, before inverse
+    /// Hadamard). FFmpeg `mb_luma_dc[p]`; planes 1 and 2 are 4:4:4 only.
+    pub luma_dc: [[i16; 16]; 3],
     /// Chroma DC coefficients per chroma plane (2 planes, 4 DCs each for 4:2:0).
     pub chroma_dc: [[i16; 8]; 2],
     /// Chroma AC coefficients per chroma plane (2 planes, 4 blocks, 15 ACs each).
     pub chroma_ac: [[[i16; 16]; 8]; 2],
     /// Non-zero count per 4x4 block (used as context for neighbors).
-    /// Layout: [0..15] = luma (raster), [16..19] = Cb, [20..23] = Cr.
-    pub non_zero_count: [u8; 40],
+    /// Layout: [0..15] = luma (raster), [16..19] = Cb, [20..23] = Cr for
+    /// 4:2:0; [16..31] = Cb, [32..47] = Cr for 4:4:4 (luma-style planes).
+    pub non_zero_count: [u8; 48],
     /// QP delta from slice QP.
     pub mb_qp_delta: i32,
     /// Sub-macroblock types for P_8x8 / B_8x8 (4 entries).
@@ -654,7 +721,7 @@ pub struct Macroblock {
     pub transform_size_8x8_flag: bool,
     /// Luma coefficients for 8x8 blocks (4 blocks × 64 coeffs).
     /// Only used when transform_size_8x8_flag = true.
-    pub luma_8x8_coeffs: [[i16; 64]; 4],
+    pub luma_8x8_coeffs: [[i16; 64]; 12],
 }
 
 impl Default for Macroblock {
@@ -669,12 +736,12 @@ impl Default for Macroblock {
             intra16x16_mode: 0,
             chroma_pred_mode: 0,
             cbp: 0,
-            luma_coeffs: [[0; 16]; 16],
-            luma_coeffs32: [[0; 16]; 16],
-            luma_dc: [0; 16],
+            luma_coeffs: [[0; 16]; 48],
+            luma_coeffs32: [[0; 16]; 48],
+            luma_dc: [[0; 16]; 3],
             chroma_dc: [[0; 8]; 2],
             chroma_ac: [[[0; 16]; 8]; 2],
-            non_zero_count: [0; 40],
+            non_zero_count: [0; 48],
             mb_qp_delta: 0,
             sub_mb_type: [0; 4],
             ref_idx_l0: [-1; 4],
@@ -688,7 +755,7 @@ impl Default for Macroblock {
             b_list_flags: [[false; 2]; 2],
             b_part_size: 0,
             transform_size_8x8_flag: false,
-            luma_8x8_coeffs: [[0; 64]; 4],
+            luma_8x8_coeffs: [[0; 64]; 12],
         }
     }
 }
@@ -894,38 +961,60 @@ pub fn decode_mb_cavlc(
 
     // 2. Handle I_PCM
     if mb.is_pcm {
-        // I_PCM: raw samples, no transform. Byte-align then read 384 bytes
-        // (256 luma + 64 Cb + 64 Cr for 8-bit YUV420).
+        // I_PCM: raw samples, no transform. Byte-align then read
+        // ff_h264_mb_sizes[idc] samples at bit_depth bits each:
+        // 256 luma (+ 128 chroma for 4:2:0, +256 for 4:2:2, +512 for 4:4:4).
         // Reference: FFmpeg h264_cavlc.c:742-760
         br.align_bits();
+        let bit_depth = pps.bit_depth_luma as u32;
+        let read_sample = |br: &mut BitReadBE<'_>| -> i16 {
+            if bit_depth == 8 {
+                br.get_bits_32(8) as i16
+            } else {
+                br.get_bits_32(bit_depth as usize) as i16
+            }
+        };
 
-        // Read 256 luma samples in raster order (16x16)
+        // Read 256 luma samples in raster order (16x16).
         for y in 0..16u32 {
             for x in 0..16u32 {
                 let blk = ((y / 4) * 4 + (x / 4)) as usize;
                 let sub = ((y % 4) * 4 + (x % 4)) as usize;
-                mb.luma_coeffs[blk][sub] = br.get_bits_32(8) as i16;
+                mb.luma_coeffs[blk][sub] = read_sample(br);
             }
         }
 
-        // Read 64 Cb then 64 Cr samples (8x8 each) — absent for monochrome.
-        if decode_chroma {
+        if chroma_format_idc == 3 {
+            // 4:4:4: two more full 16x16 planes, coded like luma.
+            for p in 1..3usize {
+                for y in 0..16u32 {
+                    for x in 0..16u32 {
+                        let blk = ((y / 4) * 4 + (x / 4)) as usize;
+                        let sub = ((y % 4) * 4 + (x % 4)) as usize;
+                        mb.luma_coeffs[p * 16 + blk][sub] = read_sample(br);
+                    }
+                }
+            }
+        } else if decode_chroma {
+            // Read 64 Cb then 64 Cr samples (8x8 each) for 4:2:0;
+            // 4:2:2 has 8x16 per plane.
+            let rows = if chroma_format_idc == 2 { 16u32 } else { 8u32 };
             for plane_idx in 0..2usize {
-                for y in 0..8u32 {
+                for y in 0..rows {
                     for x in 0..8u32 {
                         let blk = ((y / 4) * 2 + (x / 4)) as usize;
                         let sub = ((y % 4) * 4 + (x % 4)) as usize;
-                        mb.chroma_ac[plane_idx][blk][sub] = br.get_bits_32(8) as i16;
+                        mb.chroma_ac[plane_idx][blk][sub] = read_sample(br);
                     }
                 }
             }
         }
 
-        // Monochrome: only luma NNZ (256 bytes); 4:2:0: all 384 bytes.
-        if decode_chroma {
-            mb.non_zero_count = [16; 40];
+        if decode_chroma || chroma_format_idc == 3 {
+            mb.non_zero_count = [16; 48];
         } else {
-            mb.non_zero_count = [0; 40];
+            // Monochrome: only luma NNZ.
+            mb.non_zero_count = [0; 48];
             for i in 0..16 {
                 mb.non_zero_count[i] = 16;
             }
@@ -1353,6 +1442,155 @@ fn read_ref_idx(br: &mut BitReadBE<'_>, ref_count: u32) -> Result<u32> {
     }
 }
 
+/// Decode the residual syntax of one luma-style plane.
+///
+/// `p` is the plane index: 0 for luma, 1/2 for Cb/Cr in 4:4:4 (FFmpeg
+/// `decode_luma_residual(..., p)`). Coefficient and non-zero-count storage is
+/// indexed at `p * 16 + block`.
+#[allow(clippy::too_many_arguments)] // mirrors FFmpeg decode_luma_residual parameter set
+fn decode_luma_residual_plane(
+    br: &mut BitReadBE<'_>,
+    mb: &mut Macroblock,
+    neighbor: &NeighborContext,
+    mb_x: u32,
+    scan_4x4: &[usize; 16],
+    mb_field: bool,
+    chroma_format_idc: u8,
+    p: usize,
+) -> Result<()> {
+    let cbp = mb.cbp;
+    let p16 = p * 16;
+
+    if mb.is_intra16x16 {
+        // Luma DC: 16 coefficients, nC from luma context of block 0 of the plane.
+        let nc = compute_nc(p16, mb_x, neighbor, &mb.non_zero_count, chroma_format_idc);
+        let (dc_coeffs_scan, _dc_nz) = decode_residual(br, nc, 16, false)?;
+        // Descan from zigzag to raster order for the Hadamard input.
+        mb.luma_dc[p] = descan_4x4(&dc_coeffs_scan, 16, scan_4x4);
+
+        // Luma AC: 15 coefficients per block (DC is separate), only if luma CBP is non-zero.
+        if cbp & 0x0F != 0 {
+            for i8x8 in 0..4 {
+                for i4x4 in 0..4 {
+                    let scan_idx = i8x8 * 4 + i4x4;
+                    let raster_idx = SCAN_TO_RASTER[scan_idx];
+                    let nc = compute_nc(
+                        p16 + raster_idx,
+                        mb_x,
+                        neighbor,
+                        &mb.non_zero_count,
+                        chroma_format_idc,
+                    );
+                    let (ac_coeffs_scan, nz) = decode_residual(br, nc, 15, false)?;
+                    // Descan AC coefficients (skip for zero-coefficient blocks).
+                    if nz > 0 {
+                        for scan_pos in 0..15 {
+                            mb.luma_coeffs[p16 + raster_idx][scan_4x4[scan_pos + 1]] =
+                                ac_coeffs_scan[scan_pos];
+                        }
+                    }
+                    mb.non_zero_count[p16 + raster_idx] = nz;
+                }
+            }
+        }
+    } else if mb.transform_size_8x8_flag {
+        // 8x8 transform (High profile CAVLC): decode 4 sub-blocks of 16 coefficients
+        // per 8x8 block, placing into the 64-element buffer via sub-scan table.
+        // Reference: FFmpeg h264_cavlc.c:634-645 (decode_luma_residual, IS_8x8DCT path)
+        //
+        // Field MBs use the field sub-scan (h264_slice.c field_scan8x8_cavlc),
+        // frame MBs the frame zigzag sub-scan. FFmpeg selects between them by
+        // IS_INTERLACED at h264_cavlc.c:1114-1120.
+        let scan_8x8: &[[u8; 16]; 4] = if mb_field {
+            &FIELD_SCAN_8X8_CAVLC
+        } else {
+            &ZIGZAG_SCAN_8X8_CAVLC
+        };
+        for i8x8 in 0..4 {
+            if cbp & (1 << i8x8) != 0 {
+                let buf = &mut mb.luma_8x8_coeffs[p * 4 + i8x8];
+                for (i4x4, sub_scan) in scan_8x8.iter().enumerate() {
+                    let scan_idx = i8x8 * 4 + i4x4;
+                    let raster_idx = SCAN_TO_RASTER[scan_idx];
+                    let nc = compute_nc(
+                        p16 + raster_idx,
+                        mb_x,
+                        neighbor,
+                        &mb.non_zero_count,
+                        chroma_format_idc,
+                    );
+                    let (block_coeffs_scan, nz) = decode_residual(br, nc, 16, false)?;
+                    mb.non_zero_count[p16 + raster_idx] = nz;
+                    // Place coefficients into the 8x8 block using sub-scan table.
+                    for scan_pos in 0..16 {
+                        buf[sub_scan[scan_pos] as usize] = block_coeffs_scan[scan_pos];
+                    }
+                }
+                // FFmpeg sums all 4 sub-block NNZ into the FIRST one only:
+                // nnz[0] += nnz[1] + nnz[8] + nnz[9]
+                // The other 3 sub-blocks keep their individual NNZ values.
+                // This is used for NC context propagation to subsequent 8x8 blocks.
+                // Reference: h264_cavlc.c:643-644
+                {
+                    let r0 = p16 + SCAN_TO_RASTER[i8x8 * 4];
+                    let nz_sum = mb.non_zero_count[r0]
+                        + mb.non_zero_count[p16 + SCAN_TO_RASTER[i8x8 * 4 + 1]]
+                        + mb.non_zero_count[p16 + SCAN_TO_RASTER[i8x8 * 4 + 2]]
+                        + mb.non_zero_count[p16 + SCAN_TO_RASTER[i8x8 * 4 + 3]];
+                    mb.non_zero_count[r0] = nz_sum.min(16);
+                }
+                trace!(
+                    mb_x,
+                    i8x8,
+                    p,
+                    dc = buf[0],
+                    coeff_sum = buf.iter().map(|&c| c.unsigned_abs() as u32).sum::<u32>(),
+                    nnz = mb.non_zero_count[p16 + SCAN_TO_RASTER[i8x8 * 4]],
+                    "COEFF_8X8"
+                );
+            } else {
+                for i4x4 in 0..4 {
+                    let scan_idx = i8x8 * 4 + i4x4;
+                    let raster_idx = SCAN_TO_RASTER[scan_idx];
+                    mb.non_zero_count[p16 + raster_idx] = 0;
+                }
+            }
+        }
+    } else {
+        // I_4x4 or inter: luma 4x4 blocks, 16 coefficients each.
+        for i8x8 in 0..4 {
+            if cbp & (1 << i8x8) != 0 {
+                for i4x4 in 0..4 {
+                    let scan_idx = i8x8 * 4 + i4x4;
+                    let raster_idx = SCAN_TO_RASTER[scan_idx];
+                    let nc = compute_nc(
+                        p16 + raster_idx,
+                        mb_x,
+                        neighbor,
+                        &mb.non_zero_count,
+                        chroma_format_idc,
+                    );
+                    let (block_coeffs_scan, nz) = decode_residual(br, nc, 16, false)?;
+                    // Descan from zigzag to raster order (skip for zero-coefficient blocks).
+                    if nz > 0 {
+                        mb.luma_coeffs[p16 + raster_idx] =
+                            descan_4x4(&block_coeffs_scan, 16, scan_4x4);
+                    }
+                    mb.non_zero_count[p16 + raster_idx] = nz;
+                }
+            } else {
+                // No coded coefficients in this 8x8 block.
+                for i4x4 in 0..4 {
+                    let scan_idx = i8x8 * 4 + i4x4;
+                    let raster_idx = SCAN_TO_RASTER[scan_idx];
+                    mb.non_zero_count[p16 + raster_idx] = 0;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decode residual blocks for a macroblock.
 ///
 /// Handles I_16x16 (luma DC + AC), I_4x4 (luma), and chroma DC + AC.
@@ -1373,113 +1611,27 @@ fn decode_residual_blocks(
         &ZIGZAG_SCAN_4X4
     };
     let cbp = mb.cbp;
+    let chroma444 = chroma_format_idc == 3;
 
-    if mb.is_intra16x16 {
-        // Luma DC: 16 coefficients, nC from luma context of block 0.
-        let nc = compute_nc(0, mb_x, neighbor, &mb.non_zero_count, false);
-        let (dc_coeffs_scan, _dc_nz) = decode_residual(br, nc, 16, false)?;
-        // Descan from zigzag to raster order for the Hadamard input.
-        mb.luma_dc = descan_4x4(&dc_coeffs_scan, 16, scan_4x4);
+    // 4:4:4 codes Cb/Cr with the luma residual syntax: FFmpeg calls
+    // decode_luma_residual for p=0,1,2 (h264_cavlc.c:1127-1133).
+    let plane_count = if chroma444 { 3 } else { 1 };
+    for p in 0..plane_count {
+        decode_luma_residual_plane(
+            br,
+            mb,
+            neighbor,
+            mb_x,
+            scan_4x4,
+            mb_field,
+            chroma_format_idc,
+            p,
+        )?;
+    }
 
-        // Luma AC: 15 coefficients per block (DC is separate), only if luma CBP is non-zero.
-        if cbp & 0x0F != 0 {
-            for i8x8 in 0..4 {
-                for i4x4 in 0..4 {
-                    let scan_idx = i8x8 * 4 + i4x4;
-                    let raster_idx = SCAN_TO_RASTER[scan_idx];
-                    let nc = compute_nc(raster_idx, mb_x, neighbor, &mb.non_zero_count, false);
-                    let (ac_coeffs_scan, nz) = decode_residual(br, nc, 15, false)?;
-                    // Descan AC coefficients (skip for zero-coefficient blocks).
-                    if nz > 0 {
-                        for scan_pos in 0..15 {
-                            mb.luma_coeffs[raster_idx][scan_4x4[scan_pos + 1]] =
-                                ac_coeffs_scan[scan_pos];
-                        }
-                    }
-                    mb.non_zero_count[raster_idx] = nz;
-                }
-            }
-        }
-    } else if mb.transform_size_8x8_flag {
-        // 8x8 transform (High profile CAVLC): decode 4 sub-blocks of 16 coefficients
-        // per 8x8 block, placing into the 64-element buffer via sub-scan table.
-        // Reference: FFmpeg h264_cavlc.c:634-645 (decode_luma_residual, IS_8x8DCT path)
-        //
-        // Field MBs use the field sub-scan (h264_slice.c field_scan8x8_cavlc),
-        // frame MBs the frame zigzag sub-scan. FFmpeg selects between them by
-        // IS_INTERLACED at h264_cavlc.c:1114-1120.
-        let scan_8x8: &[[u8; 16]; 4] = if mb_field {
-            &FIELD_SCAN_8X8_CAVLC
-        } else {
-            &ZIGZAG_SCAN_8X8_CAVLC
-        };
-        for i8x8 in 0..4 {
-            if cbp & (1 << i8x8) != 0 {
-                let buf = &mut mb.luma_8x8_coeffs[i8x8];
-                for (i4x4, sub_scan) in scan_8x8.iter().enumerate() {
-                    let scan_idx = i8x8 * 4 + i4x4;
-                    let raster_idx = SCAN_TO_RASTER[scan_idx];
-                    let nc = compute_nc(raster_idx, mb_x, neighbor, &mb.non_zero_count, false);
-                    let (block_coeffs_scan, nz) = decode_residual(br, nc, 16, false)?;
-                    mb.non_zero_count[raster_idx] = nz;
-                    // Place coefficients into the 8x8 block using sub-scan table.
-                    for scan_pos in 0..16 {
-                        buf[sub_scan[scan_pos] as usize] = block_coeffs_scan[scan_pos];
-                    }
-                }
-                // FFmpeg sums all 4 sub-block NNZ into the FIRST one only:
-                // nnz[0] += nnz[1] + nnz[8] + nnz[9]
-                // The other 3 sub-blocks keep their individual NNZ values.
-                // This is used for NC context propagation to subsequent 8x8 blocks.
-                // Reference: h264_cavlc.c:643-644
-                {
-                    let r0 = SCAN_TO_RASTER[i8x8 * 4];
-                    let nz_sum = mb.non_zero_count[r0]
-                        + mb.non_zero_count[SCAN_TO_RASTER[i8x8 * 4 + 1]]
-                        + mb.non_zero_count[SCAN_TO_RASTER[i8x8 * 4 + 2]]
-                        + mb.non_zero_count[SCAN_TO_RASTER[i8x8 * 4 + 3]];
-                    mb.non_zero_count[r0] = nz_sum.min(16);
-                }
-                trace!(
-                    mb_x,
-                    i8x8,
-                    dc = buf[0],
-                    coeff_sum = buf.iter().map(|&c| c.unsigned_abs() as u32).sum::<u32>(),
-                    nnz = mb.non_zero_count[SCAN_TO_RASTER[i8x8 * 4]],
-                    "COEFF_8X8"
-                );
-            } else {
-                for i4x4 in 0..4 {
-                    let scan_idx = i8x8 * 4 + i4x4;
-                    let raster_idx = SCAN_TO_RASTER[scan_idx];
-                    mb.non_zero_count[raster_idx] = 0;
-                }
-            }
-        }
-    } else {
-        // I_4x4 or inter: luma 4x4 blocks, 16 coefficients each.
-        for i8x8 in 0..4 {
-            if cbp & (1 << i8x8) != 0 {
-                for i4x4 in 0..4 {
-                    let scan_idx = i8x8 * 4 + i4x4;
-                    let raster_idx = SCAN_TO_RASTER[scan_idx];
-                    let nc = compute_nc(raster_idx, mb_x, neighbor, &mb.non_zero_count, false);
-                    let (block_coeffs_scan, nz) = decode_residual(br, nc, 16, false)?;
-                    // Descan from zigzag to raster order (skip for zero-coefficient blocks).
-                    if nz > 0 {
-                        mb.luma_coeffs[raster_idx] = descan_4x4(&block_coeffs_scan, 16, scan_4x4);
-                    }
-                    mb.non_zero_count[raster_idx] = nz;
-                }
-            } else {
-                // No coded coefficients in this 8x8 block.
-                for i4x4 in 0..4 {
-                    let scan_idx = i8x8 * 4 + i4x4;
-                    let raster_idx = SCAN_TO_RASTER[scan_idx];
-                    mb.non_zero_count[raster_idx] = 0;
-                }
-            }
-        }
+    if chroma444 {
+        // No separate chroma DC/AC syntax in 4:4:4.
+        return Ok(());
     }
 
     // Chroma DC (4 coefficients per plane for 4:2:0, 8 for 4:2:2).
@@ -1513,7 +1665,7 @@ fn decode_residual_blocks(
                         mb_x,
                         neighbor,
                         &mb.non_zero_count,
-                        chroma_format_idc == 2,
+                        chroma_format_idc,
                     );
                     let (ac_coeffs_scan, nz) = decode_residual(br, nc, 15, false)?;
                     for scan_pos in 0..15 {
@@ -1526,7 +1678,7 @@ fn decode_residual_blocks(
         }
     } else {
         // Zero out chroma non_zero_count.
-        for i in 16..40 {
+        for i in 16..48 {
             mb.non_zero_count[i] = 0;
         }
     }
@@ -1677,9 +1829,9 @@ mod tests {
     #[test]
     fn compute_nc_no_neighbors() {
         let neighbor = NeighborContext::new(10);
-        let nz_cache = [0u8; 40];
+        let nz_cache = [0u8; 48];
         // Block 0 (top-left of MB), no left or top available.
-        let nc = compute_nc(0, 0, &neighbor, &nz_cache, false);
+        let nc = compute_nc(0, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, 0);
     }
 
@@ -1694,17 +1846,17 @@ mod tests {
         neighbor.left_nz[7] = 5; // Cb row 3
         neighbor.left_nz[12] = 4; // Cr row 0
         neighbor.left_nz[15] = 6; // Cr row 3
-        let mut nz = [0u8; 40];
+        let mut nz = [0u8; 48];
         // Keep within-MB top neighbors equal to the expected left value so
         // merge_nc returns that same value for the blk_y > 0 blocks.
         nz[20] = 5; // top of Cb block 22
         nz[28] = 6; // top of Cr block 30
 
         // Cb blocks 16..23; Cr blocks 24..31.
-        assert_eq!(compute_nc(16, 0, &neighbor, &nz, true), 3);
-        assert_eq!(compute_nc(22, 0, &neighbor, &nz, true), 5);
-        assert_eq!(compute_nc(24, 0, &neighbor, &nz, true), 4);
-        assert_eq!(compute_nc(30, 0, &neighbor, &nz, true), 6);
+        assert_eq!(compute_nc(16, 0, &neighbor, &nz, 2), 3);
+        assert_eq!(compute_nc(22, 0, &neighbor, &nz, 2), 5);
+        assert_eq!(compute_nc(24, 0, &neighbor, &nz, 2), 4);
+        assert_eq!(compute_nc(30, 0, &neighbor, &nz, 2), 6);
     }
 
     #[test]
@@ -1712,9 +1864,9 @@ mod tests {
         let mut neighbor = NeighborContext::new(10);
         neighbor.top_available = true;
         neighbor.top_nz_luma[0] = 4;
-        let nz_cache = [0u8; 40];
+        let nz_cache = [0u8; 48];
         // Block 0: has top neighbor with nz=4, no left.
-        let nc = compute_nc(0, 0, &neighbor, &nz_cache, false);
+        let nc = compute_nc(0, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, 4);
     }
 
@@ -1723,9 +1875,9 @@ mod tests {
         let mut neighbor = NeighborContext::new(10);
         neighbor.left_available = true;
         neighbor.left_nz[0] = 6;
-        let nz_cache = [0u8; 40];
+        let nz_cache = [0u8; 48];
         // Block 0: has left neighbor with nz=6, no top.
-        let nc = compute_nc(0, 0, &neighbor, &nz_cache, false);
+        let nc = compute_nc(0, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, 6);
     }
 
@@ -1736,43 +1888,43 @@ mod tests {
         neighbor.top_available = true;
         neighbor.left_nz[0] = 4;
         neighbor.top_nz_luma[0] = 6;
-        let nz_cache = [0u8; 40];
+        let nz_cache = [0u8; 48];
         // Block 0: both available => (4 + 6 + 1) >> 1 = 5
-        let nc = compute_nc(0, 0, &neighbor, &nz_cache, false);
+        let nc = compute_nc(0, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, 5);
     }
 
     #[test]
     fn compute_nc_intra_mb_left() {
         let neighbor = NeighborContext::new(10);
-        let mut nz_cache = [0u8; 40];
+        let mut nz_cache = [0u8; 48];
         nz_cache[0] = 3; // block 0 has 3 non-zero coeffs
         // Block 1 (to the right of block 0 within MB): left = nz_cache[0] = 3, no top.
-        let nc = compute_nc(1, 0, &neighbor, &nz_cache, false);
+        let nc = compute_nc(1, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, 3);
     }
 
     #[test]
     fn compute_nc_intra_mb_top() {
         let neighbor = NeighborContext::new(10);
-        let mut nz_cache = [0u8; 40];
+        let mut nz_cache = [0u8; 48];
         nz_cache[0] = 5; // block 0
         // Block 4 (below block 0 within MB): top = nz_cache[0] = 5, no left.
-        let nc = compute_nc(4, 0, &neighbor, &nz_cache, false);
+        let nc = compute_nc(4, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, 5);
     }
 
     #[test]
     fn compute_nc_intra_mb_both() {
         let neighbor = NeighborContext::new(10);
-        let mut nz_cache = [0u8; 40];
+        let mut nz_cache = [0u8; 48];
         nz_cache[1] = 4; // block 1 (left of block 5)
         nz_cache[2] = 6; // block 2 (above is block 5? No, above block 5 is block 1)
         // Block 5 = (1, 1): left = block 4, top = block 1.
         nz_cache[4] = 2;
         nz_cache[1] = 8;
         // block 5: blk_x=1, blk_y=1. left = nz_cache[4] = 2, top = nz_cache[1] = 8.
-        let nc = compute_nc(5, 0, &neighbor, &nz_cache, false);
+        let nc = compute_nc(5, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, (2 + 8 + 1) >> 1); // 5
     }
 
@@ -1781,7 +1933,7 @@ mod tests {
     #[test]
     fn neighbor_context_update() {
         let mut ctx = NeighborContext::new(2);
-        let nz: [u8; 40] = [
+        let nz: [u8; 48] = [
             1, 2, 3, 4, // luma row 0
             5, 6, 7, 8, // luma row 1
             9, 10, 11, 12, // luma row 2
@@ -1789,9 +1941,9 @@ mod tests {
             17, 18, 19, 20, // Cb
             21, 22, 23, 24, // Cr
             0, 0, 0, 0, 0, 0, 0, 0, // 4:2:2 extra chroma blocks
-            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 4:4:4 extra plane
         ];
-        ctx.update_after_mb(0, &nz, &[-1i8; 16], false);
+        ctx.update_after_mb(0, &nz, &[-1i8; 16], 1);
 
         // Top: bottom row of luma
         assert_eq!(ctx.top_nz_luma[0], 13);
@@ -1908,9 +2060,9 @@ mod tests {
     #[test]
     fn compute_nc_chroma_no_neighbors() {
         let neighbor = NeighborContext::new(10);
-        let nz_cache = [0u8; 40];
+        let nz_cache = [0u8; 48];
         // Cb block 0 (index 16), no neighbors.
-        let nc = compute_nc(16, 0, &neighbor, &nz_cache, false);
+        let nc = compute_nc(16, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, 0);
     }
 
@@ -1919,18 +2071,18 @@ mod tests {
         let mut neighbor = NeighborContext::new(10);
         neighbor.top_available = true;
         neighbor.top_nz_cb[0] = 3;
-        let nz_cache = [0u8; 40];
-        let nc = compute_nc(16, 0, &neighbor, &nz_cache, false);
+        let nz_cache = [0u8; 48];
+        let nc = compute_nc(16, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, 3);
     }
 
     #[test]
     fn compute_nc_chroma_intra_mb() {
         let neighbor = NeighborContext::new(10);
-        let mut nz_cache = [0u8; 40];
+        let mut nz_cache = [0u8; 48];
         nz_cache[16] = 2; // Cb block 0
         // Cb block 1 (index 17): left neighbor is block 16.
-        let nc = compute_nc(17, 0, &neighbor, &nz_cache, false);
+        let nc = compute_nc(17, 0, &neighbor, &nz_cache, 1);
         assert_eq!(nc, 2);
     }
 

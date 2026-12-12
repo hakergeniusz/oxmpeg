@@ -61,7 +61,7 @@ fn neighbor_ctx_with_mb0() -> CabacNeighborCtx {
 #[test]
 fn cbf_422_left_neighbor_uses_all_four_chroma_rows() {
     let ctx = neighbor_ctx_with_mb0();
-    let cache = [0u8; 40];
+    let cache = [0u8; 48];
     assert_eq!(ctx.nz_count[17], 3, "fixture: MB0 Cb row 0 right column");
 
     // Only the blk_x == 0 blocks read the left MB. Their ground truth is
@@ -79,8 +79,18 @@ fn cbf_422_left_neighbor_uses_all_four_chroma_rows() {
         (30, 42, 0),
     ];
     for (our_idx, ff_idx, expected) in cases {
-        let (left, _top) =
-            get_nz_neighbors(&ctx, Some(0), Some(0), None, our_idx, &cache, 64, 0, true);
+        let (left, _top) = get_nz_neighbors(
+            &ctx,
+            Some(0),
+            Some(0),
+            None,
+            our_idx,
+            &cache,
+            64,
+            0,
+            true,
+            false,
+        );
         assert_eq!(
             left, expected,
             "our block {our_idx} (FFmpeg {ff_idx}): left NNZ context"
@@ -95,11 +105,21 @@ fn cbf_422_left_neighbor_uses_all_four_chroma_rows() {
 #[test]
 fn cbf_422_top_neighbor_uses_bottom_chroma_row() {
     let ctx = neighbor_ctx_with_mb0();
-    let cache = [0u8; 40];
+    let cache = [0u8; 48];
 
     for (block_idx, expected) in [(16, 5), (17, 2), (24, 4), (25, 0)] {
-        let (_left, top) =
-            get_nz_neighbors(&ctx, None, None, Some(0), block_idx, &cache, 64, 0, true);
+        let (_left, top) = get_nz_neighbors(
+            &ctx,
+            None,
+            None,
+            Some(0),
+            block_idx,
+            &cache,
+            64,
+            0,
+            true,
+            false,
+        );
         assert_eq!(top, expected, "block {block_idx}: top NNZ context");
     }
 }
@@ -118,12 +138,34 @@ fn cbf_420_neighbor_mapping_is_unchanged() {
     ctx.nz_count[20] = 11;
     ctx.nz_count[21] = 12;
     ctx.nz_count[22] = 13;
-    let cache = [0u8; 40];
+    let cache = [0u8; 48];
 
-    let (left, top) = get_nz_neighbors(&ctx, Some(0), Some(0), Some(0), 16, &cache, 64, 0, false);
+    let (left, top) = get_nz_neighbors(
+        &ctx,
+        Some(0),
+        Some(0),
+        Some(0),
+        16,
+        &cache,
+        64,
+        0,
+        false,
+        false,
+    );
     assert_eq!((left, top), (8, 9));
 
-    let (left, top) = get_nz_neighbors(&ctx, Some(0), Some(0), Some(0), 20, &cache, 64, 0, false);
+    let (left, top) = get_nz_neighbors(
+        &ctx,
+        Some(0),
+        Some(0),
+        Some(0),
+        20,
+        &cache,
+        64,
+        0,
+        false,
+        false,
+    );
     assert_eq!((left, top), (12, 13));
 }
 

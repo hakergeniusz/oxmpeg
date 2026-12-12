@@ -146,7 +146,7 @@ pub struct MbDeblockInfo {
     /// Non-zero coefficient count per 4x4 block (16 luma + 8 chroma).
     /// Luma: indices 0..16 in raster scan of 4x4 sub-blocks.
     /// Chroma Cb: indices 16..20, Cr: indices 20..24.
-    pub non_zero_count: [u8; 40],
+    pub non_zero_count: [u8; 48],
     /// Reference picture identity per 4x4 block (list 0).
     /// B-slices: stores POC so cross-list (L0/L1) identity comparison works.
     /// P-slices: stores DPB index (cast to i32) — handles ref list duplicates
@@ -180,7 +180,7 @@ impl Default for MbDeblockInfo {
             is_intra: false,
             qp: 0,
             list_count: 1,
-            non_zero_count: [0; 40],
+            non_zero_count: [0; 48],
             ref_poc: [i32::MIN; 16],
             mv: [[0; 2]; 16],
             ref_poc_l1: [i32::MIN; 16],
@@ -2020,9 +2020,87 @@ fn deblock_mb(
             }
         }
 
-        // --- Chroma edges (4:2:0: 2 edges per direction) ---
+        // --- 4:4:4 chroma: same bS array and luma edge filter, chroma QP ---
+        // FFmpeg h264_loopfilter.c:798-830 filters Cb/Cr with
+        // filter_mb_edgev/h and the luma bS for every edge (no 2:1 edge
+        // mapping), using the per-component chroma QP.
+        if pic.chroma_format_idc == 3 {
+            for (edge, &bs_edge) in luma_bs.iter().enumerate() {
+                if mb_info[mb_idx].transform_8x8 && (edge == 1 || edge == 3) {
+                    continue;
+                }
+                if bs_edge == [0, 0, 0, 0] {
+                    continue;
+                }
+                if edge == 0 && skip_mb_edge {
+                    continue;
+                }
+                if edge == 0 && first_edge_done {
+                    continue;
+                }
+                for (comp, &offset) in chroma_qp_index_offset.iter().enumerate() {
+                    let chroma_qp_cur = chroma_qp(cur_qp, offset, bit_depth_luma);
+                    let qp = if edge == 0 {
+                        let neighbor_qp = if is_vertical && mb_x > 0 {
+                            Some(chroma_qp(mb_info[mb_idx - 1].qp, offset, bit_depth_luma))
+                        } else if !is_vertical && has_above {
+                            Some(chroma_qp(
+                                mb_info[nbr.top.expect("top neighbor")].qp,
+                                offset,
+                                bit_depth_luma,
+                            ))
+                        } else {
+                            None
+                        };
+                        neighbor_qp.map_or(chroma_qp_cur, |nq| avg_qp(chroma_qp_cur, nq))
+                    } else {
+                        chroma_qp_cur
+                    };
+                    if pic.is_high_depth() {
+                        let plane = if comp == 0 {
+                            &mut pic.u16
+                        } else {
+                            &mut pic.v16
+                        };
+                        filter_mb_edge_luma::<u16>(
+                            is_vertical,
+                            plane,
+                            luma_stride,
+                            luma_base,
+                            edge,
+                            bs_edge,
+                            qp,
+                            alpha_c0_offset,
+                            beta_offset,
+                            mb_x,
+                            mb_y,
+                        );
+                    } else {
+                        let plane = if comp == 0 { &mut pic.u } else { &mut pic.v };
+                        filter_mb_edge_luma::<u8>(
+                            is_vertical,
+                            plane,
+                            luma_stride,
+                            luma_base,
+                            edge,
+                            bs_edge,
+                            qp,
+                            alpha_c0_offset,
+                            beta_offset,
+                            mb_x,
+                            mb_y,
+                        );
+                    }
+                }
+            }
+        }
+
+        // --- Chroma edges (4:2:0/4:2:2) ---
         // Cb and Cr use separate chroma_qp_index_offsets (PPS [0] and [1]).
         let chroma_bs = derive_chroma_bs(&luma_bs, is_vertical, pic.chroma_format_idc == 2);
+        if pic.chroma_format_idc == 3 {
+            continue;
+        }
         for (edge, &bs_edge) in chroma_bs.iter().enumerate() {
             if bs_edge == [0, 0, 0, 0] {
                 continue;
@@ -2937,7 +3015,7 @@ mod tests {
         let mb_info = vec![MbDeblockInfo {
             is_intra: false,
             qp: 30,
-            non_zero_count: [0; 40],
+            non_zero_count: [0; 48],
             ref_poc: [0; 16],
             mv: [[0, 0]; 16],
             ..Default::default()
@@ -2966,7 +3044,7 @@ mod tests {
         let mb_info = vec![MbDeblockInfo {
             is_intra: true,
             qp: 30,
-            non_zero_count: [1; 40],
+            non_zero_count: [1; 48],
             ref_poc: [0; 16],
             mv: [[0, 0]; 16],
             ..Default::default()
@@ -3005,7 +3083,7 @@ mod tests {
             MbDeblockInfo {
                 is_intra: true,
                 qp: 51,
-                non_zero_count: [0; 40],
+                non_zero_count: [0; 48],
                 ref_poc: [0; 16],
                 mv: [[0, 0]; 16],
                 ..Default::default()
@@ -3013,7 +3091,7 @@ mod tests {
             MbDeblockInfo {
                 is_intra: true,
                 qp: 51,
-                non_zero_count: [0; 40],
+                non_zero_count: [0; 48],
                 ref_poc: [0; 16],
                 mv: [[0, 0]; 16],
                 ..Default::default()
@@ -3073,7 +3151,7 @@ mod tests {
             MbDeblockInfo {
                 is_intra: true,
                 qp: 51,
-                non_zero_count: [0; 40],
+                non_zero_count: [0; 48],
                 ref_poc: [0; 16],
                 mv: [[0, 0]; 16],
                 ..Default::default()
@@ -3081,7 +3159,7 @@ mod tests {
             MbDeblockInfo {
                 is_intra: true,
                 qp: 51,
-                non_zero_count: [0; 40],
+                non_zero_count: [0; 48],
                 ref_poc: [0; 16],
                 mv: [[0, 0]; 16],
                 ..Default::default()
@@ -3242,7 +3320,7 @@ mod tests {
             .map(|_| MbDeblockInfo {
                 qp: 28,
                 is_intra: true,
-                non_zero_count: [16; 40],
+                non_zero_count: [16; 48],
                 ..Default::default()
             })
             .collect();
