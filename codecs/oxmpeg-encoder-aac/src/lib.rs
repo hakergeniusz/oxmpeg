@@ -86,6 +86,8 @@ pub struct FrameLog {
     pub ms_mode: u8,
     /// Number of scalefactor bands coded as M/S.
     pub ms_bands: u16,
+    /// Whether both channels of a CPE shared one ICS (`common_window`).
+    pub common_window: bool,
 }
 
 /// `apply_only_long_window`.
@@ -550,6 +552,7 @@ impl AacEncoder {
             grouping: wi[0].grouping,
             ms_mode,
             ms_bands: ms_mask.iter().filter(|&&b| b).count() as u16,
+            common_window: self.common_window,
         });
 
         let mut pkt = Packet::from_slice(&data);

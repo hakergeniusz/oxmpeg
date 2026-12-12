@@ -347,6 +347,61 @@ fn snr_per_channel(input: &[f32], decoded: &[f32]) -> f64 {
     10.0 * (signal / noise).log10()
 }
 
+/// Left channel with sharp noise bursts over a quiet bed, right channel a
+/// steady tone: the per-channel block switchers must disagree on some frames,
+/// producing a CPE without a common window.
+fn disjoint_windows_fixture() -> (Vec<f32>, Vec<f32>) {
+    let mut l = Vec::new();
+    let mut r = Vec::new();
+    let mut seed = Lcg(0x0bad_c0de_1234_5678);
+    let sr = SAMPLE_RATE as f64;
+    for i in 0..SAMPLE_RATE as usize * 3 {
+        let t = i as f64 / sr;
+        let bed = 0.02 * (2.0 * std::f64::consts::PI * 220.0 * t).sin();
+        let burst = (i % 11_025) < 220; // 5 ms burst every 250 ms
+        l.push(if burst { seed.next() } else { bed as f32 });
+        r.push((0.05 * (2.0 * std::f64::consts::PI * 300.0 * t).sin()) as f32);
+    }
+    (l, r)
+}
+
+#[test]
+fn m3_stereo_disjoint_windows_without_common_window() {
+    let (left, right) = disjoint_windows_fixture();
+    let (packets, log) = encode(&left, &right);
+    let common = log.iter().filter(|l| l.common_window).count();
+    let split = log.len() - common;
+    eprintln!(
+        "common-window frames {common}, split frames {split} of {}",
+        log.len()
+    );
+    assert!(
+        split > 0,
+        "fixture never produced a CPE without a common window"
+    );
+
+    // Both decoders must accept every frame of the split-ICS stream.
+    let adts = mux(&packets);
+    let workdir = std::env::temp_dir().join("oxmpeg-aac-m3");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let aac_path = workdir.join("disjoint.aac");
+    std::fs::write(&aac_path, &adts).unwrap();
+
+    let (dl, dr) = demux_decode(&adts);
+    assert_eq!(dl.len(), packets.len() * 1024);
+    assert_eq!(dr.len(), packets.len() * 1024);
+    let snr_l = snr_per_channel(&left, &dl);
+    let snr_r = snr_per_channel(&right, &dr);
+    eprintln!("disjoint-window stereo SNR: L {snr_l:.2} dB, R {snr_r:.2} dB");
+    assert!(snr_l >= 5.0, "left channel SNR too low: {snr_l:.2} dB");
+    assert!(snr_r >= 5.0, "right channel SNR too low: {snr_r:.2} dB");
+
+    if let Some((fl, fr)) = ffmpeg_decode(&aac_path) {
+        assert_eq!(fl.len(), dl.len(), "ffmpeg sample count differs");
+        assert_eq!(fr.len(), dr.len(), "ffmpeg sample count differs");
+    }
+}
+
 #[test]
 fn m3_stereo_cpe_ms_roundtrip() {
     let (left, right) = stereo_fixture();
