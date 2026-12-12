@@ -99,6 +99,27 @@ impl SampleFormat {
             SampleFormat::S64p => "s64p",
         }
     }
+
+    /// Parse a sample format from its FFmpeg-style name (`av_get_sample_fmt()`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let format = match name {
+            "none" => SampleFormat::None,
+            "u8" => SampleFormat::U8,
+            "s16" => SampleFormat::S16,
+            "s32" => SampleFormat::S32,
+            "flt" => SampleFormat::Flt,
+            "dbl" => SampleFormat::Dbl,
+            "u8p" => SampleFormat::U8p,
+            "s16p" => SampleFormat::S16p,
+            "s32p" => SampleFormat::S32p,
+            "fltp" => SampleFormat::Fltp,
+            "dblp" => SampleFormat::Dblp,
+            "s64" => SampleFormat::S64,
+            "s64p" => SampleFormat::S64p,
+            _ => return None,
+        };
+        Some(format)
+    }
 }
 
 impl fmt::Display for SampleFormat {

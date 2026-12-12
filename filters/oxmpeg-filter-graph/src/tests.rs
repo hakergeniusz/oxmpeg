@@ -1084,3 +1084,179 @@ fn converter_instance_names_increment_across_links() {
     assert!(names.contains(&"auto_scale_0"), "{names:?}");
     assert!(names.contains(&"auto_scale_1"), "{names:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Buffer source options (libavfilter/buffersrc.c)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn buffer_source_options_restrict_negotiation() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node_with_options("src", "buffer", &[("pix_fmt", "yuv420p")])
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(DummyFilter::new(&DUMMY_V1O0, "K").with_formats(&[PixelFormat::Rgb24])),
+        )
+        .unwrap();
+    g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+
+    g.config().unwrap();
+    // The source advertises yuv420p and the sink wants rgb24: the merger
+    // inserts a scale converter.
+    let scale = g
+        .nodes()
+        .iter()
+        .position(|node| node.filter_name == "scale")
+        .expect("scale converter not inserted");
+    assert_eq!(g.nodes()[scale].instance_name, "auto_scale_0");
+
+    let out = g.process(yuv420p_frame(3)).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].video().unwrap().format, PixelFormat::Rgb24);
+    assert_eq!(out[0].pts, 3);
+}
+
+#[test]
+fn buffer_source_without_options_stays_unrestricted() {
+    let mut g = Graph::new();
+    let src = g.add_node_by_name("src", "buffer").unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(DummyFilter::new(&DUMMY_V1O0, "K").with_formats(&[PixelFormat::Nv12])),
+        )
+        .unwrap();
+    g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+    g.config().unwrap();
+
+    assert_eq!(
+        g.nb_nodes(),
+        2,
+        "no converter expected for an unlimited source"
+    );
+    assert_eq!(
+        g.link_formats(0),
+        Some(&FilterFormats::from_pixels([PixelFormat::Nv12]))
+    );
+}
+
+#[test]
+fn buffer_source_options_are_validated() {
+    let factory = find_filter_by_name("buffer").unwrap();
+    assert!(factory.create_with_options(&[("bogus", "1")]).is_err());
+    assert!(
+        factory
+            .create_with_options(&[("pix_fmt", "not_a_format")])
+            .is_err()
+    );
+    // Options FFmpeg's buffersrc accepts but this graph does not negotiate.
+    assert!(
+        factory
+            .create_with_options(&[("time_base", "1/25"), ("video_size", "16x16")])
+            .is_ok()
+    );
+}
+
+#[test]
+fn abuffer_source_options_restrict_negotiation() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node_with_options("src", "abuffer", &[("sample_fmt", "s16")])
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(DummyFilter::new(&DUMMY_A1O0, "K").with_sample_formats(&[SampleFormat::Fltp])),
+        )
+        .unwrap();
+    g.link(src, 0, sink, 0, AUDIO_CFG).unwrap();
+
+    g.config().unwrap();
+    assert!(g.nodes().iter().any(|node| node.filter_name == "aresample"));
+    let out = g.process(s16_stereo_frame(5, 1024, 48000)).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].audio().unwrap().format, SampleFormat::Fltp);
+}
+
+// ---------------------------------------------------------------------------
+// aresample timestamps and options
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resampling_rescales_pts_and_duration() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node(
+            "src",
+            Box::new(DummyFilter::new(&DUMMY_A0O1, "S").with_sample_formats(&[SampleFormat::S16])),
+        )
+        .unwrap();
+    let sink = g
+        .add_node(
+            "sink",
+            Box::new(DummyFilter::new(&DUMMY_A1O0, "K").with_sample_formats(&[SampleFormat::Fltp])),
+        )
+        .unwrap();
+    g.link(
+        src,
+        0,
+        sink,
+        0,
+        FilterLinkConfig {
+            media_type: MediaType::Audio,
+            time_base: Rational::new(1, 48000),
+        },
+    )
+    .unwrap();
+    g.config().unwrap();
+
+    let mut frame = s16_stereo_frame(4410, 2048, 44100);
+    frame.duration = 2048;
+    let out = g.process(frame).unwrap();
+    assert_eq!(out.len(), 1);
+    // 4410 samples at 44100 Hz is 100 ms, i.e. 4800 samples at 48000 Hz.
+    assert!(
+        (out[0].pts - 4800).abs() <= 1,
+        "pts {} not rescaled to the output rate",
+        out[0].pts
+    );
+    let expected =
+        oxmpeg_core::rational::rescale_q(2048, Rational::new(1, 44100), Rational::new(1, 48000));
+    assert!(
+        (out[0].duration - expected).abs() <= 1,
+        "duration {} not rescaled to the output rate",
+        out[0].duration
+    );
+}
+
+#[test]
+fn aresample_factory_parses_osr_and_osf() {
+    let factory = find_filter_by_name("aresample").unwrap();
+    let filter = factory
+        .create_with_options(&[("osr", "8000"), ("osf", "fltp")])
+        .unwrap();
+    let mut cfg = FormatsConfig::from_descriptor(filter.descriptor());
+    filter.query_formats(&mut cfg).unwrap();
+    assert_eq!(
+        cfg.outputs[0].formats,
+        FilterFormats::from_samples([SampleFormat::Fltp])
+    );
+    assert!(factory.create_with_options(&[("osr", "nope")]).is_err());
+}
+
+#[test]
+fn scale_factory_parses_format_option() {
+    let factory = find_filter_by_name("scale").unwrap();
+    let filter = factory.create_with_options(&[("format", "rgb24")]).unwrap();
+    let mut cfg = FormatsConfig::from_descriptor(filter.descriptor());
+    filter.query_formats(&mut cfg).unwrap();
+    assert_eq!(
+        cfg.outputs[0].formats,
+        FilterFormats::from_pixels([PixelFormat::Rgb24])
+    );
+    assert!(factory.create_with_options(&[("format", "bogus")]).is_err());
+    assert!(factory.create_with_options(&[("bogus", "1")]).is_err());
+}

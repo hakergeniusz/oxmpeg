@@ -107,7 +107,7 @@ pub(crate) fn supported_pixel_formats() -> Vec<PixelFormat> {
         .filter(|&format| {
             CONVERTIBLE_PIXEL_FORMATS
                 .iter()
-                .any(|&other| oxmpeg_scale::is_supported(format, other))
+                .any(|&other| oxmpeg_scale::conversion_path(format, other).is_some())
         })
         .collect()
 }
@@ -116,7 +116,7 @@ pub(crate) fn supported_pixel_formats() -> Vec<PixelFormat> {
 pub(crate) fn convertible_to(dst: PixelFormat) -> Vec<PixelFormat> {
     let mut formats: Vec<PixelFormat> = supported_pixel_formats()
         .into_iter()
-        .filter(|&src| oxmpeg_scale::is_supported(src, dst))
+        .filter(|&src| oxmpeg_scale::conversion_path(src, dst).is_some())
         .collect();
     if !formats.contains(&dst) {
         formats.push(dst);
@@ -145,7 +145,7 @@ pub(crate) fn choose_pixel_conversion(
     };
     for &in_fmt in &src_list {
         for &out_fmt in &dst_list {
-            if oxmpeg_scale::is_supported(in_fmt, out_fmt) {
+            if oxmpeg_scale::conversion_path(in_fmt, out_fmt).is_some() {
                 return Some((in_fmt, out_fmt));
             }
         }
@@ -240,9 +240,8 @@ impl Filter for ScaleFilter {
 /// Audio converter, the filter auto-inserted for sample formats, sample rates
 /// and channel layouts.
 ///
-/// Sample-rate conversion uses `oxmpeg-resample`; timestamps are passed
-/// through unchanged (not rescaled) and channel-layout conversion is not
-/// implemented yet.
+/// Sample-rate conversion uses `oxmpeg-resample`; timestamps are rescaled to
+/// the output rate and channel-layout conversion is not implemented yet.
 pub(crate) struct AResampleFilter {
     dst_format: Option<SampleFormat>,
     /// Sample rate expected downstream, from the destination link's time base.
@@ -308,8 +307,31 @@ impl AResampleFilter {
         data.nb_samples = nb_samples;
         data.sample_rate = dst_rate;
         converted.data = FrameData::Audio(data);
+        // The frame now holds `dst_rate` samples per second, so its timestamps
+        // must move to the new time base, like FFmpeg's aresample does with
+        // av_rescale_q(pts, in_link->time_base, out_link->time_base).
+        converted.pts = rescale_rate(frame.pts, in_rate, dst_rate);
+        converted.duration = rescale_rate(frame.duration, in_rate, dst_rate);
         Ok(Some(converted))
     }
+}
+
+/// Rescale a timestamp expressed in samples of `from_rate` to `to_rate`.
+///
+/// `NOPTS_VALUE` and zero durations stay untouched; the same rate is identity.
+fn rescale_rate(ts: i64, from_rate: u32, to_rate: u32) -> i64 {
+    if ts == oxmpeg_core::timestamp::NOPTS_VALUE
+        || from_rate == 0
+        || to_rate == 0
+        || from_rate == to_rate
+    {
+        return ts;
+    }
+    oxmpeg_core::rational::rescale_q(
+        ts,
+        oxmpeg_core::rational::Rational::new(1, i32::try_from(from_rate).unwrap_or(i32::MAX)),
+        oxmpeg_core::rational::Rational::new(1, i32::try_from(to_rate).unwrap_or(i32::MAX)),
+    )
 }
 
 impl Filter for AResampleFilter {
@@ -374,7 +396,7 @@ impl Filter for AResampleFilter {
             info.sample_rate,
             oxmpeg_core::channel_layout::ChannelLayout::unspec(info.channels as i32),
         );
-        frame.pts = info.pts;
+        frame.pts = rescale_rate(info.pts, info.sample_rate, resampler.to_rate());
         let planes = write_interleaved_f32(&tail, info.format, info.channels);
         let nb_samples =
             u32::try_from(tail.len() / info.channels).map_err(|_| Error::InvalidData)?;
@@ -629,6 +651,25 @@ impl FilterFactory for ScaleFactory {
     fn create(&self) -> Result<Box<dyn Filter>> {
         Ok(Box::new(ScaleFilter::new(None)))
     }
+
+    /// Options of FFmpeg's `scale` (`libavfilter/vf_scale.c`): `format` is
+    /// the output pixel format. The CLI appends it to pin the encoder format.
+    fn create_with_options(&self, options: &[(&str, &str)]) -> Result<Box<dyn Filter>> {
+        let mut dst_format = None;
+        for (key, value) in options {
+            match *key {
+                "format" | "pix_fmt" | "pix_fmts" => {
+                    dst_format = Some(PixelFormat::from_name(value).ok_or_else(|| {
+                        Error::Other(format!("Invalid pixel format '{value}' for scale"))
+                    })?);
+                }
+                other => {
+                    return Err(Error::Other(format!("Unrecognized scale option '{other}'")));
+                }
+            }
+        }
+        Ok(Box::new(ScaleFilter::new(dst_format)))
+    }
 }
 
 inventory::submit!(&ScaleFactory as &dyn FilterFactory);
@@ -642,6 +683,33 @@ impl FilterFactory for AResampleFactory {
 
     fn create(&self) -> Result<Box<dyn Filter>> {
         Ok(Box::new(AResampleFilter::new(None, None)))
+    }
+
+    /// Options of FFmpeg's `aresample` (`libavfilter/af_aresample.c`): `osr`
+    /// selects the output sample rate, `osf` the output sample format.
+    fn create_with_options(&self, options: &[(&str, &str)]) -> Result<Box<dyn Filter>> {
+        let mut dst_format = None;
+        let mut dst_rate = None;
+        for (key, value) in options {
+            match *key {
+                "osr" | "out_sample_rate" => {
+                    dst_rate = Some(value.parse::<u32>().map_err(|_| {
+                        Error::Other(format!("Invalid sample rate '{value}' for aresample"))
+                    })?);
+                }
+                "osf" | "out_sample_fmt" => {
+                    dst_format = Some(SampleFormat::from_name(value).ok_or_else(|| {
+                        Error::Other(format!("Invalid sample format '{value}' for aresample"))
+                    })?);
+                }
+                other => {
+                    return Err(Error::Other(format!(
+                        "Unrecognized aresample option '{other}'"
+                    )));
+                }
+            }
+        }
+        Ok(Box::new(AResampleFilter::new(dst_format, dst_rate)))
     }
 }
 
