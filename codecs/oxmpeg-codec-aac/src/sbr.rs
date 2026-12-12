@@ -2261,4 +2261,68 @@ mod tests {
         );
         assert!(out.iter().all(|v| v.is_finite()));
     }
+
+    #[test]
+    fn qmf_analysis_impulse_matches_ffmpeg() {
+        // Ground truth from FFmpeg's C QMF (libavcodec/aacsbr_template.c
+        // sbr_qmf_analysis) on an impulse: x[127] = 1, everything else zero.
+        // W[buf_idx][slot] of the first call, slot 0, dumped from ffmpeg_g.
+        let mut sbr = Sbr::new();
+        sbr.data[0].analysis_filterbank_samples[1024 + 127] = 1.0;
+        sbr.qmf_analysis(0, &[0.0; 1024]);
+
+        #[rustfmt::skip]
+        let golden: [f32; 64] = [
+        f32::from_bits(0xc6b8e645), f32::from_bits(0x43913a1d), f32::from_bits(0xc6b8c9c2), f32::from_bits(0x4459cbfa),
+        f32::from_bits(0xc6b890bf), f32::from_bits(0x44b56ca7), f32::from_bits(0xc6b83b47), f32::from_bits(0x44fdd758),
+        f32::from_bits(0xc6b7c967), f32::from_bits(0x45230d72), f32::from_bits(0xc6b73b2f), f32::from_bits(0x45471613),
+        f32::from_bits(0xc6b690b5), f32::from_bits(0x456b0001), f32::from_bits(0xc6b5ca16), f32::from_bits(0x458762d8),
+        f32::from_bits(0xc6b4e76c), f32::from_bits(0x459930d1), f32::from_bits(0xc6b3e8df), f32::from_bits(0x45aae729),
+        f32::from_bits(0xc6b2ce91), f32::from_bits(0x45bc8327), f32::from_bits(0xc6b198b3), f32::from_bits(0x45ce0212),
+        f32::from_bits(0xc6b04771), f32::from_bits(0x45df613b), f32::from_bits(0xc6aedb00), f32::from_bits(0x45f09df0),
+        f32::from_bits(0xc6ad5399), f32::from_bits(0x4600dac5), f32::from_bits(0xc6abb177), f32::from_bits(0x460952b4),
+        f32::from_bits(0xc6a9f4dc), f32::from_bits(0x4611b575), f32::from_bits(0xc6a81e0b), f32::from_bits(0x461a01be),
+        f32::from_bits(0xc6a62d4d), f32::from_bits(0x46223648), f32::from_bits(0xc6a422f0), f32::from_bits(0x462a51cf),
+        f32::from_bits(0xc6a1ff42), f32::from_bits(0x46325312), f32::from_bits(0xc69fc29a), f32::from_bits(0x463a38d5),
+        f32::from_bits(0xc69d6d4f), f32::from_bits(0x464201e1), f32::from_bits(0xc69affbe), f32::from_bits(0x4649ad01),
+        f32::from_bits(0xc6987a46), f32::from_bits(0x46513909), f32::from_bits(0xc695dd49), f32::from_bits(0x4658a4cd),
+        f32::from_bits(0xc6932932), f32::from_bits(0x465fef28), f32::from_bits(0xc6905e68), f32::from_bits(0x466716fd),
+        f32::from_bits(0xc68d7d5c), f32::from_bits(0x466e1b2e), f32::from_bits(0xc68a867e), f32::from_bits(0x4674faa8),
+        f32::from_bits(0xc6877a44), f32::from_bits(0x467bb45a), f32::from_bits(0xc6845925), f32::from_bits(0x4681239e),
+        ];
+        let mut err = 0.0f64;
+        let mut sig = 0.0f64;
+        for (q, (&got, &want)) in sbr.data[0].w[0][0].iter().zip(&golden).enumerate() {
+            let want = want as f64;
+            let got = got as f64;
+            err += (got - want) * (got - want);
+            sig += want * want;
+            assert!(
+                (got - want).abs() <= 1e-3 * want.abs().max(1.0),
+                "band {q}: got {got} want {want}"
+            );
+        }
+        let snr = 10.0 * (sig / err).log10();
+        assert!(snr > 80.0, "QMF impulse SNR {snr:.1} dB");
+    }
+
+    #[test]
+    fn qmf_windows_match_ffmpeg() {
+        // FFmpeg writes four of these entries as -Q31(...): losing the outer
+        // minus was the HE-AAC error floor (21.7 dB before the fix).
+        // -0.3611589903 and -0.0132718220 as f32.
+        assert_eq!(SBR_QMF_WINDOW_DS[192].to_bits(), 0xbeb8e9d5);
+        assert_eq!(SBR_QMF_WINDOW_DS[256].to_bits(), 0xbc59720e);
+        assert_eq!(SBR_QMF_WINDOW_US[384].to_bits(), 0xbeb8e9d5);
+        assert_eq!(SBR_QMF_WINDOW_US[512].to_bits(), 0xbc59720e);
+
+        // FNV-1a over all f32 bit patterns, starting from 0; expected values
+        // computed from libavcodec/aacsbrdata.h.
+        fn fnv(vals: &[f32]) -> u32 {
+            vals.iter()
+                .fold(0u32, |h, v| h.wrapping_mul(16777619) ^ v.to_bits())
+        }
+        assert_eq!(fnv(&SBR_QMF_WINDOW_DS), 0xce3f146c);
+        assert_eq!(fnv(&SBR_QMF_WINDOW_US), 0xc3294fec);
+    }
 }
