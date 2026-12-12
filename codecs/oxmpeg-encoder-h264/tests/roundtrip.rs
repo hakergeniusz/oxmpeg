@@ -1915,3 +1915,113 @@ fn b_slice_with_periodic_idr_decodes_identically_with_ffmpeg() {
         assert_eq!(ours, ffmpeg, "decoders disagree for {options:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// B partitions, list-1 and temporal direct
+// ---------------------------------------------------------------------------
+
+/// Encodes `frames` with `options` plus `extra`, returning the Annex B stream.
+fn encode_b_stream(frames: &[Frame], width: u32, height: u32, options: &[(&str, &str)]) -> Vec<u8> {
+    let mut enc = H264Encoder::new(&builder_with(width, height, options)).unwrap();
+    encode_frames_reordered(&mut enc, frames).concat()
+}
+
+/// Every B coding tool this encoder has must actually be selected on the
+/// test clips: disabling it changes the stream. (A mode that never wins
+/// would leave the stream byte-identical and its decode test vacuous.)
+#[test]
+fn b_coding_tools_are_selected() {
+    let frames = moving_clip(64, 48, 10);
+    let base = [("qp", "26"), ("bframes", "2")];
+    let baseline = encode_b_stream(&frames, 64, 48, &base);
+    for (key, value) in [
+        ("b8x8", "0"),
+        ("b16x8", "0"),
+        ("b_l1", "0"),
+        ("p8x8_sub", "0"),
+        ("direct", "temporal"),
+    ] {
+        let mut options = base.to_vec();
+        options.push((key, value));
+        let stream = encode_b_stream(&frames, 64, 48, &options);
+        assert_ne!(
+            stream, baseline,
+            "{key}={value} must change the stream: the tool was never selected"
+        );
+    }
+    // The same tools on the CABAC path.
+    let cabac = [("qp", "26"), ("bframes", "2"), ("entropy", "cabac")];
+    let baseline = encode_b_stream(&frames, 64, 48, &cabac);
+    for (key, value) in [
+        ("b8x8", "0"),
+        ("b16x8", "0"),
+        ("b_l1", "0"),
+        ("p8x8_sub", "0"),
+        ("direct", "temporal"),
+    ] {
+        let mut options = cabac.to_vec();
+        options.push((key, value));
+        let stream = encode_b_stream(&frames, 64, 48, &options);
+        assert_ne!(
+            stream, baseline,
+            "CABAC {key}={value} must change the stream"
+        );
+    }
+}
+
+/// B partitions (16x8, 8x16, 8x8 and its 8x4/4x8/4x4 sub-partitions),
+/// list-1 prediction and temporal direct must decode identically in both
+/// decoders, in CAVLC and CABAC.
+#[test]
+fn b_partition_modes_decode_identically_with_ffmpeg() {
+    let frames = moving_clip(48, 32, 9);
+    for options in [
+        vec![("qp", "26"), ("bframes", "2")],
+        vec![("qp", "26"), ("bframes", "3")],
+        vec![("qp", "26"), ("bframes", "2"), ("entropy", "cabac")],
+        vec![("qp", "26"), ("bframes", "3"), ("entropy", "cabac")],
+        vec![("qp", "26"), ("bframes", "2"), ("direct", "temporal")],
+        vec![
+            ("qp", "26"),
+            ("bframes", "2"),
+            ("entropy", "cabac"),
+            ("direct", "temporal"),
+        ],
+        vec![("qp", "32"), ("bframes", "2"), ("deblock", "0")],
+        vec![("qp", "26"), ("bframes", "2"), ("i8x8", "1")],
+    ] {
+        let stream = encode_b_stream(&frames, 48, 32, &options);
+        assert!(count_b_pictures(&stream) > 0, "{options:?}");
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len(), "{options:?}");
+        let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 48, 32, frames.len(), "b-part") else {
+            return;
+        };
+        let mut ours = Vec::new();
+        for frame in &decoded {
+            ours.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(ours, ffmpeg, "decoders disagree for {options:?}");
+    }
+}
+
+/// Temporal direct output is still in display order and keeps decent
+/// quality for several B-frame counts.
+#[test]
+fn b_temporal_direct_roundtrips() {
+    let frames = moving_clip(64, 48, 12);
+    for bframes in ["1", "2", "3"] {
+        let options = [("qp", "26"), ("bframes", bframes), ("direct", "temporal")];
+        let stream = encode_b_stream(&frames, 64, 48, &options);
+        assert!(count_b_pictures(&stream) > 0, "bframes={bframes}");
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len(), "bframes={bframes}");
+        for (i, (input, output)) in frames.iter().zip(decoded.iter()).enumerate() {
+            assert!(
+                psnr(input, output) > 26.0,
+                "bframes={bframes} frame {i}: PSNR {:.2}",
+                psnr(input, output)
+            );
+        }
+    }
+}
