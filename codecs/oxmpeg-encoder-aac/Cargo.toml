@@ -1,0 +1,25 @@
+[package]
+name = "oxmpeg-encoder-aac"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native pure-Rust AAC-LC encoder (FFmpeg libavcodec/aacenc)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-codec-aac = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-format-adts = { workspace = true }
+oxmpeg-format-adts-mux = { workspace = true }
+oxmpeg-format-wav = { workspace = true }
+
+[lints]
+workspace = true

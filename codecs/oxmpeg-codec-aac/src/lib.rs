@@ -20,7 +20,7 @@ mod bitreader;
 mod decoder;
 mod huffman;
 mod ics;
-mod imdct;
+pub mod imdct;
 mod sbr;
 mod sbr_tables;
 mod spectral;

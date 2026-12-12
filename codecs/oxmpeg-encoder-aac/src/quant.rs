@@ -1,0 +1,334 @@
+//! Quantization helpers for the AAC encoder, ported from FFmpeg
+//! `libavcodec/aacenc_utils.h`, `libavcodec/aacencdsp.c` and the
+//! `quantize_and_encode_band_cost_template` of `libavcodec/aaccoder.c`.
+//!
+//! M1 only ever uses codebooks 0-11 on long windows, so the template here
+//! covers the ZERO, signed, unsigned, pair and escape variants; the noise and
+//! stereo pseudo-codebooks are not reachable and are rejected.
+
+use std::sync::OnceLock;
+
+use crate::bitwriter::BitWriter;
+use crate::tables::{
+    AAC_CB_MAXVAL, AAC_CB_RANGE, AAC_MAXVAL_CB, POW_SF2_ZERO, SCALE_DIV_512, SCALE_ONE_POS,
+    pow2sf_tab, pow34sf_tab,
+};
+
+/// `ROUND_STANDARD` from `aacenc_utils.h`.
+pub const ROUND_STANDARD: f32 = 0.4054;
+
+/// `abs_pow34_v`: `out[i] = |in[i]|^(3/4)` (FFmpeg writes it as `sqrt(a*sqrt(a))`).
+pub fn abs_pow34(out: &mut [f32], input: &[f32]) {
+    for (o, &v) in out.iter_mut().zip(input) {
+        *o = pos_pow34(v.abs());
+    }
+}
+
+/// `pos_pow34`: `a^(3/4)`.
+pub fn pos_pow34(a: f32) -> f32 {
+    (a * a.sqrt()).sqrt()
+}
+
+/// Quantize one coefficient (3GPP TS26.403 5.6.2):
+/// `sqrt((c*Q)*sqrt(c*Q)) + rounding`, truncated to an integer.
+pub fn quant(coef: f32, q: f32, rounding: f32) -> i32 {
+    let a = coef * q;
+    ((a * a.sqrt()).sqrt() + rounding) as i32
+}
+
+/// `find_max_val`: maximum of `scaled` over `group_len` windows of `swb_size`
+/// coefficients, with a 128-coefficient window stride.
+pub fn find_max_val(group_len: usize, swb_size: usize, scaled: &[f32]) -> f32 {
+    let mut maxval = 0.0f32;
+    for w2 in 0..group_len {
+        for i in 0..swb_size {
+            maxval = maxval.max(scaled[w2 * 128 + i]);
+        }
+    }
+    maxval
+}
+
+/// `find_min_book`: smallest codebook able to code `maxval` at scalefactor `sf`.
+pub fn find_min_book(maxval: f32, sf: i32) -> u8 {
+    let q34 = pow34sf_tab()[(POW_SF2_ZERO as i32 - sf + SCALE_ONE_POS - SCALE_DIV_512) as usize];
+    let qmaxval = (maxval * q34 + ROUND_STANDARD) as i32;
+    if qmaxval >= AAC_MAXVAL_CB.len() as i32 {
+        11
+    } else {
+        AAC_MAXVAL_CB[qmaxval as usize]
+    }
+}
+
+/// `quantize_bands` from `aacencdsp.c`.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_bands(
+    out: &mut [i32],
+    input: &[f32],
+    scaled: &[f32],
+    size: usize,
+    is_signed: bool,
+    maxval: u8,
+    q34: f32,
+    rounding: f32,
+) {
+    for i in 0..size {
+        let qc = scaled[i] * q34;
+        let mut tmp = qc + rounding;
+        if tmp > maxval as f32 {
+            tmp = maxval as f32;
+        }
+        let mut tmp = tmp as i32;
+        if is_signed && input[i] < 0.0 {
+            tmp = -tmp;
+        }
+        out[i] = tmp;
+    }
+}
+
+/// `av_log2`, including FFmpeg's `av_log2(0) == 0`.
+fn av_log2(v: u32) -> u32 {
+    if v == 0 { 0 } else { 31 - v.leading_zeros() }
+}
+
+/// `c * cbrt(c)`, the reconstruction of an escape magnitude `c` (lazily built
+/// like FFmpeg's `esc_pow43`).
+fn esc_pow43(c: usize) -> f32 {
+    static TAB: OnceLock<Vec<f32>> = OnceLock::new();
+    TAB.get_or_init(|| {
+        (0..(1usize << 13))
+            .map(|c| c as f32 * (c as f32).cbrt())
+            .collect()
+    })[c]
+}
+
+/// Result of [`band_template`].
+#[derive(Debug, Clone, Copy)]
+pub struct BandCost {
+    /// Rate-distortion cost.
+    pub cost: f32,
+    /// Bits the band occupies in the bitstream.
+    pub bits: i32,
+    /// Energy of the reconstructed coefficients.
+    ///
+    /// Part of FFmpeg's template contract; the M2 stereo tools consume it.
+    #[allow(dead_code)]
+    pub energy: f32,
+}
+
+/// `quantize_and_encode_band_cost_template` for `pb == NULL || pb != NULL`
+/// and `cb` in 0..=11.
+///
+/// When `bw` is given the codebook code words are written to it; the returned
+/// cost/bits/energy are then the true encoded values.
+// Mirrors FFmpeg's `quantize_and_encode_band_cost_template` signature.
+#[allow(clippy::too_many_arguments)]
+pub fn band_template(
+    bw: Option<&mut BitWriter>,
+    input: &[f32],
+    scaled: &[f32],
+    size: usize,
+    scale_idx: i32,
+    cb: u8,
+    lambda: f32,
+    uplim: f32,
+) -> BandCost {
+    assert!(cb <= 11, "unsupported codebook {cb} in M1");
+    let q_idx = (POW_SF2_ZERO as i32 - scale_idx + SCALE_ONE_POS - SCALE_DIV_512) as usize;
+    let q = pow2sf_tab()[q_idx];
+    let q34 = pow34sf_tab()[q_idx];
+    let iq =
+        pow2sf_tab()[(POW_SF2_ZERO as i32 + scale_idx - SCALE_ONE_POS + SCALE_DIV_512) as usize];
+    let clipped_escape = 165140.0f32 * iq;
+
+    let bt_unsigned = matches!(cb, 3 | 4 | 7 | 8 | 9 | 10 | 11);
+    let bt_pair = cb >= 5;
+    let bt_esc = cb == 11;
+    let dim = if bt_pair { 2 } else { 4 };
+
+    if cb == 0 {
+        let mut cost = 0.0f32;
+        for &v in &input[..size] {
+            cost += v * v;
+        }
+        return BandCost {
+            cost: cost * lambda,
+            bits: 0,
+            energy: 0.0,
+        };
+    }
+
+    let mut qcoefs = [0i32; 1024];
+    quantize_bands(
+        &mut qcoefs,
+        input,
+        scaled,
+        size,
+        !bt_unsigned,
+        AAC_CB_MAXVAL[cb as usize],
+        q34,
+        ROUND_STANDARD,
+    );
+    let off = if bt_unsigned {
+        0
+    } else {
+        AAC_CB_MAXVAL[cb as usize] as i32
+    };
+
+    let mut cost = 0.0f32;
+    let mut qenergy = 0.0f32;
+    let mut resbits = 0i32;
+    let mut pb = bw;
+
+    for i in (0..size).step_by(dim) {
+        let quants = &qcoefs[i..i + dim];
+        let mut curidx = 0usize;
+        for &qj in quants {
+            curidx = curidx * AAC_CB_RANGE[cb as usize] as usize + (qj + off) as usize;
+        }
+        let mut curbits = crate::tables::SPECTRAL_BITS[cb as usize - 1][curidx] as i32;
+        let vec =
+            &crate::tables::CODEBOOK_VECTORS[cb as usize - 1][curidx * dim..curidx * dim + dim];
+        let mut rd = 0.0f32;
+        if bt_unsigned {
+            for j in 0..dim {
+                let t = input[i + j].abs();
+                let quantized;
+                if bt_esc && vec[j] == 64.0 {
+                    if t >= clipped_escape {
+                        quantized = clipped_escape;
+                        curbits += 21;
+                    } else {
+                        let c = quant(t, q, ROUND_STANDARD).clamp(0, (1 << 13) - 1) as usize;
+                        quantized = esc_pow43(c) * iq;
+                        curbits += av_log2(c as u32) as i32 * 2 - 4 + 1;
+                    }
+                } else {
+                    quantized = vec[j] * iq;
+                }
+                let di = t - quantized;
+                if vec[j] != 0.0 {
+                    curbits += 1;
+                }
+                qenergy += quantized * quantized;
+                rd += di * di;
+            }
+        } else {
+            for j in 0..dim {
+                let quantized = vec[j] * iq;
+                qenergy += quantized * quantized;
+                let di = input[i + j] - quantized;
+                rd += di * di;
+            }
+        }
+        cost += rd * lambda + curbits as f32;
+        resbits += curbits;
+        if cost >= uplim {
+            return BandCost {
+                cost: uplim,
+                bits: resbits,
+                energy: qenergy,
+            };
+        }
+        if let Some(pb) = pb.as_mut() {
+            pb.put_bits(
+                crate::tables::SPECTRAL_BITS[cb as usize - 1][curidx] as u32,
+                crate::tables::SPECTRAL_CODES[cb as usize - 1][curidx] as u32,
+            );
+            if bt_unsigned {
+                for j in 0..dim {
+                    if vec[j] != 0.0 {
+                        pb.put_bits(1, u32::from(input[i + j] < 0.0));
+                    }
+                }
+            }
+            if bt_esc {
+                for j in 0..2 {
+                    if vec[j] == 64.0 {
+                        let coef =
+                            quant(input[i + j].abs(), q, ROUND_STANDARD).clamp(16, (1 << 13) - 1);
+                        let len = av_log2(coef as u32);
+                        pb.put_bits(len - 4 + 1, (1 << (len - 4 + 1)) - 2);
+                        pb.put_sbits(len, coef);
+                    }
+                }
+            }
+        }
+    }
+
+    BandCost {
+        cost,
+        bits: resbits,
+        energy: qenergy,
+    }
+}
+
+/// `quantize_band_cost` (`pb = NULL`, `out = NULL`).
+pub fn quantize_band_cost(
+    input: &[f32],
+    scaled: &[f32],
+    size: usize,
+    scale_idx: i32,
+    cb: u8,
+    lambda: f32,
+    uplim: f32,
+) -> BandCost {
+    band_template(None, input, scaled, size, scale_idx, cb, lambda, uplim)
+}
+
+/// `quantize_and_encode_band` (`pb` given, `scaled = NULL` recomputed here).
+pub fn encode_band(
+    bw: &mut BitWriter,
+    input: &[f32],
+    size: usize,
+    scale_idx: i32,
+    cb: u8,
+    lambda: f32,
+) -> BandCost {
+    let mut scaled = [0.0f32; 1024];
+    abs_pow34(&mut scaled[..size], &input[..size]);
+    band_template(
+        Some(bw),
+        input,
+        &scaled[..size],
+        size,
+        scale_idx,
+        cb,
+        lambda,
+        f32::INFINITY,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pow34_is_three_quarter_power() {
+        for v in [0.0f32, 0.25, 1.0, 2.0, 16.0] {
+            let want = v.powf(0.75);
+            assert!((pos_pow34(v) - want).abs() < 1e-6, "v={v}");
+        }
+    }
+
+    #[test]
+    fn log2_matches_ffmpeg() {
+        assert_eq!(av_log2(0), 0);
+        assert_eq!(av_log2(1), 0);
+        assert_eq!(av_log2(2), 1);
+        assert_eq!(av_log2(3), 1);
+        assert_eq!(av_log2(8191), 12);
+    }
+
+    #[test]
+    fn quant_truncates_like_c() {
+        assert_eq!(quant(16.0, 1.0, ROUND_STANDARD), 8); // 16^(3/4) = 8
+        assert_eq!(quant(1.51, 1.0, 0.0), 1);
+        assert_eq!(quant(0.0, 1.0, ROUND_STANDARD), 0);
+    }
+
+    #[test]
+    fn min_book_zero_for_tiny_bands() {
+        assert_eq!(find_min_book(0.0, 140), 0);
+        assert_eq!(find_min_book(1e9, 140), 11);
+    }
+}
