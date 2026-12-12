@@ -3089,7 +3089,7 @@ impl H264Decoder {
                             hdr.slice_type.is_b(),
                             0,
                             0,
-                            &[0; 40],
+                            &[0; 48],
                             false,
                         );
                         let skip_modes = if pps.constrained_intra_pred {
@@ -3155,7 +3155,7 @@ impl H264Decoder {
                     fdc.last_qscale_diff,
                     &mut cache,
                     fdc.direct_8x8_inference_flag,
-                    fdc.decode_chroma,
+                    fdc.entropy_chroma,
                     hdr.field_pic_flag, // pure PAFF: every MB is field-coded
                     false,              // pure PAFF: no MBAFF frame pairs
                     false,              // pure PAFF: FRAME_MBAFF = 0
@@ -3448,7 +3448,7 @@ impl H264Decoder {
                             hdr.slice_type.is_b(),
                             0,
                             0,
-                            &[0; 40],
+                            &[0; 48],
                             false,
                         );
                         let skip_modes = if pps.constrained_intra_pred {
@@ -3534,7 +3534,7 @@ impl H264Decoder {
                     fdc.last_qscale_diff,
                     &mut cache,
                     fdc.direct_8x8_inference_flag,
-                    fdc.decode_chroma,
+                    fdc.entropy_chroma,
                     mb_field_decoding_flag,
                     // FFmpeg MB_MBAFF = mb_aff_frame && mb_field_decoding_flag:
                     // only FIELD MBs double the effective reference count.

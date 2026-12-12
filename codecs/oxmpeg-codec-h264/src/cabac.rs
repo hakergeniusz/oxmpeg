@@ -8,6 +8,7 @@
 //
 // Reference: FFmpeg libavcodec/cabac.c, cabac_functions.h, cabac.h, h264_cabac.c
 
+use oxmpeg_codec::bitstream::BitRead;
 use oxmpeg_core::error::{Error, Result};
 use tracing::trace;
 
@@ -369,7 +370,7 @@ impl CabacNeighborCtx {
             mb_type_intra16x16_or_pcm: vec![false; total_mbs],
             cbp: vec![0; total_mbs],
             chroma_pred_mode: vec![0; total_mbs],
-            nz_count: vec![0; total_mbs * 40],
+            nz_count: vec![0; total_mbs * 48],
             mb_intra: vec![false; total_mbs],
             mb_direct: vec![false; total_mbs],
             mb_is8x8: vec![false; total_mbs],
@@ -481,7 +482,7 @@ impl CabacNeighborCtx {
         is_direct: bool,
         cbp: u32,
         chroma_pred: u8,
-        nz: &[u8; 40],
+        nz: &[u8; 48],
         transform_8x8_flag: bool,
     ) {
         self.mb_skip[mb_idx] = is_skip;
@@ -490,8 +491,8 @@ impl CabacNeighborCtx {
         self.mb_direct[mb_idx] = is_direct;
         self.cbp[mb_idx] = cbp;
         self.chroma_pred_mode[mb_idx] = chroma_pred;
-        let nz_base = mb_idx * 40;
-        self.nz_count[nz_base..nz_base + 40].copy_from_slice(nz);
+        let nz_base = mb_idx * 48;
+        self.nz_count[nz_base..nz_base + 48].copy_from_slice(nz);
         self.transform_8x8[mb_idx] = transform_8x8_flag;
         trace!(
             mb_idx,
@@ -1431,10 +1432,12 @@ fn get_cabac_cbf_ctx(
     cat: usize,
     block_idx: usize,
     is_dc: bool,
-    nz_cache: &[u8; 40],
+    nz_cache: &[u8; 48],
     is_intra: bool,
     left_block_option: u8,
     chroma422: bool,
+    plane: usize,
+    chroma444: bool,
 ) -> usize {
     let mut ctx = 0usize;
     // For unavailable neighbors, FFmpeg's fill_decode_caches uses:
@@ -1465,18 +1468,20 @@ fn get_cabac_cbf_ctx(
                 ctx += 2;
             }
         } else {
-            // Luma DC (I16x16): idx is 0
+            // Luma DC (I16x16): in 4:4:4 plane p uses bit 0x100 << p
+            // (FFmpeg h264_cabac.c:1572-1574).
+            let mask = 0x100u32 << plane;
             let nza = if let Some(li) = left_idx {
-                cabac_nb.cbp[li] & 0x100
+                cabac_nb.cbp[li] & mask
             } else if is_intra {
-                0x100
+                mask
             } else {
                 0
             };
             let nzb = if let Some(ti) = top_idx {
-                cabac_nb.cbp[ti] & 0x100
+                cabac_nb.cbp[ti] & mask
             } else if is_intra {
-                0x100
+                mask
             } else {
                 0
             };
@@ -1501,6 +1506,7 @@ fn get_cabac_cbf_ctx(
             unavail_nz,
             left_block_option,
             chroma422,
+            chroma444,
         );
         trace!(cat, block_idx, nza, nzb, chroma422, "CABAC_CBF_NNZ_CTX");
         if nza > 0 {
@@ -1561,11 +1567,42 @@ pub fn get_nz_neighbors(
     left_idx_bot: Option<usize>,
     top_idx: Option<usize>,
     block_idx: usize,
-    nz_cache: &[u8; 40],
+    nz_cache: &[u8; 48],
     unavail_nz: u8,
     left_block_option: u8,
     chroma422: bool,
+    chroma444: bool,
 ) -> (u8, u8) {
+    if chroma444 && block_idx >= 16 {
+        // 4:4:4: planes 1 and 2 use the luma neighbour layout, offset by
+        // 16 blocks per plane (FFmpeg scan8[16 + plane*16 + i]).
+        let plane = block_idx / 16;
+        let raster = block_idx % 16;
+        let blk_x = raster % 4;
+        let blk_y = raster / 4;
+
+        let nza = if blk_x > 0 {
+            nz_cache[block_idx - 1]
+        } else {
+            let li = if blk_y < 2 { left_idx } else { left_idx_bot };
+            if let Some(li) = li {
+                let remapped_row = LEFT_LUMA_NZ_ROW[left_block_option as usize][blk_y] as usize;
+                let left_blk = remapped_row * 4 + 3;
+                cabac_nb.nz_count[li * 48 + plane * 16 + left_blk]
+            } else {
+                unavail_nz
+            }
+        };
+
+        let nzb = if blk_y > 0 {
+            nz_cache[block_idx - 4]
+        } else if let Some(ti) = top_idx {
+            cabac_nb.nz_count[ti * 48 + plane * 16 + 12 + blk_x]
+        } else {
+            unavail_nz
+        };
+        return (nza, nzb);
+    }
     if block_idx < 16 {
         // Luma block: raster index = block_idx
         let blk_x = block_idx % 4;
@@ -1579,7 +1616,7 @@ pub fn get_nz_neighbors(
             if let Some(li) = li {
                 let remapped_row = LEFT_LUMA_NZ_ROW[left_block_option as usize][blk_y] as usize;
                 let left_blk = remapped_row * 4 + 3;
-                cabac_nb.nz_count[li * 40 + left_blk]
+                cabac_nb.nz_count[li * 48 + left_blk]
             } else {
                 unavail_nz
             }
@@ -1590,7 +1627,7 @@ pub fn get_nz_neighbors(
         } else if let Some(ti) = top_idx {
             // Bottom row of top MB
             let top_blk = 12 + blk_x;
-            cabac_nb.nz_count[ti * 40 + top_blk]
+            cabac_nb.nz_count[ti * 48 + top_blk]
         } else {
             unavail_nz
         };
@@ -1629,7 +1666,7 @@ pub fn get_nz_neighbors(
                 let remapped_row = LEFT_LUMA_NZ_ROW[left_block_option as usize][blk_y] as usize;
                 let li = if blk_y < 2 { left_idx } else { left_idx_bot };
                 if let Some(li) = li {
-                    cabac_nb.nz_count[li * 40 + base + remapped_row * 2 + 1]
+                    cabac_nb.nz_count[li * 48 + base + remapped_row * 2 + 1]
                 } else {
                     unavail_nz
                 }
@@ -1640,7 +1677,7 @@ pub fn get_nz_neighbors(
             } else if let Some(ti) = top_idx {
                 // Last chroma row of the top MB, matching FFmpeg's cache
                 // row 5/10 fill from nnz[28..31]/[44..47].
-                cabac_nb.nz_count[ti * 40 + base + 6 + blk_x]
+                cabac_nb.nz_count[ti * 48 + base + 6 + blk_x]
             } else {
                 unavail_nz
             };
@@ -1659,7 +1696,7 @@ pub fn get_nz_neighbors(
                 if let Some(li) = li {
                     let chroma_row = LEFT_CHROMA_NZ_ROW[left_block_option as usize][blk_y] as usize;
                     let left_blk = base + chroma_row * 2 + 1;
-                    cabac_nb.nz_count[li * 40 + left_blk]
+                    cabac_nb.nz_count[li * 48 + left_blk]
                 } else {
                     unavail_nz
                 }
@@ -1669,7 +1706,7 @@ pub fn get_nz_neighbors(
                 nz_cache[block_idx - 2]
             } else if let Some(ti) = top_idx {
                 let top_blk = base + 2 + blk_x;
-                cabac_nb.nz_count[ti * 40 + top_blk]
+                cabac_nb.nz_count[ti * 48 + top_blk]
             } else {
                 unavail_nz
             };
@@ -1721,7 +1758,9 @@ fn decode_cabac_residual(
         LAST_COEFF_FLAG_OFFSET[cat] as usize
     };
     let abs_level_ctx_base = COEFF_ABS_LEVEL_M1_OFFSET[cat] as usize;
-    let is_8x8 = cat == 5;
+    // FFmpeg selects the 8x8 significance map by max_coeff == 64, which in
+    // 4:4:4 also covers cat 9 and cat 13 (chroma planes of an 8x8DCT MB).
+    let is_8x8 = max_coeff == 64;
 
     // Phase 1: significance map — find which positions have non-zero coefficients.
     //
@@ -1826,9 +1865,70 @@ fn decode_cabac_residual(
 // CABAC luma residual decode
 // ---------------------------------------------------------------------------
 
-/// Decode luma residual coefficients for a macroblock using CABAC.
+/// 8x8-DCT coded-block-flag non-zero-count context.
+///
+/// FFmpeg derives this from the scan8 cache: for the 8x8 group `i8x8` the
+/// left neighbour is the cache slot `scan8[4*i8x8]-1` and the top neighbour
+/// is `scan8[4*i8x8]-8` (h264_cabac.c:1888 `ctx_cat`, get_cabac_cbf_ctx).
+/// In 4:4:4 the CHROMA444 8x8DCT fixup (h264_cabac.c:2349-2385) overwrites
+/// edge slots with 64/0 when the neighbour does not use 8x8DCT.
+#[allow(clippy::too_many_arguments)]
+fn get_8x8_cbf_nz(
+    cabac_nb: &CabacNeighborCtx,
+    left_idx: Option<usize>,
+    left_idx_bot: Option<usize>,
+    top_idx: Option<usize>,
+    plane: usize,
+    i8x8: usize,
+    nz_cache: &[u8; 48],
+    unavail_nz: u8,
+    left_block_option: u8,
+    is_intra: bool,
+) -> (u8, u8) {
+    let p16 = plane * 16;
+    let nza = if i8x8 & 1 == 1 {
+        nz_cache[p16
+            + match i8x8 {
+                1 => 1,
+                _ => 9,
+            }]
+    } else {
+        let row = 2 * (i8x8 / 2);
+        let li = if row < 2 { left_idx } else { left_idx_bot };
+        if let Some(li) = li {
+            if cabac_nb.transform_8x8[li] {
+                let remapped = LEFT_LUMA_NZ_ROW[left_block_option as usize][row] as usize;
+                cabac_nb.nz_count[li * 48 + p16 + remapped * 4 + 3]
+            } else if is_intra {
+                64
+            } else {
+                0
+            }
+        } else {
+            unavail_nz
+        }
+    };
+    let nzb = if i8x8 >= 2 {
+        nz_cache[p16 + if i8x8 == 2 { 4 } else { 6 }]
+    } else if let Some(ti) = top_idx {
+        if cabac_nb.transform_8x8[ti] {
+            cabac_nb.nz_count[ti * 48 + p16 + 12 + 2 * i8x8]
+        } else if is_intra {
+            64
+        } else {
+            0
+        }
+    } else {
+        unavail_nz
+    };
+    (nza, nzb)
+}
+
+/// Decode luma residual coefficients for one luma-style plane of a MACROBLOCK.
 ///
 /// Handles both I16x16 (DC + AC) and non-I16x16 (4x4 blocks per 8x8).
+/// `p` is the plane index: 0 for luma, 1/2 for Cb/Cr in 4:4:4
+/// (FFmpeg calls this three times for CHROMA444, h264_cabac.c:2433-2436).
 ///
 /// Reference: FFmpeg h264_cabac.c:1870-1918 (decode_cabac_luma_residual).
 #[allow(clippy::too_many_arguments)]
@@ -1845,7 +1945,11 @@ fn decode_cabac_luma_residual(
     is_intra16x16: bool,
     is_intra: bool,
     left_block_option: u8,
+    chroma_format_idc: u8,
+    p: usize,
+    stored_cbp: &mut u32,
 ) {
+    let chroma444 = chroma_format_idc == 3;
     let nz_cache = &mut mb.non_zero_count;
     // MBAFF field-mode MBs use field scan tables for coefficient placement.
     // Reference: FFmpeg h264_cabac.c:2428-2434 (IS_INTERLACED scan selection).
@@ -1859,130 +1963,171 @@ fn decode_cabac_luma_residual(
     } else {
         &ZIGZAG_SCAN_8X8_USIZE
     };
+    // FFmpeg h264_cabac.c:1888 ctx_cat[4][3].
+    const CTX_CAT: [[usize; 3]; 4] = [[0, 6, 10], [1, 7, 11], [2, 8, 12], [5, 9, 13]];
+    let p16 = p * 16;
 
     if is_intra16x16 {
-        // Luma DC (cat=0): 16 coefficients
+        // Per-plane DC (cat 0/6/10): 16 coefficients.
+        let cat = CTX_CAT[0][p];
         let cbf_ctx = get_cabac_cbf_ctx(
             cabac_nb,
             left_idx,
             left_idx_bot,
             top_idx,
-            0,
-            0,
+            cat,
+            p16,
             true,
             nz_cache,
             is_intra,
             left_block_option,
             false,
+            p,
+            chroma444,
         );
         if reader.get_cabac(&mut state[cbf_ctx]) != 0 {
-            // Store DC coded flag in cbp (bit 8)
-            // (We'll set this in the caller's cbp tracking)
-            let nz = decode_cabac_residual(
+            decode_cabac_residual(
                 reader,
                 state,
-                &mut mb.luma_dc,
-                0,
+                &mut mb.luma_dc[p],
+                cat,
                 16,
                 scan_4x4,
                 mb_field,
                 false,
             );
-            let _ = nz; // nz used for DC coded flag
+            // FFmpeg sets h->cbp_table bit 0x100 << p for a coded DC plane.
+            *stored_cbp |= 0x100 << p;
         }
 
-        // Luma AC (cat=1): 15 coefficients per 4x4 block, only if cbp luma != 0
+        // AC (cat 1/7/11): 15 coefficients per 4x4 block, gated by cbp&15.
         if cbp & 15 != 0 {
+            let cat = CTX_CAT[1][p];
             for &raster_idx in &SCAN_TO_RASTER {
+                let idx = p16 + raster_idx;
                 let cbf_ctx = get_cabac_cbf_ctx(
                     cabac_nb,
                     left_idx,
                     left_idx_bot,
                     top_idx,
-                    1,
-                    raster_idx,
+                    cat,
+                    idx,
                     false,
                     nz_cache,
                     is_intra,
                     left_block_option,
                     false,
+                    p,
+                    chroma444,
                 );
                 if reader.get_cabac(&mut state[cbf_ctx]) != 0 {
                     let nz = decode_cabac_residual(
                         reader,
                         state,
-                        &mut mb.luma_coeffs[raster_idx],
-                        1,
+                        &mut mb.luma_coeffs[idx],
+                        cat,
                         15,
                         &scan_4x4[1..],
                         mb_field,
                         false,
                     );
-                    nz_cache[raster_idx] = nz as u8;
+                    nz_cache[idx] = nz as u8;
                 }
             }
         }
     } else if mb.transform_size_8x8_flag {
         // 8x8 transform (High profile CABAC): decode 64 coefficients per 8x8 block.
-        // Uses cat=5 with CABAC-specific context remapping.
         //
         // IMPORTANT: For cat=5 (8x8 luma) in non-chroma-4:4:4, there is NO
-        // coded_block_flag in the bitstream — the CBP check is the only gate.
-        // FFmpeg h264_cabac.c:1859: `(cat != 5 || CHROMA444(h)) && get_cabac(...)`.
-        // Reference: FFmpeg h264_cabac.c:1898-1901
+        // coded_block_flag in the bitstream - the CBP check is the only gate.
+        // In 4:4:4 the CBF is present (FFmpeg h264_cabac.c:1859
+        // `(cat != 5 || CHROMA444(h)) && get_cabac(...)`).
+        let cat = CTX_CAT[3][p];
         for i8x8 in 0..4 {
             if cbp & (1 << i8x8) != 0 {
+                if chroma444 {
+                    let (nza, nzb) = get_8x8_cbf_nz(
+                        cabac_nb,
+                        left_idx,
+                        left_idx_bot,
+                        top_idx,
+                        p,
+                        i8x8,
+                        nz_cache,
+                        if is_intra { 64 } else { 0 },
+                        left_block_option,
+                        is_intra,
+                    );
+                    let ctx = CBF_CTX_BASE[cat] as usize
+                        + usize::from(nza > 0)
+                        + 2 * usize::from(nzb > 0);
+                    if reader.get_cabac(&mut state[ctx]) == 0 {
+                        for k in 0..4 {
+                            nz_cache[p16 + SCAN_TO_RASTER[i8x8 * 4 + k]] = 0;
+                        }
+                        continue;
+                    }
+                }
                 let nz = decode_cabac_residual(
                     reader,
                     state,
-                    &mut mb.luma_8x8_coeffs[i8x8],
-                    5,
+                    &mut mb.luma_8x8_coeffs[p * 4 + i8x8],
+                    cat,
                     64,
                     scan_8x8,
                     mb_field,
                     false,
                 );
-                // Broadcast NNZ to all 4 sub-blocks for deblocking/neighbor context.
+                // Broadcast NNZ to all 4 sub-blocks (FFmpeg fills the 2x2
+                // rectangle for max_coeff == 64).
                 let nz_val = (nz as u8).min(16);
                 for k in 0..4 {
-                    nz_cache[SCAN_TO_RASTER[i8x8 * 4 + k]] = nz_val;
+                    nz_cache[p16 + SCAN_TO_RASTER[i8x8 * 4 + k]] = nz_val;
+                }
+            } else {
+                for k in 0..4 {
+                    nz_cache[p16 + SCAN_TO_RASTER[i8x8 * 4 + k]] = 0;
                 }
             }
         }
     } else {
-        // Non-I16x16: 4x4 blocks grouped by 8x8
+        // Non-I16x16: 4x4 blocks grouped by 8x8.
+        let cat = CTX_CAT[2][p];
         for i8x8 in 0..4 {
             if cbp & (1 << i8x8) != 0 {
                 // Decode 4 4x4 blocks within this 8x8 block
                 for i4x4 in 0..4 {
                     let scan_idx = i8x8 * 4 + i4x4;
                     let raster_idx = SCAN_TO_RASTER[scan_idx];
+                    let idx = p16 + raster_idx;
                     let cbf_ctx = get_cabac_cbf_ctx(
                         cabac_nb,
                         left_idx,
                         left_idx_bot,
                         top_idx,
-                        2,
-                        raster_idx,
+                        cat,
+                        idx,
                         false,
                         nz_cache,
                         is_intra,
                         left_block_option,
                         false,
+                        p,
+                        chroma444,
                     );
                     let cbf = reader.get_cabac(&mut state[cbf_ctx]);
                     if cbf != 0 {
                         let nz = decode_cabac_residual(
                             reader,
                             state,
-                            &mut mb.luma_coeffs[raster_idx],
-                            2,
+                            &mut mb.luma_coeffs[idx],
+                            cat,
                             16,
                             scan_4x4,
                             mb_field,
                             false,
                         );
-                        nz_cache[raster_idx] = nz as u8;
+                        nz_cache[idx] = nz as u8;
                     }
                 }
             }
@@ -2031,6 +2176,8 @@ fn decode_cabac_chroma_residual(
                 nz_cache,
                 is_intra,
                 left_block_option,
+                false,
+                0,
                 false,
             );
             if reader.get_cabac(&mut state[cbf_ctx]) != 0 {
@@ -2086,6 +2233,8 @@ fn decode_cabac_chroma_residual(
                     is_intra,
                     left_block_option,
                     chroma422,
+                    0,
+                    false,
                 );
                 if reader.get_cabac(&mut state[cbf_ctx]) != 0 {
                     let nz = decode_cabac_residual(
@@ -2297,9 +2446,16 @@ pub fn decode_mb_cabac(
         //
         // We use skip_bytes which: (1) recovers the true byte position from
         // the CABAC engine state, (2) skips N bytes, (3) re-inits the engine.
-        // First, recover the byte position and read the raw PCM bytes.
-        // 8-bit: 256 luma + 128 chroma (4:2:0) or 256 luma-only (monochrome).
-        let mb_size = if decode_chroma { 384usize } else { 256usize };
+        // FFmpeg h264_cabac.c:2034: mb_size (bytes) =
+        // ff_h264_mb_sizes[idc] * bit_depth >> 3 (256/384/512/768 samples).
+        let bit_depth = _pps.bit_depth_luma as usize;
+        let sample_count: usize = match chroma_format_idc {
+            0 => 256,
+            1 => 384,
+            2 => 512,
+            _ => 768,
+        };
+        let mb_size = sample_count * bit_depth / 8;
 
         // Recover actual byte position (engine may have read ahead)
         let mut ptr = reader.pos();
@@ -2315,26 +2471,45 @@ pub fn decode_mb_cabac(
         if ptr + mb_size > pcm_data.len() {
             return Err(Error::InvalidData);
         }
+        // Bit reader over the PCM samples. The reader refills in units of
+        // 32 bits and refuses to read within 8 bytes of the end, so the
+        // sample bytes need trailing zero padding or the last samples decode
+        // as zero.
+        let mut padded: Vec<u8> = pcm_data[ptr..ptr + mb_size].to_vec();
+        padded.resize(mb_size + 8, 0);
+        let mut pbr = oxmpeg_codec::bitstream::BitReadBE::new(&padded);
+        let read_sample = |pbr: &mut oxmpeg_codec::bitstream::BitReadBE<'_>| -> i16 {
+            pbr.get_bits_32(bit_depth) as i16
+        };
 
-        let mut byte_pos = ptr;
-        // Read 256 luma samples in raster order
+        // 16x16 plane 0 samples in raster order.
         for y in 0..16u32 {
             for x in 0..16u32 {
                 let blk = ((y / 4) * 4 + (x / 4)) as usize;
                 let sub = ((y % 4) * 4 + (x % 4)) as usize;
-                mb.luma_coeffs[blk][sub] = pcm_data[byte_pos] as i16;
-                byte_pos += 1;
+                mb.luma_coeffs[blk][sub] = read_sample(&mut pbr);
             }
         }
-        // Read 64 Cb then 64 Cr — absent for monochrome.
-        if decode_chroma {
+        if chroma_format_idc == 3 {
+            // 4:4:4: two more full 16x16 luma-style planes.
+            for p in 1..3usize {
+                for y in 0..16u32 {
+                    for x in 0..16u32 {
+                        let blk = ((y / 4) * 4 + (x / 4)) as usize;
+                        let sub = ((y % 4) * 4 + (x % 4)) as usize;
+                        mb.luma_coeffs[p * 16 + blk][sub] = read_sample(&mut pbr);
+                    }
+                }
+            }
+        } else if decode_chroma {
+            // 4:2:0: 8x8 per chroma plane; 4:2:2: 8x16.
+            let rows = if chroma_format_idc == 2 { 16u32 } else { 8u32 };
             for plane_idx in 0..2usize {
-                for y in 0..8u32 {
+                for y in 0..rows {
                     for x in 0..8u32 {
                         let blk = ((y / 4) * 2 + (x / 4)) as usize;
                         let sub = ((y % 4) * 4 + (x % 4)) as usize;
-                        mb.chroma_ac[plane_idx][blk][sub] = pcm_data[byte_pos] as i16;
-                        byte_pos += 1;
+                        mb.chroma_ac[plane_idx][blk][sub] = read_sample(&mut pbr);
                     }
                 }
             }
@@ -2343,10 +2518,10 @@ pub fn decode_mb_cabac(
         // Re-init CABAC engine from after the PCM data
         reader.skip_bytes(mb_size)?;
 
-        if decode_chroma {
-            mb.non_zero_count = [16; 40];
+        if decode_chroma || chroma_format_idc == 3 {
+            mb.non_zero_count = [16; 48];
         } else {
-            mb.non_zero_count = [0; 40];
+            mb.non_zero_count = [0; 48];
             for i in 0..16 {
                 mb.non_zero_count[i] = 16;
             }
@@ -2354,8 +2529,9 @@ pub fn decode_mb_cabac(
         mb.mb_qp_delta = 0;
         // I_PCM: all blocks are coded. Set CBP so neighbor context derivation
         // sees correct values. Matches FFmpeg's h->cbp_table[mb_xy] = 0xf7ef.
-        // Bits: luma=0xF, chroma=2<<4, Cb DC=0x40, Cr DC=0x80, luma DC=0x100.
-        mb.cbp = 0x1EF;
+        // Bits: luma=0xF, chroma=2<<4, Cb DC=0x40, Cr DC=0x80, luma DC=0x100
+        // (0x100 << p for 4:4:4's three luma-style planes).
+        mb.cbp = if chroma_format_idc == 3 { 0x7EF } else { 0x1EF };
         return Ok(mb);
     }
 
@@ -2814,40 +2990,49 @@ pub fn decode_mb_cabac(
             51 + 6 * (_pps.bit_depth_luma as i32 - 8),
         )?;
 
-        // Decode luma residual
+        // Decode luma residual (all three planes in 4:4:4, mirroring
+        // FFmpeg's decode_cabac_luma_residual calls at h264_cabac.c:2433-2436).
         trace!("CABAC_SECTION luma_residual");
-        decode_cabac_luma_residual(
-            reader,
-            state,
-            &mut mb,
-            cabac_nb,
-            mb_field,
-            nb_left,
-            nb_left_bot,
-            nb_top,
-            cbp,
-            is_i16x16,
-            is_intra,
-            left_block_option,
-        );
+        let plane_count = if chroma_format_idc == 3 { 3 } else { 1 };
+        for p in 0..plane_count {
+            decode_cabac_luma_residual(
+                reader,
+                state,
+                &mut mb,
+                cabac_nb,
+                mb_field,
+                nb_left,
+                nb_left_bot,
+                nb_top,
+                cbp,
+                is_i16x16,
+                is_intra,
+                left_block_option,
+                chroma_format_idc,
+                p,
+                &mut stored_cbp,
+            );
+        }
 
-        // Decode chroma residual (4:2:0)
-        trace!("CABAC_SECTION chroma_residual");
-        decode_cabac_chroma_residual(
-            reader,
-            state,
-            &mut mb,
-            cabac_nb,
-            mb_field,
-            nb_left,
-            nb_left_bot,
-            nb_top,
-            cbp,
-            &mut stored_cbp,
-            is_intra,
-            left_block_option,
-            chroma_format_idc,
-        );
+        if chroma_format_idc != 3 {
+            // Decode chroma residual (4:2:0 / 4:2:2)
+            trace!("CABAC_SECTION chroma_residual");
+            decode_cabac_chroma_residual(
+                reader,
+                state,
+                &mut mb,
+                cabac_nb,
+                mb_field,
+                nb_left,
+                nb_left_bot,
+                nb_top,
+                cbp,
+                &mut stored_cbp,
+                is_intra,
+                left_block_option,
+                chroma_format_idc,
+            );
+        }
 
         // Per-MB coefficient summary for pipeline-stage tracing
         {
@@ -2877,11 +3062,6 @@ pub fn decode_mb_cabac(
                 i16x16 = is_i16x16,
                 "COEFF_CABAC"
             );
-        }
-
-        // Store the luma DC coded flag if I16x16 had non-zero DC
-        if is_i16x16 && mb.luma_dc.iter().any(|&c| c != 0) {
-            stored_cbp |= 0x100;
         }
     }
 

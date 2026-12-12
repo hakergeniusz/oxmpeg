@@ -192,7 +192,7 @@ fn inverse4x4(cof: &[i32; 16], out: &mut [i32; 16]) {
 pub fn reconstruct_sp_luma(
     pred: &[u8],
     pred_stride: usize,
-    levels: &[[i16; 16]; 16],
+    levels: &[[i16; 16]],
     qp: u8,
     qs: u8,
     sp_switch: bool,
