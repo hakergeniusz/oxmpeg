@@ -9,6 +9,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::PacketFlags;
 use oxmpeg_core::rational::Rational;
+use oxmpeg_format::demuxer::Chapter;
 
 use oxmpeg_core::error::{Error, Result};
 use tracing::debug;
@@ -186,6 +187,49 @@ pub fn picture_type_name(index: u32) -> &'static str {
     TYPES.get(index as usize).copied().unwrap_or("Other")
 }
 
+/// Read the integer a C `sscanf()` conversion `%<width>d` would parse from
+/// `s`: skip leading whitespace, then an optional sign (which counts toward
+/// the field width) and at most `width` characters in total of digits.
+/// Returns the value and the unconsumed remainder.
+pub(crate) fn scanf_int(s: &str, width: usize) -> Option<(i64, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let field = i;
+    let mut negative = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        negative = bytes[i] == b'-';
+        i += 1;
+    }
+    let digits = i;
+    let mut value: i64 = 0;
+    while i < bytes.len() && i - field < width && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if i == digits {
+        return None;
+    }
+    Some((if negative { -value } else { value }, &s[i..]))
+}
+
+/// Parse a `HH:MM:SS.mmm` chapter timestamp with the same `sscanf()` format
+/// string as `ogm_chapter()`: all four `%02d:%02d:%02d.%03d` conversions must
+/// succeed. Returns the start in milliseconds and the unconsumed remainder.
+fn scanf_chapter_time(val: &str) -> Option<(i64, &str)> {
+    let (h, rest) = scanf_int(val, 2)?;
+    let rest = rest.strip_prefix(':')?;
+    let (m, rest) = scanf_int(rest, 2)?;
+    let rest = rest.strip_prefix(':')?;
+    let (s, rest) = scanf_int(rest, 2)?;
+    let rest = rest.strip_prefix('.')?;
+    let (ms, rest) = scanf_int(rest, 3)?;
+    Some((ms + 1000 * (s + 60 * (m + 60 * h)), rest))
+}
 /// Decode RFC 4648 base64. Like FFmpeg's `av_base64_decode()`, decoding stops
 /// at the first invalid character ('=' included).
 fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
@@ -256,6 +300,9 @@ pub struct OggStream {
     pub duration: i64,
     pub private: CodecPrivate,
     pub metadata: Vec<(String, String)>,
+    /// Chapters parsed from `CHAPTERxxx` Vorbis comments. FFmpeg keeps them
+    /// on the AVFormatContext; the demuxer merges these per-stream lists.
+    pub chapters: Vec<Chapter>,
     /// Attached pictures from `METADATA_BLOCK_PICTURE` comments (FFmpeg
     /// creates a new stream and an attached-pic packet for each one).
     pub pictures: Vec<PictureData>,
@@ -298,6 +345,7 @@ impl OggStream {
             duration: NOPTS,
             private: CodecPrivate::None,
             metadata: Vec::new(),
+            chapters: Vec::new(),
             pictures: Vec::new(),
         }
     }
@@ -1339,10 +1387,15 @@ impl OggStream {
             let entry = String::from_utf8_lossy(&data[pos..pos + l]).into_owned();
             pos += l;
             if let Some((key, value)) = entry.split_once('=') {
+                // vorbis_parse_single_comment() ignores comments without a
+                // key or a value.
+                if key.is_empty() || value.is_empty() {
+                    continue;
+                }
                 let lower = key.to_ascii_lowercase();
                 if lower == "metadata_block_picture" {
                     self.parse_picture_block(value.as_bytes());
-                } else {
+                } else if !self.ogm_chapter(&lower, value) {
                     self.metadata.push((lower, value.to_string()));
                 }
             }
@@ -1445,6 +1498,48 @@ impl OggStream {
         });
     }
 
+    /// `ogm_chapter()` (libavformat/vorbis/comment/reader.c): interpret a
+    /// `CHAPTERxxx` / `CHAPTERxxxNAME` Vorbis comment as chapter metadata.
+    ///
+    /// Returns true when the comment was consumed. A time entry creates or
+    /// updates the chapter with that id (FFmpeg's `avpriv_new_chapter()`), a
+    /// `NAME` entry retitles an existing chapter, and anything else falls
+    /// through to the ordinary metadata dictionary.
+    fn ogm_chapter(&mut self, key: &str, val: &str) -> bool {
+        let keylen = key.len();
+        if keylen < 9 || !key[..7].eq_ignore_ascii_case("CHAPTER") {
+            return false;
+        }
+        let Some((cnum, _)) = scanf_int(&key[7..], 3) else {
+            return false;
+        };
+        if keylen <= 10 {
+            let Some((start, _)) = scanf_chapter_time(val) else {
+                return false;
+            };
+            match self.chapters.iter_mut().find(|c| c.id == cnum) {
+                Some(chapter) => {
+                    chapter.time_base = Rational::new(1, 1000);
+                    chapter.start = start;
+                    chapter.end = NOPTS;
+                    // av_dict_set(&chapter->metadata, "title", NULL, 0).
+                    chapter.metadata.remove("title");
+                }
+                None => {
+                    self.chapters
+                        .push(Chapter::new(cnum, Rational::new(1, 1000), start, NOPTS))
+                }
+            }
+        } else if key[keylen - 4..].eq_ignore_ascii_case("NAME") {
+            let Some(chapter) = self.chapters.iter_mut().find(|c| c.id == cnum) else {
+                return false;
+            };
+            chapter.metadata.set("title", val);
+        } else {
+            return false;
+        }
+        true
+    }
     fn matches_private(&self, tag: CodecPrivateTag) -> bool {
         matches!(
             (tag, &self.private),

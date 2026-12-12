@@ -13,8 +13,8 @@ use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::demuxer::{
-    Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
-    SeekFlags, Stream,
+    Chapter, Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX,
+    ProbeData, SeekFlags, Stream, compute_chapters_end,
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
@@ -495,6 +495,35 @@ impl Demuxer for OggDemuxer {
             self.pending_pictures.push_back(pkt);
         }
 
+        // CHAPTERxxx comments become chapters (FFmpeg's ogm_chapter() fills
+        // AVFormatContext->chapters while the comment headers are parsed).
+        // Merge the per-stream lists with avpriv_new_chapter()'s id-keyed
+        // update semantics, then derive the missing end times.
+        let mut chapters: Vec<Chapter> = Vec::new();
+        for os in &self.streams {
+            for chapter in &os.chapters {
+                if let Some(pos) = chapters.iter().position(|c| c.id == chapter.id) {
+                    let existing = &mut chapters[pos];
+                    existing.time_base = chapter.time_base;
+                    existing.start = chapter.start;
+                    existing.end = chapter.end;
+                    // A time entry calls av_dict_set(title, NULL): a later
+                    // time entry without a NAME clears an earlier title.
+                    match chapter.title() {
+                        Some(title) => existing.metadata.set("title", title),
+                        None => {
+                            existing.metadata.remove("title");
+                        }
+                    }
+                } else {
+                    chapters.push(chapter.clone());
+                }
+            }
+        }
+        // The Ogg duration is not estimated (FFmpeg's ogg_get_length()), so
+        // only the next start is known and the last chapter keeps NOPTS.
+        compute_chapters_end(&mut chapters, 0, 0);
+
         self.next_pts = vec![NOPTS; self.streams.len()];
         let _ = OGG_FLAG_EOS;
         self.header_read = true;
@@ -503,7 +532,7 @@ impl Demuxer for OggDemuxer {
             metadata: Metadata::new(),
             duration: 0,
             start_time: 0,
-            chapters: Vec::new(),
+            chapters,
             programs: Vec::new(),
         })
     }

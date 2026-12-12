@@ -4,7 +4,7 @@ use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::error::Result;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
-use oxmpeg_core::rational::Rational;
+use oxmpeg_core::rational::{Rational, rescale_q};
 
 use crate::io::BufferedIo;
 
@@ -123,6 +123,78 @@ impl Chapter {
     }
 }
 
+/// Fill in missing chapter end times, mirroring FFmpeg's
+/// `compute_chapters_end()` (libavformat/demux.c), which
+/// `avformat_find_stream_info()` runs after the demuxer's `read_header()`.
+///
+/// Chapters keep their container order; a copy sorted by start time (ties
+/// broken by id) is only used to find each chapter's successor, exactly like
+/// FFmpeg's `timetable` array. A chapter with no stored end gets the next
+/// chapter's start; the last one gets `duration` when it is known.
+///
+/// `duration` and `start_time` are in AV_TIME_BASE units (1/1_000_000 s),
+/// like [`InputContext::duration`](crate::context::InputContext). FFmpeg
+/// clamps an unknown last end to the start time; here it stays
+/// [`NOPTS_VALUE`](oxmpeg_core::timestamp::NOPTS_VALUE) so callers can tell
+/// "no end" from a zero-length chapter.
+pub fn compute_chapters_end(chapters: &mut [Chapter], duration: i64, start_time: i64) {
+    if chapters.is_empty() {
+        return;
+    }
+    let nopts = oxmpeg_core::timestamp::NOPTS_VALUE;
+    let max_time = if duration > 0 && start_time < i64::MAX - duration {
+        duration + if start_time == nopts { 0 } else { start_time }
+    } else {
+        0
+    };
+
+    let mut timetable: Vec<usize> = (0..chapters.len()).collect();
+    timetable.sort_by(|&a, &b| {
+        compare_ts(
+            chapters[a].start,
+            chapters[a].time_base,
+            chapters[b].start,
+            chapters[b].time_base,
+        )
+        .then(chapters[a].id.cmp(&chapters[b].id))
+    });
+
+    for (pos, &idx) in timetable.iter().enumerate() {
+        if chapters[idx].end != nopts {
+            continue;
+        }
+        let time_base = chapters[idx].time_base;
+        let start = chapters[idx].start;
+        let mut end = if max_time > 0 {
+            rescale_q(max_time, Rational::new(1, 1_000_000), time_base)
+        } else {
+            i64::MAX
+        };
+        if let Some(&next) = timetable.get(pos + 1) {
+            let next_start = rescale_q(chapters[next].start, chapters[next].time_base, time_base);
+            if next_start > start && next_start < end {
+                end = next_start;
+            }
+        }
+        chapters[idx].end = if end == i64::MAX || end < start {
+            nopts
+        } else {
+            end
+        };
+    }
+}
+
+/// Compare two timestamps expressed in different time bases, like FFmpeg's
+/// `av_compare_ts()`. Exact: the products are formed in 128 bits.
+fn compare_ts(a: i64, a_tb: Rational, b: i64, b_tb: Rational) -> std::cmp::Ordering {
+    if a_tb.den <= 0 || b_tb.den <= 0 || a_tb.num <= 0 || b_tb.num <= 0 {
+        return a.cmp(&b);
+    }
+    let lhs = a as i128 * a_tb.num as i128 * b_tb.den as i128;
+    let rhs = b as i128 * b_tb.num as i128 * a_tb.den as i128;
+    lhs.cmp(&rhs)
+}
+
 /// A program within a container, mirroring the identifying fields of
 /// FFmpeg's `AVProgram`.
 ///
@@ -187,4 +259,64 @@ pub struct InputFormatDescriptor {
     /// demuxers return the same probe score. Native implementations use 100,
     /// wrapper/adapter implementations use 50.
     pub priority: i32,
+}
+
+#[cfg(test)]
+mod chapter_end_tests {
+    use super::*;
+    use oxmpeg_core::timestamp::NOPTS_VALUE;
+
+    fn chapter(id: i64, start_ms: i64, end_ms: i64) -> Chapter {
+        Chapter::new(id, Rational::new(1, 1000), start_ms, end_ms)
+    }
+
+    #[test]
+    fn fills_ends_from_the_next_start_and_the_duration() {
+        let mut chapters = vec![chapter(1, 0, NOPTS_VALUE), chapter(2, 1200, NOPTS_VALUE)];
+        compute_chapters_end(&mut chapters, 3_000_000, 0);
+        assert_eq!(chapters[0].end, 1200);
+        // Last end comes from the 3 s duration rescaled to 1/1000.
+        assert_eq!(chapters[1].end, 3000);
+    }
+
+    #[test]
+    fn keeps_container_order_but_uses_start_order_for_ends() {
+        let mut chapters = vec![
+            chapter(2, 2000, NOPTS_VALUE),
+            chapter(1, 1000, NOPTS_VALUE),
+            chapter(3, 3000, NOPTS_VALUE),
+        ];
+        compute_chapters_end(&mut chapters, 0, 0);
+        // Order is untouched (ids 2, 1, 3) ...
+        assert_eq!(
+            chapters.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![2, 1, 3]
+        );
+        // ... while each end is the next start in start order.
+        assert_eq!(chapters[0].end, 3000); // chapter at 2 s -> 3 s
+        assert_eq!(chapters[1].end, 2000); // chapter at 1 s -> 2 s
+        // The last one has no duration to fall back on.
+        assert_eq!(chapters[2].end, NOPTS_VALUE);
+    }
+
+    #[test]
+    fn keeps_stored_ends_and_leaves_equal_starts_unknown() {
+        let mut chapters = vec![
+            chapter(1, 1000, 1500),
+            chapter(2, 1000, NOPTS_VALUE),
+            chapter(3, 500, NOPTS_VALUE),
+        ];
+        compute_chapters_end(&mut chapters, 0, 0);
+        assert_eq!(chapters[0].end, 1500, "stored end is kept");
+        assert_eq!(chapters[2].end, 1000, "end is the next start");
+        // The next chapter starts at the same time: no forward end to use.
+        assert_eq!(chapters[1].end, NOPTS_VALUE);
+    }
+
+    #[test]
+    fn empty_list_is_a_no_op() {
+        let mut chapters: Vec<Chapter> = Vec::new();
+        compute_chapters_end(&mut chapters, 1_000_000, 0);
+        assert!(chapters.is_empty());
+    }
 }
