@@ -460,6 +460,45 @@ def pin_run_binaries(
     return pins
 
 
+# ── Large Temp Artifacts ─────────────────────────────────────────────────────
+#
+# Raw YUV decodes are hundreds of MB per vector and have filled the local nvme
+# (/var/cache/zstd5) when TMPDIR pointed there. Large temp artifacts therefore
+# resolve their own directory: an explicit OXMPEG_TMP_DIR wins, then the shared
+# agent scratch on the remote build cache, then TMPDIR, then the system temp.
+
+SHARED_TMP_DIR = Path("/mnt/remote-cache/rust-build-cache/wedeo/tmp")
+
+
+def large_temp_dir() -> Path:
+    """Directory for large temporary artifacts (raw YUV dumps and friends).
+
+    Resolution order:
+      1. $OXMPEG_TMP_DIR - explicit override
+      2. SHARED_TMP_DIR  - shared agent scratch on the remote build cache, if present
+      3. $TMPDIR
+      4. the system temp dir
+    """
+    override = os.environ.get("OXMPEG_TMP_DIR")
+    if override:
+        return Path(override)
+    if SHARED_TMP_DIR.is_dir() and os.access(SHARED_TMP_DIR, os.W_OK):
+        return SHARED_TMP_DIR
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir:
+        return Path(tmpdir)
+    return Path(tempfile.gettempdir())
+
+
+def new_temp_path(suffix: str = "") -> Path:
+    """Create a unique empty temp file under large_temp_dir() and return its path."""
+    directory = large_temp_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(suffix=suffix, dir=directory)
+    os.close(fd)
+    return Path(name)
+
+
 # ── YUV Decode & Dimensions ──────────────────────────────────────────────────
 
 
@@ -540,8 +579,7 @@ def decode_yuv(
     Returns:
         Raw YUV420p bytes.
     """
-    with tempfile.NamedTemporaryFile(suffix=".yuv", delete=False) as f:
-        yuv_path = f.name
+    yuv_path = new_temp_path(suffix=".yuv")
     try:
         if tool == "oxmpeg":
             if oxmpeg_bin is None:
