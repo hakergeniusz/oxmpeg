@@ -29,8 +29,10 @@ Current: **222/227** bit-exact vectors (97.8%, 2026-12-08) with the reference
 flags `-reinit_filter 0 -noautorotate -an`. Earlier current values were
 192/227 at `fda94c8`, 133/227 after `2d7af9c`, and 90/227, 87/227 and 83/227 at
 `5af2515`. The progression below is recorded at the commits named in each step.
-The 5 remaining are `tile_row_order_damaged.hevc` (no deterministic reference
-oracle), `two_first_slice.mp4` (truncated; Oxmpeg 30 vs reference 34 frames) and
+The 5 remaining are reference limitations, not Oxmpeg bugs: the two damaged
+streams `tile_row_order_damaged.hevc` and `two_first_slice.mp4` have
+thread-dependent reference output (no deterministic oracle;
+`two_first_slice.mp4` is also truncated, Oxmpeg 30 vs reference 34 frames), and
 three vectors the reference itself cannot decode (`hdr10plus-padded-1f.mp4`,
 `EXT_A_ericsson_3.bit`, `TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
 
