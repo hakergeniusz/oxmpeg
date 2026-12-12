@@ -7,15 +7,23 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use oxmpeg_core::error::Result;
+use oxmpeg_codec::registry;
+use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
+use oxmpeg_fate::fate_sample;
 use oxmpeg_filter_graph::{
     Filter, FilterDescriptor, FilterFlags, FilterFormat, FilterFormats, FilterLinkConfig,
     FilterPadDescriptor, FilterPadDirection, FormatsConfig, Graph, filters, find_filter_by_name,
 };
+use oxmpeg_format::context::InputContext;
+
+// Link the registrations used by the tests.
+use oxmpeg_codec_h264 as _;
+use oxmpeg_filter_format as _;
+use oxmpeg_format_h264 as _;
 
 const VIDEO_CFG: FilterLinkConfig = FilterLinkConfig {
     media_type: MediaType::Video,
@@ -31,6 +39,8 @@ fn graph_builtin_filters_registered() {
         "abuffersink",
         "null",
         "anull",
+        "scale",
+        "aresample",
     ] {
         let factory = find_filter_by_name(name)
             .unwrap_or_else(|| panic!("'{name}' filter was not registered by oxmpeg-filter-graph"));
@@ -183,4 +193,168 @@ fn graph_config_negotiates_restricted_formats() {
     let pts: Vec<i64> = graph.drain().iter().map(|frame| frame.pts).collect();
     assert_eq!(pts, vec![42, 999], "close() must drain the filter tail");
     assert_eq!(flushes.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end: decode a real file, auto-convert, compare with ffmpeg
+// ---------------------------------------------------------------------------
+
+static DECODED_SOURCE_OUTPUTS: [FilterPadDescriptor; 1] = [FilterPadDescriptor {
+    name: "out",
+    media_type: MediaType::Video,
+    direction: FilterPadDirection::Output,
+}];
+static DECODED_SOURCE_DESCRIPTOR: FilterDescriptor = FilterDescriptor {
+    name: "decoded_source",
+    description: "Test source that advertises the decoded frame's pixel format.",
+    inputs: &[],
+    outputs: &DECODED_SOURCE_OUTPUTS,
+    flags: FilterFlags::empty(),
+};
+
+/// Source node standing in for FFmpeg's `buffer` source configured with the
+/// decoded frame's pixel format: it declares yuv420p on its output pad.
+struct DecodedSource;
+
+impl Filter for DecodedSource {
+    fn descriptor(&self) -> &FilterDescriptor {
+        &DECODED_SOURCE_DESCRIPTOR
+    }
+
+    fn activate(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn query_formats(&self, cfg: &mut FormatsConfig) -> Result<()> {
+        cfg.outputs[0].formats = FilterFormats::from_pixels([PixelFormat::Yuv420p]);
+        Ok(())
+    }
+
+    fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
+        Ok(vec![frame])
+    }
+}
+
+/// Decode the first frame of a sample with the registered decoder.
+fn decode_first_frame(path: &std::path::Path) -> Frame {
+    let mut input = InputContext::open(path.to_str().unwrap()).expect("open sample");
+    let params = input.streams[0].codec_params.clone();
+    let factory = registry::find_decoder(params.codec_id).expect("decoder for sample");
+    let mut decoder = factory.create(params).expect("create decoder");
+    loop {
+        match input.read_packet() {
+            Ok(packet) => {
+                decoder.send_packet(Some(&packet)).expect("send packet");
+                match decoder.receive_frame() {
+                    Ok(frame) => return frame,
+                    Err(Error::Again) => {}
+                    Err(e) => panic!("receive_frame: {e:?}"),
+                }
+            }
+            Err(Error::Eof) => panic!("sample produced no frame"),
+            Err(e) => panic!("read_packet: {e:?}"),
+        }
+    }
+}
+
+/// Run ffmpeg on the sample through the equivalent `format=rgb24` graph.
+fn ffmpeg_rgb24(path: &std::path::Path) -> Option<Vec<u8>> {
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "format=rgb24",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        eprintln!("ffmpeg failed: {}", String::from_utf8_lossy(&output.stderr));
+        return None;
+    }
+    Some(output.stdout)
+}
+
+/// Pack the visible pixels of a single-plane frame, dropping row padding.
+fn visible_plane_bytes(frame: &Frame, row_len: usize) -> Vec<u8> {
+    let video = frame.video().expect("video frame");
+    assert_eq!(video.planes.len(), 1, "expected one packed plane");
+    let plane = &video.planes[0];
+    let data = plane.buffer.data();
+    let mut out = Vec::with_capacity(row_len * video.height as usize);
+    for row in 0..video.height as usize {
+        let start = plane.offset + row * plane.linesize;
+        out.extend_from_slice(&data[start..start + row_len]);
+    }
+    out
+}
+
+fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len(), "frame sizes differ");
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+#[test]
+fn graph_auto_converts_decoded_frame_like_ffmpeg() {
+    let Some(path) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let frame = decode_first_frame(&path);
+    let (src_width, src_height, src_format) = {
+        let video = frame.video().expect("decoded video frame");
+        (video.width, video.height, video.format)
+    };
+    assert_eq!(src_format, PixelFormat::Yuv420p);
+
+    // Same graph as `ffmpeg -vf format=rgb24`: the source declares yuv420p,
+    // the format filter requests rgb24, and the graph must insert scale.
+    let mut graph = Graph::new();
+    let src = graph.add_node("src", Box::new(DecodedSource)).unwrap();
+    let fmt = graph
+        .add_node_with_options("fmt", "format", &[("pix_fmts", "rgb24")])
+        .unwrap();
+    let sink = graph.add_node_by_name("sink", "buffersink").unwrap();
+    graph.link(src, 0, fmt, 0, VIDEO_CFG).unwrap();
+    graph.link(fmt, 0, sink, 0, VIDEO_CFG).unwrap();
+    graph.config().unwrap();
+
+    let scale = graph
+        .nodes()
+        .iter()
+        .position(|node| node.filter_name == "scale")
+        .expect("scale converter not inserted");
+    assert_eq!(graph.nodes()[scale].instance_name, "auto_scale_0");
+
+    let out = graph.process(frame).unwrap();
+    assert_eq!(out.len(), 1);
+    let rgb = out[0].video().expect("rgb video frame");
+    assert_eq!(rgb.format, PixelFormat::Rgb24);
+    assert_eq!((rgb.width, rgb.height), (src_width, src_height));
+    let ours = visible_plane_bytes(&out[0], rgb.width as usize * 3);
+
+    // Compare content with ffmpeg doing the same conversion. swscale and dcv
+    // are not bit-exact, so compare the average error instead.
+    let Some(reference) = ffmpeg_rgb24(&path) else {
+        eprintln!("SKIP: ffmpeg not available for the content comparison");
+        return;
+    };
+    let mae = mean_abs_diff(&ours, &reference);
+    assert!(
+        mae < 8.0,
+        "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"
+    );
+    eprintln!("auto scale yuv420p -> rgb24 mean abs diff vs ffmpeg: {mae:.3}");
 }

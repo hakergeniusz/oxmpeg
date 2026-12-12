@@ -20,6 +20,8 @@ use oxmpeg_filter::formats::{FilterFormats, FormatsConfig};
 use oxmpeg_filter::graph::FilterLinkConfig;
 use oxmpeg_filter::registry::{filters, find_filter_by_name};
 
+use crate::convert;
+
 /// Identifier of a node within a [`Graph`].
 pub type NodeId = usize;
 /// Identifier of a link within a [`Graph`].
@@ -84,6 +86,12 @@ pub struct Graph {
     link_formats: Vec<Option<FilterFormats>>,
     /// Frames produced by nodes with no output links (graph sinks).
     output_queue: VecDeque<Frame>,
+    /// Number of conversion filters inserted during negotiation, used for
+    /// their `auto_<name>_<n>` instance names (FFmpeg's `converter_count`).
+    converter_count: usize,
+    /// Whether negotiation may insert conversion filters (FFmpeg's
+    /// `disable_auto_convert` inverted).
+    auto_convert: bool,
     active: bool,
     eof: bool,
 }
@@ -102,6 +110,8 @@ impl Graph {
             node_formats: Vec::new(),
             link_formats: Vec::new(),
             output_queue: VecDeque::new(),
+            converter_count: 0,
+            auto_convert: true,
             active: false,
             eof: false,
         }
@@ -362,18 +372,43 @@ impl Graph {
         self.activate()
     }
 
-    /// Call every node's [`Filter::query_formats`] and intersect the resulting
-    /// lists on each link, failing when a link has no common format.
+    /// Call every node's [`Filter::query_formats`], merge the resulting lists
+    /// on each link, and auto-insert conversion filters where two ends have no
+    /// common format.
     ///
-    /// FFmpeg's `avfilter_graph_config()` performs the same two phases: the
-    /// `query_formats()` callbacks fill `cfg_in`/`cfg_out`, then
+    /// This ports the two phases of FFmpeg's `avfilter_graph_config()`:
+    /// the `query_formats()` callbacks fill `cfg_in`/`cfg_out`, then
     /// `ff_filter_graph_config_links()` narrows both ends of every link to the
-    /// intersection. Both per-node and per-link results are retained for
-    /// inspection by [`Self::node_formats`] and [`Self::link_formats`].
+    /// intersection. When the intersection is empty, FFmpeg's negotiation
+    /// inserts the merger's conversion filter (`scale` for pixel formats,
+    /// `aresample` for audio) between the two filters and retries; the same
+    /// happens here (libavfilter/formats.c, `AVFilterFormatsMerger`).
+    /// Both per-node and per-link results are retained for inspection by
+    /// [`Self::node_formats`] and [`Self::link_formats`].
     pub fn query_formats(&mut self) -> Result<()> {
-        for (node, cfg) in self.nodes.iter_mut().zip(self.node_formats.iter_mut()) {
-            *cfg = FormatsConfig::from_descriptor(node.filter.descriptor());
-            node.filter.query_formats(cfg)?;
+        self.query_node_formats()?;
+
+        // FFmpeg jumps back to `retry` after inserting a conversion filter.
+        // The bound stops a pathological graph from looping forever.
+        const MAX_CONVERSIONS: usize = 64;
+        let mut conversions = 0;
+        while let Some(link) = self.first_unmergeable_link()? {
+            if !self.auto_convert {
+                let link = &self.links[link];
+                return Err(Error::Other(format!(
+                    "The filters '{}' and '{}' do not have a common format and automatic \
+                     conversion is disabled.",
+                    self.nodes[link.src_node].instance_name,
+                    self.nodes[link.dst_node].instance_name
+                )));
+            }
+            if conversions >= MAX_CONVERSIONS {
+                return Err(Error::Other(format!(
+                    "format negotiation did not converge after {MAX_CONVERSIONS} conversion filters"
+                )));
+            }
+            self.insert_conversion_filter(link)?;
+            conversions += 1;
         }
 
         let mut resolved = Vec::with_capacity(self.links.len());
@@ -418,6 +453,111 @@ impl Graph {
         Ok(())
     }
 
+    /// Run every node's `query_formats` against a fresh pad configuration.
+    fn query_node_formats(&mut self) -> Result<()> {
+        for (node, cfg) in self.nodes.iter_mut().zip(self.node_formats.iter_mut()) {
+            *cfg = FormatsConfig::from_descriptor(node.filter.descriptor());
+            node.filter.query_formats(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// First link whose two ends have no format in common, i.e. the case where
+    /// FFmpeg's merger `can_merge` callback returns 0 and a conversion filter
+    /// is needed.
+    fn first_unmergeable_link(&self) -> Result<Option<LinkId>> {
+        for (index, link) in self.links.iter().enumerate() {
+            let src_pad = self
+                .node_formats
+                .get(link.src_node)
+                .and_then(|cfg| cfg.outputs.get(link.src_pad))
+                .ok_or(Error::InvalidArgument)?;
+            let dst_pad = self
+                .node_formats
+                .get(link.dst_node)
+                .and_then(|cfg| cfg.inputs.get(link.dst_pad))
+                .ok_or(Error::InvalidArgument)?;
+            if src_pad.formats.intersect(&dst_pad.formats).is_empty() {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Split `link` by inserting a conversion filter, like FFmpeg's
+    /// `avfilter_insert_filter()` called from `query_formats()`.
+    ///
+    /// The converter is chosen from the two ends' current lists: `scale` for
+    /// video pixel formats, `aresample` for audio. Unlike FFmpeg there is no
+    /// registry lookup: both converters are registered by this crate, so they
+    /// are always present.
+    fn insert_conversion_filter(&mut self, link_id: LinkId) -> Result<NodeId> {
+        let link = self.links.get(link_id).ok_or(Error::InvalidArgument)?;
+        let (src_node, src_pad) = (link.src_node, link.src_pad);
+        let (dst_node, dst_pad) = (link.dst_node, link.dst_pad);
+        let config = link.config.clone();
+        // The two ends' current format lists decide which converter is needed.
+        let src_formats = self.node_formats[src_node].outputs[src_pad].formats.clone();
+        let dst_formats = self.node_formats[dst_node].inputs[dst_pad].formats.clone();
+        let src_name = self.nodes[src_node].instance_name.clone();
+        let dst_name = self.nodes[dst_node].instance_name.clone();
+        let no_conversion = || {
+            Error::Other(format!(
+                "impossible to convert between the formats supported by the filter \
+                 '{src_name}' and the filter '{dst_name}'"
+            ))
+        };
+
+        let (filter_name, filter): (&str, Box<dyn Filter>) = match config.media_type {
+            MediaType::Video => {
+                let (_, out_fmt) = convert::choose_pixel_conversion(&src_formats, &dst_formats)
+                    .ok_or_else(no_conversion)?;
+                ("scale", Box::new(convert::ScaleFilter::new(Some(out_fmt))))
+            }
+            MediaType::Audio => {
+                let out_fmt =
+                    convert::choose_sample_format(&dst_formats).ok_or_else(no_conversion)?;
+                // Audio link time bases are 1/sample_rate in FFmpeg; use the
+                // destination's as the rate this converter must produce.
+                let out_rate = convert::sample_rate_hint(
+                    config.media_type,
+                    config.time_base.num,
+                    config.time_base.den,
+                );
+                (
+                    "aresample",
+                    Box::new(convert::AResampleFilter::new(Some(out_fmt), out_rate)),
+                )
+            }
+            media_type => {
+                return Err(Error::Other(format!(
+                    "no conversion filter for {media_type} links"
+                )));
+            }
+        };
+
+        let instance_name = format!("auto_{filter_name}_{}", self.converter_count);
+        self.converter_count += 1;
+        let node_id = self.add_node(instance_name, filter)?;
+        {
+            let cfg = &mut self.node_formats[node_id];
+            *cfg = FormatsConfig::from_descriptor(self.nodes[node_id].filter.descriptor());
+            self.nodes[node_id].filter.query_formats(cfg)?;
+        }
+
+        // Rewire the original link to feed the converter's input pad, then add
+        // a new link from its output pad to the original destination. This is
+        // FFmpeg's avfilter_insert_filter(): the existing link keeps its
+        // properties and is re-hooked to the new filter.
+        self.nodes[dst_node].input_links.retain(|&id| id != link_id);
+        self.links[link_id].dst_node = node_id;
+        self.links[link_id].dst_pad = 0;
+        self.nodes[node_id].input_links.push(link_id);
+        self.link_formats[link_id] = None;
+        self.link(node_id, 0, dst_node, dst_pad, config)?;
+        Ok(node_id)
+    }
+
     /// Format configuration of node `node`, available after [`Self::config`].
     pub fn node_formats(&self, node: NodeId) -> Option<&FormatsConfig> {
         self.node_formats.get(node)
@@ -439,6 +579,17 @@ impl Graph {
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Enable or disable automatic conversion-filter insertion during format
+    /// negotiation.
+    ///
+    /// This is FFmpeg's `avfilter_graph_set_auto_convert()` (the
+    /// `disable_auto_convert` flag): with conversion disabled, two linked pads
+    /// without a common format fail negotiation instead of getting a `scale` /
+    /// `aresample` filter inserted between them.
+    pub fn set_auto_convert(&mut self, enabled: bool) {
+        self.auto_convert = enabled;
     }
 
     pub fn nb_nodes(&self) -> usize {

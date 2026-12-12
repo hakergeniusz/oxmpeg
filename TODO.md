@@ -61,7 +61,7 @@ Remaining optimizations:
 
 ## Infrastructure (ongoing)
 
-- [x] **Filter graph data flow** — `filters/oxmpeg-filter-graph` has pad/link validation, format negotiation (`query_formats` intersection) and per-link frame queues with a `run` path. Remaining: automatic insertion of conversion filters when the negotiation result requires a rescale (currently an explicit `format` filter is needed).
+- [x] **Filter graph data flow** — `filters/oxmpeg-filter-graph` has pad/link validation, format negotiation (`query_formats` intersection) with automatic insertion of `scale`/`aresample` conversion filters when two linked pads have no common format, and per-link frame queues with a `run` path.
 - [ ] **Interruptible I/O** — needed for network streams and cancellation.
 - [x] **Buffer pool** — `BufferPool` for `PictureBuffer` reuse via `SharedPicture::Drop` reclaim.
 - [ ] **Error context** — add "where/why" info to errors. Currently errors are flat enums with no call-site context.
