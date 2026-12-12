@@ -4,8 +4,9 @@
 //! Scope: MPEG-4 HE-AAC v1 (SBR, single-rate / dual-rate headers, 32-band QMF,
 //! normal and low-power SBR are the same decode path in this reference -
 //! FFmpeg does not special-case low-power beyond the header fields it reads),
-//! coupled and non-coupled CPE, SCE.  Parametric Stereo (PS) is parsed out of
-//! the payload and skipped; the output stays at the SBR channel count.
+//! coupled and non-coupled CPE, SCE.  Parametric Stereo (PS) payloads are
+//! handed to the PS decoder (`ps.rs`), which turns a mono SCE into two
+//! output channels.
 //!
 //! The 64-point QMF transforms reuse the crate's direct IMDCT with the scale
 //! factors FFmpeg passes to `av_tx_init` (validated against libavutil in the
@@ -13,6 +14,7 @@
 
 use crate::bitreader::BitReader;
 use crate::imdct::imdct_scaled;
+use crate::ps::Ps;
 use crate::sbr_tables::{
     SBR_HUFFMAN, SBR_NOISE_TABLE, SBR_OFFSET, SBR_QMF_WINDOW_DS, SBR_QMF_WINDOW_US,
 };
@@ -32,6 +34,9 @@ const T_HF_GEN: usize = 8;
 // AAC element types (ISO/IEC 14496-3 table 4.1).
 const TYPE_SCE: u8 = 0;
 const TYPE_CPE: u8 = 1;
+
+// SBR extension payload ids (`EXTENSION_ID_*`).
+const EXTENSION_ID_PS: u32 = 2;
 
 /// SBR VLC indices (`aacsbr.h`).
 const T_HUFFMAN_ENV_1_5DB: usize = 0;
@@ -55,14 +60,14 @@ const CEIL_LOG2: [u8; 6] = [0, 1, 2, 2, 3, 3];
 /// assignment and decodes bit by bit, which is exact and fast enough for the
 /// small SBR codebooks.
 #[derive(Clone)]
-struct SbrVlc {
+pub(crate) struct SbrVlc {
     /// `by_len[len]`: sorted `(code, symbol)` pairs of that code length.
     by_len: Vec<Vec<(u32, i32)>>,
     max_len: usize,
 }
 
 impl SbrVlc {
-    fn new(offset: i32, table: &[(i32, u8)]) -> Self {
+    pub(crate) fn new(offset: i32, table: &[(i32, u8)]) -> Self {
         let mut by_len: Vec<Vec<(u32, i32)>> = vec![Vec::new(); 32];
         let mut code: u64 = 0;
         let mut max_len = 0;
@@ -81,7 +86,7 @@ impl SbrVlc {
         Self { by_len, max_len }
     }
 
-    fn decode(&self, br: &mut BitReader<'_>) -> Option<i32> {
+    pub(crate) fn decode(&self, br: &mut BitReader<'_>) -> Option<i32> {
         let mut code = 0u32;
         for len in 1..=self.max_len {
             code = (code << 1) | br.get_bits(1);
@@ -270,6 +275,8 @@ pub struct Sbr {
     s_m: [[f32; 48]; 8],
     gain: [[f32; 48]; 8],
     qmf_filter_scratch: [f32; 320],
+    /// Parametric Stereo state (`SpectralBandReplication.ps`).
+    ps: Box<Ps>,
 }
 
 impl Default for Sbr {
@@ -323,6 +330,7 @@ impl Sbr {
             s_m: [[0.0; 48]; 8],
             gain: [[0.0; 48]; 8],
             qmf_filter_scratch: [0.0; 320],
+            ps: Box::new(Ps::new()),
         };
         sbr.turnoff();
         for d in &mut sbr.data {
@@ -362,6 +370,7 @@ impl Sbr {
         cnt: usize,
         id_aac: u8,
         core_sample_rate: u32,
+        ps_enabled: bool,
     ) {
         if self.sample_rate == 0 {
             self.sample_rate = 2 * core_sample_rate;
@@ -396,7 +405,7 @@ impl Sbr {
         }
 
         if self.start {
-            num_sbr_bits += self.read_data(&mut gb, id_aac);
+            num_sbr_bits += self.read_data(&mut gb, id_aac, ps_enabled);
         }
 
         let num_align_bits = ((cnt << 3).wrapping_sub(4).wrapping_sub(num_sbr_bits)) & 7;
@@ -1186,7 +1195,7 @@ impl Sbr {
     }
 
     /// `read_sbr_data`; returns bits consumed.
-    fn read_data(&mut self, gb: &mut BitReader<'_>, id_aac: u8) -> usize {
+    fn read_data(&mut self, gb: &mut BitReader<'_>, id_aac: u8, ps_enabled: bool) -> usize {
         let cnt = gb.bits_count();
         self.id_aac = id_aac;
         self.ready_for_dequant = true;
@@ -1213,13 +1222,14 @@ impl Sbr {
             while num_bits_left > 7 {
                 num_bits_left -= 2;
                 let extension_id = gb.get_bits(2);
-                // PS (id 2) and reserved extensions: skip the payload.
-                // Parametric Stereo is out of scope for this decoder.
-                let _ = extension_id;
-                if num_bits_left > 0 {
+                if extension_id == EXTENSION_ID_PS && ps_enabled {
+                    // The PS parser consumes what it needs of the payload.
+                    num_bits_left -= self.ps.read_data(gb, num_bits_left as usize) as i32;
+                } else {
+                    // Reserved extension, or PS signalled to be not-present.
                     gb.skip_bits(num_bits_left as usize);
+                    num_bits_left = 0;
                 }
-                num_bits_left = 0;
             }
             if num_bits_left > 0 {
                 gb.skip_bits(num_bits_left as usize);
@@ -1824,6 +1834,7 @@ impl Sbr {
         core: &mut [&mut [f32; 1024]],
         out: &mut [&mut [f32]],
         downsampled: bool,
+        ps_enabled: bool,
     ) -> usize {
         let nch = if id_aac == TYPE_CPE { 2 } else { 1 };
         if id_aac != self.id_aac {
@@ -1863,7 +1874,23 @@ impl Sbr {
             self.x_gen(ch);
         }
 
-        for ch in 0..nch {
+        // Parametric Stereo: the mono QMF signal in X[0] becomes L/R.  When
+        // PS has not started yet the C decoder just duplicates the mono
+        // channel and still outputs two channels.
+        let mut out_nch = nch;
+        if id_aac == TYPE_SCE && ps_enabled {
+            if self.ps.started() {
+                let top = self.kx[1] + self.m[1];
+                let (x0, x1) = self.x.split_at_mut(1);
+                self.ps.apply(&mut x0[0], &mut x1[0], top);
+            } else {
+                let mono = self.x[0];
+                self.x[1] = mono;
+            }
+            out_nch = 2;
+        }
+
+        for ch in 0..out_nch {
             let mut mdct_buf = [[0.0f32; 64]; 2];
             Self::qmf_synthesis(
                 &mut self.x[ch],
@@ -2245,7 +2272,7 @@ mod tests {
             let n = {
                 let mut c = [&mut core_copy];
                 let mut o = [&mut out[..]];
-                sbr.apply(TYPE_SCE, &mut c, &mut o, false)
+                sbr.apply(TYPE_SCE, &mut c, &mut o, false, false)
             };
             assert_eq!(n, 2048);
             if frame == 5 {
@@ -2324,5 +2351,67 @@ mod tests {
         }
         assert_eq!(fnv(&SBR_QMF_WINDOW_DS), 0xce3f146c);
         assert_eq!(fnv(&SBR_QMF_WINDOW_US), 0xc3294fec);
+    }
+
+    fn qmf_test_input(core: &mut [f32; 1024]) {
+        for (i, v) in core.iter_mut().enumerate() {
+            *v = ((i * 7 % 101) as f32 / 101.0 - 0.5) * 0.5;
+        }
+    }
+
+    /// With PS enabled but not started, the mono channel is duplicated and
+    /// two channels are synthesised.
+    #[test]
+    fn ps_enabled_duplicates_mono_until_ps_starts() {
+        let mut sbr = Sbr::new();
+        sbr.sample_rate = 44100;
+        sbr.start = false;
+
+        let mut core = [0.0f32; 1024];
+        qmf_test_input(&mut core);
+        let mut out0 = [0.0f32; 2048];
+        let mut out1 = [0.0f32; 2048];
+        {
+            let mut c = [&mut core];
+            let mut o = [&mut out0[..], &mut out1[..]];
+            sbr.apply(TYPE_SCE, &mut c, &mut o, false, true);
+        }
+        assert_eq!(out0, out1);
+        assert!(out0.iter().all(|v| v.is_finite()));
+    }
+
+    /// A PS payload with zero iid/icc yields h11 = h12 = 1 and h21 = h22 = 0,
+    /// so both output channels stay equal after the full PS pipeline.
+    #[test]
+    fn ps_started_zero_params_keeps_channels_equal() {
+        let mut sbr = Sbr::new();
+        sbr.sample_rate = 44100;
+        sbr.start = false;
+
+        // header=1, enable_iid=1, iid_mode=2 (34 bands), enable_icc=0,
+        // enable_ext=0, frame_class=0, num_env_idx=1, dt=0, 34 zero deltas
+        // (huff_iid_df0 symbol 14 is the one-bit code 0).
+        let mut bits: Vec<u8> = vec![1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0];
+        bits.extend_from_slice(&[0; 34]);
+        let mut payload = [0u8; 6];
+        for (i, &bit) in bits.iter().enumerate() {
+            payload[i / 8] |= bit << (7 - i % 8);
+        }
+        let mut br = BitReader::new(&payload);
+        let consumed = sbr.ps.read_data(&mut br, 45);
+        assert_eq!(consumed, 45);
+        assert!(sbr.ps.started());
+
+        let mut core = [0.0f32; 1024];
+        qmf_test_input(&mut core);
+        let mut out0 = [0.0f32; 2048];
+        let mut out1 = [0.0f32; 2048];
+        {
+            let mut c = [&mut core];
+            let mut o = [&mut out0[..], &mut out1[..]];
+            sbr.apply(TYPE_SCE, &mut c, &mut o, false, true);
+        }
+        assert_eq!(out0, out1);
+        assert!(out0.iter().all(|v| v.is_finite()));
     }
 }
