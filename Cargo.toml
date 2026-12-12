@@ -11,11 +11,13 @@ members = [
     "formats/oxmpeg-format-hevc",
     "codecs/oxmpeg-codec-pcm",
     "codecs/oxmpeg-encoder-h264",
+    "codecs/oxmpeg-encoder-aac",
     "codecs/oxmpeg-encoder-hevc",
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
     "formats/oxmpeg-format-h264",
     "formats/oxmpeg-format-adts",
+    "formats/oxmpeg-format-adts-mux",
     "formats/oxmpeg-format-mp4",
     "codecs/oxmpeg-codec-vp9",
     "formats/oxmpeg-format-ivf",
@@ -208,3 +210,5 @@ oxmpeg-codec-hevc = { path = "codecs/oxmpeg-codec-hevc", version = "0.2.0" }
 oxmpeg-limits = { path = "crates/oxmpeg-limits", version = "0.2.0" }
 oxmpeg-format-hevc = { path = "formats/oxmpeg-format-hevc", version = "0.2.0" }
 oxmpeg-format-adts = { path = "formats/oxmpeg-format-adts", version = "0.2.0" }
+oxmpeg-format-adts-mux = { path = "formats/oxmpeg-format-adts-mux", version = "0.2.0" }
+oxmpeg-encoder-aac = { path = "codecs/oxmpeg-encoder-aac", version = "0.2.0" }

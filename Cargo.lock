@@ -2448,6 +2448,7 @@ dependencies = [
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-core",
+ "oxmpeg-encoder-aac",
  "oxmpeg-encoder-h264",
  "oxmpeg-encoder-hevc",
  "oxmpeg-ffv1-oxideav",
@@ -2463,6 +2464,7 @@ dependencies = [
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
  "oxmpeg-format-adts",
+ "oxmpeg-format-adts-mux",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -2640,6 +2642,21 @@ version = "0.2.0"
 dependencies = [
  "aligned-vec",
  "bitflags 2.13.2",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-encoder-aac"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-aac",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-adts",
+ "oxmpeg-format-adts-mux",
+ "oxmpeg-format-wav",
  "tracing",
 ]
 
@@ -2845,6 +2862,18 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-adts"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-aac",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-adts-mux"
 version = "0.2.0"
 dependencies = [
  "inventory",
