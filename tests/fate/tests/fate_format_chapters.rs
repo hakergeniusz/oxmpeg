@@ -3,16 +3,18 @@
 //! Covers the Matroska chapters path end to end (mux -> demux roundtrip,
 //! including the SeekHead lookup used when Chapters sits after the clusters),
 //! the MP4 `chpl` and QuickTime chapter track paths (verified against the
-//! system ffmpeg/ffprobe when available), and the read-only MPEG-TS program
-//! list built from PAT/PMT.
+//! system ffmpeg/ffprobe when available), the ID3v2 `CHAP`/`CTOC` chapters of
+//! MP3 files, and the read-only MPEG-TS program list built from PAT/PMT.
 
 mod common;
 
 // Ensure the muxer and demuxer registrations are linked into this binary.
 use oxmpeg_format_matroska_mux as _;
+use oxmpeg_format_mp3_mux as _;
 use oxmpeg_format_mp4 as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_webm as _;
+use oxmpeg_symphonia as _;
 
 use std::path::Path;
 use std::process::Command;
@@ -374,4 +376,125 @@ fn mp4_chapters_demux_ffmpeg_chapter_track_only() {
         Some("+disable_chpl"),
     );
     assert_chapters_match_ffprobe(&ffprobe, &path);
+}
+
+// ---------------------------------------------------------------------------
+// ID3v2 chapters (CHAP/CTOC in MP3)
+// ---------------------------------------------------------------------------
+
+/// Write a 3-chapter MP3 with FFmpeg. FFmpeg's MP3 muxer stores the chapters
+/// as `CTOC` + `CHAP` frames in an ID3v2.4 tag in front of the audio.
+fn generate_ffmpeg_chaptered_mp3(ffmpeg: &str, tmp: &TempDir, name: &str) -> String {
+    let meta_path = tmp.path("chapters.txt");
+    std::fs::write(
+        &meta_path,
+        ";FFMETADATA1\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=Intro\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2500\ntitle=Middle\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=2500\nEND=3000\ntitle=Outro\n",
+    )
+    .unwrap();
+    let path = tmp.path(name);
+    let status = Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",
+            "-f",
+            "ffmetadata",
+            "-i",
+            &meta_path,
+            "-map",
+            "0:a",
+            "-map_chapters",
+            "1",
+            "-t",
+            "3",
+            "-c:a",
+            "libmp3lame",
+            "-f",
+            "mp3",
+            &path,
+        ])
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to write chaptered MP3");
+    path
+}
+
+#[test]
+fn id3_chapters_demux_ffmpeg_output() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        return;
+    };
+    let tmp = TempDir::new("id3_chapters_ffmpeg");
+    let path = generate_ffmpeg_chaptered_mp3(&ffmpeg, &tmp, "ffmpeg_chapters.mp3");
+    assert_chapters_match_ffprobe(&ffprobe, &path);
+}
+
+#[test]
+fn id3_chapters_mux_demux_roundtrip() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        return;
+    };
+    let tmp = TempDir::new("id3_chapters_roundtrip");
+
+    // Real MP3 frames: encode a short silent file and demux its packets.
+    let src = tmp.path("plain.mp3");
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",
+            "-t",
+            "2",
+            "-c:a",
+            "libmp3lame",
+            "-f",
+            "mp3",
+            &src,
+        ])
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to write plain MP3");
+
+    let mut input = InputContext::open(&src).unwrap();
+    let mut packets = Vec::new();
+    while let Ok(packet) = input.read_packet() {
+        packets.push(packet);
+    }
+    assert!(!packets.is_empty(), "no MP3 packets demuxed");
+
+    let expected = vec![
+        chapter(0, 0, 1_000, "Intro"),
+        chapter(1, 1_000, 2_500, "Middle"),
+        chapter(2, 2_500, 3_000, "Outro"),
+    ];
+    let out_path = tmp.path("remuxed.mp3");
+    let mut params = CodecParameters::new(CodecId::Mp3, MediaType::Audio);
+    params.sample_rate = 44100;
+    let stream = Stream::new(0, params);
+    let mut out = OutputContext::create(&out_path, "mp3", &[stream]).unwrap();
+    out.set_chapters(&expected).unwrap();
+    for packet in &packets {
+        out.write_packet(packet).unwrap();
+    }
+    out.finish().unwrap();
+
+    let input = InputContext::open(&out_path).unwrap();
+    assert_eq!(input.chapters.len(), expected.len());
+    for (got, want) in input.chapters.iter().zip(&expected) {
+        assert_eq!(got.time_base, Rational::new(1, 1000));
+        assert_eq!(got.start, want.start, "chapter start");
+        assert_eq!(got.end, want.end, "chapter end");
+        assert_eq!(got.title(), want.title(), "chapter title");
+    }
 }

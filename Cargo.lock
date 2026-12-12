@@ -2473,6 +2473,7 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
@@ -2728,6 +2729,7 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
@@ -2965,6 +2967,17 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-matroska-mux"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-mp3-mux"
 version = "0.2.0"
 dependencies = [
  "inventory",
