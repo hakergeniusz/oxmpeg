@@ -606,6 +606,9 @@ pub struct FrameDecodeContext {
     pub cur_l1_ref_dpb: Vec<usize>,
     /// Current picture POC (for temporal direct dist_scale_factor).
     pub cur_poc: i32,
+    /// x264 build number from SEI (-1 = unknown / not x264). Some 4:4:4
+    /// CABAC context rules mirror FFmpeg's `h->x264_build` checks.
+    pub x264_build: i32,
     /// Current slice parity: 0 = top field, 1 = bottom field, 2 = frame.
     pub field_parity: u8,
     /// Field POC of the colocated L1[0] field (FFmpeg ref_list[1][0].poc).
@@ -683,7 +686,12 @@ impl FrameDecodeContext {
     /// Create a new frame decode context for the given SPS and PPS.
     /// If `buffer_pool` is provided, acquires the PictureBuffer from it
     /// (reusing a previous allocation when possible).
-    pub fn new(sps: &Sps, pps: &Pps, buffer_pool: Option<&Arc<Mutex<BufferPool>>>) -> Self {
+    pub fn new(
+        sps: &Sps,
+        pps: &Pps,
+        buffer_pool: Option<&Arc<Mutex<BufferPool>>>,
+        x264_build: i32,
+    ) -> Self {
         let mb_width = sps.mb_width;
         let mb_height = sps.mb_height;
         let width = mb_width * 16;
@@ -811,6 +819,7 @@ impl FrameDecodeContext {
             cur_l1_ref_poc: Vec::new(),
             cur_l1_ref_dpb: Vec::new(),
             cur_poc: 0,
+            x264_build,
             field_parity: 2,
             col_field_poc: 0,
             col_ref_field_poc_l0: [Vec::new(), Vec::new()],
@@ -4080,8 +4089,9 @@ fn add_444_planes_residual(
                 if cbp_luma & (1 << i8x8) == 0 {
                     continue;
                 }
+                // dequant_extra_444_planes already dequantized the 8x8
+                // coefficients in place for this plane.
                 let mut c = mb.luma_8x8_coeffs[p * 4 + i8x8];
-                dequant::dequant_8x8(&mut c, &ctx.dequant8.coeffs[3 + p][qp]);
                 let (offset, stride) =
                     luma_block_offset(&ctx.pic, mb_x, mb_y, bx / 4, by / 4, ctx.mb_field);
                 idct::idct8x8_add(&mut plane8_mut(&mut ctx.pic, p)[offset..], stride, &mut c);
@@ -5192,7 +5202,17 @@ fn decode_intra4x4(
     left_mask: u16,
     topright_mask: u16,
 ) {
-    decode_intra4x4_plane(ctx, mb, mb_x, mb_y, qp, 0, has_top, left_mask, topright_mask);
+    decode_intra4x4_plane(
+        ctx,
+        mb,
+        mb_x,
+        mb_y,
+        qp,
+        0,
+        has_top,
+        left_mask,
+        topright_mask,
+    );
     if ctx.pic.chroma_format_idc == 3 {
         // 4:4:4: Cb/Cr share the luma geometry and prediction modes; each
         // plane is reconstructed like luma with its own QP and dequant table
