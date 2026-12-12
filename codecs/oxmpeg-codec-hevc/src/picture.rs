@@ -66,6 +66,13 @@ pub struct Picture {
     /// Output must use it, not the timestamp of whatever packet is being
     /// decoded when a reordered picture is finally emitted.
     pub pts: i64,
+    /// CTB ranges (start_ts, stop_ts) decoded into this picture by each slice
+    /// segment, in decode order. Used to replay FFmpeg's incremental
+    /// per-CTB filtering when a slice is abandoned mid-picture.
+    pub slice_ranges: Vec<(u32, u32)>,
+    /// A slice of this picture failed after (or before) decoding CTBs, so
+    /// the picture may be incomplete and must be filtered incrementally.
+    pub had_error: bool,
 }
 
 impl Picture {
@@ -104,7 +111,13 @@ impl Picture {
             }
             let (pw, ph) = plane_size[c];
             stride[c] = pw + 2 * PAD;
-            planes[c].resize(stride[c] * (ph + 2 * PAD), 1 << (bit_depth - 1));
+            // FFmpeg's default get_buffer2 pool allocates with
+            // av_buffer_allocz(), so a current picture starts zeroed.
+            // Undecoded regions (a slice that failed to decode) therefore
+            // stay black, and later pictures that reference this one see
+            // black too. Generated missing references get their neutral grey
+            // explicitly (generate_missing_ref / fill_grey).
+            planes[c].resize(stride[c] * (ph + 2 * PAD), 0);
         }
         let bs_width = width.div_ceil(4) + 4;
         let bs_height = height.div_ceil(4) + 4;
@@ -139,6 +152,8 @@ impl Picture {
             crop: (0, 0, 0, 0),
             pix_fmt: None,
             pts: 0,
+            slice_ranges: Vec::new(),
+            had_error: false,
         }
     }
 
