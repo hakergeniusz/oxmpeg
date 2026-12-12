@@ -1075,8 +1075,43 @@ impl H264Decoder {
                     // left by the top field (FFmpeg recomputes per slice).
                     match sps.poc_type {
                         0 => {
-                            self.current_field_poc[1] =
-                                self.prev_poc_msb + hdr.pic_order_cnt_lsb as i32;
+                            // FFmpeg updates prev_poc_msb/lsb at every field end
+                            // (h264_picture.c:200-203), so the bottom field's
+                            // init sees the top field's msb/lsb. A PAFF pair is
+                            // dispatched as one picture here, so replay that
+                            // update from the top field first (reference fields
+                            // only, like FFmpeg's !droppable check).
+                            if let Some(top) = &self.current_last_hdr
+                                && self.current_nal_ref_idc > 0
+                            {
+                                self.prev_poc_msb = self.current_poc - top.pic_order_cnt_lsb as i32;
+                                self.prev_poc_lsb = top.pic_order_cnt_lsb;
+                            }
+                            let max_poc_lsb = 1u32 << sps.log2_max_poc_lsb;
+                            let poc_lsb = hdr.pic_order_cnt_lsb;
+                            let poc_msb = if poc_lsb < self.prev_poc_lsb
+                                && (self.prev_poc_lsb.wrapping_sub(poc_lsb)) >= max_poc_lsb / 2
+                            {
+                                self.prev_poc_msb + max_poc_lsb as i32
+                            } else if poc_lsb > self.prev_poc_lsb
+                                && (poc_lsb.wrapping_sub(self.prev_poc_lsb)) > max_poc_lsb / 2
+                            {
+                                self.prev_poc_msb - max_poc_lsb as i32
+                            } else {
+                                self.prev_poc_msb
+                            };
+                            self.current_field_poc[1] = poc_msb + poc_lsb as i32;
+                            trace!(
+                                top_poc = self.current_poc,
+                                top_lsb =
+                                    self.current_last_hdr.as_ref().map(|h| h.pic_order_cnt_lsb),
+                                prev_poc_msb = self.prev_poc_msb,
+                                prev_poc_lsb = self.prev_poc_lsb,
+                                poc_lsb,
+                                max_poc_lsb,
+                                field_poc1 = self.current_field_poc[1],
+                                "PAFF bottom field POC continuation"
+                            );
                         }
                         2 => {
                             self.current_field_poc[1] = self.current_field_poc[0];
