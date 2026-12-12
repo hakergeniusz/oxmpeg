@@ -414,6 +414,30 @@ fn m2_2_lame_window_decisions_are_documented_and_snr_holds() {
         "SNR regressed vs the M1 baseline of 9.61 dB: {snr:.2} dB"
     );
 
+    // Frame-size corridor: never over the decoder buffer, mean close to the
+    // nominal per-frame target.
+    let sizes: Vec<usize> = packets.iter().map(|p| p.data.data().len() * 8).collect();
+    assert!(
+        *sizes.iter().max().unwrap() <= 6144,
+        "frame exceeds 6144 bits"
+    );
+    let mean = sizes.iter().sum::<usize>() as f64 / sizes.len() as f64;
+    let target = BIT_RATE as f64 * 1024.0 / SAMPLE_RATE as f64;
+    assert!(
+        (mean - target).abs() <= 0.125 * target,
+        "mean frame size {mean:.0} bits outside 12.5% of {target:.0}"
+    );
+
+    // Both decoders must accept every frame.
+    let adts = mux(&packets);
+    let workdir = std::env::temp_dir().join("oxmpeg-aac-m2");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let aac_path = workdir.join("m2_2.aac");
+    std::fs::write(&aac_path, &adts).unwrap();
+    if let Some(samples) = ffmpeg_decode_count(&aac_path) {
+        assert_eq!(samples, packets.len() * 1024);
+    }
+
     // Transient fixture: block switching must engage and grouping must cover
     // every short frame.
     let transient = transient_fixture();
