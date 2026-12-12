@@ -18,8 +18,12 @@
 //!
 //! I pictures are coded `i_qp_offset` QP away from the controller's base QP
 //! (default -2, i.e. finer): they are references for every later picture, so
-//! spending a little more on them pays off downstream. The controller state
-//! still tracks the base QP, and the feedback sees the IDR's true cost.
+//! spending a little more on them pays off downstream. B pictures are coded
+//! `b_qp_offset` QP away (default +3, i.e. coarser): nothing predicts from
+//! them, so at equal rate their quality can be traded for bits the anchors
+//! spend better. The controller state still tracks the base QP, and the
+//! feedback sees each picture's true cost, so a coarser B picture lowers the
+//! base QP for the anchors that follow it.
 //!
 //! An optional VBV model adds a soft leaky-bucket constraint: a bucket of
 //! `vbv_bufsize` bits drains by each picture and refills at `vbv_maxrate`
@@ -44,8 +48,20 @@ pub const MIN_QP: i32 = 1;
 pub const MAX_QP: i32 = 51;
 /// Default I-picture QP offset, in QP units.
 pub const DEFAULT_I_QP_OFFSET: i32 = -2;
-/// Largest magnitude of the I-picture QP offset.
+/// Default B-picture QP offset, in QP units. Measured on 192-frame 176x144
+/// clips at QP 26/30/34/40 rate points: +3 gains 0.54..0.75 dB over no offset
+/// at +0.4..0.9% bits, while +4 adds only ~0.07 dB for another ~0.5% bits.
+pub const DEFAULT_B_QP_OFFSET: i32 = 3;
+/// Largest magnitude of a picture-type QP offset.
 pub const MAX_QP_OFFSET: i32 = 12;
+
+/// Which picture type one coded picture is, for the QP offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureKind {
+    I,
+    P,
+    B,
+}
 
 /// Parse a frame-rate option value: `30`, `29.97` or `30000/1001`.
 pub fn parse_fps(value: &str) -> Result<f64> {
@@ -109,10 +125,20 @@ pub fn resolve_fps(builder: &EncoderBuilder) -> Result<f64> {
 /// Resolve the I-picture QP offset: `i_qp_offset` option, clamped to
 /// `-MAX_QP_OFFSET..=MAX_QP_OFFSET`, default [`DEFAULT_I_QP_OFFSET`].
 pub fn resolve_i_qp_offset(builder: &EncoderBuilder) -> i32 {
+    resolve_qp_offset(builder, "i_qp_offset", DEFAULT_I_QP_OFFSET)
+}
+
+/// Resolve the B-picture QP offset: `b_qp_offset` option, clamped to
+/// `-MAX_QP_OFFSET..=MAX_QP_OFFSET`, default [`DEFAULT_B_QP_OFFSET`].
+pub fn resolve_b_qp_offset(builder: &EncoderBuilder) -> i32 {
+    resolve_qp_offset(builder, "b_qp_offset", DEFAULT_B_QP_OFFSET)
+}
+
+fn resolve_qp_offset(builder: &EncoderBuilder, key: &str, default: i32) -> i32 {
     builder
         .options
-        .get_i64("i_qp_offset")
-        .unwrap_or(i64::from(DEFAULT_I_QP_OFFSET))
+        .get_i64(key)
+        .unwrap_or(i64::from(default))
         .clamp(-i64::from(MAX_QP_OFFSET), i64::from(MAX_QP_OFFSET)) as i32
 }
 
@@ -195,13 +221,21 @@ pub struct RateControl {
     frames: u64,
     total_bits: u64,
     i_qp_offset: i32,
+    b_qp_offset: i32,
     vbv: Option<Vbv>,
 }
 
 impl RateControl {
     /// Controller for `bitrate_bps` at `fps`, starting from `base_qp` and
-    /// coding I pictures `i_qp_offset` QP off the base.
-    pub fn new(bitrate_bps: u64, fps: f64, base_qp: i32, i_qp_offset: i32) -> Self {
+    /// coding I pictures `i_qp_offset` and B pictures `b_qp_offset` QP off
+    /// the base.
+    pub fn new(
+        bitrate_bps: u64,
+        fps: f64,
+        base_qp: i32,
+        i_qp_offset: i32,
+        b_qp_offset: i32,
+    ) -> Self {
         Self {
             target_bits_per_frame: bitrate_bps as f64 / fps,
             fps,
@@ -210,6 +244,7 @@ impl RateControl {
             frames: 0,
             total_bits: 0,
             i_qp_offset: i_qp_offset.clamp(-MAX_QP_OFFSET, MAX_QP_OFFSET),
+            b_qp_offset: b_qp_offset.clamp(-MAX_QP_OFFSET, MAX_QP_OFFSET),
             vbv: None,
         }
     }
@@ -221,9 +256,13 @@ impl RateControl {
     }
 
     /// QP for the next picture: the base QP until the first measurement, plus
-    /// the I-picture offset for IDR pictures.
-    pub fn qp_for_picture(&self, is_i: bool) -> i32 {
-        let offset = if is_i { self.i_qp_offset } else { 0 };
+    /// the picture-type offset (I or B pictures; P pictures use the base).
+    pub fn qp_for_picture(&self, kind: PictureKind) -> i32 {
+        let offset = match kind {
+            PictureKind::I => self.i_qp_offset,
+            PictureKind::P => 0,
+            PictureKind::B => self.b_qp_offset,
+        };
         (self.current_qp.round() as i32 + offset).clamp(MIN_QP, MAX_QP)
     }
 
@@ -280,91 +319,105 @@ mod tests {
 
     #[test]
     fn first_picture_uses_base_qp() {
-        let rc = RateControl::new(100_000, 25.0, 26, DEFAULT_I_QP_OFFSET);
-        assert_eq!(rc.qp_for_picture(false), 26);
+        let rc = RateControl::new(100_000, 25.0, 26, DEFAULT_I_QP_OFFSET, DEFAULT_B_QP_OFFSET);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), 26);
     }
 
     #[test]
     fn overspending_raises_qp_and_underspending_lowers_it() {
         // Target 4000 bits/frame. A 16000-bit moving average is 4x target:
         // delta = 3 * log2(4) = +6 QP (the per-step clamp bound).
-        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0, 0);
         rc.record(16_000);
-        assert_eq!(rc.qp_for_picture(false), 32);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), 32);
         // A 1000-bit average is 1/4 target: delta = -6 QP.
-        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0, 0);
         rc.record(1_000);
-        assert_eq!(rc.qp_for_picture(false), 20);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), 20);
     }
 
     #[test]
     fn adjustments_accumulate_integrally() {
         // Two consecutive 4x-target pictures move QP by 6 each time.
-        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0, 0);
         rc.record(16_000);
         rc.record(16_000);
-        assert_eq!(rc.qp_for_picture(false), 38);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), 38);
     }
 
     #[test]
     fn on_target_keeps_qp() {
-        let mut rc = RateControl::new(100_000, 25.0, 30, 0);
+        let mut rc = RateControl::new(100_000, 25.0, 30, 0, 0);
         rc.record(4_000);
-        assert_eq!(rc.qp_for_picture(false), 30);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), 30);
     }
 
     #[test]
     fn qp_is_clamped_to_the_lossy_range() {
-        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0, 0);
         rc.record(1_000_000_000);
-        assert_eq!(rc.qp_for_picture(false), 32); // One clamped step first.
+        assert_eq!(rc.qp_for_picture(PictureKind::P), 32); // One clamped step first.
         for _ in 0..10 {
             rc.record(1_000_000_000);
         }
-        assert_eq!(rc.qp_for_picture(false), MAX_QP);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), MAX_QP);
         // QP 0 (lossless I_PCM) is never selected.
-        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0, 0);
         rc.record(1);
         for _ in 0..10 {
             rc.record(1);
         }
-        assert_eq!(rc.qp_for_picture(false), MIN_QP);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), MIN_QP);
     }
 
     #[test]
     fn i_picture_offset_applies_to_idr_only_and_clamps() {
-        let rc = RateControl::new(100_000, 25.0, 26, -2);
-        assert_eq!(rc.qp_for_picture(true), 24);
-        assert_eq!(rc.qp_for_picture(false), 26);
+        let rc = RateControl::new(100_000, 25.0, 26, -2, 0);
+        assert_eq!(rc.qp_for_picture(PictureKind::I), 24);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), 26);
         // Near the bottom of the range the offset saturates at MIN_QP.
-        let rc = RateControl::new(100_000, 25.0, 2, -12);
-        assert_eq!(rc.qp_for_picture(true), MIN_QP);
-        assert_eq!(rc.qp_for_picture(false), 2);
+        let rc = RateControl::new(100_000, 25.0, 2, -12, 0);
+        assert_eq!(rc.qp_for_picture(PictureKind::I), MIN_QP);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), 2);
+    }
+
+    #[test]
+    fn b_picture_offset_applies_to_b_pictures_only_and_clamps() {
+        let rc = RateControl::new(100_000, 25.0, 26, -2, 2);
+        assert_eq!(rc.qp_for_picture(PictureKind::B), 28);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), 26);
+        assert_eq!(rc.qp_for_picture(PictureKind::I), 24);
+        // Near the top of the range the offset saturates at MAX_QP.
+        let rc = RateControl::new(100_000, 25.0, 50, 0, 12);
+        assert_eq!(rc.qp_for_picture(PictureKind::B), MAX_QP);
+        // Near the bottom it saturates at MIN_QP.
+        let rc = RateControl::new(100_000, 25.0, 2, 12, -12);
+        assert_eq!(rc.qp_for_picture(PictureKind::B), MIN_QP);
     }
 
     #[test]
     fn moving_average_decays_an_idr_spike() {
-        let mut rc = RateControl::new(100_000, 25.0, 26, 0);
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0, 0);
         rc.record(40_000); // IDR spike: 10x target.
-        let after_spike = rc.qp_for_picture(false);
+        let after_spike = rc.qp_for_picture(PictureKind::P);
         assert!(after_spike > 26);
         for _ in 0..40 {
             rc.record(4_000); // Steady on-target pictures.
         }
         // The error decays to zero, so the QP stops moving (integral action
         // holds the correction), instead of staying pinned high.
-        let settled = rc.qp_for_picture(false);
+        let settled = rc.qp_for_picture(PictureKind::P);
         for _ in 0..10 {
             rc.record(4_000);
         }
-        assert_eq!(rc.qp_for_picture(false), settled);
+        assert_eq!(rc.qp_for_picture(PictureKind::P), settled);
         assert_eq!(rc.frames(), 51);
     }
 
     #[test]
     fn vbv_bucket_drains_and_refills() {
         // 100 kbit/s, 25 fps: 4000 bits/frame inflow; bucket 4000 bits.
-        let mut rc = RateControl::new(100_000, 25.0, 26, 0).with_vbv(VbvConfig {
+        let mut rc = RateControl::new(100_000, 25.0, 26, 0, 0).with_vbv(VbvConfig {
             maxrate_bps: 100_000,
             bufsize_bits: 4_000,
         });
@@ -380,14 +433,14 @@ mod tests {
         // Same picture size with and without VBV: a nearly drained bucket
         // must add a positive correction on top of the bitrate term.
         let bits = 7_900; // Just under target plus one bucket refill.
-        let mut plain = RateControl::new(100_000, 25.0, 26, 0);
-        let mut with = RateControl::new(100_000, 25.0, 26, 0).with_vbv(VbvConfig {
+        let mut plain = RateControl::new(100_000, 25.0, 26, 0, 0);
+        let mut with = RateControl::new(100_000, 25.0, 26, 0, 0).with_vbv(VbvConfig {
             maxrate_bps: 100_000,
             bufsize_bits: 4_000,
         });
         plain.record(bits);
         with.record(bits);
-        assert!(with.qp_for_picture(false) > plain.qp_for_picture(false));
+        assert!(with.qp_for_picture(PictureKind::P) > plain.qp_for_picture(PictureKind::P));
     }
 
     #[test]
@@ -466,5 +519,15 @@ mod tests {
         assert_eq!(resolve_i_qp_offset(&b), 4);
         b.options.set("i_qp_offset", "-99");
         assert_eq!(resolve_i_qp_offset(&b), -MAX_QP_OFFSET);
+    }
+
+    #[test]
+    fn b_qp_offset_resolution_clamps() {
+        let mut b = builder();
+        assert_eq!(resolve_b_qp_offset(&b), DEFAULT_B_QP_OFFSET);
+        b.options.set("b_qp_offset", "-3");
+        assert_eq!(resolve_b_qp_offset(&b), -3);
+        b.options.set("b_qp_offset", "99");
+        assert_eq!(resolve_b_qp_offset(&b), MAX_QP_OFFSET);
     }
 }

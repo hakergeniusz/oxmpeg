@@ -42,6 +42,9 @@
 //!   bits-per-frame target. Falls back to a `1/N` builder time base, then 25.
 //! - `i_qp_offset` (-12..=12, default -2): QP offset applied to IDR pictures
 //!   under rate control; they are references for every later picture.
+//! - `b_qp_offset` (-12..=12, default +3): QP offset applied to B pictures
+//!   under rate control; nothing predicts from them, so at equal rate they
+//!   can be coded coarser and leave bits for the anchors.
 //! - `vbv_maxrate` / `maxrate` and `vbv_bufsize` / `bufsize` (bits/s and
 //!   bits): optional soft VBV constraint under rate control. A low buffer
 //!   raises QP before the leaky bucket underflows.
@@ -67,4 +70,4 @@ mod transform;
 
 pub use encoder::HevcEncoder;
 pub use params::EncoderParams;
-pub use rate_control::RateControl;
+pub use rate_control::{PictureKind, RateControl};

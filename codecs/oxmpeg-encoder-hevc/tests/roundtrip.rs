@@ -824,6 +824,75 @@ fn rate_control_hits_target_bitrate_and_matches_ffmpeg_framecrc() {
     }
 }
 
+/// The B QP offset is a rate-control option: without a target bitrate it is
+/// inert, and under rate control it moves quality from the B pictures
+/// (never referenced) to the anchors, while every picture still decodes
+/// identically in both decoders.
+#[test]
+fn b_qp_offset_is_rate_control_only_and_shifts_quality() {
+    let frames = moving_clip(64, 48, 24);
+    let run = |offset: Option<i64>, bitrate: Option<u64>| -> Vec<Vec<u8>> {
+        let mut b = builder(64, 48);
+        b.options.set("bframes", "2");
+        b.options.set("qp", "26");
+        if let Some(off) = offset {
+            b.options.set("b_qp_offset", off.to_string());
+        }
+        if let Some(br) = bitrate {
+            b.options.set("bitrate", br.to_string());
+            b.options.set("framerate", "25");
+        }
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        encode_frames(&mut enc, &frames)
+    };
+    // No rate control: the option changes nothing.
+    assert_eq!(
+        run(None, None),
+        run(Some(6), None),
+        "b_qp_offset changed a fixed-QP stream"
+    );
+
+    // Under rate control, mean luma PSNR of the B pictures drops and that of
+    // the anchors rises when the offset moves bits from one to the other.
+    // Decoded frames are in display order; with bframes=2 every third
+    // picture is an anchor (the trailing held pictures drain as P, still
+    // counted with the non-anchors).
+    let class_psnr = |packets: &[Vec<u8>]| -> (f64, f64) {
+        let decoded = decode_packets(packets);
+        assert_eq!(decoded.len(), frames.len());
+        let (mut b_sum, mut b_n, mut a_sum, mut a_n) = (0.0, 0, 0.0, 0);
+        for (i, (d, s)) in decoded.iter().zip(&frames).enumerate() {
+            let psnr = luma_psnr(s, d);
+            if i % 3 == 0 {
+                a_sum += psnr;
+                a_n += 1;
+            } else {
+                b_sum += psnr;
+                b_n += 1;
+            }
+        }
+        (b_sum / f64::from(b_n), a_sum / f64::from(a_n))
+    };
+    let (b0, a0) = class_psnr(&run(Some(0), Some(200_000)));
+    let (b12, a12) = class_psnr(&run(Some(12), Some(200_000)));
+    eprintln!("offset 0: B {b0:.2} dB, anchors {a0:.2} dB");
+    eprintln!("offset 12: B {b12:.2} dB, anchors {a12:.2} dB");
+    assert!(b12 < b0, "B PSNR {b12:.2} did not drop from {b0:.2}");
+    assert!(a12 > a0, "anchor PSNR {a12:.2} did not rise from {a0:.2}");
+
+    // Every picture still decodes identically in both decoders.
+    let packets = run(Some(12), Some(200_000));
+    let stream: Vec<u8> = packets.concat();
+    let decoded = decode_packets(&packets);
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "bqpoff") {
+        assert_eq!(oxmpeg, ffmpeg, "decoders differ");
+    }
+}
+
 /// The soft VBV constraint must still hit a feasible target and decode
 /// identically with both decoders.
 #[test]
