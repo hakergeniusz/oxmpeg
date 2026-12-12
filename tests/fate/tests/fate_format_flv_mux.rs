@@ -19,9 +19,12 @@
 //! headers, per-tag timestamps/frametypes, previous-tag-size fields and the
 //! AVC end-of-sequence tag.
 
+mod common;
+
 // Link the registry entry into the test binary.
 use oxmpeg_format_flv_mux as _;
 
+use common::TempDir;
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
@@ -148,13 +151,6 @@ fn parse_tags(bytes: &[u8]) -> Vec<RefTag> {
     tags
 }
 
-fn tmp_path(name: &str) -> String {
-    std::env::temp_dir()
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
-}
-
 #[test]
 fn muxer_is_registered() {
     let factory = find_muxer_by_name("flv").expect("flv muxer not registered");
@@ -218,7 +214,8 @@ fn bitexact_against_ffmpeg_h264() {
         packets.push(p);
     }
 
-    let path = tmp_path("oxmpeg_fate_flv_mux_h264.flv");
+    let tmp = TempDir::new("flv_mux_h264");
+    let path = tmp.path("oxmpeg_fate_flv_mux_h264.flv");
     let mut out = OutputContext::create(&path, "flv", &[stream]).unwrap();
     for p in &packets {
         out.write_packet(p).unwrap();
@@ -269,7 +266,8 @@ fn bitexact_against_ffmpeg_aac() {
         packets.push(p);
     }
 
-    let path = tmp_path("oxmpeg_fate_flv_mux_aac.flv");
+    let tmp = TempDir::new("flv_mux_aac");
+    let path = tmp.path("oxmpeg_fate_flv_mux_aac.flv");
     let mut out = OutputContext::create(&path, "flv", &[stream]).unwrap();
     for p in &packets {
         out.write_packet(p).unwrap();

@@ -4,10 +4,13 @@
 //! comparison against an `ffmpeg -f ivf` reference), fourcc mapping, and a
 //! mux/demux round-trip with the existing IVF demuxer.
 
+mod common;
+
 // Ensure the muxer and demuxer registrations are linked into the test binary.
 use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 
+use common::TempDir;
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
@@ -36,13 +39,6 @@ const FFMPEG_VP8_IVF: &[u8] = &[
     0xfc, 0x4a, 0xa7, 0xf1, 0x2a, 0x9f, 0xc4, 0xaa, 0x7f, 0xf1, 0x2a, 0x9f, 0xfd, 0x18, 0x7f, 0x0c,
     0x3f, 0x86, 0x1f, 0xde, 0x10,
 ];
-
-fn tmp_path(name: &str) -> String {
-    std::env::temp_dir()
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
-}
 
 fn video_stream(codec_id: CodecId, width: u32, height: u32, time_base: Rational) -> Stream {
     let mut params = CodecParameters::new(codec_id, MediaType::Video);
@@ -92,7 +88,8 @@ fn bitexact_against_ffmpeg_ivf() {
         Rational::new(fps_den as i32, fps_num as i32),
     );
 
-    let path = tmp_path("oxmpeg_fate_ivf_mux_bitexact.ivf");
+    let tmp = TempDir::new("ivf_mux_bitexact");
+    let path = tmp.path("oxmpeg_fate_ivf_mux_bitexact.ivf");
     let mut out = OutputContext::create(&path, "ivf", &[stream]).unwrap();
 
     // Re-mux the exact packet bytes carried by the ffmpeg-generated file.
@@ -117,7 +114,8 @@ fn bitexact_against_ffmpeg_ivf() {
 
 #[test]
 fn roundtrip_with_ivf_demuxer() {
-    let path = tmp_path("oxmpeg_fate_ivf_mux_roundtrip.ivf");
+    let tmp = TempDir::new("ivf_mux_roundtrip");
+    let path = tmp.path("oxmpeg_fate_ivf_mux_roundtrip.ivf");
     let stream = video_stream(CodecId::Vp9, 128, 96, Rational::new(1, 30));
     let mut out = OutputContext::create(&path, "ivf", &[stream]).unwrap();
     let frames: [(i64, &[u8]); 3] = [(0, b"first frame"), (15, b"second"), (30, b"third!")];
@@ -155,8 +153,9 @@ fn fourcc_for_all_supported_codecs() {
         (CodecId::Vp9, *b"VP90"),
         (CodecId::Av1, *b"AV01"),
     ];
+    let tmp = TempDir::new("ivf_mux_fourcc");
     for (codec_id, fourcc) in cases {
-        let path = tmp_path(&format!("oxmpeg_fate_ivf_mux_{}.ivf", codec_id.name()));
+        let path = tmp.path(&format!("oxmpeg_fate_ivf_mux_{}.ivf", codec_id.name()));
         let stream = video_stream(codec_id, 320, 240, Rational::new(1, 24));
         OutputContext::create(&path, "ivf", &[stream])
             .unwrap()

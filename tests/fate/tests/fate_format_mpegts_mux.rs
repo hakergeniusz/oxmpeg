@@ -4,9 +4,12 @@
 //! output for a three-frame MPEG-1 video elementary stream, and structural
 //! checks of PAT/PMT/SDT and PES packets.
 
+mod common;
+
 // Link the muxer registration into this test binary.
 use oxmpeg_format_mpegts_mux as _;
 
+use common::TempDir;
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
@@ -140,13 +143,6 @@ const FFMPEG_TS: &[u8] = &[
 ];
 // len 1316 ffmpeg n9.1 -bitexact -f mpegts reference
 
-fn tmp_path(name: &str) -> String {
-    std::env::temp_dir()
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
-}
-
 fn pid(packet: &[u8]) -> u16 {
     (((packet[1] & 0x1f) as u16) << 8) | packet[2] as u16
 }
@@ -194,7 +190,8 @@ fn bitexact_against_ffmpeg_mpegts() {
     assert_eq!(M1V_ES.len(), 432);
     assert_eq!(FFMPEG_TS.len(), 1316);
 
-    let path = tmp_path("oxmpeg_fate_mpegts_mux_bitexact.ts");
+    let tmp = TempDir::new("mpegts_mux_bitexact");
+    let path = tmp.path("oxmpeg_fate_mpegts_mux_bitexact.ts");
     let stream = video_stream(CodecId::Mpeg1video, Rational::new(1, 1_200_000));
     let mut out = OutputContext::create(&path, "mpegts", &[stream]).unwrap();
 
@@ -252,7 +249,8 @@ fn psi_tables_match_ffmpeg_reference_sections() {
 
 #[test]
 fn two_streams_produce_two_pmt_entries_and_audio_pes() {
-    let path = tmp_path("oxmpeg_fate_mpegts_mux_two_streams.ts");
+    let tmp = TempDir::new("mpegts_mux_two_streams");
+    let path = tmp.path("oxmpeg_fate_mpegts_mux_two_streams.ts");
     let mut video = video_stream(CodecId::H264, Rational::new(1, 90_000));
     video.index = 0;
     let mut audio_params = CodecParameters::new(CodecId::Aac, MediaType::Audio);

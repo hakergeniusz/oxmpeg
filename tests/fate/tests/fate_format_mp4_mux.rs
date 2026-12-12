@@ -5,9 +5,12 @@
 //! stss, avcC/hvcC/esds), B-frame composition offsets, faststart relocation,
 //! HEVC and AAC tracks, and a cross-decode round trip through system ffmpeg.
 
+mod common;
+
 // Link the crate's inventory registrations into this test binary.
 use oxmpeg_format_mp4 as _;
 
+use common::TempDir;
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
@@ -19,13 +22,6 @@ use oxmpeg_format::io::{BufferedIo, FileIo};
 use oxmpeg_format::muxer::Muxer;
 use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
 use oxmpeg_format_mp4::muxer::{Mp4Muxer, Mp4MuxerOptions};
-
-fn tmp_path(name: &str) -> String {
-    std::env::temp_dir()
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
-}
 
 /// Minimal avcC extradata (version 1, Baseline profile, level 30).
 fn avcc() -> Vec<u8> {
@@ -116,7 +112,8 @@ fn muxer_is_registered() {
 
 #[test]
 fn ffmpeg_compatible_box_structure() {
-    let path = tmp_path("oxmpeg_fate_mp4_mux_structure.mp4");
+    let tmp = TempDir::new("mp4_mux_structure");
+    let path = tmp.path("oxmpeg_fate_mp4_mux_structure.mp4");
     let mut out =
         OutputContext::create(&path, "mp4", &[video_stream(CodecId::H264, &avcc())]).unwrap();
     for i in 0..3 {
@@ -162,7 +159,8 @@ fn ffmpeg_compatible_box_structure() {
 #[test]
 fn ftyp_matches_ffmpeg_bitexact() {
     // `ffmpeg -bitexact -f mp4` with H.264 produces this 32-byte ftyp box.
-    let path = tmp_path("oxmpeg_fate_mp4_mux_ftyp.mp4");
+    let tmp = TempDir::new("mp4_mux_ftyp");
+    let path = tmp.path("oxmpeg_fate_mp4_mux_ftyp.mp4");
     let mut out = OutputContext::create(&path, "mp4", &[video_stream(CodecId::H264, &avcc())])
         .expect("create output");
     let mut pkt = Packet::from_slice(&[0u8; 16]);
@@ -184,7 +182,8 @@ fn ftyp_matches_ffmpeg_bitexact() {
 
 #[test]
 fn h264_roundtrip_and_b_frame_ctts() {
-    let path = tmp_path("oxmpeg_fate_mp4_mux_roundtrip.mp4");
+    let tmp = TempDir::new("mp4_mux_roundtrip");
+    let path = tmp.path("oxmpeg_fate_mp4_mux_roundtrip.mp4");
     let mut out =
         OutputContext::create(&path, "mp4", &[video_stream(CodecId::H264, &avcc())]).unwrap();
     // IPBBP: pts/dts differ, so ctts is required. First/last are keyframes.
@@ -234,7 +233,8 @@ fn h264_roundtrip_and_b_frame_ctts() {
 
 #[test]
 fn audio_only_uses_m4a_brand_and_esds() {
-    let path = tmp_path("oxmpeg_fate_mp4_mux_audio.m4a");
+    let tmp = TempDir::new("mp4_mux_audio");
+    let path = tmp.path("oxmpeg_fate_mp4_mux_audio.m4a");
     let stream = audio_stream();
     let mut out = OutputContext::create(&path, "mp4", &[stream]).unwrap();
     for i in 0..2 {
@@ -264,7 +264,8 @@ fn audio_only_uses_m4a_brand_and_esds() {
 
 #[test]
 fn hevc_hvc1_sample_entry() {
-    let path = tmp_path("oxmpeg_fate_mp4_mux_hevc.mp4");
+    let tmp = TempDir::new("mp4_mux_hevc");
+    let path = tmp.path("oxmpeg_fate_mp4_mux_hevc.mp4");
     let mut out =
         OutputContext::create(&path, "mp4", &[video_stream(CodecId::Hevc, &hvcc())]).unwrap();
     let mut pkt = Packet::from_slice(&[0u8; 200]);
@@ -291,7 +292,8 @@ fn hevc_hvc1_sample_entry() {
 
 #[test]
 fn faststart_places_moov_before_mdat() {
-    let path = tmp_path("oxmpeg_fate_mp4_mux_faststart.mp4");
+    let tmp = TempDir::new("mp4_mux_faststart");
+    let path = tmp.path("oxmpeg_fate_mp4_mux_faststart.mp4");
     let stream = video_stream(CodecId::H264, &avcc());
     let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions { faststart: true });
     let io = FileIo::create(&path).unwrap();
@@ -351,8 +353,9 @@ fn cross_decode_ffmpeg_h264() {
         return;
     };
 
-    let ref_path = tmp_path("oxmpeg_fate_mp4_mux_ffmpeg_ref.mp4");
-    let out_path = tmp_path("oxmpeg_fate_mp4_mux_ffmpeg_remux.mp4");
+    let tmp = TempDir::new("mp4_mux_cross_decode");
+    let ref_path = tmp.path("oxmpeg_fate_mp4_mux_ffmpeg_ref.mp4");
+    let out_path = tmp.path("oxmpeg_fate_mp4_mux_ffmpeg_remux.mp4");
 
     let generate = std::process::Command::new(&ffmpeg)
         .args([
