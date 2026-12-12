@@ -13,7 +13,8 @@
 use oxmpeg_codec_hevc_cabac::ScanType;
 use oxmpeg_codec_hevc_cabac::tables::{
     CTX_IDX_MAP, DIAG_SCAN2X2_X, DIAG_SCAN2X2_Y, DIAG_SCAN4X4_X, DIAG_SCAN4X4_Y, DIAG_SCAN8X8_X,
-    DIAG_SCAN8X8_Y, SCAN_1X1, ctx,
+    DIAG_SCAN8X8_Y, HORIZ_SCAN2X2_X, HORIZ_SCAN2X2_Y, HORIZ_SCAN4X4_X, HORIZ_SCAN4X4_Y, SCAN_1X1,
+    ctx,
 };
 
 use crate::bitwriter::BitWriter;
@@ -38,31 +39,49 @@ struct ScanTables {
     off_y: &'static [u8],
 }
 
-fn scan_tables(log2_size: u32) -> ScanTables {
-    match log2_size {
-        2 => ScanTables {
-            cg_x: &SCAN_1X1,
-            cg_y: &SCAN_1X1,
-            off_x: &DIAG_SCAN4X4_X,
-            off_y: &DIAG_SCAN4X4_Y,
+fn scan_tables(log2_size: u32, scan: ScanType) -> ScanTables {
+    // Non-diagonal scans are only selected for 4x4 transform blocks
+    // (hls_transform_unit's scan selection needs log2_trafo_size < 4), but the
+    // coefficient-group tables mirror the decoder's choice for every size:
+    // horizontal/vertical group scan with the transposed tables for vertical.
+    match scan {
+        ScanType::Horiz => ScanTables {
+            cg_x: &HORIZ_SCAN2X2_X,
+            cg_y: &HORIZ_SCAN2X2_Y,
+            off_x: &HORIZ_SCAN4X4_X,
+            off_y: &HORIZ_SCAN4X4_Y,
         },
-        3 => ScanTables {
-            cg_x: &DIAG_SCAN2X2_X,
-            cg_y: &DIAG_SCAN2X2_Y,
-            off_x: &DIAG_SCAN4X4_X,
-            off_y: &DIAG_SCAN4X4_Y,
+        ScanType::Vert => ScanTables {
+            cg_x: &HORIZ_SCAN2X2_Y,
+            cg_y: &HORIZ_SCAN2X2_X,
+            off_x: &HORIZ_SCAN4X4_Y,
+            off_y: &HORIZ_SCAN4X4_X,
         },
-        4 => ScanTables {
-            cg_x: &DIAG_SCAN4X4_X,
-            cg_y: &DIAG_SCAN4X4_Y,
-            off_x: &DIAG_SCAN4X4_X,
-            off_y: &DIAG_SCAN4X4_Y,
-        },
-        _ => ScanTables {
-            cg_x: &DIAG_SCAN8X8_X,
-            cg_y: &DIAG_SCAN8X8_Y,
-            off_x: &DIAG_SCAN4X4_X,
-            off_y: &DIAG_SCAN4X4_Y,
+        ScanType::Diag => match log2_size {
+            2 => ScanTables {
+                cg_x: &SCAN_1X1,
+                cg_y: &SCAN_1X1,
+                off_x: &DIAG_SCAN4X4_X,
+                off_y: &DIAG_SCAN4X4_Y,
+            },
+            3 => ScanTables {
+                cg_x: &DIAG_SCAN2X2_X,
+                cg_y: &DIAG_SCAN2X2_Y,
+                off_x: &DIAG_SCAN4X4_X,
+                off_y: &DIAG_SCAN4X4_Y,
+            },
+            4 => ScanTables {
+                cg_x: &DIAG_SCAN4X4_X,
+                cg_y: &DIAG_SCAN4X4_Y,
+                off_x: &DIAG_SCAN4X4_X,
+                off_y: &DIAG_SCAN4X4_Y,
+            },
+            _ => ScanTables {
+                cg_x: &DIAG_SCAN8X8_X,
+                cg_y: &DIAG_SCAN8X8_Y,
+                off_x: &DIAG_SCAN4X4_X,
+                off_y: &DIAG_SCAN4X4_Y,
+            },
         },
     }
 }
@@ -81,13 +100,8 @@ fn scan_position(tables: &ScanTables, pos: usize) -> (usize, usize) {
 /// quantised block in raster order, exactly as the decoder does from the
 /// parsed syntax. Returns `None` for an all-zero block.
 pub fn analyse(coeffs: &[i32], log2_size: u32, scan: ScanType) -> Option<ResidualInfo> {
-    if scan != ScanType::Diag {
-        // Only diagonal scans occur for the transform sizes this encoder
-        // emits (scan selection needs log2_trafo_size < 4).
-        return None;
-    }
     let size = 1usize << log2_size;
-    let tables = scan_tables(log2_size);
+    let tables = scan_tables(log2_size, scan);
     let mut last = None;
     for pos in (0..size * size).rev() {
         let (x, y) = scan_position(&tables, pos);
@@ -229,7 +243,7 @@ pub fn encode_residual(
     let c_idx = params.c_idx;
     let log2_size = params.log2_trafo_size;
     let size = 1usize << log2_size;
-    let tables = scan_tables(log2_size);
+    let tables = scan_tables(log2_size, params.scan_idx);
 
     // Levels in scan order (sign kept for the sign bins).
     let mut levels = vec![0i32; size * size];
@@ -238,10 +252,18 @@ pub fn encode_residual(
         *level = coeffs[y * size + x];
     }
 
+    // The vertical scan is the transposed horizontal scan: the decoder swaps
+    // the parsed axes before locating the last coefficient (FFmpeg's
+    // hls_residual_coding), so the syntax carries the transposed pair.
+    let (syntax_x, syntax_y) = if params.scan_idx == ScanType::Vert {
+        (info.last_y, info.last_x)
+    } else {
+        (info.last_x, info.last_y)
+    };
     let (suffix_x, len_x) =
-        encode_last_sig_prefix(out, cabac, ctx, c_idx, log2_size, info.last_x, true);
+        encode_last_sig_prefix(out, cabac, ctx, c_idx, log2_size, syntax_x, true);
     let (suffix_y, len_y) =
-        encode_last_sig_prefix(out, cabac, ctx, c_idx, log2_size, info.last_y, false);
+        encode_last_sig_prefix(out, cabac, ctx, c_idx, log2_size, syntax_y, false);
     if len_x > 0 {
         cabac.encode_bypass_bits(out, suffix_x, len_x);
     }
@@ -322,7 +344,11 @@ pub fn encode_residual(
                         scf_offset += 3;
                     }
                     if log2_size == 3 {
-                        scf_offset += 9;
+                        scf_offset += if params.scan_idx == ScanType::Diag {
+                            9
+                        } else {
+                            15
+                        };
                     } else {
                         scf_offset += 21;
                     }
@@ -471,11 +497,11 @@ mod tests {
         ctx
     }
 
-    fn dec_params(c_idx: usize, log2: u32) -> DecParams {
+    fn dec_params(c_idx: usize, log2: u32, scan: ScanType) -> DecParams {
         DecParams {
             c_idx,
             log2_trafo_size: log2,
-            scan_idx: ScanType::Diag,
+            scan_idx: scan,
             transform_skip_enabled: false,
             log2_max_transform_skip_block_size: 0,
             cu_transquant_bypass: false,
@@ -491,7 +517,12 @@ mod tests {
     /// Encode a block with the residual coder, decode it with the decoder's
     /// own residual parser and compare every coefficient.
     fn roundtrip(coeffs: &[i32], c_idx: usize, log2: u32, qp: i32) {
-        let info = analyse(coeffs, log2, ScanType::Diag).unwrap();
+        roundtrip_scan(coeffs, c_idx, log2, qp, ScanType::Diag);
+    }
+
+    /// [`roundtrip`] for a given coefficient scan.
+    fn roundtrip_scan(coeffs: &[i32], c_idx: usize, log2: u32, qp: i32, scan: ScanType) {
+        let info = analyse(coeffs, log2, scan).unwrap();
         let mut out = BitWriter::default();
         let mut cabac = CabacEncoder::new();
         let mut ctx = init_ctx(qp);
@@ -503,7 +534,7 @@ mod tests {
             &ResidualParams {
                 c_idx,
                 log2_trafo_size: log2,
-                scan_idx: ScanType::Diag,
+                scan_idx: scan,
             },
             &info,
         );
@@ -515,7 +546,8 @@ mod tests {
         dec.init_state(0, qp);
         let mut decoded = vec![0i32; coeffs.len()];
         // Validate against the decoder's active coefficient parser.
-        let dinfo = decode_coefficients(&mut dec, &dec_params(c_idx, log2), &mut decoded).unwrap();
+        let dinfo =
+            decode_coefficients(&mut dec, &dec_params(c_idx, log2, scan), &mut decoded).unwrap();
         assert_eq!(dinfo.num_coeff, info.num_coeff, "num_coeff");
         assert_eq!(
             (dinfo.last_x, dinfo.last_y),
@@ -561,6 +593,21 @@ mod tests {
     }
 
     #[test]
+    fn non_diagonal_4x4_scans_roundtrip() {
+        // Dense 4x4 blocks so every scan meets significant coefficients in
+        // its first and last positions.
+        let mut coeffs = vec![0i32; 16];
+        for (i, c) in coeffs.iter_mut().enumerate() {
+            *c = ((i as i32 * 37) % 11) - 5;
+        }
+        for scan in [ScanType::Horiz, ScanType::Vert] {
+            roundtrip_scan(&coeffs, 0, 2, 26, scan);
+            roundtrip_scan(&coeffs, 1, 2, 33, scan);
+            roundtrip_scan(&coeffs, 2, 2, 40, scan);
+        }
+    }
+
+    #[test]
     fn single_dc_coefficient_roundtrips() {
         let mut coeffs = vec![0i32; 256];
         coeffs[0] = 1234;
@@ -573,7 +620,7 @@ mod tests {
         coeffs[0] = 5;
         coeffs[9] = -1;
         let info = analyse(&coeffs, 3, ScanType::Diag).unwrap();
-        let tables = scan_tables(3);
+        let tables = scan_tables(3, ScanType::Diag);
         let last_pos = (0..64)
             .rev()
             .find(|&p| {

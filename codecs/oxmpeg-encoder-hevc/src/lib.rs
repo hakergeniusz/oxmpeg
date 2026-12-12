@@ -1,14 +1,15 @@
 //! HEVC / H.265 IDR intra encoder for oxmpeg.
 //!
-//! Every picture is coded as a single-slice IDR_W_RADL picture of 16x16
-//! coding tree units, producing Annex B output with in-band VPS/SPS/PPS.
-//! Each CTB is one unsplit 16x16 coding unit coded as 2Nx2N intra with a
-//! single 16x16 luma transform block and two 8x8 chroma transform blocks
-//! (`max_transform_hierarchy_depth_intra = 0`). Luma and chroma prediction
-//! modes are chosen per CTB, residuals are forward-transformed, quantised
-//! and coded with the CABAC residual syntax of H.265 7.3.8.11, and the
-//! prediction loop reconstructs with the decoder's own inverse transform and
-//! intra prediction kernels so its samples match the decoder bit for bit.
+//! Pictures are single-slice IDR_W_RADL (intra) or TRAIL_R (P) pictures of
+//! 16x16 coding tree units, producing Annex B output with in-band VPS/SPS/PPS.
+//! Each CTB is a coding quadtree down to 8x8 coding units; intra CUs are
+//! 2Nx2N with a single luma transform block and half-size chroma blocks, or
+//! NxN at 8x8 (four 4x4 luma PUs, one 4x4 chroma block per plane) when that
+//! wins the rate-distortion comparison. Luma and chroma prediction modes are
+//! chosen per CU, residuals are forward-transformed, quantised and coded with
+//! the CABAC residual syntax of H.265 7.3.8.11, and the prediction loop
+//! reconstructs with the decoder's own inverse transform and intra prediction
+//! kernels so its samples match the decoder bit for bit.
 //!
 //! I_PCM (H.265 7.3.8.7) is kept as the lossless fallback: it is used for
 //! `qp = 0` and when the `intra = pcm` option is set.
@@ -40,6 +41,10 @@
 //! - `pcm_fallback` (default on): let a CTB switch to I_PCM when it wins the
 //!   rate-distortion comparison.
 //! - `intra` (`pcm`): force every CTB to I_PCM (lossless output, all IDR).
+//! - `intra_part` (`auto`, `2nx2n` or `nxn`): intra part-mode policy. `auto`
+//!   (default) compares 2Nx2N with NxN by rate-distortion cost at the minimum
+//!   CB size, where H.265 allows NxN; the other values force one mode for
+//!   tests and A/B comparisons.
 
 #![forbid(unsafe_code)]
 
