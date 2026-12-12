@@ -98,7 +98,7 @@ use oxmpeg_core::rational::{Rational, reduce, rescale_q};
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_filter_graph::{FilterLinkConfig, Graph};
 use oxmpeg_format::context::{InputContext, OutputContext};
-use oxmpeg_format::demuxer::{ProbeData, Stream};
+use oxmpeg_format::demuxer::{Chapter, ProbeData, Stream};
 use oxmpeg_format::registry as format_registry;
 
 // ---------------------------------------------------------------------------
@@ -1939,15 +1939,16 @@ fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
         )?);
     }
 
-    // Open output
-    let mut output = OutputContext::create(output_path, &format_name, &output_streams)?;
-
     // FFmpeg copies chapters from the first input file that has them
-    // (ffmpeg_mux_init.c copy_chapters()). Muxers that emit chapters in their
-    // trailer accept them after the header has been written.
-    if let Some(input) = inputs.iter().find(|i| !i.chapters.is_empty()) {
-        output.set_chapters(&input.chapters)?;
-    }
+    // (ffmpeg_mux_init.c copy_chapters()) before avformat_write_header():
+    // header-based muxers such as Ogg write them into the comment header.
+    let chapters: &[Chapter] = inputs
+        .iter()
+        .find(|i| !i.chapters.is_empty())
+        .map(|i| i.chapters.as_slice())
+        .unwrap_or(&[]);
+    let mut output =
+        OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
 
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;

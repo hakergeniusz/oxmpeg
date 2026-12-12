@@ -23,7 +23,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::rational::{Rational, rescale_q};
-use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
@@ -182,6 +182,9 @@ pub(crate) struct OggMuxer {
     streams: Vec<StreamState>,
     /// Deterministic serial override, used by `set_option("serial", ...)`.
     serial_override: Option<u32>,
+    /// Chapters to write into the Vorbis-comment header (FFmpeg's
+    /// `AVFormatContext->chapters`, read by `ogg_write_vorbiscomment()`).
+    chapters: Vec<Chapter>,
     header_written: bool,
     finished: bool,
 }
@@ -191,6 +194,7 @@ impl OggMuxer {
         Self {
             streams: Vec::new(),
             serial_override: None,
+            chapters: Vec::new(),
             header_written: false,
             finished: false,
         }
@@ -273,7 +277,10 @@ impl Muxer for OggMuxer {
             let params = &stream.codec_params;
             let (codec, headers, granule_rate, parser, pre_skip) = match params.codec_id {
                 CodecId::Vorbis => {
-                    let headers = vorbis_headers(&params.extradata)?;
+                    let mut headers = vorbis_headers(&params.extradata)?;
+                    if !self.chapters.is_empty() {
+                        headers[1] = with_chapter_comments(&headers[1], 7, &self.chapters)?;
+                    }
                     let rate = if params.sample_rate > 0 {
                         params.sample_rate
                     } else {
@@ -294,7 +301,11 @@ impl Muxer for OggMuxer {
                 }
                 CodecId::Opus => {
                     let channels = params.channel_layout.nb_channels.max(1) as u8;
-                    let headers = opus_headers(&params.extradata, params.sample_rate, channels)?;
+                    let mut headers =
+                        opus_headers(&params.extradata, params.sample_rate, channels)?;
+                    if !self.chapters.is_empty() {
+                        headers[1] = with_chapter_comments(&headers[1], 8, &self.chapters)?;
+                    }
                     // FFmpeg adds the codec's initial padding (the OpusHead
                     // pre-skip, rescaled from the input rate to the 48 kHz
                     // granule clock) to every packet's granule position.
@@ -385,6 +396,11 @@ impl Muxer for OggMuxer {
         io.flush()
     }
 
+    fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
+        self.chapters = chapters.to_vec();
+        Ok(())
+    }
+
     fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "serial" => {
@@ -400,6 +416,110 @@ impl Muxer for OggMuxer {
     }
 }
 
+/// Append `CHAPTERxxx` entries to a Vorbis-comment packet, mirroring the
+/// chapter loop of FFmpeg's `ff_vorbis_comment_write()`
+/// (libavformat/vorbis/comment/writer.c).
+///
+/// `packet` is the complete comment packet and `prefix_len` its codec magic
+/// (`\x03vorbis` or `OpusTags`). Existing `CHAPTERxxx` entries are dropped
+/// first: the demuxer copies the original comment packet into the extradata,
+/// so keeping them would duplicate every chapter on a demux/mux round trip.
+fn with_chapter_comments(
+    packet: &[u8],
+    prefix_len: usize,
+    chapters: &[Chapter],
+) -> Result<Vec<u8>> {
+    let magic = packet.get(..prefix_len).ok_or(Error::InvalidData)?;
+    let payload = &packet[prefix_len..];
+    if payload.len() < 4 {
+        return Err(Error::InvalidData);
+    }
+    let vendor_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4usize;
+    if pos + vendor_len + 4 > payload.len() {
+        return Err(Error::InvalidData);
+    }
+    let vendor = &payload[pos..pos + vendor_len];
+    pos += vendor_len;
+    let count = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+
+    let mut entries: Vec<&[u8]> = Vec::new();
+    for _ in 0..count {
+        if pos + 4 > payload.len() {
+            return Err(Error::InvalidData);
+        }
+        let len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + len > payload.len() {
+            return Err(Error::InvalidData);
+        }
+        let entry = &payload[pos..pos + len];
+        pos += len;
+        if !is_chapter_comment(entry) {
+            entries.push(entry);
+        }
+    }
+    // Preserve whatever follows the comment list (the Vorbis framing bit).
+    let trailing = &payload[pos..];
+
+    // FFmpeg's writer caps the chapter list at 1000 entries.
+    let mut chapter_entries: Vec<Vec<u8>> = Vec::new();
+    for (i, chapter) in chapters.iter().take(1000).enumerate() {
+        let time = format_chapter_time(chapter);
+        chapter_entries.push(format!("CHAPTER{i:03}={time}").into_bytes());
+        for (key, value) in chapter.metadata.iter() {
+            let key = if key == "title" { "NAME" } else { key };
+            chapter_entries.push(format!("CHAPTER{i:03}{key}={value}").into_bytes());
+        }
+    }
+
+    let mut out = Vec::with_capacity(packet.len() + 64);
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    out.extend_from_slice(vendor);
+    let total = entries.len() + chapter_entries.len();
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    for entry in entries
+        .iter()
+        .copied()
+        .chain(chapter_entries.iter().map(Vec::as_slice))
+    {
+        out.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(trailing);
+    Ok(out)
+}
+
+/// `CHAPTER%03d=%02d:%02d:%02d.%03d` for a chapter start, exactly like
+/// FFmpeg's writer: the seconds are rounded while the milliseconds are
+/// rescaled and taken modulo 1000 independently, so the two can disagree at a
+/// second boundary.
+fn format_chapter_time(chapter: &Chapter) -> String {
+    let seconds = rescale_q(chapter.start, chapter.time_base, Rational::new(1, 1));
+    let h = seconds / 3600;
+    let m = (seconds / 60) % 60;
+    let ms = rescale_q(chapter.start, chapter.time_base, Rational::new(1, 1000)) % 1000;
+    let s = seconds % 60;
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+/// True when the comment is one `ogm_chapter()` would consume: a
+/// `CHAPTERxxx` key with at least three digits after the prefix.
+fn is_chapter_comment(entry: &[u8]) -> bool {
+    let Some(eq) = entry.iter().position(|&b| b == b'=') else {
+        return false;
+    };
+    let key = &entry[..eq];
+    if key.len() < 9 || !key[..7].eq_ignore_ascii_case(b"CHAPTER") {
+        return false;
+    }
+    match std::str::from_utf8(&key[7..]) {
+        Ok(tail) => crate::mapping::scanf_int(tail, 3).is_some(),
+        Err(_) => false,
+    }
+}
 /// Split Xiph-laced Vorbis extradata into its three header packets and
 /// validate their leading bytes (FFmpeg's `ff_split_xiph_headers()` /
 /// `vorbis_header()` check).
