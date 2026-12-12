@@ -1045,6 +1045,26 @@ fn chroma_mb_offset(pic: &PictureBuffer, mb_x: u32, mb_y: u32, mb_field: bool) -
     chroma_block_offset(pic, mb_x, mb_y, 0, 0, mb_field)
 }
 
+/// Select the u8 sample plane: 0 = Y, 1 = Cb, 2 = Cr.
+/// In 4:4:4 all three planes have luma geometry and are reconstructed alike.
+#[inline]
+fn plane8(pic: &PictureBuffer, p: usize) -> &[u8] {
+    match p {
+        0 => &pic.y,
+        1 => &pic.u,
+        _ => &pic.v,
+    }
+}
+
+#[inline]
+fn plane8_mut(pic: &mut PictureBuffer, p: usize) -> &mut [u8] {
+    match p {
+        0 => &mut pic.y,
+        1 => &mut pic.u,
+        _ => &mut pic.v,
+    }
+}
+
 /// Gather the top 4 neighbor pixels for a 4x4 luma block.
 /// Returns up to 8 values (4 top + 4 top-right for diagonal modes).
 ///
@@ -2412,6 +2432,7 @@ fn decode_inter_mb(
     }
 
     dequant_extra_444_planes(ctx, mb, chroma_qp);
+    add_444_planes_residual(ctx, mb, mb_x, mb_y, chroma_qp);
 
     {
         let (luma_off, _stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
@@ -2637,6 +2658,29 @@ fn apply_mc_partition(
         ref_luma_height,
         &mut ctx.mc_scratch,
     );
+
+    if ctx.pic.chroma_format_idc == 3 {
+        // 4:4:4: Cb/Cr have luma geometry and are predicted with the same
+        // qpel luma MC (FFmpeg mc_dir_part, chroma_idc == 3).
+        for p in 1..3usize {
+            mc::mc_luma(
+                &mut plane8_mut(&mut ctx.pic, p)[luma_offset..],
+                luma_dst_stride,
+                &plane8(rp, p)[field_luma_offset..],
+                ref_luma_stride,
+                luma_ref_x,
+                luma_ref_y,
+                luma_dx,
+                luma_dy,
+                block_w,
+                block_h,
+                rp.width,
+                ref_luma_height,
+                &mut ctx.mc_scratch,
+            );
+        }
+        return;
+    }
 
     // Chroma: eighth-pixel precision (MV divided by 2 with rounding)
     let chroma422 = ctx.pic.chroma_format_idc == 2;
@@ -3894,6 +3938,56 @@ fn dequant_extra_444_planes(ctx: &mut FrameDecodeContext, mb: &mut Macroblock, c
     }
 }
 
+/// Apply the Cb/Cr residual of a 4:4:4 macroblock to the u8 chroma planes.
+///
+/// Mirrors the luma residual path for planes 1 and 2: inter dequant table
+/// `[3+p]` at `chroma_qp[p-1]`, then the 4x4 or 8x8 IDCT into the
+/// full-resolution chroma plane. Coefficients are copied before dequantizing
+/// so the arrays the high-depth path reuses stay untouched.
+fn add_444_planes_residual(
+    ctx: &mut FrameDecodeContext,
+    mb: &mut Macroblock,
+    mb_x: u32,
+    mb_y: u32,
+    chroma_qp: [u8; 2],
+) {
+    if ctx.pic.chroma_format_idc != 3 {
+        return;
+    }
+    let cbp_luma = mb.cbp & 0x0F;
+    if cbp_luma == 0 {
+        return;
+    }
+    for p in 1..3usize {
+        let qp = chroma_qp[p - 1] as usize;
+        if mb.transform_size_8x8_flag {
+            for (i8x8, &(bx, by)) in BLOCK_8X8_OFFSET.iter().enumerate() {
+                if cbp_luma & (1 << i8x8) == 0 {
+                    continue;
+                }
+                let mut c = mb.luma_8x8_coeffs[p * 4 + i8x8];
+                dequant::dequant_8x8(&mut c, &ctx.dequant8.coeffs[3 + p][qp]);
+                let (offset, stride) =
+                    luma_block_offset(&ctx.pic, mb_x, mb_y, bx / 4, by / 4, ctx.mb_field);
+                idct::idct8x8_add(&mut plane8_mut(&mut ctx.pic, p)[offset..], stride, &mut c);
+            }
+        } else {
+            for (block, &(blk_x, blk_y)) in BLOCK_INDEX_TO_XY.iter().enumerate() {
+                let group = (blk_y / 2) * 2 + (blk_x / 2);
+                if cbp_luma & (1 << group) == 0 {
+                    continue;
+                }
+                let raster = block_to_raster(block);
+                let mut c = mb.luma_coeffs[p * 16 + raster];
+                dequant::dequant_4x4(&mut c, &ctx.dequant4.coeffs[3 + p][qp]);
+                let (offset, stride) =
+                    luma_block_offset(&ctx.pic, mb_x, mb_y, blk_x, blk_y, ctx.mb_field);
+                idct::idct4x4_add(&mut plane8_mut(&mut ctx.pic, p)[offset..], stride, &mut c);
+            }
+        }
+    }
+}
+
 /// Add residual coefficients on top of B-frame MC prediction.
 #[allow(clippy::too_many_arguments)]
 fn add_b_residual(
@@ -3987,6 +4081,7 @@ fn add_b_residual(
         }
     }
     dequant_extra_444_planes(ctx, mb, chroma_qp);
+    add_444_planes_residual(ctx, mb, mb_x, mb_y, chroma_qp);
     decode_chroma_inter(ctx, mb, mb_x, mb_y, chroma_qp);
 }
 
@@ -4037,6 +4132,47 @@ fn apply_weight_list(
     // Field-aware destination offsets
     let (luma_mb_off, luma_stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
     let luma_off = luma_mb_off + px_y as usize * luma_stride + px_x as usize;
+
+    if ctx.pic.chroma_format_idc == 3 {
+        // 4:4:4: Cb/Cr use luma geometry but the chroma weight table.
+        // FFmpeg reassigns chroma_weight_op = luma_weight_op in
+        // mc_part_weighted when chroma_idc == 3, so the weight width follows
+        // the partition width exactly (h264_mb.c:388-393).
+        for p in 0..3usize {
+            let (w, o, denom) = if p == 0 {
+                if !hdr.use_weight {
+                    continue;
+                }
+                let (w, o) = if ref_idx < luma_weights.len() {
+                    luma_weights[ref_idx]
+                } else {
+                    (1i32 << hdr.luma_log2_weight_denom, 0i32)
+                };
+                (w, o, hdr.luma_log2_weight_denom)
+            } else {
+                if !hdr.use_weight_chroma {
+                    continue;
+                }
+                let (w, o) = if ref_idx < chroma_weights.len() {
+                    chroma_weights[ref_idx][p - 1]
+                } else {
+                    (1i32 << hdr.chroma_log2_weight_denom, 0i32)
+                };
+                (w, o, hdr.chroma_log2_weight_denom)
+            };
+            apply_weight_uni_at(
+                plane8_mut(&mut ctx.pic, p),
+                luma_off,
+                luma_stride,
+                pw,
+                ph,
+                denom,
+                w,
+                o,
+            );
+        }
+        return;
+    }
 
     // Luma — fall back to default weight (1<<denom, 0) when ref_idx exceeds
     // the parsed weight table.
@@ -4228,7 +4364,9 @@ fn apply_mc_bi_partition(
     let dst_x = (mb_x * 16 + px_offset_x) as i32;
     let mb_field = ctx.mb_field;
 
-    // Luma L1
+    // L1 prediction + combine, per luma-style plane: 3 planes in 4:4:4,
+    // luma only otherwise (FFmpeg mc_part_weighted with chroma_idc == 3
+    // reuses the luma geometry for Cb/Cr with the chroma weight tables).
     let mvx1 = mv_l1[0] as i32;
     let mvy1 = mv_l1[1] as i32;
     let l1_ref_x = dst_x + (mvx1 >> 2);
@@ -4236,76 +4374,95 @@ fn apply_mc_bi_partition(
     let l1_dx = (mvx1 & 3) as u8;
     let l1_dy = (mvy1 & 3) as u8;
 
-    let tmp_y = &mut ctx.bi_scratch_y[..block_w * block_h];
-    tmp_y.fill(0);
-    mc::mc_luma(
-        tmp_y,
-        block_w,
-        &rp_l1.y[field_luma_offset_l1..],
-        ref_luma_stride_l1,
-        l1_ref_x,
-        l1_ref_y,
-        l1_dx,
-        l1_dy,
-        block_w,
-        block_h,
-        rp_l1.width,
-        ref_luma_height_l1,
-        &mut ctx.mc_scratch,
-    );
-
-    // Average or weighted-average luma (field-aware destination stride)
+    // Average or weighted-average (field-aware destination stride)
     let (luma_mb_off, luma_dst_stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, mb_field);
     let luma_offset = luma_mb_off + px_offset_y as usize * luma_dst_stride + px_offset_x as usize;
     let l0_idx = ref_idx_l0.max(0) as usize;
     let l1_idx = ref_idx_l1.max(0) as usize;
 
-    if slice_hdr.weighted_bipred_idc == 2
-        && l0_idx < ctx.implicit_weight.len()
-        && l1_idx < ctx.implicit_weight.get(l0_idx).map_or(0, |v| v.len())
-    {
-        let w0 = ctx.implicit_weight[l0_idx][l1_idx];
-        let w1 = 64 - w0;
-        biweight_pixels(
-            &mut ctx.pic.y[luma_offset..],
-            luma_dst_stride,
+    let plane_count = if ctx.pic.chroma_format_idc == 3 { 3 } else { 1 };
+    for p in 0..plane_count {
+        let tmp_y = &mut ctx.bi_scratch_y[..block_w * block_h];
+        tmp_y.fill(0);
+        mc::mc_luma(
             tmp_y,
             block_w,
+            &plane8(rp_l1, p)[field_luma_offset_l1..],
+            ref_luma_stride_l1,
+            l1_ref_x,
+            l1_ref_y,
+            l1_dx,
+            l1_dy,
             block_w,
             block_h,
-            5,
-            w0,
-            w1,
-            0,
+            rp_l1.width,
+            ref_luma_height_l1,
+            &mut ctx.mc_scratch,
         );
-    } else if slice_hdr.use_weight
-        && l0_idx < slice_hdr.luma_weight_l0.len()
-        && l1_idx < slice_hdr.luma_weight_l1.len()
-    {
-        let (w0, o0) = slice_hdr.luma_weight_l0[l0_idx];
-        let (w1, o1) = slice_hdr.luma_weight_l1[l1_idx];
-        let denom = slice_hdr.luma_log2_weight_denom;
-        biweight_pixels(
-            &mut ctx.pic.y[luma_offset..],
-            luma_dst_stride,
-            tmp_y,
-            block_w,
-            block_w,
-            block_h,
-            denom,
-            w0,
-            w1,
-            o0 + o1,
-        );
-    } else {
-        mc::avg_pixels_inplace(
-            &mut ctx.pic.y[luma_offset..],
-            luma_dst_stride,
-            tmp_y,
-            block_w,
-            block_w,
-            block_h,
-        );
+
+        let dst = plane8_mut(&mut ctx.pic, p);
+        if slice_hdr.weighted_bipred_idc == 2
+            && l0_idx < ctx.implicit_weight.len()
+            && l1_idx < ctx.implicit_weight.get(l0_idx).map_or(0, |v| v.len())
+        {
+            let w0 = ctx.implicit_weight[l0_idx][l1_idx];
+            let w1 = 64 - w0;
+            biweight_pixels(
+                &mut dst[luma_offset..],
+                luma_dst_stride,
+                tmp_y,
+                block_w,
+                block_w,
+                block_h,
+                5,
+                w0,
+                w1,
+                0,
+            );
+        } else if if p == 0 {
+            slice_hdr.use_weight
+                && l0_idx < slice_hdr.luma_weight_l0.len()
+                && l1_idx < slice_hdr.luma_weight_l1.len()
+        } else {
+            slice_hdr.use_weight_chroma
+                && l0_idx < slice_hdr.chroma_weight_l0.len()
+                && l1_idx < slice_hdr.chroma_weight_l1.len()
+        } {
+            let (w0, o0, w1, o1, denom) = if p == 0 {
+                let (w0, o0) = slice_hdr.luma_weight_l0[l0_idx];
+                let (w1, o1) = slice_hdr.luma_weight_l1[l1_idx];
+                (w0, o0, w1, o1, slice_hdr.luma_log2_weight_denom)
+            } else {
+                let (w0, o0) = slice_hdr.chroma_weight_l0[l0_idx][p - 1];
+                let (w1, o1) = slice_hdr.chroma_weight_l1[l1_idx][p - 1];
+                (w0, o0, w1, o1, slice_hdr.chroma_log2_weight_denom)
+            };
+            biweight_pixels(
+                &mut dst[luma_offset..],
+                luma_dst_stride,
+                tmp_y,
+                block_w,
+                block_w,
+                block_h,
+                denom,
+                w0,
+                w1,
+                o0 + o1,
+            );
+        } else {
+            mc::avg_pixels_inplace(
+                &mut dst[luma_offset..],
+                luma_dst_stride,
+                tmp_y,
+                block_w,
+                block_w,
+                block_h,
+            );
+        }
+    }
+
+    if ctx.pic.chroma_format_idc == 3 {
+        return;
     }
 
     // Chroma L1
@@ -4547,6 +4704,17 @@ fn fill_mb_gray(ctx: &mut FrameDecodeContext, mb_x: u32, mb_y: u32) {
         let offset = luma_base + y * luma_stride;
         ctx.pic.y[offset..offset + 16].fill(128);
     }
+    if ctx.pic.chroma_format_idc == 3 {
+        // 4:4:4 chroma has luma geometry.
+        for p in 1..3usize {
+            let plane = plane8_mut(&mut ctx.pic, p);
+            for y in 0..16 {
+                let offset = luma_base + y * luma_stride;
+                plane[offset..offset + 16].fill(128);
+            }
+        }
+        return;
+    }
     // Chroma
     let (chroma_base, chroma_stride) = chroma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
     for y in 0..8 {
@@ -4677,6 +4845,30 @@ fn decode_intra8x8(
     has_top: bool,
     has_left: bool,
 ) {
+    decode_intra8x8_plane(ctx, mb, mb_x, mb_y, qp, 0, has_top, has_left);
+    if ctx.pic.chroma_format_idc == 3 {
+        // 4:4:4: Cb/Cr share the luma geometry and prediction modes; each
+        // plane is reconstructed like luma with its own QP and dequant table
+        // (FFmpeg hl_decode_mb_444 loops p over all three planes).
+        for p in 1..3 {
+            decode_intra8x8_plane(ctx, mb, mb_x, mb_y, chroma_qp[p - 1], p, has_top, has_left);
+        }
+    } else {
+        decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, has_left);
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // H.264 decode requires all these parameters
+fn decode_intra8x8_plane(
+    ctx: &mut FrameDecodeContext,
+    mb: &mut Macroblock,
+    mb_x: u32,
+    mb_y: u32,
+    qp: u8,
+    p: usize,
+    has_top: bool,
+    has_left: bool,
+) {
     let cbp_luma = mb.cbp & 0x0F;
 
     for i8x8 in 0..4usize {
@@ -4770,9 +4962,10 @@ fn decode_intra8x8(
         let mut top = [128u8; 16];
         if block_has_top && offset >= stride {
             let row_above = offset - stride;
-            top[..8].copy_from_slice(&ctx.pic.y[row_above..row_above + 8]);
+            let src = plane8(&ctx.pic, p);
+            top[..8].copy_from_slice(&src[row_above..row_above + 8]);
             if block_has_top_right {
-                top[8..16].copy_from_slice(&ctx.pic.y[row_above + 8..row_above + 16]);
+                top[8..16].copy_from_slice(&src[row_above + 8..row_above + 16]);
             } else {
                 let v = top[7];
                 top[8..16].fill(v);
@@ -4782,14 +4975,15 @@ fn decode_intra8x8(
         // Left: 8 samples
         let mut left = [128u8; 8];
         if block_has_left {
+            let src = plane8(&ctx.pic, p);
             for (i, lv) in left.iter_mut().enumerate() {
-                *lv = ctx.pic.y[offset + i * stride - 1];
+                *lv = src[offset + i * stride - 1];
             }
         }
 
         // Top-left: 1 sample
         let top_left = if block_has_top_left && offset >= stride {
-            ctx.pic.y[offset - stride - 1]
+            plane8(&ctx.pic, p)[offset - stride - 1]
         } else {
             128
         };
@@ -4800,7 +4994,7 @@ fn decode_intra8x8(
 
         // Apply 8x8 intra prediction (filtering is done inside predict_8x8l)
         intra_pred::predict_8x8l(
-            &mut ctx.pic.y[offset..],
+            &mut plane8_mut(&mut ctx.pic, p)[offset..],
             stride,
             mode,
             &top,
@@ -4813,55 +5007,54 @@ fn decode_intra8x8(
         );
         // Prediction checksum (before residual addition)
         {
+            let plane = plane8(&ctx.pic, p);
             let mut pred_sum = 0u32;
             for dy in 0..8usize {
                 for dx in 0..8usize {
-                    pred_sum = pred_sum.wrapping_add(ctx.pic.y[offset + dy * stride + dx] as u32);
+                    pred_sum = pred_sum.wrapping_add(plane[offset + dy * stride + dx] as u32);
                 }
             }
-            trace!(mb_x, mb_y, i8x8, mode, pred_sum, "INTRA8x8_PRED");
+            trace!(mb_x, mb_y, plane = p, i8x8, mode, pred_sum, "INTRA8x8_PRED");
         }
 
         // Dequant and IDCT residual if CBP indicates this 8x8 block is coded
         if cbp_luma & (1 << i8x8) != 0 {
-            // Determine CQM index: 0 for intra, 3 for inter
-            let cqm = 0; // intra
+            // CQM index: p for intra (FFmpeg dequant8_coeff[cqm], cqm = p in 444)
+            let cqm = p; // intra
             let dequant_table = &ctx.dequant8.coeffs[cqm][qp as usize];
-            dequant::dequant_8x8(&mut mb.luma_8x8_coeffs[i8x8], dequant_table);
+            dequant::dequant_8x8(&mut mb.luma_8x8_coeffs[p * 4 + i8x8], dequant_table);
             trace!(
                 mb_x,
                 mb_y,
+                plane = p,
                 block_idx = i8x8,
                 qp,
                 cqm,
-                coeff_sum = mb.luma_8x8_coeffs[i8x8]
+                coeff_sum = mb.luma_8x8_coeffs[p * 4 + i8x8]
                     .iter()
                     .map(|&c| c.unsigned_abs() as u32)
                     .sum::<u32>(),
-                dc = mb.luma_8x8_coeffs[i8x8][0],
+                dc = mb.luma_8x8_coeffs[p * 4 + i8x8][0],
                 "DEQUANT"
             );
             idct::idct8x8_add(
-                &mut ctx.pic.y[offset..],
+                &mut plane8_mut(&mut ctx.pic, p)[offset..],
                 stride,
-                &mut mb.luma_8x8_coeffs[i8x8],
+                &mut mb.luma_8x8_coeffs[p * 4 + i8x8],
             );
             // Post-IDCT pixel checksum for this 8x8 block
             {
+                let plane = plane8(&ctx.pic, p);
                 let mut post_sum = 0u32;
                 for dy in 0..8usize {
                     for dx in 0..8usize {
-                        post_sum =
-                            post_sum.wrapping_add(ctx.pic.y[offset + dy * stride + dx] as u32);
+                        post_sum = post_sum.wrapping_add(plane[offset + dy * stride + dx] as u32);
                     }
                 }
-                trace!(mb_x, mb_y, i8x8, post_sum, "POST_IDCT_8X8");
+                trace!(mb_x, mb_y, plane = p, i8x8, post_sum, "POST_IDCT_8X8");
             }
         }
     }
-
-    // Decode chroma (same as 4x4)
-    decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, has_left);
 }
 
 // Scan-to-raster mapping constant (re-exported from cavlc.rs for local use)
@@ -4882,6 +5075,30 @@ fn decode_intra4x4(
     has_top: bool,
     has_left: bool,
 ) {
+    decode_intra4x4_plane(ctx, mb, mb_x, mb_y, qp, 0, has_top, has_left);
+    if ctx.pic.chroma_format_idc == 3 {
+        // 4:4:4: Cb/Cr share the luma geometry and prediction modes; each
+        // plane is reconstructed like luma with its own QP and dequant table
+        // (FFmpeg hl_decode_mb_444 loops p over all three planes).
+        for p in 1..3 {
+            decode_intra4x4_plane(ctx, mb, mb_x, mb_y, chroma_qp[p - 1], p, has_top, has_left);
+        }
+    } else {
+        decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, has_left);
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // H.264 decode requires all these parameters
+fn decode_intra4x4_plane(
+    ctx: &mut FrameDecodeContext,
+    mb: &mut Macroblock,
+    mb_x: u32,
+    mb_y: u32,
+    qp: u8,
+    p: usize,
+    has_top: bool,
+    has_left: bool,
+) {
     let cbp_luma = mb.cbp & 0x0F;
 
     // Raw neighbor pixels from frame buffer for MBAFF debugging.
@@ -4889,10 +5106,11 @@ fn decode_intra4x4(
     // before any per-block gather. Compare with FFmpeg via ffmpeg_recon_extract.py.
     {
         let (mb_off, mb_str) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
+        let plane = plane8(&ctx.pic, p);
         let raw_top: [u8; 16] = if mb_off >= mb_str {
             let row = mb_off - mb_str;
             let mut t = [0u8; 16];
-            t.copy_from_slice(&ctx.pic.y[row..row + 16]);
+            t.copy_from_slice(&plane[row..row + 16]);
             t
         } else {
             [0u8; 16]
@@ -4900,19 +5118,20 @@ fn decode_intra4x4(
         let raw_left: [u8; 16] = if has_left {
             let mut l = [128u8; 16];
             for (i, lv) in l.iter_mut().enumerate() {
-                *lv = ctx.pic.y[mb_off + i * mb_str - 1];
+                *lv = plane[mb_off + i * mb_str - 1];
             }
             l
         } else {
             [128u8; 16]
         };
         let raw_tl = if has_top && has_left && mb_off >= mb_str {
-            ctx.pic.y[mb_off - mb_str - 1]
+            plane[mb_off - mb_str - 1]
         } else {
             128
         };
         trace!(
             mb_x, mb_y,
+            plane = p,
             offset = mb_off, stride = mb_str,
             top_row = ?raw_top,
             left_col = ?raw_left,
@@ -4977,22 +5196,16 @@ fn decode_intra4x4(
         };
 
         // Gather neighbor pixels using offset/stride (field-mode aware)
-        let top = gather_top_luma(
-            &ctx.pic.y,
-            offset,
-            stride,
-            block_has_top,
-            block_has_top_right,
-        );
-        let left = gather_left_luma(&ctx.pic.y, offset, stride, block_has_left);
-        let top_left =
-            gather_top_left_luma(&ctx.pic.y, offset, stride, block_has_top, block_has_left);
+        let src = plane8(&ctx.pic, p);
+        let top = gather_top_luma(src, offset, stride, block_has_top, block_has_top_right);
+        let left = gather_left_luma(src, offset, stride, block_has_left);
+        let top_left = gather_top_left_luma(src, offset, stride, block_has_top, block_has_left);
 
         // Apply intra 4x4 prediction (modes stored in raster order)
         let raster_for_mode = block_to_raster(block);
         let mode = mb.intra4x4_pred_mode[raster_for_mode];
         intra_pred::predict_4x4(
-            &mut ctx.pic.y[offset..],
+            &mut plane8_mut(&mut ctx.pic, p)[offset..],
             stride,
             mode,
             &top,
@@ -5004,12 +5217,13 @@ fn decode_intra4x4(
         );
 
         {
+            let plane = plane8(&ctx.pic, p);
             let mut pred = [0u8; 16];
             for r in 0..4 {
                 let off = offset + r * stride;
-                pred[r * 4..r * 4 + 4].copy_from_slice(&ctx.pic.y[off..off + 4]);
+                pred[r * 4..r * 4 + 4].copy_from_slice(&plane[off..off + 4]);
             }
-            trace!(mb_x, mb_y, blk_x, blk_y, pred = ?pred, "intra4x4 prediction");
+            trace!(mb_x, mb_y, plane = p, blk_x, blk_y, pred = ?pred, "intra4x4 prediction");
         }
 
         // Dequant and IDCT residual if CBP indicates this 8x8 group is coded
@@ -5018,39 +5232,37 @@ fn decode_intra4x4(
             let raster_idx = block_to_raster(block);
 
             {
-                trace!(mb_x, mb_y, blk_x, blk_y, coeffs = ?mb.luma_coeffs[raster_idx], "intra4x4 pre-dequant");
+                trace!(mb_x, mb_y, plane = p, blk_x, blk_y, coeffs = ?mb.luma_coeffs[p * 16 + raster_idx], "intra4x4 pre-dequant");
             }
 
             dequant::dequant_4x4(
-                &mut mb.luma_coeffs[raster_idx],
-                &ctx.dequant4.coeffs[0][qp as usize],
-            ); // intra Y
+                &mut mb.luma_coeffs[p * 16 + raster_idx],
+                &ctx.dequant4.coeffs[p][qp as usize],
+            ); // intra plane p
 
             {
-                trace!(mb_x, mb_y, blk_x, blk_y, coeffs = ?mb.luma_coeffs[raster_idx], "intra4x4 post-dequant");
+                trace!(mb_x, mb_y, plane = p, blk_x, blk_y, coeffs = ?mb.luma_coeffs[p * 16 + raster_idx], "intra4x4 post-dequant");
             }
 
             let (offset, stride) =
                 luma_block_offset(&ctx.pic, mb_x, mb_y, blk_x, blk_y, ctx.mb_field);
             idct::idct4x4_add(
-                &mut ctx.pic.y[offset..],
+                &mut plane8_mut(&mut ctx.pic, p)[offset..],
                 stride,
-                &mut mb.luma_coeffs[raster_idx],
+                &mut mb.luma_coeffs[p * 16 + raster_idx],
             );
 
             {
+                let plane = plane8(&ctx.pic, p);
                 let mut final_px = [0u8; 16];
                 for r in 0..4 {
                     let off = offset + r * stride;
-                    final_px[r * 4..r * 4 + 4].copy_from_slice(&ctx.pic.y[off..off + 4]);
+                    final_px[r * 4..r * 4 + 4].copy_from_slice(&plane[off..off + 4]);
                 }
-                trace!(mb_x, mb_y, blk_x, blk_y, pixels = ?final_px, "intra4x4 post-IDCT");
+                trace!(mb_x, mb_y, plane = p, blk_x, blk_y, pixels = ?final_px, "intra4x4 post-IDCT");
             }
         }
     }
-
-    // Decode chroma
-    decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, has_left);
 }
 
 // ---------------------------------------------------------------------------
@@ -5068,15 +5280,40 @@ fn decode_intra16x16(
     has_top: bool,
     has_left: bool,
 ) {
+    decode_intra16x16_plane(ctx, mb, mb_x, mb_y, qp, 0, has_top, has_left);
+    if ctx.pic.chroma_format_idc == 3 {
+        // 4:4:4: Cb/Cr share the luma geometry and prediction modes; each
+        // plane is reconstructed like luma with its own QP and dequant table
+        // (FFmpeg hl_decode_mb_444 loops p over all three planes).
+        for p in 1..3 {
+            decode_intra16x16_plane(ctx, mb, mb_x, mb_y, chroma_qp[p - 1], p, has_top, has_left);
+        }
+    } else {
+        decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, has_left);
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // H.264 decode requires all these parameters
+fn decode_intra16x16_plane(
+    ctx: &mut FrameDecodeContext,
+    mb: &mut Macroblock,
+    mb_x: u32,
+    mb_y: u32,
+    qp: u8,
+    p: usize,
+    has_top: bool,
+    has_left: bool,
+) {
     // Apply 16x16 intra prediction
     let (offset, stride) = luma_mb_offset(&ctx.pic, mb_x, mb_y, ctx.mb_field);
 
     // Raw neighbor pixels from frame buffer for MBAFF debugging
     {
+        let plane = plane8(&ctx.pic, p);
         let raw_top: [u8; 16] = if offset >= stride {
             let row = offset - stride;
             let mut t = [0u8; 16];
-            t.copy_from_slice(&ctx.pic.y[row..row + 16]);
+            t.copy_from_slice(&plane[row..row + 16]);
             t
         } else {
             [0u8; 16]
@@ -5084,19 +5321,20 @@ fn decode_intra16x16(
         let raw_left: [u8; 16] = if has_left {
             let mut l = [128u8; 16];
             for (i, lv) in l.iter_mut().enumerate() {
-                *lv = ctx.pic.y[offset + i * stride - 1];
+                *lv = plane[offset + i * stride - 1];
             }
             l
         } else {
             [128u8; 16]
         };
         let raw_tl = if has_top && has_left && offset >= stride {
-            ctx.pic.y[offset - stride - 1]
+            plane[offset - stride - 1]
         } else {
             128
         };
         trace!(
             mb_x, mb_y,
+            plane = p,
             offset, stride,
             top_row = ?raw_top,
             left_col = ?raw_left,
@@ -5105,11 +5343,12 @@ fn decode_intra16x16(
         );
     }
 
-    let top: [u8; 16] = gather_top(&ctx.pic.y, offset, stride);
-    let left: [u8; 16] = gather_left(&ctx.pic.y, offset, stride, has_left);
-    let top_left = gather_top_left(&ctx.pic.y, offset, stride, has_top, has_left);
+    let src = plane8(&ctx.pic, p);
+    let top: [u8; 16] = gather_top(src, offset, stride);
+    let left: [u8; 16] = gather_left(src, offset, stride, has_left);
+    let top_left = gather_top_left(src, offset, stride, has_top, has_left);
     intra_pred::predict_16x16(
-        &mut ctx.pic.y[offset..],
+        &mut plane8_mut(&mut ctx.pic, p)[offset..],
         stride,
         mb.intra16x16_mode,
         &top,
@@ -5120,18 +5359,19 @@ fn decode_intra16x16(
     );
 
     {
+        let plane = plane8(&ctx.pic, p);
         let mut pred_row0 = [0u8; 16];
-        pred_row0.copy_from_slice(&ctx.pic.y[offset..offset + 16]);
-        trace!(mb_x, mb_y, mode = mb.intra16x16_mode, row0 = ?pred_row0, "intra16x16 prediction");
+        pred_row0.copy_from_slice(&plane[offset..offset + 16]);
+        trace!(mb_x, mb_y, plane = p, mode = mb.intra16x16_mode, row0 = ?pred_row0, "intra16x16 prediction");
     }
 
     // Luma DC: inverse Hadamard + dequant (i32 output to avoid i16 overflow)
-    let qmul = dequant::dc_dequant_scale(&ctx.dequant4, 0, qp);
+    let qmul = dequant::dc_dequant_scale(&ctx.dequant4, p, qp);
     let mut luma_dc_out = [0i32; 16];
-    idct::luma_dc_dequant_idct(&mut luma_dc_out, &mb.luma_dc[0], qmul);
+    idct::luma_dc_dequant_idct(&mut luma_dc_out, &mb.luma_dc[p], qmul);
 
     {
-        trace!(mb_x, mb_y, dc_out = ?luma_dc_out, "intra16x16 luma DC Hadamard");
+        trace!(mb_x, mb_y, plane = p, dc_out = ?luma_dc_out, "intra16x16 luma DC Hadamard");
     }
 
     let cbp_luma = mb.cbp & 0x0F;
@@ -5148,29 +5388,27 @@ fn decode_intra16x16(
             // (avoids double +32 rounding bias from separate DC add + IDCT).
             // Dequant all 16 positions using pre-computed table, then restore
             // DC from Hadamard (which was already fully dequantized).
-            mb.luma_coeffs[raster_idx][0] = luma_dc_out[block] as i16;
+            mb.luma_coeffs[p * 16 + raster_idx][0] = luma_dc_out[block] as i16;
             dequant::dequant_4x4(
-                &mut mb.luma_coeffs[raster_idx],
-                &ctx.dequant4.coeffs[0][qp as usize],
-            ); // intra Y
-            mb.luma_coeffs[raster_idx][0] = luma_dc_out[block] as i16;
+                &mut mb.luma_coeffs[p * 16 + raster_idx],
+                &ctx.dequant4.coeffs[p][qp as usize],
+            ); // intra plane p
+            mb.luma_coeffs[p * 16 + raster_idx][0] = luma_dc_out[block] as i16;
             idct::idct4x4_add(
-                &mut ctx.pic.y[offset..],
+                &mut plane8_mut(&mut ctx.pic, p)[offset..],
                 stride,
-                &mut mb.luma_coeffs[raster_idx],
+                &mut mb.luma_coeffs[p * 16 + raster_idx],
             );
         } else {
             // DC-only: apply with rounding
             let dc_add = (luma_dc_out[block] + 32) >> 6;
+            let plane = plane8_mut(&mut ctx.pic, p);
             for j in 0..4 {
                 for i in 0..4 {
                     let idx = offset + j * stride + i;
-                    ctx.pic.y[idx] = (ctx.pic.y[idx] as i32 + dc_add).clamp(0, 255) as u8;
+                    plane[idx] = (plane[idx] as i32 + dc_add).clamp(0, 255) as u8;
                 }
             }
         }
     }
-
-    // Decode chroma
-    decode_chroma(ctx, mb, mb_x, mb_y, chroma_qp, has_top, has_left);
 }
