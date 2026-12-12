@@ -688,11 +688,10 @@ impl H264Decoder {
         poc
     }
 
-    /// Compute POC for poc_type == 1.
+    /// Expected POC (before slice deltas) for poc_type == 1.
     ///
-    /// Returns the top/bottom field POCs; the frame POC is their minimum.
-    /// Reference: FFmpeg h264_parse.c:308-343.
-    fn compute_poc_type1(&mut self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i32 {
+    /// Reference: FFmpeg h264_parse.c:308-343 (`ff_h264_init_poc`).
+    fn poc_type1_expected(&self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i64 {
         let abs_frame_num = if sps.num_ref_frames_in_poc_cycle != 0 {
             let mut afn = self.frame_num_offset + hdr.frame_num as i32;
             if nal_ref_idc == 0 && afn > 0 {
@@ -703,7 +702,7 @@ impl H264Decoder {
             0
         };
 
-        let expectedpoc: i64 = if abs_frame_num > 0 {
+        if abs_frame_num > 0 {
             let expected_delta_per_poc_cycle: i64 =
                 sps.offset_for_ref_frame.iter().map(|&v| v as i64).sum();
             let poc_cycle_length = sps.num_ref_frames_in_poc_cycle as i32;
@@ -720,7 +719,15 @@ impl H264Decoder {
             ep
         } else {
             0
-        };
+        }
+    }
+
+    /// Compute POC for poc_type == 1.
+    ///
+    /// Returns the top/bottom field POCs; the frame POC is their minimum.
+    /// Reference: FFmpeg h264_parse.c:308-343.
+    fn compute_poc_type1(&mut self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i32 {
+        let expectedpoc = self.poc_type1_expected(sps, hdr, nal_ref_idc);
 
         // field_poc[0] and field_poc[1]; the frame POC is their minimum.
         let field_poc_0 = expectedpoc + hdr.delta_pic_order_cnt[0] as i64;
@@ -1072,6 +1079,16 @@ impl H264Decoder {
                         }
                         2 => {
                             self.current_field_poc[1] = self.current_field_poc[0];
+                        }
+                        1 => {
+                            // FFmpeg ff_h264_init_poc: field_poc[1] =
+                            // expectedpoc + delta_poc[0] + offset_for_top_to_bottom_field.
+                            // Keep field_poc[0] from the top field.
+                            let expectedpoc = self.poc_type1_expected(&sps, &hdr, nalu.nal_ref_idc);
+                            self.current_field_poc[1] = (expectedpoc
+                                + hdr.delta_pic_order_cnt[0] as i64
+                                + sps.offset_for_top_to_bottom_field as i64)
+                                as i32;
                         }
                         _ => {
                             self.current_field_poc[1] = self.current_field_poc[0];
