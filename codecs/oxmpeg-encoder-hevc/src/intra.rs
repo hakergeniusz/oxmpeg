@@ -9,9 +9,11 @@
 use oxmpeg_codec_hevc_dsp::intra::{
     IntraFilterOptions, IntraNeighbors, IntraPredMode, intra_predict_with_neighbors,
 };
+use oxmpeg_codec_hevc_refs::{NeighbourCtbFlags, RefGeometry, set_neighbour_available};
 
 /// Reconstructed picture of the encoder's prediction loop. Planes hold 8-bit
 /// samples in `u16`, initialised to mid-grey like the decoder's `Picture`.
+#[derive(Clone)]
 pub struct Picture {
     pub planes: [Vec<u16>; 3],
     pub widths: [usize; 3],
@@ -64,12 +66,34 @@ impl Picture {
     }
 }
 
+/// `MIN_TB_ADDR_ZS(x, y)` for signed TB coordinates (see
+/// `oxmpeg-codec-hevc`'s `intra.rs`): a -1 sentinel row and column make
+/// unavailable neighbours read -1 instead of wrapping into the CTB.
+fn min_tb_addr_zs(geo: &RefGeometry, x: i32, y: i32) -> i32 {
+    let side = geo.tb_mask as usize + 2;
+    let (x, y) = (x + 1, y + 1);
+    if x < 0 || y < 0 {
+        -1
+    } else {
+        geo.min_tb_addr_zs_tab
+            .get(y as usize * side + x as usize)
+            .copied()
+            .unwrap_or(-1)
+    }
+}
+
 /// Predict one transform block with the decoder's kernels.
 ///
 /// `x0`/`y0` are luma coordinates; chroma blocks are derived with the 4:2:0
-/// shifts. `log2_size` is the luma transform size.
+/// shifts. `log2_size` is the luma transform size. Availability is derived
+/// exactly like the decoder's `intra_predict_tu`: neighbour flags from
+/// [`set_neighbour_available`], then the z-scan TB-address test for the
+/// top-right and bottom-left candidates.
+#[allow(clippy::too_many_arguments)] // mirrors the decoder's intra_predict_tu inputs
 pub fn predict_tu(
     pic: &Picture,
+    geo: &RefGeometry,
+    flags: NeighbourCtbFlags,
     c_idx: usize,
     x0: usize,
     y0: usize,
@@ -81,21 +105,43 @@ pub fn predict_tu(
     let log2 = log2_size - shift as u32;
     let x = x0 >> shift;
     let y = y0 >> shift;
-    let width = pic.widths[c_idx];
-    let height = pic.heights[c_idx];
+    let width = pic.widths[c_idx] as i32;
+    let height = pic.heights[c_idx] as i32;
 
-    // Availability mirrors the decoder for this encoder's geometry: a
-    // single slice and tile, so the tile ends are the picture edges, and
-    // `end_of_tiles_y` is capped at the current CTB row's end.
-    let ctb = crate::params::CTB_SIZE as usize;
-    let luma_size = 1usize << log2_size;
-    let end_of_tiles_x = pic.widths[0];
-    let end_of_tiles_y = ((y0 / ctb) * ctb + ctb).min(pic.heights[0]);
-    let up = !y0.is_multiple_of(ctb) || y0 >= ctb;
-    let left = !x0.is_multiple_of(ctb) || x0 >= ctb;
-    let up_left = up && left;
-    let up_right = up && x0 + luma_size < end_of_tiles_x;
-    let bottom_left = left && y0 + luma_size < end_of_tiles_y;
+    let luma_size = 1i32 << log2_size;
+    let na = set_neighbour_available(
+        x0 as i32,
+        y0 as i32,
+        luma_size,
+        luma_size,
+        crate::params::CTB_LOG2,
+        flags,
+    );
+    let up_left = na.cand_up_left;
+    let up = na.cand_up;
+    let left = na.cand_left;
+
+    let ltb = geo.log2_min_tb_size;
+    let x_tb = ((x0 as u32) >> ltb) & geo.tb_mask;
+    let y_tb = ((y0 as u32) >> ltb) & geo.tb_mask;
+    let size_in_tbs = ((size << shift) as u32) >> ltb;
+    let spin = c_idx != 0 && size_in_tbs == 0 && ((2 * y0 as u32) & (1 << ltb)) != 0;
+    let cur_tb_addr = min_tb_addr_zs(geo, x_tb as i32, y_tb as i32);
+    let up_right = na.cand_up_right
+        && !spin
+        && cur_tb_addr
+            > min_tb_addr_zs(
+                geo,
+                (x_tb as i32 + size_in_tbs as i32) & geo.tb_mask as i32,
+                y_tb as i32 - 1,
+            );
+    let bottom_left = na.cand_bottom_left
+        && cur_tb_addr
+            > min_tb_addr_zs(
+                geo,
+                x_tb as i32 - 1,
+                (y_tb as i32 + size_in_tbs as i32 + spin as i32) & geo.tb_mask as i32,
+            );
 
     let top: Vec<u16> = if up {
         (0..size).map(|i| pic.sample(c_idx, x + i, y - 1)).collect()
@@ -108,7 +154,8 @@ pub fn predict_tu(
         Vec::new()
     };
     let top_right: Vec<u16> = if up_right {
-        let n = (width.min(x + 2 * size) - (x + size)).min(size);
+        let n = (width.min(x as i32 + 2 * size as i32) - (x as i32 + size as i32)).max(0) as usize;
+        let n = n.min(size);
         (0..n)
             .map(|i| pic.sample(c_idx, x + size + i, y - 1))
             .collect()
@@ -116,7 +163,8 @@ pub fn predict_tu(
         Vec::new()
     };
     let bottom_left: Vec<u16> = if bottom_left {
-        let n = (height.min(y + 2 * size) - (y + size)).min(size);
+        let n = (height.min(y as i32 + 2 * size as i32) - (y as i32 + size as i32)).max(0) as usize;
+        let n = n.min(size);
         (0..n)
             .map(|i| pic.sample(c_idx, x - 1, y + size + i))
             .collect()
@@ -173,6 +221,7 @@ pub fn sse(src: &[u8], src_stride: usize, recon: &[u16], size: usize) -> u64 {
 pub fn mpm_candidates(
     tab_ipm: &[u8],
     min_pu_width: usize,
+    log2_min_pu: u32,
     x0: usize,
     y0: usize,
     ctb_up: bool,
@@ -181,8 +230,8 @@ pub fn mpm_candidates(
     const PLANAR: u8 = 0;
     const DC: u8 = 1;
     const ANG26: u8 = 26;
-    let x_pu = x0 >> 3;
-    let y_pu = y0 >> 3;
+    let x_pu = x0 >> log2_min_pu;
+    let y_pu = y0 >> log2_min_pu;
     let tab = |x: usize, y: usize| -> u8 { tab_ipm[y * min_pu_width + x] };
     let mut cand_up = if ctb_up { tab(x_pu, y_pu - 1) } else { DC };
     let cand_left = if ctb_left { tab(x_pu - 1, y_pu) } else { DC };
@@ -213,11 +262,21 @@ pub fn mpm_candidates(
 }
 
 /// Fill the mode map for a coded PU, like the decoder's `luma_intra_pred_mode`.
-pub fn update_ipm(tab_ipm: &mut [u8], min_pu_width: usize, x0: usize, y0: usize, mode: u8) {
-    let x_pu = x0 >> 3;
-    let y_pu = y0 >> 3;
-    for j in 0..2 {
-        for i in 0..2 {
+/// `log2_size` is the CU size, so the map is filled over the whole CU.
+pub fn update_ipm(
+    tab_ipm: &mut [u8],
+    min_pu_width: usize,
+    log2_min_pu: u32,
+    x0: usize,
+    y0: usize,
+    log2_size: u32,
+    mode: u8,
+) {
+    let x_pu = x0 >> log2_min_pu;
+    let y_pu = y0 >> log2_min_pu;
+    let n = (1usize << log2_size) >> log2_min_pu;
+    for j in 0..n {
+        for i in 0..n {
             let idx = (y_pu + j) * min_pu_width + x_pu + i;
             if let Some(v) = tab_ipm.get_mut(idx) {
                 *v = mode;
@@ -248,8 +307,17 @@ mod tests {
     #[test]
     fn flat_picture_predicts_flat() {
         let pic = Picture::new(32, 32);
+        let params = crate::params::EncoderParams::new(32, 32).unwrap();
+        let sps = oxmpeg_codec_hevc_ps::parse_sps(&params.sps_rbsp(), 0).unwrap();
+        let pps = oxmpeg_codec_hevc_ps::parse_pps(&params.pps_rbsp(), &sps).unwrap();
+        let geo = RefGeometry::from_ps(&sps, &pps);
+        let flags = NeighbourCtbFlags {
+            end_of_tiles_x: 32,
+            end_of_tiles_y: 32,
+            ..Default::default()
+        };
         for mode in 0..35u8 {
-            let pred = predict_tu(&pic, 0, 16, 16, 4, mode);
+            let pred = predict_tu(&pic, &geo, flags, 0, 16, 16, 4, mode);
             assert!(pred.iter().all(|&v| v == 128), "mode {mode}");
         }
     }
@@ -266,6 +334,6 @@ mod tests {
     #[test]
     fn mpm_candidates_at_picture_origin_are_planar_dc_26() {
         let tab = vec![1u8; 4 * 4];
-        assert_eq!(mpm_candidates(&tab, 4, 0, 0, false, false), [0, 1, 26]);
+        assert_eq!(mpm_candidates(&tab, 4, 3, 0, 0, false, false), [0, 1, 26]);
     }
 }

@@ -2,9 +2,9 @@
 //! (H.265 7.3.2.1, 7.3.2.2, 7.3.2.3 and 7.3.3).
 //!
 //! The encoder emits one VPS, SPS and PPS for the whole session: Main
-//! profile, 8-bit 4:2:0, a 16x16 CTB that is also the minimum coding block,
-//! 4x4..16x16 transform blocks with no intra transform split, PCM enabled
-//! with a 16x16 PCM block, one sub-layer and no VUI.
+//! profile, 8-bit 4:2:0, a 16x16 CTB that may split once into 8x8 coding
+//! blocks, 4x4..16x16 transform blocks with no intra transform split, PCM
+//! enabled with a 16x16 PCM block, one sub-layer and no VUI.
 
 use crate::bitwriter::BitWriter;
 
@@ -12,6 +12,8 @@ use crate::bitwriter::BitWriter;
 pub const CTB_SIZE: u32 = 16;
 /// `log2(CTB_SIZE)`.
 pub const CTB_LOG2: u32 = 4;
+/// `log2` of the minimum coding block size (8), so a CTB can split once.
+pub const MIN_CB_LOG2: u32 = 3;
 
 /// `(general_level_idc, MaxLumaPs)` from H.265 Table A.8, in increasing order.
 /// Level 1b is not a HEVC level; the table starts at level 1.
@@ -161,8 +163,8 @@ impl EncoderParams {
         bw.put_ue(2); // sps_max_dec_pic_buffering_minus1[0]
         bw.put_ue(0); // sps_max_num_reorder_pics[0]
         bw.put_ue(0); // sps_max_latency_increase_plus1[0]
-        bw.put_ue(CTB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3
-        bw.put_ue(0); // log2_diff_max_min_luma_coding_block_size
+        bw.put_ue(MIN_CB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3
+        bw.put_ue(CTB_LOG2 - MIN_CB_LOG2); // log2_diff_max_min_luma_coding_block_size
         bw.put_ue(0); // log2_min_luma_transform_block_size_minus2: 4x4
         bw.put_ue(2); // log2_diff_max_min_luma_transform_block_size: 16x16
         bw.put_ue(0); // max_transform_hierarchy_depth_inter
@@ -257,7 +259,7 @@ mod tests {
         assert_eq!(sps.width, 320);
         assert_eq!(sps.height, 240);
         assert_eq!(sps.log2_ctb_size, CTB_LOG2);
-        assert_eq!(sps.log2_min_cb_size, CTB_LOG2);
+        assert_eq!(sps.log2_min_cb_size, MIN_CB_LOG2);
         assert_eq!(sps.log2_min_tb_size, 2);
         assert_eq!(sps.log2_max_trafo_size, 4);
         assert_eq!(sps.max_transform_hierarchy_depth_intra, 0);

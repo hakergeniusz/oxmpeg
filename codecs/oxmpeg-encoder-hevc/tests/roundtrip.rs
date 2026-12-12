@@ -73,11 +73,38 @@ fn encode(enc: &mut HevcEncoder, frame: &Frame) -> Vec<u8> {
 }
 
 fn decode(annexb: &[u8]) -> Vec<Frame> {
+    use oxmpeg_codec_hevc_ps::{annex_b_split, parse_nal_header};
+
     let params = CodecParameters::new(CodecId::Hevc, MediaType::Video);
     let mut dec = HevcDecoder::new(params).unwrap();
-    let mut pkt = oxmpeg_core::packet::Packet::from_slice(annexb);
-    pkt.pts = 0;
-    dec.send_packet(Some(&pkt)).unwrap();
+    // One packet is one access unit (the HEVC decoder contract), so split the
+    // Annex B stream at picture boundaries before feeding it.
+    let mut au: Vec<u8> = Vec::new();
+    let mut au_has_vcl = false;
+    let mut pts = 0i64;
+    for nal in annex_b_split(annexb) {
+        let Ok((header, _)) = parse_nal_header(nal) else {
+            continue;
+        };
+        let vcl = header.nal_unit_type.is_vcl();
+        if vcl && au_has_vcl {
+            let mut pkt = oxmpeg_core::packet::Packet::from_slice(&au);
+            pkt.pts = pts;
+            dec.send_packet(Some(&pkt)).unwrap();
+            pts += 1;
+            au.clear();
+            au_has_vcl = false;
+        }
+        // annex_b_split strips the start codes; re-emit them.
+        au.extend_from_slice(&[0, 0, 0, 1]);
+        au.extend_from_slice(nal);
+        au_has_vcl |= vcl;
+    }
+    if !au.is_empty() {
+        let mut pkt = oxmpeg_core::packet::Packet::from_slice(&au);
+        pkt.pts = pts;
+        dec.send_packet(Some(&pkt)).unwrap();
+    }
     dec.send_packet(None).unwrap();
     let mut frames = Vec::new();
     loop {

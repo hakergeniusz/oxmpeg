@@ -62,13 +62,9 @@ use crate::transform::{self, chroma_qp};
 
 /// Chroma samples per CTB side for 4:2:0.
 const CHROMA_CTB: usize = CTB_SIZE as usize / 2;
-/// `log2` of the luma transform block size (one per CTB).
-const LUMA_LOG2: u32 = 4;
-/// `log2` of the chroma transform block size.
-const CHROMA_LOG2: u32 = 3;
 /// Quantiser used when the caller sets no `qp` option.
 const DEFAULT_QP: i32 = 26;
-/// `log2` of the CTB size, the only CU depth the encoder emits.
+/// `log2` of the CTB size.
 const CTB_LOG2: u32 = 4;
 /// Maximum number of merge candidates (`five_minus_max_num_merge_cand = 0`).
 const MAX_MERGE_CAND: u32 = 5;
@@ -160,6 +156,12 @@ struct SliceSetup<'a> {
 }
 
 /// Per-picture coding state of the slice data writer.
+///
+/// Cloned for rate-distortion trials: every field is part of the decoder's
+/// parse state (CABAC engine and contexts, written bits, reconstruction,
+/// neighbour maps), so a trial encodes into an isolated copy and the winner
+/// is kept by swapping the copy back in.
+#[derive(Clone)]
 struct SliceCoder<'a> {
     params: &'a EncoderParams,
     planes: &'a PackedPlanes,
@@ -189,6 +191,11 @@ struct SliceCoder<'a> {
     cbf_luma: Vec<u8>,
     /// Per minimum-PU PCM map (decoder's `is_pcm`).
     is_pcm: Vec<u8>,
+    /// Per minimum-CB coding-tree depth (decoder's `tab_ct_depth`).
+    ct_depth: Vec<u8>,
+    /// Boundary-strength calls the decoder makes while parsing this picture,
+    /// in coding order: `(x, y, log2_trafo_size)`.
+    cu_events: Vec<(usize, usize, u32)>,
     /// SAO parameters to code and apply, `None` for the analysis pass.
     sao: Option<SaoPlan>,
 }
@@ -202,10 +209,10 @@ impl<'a> SliceCoder<'a> {
         for (i, &init) in INIT_VALUES[init_type].iter().enumerate() {
             ctx[i] = init_context(init, qp);
         }
-        let min_pu_width = setup.params.width as usize >> 3;
-        let min_pu_height = setup.params.height as usize >> 3;
-        let min_cb_width = setup.params.width as usize >> CTB_LOG2;
-        let min_cb_height = setup.params.height as usize >> CTB_LOG2;
+        let min_pu_width = setup.params.width as usize >> setup.sps.log2_min_pu_size;
+        let min_pu_height = setup.params.height as usize >> setup.sps.log2_min_pu_size;
+        let min_cb_width = setup.params.width as usize >> setup.sps.log2_min_cb_size;
+        let min_cb_height = setup.params.height as usize >> setup.sps.log2_min_cb_size;
         let min_tb_width = setup.sps.min_tb_width as usize;
         let min_tb_height = setup.sps.min_tb_height as usize;
         Self {
@@ -232,8 +239,86 @@ impl<'a> SliceCoder<'a> {
             min_cb_width,
             cbf_luma: vec![0u8; min_tb_width * min_tb_height],
             is_pcm: vec![0u8; (min_pu_width + 1) * (min_pu_height + 1)],
+            ct_depth: vec![0u8; min_cb_width * min_cb_height],
+            cu_events: Vec::new(),
             sao: setup.sao,
         }
+    }
+
+    /// Written-bit count plus the CABAC engine's pending fractional bits.
+    fn rate_state(&self) -> (usize, f64) {
+        (self.bw.bits_written(), self.cabac.pending_cost())
+    }
+
+    /// Bits spent since `before`, as a fractional rate for RD costs.
+    fn rate_delta(&self, before: (usize, f64)) -> f64 {
+        (self.bw.bits_written() - before.0) as f64 + (self.cabac.pending_cost() - before.1)
+    }
+
+    /// Squared error of the stored reconstruction against the source over
+    /// one CU (all three planes).
+    fn cu_sse(&self, x0: usize, y0: usize, log2: u32) -> u64 {
+        let size = 1usize << log2;
+        let csize = size >> 1;
+        let stride = self.params.width as usize;
+        let cstride = stride / 2;
+        let mut sse = plane_sse(
+            &self.planes.luma[y0 * stride + x0..],
+            stride,
+            &self.pic.planes[0],
+            self.pic.widths[0],
+            x0,
+            y0,
+            size,
+            size,
+        );
+        for (c, src) in [(1usize, &self.planes.cb), (2, &self.planes.cr)] {
+            sse += plane_sse(
+                &src[(y0 / 2) * cstride + x0 / 2..],
+                cstride,
+                &self.pic.planes[c],
+                self.pic.widths[c],
+                x0 / 2,
+                y0 / 2,
+                csize,
+                csize,
+            );
+        }
+        sse
+    }
+
+    /// Fill the per-minimum-CB depth map over one CU, like the decoder's
+    /// `set_ct_depth`.
+    fn set_ct_depth(&mut self, x0: usize, y0: usize, log2: u32, depth: u8) {
+        let log2_min_cb = self.sps.log2_min_cb_size;
+        let n = (1usize << log2) >> log2_min_cb;
+        let x_cb = x0 >> log2_min_cb;
+        let y_cb = y0 >> log2_min_cb;
+        for j in 0..n {
+            for i in 0..n {
+                if let Some(v) = self
+                    .ct_depth
+                    .get_mut((y_cb + j) * self.min_cb_width + x_cb + i)
+                {
+                    *v = depth;
+                }
+            }
+        }
+    }
+
+    /// Depth of the minimum CB containing `(x, y)`, 0 when unavailable
+    /// (the decoder's `ct_depth_at`).
+    fn ct_depth_at(&self, x: isize, y: isize) -> u8 {
+        if x < 0 || y < 0 {
+            return 0;
+        }
+        let s = self.sps.log2_min_cb_size;
+        let x_cb = (x as usize) >> s;
+        let y_cb = (y as usize) >> s;
+        self.ct_depth
+            .get(y_cb * self.min_cb_width + x_cb)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn encode_bin(&mut self, ctx_idx: usize, bin: bool) {
@@ -259,7 +344,7 @@ impl<'a> SliceCoder<'a> {
                 let y0 = ctb_y as usize * CTB_SIZE as usize;
                 self.write_sao_params(ctb as usize, ctb_x > 0, ctb_y > 0);
                 if self.p_slice {
-                    self.encode_ctb_p(x0, y0);
+                    self.encode_coding_tree(x0, y0, CTB_LOG2, 0);
                 } else {
                     self.encode_ctb_i(x0, y0);
                 }
@@ -320,6 +405,7 @@ impl<'a> SliceCoder<'a> {
         dpic.skip_flag.copy_from_slice(&self.skip_flags);
         dpic.cbf_luma.copy_from_slice(&self.cbf_luma);
         dpic.is_pcm.copy_from_slice(&self.is_pcm);
+        dpic.tab_ct_depth.copy_from_slice(&self.ct_depth);
         dpic.tab_mvf = self.mvf.clone();
         dpic.tab_slice_address.fill(0);
         dpic.tab_rpl.fill(self.rpl);
@@ -333,24 +419,24 @@ impl<'a> SliceCoder<'a> {
             dpic.sao.clone_from(plan);
         }
 
-        // One 16x16 CU with one 16x16 TU per CTB, so the decoder derives
-        // boundary strengths exactly once per CTB, at the CTB size. With
-        // deblocking disabled the strengths stay zero and the deblock pass of
-        // `filter_picture` is a no-op, but SAO still has to run.
+        // The decoder derives boundary strengths while parsing: once per CU
+        // for CUs without a transform tree (skip / no residual / PCM), once
+        // per leaf TU otherwise. `cu_events` recorded exactly the calls the
+        // written syntax implies. With deblocking disabled the strengths stay
+        // zero and the deblock pass of `filter_picture` is a no-op, but SAO
+        // still has to run.
         if !self.sh.disable_deblocking_filter_flag {
-            for ctb_y in 0..sps.ctb_height {
-                for ctb_x in 0..sps.ctb_width {
-                    boundary_strengths(
-                        &mut dpic,
-                        sps,
-                        &self.rpl,
-                        (ctb_x * CTB_SIZE) as i32,
-                        (ctb_y * CTB_SIZE) as i32,
-                        CTB_LOG2,
-                        true,
-                        Some(pps),
-                    );
-                }
+            for &(x, y, log2) in &self.cu_events {
+                boundary_strengths(
+                    &mut dpic,
+                    sps,
+                    &self.rpl,
+                    x as i32,
+                    y as i32,
+                    log2,
+                    true,
+                    Some(pps),
+                );
             }
         }
         filter_picture(&mut dpic, sps, pps, &self.rpl)
@@ -383,7 +469,8 @@ impl<'a> SliceCoder<'a> {
                 let rs = ctb_y * ctb_width + ctb_x;
                 let x0 = ctb_x * ctb;
                 let y0 = ctb_y * ctb;
-                if self.is_pcm[(y0 >> 3) * self.min_pu_width + (x0 >> 3)] != 0 {
+                let min_pu = self.sps.log2_min_pu_size;
+                if self.is_pcm[(y0 >> min_pu) * self.min_pu_width + (x0 >> min_pu)] != 0 {
                     continue;
                 }
                 let region = |c: usize, x0: usize, y0: usize, size: usize| sao::Region {
@@ -494,29 +581,104 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    /// One IDR intra coding tree block: a single unsplit coding unit.
+    /// One IDR intra coding tree block.
     fn encode_ctb_i(&mut self, x0: usize, y0: usize) {
         if self.force_pcm || self.qp <= 0 {
             self.encode_pcm(x0, y0);
+            self.set_ct_depth(x0, y0, CTB_LOG2, 0);
+            self.cu_events.push((x0, y0, CTB_LOG2));
             return;
         }
-        let (luma_mode, luma) = self.choose_luma(x0, y0);
-        let (chroma_idx, cb, cr) = self.choose_chroma(x0, y0, luma_mode);
-        // I_PCM fallback: 3072 raw sample bits (8 bits per sample) against the
-        // residual's distortion and rate. `lambda^2 = 0.85 * 2^((qp-12)/3)`.
-        if self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr) {
+        self.encode_coding_tree(x0, y0, CTB_LOG2, 0);
+    }
+
+    /// Recursive coding quadtree (H.265 7.3.8.4) with a rate-distortion
+    /// choice at every depth: code the whole CU, or split it into four
+    /// children. Both alternatives are encoded on a scratch copy of the full
+    /// parse state (CABAC engine and contexts, bits, reconstruction and
+    /// neighbour maps), so their costs are exact and the loser is discarded.
+    fn encode_coding_tree(&mut self, x0: usize, y0: usize, log2: u32, depth: u32) {
+        if log2 == self.sps.log2_min_cb_size {
+            self.encode_cu(x0, y0, log2, depth);
+            return;
+        }
+        // split_cu_flag context (8.4.3): whether the left/above minimum CB
+        // belongs to a deeper coding tree than this node.
+        let left_deeper =
+            x0 > 0 && u32::from(self.ct_depth_at(x0 as isize - 1, y0 as isize)) > depth;
+        let above_deeper =
+            y0 > 0 && u32::from(self.ct_depth_at(x0 as isize, y0 as isize - 1)) > depth;
+        let lambda2 = self.lambda2();
+
+        // Alternative 1: the whole CU.
+        let saved = self.clone();
+        let rate0 = self.rate_state();
+        self.encode_bin(
+            ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize,
+            false,
+        );
+        self.encode_cu(x0, y0, log2, depth);
+        let cost_whole = self.cu_sse(x0, y0, log2) as f64 + lambda2 * self.rate_delta(rate0);
+        let state_whole = self.clone();
+
+        // Alternative 2: split into four children coded in z-order.
+        *self = saved;
+        let rate0 = self.rate_state();
+        self.encode_bin(
+            ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize,
+            true,
+        );
+        let half = (1usize << log2) >> 1;
+        let mut distortion = 0u64;
+        for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+            self.encode_coding_tree(x0 + dx, y0 + dy, log2 - 1, depth + 1);
+            distortion += self.cu_sse(x0 + dx, y0 + dy, log2 - 1);
+        }
+        let cost_split = distortion as f64 + lambda2 * self.rate_delta(rate0);
+
+        if cost_whole <= cost_split {
+            *self = state_whole;
+        }
+    }
+
+    /// Code one coding unit and record the parse state the decoder will have
+    /// after it (coding-tree depth and the boundary-strength call).
+    fn encode_cu(&mut self, x0: usize, y0: usize, log2: u32, depth: u32) {
+        if self.p_slice {
+            self.encode_cu_p(x0, y0, log2);
+        } else {
+            self.encode_cu_i(x0, y0, log2);
+        }
+        self.set_ct_depth(x0, y0, log2, depth as u8);
+        self.cu_events.push((x0, y0, log2));
+    }
+
+    /// One IDR intra coding unit.
+    fn encode_cu_i(&mut self, x0: usize, y0: usize, log2: u32) {
+        let (luma_mode, luma) = self.choose_luma(x0, y0, log2);
+        let (chroma_idx, cb, cr) = self.choose_chroma(x0, y0, log2, luma_mode);
+        let pcm_allowed =
+            log2 >= self.sps.pcm.log2_min_pcm_cb_size && log2 <= self.sps.pcm.log2_max_pcm_cb_size;
+        // I_PCM fallback: 8 bits per sample against the residual's distortion
+        // and rate. `lambda^2 = 0.85 * 2^((qp-12)/3)`.
+        if pcm_allowed && self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr) {
             self.encode_pcm(x0, y0);
             return;
         }
 
-        // coding_unit(): part_mode = PART_2Nx2N (one bin at the minimum CB
-        // size), then pcm_flag = 0.
-        self.encode_bin(ctx::PART_MODE_OFFSET, true);
-        self.cabac.encode_terminate(&mut self.bw, false);
+        // coding_unit(): part_mode is only coded for intra CUs at the
+        // minimum CB size (inferred PART_2Nx2N otherwise), then pcm_flag.
+        if log2 == self.sps.log2_min_cb_size {
+            self.encode_bin(ctx::PART_MODE_OFFSET, true);
+        }
+        if pcm_allowed {
+            self.cabac.encode_terminate(&mut self.bw, false);
+        }
 
         self.encode_intra_body(
             x0,
             y0,
+            log2,
             IntraCoding {
                 luma_mode,
                 luma,
@@ -528,7 +690,7 @@ impl<'a> SliceCoder<'a> {
     }
 
     /// The intra CU payload after `part_mode`/`pcm_flag`.
-    fn encode_intra_body(&mut self, x0: usize, y0: usize, coding: IntraCoding) {
+    fn encode_intra_body(&mut self, x0: usize, y0: usize, log2: u32, coding: IntraCoding) {
         let IntraCoding {
             luma_mode,
             luma,
@@ -536,36 +698,57 @@ impl<'a> SliceCoder<'a> {
             cb,
             cr,
         } = coding;
+        let size = 1usize << log2;
+        let csize = size >> 1;
         self.encode_luma_mode(x0, y0, luma_mode);
         self.encode_chroma_mode(chroma_idx);
-        self.encode_residual_tree(x0, y0, &luma, &cb, &cr, false);
+        let chroma_mode = intra::chroma_mode_from_idx(luma_mode, chroma_idx);
+        self.encode_residual_tree(
+            x0,
+            y0,
+            log2,
+            &luma,
+            &cb,
+            &cr,
+            false,
+            scan_for_mode(luma_mode, log2),
+            scan_for_mode(chroma_mode, log2),
+        );
 
         // Reconstruction: the decoder predicts each plane before adding its
         // residual, so store the final samples for all three planes.
-        self.pic
-            .store_block(0, x0, y0, CTB_SIZE as usize, &luma.recon);
-        self.pic
-            .store_block(1, x0 / 2, y0 / 2, CHROMA_CTB, &cb.recon);
-        self.pic
-            .store_block(2, x0 / 2, y0 / 2, CHROMA_CTB, &cr.recon);
-        intra::update_ipm(&mut self.ipm, self.min_pu_width, x0, y0, luma_mode);
+        self.pic.store_block(0, x0, y0, size, &luma.recon);
+        self.pic.store_block(1, x0 / 2, y0 / 2, csize, &cb.recon);
+        self.pic.store_block(2, x0 / 2, y0 / 2, csize, &cr.recon);
+        intra::update_ipm(
+            &mut self.ipm,
+            self.min_pu_width,
+            self.sps.log2_min_pu_size,
+            x0,
+            y0,
+            log2,
+            luma_mode,
+        );
     }
 
-    /// One P-slice coding tree block: intra or inter, chosen by RD cost.
-    fn encode_ctb_p(&mut self, x0: usize, y0: usize) {
+    /// One P-slice coding unit: intra or inter, chosen by RD cost.
+    fn encode_cu_p(&mut self, x0: usize, y0: usize, log2: u32) {
+        let size = 1usize << log2;
+        let csize = size >> 1;
         let x_ctb = (x0 / CTB_SIZE as usize) as i32;
         let y_ctb = (y0 / CTB_SIZE as usize) as i32;
         let flags = self.ctb_flags(x_ctb, y_ctb);
         let na = set_neighbour_available(
             x0 as i32,
             y0 as i32,
-            CTB_SIZE as i32,
-            CTB_SIZE as i32,
+            size as i32,
+            size as i32,
             CTB_LOG2,
             flags,
         );
-        let x_cb = x0 >> CTB_LOG2;
-        let y_cb = y0 >> CTB_LOG2;
+        let log2_min_cb = self.sps.log2_min_cb_size;
+        let x_cb = x0 >> log2_min_cb;
+        let y_cb = y0 >> log2_min_cb;
         let left_avail = flags.ctb_left_flag || (x0 & (CTB_SIZE as usize - 1)) != 0;
         let up_avail = flags.ctb_up_flag || (y0 & (CTB_SIZE as usize - 1)) != 0;
         let left_skip = left_avail && self.skip_at(x_cb, y_cb, -1, 0);
@@ -574,11 +757,10 @@ impl<'a> SliceCoder<'a> {
 
         let stride = self.params.width as usize;
         let cstride = stride / 2;
-        let size = CTB_SIZE as usize;
 
         // Intra candidate.
-        let (luma_mode, luma_i) = self.choose_luma(x0, y0);
-        let (chroma_idx, cb_i, cr_i) = self.choose_chroma(x0, y0, luma_mode);
+        let (luma_mode, luma_i) = self.choose_luma(x0, y0, log2);
+        let (chroma_idx, cb_i, cr_i) = self.choose_chroma(x0, y0, log2, luma_mode);
         let intra_sse = intra::sse(
             &self.planes.luma[y0 * stride + x0..],
             stride,
@@ -588,12 +770,12 @@ impl<'a> SliceCoder<'a> {
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
             cstride,
             &cb_i.recon,
-            CHROMA_CTB,
+            csize,
         ) + intra::sse(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
             cstride,
             &cr_i.recon,
-            CHROMA_CTB,
+            csize,
         );
         let intra_nz = nonzero(&luma_i) + nonzero(&cb_i) + nonzero(&cr_i);
         let lambda2 = self.lambda2();
@@ -614,14 +796,15 @@ impl<'a> SliceCoder<'a> {
                 sh: &self.sh,
             };
             for idx in 0..self.sh.max_num_merge_cand as usize {
-                let field = inter::merge_candidate(&mvc, x0 as i32, y0 as i32, idx);
+                let field =
+                    inter::merge_candidate(&mvc, x0 as i32, y0 as i32, size as i32, log2, idx);
                 if !field.pred_flag.has_l0() {
                     continue;
                 }
                 let mv = field.mv[0];
                 merge_mvs.push(mv);
                 let pred = inter::mc_predict(reference, mv, Block::new(x0, y0, size, size));
-                let sse = self.pred_sse(&pred, x0, y0);
+                let sse = self.pred_sse(&pred, x0, y0, log2);
                 if best_merge.as_ref().is_none_or(|c| sse < c.3) {
                     best_merge = Some((idx, field, pred, sse));
                 }
@@ -647,7 +830,7 @@ impl<'a> SliceCoder<'a> {
                 rpl: &self.rpl,
                 sh: &self.sh,
             };
-            inter::amvp_candidates(&mvc, x0 as i32, y0 as i32)
+            inter::amvp_candidates(&mvc, x0 as i32, y0 as i32, size as i32)
         };
         let dist = |a: Mv, b: Mv| -> i32 {
             i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
@@ -662,7 +845,7 @@ impl<'a> SliceCoder<'a> {
             y: target.y.wrapping_sub(mvp_sel.y),
         };
         let amvp_pred = inter::mc_predict(reference, target, Block::new(x0, y0, size, size));
-        let amvp_sse = self.pred_sse(&amvp_pred, x0, y0);
+        let amvp_sse = self.pred_sse(&amvp_pred, x0, y0, log2);
 
         // Prefer merge unless AMVP pays for its MVD with a clearly better
         // prediction.
@@ -678,20 +861,22 @@ impl<'a> SliceCoder<'a> {
 
         // Residual of the chosen inter prediction.
         let qp_c = chroma_qp(self.qp);
-        let luma = code_block(src_luma, stride, &pred.luma, LUMA_LOG2, self.qp);
+        let luma = code_block(src_luma, stride, &pred.luma, log2, self.qp, ScanType::Diag);
         let cb = code_block(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
             cstride,
             &pred.cb,
-            CHROMA_LOG2,
+            log2 - 1,
             qp_c,
+            ScanType::Diag,
         );
         let cr = code_block(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
             cstride,
             &pred.cr,
-            CHROMA_LOG2,
+            log2 - 1,
             qp_c,
+            ScanType::Diag,
         );
         let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
         let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
@@ -710,7 +895,7 @@ impl<'a> SliceCoder<'a> {
             self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, skip);
             if skip {
                 self.encode_merge_idx(merge_idx);
-                self.store_inter(x0, y0, &pred.luma, &pred.cb, &pred.cr);
+                self.store_inter(x0, y0, log2, &pred.luma, &pred.cb, &pred.cr);
             } else {
                 self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, false);
                 self.encode_bin(ctx::PART_MODE_OFFSET, true);
@@ -725,9 +910,19 @@ impl<'a> SliceCoder<'a> {
                     self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, !all_zero);
                 }
                 if use_merge || !all_zero {
-                    self.encode_residual_tree(x0, y0, &luma, &cb, &cr, true);
+                    self.encode_residual_tree(
+                        x0,
+                        y0,
+                        log2,
+                        &luma,
+                        &cb,
+                        &cr,
+                        true,
+                        ScanType::Diag,
+                        ScanType::Diag,
+                    );
                 }
-                self.store_inter(x0, y0, &luma.recon, &cb.recon, &cr.recon);
+                self.store_inter(x0, y0, log2, &luma.recon, &cb.recon, &cr.recon);
             }
             let field = if use_merge {
                 merge_field
@@ -738,16 +933,23 @@ impl<'a> SliceCoder<'a> {
                     pred_flag: PredFlag::L0,
                 }
             };
-            self.store_mvf(x0, y0, field);
-            self.set_skip(x0, y0, skip);
+            self.store_mvf(x0, y0, log2, field);
+            self.set_skip(x0, y0, log2, skip);
         } else {
             self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, false);
             self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, true);
-            self.encode_bin(ctx::PART_MODE_OFFSET, true);
-            self.cabac.encode_terminate(&mut self.bw, false); // pcm_flag
+            if log2 == self.sps.log2_min_cb_size {
+                self.encode_bin(ctx::PART_MODE_OFFSET, true);
+            }
+            if log2 >= self.sps.pcm.log2_min_pcm_cb_size
+                && log2 <= self.sps.pcm.log2_max_pcm_cb_size
+            {
+                self.cabac.encode_terminate(&mut self.bw, false); // pcm_flag
+            }
             self.encode_intra_body(
                 x0,
                 y0,
+                log2,
                 IntraCoding {
                     luma_mode,
                     luma: luma_i,
@@ -756,7 +958,7 @@ impl<'a> SliceCoder<'a> {
                     cr: cr_i,
                 },
             );
-            self.set_skip(x0, y0, false);
+            self.set_skip(x0, y0, log2, false);
         }
     }
 
@@ -788,19 +990,33 @@ impl<'a> SliceCoder<'a> {
             != 0
     }
 
-    fn set_skip(&mut self, x0: usize, y0: usize, skip: bool) {
-        let idx = (y0 >> CTB_LOG2) * self.min_cb_width + (x0 >> CTB_LOG2);
-        if let Some(v) = self.skip_flags.get_mut(idx) {
-            *v = u8::from(skip);
+    /// Fill the per-minimum-CB skip map over one CU, like the decoder's
+    /// `fill_skip`.
+    fn set_skip(&mut self, x0: usize, y0: usize, log2: u32, skip: bool) {
+        let log2_min_cb = self.sps.log2_min_cb_size;
+        let n = (1usize << log2) >> log2_min_cb;
+        let x_cb = x0 >> log2_min_cb;
+        let y_cb = y0 >> log2_min_cb;
+        for j in 0..n {
+            for i in 0..n {
+                if let Some(v) = self
+                    .skip_flags
+                    .get_mut((y_cb + j) * self.min_cb_width + x_cb + i)
+                {
+                    *v = u8::from(skip);
+                }
+            }
         }
     }
 
-    /// Store a P_L0 motion field for every 8x8 PU entry of the 16x16 CU.
-    fn store_mvf(&mut self, x0: usize, y0: usize, field: MvField) {
-        let x_pu = x0 >> 3;
-        let y_pu = y0 >> 3;
-        for j in 0..2 {
-            for i in 0..2 {
+    /// Store a P_L0 motion field for every minimum-PU entry of one CU.
+    fn store_mvf(&mut self, x0: usize, y0: usize, log2: u32, field: MvField) {
+        let min_pu = self.sps.log2_min_pu_size;
+        let n = (1usize << log2) >> min_pu;
+        let x_pu = x0 >> min_pu;
+        let y_pu = y0 >> min_pu;
+        for j in 0..n {
+            for i in 0..n {
                 if let Some(f) = self.mvf.get_mut(x_pu + i, y_pu + j) {
                     *f = field;
                 }
@@ -810,13 +1026,25 @@ impl<'a> SliceCoder<'a> {
 
     /// Store inter reconstruction samples and reset the intra mode map to DC
     /// (the decoder's `intra_defaults` for inter/skip CUs).
-    fn store_inter(&mut self, x0: usize, y0: usize, luma: &[u16], cb: &[u16], cr: &[u16]) {
-        self.pic.store_block(0, x0, y0, CTB_SIZE as usize, luma);
-        self.pic.store_block(1, x0 / 2, y0 / 2, CHROMA_CTB, cb);
-        self.pic.store_block(2, x0 / 2, y0 / 2, CHROMA_CTB, cr);
-        for j in 0..2 {
-            for i in 0..2 {
-                let idx = ((y0 >> 3) + j) * self.min_pu_width + (x0 >> 3) + i;
+    fn store_inter(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        luma: &[u16],
+        cb: &[u16],
+        cr: &[u16],
+    ) {
+        let size = 1usize << log2;
+        let csize = size >> 1;
+        self.pic.store_block(0, x0, y0, size, luma);
+        self.pic.store_block(1, x0 / 2, y0 / 2, csize, cb);
+        self.pic.store_block(2, x0 / 2, y0 / 2, csize, cr);
+        let min_pu = self.sps.log2_min_pu_size;
+        let n = size >> min_pu;
+        for j in 0..n {
+            for i in 0..n {
+                let idx = ((y0 >> min_pu) + j) * self.min_pu_width + (x0 >> min_pu) + i;
                 if let Some(v) = self.ipm.get_mut(idx) {
                     *v = 1;
                 }
@@ -824,24 +1052,26 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    fn pred_sse(&self, pred: &PredBlock, x0: usize, y0: usize) -> u64 {
+    fn pred_sse(&self, pred: &PredBlock, x0: usize, y0: usize, log2: u32) -> u64 {
         let stride = self.params.width as usize;
         let cstride = stride / 2;
+        let size = 1usize << log2;
+        let csize = size >> 1;
         intra::sse(
             &self.planes.luma[y0 * stride + x0..],
             stride,
             &pred.luma,
-            CTB_SIZE as usize,
+            size,
         ) + intra::sse(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
             cstride,
             &pred.cb,
-            CHROMA_CTB,
+            csize,
         ) + intra::sse(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
             cstride,
             &pred.cr,
-            CHROMA_CTB,
+            csize,
         )
     }
 
@@ -922,9 +1152,11 @@ impl<'a> SliceCoder<'a> {
                 }
             }
         }
-        for j in 0..2 {
-            for i in 0..2 {
-                let idx = ((y0 >> 3) + j) * self.min_pu_width + (x0 >> 3) + i;
+        let min_pu = self.sps.log2_min_pu_size;
+        let n = (CTB_SIZE as usize) >> min_pu;
+        for j in 0..n {
+            for i in 0..n {
+                let idx = ((y0 >> min_pu) + j) * self.min_pu_width + (x0 >> min_pu) + i;
                 if let Some(v) = self.ipm.get_mut(idx) {
                     *v = 1;
                 }
@@ -952,15 +1184,25 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
+    /// CTB neighbour flags of the CTB containing `(x0, y0)`.
+    fn na_flags(&self, x0: usize, y0: usize) -> NeighbourCtbFlags {
+        self.ctb_flags(
+            (x0 / CTB_SIZE as usize) as i32,
+            (y0 / CTB_SIZE as usize) as i32,
+        )
+    }
+
     /// Pick the luma mode among all 35 by SAD, then refine the best few by
     /// squared error after transform and quantisation.
-    fn choose_luma(&self, x0: usize, y0: usize) -> (u8, CodedBlock) {
+    fn choose_luma(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
         let stride = self.params.width as usize;
+        let size = 1usize << log2;
+        let flags = self.na_flags(x0, y0);
         let src = &self.planes.luma[y0 * stride + x0..];
         let mut cands: [(u32, u8); 4] = [(u32::MAX, 0); 4];
         for mode in 0..35u8 {
-            let pred = intra::predict_tu(&self.pic, 0, x0, y0, LUMA_LOG2, mode);
-            let score = intra::sad(src, stride, &pred, CTB_SIZE as usize);
+            let pred = intra::predict_tu(&self.pic, self.geo, flags, 0, x0, y0, log2, mode);
+            let score = intra::sad(src, stride, &pred, size);
             let slot = cands
                 .iter()
                 .position(|&(s, _)| score < s)
@@ -974,8 +1216,8 @@ impl<'a> SliceCoder<'a> {
         }
         let mut best: Option<(u64, u8, CodedBlock)> = None;
         for &(_, mode) in &cands {
-            let block = self.code_luma_block(x0, y0, mode);
-            let score = intra::sse(src, stride, &block.recon, CTB_SIZE as usize);
+            let block = self.code_luma_block(x0, y0, log2, mode);
+            let score = intra::sse(src, stride, &block.recon, size);
             if best.as_ref().is_none_or(|&(s, _, _)| score < s) {
                 best = Some((score, mode, block));
             }
@@ -985,35 +1227,36 @@ impl<'a> SliceCoder<'a> {
     }
 
     /// Transform-code one luma block for a fixed prediction mode.
-    fn code_luma_block(&self, x0: usize, y0: usize, mode: u8) -> CodedBlock {
+    fn code_luma_block(&self, x0: usize, y0: usize, log2: u32, mode: u8) -> CodedBlock {
         let stride = self.params.width as usize;
-        let pred = intra::predict_tu(&self.pic, 0, x0, y0, LUMA_LOG2, mode);
+        let flags = self.na_flags(x0, y0);
+        let pred = intra::predict_tu(&self.pic, self.geo, flags, 0, x0, y0, log2, mode);
         let src = &self.planes.luma[y0 * stride + x0..];
-        code_block(src, stride, &pred, LUMA_LOG2, self.qp)
+        code_block(src, stride, &pred, log2, self.qp, scan_for_mode(mode, log2))
     }
 
     /// Pick the signalled chroma mode index (0..4) by SAD over both planes.
-    fn choose_chroma(&self, x0: usize, y0: usize, luma_mode: u8) -> (u8, CodedBlock, CodedBlock) {
+    fn choose_chroma(
+        &self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        luma_mode: u8,
+    ) -> (u8, CodedBlock, CodedBlock) {
         let stride = self.params.width as usize / 2;
         let cx = x0 / 2;
         let cy = y0 / 2;
+        let csize = (1usize << log2) >> 1;
+        let clog2 = log2 - 1;
         let mut best_idx = 4u8;
         let mut best_sad = u32::MAX;
+        let flags = self.na_flags(x0, y0);
         for idx in 0..5u8 {
             let mode = intra::chroma_mode_from_idx(luma_mode, idx);
-            let pred_cb = intra::predict_tu(&self.pic, 1, x0, y0, LUMA_LOG2, mode);
-            let pred_cr = intra::predict_tu(&self.pic, 2, x0, y0, LUMA_LOG2, mode);
-            let score = intra::sad(
-                &self.planes.cb[cy * stride + cx..],
-                stride,
-                &pred_cb,
-                CHROMA_CTB,
-            ) + intra::sad(
-                &self.planes.cr[cy * stride + cx..],
-                stride,
-                &pred_cr,
-                CHROMA_CTB,
-            );
+            let pred_cb = intra::predict_tu(&self.pic, self.geo, flags, 1, x0, y0, log2, mode);
+            let pred_cr = intra::predict_tu(&self.pic, self.geo, flags, 2, x0, y0, log2, mode);
+            let score = intra::sad(&self.planes.cb[cy * stride + cx..], stride, &pred_cb, csize)
+                + intra::sad(&self.planes.cr[cy * stride + cx..], stride, &pred_cr, csize);
             if score < best_sad {
                 best_sad = score;
                 best_idx = idx;
@@ -1021,28 +1264,39 @@ impl<'a> SliceCoder<'a> {
         }
         let mode = intra::chroma_mode_from_idx(luma_mode, best_idx);
         let qp_c = chroma_qp(self.qp);
-        let pred_cb = intra::predict_tu(&self.pic, 1, x0, y0, LUMA_LOG2, mode);
+        let scan_c = scan_for_mode(mode, log2);
+        let pred_cb = intra::predict_tu(&self.pic, self.geo, flags, 1, x0, y0, log2, mode);
         let cb = code_block(
             &self.planes.cb[cy * stride + cx..],
             stride,
             &pred_cb,
-            CHROMA_LOG2,
+            clog2,
             qp_c,
+            scan_c,
         );
-        let pred_cr = intra::predict_tu(&self.pic, 2, x0, y0, LUMA_LOG2, mode);
+        let pred_cr = intra::predict_tu(&self.pic, self.geo, flags, 2, x0, y0, log2, mode);
         let cr = code_block(
             &self.planes.cr[cy * stride + cx..],
             stride,
             &pred_cr,
-            CHROMA_LOG2,
+            clog2,
             qp_c,
+            scan_c,
         );
         (best_idx, cb, cr)
     }
 
     /// prev_intra_luma_pred_flag, then mpm_idx or rem_intra_luma_pred_mode.
     fn encode_luma_mode(&mut self, x0: usize, y0: usize, mode: u8) {
-        let cands = intra::mpm_candidates(&self.ipm, self.min_pu_width, x0, y0, y0 > 0, x0 > 0);
+        let cands = intra::mpm_candidates(
+            &self.ipm,
+            self.min_pu_width,
+            self.sps.log2_min_pu_size,
+            x0,
+            y0,
+            y0 > 0,
+            x0 > 0,
+        );
         if let Some(idx) = cands.iter().position(|&c| c == mode) {
             self.encode_bin(ctx::PREV_INTRA_LUMA_PRED_FLAG_OFFSET, true);
             for i in 0..2 {
@@ -1076,14 +1330,18 @@ impl<'a> SliceCoder<'a> {
     /// For inter CUs at depth 0 the luma CBF is only coded when a chroma CBF
     /// is present; otherwise it is inferred to 1 (7.3.8.8), which callers
     /// guarantee by only entering the tree with a nonzero luma residual.
+    #[allow(clippy::too_many_arguments)]
     fn encode_residual_tree(
         &mut self,
         x0: usize,
         y0: usize,
+        log2: u32,
         luma: &CodedBlock,
         cb: &CodedBlock,
         cr: &CodedBlock,
         inter: bool,
+        scan_luma: ScanType,
+        scan_chroma: ScanType,
     ) {
         self.encode_bin(ctx::CBF_CB_CR_OFFSET, cb.info.is_some());
         self.encode_bin(ctx::CBF_CB_CR_OFFSET, cr.info.is_some());
@@ -1097,14 +1355,14 @@ impl<'a> SliceCoder<'a> {
             );
         }
         if let Some(info) = luma.info {
-            self.encode_residual_block(&luma.levels, &info, 0, LUMA_LOG2);
+            self.encode_residual_block(&luma.levels, &info, 0, log2, scan_luma);
             // hls_transform_tree() marks every minimum TB of a luma TU with
             // a coded residual; deblocking reads this map for its bs=1 test.
-            self.mark_cbf_luma(x0, y0);
+            self.mark_cbf_luma(x0, y0, log2);
         }
         for (c_idx, block) in [(1usize, cb), (2usize, cr)] {
             if let Some(info) = block.info {
-                self.encode_residual_block(&block.levels, &info, c_idx, CHROMA_LOG2);
+                self.encode_residual_block(&block.levels, &info, c_idx, log2 - 1, scan_chroma);
             }
         }
     }
@@ -1115,6 +1373,7 @@ impl<'a> SliceCoder<'a> {
         info: &ResidualInfo,
         c_idx: usize,
         log2: u32,
+        scan: ScanType,
     ) {
         coeff::encode_residual(
             &mut self.bw,
@@ -1124,7 +1383,7 @@ impl<'a> SliceCoder<'a> {
             &ResidualParams {
                 c_idx,
                 log2_trafo_size: log2,
-                scan_idx: ScanType::Diag,
+                scan_idx: scan,
             },
             info,
         );
@@ -1132,9 +1391,9 @@ impl<'a> SliceCoder<'a> {
 
     /// Mark the minimum-TB luma CBF map over one coded luma TU, mirroring the
     /// decoder's `hls_transform_tree` fill of `pic.cbf_luma`.
-    fn mark_cbf_luma(&mut self, x0: usize, y0: usize) {
+    fn mark_cbf_luma(&mut self, x0: usize, y0: usize, log2: u32) {
         let min_tb_log2 = self.sps.log2_min_tb_size;
-        let n = 1usize << (LUMA_LOG2 - min_tb_log2);
+        let n = 1usize << (log2 - min_tb_log2);
         let tx = x0 >> min_tb_log2;
         let ty = y0 >> min_tb_log2;
         let stride = self.sps.min_tb_width as usize;
@@ -1201,6 +1460,46 @@ fn nonzero(block: &CodedBlock) -> u64 {
     block.levels.iter().filter(|&&v| v != 0).count() as u64
 }
 
+/// Residual scan for an intra transform block: when the luma TU is smaller
+/// than 16x16, the decoder picks the vertical scan for angular modes 6..14
+/// and the horizontal scan for 22..30 (FFmpeg's `hls_transform_unit`), for
+/// luma and chroma alike. Everything else uses the diagonal scan.
+fn scan_for_mode(mode: u8, log2: u32) -> ScanType {
+    if log2 < 4 {
+        if (6..=14).contains(&mode) {
+            return ScanType::Vert;
+        }
+        if (22..=30).contains(&mode) {
+            return ScanType::Horiz;
+        }
+    }
+    ScanType::Diag
+}
+
+/// Squared error between a source region and a region of a strided
+/// reconstruction plane.
+#[allow(clippy::too_many_arguments)]
+fn plane_sse(
+    src: &[u8],
+    src_stride: usize,
+    rec: &[u16],
+    rec_stride: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> u64 {
+    let mut sum = 0u64;
+    for j in 0..h {
+        for i in 0..w {
+            let e =
+                i64::from(src[j * src_stride + i]) - i64::from(rec[(y + j) * rec_stride + x + i]);
+            sum += (e * e) as u64;
+        }
+    }
+    sum
+}
+
 /// Rough CABAC cost of an MVD pair, for RD comparisons only.
 fn mvd_bits(mvd: Mv) -> u32 {
     let comp = |v: i16| -> u32 {
@@ -1218,14 +1517,21 @@ fn mvd_bits(mvd: Mv) -> u32 {
 
 /// Transform-code one block: forward transform, quantisation, analysis and
 /// decoder-exact reconstruction.
-fn code_block(src: &[u8], stride: usize, pred: &[u16], log2: u32, qp: i32) -> CodedBlock {
+fn code_block(
+    src: &[u8],
+    stride: usize,
+    pred: &[u16],
+    log2: u32,
+    qp: i32,
+    scan: ScanType,
+) -> CodedBlock {
     let size = 1usize << log2;
     let residual: Vec<i32> = (0..size * size)
         .map(|i| i32::from(src[(i / size) * stride + i % size]) - i32::from(pred[i]))
         .collect();
     let fdct = transform::forward(&residual, log2);
     let levels = transform::quantize(&fdct, log2, qp);
-    let info = coeff::analyse(&levels, log2, ScanType::Diag);
+    let info = coeff::analyse(&levels, log2, scan);
     let recon_residual = match info {
         Some(info) => transform::reconstruct(&levels, log2, qp, 8, info.max_xy, info.col_limit),
         None => vec![0i16; size * size],
@@ -1738,6 +2044,58 @@ mod tests {
         assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
     }
 
+    /// With both in-loop filters off, the stored reconstruction is pure
+    /// prediction plus residual: it must match the decoder exactly.
+    #[test]
+    fn reconstruction_matches_decoder_without_filters() {
+        let f = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let mut b = builder(64, 48, 26);
+        b.options.set("deblock", "0");
+        b.options.set("sao", "0");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// Encode `frames` as one packet per picture and decode them the same
+    /// way (a packet holding several access units is not a supported input
+    /// shape), returning the last decoded frame.
+    fn encode_decode_sequence(enc: &mut HevcEncoder, frames: &[&Frame]) -> Frame {
+        let packets: Vec<Vec<u8>> = frames
+            .iter()
+            .map(|f| encode_packet(enc, f))
+            .collect::<Vec<_>>();
+        let params = CodecParameters::new(CodecId::Hevc, MediaType::Video);
+        let mut dec = HevcDecoder::new(params).unwrap();
+        for (pts, data) in packets.iter().enumerate() {
+            let mut pkt = oxmpeg_core::packet::Packet::from_slice(data);
+            pkt.pts = pts as i64;
+            dec.send_packet(Some(&pkt)).unwrap();
+        }
+        dec.send_packet(None).unwrap();
+        let mut last = None;
+        loop {
+            let Ok(f) = dec.receive_frame() else { break };
+            last = Some(f);
+        }
+        last.expect("every picture decoded")
+    }
+
+    /// Inter reconstruction without in-loop filters: isolates prediction and
+    /// residual coding from the filter tables.
+    #[test]
+    fn p_slice_reconstruction_matches_decoder_without_filters() {
+        let f1 = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let f2 = frame(64, 48, |x, y| ((x * 9 + y * 3 + 7) % 256) as u8);
+        let mut b = builder(64, 48, 34);
+        b.options.set("deblock", "0");
+        b.options.set("sao", "0");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let dec = encode_decode_sequence(&mut enc, &[&f1, &f2]);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
     /// The same bit-identity must hold for an inter picture, whose
     /// reconstruction depends on the deblocked reference picture.
     #[test]
@@ -1745,19 +2103,7 @@ mod tests {
         let f1 = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
         let f2 = frame(64, 48, |x, y| ((x * 9 + y * 3 + 7) % 256) as u8);
         let mut enc = HevcEncoder::new(&builder(64, 48, 34)).unwrap();
-        let mut stream = encode_packet(&mut enc, &f1);
-        stream.extend_from_slice(&encode_packet(&mut enc, &f2));
-        let params = CodecParameters::new(CodecId::Hevc, MediaType::Video);
-        let mut dec = HevcDecoder::new(params).unwrap();
-        let mut pkt = oxmpeg_core::packet::Packet::from_slice(&stream);
-        pkt.pts = 0;
-        dec.send_packet(Some(&pkt)).unwrap();
-        dec.send_packet(None).unwrap();
-        let mut last = None;
-        while let Ok(f) = dec.receive_frame() {
-            last = Some(f);
-        }
-        let dec = last.expect("both pictures decoded");
+        let dec = encode_decode_sequence(&mut enc, &[&f1, &f2]);
         assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
     }
 
