@@ -5,18 +5,23 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
 `aaccoder_trellis.h`, `aacpsy.c`, `aacenc_utils.h`,
 `aacenc_quantization*.h`, `aacencdsp.c`, `aacenctab.c`, `aactab.c`).
 
-## Scope (M2)
+## Scope (M3)
 
-- mono, 44.1 kHz, 128 kbit/s (ABR rate control with the psy bit reservoir);
+- mono (SCE) and stereo (CPE), 44.1 kHz, ABR rate control with the psy bit
+  reservoir;
+- CPE framing with a shared ICS (`common_window`) when both channels pick the
+  same window, and per-band M/S (`ms_mask_present`, `ms_used`) from
+  `search_for_ms` + `apply_mid_side_stereo`;
 - all four window sequences (long, long start, eight short, long stop),
   with the LAME-based window decision and energy-homogeneous grouping;
 - sine and KBD windows;
-- no TNS, PNS, M/S, intensity stereo or pulse;
+- no TNS, PNS, intensity stereo or pulse;
 - quantizer: FFmpeg's `search_for_quantizers_twoloop` with the
   `codebook_trellis_rate` sectioner;
-- 3GPP TS26.403-inspired psychoacoustic model (`src/psy3gpp.rs`), including
-  spreading, ATH, pre-echo control, hole avoidance, PE reduction,
-  linearization, the CBR mask ceiling and the virtual bit reservoir;
+- 3GPP TS26.403-inspired psychoacoustic model (`src/psy3gpp.rs`), one
+  context per channel, including spreading, ATH, pre-echo control, hole
+  avoidance, PE reduction, linearization, the CBR mask ceiling and the
+  virtual bit reservoir;
 - ADTS framing lives in `oxmpeg-format-adts-mux`, not here: like FFmpeg's
   encoder, this crate emits raw AAC access units.
 
@@ -50,11 +55,14 @@ stream with FFmpeg and asserts a maximum sample delta below 1e-6.
 window decisions on audiogen and a transient fixture, and cross-decodes the
 stream with both decoders.
 
+`tests/m3_stereo.rs` encodes a deterministic stereo signal, asserts that M/S
+is actually selected on the correlated section, measures the per-channel SNR
+and cross-decodes with both decoders.
+
 `src/psy3gpp.rs`'s golden tests pin the psy model against vectors captured
 from the FFmpeg reference implementation (a small C harness driving
 `ff_psy_init` + `analyze` directly).
 
 ## Next
 
-Stereo (CPE, M/S, intensity), TNS, PNS, the FFT-based MDCT, and profile
-validity work.
+Intensity stereo, TNS, PNS, the FFT-based MDCT, and profile validity work.

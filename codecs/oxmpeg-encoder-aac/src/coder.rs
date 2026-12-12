@@ -4,15 +4,16 @@
 //! `encode_scale_factors`, `encode_spectral_coeffs`,
 //! `encode_individual_channel`, `adjust_frame_information`).
 //!
-//! Scope: mono, no TNS/PNS/M-S/I-S/pulse.  Short windows (8 x 128) and the
-//! four window sequences are supported; the scalefactor-band tables follow
+//! Scope: no TNS/PNS/I-S/pulse.  Mono (SCE) and stereo (CPE with a common
+//! window and M/S) are supported; short windows (8 x 128) and the four window
+//! sequences are supported; the scalefactor-band tables follow
 //! `ics.num_windows`.  Sections are written by the trellis in `twoloop.rs`.
 
 use crate::bitwriter::BitWriter;
 use crate::quant::{abs_pow34, encode_band, find_max_val, find_min_book, quantize_band_cost};
 use crate::tables::{
-    SCALE_DIFF_ZERO, SCALE_MAX_DIFF, SCALE_ONE_POS, SCALEFACTOR_BITS, SCALEFACTOR_CODES,
-    SWB_SIZES_128_44100, SWB_SIZES_1024_44100,
+    SCALE_DIFF_ZERO, SCALE_DIV_512, SCALE_MAX_DIFF, SCALE_MAX_POS, SCALE_ONE_POS, SCALEFACTOR_BITS,
+    SCALEFACTOR_CODES, SWB_SIZES_128_44100, SWB_SIZES_1024_44100,
 };
 use crate::twoloop::codebook_trellis_rate;
 
@@ -31,6 +32,10 @@ pub const MAX_SFB_PER_WINDOW: usize = 16;
 pub const MAX_SWB: usize = 49;
 /// Maximum number of windows in a frame.
 pub const MAX_WINDOWS: usize = 8;
+
+/// First band type that is not a regular spectral codebook
+/// (`RESERVED_BT` in `aac.h`).
+pub const RESERVED_BT: u8 = 12;
 
 /// Number of scalefactor bands for a 1024 window at 44.1 kHz
 /// (`NUM_SWB_1024[4]`).
@@ -468,19 +473,335 @@ fn encode_spectral_coeffs(bw: &mut BitWriter, sce: &SingleChannelElement, lambda
     }
 }
 
-/// `encode_individual_channel` for a mono SCE, including the 3-bit element
-/// header.
-pub fn encode_sce(bw: &mut BitWriter, sce: &mut SingleChannelElement, lambda: f32) {
-    bw.put_bits(3, 0); // TYPE_SCE
-    bw.put_bits(4, 0); // element_instance_tag
+/// `encode_individual_channel` (`aacenc.c`): one channel's ICS payload.
+///
+/// With a common window the ICS info is written once by the CPE header, so
+/// the channel starts directly at its global gain.
+pub fn encode_individual_channel(
+    bw: &mut BitWriter,
+    sce: &mut SingleChannelElement,
+    common_window: bool,
+    lambda: f32,
+) {
     bw.put_bits(8, sce.sf_idx[0] as u32); // global_gain
-    put_ics_info(bw, sce);
+    if !common_window {
+        put_ics_info(bw, sce);
+    }
     encode_band_info(bw, sce);
     encode_scale_factors(bw, sce);
     bw.put_bits(1, 0); // pulse_data_present
     bw.put_bits(1, 0); // tns_data_present
     bw.put_bits(1, 0); // gain_control_data_present
     encode_spectral_coeffs(bw, sce, lambda);
+}
+
+/// `encode_individual_channel` for a mono SCE, including the 3-bit element
+/// header.
+pub fn encode_sce(bw: &mut BitWriter, sce: &mut SingleChannelElement, lambda: f32) {
+    bw.put_bits(3, 0); // TYPE_SCE
+    bw.put_bits(4, 0); // element_instance_tag
+    encode_individual_channel(bw, sce, false, lambda);
+}
+
+/// `encode_ms_info` (`aacenc.c`), 4.6.8.1 "Joint Coding - M/S Stereo".
+fn encode_ms_info(
+    bw: &mut BitWriter,
+    sce: &SingleChannelElement,
+    ms_mode: u8,
+    ms_mask: &[bool; 128],
+) {
+    bw.put_bits(2, ms_mode as u32);
+    if ms_mode == 1 {
+        let mut w = 0;
+        while w < sce.num_windows {
+            for i in 0..sce.max_sfb {
+                bw.put_bits(1, u32::from(ms_mask[w * 16 + i]));
+            }
+            w += sce.group_len[w] as usize;
+        }
+    }
+}
+
+/// Encode one channel pair element (TYPE_CPE) with an optional common window
+/// and M/S mask (`aacenc.c` element framing).
+pub fn encode_cpe(
+    bw: &mut BitWriter,
+    ch: &mut [SingleChannelElement; 2],
+    common_window: bool,
+    ms_mode: u8,
+    ms_mask: &[bool; 128],
+    lambda: f32,
+) {
+    bw.put_bits(3, 1); // TYPE_CPE
+    bw.put_bits(4, 0); // element_instance_tag
+    bw.put_bits(1, u32::from(common_window));
+    if common_window {
+        put_ics_info(bw, &ch[0]);
+        encode_ms_info(bw, &ch[0], ms_mode, ms_mask);
+    }
+    for sce in ch.iter_mut() {
+        encode_individual_channel(bw, sce, common_window, lambda);
+    }
+}
+
+/// `bval2bmax` (`aacenc_utils.h`): approximates
+/// `exp10f(-3.0f*(0.5f + 0.5f * cosf(FFMIN(b,15.5f) / 15.5f)))`.
+fn bval2bmax(b: f32) -> f32 {
+    0.001f32 + 0.0035f32 * (b * b * b) / (15.5f32 * 15.5f32 * 15.5f32)
+}
+
+/// `ff_init_nextband_map`: chain of non-zero, non-special bands in encoding
+/// order (only group starts), used by the scalefactor-delta checks below.
+fn init_nextband_map(sce: &SingleChannelElement) -> [u8; 128] {
+    let mut nextband = [0u8; 128];
+    for (g, v) in nextband.iter_mut().enumerate() {
+        *v = g as u8;
+    }
+    let mut prevband = 0u8;
+    let mut w = 0;
+    while w < sce.num_windows {
+        for g in 0..sce.num_swb {
+            let idx = w * 16 + g;
+            if sce.zeroes[idx] == 0 && sce.band_type[idx] < RESERVED_BT {
+                nextband[prevband as usize] = idx as u8;
+                prevband = idx as u8;
+            }
+        }
+        w += sce.group_len[w] as usize;
+    }
+    nextband[prevband as usize] = prevband; // terminate
+    nextband
+}
+
+/// `ff_sfdelta_can_replace`: whether band `band` can take `new_sf` without
+/// breaking the +/-60 scalefactor delta chain.  `prev_sf` is the scalefactor
+/// of the previous non-zero, non-special band in encoding order.
+fn sfdelta_can_replace(
+    sce: &SingleChannelElement,
+    nextband: &[u8; 128],
+    prev_sf: i32,
+    new_sf: i32,
+    band: usize,
+) -> bool {
+    let next = sce.sf_idx[nextband[band] as usize];
+    new_sf >= prev_sf - SCALE_MAX_DIFF
+        && new_sf <= prev_sf + SCALE_MAX_DIFF
+        && next >= new_sf - SCALE_MAX_DIFF
+        && next <= new_sf + SCALE_MAX_DIFF
+}
+
+/// `search_for_ms` (`aaccoder.c`): per-band M/S decision.
+///
+/// For every band of a common-window CPE it compares the cost of coding L/R
+/// at the current scalefactors against coding M/S at the smallest of the two
+/// scalefactors (boosted by up to three steps on the side channel).  On
+/// adopted bands the channel scalefactors and codebooks are replaced with the
+/// mid/side ones, exactly like the reference.  Returns the M/S mask indexed by
+/// `w*16 + g`; PNS and I/S are not implemented, so their mask interactions
+/// reduce to nothing.
+pub fn search_for_ms(
+    ch: &mut [SingleChannelElement; 2],
+    psy: &[[PsyBand; 128]; 2],
+    lambda: f32,
+) -> [bool; 128] {
+    let [sce0, sce1] = ch;
+    let mslambda = lambda.min(120.0) / 120.0;
+    let mut ms_mask = [false; 128];
+    let nextband0 = init_nextband_map(sce0);
+    let nextband1 = init_nextband_map(sce1);
+    let mut prev_mid = sce0.sf_idx[0];
+    let mut prev_side = sce1.sf_idx[0];
+    let mut m = [0.0f32; 128];
+    let mut s = [0.0f32; 128];
+    let mut l34 = [0.0f32; 128];
+    let mut r34 = [0.0f32; 128];
+    let mut m34 = [0.0f32; 128];
+    let mut s34 = [0.0f32; 128];
+    let num_windows = sce0.num_windows;
+    let num_swb = sce0.num_swb;
+
+    let mut w = 0;
+    while w < num_windows {
+        let gl = sce0.group_len[w] as usize;
+        let mut start = 0usize;
+        for g in 0..num_swb {
+            let size = sce0.swb_sizes[g] as usize;
+            let idx = w * 16 + g;
+            let bmax = bval2bmax(g as f32 * 17.0 / num_swb as f32) / 0.0045;
+            if sce0.zeroes[idx] == 0 && sce1.zeroes[idx] == 0 {
+                let mut mmax = 0.0f32;
+                let mut smax = 0.0f32;
+                // Must compute the mid/side SF and book for the whole window
+                // group.
+                for w2 in 0..gl {
+                    let off = start + (w + w2) * 128;
+                    for i in 0..size {
+                        m[i] = (sce0.coeffs[off + i] + sce1.coeffs[off + i]) * 0.5;
+                        s[i] = m[i] - sce1.coeffs[off + i];
+                    }
+                    abs_pow34(&mut m34[..size], &m[..size]);
+                    abs_pow34(&mut s34[..size], &s[..size]);
+                    for i in 0..size {
+                        mmax = mmax.max(m34[i]);
+                        smax = smax.max(s34[i]);
+                    }
+                }
+
+                for sid_sf_boost in 0..4 {
+                    let mut dist1 = 0.0f32;
+                    let mut dist2 = 0.0f32;
+                    let mut b0 = 0i32;
+                    let mut b1 = 0i32;
+                    let minidx = sce0.sf_idx[idx].min(sce1.sf_idx[idx]);
+                    let mididx = minidx.clamp(0, SCALE_MAX_POS - SCALE_DIV_512);
+                    let sididx =
+                        (minidx - sid_sf_boost * 3).clamp(0, SCALE_MAX_POS - SCALE_DIV_512);
+                    if !sfdelta_can_replace(sce0, &nextband0, prev_mid, mididx, idx)
+                        || !sfdelta_can_replace(sce1, &nextband1, prev_side, sididx, idx)
+                    {
+                        // Scalefactor range violation: would decrease quality
+                        // unacceptably.
+                        continue;
+                    }
+
+                    let midcb = find_min_book(mmax, mididx).max(1);
+                    let sidcb = find_min_book(smax, sididx).max(1);
+
+                    for w2 in 0..gl {
+                        let band0 = &psy[0][(w + w2) * 16 + g];
+                        let band1 = &psy[1][(w + w2) * 16 + g];
+                        let minthr = band0.threshold.min(band1.threshold);
+                        let off = start + (w + w2) * 128;
+                        for i in 0..size {
+                            m[i] = (sce0.coeffs[off + i] + sce1.coeffs[off + i]) * 0.5;
+                            s[i] = m[i] - sce1.coeffs[off + i];
+                        }
+                        abs_pow34(&mut l34[..size], &sce0.coeffs[off..off + size]);
+                        abs_pow34(&mut r34[..size], &sce1.coeffs[off..off + size]);
+                        abs_pow34(&mut m34[..size], &m[..size]);
+                        abs_pow34(&mut s34[..size], &s[..size]);
+                        let bl = quantize_band_cost(
+                            &sce0.coeffs[off..off + size],
+                            &l34[..size],
+                            size,
+                            sce0.sf_idx[idx],
+                            sce0.band_type[idx],
+                            lambda / (band0.threshold + f32::MIN_POSITIVE),
+                            f32::INFINITY,
+                        );
+                        let br = quantize_band_cost(
+                            &sce1.coeffs[off..off + size],
+                            &r34[..size],
+                            size,
+                            sce1.sf_idx[idx],
+                            sce1.band_type[idx],
+                            lambda / (band1.threshold + f32::MIN_POSITIVE),
+                            f32::INFINITY,
+                        );
+                        let bm = quantize_band_cost(
+                            &m[..size],
+                            &m34[..size],
+                            size,
+                            mididx,
+                            midcb,
+                            lambda / (minthr + f32::MIN_POSITIVE),
+                            f32::INFINITY,
+                        );
+                        let bs = quantize_band_cost(
+                            &s[..size],
+                            &s34[..size],
+                            size,
+                            sididx,
+                            sidcb,
+                            mslambda / (minthr * bmax + f32::MIN_POSITIVE),
+                            f32::INFINITY,
+                        );
+                        dist1 += bl.cost + br.cost;
+                        dist2 += bm.cost + bs.cost;
+                        b0 += bl.bits + br.bits;
+                        b1 += bm.bits + bs.bits;
+                        dist1 -= (bl.bits + br.bits) as f32;
+                        dist2 -= (bm.bits + bs.bits) as f32;
+                    }
+                    ms_mask[idx] = dist2 <= dist1 && b1 < b0;
+                    if ms_mask[idx] {
+                        sce0.sf_idx[idx] = mididx;
+                        sce1.sf_idx[idx] = sididx;
+                        sce0.band_type[idx] = midcb;
+                        sce1.band_type[idx] = sidcb;
+                        break;
+                    } else if b1 > b0 {
+                        // More boost won't fix this.
+                        break;
+                    }
+                }
+            }
+            if sce0.zeroes[idx] == 0 && sce0.band_type[idx] < RESERVED_BT {
+                prev_mid = sce0.sf_idx[idx];
+            }
+            if sce1.zeroes[idx] == 0 && sce1.band_type[idx] < RESERVED_BT {
+                prev_side = sce1.sf_idx[idx];
+            }
+            start += size;
+        }
+        w += gl;
+    }
+    ms_mask
+}
+
+/// `apply_mid_side_stereo` (`aacenc.c`): rewrite the masked bands as
+/// mid/side in place.  The decoder reconstructs `L = M + S`, `R = M - S`, so
+/// the encoder stores `M = (L+R)/2` and `S = M - R`.
+pub fn apply_mid_side_stereo(ch: &mut [SingleChannelElement; 2], ms_mask: &[bool; 128]) {
+    let [sce0, sce1] = ch;
+    let num_windows = sce0.num_windows;
+    let num_swb = sce0.num_swb;
+    let mut w = 0;
+    while w < num_windows {
+        let gl = sce0.group_len[w] as usize;
+        for w2 in 0..gl {
+            let mut start = (w + w2) * 128;
+            for g in 0..num_swb {
+                let idx = w * 16 + g;
+                // No PNS/I-S: the mask alone gates the transform.
+                if !ms_mask[idx] {
+                    start += sce0.swb_sizes[g] as usize;
+                    continue;
+                }
+                for i in 0..sce0.swb_sizes[g] as usize {
+                    let l = (sce0.coeffs[start + i] + sce1.coeffs[start + i]) * 0.5;
+                    let r = l - sce1.coeffs[start + i];
+                    sce0.coeffs[start + i] = l;
+                    sce1.coeffs[start + i] = r;
+                }
+                start += sce0.swb_sizes[g] as usize;
+            }
+        }
+        w += gl;
+    }
+}
+
+/// `adjust_frame_information`'s CPE part (`aacenc.c`): share `max_sfb`
+/// between the channels and derive `ms_mode` from the mask.
+pub fn adjust_pair(ch: &mut [SingleChannelElement; 2], ms_mask: &[bool; 128]) -> u8 {
+    let max_sfb = ch[0].max_sfb.max(ch[1].max_sfb);
+    ch[0].max_sfb = max_sfb;
+    ch[1].max_sfb = max_sfb;
+    let mut msc = 0usize;
+    for w in (0..ch[0].num_windows * 16).step_by(16) {
+        for i in 0..max_sfb {
+            if ms_mask[w + i] {
+                msc += 1;
+            }
+        }
+    }
+    if msc == 0 || max_sfb == 0 {
+        0
+    } else if msc < max_sfb * ch[0].num_windows {
+        1
+    } else {
+        2
+    }
 }
 
 #[cfg(test)]

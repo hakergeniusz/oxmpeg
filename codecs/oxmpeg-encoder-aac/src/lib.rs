@@ -7,8 +7,9 @@
 //! `libavcodec/aacenctab.c` and `libavcodec/aactab.c` (all
 //! LGPL-2.1-or-later).
 //!
-//! Current scope: mono, 44.1 kHz, AAC-LC, all four window sequences with
-//! sine/KBD windows, no TNS/PNS/M-S/I-S/pulse.  The quantizer is FFmpeg's
+//! Current scope: mono and stereo (CPE with a common window and M/S),
+//! 44.1 kHz, AAC-LC, all four window sequences with sine/KBD windows, no
+//! TNS/PNS/I-S/pulse.  The quantizer is FFmpeg's
 //! `search_for_quantizers_twoloop` with the `codebook_trellis_rate`
 //! sectioner, and the psychoacoustic model is the 3GPP TS26.403-inspired
 //! model in `psy3gpp.rs`.
@@ -25,8 +26,8 @@ mod windows;
 
 pub use coder::{
     EIGHT_SHORT_SEQUENCE, LONG_START_SEQUENCE, LONG_STOP_SEQUENCE, MAX_SFB_PER_WINDOW, MAX_WINDOWS,
-    NUM_SWB_LONG, NUM_SWB_SHORT, ONLY_LONG_SEQUENCE, PsyBand, SingleChannelElement, encode_sce,
-    search_for_quantizers_fast,
+    NUM_SWB_LONG, NUM_SWB_SHORT, ONLY_LONG_SEQUENCE, PsyBand, SingleChannelElement, adjust_pair,
+    apply_mid_side_stereo, encode_cpe, encode_sce, search_for_ms, search_for_quantizers_fast,
 };
 pub use mdct::{MDCT_SCALE, mdct};
 pub use psy::{WindowInfo, WindowState, lame_window};
@@ -81,6 +82,10 @@ pub struct FrameLog {
     pub window_sequence: u8,
     /// Window grouping (windows per group at group starts).
     pub grouping: [u8; 8],
+    /// M/S mode written for the frame: 0 none, 1 per-band mask, 2 all bands.
+    pub ms_mode: u8,
+    /// Number of scalefactor bands coded as M/S.
+    pub ms_bands: u16,
 }
 
 /// `apply_only_long_window`.
@@ -141,17 +146,17 @@ fn apply_eight_short_window(out: &mut [f32; 2 * FRAME_SIZE], audio: &[f32], kb: 
     }
 }
 
-/// `AACEncContext` subset for the mono encoder.
+/// `AACEncContext` subset for the SCE/CPE encoder.
 pub struct AacEncoder {
     sample_rate: u32,
     bit_rate: i64,
     channels: usize,
-    /// Input samples not yet fed into the frame pump.
-    input: Vec<f32>,
-    /// Previous 1024 samples (the MDCT overlap half).
-    prev: [f32; FRAME_SIZE],
+    /// Per-channel input samples not yet fed into the frame pump.
+    input: [Vec<f32>; 2],
+    /// Per-channel previous 1024 samples (the MDCT overlap half).
+    prev: [[f32; FRAME_SIZE]; 2],
     /// Current frame waiting for its successor (lookahead), if any.
-    cur: Option<[f32; FRAME_SIZE]>,
+    cur: Option<[[f32; FRAME_SIZE]; 2]>,
     /// Whether `cur` holds real input (FFmpeg's `frame_num != 0`).
     primed: bool,
     draining: bool,
@@ -161,11 +166,18 @@ pub struct AacEncoder {
     lambda: f32,
     /// Presentation timestamp of the next packet, in samples.
     next_pts: i64,
-    sce: Sce,
-    /// Block-switching state.
-    window_state: WindowState,
-    /// 3GPP psychoacoustic model.
-    psy: Psy3gpp,
+    /// Channel elements of the current frame (one SCE, or a CPE's two).
+    ch: [Sce; 2],
+    /// Block-switching state, one per channel.
+    window_state: [WindowState; 2],
+    /// 3GPP psychoacoustic model, one context per channel.
+    psy: [Psy3gpp; 2],
+    /// Whether both channels of a CPE share one window/ICS.
+    common_window: bool,
+    /// M/S mask of the last encoded frame (`w*16 + g` layout).
+    ms_mask: [bool; 128],
+    /// M/S mode of the last encoded frame.
+    ms_mode: u8,
     /// Coding bandwidth in Hz (`s->bandwidth`).
     bandwidth: u32,
     /// Bits the previous packet occupied (`s->last_frame_pb_count`).
@@ -180,8 +192,9 @@ impl AacEncoder {
         if b.sample_rate != SUPPORTED_SAMPLE_RATE {
             return Err(Error::InvalidArgument);
         }
-        if b.channel_layout.nb_channels != 1 {
-            // Mono only so far.
+        let channels = b.channel_layout.nb_channels as usize;
+        if channels != 1 && channels != 2 {
+            // Mono and stereo only so far.
             return Err(Error::InvalidArgument);
         }
         let bit_rate = if b.bit_rate > 0 {
@@ -189,12 +202,16 @@ impl AacEncoder {
         } else {
             DEFAULT_BIT_RATE
         };
+        let mut window_state = [WindowState::default(), WindowState::default()];
+        for ws in &mut window_state {
+            ws.set_bitrate(bit_rate, channels);
+        }
         Ok(Self {
             sample_rate: b.sample_rate,
             bit_rate,
-            channels: 1,
-            input: Vec::new(),
-            prev: [0.0; FRAME_SIZE],
+            channels,
+            input: [Vec::new(), Vec::new()],
+            prev: [[0.0; FRAME_SIZE]; 2],
             cur: None,
             primed: false,
             draining: false,
@@ -202,18 +219,17 @@ impl AacEncoder {
             pending: VecDeque::new(),
             lambda: INITIAL_LAMBDA,
             next_pts: 0,
-            sce: Sce::default(),
-            window_state: {
-                let mut ws = WindowState::default();
-                ws.set_bitrate(bit_rate, 1);
-                ws
-            },
-            psy: Self::new_psy(b.sample_rate, bit_rate, 1),
-            bandwidth: {
-                let frame_br = bit_rate;
-                aac_cutoff_from_bitrate(frame_br, 1, b.sample_rate)
-                    .clamp(8000, b.sample_rate as i64 / 2) as u32
-            },
+            ch: [Sce::default(), Sce::default()],
+            window_state,
+            psy: [
+                Self::new_psy(b.sample_rate, bit_rate, channels),
+                Self::new_psy(b.sample_rate, bit_rate, channels),
+            ],
+            common_window: false,
+            ms_mask: [false; 128],
+            ms_mode: 0,
+            bandwidth: aac_cutoff_from_bitrate(bit_rate, channels, b.sample_rate)
+                .clamp(8000, b.sample_rate as i64 / 2) as u32,
             last_frame_bits: 0,
             frame_log: Vec::new(),
         })
@@ -224,8 +240,7 @@ impl AacEncoder {
         // FFmpeg derives the psy cutoff from the bitrate when none is set
         // (`AAC_CUTOFF_FROM_BITRATE`, psymodel.h).  PNS/intensity stereo are
         // not implemented here, so the 1.15 factor they enable is omitted.
-        let frame_br = bit_rate / channels as i64;
-        let bandwidth = aac_cutoff_from_bitrate(frame_br, channels, sample_rate);
+        let bandwidth = aac_cutoff_from_bitrate(bit_rate, channels, sample_rate);
         let bandwidth = bandwidth.clamp(8000, sample_rate as i64 / 2) as usize;
         Psy3gpp::new(
             sample_rate,
@@ -242,31 +257,43 @@ impl AacEncoder {
         &self.frame_log
     }
 
-    /// Append one audio frame's samples, converted to mono `f32`.
+    /// Append one audio frame's samples, converted to per-channel `f32`.
     fn push_frame(&mut self, frame: &Frame) -> Result<()> {
         let audio = frame.audio().ok_or(Error::InvalidData)?;
-        if audio.channel_layout.nb_channels != 1 {
+        if audio.channel_layout.nb_channels as usize != self.channels {
             return Err(Error::InvalidArgument);
         }
-        let plane = audio.planes.first().ok_or(Error::InvalidData)?;
-        let data = &plane.buffer.data()[plane.offset..];
         let n = audio.nb_samples as usize;
         match audio.format {
             SampleFormat::Fltp => {
-                for c in data.chunks_exact(4).take(n) {
-                    self.input.push(f32::from_ne_bytes(c.try_into().unwrap()));
+                for (c, input) in self.input.iter_mut().enumerate().take(self.channels) {
+                    let plane = audio.planes.get(c).ok_or(Error::InvalidData)?;
+                    let data = &plane.buffer.data()[plane.offset..];
+                    for v in data.chunks_exact(4).take(n) {
+                        input.push(f32::from_ne_bytes(v.try_into().unwrap()));
+                    }
                 }
             }
-            SampleFormat::Flt => {
-                // Interleaved mono: the same layout as one plane.
-                for c in data.chunks_exact(4).take(n) {
-                    self.input.push(f32::from_ne_bytes(c.try_into().unwrap()));
-                }
-            }
-            SampleFormat::S16 => {
-                for c in data.chunks_exact(2).take(n) {
-                    let v = i16::from_ne_bytes(c.try_into().unwrap());
-                    self.input.push(v as f32 / 32768.0);
+            SampleFormat::Flt | SampleFormat::S16 => {
+                // Interleaved: one plane holding frame-major samples.
+                let plane = audio.planes.first().ok_or(Error::InvalidData)?;
+                let data = &plane.buffer.data()[plane.offset..];
+                let bytes = if audio.format == SampleFormat::Flt {
+                    4
+                } else {
+                    2
+                };
+                let stride = bytes * self.channels;
+                for sample in data.chunks_exact(stride).take(n) {
+                    for c in 0..self.channels {
+                        let raw = &sample[c * bytes..(c + 1) * bytes];
+                        let v = if bytes == 4 {
+                            f32::from_ne_bytes(raw.try_into().unwrap())
+                        } else {
+                            i16::from_ne_bytes(raw.try_into().unwrap()) as f32 / 32768.0
+                        };
+                        self.input[c].push(v);
+                    }
                 }
             }
             _ => return Err(Error::PatchwelcomeNotImplemented),
@@ -274,14 +301,14 @@ impl AacEncoder {
         Ok(())
     }
 
-    /// Feed one 1024-sample block into the pump.
+    /// Feed one 1024-sample block per channel into the pump.
     ///
     /// The priming convention follows M1: the first frame becomes the
     /// overlap half (`prev`) and the first packet encodes `[f0, f1]`, so the
     /// packet timeline matches the M1 test's frame alignment.  `have_la`
     /// mirrors FFmpeg's `la = frame ? ... : NULL`: while draining the
     /// lookahead is unavailable and block switching reuses the previous type.
-    fn feed_frame(&mut self, frame: [f32; FRAME_SIZE], have_la: bool) -> Result<()> {
+    fn feed_frame(&mut self, frame: [[f32; FRAME_SIZE]; 2], have_la: bool) -> Result<()> {
         if !self.primed {
             // First frame only primes the overlap buffer.
             self.prev = frame;
@@ -293,15 +320,17 @@ impl AacEncoder {
             Some(cur) => {
                 // The lookahead for block switching and short windows is the
                 // tail of the current frame plus the next one:
-                // `la = samples + 1024 + 512`.
+                // `la = samples + 1024 + 512`, per channel.
                 let next = self.cur.as_ref().expect("replaced with the new frame");
                 let la = have_la.then(|| {
-                    let mut la = vec![0.0f32; FRAME_SIZE + 512];
-                    la[..512].copy_from_slice(&cur[512..]);
-                    la[512..].copy_from_slice(next);
+                    let mut la = [[0.0f32; FRAME_SIZE + 512]; 2];
+                    for c in 0..self.channels {
+                        la[c][..512].copy_from_slice(&cur[c][512..]);
+                        la[c][512..].copy_from_slice(&next[c]);
+                    }
                     la
                 });
-                self.encode_frame(&cur, la.as_deref())?;
+                self.encode_frame(&cur, la.as_ref())?;
                 self.prev = cur;
             }
         }
@@ -310,10 +339,12 @@ impl AacEncoder {
 
     /// Encode every complete 1024-sample frame in `input`.
     fn process_available(&mut self) -> Result<()> {
-        while self.input.len() >= FRAME_SIZE {
-            let mut cur = [0.0f32; FRAME_SIZE];
-            cur.copy_from_slice(&self.input[..FRAME_SIZE]);
-            self.input.drain(..FRAME_SIZE);
+        while (0..self.channels).all(|c| self.input[c].len() >= FRAME_SIZE) {
+            let mut cur = [[0.0f32; FRAME_SIZE]; 2];
+            for c in 0..self.channels {
+                cur[c].copy_from_slice(&self.input[c][..FRAME_SIZE]);
+                self.input[c].drain(..FRAME_SIZE);
+            }
             self.feed_frame(cur, true)?;
         }
         Ok(())
@@ -325,11 +356,14 @@ impl AacEncoder {
         if self.drained {
             return Ok(());
         }
-        if !self.input.is_empty() {
-            let mut cur = [0.0f32; FRAME_SIZE];
-            let n = self.input.len().min(FRAME_SIZE);
-            cur[..n].copy_from_slice(&self.input[..n]);
-            self.input.clear();
+        if !self.input[0].is_empty() {
+            let mut cur = [[0.0f32; FRAME_SIZE]; 2];
+            let n = self.input[0].len().min(FRAME_SIZE);
+            for (c, input) in self.input.iter_mut().enumerate().take(self.channels) {
+                let m = input.len().min(n);
+                cur[c][..m].copy_from_slice(&input[..m]);
+                input.clear();
+            }
             self.feed_frame(cur, true)?;
         }
         while let Some(cur) = self.cur.take() {
@@ -338,85 +372,144 @@ impl AacEncoder {
         }
         if self.primed {
             // Final overlap half, so the last frame decodes completely.
-            self.encode_frame(&[0.0; FRAME_SIZE], None)?;
+            self.encode_frame(&[[0.0; FRAME_SIZE]; 2], None)?;
         }
         self.drained = true;
         Ok(())
     }
 
     /// Window + MDCT + quantize + rate control + bitstream for one frame
-    /// (`aac_encode_frame` inner body for a mono SCE).
+    /// (`aac_encode_frame` inner body).
     ///
     /// `la` is the block-switching lookahead (`samples + 1024 + 512`), `None`
     /// while draining.
-    fn encode_frame(&mut self, cur: &[f32; FRAME_SIZE], la: Option<&[f32]>) -> Result<()> {
-        // Block switching (FFmpeg's LAME-based psy window decision).
-        let prev_seq = self.sce.window_sequence;
-        let wi = psy::lame_window(&mut self.window_state, la, prev_seq);
-        let kb = [wi.window_shape != 0, self.sce.use_kb_window[0]];
-        self.sce.set_window(wi.window_type[0], kb, wi.grouping);
-        self.frame_log.push(FrameLog {
-            window_sequence: wi.window_type[0],
-            grouping: wi.grouping,
-        });
+    fn encode_frame(
+        &mut self,
+        cur: &[[f32; FRAME_SIZE]; 2],
+        la: Option<&[[f32; FRAME_SIZE + 512]; 2]>,
+    ) -> Result<()> {
+        // Block switching (FFmpeg's LAME-based psy window decision), one
+        // state per channel.
+        let mut wi = [WindowInfo::default(); 2];
+        for c in 0..self.channels {
+            let prev_seq = self.ch[c].window_sequence;
+            wi[c] = psy::lame_window(&mut self.window_state[c], la.map(|l| &l[c][..]), prev_seq);
+        }
+        // A CPE shares one ICS only when both channels decided the same
+        // window sequence, shape and grouping (`aacenc.c`).
+        self.common_window = self.channels == 2
+            && wi[0].window_type[0] == wi[1].window_type[0]
+            && wi[0].window_shape == wi[1].window_shape
+            && (0..wi[0].num_windows).all(|w| wi[0].grouping[w] == wi[1].grouping[w]);
 
-        // Window the 3072-sample buffer (prev | cur | next) and transform.
-        let mut audio = [0.0f32; 3 * FRAME_SIZE];
-        audio[..FRAME_SIZE].copy_from_slice(&self.prev);
-        audio[FRAME_SIZE..2 * FRAME_SIZE].copy_from_slice(cur);
-        if let Some(la) = la {
-            audio[2 * FRAME_SIZE..].copy_from_slice(&la[512..]);
-        }
-        let mut wbuf = [0.0f32; 2 * FRAME_SIZE];
-        let kb = self.sce.use_kb_window;
-        match self.sce.window_sequence {
-            ONLY_LONG_SEQUENCE => apply_only_long_window(&mut wbuf, &audio, kb),
-            LONG_START_SEQUENCE => apply_long_start_window(&mut wbuf, &audio, kb),
-            EIGHT_SHORT_SEQUENCE => apply_eight_short_window(&mut wbuf, &audio, kb),
-            _ => apply_long_stop_window(&mut wbuf, &audio, kb),
-        }
-        if self.sce.window_sequence == EIGHT_SHORT_SEQUENCE {
-            for i in (0..FRAME_SIZE).step_by(128) {
-                mdct(&wbuf[i * 2..i * 2 + 256], &mut self.sce.coeffs[i..i + 128]);
+        // Window the 3072-sample buffer (prev | cur | next) and transform,
+        // keeping the pristine spectrum for the rate-control retries.
+        let mut pristine = [[0.0f32; FRAME_SIZE]; 2];
+        for c in 0..self.channels {
+            let kb = [wi[c].window_shape != 0, self.ch[c].use_kb_window[0]];
+            self.ch[c].set_window(wi[c].window_type[0], kb, wi[c].grouping);
+            let mut audio = [0.0f32; 3 * FRAME_SIZE];
+            audio[..FRAME_SIZE].copy_from_slice(&self.prev[c]);
+            audio[FRAME_SIZE..2 * FRAME_SIZE].copy_from_slice(&cur[c]);
+            if let Some(la) = la {
+                audio[2 * FRAME_SIZE..].copy_from_slice(&la[c][512..]);
             }
-        } else {
-            mdct(&wbuf, &mut self.sce.coeffs);
+            let mut wbuf = [0.0f32; 2 * FRAME_SIZE];
+            match self.ch[c].window_sequence {
+                ONLY_LONG_SEQUENCE => apply_only_long_window(&mut wbuf, &audio, kb),
+                LONG_START_SEQUENCE => apply_long_start_window(&mut wbuf, &audio, kb),
+                EIGHT_SHORT_SEQUENCE => apply_eight_short_window(&mut wbuf, &audio, kb),
+                _ => apply_long_stop_window(&mut wbuf, &audio, kb),
+            }
+            if self.ch[c].window_sequence == EIGHT_SHORT_SEQUENCE {
+                for i in (0..FRAME_SIZE).step_by(128) {
+                    mdct(
+                        &wbuf[i * 2..i * 2 + 256],
+                        &mut self.ch[c].coeffs[i..i + 128],
+                    );
+                }
+            } else {
+                mdct(&wbuf, &mut self.ch[c].coeffs);
+            }
+            pristine[c] = self.ch[c].coeffs;
         }
 
-        // Psychoacoustic analysis.
-        let mut psy = [PsyBand::default(); 128];
-        self.psy
-            .analyze(&self.sce, &wi, self.last_frame_bits, &mut psy);
+        // Psychoacoustic analysis, once per channel.  The reference hands each
+        // channel the previous frame's bit count divided by the channel count.
+        let mut bands = [[PsyBand::default(); 128]; 2];
+        for c in 0..self.channels {
+            self.psy[c].analyze(
+                &self.ch[c],
+                &wi[c],
+                self.last_frame_bits / self.channels as i32,
+                &mut bands[c],
+            );
+        }
 
         // Rate control: quantize, measure and retry until the frame lands in
         // the bit corridor (FFmpeg's ABR branch, the default when
         // bit_rate_tolerance is non-zero).  The psy's bit-reservoir
-        // allocation targets the frame size.
-        let rate_bits = ((self.bit_rate * FRAME_SIZE as i64 / self.sample_rate as i64) as f32)
-            .min(6144.0 * self.channels as f32 - 3.0);
-        let target_bits =
-            (self.psy.bitres_alloc() as f32 * (self.lambda / 120.0)).min(6144.0 - 3.0);
+        // allocation targets the frame size; the per-channel allocations are
+        // summed for the pair.
+        let cap = 6144.0 * self.channels as f32 - 3.0;
+        let rate_bits =
+            ((self.bit_rate * FRAME_SIZE as i64 / self.sample_rate as i64) as f32).min(cap);
+        let mut psy_alloc = [0i32; 2];
+        let mut alloc_sum = 0i32;
+        for c in 0..self.channels {
+            psy_alloc[c] = self.psy[c].bitres_alloc();
+            alloc_sum += psy_alloc[c];
+        }
+        let target_bits = (alloc_sum as f32 * (self.lambda / 120.0)).min(cap);
         let too_many = target_bits.max(rate_bits);
         let too_few = (rate_bits - rate_bits / 4.0).max(target_bits).min(too_many);
         let mut its = 0;
         let mut bw;
+        let mut ms_mask = [false; 128];
+        let mut ms_mode;
         loop {
-            search_for_quantizers_twoloop(
-                &mut self.sce,
-                &psy,
-                self.lambda,
-                self.bit_rate,
-                self.sample_rate,
-                self.channels,
-                self.bandwidth,
-                self.psy.bitres_alloc(),
-            );
-            self.sce.finalize_bands();
+            for c in 0..self.channels {
+                // Every retry starts from the pristine spectrum: M/S rewrites
+                // the coefficients in place.
+                self.ch[c].coeffs = pristine[c];
+                search_for_quantizers_twoloop(
+                    &mut self.ch[c],
+                    &bands[c],
+                    self.lambda,
+                    self.bit_rate,
+                    self.sample_rate,
+                    self.channels,
+                    self.bandwidth,
+                    psy_alloc[c],
+                );
+            }
+            if self.channels == 2 && self.common_window {
+                ms_mask = search_for_ms(&mut self.ch, &bands, self.lambda);
+                apply_mid_side_stereo(&mut self.ch, &ms_mask);
+            }
+            for c in 0..self.channels {
+                self.ch[c].finalize_bands();
+            }
+            ms_mode = if self.channels == 2 && self.common_window {
+                adjust_pair(&mut self.ch, &ms_mask)
+            } else {
+                0
+            };
 
             bw = BitWriter::with_capacity(1024);
-            encode_sce(&mut bw, &mut self.sce, self.lambda);
+            if self.channels == 2 {
+                encode_cpe(
+                    &mut bw,
+                    &mut self.ch,
+                    self.common_window,
+                    ms_mode,
+                    &ms_mask,
+                    self.lambda,
+                );
+            } else {
+                encode_sce(&mut bw, &mut self.ch[0], self.lambda);
+            }
             let frame_bits = bw.bit_count() as f32;
-            let cap = 6144.0 * self.channels as f32 - 3.0;
 
             // Corridor with the ABR hysteresis.
             let too_few_bits = too_few - too_few / 8.0;
@@ -450,6 +543,14 @@ impl AacEncoder {
         bw.align();
         self.last_frame_bits = bw.bit_count() as i32;
         let data = bw.finish();
+        self.ms_mask = ms_mask;
+        self.ms_mode = ms_mode;
+        self.frame_log.push(FrameLog {
+            window_sequence: wi[0].window_type[0],
+            grouping: wi[0].grouping,
+            ms_mode,
+            ms_bands: ms_mask.iter().filter(|&&b| b).count() as u16,
+        });
 
         let mut pkt = Packet::from_slice(&data);
         pkt.pts = self.next_pts;
@@ -491,8 +592,10 @@ impl Encoder for AacEncoder {
     }
 
     fn flush(&mut self) {
-        self.input.clear();
-        self.prev = [0.0; FRAME_SIZE];
+        for input in &mut self.input {
+            input.clear();
+        }
+        self.prev = [[0.0; FRAME_SIZE]; 2];
         self.cur = None;
         self.primed = false;
         self.draining = false;
@@ -500,12 +603,16 @@ impl Encoder for AacEncoder {
         self.pending.clear();
         self.lambda = INITIAL_LAMBDA;
         self.next_pts = 0;
-        self.sce.reset();
-        self.sce
-            .set_window(ONLY_LONG_SEQUENCE, [false; 2], [1, 0, 0, 0, 0, 0, 0, 0]);
-        self.window_state.reset();
-        self.window_state.set_bitrate(self.bit_rate, self.channels);
-        self.psy = Self::new_psy(self.sample_rate, self.bit_rate, self.channels);
+        for c in 0..2 {
+            self.ch[c].reset();
+            self.ch[c].set_window(ONLY_LONG_SEQUENCE, [false; 2], [1, 0, 0, 0, 0, 0, 0, 0]);
+            self.window_state[c].reset();
+            self.window_state[c].set_bitrate(self.bit_rate, self.channels);
+            self.psy[c] = Self::new_psy(self.sample_rate, self.bit_rate, self.channels);
+        }
+        self.common_window = false;
+        self.ms_mask = [false; 128];
+        self.ms_mode = 0;
         self.last_frame_bits = 0;
         self.frame_log.clear();
     }
