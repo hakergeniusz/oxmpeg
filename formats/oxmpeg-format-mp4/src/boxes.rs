@@ -98,11 +98,55 @@ pub fn parse_mvhd(io: &mut BufferedIo) -> Result<Mvhd> {
 }
 
 // ---------------------------------------------------------------------------
+// Chapter list (chpl) - Nero chapters inside moov/udta
+// ---------------------------------------------------------------------------
+
+/// One chapter of a `chpl` box: start time in 1/10_000_000 units and title.
+pub struct ChplChapter {
+    pub start: u64,
+    pub title: String,
+}
+
+/// Parse a Nero `chpl` box payload (`mov_read_chpl()` in FFmpeg's mov.c).
+///
+/// Layout of the payload: version+flags (full box), then - for version 1 -
+/// an unknown 32-bit field, a chapter count byte, and per chapter an 8-byte
+/// start time (in 1/10_000_000 units), a title length byte and the title.
+pub fn parse_chpl(io: &mut BufferedIo, payload_size: u64) -> Result<Vec<ChplChapter>> {
+    let start_pos = io.tell()?;
+    let end_pos = start_pos + payload_size;
+
+    let (version, _flags) = read_full_box_header(io)?;
+    if version != 0 {
+        io.skip(4)?; // unknown
+    }
+    let nb_chapters = io.read_u8()?;
+
+    let mut chapters = Vec::with_capacity(nb_chapters as usize);
+    for _ in 0..nb_chapters {
+        // Per chapter: 8-byte start + 1-byte length (+ title).
+        if io.tell()? + 9 > end_pos {
+            break;
+        }
+        let start = io.read_u64be()?;
+        let str_len = io.read_u8()? as usize;
+        // Clip the title to the box so a corrupt length cannot eat the next box.
+        let remaining = (end_pos - io.tell()?) as usize;
+        let title_len = str_len.min(remaining);
+        let title = io.read_bytes(title_len)?;
+        let title = String::from_utf8_lossy(&title).into_owned();
+        chapters.push(ChplChapter { start, title });
+    }
+
+    Ok(chapters)
+}
+
+// ---------------------------------------------------------------------------
 // Track header (tkhd)
 // ---------------------------------------------------------------------------
 
 pub struct Tkhd {
-    pub _track_id: u32,
+    pub track_id: u32,
     pub _duration: u64,
     /// Width in 16.16 fixed-point (shifted right by 16 to get pixels).
     pub width: u32,
@@ -136,7 +180,7 @@ pub fn parse_tkhd(io: &mut BufferedIo) -> Result<Tkhd> {
     let width_fp = io.read_u32be()?;
     let height_fp = io.read_u32be()?;
     Ok(Tkhd {
-        _track_id: track_id,
+        track_id,
         _duration: duration,
         width: width_fp >> 16,
         height: height_fp >> 16,
