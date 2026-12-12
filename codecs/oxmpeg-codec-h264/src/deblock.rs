@@ -1705,6 +1705,100 @@ fn deblock_mbaff_first_vert_edge(
             chroma_qp(left_bot_qp, offset, bit_depth_luma),
         );
 
+        if pic.chroma_format_idc == 3 {
+            // 4:4:4 chroma has luma geometry and uses the luma edge filter
+            // (FFmpeg h264_loopfilter.c:798-802 / 819-823 calls
+            // filter_mb_mbaff_edgev for CHROMA444), only the QP differs.
+            let high_depth = pic.is_high_depth();
+            if cur.mb_field {
+                if high_depth {
+                    let plane = if comp == 0 { &mut pic.u16 } else { &mut pic.v16 };
+                    filter_mbaff_edge_luma(
+                        plane,
+                        luma_base,
+                        luma_stride,
+                        &bs_half0,
+                        cqp0,
+                        alpha_c0_offset,
+                        beta_offset,
+                    );
+                    filter_mbaff_edge_luma(
+                        plane,
+                        luma_base + 8 * luma_stride,
+                        luma_stride,
+                        &bs_half1,
+                        cqp1,
+                        alpha_c0_offset,
+                        beta_offset,
+                    );
+                } else {
+                    let plane = if comp == 0 { &mut pic.u } else { &mut pic.v };
+                    filter_mbaff_edge_luma(
+                        plane,
+                        luma_base,
+                        luma_stride,
+                        &bs_half0,
+                        cqp0,
+                        alpha_c0_offset,
+                        beta_offset,
+                    );
+                    filter_mbaff_edge_luma(
+                        plane,
+                        luma_base + 8 * luma_stride,
+                        luma_stride,
+                        &bs_half1,
+                        cqp1,
+                        alpha_c0_offset,
+                        beta_offset,
+                    );
+                }
+            } else {
+                let double_stride = 2 * luma_stride;
+                if high_depth {
+                    let plane = if comp == 0 { &mut pic.u16 } else { &mut pic.v16 };
+                    filter_mbaff_edge_luma(
+                        plane,
+                        luma_base,
+                        double_stride,
+                        &bs_half0,
+                        cqp0,
+                        alpha_c0_offset,
+                        beta_offset,
+                    );
+                    filter_mbaff_edge_luma(
+                        plane,
+                        luma_base + luma_stride,
+                        double_stride,
+                        &bs_half1,
+                        cqp1,
+                        alpha_c0_offset,
+                        beta_offset,
+                    );
+                } else {
+                    let plane = if comp == 0 { &mut pic.u } else { &mut pic.v };
+                    filter_mbaff_edge_luma(
+                        plane,
+                        luma_base,
+                        double_stride,
+                        &bs_half0,
+                        cqp0,
+                        alpha_c0_offset,
+                        beta_offset,
+                    );
+                    filter_mbaff_edge_luma(
+                        plane,
+                        luma_base + luma_stride,
+                        double_stride,
+                        &bs_half1,
+                        cqp1,
+                        alpha_c0_offset,
+                        beta_offset,
+                    );
+                }
+            }
+            continue;
+        }
+
         if cur.mb_field {
             filter_mbaff_chroma(
                 pic,
@@ -1878,6 +1972,43 @@ fn deblock_mbaff_horiz_edge0(
                 chroma_qp(cur.qp, offset, bit_depth_luma),
                 chroma_qp(above.qp, offset, bit_depth_luma),
             );
+            if pic.chroma_format_idc == 3 {
+                // 4:4:4 chroma has luma geometry and uses the luma edge
+                // filter (FFmpeg h264_loopfilter.c:601-603 / 612-614
+                // filter_mb_edgev/h for chroma444), only the QP differs.
+                if pic.is_high_depth() {
+                    let plane = if comp == 0 { &mut pic.u16 } else { &mut pic.v16 };
+                    filter_mb_edge_luma(
+                        false, // horizontal
+                        plane,
+                        double_luma_stride,
+                        luma_base + j * luma_stride,
+                        0,
+                        bs,
+                        cqp,
+                        alpha_c0_offset,
+                        beta_offset,
+                        mb_x,
+                        mb_y,
+                    );
+                } else {
+                    let plane = if comp == 0 { &mut pic.u } else { &mut pic.v };
+                    filter_mb_edge_luma(
+                        false, // horizontal
+                        plane,
+                        double_luma_stride,
+                        luma_base + j * luma_stride,
+                        0,
+                        bs,
+                        cqp,
+                        alpha_c0_offset,
+                        beta_offset,
+                        mb_x,
+                        mb_y,
+                    );
+                }
+                continue;
+            }
             if pic.is_high_depth() {
                 let plane = if comp == 0 {
                     &mut pic.u16
