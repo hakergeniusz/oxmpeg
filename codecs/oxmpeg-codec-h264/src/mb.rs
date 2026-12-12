@@ -593,6 +593,11 @@ pub struct FrameDecodeContext {
     /// starts one row below the pair's top-left corner.
     /// Set by the decoder loop before calling apply_macroblock/decode_macroblock.
     pub mb_field: bool,
+    /// Structure (1 = top, 2 = bottom) of the first field of a PAFF picture
+    /// being decoded, or 0 for a frame picture / lone field. Slices of the
+    /// first field decode first; the second field's first slice flushes the
+    /// first field's last row (FFmpeg h264_slice_init order).
+    pub paff_first_structure: u8,
     /// Pre-allocated scratch buffers for motion compensation (eliminates per-call heap allocs).
     pub mc_scratch: mc::McScratch,
     /// Pre-allocated scratch buffer for bi-prediction luma L1 (max 16x16 = 256 bytes).
@@ -760,6 +765,7 @@ impl FrameDecodeContext {
             is_mbaff: !sps.frame_mbs_only_flag && sps.mb_aff,
             fmo_active: false,
             mb_field: false,
+            paff_first_structure: 0,
             mc_scratch: mc::McScratch::new(),
             bi_scratch_y: [0u8; 256],
             bi_scratch_u: [0u8; 128],
