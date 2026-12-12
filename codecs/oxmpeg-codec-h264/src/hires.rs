@@ -583,16 +583,22 @@ fn decode_intra16x16_plane_hires(
         let group_8x8 = (blk_y / 2) * 2 + (blk_x / 2);
         let (off, stride) = luma_block_offset(&ctx.pic, mb_x, mb_y, blk_x, blk_y, ctx.mb_field);
         if cbp_luma & (1 << group_8x8) != 0 {
-            mb.luma_coeffs[p * 16 + raster_idx][0] = luma_dc_out[block] as i16;
-            dequant::dequant_4x4(
-                &mut mb.luma_coeffs[p * 16 + raster_idx],
+            // FFmpeg keeps dequantized coefficients in `dctcoef` (int32_t)
+            // at high bit depth. The Intra16x16 DC from the Hadamard can
+            // exceed i16 (measured -43668 at QP 23 on v444_10b_8x8), so
+            // dequantize the AC into an i32 scratch and add the full-
+            // precision DC instead of truncating through `luma_coeffs`.
+            let mut coeffs = [0i32; 16];
+            dequant::dequant_4x4_wide(
+                &mut coeffs,
+                &mb.luma_coeffs[p * 16 + raster_idx],
                 &ctx.dequant4.coeffs[p][qp as usize],
             );
-            mb.luma_coeffs[p * 16 + raster_idx][0] = luma_dc_out[block] as i16;
-            idct::idct4x4_add(
+            coeffs[0] = luma_dc_out[block];
+            idct::idct4x4_add_wide(
                 &mut plane16_mut(&mut ctx.pic, p)[off..],
                 stride,
-                &mut mb.luma_coeffs[p * 16 + raster_idx],
+                &mut coeffs,
             );
         } else {
             let dc_add = (luma_dc_out[block] + 32) >> 6;
@@ -733,6 +739,7 @@ pub fn reconstruct_inter_mb_hires(
     mb: Option<&crate::cavlc::Macroblock>,
 ) {
     let max_pixel = ctx.pic.max_pixel() as i32;
+    let ctx_bit_depth = ctx.pic.bit_depth;
     let chroma422 = ctx.pic.chroma_format_idc == 2;
     let ctx_field = ctx.mb_field;
     let self_pic = Arc::clone(ctx.pic.shared());
@@ -886,13 +893,20 @@ pub fn reconstruct_inter_mb_hires(
 
         // Combine L0/L1 at full precision. Unweighted bi-prediction is the
         // rounded average; explicit weights use the slice's denom/offset.
+        // FFmpeg's high-depth weight kernels scale the explicit offset by
+        // `1 << (BIT_DEPTH - 8)` before adding the rounding term
+        // (h264dsp_template.c H264_WEIGHT: `offset <<= log2_denom + BIT_DEPTH-8`).
+        let depth_shift = (ctx_bit_depth - 8) as u32;
         let combine = |a: u16, b: u16, implicit: Option<i32>| -> u16 {
             if !use_l1 {
                 if use_l0 && slice_hdr.use_weight {
                     let (w0, o0) = slice_hdr.luma_weight_l0[ref0 as usize];
                     let denom = slice_hdr.luma_log2_weight_denom;
-                    let round = 1 << denom.saturating_sub(1);
-                    u16::from_i32((a.to_i32() * w0 + o0 + round) >> denom)
+                    let mut offset = o0.wrapping_shl(denom + depth_shift);
+                    if denom > 0 {
+                        offset = offset.wrapping_add(1 << (denom - 1));
+                    }
+                    u16::from_i32((a.to_i32() * w0 + offset) >> denom)
                 } else {
                     a
                 }
