@@ -45,7 +45,7 @@ the JVT suite compares against; JM 19.0 was verified to reproduce them):
 `FM1_FT_E.264` and `SVA_FM1_E.264` are not FMO streams
 (`num_slice_groups_minus1 == 0`); they already match their golden MD5s.
 
-Suites:
+Suites at that measurement:
 
 | Suite | Before | After |
 |---|---|---|
@@ -54,11 +54,14 @@ Suites:
 | FATE CABAC | 27/27 | 27/27 |
 | JVT-FR-EXT | 44/69 | 44/69 |
 
-The two remaining FATE CAVLC entries are FM2_SVA_B/FM2_SVA_C: FFmpeg
-cannot decode FMO (it emits zero frames), so the framecrc comparison can
-never match. They now decode (FAIL 0/17 instead of ERROR) and are verified
-against the ITU/JM hashes above instead. Do not change `suite_runner.py`
-to special-case them.
+Current totals at main `812594b` are 281/283: FATE CAVLC 50/52, FATE CABAC
+27/27, JVT-AVC_V1 135/135 and JVT-FR-EXT 69/69.
+
+The two remaining FATE CAVLC entries are FM2_SVA_B/FM2_SVA_C, a reference
+limitation: FFmpeg cannot decode FMO (it emits zero frames), so the framecrc
+comparison can never match. They now decode (FAIL 0/17 instead of ERROR) and
+are verified against the ITU/JM hashes above instead. Do not change
+`suite_runner.py` to special-case them.
 
 ## Not supported
 

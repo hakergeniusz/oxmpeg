@@ -1,7 +1,8 @@
 # H.264 high-depth gaps
 
 The first section below is the historical ground truth recorded before the fix;
-the RESOLVED section at the end records the current state (FRext 44/69).
+the RESOLVED sections record the fixes and the current state (FRext 69/69 at
+main `812594b`).
 
 ## FREH10: localized high-depth intra 4x4 reconstruction
 
@@ -239,3 +240,12 @@ not be reproduced from the persisted patch plus documentation; the earlier
 exact variant likely lived only in ephemeral `/tmp` scripts. Future attempts
 should persist each successful hunk set, not just the final patch. Both
 hypotheses failed or were previously rejected, so no patch was committed.
+
+---
+
+## RESOLVED: Hi422FREXT16-19 interlaced 4:2:2
+
+`Hi422FREXT17/19` are bit-exact on main `55ee5ad`+, and JVT-FR-EXT is 69/69 at
+main `812594b`, so the whole Hi422FREXT16-19 group now passes (four-suite H.264
+total 281/283; the two remaining are reference-limited FMO streams). The
+measured triage above records the intermediate state before these fixes.

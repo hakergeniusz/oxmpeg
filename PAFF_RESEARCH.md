@@ -6,9 +6,10 @@ Source: `/var/cache/zstd5/ffmpeg-src-w62/libavcodec/` (FFmpeg 8.0.git, commit `0
 
 Oxmpeg now pairs top/bottom fields and uses field-view MC as a bounded step
 (commit `e61b4af`, Appendix Q), with documented trade-offs. Full interlaced
-pixel parity is still open. Appendices before Q record the earlier state and
-the then-current FRext baseline of 42/69; current FRext parity is 44/69 and the
-four-suite total is 201/283. See `STATUS.md` for the compact snapshot.
+pixel parity is now reached in the JVT suites. Appendices before Q record the
+earlier state and the then-current FRext baseline of 42/69; current FRext
+parity is 69/69 and the four-suite total is 281/283 (main `812594b`). See
+`STATUS.md` for the compact snapshot.
 
 ## CRITICAL CORRECTION TO THE INITIAL ASSUMPTION
 
