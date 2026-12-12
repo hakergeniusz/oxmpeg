@@ -64,6 +64,10 @@ pub static SWB_SIZES_1024_44100: [u8; 49] = [
     28, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 96,
 ];
 
+/// `swb_size_128_48`, the 128-window scalefactor band sizes at 44.1/48 kHz
+/// (`ff_aac_swb_size_128[4]`, 14 bands).
+pub static SWB_SIZES_128_44100: [u8; 14] = [4, 4, 4, 4, 4, 8, 8, 8, 12, 12, 12, 16, 16, 16];
+
 /// `ff_aac_spectral_codes` (codebooks 1-11, indexed by vector index).
 pub static SPECTRAL_CODES: [&[u16]; 11] = [
     &CODES_1, &CODES_2, &CODES_3, &CODES_4, &CODES_5, &CODES_6, &CODES_7, &CODES_8, &CODES_9,

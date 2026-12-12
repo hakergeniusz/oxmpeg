@@ -128,6 +128,12 @@ w("pub static SWB_SIZES_1024_44100: [u8; 49] = [")
 w(fmt_list(c_ints(aacenctab_c, "swb_size_1024_48"), 16))
 w("];")
 w("")
+w("/// `swb_size_128_48`, the 128-window scalefactor band sizes at 44.1/48 kHz")
+w("/// (`ff_aac_swb_size_128[4]`, 14 bands).")
+w("pub static SWB_SIZES_128_44100: [u8; 14] = [")
+w(fmt_list(c_ints(aacenctab_c, "swb_size_128_48"), 14))
+w("];")
+w("")
 
 # Spectral Huffman codes / bits
 codes = {i: c_ints(aactab_c, f"codes{i}") for i in range(1, 12)}
