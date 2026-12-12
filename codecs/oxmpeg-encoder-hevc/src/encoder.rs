@@ -138,6 +138,49 @@ struct IntraCoding {
     cr: CodedBlock,
 }
 
+/// Per-block parameters shared by the transform-coding helpers.
+#[derive(Clone, Copy)]
+struct BlockCoding<'a> {
+    src: &'a [u8],
+    pred: &'a [u16],
+    log2: u32,
+    qp: i32,
+    c_idx: usize,
+}
+
+/// Signalled inter syntax of one candidate.
+struct InterSyntax {
+    use_merge: bool,
+    merge_idx: usize,
+    field: MvField,
+    mvd: Mv,
+    mvp_flag: bool,
+}
+
+/// The chosen coding of one CTB.
+enum CtbChoice {
+    Intra(IntraCoding),
+    Inter(InterCoding),
+}
+
+/// The chosen inter coding of one CTB, with the reconstruction of its
+/// residual (or its prediction when it codes none).
+struct InterCoding {
+    pred: PredBlock,
+    luma: CodedBlock,
+    cb: CodedBlock,
+    cr: CodedBlock,
+    field: MvField,
+    merge_idx: usize,
+    use_merge: bool,
+    mvd: Mv,
+    mvp_flag: bool,
+    /// A merge CU with no residual is coded as a skip CU.
+    skip: bool,
+    /// All three residual blocks are empty, so no transform tree is coded.
+    all_zero: bool,
+}
+
 /// Setup for one picture's slice data writer.
 struct SliceSetup<'a> {
     params: &'a EncoderParams,
@@ -157,6 +200,8 @@ struct SliceSetup<'a> {
     rpl: [RefPicList; 2],
     /// SAO parameters to code and apply, `None` for the analysis pass.
     sao: Option<SaoPlan>,
+    /// Scale of the rate-distortion lambda (`lambda = scale * 2^((qp-12)/3)`).
+    lambda_scale: f64,
 }
 
 /// Per-picture coding state of the slice data writer.
@@ -191,6 +236,8 @@ struct SliceCoder<'a> {
     is_pcm: Vec<u8>,
     /// SAO parameters to code and apply, `None` for the analysis pass.
     sao: Option<SaoPlan>,
+    /// Scale of the rate-distortion lambda (`lambda = scale * 2^((qp-12)/3)`).
+    lambda_scale: f64,
 }
 
 impl<'a> SliceCoder<'a> {
@@ -233,6 +280,7 @@ impl<'a> SliceCoder<'a> {
             cbf_luma: vec![0u8; min_tb_width * min_tb_height],
             is_pcm: vec![0u8; (min_pu_width + 1) * (min_pu_height + 1)],
             sao: setup.sao,
+            lambda_scale: setup.lambda_scale,
         }
     }
 
@@ -500,11 +548,10 @@ impl<'a> SliceCoder<'a> {
             self.encode_pcm(x0, y0);
             return;
         }
-        let (luma_mode, luma) = self.choose_luma(x0, y0);
-        let (chroma_idx, cb, cr) = self.choose_chroma(x0, y0, luma_mode);
+        let coding = self.choose_intra(x0, y0);
         // I_PCM fallback: 3072 raw sample bits (8 bits per sample) against the
         // residual's distortion and rate. `lambda^2 = 0.85 * 2^((qp-12)/3)`.
-        if self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr) {
+        if self.pcm_fallback && self.prefer_pcm(x0, y0, &coding.luma, &coding.cb, &coding.cr) {
             self.encode_pcm(x0, y0);
             return;
         }
@@ -514,44 +561,50 @@ impl<'a> SliceCoder<'a> {
         self.encode_bin(ctx::PART_MODE_OFFSET, true);
         self.cabac.encode_terminate(&mut self.bw, false);
 
-        self.encode_intra_body(
-            x0,
-            y0,
-            IntraCoding {
-                luma_mode,
-                luma,
-                chroma_idx,
-                cb,
-                cr,
-            },
-        );
+        self.encode_intra_body(x0, y0, coding);
+    }
+
+    /// The intra CU payload after `part_mode`/`pcm_flag`: mode syntax then
+    /// residual tree.
+    fn write_intra_payload(&mut self, x0: usize, y0: usize, coding: &IntraCoding) {
+        self.encode_luma_mode(x0, y0, coding.luma_mode);
+        self.encode_chroma_mode(coding.chroma_idx);
+        self.encode_residual_tree(x0, y0, &coding.luma, &coding.cb, &coding.cr, false);
+    }
+
+    /// Store an intra CTB's reconstruction and update the neighbour mode map.
+    fn store_intra(&mut self, x0: usize, y0: usize, coding: &IntraCoding) {
+        // Reconstruction: the decoder predicts each plane before adding its
+        // residual, so store the final samples for all three planes.
+        self.pic
+            .store_block(0, x0, y0, CTB_SIZE as usize, &coding.luma.recon);
+        self.pic
+            .store_block(1, x0 / 2, y0 / 2, CHROMA_CTB, &coding.cb.recon);
+        self.pic
+            .store_block(2, x0 / 2, y0 / 2, CHROMA_CTB, &coding.cr.recon);
+        intra::update_ipm(&mut self.ipm, self.min_pu_width, x0, y0, coding.luma_mode);
     }
 
     /// The intra CU payload after `part_mode`/`pcm_flag`.
     fn encode_intra_body(&mut self, x0: usize, y0: usize, coding: IntraCoding) {
-        let IntraCoding {
-            luma_mode,
-            luma,
-            chroma_idx,
-            cb,
-            cr,
-        } = coding;
-        self.encode_luma_mode(x0, y0, luma_mode);
-        self.encode_chroma_mode(chroma_idx);
-        self.encode_residual_tree(x0, y0, &luma, &cb, &cr, false);
-
-        // Reconstruction: the decoder predicts each plane before adding its
-        // residual, so store the final samples for all three planes.
-        self.pic
-            .store_block(0, x0, y0, CTB_SIZE as usize, &luma.recon);
-        self.pic
-            .store_block(1, x0 / 2, y0 / 2, CHROMA_CTB, &cb.recon);
-        self.pic
-            .store_block(2, x0 / 2, y0 / 2, CHROMA_CTB, &cr.recon);
-        intra::update_ipm(&mut self.ipm, self.min_pu_width, x0, y0, luma_mode);
+        self.write_intra_payload(x0, y0, &coding);
+        self.store_intra(x0, y0, &coding);
     }
 
-    /// One P-slice coding tree block: intra or inter, chosen by RD cost.
+    /// The full syntax of an intra CU in a P slice: skip/pred_mode/part_mode,
+    /// pcm_flag, then the intra payload.
+    fn write_intra_p(&mut self, x0: usize, y0: usize, skip_inc: usize, coding: &IntraCoding) {
+        self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, false);
+        self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, true);
+        self.encode_bin(ctx::PART_MODE_OFFSET, true);
+        self.cabac.encode_terminate(&mut self.bw, false); // pcm_flag
+        self.write_intra_payload(x0, y0, coding);
+    }
+
+    /// One P-slice coding tree block: intra or inter, chosen by rate-distortion
+    /// cost. Every candidate's rate is the exact CABAC cost of its syntax,
+    /// measured with [`Self::probe_bits`]; distortion is the squared error of
+    /// the reconstruction the decoder will produce.
     fn encode_ctb_p(&mut self, x0: usize, y0: usize) {
         let x_ctb = (x0 / CTB_SIZE as usize) as i32;
         let y_ctb = (y0 / CTB_SIZE as usize) as i32;
@@ -571,64 +624,63 @@ impl<'a> SliceCoder<'a> {
         let left_skip = left_avail && self.skip_at(x_cb, y_cb, -1, 0);
         let above_skip = up_avail && self.skip_at(x_cb, y_cb, 0, -1);
         let skip_inc = left_skip as usize + above_skip as usize;
-
-        let stride = self.params.width as usize;
-        let cstride = stride / 2;
+        let lambda = self.lambda();
         let size = CTB_SIZE as usize;
+        let stride = self.params.width as usize;
 
-        // Intra candidate.
-        let (luma_mode, luma_i) = self.choose_luma(x0, y0);
-        let (chroma_idx, cb_i, cr_i) = self.choose_chroma(x0, y0, luma_mode);
-        let intra_sse = intra::sse(
-            &self.planes.luma[y0 * stride + x0..],
-            stride,
-            &luma_i.recon,
-            size,
-        ) + intra::sse(
-            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &cb_i.recon,
-            CHROMA_CTB,
-        ) + intra::sse(
-            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &cr_i.recon,
-            CHROMA_CTB,
+        // Intra candidate: best luma/chroma modes, then exact syntax rate.
+        let intra_coding = self.choose_intra(x0, y0);
+        let intra_bits = self.probe_bits(|s| s.write_intra_p(x0, y0, skip_inc, &intra_coding));
+        let intra_dist = self.block_distortion(
+            x0,
+            y0,
+            &intra_coding.luma.recon,
+            &intra_coding.cb.recon,
+            &intra_coding.cr.recon,
         );
-        let intra_nz = nonzero(&luma_i) + nonzero(&cb_i) + nonzero(&cr_i);
-        let lambda2 = self.lambda2();
-        let intra_cost = intra_sse as f64 + lambda2 * (24.0 + 2.0 * intra_nz as f64);
+        let intra_cost = intra_dist as f64 + lambda * intra_bits as f64;
+        let mut best: (f64, CtbChoice) = (intra_cost, CtbChoice::Intra(intra_coding));
 
         let reference = self.reference.expect("P slice has a reference picture");
 
         // Merge candidates: derive each index exactly like the decoder, then
-        // score its motion-compensated prediction.
+        // score the coded CU by RD. A merge CU with no residual is a skip CU.
         let mut merge_mvs: Vec<Mv> = Vec::new();
-        let mut best_merge: Option<(usize, MvField, PredBlock, u64)> = None;
-        {
-            let mvc = MvCtx {
-                geo: self.geo,
-                na,
-                mvf: &self.mvf,
-                rpl: &self.rpl,
-                sh: &self.sh,
+        for idx in 0..self.sh.max_num_merge_cand as usize {
+            let field = {
+                let mvc = MvCtx {
+                    geo: self.geo,
+                    na,
+                    mvf: &self.mvf,
+                    rpl: &self.rpl,
+                    sh: &self.sh,
+                };
+                inter::merge_candidate(&mvc, x0 as i32, y0 as i32, idx)
             };
-            for idx in 0..self.sh.max_num_merge_cand as usize {
-                let field = inter::merge_candidate(&mvc, x0 as i32, y0 as i32, idx);
-                if !field.pred_flag.has_l0() {
-                    continue;
-                }
-                let mv = field.mv[0];
-                merge_mvs.push(mv);
-                let pred = inter::mc_predict(reference, mv, Block::new(x0, y0, size, size));
-                let sse = self.pred_sse(&pred, x0, y0);
-                if best_merge.as_ref().is_none_or(|c| sse < c.3) {
-                    best_merge = Some((idx, field, pred, sse));
-                }
+            if !field.pred_flag.has_l0() {
+                continue;
+            }
+            let mv = field.mv[0];
+            merge_mvs.push(mv);
+            let pred = inter::mc_predict(reference, mv, Block::new(x0, y0, size, size));
+            let coding = self.build_inter(
+                x0,
+                y0,
+                &pred,
+                InterSyntax {
+                    use_merge: true,
+                    merge_idx: idx,
+                    field,
+                    mvd: Mv::ZERO,
+                    mvp_flag: false,
+                },
+            );
+            let bits = self.probe_bits(|s| s.write_inter_cu(x0, y0, skip_inc, &coding));
+            let cost = self.inter_cost(x0, y0, &coding, bits, lambda);
+            if cost < best.0 {
+                best = (cost, CtbChoice::Inter(coding));
             }
         }
-        let (merge_idx, merge_field, merge_pred, merge_sse) =
-            best_merge.expect("zero merge candidate always exists");
 
         // AMVP candidate: motion search from the merge/zero predictors.
         let src_luma = &self.planes.luma[y0 * stride + x0..];
@@ -662,102 +714,200 @@ impl<'a> SliceCoder<'a> {
             y: target.y.wrapping_sub(mvp_sel.y),
         };
         let amvp_pred = inter::mc_predict(reference, target, Block::new(x0, y0, size, size));
-        let amvp_sse = self.pred_sse(&amvp_pred, x0, y0);
-
-        // Prefer merge unless AMVP pays for its MVD with a clearly better
-        // prediction.
-        let merge_penalty = 2.0 + merge_idx as f64;
-        let amvp_penalty = 4.0 + f64::from(mvd_bits(mvd));
-        let use_merge =
-            merge_sse as f64 + lambda2 * merge_penalty <= amvp_sse as f64 + lambda2 * amvp_penalty;
-        let (pred, pred_sse) = if use_merge {
-            (merge_pred, merge_sse)
-        } else {
-            (amvp_pred, amvp_sse)
+        let amvp_field = MvField {
+            mv: [target, Mv::ZERO],
+            ref_idx: [0, 0],
+            pred_flag: PredFlag::L0,
         };
-
-        // Residual of the chosen inter prediction.
-        let qp_c = chroma_qp(self.qp);
-        let luma = code_block(src_luma, stride, &pred.luma, LUMA_LOG2, self.qp);
-        let cb = code_block(
-            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &pred.cb,
-            CHROMA_LOG2,
-            qp_c,
+        let coding = self.build_inter(
+            x0,
+            y0,
+            &amvp_pred,
+            InterSyntax {
+                use_merge: false,
+                merge_idx: 0,
+                field: amvp_field,
+                mvd,
+                mvp_flag,
+            },
         );
-        let cr = code_block(
-            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &pred.cr,
-            CHROMA_LOG2,
-            qp_c,
-        );
-        let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
-        let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
-        // A merge 2Nx2N CU with no residual is coded as a skip CU, which has
-        // no transform tree at all.
-        let skip = use_merge && all_zero;
-        let inter_cost = if skip {
-            pred_sse as f64 + lambda2 * (3.0 + merge_idx as f64)
-        } else if use_merge {
-            pred_sse as f64 + lambda2 * (8.0 + merge_idx as f64 + 2.0 * inter_nz as f64)
-        } else {
-            pred_sse as f64 + lambda2 * (8.0 + f64::from(mvd_bits(mvd)) + 2.0 * inter_nz as f64)
-        };
+        let bits = self.probe_bits(|s| s.write_inter_cu(x0, y0, skip_inc, &coding));
+        let cost = self.inter_cost(x0, y0, &coding, bits, lambda);
+        if cost < best.0 {
+            best = (cost, CtbChoice::Inter(coding));
+        }
+        // The same motion vector without its residual: no_residual_data_flag
+        // lets an AMVP CU drop the transform tree entirely.
+        let nors_bits = self.probe_bits(|s| {
+            s.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, false);
+            s.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, false);
+            s.encode_bin(ctx::PART_MODE_OFFSET, true);
+            s.encode_bin(ctx::MERGE_FLAG_OFFSET, false);
+            s.encode_mvd(mvd);
+            s.encode_bin(ctx::MVP_LX_FLAG_OFFSET, mvp_flag);
+            s.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, false);
+        });
+        let nors_dist = self.pred_distortion(x0, y0, &amvp_pred);
+        let nors_cost = nors_dist as f64 + lambda * nors_bits as f64;
+        if nors_cost < best.0 {
+            best = (
+                nors_cost,
+                CtbChoice::Inter(InterCoding {
+                    pred: amvp_pred,
+                    luma: CodedBlock {
+                        levels: Vec::new(),
+                        info: None,
+                        recon: Vec::new(),
+                    },
+                    cb: CodedBlock {
+                        levels: Vec::new(),
+                        info: None,
+                        recon: Vec::new(),
+                    },
+                    cr: CodedBlock {
+                        levels: Vec::new(),
+                        info: None,
+                        recon: Vec::new(),
+                    },
+                    field: amvp_field,
+                    merge_idx: 0,
+                    use_merge: false,
+                    mvd,
+                    mvp_flag,
+                    skip: false,
+                    all_zero: true,
+                }),
+            );
+        }
 
-        if inter_cost < intra_cost {
-            self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, skip);
-            if skip {
-                self.encode_merge_idx(merge_idx);
-                self.store_inter(x0, y0, &pred.luma, &pred.cb, &pred.cr);
-            } else {
-                self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, false);
-                self.encode_bin(ctx::PART_MODE_OFFSET, true);
-                self.encode_bin(ctx::MERGE_FLAG_OFFSET, use_merge);
-                if use_merge {
-                    self.encode_merge_idx(merge_idx);
+        match best.1 {
+            CtbChoice::Inter(coding) => {
+                self.write_inter_cu(x0, y0, skip_inc, &coding);
+                if coding.all_zero {
+                    self.store_inter(x0, y0, &coding.pred.luma, &coding.pred.cb, &coding.pred.cr);
                 } else {
-                    self.encode_mvd(mvd);
-                    self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, mvp_flag);
+                    self.store_inter(
+                        x0,
+                        y0,
+                        &coding.luma.recon,
+                        &coding.cb.recon,
+                        &coding.cr.recon,
+                    );
                 }
-                if !use_merge {
-                    self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, !all_zero);
-                }
-                if use_merge || !all_zero {
-                    self.encode_residual_tree(x0, y0, &luma, &cb, &cr, true);
-                }
-                self.store_inter(x0, y0, &luma.recon, &cb.recon, &cr.recon);
+                self.store_mvf(x0, y0, coding.field);
+                self.set_skip(x0, y0, coding.skip);
             }
-            let field = if use_merge {
-                merge_field
-            } else {
-                MvField {
-                    mv: [target, Mv::ZERO],
-                    ref_idx: [0, 0],
-                    pred_flag: PredFlag::L0,
-                }
-            };
-            self.store_mvf(x0, y0, field);
-            self.set_skip(x0, y0, skip);
+            CtbChoice::Intra(coding) => {
+                self.write_intra_p(x0, y0, skip_inc, &coding);
+                self.store_intra(x0, y0, &coding);
+                self.set_skip(x0, y0, false);
+            }
+        }
+    }
+
+    /// The full syntax of one inter CU.
+    fn write_inter_cu(&mut self, x0: usize, y0: usize, skip_inc: usize, coding: &InterCoding) {
+        self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, coding.skip);
+        if coding.skip {
+            self.encode_merge_idx(coding.merge_idx);
+            return;
+        }
+        self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, false);
+        self.encode_bin(ctx::PART_MODE_OFFSET, true);
+        self.encode_bin(ctx::MERGE_FLAG_OFFSET, coding.use_merge);
+        if coding.use_merge {
+            self.encode_merge_idx(coding.merge_idx);
         } else {
-            self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, false);
-            self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, true);
-            self.encode_bin(ctx::PART_MODE_OFFSET, true);
-            self.cabac.encode_terminate(&mut self.bw, false); // pcm_flag
-            self.encode_intra_body(
+            self.encode_mvd(coding.mvd);
+            self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, coding.mvp_flag);
+            self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, !coding.all_zero);
+        }
+        if coding.use_merge || !coding.all_zero {
+            self.encode_residual_tree(x0, y0, &coding.luma, &coding.cb, &coding.cr, true);
+        }
+    }
+
+    /// Code the residual of one inter candidate and describe its coding.
+    fn build_inter(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        pred: &PredBlock,
+        syntax: InterSyntax,
+    ) -> InterCoding {
+        let qp_c = chroma_qp(self.qp);
+        let luma = self.code_block(0, x0, y0, &pred.luma, LUMA_LOG2, self.qp);
+        let cb = self.code_block(1, x0 / 2, y0 / 2, &pred.cb, CHROMA_LOG2, qp_c);
+        let cr = self.code_block(2, x0 / 2, y0 / 2, &pred.cr, CHROMA_LOG2, qp_c);
+        let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
+        InterCoding {
+            pred: PredBlock {
+                luma: pred.luma.clone(),
+                cb: pred.cb.clone(),
+                cr: pred.cr.clone(),
+            },
+            luma,
+            cb,
+            cr,
+            field: syntax.field,
+            merge_idx: syntax.merge_idx,
+            use_merge: syntax.use_merge,
+            mvd: syntax.mvd,
+            mvp_flag: syntax.mvp_flag,
+            skip: syntax.use_merge && all_zero,
+            all_zero,
+        }
+    }
+
+    /// RD cost of an inter candidate; a CU coded without residual reconstructs
+    /// its prediction.
+    fn inter_cost(
+        &self,
+        x0: usize,
+        y0: usize,
+        coding: &InterCoding,
+        bits: usize,
+        lambda: f64,
+    ) -> f64 {
+        let dist = if coding.all_zero {
+            self.pred_distortion(x0, y0, &coding.pred)
+        } else {
+            self.block_distortion(
                 x0,
                 y0,
-                IntraCoding {
-                    luma_mode,
-                    luma: luma_i,
-                    chroma_idx,
-                    cb: cb_i,
-                    cr: cr_i,
-                },
-            );
-            self.set_skip(x0, y0, false);
-        }
+                &coding.luma.recon,
+                &coding.cb.recon,
+                &coding.cr.recon,
+            )
+        };
+        dist as f64 + lambda * bits as f64
+    }
+
+    /// Squared error of a reconstructed CTB against the source, all planes.
+    fn block_distortion(&self, x0: usize, y0: usize, luma: &[u16], cb: &[u16], cr: &[u16]) -> u64 {
+        let stride = self.params.width as usize;
+        let cstride = stride / 2;
+        intra::sse(
+            &self.planes.luma[y0 * stride + x0..],
+            stride,
+            luma,
+            CTB_SIZE as usize,
+        ) + intra::sse(
+            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            cb,
+            CHROMA_CTB,
+        ) + intra::sse(
+            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            cr,
+            CHROMA_CTB,
+        )
+    }
+
+    /// Squared error of a prediction against the source, all planes.
+    fn pred_distortion(&self, x0: usize, y0: usize, pred: &PredBlock) -> u64 {
+        self.block_distortion(x0, y0, &pred.luma, &pred.cb, &pred.cr)
     }
 
     /// The CTB neighbour flags for a single-slice, single-tile picture
@@ -824,30 +974,30 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    fn pred_sse(&self, pred: &PredBlock, x0: usize, y0: usize) -> u64 {
-        let stride = self.params.width as usize;
-        let cstride = stride / 2;
-        intra::sse(
-            &self.planes.luma[y0 * stride + x0..],
-            stride,
-            &pred.luma,
-            CTB_SIZE as usize,
-        ) + intra::sse(
-            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &pred.cb,
-            CHROMA_CTB,
-        ) + intra::sse(
-            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &pred.cr,
-            CHROMA_CTB,
-        )
-    }
-
     /// `lambda^2` used by the rate-distortion decisions.
     fn lambda2(&self) -> f64 {
         0.85 * 2f64.powf((f64::from(self.qp) - 12.0) / 3.0)
+    }
+
+    /// Rate-distortion lambda for the CTB mode decisions, in units of squared
+    /// error per coded bit.
+    fn lambda(&self) -> f64 {
+        self.lambda_scale * 2f64.powf((f64::from(self.qp) - 12.0) / 3.0)
+    }
+
+    /// Measure the exact CABAC rate of a candidate syntax by encoding it into
+    /// a scratch writer, then restoring the arithmetic coder and contexts so
+    /// the candidate leaves no trace.
+    fn probe_bits(&mut self, f: impl FnOnce(&mut Self)) -> usize {
+        let saved_ctx = self.ctx;
+        let saved_cabac = self.cabac.clone();
+        let saved_bw = std::mem::take(&mut self.bw);
+        f(self);
+        let bits = self.bw.bit_count();
+        self.ctx = saved_ctx;
+        self.cabac = saved_cabac;
+        self.bw = saved_bw;
+        bits
     }
 
     /// Rate-distortion choice of I_PCM over transform-coded intra for one CTB.
@@ -952,15 +1102,33 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
+    /// Best intra coding of one CTB: luma mode by SAD preselection refined
+    /// on coded squared error, chroma index by SAD, then both coded.
+    fn choose_intra(&mut self, x0: usize, y0: usize) -> IntraCoding {
+        let (luma_mode, luma) = self.choose_luma(x0, y0);
+        let (chroma_idx, cb, cr) = self.choose_chroma(x0, y0, luma_mode);
+        IntraCoding {
+            luma_mode,
+            luma,
+            chroma_idx,
+            cb,
+            cr,
+        }
+    }
+
     /// Pick the luma mode among all 35 by SAD, then refine the best few by
     /// squared error after transform and quantisation.
-    fn choose_luma(&self, x0: usize, y0: usize) -> (u8, CodedBlock) {
+    fn choose_luma(&mut self, x0: usize, y0: usize) -> (u8, CodedBlock) {
         let stride = self.params.width as usize;
-        let src = &self.planes.luma[y0 * stride + x0..];
         let mut cands: [(u32, u8); 4] = [(u32::MAX, 0); 4];
         for mode in 0..35u8 {
             let pred = intra::predict_tu(&self.pic, 0, x0, y0, LUMA_LOG2, mode);
-            let score = intra::sad(src, stride, &pred, CTB_SIZE as usize);
+            let score = intra::sad(
+                &self.planes.luma[y0 * stride + x0..],
+                stride,
+                &pred,
+                CTB_SIZE as usize,
+            );
             let slot = cands
                 .iter()
                 .position(|&(s, _)| score < s)
@@ -975,7 +1143,12 @@ impl<'a> SliceCoder<'a> {
         let mut best: Option<(u64, u8, CodedBlock)> = None;
         for &(_, mode) in &cands {
             let block = self.code_luma_block(x0, y0, mode);
-            let score = intra::sse(src, stride, &block.recon, CTB_SIZE as usize);
+            let score = intra::sse(
+                &self.planes.luma[y0 * stride + x0..],
+                stride,
+                &block.recon,
+                CTB_SIZE as usize,
+            );
             if best.as_ref().is_none_or(|&(s, _, _)| score < s) {
                 best = Some((score, mode, block));
             }
@@ -985,15 +1158,143 @@ impl<'a> SliceCoder<'a> {
     }
 
     /// Transform-code one luma block for a fixed prediction mode.
-    fn code_luma_block(&self, x0: usize, y0: usize, mode: u8) -> CodedBlock {
-        let stride = self.params.width as usize;
+    fn code_luma_block(&mut self, x0: usize, y0: usize, mode: u8) -> CodedBlock {
         let pred = intra::predict_tu(&self.pic, 0, x0, y0, LUMA_LOG2, mode);
-        let src = &self.planes.luma[y0 * stride + x0..];
-        code_block(src, stride, &pred, LUMA_LOG2, self.qp)
+        self.code_block(0, x0, y0, &pred, LUMA_LOG2, self.qp)
+    }
+
+    /// Transform-code one block: forward transform, quantisation, then
+    /// analysis, reconstruction and a rate-distortion cleanup of the levels.
+    fn code_block(
+        &mut self,
+        c_idx: usize,
+        x0: usize,
+        y0: usize,
+        pred: &[u16],
+        log2: u32,
+        qp: i32,
+    ) -> CodedBlock {
+        let size = 1usize << log2;
+        let stride = if c_idx == 0 {
+            self.params.width as usize
+        } else {
+            self.params.width as usize / 2
+        };
+        let plane = match c_idx {
+            0 => &self.planes.luma,
+            1 => &self.planes.cb,
+            _ => &self.planes.cr,
+        };
+        let mut src = Vec::with_capacity(size * size);
+        for y in 0..size {
+            src.extend_from_slice(&plane[(y0 + y) * stride + x0..][..size]);
+        }
+        let residual: Vec<i32> = (0..size * size)
+            .map(|i| i32::from(src[i]) - i32::from(pred[i]))
+            .collect();
+        let fdct = transform::forward(&residual, log2);
+        let levels = transform::quantize(&fdct, log2, qp);
+        let block = BlockCoding {
+            src: &src,
+            pred,
+            log2,
+            qp,
+            c_idx,
+        };
+        self.choose_levels(&block, levels)
+    }
+
+    /// Analyse, reconstruct and RD-clean one quantised block: keep the level
+    /// set with the lowest squared error plus lambda times exact CABAC bits.
+    ///
+    /// Starting from the plain quantiser output, greedily try thinning the
+    /// coefficients the rate model often overpays for (magnitude-one levels,
+    /// the last significant coefficient, the last coefficient group) while
+    /// the measured cost keeps improving.
+    fn choose_levels(&mut self, block: &BlockCoding<'_>, base: Vec<i32>) -> CodedBlock {
+        let lambda = self.lambda();
+        let mut best = self
+            .eval_levels(block, base, lambda)
+            .expect("base candidate always present");
+        for _ in 0..6 {
+            let mut improved = false;
+            for cand in thin_candidates(&best.1.levels) {
+                let Some(c) = self.eval_levels(block, cand, lambda) else {
+                    continue;
+                };
+                if c.0 < best.0 {
+                    best = c;
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+        best.1
+    }
+
+    /// Cost of one candidate level set: squared error plus lambda times the
+    /// exact CABAC bits of its residual syntax.
+    fn eval_levels(
+        &mut self,
+        block: &BlockCoding<'_>,
+        levels: Vec<i32>,
+        lambda: f64,
+    ) -> Option<(f64, CodedBlock)> {
+        let BlockCoding {
+            src,
+            pred,
+            log2,
+            qp,
+            c_idx,
+        } = *block;
+        let size = 1usize << log2;
+        let info = coeff::analyse(&levels, log2, ScanType::Diag);
+        let recon_residual = match info {
+            Some(info) => transform::reconstruct(&levels, log2, qp, 8, info.max_xy, info.col_limit),
+            None => vec![0i16; size * size],
+        };
+        let recon: Vec<u16> = pred
+            .iter()
+            .zip(recon_residual.iter())
+            .map(|(&p, &r)| (i32::from(p) + i32::from(r)).clamp(0, 255) as u16)
+            .collect();
+        let dist = intra::sse(src, size, &recon, size);
+        let bits = match info {
+            Some(info) => self.probe_bits(|s| {
+                coeff::encode_residual(
+                    &mut s.bw,
+                    &mut s.cabac,
+                    &mut s.ctx,
+                    &levels,
+                    &ResidualParams {
+                        c_idx,
+                        log2_trafo_size: log2,
+                        scan_idx: ScanType::Diag,
+                    },
+                    &info,
+                )
+            }),
+            None => 0,
+        };
+        Some((
+            dist as f64 + lambda * bits as f64,
+            CodedBlock {
+                levels,
+                info,
+                recon,
+            },
+        ))
     }
 
     /// Pick the signalled chroma mode index (0..4) by SAD over both planes.
-    fn choose_chroma(&self, x0: usize, y0: usize, luma_mode: u8) -> (u8, CodedBlock, CodedBlock) {
+    fn choose_chroma(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        luma_mode: u8,
+    ) -> (u8, CodedBlock, CodedBlock) {
         let stride = self.params.width as usize / 2;
         let cx = x0 / 2;
         let cy = y0 / 2;
@@ -1022,21 +1323,9 @@ impl<'a> SliceCoder<'a> {
         let mode = intra::chroma_mode_from_idx(luma_mode, best_idx);
         let qp_c = chroma_qp(self.qp);
         let pred_cb = intra::predict_tu(&self.pic, 1, x0, y0, LUMA_LOG2, mode);
-        let cb = code_block(
-            &self.planes.cb[cy * stride + cx..],
-            stride,
-            &pred_cb,
-            CHROMA_LOG2,
-            qp_c,
-        );
+        let cb = self.code_block(1, cx, cy, &pred_cb, CHROMA_LOG2, qp_c);
         let pred_cr = intra::predict_tu(&self.pic, 2, x0, y0, LUMA_LOG2, mode);
-        let cr = code_block(
-            &self.planes.cr[cy * stride + cx..],
-            stride,
-            &pred_cr,
-            CHROMA_LOG2,
-            qp_c,
-        );
+        let cr = self.code_block(2, cx, cy, &pred_cr, CHROMA_LOG2, qp_c);
         (best_idx, cb, cr)
     }
 
@@ -1196,50 +1485,36 @@ impl<'a> SliceCoder<'a> {
     }
 }
 
-/// Count nonzero quantised levels in a block.
-fn nonzero(block: &CodedBlock) -> u64 {
-    block.levels.iter().filter(|&&v| v != 0).count() as u64
-}
-
-/// Rough CABAC cost of an MVD pair, for RD comparisons only.
-fn mvd_bits(mvd: Mv) -> u32 {
-    let comp = |v: i16| -> u32 {
-        let a = u32::from(v.unsigned_abs());
-        if a == 0 {
-            2
-        } else if a == 1 {
-            3
-        } else {
-            3 + (32 - a.leading_zeros()) * 2
-        }
-    };
-    comp(mvd.x) + comp(mvd.y)
-}
-
-/// Transform-code one block: forward transform, quantisation, analysis and
-/// decoder-exact reconstruction.
-fn code_block(src: &[u8], stride: usize, pred: &[u16], log2: u32, qp: i32) -> CodedBlock {
-    let size = 1usize << log2;
-    let residual: Vec<i32> = (0..size * size)
-        .map(|i| i32::from(src[(i / size) * stride + i % size]) - i32::from(pred[i]))
-        .collect();
-    let fdct = transform::forward(&residual, log2);
-    let levels = transform::quantize(&fdct, log2, qp);
-    let info = coeff::analyse(&levels, log2, ScanType::Diag);
-    let recon_residual = match info {
-        Some(info) => transform::reconstruct(&levels, log2, qp, 8, info.max_xy, info.col_limit),
-        None => vec![0i16; size * size],
-    };
-    let recon: Vec<u16> = pred
+/// Thinned variants of a level set, for the RDOQ descent: magnitude-one
+/// levels zeroed, the last significant coefficient zeroed, and the last
+/// coefficient group zeroed.
+fn thin_candidates(levels: &[i32]) -> Vec<Vec<i32>> {
+    let mut out = Vec::with_capacity(3);
+    let no_ones: Vec<i32> = levels
         .iter()
-        .zip(recon_residual.iter())
-        .map(|(&p, &r)| (i32::from(p) + i32::from(r)).clamp(0, 255) as u16)
+        .map(|&l| if l.abs() == 1 { 0 } else { l })
         .collect();
-    CodedBlock {
-        levels,
-        info,
-        recon,
+    if no_ones != levels {
+        out.push(no_ones);
     }
+    if let Some(pos) = levels.iter().rposition(|&l| l != 0) {
+        let mut last = levels.to_vec();
+        last[pos] = 0;
+        out.push(last);
+        if levels[pos].abs() >= 2 {
+            let mut reduced = levels.to_vec();
+            reduced[pos] -= levels[pos].signum();
+            out.push(reduced);
+        }
+        // Zero the whole 4x4 coefficient group holding the last coefficient.
+        let group = pos & !15;
+        let mut grouped = levels.to_vec();
+        grouped[group..group + 16].fill(0);
+        if grouped != *levels {
+            out.push(grouped);
+        }
+    }
+    out
 }
 
 /// HEVC Main-profile encoder producing Annex B pictures (IDR intra first,
@@ -1250,6 +1525,8 @@ pub struct HevcEncoder {
     pps: Pps,
     geo: RefGeometry,
     qp: i32,
+    /// Scale of the rate-distortion lambda (`lambda = scale * 2^((qp-12)/3)`).
+    lambda_scale: f64,
     /// Requested target bitrate in bits/s; `None` keeps the QP fixed.
     target_bitrate: Option<u64>,
     /// Bitrate rate controller, when a target bitrate was requested.
@@ -1293,6 +1570,13 @@ impl HevcEncoder {
         };
         let force_pcm = matches!(builder.options.get("intra"), Some("pcm")) || qp <= 0;
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
+        // RD lambda scale: the HM constant for SSD distortion, tunable for
+        // experiments.
+        let lambda_scale = builder
+            .options
+            .get_f64("rd_lambda")
+            .unwrap_or(0.4)
+            .clamp(0.01, 100.0);
         // Rate control (see rate_control.rs): a target bitrate turns the
         // fixed `qp` into the base QP the controller adjusts around.
         let target_bitrate = resolve_bitrate(builder)?;
@@ -1327,6 +1611,7 @@ impl HevcEncoder {
             pps,
             geo,
             qp,
+            lambda_scale,
             target_bitrate,
             rate_control,
             force_pcm,
@@ -1407,6 +1692,7 @@ impl HevcEncoder {
             sh: sh.clone(),
             rpl: [RefPicList::default(); 2],
             sao: sao_plan,
+            lambda_scale: self.lambda_scale,
         };
         let (slice_data, recon) = if self.params.sao {
             // Analysis pass without SAO syntax, then a final pass that codes
@@ -1498,6 +1784,7 @@ impl HevcEncoder {
             sh: sh.clone(),
             rpl,
             sao: sao_plan,
+            lambda_scale: self.lambda_scale,
         };
         let (slice_data, recon) = if self.params.sao {
             // Analysis pass without SAO syntax, then a final pass that codes
