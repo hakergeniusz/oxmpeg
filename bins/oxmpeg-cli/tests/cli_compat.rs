@@ -1402,3 +1402,4 @@ fn cli_filter_complex_works_end_to_end() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+

@@ -2324,6 +2324,7 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     }
     // Audio filters: -ar is applied by the pipeline as an aresample to the
     // encoder's rate (see build_pipeline), like FFmpeg's -ar -> lavfi path.
+    let audio_filter_specs = opts.audio_filters.clone();
     if opts.copy_audio && opts.sample_rate.is_some() {
         eprintln!("Warning: -ar is ignored with stream copy (-c:a copy)");
     }
