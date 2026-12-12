@@ -688,11 +688,10 @@ impl H264Decoder {
         poc
     }
 
-    /// Compute POC for poc_type == 1.
+    /// Expected POC (before slice deltas) for poc_type == 1.
     ///
-    /// Returns the top/bottom field POCs; the frame POC is their minimum.
-    /// Reference: FFmpeg h264_parse.c:308-343.
-    fn compute_poc_type1(&mut self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i32 {
+    /// Reference: FFmpeg h264_parse.c:308-343 (`ff_h264_init_poc`).
+    fn poc_type1_expected(&self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i64 {
         let abs_frame_num = if sps.num_ref_frames_in_poc_cycle != 0 {
             let mut afn = self.frame_num_offset + hdr.frame_num as i32;
             if nal_ref_idc == 0 && afn > 0 {
@@ -703,7 +702,7 @@ impl H264Decoder {
             0
         };
 
-        let expectedpoc: i64 = if abs_frame_num > 0 {
+        if abs_frame_num > 0 {
             let expected_delta_per_poc_cycle: i64 =
                 sps.offset_for_ref_frame.iter().map(|&v| v as i64).sum();
             let poc_cycle_length = sps.num_ref_frames_in_poc_cycle as i32;
@@ -720,7 +719,15 @@ impl H264Decoder {
             ep
         } else {
             0
-        };
+        }
+    }
+
+    /// Compute POC for poc_type == 1.
+    ///
+    /// Returns the top/bottom field POCs; the frame POC is their minimum.
+    /// Reference: FFmpeg h264_parse.c:308-343.
+    fn compute_poc_type1(&mut self, sps: &Sps, hdr: &SliceHeader, nal_ref_idc: u8) -> i32 {
+        let expectedpoc = self.poc_type1_expected(sps, hdr, nal_ref_idc);
 
         // field_poc[0] and field_poc[1]; the frame POC is their minimum.
         let field_poc_0 = expectedpoc + hdr.delta_pic_order_cnt[0] as i64;
@@ -894,6 +901,7 @@ impl H264Decoder {
                 ref_info_l1: vec![-1i8; total_4x4],
                 mb_intra: vec![true; (mb_w * mb_h) as usize],
                 mbaff: false,
+                field_picture: false,
                 mb_field: vec![false; (mb_w * mb_h) as usize],
                 mb_kind: vec![direct::MBK_INTRA; (mb_w * mb_h) as usize],
                 raw_l0: Vec::new(),
@@ -1073,6 +1081,16 @@ impl H264Decoder {
                         2 => {
                             self.current_field_poc[1] = self.current_field_poc[0];
                         }
+                        1 => {
+                            // FFmpeg ff_h264_init_poc: field_poc[1] =
+                            // expectedpoc + delta_poc[0] + offset_for_top_to_bottom_field.
+                            // Keep field_poc[0] from the top field.
+                            let expectedpoc = self.poc_type1_expected(&sps, &hdr, nalu.nal_ref_idc);
+                            self.current_field_poc[1] = (expectedpoc
+                                + hdr.delta_pic_order_cnt[0] as i64
+                                + sps.offset_for_top_to_bottom_field as i64)
+                                as i32;
+                        }
                         _ => {
                             self.current_field_poc[1] = self.current_field_poc[0];
                         }
@@ -1181,6 +1199,7 @@ impl H264Decoder {
                                 self.current_field_poc,
                                 0,
                                 hdr.frame_num,
+                                hdr.field_pic_flag,
                             );
                         }
                     }
@@ -1412,6 +1431,7 @@ impl H264Decoder {
                                 field_poc: entry.field_poc,
                                 frame_num: entry.frame_num,
                                 mbaff: entry.mbaff,
+                                field_picture: entry.field_picture,
                                 reference: l1_0.parity,
                                 long_ref: entry.status == RefStatus::LongTerm,
                                 mv_l0: entry.mv_info.clone(),
@@ -2019,14 +2039,23 @@ impl H264Decoder {
             }
 
             let mb_intra: Vec<bool> = fdc.mb_info.iter().map(|info| info.is_intra).collect();
-            // Raw (FFmpeg field-domain) reference indices are plumbed through
-            // `fdc.mb_raw_l0/l1`, but storing them measured worse on MBAFF
-            // vectors (MR9_BT_B 21 -> 37 bad frames): the surrounding ref-list
-            // conventions are still frame-domain. Keep them empty so direct
-            // prediction uses the frame-domain fallback until the field ref
-            // model is complete. See direct.rs `ColView::ref_at`.
-            let (raw_l0, raw_l1) = (Vec::new(), Vec::new());
-            let _ = &fdc.mb_raw_l0;
+            // FFmpeg's `ref_index` domain, at the four 8x8 positions
+            // `write_back_motion_list` stores: the raw (pre-MAP_F2F) ref of the
+            // top-left 4x4 block. Field-coded MBAFF MBs keep their field-domain
+            // numbering; every other MB is frame-domain. Taking it from the MV
+            // context covers skip MBs too, unlike `fdc.mb_raw_l0`.
+            let total_mbs = (mb_width * mb_height) as usize;
+            let mut raw_l0 = vec![-1i8; total_mbs * 4];
+            let mut raw_l1 = vec![-1i8; total_mbs * 4];
+            for m in 0..total_mbs {
+                let mx = (m % mb_width as usize) as u32;
+                let my = (m / mb_width as usize) as u32;
+                for k in 0..4usize {
+                    let blk = 8 * (k >> 1) + 2 * (k & 1);
+                    raw_l0[m * 4 + k] = fdc.mv_ctx.raw_l0(mx, my, blk);
+                    raw_l1[m * 4 + k] = fdc.mv_ctx.raw_l1(mx, my, blk);
+                }
+            }
             PictureMbData {
                 mv_info,
                 ref_info,
@@ -2035,6 +2064,7 @@ impl H264Decoder {
                 mb_intra,
                 field_poc: in_flight.field_poc,
                 mbaff: fdc.is_mbaff,
+                field_picture: in_flight.last_hdr.field_pic_flag,
                 mb_field: fdc.mb_field_flag.clone(),
                 mb_kind: fdc.mb_kind.clone(),
                 raw_l0,
@@ -2097,6 +2127,7 @@ impl H264Decoder {
                 ref_info_l1: data.ref_info_l1,
                 mb_intra: data.mb_intra,
                 mbaff: data.mbaff,
+                field_picture: data.field_picture,
                 mb_field: data.mb_field,
                 mb_kind: data.mb_kind,
                 raw_l0: data.raw_l0,
@@ -2250,6 +2281,8 @@ impl H264Decoder {
     ) -> Result<u32> {
         fdc.qp = hdr.slice_qp as u8;
         fdc.last_qscale_diff = 0; // H.264 spec: prevMbQpDelta = 0 at slice start
+        // Neighbour caches persist across MBs like FFmpeg's per-picture
+        // motion_val/ref_index arrays; availability checks guard stale entries.
 
         if pps.entropy_coding_mode_flag {
             Self::decode_slice_cabac(rbsp, hdr, sps, pps, fdc, ref_pics, ref_pics_l1)
@@ -2886,6 +2919,16 @@ impl H264Decoder {
                 inline_deblock_pair_row(fdc, mb_y / 2, mb_width, deblock_enabled);
                 mb_x = 0;
                 mb_y += 2;
+                // FFmpeg predict_field_decoding_flag (h264_slice.c:2630): the
+                // first pair of the next row inherits the field flag from its
+                // above MB when that one is in the same slice (the left MB check
+                // is the padding column at x=0 and never matches). The flag is
+                // only a prediction: a coded pair overwrites it from the stream.
+                if mb_y < mb_height {
+                    let above_idx = ((mb_y - 1) * mb_width) as usize;
+                    mb_field_decoding_flag = fdc.slice_table[above_idx] == fdc.current_slice
+                        && fdc.mb_field_flag[above_idx];
+                }
             }
         }
 
@@ -3080,7 +3123,7 @@ impl H264Decoder {
                             hdr.slice_type.is_b(),
                             0,
                             0,
-                            &[0; 40],
+                            &[0; 48],
                             false,
                         );
                         let skip_modes = if pps.constrained_intra_pred {
@@ -3146,7 +3189,7 @@ impl H264Decoder {
                     fdc.last_qscale_diff,
                     &mut cache,
                     fdc.direct_8x8_inference_flag,
-                    fdc.decode_chroma,
+                    fdc.entropy_chroma,
                     hdr.field_pic_flag, // pure PAFF: every MB is field-coded
                     false,              // pure PAFF: no MBAFF frame pairs
                     false,              // pure PAFF: FRAME_MBAFF = 0
@@ -3426,6 +3469,7 @@ impl H264Decoder {
                         } else {
                             mb::decode_skip_mb(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1);
                         }
+                        fdc.mv_ctx.trace_mb_raw(mb_x, cur_y, fdc.cur_poc);
                         post_decode_mb_hires(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1, None);
                         fdc.last_qscale_diff = 0;
 
@@ -3439,7 +3483,7 @@ impl H264Decoder {
                             hdr.slice_type.is_b(),
                             0,
                             0,
-                            &[0; 40],
+                            &[0; 48],
                             false,
                         );
                         let skip_modes = if pps.constrained_intra_pred {
@@ -3525,7 +3569,7 @@ impl H264Decoder {
                     fdc.last_qscale_diff,
                     &mut cache,
                     fdc.direct_8x8_inference_flag,
-                    fdc.decode_chroma,
+                    fdc.entropy_chroma,
                     mb_field_decoding_flag,
                     // FFmpeg MB_MBAFF = mb_aff_frame && mb_field_decoding_flag:
                     // only FIELD MBs double the effective reference count.
@@ -3536,6 +3580,7 @@ impl H264Decoder {
                 )?;
 
                 mb::apply_macroblock(fdc, &mut mb, hdr, pps, mb_x, cur_y, ref_pics, ref_pics_l1)?;
+                fdc.mv_ctx.trace_mb_raw(mb_x, cur_y, fdc.cur_poc);
                 post_decode_mb_hires(fdc, hdr, mb_x, cur_y, ref_pics, ref_pics_l1, Some(&mut mb));
 
                 cache.write_back(cabac_nb, mb_idx);

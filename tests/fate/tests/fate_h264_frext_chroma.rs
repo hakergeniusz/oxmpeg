@@ -90,21 +90,21 @@ fn chroma422_left_nz_uses_separate_cr_slots() {
     neighbor.left_nz[12] = 4; // Cr row 0
     neighbor.left_nz[15] = 6; // Cr row 3
 
-    let mut nz = [0u8; 40];
+    let mut nz = [0u8; 48];
     // Keep within-MB top neighbors equal to the expected left value so
     // merge_nc returns that same value for the blk_y>0 blocks.
     nz[20] = 5; // top of Cb block 22
     nz[28] = 6; // top of Cr block 30
 
     // Cb block 0 (idx 0, blk_x=0, blk_y=0): left = left_nz[4] = 3.
-    assert_eq!(compute_nc(16, 0, &neighbor, &nz, true), 3);
+    assert_eq!(compute_nc(16, 0, &neighbor, &nz, 2), 3);
     // Cb block 6 (idx 6, blk_x=0, blk_y=3): left = left_nz[7] = 5.
-    assert_eq!(compute_nc(22, 0, &neighbor, &nz, true), 5);
+    assert_eq!(compute_nc(22, 0, &neighbor, &nz, 2), 5);
     // Cr block 0 (idx 0, blk_x=0, blk_y=0): left = left_nz[12] = 4.
     // With the old stride-4 bug this would read left_nz[8] == 0.
-    assert_eq!(compute_nc(24, 0, &neighbor, &nz, true), 4);
+    assert_eq!(compute_nc(24, 0, &neighbor, &nz, 2), 4);
     // Cr block 6 (idx 6, blk_x=0, blk_y=3): left = left_nz[15] = 6.
-    assert_eq!(compute_nc(30, 0, &neighbor, &nz, true), 6);
+    assert_eq!(compute_nc(30, 0, &neighbor, &nz, 2), 6);
 }
 
 #[test]

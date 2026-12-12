@@ -261,7 +261,10 @@ fn setup_col_view<'a>(
     let mut mb_type_col = [0u8; 2];
 
     let col = &ctx.col;
-    let col_pic_field = col.reference != 3; // L1[0] entry is a single field
+    // FFmpeg h264_direct.c:286 tests H264Picture.field_picture of the
+    // colocated picture, not the parity of the selected list entry: an
+    // MBAFF frame referenced through a single-field entry is still a frame.
+    let col_pic_field = col.field_picture;
     let base_kind = base_kind_at(ctx, mb_xy);
     let col_mb_interlaced = base_kind & MBK_INTERLACED != 0;
 
@@ -645,7 +648,9 @@ fn pred_temp_direct_motion(
                 ref0 as i8,
                 [
                     (mx - mv_col[0] as i32) as i16,
-                    (my - mv_col[1] as i32) as i16,
+                    // FFmpeg subtracts the field-scaled `my_col`, not the raw
+                    // vertical colocated MV (h264_direct.c:655).
+                    (my - my_col) as i16,
                 ],
                 0,
             );

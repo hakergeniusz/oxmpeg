@@ -146,7 +146,7 @@ pub struct MbDeblockInfo {
     /// Non-zero coefficient count per 4x4 block (16 luma + 8 chroma).
     /// Luma: indices 0..16 in raster scan of 4x4 sub-blocks.
     /// Chroma Cb: indices 16..20, Cr: indices 20..24.
-    pub non_zero_count: [u8; 40],
+    pub non_zero_count: [u8; 48],
     /// Reference picture identity per 4x4 block (list 0).
     /// B-slices: stores POC so cross-list (L0/L1) identity comparison works.
     /// P-slices: stores DPB index (cast to i32) — handles ref list duplicates
@@ -180,7 +180,7 @@ impl Default for MbDeblockInfo {
             is_intra: false,
             qp: 0,
             list_count: 1,
-            non_zero_count: [0; 40],
+            non_zero_count: [0; 48],
             ref_poc: [i32::MIN; 16],
             mv: [[0; 2]; 16],
             ref_poc_l1: [i32::MIN; 16],
@@ -765,11 +765,27 @@ fn filter_mb_edge_luma<P: Pixel>(
             if cur_bs < 4 {
                 let tc0 = get_tc0(qp, alpha_offset, cur_bs) << bit_shift;
                 if let Some((new_p0, new_p1, new_q0, new_q1)) =
-                    filter_normal_luma(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
+                    filter_normal_luma::<P>(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
                 {
+                    let np0: i32 = new_p0.to_i32();
+                    let np1: i32 = new_p1.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    let nq1: i32 = new_q1.to_i32();
                     trace!(
                         mb_x,
-                        mb_y, is_vertical, edge, i, d, tc0, "DEBLOCK_PIXEL_OUT"
+                        mb_y,
+                        is_vertical,
+                        edge,
+                        i,
+                        d,
+                        tc0,
+                        base,
+                        stride,
+                        np0,
+                        np1,
+                        nq0,
+                        nq1,
+                        "DEBLOCK_PIXEL_OUT"
                     );
                     // SAFETY: same bounds proof as reads above.
                     unsafe {
@@ -789,9 +805,31 @@ fn filter_mb_edge_luma<P: Pixel>(
                     q3 = (*pp.add(off + 3 * step)).to_i32();
                 }
                 if let Some((new_p0, new_p1, new_p2, new_q0, new_q1, new_q2)) =
-                    filter_strong_luma(p0, p1, p2, p3, q0, q1, q2, q3, alpha, beta)
+                    filter_strong_luma::<P>(p0, p1, p2, p3, q0, q1, q2, q3, alpha, beta)
                 {
-                    trace!(mb_x, mb_y, is_vertical, edge, i, d, "DEBLOCK_PIXEL_OUT");
+                    let np0: i32 = new_p0.to_i32();
+                    let np1: i32 = new_p1.to_i32();
+                    let np2: i32 = new_p2.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    let nq1: i32 = new_q1.to_i32();
+                    let nq2: i32 = new_q2.to_i32();
+                    trace!(
+                        mb_x,
+                        mb_y,
+                        is_vertical,
+                        edge,
+                        i,
+                        d,
+                        base,
+                        stride,
+                        np0,
+                        np1,
+                        np2,
+                        nq0,
+                        nq1,
+                        nq2,
+                        "DEBLOCK_PIXEL_OUT strong"
+                    );
                     // SAFETY: same bounds proof as reads above.
                     unsafe {
                         let pp = plane.as_mut_ptr();
@@ -889,6 +927,24 @@ fn filter_mb_edge_chroma<P: Pixel>(
             let q0 = plane[off].to_i32();
             let q1 = plane[off + step].to_i32();
 
+            trace!(
+                is_vertical,
+                edge,
+                i,
+                d,
+                cur_bs,
+                p0,
+                p1,
+                q0,
+                q1,
+                alpha,
+                beta,
+                qp,
+                base,
+                stride,
+                "DEBLOCK_CHROMA_IN"
+            );
+
             if cur_bs < 4 {
                 // FFmpeg filter_mb_edgecv passes tc0_table[index][bs] + 1 to
                 // h264_loop_filter_chroma, which computes
@@ -896,13 +952,23 @@ fn filter_mb_edge_chroma<P: Pixel>(
                 // tc = (tc0_table << bit_shift) + 1 at all bit depths.
                 let tc = (get_tc0(qp, alpha_offset, cur_bs) << bit_shift) + 1;
                 if let Some((new_p0, new_q0)) =
-                    filter_normal_chroma(p0, p1, q0, q1, alpha, beta, tc)
+                    filter_normal_chroma::<P>(p0, p1, q0, q1, alpha, beta, tc)
                 {
+                    let np0: i32 = new_p0.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    trace!(is_vertical, edge, i, d, tc, np0, nq0, "DEBLOCK_CHROMA_OUT");
                     plane[off - step] = new_p0;
                     plane[off] = new_q0;
                 }
-            } else if let Some((new_p0, new_q0)) = filter_strong_chroma(p0, p1, q0, q1, alpha, beta)
+            } else if let Some((new_p0, new_q0)) =
+                filter_strong_chroma::<P>(p0, p1, q0, q1, alpha, beta)
             {
+                let np0: i32 = new_p0.to_i32();
+                let nq0: i32 = new_q0.to_i32();
+                trace!(
+                    is_vertical,
+                    edge, i, d, np0, nq0, "DEBLOCK_CHROMA_OUT strong"
+                );
                 plane[off - step] = new_p0;
                 plane[off] = new_q0;
             }
@@ -981,14 +1047,13 @@ fn deblock_neighbors(
     if mb_x > 0 {
         let left_field = mb_info[mb_idx - 1].mb_field;
         if mb_y & 1 == 1 {
-            // Bottom MB of the pair: the top half of the edge borders the
-            // field above the left MB when the modes differ.
+            // Bottom MB (FFmpeg h264_mvpred.h:521-533): both halves start at
+            // the top MB of the left pair; only a field-coded current MB reads
+            // the bottom one.
             if left_field != cur_field {
                 left_top -= stride;
             }
         } else if left_field != cur_field {
-            // Top MB of the pair: the bottom half of the edge borders the MB
-            // below the left one.
             left_bot += stride;
         }
     }
@@ -1120,11 +1185,14 @@ fn compute_luma_bs(
             };
 
             // FFmpeg h264_loopfilter.c:557-559: horizontal inter MB boundary
-            // with mixed interlace modes → bS=1, skip MV check.
+            // with mixed interlace modes → bS=1, skip MV check. FFmpeg only
+            // sets mv_done=1 there; the NNZ check below still runs and raises
+            // bS to 2 when either side has non-zero coefficients
+            // (h264_loopfilter.c:648-660).
             if is_mb_edge && !is_vertical && !p_intra && !q_intra {
                 let neighbor_field = mb_info[nbr.top.expect("top neighbor at mb_y > 0")].mb_field;
                 if cur.mb_field != neighbor_field {
-                    *bs_val = 1;
+                    *bs_val = if p_nnz != 0 || q_nnz != 0 { 2 } else { 1 };
                     continue;
                 }
             }
@@ -1228,8 +1296,16 @@ fn filter_mbaff_edge_luma<P: Pixel>(
             if cur_bs < 4 {
                 let tc0 = get_tc0(qp, alpha_offset, cur_bs);
                 if let Some((new_p0, new_p1, new_q0, new_q1)) =
-                    filter_normal_luma(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
+                    filter_normal_luma::<P>(p0, p1, p2, q0, q1, q2, alpha, beta, tc0)
                 {
+                    let np0: i32 = new_p0.to_i32();
+                    let np1: i32 = new_p1.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    let nq1: i32 = new_q1.to_i32();
+                    trace!(
+                        off,
+                        stride, cur_bs, tc0, np0, np1, nq0, nq1, "DEBLOCK_MBAFF_OUT"
+                    );
                     plane[off - 1] = new_p0;
                     plane[off - 2] = new_p1;
                     plane[off] = new_q0;
@@ -1239,8 +1315,18 @@ fn filter_mbaff_edge_luma<P: Pixel>(
                 let p3 = plane[off - 4].to_i32();
                 let q3 = plane[off + 3].to_i32();
                 if let Some((new_p0, new_p1, new_p2, new_q0, new_q1, new_q2)) =
-                    filter_strong_luma(p0, p1, p2, p3, q0, q1, q2, q3, alpha, beta)
+                    filter_strong_luma::<P>(p0, p1, p2, p3, q0, q1, q2, q3, alpha, beta)
                 {
+                    let np0: i32 = new_p0.to_i32();
+                    let np1: i32 = new_p1.to_i32();
+                    let np2: i32 = new_p2.to_i32();
+                    let nq0: i32 = new_q0.to_i32();
+                    let nq1: i32 = new_q1.to_i32();
+                    let nq2: i32 = new_q2.to_i32();
+                    trace!(
+                        off,
+                        stride, cur_bs, np0, np1, np2, nq0, nq1, nq2, "DEBLOCK_MBAFF_OUT strong"
+                    );
                     plane[off - 1] = new_p0;
                     plane[off - 2] = new_p1;
                     plane[off - 3] = new_p2;
@@ -1368,30 +1454,9 @@ fn compute_mbaff_vert_bs(
         let nbr_row = neighbor_block_row[i];
         let nbr_nnz = deblock_nnz(left, luma_block_idx(3, nbr_row));
 
-        if cur_nnz != 0 || nbr_nnz != 0 {
-            bs[i] = 2;
-        } else {
-            // MV check — use NNZ-based bS=1 minimum, skip MV check for simplicity
-            // The MV check is complex for mixed-mode and rarely matters vs NNZ.
-            // Use bS=1 conservatively for non-zero MV difference.
-            let cur_blk = luma_block_idx(0, cur_block_row);
-            let nbr_blk = luma_block_idx(3, nbr_row);
-            let mvy_limit: u16 = if cur.mb_field { 2 } else { 4 };
-            if check_mv(
-                cur.ref_poc[cur_blk],
-                left.ref_poc[nbr_blk],
-                cur.mv[cur_blk],
-                left.mv[nbr_blk],
-                cur.ref_poc_l1[cur_blk],
-                left.ref_poc_l1[nbr_blk],
-                cur.mv_l1[cur_blk],
-                left.mv_l1[nbr_blk],
-                cur.list_count,
-                mvy_limit,
-            ) {
-                bs[i] = 1;
-            }
-        }
+        // FFmpeg h264_loopfilter.c:779: bS = 1 + !!(nnz_q | nnz_p); the mixed
+        // first edge never runs the MV check, so bS is at least 1.
+        bs[i] = 1 + u8::from(cur_nnz != 0 || nbr_nnz != 0);
     }
 
     bs
@@ -1674,23 +1739,9 @@ fn deblock_mbaff_horiz_edge0(
                 if cur_nnz != 0 || above_nnz != 0 {
                     *bs_val = 2;
                 } else {
-                    let cur_blk = luma_block_idx(i, 0);
-                    let above_blk = luma_block_idx(i, 3);
-                    let mvy_limit: u16 = if cur.mb_field { 2 } else { 4 };
-                    if check_mv(
-                        cur.ref_poc[cur_blk],
-                        above.ref_poc[above_blk],
-                        cur.mv[cur_blk],
-                        above.mv[above_blk],
-                        cur.ref_poc_l1[cur_blk],
-                        above.ref_poc_l1[above_blk],
-                        cur.mv_l1[cur_blk],
-                        above.mv_l1[above_blk],
-                        cur.list_count,
-                        mvy_limit,
-                    ) {
-                        *bs_val = 1;
-                    }
+                    // FFmpeg h264_loopfilter.c:521-529: bS = 1 + !!(nnz),
+                    // with no MV check on this special edge.
+                    *bs_val = 1;
                 }
             }
         }
@@ -1969,9 +2020,87 @@ fn deblock_mb(
             }
         }
 
-        // --- Chroma edges (4:2:0: 2 edges per direction) ---
+        // --- 4:4:4 chroma: same bS array and luma edge filter, chroma QP ---
+        // FFmpeg h264_loopfilter.c:798-830 filters Cb/Cr with
+        // filter_mb_edgev/h and the luma bS for every edge (no 2:1 edge
+        // mapping), using the per-component chroma QP.
+        if pic.chroma_format_idc == 3 {
+            for (edge, &bs_edge) in luma_bs.iter().enumerate() {
+                if mb_info[mb_idx].transform_8x8 && (edge == 1 || edge == 3) {
+                    continue;
+                }
+                if bs_edge == [0, 0, 0, 0] {
+                    continue;
+                }
+                if edge == 0 && skip_mb_edge {
+                    continue;
+                }
+                if edge == 0 && first_edge_done {
+                    continue;
+                }
+                for (comp, &offset) in chroma_qp_index_offset.iter().enumerate() {
+                    let chroma_qp_cur = chroma_qp(cur_qp, offset, bit_depth_luma);
+                    let qp = if edge == 0 {
+                        let neighbor_qp = if is_vertical && mb_x > 0 {
+                            Some(chroma_qp(mb_info[mb_idx - 1].qp, offset, bit_depth_luma))
+                        } else if !is_vertical && has_above {
+                            Some(chroma_qp(
+                                mb_info[nbr.top.expect("top neighbor")].qp,
+                                offset,
+                                bit_depth_luma,
+                            ))
+                        } else {
+                            None
+                        };
+                        neighbor_qp.map_or(chroma_qp_cur, |nq| avg_qp(chroma_qp_cur, nq))
+                    } else {
+                        chroma_qp_cur
+                    };
+                    if pic.is_high_depth() {
+                        let plane = if comp == 0 {
+                            &mut pic.u16
+                        } else {
+                            &mut pic.v16
+                        };
+                        filter_mb_edge_luma::<u16>(
+                            is_vertical,
+                            plane,
+                            luma_stride,
+                            luma_base,
+                            edge,
+                            bs_edge,
+                            qp,
+                            alpha_c0_offset,
+                            beta_offset,
+                            mb_x,
+                            mb_y,
+                        );
+                    } else {
+                        let plane = if comp == 0 { &mut pic.u } else { &mut pic.v };
+                        filter_mb_edge_luma::<u8>(
+                            is_vertical,
+                            plane,
+                            luma_stride,
+                            luma_base,
+                            edge,
+                            bs_edge,
+                            qp,
+                            alpha_c0_offset,
+                            beta_offset,
+                            mb_x,
+                            mb_y,
+                        );
+                    }
+                }
+            }
+        }
+
+        // --- Chroma edges (4:2:0/4:2:2) ---
         // Cb and Cr use separate chroma_qp_index_offsets (PPS [0] and [1]).
         let chroma_bs = derive_chroma_bs(&luma_bs, is_vertical, pic.chroma_format_idc == 2);
+        if pic.chroma_format_idc == 3 {
+            continue;
+        }
         for (edge, &bs_edge) in chroma_bs.iter().enumerate() {
             if bs_edge == [0, 0, 0, 0] {
                 continue;
@@ -2169,6 +2298,20 @@ pub fn deblock_frame(
             });
         }
     });
+
+    if std::env::var_os("OX_DUMP_DEBLOCK").is_some() {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/var/cache/zstd5/vec2/run3/plane_dump.bin")
+        {
+            let _ = f.write_all(&pic.y);
+            let _ = f.write_all(&pic.u);
+            let _ = f.write_all(&pic.v);
+            let _ = f.write_all(format!("YSIZE {}", pic.y.len()).as_bytes());
+        }
+    }
 }
 
 /// Deblock a single MB row (progressive, non-MBAFF).
@@ -2221,6 +2364,20 @@ pub fn deblock_row_mbaff(
                 slice_table,
                 slice_params,
             );
+        }
+    }
+
+    if std::env::var_os("OX_DUMP_DEBLOCK").is_some() {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/var/cache/zstd5/vec2/run3/plane_dump.bin")
+        {
+            let _ = f.write_all(format!("PAIRROW {} YSIZE {}\n", pair_row, pic.y.len()).as_bytes());
+            let _ = f.write_all(&pic.y);
+            let _ = f.write_all(&pic.u);
+            let _ = f.write_all(&pic.v);
         }
     }
 }
@@ -2858,7 +3015,7 @@ mod tests {
         let mb_info = vec![MbDeblockInfo {
             is_intra: false,
             qp: 30,
-            non_zero_count: [0; 40],
+            non_zero_count: [0; 48],
             ref_poc: [0; 16],
             mv: [[0, 0]; 16],
             ..Default::default()
@@ -2887,7 +3044,7 @@ mod tests {
         let mb_info = vec![MbDeblockInfo {
             is_intra: true,
             qp: 30,
-            non_zero_count: [1; 40],
+            non_zero_count: [1; 48],
             ref_poc: [0; 16],
             mv: [[0, 0]; 16],
             ..Default::default()
@@ -2926,7 +3083,7 @@ mod tests {
             MbDeblockInfo {
                 is_intra: true,
                 qp: 51,
-                non_zero_count: [0; 40],
+                non_zero_count: [0; 48],
                 ref_poc: [0; 16],
                 mv: [[0, 0]; 16],
                 ..Default::default()
@@ -2934,7 +3091,7 @@ mod tests {
             MbDeblockInfo {
                 is_intra: true,
                 qp: 51,
-                non_zero_count: [0; 40],
+                non_zero_count: [0; 48],
                 ref_poc: [0; 16],
                 mv: [[0, 0]; 16],
                 ..Default::default()
@@ -2994,7 +3151,7 @@ mod tests {
             MbDeblockInfo {
                 is_intra: true,
                 qp: 51,
-                non_zero_count: [0; 40],
+                non_zero_count: [0; 48],
                 ref_poc: [0; 16],
                 mv: [[0, 0]; 16],
                 ..Default::default()
@@ -3002,7 +3159,7 @@ mod tests {
             MbDeblockInfo {
                 is_intra: true,
                 qp: 51,
-                non_zero_count: [0; 40],
+                non_zero_count: [0; 48],
                 ref_poc: [0; 16],
                 mv: [[0, 0]; 16],
                 ..Default::default()
@@ -3163,7 +3320,7 @@ mod tests {
             .map(|_| MbDeblockInfo {
                 qp: 28,
                 is_intra: true,
-                non_zero_count: [16; 40],
+                non_zero_count: [16; 48],
                 ..Default::default()
             })
             .collect();

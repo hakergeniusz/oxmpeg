@@ -63,6 +63,9 @@ pub struct DpbEntry {
     pub mb_intra: Vec<bool>,
     /// True when the picture is an MBAFF frame.
     pub mbaff: bool,
+    /// True when the picture was coded as separate fields (FFmpeg
+    /// H264Picture.field_picture: picture_structure != PICT_FRAME).
+    pub field_picture: bool,
     /// Per-MB field (interlaced) flag.
     pub mb_field: Vec<bool>,
     /// Per-MB classification bits (subset of FFmpeg's MB_TYPE_*).
@@ -106,6 +109,7 @@ pub struct PictureMbData {
     /// Top/bottom field POCs (FFmpeg `H264Picture.field_poc`).
     pub field_poc: [i32; 2],
     pub mbaff: bool,
+    pub field_picture: bool,
     pub mb_field: Vec<bool>,
     pub mb_kind: Vec<u8>,
     pub raw_l0: Vec<i8>,
@@ -178,7 +182,7 @@ impl Dpb {
         poc: i32,
         frame_num: u32,
     ) -> Option<usize> {
-        self.store_placeholder_fields(pic, poc, [poc, poc], 0, frame_num)
+        self.store_placeholder_fields(pic, poc, [poc, poc], 0, frame_num, false)
     }
 
     /// Store a placeholder with explicit field POCs and reference mask.
@@ -190,6 +194,7 @@ impl Dpb {
         field_poc: [i32; 2],
         ref_mask: u8,
         frame_num: u32,
+        field_picture: bool,
     ) -> Option<usize> {
         // Use zero-capacity Vecs for MV/ref data — finalize_entry replaces them.
         // This avoids allocating ~1.5MB that would be immediately overwritten.
@@ -207,6 +212,7 @@ impl Dpb {
             ref_info_l1: Vec::new(),
             mb_intra: Vec::new(),
             mbaff: false,
+            field_picture,
             mb_field: Vec::new(),
             mb_kind: Vec::new(),
             raw_l0: Vec::new(),
@@ -243,6 +249,7 @@ impl Dpb {
             entry.mb_intra = data.mb_intra;
             entry.field_poc = data.field_poc;
             entry.mbaff = data.mbaff;
+            entry.field_picture = data.field_picture;
             entry.mb_field = data.mb_field;
             entry.mb_kind = data.mb_kind;
             entry.raw_l0 = data.raw_l0;
@@ -469,6 +476,7 @@ mod tests {
             ref_info_l1: vec![-1i8; 16],
             mb_intra: vec![false; 1],
             mbaff: false,
+            field_picture: false,
             mb_field: vec![false; 1],
             mb_kind: vec![0; 1],
             raw_l0: vec![-1; 4],

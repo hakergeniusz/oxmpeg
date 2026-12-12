@@ -28,6 +28,14 @@ source scripts/agent_env.sh <id>
 `TMPDIR` (FATE tests use fixed temp filenames), and a private snapshot dir.
 Conformance assets in `/var/cache/zstd5/wedeo-ref/` are read-only.
 
+Large temp artifacts (raw YUV decodes, hundreds of MB per vector) do not follow
+`TMPDIR`: `scripts/oxmpeg_utils.py` (`large_temp_dir()`) resolves
+`$OXMPEG_TMP_DIR` first, then the shared scratch
+`/mnt/remote-cache/rust-build-cache/wedeo/tmp`, then `TMPDIR`, then the system
+temp dir. Keep multi-hundred-MB dumps off the nearly-full local nvme; export
+`OXMPEG_TMP_DIR` explicitly if the shared scratch is not usable on your box.
+Temp files are removed after each vector.
+
 ## Implementation contract
 
 1. Read the FFmpeg C reference listed in `scripts/work_units.toml` from

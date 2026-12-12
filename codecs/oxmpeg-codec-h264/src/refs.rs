@@ -1379,6 +1379,7 @@ mod tests {
             ref_info_l1: vec![-1i8; 16],
             mb_intra: vec![false; 1],
             mbaff: false,
+            field_picture: false,
             mb_field: vec![false; 1],
             mb_kind: vec![0; 1],
             raw_l0: Vec::new(),

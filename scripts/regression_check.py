@@ -21,13 +21,14 @@ Requires:
 """
 
 import argparse
+import shutil
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from conformance_full import SNAPSHOT_PATH, load_snapshot
-from oxmpeg_utils import find_oxmpeg_binary
+from oxmpeg_utils import pin_run_binaries
 from framecrc_compare import compare_one
 
 
@@ -51,33 +52,43 @@ def main():
         print("Snapshot has no passing files.", file=sys.stderr)
         sys.exit(2)
 
-    oxmpeg_bin = find_oxmpeg_binary()
     t0 = time.monotonic()
     regressions = []
     tested = 0
     skipped = 0
 
-    for fname in known_passing:
-        fpath = Path(args.fate_dir) / fname
-        if not fpath.exists():
-            skipped += 1
-            if args.verbose:
-                print(f"  SKIP  {fname} (not found)")
-            continue
+    # This runner hashes PATH ffmpeg as its reference; pin whatever it would use.
+    ffmpeg_path = shutil.which("ffmpeg")
+    with pin_run_binaries(
+        need_ffmpeg=bool(ffmpeg_path),
+        ffmpeg_bin=Path(ffmpeg_path) if ffmpeg_path else None,
+    ) as pins:
+        oxmpeg_bin = pins.oxmpeg.path
+        ffmpeg_bin = pins.ffmpeg.path if pins.ffmpeg else None
 
-        tested += 1
-        try:
-            total, matching, diff_frames, _ = compare_one(fpath, oxmpeg_bin)
-        except Exception as e:
-            regressions.append((fname, -1, -1))
-            print(f"  ERROR     {fname}: {e}")
-            continue
+        for fname in known_passing:
+            fpath = Path(args.fate_dir) / fname
+            if not fpath.exists():
+                skipped += 1
+                if args.verbose:
+                    print(f"  SKIP  {fname} (not found)")
+                continue
 
-        if diff_frames:
-            regressions.append((fname, matching, total))
-            print(f"  REGRESSION  {fname} ({matching}/{total})")
-        elif args.verbose:
-            print(f"  OK    {fname}")
+            tested += 1
+            try:
+                total, matching, diff_frames, _ = compare_one(
+                    fpath, oxmpeg_bin, ffmpeg_bin=ffmpeg_bin,
+                )
+            except Exception as e:
+                regressions.append((fname, -1, -1))
+                print(f"  ERROR     {fname}: {e}")
+                continue
+
+            if diff_frames:
+                regressions.append((fname, matching, total))
+                print(f"  REGRESSION  {fname} ({matching}/{total})")
+            elif args.verbose:
+                print(f"  OK    {fname}")
 
     elapsed = time.monotonic() - t0
 

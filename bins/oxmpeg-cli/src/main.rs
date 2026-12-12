@@ -10,6 +10,7 @@
 //   oxmpeg-cli -i in.mp4 -filter_complex '[0:v]hflip[v]' -map '[v]' out.mp4
 //   oxmpeg-cli -ss 1 -t 2 -vf hflip -i input.mp4 out.mp4 (time window + filters)
 //   oxmpeg-cli -f rawvideo -pix_fmt yuv420p -s 64x48 -framerate 30 -i in.yuv -c:v h264 -b:v 100k out.h264 (encode raw YUV)
+//   oxmpeg-cli -f rawvideo -pix_fmt yuv420p -s 64x48 -framerate 30 -i in.yuv -c:v hevc -b:v 300k -f hevc out.hevc
 //   oxmpeg-cli -codecs / -formats                        (list registered codecs/formats)
 //
 // Reference: FFmpeg fftools/ffmpeg_opt.c option table, opt_map() and
@@ -43,6 +44,7 @@ use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
 use oxmpeg_encoder_h264 as _;
+use oxmpeg_encoder_hevc as _;
 use oxmpeg_ffv1_oxideav as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
@@ -422,6 +424,20 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                 let value = take_value!(arg);
                 opts.record(scope_at(args, i, input_index), arg, &value);
                 opts.bitrate_audio = Some(parse_bitrate(&value));
+            }
+            // VBV limits are codec options; normalize bitrate suffixes so
+            // `-maxrate 300k` reaches the encoder as plain bits/s.
+            "-maxrate" | "-vbv-maxrate" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                opts.codec_options
+                    .push(("maxrate".into(), parse_bitrate(&value).to_string()));
+            }
+            "-bufsize" | "-vbv-bufsize" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                opts.codec_options
+                    .push(("bufsize".into(), parse_bitrate(&value).to_string()));
             }
 
             "-q:v" | "-qscale:v" | "-q" => {
@@ -1286,6 +1302,9 @@ fn print_usage() {
     println!(
         "  oxmpeg-cli -f rawvideo -pix_fmt yuv420p -s 64x48 -framerate 30 -i in.yuv -c:v h264 -b:v 100k -y out.h264"
     );
+    println!(
+        "  oxmpeg-cli -f rawvideo -pix_fmt yuv420p -s 64x48 -framerate 30 -i in.yuv -c:v hevc -b:v 300k -maxrate 300k -bufsize 60000 -f hevc -y out.hevc"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1624,13 +1643,13 @@ fn print_stats(enabled: bool, frames: u64, packets: u64, started: Instant, time_
 }
 
 /// Encode a raw YUV 4:2:0 file (-f rawvideo, see the usage text) to an
-/// Annex B H.264 stream.
+/// Annex B H.264 or HEVC stream.
 ///
 /// There is no rawvideo demuxer in the format registry, so frames are read
 /// straight from the input file and packets written straight to the output;
 /// the encoder itself comes from the registry, so -c:v / -b:v / -q:v / codec
 /// options behave as on the transcode path. Only yuv420p input is supported
-/// (the H.264 encoder's pixel format), and the output is always Annex B.
+/// (both encoders' pixel format), and the output is always Annex B.
 fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
     use std::io::{Read as _, Write as _};
 
@@ -1670,21 +1689,26 @@ fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
             .ok_or_else(|| Error::Other(format!("Unknown video codec: '{name}'")))?,
         None => CodecId::H264,
     };
-    if codec_id != CodecId::H264 {
-        return Err(Error::Other(format!(
-            "rawvideo input can only be encoded to H.264, not '{}'",
-            codec_id.name()
-        )));
-    }
+    let annexb_format = match codec_id {
+        CodecId::H264 => "h264",
+        CodecId::Hevc => "hevc",
+        _ => {
+            return Err(Error::Other(format!(
+                "rawvideo input can only be encoded to H.264 or HEVC, not '{}'",
+                codec_id.name()
+            )));
+        }
+    };
 
     let output_path = opts.output.as_deref().unwrap();
-    // The H.264 muxer is Annex B only (no container): refuse a container
-    // format instead of silently writing an elementary stream into it.
+    // These muxers are Annex B only (no container): refuse a container format
+    // instead of silently writing an elementary stream into it.
     if let Some(ref f) = opts.format
-        && f != "h264"
+        && f != annexb_format
     {
         return Err(Error::Other(format!(
-            "rawvideo input currently produces Annex B H.264 only, not '{f}'"
+            "rawvideo input with -c:v {} produces Annex B '{annexb_format}' only, not '{f}'",
+            codec_id.name()
         )));
     }
 
