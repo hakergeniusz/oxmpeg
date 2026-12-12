@@ -24,12 +24,11 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oxmpeg_utils import atomic_write_text, pin_run_binaries, run_framecrc
+from oxmpeg_utils import atomic_write_text, new_temp_path, pin_run_binaries, run_framecrc
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_DIR = ROOT / "test_suites" / "h264"
@@ -148,8 +147,7 @@ def compare_one_md5(
     expected_md5: str,
 ) -> tuple[str, str]:
     """Compare MD5 of raw YUV output. Returns (status, detail)."""
-    with tempfile.NamedTemporaryFile(suffix=".yuv", delete=False) as f:
-        yuv_path = Path(f.name)
+    yuv_path = new_temp_path(suffix=".yuv")
     try:
         result = subprocess.run(
             [str(oxmpeg_bin), str(input_path), "--raw-yuv", str(yuv_path)],
