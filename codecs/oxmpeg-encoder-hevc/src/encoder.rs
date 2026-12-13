@@ -69,7 +69,7 @@ use crate::rate_control::{
     PictureKind, RateControl, resolve_b_qp_offset, resolve_bitrate, resolve_fps,
     resolve_i_qp_offset, resolve_vbv,
 };
-use crate::sao::{self, SaoPlan};
+use crate::sao::{self, CtbStats, SaoPlan};
 use crate::transform::{self, chroma_qp};
 
 /// Chroma samples per CTB side for 4:2:0.
@@ -488,14 +488,18 @@ impl<'a> SliceCoder<'a> {
     }
 
     /// Code the whole picture's slice data and return the RBSP bytes.
-    fn encode_picture(&mut self) -> Vec<u8> {
+    ///
+    /// `sao_stats` carries the analysis pass's per-CTB distortion statistics
+    /// when SAO is on: each CTB's parameters are then decided by exact
+    /// rate-distortion while its syntax is written.
+    fn encode_picture(&mut self, sao_stats: Option<&[CtbStats]>) -> Vec<u8> {
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
         let mut ctb = 0u32;
         for ctb_y in 0..self.params.ctb_height {
             for ctb_x in 0..self.params.ctb_width {
                 let x0 = ctb_x as usize * CTB_SIZE as usize;
                 let y0 = ctb_y as usize * CTB_SIZE as usize;
-                self.write_sao_params(ctb as usize, ctb_x > 0, ctb_y > 0);
+                self.write_sao_params(ctb as usize, ctb_x > 0, ctb_y > 0, sao_stats);
                 match self.slice_type {
                     SliceType::I => self.encode_ctb_i(x0, y0),
                     SliceType::P | SliceType::B => self.encode_ctb_inter(x0, y0),
@@ -601,18 +605,16 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    /// Choose SAO parameters per CTB and component from the deblocked
-    /// reconstruction against the source, minimising distortion plus a rate
-    /// penalty. PCM CTBs are left unfiltered: the decoder restores their
-    /// samples around SAO anyway.
-    fn decide_sao(&self) -> SaoPlan {
+    /// Gather per-CTB SAO distortion statistics from the deblocked
+    /// reconstruction against the source. PCM CTBs keep empty statistics:
+    /// the decoder restores their samples around SAO anyway.
+    fn sao_stats(&self) -> Vec<CtbStats> {
         let ctb_width = self.params.ctb_width as usize;
         let ctb_height = self.params.ctb_height as usize;
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
         let ctb = CTB_SIZE as usize;
-        let lambda2 = self.lambda2();
-        let mut plan = vec![SaoParams::default(); ctb_width * ctb_height];
+        let mut stats = vec![CtbStats::default(); ctb_width * ctb_height];
         for ctb_y in 0..ctb_height {
             for ctb_x in 0..ctb_width {
                 let rs = ctb_y * ctb_width + ctb_x;
@@ -637,52 +639,153 @@ impl<'a> SliceCoder<'a> {
                     width: size.min(self.pic.widths[c] - x0),
                     height: size.min(self.pic.heights[c] - y0),
                 };
-                let luma = region(0, x0, y0, ctb);
-                let cb = region(1, x0 / 2, y0 / 2, CHROMA_CTB);
-                let cr = region(2, x0 / 2, y0 / 2, CHROMA_CTB);
+                stats[rs] = sao::ctb_stats(
+                    &region(0, x0, y0, ctb),
+                    &region(1, x0 / 2, y0 / 2, CHROMA_CTB),
+                    &region(2, x0 / 2, y0 / 2, CHROMA_CTB),
+                );
+            }
+        }
+        stats
+    }
+
+    /// `sao_param()` (H.265 7.3.8.3) for one CTB.
+    ///
+    /// With per-CTB statistics from the analysis pass the parameters are
+    /// decided here by exact rate-distortion: every candidate's syntax,
+    /// merge flags included, is trial-coded on a clone of the CABAC state.
+    /// The plan always holds a CTB's *effective* parameters (a merged CTB's
+    /// are its neighbour's), because later CTBs merge against what the
+    /// decoder will use.
+    fn write_sao_params(
+        &mut self,
+        rs: usize,
+        left: bool,
+        up: bool,
+        sao_stats: Option<&[CtbStats]>,
+    ) {
+        let ctb_width = self.params.ctb_width as usize;
+        if self.sao.is_none() {
+            return;
+        }
+        let left_params = (left && !rs.is_multiple_of(ctb_width))
+            .then(|| self.sao.as_ref().expect("checked above")[rs - 1].clone());
+        let up_params = (up && rs / ctb_width > 0)
+            .then(|| self.sao.as_ref().expect("checked above")[rs - ctb_width].clone());
+        if let Some(stats) = sao_stats {
+            let x0 = (rs % ctb_width) * CTB_SIZE as usize;
+            let y0 = (rs / ctb_width) * CTB_SIZE as usize;
+            let pcm = self.is_pcm[(y0 >> 3) * self.min_pu_width + (x0 >> 3)] != 0;
+            if !pcm
+                && let Some(chosen) =
+                    self.decide_ctb_sao(&stats[rs], left_params.as_ref(), up_params.as_ref())
+            {
+                self.sao.as_mut().expect("checked above")[rs] = chosen;
+            }
+        }
+        let cur = self.sao.as_ref().expect("checked above")[rs].clone();
+        if left_params.as_ref().is_some_and(|l| cur == *l) {
+            self.sao.as_mut().expect("checked above")[rs] =
+                left_params.clone().expect("merge implies left");
+        } else if up_params.as_ref().is_some_and(|u| cur == *u) {
+            self.sao.as_mut().expect("checked above")[rs] =
+                up_params.clone().expect("merge implies up");
+        }
+        let flags = self.sh.slice_sample_adaptive_offset_flag;
+        Self::write_sao_syntax(
+            &mut self.cabac,
+            &mut self.ctx,
+            &mut self.bw,
+            &cur,
+            left_params.as_ref(),
+            up_params.as_ref(),
+            flags,
+        );
+    }
+
+    /// Exact rate-distortion choice of one CTB's SAO parameters. `left` and
+    /// `up` are the neighbours' effective parameters, already decided, so
+    /// merging is scored against its true syntax cost.
+    fn decide_ctb_sao(
+        &self,
+        stats: &CtbStats,
+        left: Option<&SaoParams>,
+        up: Option<&SaoParams>,
+    ) -> Option<SaoParams> {
+        let lambda2 = self.lambda2();
+        let flags = self.sh.slice_sample_adaptive_offset_flag;
+        let mut candidates: Vec<(f64, SaoParams)> = Vec::new();
+        for luma in sao::luma_candidates(stats, lambda2) {
+            for (cb, cr) in sao::chroma_candidates(stats, lambda2) {
                 let mut params = SaoParams::default();
-                sao::decide_luma(&luma, lambda2).write_into(&mut params, 0);
-                let (cb_choice, cr_choice) = sao::decide_chroma(&cb, &cr, lambda2);
-                cb_choice.write_into(&mut params, 1);
-                cr_choice.write_into(&mut params, 2);
+                luma.write_into(&mut params, 0);
+                cb.write_into(&mut params, 1);
+                cr.write_into(&mut params, 2);
                 for c in 0..3 {
                     params
                         .compute_offset_vals(c, 0)
                         .expect("valid SAO component index");
                 }
-                plan[rs] = params;
+                candidates.push((luma.dist + cb.dist + cr.dist, params));
             }
         }
-        plan
+        for p in left.into_iter().chain(up) {
+            candidates.push((stats.distortion(p), p.clone()));
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut best: Option<(f64, SaoParams)> = None;
+        for (dist, params) in candidates {
+            // Sorted by distortion and rate is nonnegative: nothing later can
+            // beat the best cost.
+            if best.as_ref().is_some_and(|(cost, _)| dist >= *cost) {
+                break;
+            }
+            let rate = self.sao_rate(&params, left, up, flags);
+            let cost = dist + lambda2 * rate;
+            if best.as_ref().is_none_or(|(c, _)| cost < *c) {
+                best = Some((cost, params));
+            }
+        }
+        best.map(|(_, p)| p)
     }
 
-    /// `sao_param()` (H.265 7.3.8.3) for one CTB, from the pre-decided plan.
-    ///
-    /// Merge flags are written when the decided parameters equal the left or
-    /// upper CTB's; a merged CTB then codes no further syntax.
-    fn write_sao_params(&mut self, rs: usize, left: bool, up: bool) {
-        let ctb_width = self.params.ctb_width as usize;
-        let (cur, left_params, up_params) = match &self.sao {
-            Some(plan) => (
-                plan[rs].clone(),
-                (left && !rs.is_multiple_of(ctb_width)).then(|| plan[rs - 1].clone()),
-                (up && rs / ctb_width > 0).then(|| plan[rs - ctb_width].clone()),
-            ),
-            None => return,
-        };
-        let flags = self.sh.slice_sample_adaptive_offset_flag;
-        let mut merge_left = false;
-        let mut merge_up = false;
+    /// Exact cost in bits of coding one CTB's SAO syntax, measured on a
+    /// clone of the current CABAC state (contexts and arithmetic coder).
+    fn sao_rate(
+        &self,
+        params: &SaoParams,
+        left: Option<&SaoParams>,
+        up: Option<&SaoParams>,
+        flags: [bool; 3],
+    ) -> f64 {
+        let mut cabac = self.cabac.clone();
+        let mut ctx = self.ctx;
+        let mut bw = BitWriter::default();
+        let before = cabac.pending_cost();
+        Self::write_sao_syntax(&mut cabac, &mut ctx, &mut bw, params, left, up, flags);
+        bw.bits_written() as f64 + cabac.pending_cost() - before
+    }
+
+    /// `sao_param()` syntax for one CTB: merge flags derived from equality
+    /// with the neighbour's effective parameters, then the per-component
+    /// type, offsets and band position or edge class.
+    fn write_sao_syntax(
+        cabac: &mut CabacEncoder,
+        ctx: &mut [u8; HEVC_CONTEXTS],
+        bw: &mut BitWriter,
+        cur: &SaoParams,
+        left: Option<&SaoParams>,
+        up: Option<&SaoParams>,
+        flags: [bool; 3],
+    ) {
+        let merge_left = left.is_some_and(|l| cur == l);
+        let merge_up = !merge_left && up.is_some_and(|u| cur == u);
         if flags[0] || flags[1] {
-            if let Some(l) = left_params {
-                merge_left = cur == l;
-                self.encode_bin(ctx::SAO_MERGE_FLAG_OFFSET, merge_left);
+            if left.is_some() {
+                cabac.encode_bin(bw, &mut ctx[ctx::SAO_MERGE_FLAG_OFFSET], merge_left);
             }
-            if let Some(u) = up_params
-                && !merge_left
-            {
-                merge_up = cur == u;
-                self.encode_bin(ctx::SAO_MERGE_FLAG_OFFSET, merge_up);
+            if up.is_some() && !merge_left {
+                cabac.encode_bin(bw, &mut ctx[ctx::SAO_MERGE_FLAG_OFFSET], merge_up);
             }
         }
         if merge_left || merge_up {
@@ -695,37 +798,37 @@ impl<'a> SliceCoder<'a> {
             let sao_type = cur.type_idx[c_idx];
             if c_idx != 2 {
                 let coded = sao_type != SaoType::NotApplied;
-                self.encode_bin(ctx::SAO_TYPE_IDX_OFFSET, coded);
+                cabac.encode_bin(bw, &mut ctx[ctx::SAO_TYPE_IDX_OFFSET], coded);
                 if coded {
-                    self.encode_bypass(sao_type == SaoType::Edge);
+                    cabac.encode_bypass(bw, sao_type == SaoType::Edge);
                 }
             }
             if sao_type == SaoType::NotApplied {
                 continue;
             }
             for i in 0..4 {
-                self.write_sao_offset_abs(cur.offset_abs[c_idx][i]);
+                Self::write_sao_offset_abs(cabac, bw, cur.offset_abs[c_idx][i]);
             }
             if sao_type == SaoType::Band {
                 for i in 0..4 {
                     if cur.offset_abs[c_idx][i] != 0 {
-                        self.encode_bypass(cur.offset_sign[c_idx][i] != 0);
+                        cabac.encode_bypass(bw, cur.offset_sign[c_idx][i] != 0);
                     }
                 }
-                self.encode_bypass_bits(u32::from(cur.band_position[c_idx]), 5);
+                cabac.encode_bypass_bits(bw, u32::from(cur.band_position[c_idx]), 5);
             } else if c_idx != 2 {
-                self.encode_bypass_bits(u32::from(cur.eo_class[c_idx]), 2);
+                cabac.encode_bypass_bits(bw, u32::from(cur.eo_class[c_idx]), 2);
             }
         }
     }
 
     /// Truncated-unary `sao_offset_abs` (cMax 7 at 8 bits).
-    fn write_sao_offset_abs(&mut self, value: i32) {
+    fn write_sao_offset_abs(cabac: &mut CabacEncoder, bw: &mut BitWriter, value: i32) {
         for _ in 0..value {
-            self.encode_bypass(true);
+            cabac.encode_bypass(bw, true);
         }
         if value < sao::MAX_OFFSET {
-            self.encode_bypass(false);
+            cabac.encode_bypass(bw, false);
         }
     }
 
@@ -2994,19 +3097,21 @@ impl HevcEncoder {
             sao: sao_plan,
         };
         let (slice_data, recon, mvf) = if self.params.sao {
-            // Analysis pass without SAO syntax, then a final pass that codes
-            // the parameters chosen from the deblocked reconstruction.
-            let plan = {
+            // Analysis pass without SAO syntax, then a final pass that decides
+            // and codes each CTB's parameters by exact rate-distortion against
+            // the deblocked reconstruction.
+            let stats = {
                 let mut probe = SliceCoder::new(make_setup(None), ctb_count);
-                let _ = probe.encode_picture();
-                probe.decide_sao()
+                let _ = probe.encode_picture(None);
+                probe.sao_stats()
             };
+            let plan = vec![SaoParams::default(); ctb_count as usize];
             let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
-            let data = writer.encode_picture();
+            let data = writer.encode_picture(Some(&stats));
             (data, writer.pic, writer.mvf)
         } else {
             let mut writer = SliceCoder::new(make_setup(None), ctb_count);
-            let data = writer.encode_picture();
+            let data = writer.encode_picture(None);
             (data, writer.pic, writer.mvf)
         };
         self.finish_picture(recon, poc, SliceType::I, mvf, [RefPicList::default(); 2]);
@@ -3227,19 +3332,21 @@ impl HevcEncoder {
             sao: sao_plan,
         };
         let (slice_data, recon, mvf) = if self.params.sao {
-            // Analysis pass without SAO syntax, then a final pass that codes
-            // the parameters chosen from the deblocked reconstruction.
-            let plan = {
+            // Analysis pass without SAO syntax, then a final pass that decides
+            // and codes each CTB's parameters by exact rate-distortion against
+            // the deblocked reconstruction.
+            let stats = {
                 let mut probe = SliceCoder::new(make_setup(None), ctb_count);
-                let _ = probe.encode_picture();
-                probe.decide_sao()
+                let _ = probe.encode_picture(None);
+                probe.sao_stats()
             };
+            let plan = vec![SaoParams::default(); ctb_count as usize];
             let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
-            let data = writer.encode_picture();
+            let data = writer.encode_picture(Some(&stats));
             (data, writer.pic, writer.mvf)
         } else {
             let mut writer = SliceCoder::new(make_setup(None), ctb_count);
-            let data = writer.encode_picture();
+            let data = writer.encode_picture(None);
             (data, writer.pic, writer.mvf)
         };
         self.refs = refs;
@@ -3724,5 +3831,50 @@ mod tests {
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
         assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    #[test]
+    fn tmp_debug_sao_b() {
+        for sao in ["0", "1"] {
+            for bframes in ["0", "2"] {
+                let f = |t: u32| frame(64, 48, move |x, y| ((x * (5 + t) + y * 11) % 256) as u8);
+                let mut b = builder(64, 48, 30);
+                b.options.set("bframes", bframes);
+                b.options.set("sao", sao);
+                let mut enc = HevcEncoder::new(&b).unwrap();
+                let mut packets = Vec::new();
+                for t in 0..8 {
+                    enc.send_frame(Some(&f(t))).unwrap();
+                    while let Ok(p) = enc.receive_packet() {
+                        packets.push(p.data.data().to_vec());
+                    }
+                }
+                enc.send_frame(None).unwrap();
+                while let Ok(p) = enc.receive_packet() {
+                    packets.push(p.data.data().to_vec());
+                }
+                let dec = decode_packets(&packets);
+                let v = dec.video().unwrap();
+                let recon = enc.last_recon.as_ref().unwrap();
+                let mut first = None;
+                'outer: for c in 0..3 {
+                    let p = &v.planes[c];
+                    let bytes = p.buffer.data();
+                    let shift = usize::from(c > 0);
+                    let w = (v.width as usize) >> shift;
+                    let h = (v.height as usize) >> shift;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let dv = bytes[p.offset + y * p.linesize + x];
+                            if dv != recon[c][y * w + x] {
+                                first = Some((c, x, y, dv, recon[c][y * w + x]));
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                eprintln!("sao={sao} bframes={bframes} first_mismatch={first:?}");
+            }
+        }
     }
 }

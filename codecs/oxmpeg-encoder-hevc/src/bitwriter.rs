@@ -77,6 +77,11 @@ impl BitWriter {
         self.used == 0
     }
 
+    /// Number of bits written so far.
+    pub fn bits_written(&self) -> usize {
+        self.data.len() * 8 - usize::from((8 - self.used) & 7)
+    }
+
     /// `pcm_alignment_zero_bit` (H.265 7.3.8.7): zero bits up to a byte boundary.
     pub fn byte_align_zero(&mut self) {
         while !self.is_byte_aligned() {

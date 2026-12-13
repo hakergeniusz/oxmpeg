@@ -130,6 +130,14 @@ impl CabacEncoder {
         }
     }
 
+    /// Fractional bits of the codeword not yet written to the `BitWriter`:
+    /// pending carry-propagation bits plus the information still held in the
+    /// current interval. Added to the written-bit count this gives a smooth
+    /// rate estimate for RD comparisons between trial encodings.
+    pub fn pending_cost(&self) -> f64 {
+        self.outstanding as f64 + (512.0 / f64::from(self.range)).log2()
+    }
+
     /// `RenormE` (H.265 9.3.5.3, Figure 9-11).
     fn renorm(&mut self, out: &mut BitWriter) {
         while self.range < 256 {
