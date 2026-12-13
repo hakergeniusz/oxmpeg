@@ -572,6 +572,9 @@ struct StreamSetup {
 /// Open an input file and prepare the video/audio decoders.
 fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
     let mut ctx = InputContext::open(path)?;
+    // Complete streams whose parameters the container header does not carry
+    // (avformat_find_stream_info() in ffplay's read_thread()).
+    ctx.find_stream_info()?;
     // ffplay's seek_by_bytes auto-detection: the demuxer must support byte
     // seeking and the source must report a size.
     let byte_seek_size = ctx.byte_seek_size();

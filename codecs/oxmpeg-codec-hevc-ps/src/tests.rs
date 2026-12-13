@@ -433,3 +433,21 @@ fn invalid_inputs_rejected() {
     assert!(parse_pps(&[], &sps).is_err());
     assert!(parse_sps(&make_sps(false, false, false), 1).is_ok());
 }
+
+#[test]
+fn stream_info_probe_fills_geometry_from_packet() {
+    use oxmpeg_codec::decoder::CodecParameters;
+    use oxmpeg_codec::stream_info::StreamInfoProbe;
+    use oxmpeg_core::{CodecId, MediaType};
+
+    // Annex B packet carrying one SPS NAL (type 33, layer 0, tid 1).
+    let mut packet = vec![0, 0, 0, 1, 0x42, 0x01];
+    packet.extend_from_slice(&make_sps(false, false, false));
+
+    let mut params = CodecParameters::new(CodecId::Hevc, MediaType::Video);
+    params.pixel_format = PixelFormat::None;
+    assert!(crate::probe::HevcStreamInfoProbe.probe(&mut params, &packet));
+    assert_eq!(params.width, 64);
+    assert_eq!(params.height, 64);
+    assert_eq!(params.pixel_format, PixelFormat::Yuv420p);
+}

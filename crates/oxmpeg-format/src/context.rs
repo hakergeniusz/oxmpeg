@@ -1,12 +1,49 @@
+use std::collections::VecDeque;
+
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_codec::stream_info::{find_stream_info_probe, probe_stream_info};
+use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
+use oxmpeg_core::rational::{Rational, rescale_q};
+use oxmpeg_core::timestamp::NOPTS_VALUE;
 use tracing::debug;
 
-use crate::demuxer::{Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream};
+use crate::demuxer::{
+    Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream, compute_chapters_end,
+};
 use crate::io::{BufferedIo, FileIo, Interrupt};
 use crate::muxer::Muxer;
 use crate::registry;
+
+/// Maximum number of packets read to discover stream parameters.
+///
+/// FFmpeg's probe loop is bounded by `probesize` (5 MB by default) and by the
+/// per-stream analysis duration; a packet cap keeps the work bounded for
+/// dense streams too.
+const MAX_STREAM_INFO_PACKETS: usize = 32;
+
+/// Default probe size in bytes, matching FFmpeg's `probesize` default.
+const STREAM_INFO_PROBESIZE: usize = 5_000_000;
+
+/// Whether `params` already carries the parameters `find_stream_info()`
+/// looks for.
+///
+/// Mirrors FFmpeg's `has_codec_parameters()` (libavformat/demux.c) without the
+/// decoder-dependent checks (sample format, frame size), which this
+/// implementation has no open decoder to perform.
+fn has_codec_parameters(params: &CodecParameters) -> bool {
+    if params.codec_id == CodecId::None && params.media_type != MediaType::Data {
+        return false;
+    }
+    match params.media_type {
+        MediaType::Audio => params.sample_rate > 0 && params.channel_layout.nb_channels > 0,
+        MediaType::Video => params.width > 0,
+        _ => true,
+    }
+}
 
 /// High-level input context — wraps demuxer + I/O for easy demuxing.
 pub struct InputContext {
@@ -20,6 +57,10 @@ pub struct InputContext {
     pub chapters: Vec<Chapter>,
     /// Programs declared by the container.
     pub programs: Vec<Program>,
+    /// Packets read while probing, replayed by [`Self::read_packet`].
+    buffered_packets: VecDeque<Packet>,
+    /// Whether [`Self::find_stream_info`] already ran.
+    stream_info_found: bool,
 }
 
 impl InputContext {
@@ -75,12 +116,132 @@ impl InputContext {
             start_time: header.start_time,
             chapters: header.chapters,
             programs: header.programs,
+            buffered_packets: VecDeque::new(),
+            stream_info_found: false,
         })
     }
 
     /// Read the next packet.
     pub fn read_packet(&mut self) -> Result<Packet> {
+        if let Some(packet) = self.buffered_packets.pop_front() {
+            return Ok(packet);
+        }
         self.demuxer.read_packet(&mut self.io)
+    }
+
+    /// Whether any stream still lacks parameters that a registered codec
+    /// probe could discover.
+    ///
+    /// Streams whose codec has no probe cannot be improved by reading packets
+    /// and are not counted, so a fully described header never triggers extra
+    /// reads.
+    pub fn needs_stream_info(&self) -> bool {
+        self.streams.iter().any(|stream| {
+            !has_codec_parameters(&stream.codec_params)
+                && find_stream_info_probe(stream.codec_params.codec_id).is_some()
+        })
+    }
+
+    /// Read probe packets to discover stream parameters the container header
+    /// did not provide, then replay them from a packet buffer.
+    ///
+    /// Mirrors FFmpeg's `avformat_find_stream_info()` (libavformat/demux.c):
+    /// codec parameter discovery is delegated to the codec crates'
+    /// [`StreamInfoProbe`](oxmpeg_codec::stream_info::StreamInfoProbe)
+    /// implementations, and every packet read is buffered, so the demuxer is
+    /// never rewound and the packets are returned again by
+    /// [`Self::read_packet`]. FFmpeg buffers packets the same way by default
+    /// (`AVFMT_FLAG_NOBUFFER` is off), which also makes this work for
+    /// non-seekable input.
+    ///
+    /// No packet is read when every stream already has codec parameters;
+    /// chapter end times are still filled, as FFmpeg does at the end of
+    /// `avformat_find_stream_info()`.
+    pub fn find_stream_info(&mut self) -> Result<()> {
+        if self.stream_info_found {
+            return Ok(());
+        }
+
+        if self.needs_stream_info() {
+            let mut read_size = 0usize;
+            let mut count = 0usize;
+            while count < MAX_STREAM_INFO_PACKETS && read_size < STREAM_INFO_PROBESIZE {
+                let packet = match self.demuxer.read_packet(&mut self.io) {
+                    Ok(packet) => packet,
+                    Err(Error::Eof) => break,
+                    Err(err) => return Err(err),
+                };
+                read_size += packet.data.size();
+                count += 1;
+
+                if let Some(stream) = self.streams.get_mut(packet.stream_index)
+                    && !has_codec_parameters(&stream.codec_params)
+                {
+                    probe_stream_info(&mut stream.codec_params, packet.data.data());
+                }
+
+                self.buffered_packets.push_back(packet);
+                if !self.needs_stream_info() {
+                    break;
+                }
+            }
+
+            self.estimate_duration(read_size);
+        }
+
+        compute_chapters_end(&mut self.chapters, self.duration, self.start_time);
+        self.stream_info_found = true;
+        Ok(())
+    }
+
+    /// Fill a missing duration from the timestamps seen while probing.
+    ///
+    /// Mirrors the role of FFmpeg's `estimate_timings()`: the timestamp span
+    /// of the probed packets is scaled by the fraction of the file they cover.
+    /// Only runs when the container did not provide a duration.
+    fn estimate_duration(&mut self, read_size: usize) {
+        if self.duration > 0 || read_size == 0 {
+            return;
+        }
+        let Ok(file_size) = self.io.size() else {
+            return;
+        };
+        if file_size == 0 {
+            return;
+        }
+
+        let mut first: Option<i64> = None;
+        let mut last: Option<i64> = None;
+        for packet in &self.buffered_packets {
+            if packet.pts == NOPTS_VALUE && packet.dts == NOPTS_VALUE {
+                continue;
+            }
+            let Some(stream) = self.streams.get(packet.stream_index) else {
+                continue;
+            };
+            if stream.time_base.num <= 0 || stream.time_base.den <= 0 {
+                continue;
+            }
+            let ts = if packet.pts != NOPTS_VALUE {
+                packet.pts
+            } else {
+                packet.dts
+            };
+            let us = rescale_q(ts, stream.time_base, Rational::new(1, 1_000_000));
+            first = Some(first.map_or(us, |f| f.min(us)));
+            last = Some(last.map_or(us, |l| l.max(us)));
+        }
+
+        let (Some(first), Some(last)) = (first, last) else {
+            return;
+        };
+        if last <= first {
+            return;
+        }
+        let span = last - first;
+        let estimate =
+            (span as i128 * file_size as i128 / read_size as i128).min(i64::MAX as i128) as i64;
+        self.duration = estimate.max(span);
     }
 
     /// Install a cancellation handle for blocking reads on this input.
@@ -90,7 +251,11 @@ impl InputContext {
     }
 
     /// Seek to a timestamp in the specified stream.
+    ///
+    /// Discards packets buffered by [`Self::find_stream_info`], like
+    /// FFmpeg's `avformat_seek_file()` flushing the packet queue.
     pub fn seek(&mut self, stream_index: usize, timestamp: i64, flags: SeekFlags) -> Result<()> {
+        self.buffered_packets.clear();
         self.demuxer
             .seek(&mut self.io, stream_index, timestamp, flags)
     }
@@ -238,8 +403,11 @@ mod tests {
     use std::io::SeekFrom;
     use std::sync::{Arc, Mutex};
 
+    use oxmpeg_codec::stream_info::StreamInfoProbe;
+    use oxmpeg_core::buffer::Buffer;
     use oxmpeg_core::rational::Rational;
 
+    use crate::demuxer::DemuxerHeader;
     use crate::io::IoContext;
 
     use super::*;
@@ -404,5 +572,156 @@ mod tests {
         .err()
         .expect("unknown format must fail");
         assert_eq!(err, Error::MuxerNotFound);
+    }
+
+    // -----------------------------------------------------------------------
+    // find_stream_info
+    // -----------------------------------------------------------------------
+
+    /// Demuxer that hands out a fixed packet list, then EOF.
+    struct ProbeDemuxer {
+        packets: VecDeque<Packet>,
+    }
+
+    impl Demuxer for ProbeDemuxer {
+        fn read_header(&mut self, _io: &mut BufferedIo) -> Result<DemuxerHeader> {
+            Err(Error::PatchwelcomeNotImplemented)
+        }
+
+        fn read_packet(&mut self, _io: &mut BufferedIo) -> Result<Packet> {
+            self.packets.pop_front().ok_or(Error::Eof)
+        }
+
+        fn seek(
+            &mut self,
+            _io: &mut BufferedIo,
+            _stream_index: usize,
+            _timestamp: i64,
+            _flags: SeekFlags,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Probe registered only in this test binary: packets starting with
+    /// `SPS` describe a 320x240 stream.
+    struct TestProbe;
+
+    impl StreamInfoProbe for TestProbe {
+        fn codec_id(&self) -> CodecId {
+            CodecId::H264
+        }
+
+        fn probe(&self, params: &mut CodecParameters, data: &[u8]) -> bool {
+            if !data.starts_with(b"SPS") {
+                return false;
+            }
+            params.width = 320;
+            params.height = 240;
+            true
+        }
+    }
+
+    inventory::submit!(&TestProbe as &dyn StreamInfoProbe);
+
+    fn test_packet(data: &[u8], timestamp: i64) -> Packet {
+        let mut packet = Packet::new();
+        packet.data = Buffer::from_slice(data);
+        packet.pts = timestamp;
+        packet.dts = timestamp;
+        packet
+    }
+
+    fn probe_context(packets: Vec<Packet>, codec_params: CodecParameters) -> InputContext {
+        InputContext {
+            demuxer: Box::new(ProbeDemuxer {
+                packets: VecDeque::from(packets),
+            }),
+            io: BufferedIo::new(Box::new(MemIo::default())),
+            streams: vec![Stream::new(0, codec_params)],
+            metadata: Metadata::new(),
+            duration: 0,
+            start_time: 0,
+            chapters: Vec::new(),
+            programs: Vec::new(),
+            buffered_packets: VecDeque::new(),
+            stream_info_found: false,
+        }
+    }
+
+    #[test]
+    fn find_stream_info_probes_and_replays_packets() {
+        let params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        let mut ctx = probe_context(
+            vec![test_packet(b"SPS+slice", 0), test_packet(b"slice2", 1)],
+            params,
+        );
+
+        assert!(ctx.needs_stream_info());
+        ctx.find_stream_info().unwrap();
+
+        assert_eq!(ctx.streams[0].codec_params.width, 320);
+        assert_eq!(ctx.streams[0].codec_params.height, 240);
+        assert!(!ctx.needs_stream_info());
+
+        // The probed packets are replayed in order before the demuxer is read.
+        assert_eq!(ctx.read_packet().unwrap().data.data(), b"SPS+slice");
+        assert_eq!(ctx.read_packet().unwrap().data.data(), b"slice2");
+        assert_eq!(ctx.read_packet().unwrap_err(), Error::Eof);
+    }
+
+    #[test]
+    fn find_stream_info_does_not_read_when_header_is_complete() {
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 640;
+        params.height = 480;
+        let mut ctx = probe_context(vec![test_packet(b"SPS+slice", 0)], params);
+
+        assert!(!ctx.needs_stream_info());
+        ctx.find_stream_info().unwrap();
+        assert!(ctx.buffered_packets.is_empty());
+
+        // Nothing was consumed: the packet still comes from the demuxer.
+        assert_eq!(ctx.read_packet().unwrap().data.data(), b"SPS+slice");
+        assert_eq!(ctx.read_packet().unwrap_err(), Error::Eof);
+    }
+
+    #[test]
+    fn find_stream_info_estimates_missing_duration() {
+        let params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        let mut ctx = probe_context(
+            vec![
+                test_packet(b"0123456789", 0),
+                test_packet(b"abcdefghij", 25),
+            ],
+            params,
+        );
+        ctx.streams[0].time_base = Rational::new(1, 25);
+        ctx.io = BufferedIo::new(Box::new(MemIo {
+            buf: vec![0; 200],
+            pos: 0,
+        }));
+
+        ctx.find_stream_info().unwrap();
+
+        // 1 s of packets (25 ticks at 1/25) over 20 bytes, scaled to the
+        // 200-byte file.
+        assert_eq!(ctx.duration, 10_000_000);
+    }
+
+    #[test]
+    fn seek_discards_buffered_probe_packets() {
+        let params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        let mut ctx = probe_context(
+            vec![test_packet(b"SPS+slice", 0), test_packet(b"slice2", 1)],
+            params,
+        );
+        ctx.find_stream_info().unwrap();
+        // The probe filled the geometry from the first packet, so the loop
+        // stopped early; that packet is still buffered for replay.
+        assert_eq!(ctx.buffered_packets.len(), 1);
+
+        ctx.seek(0, 0, SeekFlags::BACKWARD).unwrap();
+        assert!(ctx.buffered_packets.is_empty());
     }
 }

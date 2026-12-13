@@ -1639,7 +1639,10 @@ fn format_duration(us: i64) -> String {
 }
 
 fn cmd_probe(path: &str, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
-    let ctx = InputContext::open_with_interrupt(path, interrupt.clone())?;
+    let mut ctx = InputContext::open_with_interrupt(path, interrupt.clone())?;
+    // Complete streams whose parameters the container header does not carry
+    // (FFmpeg's avformat_find_stream_info()).
+    ctx.find_stream_info()?;
     let format_name = probe_format_name(path).unwrap_or_else(|| "unknown".to_string());
 
     eprintln!("Input #0, {format_name}, from '{path}':");
@@ -2210,10 +2213,14 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         ));
     }
 
-    // Open all inputs.
+    // Open all inputs. Streams whose parameters the container header does
+    // not carry are completed from the first packets, like the
+    // avformat_find_stream_info() call in FFmpeg's open_input_file().
     let mut inputs: Vec<InputContext> = Vec::with_capacity(opts.inputs.len());
     for path in &opts.inputs {
-        inputs.push(InputContext::open_with_interrupt(path, interrupt.clone())?);
+        let mut input = InputContext::open_with_interrupt(path, interrupt.clone())?;
+        input.find_stream_info()?;
+        inputs.push(input);
     }
 
     // Determine output format
