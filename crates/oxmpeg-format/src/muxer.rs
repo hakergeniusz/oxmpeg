@@ -7,7 +7,7 @@ use oxmpeg_core::packet::Packet;
 use oxmpeg_codec::bitstream_filter::{BitstreamFilter, create_initialized_bitstream_filter};
 use oxmpeg_codec::decoder::CodecParameters;
 
-use crate::demuxer::{Chapter, Stream};
+use crate::demuxer::{Chapter, Program, Stream};
 use crate::io::BufferedIo;
 
 bitflags! {
@@ -69,6 +69,23 @@ pub trait Muxer: Send {
     /// trailer, exactly like FFmpeg's `mkv_write_chapters()`.
     fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
         let _ = chapters;
+        Ok(())
+    }
+
+    /// Set the programs to write (FFmpeg's `AVFormatContext->programs`, filled
+    /// from the input programs / stream mapping before
+    /// `avformat_write_header()`).
+    ///
+    /// Additive default: a no-op, so every existing muxer compiles unchanged.
+    /// Muxers that emit program information override this. FFmpeg reads
+    /// programs at header time, so call it before [`Muxer::write_header`];
+    /// the MPEG-TS muxer emits its PSI lazily and therefore also accepts
+    /// programs until the first packet is written.
+    ///
+    /// An empty slice means "no program metadata": the muxer derives its
+    /// default program from the output streams, exactly as before.
+    fn set_programs(&mut self, programs: &[Program]) -> Result<()> {
+        let _ = programs;
         Ok(())
     }
 
