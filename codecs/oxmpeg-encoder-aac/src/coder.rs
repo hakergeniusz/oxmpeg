@@ -114,6 +114,11 @@ pub struct SingleChannelElement {
     pub pns_ener: [f32; 128],
     /// Energy scale of intensity-stereo bands (`is_ener`).
     pub is_ener: [f32; 128],
+    /// Windows whose MDCT input peaks near full scale (`window_clipping`).
+    pub window_clipping: [u8; 8],
+    /// Spectral attenuation applied to the first rate-control attempt of a
+    /// near-clipping frame (`clip_avoidance_factor`), 1.0 when none.
+    pub clip_avoidance_factor: f32,
 }
 
 impl Default for SingleChannelElement {
@@ -136,6 +141,8 @@ impl Default for SingleChannelElement {
             can_pns: [0; 128],
             pns_ener: [0.0; 128],
             is_ener: [0.0; 128],
+            window_clipping: [0; 8],
+            clip_avoidance_factor: 1.0,
         };
         sce.set_window(ONLY_LONG_SEQUENCE, [false; 2], [1, 0, 0, 0, 0, 0, 0, 0]);
         sce
@@ -181,6 +188,8 @@ impl SingleChannelElement {
         self.can_pns = [0; 128];
         self.pns_ener = [0.0; 128];
         self.is_ener = [0.0; 128];
+        self.window_clipping = [0; 8];
+        self.clip_avoidance_factor = 1.0;
     }
 
     /// Byte offset of band `g` inside one window of [`Self::coeffs`].
@@ -605,6 +614,7 @@ fn encode_spectral_coeffs(bw: &mut BitWriter, sce: &SingleChannelElement, lambda
                     sce.sf_idx[w * 16 + i],
                     cb,
                     lambda,
+                    sce.window_clipping[w] != 0,
                 );
             }
             start += size;

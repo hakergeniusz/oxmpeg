@@ -17,6 +17,11 @@ use crate::tables::{
 /// `ROUND_STANDARD` from `aacenc_utils.h`.
 pub const ROUND_STANDARD: f32 = 0.4054;
 
+/// `ROUND_TO_ZERO` from `aacenc_utils.h`: the rounding used for escape
+/// codebook bands of a near-clipping window (`ESC_RTZ` in `aaccoder.c`),
+/// which biases magnitudes towards zero.
+pub const ROUND_TO_ZERO: f32 = 0.1054;
+
 /// `abs_pow34_v`: `out[i] = |in[i]|^(3/4)` (FFmpeg writes it as `sqrt(a*sqrt(a))`).
 pub fn abs_pow34(out: &mut [f32], input: &[f32]) {
     for (o, &v) in out.iter_mut().zip(input) {
@@ -196,6 +201,7 @@ pub fn band_template(
     cb: u8,
     lambda: f32,
     uplim: f32,
+    rounding: f32,
 ) -> BandCost {
     // Noise and intensity pseudo-codebooks write no spectral bits: like
     // FFmpeg's BT_NOISE/BT_STEREO template branches, their cost is the
@@ -245,7 +251,7 @@ pub fn band_template(
         !bt_unsigned,
         AAC_CB_MAXVAL[cb as usize],
         q34,
-        ROUND_STANDARD,
+        rounding,
     );
     let off = if bt_unsigned {
         0
@@ -277,7 +283,7 @@ pub fn band_template(
                         quantized = clipped_escape;
                         curbits += 21;
                     } else {
-                        let c = quant(t, q, ROUND_STANDARD).clamp(0, (1 << 13) - 1) as usize;
+                        let c = quant(t, q, rounding).clamp(0, (1 << 13) - 1) as usize;
                         quantized = esc_pow43(c) * iq;
                         curbits += av_log2(c as u32) as i32 * 2 - 4 + 1;
                     }
@@ -323,8 +329,7 @@ pub fn band_template(
             if bt_esc {
                 for j in 0..2 {
                     if vec[j] == 64.0 {
-                        let coef =
-                            quant(input[i + j].abs(), q, ROUND_STANDARD).clamp(16, (1 << 13) - 1);
+                        let coef = quant(input[i + j].abs(), q, rounding).clamp(16, (1 << 13) - 1);
                         let len = av_log2(coef as u32);
                         pb.put_bits(len - 4 + 1, (1 << (len - 4 + 1)) - 2);
                         pb.put_sbits(len, coef);
@@ -351,10 +356,24 @@ pub fn quantize_band_cost(
     lambda: f32,
     uplim: f32,
 ) -> BandCost {
-    band_template(None, input, scaled, size, scale_idx, cb, lambda, uplim)
+    band_template(
+        None,
+        input,
+        scaled,
+        size,
+        scale_idx,
+        cb,
+        lambda,
+        uplim,
+        ROUND_STANDARD,
+    )
 }
 
 /// `quantize_and_encode_band` (`pb` given, `scaled = NULL` recomputed here).
+///
+/// `round_to_zero` selects FFmpeg's `ESC_RTZ` variant for escape codebook
+/// bands (`quantize_and_encode_band_cost_rtz_arr`): only the ESC codebook
+/// differs, every other codebook keeps [`ROUND_STANDARD`].
 pub fn encode_band(
     bw: &mut BitWriter,
     input: &[f32],
@@ -362,9 +381,15 @@ pub fn encode_band(
     scale_idx: i32,
     cb: u8,
     lambda: f32,
+    round_to_zero: bool,
 ) -> BandCost {
     let mut scaled = [0.0f32; 1024];
     abs_pow34(&mut scaled[..size], &input[..size]);
+    let rounding = if round_to_zero && cb == 11 {
+        ROUND_TO_ZERO
+    } else {
+        ROUND_STANDARD
+    };
     band_template(
         Some(bw),
         input,
@@ -374,6 +399,7 @@ pub fn encode_band(
         cb,
         lambda,
         f32::INFINITY,
+        rounding,
     )
 }
 
@@ -409,5 +435,48 @@ mod tests {
     fn min_book_zero_for_tiny_bands() {
         assert_eq!(find_min_book(0.0, 140), 0);
         assert_eq!(find_min_book(1e9, 140), 11);
+    }
+
+    #[test]
+    fn round_to_zero_biases_escape_down() {
+        // A magnitude whose 3/4 power has a fractional part between the two
+        // rounding offsets: standard rounding rounds it up, round-to-zero
+        // truncates.
+        let a = 1.7f32.powf(4.0 / 3.0);
+        assert!(quant(a, 1.0, ROUND_TO_ZERO) < quant(a, 1.0, ROUND_STANDARD));
+
+        // Only the escape codebook switches rounding, and it reconstructs no
+        // more energy with round-to-zero.
+        let input = [a, -a, a * 0.5, -a * 0.5, a, a, a * 0.25, a * 0.25];
+        let mut scaled = [0.0f32; 8];
+        abs_pow34(&mut scaled, &input);
+        let standard = band_template(
+            None,
+            &input,
+            &scaled,
+            8,
+            100,
+            11,
+            1.0,
+            f32::INFINITY,
+            ROUND_STANDARD,
+        );
+        let rtz = band_template(
+            None,
+            &input,
+            &scaled,
+            8,
+            100,
+            11,
+            1.0,
+            f32::INFINITY,
+            ROUND_TO_ZERO,
+        );
+        assert!(
+            rtz.energy < standard.energy,
+            "escape energy {} is not below {}",
+            rtz.energy,
+            standard.energy
+        );
     }
 }

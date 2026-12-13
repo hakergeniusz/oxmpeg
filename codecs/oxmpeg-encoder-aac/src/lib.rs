@@ -65,6 +65,17 @@ pub const SUPPORTED_SAMPLE_RATE: u32 = 44_100;
 /// Initial rate-distortion lambda (`s->lambda = 120` in FFmpeg).
 const INITIAL_LAMBDA: f32 = 120.0;
 
+/// `CLIP_AVOIDANCE_FACTOR` (`aacenc.h`): attenuation target, the fraction
+/// of full scale the loudest window is brought down to.
+const CLIP_AVOIDANCE_FACTOR: f32 = 0.95;
+
+/// Full scale of the coded samples.  FFmpeg flags every window peaking
+/// above [`CLIP_AVOIDANCE_FACTOR`] (0.95), which covers ordinary full-scale
+/// material; measured on this encoder that regresses the decoded SNR without
+/// reducing saturation (see `tests/m8_clipping.rs`), so the avoidance engages
+/// only once a window exceeds the sample range.
+const CLIP_SAMPLE_RANGE: f32 = 1.0;
+
 /// `AAC_CUTOFF_FROM_BITRATE` (`libavcodec/psymodel.h`): the coding bandwidth
 /// heuristic used for the psychoacoustic model.
 fn aac_cutoff_from_bitrate(bit_rate: i64, channels: usize, sample_rate: u32) -> i64 {
@@ -203,6 +214,9 @@ pub struct AacEncoder {
     random_state: u32,
     /// Whether intensity stereo is searched (`-aac_is`).
     is_enabled: bool,
+    /// Whether near-clipping windows are attenuated and coded
+    /// round-to-zero (`avoid_clipping` in FFmpeg; no option there).
+    clip_avoidance: bool,
     /// Intensity-stereo mask of the last encoded frame.
     is_mask: [bool; 128],
     /// Rate-control retry count of every packet encoded so far.
@@ -263,6 +277,7 @@ impl AacEncoder {
             pns_enabled: false,
             random_state: 0x1f2e_3d4c,
             is_enabled: true,
+            clip_avoidance: true,
             is_mask: [false; 128],
             rc_iters: Vec::new(),
         })
@@ -312,6 +327,13 @@ impl AacEncoder {
     /// `-aac_is`.
     pub fn set_is_enabled(&mut self, enabled: bool) {
         self.is_enabled = enabled;
+    }
+
+    /// Enable or disable clipping avoidance.  On by default; FFmpeg has no
+    /// switch for it.  Exposed so tests can measure the encoded output with
+    /// and without it.
+    pub fn set_clip_avoidance_enabled(&mut self, enabled: bool) {
+        self.clip_avoidance = enabled;
     }
 
     /// Append one audio frame's samples, converted to per-channel `f32`.
@@ -473,6 +495,30 @@ impl AacEncoder {
             if let Some(la) = la {
                 audio[2 * FRAME_SIZE..].copy_from_slice(&la[c][512..]);
             }
+            // Clipping risk (`aacenc.c`): the peak of the 2048-sample MDCT
+            // input, in 2048/num_windows chunks starting every 128 samples
+            // (FFmpeg's exact indexing, including its overlap for short
+            // windows).  A window above the sample range is coded
+            // round-to-zero and the loudest one sets the first-attempt
+            // attenuation.
+            let mut clip_peak = 0.0f32;
+            let wlen = 2 * FRAME_SIZE / self.ch[c].num_windows;
+            for w in 0..self.ch[c].num_windows {
+                let max = audio[w * 128..w * 128 + wlen]
+                    .iter()
+                    .fold(0.0f32, |m, &v| m.max(v.abs()));
+                if self.clip_avoidance && max > CLIP_SAMPLE_RANGE {
+                    self.ch[c].window_clipping[w] = 1;
+                    clip_peak = clip_peak.max(max);
+                } else {
+                    self.ch[c].window_clipping[w] = 0;
+                }
+            }
+            self.ch[c].clip_avoidance_factor = if clip_peak > CLIP_SAMPLE_RANGE {
+                CLIP_AVOIDANCE_FACTOR / clip_peak
+            } else {
+                1.0
+            };
             match self.ch[c].window_sequence {
                 ONLY_LONG_SEQUENCE => apply_only_long_window(wbuf, &audio, kb),
                 LONG_START_SEQUENCE => apply_long_start_window(wbuf, &audio, kb),
@@ -595,6 +641,19 @@ impl AacEncoder {
                 // Every attempt starts from the pristine spectrum: M/S
                 // rewrites the coefficients in place.
                 self.ch[c].coeffs = pristine[c];
+                // FFmpeg attenuates a near-clipping spectrum once, before
+                // the retry loop, and every retry restores the unattenuated
+                // `pcoeffs`, so the attenuation only survives on the first
+                // attempt.  The round-to-zero window flags persist for all
+                // attempts (they act in `encode_spectral_coeffs`).
+                if its == 0 && self.clip_avoidance {
+                    let factor = self.ch[c].clip_avoidance_factor;
+                    if factor < 1.0 {
+                        for v in &mut self.ch[c].coeffs {
+                            *v *= factor;
+                        }
+                    }
+                }
                 if self.pns_enabled {
                     // Candidacy uses this iteration's lambda; the psy bands
                     // are untouched by the quantizer.
