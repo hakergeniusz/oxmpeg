@@ -935,15 +935,19 @@ fn b_qp_offset_is_rate_control_only_and_shifts_quality() {
         }
         (b_sum / f64::from(b_n), a_sum / f64::from(a_n))
     };
-    let (b0, a0) = class_psnr(&run(Some(0), Some(200_000)));
-    let (b12, a12) = class_psnr(&run(Some(12), Some(200_000)));
+    // 200 kbit/s pins the controller at the QP floor on this clip now that
+    // the inter RD is efficient enough (the anchors reach QP 1), which makes
+    // the B quality assertion meaningless; 100 kbit/s keeps the allocation
+    // in its working range.
+    let (b0, a0) = class_psnr(&run(Some(0), Some(100_000)));
+    let (b12, a12) = class_psnr(&run(Some(12), Some(100_000)));
     eprintln!("offset 0: B {b0:.2} dB, anchors {a0:.2} dB");
     eprintln!("offset 12: B {b12:.2} dB, anchors {a12:.2} dB");
     assert!(b12 < b0, "B PSNR {b12:.2} did not drop from {b0:.2}");
     assert!(a12 > a0, "anchor PSNR {a12:.2} did not rise from {a0:.2}");
 
     // Every picture still decodes identically in both decoders.
-    let packets = run(Some(12), Some(200_000));
+    let packets = run(Some(12), Some(100_000));
     let stream: Vec<u8> = packets.concat();
     let decoded = decode_packets(&packets);
     let mut oxmpeg = Vec::new();

@@ -338,7 +338,6 @@ struct PuCoding {
     ip: InterPredIdc,
     field: MvField,
     pred: PredBlock,
-    sse: u64,
     bits: f64,
     mvd: [Mv; 2],
     mvp_flag: [bool; 2],
@@ -350,6 +349,8 @@ struct SplitTu {
     luma: CodedBlock,
     cb: CodedBlock,
     cr: CodedBlock,
+    /// Squared error of this leaf's reconstruction against the source.
+    sse: u64,
 }
 
 /// The chosen coding of a split-partition CU.
@@ -1045,7 +1046,6 @@ impl<'a> SliceCoder<'a> {
                 ip: InterPredIdc::PredL0,
                 field: merge_field,
                 pred: merge_pred,
-                sse: merge_sse,
                 bits: merge_penalty,
                 mvd: [Mv::ZERO; 2],
                 mvp_flag: [false; 2],
@@ -1057,7 +1057,6 @@ impl<'a> SliceCoder<'a> {
                 ip: explicit.ip,
                 field: explicit.field,
                 pred: explicit.pred,
-                sse: explicit.sse,
                 bits: f64::from(explicit.bits),
                 mvd: explicit.mvd,
                 mvp_flag: explicit.mvp_flag,
@@ -1115,7 +1114,25 @@ impl<'a> SliceCoder<'a> {
                 ScanType::Diag,
                 false,
             );
-            SplitTu { luma, cb, cr }
+            let mut sse = intra::sse(
+                &self.planes.luma[(y0 + dy) * stride + x0 + dx..],
+                stride,
+                &luma.recon,
+                8,
+            );
+            sse += intra::sse(
+                &self.planes.cb[(y0 / 2 + cy) * cstride + x0 / 2 + cx..],
+                cstride,
+                &cb.recon,
+                4,
+            );
+            sse += intra::sse(
+                &self.planes.cr[(y0 / 2 + cy) * cstride + x0 / 2 + cx..],
+                cstride,
+                &cr.recon,
+                4,
+            );
+            SplitTu { luma, cb, cr, sse }
         })
     }
 
@@ -1141,7 +1158,6 @@ impl<'a> SliceCoder<'a> {
             let mut cb = vec![0u16; CHROMA_CTB * CHROMA_CTB];
             let mut cr = vec![0u16; CHROMA_CTB * CHROMA_CTB];
             let mut pus = Vec::new();
-            let mut sse = 0u64;
             let mut bits = f64::from(part.mode_bins());
             for &spec in part.pus() {
                 let coding = self.choose_pu(x0, y0, spec, part, &mvf, flags);
@@ -1183,11 +1199,14 @@ impl<'a> SliceCoder<'a> {
                     spec.w / 2,
                     spec.h / 2,
                 );
-                sse += coding.sse;
                 bits += coding.bits;
                 pus.push((spec, coding));
             }
             let tus = self.code_split_tus(x0, y0, &luma, &cb, &cr);
+            // The distortion of a split candidate is its reconstruction error,
+            // like the 2Nx2N and intra costs: the prediction SSE alone cannot
+            // tell how much of it the quantised residual will remove.
+            let sse: u64 = tus.iter().map(|t| t.sse).sum();
             let nz: u64 = tus
                 .iter()
                 .map(|t| nonzero(&t.luma) + nonzero(&t.cb) + nonzero(&t.cr))
@@ -1595,13 +1614,24 @@ impl<'a> SliceCoder<'a> {
         );
         let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
         let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
+        // For B CUs the distortion is the reconstruction error, like the intra
+        // cost: the prediction SSE alone cannot tell how much of it the
+        // quantised residual will actually remove. A skipped CU has no
+        // residual, so its reconstruction is the prediction and the two
+        // coincide. P CUs keep the prediction SSE (their branch carries the
+        // matching P-path change).
+        let distortion = if b_slice {
+            self.recon_sse(x0, y0, &luma, &cb, &cr)
+        } else {
+            pred_sse
+        };
         // A merge 2Nx2N CU with no residual is coded as a skip CU, which has
         // no transform tree at all.
         let skip = use_merge && all_zero;
         let inter_cost = if skip {
-            pred_sse as f64 + lambda2 * (3.0 + merge_idx as f64)
+            distortion as f64 + lambda2 * (3.0 + merge_idx as f64)
         } else {
-            pred_sse as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
+            distortion as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
         };
 
         // Sub-CU B partitions: each candidate is fully re-decided (PUs in
@@ -1835,6 +1865,35 @@ impl<'a> SliceCoder<'a> {
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
             cstride,
             &pred.cr,
+            CHROMA_CTB,
+        )
+    }
+
+    /// Squared error of one coded CU reconstruction against the source.
+    fn recon_sse(
+        &self,
+        x0: usize,
+        y0: usize,
+        luma: &CodedBlock,
+        cb: &CodedBlock,
+        cr: &CodedBlock,
+    ) -> u64 {
+        let stride = self.params.width as usize;
+        let cstride = stride / 2;
+        intra::sse(
+            &self.planes.luma[y0 * stride + x0..],
+            stride,
+            &luma.recon,
+            CTB_SIZE as usize,
+        ) + intra::sse(
+            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &cb.recon,
+            CHROMA_CTB,
+        ) + intra::sse(
+            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &cr.recon,
             CHROMA_CTB,
         )
     }
