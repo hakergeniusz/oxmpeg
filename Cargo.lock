@@ -2451,6 +2451,7 @@ dependencies = [
  "oxmpeg-encoder-aac",
  "oxmpeg-encoder-h264",
  "oxmpeg-encoder-hevc",
+ "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
@@ -2685,6 +2686,18 @@ dependencies = [
  "oxmpeg-codec-hevc-refs",
  "oxmpeg-core",
  "tracing",
+]
+
+[[package]]
+name = "oxmpeg-encoder-vp9"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-vp9",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-ivf-mux",
 ]
 
 [[package]]
