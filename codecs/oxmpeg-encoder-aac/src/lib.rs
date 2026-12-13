@@ -541,6 +541,7 @@ impl AacEncoder {
         // channel the previous frame's bit count divided by the channel count.
         let mut bands = [[PsyBand::default(); 128]; 2];
         for c in 0..self.channels {
+            self.psy[c].begin_frame();
             self.psy[c].analyze(
                 &self.ch[c],
                 &wi[c],
@@ -555,10 +556,14 @@ impl AacEncoder {
         // at output time), which matches this order.  `finalize_bands` raises
         // max_sfb so the decoder's filter range equals the encoder's.
         let mut tns_filters = [0u8; 2];
-        // Pristine spectrum: the TNS-filtered coefficients the quantizer
-        // allocates on.  Every rate-control retry restores from it.
+        // Pristine spectra: `psy_pristine` is the reference's pre-TNS input
+        // to the psy model, `pristine` the TNS-filtered spectrum the
+        // quantizer allocates on.  Every rate-control retry restores from
+        // them.
+        let mut psy_pristine = [[0.0f32; FRAME_SIZE]; 2];
         let mut pristine = [[0.0f32; FRAME_SIZE]; 2];
         for c in 0..self.channels {
+            psy_pristine[c] = self.ch[c].coeffs;
             if self.tns_enabled {
                 let mmm = crate::tns::tns_max_bands(&self.ch[c]);
                 crate::tns::search_for_tns(&mut self.ch[c], &bands[c], &wbufs[c]);
@@ -579,26 +584,12 @@ impl AacEncoder {
         // Rate control (FFmpeg's ABR branch, the default because
         // bit_rate_tolerance is non-zero): quantize, measure and retry until
         // the frame lands in the bit corridor.  Every retry restores the
-        // pristine spectrum and re-quantizes; when the frame still overflows
-        // the decoder buffer after the lambda retries, the bandwidth is
-        // reduced and the frame re-encoded.
+        // pristine spectra, re-runs the stateful psy model and re-quantizes;
+        // when the frame still overflows the decoder buffer after the lambda
+        // retries, the bandwidth is reduced and the frame re-encoded.
         let cap: i32 = 6144 * self.channels as i32 - 3;
         let rate_bits =
             ((self.bit_rate * FRAME_SIZE as i64 / self.sample_rate as i64) as i32).min(cap);
-        // The psy allocation is taken from the frame's single analysis;
-        // only lambda moves across retries.  The reference re-runs the psy
-        // model on every retry but rewinds its carried state, so the
-        // allocation it sees is unchanged; it does rescale target_bits by the
-        // retry lambda, which this port does not (documented divergence, see
-        // the M2 plan).
-        let mut psy_alloc = [0i32; 2];
-        let mut target_bits = 0i32;
-        for c in 0..self.channels {
-            psy_alloc[c] = self.psy[c].bitres_alloc();
-            if psy_alloc[c] > 0 {
-                target_bits += (psy_alloc[c] as f32 * (self.lambda / 120.0)) as i32;
-            }
-        }
         let mut its = 0i32;
         let mut cutoff = 1024usize;
         let mut bw;
@@ -607,18 +598,32 @@ impl AacEncoder {
         let mut ms_mode;
         loop {
             if its > 0 {
-                // Retry: restore the pristine spectrum (PNS and the stereo
-                // tools rewrite coefficients in place) and re-apply a
-                // bandwidth reduction.
+                // Retry: restore the pristine spectra (PNS and the stereo
+                // tools rewrite coefficients in place), re-apply a bandwidth
+                // reduction, and re-run the psy model.  Its carried state is
+                // rewound to the frame start (see `Psy3gpp::begin_frame`), so
+                // it advances exactly once per frame as in the reference.
                 if cutoff < 1024 {
                     for c in 0..self.channels {
                         let nw = self.ch[c].num_windows;
                         let len = FRAME_SIZE / nw;
                         let cut = cutoff / nw;
                         for w in 0..nw {
+                            psy_pristine[c][w * len + cut..(w + 1) * len].fill(0.0);
                             pristine[c][w * len + cut..(w + 1) * len].fill(0.0);
                         }
                     }
+                }
+                for c in 0..self.channels {
+                    self.ch[c].coeffs = psy_pristine[c];
+                }
+                for c in 0..self.channels {
+                    self.psy[c].analyze(
+                        &self.ch[c],
+                        &wi[c],
+                        self.last_frame_bits / self.channels as i32,
+                        &mut bands[c],
+                    );
                 }
                 // The reference clears the PNS/intensity codebooks before
                 // each retry; the quantizer only rewrites bands it codes.
@@ -631,7 +636,16 @@ impl AacEncoder {
                 }
             }
 
-            // Corridor centre from the frame's psy allocation.
+            // Corridor centre: the psy bit demand scaled by the current
+            // lambda (the reference recomputes it on every retry).
+            let mut target_bits = 0i32;
+            let mut psy_alloc = [0i32; 2];
+            for c in 0..self.channels {
+                psy_alloc[c] = self.psy[c].bitres_alloc();
+                if psy_alloc[c] > 0 {
+                    target_bits += (psy_alloc[c] as f32 * (self.lambda / 120.0)) as i32;
+                }
+            }
             let too_many = target_bits.max(rate_bits).min(cap);
             let too_few = (rate_bits - rate_bits / 4).max(target_bits).min(too_many);
 

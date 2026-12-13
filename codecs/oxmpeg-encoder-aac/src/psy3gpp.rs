@@ -73,7 +73,7 @@ const AH_INACTIVE: u8 = 1;
 const AH_ACTIVE: u8 = 2;
 
 /// `AacPsyBand`: one scalefactor band of one window.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct AacPsyBand {
     energy: f32,
     thr: f32,
@@ -148,6 +148,21 @@ pub struct Psy3gpp {
     bitres_alloc: i32,
     sample_rate: u32,
     cutoff: i32,
+    /// Carried state snapshotted at the start of the current frame, so that
+    /// rate-control retries rewind instead of advancing it again (the
+    /// reference saves on the frame's first analysis and restores on
+    /// re-runs: bit reservoir, PE history, previous-frame thresholds).
+    rc_state: Option<RcState>,
+}
+
+/// State the rate-control retry loop must rewind between analyses.
+#[derive(Clone, Copy)]
+struct RcState {
+    fill_level: i32,
+    pe_min: f32,
+    pe_max: f32,
+    pe_previous: f32,
+    prev_band: [AacPsyBand; 128],
 }
 
 impl Psy3gpp {
@@ -242,6 +257,7 @@ impl Psy3gpp {
             bitres_alloc: 0,
             sample_rate,
             cutoff: cutoff as i32,
+            rc_state: None,
         }
     }
 
@@ -373,6 +389,18 @@ impl Psy3gpp {
             as i32
     }
 
+    /// Start a new frame: snapshot the carried state so that rate-control
+    /// retries rewind to it instead of advancing it once per attempt.
+    pub fn begin_frame(&mut self) {
+        self.rc_state = Some(RcState {
+            fill_level: self.fill_level,
+            pe_min: self.pe_min,
+            pe_max: self.pe_max,
+            pe_previous: self.pe_previous,
+            prev_band: self.prev_band,
+        });
+    }
+
     /// `psy_3gpp_analyze_channel`: analyze one frame and fill the per-band
     /// psychoacoustic output.
     pub fn analyze(
@@ -382,6 +410,13 @@ impl Psy3gpp {
         bits_last_frame: i32,
         psy: &mut [PsyBand; 128],
     ) {
+        if let Some(rc) = self.rc_state {
+            self.fill_level = rc.fill_level;
+            self.pe_min = rc.pe_min;
+            self.pe_max = rc.pe_max;
+            self.pe_previous = rc.pe_previous;
+            self.prev_band = rc.prev_band;
+        }
         self.bitres_bits = bits_last_frame;
         let is_short = wi.num_windows == 8;
         let num_bands = self.bands[usize::from(is_short)].len();
@@ -932,4 +967,58 @@ mod golden {
         1.968923, 1.761341, 1.846915, 1.808845, 1.998463, 1.504977, 1.887677, 1.857391, 1.927037,
         1.900243, 1.930641, 1.947495, 1.950724, 1.951196,
     ];
+
+    #[test]
+    fn rate_control_retry_rewinds_carried_state() {
+        // The rate-control loop re-runs the analysis for the same frame; the
+        // carried state must rewind so it advances exactly once per frame.
+        let sce = SingleChannelElement {
+            coeffs: harness_coeffs(),
+            ..Default::default()
+        };
+        let wi = WindowInfo {
+            window_type: [ONLY_LONG_SEQUENCE; 2],
+            window_shape: 1,
+            ..Default::default()
+        };
+        let mut psy = Psy3gpp::new(
+            44_100,
+            128_000,
+            1,
+            20_000,
+            crate::tables::SWB_SIZES_1024_44100.as_slice(),
+            crate::tables::SWB_SIZES_128_44100.as_slice(),
+        );
+        let mut first = [PsyBand::default(); 128];
+        psy.begin_frame();
+        psy.analyze(&sce, &wi, 1024, &mut first);
+        let state = (
+            psy.fill_level,
+            psy.pe_min,
+            psy.pe_max,
+            psy.pe_previous,
+            psy.bitres_alloc,
+            psy.prev_band,
+        );
+        let mut retry = [PsyBand::default(); 128];
+        psy.analyze(&sce, &wi, 1024, &mut retry);
+        assert_eq!(
+            (
+                psy.fill_level,
+                psy.pe_min,
+                psy.pe_max,
+                psy.pe_previous,
+                psy.bitres_alloc,
+                psy.prev_band,
+            ),
+            state,
+            "a retry must not advance the carried state"
+        );
+        for (i, (a, b)) in first.iter().zip(&retry).enumerate() {
+            assert_eq!(a.threshold, b.threshold, "band {i} threshold");
+            assert_eq!(a.energy, b.energy, "band {i} energy");
+            assert_eq!(a.spread, b.spread, "band {i} spread");
+            assert_eq!(a.bits, b.bits, "band {i} bits");
+        }
+    }
 }
