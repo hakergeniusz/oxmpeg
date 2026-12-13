@@ -680,6 +680,40 @@ fn b_slice_one_b_roundtrips() {
     }
 }
 
+/// The sub-CU B partition search must actually change the stream, and every
+/// picture it produces must still decode identically in both decoders.
+#[test]
+fn b_subcu_partitions_change_stream_and_match_ffmpeg() {
+    let frames = moving_clip(64, 48, 8);
+    let run = |subcu: Option<&str>| -> Vec<Vec<u8>> {
+        let mut b = builder(64, 48);
+        b.options.set("bframes", "2");
+        b.options.set("qp", "30");
+        if let Some(v) = subcu {
+            b.options.set("subcu_parts", v);
+        }
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        encode_frames(&mut enc, &frames)
+    };
+    let on = run(None);
+    let off = run(Some("0"));
+    assert_ne!(on, off, "the sub-CU search never changed the stream");
+    assert!(
+        on.iter().map(|p| p.len()).sum::<usize>() < off.iter().map(|p| p.len()).sum::<usize>(),
+        "the sub-CU search did not save bits"
+    );
+    let stream: Vec<u8> = on.concat();
+    let decoded = decode_packets(&on);
+    assert_eq!(decoded.len(), frames.len());
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "bsubcu") {
+        assert_eq!(oxmpeg, ffmpeg, "decoders differ");
+    }
+}
+
 /// B pictures must stay bit-identical with the in-loop filters off too.
 #[test]
 fn b_slice_without_filters_matches_ffmpeg() {

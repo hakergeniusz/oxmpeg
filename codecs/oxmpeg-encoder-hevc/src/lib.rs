@@ -33,10 +33,12 @@
 //!
 //! - `qp` (0..=51, default 26): picture quantization parameter. With a
 //!   target bitrate (below) this is the base QP rate control adjusts around.
-//! - `bframes` (0..=2, default 0): B pictures between two anchors. Nonzero
+//! - `bframes` (0..=3, default 0): B pictures between two anchors. Nonzero
 //!   turns on IBBP coding with a B pyramid, two active reference entries per
 //!   list, temporal MVP and display reordering; 0 keeps the low-delay P
 //!   chain.
+//! - `subcu_parts` (default on): let B CUs RD-compare the 2NxN, Nx2N and
+//!   NxN inter partitions (with their split transform tree) against 2Nx2N.
 //! - `bitrate` / `target_bitrate` (bits/s; `EncoderBuilder::bit_rate` wins
 //!   when set): enable bitrate-based rate control (see `rate_control`): each
 //!   picture's QP moves by `clamp(3*log2(ema_bits/target_bits), -6, 6)`
