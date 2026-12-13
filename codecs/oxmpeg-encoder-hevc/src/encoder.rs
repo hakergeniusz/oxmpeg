@@ -11,11 +11,15 @@
 //! - intra CUs are 2Nx2N with one 16x16 luma transform block and two 8x8
 //!   chroma transform blocks (`max_transform_hierarchy_depth_intra = 0`),
 //!   the existing IDR path;
-//! - inter CUs are 16x16 (`part_mode = PART_2Nx2N`), either merge/skip
-//!   (candidate list derived exactly like the decoder's, temporal candidate
-//!   included) or AMVP (MVP per list from the AMVP candidate list, signalled
-//!   MVD), with L0, L1 or averaged bi-prediction through the decoder's DSP
-//!   kernels;
+//! - inter CUs are 16x16, either merge/skip (candidate list derived exactly
+//!   like the decoder's, temporal candidate included) or AMVP (MVP per list
+//!   from the AMVP candidate list, signalled MVD), with L0, L1 or averaged
+//!   bi-prediction through the decoder's DSP kernels;
+//! - B-slice CUs additionally RD-compare the sub-CU partitions 2NxN, Nx2N
+//!   and NxN against 2Nx2N: each PU is decided in z-scan order (its own
+//!   merge/AMVP list, direction and vectors), and a non-2Nx2N part mode
+//!   splits the transform tree by inference (7.3.8.8) into four 8x8 luma
+//!   TUs with 4x4 chroma TUs;
 //! - each inter CTB picks intra or inter, and the merge/AMVP and prediction
 //!   direction, by rate-distortion cost.
 //!
@@ -40,8 +44,8 @@ use oxmpeg_codec_hevc_cabac::{InterPredIdc, ScanType};
 use oxmpeg_codec_hevc_dsp::sao::{SaoParams, SaoType};
 use oxmpeg_codec_hevc_ps::{Pps, ShortTermRps, SliceHeader, SliceType, Sps, parse_pps, parse_sps};
 use oxmpeg_codec_hevc_refs::{
-    HevcFrame, L0, L1, Mv, MvField, MvFieldTable, NeighbourCtbFlags, PredFlag, RefGeometry,
-    RefPicList, TemporalCtx, set_neighbour_available,
+    HevcFrame, L0, L1, Mv, MvField, MvFieldTable, NeighbourCtbFlags, PartMode, PredFlag,
+    RefGeometry, RefPicList, TemporalCtx, set_neighbour_available,
 };
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
@@ -170,6 +174,148 @@ struct RefEntry {
     frame: HevcFrame,
     /// True for I/P anchor pictures: the only pictures later slices reference.
     anchor: bool,
+}
+
+/// One prediction unit of a 16x16 inter CU: offset inside the CU, size and
+/// the part index the merge/AMVP derivation takes.
+#[derive(Clone, Copy)]
+struct PuSpec {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    idx: usize,
+}
+
+/// The sub-CU inter partition shapes the B search may choose (all but the
+/// 2Nx2N default, which the main path already decides).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartChoice {
+    N2xN,
+    Nx2N,
+    NxN,
+}
+
+impl PartChoice {
+    /// The decoder-side part mode the merge/AMVP derivation consumes.
+    fn mapper(self) -> PartMode {
+        match self {
+            PartChoice::N2xN => PartMode::N2xN,
+            PartChoice::Nx2N => PartMode::Nx2N,
+            PartChoice::NxN => PartMode::NxN,
+        }
+    }
+
+    /// The PUs of a 16x16 CU in coding (z-scan) order.
+    fn pus(self) -> &'static [PuSpec] {
+        const N2XN: &[PuSpec] = &[
+            PuSpec {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 8,
+                idx: 0,
+            },
+            PuSpec {
+                x: 0,
+                y: 8,
+                w: 16,
+                h: 8,
+                idx: 1,
+            },
+        ];
+        const NX2N: &[PuSpec] = &[
+            PuSpec {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 16,
+                idx: 0,
+            },
+            PuSpec {
+                x: 8,
+                y: 0,
+                w: 8,
+                h: 16,
+                idx: 1,
+            },
+        ];
+        const NXN: &[PuSpec] = &[
+            PuSpec {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                idx: 0,
+            },
+            PuSpec {
+                x: 8,
+                y: 0,
+                w: 8,
+                h: 8,
+                idx: 1,
+            },
+            PuSpec {
+                x: 0,
+                y: 8,
+                w: 8,
+                h: 8,
+                idx: 2,
+            },
+            PuSpec {
+                x: 8,
+                y: 8,
+                w: 8,
+                h: 8,
+                idx: 3,
+            },
+        ];
+        match self {
+            PartChoice::N2xN => N2XN,
+            PartChoice::Nx2N => NX2N,
+            PartChoice::NxN => NXN,
+        }
+    }
+
+    /// CABAC bins of `part_mode` (7.3.8.5) at the minimum CB size.
+    fn mode_bins(self) -> u32 {
+        match self {
+            PartChoice::N2xN => 2,
+            PartChoice::Nx2N | PartChoice::NxN => 3,
+        }
+    }
+}
+
+/// The chosen coding of one inter PU.
+struct PuCoding {
+    merge: bool,
+    merge_idx: usize,
+    ip: InterPredIdc,
+    field: MvField,
+    pred: PredBlock,
+    sse: u64,
+    bits: f64,
+    mvd: [Mv; 2],
+    mvp_flag: [bool; 2],
+}
+
+/// One leaf of the split transform tree: an 8x8 luma TU with its 4x4 chroma
+/// TUs, at a quarter offset of the CU.
+struct SplitTu {
+    x: usize,
+    y: usize,
+    luma: CodedBlock,
+    cb: CodedBlock,
+    cr: CodedBlock,
+}
+
+/// The chosen coding of a split-partition CU.
+struct SplitChoice {
+    part: PartChoice,
+    pus: Vec<(PuSpec, PuCoding)>,
+    tus: [SplitTu; 4],
+    cost: f64,
+    any_residual: bool,
 }
 
 /// Setup for one picture's slice data writer.
@@ -588,6 +734,532 @@ impl<'a> SliceCoder<'a> {
         intra::update_ipm(&mut self.ipm, self.min_pu_width, x0, y0, luma_mode);
     }
 
+    /// Squared error of one PU prediction against the source.
+    fn block_sse(&self, pred: &PredBlock, x0: usize, y0: usize, w: usize, h: usize) -> u64 {
+        let stride = self.params.width as usize;
+        let cstride = stride / 2;
+        rect_sse(
+            &self.planes.luma[y0 * stride + x0..],
+            stride,
+            &pred.luma,
+            w,
+            h,
+        ) + rect_sse(
+            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &pred.cb,
+            w / 2,
+            h / 2,
+        ) + rect_sse(
+            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &pred.cr,
+            w / 2,
+            h / 2,
+        )
+    }
+
+    /// Choose merge or AMVP, and the prediction direction/references/vectors,
+    /// for one PU of a split CU. `mvf` carries the PU fields already coded in
+    /// this CU, exactly like the decoder's `tab_mvf` at this point.
+    fn choose_pu(
+        &self,
+        cu_x: usize,
+        cu_y: usize,
+        spec: PuSpec,
+        part: PartChoice,
+        mvf: &MvFieldTable,
+        flags: NeighbourCtbFlags,
+    ) -> PuCoding {
+        let x0 = cu_x + spec.x;
+        let y0 = cu_y + spec.y;
+        let (w, h) = (spec.w, spec.h);
+        let na = set_neighbour_available(x0 as i32, y0 as i32, w as i32, h as i32, CTB_LOG2, flags);
+        let block = Block::new(x0, y0, w, h);
+        let b_slice = self.slice_type == SliceType::B;
+        let nb_lists = if b_slice { 2 } else { 1 };
+        let stride = self.params.width as usize;
+
+        // Merge candidates: derive each index exactly like the decoder (the
+        // PU's own part mode, index and size), then score its prediction.
+        let mut merge_mvs: [Vec<Mv>; 2] = [Vec::new(), Vec::new()];
+        let mut best_merge: Option<(usize, MvField, PredBlock, u64)> = None;
+        {
+            let temporal = self.temporal_ctx();
+            let mvc = MvCtx {
+                geo: self.geo,
+                na,
+                mvf,
+                rpl: &self.rpl,
+                sh: &self.sh,
+                temporal: temporal.as_ref(),
+            };
+            for idx in 0..self.sh.max_num_merge_cand as usize {
+                let field = inter::merge_candidate(
+                    &mvc,
+                    part.mapper(),
+                    spec.idx,
+                    x0 as i32,
+                    y0 as i32,
+                    w as i32,
+                    h as i32,
+                    CTB_LOG2,
+                    cu_x as i32,
+                    cu_y as i32,
+                    idx,
+                );
+                if field.pred_flag.is_intra() {
+                    continue;
+                }
+                let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block)
+                else {
+                    continue;
+                };
+                if field.pred_flag.has_l0() {
+                    merge_mvs[0].push(field.mv[0]);
+                }
+                if field.pred_flag.has_l1() {
+                    merge_mvs[1].push(field.mv[1]);
+                }
+                let sse = self.block_sse(&pred, x0, y0, w, h);
+                if best_merge.as_ref().is_none_or(|c| sse < c.3) {
+                    best_merge = Some((idx, field, pred, sse));
+                }
+            }
+        }
+        let (merge_idx, merge_field, merge_pred, merge_sse) =
+            best_merge.expect("zero merge candidate always exists");
+
+        // Per-list motion search over the active references, keeping the best
+        // two of each list so bi pairs can combine real alternatives.
+        let src_luma = &self.planes.luma[y0 * stride + x0..];
+        let mut ref_cands: [Vec<(u32, Mv, u64)>; 2] = [Vec::new(), Vec::new()];
+        for list in 0..nb_lists {
+            for (ri, reference) in self.ref_pics[list].iter().enumerate() {
+                if ri as u32 >= self.sh.nb_refs[list] {
+                    break;
+                }
+                let mv =
+                    inter::motion_estimate(src_luma, stride, reference, &merge_mvs[list], block);
+                let pred = inter::mc_predict_luma(reference, mv, block);
+                let ssd = rect_sse(src_luma, stride, &pred, w, h);
+                ref_cands[list].push((ri as u32, mv, ssd));
+            }
+            ref_cands[list].sort_unstable_by_key(|&(_, _, ssd)| ssd);
+            ref_cands[list].truncate(MAX_EXPLICIT_REFS);
+        }
+
+        let ref_bits = |idx: u32, n: u32| -> u32 {
+            if n <= 1 {
+                0
+            } else if idx + 1 >= n {
+                idx
+            } else {
+                idx + 1
+            }
+        };
+
+        let mut best_explicit: Option<ExplicitChoice> = None;
+        let mut best_cost = f64::INFINITY;
+        {
+            let temporal = self.temporal_ctx();
+            let mvc = MvCtx {
+                geo: self.geo,
+                na,
+                mvf,
+                rpl: &self.rpl,
+                sh: &self.sh,
+                temporal: temporal.as_ref(),
+            };
+            let dist = |a: Mv, b: Mv| -> i32 {
+                i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
+            };
+            let mvp_mvd = |list: usize, ref_idx: u32, mv: Mv| -> (Mv, bool) {
+                let mvp = inter::amvp_candidates(
+                    &mvc,
+                    x0 as i32,
+                    y0 as i32,
+                    w as i32,
+                    h as i32,
+                    list,
+                    ref_idx as i8,
+                );
+                let (flag, sel) = if dist(mv, mvp[0]) <= dist(mv, mvp[1]) {
+                    (false, mvp[0])
+                } else {
+                    (true, mvp[1])
+                };
+                (
+                    Mv {
+                        x: mv.x.wrapping_sub(sel.x),
+                        y: mv.y.wrapping_sub(sel.y),
+                    },
+                    flag,
+                )
+            };
+            let mut eval = |ip: InterPredIdc, r0: (u32, Mv, u64), r1: (u32, Mv, u64)| {
+                let mut field = MvField {
+                    pred_flag: match ip {
+                        InterPredIdc::PredL0 => PredFlag::L0,
+                        InterPredIdc::PredL1 => PredFlag::L1,
+                        InterPredIdc::PredBi => PredFlag::BI,
+                    },
+                    ..Default::default()
+                };
+                let mut mvd = [Mv::ZERO; 2];
+                let mut mvp_flag = [false; 2];
+                let mut bits = match ip {
+                    InterPredIdc::PredL0 | InterPredIdc::PredL1 => 4,
+                    InterPredIdc::PredBi => 8,
+                };
+                for (list, cand) in [(L0, r0), (L1, r1)] {
+                    let used = match list {
+                        L0 => field.pred_flag.has_l0(),
+                        _ => field.pred_flag.has_l1(),
+                    };
+                    if !used {
+                        continue;
+                    }
+                    field.ref_idx[list] = cand.0 as i8;
+                    field.mv[list] = cand.1;
+                }
+                if ip == InterPredIdc::PredBi {
+                    let (mv0, mv1) = inter::refine_bipred(
+                        (
+                            self.ref_pics[0][r0.0 as usize],
+                            self.ref_pics[1][r1.0 as usize],
+                        ),
+                        (field.mv[0], field.mv[1]),
+                        src_luma,
+                        stride,
+                        block,
+                    );
+                    field.mv = [mv0, mv1];
+                }
+                for list in 0..nb_lists {
+                    let used = match list {
+                        L0 => field.pred_flag.has_l0(),
+                        _ => field.pred_flag.has_l1(),
+                    };
+                    if !used {
+                        continue;
+                    }
+                    let (m, flag) = mvp_mvd(list, field.ref_idx[list] as u32, field.mv[list]);
+                    mvd[list] = m;
+                    mvp_flag[list] = flag;
+                    bits +=
+                        ref_bits(field.ref_idx[list] as u32, self.sh.nb_refs[list]) + mvd_bits(m);
+                }
+                let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block)
+                else {
+                    return;
+                };
+                let sse = self.block_sse(&pred, x0, y0, w, h);
+                let cost = sse as f64 + self.lambda2() * f64::from(bits);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_explicit = Some(ExplicitChoice {
+                        ip,
+                        field,
+                        pred,
+                        sse,
+                        bits,
+                        mvd,
+                        mvp_flag,
+                    });
+                }
+            };
+            for &c0 in &ref_cands[0] {
+                eval(InterPredIdc::PredL0, c0, c0);
+            }
+            if b_slice {
+                for &c1 in &ref_cands[1] {
+                    eval(InterPredIdc::PredL1, c1, c1);
+                }
+                for &c0 in &ref_cands[0] {
+                    for &c1 in &ref_cands[1] {
+                        eval(InterPredIdc::PredBi, c0, c1);
+                    }
+                }
+            }
+        }
+        let explicit = best_explicit.expect("L0 prediction always available");
+        let merge_penalty = 2.0 + merge_idx as f64;
+        let use_merge = merge_sse as f64 + self.lambda2() * merge_penalty
+            <= explicit.sse as f64 + self.lambda2() * f64::from(explicit.bits);
+        if use_merge {
+            PuCoding {
+                merge: true,
+                merge_idx,
+                ip: InterPredIdc::PredL0,
+                field: merge_field,
+                pred: merge_pred,
+                sse: merge_sse,
+                bits: merge_penalty,
+                mvd: [Mv::ZERO; 2],
+                mvp_flag: [false; 2],
+            }
+        } else {
+            PuCoding {
+                merge: false,
+                merge_idx: 0,
+                ip: explicit.ip,
+                field: explicit.field,
+                pred: explicit.pred,
+                sse: explicit.sse,
+                bits: f64::from(explicit.bits),
+                mvd: explicit.mvd,
+                mvp_flag: explicit.mvp_flag,
+            }
+        }
+    }
+
+    /// Transform-code the four 8x8 luma / 4x4 chroma TUs of a split CU. The
+    /// transform tree is split by inference (7.3.8.8: an inter CU whose
+    /// part_mode is not 2Nx2N with max_transform_hierarchy_depth_inter 0).
+    fn code_split_tus(
+        &self,
+        x0: usize,
+        y0: usize,
+        pred_luma: &[u16],
+        pred_cb: &[u16],
+        pred_cr: &[u16],
+    ) -> [SplitTu; 4] {
+        let stride = self.params.width as usize;
+        let cstride = stride / 2;
+        let qp_c = chroma_qp(self.qp);
+        let ctb = CTB_SIZE as usize;
+        std::array::from_fn(|k| {
+            let dx = (k & 1) * 8;
+            let dy = (k >> 1) * 8;
+            let luma_pred = pack_rect(&pred_luma[dy * ctb + dx..], ctb, 8, 8);
+            let luma = code_block(
+                &self.planes.luma[(y0 + dy) * stride + x0 + dx..],
+                stride,
+                &luma_pred,
+                3,
+                self.qp,
+            );
+            let cx = dx / 2;
+            let cy = dy / 2;
+            let cb_pred = pack_rect(&pred_cb[cy * CHROMA_CTB + cx..], CHROMA_CTB, 4, 4);
+            let cb = code_block(
+                &self.planes.cb[(y0 / 2 + cy) * cstride + x0 / 2 + cx..],
+                cstride,
+                &cb_pred,
+                2,
+                qp_c,
+            );
+            let cr_pred = pack_rect(&pred_cr[cy * CHROMA_CTB + cx..], CHROMA_CTB, 4, 4);
+            let cr = code_block(
+                &self.planes.cr[(y0 / 2 + cy) * cstride + x0 / 2 + cx..],
+                cstride,
+                &cr_pred,
+                2,
+                qp_c,
+            );
+            SplitTu {
+                x: dx,
+                y: dy,
+                luma,
+                cb,
+                cr,
+            }
+        })
+    }
+
+    /// RD search over the B-slice sub-CU partitions of one 16x16 CU.
+    /// Each PU is decided in z-scan order against the PU fields already
+    /// stored in the trial motion field, mirroring the decoder's parse
+    /// order. The residual of the winner is coded under the split
+    /// transform tree the chosen part mode implies.
+    fn search_split_modes(&self, x0: usize, y0: usize) -> Option<SplitChoice> {
+        if self.slice_type != SliceType::B || !self.params.subcu_parts {
+            return None;
+        }
+        let flags = self.ctb_flags(
+            (x0 / CTB_SIZE as usize) as i32,
+            (y0 / CTB_SIZE as usize) as i32,
+        );
+        let lambda2 = self.lambda2();
+        let ctb = CTB_SIZE as usize;
+        let mut best: Option<SplitChoice> = None;
+        for part in [PartChoice::N2xN, PartChoice::Nx2N, PartChoice::NxN] {
+            let mut mvf = self.mvf.clone();
+            let mut luma = vec![0u16; ctb * ctb];
+            let mut cb = vec![0u16; CHROMA_CTB * CHROMA_CTB];
+            let mut cr = vec![0u16; CHROMA_CTB * CHROMA_CTB];
+            let mut pus = Vec::new();
+            let mut sse = 0u64;
+            let mut bits = f64::from(part.mode_bins());
+            for &spec in part.pus() {
+                let coding = self.choose_pu(x0, y0, spec, part, &mvf, flags);
+                store_field(
+                    &mut mvf,
+                    x0 + spec.x,
+                    y0 + spec.y,
+                    spec.w,
+                    spec.h,
+                    coding.field,
+                );
+                copy_rect(
+                    &coding.pred.luma,
+                    spec.w,
+                    &mut luma,
+                    ctb,
+                    spec.x,
+                    spec.y,
+                    spec.w,
+                    spec.h,
+                );
+                copy_rect(
+                    &coding.pred.cb,
+                    spec.w / 2,
+                    &mut cb,
+                    CHROMA_CTB,
+                    spec.x / 2,
+                    spec.y / 2,
+                    spec.w / 2,
+                    spec.h / 2,
+                );
+                copy_rect(
+                    &coding.pred.cr,
+                    spec.w / 2,
+                    &mut cr,
+                    CHROMA_CTB,
+                    spec.x / 2,
+                    spec.y / 2,
+                    spec.w / 2,
+                    spec.h / 2,
+                );
+                sse += coding.sse;
+                bits += coding.bits;
+                pus.push((spec, coding));
+            }
+            let tus = self.code_split_tus(x0, y0, &luma, &cb, &cr);
+            let any_residual = tus
+                .iter()
+                .any(|t| t.luma.info.is_some() || t.cb.info.is_some() || t.cr.info.is_some());
+            let nz: u64 = tus
+                .iter()
+                .map(|t| nonzero(&t.luma) + nonzero(&t.cb) + nonzero(&t.cr))
+                .sum();
+            let any_cb = tus.iter().any(|t| t.cb.info.is_some());
+            let any_cr = tus.iter().any(|t| t.cr.info.is_some());
+            // skip, pred_mode, rqt_root_cbf, parent chroma CBFs, leaf luma
+            // CBFs, and the child chroma CBFs when their parent is coded.
+            let tree_bins =
+                3.0 + 2.0 + 4.0 + if any_cb { 4.0 } else { 0.0 } + if any_cr { 4.0 } else { 0.0 };
+            let cost = sse as f64 + lambda2 * (bits + tree_bins + 2.0 * nz as f64);
+            if best.as_ref().is_none_or(|b| cost < b.cost) {
+                best = Some(SplitChoice {
+                    part,
+                    pus,
+                    tus,
+                    cost,
+                    any_residual,
+                });
+            }
+        }
+        best
+    }
+
+    /// The split transform tree's residual syntax (7.3.8.8 at trafo depth 1):
+    /// parent chroma CBFs, then per 8x8 luma leaf its chroma CBFs, luma CBF
+    /// and residual blocks.
+    fn encode_split_residual_tree(&mut self, x0: usize, y0: usize, tus: &[SplitTu; 4]) {
+        let any_cb = tus.iter().any(|t| t.cb.info.is_some());
+        let any_cr = tus.iter().any(|t| t.cr.info.is_some());
+        self.encode_bin(ctx::CBF_CB_CR_OFFSET, any_cb);
+        self.encode_bin(ctx::CBF_CB_CR_OFFSET, any_cr);
+        for tu in tus {
+            if any_cb {
+                self.encode_bin(ctx::CBF_CB_CR_OFFSET + 1, tu.cb.info.is_some());
+            }
+            if any_cr {
+                self.encode_bin(ctx::CBF_CB_CR_OFFSET + 1, tu.cr.info.is_some());
+            }
+            let cbf_luma = tu.luma.info.is_some();
+            self.encode_bin(ctx::CBF_LUMA_OFFSET, cbf_luma);
+            if let Some(info) = tu.luma.info {
+                self.encode_residual_block(&tu.luma.levels, &info, 0, 3);
+                self.mark_cbf_luma(x0 + tu.x, y0 + tu.y, 3);
+            }
+            if let Some(info) = tu.cb.info {
+                self.encode_residual_block(&tu.cb.levels, &info, 1, 2);
+            }
+            if let Some(info) = tu.cr.info {
+                self.encode_residual_block(&tu.cr.levels, &info, 2, 2);
+            }
+        }
+    }
+
+    /// Write a split-partition CU: skip/pred_mode/part_mode, every PU's
+    /// merge or AMVP syntax, rqt_root_cbf and the split transform tree.
+    fn write_split_mode(&mut self, x0: usize, y0: usize, skip_inc: usize, choice: SplitChoice) {
+        self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, false);
+        self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, false);
+        self.encode_bin(ctx::PART_MODE_OFFSET, false);
+        self.encode_bin(ctx::PART_MODE_OFFSET + 1, choice.part == PartChoice::N2xN);
+        if choice.part != PartChoice::N2xN {
+            self.encode_bin(ctx::PART_MODE_OFFSET + 2, choice.part == PartChoice::Nx2N);
+        }
+        for (spec, coding) in &choice.pus {
+            self.encode_bin(ctx::MERGE_FLAG_OFFSET, coding.merge);
+            if coding.merge {
+                self.encode_merge_idx(coding.merge_idx);
+            } else {
+                self.encode_inter_pred_idc(coding.ip);
+                for list in 0..2 {
+                    let used = match list {
+                        L0 => coding.field.pred_flag.has_l0(),
+                        _ => coding.field.pred_flag.has_l1(),
+                    };
+                    if !used {
+                        continue;
+                    }
+                    if self.sh.nb_refs[list] > 1 {
+                        self.encode_ref_idx(
+                            coding.field.ref_idx[list] as u32,
+                            self.sh.nb_refs[list],
+                        );
+                    }
+                    self.encode_mvd(coding.mvd[list]);
+                    self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, coding.mvp_flag[list]);
+                }
+            }
+            store_field(
+                &mut self.mvf,
+                x0 + spec.x,
+                y0 + spec.y,
+                spec.w,
+                spec.h,
+                coding.field,
+            );
+        }
+        self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, choice.any_residual);
+        if choice.any_residual {
+            self.encode_split_residual_tree(x0, y0, &choice.tus);
+        }
+        for tu in &choice.tus {
+            self.pic
+                .store_block(0, x0 + tu.x, y0 + tu.y, 8, &tu.luma.recon);
+            self.pic
+                .store_block(1, (x0 + tu.x) / 2, (y0 + tu.y) / 2, 4, &tu.cb.recon);
+            self.pic
+                .store_block(2, (x0 + tu.x) / 2, (y0 + tu.y) / 2, 4, &tu.cr.recon);
+        }
+        self.set_skip(x0, y0, false);
+        for j in 0..2 {
+            for i in 0..2 {
+                let idx = ((y0 >> 3) + j) * self.min_pu_width + (x0 >> 3) + i;
+                if let Some(v) = self.ipm.get_mut(idx) {
+                    *v = 1;
+                }
+            }
+        }
+    }
+
     /// One inter coding tree block (P or B slice): intra or inter, chosen by
     /// RD cost, and for inter the merge/AMVP and prediction-direction choice
     /// as well.
@@ -656,7 +1328,19 @@ impl<'a> SliceCoder<'a> {
                 temporal: temporal.as_ref(),
             };
             for idx in 0..self.sh.max_num_merge_cand as usize {
-                let field = inter::merge_candidate(&mvc, x0 as i32, y0 as i32, idx);
+                let field = inter::merge_candidate(
+                    &mvc,
+                    PartMode::N2Nx2N,
+                    0,
+                    x0 as i32,
+                    y0 as i32,
+                    size as i32,
+                    size as i32,
+                    CTB_LOG2,
+                    x0 as i32,
+                    y0 as i32,
+                    idx,
+                );
                 if field.pred_flag.is_intra() {
                     continue;
                 }
@@ -731,7 +1415,15 @@ impl<'a> SliceCoder<'a> {
             };
             // MVP flag choice and MVD of one (list, ref_idx, vector).
             let mvp_mvd = |list: usize, ref_idx: u32, mv: Mv| -> (Mv, bool) {
-                let mvp = inter::amvp_candidates(&mvc, x0 as i32, y0 as i32, list, ref_idx as i8);
+                let mvp = inter::amvp_candidates(
+                    &mvc,
+                    x0 as i32,
+                    y0 as i32,
+                    size as i32,
+                    size as i32,
+                    list,
+                    ref_idx as i8,
+                );
                 let (flag, sel) = if dist(mv, mvp[0]) <= dist(mv, mvp[1]) {
                     (false, mvp[0])
                 } else {
@@ -878,6 +1570,16 @@ impl<'a> SliceCoder<'a> {
         } else {
             pred_sse as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
         };
+
+        // Sub-CU B partitions: each candidate is fully re-decided (PUs in
+        // z-scan order, split transform tree) and only replaces the 2Nx2N
+        // choice when its RD cost is lower.
+        if let Some(choice) = self.search_split_modes(x0, y0)
+            && choice.cost < inter_cost.min(intra_cost)
+        {
+            self.write_split_mode(x0, y0, skip_inc, choice);
+            return;
+        }
 
         if inter_cost < intra_cost {
             self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, skip);
@@ -1340,7 +2042,7 @@ impl<'a> SliceCoder<'a> {
             self.encode_residual_block(&luma.levels, &info, 0, LUMA_LOG2);
             // hls_transform_tree() marks every minimum TB of a luma TU with
             // a coded residual; deblocking reads this map for its bs=1 test.
-            self.mark_cbf_luma(x0, y0);
+            self.mark_cbf_luma(x0, y0, LUMA_LOG2);
         }
         for (c_idx, block) in [(1usize, cb), (2usize, cr)] {
             if let Some(info) = block.info {
@@ -1372,9 +2074,9 @@ impl<'a> SliceCoder<'a> {
 
     /// Mark the minimum-TB luma CBF map over one coded luma TU, mirroring the
     /// decoder's `hls_transform_tree` fill of `pic.cbf_luma`.
-    fn mark_cbf_luma(&mut self, x0: usize, y0: usize) {
+    fn mark_cbf_luma(&mut self, x0: usize, y0: usize, log2: u32) {
         let min_tb_log2 = self.sps.log2_min_tb_size;
-        let n = 1usize << (LUMA_LOG2 - min_tb_log2);
+        let n = 1usize << (log2 - min_tb_log2);
         let tx = x0 >> min_tb_log2;
         let ty = y0 >> min_tb_log2;
         let stride = self.sps.min_tb_width as usize;
@@ -1431,6 +2133,60 @@ impl<'a> SliceCoder<'a> {
             }
             if a >= 1 {
                 self.encode_bypass(negative);
+            }
+        }
+    }
+}
+
+/// Sum of squared differences between a source rectangle and a packed
+/// prediction block of the same shape.
+fn rect_sse(src: &[u8], stride: usize, pred: &[u16], w: usize, h: usize) -> u64 {
+    let mut sum = 0u64;
+    for y in 0..h {
+        for x in 0..w {
+            let e = i64::from(src[y * stride + x]) - i64::from(pred[y * w + x]);
+            sum += (e * e) as u64;
+        }
+    }
+    sum
+}
+
+/// Copy a packed `w` x `h` block out of a strided plane.
+fn pack_rect(src: &[u16], stride: usize, w: usize, h: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        out.extend_from_slice(&src[y * stride..y * stride + w]);
+    }
+    out
+}
+
+/// Copy a packed block into a strided plane at `(x, y)`.
+// Explicit source/destination geometry keeps every call site a plain
+// rectangle copy instead of a struct dance.
+#[allow(clippy::too_many_arguments)]
+fn copy_rect(
+    src: &[u16],
+    src_w: usize,
+    dst: &mut [u16],
+    dst_w: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) {
+    for j in 0..h {
+        dst[(y + j) * dst_w + x..][..w].copy_from_slice(&src[j * src_w..][..w]);
+    }
+}
+
+/// Store a PU's motion field over its area of a minimum-PU grid.
+fn store_field(mvf: &mut MvFieldTable, x0: usize, y0: usize, w: usize, h: usize, field: MvField) {
+    let x_pu = x0 >> 3;
+    let y_pu = y0 >> 3;
+    for j in 0..(h >> 3) {
+        for i in 0..(w >> 3) {
+            if let Some(f) = mvf.get_mut(x_pu + i, y_pu + j) {
+                *f = field;
             }
         }
     }
@@ -1568,6 +2324,7 @@ impl HevcEncoder {
             builder.options.get_i64("bframes").unwrap_or(0).clamp(0, 3) as u32
         };
         params.bframes = bframes;
+        params.subcu_parts = builder.options.get_bool("subcu_parts").unwrap_or(true);
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();

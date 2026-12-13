@@ -551,22 +551,35 @@ pub struct MvCtx<'a> {
 }
 
 /// Merge candidate `idx` exactly as the decoder derives it for this PU.
-pub fn merge_candidate(ctx: &MvCtx<'_>, x0: i32, y0: i32, idx: usize) -> MvField {
+#[allow(clippy::too_many_arguments)]
+pub fn merge_candidate(
+    ctx: &MvCtx<'_>,
+    part_mode: PartMode,
+    part_idx: usize,
+    x0: i32,
+    y0: i32,
+    n_pb_w: i32,
+    n_pb_h: i32,
+    log2_cb_size: u32,
+    cu_x: i32,
+    cu_y: i32,
+    idx: usize,
+) -> MvField {
     luma_mv_merge_mode(
         ctx.geo,
         ctx.na,
         ctx.mvf,
         ctx.rpl,
         ctx.sh,
-        PartMode::N2Nx2N,
-        0,
+        part_mode,
+        part_idx,
         x0,
         y0,
-        16,
-        16,
-        4,
-        x0,
-        y0,
+        n_pb_w,
+        n_pb_h,
+        log2_cb_size,
+        cu_x,
+        cu_y,
         idx,
         ctx.temporal,
     )
@@ -574,7 +587,16 @@ pub fn merge_candidate(ctx: &MvCtx<'_>, x0: i32, y0: i32, idx: usize) -> MvField
 
 /// The two AMVP candidates for list `lx` at `ref_idx`, exactly as the decoder
 /// derives them.
-pub fn amvp_candidates(ctx: &MvCtx<'_>, x0: i32, y0: i32, lx: usize, ref_idx: i8) -> [Mv; 2] {
+#[allow(clippy::too_many_arguments)]
+pub fn amvp_candidates(
+    ctx: &MvCtx<'_>,
+    x0: i32,
+    y0: i32,
+    n_pb_w: i32,
+    n_pb_h: i32,
+    lx: usize,
+    ref_idx: i8,
+) -> [Mv; 2] {
     let params = MvpParams {
         geo: ctx.geo,
         na: ctx.na,
@@ -591,7 +613,7 @@ pub fn amvp_candidates(ctx: &MvCtx<'_>, x0: i32, y0: i32, lx: usize, ref_idx: i8
             ..Default::default()
         };
         field.ref_idx[lx] = ref_idx;
-        luma_mv_mvp_mode(&params, x0, y0, 16, 16, &mut field, flag, lx);
+        luma_mv_mvp_mode(&params, x0, y0, n_pb_w, n_pb_h, &mut field, flag, lx);
         *slot = field.mv[lx];
     }
     out
