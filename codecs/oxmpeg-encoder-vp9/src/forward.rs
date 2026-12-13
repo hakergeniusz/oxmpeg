@@ -19,6 +19,7 @@
 //! rounds with `(x + (1 << 12)) >> 13` (the butterfly constants are 2^14
 //! scaled, and the extra factor 2 is folded into the shift).
 
+use oxmpeg_codec_vp9::idct::{iadst8, idct8};
 use oxmpeg_codec_vp9::types::TxType;
 
 /// Round a 2^14-scaled butterfly sum to the forward transform's scale.
@@ -90,7 +91,7 @@ fn fwd_1d(input: &[i32; 4], adst: bool) -> [i32; 4] {
 ///
 /// `tx_type` uses the same convention as `idct::itxfm_add`: the first
 /// component names the row pass and the second the column pass.
-pub(crate) fn forward_4x4(residual: &[i32; 16], tx_type: TxType) -> [i32; 16] {
+pub(crate) fn forward_4x4(residual: &[i32], tx_type: TxType) -> Vec<i32> {
     let col_adst = matches!(tx_type, TxType::DctAdst | TxType::AdstAdst);
     let row_adst = matches!(tx_type, TxType::AdstDct | TxType::AdstAdst);
 
@@ -112,7 +113,7 @@ pub(crate) fn forward_4x4(residual: &[i32; 16], tx_type: TxType) -> [i32; 16] {
         }
     }
     // Step 3: C = U * F_row^T, i.e. apply the row transform to each row of U.
-    let mut c = [0i32; 16];
+    let mut c = vec![0i32; 16];
     for k in 0..4 {
         let row = [u[k * 4], u[k * 4 + 1], u[k * 4 + 2], u[k * 4 + 3]];
         let out = fwd_1d(&row, row_adst);
@@ -121,23 +122,150 @@ pub(crate) fn forward_4x4(residual: &[i32; 16], tx_type: TxType) -> [i32; 16] {
     c
 }
 
-/// Quantise a 4x4 coefficient block to nearest with the decoder's step sizes.
+// ---------------------------------------------------------------------------
+// 8x8 forward transform
+// ---------------------------------------------------------------------------
+
+/// 8x8 matrix of f64 values.
+type Mat8 = [[f64; 8]; 8];
+
+/// The decoder's 1-D inverse transform as a matrix: column `k` is the
+/// transform of the unit vector `e_k`.
+fn inverse_matrix(adst: bool) -> Mat8 {
+    // The inverse transform rounds at every stage, so a unit impulse only
+    // measures that rounding. Use a large impulse and scale back: the
+    // relative error is then ~1/IMPULSE.
+    const IMPULSE: i32 = 16384;
+    let mut m = [[0.0f64; 8]; 8];
+    for k in 0..8 {
+        let mut e = [0i32; 8];
+        e[k] = IMPULSE;
+        let mut o = [0i32; 8];
+        if adst {
+            iadst8(&e, &mut o);
+        } else {
+            idct8(&e, &mut o);
+        }
+        for (n, &v) in o.iter().enumerate() {
+            m[n][k] = f64::from(v) / f64::from(IMPULSE);
+        }
+    }
+    m
+}
+
+/// Invert an 8x8 matrix by Gauss-Jordan elimination with partial pivoting.
+fn invert(m: &Mat8) -> Mat8 {
+    let mut a = *m;
+    let mut inv = [[0.0f64; 8]; 8];
+    for (i, row) in inv.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    for col in 0..8 {
+        let pivot = (col..8)
+            .max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs()))
+            .expect("non-empty range");
+        assert!(a[pivot][col].abs() > 1e-9, "singular inverse transform");
+        a.swap(col, pivot);
+        inv.swap(col, pivot);
+        let d = a[col][col];
+        for j in 0..8 {
+            a[col][j] /= d;
+            inv[col][j] /= d;
+        }
+        for row in 0..8 {
+            if row != col {
+                let f = a[row][col];
+                for j in 0..8 {
+                    a[row][j] -= f * a[col][j];
+                    inv[row][j] -= f * inv[col][j];
+                }
+            }
+        }
+    }
+    inv
+}
+
+/// Forward 1-D matrices, cached: the numerical inverse of the decoder's
+/// inverse transform, scaled so the 2-D roundtrip lands on the input.
+fn forward_matrix(adst: bool) -> &'static Mat8 {
+    static DCT: std::sync::OnceLock<Mat8> = std::sync::OnceLock::new();
+    static ADST: std::sync::OnceLock<Mat8> = std::sync::OnceLock::new();
+    let cell = if adst { &ADST } else { &DCT };
+    cell.get_or_init(|| {
+        let inv = invert(&inverse_matrix(adst));
+        // The decoder's 8x8 inverse applies one final >>5, so the two
+        // forward passes must compose to 2^5: F = sqrt(2^5) * M^-1.
+        let scale = 32f64.sqrt();
+        let mut f = [[0.0f64; 8]; 8];
+        for (i, row) in f.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = inv[i][j] * scale;
+            }
+        }
+        f
+    })
+}
+
+/// One forward 8-point 1-D pass.
+fn fwd8_1d(input: &[i32; 8], adst: bool) -> [i32; 8] {
+    let f = forward_matrix(adst);
+    let mut out = [0i32; 8];
+    for (k, o) in out.iter_mut().enumerate() {
+        let mut acc = 0.0f64;
+        for (n, &x) in input.iter().enumerate() {
+            acc += f[k][n] * f64::from(x);
+        }
+        *o = acc.round() as i32;
+    }
+    out
+}
+
+/// Forward 2-D 8x8 transform for the decoder transform type `tx_type`.
+pub(crate) fn forward_8x8(residual: &[i32], tx_type: TxType) -> Vec<i32> {
+    let col_adst = matches!(tx_type, TxType::DctAdst | TxType::AdstAdst);
+    let row_adst = matches!(tx_type, TxType::AdstDct | TxType::AdstAdst);
+
+    // Same structure as `forward_4x4`: transpose, column pass, row pass.
+    let mut xt = [0i32; 64];
+    for i in 0..8 {
+        for j in 0..8 {
+            xt[i * 8 + j] = residual[j * 8 + i];
+        }
+    }
+    let mut u = [0i32; 64];
+    for j in 0..8 {
+        let col: [i32; 8] = std::array::from_fn(|k| xt[k * 8 + j]);
+        let out = fwd8_1d(&col, col_adst);
+        for k in 0..8 {
+            u[k * 8 + j] = out[k];
+        }
+    }
+    let mut c = vec![0i32; 64];
+    for k in 0..8 {
+        let row: [i32; 8] = std::array::from_fn(|j| u[k * 8 + j]);
+        let out = fwd8_1d(&row, row_adst);
+        c[k * 8..k * 8 + 8].copy_from_slice(&out);
+    }
+    c
+}
+
+/// Quantise a coefficient block to nearest with the decoder's step sizes.
 ///
 /// The DC coefficient uses `dc_q`, every AC coefficient `ac_q`; the decoder
 /// dequantises as `q * step`, so nearest rounding minimises the per-coefficient
 /// reconstruction error.
-pub(crate) fn quantize(coef: &[i32; 16], dc_q: i32, ac_q: i32) -> [i32; 16] {
-    let mut q = [0i32; 16];
-    for k in 0..16 {
-        let step = if k == 0 { dc_q } else { ac_q };
-        let c = coef[k];
-        q[k] = if c >= 0 {
-            (c + step / 2) / step
-        } else {
-            -((-c + step / 2) / step)
-        };
-    }
-    q
+pub(crate) fn quantize(coef: &[i32], dc_q: i32, ac_q: i32) -> Vec<i32> {
+    coef.iter()
+        .enumerate()
+        .map(|(k, &c)| {
+            let step = if k == 0 { dc_q } else { ac_q };
+            if c >= 0 {
+                (c + step / 2) / step
+            } else {
+                -((-c + step / 2) / step)
+            }
+        })
+        .collect()
 }
 
 /// Dequantise a quantised block exactly like `decode_coeffs_block`.
@@ -145,18 +273,19 @@ pub(crate) fn quantize(coef: &[i32; 16], dc_q: i32, ac_q: i32) -> [i32; 16] {
 /// The 8-bit decoder stores the dequantised value in an `int16_t`, so the
 /// encoder reconstructs from the same truncated value; the closed loop then
 /// matches the decoder bit for bit.
-pub(crate) fn dequantize(q: &[i32; 16], dc_q: i32, ac_q: i32) -> [i32; 16] {
-    let mut c = [0i32; 16];
-    for k in 0..16 {
-        let step = if k == 0 { dc_q } else { ac_q };
-        c[k] = q[k].wrapping_mul(step) as i16 as i32;
-    }
-    c
+pub(crate) fn dequantize(q: &[i32], dc_q: i32, ac_q: i32) -> Vec<i32> {
+    q.iter()
+        .enumerate()
+        .map(|(k, &v)| {
+            let step = if k == 0 { dc_q } else { ac_q };
+            v.wrapping_mul(step) as i16 as i32
+        })
+        .collect()
 }
 
 /// Last non-zero coefficient in raster order plus one (0 for an empty block),
 /// the `eob` `itxfm_add` expects.
-pub(crate) fn eob(coef: &[i32; 16]) -> usize {
+pub(crate) fn eob(coef: &[i32]) -> usize {
     coef.iter().rposition(|&c| c != 0).map_or(0, |p| p + 1)
 }
 
@@ -219,5 +348,30 @@ mod tests {
                 100, -100, 0, 10, 10, -10, 10, 60, 60, -60, 0, 0, 260, -260, 0, 0
             ]
         );
+    }
+
+    /// The 8x8 forward, derived from the decoder's inverse, must round-trip
+    /// through that same inverse for every transform type.
+    #[test]
+    fn forward_inverse_8x8_roundtrip_is_near_exact() {
+        let mut rng = Lcg(0x8e8e);
+        for tx_type in tx_types() {
+            for _ in 0..16 {
+                // Small values: the decoder's 8x8 inverse stores its
+                // intermediate in i16, so large residuals would overflow it.
+                let block: [i32; 64] = std::array::from_fn(|_| (rng.next() % 32) as i32);
+                let coef = forward_8x8(&block, tx_type);
+                let mut dst = [0u8; 64];
+                // eob = 64: the inverse indexes coefficients in scan order,
+                // so a raster-order eob would drop non-zero coefficients.
+                itxfm_add(&mut dst, 8, &coef, TxSize::Tx8x8, tx_type, 8, 64);
+                for (i, (&got, &want)) in dst.iter().zip(block.iter()).enumerate() {
+                    assert!(
+                        (i32::from(got) - want).abs() <= 2,
+                        "tx_type {tx_type:?} coeff {i}: got {got}, want {want}"
+                    );
+                }
+            }
+        }
     }
 }
