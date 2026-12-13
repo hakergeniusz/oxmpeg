@@ -1168,7 +1168,62 @@ impl<'a> SliceCoder<'a> {
                     return;
                 };
                 let sse = self.pred_sse(&pred, x0, y0, log2);
-                let cost = sse as f64 + lambda2 * f64::from(bits);
+                // P slices have one list, so the reference choice can afford
+                // the real thing: quantise the residual and use its coded
+                // distortion and rate. A farther reference that predicts
+                // better but codes worse is then not chosen. B keeps the
+                // prediction proxy (its ref/ref pairs are evaluated many
+                // times).
+                let cost = if b_slice {
+                    sse as f64 + lambda2 * f64::from(bits)
+                } else {
+                    let qp_c = chroma_qp(self.qp);
+                    let luma = code_block(
+                        src_luma,
+                        stride,
+                        &pred.luma,
+                        log2,
+                        self.qp,
+                        ScanType::Diag,
+                        false,
+                    );
+                    let cb = code_block(
+                        &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+                        cstride,
+                        &pred.cb,
+                        log2 - 1,
+                        qp_c,
+                        ScanType::Diag,
+                        false,
+                    );
+                    let cr = code_block(
+                        &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+                        cstride,
+                        &pred.cr,
+                        log2 - 1,
+                        qp_c,
+                        ScanType::Diag,
+                        false,
+                    );
+                    let dist = intra::sse(
+                        &self.planes.luma[y0 * stride + x0..],
+                        stride,
+                        &luma.recon,
+                        size,
+                    ) + intra::sse(
+                        &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+                        cstride,
+                        &cb.recon,
+                        size / 2,
+                    ) + intra::sse(
+                        &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+                        cstride,
+                        &cr.recon,
+                        size / 2,
+                    );
+                    let nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
+                    dist as f64 + lambda2 * (f64::from(bits) + 2.0 * nz as f64)
+                };
                 if cost < best_cost {
                     best_cost = cost;
                     best_explicit = Some(ExplicitChoice {
