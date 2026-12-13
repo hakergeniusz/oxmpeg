@@ -1,6 +1,6 @@
-use oxmpeg_core::error::Result;
+use oxmpeg_core::error::{Error, Result};
 
-use crate::io::IoContext;
+use crate::io::{FileIo, IoContext};
 
 /// Protocol trait for URL-based I/O.
 pub trait Protocol: Send + Sync {
@@ -53,9 +53,19 @@ fn find_protocol(url: &str) -> Option<&'static dyn Protocol> {
 /// `-` is the conventional stdin/stdout name and is normalized to `pipe:` like
 /// FFmpeg's command line tools do before opening, so the pipe protocol picks
 /// the descriptor from the access flags (stdin for reading, stdout for
-/// writing). Plain paths keep going through the file protocol.
+/// writing). Plain paths keep going through the file protocol. `https://` is
+/// rejected explicitly because no TLS backend is linked into the workspace.
 pub fn open_url(url: &str, flags: ProtocolFlags) -> Result<Box<dyn IoContext>> {
     let url = if url == "-" { "pipe:" } else { url };
+
+    if url
+        .find("://")
+        .is_some_and(|i| url[..i].eq_ignore_ascii_case("https"))
+    {
+        return Err(Error::Other(
+            "https:// requires TLS support, which is not available in this build".into(),
+        ));
+    }
 
     if let Some(proto) = find_protocol(url) {
         return proto.open(url, flags);
