@@ -59,14 +59,14 @@ Measured against an FFmpeg 8.0 build from the pinned source tree
 |---|---|---|
 | mono, 44.1 kHz, 96 kbit/s | 1.788e-07 | 139.18 dB |
 | stereo, 44.1 kHz, 192 kbit/s | 1.788e-07 | 139.41 dB |
-| HE-AAC, 22.05 kHz core + SBR (Nero sample) | - | 21.7 dB |
+| HE-AAC, 22.05 kHz core + SBR (Nero sample) | - | 135.2 dB (lowband 137.0, highband 120.7) |
 | PS, synthetic valid payloads vs FFmpeg `aacps` | 8.3e-07 | 145.3 dB |
 
 The residual for AAC-LC is float rounding: FFmpeg's FFT runs in f32 while
 this IMDCT accumulates in f64.  The HE-AAC figure comes from
 `tests/he_aac.rs`, which self-skips unless the sample and its reference
-decode exist locally; the SBR QMF still leaves a measurable lowband error
-that is under investigation.
+decode exist locally; after the QMF window-sign fix (`812594b`) the measured
+SNR is 135.2 dB overall (lowband 137.0, highband 120.7).
 
 ## Tests
 

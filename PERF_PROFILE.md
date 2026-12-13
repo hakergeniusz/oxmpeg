@@ -8,6 +8,9 @@ Measured on main at commit `60799ed`, release `oxmpeg-framecrc`
 sampling fails; `valgrind` is not installed. `perf stat` counting does work, so
 instructions/cycles are real hardware counts from the `cpu_core` PMU.
 
+Note: this profile is dated at `60799ed`; main has moved since. A refreshed
+profile exists on `agent/perf` (`8a4d119`) and is not merged.
+
 ## Vectors and baseline timings
 
 Wall time is the hyperfine median; RSS is the peak from the same runs.

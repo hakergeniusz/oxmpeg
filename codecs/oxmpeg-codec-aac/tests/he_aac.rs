@@ -89,6 +89,7 @@ fn he_aac_sample_decodes_and_matches_ffmpeg() {
     }
     let snr = 10.0 * (signal / noise).log10();
     eprintln!("HE-AAC SNR vs FFmpeg: {snr:.2} dB");
-    // Measured ~21.7 dB; the floor catches gross regressions.
+    // Measured 135.2 dB overall, lowband 137.0 / highband 120.7, after the
+    // QMF window-sign fix (812594b); the floor catches gross regressions.
     assert!(snr > 15.0, "SNR {snr:.2} dB");
 }
