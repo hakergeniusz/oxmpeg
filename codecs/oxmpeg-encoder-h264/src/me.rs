@@ -149,9 +149,48 @@ impl MotionEstimator {
         pic_width: u32,
         pic_height: u32,
     ) -> [i16; 2] {
+        self.search_view(
+            &source.luma,
+            luma_stride,
+            x,
+            y,
+            &reference.luma,
+            luma_stride,
+            x as i32,
+            y as i32,
+            w,
+            h,
+            predictors,
+            pic_width,
+            pic_height,
+        )
+    }
+
+    /// Searches a block addressed through arbitrary plane views: the source
+    /// at `(src_x, src_y)` of `src`, the reference block origin at
+    /// `(ref_x, ref_y)` of `ref_data`. Strides may be doubled to address one
+    /// field of an interlaced picture (H.264 6.4.3), where vertical
+    /// coordinates count field rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_view(
+        &mut self,
+        src: &[u8],
+        src_stride: usize,
+        src_x: usize,
+        src_y: usize,
+        ref_data: &[u8],
+        ref_stride: usize,
+        ref_x: i32,
+        ref_y: i32,
+        w: usize,
+        h: usize,
+        predictors: &[[i16; 2]],
+        pic_width: u32,
+        pic_height: u32,
+    ) -> [i16; 2] {
         debug_assert!(w > 0 && h > 0 && w <= 16 && h <= 16);
-        let base_x = x as i32;
-        let base_y = y as i32;
+        let base_x = ref_x;
+        let base_y = ref_y;
         let mut best_satd = u32::MAX;
         let mut best_x = base_x;
         let mut best_y = base_y;
@@ -165,8 +204,8 @@ impl MotionEstimator {
                     mc_luma(
                         &mut self.pred,
                         w,
-                        &reference.luma,
-                        luma_stride,
+                        ref_data,
+                        ref_stride,
                         px,
                         py,
                         0,
@@ -177,7 +216,7 @@ impl MotionEstimator {
                         pic_height,
                         &mut self.scratch,
                     );
-                    let satd = satd_block(&source.luma, luma_stride, x, y, &self.pred, w, h);
+                    let satd = satd_block(src, src_stride, src_x, src_y, &self.pred, w, h);
                     if satd < best_satd {
                         best_satd = satd;
                         best_x = px;
@@ -200,8 +239,8 @@ impl MotionEstimator {
                 mc_luma(
                     &mut self.pred,
                     w,
-                    &reference.luma,
-                    luma_stride,
+                    ref_data,
+                    ref_stride,
                     best_x,
                     best_y,
                     dx,
@@ -212,7 +251,7 @@ impl MotionEstimator {
                     pic_height,
                     &mut self.scratch,
                 );
-                let satd = satd_block(&source.luma, luma_stride, x, y, &self.pred, w, h);
+                let satd = satd_block(src, src_stride, src_x, src_y, &self.pred, w, h);
                 if satd < best_satd {
                     best_satd = satd;
                     best_dx = dx;

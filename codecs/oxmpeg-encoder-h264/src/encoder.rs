@@ -29,7 +29,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 
 use crate::bitwriter::BitWriter;
 use crate::cabac_syntax::CabacSlice;
-use crate::mb::{ColocatedPic, IntraModes, MbCoder, PcmMode};
+use crate::mb::{ColocatedPic, IntraModes, MbCoder, PairFieldMode, PcmMode, pair_is_field};
 use crate::nal::{
     NAL_TYPE_IDR, NAL_TYPE_NON_IDR, NAL_TYPE_PPS, NAL_TYPE_SPS, nal_to_annexb, nal_to_raw,
 };
@@ -154,9 +154,9 @@ pub struct H264Encoder {
     transform_8x8_mode: bool,
     /// Code the stream as MBAFF interlaced.
     mbaff: bool,
-    /// Code the pairs of I pictures in field mode (each pair is the two
-    /// fields of one 32-row frame region).
-    field_pairs: bool,
+    /// How each macroblock pair chooses between frame and field decoding
+    /// (each field pair is the two fields of one 32-row frame region).
+    field_mode: PairFieldMode,
     /// `frame_num` of the next reference picture (H.264 7.4.3).
     frame_num: u32,
     /// Number of B pictures between reference pictures (0 disables B).
@@ -193,6 +193,9 @@ pub struct H264Encoder {
     /// Highest reference index the last coded P picture selected.
     #[cfg(test)]
     last_max_ref: u8,
+    /// Field-coded inter macroblocks of the last coded P picture.
+    #[cfg(test)]
+    last_field_inter: u32,
     /// Parameter set RBSPs, written once per session.
     sps_rbsp: Vec<u8>,
     pps_rbsp: Vec<u8>,
@@ -210,11 +213,13 @@ impl H264Encoder {
             return Err(Error::InvalidArgument);
         }
         // Interlaced coding: `mbaff` codes frame pairs, `mbaff-field` codes
-        // the pairs of I pictures in field mode.
-        let (mbaff, field_pairs) = match builder.options.get("interlaced") {
-            Some("mbaff") => (true, false),
-            Some("mbaff-field") => (true, true),
-            Some("none") | None => (false, false),
+        // every pair in field mode, `mbaff-mixed` alternates pairs so
+        // neighbouring pairs disagree on field/frame.
+        let (mbaff, field_mode) = match builder.options.get("interlaced") {
+            Some("mbaff") => (true, PairFieldMode::Frame),
+            Some("mbaff-field") => (true, PairFieldMode::Field),
+            Some("mbaff-mixed") => (true, PairFieldMode::Mixed),
+            Some("none") | None => (false, PairFieldMode::Frame),
             Some(_) => return Err(Error::InvalidArgument),
         };
         let params = EncoderParams::new_with_scan(builder.width, builder.height, mbaff)?;
@@ -291,6 +296,12 @@ impl H264Encoder {
             // I_PCM in CABAC slices is not implemented by this encoder.
             return Err(Error::InvalidArgument);
         }
+        if cabac && field_mode == PairFieldMode::Mixed {
+            // Mixed field/frame pairs are only verified with CAVLC: the
+            // reference decoder rejects the mixed-pair CABAC streams this
+            // encoder produces today.
+            return Err(Error::InvalidArgument);
+        }
 
         // Rate control (see rate_control.rs): a target bitrate turns the
         // fixed `qp` into the base QP the controller adjusts around.
@@ -335,7 +346,7 @@ impl H264Encoder {
             intra: IntraModes { i4x4, i8x8 },
             transform_8x8_mode: i8x8,
             mbaff,
-            field_pairs,
+            field_mode,
             frame_num: 0,
             bframes,
             b_qp_offset: b_qp_offset as i32,
@@ -353,6 +364,8 @@ impl H264Encoder {
             coded_recons: Vec::new(),
             #[cfg(test)]
             last_max_ref: 0,
+            #[cfg(test)]
+            last_field_inter: 0,
             sps_rbsp,
             pps_rbsp,
         })
@@ -499,9 +512,7 @@ impl H264Encoder {
         if self.mbaff {
             coder.set_mbaff(true);
         }
-        if self.field_pairs {
-            coder.set_field_pairs(true);
-        }
+        coder.set_pair_field_mode(self.field_mode);
         if self.cabac {
             Self::cabac_align(&mut bw);
             let mut cabac = CabacSlice::new(
@@ -523,7 +534,7 @@ impl H264Encoder {
             ) {
                 if self.mbaff && mb_y.is_multiple_of(2) {
                     // I slices have no skip flags: the pair flag is here.
-                    cabac.field_flag(mb_x, mb_y, self.field_pairs);
+                    cabac.field_flag(mb_x, mb_y, pair_is_field(self.field_mode, mb_y));
                 }
                 coder.encode_mb_cabac(&mut cabac, &picture.source, &mut picture.recon, mb_x, mb_y);
                 coded += 1;
@@ -570,11 +581,11 @@ impl H264Encoder {
         picture: &mut Picture,
         filter: bool,
         poc_lsb: u32,
-    ) -> (Vec<u8>, Vec<MbDeblockInfo>, ColocatedPic, u8) {
+    ) -> (Vec<u8>, Vec<MbDeblockInfo>, ColocatedPic, u8, u32) {
         let recon_start = picture.recon.clone();
-        let (rbsp, used_p8x8, used_p16x8, info, col, max_ref) =
+        let (rbsp, used_p8x8, used_p16x8, info, col, max_ref, field_inter) =
             self.p_slice_pass(picture, self.p8x8, false, self.p16x8, filter, poc_lsb);
-        let mut best = (rbsp, picture.recon.clone(), info, col, max_ref);
+        let mut best = (rbsp, picture.recon.clone(), info, col, max_ref, field_inter);
         let mut best_ssd = self.visible_ssd(&picture.source, &best.1);
         // At a fixed QP, a rate-distortion partition win that reconstructs
         // worse would lower PSNR. Fall back to the coarser coding whenever it
@@ -583,28 +594,28 @@ impl H264Encoder {
         let mut best_used_p16x8 = used_p16x8;
         if self.p8x8 && used_p8x8 {
             picture.recon = recon_start.clone();
-            let (rbsp, _, used16, info, col, max_ref) =
+            let (rbsp, _, used16, info, col, max_ref, field_inter) =
                 self.p_slice_pass(picture, false, false, self.p16x8, filter, poc_lsb);
             let ssd = self.visible_ssd(&picture.source, &picture.recon);
             if ssd < best_ssd {
                 best_ssd = ssd;
-                best = (rbsp, picture.recon.clone(), info, col, max_ref);
+                best = (rbsp, picture.recon.clone(), info, col, max_ref, field_inter);
                 best_used_p16x8 = used16;
             }
         }
         if self.p16x8 && best_used_p16x8 {
             picture.recon = recon_start.clone();
-            let (rbsp, _, _, info, col, max_ref) =
+            let (rbsp, _, _, info, col, max_ref, field_inter) =
                 self.p_slice_pass(picture, false, false, false, filter, poc_lsb);
             let ssd = self.visible_ssd(&picture.source, &picture.recon);
             if ssd < best_ssd {
                 best_ssd = ssd;
-                best = (rbsp, picture.recon.clone(), info, col, max_ref);
+                best = (rbsp, picture.recon.clone(), info, col, max_ref, field_inter);
             }
         }
         if self.p8x8_sub && used_p8x8 {
             picture.recon = recon_start;
-            let (rbsp, _, _, info, col, max_ref) =
+            let (rbsp, _, _, info, col, max_ref, field_inter) =
                 self.p_slice_pass(picture, true, true, self.p16x8, filter, poc_lsb);
             let recon = picture.recon.clone();
             let ssd = self.visible_ssd(&picture.source, &recon);
@@ -613,11 +624,11 @@ impl H264Encoder {
             // Both the pre-filter error and the deblocked output must improve,
             // the latter by a margin.
             if ssd < best_ssd && ssd_out * 100 < best_out * REFINE_MARGIN_PCT {
-                best = (rbsp, recon, info, col, max_ref);
+                best = (rbsp, recon, info, col, max_ref, field_inter);
             }
         }
         picture.recon = best.1;
-        (best.0, best.2, best.3, best.4)
+        (best.0, best.2, best.3, best.4, best.5)
     }
 
     /// Squared error of the reconstruction after in-loop deblocking, i.e. of
@@ -648,7 +659,15 @@ impl H264Encoder {
         allow_p16x8: bool,
         filter: bool,
         poc_lsb: u32,
-    ) -> (Vec<u8>, bool, bool, Vec<MbDeblockInfo>, ColocatedPic, u8) {
+    ) -> (
+        Vec<u8>,
+        bool,
+        bool,
+        Vec<MbDeblockInfo>,
+        ColocatedPic,
+        u8,
+        u32,
+    ) {
         let num_refs = self.p_ref_count();
         let refs: Vec<&PaddedPlanes> = self.dpb.iter().take(num_refs).map(|r| &r.planes).collect();
         let pocs: Vec<i32> = self.dpb.iter().take(num_refs).map(|r| r.poc).collect();
@@ -675,6 +694,7 @@ impl H264Encoder {
         coder.set_ref_count(num_refs);
         if self.mbaff {
             coder.set_mbaff(true);
+            coder.set_pair_field_mode(self.field_mode);
         }
         if self.cabac {
             Self::cabac_align(&mut bw);
@@ -719,6 +739,7 @@ impl H264Encoder {
                 coder.deblock_info([&pocs, &[]]),
                 coder.snapshot_colocated(),
                 coder.max_ref_l0(),
+                coder.field_inter_mbs(),
             );
         }
         let mut skip_run = 0u32;
@@ -749,6 +770,7 @@ impl H264Encoder {
             coder.deblock_info([&pocs, &[]]),
             coder.snapshot_colocated(),
             coder.max_ref_l0(),
+            coder.field_inter_mbs(),
         )
     }
 
@@ -1078,15 +1100,16 @@ impl H264Encoder {
                 coded
             }
             PicKind::P => {
-                let (rbsp, info, colocated, max_ref) =
+                let (rbsp, info, colocated, max_ref, field_inter) =
                     self.p_slice_rbsp(&mut picture, filter, poc_lsb);
                 self.colocated = Some(colocated);
                 #[cfg(test)]
                 {
                     self.last_max_ref = max_ref;
+                    self.last_field_inter = field_inter;
                 }
                 #[cfg(not(test))]
-                let _ = max_ref;
+                let _ = (max_ref, field_inter);
                 self.frame_num = (self.frame_num + 1) % MAX_FRAME_NUM;
                 (rbsp, info)
             }
@@ -1475,6 +1498,181 @@ mod tests {
                         assert_reference_matches(frame, reference, t, width, height);
                     }
                 }
+            }
+        }
+    }
+
+    /// Mean PSNR (dB) of decoded pictures against their sources, all planes.
+    fn mean_psnr(frames: &[Frame], decoded: &[Frame]) -> f64 {
+        let mut sum = 0.0;
+        for (source, decoded) in frames.iter().zip(decoded) {
+            let a = source.video().unwrap();
+            let b = decoded.video().unwrap();
+            let mut mse = 0.0;
+            let mut count = 0u64;
+            for (plane_idx, (pa, pb)) in a.planes.iter().zip(&b.planes).enumerate() {
+                let (w, h) = if plane_idx == 0 {
+                    (a.width as usize, a.height as usize)
+                } else {
+                    (a.width.div_ceil(2) as usize, a.height.div_ceil(2) as usize)
+                };
+                for y in 0..h {
+                    for x in 0..w {
+                        let d = i32::from(pa.buffer.data()[pa.offset + y * pa.linesize + x])
+                            - i32::from(pb.buffer.data()[pb.offset + y * pb.linesize + x]);
+                        mse += f64::from(d * d);
+                        count += 1;
+                    }
+                }
+            }
+            mse /= count as f64;
+            sum += 10.0 * (255.0 * 255.0 / mse).log10();
+        }
+        sum / frames.len() as f64
+    }
+
+    /// Encodes `frames` with `options` and decodes the packets with oxmpeg's
+    /// decoder, returning the decoded pictures, the encoder's reconstruction
+    /// of every picture and the number of field-coded inter macroblocks the
+    /// last P picture coded.
+    fn encode_decode_count(
+        frames: &[Frame],
+        width: u32,
+        height: u32,
+        options: &[(&str, &str)],
+    ) -> (Vec<Frame>, Vec<PaddedPlanes>, u32) {
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = width;
+        builder.height = height;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        for (key, value) in options {
+            builder.options.set(*key, *value);
+        }
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        let mut dec =
+            H264Decoder::new(CodecParameters::new(CodecId::H264, MediaType::Video)).unwrap();
+        let mut decoded = Vec::new();
+        let mut references = Vec::new();
+        let mut field_inter = 0;
+        for frame in frames {
+            let packet = enc.encode_frame(frame).unwrap();
+            field_inter = field_inter.max(enc.last_field_inter);
+            references.push(enc.dpb.front().unwrap().planes.clone());
+            let pkt = Packet::from_slice(packet.data.data());
+            dec.send_packet(Some(&pkt)).unwrap();
+            while let Ok(frame) = dec.receive_frame() {
+                decoded.push(frame);
+            }
+        }
+        dec.send_packet(None).unwrap();
+        while let Ok(frame) = dec.receive_frame() {
+            decoded.push(frame);
+        }
+        (decoded, references, field_inter)
+    }
+
+    /// MBAFF field-coded inter pairs on moving content: P macroblocks coded in
+    /// field mode (skip or 16x16) must reconstruct exactly what the decoder
+    /// does, in CAVLC and CABAC with the filter on and off. Mixed pairs
+    /// alternate field and frame pairs so deblocking sees both kinds of edge.
+    #[test]
+    fn mbaff_field_inter_reconstruction_matches_decoder() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames: Vec<Frame> = (0..8u32).map(|t| gen_frame(W, H, t)).collect();
+        for options in [
+            vec![("qp", "26"), ("interlaced", "mbaff-field")],
+            vec![
+                ("qp", "26"),
+                ("interlaced", "mbaff-field"),
+                ("entropy", "cabac"),
+            ],
+            vec![
+                ("qp", "26"),
+                ("interlaced", "mbaff-field"),
+                ("deblock", "0"),
+            ],
+            vec![
+                ("qp", "26"),
+                ("interlaced", "mbaff-field"),
+                ("entropy", "cabac"),
+                ("deblock", "0"),
+            ],
+            // Mixed pairs alternate field and frame pair rows so the
+            // deblocker sees both kinds of edge. CAVLC only: the decoder's
+            // mixed-pair CABAC handling does not match FFmpeg (see the M2
+            // report), so a CABAC mixed stream has no trustworthy oracle.
+            vec![("qp", "26"), ("interlaced", "mbaff-mixed")],
+            vec![
+                ("qp", "26"),
+                ("interlaced", "mbaff-mixed"),
+                ("deblock", "0"),
+            ],
+        ] {
+            let (decoded, references, field_inter) = encode_decode_count(&frames, W, H, &options);
+            println!("case {options:?}");
+            assert_eq!(decoded.len(), references.len(), "{options:?}");
+            for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+                assert_reference_matches(frame, reference, t, W, H);
+            }
+            assert!(
+                field_inter > 0,
+                "{options:?}: no field-coded inter macroblock was coded"
+            );
+        }
+    }
+
+    /// Measured PSNR of field pairs against frame pairs at QP 26, on combed
+    /// and non-combed moving content. Printed for the M2 report; the two
+    /// modes must both produce a valid stream.
+    #[test]
+    fn mbaff_field_vs_frame_psnr() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let plain: Vec<Frame> = (0..8u32).map(|t| gen_frame(W, H, t)).collect();
+        // Combed content: the two fields of one frame show consecutive time
+        // instants, like interlaced capture of vertical motion.
+        let mut combed = Vec::new();
+        for t in 0..8u32 {
+            let mut frame = Frame::new_video(W, H, PixelFormat::Yuv420p);
+            let video = frame.video_mut().unwrap();
+            for (w, h, plane) in [(W, H, 0u32), (W / 2, H / 2, 1), (W / 2, H / 2, 2)] {
+                let mut data = Vec::with_capacity((w * h) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let tt = t + (y & 1);
+                        data.push(if plane == 0 {
+                            (x.wrapping_mul(7)
+                                ^ y.wrapping_mul(13)
+                                ^ tt.wrapping_mul(29)
+                                ^ ((x + tt) * (y + 1))) as u8
+                        } else if plane == 1 {
+                            (x * 3 + y * 5 + tt * 11) as u8
+                        } else {
+                            (x + y * 2 + tt * 7) as u8
+                        });
+                    }
+                }
+                video.planes.push(FramePlane {
+                    buffer: Buffer::from_slice(&data),
+                    offset: 0,
+                    linesize: w as usize,
+                });
+            }
+            combed.push(frame);
+        }
+        for (name, frames) in [("plain", &plain), ("combed", &combed)] {
+            for interlaced in ["mbaff", "mbaff-field"] {
+                let (decoded, references, field_inter) =
+                    encode_decode_count(frames, W, H, &[("qp", "26"), ("interlaced", interlaced)]);
+                assert_eq!(decoded.len(), references.len());
+                for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+                    assert_reference_matches(frame, reference, t, W, H);
+                }
+                println!(
+                    "{name} {interlaced}: PSNR {:.2} dB, field inter MBs {field_inter}",
+                    mean_psnr(frames, &decoded)
+                );
             }
         }
     }
