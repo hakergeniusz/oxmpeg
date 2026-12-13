@@ -18,6 +18,7 @@ use oxmpeg_codec_h264::cabac_tables::{
     SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET_8X8, SIGNIFICANT_COEFF_FLAG_OFFSET,
     SIGNIFICANT_COEFF_FLAG_OFFSET_8X8,
 };
+use oxmpeg_codec_h264::mb::{compute_mbaff_neighbors, mbaff_skip_neighbors};
 
 use crate::cabac::{CabacCheckpoint, CabacWriter, init_contexts};
 
@@ -130,6 +131,9 @@ pub struct CabacSlice {
     /// Whether the macroblock being coded is field-coded: its residual uses
     /// the field significance-map contexts (FFmpeg h264_cabac.c:1661-1664).
     cur_field: bool,
+    /// Slice table stand-in for neighbour lookups: the encoder codes one
+    /// slice per picture, so every macroblock belongs to slice 0.
+    slice_table: Vec<u16>,
 }
 
 impl CabacSlice {
@@ -164,6 +168,7 @@ impl CabacSlice {
             mbaff: false,
             mb_field: vec![false; total],
             cur_field: false,
+            slice_table: vec![0u16; total],
         }
     }
 
@@ -172,6 +177,12 @@ impl CabacSlice {
     /// the top was skipped and the bottom is coded.
     pub fn set_mbaff(&mut self, mbaff: bool) {
         self.mbaff = mbaff;
+    }
+
+    /// Sets whether the macroblock being coded is field-coded, before any
+    /// trial reads or writes the neighbour caches.
+    pub fn set_cur_field(&mut self, field: bool) {
+        self.cur_field = field;
     }
 
     /// Code `mb_field_decoding_flag` (context 70, FFmpeg
@@ -224,14 +235,12 @@ impl CabacSlice {
     /// it: at the top MB of a pair, or at the bottom MB when the top was
     /// skipped (the decoder pre-reads the bottom skip flag, then the field
     /// flag, FFmpeg h264_cabac.c:1938-1962).
-    fn field_flag_after_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool) {
+    fn field_flag_after_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool, field: bool) {
         if !self.mbaff || skip {
             return;
         }
         if mb_y.is_multiple_of(2) || self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
-            // M1 codes field pairs only in I pictures, which never reach
-            // the skip path: a skipped pair is frame-coded.
-            self.field_flag(mb_x, mb_y, false);
+            self.field_flag(mb_x, mb_y, field);
         }
     }
 
@@ -705,17 +714,46 @@ impl CabacSlice {
         self.last_qp = qp;
     }
 
-    /// Code `mb_skip_flag` of a P macroblock.
-    pub fn p_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool) {
+    /// Code `mb_skip_flag` of a P macroblock. `field` is the pair's
+    /// `mb_field_decoding_flag`, written after the flag when the syntax
+    /// needs it.
+    pub fn p_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool, field: bool) {
         let mut c = 0usize;
-        if mb_x > 0 && !self.mb_skip[mb_y * self.mb_width + mb_x - 1] {
-            c += 1;
-        }
-        if mb_y > 0 && !self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
-            c += 1;
+        if self.mbaff {
+            // MBAFF skip context is pair-level and field-aware (FFmpeg
+            // h264_cabac.c:1336-1371): the left entry may be the bottom MB of
+            // the left pair and the top entry is the pair above, not the top
+            // macroblock of this pair.
+            let (left, top) = mbaff_skip_neighbors(
+                mb_x as u32,
+                mb_y as u32,
+                self.mb_width as u32,
+                true,
+                field,
+                &self.mb_field,
+                &self.slice_table,
+                0,
+            );
+            if let Some(li) = left
+                && !self.mb_skip[li]
+            {
+                c += 1;
+            }
+            if let Some(ti) = top
+                && !self.mb_skip[ti]
+            {
+                c += 1;
+            }
+        } else {
+            if mb_x > 0 && !self.mb_skip[mb_y * self.mb_width + mb_x - 1] {
+                c += 1;
+            }
+            if mb_y > 0 && !self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
+                c += 1;
+            }
         }
         self.writer.encode_bin(&mut self.ctx[11 + c], skip);
-        self.field_flag_after_skip(mb_x, mb_y, skip);
+        self.field_flag_after_skip(mb_x, mb_y, skip, field);
     }
 
     /// Code `mb_skip_flag` of a B macroblock (contexts 24-26).
@@ -1132,50 +1170,80 @@ impl CabacSlice {
                 };
             }
         }
+        // MBAFF neighbour geometry and left-block remapping, exactly the
+        // decoder's fill_decode_neighbors (FFmpeg h264_mvpred.h:487-574).
+        // The encoder codes one slice per picture, so every neighbour is in
+        // the current slice.
+        let nb = compute_mbaff_neighbors(
+            mb_x as u32,
+            mb_y as u32,
+            self.mb_width as u32,
+            self.mbaff,
+            self.cur_field,
+            &self.mb_field,
+            &self.slice_table,
+            0,
+        );
+        const LEFT_BLOCK_ROWS: [[usize; 4]; 4] =
+            [[0, 1, 2, 3], [2, 2, 3, 3], [0, 0, 1, 1], [0, 2, 0, 2]];
+        let rows = LEFT_BLOCK_ROWS[(nb.left_block_option as usize) & 3];
+        let left_idx = [nb.left_idx, nb.left_idx_bot.or(nb.left_idx)];
         for list in 0..2 {
-            if mb_y > 0 {
-                let top = (mb_y - 1) * self.mb_width + mb_x;
-                if !self.mb_intra[top] {
-                    let r2 = self.ref_blocks[list][top * 4 + 2];
-                    let r3 = self.ref_blocks[list][top * 4 + 3];
-                    self.ref_cache[list][4] = r2;
-                    self.ref_cache[list][5] = r2;
-                    self.ref_cache[list][6] = r3;
-                    self.ref_cache[list][7] = r3;
+            if let Some(ti) = nb.top_idx
+                && !self.mb_intra[ti]
+            {
+                let r2 = self.ref_blocks[list][ti * 4 + 2];
+                let r3 = self.ref_blocks[list][ti * 4 + 3];
+                self.ref_cache[list][4] = r2;
+                self.ref_cache[list][5] = r2;
+                self.ref_cache[list][6] = r3;
+                self.ref_cache[list][7] = r3;
+                for col in 0..4 {
+                    self.mvd_cache[list][4 + col] = self.mvd_blocks[list][ti * 16 + 12 + col];
+                }
+                if self.mbaff {
+                    let top_field = self.mb_field[ti];
+                    for col in 0..4 {
+                        self.map_mbaff_neighbor(list, 4 + col, top_field);
+                    }
                 }
             }
-            if mb_x > 0 {
-                let left = mb_y * self.mb_width + mb_x - 1;
-                if !self.mb_intra[left] {
-                    let r1 = self.ref_blocks[list][left * 4 + 1];
-                    let r3 = self.ref_blocks[list][left * 4 + 3];
-                    for row in 0..2 {
-                        self.ref_cache[list][(1 + row) * 8 + 3] = r1;
-                    }
-                    for row in 2..4 {
-                        self.ref_cache[list][(1 + row) * 8 + 3] = r3;
+            for half in 0..2usize {
+                let Some(li) = left_idx[half] else { continue };
+                if self.mb_intra[li] {
+                    continue;
+                }
+                for row in 0..2usize {
+                    let block_row = rows[half * 2 + row];
+                    // scan8[0] - 1 is the left column, one cache row per block row.
+                    let pos = 11 + (half * 2 + row) * 8;
+                    self.ref_cache[list][pos] =
+                        self.ref_blocks[list][li * 4 + 1 + (block_row & !1)];
+                    self.mvd_cache[list][pos] = self.mvd_blocks[list][li * 16 + 3 + block_row * 4];
+                    if self.mbaff {
+                        let left_field = self.mb_field[li];
+                        self.map_mbaff_neighbor(list, pos, left_field);
                     }
                 }
             }
         }
-        for list in 0..2 {
-            if mb_y > 0 {
-                let top = (mb_y - 1) * self.mb_width + mb_x;
-                if !self.mb_intra[top] {
-                    for col in 0..4 {
-                        self.mvd_cache[list][4 + col] = self.mvd_blocks[list][top * 16 + 12 + col];
-                    }
-                }
-            }
-            if mb_x > 0 {
-                let left = mb_y * self.mb_width + mb_x - 1;
-                if !self.mb_intra[left] {
-                    for row in 0..4 {
-                        self.mvd_cache[list][(1 + row) * 8 + 3] =
-                            self.mvd_blocks[list][left * 16 + row * 4 + 3];
-                    }
-                }
-            }
+    }
+
+    /// MAP_F2F of one neighbour cache entry: crossing a field/frame boundary
+    /// in MBAFF doubles or halves the reference index and rescales the
+    /// vertical MV / MVD (FFmpeg h264_mvpred.h:919-938).
+    fn map_mbaff_neighbor(&mut self, list: usize, pos: usize, neighbor_field: bool) {
+        let ref_idx = &mut self.ref_cache[list][pos];
+        if *ref_idx < 0 {
+            return;
+        }
+        let mvd = &mut self.mvd_cache[list][pos];
+        if self.cur_field && !neighbor_field {
+            *ref_idx = ref_idx.wrapping_mul(2);
+            mvd[1] >>= 1;
+        } else if !self.cur_field && neighbor_field {
+            *ref_idx = ref_idx.wrapping_div(2);
+            mvd[1] = mvd[1].wrapping_shl(1);
         }
     }
 

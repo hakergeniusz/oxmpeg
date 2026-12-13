@@ -91,13 +91,16 @@
 //! - `deblock` (default on): run the in-loop deblocking filter and signal it
 //!   in the slice header. Forced I_PCM mode always disables it to stay
 //!   lossless.
-//! - `interlaced` (`none`, `mbaff` or `mbaff-field`, default `none`):
-//!   `mbaff` codes the stream as MBAFF interlaced (SPS
+//! - `interlaced` (`none`, `mbaff`, `mbaff-field` or `mbaff-mixed`,
+//!   default `none`): `mbaff` codes the stream as MBAFF interlaced (SPS
 //!   `frame_mbs_only_flag = 0`, `mb_adaptive_frame_field_flag = 1`) with
-//!   frame-coded pairs; `mbaff-field` additionally codes every pair of an I
-//!   picture in field mode (`mb_field_decoding_flag = 1`: each macroblock is
-//!   one field of the pair's 32-row region, with field sample addressing,
-//!   field residual scans and field deblocking). The picture height rounds up
+//!   frame-coded pairs; `mbaff-field` codes every pair in field mode
+//!   (`mb_field_decoding_flag = 1`: each macroblock is one field of the
+//!   pair's 32-row region, with field sample addressing, field motion
+//!   compensation and reference parity selection, field residual scans and
+//!   field deblocking); `mbaff-mixed` alternates field and frame pair rows so
+//!   the deblocker sees mixed field/frame edges (CAVLC only for now). Field
+//!   pairs code inter macroblocks as 16x16 partitions. The picture height rounds up
 //!   to whole macroblock pairs, the slice headers signal
 //!   `field_pic_flag = 0` and each pair carries its
 //!   `mb_field_decoding_flag`. Macroblock pairs are coded in pair order (top,
