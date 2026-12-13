@@ -9,13 +9,14 @@
 //!
 //! Current scope: mono and stereo (CPE with a common window and M/S),
 //! 44.1 kHz, AAC-LC, all four window sequences with sine/KBD windows, TNS,
-//! PNS, no I-S/pulse.  The quantizer is FFmpeg's
+//! PNS and intensity stereo, no pulse.  The quantizer is FFmpeg's
 //! `search_for_quantizers_twoloop` with the `codebook_trellis_rate`
 //! sectioner, and the psychoacoustic model is the 3GPP TS26.403-inspired
 //! model in `psy3gpp.rs`.
 
 mod bitwriter;
 mod coder;
+mod is;
 mod mdct;
 mod pns;
 mod psy;
@@ -94,6 +95,8 @@ pub struct FrameLog {
     pub tns_filters: [u8; 2],
     /// Number of bands coded as perceptual noise, per channel.
     pub pns_bands: [u16; 2],
+    /// Number of bands folded into intensity stereo (right channel).
+    pub is_bands: u16,
 }
 
 /// `apply_only_long_window`.
@@ -198,6 +201,10 @@ pub struct AacEncoder {
     pns_enabled: bool,
     /// Shared PNS LCG state (`s->random_state`), persistent across frames.
     random_state: u32,
+    /// Whether intensity stereo is searched (`-aac_is`).
+    is_enabled: bool,
+    /// Intensity-stereo mask of the last encoded frame.
+    is_mask: [bool; 128],
 }
 
 impl AacEncoder {
@@ -253,6 +260,8 @@ impl AacEncoder {
             // unchanged.  tests/m5_pns.rs enables it with set_pns_enabled.
             pns_enabled: false,
             random_state: 0x1f2e_3d4c,
+            is_enabled: true,
+            is_mask: [false; 128],
         })
     }
 
@@ -283,10 +292,17 @@ impl AacEncoder {
         self.tns_enabled = enabled;
     }
 
-    /// Enable or disable perceptual noise substitution.  PNS is on by
-    /// default; FFmpeg exposes the same switch as `-aac_pns`.
+    /// Enable or disable perceptual noise substitution.  PNS is off by
+    /// default here (see `pns_enabled`); FFmpeg exposes the same switch as
+    /// `-aac_pns`.
     pub fn set_pns_enabled(&mut self, enabled: bool) {
         self.pns_enabled = enabled;
+    }
+
+    /// Enable or disable intensity stereo.  On by default, like FFmpeg's
+    /// `-aac_is`.
+    pub fn set_is_enabled(&mut self, enabled: bool) {
+        self.is_enabled = enabled;
     }
 
     /// Append one audio frame's samples, converted to per-channel `f32`.
@@ -522,9 +538,12 @@ impl AacEncoder {
         let too_few = (rate_bits - rate_bits / 4.0).max(target_bits).min(too_many);
         let mut its = 0;
         let mut bw;
+        let mut is_mask = [false; 128];
         let mut ms_mask = [false; 128];
         let mut ms_mode;
         loop {
+            ms_mask.fill(false);
+            is_mask.fill(false);
             for c in 0..self.channels {
                 if self.pns_enabled {
                     // Candidacy uses this iteration's lambda; the psy bands
@@ -567,8 +586,19 @@ impl AacEncoder {
                 }
             }
             if self.channels == 2 && self.common_window {
-                ms_mask = search_for_ms(&mut self.ch, &bands, self.lambda);
-                apply_mid_side_stereo(&mut self.ch, &ms_mask);
+                if self.is_enabled {
+                    crate::is::search_for_intensity_stereo(
+                        &mut self.ch,
+                        &bands,
+                        &mut ms_mask,
+                        &mut is_mask,
+                        self.lambda,
+                        self.sample_rate,
+                    );
+                    crate::is::apply_intensity_stereo(&mut self.ch, &is_mask, &ms_mask);
+                }
+                search_for_ms(&mut self.ch, &bands, &mut ms_mask, &is_mask, self.lambda);
+                apply_mid_side_stereo(&mut self.ch, &ms_mask, &is_mask);
             }
             for c in 0..self.channels {
                 self.ch[c].finalize_bands();
@@ -628,6 +658,21 @@ impl AacEncoder {
         let data = bw.finish();
         self.ms_mask = ms_mask;
         self.ms_mode = ms_mode;
+        self.is_mask = is_mask;
+        let mut is_bands = 0u16;
+        if self.channels == 2 {
+            let sce = &self.ch[1];
+            let mut w = 0;
+            while w < sce.num_windows {
+                for g in 0..sce.max_sfb {
+                    let bt = sce.band_type[w * 16 + g];
+                    if bt == coder::INTENSITY_BT || bt == coder::INTENSITY_BT2 {
+                        is_bands += 1;
+                    }
+                }
+                w += sce.group_len[w] as usize;
+            }
+        }
         let mut pns_bands = [0u16; 2];
         for (c, count) in pns_bands.iter_mut().enumerate().take(self.channels) {
             let sce = &self.ch[c];
@@ -649,6 +694,7 @@ impl AacEncoder {
             common_window: self.common_window,
             tns_filters,
             pns_bands,
+            is_bands,
         });
 
         let mut pkt = Packet::from_slice(&data);
@@ -712,6 +758,7 @@ impl Encoder for AacEncoder {
         self.common_window = false;
         self.ms_mask = [false; 128];
         self.ms_mode = 0;
+        self.is_mask = [false; 128];
         self.last_frame_bits = 0;
         self.random_state = 0x1f2e_3d4c;
         self.frame_log.clear();
