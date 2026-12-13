@@ -618,6 +618,14 @@ impl Demuxer for MpegTsDemuxer {
         self.last_pos = io.tell()?;
         Ok(())
     }
+
+    /// MPEG-TS can seek by byte offset: the transport stream is a sequence of
+    /// fixed-size packets, so a byte position is aligned down to a packet
+    /// boundary and the PES state is flushed (FFmpeg's mpegts demuxer does the
+    /// same under `AVSEEK_FLAG_BYTE`).
+    fn supports_byte_seek(&self) -> bool {
+        true
+    }
 }
 
 /// FFmpeg's `seek_back()`: attempt to seek even on non-seekable sources.

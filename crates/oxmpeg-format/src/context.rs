@@ -75,6 +75,19 @@ impl InputContext {
             .seek(&mut self.io, stream_index, timestamp, flags)
     }
 
+    /// File size when this input supports byte-based seeking, or `None`.
+    ///
+    /// Byte seeking needs a seekable source of known size and a demuxer that
+    /// implements `SeekFlags::BYTE`; this mirrors the inputs for which
+    /// ffplay auto-enables `seek_by_bytes`.
+    pub fn byte_seek_size(&mut self) -> Option<u64> {
+        if !self.io.is_seekable() {
+            return None;
+        }
+        let size = self.io.size().ok()?;
+        (size > 0 && self.demuxer.supports_byte_seek()).then_some(size)
+    }
+
     /// Get a stream by index.
     pub fn stream(&self, index: usize) -> Option<&Stream> {
         self.streams.get(index)
