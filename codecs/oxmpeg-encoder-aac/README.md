@@ -29,6 +29,13 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
 - intensity stereo from `aacenc_is.c` (`search_for_intensity_stereo`,
   `apply_intensity_stereo`), on by default like `-aac_is`, with the
   M/S/PNS mask interactions of the reference;
+- clipping avoidance from `aacenc.c` (`avoid_clipping`, `encode_spectral_coeffs`):
+  per-window MDCT-input peak detection, the `ESC_RTZ` round-to-zero escape
+  coding of flagged windows and the spectral attenuation of the first
+  rate-control attempt.  Unlike the reference, which flags from 0.95 of full
+  scale, the avoidance engages only above the sample range: measured on this
+  encoder the reference threshold loses 1.6 dB of decoded SNR on full-scale
+  material without reducing saturation (`tests/m8_clipping.rs`);
 - no pulse;
 - quantizer: FFmpeg's `search_for_quantizers_twoloop` with the
   `codebook_trellis_rate` sectioner;
@@ -89,6 +96,13 @@ track the source within 3 dB, and both decoders must accept every frame.
 off: the per-channel SNR must not regress (it improves), I/S must be
 selected, the decoded R/L band-energy ratio must track the source, and both
 decoders must accept every frame.
+
+`tests/m8_clipping.rs` encodes audiogen scaled to three times full scale
+with clipping avoidance on and off: the decoded sample count above full
+scale and the peak must drop (measured 14408 -> 1290 saturated samples,
+peak 4.66 -> 1.44), and the payload must stay within 5%.  On the normal
+fixture the on and off encodes must match in SNR and saturation exactly, so
+the avoidance never touches material inside the sample range.
 
 `src/psy3gpp.rs`'s golden tests pin the psy model against vectors captured
 from the FFmpeg reference implementation (a small C harness driving

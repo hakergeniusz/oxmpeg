@@ -12,8 +12,8 @@ use crate::bitwriter::BitWriter;
 use crate::coder::{PsyBand, SingleChannelElement};
 use crate::pns::NOISE_LOW_LIMIT;
 use crate::quant::{
-    abs_pow34, band_template, coef2minsf, find_form_factor, find_max_val, find_min_book,
-    quantize_band_cost,
+    ROUND_STANDARD, abs_pow34, band_template, coef2minsf, find_form_factor, find_max_val,
+    find_min_book, quantize_band_cost,
 };
 use crate::tables::{
     AAC_CB_IN_MAP, AAC_CB_OUT_MAP, RUN_VALUE_BITS_LONG, RUN_VALUE_BITS_SHORT, SCALE_DIFF_ZERO,
@@ -156,6 +156,7 @@ pub fn codebook_trellis_rate(
                         AAC_CB_OUT_MAP[cb],
                         0.0,
                         f32::INFINITY,
+                        ROUND_STANDARD,
                     );
                     bits += bc.bits as f32;
                 }
