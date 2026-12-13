@@ -1,6 +1,46 @@
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use oxmpeg_core::error::{Error, Result};
+
+/// Cooperative cancellation handle for blocking I/O, modeled after FFmpeg's
+/// `AVIOInterruptCB` (libavformat/avio.h).
+///
+/// Clones share one flag. An application (for example a CLI signal handler)
+/// cancels it from another thread or a signal handler, and I/O implementations
+/// that poll it return [`Error::Interrupted`] instead of blocking forever.
+#[derive(Clone, Debug, Default)]
+pub struct Interrupt {
+    flag: Arc<AtomicBool>,
+}
+
+impl Interrupt {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request cancellation. Every clone of this handle observes it.
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Clear a previous cancellation so the handle can be reused.
+    pub fn reset(&self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+
+    /// The shared flag, so external code (for example an OS signal handler)
+    /// can set it directly.
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+}
 
 /// Low-level I/O context trait. Implementations provide raw byte-level access
 /// to a data source (file, network, pipe, etc.).
@@ -11,6 +51,14 @@ pub trait IoContext: Send + Sync {
     fn tell(&mut self) -> Result<u64>;
     fn size(&mut self) -> Result<u64>;
     fn is_seekable(&self) -> bool;
+
+    /// Install a cancellation handle for blocking transfers.
+    ///
+    /// Implementations that can block (sockets, pipes, devices) should poll
+    /// [`Interrupt::is_cancelled`] and return [`Error::Interrupted`] once it
+    /// is set. The default is a no-op so existing implementations stay valid;
+    /// [`BufferedIo`] still checks the handle between transfers.
+    fn set_interrupt(&mut self, _interrupt: Interrupt) {}
 }
 
 /// File-based I/O context.
@@ -92,6 +140,9 @@ impl IoContext for DeadIo {
 /// integers in specific byte orders.
 pub struct BufferedIo {
     inner: Box<dyn IoContext>,
+    /// Cancellation handle checked before every transfer (FFmpeg's
+    /// `AVIOContext::interrupt_callback`).
+    interrupt: Option<Interrupt>,
     read_buf: Vec<u8>,
     read_pos: usize,
     read_len: usize,
@@ -105,11 +156,28 @@ impl BufferedIo {
     pub fn new(inner: Box<dyn IoContext>) -> Self {
         Self {
             inner,
+            interrupt: None,
             read_buf: vec![0u8; Self::DEFAULT_BUF_SIZE],
             read_pos: 0,
             read_len: 0,
             write_buf: vec![0u8; Self::DEFAULT_BUF_SIZE],
             write_pos: 0,
+        }
+    }
+
+    /// Install a cancellation handle. It is also forwarded to the underlying
+    /// [`IoContext`] so blocking implementations can abort mid-transfer.
+    /// Once cancelled, reads and writes return [`Error::Interrupted`].
+    pub fn set_interrupt(&mut self, interrupt: Interrupt) {
+        self.inner.set_interrupt(interrupt.clone());
+        self.interrupt = Some(interrupt);
+    }
+
+    /// Return [`Error::Interrupted`] if cancellation was requested.
+    fn check_interrupted(&self) -> Result<()> {
+        match &self.interrupt {
+            Some(interrupt) if interrupt.is_cancelled() => Err(Error::Interrupted),
+            _ => Ok(()),
         }
     }
 
@@ -342,6 +410,7 @@ impl BufferedIo {
         if self.write_pos > 0 {
             let mut written = 0;
             while written < self.write_pos {
+                self.check_interrupted()?;
                 let n = self.inner.write(&self.write_buf[written..self.write_pos])?;
                 if n == 0 {
                     return Err(Error::Io(std::io::ErrorKind::WriteZero));
@@ -354,6 +423,7 @@ impl BufferedIo {
     }
 
     fn fill_buffer(&mut self) -> Result<()> {
+        self.check_interrupted()?;
         let n = self.inner.read(&mut self.read_buf)?;
         self.read_pos = 0;
         self.read_len = n;
@@ -366,4 +436,184 @@ pub fn read_tag(io: &mut BufferedIo) -> Result<[u8; 4]> {
     let mut tag = [0u8; 4];
     io.read_exact(&mut tag)?;
     Ok(tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// I/O source that blocks until it is released or interrupted, like a
+    /// pipe with a delayed writer or a FUSE-backed file. It only observes
+    /// cancellation through the handle installed via [`IoContext::set_interrupt`].
+    struct BlockingIo {
+        interrupt: Option<Interrupt>,
+        released: Arc<AtomicBool>,
+        reads: Arc<AtomicUsize>,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl BlockingIo {
+        fn new() -> Self {
+            Self {
+                interrupt: None,
+                released: Arc::new(AtomicBool::new(false)),
+                reads: Arc::new(AtomicUsize::new(0)),
+                writes: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn wait(&self) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(interrupt) = &self.interrupt
+                    && interrupt.is_cancelled()
+                {
+                    return Err(Error::Interrupted);
+                }
+                if self.released.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::Again);
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn release_after(delay: Duration, released: &Arc<AtomicBool>) -> thread::JoinHandle<()> {
+            let released = Arc::clone(released);
+            thread::spawn(move || {
+                thread::sleep(delay);
+                released.store(true, Ordering::SeqCst);
+            })
+        }
+    }
+
+    impl IoContext for BlockingIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.wait()?;
+            buf[0] = 0x42;
+            Ok(1)
+        }
+
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            self.wait()?;
+            Ok(buf.len())
+        }
+
+        fn seek(&mut self, _pos: SeekFrom) -> Result<u64> {
+            Err(Error::Again)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        fn set_interrupt(&mut self, interrupt: Interrupt) {
+            self.interrupt = Some(interrupt);
+        }
+    }
+
+    /// A blocked read returns [`Error::Interrupted`] promptly when the
+    /// handle is cancelled from another thread.
+    #[test]
+    fn cancelled_read_returns_promptly() {
+        let interrupt = Interrupt::new();
+        let mut io = BufferedIo::new(Box::new(BlockingIo::new()));
+        io.set_interrupt(interrupt.clone());
+
+        let canceller = interrupt.clone();
+        let thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+
+        let start = Instant::now();
+        let err = io.read_exact(&mut [0u8; 1]).unwrap_err();
+        let elapsed = start.elapsed();
+        thread.join().unwrap();
+
+        assert_eq!(err, Error::Interrupted);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "read took {elapsed:?}, expected prompt cancellation"
+        );
+    }
+
+    /// Without an interrupt handle the same read stays blocked until the
+    /// source produces data.
+    #[test]
+    fn read_without_interrupt_blocks_until_released() {
+        let source = BlockingIo::new();
+        let released = Arc::clone(&source.released);
+        let mut io = BufferedIo::new(Box::new(source));
+        let releaser = BlockingIo::release_after(Duration::from_millis(150), &released);
+
+        let start = Instant::now();
+        io.read_exact(&mut [0u8; 1]).unwrap();
+        let elapsed = start.elapsed();
+        releaser.join().unwrap();
+
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "read returned after {elapsed:?}, expected it to block"
+        );
+    }
+
+    /// A handle that is already cancelled aborts before the source is touched.
+    #[test]
+    fn already_cancelled_read_never_reaches_the_source() {
+        let interrupt = Interrupt::new();
+        interrupt.cancel();
+        let source = BlockingIo::new();
+        let reads = Arc::clone(&source.reads);
+        let mut io = BufferedIo::new(Box::new(source));
+        io.set_interrupt(interrupt);
+
+        assert_eq!(
+            io.read_exact(&mut [0u8; 1]).unwrap_err(),
+            Error::Interrupted
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    /// A blocked write is aborted by the same handle.
+    #[test]
+    fn cancelled_write_returns_promptly() {
+        let interrupt = Interrupt::new();
+        let mut io = BufferedIo::new(Box::new(BlockingIo::new()));
+        io.set_interrupt(interrupt.clone());
+        io.write_u8(1).unwrap(); // buffered, no transfer yet
+
+        let canceller = interrupt.clone();
+        let thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+
+        let start = Instant::now();
+        let err = io.flush().unwrap_err();
+        let elapsed = start.elapsed();
+        thread.join().unwrap();
+
+        assert_eq!(err, Error::Interrupted);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "write took {elapsed:?}, expected prompt cancellation"
+        );
+    }
 }

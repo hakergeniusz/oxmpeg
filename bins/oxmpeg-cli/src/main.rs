@@ -22,6 +22,7 @@ use std::env;
 use std::io;
 use std::path::Path;
 use std::process;
+use std::sync::Arc;
 use std::time::Instant;
 
 // Ensure inventory registrations are linked in.
@@ -102,6 +103,7 @@ use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph, find_filter_by_name};
 use oxmpeg_format::context::{InputContext, OutputContext};
 use oxmpeg_format::demuxer::{Chapter, ProbeData, Stream};
+use oxmpeg_format::io::Interrupt;
 use oxmpeg_format::registry as format_registry;
 
 // ---------------------------------------------------------------------------
@@ -1449,6 +1451,9 @@ fn main() {
 
     init_tracing(&opts.loglevel);
 
+    // Ctrl-C / SIGTERM cancel blocking I/O instead of leaving a read stuck.
+    let interrupt = install_interrupt_handler();
+
     if !opts.hide_banner {
         print_banner();
     }
@@ -1482,7 +1487,7 @@ fn main() {
     // No output file = probe mode (like ffprobe / ffmpeg -i with no output)
     if opts.output.is_none() {
         for input in &opts.inputs {
-            if let Err(e) = cmd_probe(input) {
+            if let Err(e) = cmd_probe(input, &interrupt) {
                 eprintln!("Error probing {input}: {e}");
                 process::exit(1);
             }
@@ -1491,7 +1496,7 @@ fn main() {
     }
 
     // Transcode/remux mode
-    if let Err(e) = cmd_transcode(&opts) {
+    if let Err(e) = cmd_transcode(&opts, &interrupt) {
         eprintln!("Error: {e}");
         process::exit(1);
     }
@@ -1516,6 +1521,20 @@ fn init_tracing(level: &str) {
         .with_target(true)
         .with_writer(io::stderr)
         .init();
+}
+
+/// Install SIGINT/SIGTERM handlers that cancel blocking I/O, modeled after
+/// FFmpeg's `decode_interrupt_cb()` and `AVIOInterruptCB` (fftools/ffmpeg.c).
+/// The flag is never cleared, so the first signal aborts the transcode loop.
+fn install_interrupt_handler() -> Interrupt {
+    let interrupt = Interrupt::new();
+    let flag = interrupt.flag();
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        if let Err(e) = signal_hook::flag::register(signal, Arc::clone(&flag)) {
+            eprintln!("Could not install handler for signal {signal}: {e}");
+        }
+    }
+    interrupt
 }
 
 fn print_banner() {
@@ -1619,8 +1638,8 @@ fn format_duration(us: i64) -> String {
     format!("{h:02}:{m:02}:{s:06.3}")
 }
 
-fn cmd_probe(path: &str) -> oxmpeg_core::Result<()> {
-    let ctx = InputContext::open(path)?;
+fn cmd_probe(path: &str, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
+    let ctx = InputContext::open_with_interrupt(path, interrupt.clone())?;
     let format_name = probe_format_name(path).unwrap_or_else(|| "unknown".to_string());
 
     eprintln!("Input #0, {format_name}, from '{path}':");
@@ -2164,7 +2183,7 @@ fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
     Ok(())
 }
 
-fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
+fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     let output_path = opts.output.as_deref().unwrap();
 
     // Check overwrite
@@ -2194,7 +2213,7 @@ fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
     // Open all inputs.
     let mut inputs: Vec<InputContext> = Vec::with_capacity(opts.inputs.len());
     for path in &opts.inputs {
-        inputs.push(InputContext::open(path)?);
+        inputs.push(InputContext::open_with_interrupt(path, interrupt.clone())?);
     }
 
     // Determine output format
@@ -2347,8 +2366,13 @@ fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;
     for pipeline in &mut pipelines {
-        total_video_frames +=
-            run_pipeline(opts, &mut inputs[pipeline.file], pipeline, &mut output)?;
+        total_video_frames += run_pipeline(
+            opts,
+            &mut inputs[pipeline.file],
+            pipeline,
+            &mut output,
+            interrupt,
+        )?;
     }
 
     output.finish()?;
@@ -2698,6 +2722,7 @@ fn run_pipeline(
     input: &mut InputContext,
     pipeline: &mut SelectionPipeline,
     output: &mut OutputContext,
+    interrupt: &Interrupt,
 ) -> oxmpeg_core::Result<u64> {
     let video_stream_idx = pipeline.video_stream_idx;
     let audio_stream_idx = pipeline.audio_stream_idx;
@@ -2722,6 +2747,10 @@ fn run_pipeline(
 
     // Demux -> decode -> (filter) -> encode -> mux
     loop {
+        // Ctrl-C also stops a loop that is still draining buffered packets.
+        if interrupt.is_cancelled() {
+            return Err(Error::Interrupted);
+        }
         let packet = match input.read_packet() {
             Ok(pkt) => pkt,
             Err(Error::Eof) => break,
@@ -3142,4 +3171,19 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
 fn die(msg: &str) -> ! {
     eprintln!("Error: {msg}");
     process::exit(1);
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use super::*;
+
+    /// Ctrl-C wiring: the signal handler cancels the handle the I/O contexts
+    /// were given, which is what turns a blocked read into `Error::Interrupted`.
+    #[test]
+    fn sigint_cancels_the_interrupt_handle() {
+        let interrupt = install_interrupt_handler();
+        assert!(!interrupt.is_cancelled());
+        signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
+        assert!(interrupt.is_cancelled());
+    }
 }

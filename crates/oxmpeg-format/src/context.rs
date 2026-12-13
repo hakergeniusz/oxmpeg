@@ -4,7 +4,7 @@ use oxmpeg_core::packet::Packet;
 use tracing::debug;
 
 use crate::demuxer::{Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream};
-use crate::io::{BufferedIo, FileIo};
+use crate::io::{BufferedIo, FileIo, Interrupt};
 use crate::muxer::Muxer;
 use crate::registry;
 
@@ -25,8 +25,22 @@ pub struct InputContext {
 impl InputContext {
     /// Open a file and auto-detect the format.
     pub fn open(path: &str) -> Result<Self> {
+        Self::open_inner(path, None)
+    }
+
+    /// Open a file with an interrupt handle installed before probing and
+    /// header parsing, mirroring FFmpeg setting
+    /// `AVFormatContext::interrupt_callback` before `avformat_open_input()`.
+    pub fn open_with_interrupt(path: &str, interrupt: Interrupt) -> Result<Self> {
+        Self::open_inner(path, Some(interrupt))
+    }
+
+    fn open_inner(path: &str, interrupt: Option<Interrupt>) -> Result<Self> {
         let file_io = FileIo::open(path)?;
         let mut io = BufferedIo::new(Box::new(file_io));
+        if let Some(interrupt) = interrupt {
+            io.set_interrupt(interrupt);
+        }
 
         // Read probe data (up to 4096 bytes, file may be smaller)
         let file_size = io.size().unwrap_or(4096);
@@ -67,6 +81,12 @@ impl InputContext {
     /// Read the next packet.
     pub fn read_packet(&mut self) -> Result<Packet> {
         self.demuxer.read_packet(&mut self.io)
+    }
+
+    /// Install a cancellation handle for blocking reads on this input.
+    /// Reads return [`Error::Interrupted`] once the handle is cancelled.
+    pub fn set_interrupt(&mut self, interrupt: Interrupt) {
+        self.io.set_interrupt(interrupt);
     }
 
     /// Seek to a timestamp in the specified stream.
