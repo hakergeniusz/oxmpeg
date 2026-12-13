@@ -144,6 +144,18 @@ struct IntraCoding {
     cr: CodedBlock,
 }
 
+/// The chosen explicit AMVP coding of one CTB: direction, motion field,
+/// prediction and the per-list MVD/MVP flag the syntax codes.
+struct ExplicitChoice {
+    ip: InterPredIdc,
+    field: MvField,
+    pred: PredBlock,
+    sse: u64,
+    bits: u32,
+    mvd: [Mv; 2],
+    mvp_flag: [bool; 2],
+}
+
 /// One reconstructed reference picture in the encoder's DPB, with the motion
 /// field and reference lists that later pictures derive temporal candidates
 /// from.
@@ -705,7 +717,7 @@ impl<'a> SliceCoder<'a> {
 
         // Best explicit prediction direction by RD. B may pick L0, L1 or bi;
         // P only ever codes L0.
-        let mut best_explicit: Option<(InterPredIdc, PredBlock, u64, u32)> = None;
+        let mut best_explicit: Option<ExplicitChoice> = None;
         let mut best_cost = f64::INFINITY;
         let directions: &[InterPredIdc] = if b_slice {
             &[
@@ -717,7 +729,7 @@ impl<'a> SliceCoder<'a> {
             &[InterPredIdc::PredL0]
         };
         for &ip in directions {
-            let field = MvField {
+            let mut field = MvField {
                 mv: target,
                 ref_idx: [0, 0],
                 pred_flag: match ip {
@@ -726,6 +738,46 @@ impl<'a> SliceCoder<'a> {
                     InterPredIdc::PredBi => PredFlag::BI,
                 },
             };
+            let mut mvd = mvd;
+            let mut mvp_flag = mvp_flag;
+            if ip == InterPredIdc::PredBi {
+                // The two lists were searched independently; the coded signal
+                // is their average, so refine the pair jointly and re-derive
+                // the MVP of each refined vector.
+                let (mv0, mv1) = inter::refine_bipred(
+                    (self.ref_pics[0][0], self.ref_pics[1][0]),
+                    (target[0], target[1]),
+                    src_luma,
+                    stride,
+                    block,
+                );
+                let temporal = self.temporal_ctx();
+                let mvc = MvCtx {
+                    geo: self.geo,
+                    na,
+                    mvf: &self.mvf,
+                    rpl: &self.rpl,
+                    sh: &self.sh,
+                    temporal: temporal.as_ref(),
+                };
+                let dist = |a: Mv, b: Mv| -> i32 {
+                    i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
+                };
+                for (list, mv) in [(0usize, mv0), (1usize, mv1)] {
+                    let cands = inter::amvp_candidates(&mvc, x0 as i32, y0 as i32, list, 0);
+                    let (flag, sel) = if dist(mv, cands[0]) <= dist(mv, cands[1]) {
+                        (false, cands[0])
+                    } else {
+                        (true, cands[1])
+                    };
+                    mvp_flag[list] = flag;
+                    mvd[list] = Mv {
+                        x: mv.x.wrapping_sub(sel.x),
+                        y: mv.y.wrapping_sub(sel.y),
+                    };
+                    field.mv[list] = mv;
+                }
+            }
             let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block) else {
                 continue;
             };
@@ -738,33 +790,32 @@ impl<'a> SliceCoder<'a> {
             let cost = sse as f64 + lambda2 * f64::from(bits);
             if cost < best_cost {
                 best_cost = cost;
-                best_explicit = Some((ip, pred, sse, bits));
+                best_explicit = Some(ExplicitChoice {
+                    ip,
+                    field,
+                    pred,
+                    sse,
+                    bits,
+                    mvd,
+                    mvp_flag,
+                });
             }
         }
-        let (explicit_ip, explicit_pred, explicit_sse, explicit_bits) =
-            best_explicit.expect("L0 prediction always available");
+        let explicit = best_explicit.expect("L0 prediction always available");
 
         // Prefer merge unless explicit prediction pays for its MVDs with a
         // clearly better prediction.
         let merge_penalty = 2.0 + merge_idx as f64;
         let use_merge = merge_sse as f64 + lambda2 * merge_penalty
-            <= explicit_sse as f64 + lambda2 * f64::from(explicit_bits);
+            <= explicit.sse as f64 + lambda2 * f64::from(explicit.bits);
         let (field, pred, pred_sse, pred_bits) = if use_merge {
             (merge_field, merge_pred, merge_sse, merge_penalty)
         } else {
             (
-                MvField {
-                    mv: target,
-                    ref_idx: [0, 0],
-                    pred_flag: match explicit_ip {
-                        InterPredIdc::PredL0 => PredFlag::L0,
-                        InterPredIdc::PredL1 => PredFlag::L1,
-                        InterPredIdc::PredBi => PredFlag::BI,
-                    },
-                },
-                explicit_pred,
-                explicit_sse,
-                f64::from(explicit_bits),
+                explicit.field,
+                explicit.pred,
+                explicit.sse,
+                f64::from(explicit.bits),
             )
         };
 
@@ -809,7 +860,7 @@ impl<'a> SliceCoder<'a> {
                     self.encode_merge_idx(merge_idx);
                 } else {
                     if b_slice {
-                        self.encode_inter_pred_idc(explicit_ip);
+                        self.encode_inter_pred_idc(explicit.ip);
                     }
                     for list in 0..nb_lists {
                         let used = match list {
@@ -822,8 +873,8 @@ impl<'a> SliceCoder<'a> {
                         if self.sh.nb_refs[list] > 1 {
                             self.encode_ref_idx(0, self.sh.nb_refs[list]);
                         }
-                        self.encode_mvd(mvd[list]);
-                        self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, mvp_flag[list]);
+                        self.encode_mvd(explicit.mvd[list]);
+                        self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, explicit.mvp_flag[list]);
                     }
                     self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, !all_zero);
                 }
