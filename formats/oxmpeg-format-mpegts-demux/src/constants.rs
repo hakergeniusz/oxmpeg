@@ -36,6 +36,8 @@ pub const NULL_PID: u16 = 0x1FFF;
 pub const PAT_TID: u8 = 0x00;
 /// `PMT_TID` in `mpegts.h`: Program Map section.
 pub const PMT_TID: u8 = 0x02;
+/// `SDT_TID` in `mpegts.h`: Service Description section - actual TS.
+pub const SDT_TID: u8 = 0x42;
 
 /// `MAX_RESYNC_SIZE`: maximum size in which we look for synchronization if
 /// synchronization is lost (FFmpeg `mpegts.c`).
@@ -104,6 +106,7 @@ pub mod stream_id {
 pub mod descriptor {
     pub const REGISTRATION: u8 = 0x05;
     pub const ISO_639_LANGUAGE: u8 = 0x0a;
+    pub const SERVICE: u8 = 0x48;
     pub const AC3: u8 = 0x6a;
     pub const ENHANCED_AC3: u8 = 0x7a;
     pub const DTS: u8 = 0x7b;

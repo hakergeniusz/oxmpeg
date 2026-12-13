@@ -17,8 +17,14 @@ program, the PMT PID and PCR PID are honoured when set (otherwise PMT
 the program's streams. Service names come from the `service_name`/`title`
 and `service_provider` program metadata tags.
 
-MPEG-TS options (`latm`, `system_b`, `m2ts`, `nit`, `resend_headers`, a
-dedicated PCR-only PID) are still not exposed by the frozen `Muxer` trait.
+A PCR PID that is not one of the output streams (a dedicated PCR PID in
+`0x0020..=0x1FFA`) is carried in adaptation-only packets on its own PID every
+20 ms of PCR time, like FFmpeg's `mpegts_insert_pcr_only_pid()`. The PCR
+value there comes from the packet DTS rather than FFmpeg's VBR mux-rate
+estimate, which is the only deliberate divergence.
+
+MPEG-TS options (`latm`, `system_b`, `m2ts`, `nit`, `resend_headers`) are
+still not exposed by the frozen `Muxer` trait.
 
 Tests live in `src/lib.rs` (unit) and
 `tests/fate/tests/fate_format_mpegts_mux.rs` (FATE).

@@ -426,6 +426,8 @@ struct ProbedProgram {
     id: u32,
     pmt_pid: u16,
     pcr_pid: u16,
+    /// Program tags such as `service_name` (ffprobe's `tag:` fields).
+    tags: Vec<(String, String)>,
     /// `(codec_type, TS pid)` per stream, in PMT order.
     streams: Vec<(String, u16)>,
 }
@@ -458,6 +460,17 @@ fn ffprobe_programs(path: &str) -> Option<Vec<ProbedProgram>> {
                 id: get("program_id").expect("program_id").parse().unwrap(),
                 pmt_pid: get("pmt_pid").expect("pmt_pid").parse().unwrap(),
                 pcr_pid: get("pcr_pid").expect("pcr_pid").parse().unwrap(),
+                tags: {
+                    let mut tags: Vec<(String, String)> = kv
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            k.strip_prefix("tag:")
+                                .map(|t| (t.to_string(), v.to_string()))
+                        })
+                        .collect();
+                    tags.sort();
+                    tags
+                },
                 streams: Vec::new(),
             }),
             "stream" => {
@@ -512,6 +525,8 @@ fn default_program_reflects_the_output_streams() {
     assert_eq!(p.pmt_pid, 0x1000);
     assert_eq!(p.pcr_pid, 0x0100, "PCR on the first video stream");
     assert_eq!(p.stream_indices, vec![0, 1]);
+    assert_eq!(p.metadata.get("service_name"), Some("Service01"));
+    assert_eq!(p.metadata.get("service_provider"), Some("FFmpeg"));
 
     if let Some(probed) = ffprobe_programs(&path) {
         assert_eq!(
@@ -520,6 +535,10 @@ fn default_program_reflects_the_output_streams() {
                 id: 1,
                 pmt_pid: 0x1000,
                 pcr_pid: 0x0100,
+                tags: vec![
+                    ("service_name".into(), "Service01".into()),
+                    ("service_provider".into(), "FFmpeg".into()),
+                ],
                 streams: vec![("video".into(), 0x100), ("audio".into(), 0x101)],
             }]
         );
@@ -555,6 +574,10 @@ fn program_metadata_drives_pat_and_pmt() {
     assert_eq!(p.pmt_pid, 0x1234);
     assert_eq!(p.pcr_pid, 0x0101, "explicit PCR PID is honoured");
     assert_eq!(p.stream_indices, vec![0, 1]);
+    // The SDT service descriptor roundtrips through mux and demux.
+    assert_eq!(p.metadata.get("service_name"), Some("Hakergeniusz TV"));
+    assert_eq!(p.metadata.get("service_provider"), Some("FFmpeg"));
+    assert_eq!(p.metadata.get("service_type"), Some("1"));
 
     if let Some(probed) = ffprobe_programs(&path) {
         assert_eq!(
@@ -563,10 +586,91 @@ fn program_metadata_drives_pat_and_pmt() {
                 id: 42,
                 pmt_pid: 0x1234,
                 pcr_pid: 0x0101,
+                tags: vec![
+                    ("service_name".into(), "Hakergeniusz TV".into()),
+                    ("service_provider".into(), "FFmpeg".into()),
+                ],
                 streams: vec![("video".into(), 0x100), ("audio".into(), 0x101)],
             }]
         );
         assert_stream_types_match(&input, p, &probed[0]);
+    }
+}
+
+#[test]
+fn dedicated_pcr_pid_is_advertised_and_carried() {
+    let tmp = TempDir::new("mpegts_dedicated_pcr");
+    let path = tmp.path("dedicated_pcr.ts");
+
+    // PCR on 0x200, a PID that carries no elementary stream.
+    let programs = [program(1, 0x1000, 0x0200, vec![0, 1])];
+    let mut out =
+        OutputContext::create_with_programs(&path, "mpegts", &av_streams(), &programs).unwrap();
+    write_av_packets(&mut out);
+    out.finish().unwrap();
+
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(input.programs[0].pcr_pid, 0x0200);
+    if let Some(probed) = ffprobe_programs(&path) {
+        assert_eq!(probed[0].pcr_pid, 0x0200);
+    }
+
+    // The PCR PID is carried by adaptation-only packets with the PCR flag.
+    let data = std::fs::read(&path).unwrap();
+    let pcr_only = data
+        .chunks(188)
+        .filter(|pkt| {
+            let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
+            pid == 0x0200 && (pkt[3] >> 4) & 3 == 2 && pkt[5] & 0x10 != 0
+        })
+        .count();
+    assert!(pcr_only >= 2, "expected PCR-only packets on 0x200");
+}
+
+#[test]
+fn utf8_service_metadata_roundtrips() {
+    let tmp = TempDir::new("mpegts_utf8_service");
+    let path = tmp.path("utf8_service.ts");
+
+    let mut metadata = oxmpeg_core::metadata::Metadata::new();
+    metadata.set("service_name", "Haber Türk");
+    metadata.set("service_provider", "Özel Sağlayıcı");
+    let programs = [Program {
+        id: 5,
+        program_num: 5,
+        pmt_pid: 0x1300,
+        pcr_pid: 0x0100,
+        stream_indices: vec![0, 1],
+        metadata,
+    }];
+    let mut out =
+        OutputContext::create_with_programs(&path, "mpegts", &av_streams(), &programs).unwrap();
+    write_av_packets(&mut out);
+    out.finish().unwrap();
+
+    let input = InputContext::open(&path).unwrap();
+    let p = input.programs.iter().find(|p| p.id == 5).unwrap();
+    // The SDT carries these with the 0x15 UTF-8 marker; the demuxer decodes
+    // them back to the same strings.
+    assert_eq!(p.metadata.get("service_name"), Some("Haber Türk"));
+    assert_eq!(p.metadata.get("service_provider"), Some("Özel Sağlayıcı"));
+
+    if let Some(probed) = ffprobe_programs(&path) {
+        let probed = probed.iter().find(|p| p.id == 5).unwrap();
+        assert!(
+            probed
+                .tags
+                .contains(&("service_name".into(), "Haber Türk".into())),
+            "ffprobe tags: {:?}",
+            probed.tags
+        );
+        assert!(
+            probed
+                .tags
+                .contains(&("service_provider".into(), "Özel Sağlayıcı".into())),
+            "ffprobe tags: {:?}",
+            probed.tags
+        );
     }
 }
 
@@ -596,6 +700,17 @@ fn multiple_programs_get_one_pmt_each() {
         got,
         vec![(7, 0x1200, 0x0100, vec![0]), (42, 0x1234, 0x0101, vec![1])]
     );
+    // Each service keeps its own name from the SDT.
+    let name_of = |id: u32| {
+        input
+            .programs
+            .iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.metadata.get("service_name"))
+            .map(str::to_string)
+    };
+    assert_eq!(name_of(7).as_deref(), Some("Service01"));
+    assert_eq!(name_of(42).as_deref(), Some("Service02"));
 
     if let Some(mut probed) = ffprobe_programs(&path) {
         probed.sort_by_key(|p| p.id);
@@ -610,12 +725,20 @@ fn multiple_programs_get_one_pmt_each() {
                     id: 7,
                     pmt_pid: 0x1200,
                     pcr_pid: 0x0100,
+                    tags: vec![
+                        ("service_name".into(), "Service01".into()),
+                        ("service_provider".into(), "FFmpeg".into()),
+                    ],
                     streams: vec![("video".into(), 0x100)],
                 },
                 ProbedProgram {
                     id: 42,
                     pmt_pid: 0x1234,
                     pcr_pid: 0x0101,
+                    tags: vec![
+                        ("service_name".into(), "Service02".into()),
+                        ("service_provider".into(), "FFmpeg".into()),
+                    ],
                     streams: vec![("audio".into(), 0x101)],
                 },
             ]

@@ -8,6 +8,7 @@ use crate::constants::{MAX_SECTION_SIZE, STUFFING_BYTE};
 pub enum SectionKind {
     Pat,
     Pmt,
+    Sdt,
 }
 
 /// `MpegTSSectionFilter` in FFmpeg `mpegts.c` (the fields used here).
