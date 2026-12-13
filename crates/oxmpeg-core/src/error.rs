@@ -31,6 +31,9 @@ pub enum Error {
     PatchwelcomeNotImplemented,
     /// Exit requested.
     Exit,
+    /// A blocking operation was aborted by an interrupt/cancel request
+    /// (FFmpeg's `AVERROR_EXIT`).
+    Interrupted,
     /// Invalid argument.
     InvalidArgument,
     /// Out of memory.
@@ -58,6 +61,7 @@ impl fmt::Display for Error {
             Error::OptionNotFound => write!(f, "Option not found"),
             Error::PatchwelcomeNotImplemented => write!(f, "Not yet implemented"),
             Error::Exit => write!(f, "Exit requested"),
+            Error::Interrupted => write!(f, "Interrupted"),
             Error::InvalidArgument => write!(f, "Invalid argument"),
             Error::OutOfMemory => write!(f, "Out of memory"),
             Error::Io(kind) => write!(f, "I/O error: {kind}"),
@@ -73,6 +77,7 @@ impl From<std::io::Error> for Error {
         match e.kind() {
             std::io::ErrorKind::UnexpectedEof => Error::Eof,
             std::io::ErrorKind::WouldBlock => Error::Again,
+            std::io::ErrorKind::Interrupted => Error::Interrupted,
             std::io::ErrorKind::InvalidData => Error::InvalidData,
             std::io::ErrorKind::InvalidInput => Error::InvalidArgument,
             std::io::ErrorKind::OutOfMemory => Error::OutOfMemory,
