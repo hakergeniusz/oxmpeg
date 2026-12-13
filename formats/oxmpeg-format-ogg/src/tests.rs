@@ -4,6 +4,8 @@ use std::io::SeekFrom;
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::rational::Rational;
+use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::{PROBE_SCORE_MAX, ProbeData};
 use oxmpeg_format::io::{BufferedIo, IoContext};
 use oxmpeg_format::registry::DemuxerFactory;
@@ -241,6 +243,113 @@ fn make_continuation_page(
     page
 }
 
+/// A Vorbis-comment payload: vendor string followed by `entries`.
+fn vorbis_comments(entries: &[&str]) -> Vec<u8> {
+    let vendor = b"oxmpeg";
+    let mut p = Vec::new();
+    p.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    p.extend_from_slice(vendor);
+    p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        p.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        p.extend_from_slice(entry.as_bytes());
+    }
+    p
+}
+
+/// Demux a FLAC-in-Ogg stream whose Vorbis-comment metadata block carries
+/// `entries` and return the parsed header.
+fn demux_flac_with_comments(entries: &[&str]) -> oxmpeg_format::demuxer::DemuxerHeader {
+    let serial = 0x1234;
+    let mut comment = vec![4u8, 0, 0, 0]; // VORBIS_COMMENT block; length unused by the parser
+    comment.extend_from_slice(&vorbis_comments(entries));
+
+    let mut data = Vec::new();
+    data.extend(make_page(0, 2, 0, serial, 0, &flac_streaminfo()));
+    data.extend(make_page(0, 0, 0, serial, 1, &comment));
+    // A FLAC frame (sync 0xfff8) ends the header packets.
+    data.extend(make_page(
+        0,
+        4,
+        256,
+        serial,
+        2,
+        &[0xff, 0xf8, 0, 0, 0, 0, 0, 0, 0, 0],
+    ));
+
+    let mut io = buffered_io(data);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    demuxer.read_header(&mut io).unwrap()
+}
+
+#[test]
+fn flac_comment_chapters_are_parsed() {
+    let header = demux_flac_with_comments(&[
+        "CHAPTER001=00:00:00.000",
+        "CHAPTER001NAME=Intro",
+        "CHAPTER002=00:00:01.200",
+        "CHAPTER002NAME=Outro",
+    ]);
+    assert_eq!(header.chapters.len(), 2);
+    assert_eq!(header.chapters[0].id, 1);
+    assert_eq!(header.chapters[0].time_base, Rational::new(1, 1000));
+    assert_eq!(header.chapters[0].start, 0);
+    assert_eq!(header.chapters[0].title(), Some("Intro"));
+    assert_eq!(header.chapters[1].id, 2);
+    assert_eq!(header.chapters[1].start, 1200);
+    assert_eq!(header.chapters[1].title(), Some("Outro"));
+    // Each chapter ends where the next starts; the last end is unknown
+    // because the Ogg duration is not estimated.
+    assert_eq!(header.chapters[0].end, 1200);
+    assert_eq!(header.chapters[1].end, NOPTS_VALUE);
+    // Chapter comments are consumed, not duplicated into metadata.
+    assert_eq!(header.streams[0].metadata.get("chapter001"), None);
+    assert_eq!(header.streams[0].metadata.get("chapter001name"), None);
+}
+
+#[test]
+fn chapter_comments_follow_ffmpeg_scan_semantics() {
+    let header = demux_flac_with_comments(&[
+        // No chapter 2 exists yet, so this NAME stays ordinary metadata.
+        "CHAPTER002NAME=Outro",
+        "CHAPTER001=00:00:01.000",
+        "CHAPTER002=00:00:02.000",
+        "CHAPTER001NAME=Intro",
+        // Invalid timestamp: not a chapter either.
+        "CHAPTER003=notatime",
+        // Case-insensitive key, lenient field widths.
+        "chapter004=0:0:3.500",
+    ]);
+    let ids: Vec<i64> = header.chapters.iter().map(|c| c.id).collect();
+    assert_eq!(ids, vec![1, 2, 4]);
+    assert_eq!(header.chapters[0].start, 1000);
+    assert_eq!(header.chapters[0].title(), Some("Intro"));
+    assert_eq!(header.chapters[1].start, 2000);
+    assert_eq!(header.chapters[1].title(), None);
+    assert_eq!(header.chapters[2].start, 3500);
+    assert_eq!(header.chapters[0].end, 2000);
+    assert_eq!(header.chapters[1].end, 3500);
+    assert_eq!(header.chapters[2].end, NOPTS_VALUE);
+
+    let metadata = &header.streams[0].metadata;
+    assert_eq!(metadata.get("chapter002name"), Some("Outro"));
+    assert_eq!(metadata.get("chapter003"), Some("notatime"));
+}
+
+#[test]
+fn duplicate_chapter_time_entry_updates_in_place_and_clears_title() {
+    let header = demux_flac_with_comments(&[
+        "CHAPTER001=00:00:01.000",
+        "CHAPTER001NAME=First",
+        // avpriv_new_chapter() updates the id in place and av_dict_set() with
+        // a NULL title removes the earlier NAME.
+        "CHAPTER001=00:00:02.000",
+    ]);
+    assert_eq!(header.chapters.len(), 1);
+    assert_eq!(header.chapters[0].id, 1);
+    assert_eq!(header.chapters[0].start, 2000);
+    assert_eq!(header.chapters[0].title(), None);
+}
 #[test]
 fn invalid_crc_page_is_rejected() {
     let mut page = make_page(0, 2, 0, 1, 0, &flac_streaminfo());

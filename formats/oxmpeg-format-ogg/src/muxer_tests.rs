@@ -11,7 +11,8 @@ use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::rational::Rational;
-use oxmpeg_format::demuxer::Stream;
+use oxmpeg_core::timestamp::NOPTS_VALUE;
+use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::{BufferedIo, IoContext};
 use oxmpeg_format::muxer::{Muxer, OutputFormatFlags};
 use oxmpeg_format::registry::{
@@ -194,10 +195,22 @@ fn write_ogg(
     packets: &[Vec<u8>],
     serial: u32,
 ) -> Vec<u8> {
+    write_ogg_chapters(codec, extradata, sample_rate, packets, serial, &[])
+}
+
+fn write_ogg_chapters(
+    codec: CodecId,
+    extradata: Vec<u8>,
+    sample_rate: u32,
+    packets: &[Vec<u8>],
+    serial: u32,
+    chapters: &[Chapter],
+) -> Vec<u8> {
     let (io, shared) = MemoryIo::new();
     let mut io = BufferedIo::new(Box::new(io));
     let mut muxer = OggMuxer::new();
     muxer.set_option("serial", &serial.to_string()).unwrap();
+    muxer.set_chapters(chapters).unwrap();
     muxer
         .write_header(&mut io, &[stream(codec, extradata, sample_rate)])
         .unwrap();
@@ -467,6 +480,219 @@ fn opus_round_trip_through_demuxer() {
     assert!(packets.iter().all(|p| p.duration == 960));
 }
 
+/// A Vorbis-comment payload: vendor string followed by `entries`.
+fn comment_payload(entries: &[&str]) -> Vec<u8> {
+    let vendor = b"oxmpeg";
+    let mut p = Vec::new();
+    p.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    p.extend_from_slice(vendor);
+    p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        p.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        p.extend_from_slice(entry.as_bytes());
+    }
+    p
+}
+
+fn chapter(id: i64, start_ms: i64, end_ms: i64, title: &str) -> Chapter {
+    let mut chapter = Chapter::new(id, Rational::new(1, 1000), start_ms, end_ms);
+    chapter.set_title(title);
+    chapter
+}
+
+#[test]
+fn vorbis_chapters_round_trip() {
+    let chapters = vec![
+        chapter(0, 0, 1000, "Intro"),
+        chapter(1, 1000, 2400, "Middle"),
+        chapter(2, 2400, 3000, "Outro"),
+    ];
+    let bytes = write_ogg_chapters(
+        CodecId::Vorbis,
+        vorbis_extradata(),
+        44_100,
+        &[vec![0u8], vec![2u8]],
+        21,
+        &chapters,
+    );
+    let (header, _) = demux_stream(bytes);
+    assert_eq!(header.chapters.len(), 3);
+    for (got, want) in header.chapters.iter().zip(&chapters) {
+        assert_eq!(got.id, want.id);
+        assert_eq!(got.time_base, Rational::new(1, 1000));
+        assert_eq!(got.start, want.start);
+        assert_eq!(got.title(), want.title());
+    }
+    // Derived ends: the next start, and nothing for the last chapter.
+    assert_eq!(header.chapters[0].end, 1000);
+    assert_eq!(header.chapters[1].end, 2400);
+    assert_eq!(header.chapters[2].end, NOPTS_VALUE);
+}
+
+#[test]
+fn opus_chapters_round_trip() {
+    let chapters = vec![chapter(0, 0, 1400, "One"), chapter(1, 1400, 3000, "Two")];
+    let mut extradata = opus_head();
+    extradata.extend_from_slice(&opus_tags());
+    let bytes = write_ogg_chapters(
+        CodecId::Opus,
+        extradata,
+        48_000,
+        &[vec![0x78u8, 0, 0]],
+        22,
+        &chapters,
+    );
+    let (header, _) = demux_stream(bytes);
+    assert_eq!(header.chapters.len(), 2);
+    assert_eq!(header.chapters[0].start, 0);
+    assert_eq!(header.chapters[0].title(), Some("One"));
+    assert_eq!(header.chapters[1].start, 1400);
+    assert_eq!(header.chapters[1].title(), Some("Two"));
+    assert_eq!(header.chapters[0].end, 1400);
+    assert_eq!(header.chapters[1].end, NOPTS_VALUE);
+}
+
+#[test]
+fn chapter_second_rounding_matches_ffmpeg() {
+    // FFmpeg's writer rounds the seconds and rescales the milliseconds
+    // separately, so 2.5 s is written as CHAPTER000=00:00:03.500 (verified
+    // against ffmpeg -c:a libopus output) and reads back as 3.5 s.
+    let chapters = vec![chapter(0, 2500, 3000, "Half")];
+    let bytes = write_ogg_chapters(
+        CodecId::Vorbis,
+        vorbis_extradata(),
+        44_100,
+        &[vec![0u8]],
+        24,
+        &chapters,
+    );
+    let (header, _) = demux_stream(bytes);
+    assert_eq!(header.chapters[0].start, 3500);
+}
+
+/// Find a program on PATH; tests that need it skip when it is absent.
+fn find_program(name: &str) -> Option<String> {
+    let output = std::process::Command::new("sh")
+        .args(["-c", &format!("command -v {name}")])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() { None } else { Some(path) }
+}
+
+#[test]
+fn ffmpeg_chaptered_ogg_matches_ffprobe() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oxmpeg-ogg-chapters-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let meta = dir.join("chapters.txt");
+    std::fs::write(
+        &meta,
+        ";FFMETADATA1\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1200\ntitle=Intro\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=1200\nEND=3000\ntitle=Outro\n",
+    )
+    .unwrap();
+    let ogg = dir.join("chapters.ogg");
+    // FFmpeg's Ogg muxer writes chapters into the OpusTags comment header.
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-f",
+            "ffmetadata",
+            "-i",
+            meta.to_str().unwrap(),
+            "-map",
+            "0:a",
+            "-map_chapters",
+            "1",
+            "-t",
+            "3",
+            "-c:a",
+            "libopus",
+            ogg.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to write chaptered Ogg");
+
+    // Ground truth from FFmpeg's own Ogg demuxer, one CSV line per chapter:
+    // chapter,<id>,<time_base>,<start>,<start_time>,<end>,<end_time>,<title>
+    let output = std::process::Command::new(&ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_chapters",
+            "-of",
+            "csv",
+            ogg.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ffprobe");
+    assert!(output.status.success());
+    let expected: Vec<(i64, String)> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.starts_with("chapter,"))
+        .map(|line| {
+            let fields: Vec<&str> = line.split(',').collect();
+            (fields[3].parse().unwrap(), fields[7].to_string())
+        })
+        .collect();
+    assert_eq!(expected.len(), 2);
+
+    let input = oxmpeg_format::context::InputContext::open(ogg.to_str().unwrap()).unwrap();
+    assert_eq!(input.chapters.len(), expected.len());
+    for (got, want) in input.chapters.iter().zip(&expected) {
+        assert_eq!(got.time_base, Rational::new(1, 1000));
+        assert_eq!(got.start, want.0, "chapter start");
+        assert_eq!(got.title(), Some(want.1.as_str()), "chapter title");
+    }
+    // FFmpeg derives the last end from the file duration in
+    // avformat_find_stream_info(); this demuxer does not estimate the Ogg
+    // duration, so only the next-start end is known.
+    assert_eq!(input.chapters[0].end, expected[1].0);
+    assert_eq!(input.chapters[1].end, NOPTS_VALUE);
+}
+#[test]
+fn stale_chapter_comments_are_replaced_when_chapters_are_set() {
+    // The comment header already carries a chapter, as it does after
+    // demuxing a chaptered file: set_chapters() must rewrite, not append.
+    let mut comment = vec![3u8];
+    comment.extend_from_slice(b"vorbis");
+    comment.extend_from_slice(&comment_payload(&[
+        "CHAPTER009=00:00:09.000",
+        "ARTIST=Someone",
+    ]));
+    let extradata = xiph_headers(&[vorbis_id_header(), comment, vorbis_setup_header()]);
+
+    let chapters = vec![chapter(0, 400, 900, "New")];
+    let bytes = write_ogg_chapters(
+        CodecId::Vorbis,
+        extradata,
+        44_100,
+        &[vec![0u8]],
+        23,
+        &chapters,
+    );
+    let (header, _) = demux_stream(bytes);
+    assert_eq!(header.chapters.len(), 1);
+    assert_eq!(header.chapters[0].start, 400);
+    assert_eq!(header.chapters[0].title(), Some("New"));
+    // Unrelated comments survive the rewrite; the stale chapter is gone.
+    assert_eq!(header.streams[0].metadata.get("artist"), Some("Someone"));
+    assert_eq!(header.streams[0].metadata.get("chapter009"), None);
+}
 #[test]
 fn rejects_bad_streams_and_bad_extradata() {
     let (io, _) = MemoryIo::new();

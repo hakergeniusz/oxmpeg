@@ -43,6 +43,7 @@ use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
+use oxmpeg_encoder_aac as _;
 use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
 use oxmpeg_ffv1_oxideav as _;
@@ -56,6 +57,7 @@ use oxmpeg_filter_pad as _;
 use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
 use oxmpeg_format_adts as _;
+use oxmpeg_format_adts_mux as _;
 use oxmpeg_format_avi_demux as _;
 use oxmpeg_format_flv_demux as _;
 use oxmpeg_format_flv_mux as _;
@@ -64,6 +66,7 @@ use oxmpeg_format_hevc as _;
 use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
+use oxmpeg_format_mp3_mux as _;
 use oxmpeg_format_mp4 as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
@@ -92,10 +95,11 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::{Rational, reduce, rescale_q};
+use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
-use oxmpeg_filter_graph::{FilterLinkConfig, Graph};
+use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph};
 use oxmpeg_format::context::{InputContext, OutputContext};
-use oxmpeg_format::demuxer::{ProbeData, Stream};
+use oxmpeg_format::demuxer::{Chapter, ProbeData, Stream};
 use oxmpeg_format::registry as format_registry;
 
 // ---------------------------------------------------------------------------
@@ -219,6 +223,8 @@ pub struct CliOptions {
     pub seek_us: Option<i64>,
     pub duration_us: Option<i64>,
     pub frame_rate: Option<String>,
+    /// `-ar` / `-sample_rate`: output audio sample rate.
+    pub sample_rate: Option<u32>,
     pub video_filters: Vec<FilterSpec>,
     pub audio_filters: Vec<FilterSpec>,
     /// Parsed graph description from `-filter_complex` / `-lavfi`.
@@ -269,6 +275,7 @@ impl CliOptions {
             seek_us: None,
             duration_us: None,
             frame_rate: None,
+            sample_rate: None,
             video_filters: Vec::new(),
             audio_filters: Vec::new(),
             filter_complex: None,
@@ -504,6 +511,17 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                     return opts;
                 }
                 opts.frame_rate = Some(value);
+            }
+            "-ar" | "-sample_rate" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match value.parse::<u32>() {
+                    Ok(rate) if rate > 0 => opts.sample_rate = Some(rate),
+                    _ => {
+                        opts.fail(format!("Invalid sample rate for option {arg}: '{value}'"));
+                        return opts;
+                    }
+                }
             }
             "-s" | "-video_size" => {
                 let value = take_value!(arg);
@@ -959,7 +977,7 @@ pub fn parse_filter_chain(chain: &str, video: bool) -> Result<Vec<FilterSpec>, S
             "copy",
             "null",
         ];
-        let allowed_audio = ["anull", "copy"];
+        let allowed_audio = ["anull", "copy", "aresample"];
         let allowed = if video {
             &allowed_video[..]
         } else {
@@ -1050,6 +1068,9 @@ fn parse_filter_spec(element: &str) -> Result<FilterSpec, String> {
             args
         }
         "format" => named(&["pix_fmts"])?,
+        // `aresample=44100:fltp` uses positional osr/osf like FFmpeg's
+        // aresample, whose first two options are the output rate and format.
+        "aresample" => named(&["osr", "osf"])?,
         // Filters outside the `-vf`/`-af` allowlists are parsed generically:
         // named `key=value` pairs keep their keys, positional values are kept
         // keyed by index so nothing is lost.
@@ -1287,7 +1308,8 @@ fn print_usage() {
     println!(
         "  -vf <chain>            video filter chain (hflip,vflip,crop,transpose,pad,fps,format)"
     );
-    println!("  -af <chain>            audio filter chain (anull,copy)");
+    println!("  -af <chain>            audio filter chain (anull,copy,aresample)");
+    println!("  -ar <rate>             output audio sample rate (resamples the audio)");
     println!("  -shortest              finish when the shortest selected stream ends");
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");
     println!("  -metadata key=value    set output metadata");
@@ -1389,6 +1411,39 @@ fn cmd_probe(path: &str) -> oxmpeg_core::Result<()> {
                     stream.time_base,
                 );
             }
+        }
+    }
+
+    if !ctx.chapters.is_empty() {
+        eprintln!("  Chapters:");
+        for (i, chapter) in ctx.chapters.iter().enumerate() {
+            let to_seconds =
+                |ts: i64| ts as f64 * chapter.time_base.num as f64 / chapter.time_base.den as f64;
+            if chapter.end == NOPTS_VALUE {
+                eprintln!("    Chapter #{i}: start {:.6}", to_seconds(chapter.start));
+            } else {
+                eprintln!(
+                    "    Chapter #{i}: start {:.6}, end {:.6}",
+                    to_seconds(chapter.start),
+                    to_seconds(chapter.end)
+                );
+            }
+            if !chapter.metadata.is_empty() {
+                eprintln!("      Metadata:");
+                for (key, value) in chapter.metadata.iter() {
+                    eprintln!("        {key:<15} : {value}");
+                }
+            }
+        }
+    }
+
+    for program in &ctx.programs {
+        eprintln!(
+            "  Program {} (PMT PID {:#x}, PCR PID {:#x})",
+            program.id, program.pmt_pid, program.pcr_pid
+        );
+        for &index in &program.stream_indices {
+            eprintln!("    Stream #0:{index}");
         }
     }
 
@@ -1588,10 +1643,22 @@ fn packet_time_us(pkt: &Packet, stream: &Stream) -> Option<i64> {
 }
 
 /// Build a linear graph: buffer -> filter -> ... -> buffersink.
-fn build_graph(
+///
+/// Mirrors FFmpeg's `configure_filtergraph()` (fftools/ffmpeg_filter.c):
+/// the buffer source is created with the decoded stream's format
+/// (`configure_input_video_filter` / `configure_input_audio_filter`) and
+/// `Graph::config()` negotiates formats and inserts converters
+/// (`avfilter_graph_config`).
+///
+/// `time_base` is used for the links inside the chain; `sink_time_base` for
+/// the final link, so an audio sink can request a different sample rate
+/// (FFmpeg audio links always have `time_base = 1/sample_rate`).
+pub fn build_graph(
     specs: &[FilterSpec],
     time_base: Rational,
+    sink_time_base: Rational,
     video: bool,
+    source_format: FilterFormat,
 ) -> oxmpeg_core::Result<Option<Graph>> {
     if specs.is_empty() {
         return Ok(None);
@@ -1608,7 +1675,19 @@ fn build_graph(
         media_type,
         time_base,
     };
-    let mut prev = graph.add_node_by_name("src", src_name)?;
+
+    // AVBufferSrcParameters: the source advertises the stream's format so the
+    // graph can convert it when a filter wants something else.
+    let source_options: Vec<(&str, String)> = match source_format {
+        FilterFormat::Pixel(pixel) => vec![("pix_fmt", pixel.name().to_string())],
+        FilterFormat::Sample(sample) => vec![("sample_fmt", sample.name().to_string())],
+    };
+    let source_options: Vec<(&str, &str)> = source_options
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let mut prev = graph.add_node_with_options("src", src_name, &source_options)?;
+
     for (n, spec) in specs.iter().enumerate() {
         let options: Vec<(&str, &str)> = spec
             .args
@@ -1619,8 +1698,22 @@ fn build_graph(
         graph.link(prev, 0, node, 0, config.clone())?;
         prev = node;
     }
+
     let sink = graph.add_node_by_name("sink", sink_name)?;
-    graph.link(prev, 0, sink, 0, config)?;
+    graph.link(
+        prev,
+        0,
+        sink,
+        0,
+        FilterLinkConfig {
+            media_type,
+            time_base: sink_time_base,
+        },
+    )?;
+
+    // FFmpeg: avfilter_graph_config(). This is what triggers auto conversion;
+    // without it the graph would run with each filter's default format.
+    graph.config()?;
     Ok(Some(graph))
 }
 
@@ -1872,6 +1965,12 @@ fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
             ));
         }
     }
+    // Audio filters: -ar is applied by the pipeline as an aresample to the
+    // encoder's rate (see build_pipeline), like FFmpeg's -ar -> lavfi path.
+    let audio_filter_specs = opts.audio_filters.clone();
+    if opts.copy_audio && opts.sample_rate.is_some() {
+        eprintln!("Warning: -ar is ignored with stream copy (-c:a copy)");
+    }
     if opts.copy_audio && !opts.audio_filters.is_empty() {
         return Err(Error::Other(
             "-af cannot be used with stream copy (-c:a copy)".into(),
@@ -1897,14 +1996,23 @@ fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
             opts,
             &format_name,
             &video_filter_specs,
+            &audio_filter_specs,
             &inputs[sel.file],
             sel,
             &mut output_streams,
         )?);
     }
 
-    // Open output
-    let mut output = OutputContext::create(output_path, &format_name, &output_streams)?;
+    // FFmpeg copies chapters from the first input file that has them
+    // (ffmpeg_mux_init.c copy_chapters()) before avformat_write_header():
+    // header-based muxers such as Ogg write them into the comment header.
+    let chapters: &[Chapter] = inputs
+        .iter()
+        .find(|i| !i.chapters.is_empty())
+        .map(|i| i.chapters.as_slice())
+        .unwrap_or(&[]);
+    let mut output =
+        OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
 
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;
@@ -1943,6 +2051,7 @@ fn build_pipeline(
     opts: &CliOptions,
     format_name: &str,
     video_filter_specs: &[FilterSpec],
+    audio_filter_specs: &[FilterSpec],
     input: &InputContext,
     sel: &InputSelection,
     output_streams: &mut Vec<Stream>,
@@ -1953,6 +2062,8 @@ fn build_pipeline(
     let mut video_encoder = None;
     let mut audio_decoder = None;
     let mut audio_encoder = None;
+    let mut video_graph = None;
+    let mut audio_graph = None;
 
     // --- Video ---
     if let Some(idx) = video_stream_idx {
@@ -1966,13 +2077,6 @@ fn build_pipeline(
             apply_metadata(&mut out_stream, &opts.metadata);
             output_streams.push(out_stream);
         } else {
-            let dec = DecoderBuilder::new(decoder_params_with_threads(
-                in_params.clone(),
-                opts.thread_count,
-            ))
-            .open()?;
-            video_decoder = Some(dec);
-
             let out_codec_id = if let Some(ref name) = opts.video_codec {
                 CodecId::from_name(name)
                     .ok_or_else(|| Error::Other(format!("Unknown video codec: '{name}'")))?
@@ -1988,10 +2092,49 @@ fn build_pipeline(
                 default_codec
             };
 
+            // FFmpeg configure_filtergraph(): the encoder is initialized from
+            // the filter graph output. The graph's last node is an explicit
+            // scale to the encoder's preferred format, so the frames it
+            // produces are guaranteed to be in that format whatever the user
+            // chain asked for in between (FFmpeg reaches the same result by
+            // negotiating the encoder format into the sink).
+            let supported: Vec<PixelFormat> = codec_registry::find_encoder(out_codec_id)
+                .map(|factory| factory.descriptor().supported_pixel_formats.to_vec())
+                .unwrap_or_default();
+            let out_pixel_format = if video_filter_specs.is_empty() {
+                in_params.pixel_format
+            } else {
+                let preferred = if supported.contains(&in_params.pixel_format) {
+                    in_params.pixel_format
+                } else {
+                    supported.first().copied().unwrap_or(in_params.pixel_format)
+                };
+                let mut specs = video_filter_specs.to_vec();
+                specs.push(FilterSpec {
+                    name: "scale".to_string(),
+                    args: vec![("format".to_string(), preferred.name().to_string())],
+                });
+                video_graph = build_graph(
+                    &specs,
+                    in_stream.time_base,
+                    in_stream.time_base,
+                    true,
+                    FilterFormat::Pixel(in_params.pixel_format),
+                )?;
+                preferred
+            };
+
+            let dec = DecoderBuilder::new(decoder_params_with_threads(
+                in_params.clone(),
+                opts.thread_count,
+            ))
+            .open()?;
+            video_decoder = Some(dec);
+
             let mut enc_builder = EncoderBuilder::new(out_codec_id, MediaType::Video);
             enc_builder.width = in_params.width;
             enc_builder.height = in_params.height;
-            enc_builder.pixel_format = in_params.pixel_format;
+            enc_builder.pixel_format = out_pixel_format;
             enc_builder.time_base = in_stream.time_base;
             // Honor `EncoderBuilder::with_thread_count`; `-threads` also keeps
             // its codec-private entry, which the builder reads as a fallback.
@@ -2027,7 +2170,7 @@ fn build_pipeline(
             out_params.time_base = in_stream.time_base;
             out_params.width = in_params.width;
             out_params.height = in_params.height;
-            out_params.pixel_format = in_params.pixel_format;
+            out_params.pixel_format = out_pixel_format;
             let mut out_stream = Stream::new(output_streams.len(), out_params);
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
@@ -2048,13 +2191,6 @@ fn build_pipeline(
             apply_metadata(&mut out_stream, &opts.metadata);
             output_streams.push(out_stream);
         } else {
-            let dec = DecoderBuilder::new(decoder_params_with_threads(
-                in_params.clone(),
-                opts.thread_count,
-            ))
-            .open()?;
-            audio_decoder = Some(dec);
-
             let out_codec_id = if let Some(ref name) = opts.audio_codec {
                 CodecId::from_name(name)
                     .ok_or_else(|| Error::Other(format!("Unknown audio codec: '{name}'")))?
@@ -2070,11 +2206,69 @@ fn build_pipeline(
                 default_codec
             };
 
+            // FFmpeg's audio links use time_base = 1/sample_rate. The graph's
+            // last node is an explicit aresample to the rate and sample format
+            // the encoder consumes, so frames really come out converted even
+            // when negotiation cannot express rates (there are no sample-rate
+            // format lists yet).
+            let in_rate = if in_params.sample_rate > 0 {
+                in_params.sample_rate
+            } else {
+                48000
+            };
+            let out_rate = opts
+                .sample_rate
+                .or_else(|| aresample_rate(audio_filter_specs))
+                .unwrap_or(in_rate);
+            let supported: Vec<SampleFormat> = codec_registry::find_encoder(out_codec_id)
+                .map(|factory| factory.descriptor().supported_sample_formats.to_vec())
+                .unwrap_or_default();
+            let out_sample_format = if audio_filter_specs.is_empty() && out_rate == in_rate {
+                in_params.sample_format
+            } else {
+                let preferred = if supported.contains(&in_params.sample_format) {
+                    in_params.sample_format
+                } else {
+                    supported
+                        .first()
+                        .copied()
+                        .unwrap_or(in_params.sample_format)
+                };
+                let mut specs = audio_filter_specs.to_vec();
+                specs.push(FilterSpec {
+                    name: "aresample".to_string(),
+                    args: vec![
+                        ("osr".to_string(), out_rate.to_string()),
+                        ("osf".to_string(), preferred.name().to_string()),
+                    ],
+                });
+                audio_graph = build_graph(
+                    &specs,
+                    rate_time_base(in_rate),
+                    rate_time_base(out_rate),
+                    false,
+                    FilterFormat::Sample(in_params.sample_format),
+                )?;
+                preferred
+            };
+
+            let dec = DecoderBuilder::new(decoder_params_with_threads(
+                in_params.clone(),
+                opts.thread_count,
+            ))
+            .open()?;
+            audio_decoder = Some(dec);
+
+            let audio_time_base = if out_rate != in_rate {
+                rate_time_base(out_rate)
+            } else {
+                in_stream.time_base
+            };
             let mut enc_builder = EncoderBuilder::new(out_codec_id, MediaType::Audio);
-            enc_builder.sample_rate = in_params.sample_rate;
-            enc_builder.sample_format = in_params.sample_format;
+            enc_builder.sample_rate = out_rate;
+            enc_builder.sample_format = out_sample_format;
             enc_builder.channel_layout = in_params.channel_layout.clone();
-            enc_builder.time_base = in_stream.time_base;
+            enc_builder.time_base = audio_time_base;
             // Containers such as MP4 need global headers (ASC for AAC) and
             // raw access units instead of ADTS frames.
             if let Some(muxer_factory) = format_registry::find_muxer_by_name(format_name) {
@@ -2099,30 +2293,26 @@ fn build_pipeline(
             let mut out_params =
                 oxmpeg_codec::decoder::CodecParameters::new(out_codec_id, MediaType::Audio);
             out_params.extradata = encoder_extradata.unwrap_or_default();
-            out_params.time_base = in_stream.time_base;
-            out_params.sample_rate = in_params.sample_rate;
-            out_params.sample_format = in_params.sample_format;
+            out_params.time_base = audio_time_base;
+            out_params.sample_rate = out_rate;
+            out_params.sample_format = out_sample_format;
             out_params.channel_layout = in_params.channel_layout.clone();
             let mut out_stream = Stream::new(output_streams.len(), out_params);
-            out_stream.time_base = in_stream.time_base;
-            out_stream.duration = in_stream.duration;
+            out_stream.time_base = audio_time_base;
+            // The stream duration is in time-base units, so it moves with the
+            // time base when a rate change redefines it.
+            out_stream.duration = if out_rate != in_rate
+                && in_stream.time_base.num != 0
+                && in_stream.time_base.den != 0
+            {
+                rescale_q(in_stream.duration, in_stream.time_base, audio_time_base)
+            } else {
+                in_stream.duration
+            };
             apply_metadata(&mut out_stream, &opts.metadata);
             output_streams.push(out_stream);
         }
     }
-
-    let video_graph = match video_stream_idx {
-        Some(idx) if !opts.copy_video => {
-            build_graph(video_filter_specs, input.streams[idx].time_base, true)?
-        }
-        _ => None,
-    };
-    let audio_graph = match audio_stream_idx {
-        Some(idx) if !opts.copy_audio && !opts.audio_filters.is_empty() => {
-            build_graph(&opts.audio_filters, input.streams[idx].time_base, false)?
-        }
-        _ => None,
-    };
 
     Ok(SelectionPipeline {
         file: sel.file,
@@ -2135,6 +2325,27 @@ fn build_pipeline(
         video_graph,
         audio_graph,
     })
+}
+
+/// Output sample rate requested by the last `aresample` filter in a chain
+/// (its `osr` option), if any.
+pub fn aresample_rate(specs: &[FilterSpec]) -> Option<u32> {
+    specs
+        .iter()
+        .rev()
+        .find(|spec| spec.name == "aresample")
+        .and_then(|spec| {
+            spec.args
+                .iter()
+                .find(|(key, _)| key == "osr" || key == "out_sample_rate")
+                .and_then(|(_, value)| value.parse().ok())
+        })
+}
+
+/// Time base of an audio link for a sample rate (FFmpeg audio links always
+/// carry `time_base = 1/sample_rate`).
+fn rate_time_base(rate: u32) -> Rational {
+    Rational::new(1, i32::try_from(rate).unwrap_or(i32::MAX))
 }
 
 /// Demux -> decode -> (filter) -> encode -> mux for one selected input,

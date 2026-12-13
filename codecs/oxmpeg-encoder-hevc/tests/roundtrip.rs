@@ -75,9 +75,19 @@ fn encode(enc: &mut HevcEncoder, frame: &Frame) -> Vec<u8> {
 fn decode(annexb: &[u8]) -> Vec<Frame> {
     let params = CodecParameters::new(CodecId::Hevc, MediaType::Video);
     let mut dec = HevcDecoder::new(params).unwrap();
-    let mut pkt = oxmpeg_core::packet::Packet::from_slice(annexb);
-    pkt.pts = 0;
-    dec.send_packet(Some(&pkt)).unwrap();
+    // One NAL per packet: the decoder treats each packet as one access unit
+    // (FFmpeg's "two first slices in the same frame" rule), and these streams
+    // carry one slice per picture. A whole stream in one packet would decode
+    // only its first picture. annex_b_split strips the start codes, so put a
+    // 3-byte one back in front of each NAL.
+    for nal in oxmpeg_codec_hevc_ps::annex_b_split(annexb) {
+        let mut data = Vec::with_capacity(nal.len() + 3);
+        data.extend_from_slice(&[0, 0, 1]);
+        data.extend_from_slice(nal);
+        let mut pkt = oxmpeg_core::packet::Packet::from_slice(&data);
+        pkt.pts = 0;
+        dec.send_packet(Some(&pkt)).unwrap();
+    }
     dec.send_packet(None).unwrap();
     let mut frames = Vec::new();
     loop {
@@ -537,6 +547,209 @@ fn sao_improves_or_preserves_psnr() {
 }
 
 // ---------------------------------------------------------------------------
+// B pictures
+// ---------------------------------------------------------------------------
+
+/// Decode a sequence of Annex B packets, one per coded picture, like a
+/// demuxer feeding an access unit at a time. Packet-wise delivery matters for
+/// reordered streams: a single packet sent after EOS is treated as a new
+/// sequence and bypasses output reordering.
+fn decode_packets(packets: &[Vec<u8>]) -> Vec<Frame> {
+    let params = CodecParameters::new(CodecId::Hevc, MediaType::Video);
+    let mut dec = HevcDecoder::new(params).unwrap();
+    for (i, data) in packets.iter().enumerate() {
+        let mut pkt = oxmpeg_core::packet::Packet::from_slice(data);
+        pkt.pts = i as i64;
+        dec.send_packet(Some(&pkt)).unwrap();
+    }
+    dec.send_packet(None).unwrap();
+    let mut frames = Vec::new();
+    loop {
+        match dec.receive_frame() {
+            Ok(frame) => frames.push(frame),
+            Err(Error::Eof) | Err(Error::Again) => break,
+            Err(e) => panic!("decode failed: {e:?}"),
+        }
+    }
+    frames
+}
+
+/// An IBBP stream with two B pictures per anchor interval: both decoders must
+/// reconstruct every picture identically and the output order must be the
+/// display order.
+#[test]
+fn b_slice_multi_frame_roundtrips() {
+    let frames = moving_clip(64, 48, 8);
+    for qp in [16i64, 30, 40] {
+        let mut b = builder(64, 48);
+        b.options.set("bframes", "2");
+        b.options.set("qp", qp.to_string());
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let packets = encode_frames(&mut enc, &frames);
+        let stream: Vec<u8> = packets.concat();
+        let decoded = decode_packets(&packets);
+        assert_eq!(decoded.len(), frames.len());
+        let mut oxmpeg = Vec::new();
+        for (i, frame) in decoded.iter().enumerate() {
+            eprintln!(
+                "QP {qp} B frame {i}: luma PSNR {:.2} dB",
+                luma_psnr(&frames[i], frame)
+            );
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        let tag = format!("b-{qp}");
+        if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+            assert_eq!(oxmpeg, ffmpeg, "QP {qp}: decoders differ");
+        }
+    }
+}
+
+/// A stream long enough for the 4-bit POC LSB to wrap (more than 16 frames)
+/// must keep display order and match FFmpeg.
+#[test]
+fn b_slice_poc_wraps_roundtrips() {
+    let frames = moving_clip(64, 48, 22);
+    let mut b = builder(64, 48);
+    b.options.set("bframes", "2");
+    b.options.set("qp", "26");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    let decoded = decode_packets(&packets);
+    assert_eq!(decoded.len(), frames.len());
+    let stream: Vec<u8> = packets.concat();
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "bwrap") {
+        assert_eq!(oxmpeg, ffmpeg, "decoders differ across the POC wrap");
+    }
+}
+
+/// One B picture per anchor interval also roundtrips, in display order.
+#[test]
+fn b_slice_one_b_roundtrips() {
+    let frames = moving_clip(64, 48, 6);
+    let mut b = builder(64, 48);
+    b.options.set("bframes", "1");
+    b.options.set("qp", "26");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    let decoded = decode_packets(&packets);
+    assert_eq!(decoded.len(), frames.len());
+    for (i, (d, s)) in decoded.iter().zip(&frames).enumerate() {
+        let psnr = luma_psnr(s, d);
+        eprintln!("bframes=1 frame {i}: luma PSNR {psnr:.2} dB");
+        assert!(psnr > 25.0, "frame {i}: PSNR {psnr:.2} dB");
+    }
+    let stream: Vec<u8> = packets.concat();
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "b1") {
+        assert_eq!(oxmpeg, ffmpeg, "decoders differ");
+    }
+}
+
+/// B pictures must stay bit-identical with the in-loop filters off too.
+#[test]
+fn b_slice_without_filters_matches_ffmpeg() {
+    let frames = moving_clip(64, 48, 6);
+    let mut b = builder(64, 48);
+    b.options.set("bframes", "2");
+    b.options.set("sao", "0");
+    b.options.set("deblock", "0");
+    b.options.set("qp", "28");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    let decoded = decode_packets(&packets);
+    assert_eq!(decoded.len(), frames.len());
+    let stream: Vec<u8> = packets.concat();
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "bnofilter") {
+        assert_eq!(oxmpeg, ffmpeg, "decoders differ");
+    }
+}
+
+/// The rate controller drives a B GOP to its target like the P chain.
+#[test]
+fn b_slice_rate_control_hits_target() {
+    let frames = moving_clip(64, 48, 24);
+    let fps = 25.0;
+    let target = 200_000u64;
+    let mut b = builder(64, 48);
+    b.options.set("bframes", "2");
+    b.options.set("bitrate", target.to_string());
+    b.options.set("framerate", "25");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let packets = encode_frames(&mut enc, &frames);
+    let total: usize = packets.iter().map(Vec::len).sum();
+    let achieved = total as f64 * 8.0 * fps / frames.len() as f64;
+    eprintln!("B rate control: target {target}, achieved {achieved:.0}");
+    assert!(
+        (0.75..=1.25).contains(&(achieved / target as f64)),
+        "achieved {achieved:.0} bit/s vs target {target}"
+    );
+    let decoded = decode_packets(&packets);
+    assert_eq!(decoded.len(), frames.len());
+    let stream: Vec<u8> = packets.concat();
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "brc") {
+        assert_eq!(oxmpeg, ffmpeg, "decoders differ");
+    }
+}
+
+/// At equal QP the B GOP must match or beat the P-only chain in mean luma
+/// PSNR while spending fewer bits on the same 12-frame clip.
+#[test]
+fn b_slices_improve_psnr_and_bits_over_p_only() {
+    let frames = moving_clip(64, 48, 12);
+    for qp in [26i64, 30, 34] {
+        let mut stats = Vec::new();
+        for bframes in ["0", "2"] {
+            let mut b = builder(64, 48);
+            b.options.set("bframes", bframes);
+            b.options.set("qp", qp.to_string());
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let packets = encode_frames(&mut enc, &frames);
+            let bits: usize = packets.iter().map(|p| p.len() * 8).sum();
+            let decoded = decode_packets(&packets);
+            assert_eq!(decoded.len(), frames.len());
+            let psnr = decoded
+                .iter()
+                .zip(&frames)
+                .map(|(d, s)| luma_psnr(s, d))
+                .sum::<f64>()
+                / frames.len() as f64;
+            eprintln!("QP {qp} bframes={bframes}: {bits} bits, mean luma PSNR {psnr:.2} dB");
+            stats.push((bits, psnr));
+        }
+        assert!(
+            stats[1].1 >= stats[0].1 - 1e-9,
+            "QP {qp}: B GOP PSNR {:.2} below P-only {:.2}",
+            stats[1].1,
+            stats[0].1
+        );
+        // At equal QP the B GOP never loses PSNR. Bits are equal or lower
+        // except near the top of the QP range, where the 3-picture anchor
+        // distance costs nearly as much as the B pictures save: allow 1%.
+        assert!(
+            stats[1].0 <= stats[0].0 * 101 / 100,
+            "QP {qp}: B GOP {} bits above P-only {}",
+            stats[1].0,
+            stats[0].0
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rate control
 // ---------------------------------------------------------------------------
 
@@ -608,6 +821,75 @@ fn rate_control_hits_target_bitrate_and_matches_ffmpeg_framecrc() {
         if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
             assert_eq!(oxmpeg, ffmpeg, "target {target}: decoders differ");
         }
+    }
+}
+
+/// The B QP offset is a rate-control option: without a target bitrate it is
+/// inert, and under rate control it moves quality from the B pictures
+/// (never referenced) to the anchors, while every picture still decodes
+/// identically in both decoders.
+#[test]
+fn b_qp_offset_is_rate_control_only_and_shifts_quality() {
+    let frames = moving_clip(64, 48, 24);
+    let run = |offset: Option<i64>, bitrate: Option<u64>| -> Vec<Vec<u8>> {
+        let mut b = builder(64, 48);
+        b.options.set("bframes", "2");
+        b.options.set("qp", "26");
+        if let Some(off) = offset {
+            b.options.set("b_qp_offset", off.to_string());
+        }
+        if let Some(br) = bitrate {
+            b.options.set("bitrate", br.to_string());
+            b.options.set("framerate", "25");
+        }
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        encode_frames(&mut enc, &frames)
+    };
+    // No rate control: the option changes nothing.
+    assert_eq!(
+        run(None, None),
+        run(Some(6), None),
+        "b_qp_offset changed a fixed-QP stream"
+    );
+
+    // Under rate control, mean luma PSNR of the B pictures drops and that of
+    // the anchors rises when the offset moves bits from one to the other.
+    // Decoded frames are in display order; with bframes=2 every third
+    // picture is an anchor (the trailing held pictures drain as P, still
+    // counted with the non-anchors).
+    let class_psnr = |packets: &[Vec<u8>]| -> (f64, f64) {
+        let decoded = decode_packets(packets);
+        assert_eq!(decoded.len(), frames.len());
+        let (mut b_sum, mut b_n, mut a_sum, mut a_n) = (0.0, 0, 0.0, 0);
+        for (i, (d, s)) in decoded.iter().zip(&frames).enumerate() {
+            let psnr = luma_psnr(s, d);
+            if i % 3 == 0 {
+                a_sum += psnr;
+                a_n += 1;
+            } else {
+                b_sum += psnr;
+                b_n += 1;
+            }
+        }
+        (b_sum / f64::from(b_n), a_sum / f64::from(a_n))
+    };
+    let (b0, a0) = class_psnr(&run(Some(0), Some(200_000)));
+    let (b12, a12) = class_psnr(&run(Some(12), Some(200_000)));
+    eprintln!("offset 0: B {b0:.2} dB, anchors {a0:.2} dB");
+    eprintln!("offset 12: B {b12:.2} dB, anchors {a12:.2} dB");
+    assert!(b12 < b0, "B PSNR {b12:.2} did not drop from {b0:.2}");
+    assert!(a12 > a0, "anchor PSNR {a12:.2} did not rise from {a0:.2}");
+
+    // Every picture still decodes identically in both decoders.
+    let packets = run(Some(12), Some(200_000));
+    let stream: Vec<u8> = packets.concat();
+    let decoded = decode_packets(&packets);
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "bqpoff") {
+        assert_eq!(oxmpeg, ffmpeg, "decoders differ");
     }
 }
 

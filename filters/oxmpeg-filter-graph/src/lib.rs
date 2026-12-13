@@ -11,6 +11,7 @@
 //! modified.
 
 mod builtin;
+mod convert;
 mod graph;
 
 #[cfg(test)]

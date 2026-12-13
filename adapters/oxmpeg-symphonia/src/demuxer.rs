@@ -12,9 +12,10 @@ use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_format::demuxer::{
-    Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
-    SeekFlags, Stream,
+    Chapter, Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX,
+    ProbeData, SeekFlags, Stream,
 };
+use oxmpeg_format::id3v2;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
 
@@ -180,8 +181,65 @@ fn guess_sample_format(codec_id: CodecId, bits_per_sample: u32) -> SampleFormat 
     }
 }
 
+/// Read the ID3v2 tag (or consecutive tags) at the start of `io` and convert
+/// their `CHAP` frames to chapters.
+///
+/// Mirrors FFmpeg's generic `ff_id3v2_read_dict()` + `ff_id3v2_parse_chapters()`
+/// path that runs before a demuxer's `read_header()` for ID3v2-capable
+/// formats (MP3, ADTS/AAC, AIFF, ...). The stream position is restored to the
+/// start so the wrapped demuxer still sees the tag. Non-seekable input is left
+/// untouched.
+fn read_id3_chapters(io: &mut BufferedIo) -> Vec<Chapter> {
+    if !io.is_seekable() {
+        return Vec::new();
+    }
+    let mut tags = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        if io.seek(offset).is_err() {
+            break;
+        }
+        let mut header = [0u8; id3v2::ID3V2_HEADER_SIZE];
+        if io.read_exact(&mut header).is_err() {
+            break;
+        }
+        if &header[0..3] != b"ID3" || header[3] == 0xff || header[4] == 0xff {
+            break;
+        }
+        if header[6..10].iter().any(|&b| b & 0x80 != 0) {
+            break;
+        }
+        let size = id3v2::syncsafe(&header[6..10]) as u64;
+        let footer = if header[3] == 4 && header[5] & 0x10 != 0 {
+            id3v2::ID3V2_HEADER_SIZE as u64
+        } else {
+            0
+        };
+        let total = id3v2::ID3V2_HEADER_SIZE as u64 + size + footer;
+        // Do not trust a malformed size field beyond the real file size.
+        if total > io.size().unwrap_or(u64::MAX) {
+            break;
+        }
+        let mut tag = vec![0u8; total as usize];
+        tag[..id3v2::ID3V2_HEADER_SIZE].copy_from_slice(&header);
+        if io.read_exact(&mut tag[id3v2::ID3V2_HEADER_SIZE..]).is_err() {
+            break;
+        }
+        match id3v2::parse_tag(&tag) {
+            Ok(Some((parsed, _))) => tags.push(parsed),
+            _ => break,
+        }
+        offset += total;
+    }
+    let _ = io.seek(0);
+    id3v2::chapters(&tags)
+}
+
 impl Demuxer for SymphoniaDemuxerWrapper {
     fn read_header(&mut self, io: &mut BufferedIo) -> Result<DemuxerHeader> {
+        // ID3v2 chapters are parsed before the wrapped demuxer consumes the
+        // tag, exactly like FFmpeg's generic demuxer path.
+        let chapters = read_id3_chapters(io);
         let io_ctx = io.take_inner();
         let source = OxmpegMediaSource::new(io_ctx);
         let mss = MediaSourceStream::new(Box::new(source), Default::default());
@@ -227,6 +285,8 @@ impl Demuxer for SymphoniaDemuxerWrapper {
             metadata,
             duration: 0,
             start_time: 0,
+            chapters,
+            programs: Vec::new(),
         })
     }
 

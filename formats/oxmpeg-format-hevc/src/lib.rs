@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_codec_hevc_ps::{
-    BitReader, ParamSets, annex_b_split, compute_poc, decode_extradata, ebsp_to_rbsp,
+    BitReader, NalUnitType, ParamSets, annex_b_split, compute_poc, decode_extradata, ebsp_to_rbsp,
     parse_nal_header,
 };
 use oxmpeg_core::buffer::Buffer;
@@ -175,6 +175,17 @@ fn reduce_fraction(num: i64, den: i64) -> Rational {
 // HEVC Demuxer
 // ---------------------------------------------------------------------------
 
+/// An access unit waiting for its presentation timestamp. POC defines the
+/// display order, so a packet may be decoded before earlier-displayed packets.
+struct PendingAu {
+    pkt: Packet,
+    poc: Option<i32>,
+    /// Sequence number: picture groups separated by a POC-resetting IRAP
+    /// (IDR/BLA) must not be reordered against each other.
+    seq: u32,
+    assigned: bool,
+}
+
 struct HevcDemuxer {
     /// Unreturned bytes from the stream.
     pending: Vec<u8>,
@@ -183,7 +194,13 @@ struct HevcDemuxer {
     /// Start code position of the next NAL to examine.
     scan_pos: usize,
     /// Already emitted packets waiting to be returned.
-    ready: VecDeque<Packet>,
+    ready: VecDeque<PendingAu>,
+    /// Number of pictures that can be reordered in display order.
+    reorder_depth: usize,
+    /// Next presentation timestamp in display order.
+    next_pts: i64,
+    /// Sequence counter, incremented by IDR/BLA pictures.
+    seq: u32,
     /// True once the underlying I/O reported EOF.
     eof: bool,
     /// Absolute byte offset of the next packet.
@@ -207,6 +224,9 @@ impl HevcDemuxer {
             au_start: usize::MAX,
             scan_pos: 0,
             ready: VecDeque::new(),
+            reorder_depth: 16,
+            next_pts: 0,
+            seq: 0,
             eof: false,
             stream_pos: 0,
             decode_index: 0,
@@ -248,7 +268,7 @@ impl HevcDemuxer {
     /// (`libavcodec/hevc/parser.c:56-171`) needed to reach
     /// `pic_order_cnt_lsb`. Using only these fields keeps demuxing robust:
     /// malformed slice data cannot abort the packet splitter, and POC is only
-    /// diagnostic metadata for this Annex B demuxer.
+    /// used to assign presentation timestamps in display order.
     fn parse_slice_poc(&self, nal: &NalInfo) -> Option<i32> {
         let bytes = nal_bytes(&self.pending, nal);
         let (header, ebsp) = parse_nal_header(bytes).ok()?;
@@ -365,17 +385,37 @@ impl HevcDemuxer {
 
         // FFmpeg's parser marks IRAP NALs as key frames.
         let mut is_keyframe = false;
+        let mut poc_reset = false;
         for nalu in annex_b_split(&data) {
-            if let Ok((h, _)) = parse_nal_header(nalu)
-                && h.nal_unit_type.is_irap()
-            {
-                is_keyframe = true;
-                break;
+            if let Ok((h, _)) = parse_nal_header(nalu) {
+                if h.nal_unit_type.is_irap() {
+                    is_keyframe = true;
+                }
+                // IDR and BLA pictures reset POC, so their display order is
+                // not comparable with the preceding sequence.
+                if matches!(
+                    h.nal_unit_type,
+                    NalUnitType::IdrWRadl
+                        | NalUnitType::IdrNLp
+                        | NalUnitType::BlaWLp
+                        | NalUnitType::BlaWRadl
+                        | NalUnitType::BlaNLp
+                ) {
+                    poc_reset = true;
+                }
             }
+        }
+        if poc_reset {
+            self.seq += 1;
         }
 
         let mut pkt = Packet::new();
         pkt.data = Buffer::from_slice(&data);
+        // PTS is assigned in POC order by `flush_ready`; DTS stays in decode
+        // order. FFmpeg's raw HEVC demuxer leaves both unset and only advances
+        // DTS once per access unit (`libavformat/rawdec.c`), so the CLI fills
+        // PTS in output order. Assigning display-order PTS here reproduces
+        // that for framecrc while keeping DTS meaningful.
         pkt.pts = dts;
         pkt.dts = dts;
         pkt.duration = 1;
@@ -385,17 +425,54 @@ impl HevcDemuxer {
             pkt.flags = PacketFlags::KEY;
         }
         trace!(dts, ?poc, size = data.len(), is_keyframe, "HEVC packet");
-        // FFmpeg's raw HEVC demuxer leaves packet PTS unset and advances DTS
-        // once per access unit (`libavformat/rawdec.c`). The HEVC parser's POC
-        // is used by the decoder/avformat to order output pictures; here we
-        // assign both from the decode index, which is what framecrc observes.
-        self.ready.push_back(pkt);
+        self.ready.push_back(PendingAu {
+            pkt,
+            poc,
+            seq: self.seq,
+            assigned: false,
+        });
         Ok(())
     }
 
-    /// Return the next finished packet in decode order.
-    fn flush_ready(&mut self, _force: bool) -> Option<Packet> {
-        self.ready.pop_front()
+    /// Assign PTS in POC (display) order and return the next finished packet.
+    ///
+    /// A picture may be decoded before pictures that precede it in display
+    /// order (B-frames). Keep `reorder_depth` unassigned AUs buffered so the
+    /// POC order is known when a PTS is assigned. At EOF the remainder is
+    /// flushed in POC order.
+    fn flush_ready(&mut self, force: bool) -> Option<Packet> {
+        let mut order: Vec<usize> = self
+            .ready
+            .iter()
+            .enumerate()
+            .filter(|(_, au)| !au.assigned)
+            .map(|(i, _)| i)
+            .collect();
+        // Pictures of an earlier sequence (before an IDR/BLA) display first,
+        // even though their POC values are unrelated after the reset.
+        order.sort_by_key(|&i| {
+            let au = &self.ready[i];
+            (au.seq, au.poc.unwrap_or(i32::MAX), au.pkt.dts)
+        });
+        let assignable = if force {
+            order.len()
+        } else {
+            order.len().saturating_sub(self.reorder_depth)
+        };
+        for &idx in order.iter().take(assignable) {
+            if self.ready[idx].assigned {
+                continue;
+            }
+            self.ready[idx].pkt.pts = self.next_pts;
+            self.ready[idx].assigned = true;
+            self.next_pts += 1;
+        }
+
+        if self.ready.front().is_some_and(|au| au.assigned) {
+            self.ready.pop_front().map(|au| au.pkt)
+        } else {
+            None
+        }
     }
 }
 
@@ -480,6 +557,14 @@ impl Demuxer for HevcDemuxer {
             time_base = Rational::new(1, 25);
         }
 
+        // VPS sub-layer ordering info bounds how many pictures may be
+        // reordered in display order; 16 is the conservative default when no
+        // VPS is present.
+        if let Some(vps) = self.ps.vps_list.iter().flatten().next() {
+            let depth = vps.vps_num_reorder_pics.iter().copied().max().unwrap_or(0);
+            self.reorder_depth = (depth as usize).clamp(1, 64);
+        }
+
         let mut stream = Stream::new(0, params);
         stream.time_base = time_base;
 
@@ -501,6 +586,8 @@ impl Demuxer for HevcDemuxer {
             metadata: Metadata::new(),
             duration: 0,
             start_time: 0,
+            chapters: Vec::new(),
+            programs: Vec::new(),
         })
     }
 
@@ -758,9 +845,12 @@ mod tests {
 
             let mut reassembled = Vec::new();
             let mut packets = 0usize;
+            let mut pts_values = Vec::new();
             while let Ok(pkt) = ctx.read_packet() {
-                assert_eq!(pkt.pts, packets as i64, "pts of packet {packets} in {name}");
+                // DTS stays in decode order; PTS is assigned in display (POC)
+                // order, so the PTS values are a permutation of 0..packets.
                 assert_eq!(pkt.dts, packets as i64, "dts of packet {packets} in {name}");
+                pts_values.push(pkt.pts);
                 assert_eq!(pkt.stream_index, 0);
                 assert!(
                     pkt.data.data().starts_with(&[0, 0, 1])
@@ -770,6 +860,12 @@ mod tests {
                 packets += 1;
             }
             assert!(packets > 0, "no packets from {name}");
+            pts_values.sort_unstable();
+            assert_eq!(
+                pts_values,
+                (0..packets as i64).collect::<Vec<_>>(),
+                "pts values of {name} must be a display-order permutation"
+            );
             // Every byte of the elementary stream must be present in the
             // packets, in order (trailing_zero_8bits may be trimmed by the
             // Annex B splitter used to build extradata but not here).

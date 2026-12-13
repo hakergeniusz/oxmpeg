@@ -28,7 +28,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::demuxer::{
     Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
-    SeekFlags, Stream,
+    Program, SeekFlags, Stream,
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
@@ -59,6 +59,8 @@ struct MpegTsDemuxer {
     stream_to_pid: Vec<u16>,
     /// PMT PIDs advertised by the PAT.
     pmt_pids: Vec<u16>,
+    /// Programs declared by the PAT, enriched by their PMT.
+    programs: Vec<Program>,
     pes: HashMap<u16, PesContext>,
     sections: HashMap<u16, SectionFilter>,
     pending_packets: VecDeque<Packet>,
@@ -75,6 +77,7 @@ impl MpegTsDemuxer {
             pid_to_stream: HashMap::new(),
             stream_to_pid: Vec::new(),
             pmt_pids: Vec::new(),
+            programs: Vec::new(),
             pes: HashMap::new(),
             sections: HashMap::new(),
             pending_packets: VecDeque::new(),
@@ -237,6 +240,20 @@ impl MpegTsDemuxer {
                 continue;
             }
             trace!(sid, pmt_pid, "PAT entry");
+            // FFmpeg's av_new_program(): one AVProgram per PAT program number.
+            if let Some(program) = self.programs.iter_mut().find(|p| p.id == u32::from(sid)) {
+                program.program_num = u32::from(sid);
+                program.pmt_pid = pmt_pid;
+            } else {
+                self.programs.push(Program {
+                    id: u32::from(sid),
+                    program_num: u32::from(sid),
+                    pmt_pid,
+                    pcr_pid: 0,
+                    stream_indices: Vec::new(),
+                    metadata: Metadata::new(),
+                });
+            }
             self.sections
                 .entry(pmt_pid)
                 .or_insert_with(|| SectionFilter::new(SectionKind::Pmt, true));
@@ -256,8 +273,12 @@ impl MpegTsDemuxer {
         if p + 2 > end {
             return;
         }
-        let _pcr_pid = u16::from_be_bytes([section[p], section[p + 1]]) & 0x1fff;
+        let pcr_pid = u16::from_be_bytes([section[p], section[p + 1]]) & 0x1fff;
         p += 2;
+        // FFmpeg's update_av_program_info(): the program was created by the PAT.
+        if let Some(program) = self.programs.iter_mut().find(|pr| pr.id == u32::from(h.id)) {
+            program.pcr_pid = pcr_pid;
+        }
         if p + 2 > end {
             return;
         }
@@ -344,6 +365,12 @@ impl MpegTsDemuxer {
             if let Some(stream) = self.streams.get_mut(stream_index) {
                 stream.codec_params.codec_id = codec_id;
                 stream.codec_params.media_type = media_type;
+            }
+            // FFmpeg's av_program_add_stream_index().
+            if let Some(program) = self.programs.iter_mut().find(|pr| pr.id == u32::from(h.id))
+                && !program.stream_indices.contains(&stream_index)
+            {
+                program.stream_indices.push(stream_index);
             }
         }
     }
@@ -487,6 +514,8 @@ impl Demuxer for MpegTsDemuxer {
             metadata: Metadata::new(),
             duration: 0,
             start_time: 0,
+            chapters: Vec::new(),
+            programs: self.programs.clone(),
         })
     }
 

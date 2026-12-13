@@ -2448,6 +2448,7 @@ dependencies = [
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-core",
+ "oxmpeg-encoder-aac",
  "oxmpeg-encoder-h264",
  "oxmpeg-encoder-hevc",
  "oxmpeg-ffv1-oxideav",
@@ -2463,6 +2464,7 @@ dependencies = [
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
  "oxmpeg-format-adts",
+ "oxmpeg-format-adts-mux",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -2471,6 +2473,7 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
@@ -2644,6 +2647,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-encoder-aac"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-aac",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-adts",
+ "oxmpeg-format-adts-mux",
+ "oxmpeg-format-wav",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-encoder-h264"
 version = "0.2.0"
 dependencies = [
@@ -2711,6 +2729,7 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
@@ -2787,6 +2806,8 @@ dependencies = [
  "inventory",
  "oxmpeg-core",
  "oxmpeg-filter",
+ "oxmpeg-resample",
+ "oxmpeg-scale",
 ]
 
 [[package]]
@@ -2845,6 +2866,18 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-adts"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-aac",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-adts-mux"
 version = "0.2.0"
 dependencies = [
  "inventory",
@@ -2936,6 +2969,17 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-matroska-mux"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-mp3-mux"
 version = "0.2.0"
 dependencies = [
  "inventory",

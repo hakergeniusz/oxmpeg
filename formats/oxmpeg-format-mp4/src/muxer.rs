@@ -7,7 +7,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
-use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::Muxer;
 
@@ -62,6 +62,8 @@ pub struct Mp4Muxer {
     movie_timescale: u32,
     /// Enable moov-before-mdat relocation.
     faststart: bool,
+    /// Chapters to write into moov/udta/chpl.
+    chapters: Vec<Chapter>,
 }
 
 impl Default for Mp4Muxer {
@@ -78,6 +80,7 @@ impl Mp4Muxer {
             mdat_largesize_pos: 0,
             movie_timescale: 1000,
             faststart: false,
+            chapters: Vec::new(),
         }
     }
 
@@ -88,6 +91,7 @@ impl Mp4Muxer {
             mdat_largesize_pos: 0,
             movie_timescale: 1000,
             faststart: options.faststart,
+            chapters: Vec::new(),
         }
     }
 
@@ -230,6 +234,11 @@ impl Muxer for Mp4Muxer {
         Ok(())
     }
 
+    fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
+        self.chapters = chapters.to_vec();
+        Ok(())
+    }
+
     fn write_trailer(&mut self, io: &mut BufferedIo) -> Result<()> {
         io.flush()?;
 
@@ -256,7 +265,7 @@ impl Muxer for Mp4Muxer {
         } else {
             // Standard layout: moov at end
             io.seek(mdat_end)?;
-            let moov = atoms::write_moov(&self.tracks, self.movie_timescale);
+            let moov = atoms::write_moov(&self.tracks, self.movie_timescale, &self.chapters);
             io.write_bytes(&moov)?;
             io.flush()?;
         }
@@ -280,7 +289,7 @@ impl Mp4Muxer {
             .collect();
 
         // Iteration 1: trial build to get moov size
-        let trial_moov = atoms::write_moov(&self.tracks, self.movie_timescale);
+        let trial_moov = atoms::write_moov(&self.tracks, self.movie_timescale, &self.chapters);
         let mut moov_size = trial_moov.len() as u64;
 
         for max_iter in 0..2 {
@@ -289,7 +298,7 @@ impl Mp4Muxer {
                 track.chunk_offsets = orig.iter().map(|&o| o + moov_size).collect();
             }
 
-            let moov = atoms::write_moov(&self.tracks, self.movie_timescale);
+            let moov = atoms::write_moov(&self.tracks, self.movie_timescale, &self.chapters);
             let new_size = moov.len() as u64;
 
             if new_size == moov_size || max_iter == 1 {
@@ -741,7 +750,7 @@ mod tests {
             duration_ts: u32::MAX as u64 + 1000, // exceeds u32
         };
 
-        let moov = atoms::write_moov(&[track], 1000);
+        let moov = atoms::write_moov(&[track], 1000, &[]);
 
         // Parse moov → mvhd, check it uses version 1
         let inner = parse_top_level_boxes(&moov[8..]); // skip moov header
@@ -1096,6 +1105,63 @@ mod tests {
             out.push((pkt.pts, pkt.dts));
         }
         assert_eq!(out, pts_dts.to_vec());
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    #[test]
+    fn test_faststart_with_chapters() {
+        let tmp_path = "/tmp/oxmpeg_test_faststart_chapters.mp4";
+
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 160;
+        params.height = 120;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions { faststart: true });
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+
+        let mut intro = Chapter::new(0, Rational::new(1, 1000), 0, 500);
+        intro.set_title("Intro");
+        let mut outro = Chapter::new(1, Rational::new(1, 1000), 500, 1000);
+        outro.set_title("Outro");
+        muxer.set_chapters(&[intro, outro]).unwrap();
+
+        for i in 0..3 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0u8; 80]);
+            pkt.stream_index = 0;
+            pkt.pts = i;
+            pkt.dts = i;
+            pkt.duration = 1;
+            if i == 0 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        // moov moved in front of mdat and still carries the chapter list.
+        let data = std::fs::read(tmp_path).unwrap();
+        let top = parse_top_level_boxes(&data);
+        let types: Vec<&str> = top.iter().map(|(t, _, _)| t.as_str()).collect();
+        assert_eq!(types, vec!["ftyp", "moov", "mdat"]);
+        assert!(data.windows(4).any(|w| w == b"chpl"));
+
+        // And the relocated file still demuxes the chapters.
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.chapters.len(), 2);
+        assert_eq!(header.chapters[0].start, 0);
+        assert_eq!(header.chapters[1].start, 5_000_000);
+        assert_eq!(header.chapters[1].title(), Some("Outro"));
+
         std::fs::remove_file(tmp_path).ok();
     }
 

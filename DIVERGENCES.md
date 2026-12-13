@@ -360,3 +360,18 @@ variable that controls MV suppression when colZeroFlag is set.
 **Oxmpeg**: Does not track the flag as a named variable. The equivalent
 behavior (set both refs to 0 and zero-out MVs when both neighbor refs
 are unavailable) is implemented inline in the spatial direct code path.
+
+## ID3v2 chapter metadata
+
+### End time for chapters without one
+
+**FFmpeg**: `write_chapter()` in `libavformat/id3v2/writer.c` rescales
+`AVChapter::end` unconditionally. For a chapter without an end time
+(`AV_NOPTS_VALUE`, e.g. one read from an MP4 `chpl` box) the result is an
+implementation-defined huge unsigned value in the `CHAP` frame.
+
+**Oxmpeg**: `Id3v2Writer::write_chapters()` writes the chapter start as the
+end time when `Chapter::end` is `NOPTS_VALUE`.
+
+**Impact**: Only affects remuxing chapter carriers that store no end time;
+chapters with a real end time are written identically.DIV_EOF_9

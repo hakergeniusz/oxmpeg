@@ -10,8 +10,8 @@
 //! scalefactors, pulse, TNS, mid/side and intensity stereo, long/short
 //! windows and the 1024-sample IMDCT filterbank.  HE-AAC v1 (SBR) is
 //! decoded with the 32-band QMF, envelope/noise decoding and HF adjustment
-//! from `libavcodec/aacsbr_template.c`; Parametric Stereo (PS) payloads are
-//! skipped.
+//! from `libavcodec/aacsbr_template.c`, and HE-AAC v2 (Parametric Stereo) is
+//! decoded from `libavcodec/aacps.c` / `aacps_common.c` / `aacpsdsp_template.c`.
 //!
 //! See `README.md` for the port plan and the parity status.
 
@@ -20,7 +20,8 @@ mod bitreader;
 mod decoder;
 mod huffman;
 mod ics;
-mod imdct;
+pub mod imdct;
+mod ps;
 mod sbr;
 mod sbr_tables;
 mod spectral;

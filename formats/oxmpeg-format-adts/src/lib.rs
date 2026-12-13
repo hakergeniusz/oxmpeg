@@ -22,6 +22,7 @@ use oxmpeg_format::demuxer::{
     Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_EXTENSION,
     PROBE_SCORE_MAX, ProbeData, SeekFlags, Stream,
 };
+use oxmpeg_format::id3v2;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::{info, trace};
@@ -84,12 +85,58 @@ impl AdtsDemuxer {
 
 impl Demuxer for AdtsDemuxer {
     fn read_header(&mut self, io: &mut BufferedIo) -> Result<DemuxerHeader> {
-        let data = io.read_up_to(INITIAL_READ_SIZE)?;
+        let mut data = io.read_up_to(INITIAL_READ_SIZE)?;
         if data.is_empty() {
             return Err(Error::InvalidData);
         }
-        let sync = find_sync(&data).ok_or(Error::InvalidData)?;
-        let hdr = parse_adts_header_buf(&data[sync..]).ok_or(Error::InvalidData)?;
+
+        // Parse the ID3v2 tag (or consecutive tags) FFmpeg's generic demuxer
+        // path reads before the AAC/ADTS parser: text metadata plus
+        // `CHAP` chapters. The tag bytes are skipped afterwards.
+        let mut metadata = Metadata::new();
+        let mut tags = Vec::new();
+        let mut id3_len = 0usize;
+        while data[id3_len..].starts_with(b"ID3") {
+            let header = &data[id3_len..];
+            if header.len() < id3v2::ID3V2_HEADER_SIZE {
+                break;
+            }
+            let size = id3v2::syncsafe(&header[6..10]) as usize;
+            let footer = if header[3] == 4 && header[5] & 0x10 != 0 {
+                id3v2::ID3V2_HEADER_SIZE
+            } else {
+                0
+            };
+            let total = id3v2::ID3V2_HEADER_SIZE + size + footer;
+            while data.len() < id3_len + total {
+                let want = id3_len + total - data.len();
+                let more = io.read_up_to(want)?;
+                if more.is_empty() {
+                    break;
+                }
+                data.extend_from_slice(&more);
+            }
+            if data.len() < id3_len + total {
+                break;
+            }
+            match id3v2::parse_tag(&data[id3_len..]) {
+                Ok(Some((tag, len))) => {
+                    for (key, value) in tag.metadata.iter() {
+                        if metadata.get(key).is_none() {
+                            metadata.set(key, value);
+                        }
+                    }
+                    tags.push(tag);
+                    id3_len += len;
+                }
+                _ => break,
+            }
+        }
+        let chapters = id3v2::chapters(&tags);
+        let audio = &data[id3_len..];
+
+        let sync = find_sync(audio).ok_or(Error::InvalidData)?;
+        let hdr = parse_adts_header_buf(&audio[sync..]).ok_or(Error::InvalidData)?;
         if hdr.object_type != 2 && hdr.object_type != 1 && hdr.object_type != 4 {
             return Err(Error::PatchwelcomeNotImplemented);
         }
@@ -107,20 +154,23 @@ impl Demuxer for AdtsDemuxer {
             sample_rate = hdr.sample_rate,
             chan_config = hdr.chan_config,
             object_type = hdr.object_type,
+            id3_len,
             "ADTS stream opened"
         );
 
         if io.is_seekable() {
-            io.seek(0)?;
+            io.seek(id3_len as u64)?;
         } else {
             self.pending = data;
         }
 
         Ok(DemuxerHeader {
             streams: vec![stream],
-            metadata: Metadata::new(),
+            metadata,
             duration: 0,
             start_time: 0,
+            chapters,
+            programs: Vec::new(),
         })
     }
 
@@ -346,5 +396,29 @@ mod tests {
         assert_eq!(p2.data.data().len(), 27);
         assert_eq!(p2.pts, 1024);
         assert_eq!(dmx.read_packet(&mut io).err(), Some(Error::Eof));
+    }
+
+    #[test]
+    fn reads_id3_chapters_before_adts_frames() {
+        use oxmpeg_format::demuxer::Chapter;
+        use oxmpeg_format::id3v2::Id3v2Writer;
+
+        let mut writer = Id3v2Writer::new(4).unwrap();
+        let mut chapter = Chapter::new(0, Rational::new(1, 1000), 0, 500);
+        chapter.set_title("Intro");
+        writer.write_chapters(&[chapter]).unwrap();
+        let mut data = writer.finish(10);
+        data.extend(adts_frame(10, 2));
+
+        let mut io = BufferedIo::new(Box::new(MemIo { data, pos: 0 }));
+        let mut dmx = AdtsDemuxer::new();
+        let header = dmx.read_header(&mut io).unwrap();
+        assert_eq!(header.chapters.len(), 1);
+        assert_eq!(header.chapters[0].title(), Some("Intro"));
+        assert_eq!(header.chapters[0].start, 0);
+        assert_eq!(header.chapters[0].end, 500);
+        // The ADTS frame after the tag is still demuxed normally.
+        let packet = dmx.read_packet(&mut io).unwrap();
+        assert_eq!(packet.data.data().len(), 17);
     }
 }

@@ -81,9 +81,17 @@ fn hevc_bitexact_frame_packing_persistence() {
         Ok(d) => d,
         Err(e) => panic!("failed to open HEVC decoder: {e}"),
     };
-    let mut packet = Packet::from_slice(&data);
-    packet.pts = 0;
-    let _ = decoder.send_packet(Some(&packet));
+    // One NAL per packet: a packet is one access unit (FFmpeg rejects a second
+    // first slice in the same packet), and this stream has one slice per
+    // picture. annex_b_split strips start codes, so put a 3-byte one back.
+    for nal in oxmpeg_codec_hevc_ps::annex_b_split(&data) {
+        let mut nal_data = Vec::with_capacity(nal.len() + 3);
+        nal_data.extend_from_slice(&[0, 0, 1]);
+        nal_data.extend_from_slice(nal);
+        let mut packet = Packet::from_slice(&nal_data);
+        packet.pts = 0;
+        let _ = decoder.send_packet(Some(&packet));
+    }
     let _ = decoder.send_packet(None);
     let mut frames = 0usize;
     loop {

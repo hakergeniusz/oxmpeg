@@ -17,8 +17,10 @@ use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataTyp
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
+use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::{
-    Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, ProbeData, SeekFlags, Stream,
+    Chapter, Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, ProbeData, SeekFlags,
+    Stream,
 };
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
@@ -167,6 +169,11 @@ fn build_sample_index(
 
 struct TrackParseState {
     handler_type: [u8; 4],
+    /// Track ID from tkhd, referenced by `tref` boxes.
+    track_id: u32,
+    /// Track IDs referenced by this track's `tref/chap` box. The referenced
+    /// track carries the QuickTime chapter titles as text samples.
+    tref_chap: Vec<u32>,
     timescale: u32,
     duration: u64,
     width: u32,
@@ -186,6 +193,8 @@ impl TrackParseState {
     fn new() -> Self {
         Self {
             handler_type: [0; 4],
+            track_id: 0,
+            tref_chap: Vec::new(),
             timescale: 0,
             duration: 0,
             width: 0,
@@ -248,6 +257,7 @@ impl Demuxer for Mp4Demuxer {
         let mut movie_timescale = 1000u32;
         let mut movie_duration = 0u64;
         let mut track_states: Vec<TrackParseState> = Vec::new();
+        let mut chapters: Vec<Chapter> = Vec::new();
 
         // Scan top-level boxes until we find moov
         let mut pos: u64 = 0;
@@ -275,6 +285,7 @@ impl Demuxer for Mp4Demuxer {
                     &mut movie_timescale,
                     &mut movie_duration,
                     &mut track_states,
+                    &mut chapters,
                 )?;
                 break;
             }
@@ -385,6 +396,10 @@ impl Demuxer for Mp4Demuxer {
             return Err(Error::StreamNotFound);
         }
 
+        // QuickTime chapter tracks are parsed after every trak: the `tref`
+        // reference may point to a track that appears later in the file.
+        read_qt_chapters(io, &track_states, &mut chapters)?;
+
         // Compute file-level duration in AV_TIME_BASE (1_000_000)
         let duration = if movie_timescale > 0 && movie_duration > 0 {
             (movie_duration as i64 * 1_000_000) / movie_timescale as i64
@@ -397,6 +412,8 @@ impl Demuxer for Mp4Demuxer {
             metadata: Metadata::new(),
             duration,
             start_time: 0,
+            chapters,
+            programs: Vec::new(),
         })
     }
 
@@ -527,6 +544,7 @@ fn parse_moov(
     movie_timescale: &mut u32,
     movie_duration: &mut u64,
     tracks: &mut Vec<TrackParseState>,
+    chapters: &mut Vec<Chapter>,
 ) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
@@ -544,10 +562,43 @@ fn parse_moov(
                 parse_trak(io, box_end, &mut tps)?;
                 tracks.push(tps);
             }
+            b"udta" => {
+                parse_udta(io, box_end, chapters)?;
+            }
             _ => {}
         }
 
         // Ensure we're at the box end
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse a `udta` box, picking up the Nero chapter list (`chpl`).
+fn parse_udta(io: &mut BufferedIo, end_pos: u64, chapters: &mut Vec<Chapter>) -> Result<()> {
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
+        let box_end = box_end.min(end_pos);
+        let payload_size = header.payload_size().unwrap_or(box_end - io.tell()?);
+
+        if &header.box_type == b"chpl" {
+            // Nero chapters use a 1/10_000_000 time base and store no end time.
+            for (i, chpl) in boxes::parse_chpl(io, payload_size)?.iter().enumerate() {
+                let mut chapter = Chapter::new(
+                    i as i64,
+                    Rational::new(1, 10_000_000),
+                    chpl.start as i64,
+                    NOPTS_VALUE,
+                );
+                chapter.set_title(chpl.title.clone());
+                chapters.push(chapter);
+            }
+        }
+
         let current = io.tell()?;
         if current < box_end {
             io.skip(box_end - current)?;
@@ -565,13 +616,38 @@ fn parse_trak(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
         match &header.box_type {
             b"tkhd" => {
                 let tkhd = boxes::parse_tkhd(io)?;
+                tps.track_id = tkhd.track_id;
                 tps.width = tkhd.width;
                 tps.height = tkhd.height;
+            }
+            b"tref" => {
+                parse_tref(io, box_end, tps)?;
             }
             b"mdia" => {
                 parse_mdia(io, box_end, tps)?;
             }
             _ => {}
+        }
+
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse a `tref` box: track references such as `chap` (chapter track).
+fn parse_tref(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> Result<()> {
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
+        let box_end = box_end.min(end_pos);
+
+        if &header.box_type == b"chap" {
+            while io.tell()? + 4 <= box_end {
+                tps.tref_chap.push(io.read_u32be()?);
+            }
         }
 
         let current = io.tell()?;
@@ -680,6 +756,152 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// QuickTime chapter tracks
+// ---------------------------------------------------------------------------
+
+/// Collect chapters from QuickTime chapter tracks (`tref/chap`).
+///
+/// A chapter track is an extra text track whose samples are chapter titles;
+/// other tracks reference it through `tref`/`chap`. FFmpeg parses these after
+/// the whole moov (`mov_read_chapters()` in mov.c) and merges them into the
+/// chapters already found from `chpl` by id: `avpriv_new_chapter()` reuses an
+/// existing chapter when the id matches, so the chapter track's timings and
+/// end times win over the chpl ones.
+fn read_qt_chapters(
+    io: &mut BufferedIo,
+    tracks: &[TrackParseState],
+    chapters: &mut Vec<Chapter>,
+) -> Result<()> {
+    // Referenced chapter track ids, in reference order and deduplicated.
+    let mut chapter_track_ids: Vec<u32> = Vec::new();
+    for tps in tracks {
+        for &id in &tps.tref_chap {
+            if !chapter_track_ids.contains(&id) {
+                chapter_track_ids.push(id);
+            }
+        }
+    }
+
+    for track_id in chapter_track_ids {
+        let Some(tps) = tracks.iter().find(|t| t.track_id == track_id) else {
+            continue;
+        };
+        // A video chapter track holds timed thumbnails; FFmpeg exposes it as
+        // an attached-picture stream, which this demuxer does not support.
+        if tps.is_video() {
+            continue;
+        }
+        let samples = build_sample_index(
+            &tps.stts,
+            &tps.stsc,
+            tps.fixed_sample_size,
+            &tps.sample_sizes,
+            &tps.chunk_offsets,
+            &tps.sync_samples,
+            &tps.ctts,
+        );
+        if samples.is_empty() {
+            continue;
+        }
+
+        let time_base = Rational::new(1, tps.timescale.max(1) as i32);
+        for (i, sample) in samples.iter().enumerate() {
+            let end = if i + 1 < samples.len() {
+                samples[i + 1].dts
+            } else {
+                tps.duration as i64
+            };
+            // FFmpeg ignores a stream duration shorter than the chapters.
+            let end = if end < sample.dts { NOPTS_VALUE } else { end };
+
+            io.seek(sample.offset)?;
+            let data = io.read_bytes(sample.size as usize)?;
+            let Some(title) = parse_qt_chapter_title(&data) else {
+                continue;
+            };
+            upsert_chapter(chapters, i as i64, time_base, sample.dts, end, &title);
+        }
+    }
+    Ok(())
+}
+
+/// Decode one QuickTime chapter title sample.
+///
+/// The sample starts with a 16-bit title length, then the title text. The
+/// text is UTF-16 (BE or LE) when it starts with a BOM, UTF-8 otherwise
+/// (mirrors the title handling in FFmpeg's `mov_read_chapters()`).
+fn parse_qt_chapter_title(data: &[u8]) -> Option<String> {
+    if data.len() < 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes([data[0], data[1]]) as usize;
+    if len > data.len() - 2 {
+        return None;
+    }
+    if len == 0 {
+        return Some(String::new());
+    }
+    let text = &data[2..];
+    // A one-byte title has no room for a BOM; treat it as UTF-8 below.
+    let first = if text.len() >= 2 {
+        u16::from_be_bytes([text[0], text[1]])
+    } else {
+        0
+    };
+    match first {
+        0xfeff | 0xfffe => {
+            let little_endian = first == 0xfffe;
+            // Skip the 2-byte BOM, then decode `len` UTF-16 code units.
+            let units: Vec<u16> = (0..len)
+                .filter_map(|k| {
+                    let pair = text.get(2 + 2 * k..2 + 2 * k + 2)?;
+                    let unit = u16::from_be_bytes([pair[0], pair[1]]);
+                    Some(if little_endian {
+                        unit.swap_bytes()
+                    } else {
+                        unit
+                    })
+                })
+                .collect();
+            Some(String::from_utf16_lossy(&units))
+        }
+        _ => {
+            let mut bytes = text[..len.min(text.len())].to_vec();
+            if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+                bytes.truncate(nul);
+            }
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+}
+
+/// Add or update a chapter by id, mirroring `avpriv_new_chapter()`: a later
+/// source with the same id (the chapter track after chpl) overwrites the
+/// earlier timing and title instead of adding a duplicate.
+fn upsert_chapter(
+    chapters: &mut Vec<Chapter>,
+    id: i64,
+    time_base: Rational,
+    start: i64,
+    end: i64,
+    title: &str,
+) {
+    if end != NOPTS_VALUE && start > end {
+        return;
+    }
+    if let Some(chapter) = chapters.iter_mut().find(|c| c.id == id) {
+        chapter.time_base = time_base;
+        chapter.start = start;
+        chapter.end = end;
+        chapter.set_title(title);
+    } else {
+        let mut chapter = Chapter::new(id, time_base, start, end);
+        chapter.set_title(title);
+        chapters.push(chapter);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -875,6 +1097,30 @@ mod tests {
         }
 
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn test_qt_chapter_title_decoding() {
+        // UTF-8: 16-bit title length followed by the bytes.
+        assert_eq!(
+            parse_qt_chapter_title(b"\x00\x05Intro"),
+            Some("Intro".into())
+        );
+        // Empty title.
+        assert_eq!(parse_qt_chapter_title(b"\x00\x00"), Some(String::new()));
+        // One-byte title: no room for a BOM.
+        assert_eq!(parse_qt_chapter_title(b"\x00\x01A"), Some("A".into()));
+        // A length beyond the sample is ignored (FFmpeg skips the sample).
+        assert_eq!(parse_qt_chapter_title(b"\x00\x10short"), None);
+
+        // UTF-16BE and UTF-16LE, distinguished by the BOM.
+        let utf16: Vec<u16> = "Hi".encode_utf16().collect();
+        let mut be = vec![0, 2, 0xfe, 0xff];
+        be.extend(utf16.iter().flat_map(|u| u.to_be_bytes()));
+        assert_eq!(parse_qt_chapter_title(&be), Some("Hi".into()));
+        let mut le = vec![0, 2, 0xff, 0xfe];
+        le.extend(utf16.iter().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(parse_qt_chapter_title(&le), Some("Hi".into()));
     }
 
     #[test]

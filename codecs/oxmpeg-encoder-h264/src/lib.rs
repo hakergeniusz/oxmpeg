@@ -4,8 +4,9 @@
 //! Pictures are coded as single-slice IDR I pictures, P pictures, or (with
 //! the `bframes` option) B pictures. The first picture is an IDR; later
 //! pictures are P pictures (unless the `gop` option asks for periodic IDRs)
-//! that reference the previous reconstruction, with B pictures between them
-//! when enabled.
+//! that predict from the decoded picture buffer, with B pictures between them
+//! when enabled. The `refs` option keeps several references and lets P
+//! partitions select among them by rate-distortion.
 //!
 //! Intra macroblocks are coded as I_16x16, I_4x4, I_8x8 or I_PCM (H.264
 //! 7.3.4), chosen per macroblock by rate-distortion: intra 16x16 prediction
@@ -22,7 +23,9 @@
 //! full search around the median MV predictor followed by quarter-pel
 //! refinement (SAD against the reconstructed reference), median MV prediction
 //! with MVD coding, and CAVLC residual coding; P_Skip merges the motion vector
-//! from its neighbours. P_16x8 and P_8x16 code two partitions with their own
+//! from its neighbours. With `refs > 1` the slice header overrides the active
+//! list-0 count, every partition codes `ref_idx`, and the 16x16 decision
+//! searches every reference with its own ref-aware MV predictor. P_16x8 and P_8x16 code two partitions with their own
 //! MVs and the directional predictors of H.264 8.4.1.3.2. P_8x8 codes four
 //! 8x8 partitions, each with its own MV predicted from the 8x8 grid (earlier
 //! partitions of the same macroblock are neighbours), `sub_mb_type` syntax
@@ -64,6 +67,10 @@
 //!   is a multiple of `gop`, and the frames between the previous reference
 //!   and it are coded as a P chain (a B picture cannot reference a picture
 //!   the IDR flushes).
+//! - `refs` (1..=8, default 1): reference frames kept in the DPB and activated
+//!   in P slices. Entries are the default list order (most recent first), so
+//!   no `ref_pic_list_modification` is signalled. B pictures still use one
+//!   reference per list.
 //! - `bframes` (0..=3, default 0): number of B pictures between reference
 //!   pictures. B macroblocks are B_Skip / B_Direct_16x16 (spatial direct),
 //!   B_L0_16x16, B_Bi_16x16 or intra, chosen by rate-distortion. B pictures

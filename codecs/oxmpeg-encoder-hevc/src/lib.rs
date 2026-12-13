@@ -1,16 +1,21 @@
-//! HEVC / H.265 IDR intra encoder for oxmpeg.
+//! HEVC / H.265 encoder for oxmpeg: IDR intra, P and B pictures.
 //!
-//! Every picture is coded as a single-slice IDR_W_RADL picture of 16x16
-//! coding tree units, producing Annex B output with in-band VPS/SPS/PPS.
-//! Each CTB is one unsplit 16x16 coding unit coded as 2Nx2N intra. The
-//! residual quadtree splits the 16x16 transform block into 8x8 blocks when
-//! that is rate-distortion cheaper (`max_transform_hierarchy_depth_intra =
-//! 1`, `tu_depth = 0` forces a single TU); chroma follows the same tree.
-//! Luma and chroma prediction
-//! modes are chosen per CTB, residuals are forward-transformed, quantised
-//! and coded with the CABAC residual syntax of H.265 7.3.8.11, and the
-//! prediction loop reconstructs with the decoder's own inverse transform and
-//! intra prediction kernels so its samples match the decoder bit for bit.
+//! Pictures are single-slice 16x16-CTU pictures, producing Annex B output
+//! with in-band VPS/SPS/PPS. The first picture is an IDR_W_RADL intra
+//! picture; later anchors are P pictures and, with the `bframes` option set,
+//! the pictures between two anchors are B pictures coded in a pyramid (the
+//! second B predicts from the first), with L0/L1 reference lists derived
+//! exactly like the decoder's `slice_rpl` and display-order output via the
+//! SPS reorder fields. Each CTB is one unsplit 16x16 coding unit coded as
+//! 2Nx2N intra, merge/skip or AMVP inter (L0, L1 or bi-predicted). The
+//! residual quadtree splits the 16x16 luma transform block into 8x8 blocks
+//! when that is rate-distortion cheaper (`max_transform_hierarchy_depth_intra
+//! = 1`, `tu_depth = 0` forces a single TU); chroma follows the same tree.
+//! Modes are chosen per CTB by rate-distortion cost, residuals are
+//! forward-transformed, quantised and coded with the CABAC residual syntax of
+//! H.265 7.3.8.11, and the prediction loop reconstructs with the decoder's
+//! own inverse transform, intra prediction and motion-compensation kernels so
+//! its samples match the decoder bit for bit.
 //!
 //! I_PCM (H.265 7.3.8.7) is kept as the lossless fallback: it is used for
 //! `qp = 0` and when the `intra = pcm` option is set.
@@ -24,6 +29,10 @@
 //!
 //! - `qp` (0..=51, default 26): picture quantization parameter. With a
 //!   target bitrate (below) this is the base QP rate control adjusts around.
+//! - `bframes` (0..=2, default 0): B pictures between two anchors. Nonzero
+//!   turns on IBBP coding with a B pyramid, two active reference entries per
+//!   list, temporal MVP and display reordering; 0 keeps the low-delay P
+//!   chain.
 //! - `bitrate` / `target_bitrate` (bits/s; `EncoderBuilder::bit_rate` wins
 //!   when set): enable bitrate-based rate control (see `rate_control`): each
 //!   picture's QP moves by `clamp(3*log2(ema_bits/target_bits), -6, 6)`
@@ -34,6 +43,9 @@
 //!   bits-per-frame target. Falls back to a `1/N` builder time base, then 25.
 //! - `i_qp_offset` (-12..=12, default -2): QP offset applied to IDR pictures
 //!   under rate control; they are references for every later picture.
+//! - `b_qp_offset` (-12..=12, default +3): QP offset applied to B pictures
+//!   under rate control; nothing predicts from them, so at equal rate they
+//!   can be coded coarser and leave bits for the anchors.
 //! - `vbv_maxrate` / `maxrate` and `vbv_bufsize` / `bufsize` (bits/s and
 //!   bits): optional soft VBV constraint under rate control. A low buffer
 //!   raises QP before the leaky bucket underflows.
@@ -59,4 +71,4 @@ mod transform;
 
 pub use encoder::HevcEncoder;
 pub use params::EncoderParams;
-pub use rate_control::RateControl;
+pub use rate_control::{PictureKind, RateControl};

@@ -5,6 +5,8 @@
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::rational::{Rational, rescale_q};
+use oxmpeg_format::demuxer::Chapter;
 
 use crate::hvcc;
 use crate::muxer::TrackState;
@@ -97,8 +99,8 @@ fn rescale_duration(duration_ts: u64, media_timescale: u32, movie_timescale: u32
     (duration_ts * movie_timescale as u64 + ts / 2) / ts
 }
 
-/// Build the complete moov box for all tracks.
-pub fn write_moov(tracks: &[TrackState], movie_timescale: u32) -> Vec<u8> {
+/// Build the complete moov box for all tracks (and chapters, if any).
+pub fn write_moov(tracks: &[TrackState], movie_timescale: u32, chapters: &[Chapter]) -> Vec<u8> {
     // Compute movie duration (max of all track durations, scaled to movie timescale)
     let movie_duration: u64 = tracks
         .iter()
@@ -127,7 +129,55 @@ pub fn write_moov(tracks: &[TrackState], movie_timescale: u32) -> Vec<u8> {
         moov_content.extend_from_slice(&trak);
     }
 
+    // FFmpeg writes udta after every trak (mov_write_udta_tag in movenc.c).
+    if !chapters.is_empty() {
+        moov_content.extend_from_slice(&write_udta(chapters));
+    }
+
     mp4_box(b"moov", &moov_content)
+}
+
+/// Build a udta box holding the Nero chapter list.
+fn write_udta(chapters: &[Chapter]) -> Vec<u8> {
+    mp4_box(b"udta", &write_chpl(chapters))
+}
+
+/// Build the Nero chapter list box (`mov_write_chpl_tag()` in movenc.c).
+///
+/// The box is a version-1 full box followed by an unknown 32-bit field, a
+/// chapter count byte and per chapter: 8-byte start in 1/10_000_000 units,
+/// 1-byte title length and the title bytes. There is no end time.
+fn write_chpl(chapters: &[Chapter]) -> Vec<u8> {
+    let nb_chapters = chapters.len().min(255);
+    let mut entries = Vec::new();
+    for chapter in &chapters[..nb_chapters] {
+        let start = rescale_q(
+            chapter.start,
+            chapter.time_base,
+            Rational::new(1, 10_000_000),
+        );
+        entries.extend_from_slice(&(start as u64).to_be_bytes());
+        match chapter.title() {
+            Some(title) => {
+                let bytes = title.as_bytes();
+                let mut len = bytes.len().min(255);
+                // Never split a UTF-8 sequence: back off while the first
+                // excluded byte is a continuation byte.
+                while len > 252 && bytes.get(len).is_some_and(|b| b & 0xC0 == 0x80) {
+                    len -= 1;
+                }
+                entries.push(len as u8);
+                entries.extend_from_slice(&bytes[..len]);
+            }
+            None => entries.push(0),
+        }
+    }
+
+    let mut content = Vec::with_capacity(5 + entries.len());
+    content.extend_from_slice(&0u32.to_be_bytes()); // unknown
+    content.push(nb_chapters as u8);
+    content.extend_from_slice(&entries);
+    full_box(b"chpl", 1, 0, &content)
 }
 
 // ---------------------------------------------------------------------------
@@ -738,4 +788,55 @@ fn rle_encode_i32(values: &[i32]) -> Vec<(u32, i32)> {
     }
     entries.push((count, current));
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn titled(id: i64, start: i64, title: &str) -> Chapter {
+        let mut chapter = Chapter::new(id, Rational::new(1, 1000), start, start + 1000);
+        chapter.set_title(title);
+        chapter
+    }
+
+    /// Byte layout must match FFmpeg's mov_write_chpl_tag():
+    /// version 1 full box, unknown u32, count u8, then start u64 + len u8 + title.
+    #[test]
+    fn chpl_matches_ffmpeg_layout() {
+        let chpl = write_chpl(&[titled(0, 0, "Intro"), titled(1, 1_000, "Middle")]);
+        assert_eq!(&chpl[4..8], b"chpl");
+        assert_eq!(&chpl[8..12], &[0x01, 0, 0, 0]); // version 1, flags 0
+        assert_eq!(&chpl[12..16], &[0, 0, 0, 0]); // unknown
+        assert_eq!(chpl[16], 2); // chapter count
+
+        // First chapter: 0 in 1/10_000_000 units, 5-byte title.
+        assert_eq!(&chpl[17..25], &0u64.to_be_bytes());
+        assert_eq!(chpl[25], 5);
+        assert_eq!(&chpl[26..31], b"Intro");
+        // Second chapter: 1s rescaled from 1/1000 to 1/10_000_000.
+        assert_eq!(&chpl[31..39], &10_000_000u64.to_be_bytes());
+        assert_eq!(chpl[39], 6);
+        assert_eq!(&chpl[40..46], b"Middle");
+        assert_eq!(chpl.len(), 46);
+    }
+
+    #[test]
+    fn chpl_truncates_titles_without_splitting_utf8() {
+        let mut chapter = titled(0, 0, "");
+        chapter.set_title("é".repeat(200)); // 400 bytes, 2 per char
+        let chpl = write_chpl(&[chapter]);
+        let len = chpl[25] as usize;
+        assert!(len <= 255);
+        let title = std::str::from_utf8(&chpl[26..26 + len]).expect("title must stay valid UTF-8");
+        assert!(title.chars().all(|c| c == 'é'));
+        assert!(title.chars().count() < 200);
+    }
+
+    #[test]
+    fn chpl_caps_the_chapter_count_at_255() {
+        let chapters: Vec<Chapter> = (0..300).map(|i| titled(i, i * 1000, "x")).collect();
+        let chpl = write_chpl(&chapters);
+        assert_eq!(chpl[16], 255);
+    }
 }

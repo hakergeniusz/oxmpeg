@@ -1,19 +1,24 @@
-//! HEVC/H.265 encoder with IDR intra and P inter pictures.
+//! HEVC/H.265 encoder with IDR intra, P and B inter pictures.
 //!
 //! The first picture is a single-slice IDR_W_RADL intra picture; later
-//! pictures are single-slice P pictures that predict from the previous
-//! reconstruction (one L0 reference, signalled by the SPS short-term RPS).
+//! anchors are single-slice P pictures and, with the `bframes` option, the
+//! pictures between two anchors are B pictures (IBBP with a B pyramid). The
+//! short-term RPS of every inter slice carries exactly the pictures its
+//! L0/L1 lists need; B slices activate two entries per list, enable temporal
+//! MVP and rely on the SPS reorder fields for display-order output.
 //! Pictures are made of 16x16 CTBs, each one unsplit 16x16 coding unit:
 //!
 //! - intra CUs are 2Nx2N, with a residual quadtree that splits the 16x16
 //!   luma transform block into 8x8 TUs (and the 8x8 chroma block into 4x4
 //!   chroma TUs) when rate-distortion says so (`max_transform_hierarchy_
 //!   depth_intra`);
-//! - inter CUs are P_L0_16x16 (`part_mode = PART_2Nx2N`), either merge/skip
-//!   (candidate list derived exactly like the decoder's) or AMVP (MVP from
-//!   the AMVP candidate list, signalled MVD), with luma/chroma motion
-//!   compensation through the decoder's DSP kernels;
-//! - each P CTB picks intra or inter by rate-distortion cost.
+//! - inter CUs are 16x16 (`part_mode = PART_2Nx2N`), either merge/skip
+//!   (candidate list derived exactly like the decoder's, temporal candidate
+//!   included) or AMVP (MVP per list from the AMVP candidate list, signalled
+//!   MVD), with L0, L1 or averaged bi-prediction through the decoder's DSP
+//!   kernels;
+//! - each inter CTB picks intra or inter, and the merge/AMVP and prediction
+//!   direction, by rate-distortion cost.
 //!
 //! Residuals are forward-transformed, quantised and coded with the CABAC
 //! residual syntax of H.265 7.3.8.11. The reconstruction loop uses the
@@ -31,13 +36,13 @@ use oxmpeg_codec::encoder::{Encoder, EncoderBuilder, EncoderDescriptor};
 use oxmpeg_codec::registry::EncoderFactory;
 use oxmpeg_codec_hevc::filter::{boundary_strengths, filter_picture};
 use oxmpeg_codec_hevc::picture::{PAD as HEVC_PAD, Picture as HevcPicture};
-use oxmpeg_codec_hevc_cabac::ScanType;
 use oxmpeg_codec_hevc_cabac::tables::{HEVC_CONTEXTS, INIT_VALUES, ctx};
+use oxmpeg_codec_hevc_cabac::{InterPredIdc, ScanType};
 use oxmpeg_codec_hevc_dsp::sao::{SaoParams, SaoType};
-use oxmpeg_codec_hevc_ps::{Pps, SliceHeader, SliceType, Sps, parse_pps, parse_sps};
+use oxmpeg_codec_hevc_ps::{Pps, ShortTermRps, SliceHeader, SliceType, Sps, parse_pps, parse_sps};
 use oxmpeg_codec_hevc_refs::{
-    L0, Mv, MvField, MvFieldTable, NeighbourCtbFlags, PredFlag, RefGeometry, RefPicList,
-    set_neighbour_available,
+    HevcFrame, L0, L1, Mv, MvField, MvFieldTable, NeighbourCtbFlags, PredFlag, RefGeometry,
+    RefPicList, TemporalCtx, set_neighbour_available,
 };
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
@@ -56,7 +61,8 @@ use crate::nal::{
 };
 use crate::params::{CTB_SIZE, EncoderParams};
 use crate::rate_control::{
-    RateControl, resolve_bitrate, resolve_fps, resolve_i_qp_offset, resolve_vbv,
+    PictureKind, RateControl, resolve_b_qp_offset, resolve_bitrate, resolve_fps,
+    resolve_i_qp_offset, resolve_vbv,
 };
 use crate::sao::{self, SaoPlan};
 use crate::transform::{self, chroma_qp};
@@ -179,6 +185,17 @@ impl TuPlan {
     }
 }
 
+/// One reconstructed reference picture in the encoder's DPB, with the motion
+/// field and reference lists that later pictures derive temporal candidates
+/// from.
+struct RefEntry {
+    pic: RefPicture,
+    mvf: MvFieldTable,
+    frame: HevcFrame,
+    /// True for I/P anchor pictures: the only pictures later slices reference.
+    anchor: bool,
+}
+
 /// Setup for one picture's slice data writer.
 struct SliceSetup<'a> {
     params: &'a EncoderParams,
@@ -186,10 +203,11 @@ struct SliceSetup<'a> {
     qp: i32,
     force_pcm: bool,
     pcm_fallback: bool,
-    /// True for the non-IDR P slice.
-    p_slice: bool,
-    /// Previous reconstructed picture, the single L0 reference.
-    reference: Option<&'a RefPicture>,
+    slice_type: SliceType,
+    /// Active reference pictures of each list, in list order.
+    ref_pics: [Vec<&'a RefPicture>; 2],
+    /// Collocated picture and its motion field for temporal MVP.
+    temporal_col: Option<(&'a HevcFrame, &'a MvFieldTable)>,
     geo: &'a RefGeometry,
     /// Parsed SPS/PPS of the stream being written (for deblocking).
     sps: &'a Sps,
@@ -214,8 +232,9 @@ struct SliceCoder<'a> {
     /// Luma intra modes at 8x8 granularity, for MPM derivation.
     ipm: Vec<u8>,
     min_pu_width: usize,
-    p_slice: bool,
-    reference: Option<&'a RefPicture>,
+    slice_type: SliceType,
+    ref_pics: [Vec<&'a RefPicture>; 2],
+    temporal_col: Option<(&'a HevcFrame, &'a MvFieldTable)>,
     rpl: [RefPicList; 2],
     /// Per-PU motion-vector fields of the current picture (decoder's `tab_mvf`).
     mvf: MvFieldTable,
@@ -243,8 +262,9 @@ struct SliceCoder<'a> {
 impl<'a> SliceCoder<'a> {
     fn new(setup: SliceSetup<'a>, ctb_count: u32) -> Self {
         let qp = setup.qp;
-        // I slices use initType 0, P slices 1 (9.3.2.2); cabac_init_flag is 0.
-        let init_type = if setup.p_slice { 1 } else { 0 };
+        // initType = 2 - slice_type (9.3.2.2: I -> 0, P -> 1, B -> 2);
+        // cabac_init_flag is 0.
+        let init_type = 2 - setup.slice_type as usize;
         let mut ctx = [0u8; HEVC_CONTEXTS];
         for (i, &init) in INIT_VALUES[init_type].iter().enumerate() {
             ctx[i] = init_context(init, qp);
@@ -267,8 +287,9 @@ impl<'a> SliceCoder<'a> {
             pic: Picture::new(setup.params.width as usize, setup.params.height as usize),
             ipm: vec![1u8; min_pu_width * min_pu_height],
             min_pu_width,
-            p_slice: setup.p_slice,
-            reference: setup.reference,
+            slice_type: setup.slice_type,
+            ref_pics: setup.ref_pics,
+            temporal_col: setup.temporal_col,
             rpl: setup.rpl,
             mvf: MvFieldTable::new(min_pu_width, min_pu_height),
             skip_flags: vec![0u8; min_cb_width * min_cb_height],
@@ -307,10 +328,9 @@ impl<'a> SliceCoder<'a> {
                 let x0 = ctb_x as usize * CTB_SIZE as usize;
                 let y0 = ctb_y as usize * CTB_SIZE as usize;
                 self.write_sao_params(ctb as usize, ctb_x > 0, ctb_y > 0);
-                if self.p_slice {
-                    self.encode_ctb_p(x0, y0);
-                } else {
-                    self.encode_ctb_i(x0, y0);
+                match self.slice_type {
+                    SliceType::I => self.encode_ctb_i(x0, y0),
+                    SliceType::P | SliceType::B => self.encode_ctb_inter(x0, y0),
                 }
                 ctb += 1;
                 self.cabac.encode_terminate(&mut self.bw, ctb == ctb_count);
@@ -598,8 +618,10 @@ impl<'a> SliceCoder<'a> {
         intra::update_ipm(&mut self.ipm, self.min_pu_width, x0, y0, luma_mode);
     }
 
-    /// One P-slice coding tree block: intra or inter, chosen by RD cost.
-    fn encode_ctb_p(&mut self, x0: usize, y0: usize) {
+    /// One inter coding tree block (P or B slice): intra or inter, chosen by
+    /// RD cost, and for inter the merge/AMVP and prediction-direction choice
+    /// as well.
+    fn encode_ctb_inter(&mut self, x0: usize, y0: usize) {
         let x_ctb = (x0 / CTB_SIZE as usize) as i32;
         let y_ctb = (y0 / CTB_SIZE as usize) as i32;
         let flags = self.ctb_flags(x_ctb, y_ctb);
@@ -622,6 +644,9 @@ impl<'a> SliceCoder<'a> {
         let stride = self.params.width as usize;
         let cstride = stride / 2;
         let size = CTB_SIZE as usize;
+        let block = Block::new(x0, y0, size, size);
+        let b_slice = self.slice_type == SliceType::B;
+        let nb_lists = if b_slice { 2 } else { 1 };
 
         // Intra candidate.
         let (luma_mode, luma_i) = self.choose_luma(x0, y0);
@@ -646,28 +671,35 @@ impl<'a> SliceCoder<'a> {
         let lambda2 = self.lambda2();
         let intra_cost = intra_sse as f64 + lambda2 * (24.0 + 2.0 * intra_nz as f64);
 
-        let reference = self.reference.expect("P slice has a reference picture");
-
         // Merge candidates: derive each index exactly like the decoder, then
-        // score its motion-compensated prediction.
-        let mut merge_mvs: Vec<Mv> = Vec::new();
+        // score its motion-compensated prediction (L0, L1 or bi).
+        let mut merge_mvs: [Vec<Mv>; 2] = [Vec::new(), Vec::new()];
         let mut best_merge: Option<(usize, MvField, PredBlock, u64)> = None;
         {
+            let temporal = self.temporal_ctx();
             let mvc = MvCtx {
                 geo: self.geo,
                 na,
                 mvf: &self.mvf,
                 rpl: &self.rpl,
                 sh: &self.sh,
+                temporal: temporal.as_ref(),
             };
             for idx in 0..self.sh.max_num_merge_cand as usize {
                 let field = inter::merge_candidate(&mvc, x0 as i32, y0 as i32, idx);
-                if !field.pred_flag.has_l0() {
+                if field.pred_flag.is_intra() {
                     continue;
                 }
-                let mv = field.mv[0];
-                merge_mvs.push(mv);
-                let pred = inter::mc_predict(reference, mv, Block::new(x0, y0, size, size));
+                let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block)
+                else {
+                    continue;
+                };
+                if field.pred_flag.has_l0() {
+                    merge_mvs[0].push(field.mv[0]);
+                }
+                if field.pred_flag.has_l1() {
+                    merge_mvs[1].push(field.mv[1]);
+                }
                 let sse = self.pred_sse(&pred, x0, y0);
                 if best_merge.as_ref().is_none_or(|c| sse < c.3) {
                     best_merge = Some((idx, field, pred, sse));
@@ -677,50 +709,110 @@ impl<'a> SliceCoder<'a> {
         let (merge_idx, merge_field, merge_pred, merge_sse) =
             best_merge.expect("zero merge candidate always exists");
 
-        // AMVP candidate: motion search from the merge/zero predictors.
+        // Per-list motion search from the merge/zero predictors, then AMVP.
         let src_luma = &self.planes.luma[y0 * stride + x0..];
-        let target = inter::motion_estimate(
-            src_luma,
-            stride,
-            reference,
-            &merge_mvs,
-            Block::new(x0, y0, size, size),
-        );
-        let mvp = {
+        let mut target = [Mv::ZERO; 2];
+        for (list, slot) in target.iter_mut().enumerate().take(nb_lists) {
+            if let Some(reference) = self.ref_pics[list].first() {
+                *slot =
+                    inter::motion_estimate(src_luma, stride, reference, &merge_mvs[list], block);
+            }
+        }
+        let mut mvp = [[Mv::ZERO; 2]; 2];
+        let mut mvd = [Mv::ZERO; 2];
+        let mut mvp_flag = [false; 2];
+        {
+            let temporal = self.temporal_ctx();
             let mvc = MvCtx {
                 geo: self.geo,
                 na,
                 mvf: &self.mvf,
                 rpl: &self.rpl,
                 sh: &self.sh,
+                temporal: temporal.as_ref(),
             };
-            inter::amvp_candidates(&mvc, x0 as i32, y0 as i32)
-        };
-        let dist = |a: Mv, b: Mv| -> i32 {
-            i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
-        };
-        let (mvp_flag, mvp_sel) = if dist(target, mvp[0]) <= dist(target, mvp[1]) {
-            (false, mvp[0])
-        } else {
-            (true, mvp[1])
-        };
-        let mvd = Mv {
-            x: target.x.wrapping_sub(mvp_sel.x),
-            y: target.y.wrapping_sub(mvp_sel.y),
-        };
-        let amvp_pred = inter::mc_predict(reference, target, Block::new(x0, y0, size, size));
-        let amvp_sse = self.pred_sse(&amvp_pred, x0, y0);
+            let dist = |a: Mv, b: Mv| -> i32 {
+                i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
+            };
+            for list in 0..nb_lists {
+                mvp[list] = inter::amvp_candidates(&mvc, x0 as i32, y0 as i32, list, 0);
+                let (flag, sel) =
+                    if dist(target[list], mvp[list][0]) <= dist(target[list], mvp[list][1]) {
+                        (false, mvp[list][0])
+                    } else {
+                        (true, mvp[list][1])
+                    };
+                mvp_flag[list] = flag;
+                mvd[list] = Mv {
+                    x: target[list].x.wrapping_sub(sel.x),
+                    y: target[list].y.wrapping_sub(sel.y),
+                };
+            }
+        }
 
-        // Prefer merge unless AMVP pays for its MVD with a clearly better
-        // prediction.
-        let merge_penalty = 2.0 + merge_idx as f64;
-        let amvp_penalty = 4.0 + f64::from(mvd_bits(mvd));
-        let use_merge =
-            merge_sse as f64 + lambda2 * merge_penalty <= amvp_sse as f64 + lambda2 * amvp_penalty;
-        let (pred, pred_sse) = if use_merge {
-            (merge_pred, merge_sse)
+        // Best explicit prediction direction by RD. B may pick L0, L1 or bi;
+        // P only ever codes L0.
+        let mut best_explicit: Option<(InterPredIdc, PredBlock, u64, u32)> = None;
+        let mut best_cost = f64::INFINITY;
+        let directions: &[InterPredIdc] = if b_slice {
+            &[
+                InterPredIdc::PredL0,
+                InterPredIdc::PredL1,
+                InterPredIdc::PredBi,
+            ]
         } else {
-            (amvp_pred, amvp_sse)
+            &[InterPredIdc::PredL0]
+        };
+        for &ip in directions {
+            let field = MvField {
+                mv: target,
+                ref_idx: [0, 0],
+                pred_flag: match ip {
+                    InterPredIdc::PredL0 => PredFlag::L0,
+                    InterPredIdc::PredL1 => PredFlag::L1,
+                    InterPredIdc::PredBi => PredFlag::BI,
+                },
+            };
+            let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block) else {
+                continue;
+            };
+            let sse = self.pred_sse(&pred, x0, y0);
+            let bits = match ip {
+                InterPredIdc::PredL0 => 4 + mvd_bits(mvd[0]),
+                InterPredIdc::PredL1 => 4 + mvd_bits(mvd[1]),
+                InterPredIdc::PredBi => 8 + mvd_bits(mvd[0]) + mvd_bits(mvd[1]),
+            };
+            let cost = sse as f64 + lambda2 * f64::from(bits);
+            if cost < best_cost {
+                best_cost = cost;
+                best_explicit = Some((ip, pred, sse, bits));
+            }
+        }
+        let (explicit_ip, explicit_pred, explicit_sse, explicit_bits) =
+            best_explicit.expect("L0 prediction always available");
+
+        // Prefer merge unless explicit prediction pays for its MVDs with a
+        // clearly better prediction.
+        let merge_penalty = 2.0 + merge_idx as f64;
+        let use_merge = merge_sse as f64 + lambda2 * merge_penalty
+            <= explicit_sse as f64 + lambda2 * f64::from(explicit_bits);
+        let (field, pred, pred_sse, pred_bits) = if use_merge {
+            (merge_field, merge_pred, merge_sse, merge_penalty)
+        } else {
+            (
+                MvField {
+                    mv: target,
+                    ref_idx: [0, 0],
+                    pred_flag: match explicit_ip {
+                        InterPredIdc::PredL0 => PredFlag::L0,
+                        InterPredIdc::PredL1 => PredFlag::L1,
+                        InterPredIdc::PredBi => PredFlag::BI,
+                    },
+                },
+                explicit_pred,
+                explicit_sse,
+                f64::from(explicit_bits),
+            )
         };
 
         // Residual of the chosen inter prediction.
@@ -756,10 +848,8 @@ impl<'a> SliceCoder<'a> {
         let skip = use_merge && all_zero;
         let inter_cost = if skip {
             pred_sse as f64 + lambda2 * (3.0 + merge_idx as f64)
-        } else if use_merge {
-            pred_sse as f64 + lambda2 * (8.0 + merge_idx as f64 + 2.0 * inter_nz as f64)
         } else {
-            pred_sse as f64 + lambda2 * (8.0 + f64::from(mvd_bits(mvd)) + 2.0 * inter_nz as f64)
+            pred_sse as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
         };
 
         if inter_cost < intra_cost {
@@ -785,10 +875,23 @@ impl<'a> SliceCoder<'a> {
                 if use_merge {
                     self.encode_merge_idx(merge_idx);
                 } else {
-                    self.encode_mvd(mvd);
-                    self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, mvp_flag);
-                }
-                if !use_merge {
+                    if b_slice {
+                        self.encode_inter_pred_idc(explicit_ip);
+                    }
+                    for list in 0..nb_lists {
+                        let used = match list {
+                            L0 => field.pred_flag.has_l0(),
+                            _ => field.pred_flag.has_l1(),
+                        };
+                        if !used {
+                            continue;
+                        }
+                        if self.sh.nb_refs[list] > 1 {
+                            self.encode_ref_idx(0, self.sh.nb_refs[list]);
+                        }
+                        self.encode_mvd(mvd[list]);
+                        self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, mvp_flag[list]);
+                    }
                     self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, !all_zero);
                 }
                 if use_merge || !all_zero {
@@ -801,15 +904,6 @@ impl<'a> SliceCoder<'a> {
                 // inter defaults.
                 self.reset_ipm(x0, y0);
             }
-            let field = if use_merge {
-                merge_field
-            } else {
-                MvField {
-                    mv: [target, Mv::ZERO],
-                    ref_idx: [0, 0],
-                    pred_flag: PredFlag::L0,
-                }
-            };
             self.store_mvf(x0, y0, field);
             self.set_skip(x0, y0, skip);
         } else {
@@ -826,6 +920,69 @@ impl<'a> SliceCoder<'a> {
                 },
             );
             self.set_skip(x0, y0, false);
+        }
+    }
+
+    /// The L0/L1 reference pictures of a field's reference indices, clamped
+    /// to the active list sizes.
+    fn field_refs(&self, field: MvField) -> [Option<&RefPicture>; 2] {
+        let pick = |list: usize| -> Option<&RefPicture> {
+            let pics = &self.ref_pics[list];
+            if pics.is_empty() {
+                return None;
+            }
+            let idx = usize::try_from(field.ref_idx[list]).unwrap_or(0);
+            Some(pics[idx.min(pics.len() - 1)])
+        };
+        [pick(0), pick(1)]
+    }
+
+    /// Collocated context for temporal MVP, if this slice enables it.
+    fn temporal_ctx(&self) -> Option<TemporalCtx<'_>> {
+        let (frame, mvf) = self.temporal_col?;
+        Some(TemporalCtx {
+            poc: self.sh.poc,
+            col_frame: frame,
+            col_mvf: mvf,
+            cur_rpl: &self.rpl,
+            collocated_list: self.sh.collocated_list,
+            temporal_mvp_enabled: self.sh.slice_temporal_mvp_enabled_flag,
+        })
+    }
+
+    /// inter_pred_idc for a 2Nx2N PU at CT depth 0.
+    fn encode_inter_pred_idc(&mut self, ip: InterPredIdc) {
+        match ip {
+            InterPredIdc::PredBi => self.encode_bin(ctx::INTER_PRED_IDC_OFFSET, true),
+            InterPredIdc::PredL0 | InterPredIdc::PredL1 => {
+                self.encode_bin(ctx::INTER_PRED_IDC_OFFSET, false);
+                self.encode_bin(ctx::INTER_PRED_IDC_OFFSET + 4, ip == InterPredIdc::PredL1);
+            }
+        }
+    }
+
+    /// ref_idx_lx: context-coded truncated unary, then bypass bins past 2.
+    fn encode_ref_idx(&mut self, idx: u32, num_refs: u32) {
+        let max = num_refs - 1;
+        let max_ctx = max.min(2);
+        let mut i = 0;
+        while i < max_ctx {
+            let bin = i < idx;
+            self.encode_bin(ctx::REF_IDX_L0_OFFSET + i as usize, bin);
+            if !bin {
+                return;
+            }
+            i += 1;
+        }
+        if i == 2 {
+            while i < max {
+                let bin = i < idx;
+                self.encode_bypass(bin);
+                if !bin {
+                    return;
+                }
+                i += 1;
+            }
         }
     }
 
@@ -864,7 +1021,7 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    /// Store a P_L0 motion field for every 8x8 PU entry of the 16x16 CU.
+    /// Store an inter motion field for every 8x8 PU entry of the 16x16 CU.
     fn store_mvf(&mut self, x0: usize, y0: usize, field: MvField) {
         let x_pu = x0 >> 3;
         let y_pu = y0 >> 3;
@@ -1634,10 +1791,16 @@ pub struct HevcEncoder {
     rate_control: Option<RateControl>,
     force_pcm: bool,
     pcm_fallback: bool,
-    /// POC of the next picture.
-    poc: i32,
-    /// Reconstruction of the previous picture, the single L0 reference.
-    reference: Option<RefPicture>,
+    /// POC (= display index) of the next picture to encode.
+    next_poc: i32,
+    /// Reconstructed anchor pictures, the DPB references of later slices.
+    refs: Vec<RefEntry>,
+    /// B pictures held back until their future anchor is coded.
+    hold: VecDeque<(i32, Frame)>,
+    /// Coded packets waiting to be delivered, in coding order.
+    out_queue: VecDeque<Packet>,
+    /// B pictures per anchor interval (0 = P-only low delay).
+    bframes: u32,
     /// Reconstruction of the last encoded picture (test diagnostics).
     #[cfg(test)]
     last_recon: Option<[Vec<u8>; 3]>,
@@ -1681,6 +1844,7 @@ impl HevcEncoder {
                     resolve_fps(builder)?,
                     qp,
                     resolve_i_qp_offset(builder),
+                    resolve_b_qp_offset(builder),
                 );
                 if let Some(vbv) = resolve_vbv(builder, bitrate)? {
                     rc = rc.with_vbv(vbv);
@@ -1698,6 +1862,14 @@ impl HevcEncoder {
             .get_i64("tu_depth")
             .map(|v| v.clamp(0, 1) as u32)
             .unwrap_or(1);
+        // B pictures between anchors (IBBP). Forced-PCM sessions stay
+        // intra-only: every picture is an IDR.
+        let bframes = if force_pcm {
+            0
+        } else {
+            builder.options.get_i64("bframes").unwrap_or(0).clamp(0, 2) as u32
+        };
+        params.bframes = bframes;
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
@@ -1716,8 +1888,11 @@ impl HevcEncoder {
             rate_control,
             force_pcm,
             pcm_fallback,
-            poc: 0,
-            reference: None,
+            next_poc: 0,
+            refs: Vec::new(),
+            hold: VecDeque::new(),
+            out_queue: VecDeque::new(),
+            bframes,
             #[cfg(test)]
             last_recon: None,
             pending: VecDeque::new(),
@@ -1745,9 +1920,63 @@ impl HevcEncoder {
         self.rate_control.as_ref()?.achieved_bitrate()
     }
 
+    /// The nearest picture (anchor or B) with a POC below `poc`: the past
+    /// reference of a B picture in the pyramid.
+    fn ref_before(&self, poc: i32) -> Option<i32> {
+        self.refs
+            .iter()
+            .filter(|e| e.pic.poc < poc)
+            .map(|e| e.pic.poc)
+            .max()
+    }
+
+    /// The nearest anchor with a POC above `poc`.
+    fn anchor_after(&self, poc: i32) -> Option<i32> {
+        self.refs
+            .iter()
+            .filter(|e| e.anchor && e.pic.poc > poc)
+            .map(|e| e.pic.poc)
+            .min()
+    }
+
+    /// Store one reconstructed picture in the reference DPB. Only anchors
+    /// stay: this encoder never references a B picture again.
+    fn finish_picture(
+        &mut self,
+        recon: Picture,
+        poc: i32,
+        slice_type: SliceType,
+        mvf: MvFieldTable,
+        rpl: [RefPicList; 2],
+    ) {
+        #[cfg(test)]
+        {
+            self.last_recon = Some(recon.to_u8_planes());
+        }
+        let ctb_count = (self.params.ctb_width * self.params.ctb_height) as usize;
+        let mut frame = HevcFrame {
+            id: u64::from(poc as u32) + 1,
+            poc,
+            ..Default::default()
+        };
+        frame.rpl = vec![rpl];
+        frame.rpl_tab = vec![0; ctb_count];
+        self.refs.push(RefEntry {
+            pic: RefPicture::from_picture(&recon, poc),
+            mvf,
+            frame,
+            anchor: slice_type != SliceType::B,
+        });
+        // Keep the current mini-GOP's pictures: anchors plus the B pictures
+        // that later B pictures of the pyramid predict from.
+        let newest = self.refs.iter().map(|e| e.pic.poc).max().unwrap_or(0);
+        let horizon = newest - (self.bframes as i32 + 1);
+        self.refs.retain(|e| e.pic.poc >= horizon);
+    }
+
     /// Slice header (H.265 7.3.6.1) for an IDR I slice, followed by the CABAC
-    /// slice data (7.3.8.1). Returns the RBSP and the reconstruction.
-    fn idr_slice_rbsp(&mut self, planes: &PackedPlanes) -> Vec<u8> {
+    /// slice data (7.3.8.1).
+    fn idr_slice_rbsp(&mut self, planes: &PackedPlanes, poc: i32) -> Vec<u8> {
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
         let mut bw = BitWriter::with_capacity(32);
         // slice_segment_header()
@@ -1784,8 +2013,9 @@ impl HevcEncoder {
             qp: self.qp,
             force_pcm: self.force_pcm,
             pcm_fallback: self.pcm_fallback,
-            p_slice: false,
-            reference: None,
+            slice_type: SliceType::I,
+            ref_pics: [Vec::new(), Vec::new()],
+            temporal_col: None,
             geo: &self.geo,
             sps: &self.sps,
             pps: &self.pps,
@@ -1793,7 +2023,7 @@ impl HevcEncoder {
             rpl: [RefPicList::default(); 2],
             sao: sao_plan,
         };
-        let (slice_data, recon) = if self.params.sao {
+        let (slice_data, recon, mvf) = if self.params.sao {
             // Analysis pass without SAO syntax, then a final pass that codes
             // the parameters chosen from the deblocked reconstruction.
             let plan = {
@@ -1803,43 +2033,96 @@ impl HevcEncoder {
             };
             let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic)
+            (data, writer.pic, writer.mvf)
         } else {
             let mut writer = SliceCoder::new(make_setup(None), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic)
+            (data, writer.pic, writer.mvf)
         };
-        #[cfg(test)]
-        {
-            self.last_recon = Some(recon.to_u8_planes());
-        }
-        self.reference = Some(RefPicture::from_picture(&recon, 0));
-        self.poc = 1;
+        self.finish_picture(recon, poc, SliceType::I, mvf, [RefPicList::default(); 2]);
 
         let mut out = bw.into_bytes();
         out.extend_from_slice(&slice_data);
         out
     }
 
-    /// Slice header and slice data of a P picture predicting from
-    /// `self.reference`.
-    fn p_slice_rbsp(&mut self, planes: &PackedPlanes) -> Vec<u8> {
-        let reference = self.reference.take().expect("P slice has a reference");
-        let poc = self.poc;
+    /// Slice header and slice data of a P or B picture.
+    ///
+    /// `before` is the POC of the past anchor; `after` the future anchor of a
+    /// B picture. The short-term RPS carries every entry both lists need, and
+    /// the L0/L1 lists are built exactly as the decoder's `slice_rpl` builds
+    /// them from that RPS.
+    fn inter_slice_rbsp(
+        &mut self,
+        planes: &PackedPlanes,
+        poc: i32,
+        slice_type: SliceType,
+        before: i32,
+        after: Option<i32>,
+    ) -> Vec<u8> {
+        let refs = std::mem::take(&mut self.refs);
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
-        // One active L0 reference, the previous picture.
+        let b_slice = slice_type == SliceType::B;
+        let use_sps_rps = !b_slice && self.bframes == 0;
+
+        let neg: Vec<i32> = vec![before];
+        let pos: Vec<i32> = after.into_iter().collect();
+        // B pictures activate both list entries when the RPS has two used
+        // pictures: that exercises ref_idx_l0/l1. P pictures have a single
+        // reference.
+        let nb_refs: [u32; 2] = if b_slice && !pos.is_empty() {
+            [2, 2]
+        } else if b_slice {
+            [1, 1]
+        } else {
+            [1, 0]
+        };
+
+        // L0 = ST_CURR_BEF then ST_CURR_AFT; L1 = ST_CURR_AFT then
+        // ST_CURR_BEF (8-8, 8-10).
+        let l0: Vec<i32> = neg.iter().chain(pos.iter()).copied().collect();
+        let l1: Vec<i32> = pos.iter().chain(neg.iter()).copied().collect();
         let mut rpl = [RefPicList::default(); 2];
-        rpl[L0].list[0] = reference.poc;
-        rpl[L0].nb_refs = 1;
+        for (list, entries) in [(L0, &l0), (L1, &l1)] {
+            for (i, &p) in entries.iter().enumerate() {
+                rpl[list].list[i] = p;
+            }
+            rpl[list].nb_refs = (nb_refs[list] as usize).min(entries.len());
+        }
+
+        let mut delta_poc = [0i32; 32];
+        for (i, &p) in neg.iter().enumerate() {
+            delta_poc[i] = p - poc;
+        }
+        for (i, &p) in pos.iter().enumerate() {
+            delta_poc[neg.len() + i] = p - poc;
+        }
+        let st_rps = ShortTermRps {
+            num_negative_pics: neg.len() as u32,
+            num_delta_pocs: (neg.len() + pos.len()) as u32,
+            used: (1u32 << (neg.len() + pos.len())) - 1,
+            delta_poc,
+            ..Default::default()
+        };
+
+        // Temporal MVP (and its collocated picture) is only used by B slices.
+        let temporal = b_slice;
         let sh = SliceHeader {
             first_slice_in_pic_flag: true,
-            slice_type: SliceType::P,
+            slice_type,
             pic_order_cnt_lsb: (poc & 15) as u32,
             poc,
-            short_term_rps: self.sps.st_rps.first().cloned(),
-            slice_temporal_mvp_enabled_flag: false,
-            nb_refs: [1, 0],
+            short_term_rps: if use_sps_rps {
+                self.sps.st_rps.first().cloned()
+            } else {
+                Some(st_rps.clone())
+            },
+            slice_temporal_mvp_enabled_flag: temporal,
+            nb_refs,
             max_num_merge_cand: MAX_MERGE_CAND,
+            mvd_l1_zero_flag: false,
+            collocated_list: L0,
+            collocated_ref_idx: 0,
             slice_qp: self.qp,
             slice_qp_delta: self.qp - 26,
             slice_sample_adaptive_offset_flag: [self.params.sao; 3],
@@ -1854,29 +2137,102 @@ impl HevcEncoder {
 
         let mut bw = BitWriter::with_capacity(32);
         bw.put_bit(true); // first_slice_segment_in_pic_flag
-        // No no_output_of_prior_pics_flag: not an IRAP picture.
         bw.put_ue(0); // slice_pic_parameter_set_id
-        bw.put_ue(1); // slice_type: P
+        bw.put_ue(match slice_type {
+            SliceType::B => 0,
+            SliceType::P => 1,
+            SliceType::I => 2,
+        });
         bw.put_bits((poc & 15) as u32, 4); // slice_pic_order_cnt_lsb
-        bw.put_bit(true); // short_term_ref_pic_set_sps_flag
+        if use_sps_rps {
+            bw.put_bit(true); // short_term_ref_pic_set_sps_flag
         // One short-term RPS in the SPS: no short_term_ref_pic_set_idx bits.
+        } else {
+            bw.put_bit(false); // short_term_ref_pic_set_sps_flag
+            // The SPS has one RPS, so the prediction flag is present.
+            bw.put_bit(false); // inter_ref_pic_set_prediction_flag
+            bw.put_ue(neg.len() as u32); // num_negative_pics
+            bw.put_ue(pos.len() as u32); // num_positive_pics
+            let mut prev = 0i32;
+            for &p in &neg {
+                let delta = (poc - p) + prev;
+                bw.put_ue((delta - 1) as u32); // delta_poc_s0_minus1
+                bw.put_bit(true); // used_by_curr_pic_s0_flag
+                prev -= delta;
+            }
+            prev = 0;
+            for &p in &pos {
+                let delta = (p - poc) - prev;
+                bw.put_ue((delta - 1) as u32); // delta_poc_s1_minus1
+                bw.put_bit(true); // used_by_curr_pic_s1_flag
+                prev += delta;
+            }
+        }
+        if self.sps.temporal_mvp_enabled {
+            bw.put_bit(temporal); // slice_temporal_mvp_enabled_flag
+        }
         if self.params.sao {
             bw.put_bit(true); // slice_sao_luma_flag
             bw.put_bit(true); // slice_sao_chroma_flag
         }
-        bw.put_bit(false); // num_ref_idx_active_override_flag (PPS default 1)
+        // num_ref_idx_active_override_flag: only when a count differs from
+        // the PPS defaults (1 for L0, and L1 for B slices).
+        let override_flag = nb_refs[0] != self.pps.num_ref_idx_l0_default_active
+            || (b_slice && nb_refs[1] != self.pps.num_ref_idx_l1_default_active);
+        bw.put_bit(override_flag);
+        if override_flag {
+            bw.put_ue(nb_refs[0] - 1); // num_ref_idx_l0_active_minus1
+            if b_slice {
+                bw.put_ue(nb_refs[1] - 1); // num_ref_idx_l1_active_minus1
+            }
+        }
+        if b_slice {
+            bw.put_bit(false); // mvd_l1_zero_flag
+        }
+        // cabac_init_present_flag is false in the PPS: no cabac_init_flag.
+        if temporal {
+            bw.put_bit(true); // collocated_from_l0_flag: collocated_list = L0
+            if sh.nb_refs[L0] > 1 {
+                bw.put_ue(0); // collocated_ref_idx
+            }
+        }
         bw.put_ue(0); // five_minus_max_num_merge_cand
         bw.put_se(self.qp - 26); // slice_qp_delta
         bw.byte_alignment();
 
+        // The active pictures of each list, in list order: the decoder's
+        // rpl_tmp entries. (rpl's unused tail is zero, and POC 0 is a real
+        // reference, so it must not be scanned.)
+        let ref_pics: [Vec<&RefPicture>; 2] = std::array::from_fn(|list| {
+            let entries = if list == L0 { &l0 } else { &l1 };
+            entries
+                .iter()
+                .map(|&p| {
+                    &refs
+                        .iter()
+                        .find(|e| e.pic.poc == p)
+                        .expect("reference present in the DPB")
+                        .pic
+                })
+                .collect()
+        });
+        let temporal_col = if temporal {
+            let col_poc = rpl[sh.collocated_list].list[sh.collocated_ref_idx as usize];
+            refs.iter()
+                .find(|e| e.pic.poc == col_poc)
+                .map(|e| (&e.frame, &e.mvf))
+        } else {
+            None
+        };
         let make_setup = |sao_plan: Option<SaoPlan>| SliceSetup {
             params: &self.params,
             planes,
             qp: self.qp,
             force_pcm: false,
             pcm_fallback: false,
-            p_slice: true,
-            reference: Some(&reference),
+            slice_type,
+            ref_pics: ref_pics.clone(),
+            temporal_col,
             geo: &self.geo,
             sps: &self.sps,
             pps: &self.pps,
@@ -1884,7 +2240,7 @@ impl HevcEncoder {
             rpl,
             sao: sao_plan,
         };
-        let (slice_data, recon) = if self.params.sao {
+        let (slice_data, recon, mvf) = if self.params.sao {
             // Analysis pass without SAO syntax, then a final pass that codes
             // the parameters chosen from the deblocked reconstruction.
             let plan = {
@@ -1894,48 +2250,63 @@ impl HevcEncoder {
             };
             let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic)
+            (data, writer.pic, writer.mvf)
         } else {
             let mut writer = SliceCoder::new(make_setup(None), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic)
+            (data, writer.pic, writer.mvf)
         };
-        #[cfg(test)]
-        {
-            self.last_recon = Some(recon.to_u8_planes());
-        }
-        self.reference = Some(RefPicture::from_picture(&recon, poc));
-        self.poc = poc + 1;
+        self.refs = refs;
+        self.finish_picture(recon, poc, slice_type, mvf, rpl);
 
         let mut out = bw.into_bytes();
         out.extend_from_slice(&slice_data);
         out
     }
 
-    fn encode_frame(&mut self, frame: &Frame) -> Result<Packet> {
+    /// Code one picture of the stream and return its packet.
+    fn encode_picture(&mut self, frame: &Frame, poc: i32, kind: SliceType) -> Result<Packet> {
         let video = frame.video().ok_or(Error::InvalidData)?;
         if video.width != self.params.width || video.height != self.params.height {
             return Err(Error::InvalidArgument);
         }
         let planes = PackedPlanes::from_frame(video)?;
-        let idr = self.reference.is_none() || self.force_pcm;
+        let idr = kind == SliceType::I;
         // Rate control picks this picture's QP from the sizes of the
         // pictures coded so far; the first picture keeps the base QP.
         if let Some(rc) = &self.rate_control {
-            self.qp = rc.qp_for_picture(idr);
+            let rc_kind = match kind {
+                SliceType::I => PictureKind::I,
+                SliceType::P => PictureKind::P,
+                SliceType::B => PictureKind::B,
+            };
+            self.qp = rc.qp_for_picture(rc_kind);
         }
-        let (slice_rbsp, nal_type) = if idr {
-            (self.idr_slice_rbsp(&planes), NAL_TYPE_IDR_W_RADL)
-        } else {
-            (self.p_slice_rbsp(&planes), NAL_TYPE_TRAIL_R)
+        let (slice_rbsp, nal_type) = match kind {
+            SliceType::I => (self.idr_slice_rbsp(&planes, poc), NAL_TYPE_IDR_W_RADL),
+            SliceType::P => {
+                let before = self.ref_before(poc).ok_or(Error::InvalidData)?;
+                (
+                    self.inter_slice_rbsp(&planes, poc, SliceType::P, before, None),
+                    NAL_TYPE_TRAIL_R,
+                )
+            }
+            SliceType::B => {
+                let before = self.ref_before(poc).ok_or(Error::InvalidData)?;
+                let after = self.anchor_after(poc).ok_or(Error::InvalidData)?;
+                (
+                    self.inter_slice_rbsp(&planes, poc, SliceType::B, before, Some(after)),
+                    NAL_TYPE_TRAIL_R,
+                )
+            }
         };
 
         let mut data = Vec::with_capacity(
             self.vps_rbsp.len() + self.sps_rbsp.len() + self.pps_rbsp.len() + slice_rbsp.len() + 64,
         );
-        // Parameter sets precede IDR pictures only: repeating them before a P
-        // picture would make decoders treat the SPS as a new sequence and
-        // flush the reference DPB.
+        // Parameter sets precede IDR pictures only: repeating them before an
+        // inter picture would make decoders treat the SPS as a new sequence
+        // and flush the reference DPB.
         if idr {
             data.extend_from_slice(&nal_to_annexb(NAL_TYPE_VPS, &self.vps_rbsp));
             data.extend_from_slice(&nal_to_annexb(NAL_TYPE_SPS, &self.sps_rbsp));
@@ -1960,12 +2331,37 @@ impl HevcEncoder {
         };
         Ok(packet)
     }
+
+    /// Code the held B pictures once their future anchor exists. At drain
+    /// time (no future anchor left) they fall back to P pictures.
+    fn encode_held(&mut self) -> Result<()> {
+        loop {
+            let Some(poc) = self.hold.front().map(|t| t.0) else {
+                return Ok(());
+            };
+            let has_future = self.anchor_after(poc).is_some();
+            if !has_future && !self.draining {
+                return Ok(());
+            }
+            let (poc, frame) = self.hold.pop_front().ok_or(Error::Bug)?;
+            let kind = if has_future {
+                SliceType::B
+            } else {
+                SliceType::P
+            };
+            let packet = self.encode_picture(&frame, poc, kind)?;
+            self.out_queue.push_back(packet);
+        }
+    }
 }
 
 impl Encoder for HevcEncoder {
     fn send_frame(&mut self, frame: Option<&Frame>) -> Result<()> {
         match frame {
             Some(frame) => {
+                // A new frame after a drain restarts the GOP: the held B
+                // pictures may still get their future anchor.
+                self.draining = false;
                 self.pending.push_back(frame.clone());
                 Ok(())
             }
@@ -1977,20 +2373,48 @@ impl Encoder for HevcEncoder {
     }
 
     fn receive_packet(&mut self) -> Result<Packet> {
-        if let Some(frame) = self.pending.pop_front() {
-            self.encode_frame(&frame)
-        } else if self.draining {
-            Err(Error::Eof)
-        } else {
-            Err(Error::Again)
+        loop {
+            if let Some(packet) = self.out_queue.pop_front() {
+                return Ok(packet);
+            }
+            if let Some(frame) = self.pending.pop_front() {
+                let poc = self.next_poc;
+                self.next_poc += 1;
+                // Anchors close a mini-GOP; the frames between two anchors are
+                // B pictures, held until the future anchor is coded.
+                let is_anchor = self.bframes == 0 || poc % (self.bframes as i32 + 1) == 0;
+                if is_anchor {
+                    let kind = if self.refs.is_empty() || self.force_pcm {
+                        SliceType::I
+                    } else {
+                        SliceType::P
+                    };
+                    let packet = self.encode_picture(&frame, poc, kind)?;
+                    self.out_queue.push_back(packet);
+                    self.encode_held()?;
+                } else {
+                    self.hold.push_back((poc, frame));
+                }
+                continue;
+            }
+            if self.draining {
+                self.encode_held()?;
+                if let Some(packet) = self.out_queue.pop_front() {
+                    return Ok(packet);
+                }
+                return Err(Error::Eof);
+            }
+            return Err(Error::Again);
         }
     }
 
     fn flush(&mut self) {
         self.pending.clear();
+        self.hold.clear();
+        self.out_queue.clear();
         self.draining = false;
-        self.reference = None;
-        self.poc = 0;
+        self.refs.clear();
+        self.next_poc = 0;
     }
 }
 
@@ -2076,6 +2500,45 @@ mod tests {
         dec.receive_frame().unwrap()
     }
 
+    /// Decode one packet per coded picture, the way a demuxer delivers access
+    /// units. A whole multi-picture stream in one packet is rejected after the
+    /// first picture (FFmpeg's "two first slices in the same frame" rule), so
+    /// multi-picture tests must deliver packets separately. Returns the last
+    /// picture in display order, which for this encoder is the last coded one.
+    fn decode_packets(packets: &[Vec<u8>]) -> Frame {
+        let params = CodecParameters::new(CodecId::Hevc, MediaType::Video);
+        let mut dec = HevcDecoder::new(params).unwrap();
+        for data in packets {
+            let mut pkt = oxmpeg_core::packet::Packet::from_slice(data);
+            pkt.pts = 0;
+            dec.send_packet(Some(&pkt)).unwrap();
+        }
+        dec.send_packet(None).unwrap();
+        let mut last = None;
+        while let Ok(f) = dec.receive_frame() {
+            last = Some(f);
+        }
+        last.expect("all pictures decoded")
+    }
+
+    #[test]
+    fn flat_frame_decodes_flat() {
+        let f = frame(16, 16, |_, _| 128);
+        let mut enc = HevcEncoder::new(&builder(16, 16, 26)).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        let v = dec.video().unwrap();
+        let p = &v.planes[0];
+        let bytes = p.buffer.data();
+        assert!(
+            bytes[p.offset..p.offset + 16]
+                .iter()
+                .all(|&s| s.abs_diff(128) <= 3)
+        );
+    }
+
+    /// Compare the decoded visible samples with the encoder's last
+    /// reconstruction, plane by plane.
     fn assert_recon_matches(dec: &Frame, recon: &[Vec<u8>; 3]) {
         let v = dec.video().unwrap();
         for c in 0..3 {
@@ -2143,19 +2606,32 @@ mod tests {
         let f1 = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
         let f2 = frame(64, 48, |x, y| ((x * 9 + y * 3 + 7) % 256) as u8);
         let mut enc = HevcEncoder::new(&builder(64, 48, 34)).unwrap();
-        let mut stream = encode_packet(&mut enc, &f1);
-        stream.extend_from_slice(&encode_packet(&mut enc, &f2));
-        let params = CodecParameters::new(CodecId::Hevc, MediaType::Video);
-        let mut dec = HevcDecoder::new(params).unwrap();
-        let mut pkt = oxmpeg_core::packet::Packet::from_slice(&stream);
-        pkt.pts = 0;
-        dec.send_packet(Some(&pkt)).unwrap();
-        dec.send_packet(None).unwrap();
-        let mut last = None;
-        while let Ok(f) = dec.receive_frame() {
-            last = Some(f);
+        let packets = [encode_packet(&mut enc, &f1), encode_packet(&mut enc, &f2)];
+        let dec = decode_packets(&packets);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// The prediction loop of a B GOP must still match the decoder sample for
+    /// sample: last_recon is the last coded picture, which is also the last
+    /// one in display order.
+    #[test]
+    fn b_slice_reconstruction_matches_decoder() {
+        let f = |t: u32| frame(64, 48, move |x, y| ((x * (5 + t) + y * 11) % 256) as u8);
+        let mut b = builder(64, 48, 30);
+        b.options.set("bframes", "2");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let mut packets = Vec::new();
+        for t in 0..8 {
+            enc.send_frame(Some(&f(t))).unwrap();
+            while let Ok(p) = enc.receive_packet() {
+                packets.push(p.data.data().to_vec());
+            }
         }
-        let dec = last.expect("both pictures decoded");
+        enc.send_frame(None).unwrap();
+        while let Ok(p) = enc.receive_packet() {
+            packets.push(p.data.data().to_vec());
+        }
+        let dec = decode_packets(&packets);
         assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
     }
 

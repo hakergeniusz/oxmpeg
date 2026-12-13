@@ -118,6 +118,8 @@ pub struct AacDecoder {
     ext_sample_rate: u32,
     /// SBR is present (explicitly signalled or found in-band).
     sbr_active: bool,
+    /// Parametric Stereo state (`m4ac.ps`): -1 undecided, 0 off, 1 on.
+    ps: i32,
     pce_layout: Vec<(u8, u8, u8)>,
     random_state: u32,
     output_queue: VecDeque<Frame>,
@@ -149,6 +151,7 @@ impl AacDecoder {
             sbr: (0..4 * MAX_ELEM_ID).map(|_| None).collect(),
             ext_sample_rate: 0,
             sbr_active: false,
+            ps: -1,
             pce_layout: Vec::new(),
             random_state: 0x1f2e3d4c,
             output_queue: VecDeque::new(),
@@ -188,11 +191,15 @@ impl AacDecoder {
         let chan_config = br.get_bits(4) as u8;
 
         // HE-AAC explicit signaling: extension sample rate then a new AOT.
+        // AOT 29 is HE-AAC v2 (PS).
         if object_type == 5 || object_type == 29 {
             let ext_sample_rate = get_sample_rate(&mut br);
             let core_object_type = get_object_type(&mut br);
             self.ext_sample_rate = ext_sample_rate;
             self.sbr_active = true;
+            if object_type == 29 {
+                self.ps = 1;
+            }
             object_type = core_object_type;
         }
         if object_type != 2 && object_type != 1 && object_type != 4 {
@@ -236,13 +243,21 @@ impl AacDecoder {
                         }
                     }
                     if br.bits_left() > 11 && br.get_bits(11) == 0x548 {
-                        // psPresentFlag: Parametric Stereo is out of scope.
-                        br.skip_bits(1);
+                        // psPresentFlag
+                        self.ps = i32::from(br.get_bit());
                     }
                     break;
                 }
                 br.skip_bits(1);
             }
+        }
+
+        // PS requires SBR, and implicit PS is only valid for a mono core
+        // (HE-AAC v2); a multi-channel configuration disables it.
+        if !self.sbr_active || self.chan_config > 1 {
+            self.ps = 0;
+        } else if self.ps == -1 {
+            self.ps = 1;
         }
         Ok(())
     }
@@ -488,10 +503,31 @@ impl AacDecoder {
                     }
                     let mut core = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
                     if self.sbr_active {
-                        let mut up = vec![0.0f32; samples];
+                        let mut up0 = vec![0.0f32; samples];
+                        let mut up1 = vec![0.0f32; samples];
                         let sbr = self.sbr[id].get_or_insert_with(|| Box::new(Sbr::new()));
-                        sbr.apply(TYPE_SCE, &mut [&mut core], &mut [&mut up[..]], downsampled);
-                        planes.push(plane_from_samples(&up));
+                        let ps = self.ps == 1;
+                        if ps {
+                            sbr.apply(
+                                TYPE_SCE,
+                                &mut [&mut core],
+                                &mut [&mut up0[..], &mut up1[..]],
+                                downsampled,
+                                true,
+                            );
+                        } else {
+                            sbr.apply(
+                                TYPE_SCE,
+                                &mut [&mut core],
+                                &mut [&mut up0[..]],
+                                downsampled,
+                                false,
+                            );
+                        }
+                        planes.push(plane_from_samples(&up0));
+                        if ps {
+                            planes.push(plane_from_samples(&up1));
+                        }
                     } else {
                         planes.push(plane_from_samples(&core));
                     }
@@ -517,6 +553,7 @@ impl AacDecoder {
                             &mut [c0, c1],
                             &mut [&mut up0[..], &mut up1[..]],
                             downsampled,
+                            false,
                         );
                         planes.push(plane_from_samples(&up0));
                         planes.push(plane_from_samples(&up1));
@@ -585,9 +622,13 @@ impl AacDecoder {
                         if self.ext_sample_rate == 0 {
                             self.ext_sample_rate = 2 * self.sample_rate;
                         }
+                        // Implicitly signalled HE-AAC v2: mono core with SBR.
+                        if self.ps == -1 && ty == TYPE_SCE && self.layout.nb_channels == 1 {
+                            self.ps = 1;
+                        }
                         let slot = ty as usize * MAX_ELEM_ID + id;
                         let sbr = self.sbr[slot].get_or_insert_with(|| Box::new(Sbr::new()));
-                        sbr.decode_extension(br, crc, cnt, ty, self.sample_rate);
+                        sbr.decode_extension(br, crc, cnt, ty, self.sample_rate, self.ps == 1);
                     }
                     _ => br.skip_bits(8 * cnt - 4),
                 }
@@ -611,7 +652,10 @@ impl AacDecoder {
         self.chan_config = 0;
         match channels {
             1 => self.layout = ChannelLayout::mono(),
-            2 => self.layout = ChannelLayout::stereo(),
+            2 => {
+                self.layout = ChannelLayout::stereo();
+                self.ps = 0;
+            }
             _ => return Err(Error::PatchwelcomeNotImplemented),
         }
         Ok(())
@@ -642,6 +686,10 @@ impl Decoder for AacDecoder {
                     return Err(Error::PatchwelcomeNotImplemented);
                 }
                 if hdr.chan_config != 0 {
+                    if hdr.chan_config != self.chan_config {
+                        // A new channel configuration re-opens the PS decision.
+                        self.ps = -1;
+                    }
                     self.setup_channel_config(hdr.chan_config)?;
                 }
                 self.sampling_index = hdr.sampling_index as usize;

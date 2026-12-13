@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 oxmpeg-core = { workspace = true }
 oxmpeg-filter = { workspace = true }
+oxmpeg-resample = { workspace = true }
+oxmpeg-scale = { workspace = true }
 inventory = { workspace = true }
 
 [lints]
