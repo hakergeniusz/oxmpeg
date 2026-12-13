@@ -78,6 +78,11 @@ const DEFAULT_QP: i32 = 26;
 const CTB_LOG2: u32 = 4;
 /// Maximum number of merge candidates (`five_minus_max_num_merge_cand = 0`).
 const MAX_MERGE_CAND: u32 = 5;
+/// Maximum number of past references a B picture signals per list. Two past
+/// entries plus the future anchor make ref_idx > 0 select a distinct picture.
+const MAX_B_NEG: usize = 2;
+/// Maximum number of references kept per list for the explicit-prediction RD.
+const MAX_EXPLICIT_REFS: usize = 2;
 
 /// Tightly packed 8-bit 4:2:0 planes of one picture.
 struct PackedPlanes {
@@ -674,18 +679,43 @@ impl<'a> SliceCoder<'a> {
         let (merge_idx, merge_field, merge_pred, merge_sse) =
             best_merge.expect("zero merge candidate always exists");
 
-        // Per-list motion search from the merge/zero predictors, then AMVP.
+        // Per-list motion search over every active reference. The best two
+        // references of each list are kept (by luma SSD) so the direction RD
+        // can compare bi pairs, not only the per-list winner.
         let src_luma = &self.planes.luma[y0 * stride + x0..];
-        let mut target = [Mv::ZERO; 2];
-        for (list, slot) in target.iter_mut().enumerate().take(nb_lists) {
-            if let Some(reference) = self.ref_pics[list].first() {
-                *slot =
+        let mut ref_cands: [Vec<(u32, Mv, u64)>; 2] = [Vec::new(), Vec::new()];
+        for list in 0..nb_lists {
+            for (ri, reference) in self.ref_pics[list].iter().enumerate() {
+                if ri as u32 >= self.sh.nb_refs[list] {
+                    break;
+                }
+                let mv =
                     inter::motion_estimate(src_luma, stride, reference, &merge_mvs[list], block);
+                let pred = inter::mc_predict_luma(reference, mv, block);
+                let ssd = intra::sse(src_luma, stride, &pred, size);
+                ref_cands[list].push((ri as u32, mv, ssd));
             }
+            ref_cands[list].sort_unstable_by_key(|&(_, _, ssd)| ssd);
+            ref_cands[list].truncate(MAX_EXPLICIT_REFS);
         }
-        let mut mvp = [[Mv::ZERO; 2]; 2];
-        let mut mvd = [Mv::ZERO; 2];
-        let mut mvp_flag = [false; 2];
+
+        // Rate cost of ref_idx_lx: truncated unary, idx bins plus one when a
+        // smaller index is still possible.
+        let ref_bits = |idx: u32, n: u32| -> u32 {
+            if n <= 1 {
+                0
+            } else if idx + 1 >= n {
+                idx
+            } else {
+                idx + 1
+            }
+        };
+
+        // Best explicit prediction by RD. B may pick L0, L1 or bi; P only L0.
+        // Every kept reference combination is tried, so ref_idx > 0 is a real
+        // choice and not the same prediction under another index.
+        let mut best_explicit: Option<ExplicitChoice> = None;
+        let mut best_cost = f64::INFINITY;
         {
             let temporal = self.temporal_ctx();
             let mvc = MvCtx {
@@ -699,110 +729,112 @@ impl<'a> SliceCoder<'a> {
             let dist = |a: Mv, b: Mv| -> i32 {
                 i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
             };
-            for list in 0..nb_lists {
-                mvp[list] = inter::amvp_candidates(&mvc, x0 as i32, y0 as i32, list, 0);
-                let (flag, sel) =
-                    if dist(target[list], mvp[list][0]) <= dist(target[list], mvp[list][1]) {
-                        (false, mvp[list][0])
-                    } else {
-                        (true, mvp[list][1])
-                    };
-                mvp_flag[list] = flag;
-                mvd[list] = Mv {
-                    x: target[list].x.wrapping_sub(sel.x),
-                    y: target[list].y.wrapping_sub(sel.y),
+            // MVP flag choice and MVD of one (list, ref_idx, vector).
+            let mvp_mvd = |list: usize, ref_idx: u32, mv: Mv| -> (Mv, bool) {
+                let mvp = inter::amvp_candidates(&mvc, x0 as i32, y0 as i32, list, ref_idx as i8);
+                let (flag, sel) = if dist(mv, mvp[0]) <= dist(mv, mvp[1]) {
+                    (false, mvp[0])
+                } else {
+                    (true, mvp[1])
                 };
-            }
-        }
-
-        // Best explicit prediction direction by RD. B may pick L0, L1 or bi;
-        // P only ever codes L0.
-        let mut best_explicit: Option<ExplicitChoice> = None;
-        let mut best_cost = f64::INFINITY;
-        let directions: &[InterPredIdc] = if b_slice {
-            &[
-                InterPredIdc::PredL0,
-                InterPredIdc::PredL1,
-                InterPredIdc::PredBi,
-            ]
-        } else {
-            &[InterPredIdc::PredL0]
-        };
-        for &ip in directions {
-            let mut field = MvField {
-                mv: target,
-                ref_idx: [0, 0],
-                pred_flag: match ip {
-                    InterPredIdc::PredL0 => PredFlag::L0,
-                    InterPredIdc::PredL1 => PredFlag::L1,
-                    InterPredIdc::PredBi => PredFlag::BI,
-                },
-            };
-            let mut mvd = mvd;
-            let mut mvp_flag = mvp_flag;
-            if ip == InterPredIdc::PredBi {
-                // The two lists were searched independently; the coded signal
-                // is their average, so refine the pair jointly and re-derive
-                // the MVP of each refined vector.
-                let (mv0, mv1) = inter::refine_bipred(
-                    (self.ref_pics[0][0], self.ref_pics[1][0]),
-                    (target[0], target[1]),
-                    src_luma,
-                    stride,
-                    block,
-                );
-                let temporal = self.temporal_ctx();
-                let mvc = MvCtx {
-                    geo: self.geo,
-                    na,
-                    mvf: &self.mvf,
-                    rpl: &self.rpl,
-                    sh: &self.sh,
-                    temporal: temporal.as_ref(),
-                };
-                let dist = |a: Mv, b: Mv| -> i32 {
-                    i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
-                };
-                for (list, mv) in [(0usize, mv0), (1usize, mv1)] {
-                    let cands = inter::amvp_candidates(&mvc, x0 as i32, y0 as i32, list, 0);
-                    let (flag, sel) = if dist(mv, cands[0]) <= dist(mv, cands[1]) {
-                        (false, cands[0])
-                    } else {
-                        (true, cands[1])
-                    };
-                    mvp_flag[list] = flag;
-                    mvd[list] = Mv {
+                (
+                    Mv {
                         x: mv.x.wrapping_sub(sel.x),
                         y: mv.y.wrapping_sub(sel.y),
+                    },
+                    flag,
+                )
+            };
+            let mut eval = |ip: InterPredIdc, r0: (u32, Mv, u64), r1: (u32, Mv, u64)| {
+                let mut field = MvField {
+                    pred_flag: match ip {
+                        InterPredIdc::PredL0 => PredFlag::L0,
+                        InterPredIdc::PredL1 => PredFlag::L1,
+                        InterPredIdc::PredBi => PredFlag::BI,
+                    },
+                    ..Default::default()
+                };
+                let mut mvd = [Mv::ZERO; 2];
+                let mut mvp_flag = [false; 2];
+                let mut bits = match ip {
+                    InterPredIdc::PredL0 | InterPredIdc::PredL1 => 4,
+                    InterPredIdc::PredBi => 8,
+                };
+                for (list, cand) in [(L0, r0), (L1, r1)] {
+                    let used = match list {
+                        L0 => field.pred_flag.has_l0(),
+                        _ => field.pred_flag.has_l1(),
                     };
-                    field.mv[list] = mv;
+                    if !used {
+                        continue;
+                    }
+                    field.ref_idx[list] = cand.0 as i8;
+                    field.mv[list] = cand.1;
                 }
+                if ip == InterPredIdc::PredBi {
+                    // The two lists were searched independently; the coded
+                    // signal is their average, so refine the pair jointly and
+                    // re-derive the MVP of each refined vector.
+                    let (mv0, mv1) = inter::refine_bipred(
+                        (
+                            self.ref_pics[0][r0.0 as usize],
+                            self.ref_pics[1][r1.0 as usize],
+                        ),
+                        (field.mv[0], field.mv[1]),
+                        src_luma,
+                        stride,
+                        block,
+                    );
+                    field.mv = [mv0, mv1];
+                }
+                for list in 0..nb_lists {
+                    let used = match list {
+                        L0 => field.pred_flag.has_l0(),
+                        _ => field.pred_flag.has_l1(),
+                    };
+                    if !used {
+                        continue;
+                    }
+                    let (m, flag) = mvp_mvd(list, field.ref_idx[list] as u32, field.mv[list]);
+                    mvd[list] = m;
+                    mvp_flag[list] = flag;
+                    bits +=
+                        ref_bits(field.ref_idx[list] as u32, self.sh.nb_refs[list]) + mvd_bits(m);
+                }
+                let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block)
+                else {
+                    return;
+                };
+                let sse = self.pred_sse(&pred, x0, y0);
+                let cost = sse as f64 + lambda2 * f64::from(bits);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_explicit = Some(ExplicitChoice {
+                        ip,
+                        field,
+                        pred,
+                        sse,
+                        bits,
+                        mvd,
+                        mvp_flag,
+                    });
+                }
+            };
+            for &c0 in &ref_cands[0] {
+                eval(InterPredIdc::PredL0, c0, c0);
             }
-            let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block) else {
-                continue;
-            };
-            let sse = self.pred_sse(&pred, x0, y0);
-            let bits = match ip {
-                InterPredIdc::PredL0 => 4 + mvd_bits(mvd[0]),
-                InterPredIdc::PredL1 => 4 + mvd_bits(mvd[1]),
-                InterPredIdc::PredBi => 8 + mvd_bits(mvd[0]) + mvd_bits(mvd[1]),
-            };
-            let cost = sse as f64 + lambda2 * f64::from(bits);
-            if cost < best_cost {
-                best_cost = cost;
-                best_explicit = Some(ExplicitChoice {
-                    ip,
-                    field,
-                    pred,
-                    sse,
-                    bits,
-                    mvd,
-                    mvp_flag,
-                });
+            if b_slice {
+                for &c1 in &ref_cands[1] {
+                    eval(InterPredIdc::PredL1, c1, c1);
+                }
+                for &c0 in &ref_cands[0] {
+                    for &c1 in &ref_cands[1] {
+                        eval(InterPredIdc::PredBi, c0, c1);
+                    }
+                }
             }
         }
         let explicit = best_explicit.expect("L0 prediction always available");
-
         // Prefer merge unless explicit prediction pays for its MVDs with a
         // clearly better prediction.
         let merge_penalty = 2.0 + merge_idx as f64;
@@ -871,7 +903,7 @@ impl<'a> SliceCoder<'a> {
                             continue;
                         }
                         if self.sh.nb_refs[list] > 1 {
-                            self.encode_ref_idx(0, self.sh.nb_refs[list]);
+                            self.encode_ref_idx(field.ref_idx[list] as u32, self.sh.nb_refs[list]);
                         }
                         self.encode_mvd(explicit.mvd[list]);
                         self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, explicit.mvp_flag[list]);
@@ -1731,15 +1763,31 @@ impl HevcEncoder {
         let b_slice = slice_type == SliceType::B;
         let use_sps_rps = !b_slice && self.bframes == 0;
 
-        let neg: Vec<i32> = vec![before];
+        // Past references on the DPB, nearest first. The DPB keeps the
+        // current mini-GOP's pictures, so a B picture can predict from the
+        // earlier B of its pyramid and from the previous anchor. At most two
+        // negative entries are signalled: with the future anchor, L0 then
+        // carries two distinct past pictures, so ref_idx > 0 selects a
+        // different reference instead of the same pair swapped. P pictures
+        // keep a single reference.
+        let mut neg: Vec<i32> = if b_slice {
+            refs.iter()
+                .filter(|e| e.pic.poc < poc)
+                .map(|e| e.pic.poc)
+                .collect()
+        } else {
+            vec![before]
+        };
+        neg.sort_unstable_by(|a, b| b.cmp(a));
+        neg.dedup();
+        neg.truncate(MAX_B_NEG);
+        if neg.is_empty() {
+            neg.push(before);
+        }
         let pos: Vec<i32> = after.into_iter().collect();
-        // B pictures activate both list entries when the RPS has two used
-        // pictures: that exercises ref_idx_l0/l1. P pictures have a single
-        // reference.
-        let nb_refs: [u32; 2] = if b_slice && !pos.is_empty() {
-            [2, 2]
-        } else if b_slice {
-            [1, 1]
+        let nb_refs: [u32; 2] = if b_slice {
+            let n = (neg.len() + pos.len()) as u32;
+            [n, n]
         } else {
             [1, 0]
         };
