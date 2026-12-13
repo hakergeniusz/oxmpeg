@@ -60,6 +60,14 @@ pub struct EncoderParams {
     /// short-term RPS lists the previous `refs` pictures and the PPS makes
     /// them all active by default.
     pub refs: usize,
+    /// Temporal motion-vector prediction enabled in the SPS. Inter slices then
+    /// signal `slice_temporal_mvp_enabled_flag` and may use the collocated
+    /// picture's motion field as a merge/AMVP candidate.
+    pub tmvp: bool,
+    /// Pictures are coded out of display order (a future reference before the
+    /// B pictures between it and the previous reference), so the SPS
+    /// advertises one reordered picture and a deeper DPB.
+    pub reorder: bool,
 }
 
 impl EncoderParams {
@@ -102,7 +110,16 @@ impl EncoderParams {
             sao: true,
             amp: true,
             refs: 1,
+            tmvp: true,
+            reorder: false,
         })
+    }
+
+    /// `max_dec_pic_buffering_minus1` signalled in the VPS and SPS: room for
+    /// every kept reference plus the current picture, and two more pictures
+    /// when reordering delays output.
+    fn max_dec_pic_buffering_minus1(&self) -> u32 {
+        self.refs.max(2) as u32 + if self.reorder { 2 } else { 0 }
     }
 
     /// `profile_tier_level( profilePresentFlag = 1, maxNumSubLayersMinus1 = 0 )`
@@ -142,8 +159,8 @@ impl EncoderParams {
         bw.put_bit(false); // vps_sub_layer_ordering_info_present_flag
         // The reference pictures plus the current one must fit the DPB.
         // (refs = 1 keeps the historical value 2.)
-        bw.put_ue(self.refs.max(2) as u32); // vps_max_dec_pic_buffering_minus1[0]
-        bw.put_ue(0); // vps_max_num_reorder_pics[0]
+        bw.put_ue(self.max_dec_pic_buffering_minus1()); // vps_max_dec_pic_buffering_minus1[0]
+        bw.put_ue(u32::from(self.reorder)); // vps_max_num_reorder_pics[0]
         bw.put_ue(0); // vps_max_latency_increase_plus1[0]
         bw.put_bits(0, 6); // vps_max_layer_id
         bw.put_ue(0); // vps_num_layer_sets_minus1
@@ -169,8 +186,8 @@ impl EncoderParams {
         bw.put_ue(0); // bit_depth_chroma_minus8
         bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
         bw.put_bit(false); // sps_sub_layer_ordering_info_present_flag
-        bw.put_ue(self.refs.max(2) as u32); // sps_max_dec_pic_buffering_minus1[0]
-        bw.put_ue(0); // sps_max_num_reorder_pics[0]
+        bw.put_ue(self.max_dec_pic_buffering_minus1()); // sps_max_dec_pic_buffering_minus1[0]
+        bw.put_ue(u32::from(self.reorder)); // sps_max_num_reorder_pics[0]
         bw.put_ue(0); // sps_max_latency_increase_plus1[0]
         bw.put_ue(MIN_CB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3
         bw.put_ue(CTB_LOG2 - MIN_CB_LOG2); // log2_diff_max_min_luma_coding_block_size
@@ -199,7 +216,7 @@ impl EncoderParams {
             bw.put_bit(true); // used_by_curr_pic_s0_flag
         }
         bw.put_bit(false); // long_term_ref_pics_present_flag
-        bw.put_bit(false); // sps_temporal_mvp_enabled_flag
+        bw.put_bit(self.tmvp); // sps_temporal_mvp_enabled_flag
         bw.put_bit(false); // strong_intra_smoothing_enabled_flag
         bw.put_bit(false); // vui_parameters_present_flag
         bw.put_bit(false); // sps_extension_present_flag

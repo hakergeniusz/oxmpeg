@@ -55,6 +55,16 @@
 //! - `bframes` (0..=3, default 0): low-delay B pictures between reference
 //!   pictures. Both lists come from already coded references; each PU may
 //!   be L0, L1 or bi-predicted.
+//! - `tmvp` (default on): enable temporal motion-vector prediction in the
+//!   SPS. Inter slices signal `slice_temporal_mvp_enabled_flag` and the
+//!   collocated picture's motion field joins the merge and AMVP candidate
+//!   lists.
+//! - `collocated` (0..=3, default 0): index of the collocated picture in the
+//!   collocated reference list (L0), i.e. `collocated_ref_idx`.
+//! - `reorder` (default off): code pictures in pyramid order, a future
+//!   reference before the B pictures between it and the previous reference.
+//!   L1 then points to a genuinely future picture instead of repeating L0, at
+//!   the cost of one picture of coding delay.
 
 #![forbid(unsafe_code)]
 

@@ -38,8 +38,8 @@ use oxmpeg_codec_hevc_cabac::tables::{HEVC_CONTEXTS, INIT_VALUES, ctx};
 use oxmpeg_codec_hevc_dsp::sao::{SaoParams, SaoType};
 use oxmpeg_codec_hevc_ps::{Pps, SliceHeader, SliceType, Sps, parse_pps, parse_sps};
 use oxmpeg_codec_hevc_refs::{
-    L0, L1, Mv, MvField, MvFieldTable, NeighbourAvailability, NeighbourCtbFlags, PartMode,
-    PredFlag, RefGeometry, RefPicList, set_neighbour_available,
+    HevcFrame, L0, L1, Mv, MvField, MvFieldTable, NeighbourAvailability, NeighbourCtbFlags,
+    PartMode, PredFlag, RefGeometry, RefPicList, TemporalCtx, set_neighbour_available,
 };
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
@@ -1073,7 +1073,6 @@ impl<'a> SliceCoder<'a> {
             (x0 / CTB_SIZE as usize) as i32,
             (y0 / CTB_SIZE as usize) as i32,
         );
-        let references = self.references;
         let lambda2 = self.lambda2();
         let quarter = size / 4;
         // PU geometry exactly like the decoder's hls_coding_unit: nU/nD split
@@ -1159,12 +1158,14 @@ impl<'a> SliceCoder<'a> {
             let mut merge_mvs: Vec<Mv> = Vec::new();
             let mut best_merge: Option<(usize, MvField, PredBlock, u64)> = None;
             {
+                let temporal = self.temporal_ctx();
                 let mvc = MvCtx {
                     geo: self.geo,
                     na,
                     mvf: &self.mvf,
                     rpl: &self.rpl,
                     sh: &self.sh,
+                    temporal: temporal.as_ref(),
                 };
                 for mi in 0..self.sh.max_num_merge_cand as usize {
                     let field = inter::merge_candidate(
@@ -1181,7 +1182,8 @@ impl<'a> SliceCoder<'a> {
                     // Candidates naming a not-yet-existing reference (the
                     // first inter pictures) are kept in the list but never
                     // chosen: the encoder cannot predict them.
-                    let Some(reference) = references.get(field.ref_idx[0].max(0) as usize) else {
+                    let Some(reference) = self.reference(L0, field.ref_idx[0].max(0) as usize)
+                    else {
                         continue;
                     };
                     let pred = inter::mc_predict(reference, mv, Block::new(px, py, pw, ph));
@@ -1202,16 +1204,20 @@ impl<'a> SliceCoder<'a> {
             let block = Block::new(px, py, pw, ph);
             let num_refs = self.sh.nb_refs[L0] as usize;
             let mut best_amvp: Option<(usize, Mv, bool, Mv, PredBlock, u64, f64)> = None;
-            for ref_idx in 0..references.len() {
-                let reference = &references[ref_idx];
+            for ref_idx in 0..num_refs {
+                let Some(reference) = self.reference(L0, ref_idx) else {
+                    continue;
+                };
                 let target = inter::motion_estimate(src_luma, stride, reference, &merge_mvs, block);
                 let mvp = {
+                    let temporal = self.temporal_ctx();
                     let mvc = MvCtx {
                         geo: self.geo,
                         na,
                         mvf: &self.mvf,
                         rpl: &self.rpl,
                         sh: &self.sh,
+                        temporal: temporal.as_ref(),
                     };
                     inter::amvp_candidates(
                         &mvc, px as i32, py as i32, pw as i32, ph as i32, ref_idx, L0,
@@ -1512,27 +1518,65 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
+    /// The reference picture a `(list, ref_idx)` pair names through this
+    /// slice's reference lists. `None` when the entry is not active or the
+    /// picture is not in the DPB.
+    fn reference(&self, list: usize, ref_idx: usize) -> Option<&RefPicture> {
+        if ref_idx >= self.rpl[list].nb_refs {
+            return None;
+        }
+        let poc = self.rpl[list].list[ref_idx];
+        self.references.iter().find(|r| r.poc() == poc)
+    }
+
+    /// Collocated context for temporal MVP, the decoder's `make_temporal`:
+    /// the collocated picture is `rpl[collocated_list][collocated_ref_idx]`
+    /// of this slice and its motion field is read at each PU's position.
+    fn temporal_ctx(&self) -> Option<TemporalCtx<'_>> {
+        if !self.sh.slice_temporal_mvp_enabled_flag {
+            return None;
+        }
+        let list = self.sh.collocated_list;
+        let idx = self.sh.collocated_ref_idx as usize;
+        if idx >= self.rpl[list].nb_refs {
+            return None;
+        }
+        let poc = self.rpl[list].list[idx];
+        let reference = self.references.iter().find(|r| r.poc() == poc)?;
+        Some(TemporalCtx {
+            poc: self.sh.poc,
+            col_frame: &reference.frame,
+            col_mvf: &reference.frame.tab_mvf,
+            cur_rpl: &self.rpl,
+            collocated_list: list,
+            temporal_mvp_enabled: true,
+        })
+    }
+
     /// Motion compensation of one stored motion field, honouring its
     /// prediction direction and per-list reference indices.
     fn mc_field(&self, field: MvField, block: Block) -> PredBlock {
-        let references = self.references;
         if field.pred_flag == PredFlag::BI {
             inter::mc_predict_bi(
-                &references[field.ref_idx[0].max(0) as usize],
+                self.reference(L0, field.ref_idx[0].max(0) as usize)
+                    .expect("bi merge candidate references are in the DPB"),
                 field.mv[0],
-                &references[field.ref_idx[1].max(0) as usize],
+                self.reference(L1, field.ref_idx[1].max(0) as usize)
+                    .expect("bi merge candidate references are in the DPB"),
                 field.mv[1],
                 block,
             )
         } else if field.pred_flag.has_l0() {
             inter::mc_predict(
-                &references[field.ref_idx[0].max(0) as usize],
+                self.reference(L0, field.ref_idx[0].max(0) as usize)
+                    .expect("L0 merge candidate reference is in the DPB"),
                 field.mv[0],
                 block,
             )
         } else {
             inter::mc_predict(
-                &references[field.ref_idx[1].max(0) as usize],
+                self.reference(L1, field.ref_idx[1].max(0) as usize)
+                    .expect("L1 merge candidate reference is in the DPB"),
                 field.mv[1],
                 block,
             )
@@ -1554,22 +1598,25 @@ impl<'a> SliceCoder<'a> {
         list: usize,
         predictors: &[Mv],
     ) -> Option<AmvpChoice> {
-        let references = self.references;
         let stride = self.params.width as usize;
         let num_refs = self.sh.nb_refs[list] as usize;
         let src_luma = &self.planes.luma[py * stride + px..];
         let block = Block::new(px, py, pw, ph);
         let mut best: Option<AmvpChoice> = None;
-        for ref_idx in 0..references.len() {
-            let reference = &references[ref_idx];
+        for ref_idx in 0..num_refs {
+            let Some(reference) = self.reference(list, ref_idx) else {
+                continue;
+            };
             let target = inter::motion_estimate(src_luma, stride, reference, predictors, block);
             let mvp = {
+                let temporal = self.temporal_ctx();
                 let mvc = MvCtx {
                     geo: self.geo,
                     na,
                     mvf: &self.mvf,
                     rpl: &self.rpl,
                     sh: &self.sh,
+                    temporal: temporal.as_ref(),
                 };
                 inter::amvp_candidates(
                     &mvc, px as i32, py as i32, pw as i32, ph as i32, ref_idx, list,
@@ -1726,12 +1773,14 @@ impl<'a> SliceCoder<'a> {
             let mut merge_l1: Vec<Mv> = Vec::new();
             let mut best_merge: Option<(usize, MvField, PredBlock, u64)> = None;
             {
+                let temporal = self.temporal_ctx();
                 let mvc = MvCtx {
                     geo: self.geo,
                     na,
                     mvf: &self.mvf,
                     rpl: &self.rpl,
                     sh: &self.sh,
+                    temporal: temporal.as_ref(),
                 };
                 for mi in 0..self.sh.max_num_merge_cand as usize {
                     let field = inter::merge_candidate(
@@ -1742,8 +1791,7 @@ impl<'a> SliceCoder<'a> {
                         continue;
                     }
                     let ref_ok = |list: usize| -> bool {
-                        self.references
-                            .get(field.ref_idx[list].max(0) as usize)
+                        self.reference(list, field.ref_idx[list].max(0) as usize)
                             .is_some()
                     };
                     if field.pred_flag.has_l0() && !ref_ok(L0) {
@@ -1772,19 +1820,20 @@ impl<'a> SliceCoder<'a> {
             let a1 = self.amvp_search_list(na, px, py, pw, ph, L1, &merge_l1);
             // 4x8 and 8x4 PUs can only signal L0 or L1, never bi (7.3.8.6).
             let bi = match (&a0, &a1) {
-                (Some(l0), Some(l1)) if pw + ph != 12 => {
-                    let pred = inter::mc_predict_bi(
-                        &self.references[l0.ref_idx],
-                        l0.mv,
-                        &self.references[l1.ref_idx],
-                        l1.mv,
-                        block,
-                    );
-                    let sse = self.pred_sse_block(&pred, px, py, pw, ph);
-                    let penalty =
-                        l0.penalty + l1.penalty + f64::from(inter_pred_bins(pw, ph, PredFlag::BI));
-                    Some((pred, sse, penalty))
-                }
+                (Some(l0), Some(l1)) if pw + ph != 12 => match (
+                    self.reference(L0, l0.ref_idx),
+                    self.reference(L1, l1.ref_idx),
+                ) {
+                    (Some(r0), Some(r1)) => {
+                        let pred = inter::mc_predict_bi(r0, l0.mv, r1, l1.mv, block);
+                        let sse = self.pred_sse_block(&pred, px, py, pw, ph);
+                        let penalty = l0.penalty
+                            + l1.penalty
+                            + f64::from(inter_pred_bins(pw, ph, PredFlag::BI));
+                        Some((pred, sse, penalty))
+                    }
+                    _ => None,
+                },
                 _ => None,
             };
 
@@ -2983,7 +3032,16 @@ pub struct HevcEncoder {
     intra_part: IntraPart,
     /// B pictures between reference pictures (0 keeps every inter picture P).
     b_frames: usize,
-    /// POC of the next picture.
+    /// Index of the collocated picture in the collocated reference list.
+    collocated_ref_idx: u32,
+    /// Pyramid reordering: a future reference is coded before the B pictures
+    /// between it and the previous reference, so L1 points forward.
+    reorder: bool,
+    /// Frames waiting to be coded, in coding order, with their display POC.
+    ready: VecDeque<(Frame, i32)>,
+    /// One display-order frame held back until its future reference arrives.
+    held: Option<(Frame, i32)>,
+    /// Display index of the next input picture.
     poc: i32,
     /// Reconstructed reference pictures in L0 order: index 0 is the most
     /// recent picture (POC-1), index 1 the one before it, and so on, up to
@@ -3051,7 +3109,18 @@ impl HevcEncoder {
         // Reference pictures kept in the DPB. The SPS RPS, the PPS active
         // counts and the encoder's own reference buffer all follow this.
         params.refs = builder.options.get_i64("refs").unwrap_or(1).clamp(1, 4) as usize;
+        // Temporal MVP (collocated picture merge/AMVP candidate).
+        params.tmvp = builder.options.get_bool("tmvp").unwrap_or(true);
         let b_frames = builder.options.get_i64("bframes").unwrap_or(0).clamp(0, 3) as usize;
+        let collocated_ref_idx = builder
+            .options
+            .get_i64("collocated")
+            .unwrap_or(0)
+            .clamp(0, 3) as u32;
+        // Pyramid reordering: code the future reference first and the B in
+        // between second, so L1 points at a genuinely future picture.
+        let reorder = builder.options.get_bool("reorder").unwrap_or(false);
+        params.reorder = reorder;
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
@@ -3072,6 +3141,10 @@ impl HevcEncoder {
             pcm_fallback,
             intra_part,
             b_frames,
+            collocated_ref_idx,
+            reorder,
+            ready: VecDeque::new(),
+            held: None,
             poc: 0,
             references: Vec::new(),
             #[cfg(test)]
@@ -3150,7 +3223,7 @@ impl HevcEncoder {
             sao: sao_plan,
             intra_part: self.intra_part,
         };
-        let (slice_data, recon) = if self.params.sao {
+        let (slice_data, recon, mvf) = if self.params.sao {
             // Analysis pass without SAO syntax, then a final pass that codes
             // the parameters chosen from the deblocked reconstruction.
             let plan = {
@@ -3160,22 +3233,32 @@ impl HevcEncoder {
             };
             let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic)
+            (data, writer.pic, writer.mvf)
         } else {
             let mut writer = SliceCoder::new(make_setup(None), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic)
+            (data, writer.pic, writer.mvf)
         };
         #[cfg(test)]
         {
             self.last_recon = Some(recon.to_u8_planes());
         }
-        // An IDR flushes the DPB: it becomes the only reference.
+        // An IDR flushes the DPB: it becomes the only reference. Its motion
+        // field is all INTRA and it has no reference lists, exactly like the
+        // decoder's DPB frame for an I slice.
         self.references.clear();
-        self.references
-            .insert(0, RefPicture::from_picture(&recon, 0));
+        self.references.insert(
+            0,
+            RefPicture::from_picture(
+                &recon,
+                HevcFrame {
+                    poc: 0,
+                    tab_mvf: mvf,
+                    ..Default::default()
+                },
+            ),
+        );
         self.references.truncate(self.params.refs);
-        self.poc = 1;
 
         let mut out = bw.into_bytes();
         out.extend_from_slice(&slice_data);
@@ -3184,38 +3267,88 @@ impl HevcEncoder {
 
     /// Slice header and slice data of an inter picture (P or B) predicting
     /// from `self.references`.
-    fn inter_slice_rbsp(&mut self, planes: &PackedPlanes, slice_type: SliceType) -> Vec<u8> {
+    fn inter_slice_rbsp(
+        &mut self,
+        planes: &PackedPlanes,
+        slice_type: SliceType,
+        poc: i32,
+    ) -> Vec<u8> {
         let b_slice = slice_type == SliceType::B;
         let references = std::mem::take(&mut self.references);
-        let poc = self.poc;
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
-        // L0 is the short-term RPS in order: [poc-1, poc-2, ...]. Until `refs`
-        // pictures exist the slice header carries a shorter RPS of its own:
-        // FFmpeg refuses a non-IRAP slice that names a picture missing from
-        // the DPB, so the early pictures may only reference what exists.
-        let active = references.len().min(self.params.refs);
-        let use_sps_rps = active == self.params.refs;
         let mut rpl = [RefPicList::default(); 2];
-        for (i, reference) in references.iter().enumerate() {
-            rpl[L0].list[i] = reference.poc;
+        let (num_neg, num_pos, use_sps_rps);
+        if self.reorder {
+            // Pyramid order: L0 is every past picture (closest first), L1 the
+            // future reference, exactly the list order the decoder's
+            // slice_rpl builds from ST_CURR_BEF / ST_CURR_AFT.
+            let mut past: Vec<i32> = references
+                .iter()
+                .map(|r| r.poc())
+                .filter(|&p| p < poc)
+                .collect();
+            past.sort_by_key(|&p| poc - p);
+            past.truncate(self.params.refs);
+            let mut future: Vec<i32> = references
+                .iter()
+                .map(|r| r.poc())
+                .filter(|&p| p > poc)
+                .collect();
+            future.sort_by_key(|&p| p - poc);
+            future.truncate(1);
+            for (i, &p) in past.iter().enumerate() {
+                rpl[L0].list[i] = p;
+            }
+            rpl[L0].nb_refs = past.len();
+            for (i, &p) in future.iter().enumerate() {
+                rpl[L1].list[i] = p;
+            }
+            rpl[L1].nb_refs = future.len();
+            num_neg = past.len() as u32;
+            num_pos = future.len() as u32;
+            use_sps_rps = false;
+        } else {
+            // L0 is the short-term RPS in order: [poc-1, poc-2, ...]. Until
+            // `refs` pictures exist the slice header carries a shorter RPS of
+            // its own: FFmpeg refuses a non-IRAP slice that names a picture
+            // missing from the DPB, so the early pictures may only reference
+            // what exists.
+            let active = references.len().min(self.params.refs);
+            use_sps_rps = active == self.params.refs;
+            for (i, reference) in references.iter().enumerate() {
+                rpl[L0].list[i] = reference.poc();
+            }
+            rpl[L0].nb_refs = active;
+            if b_slice {
+                // No positive pictures in the RPS, so slice_rpl builds L1
+                // from ST_CURR_BEF as well: L1 is L0 entry for entry.
+                rpl[L1] = rpl[L0];
+            }
+            num_neg = active as u32;
+            num_pos = 0;
         }
-        rpl[L0].nb_refs = active;
-        if b_slice {
-            // No positive pictures in the RPS, so slice_rpl builds L1 from
-            // ST_CURR_BEF as well: L1 is L0 entry for entry.
-            rpl[L1] = rpl[L0];
-        }
+        // Temporal MVP needs a collocated picture with a real motion field:
+        // the IDR is the only intra picture, so every picture after the first
+        // P has one. The collocated picture is L0[0] by default.
+        let collocated_list = L0;
+        let tmvp = self.params.tmvp && poc >= 2 && rpl[collocated_list].nb_refs >= 1;
+        let collocated_ref_idx = self
+            .collocated_ref_idx
+            .min(rpl[collocated_list].nb_refs.saturating_sub(1) as u32);
         let short_term_rps = if use_sps_rps {
             self.sps.st_rps.first().cloned()
         } else {
             let mut rps = oxmpeg_codec_hevc_ps::ShortTermRps {
-                num_negative_pics: active as u32,
-                num_delta_pocs: active as u32,
-                used: (1u32 << active) - 1,
+                num_negative_pics: num_neg,
+                num_delta_pocs: num_neg + num_pos,
+                used: (1u32 << (num_neg + num_pos)) - 1,
                 ..Default::default()
             };
-            for i in 0..active {
-                rps.delta_poc[i] = -(i as i32) - 1;
+            for i in 0..num_neg as usize {
+                rps.delta_poc[i] = rpl[L0].list[i] - poc;
+            }
+            for i in 0..num_pos as usize {
+                rps.delta_poc[num_neg as usize + i] = rpl[L1].list[i] - poc;
             }
             Some(rps)
         };
@@ -3225,8 +3358,13 @@ impl HevcEncoder {
             pic_order_cnt_lsb: (poc & 15) as u32,
             poc,
             short_term_rps,
-            slice_temporal_mvp_enabled_flag: false,
-            nb_refs: [active as u32, if b_slice { active as u32 } else { 0 }],
+            slice_temporal_mvp_enabled_flag: tmvp,
+            collocated_list,
+            collocated_ref_idx,
+            nb_refs: [
+                rpl[L0].nb_refs as u32,
+                if b_slice { rpl[L1].nb_refs as u32 } else { 0 },
+            ],
             mvd_l1_zero_flag: false,
             max_num_merge_cand: MAX_MERGE_CAND,
             slice_qp: self.qp,
@@ -3256,12 +3394,25 @@ impl HevcEncoder {
             // short_term_ref_pic_set(stRpsIdx = num_short_term_ref_pic_sets):
             // stRpsIdx != 0, so the prediction flag comes first.
             bw.put_bit(false); // inter_ref_pic_set_prediction_flag
-            bw.put_ue(active as u32); // num_negative_pics
-            bw.put_ue(0); // num_positive_pics
-            for _ in 0..active {
-                bw.put_ue(0); // delta_poc_s0_minus1: consecutive, delta 1 each
+            bw.put_ue(num_neg); // num_negative_pics
+            bw.put_ue(num_pos); // num_positive_pics
+            let mut prev = 0i32;
+            for i in 0..num_neg as usize {
+                let delta = rpl[L0].list[i] - poc;
+                bw.put_ue((prev - delta - 1) as u32); // delta_poc_s0_minus1
+                prev = delta;
                 bw.put_bit(true); // used_by_curr_pic_s0_flag
             }
+            let mut prev = 0i32;
+            for i in 0..num_pos as usize {
+                let delta = rpl[L1].list[i] - poc;
+                bw.put_ue((delta - prev - 1) as u32); // delta_poc_s1_minus1
+                prev = delta;
+                bw.put_bit(true); // used_by_curr_pic_s1_flag
+            }
+        }
+        if self.params.tmvp {
+            bw.put_bit(tmvp); // slice_temporal_mvp_enabled_flag
         }
         if self.params.sao {
             bw.put_bit(true); // slice_sao_luma_flag
@@ -3271,13 +3422,21 @@ impl HevcEncoder {
             bw.put_bit(false); // num_ref_idx_active_override_flag (PPS default)
         } else {
             bw.put_bit(true); // num_ref_idx_active_override_flag
-            bw.put_ue(active as u32 - 1); // num_ref_idx_l0_active_minus1
+            bw.put_ue(rpl[L0].nb_refs as u32 - 1); // num_ref_idx_l0_active_minus1
             if b_slice {
-                bw.put_ue(active as u32 - 1); // num_ref_idx_l1_active_minus1
+                bw.put_ue(rpl[L1].nb_refs as u32 - 1); // num_ref_idx_l1_active_minus1
             }
         }
         if b_slice {
             bw.put_bit(false); // mvd_l1_zero_flag: every L1 MVD is coded
+        }
+        if tmvp {
+            if b_slice {
+                bw.put_bit(collocated_list == L0); // collocated_from_l0_flag
+            }
+            if sh.nb_refs[collocated_list] > 1 {
+                bw.put_ue(collocated_ref_idx); // collocated_ref_idx
+            }
         }
         bw.put_ue(0); // five_minus_max_num_merge_cand
         bw.put_se(self.qp - 26); // slice_qp_delta
@@ -3299,7 +3458,7 @@ impl HevcEncoder {
             sao: sao_plan,
             intra_part: self.intra_part,
         };
-        let (slice_data, recon) = if self.params.sao {
+        let (slice_data, recon, mvf) = if self.params.sao {
             // Analysis pass without SAO syntax, then a final pass that codes
             // the parameters chosen from the deblocked reconstruction.
             let plan = {
@@ -3309,30 +3468,47 @@ impl HevcEncoder {
             };
             let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic)
+            (data, writer.pic, writer.mvf)
         } else {
             let mut writer = SliceCoder::new(make_setup(None), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic)
+            (data, writer.pic, writer.mvf)
         };
         #[cfg(test)]
         {
             self.last_recon = Some(recon.to_u8_planes());
         }
         // The new picture becomes L0[0]; the oldest reference falls out of
-        // the RPS (and the DPB) once `refs` are kept.
+        // the RPS (and the DPB) once `refs` are kept. Its DPB frame carries
+        // the motion field and reference lists temporal MVP will read.
         self.references = references;
-        self.references
-            .insert(0, RefPicture::from_picture(&recon, poc));
-        self.references.truncate(self.params.refs);
-        self.poc = poc + 1;
+        self.references.insert(
+            0,
+            RefPicture::from_picture(
+                &recon,
+                HevcFrame {
+                    poc,
+                    tab_mvf: mvf,
+                    rpl: vec![rpl],
+                    rpl_tab: vec![0; ctb_count as usize],
+                    ..Default::default()
+                },
+            ),
+        );
+        if self.reorder {
+            // Keep a window of `refs` past pictures around the future one.
+            self.references.sort_by_key(|r| std::cmp::Reverse(r.poc()));
+            self.references.truncate(self.params.refs + 1);
+        } else {
+            self.references.truncate(self.params.refs);
+        }
 
         let mut out = bw.into_bytes();
         out.extend_from_slice(&slice_data);
         out
     }
 
-    fn encode_frame(&mut self, frame: &Frame) -> Result<Packet> {
+    fn encode_frame(&mut self, frame: &Frame, poc: i32) -> Result<Packet> {
         let video = frame.video().ok_or(Error::InvalidData)?;
         if video.width != self.params.width || video.height != self.params.height {
             return Err(Error::InvalidArgument);
@@ -3344,18 +3520,26 @@ impl HevcEncoder {
         if let Some(rc) = &self.rate_control {
             self.qp = rc.qp_for_picture(idr);
         }
-        // Inter picture type: a repeating B...B P pattern when `bframes` is
-        // set (low-delay B: both lists come from already coded pictures, so
-        // no reordering is needed), plain P otherwise.
-        let b_slice = !idr
-            && self.b_frames > 0
-            && self.poc >= 2
-            && ((self.poc as usize - 2) % (self.b_frames + 1) < self.b_frames);
+        // Inter picture type. Without reordering: a repeating B...B P pattern
+        // when `bframes` is set (low-delay B, both lists from already coded
+        // pictures). With reordering: odd pictures are B between the previous
+        // and the next even picture, which was coded first; a final odd
+        // picture with no future reference stays P.
+        let b_slice = if self.reorder {
+            !idr && poc % 2 == 1 && self.references.iter().any(|r| r.poc() > poc)
+        } else {
+            !idr && self.b_frames > 0
+                && poc >= 2
+                && ((poc as usize - 2) % (self.b_frames + 1) < self.b_frames)
+        };
         let (slice_rbsp, nal_type) = if idr {
             (self.idr_slice_rbsp(&planes), NAL_TYPE_IDR_W_RADL)
         } else {
             let slice_type = if b_slice { SliceType::B } else { SliceType::P };
-            (self.inter_slice_rbsp(&planes, slice_type), NAL_TYPE_TRAIL_R)
+            (
+                self.inter_slice_rbsp(&planes, slice_type, poc),
+                NAL_TYPE_TRAIL_R,
+            )
         };
 
         let mut data = Vec::with_capacity(
@@ -3405,17 +3589,47 @@ impl Encoder for HevcEncoder {
     }
 
     fn receive_packet(&mut self) -> Result<Packet> {
-        if let Some(frame) = self.pending.pop_front() {
-            self.encode_frame(&frame)
-        } else if self.draining {
-            Err(Error::Eof)
-        } else {
-            Err(Error::Again)
+        loop {
+            if let Some((frame, poc)) = self.ready.pop_front() {
+                return self.encode_frame(&frame, poc);
+            }
+            if let Some(frame) = self.pending.pop_front() {
+                let poc = self.poc;
+                self.poc += 1;
+                if !self.reorder {
+                    return self.encode_frame(&frame, poc);
+                }
+                // Pyramid schedule: the IDR is coded at once, an odd picture
+                // is held until its future reference arrives, and an even
+                // picture is coded together with the held B before it.
+                if poc == 0 {
+                    return self.encode_frame(&frame, 0);
+                }
+                if poc % 2 == 1 {
+                    self.held = Some((frame, poc));
+                    continue;
+                }
+                self.ready.push_back((frame, poc));
+                if let Some(held) = self.held.take() {
+                    self.ready.push_back(held);
+                }
+                continue;
+            }
+            if self.draining {
+                if let Some(held) = self.held.take() {
+                    self.ready.push_back(held);
+                    continue;
+                }
+                return Err(Error::Eof);
+            }
+            return Err(Error::Again);
         }
     }
 
     fn flush(&mut self) {
         self.pending.clear();
+        self.ready.clear();
+        self.held = None;
         self.draining = false;
         self.references.clear();
         self.poc = 0;

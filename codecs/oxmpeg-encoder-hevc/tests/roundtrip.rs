@@ -468,6 +468,85 @@ fn b_slice_stream_decodes_identically_with_ffmpeg() {
     assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
 }
 
+/// Pyramid reordering: the future reference is coded first and the B
+/// between them predicts from both sides, so L1 points forward. Oxmpeg and
+/// FFmpeg must decode the stream identically.
+#[test]
+fn reordered_b_slice_stream_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 6);
+    let mut b = builder(64, 48);
+    b.options.set("refs", "2");
+    b.options.set("reorder", "1");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let mut stream = Vec::new();
+    // Reordering holds a frame back: one input frame can yield zero, one or
+    // two packets, so do not drain after each frame.
+    for frame in &frames {
+        enc.send_frame(Some(frame)).unwrap();
+        while let Ok(p) = enc.receive_packet() {
+            stream.extend_from_slice(p.data.data());
+        }
+    }
+    enc.send_frame(None).unwrap();
+    while let Ok(p) = enc.receive_packet() {
+        stream.extend_from_slice(p.data.data());
+    }
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "b-reorder") else {
+        return;
+    };
+    assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
+}
+
+/// Reordered pictures are coded in pyramid order but output in display
+/// order, so the decoder returns the frames sorted by POC.
+#[test]
+fn reordered_stream_outputs_display_order() {
+    let frames = moving_clip(64, 48, 6);
+    let mut b = builder(64, 48);
+    b.options.set("refs", "2");
+    b.options.set("reorder", "1");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let mut stream = Vec::new();
+    for frame in &frames {
+        enc.send_frame(Some(frame)).unwrap();
+        while let Ok(p) = enc.receive_packet() {
+            stream.extend_from_slice(p.data.data());
+        }
+    }
+    enc.send_frame(None).unwrap();
+    while let Ok(p) = enc.receive_packet() {
+        stream.extend_from_slice(p.data.data());
+    }
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    // Frame 0 is an IDR (lossy but close); every later frame is coded from
+    // its neighbours in display order, so the moving content lines up.
+    for (i, frame) in decoded.iter().enumerate().skip(1) {
+        let expected = &frames[i];
+        let a = frame.video().unwrap();
+        let e = expected.video().unwrap();
+        let (pa, pe) = (&a.planes[0], &e.planes[0]);
+        let (da, de) = (pa.buffer.data(), pe.buffer.data());
+        let mut sse = 0u64;
+        for y in 0..a.height as usize {
+            for x in 0..a.width as usize {
+                let d = i64::from(da[pa.offset + y * pa.linesize + x])
+                    - i64::from(de[pe.offset + y * pe.linesize + x]);
+                sse += (d * d) as u64;
+            }
+        }
+        let mse = sse as f64 / (a.width as f64 * a.height as f64);
+        let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10();
+        assert!(psnr > 25.0, "frame {i}: luma PSNR {psnr:.2} dB");
+    }
+}
+
 /// At equal QP, P pictures must beat all-intra on moving content.
 #[test]
 fn p_slice_improves_psnr_over_all_intra() {

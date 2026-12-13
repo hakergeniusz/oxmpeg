@@ -12,8 +12,8 @@ use oxmpeg_codec_hevc_dsp::inter::{
 };
 use oxmpeg_codec_hevc_ps::SliceHeader;
 use oxmpeg_codec_hevc_refs::{
-    L0, Mv, MvField, MvFieldTable, MvpParams, NeighbourAvailability, PartMode, RefGeometry,
-    RefPicList, luma_mv_merge_mode, luma_mv_mvp_mode,
+    HevcFrame, L0, Mv, MvField, MvFieldTable, MvpParams, NeighbourAvailability, PartMode,
+    RefGeometry, RefPicList, TemporalCtx, luma_mv_merge_mode, luma_mv_mvp_mode,
 };
 
 use crate::intra::Picture;
@@ -23,12 +23,21 @@ pub const PAD: usize = 16;
 
 /// One reconstructed picture kept as the reference for the next P slice.
 pub struct RefPicture {
-    pub poc: i32,
     pub width: usize,
     pub height: usize,
     /// Plane samples with [`PAD`] samples of edge-replicated padding.
     pub planes: [Vec<u16>; 3],
     pub strides: [usize; 3],
+    /// POC, per-PU motion field and reference lists of this picture: the
+    /// collocated data temporal MVP reads (the decoder's DPB frame).
+    pub frame: HevcFrame,
+}
+
+impl RefPicture {
+    /// Display order POC of the picture.
+    pub fn poc(&self) -> i32 {
+        self.frame.poc
+    }
 }
 
 /// Edge-replicate one plane into a padded buffer.
@@ -47,7 +56,10 @@ fn pad_plane(src: &[u16], width: usize, height: usize) -> (Vec<u16>, usize) {
 
 impl RefPicture {
     /// Pad a reconstructed picture's planes for motion compensation.
-    pub fn from_picture(pic: &Picture, poc: i32) -> Self {
+    ///
+    /// `frame` is the picture's motion field and reference lists as the
+    /// decoder stores them in its DPB frame; its POC is the picture's POC.
+    pub fn from_picture(pic: &Picture, frame: HevcFrame) -> Self {
         let mut planes = [Vec::new(), Vec::new(), Vec::new()];
         let mut strides = [0usize; 3];
         for c in 0..3 {
@@ -56,11 +68,11 @@ impl RefPicture {
             strides[c] = s;
         }
         Self {
-            poc,
             width: pic.widths[0],
             height: pic.heights[0],
             planes,
             strides,
+            frame,
         }
     }
 
@@ -280,6 +292,9 @@ pub struct MvCtx<'a> {
     pub mvf: &'a MvFieldTable,
     pub rpl: &'a [RefPicList; 2],
     pub sh: &'a SliceHeader,
+    /// Collocated context for temporal MVP, `None` when the slice has no
+    /// usable collocated picture.
+    pub temporal: Option<&'a TemporalCtx<'a>>,
 }
 
 /// Merge candidate `idx` exactly as the decoder derives it for this PU:
@@ -315,7 +330,7 @@ pub fn merge_candidate(
         cu_x,
         cu_y,
         idx,
-        None,
+        ctx.temporal,
     )
 }
 
@@ -336,7 +351,7 @@ pub fn amvp_candidates(
         cur_mvf: ctx.mvf,
         cur_rpl: ctx.rpl,
         poc: ctx.sh.poc,
-        temporal: None,
+        temporal: ctx.temporal,
     };
     let mut out = [Mv::ZERO; 2];
     for (flag, slot) in out.iter_mut().enumerate() {
