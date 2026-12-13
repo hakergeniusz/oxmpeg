@@ -15,7 +15,10 @@ use oxmpeg_codec_h264::mc::{
     mv_to_ref_pos_luma,
 };
 use oxmpeg_codec_h264::mvpred::{self, MvContext};
-use oxmpeg_codec_h264::tables::{ZIGZAG_SCAN_4X4, ZIGZAG_SCAN_8X8, ZIGZAG_SCAN_8X8_CAVLC};
+use oxmpeg_codec_h264::tables::{
+    FIELD_SCAN_4X4, FIELD_SCAN_8X8, FIELD_SCAN_8X8_CAVLC, ZIGZAG_SCAN_4X4, ZIGZAG_SCAN_8X8,
+    ZIGZAG_SCAN_8X8_CAVLC,
+};
 
 use crate::bitwriter::{BitWriter, BitWriterCheckpoint, se_len, ue_len};
 use crate::cabac_syntax::{CabacSlice, NnzView};
@@ -286,6 +289,34 @@ pub struct ColocatedPic {
 /// (`i4x4_y * 4 + i4x4_x`) of the 4x4 luma block (H.264 6.4.3).
 const SCAN_TO_RASTER: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
 
+/// 4x4 coefficient scan of a macroblock: field-coded MBAFF macroblocks scan
+/// column-first (H.264 8.5.6, FFmpeg field_scan).
+fn coeff_scan_4x4(field: bool) -> &'static [u8; 16] {
+    if field {
+        &FIELD_SCAN_4X4
+    } else {
+        &ZIGZAG_SCAN_4X4
+    }
+}
+
+/// 8x8 coefficient scan for the CABAC significance map.
+fn coeff_scan_8x8(field: bool) -> &'static [u8; 64] {
+    if field {
+        &FIELD_SCAN_8X8
+    } else {
+        &ZIGZAG_SCAN_8X8
+    }
+}
+
+/// 8x8 CAVLC sub-block scans (four 4x4 blocks each).
+fn coeff_scan_8x8_cavlc(field: bool) -> &'static [[u8; 16]; 4] {
+    if field {
+        &FIELD_SCAN_8X8_CAVLC
+    } else {
+        &ZIGZAG_SCAN_8X8_CAVLC
+    }
+}
+
 // `luma_dc_dequant_idct` scatters its output to FFmpeg's block indices with
 // `BLOCK_MAP = [0,1,4,5, 2,3,6,7, 8,9,12,13, 10,11,14,15]` (h264 x_offset),
 // which is exactly the 8x8-group scan order above and is its own inverse, so
@@ -308,7 +339,7 @@ fn chroma_qp(qp: u8) -> u8 {
 /// exactly like the decoder's `gather_top`/`gather_left`/`gather_top_left`.
 fn gather<const N: usize>(
     plane: &[u8],
-    stride: usize,
+    view: MbView,
     x: usize,
     y: usize,
     has_top: bool,
@@ -318,18 +349,44 @@ fn gather<const N: usize>(
     let mut left = [128u8; N];
     let mut top_left = 128u8;
     if has_top {
-        let row = (y - 1) * stride + x;
+        let row = view.above(x, y);
         top.copy_from_slice(&plane[row..row + N]);
     }
     if has_left {
         for (i, sample) in left.iter_mut().enumerate() {
-            *sample = plane[y * stride + x - 1 + i * stride];
+            *sample = plane[view.at(x - 1, y + i)];
         }
     }
     if has_top && has_left {
-        top_left = plane[(y - 1) * stride + x - 1];
+        top_left = plane[view.above(x - 1, y)];
     }
     (top, left, top_left)
+}
+
+/// Sample view of one macroblock inside a picture plane: the offset of its
+/// first coded sample and the distance between successive coded rows.
+///
+/// Frame-coded macroblocks are contiguous (stride = plane stride). An MBAFF
+/// field-coded macroblock addresses one field of the pair's 32-row region:
+/// the stride doubles and the base is the field's first row (H.264 6.4.3).
+#[derive(Clone, Copy, Debug)]
+struct MbView {
+    base: usize,
+    stride: usize,
+}
+
+impl MbView {
+    /// Offset of the sample at macroblock-local `(x, y)`.
+    fn at(&self, x: usize, y: usize) -> usize {
+        self.base + y * self.stride + x
+    }
+
+    /// Offset of the sample one row above macroblock-local `(x, y)`; only
+    /// valid when the top neighbour exists.
+    fn above(&self, x: usize, y: usize) -> usize {
+        debug_assert!(self.base + y * self.stride >= self.stride);
+        self.base + y * self.stride - self.stride + x
+    }
 }
 
 /// Gathers the references of one Intra_4x4 block: eight top samples (four
@@ -338,7 +395,7 @@ fn gather<const N: usize>(
 /// decoder's `topright` pointer fallback does.
 fn gather_4x4(
     plane: &[u8],
-    stride: usize,
+    view: MbView,
     x: usize,
     y: usize,
     has_top: bool,
@@ -348,7 +405,7 @@ fn gather_4x4(
     let mut top = [128u8; 8];
     let mut left = [128u8; 4];
     if has_top {
-        let row = (y - 1) * stride + x;
+        let row = view.above(x, y);
         top[..4].copy_from_slice(&plane[row..row + 4]);
         if has_top_right {
             top[4..].copy_from_slice(&plane[row + 4..row + 8]);
@@ -359,11 +416,11 @@ fn gather_4x4(
     }
     if has_left {
         for (i, sample) in left.iter_mut().enumerate() {
-            *sample = plane[y * stride + x - 1 + i * stride];
+            *sample = plane[view.at(x - 1, y + i)];
         }
     }
     let top_left = if has_top && has_left {
-        plane[(y - 1) * stride + x - 1]
+        plane[view.above(x - 1, y)]
     } else {
         128
     };
@@ -374,7 +431,7 @@ fn gather_4x4(
 /// (eight top, eight top-right), eight left samples and the top-left sample.
 fn gather_8x8(
     plane: &[u8],
-    stride: usize,
+    view: MbView,
     x: usize,
     y: usize,
     has_top: bool,
@@ -384,7 +441,7 @@ fn gather_8x8(
     let mut top = [128u8; 16];
     let mut left = [128u8; 8];
     if has_top {
-        let row = (y - 1) * stride + x;
+        let row = view.above(x, y);
         top[..8].copy_from_slice(&plane[row..row + 8]);
         if has_top_right {
             top[8..].copy_from_slice(&plane[row + 8..row + 16]);
@@ -395,11 +452,11 @@ fn gather_8x8(
     }
     if has_left {
         for (i, sample) in left.iter_mut().enumerate() {
-            *sample = plane[y * stride + x - 1 + i * stride];
+            *sample = plane[view.at(x - 1, y + i)];
         }
     }
     let top_left = if has_top && has_left {
-        plane[(y - 1) * stride + x - 1]
+        plane[view.above(x - 1, y)]
     } else {
         128
     };
@@ -417,8 +474,15 @@ fn top_right_4x4(
     bx: usize,
     by: usize,
     mbaff: bool,
+    field: bool,
 ) -> bool {
     if by == 0 {
+        if field {
+            // The field row above belongs to the previous pair row, which is
+            // fully reconstructed; the top-right MB is available unless it
+            // leaves the picture (H.264 6.4.6).
+            return mb_y >= 2 && (bx < 3 || mb_x + 1 < mb_width);
+        }
         // MBAFF codes a picture in macroblock pairs (top, bottom per column),
         // so the MB to the right of a pair-bottom MB is not reconstructed yet
         // and the decoder treats its samples as unavailable.
@@ -442,8 +506,12 @@ fn top_right_8x8(
     bx8: usize,
     by8: usize,
     mbaff: bool,
+    field: bool,
 ) -> bool {
     if by8 == 0 {
+        if field {
+            return mb_y >= 2 && (bx8 == 0 || mb_x + 1 < mb_width);
+        }
         // See top_right_4x4: the right neighbour of a pair-bottom MB is coded
         // later in MBAFF pair order.
         let right_coded = mb_x + 1 < mb_width && !(mbaff && !mb_y.is_multiple_of(2));
@@ -455,13 +523,14 @@ fn top_right_8x8(
 
 /// Whether the top-left sample of the block at `(bx, by)` is available: the
 /// above-left block has been reconstructed.
-fn top_left_available(mb_x: usize, mb_y: usize, bx: usize, by: usize) -> bool {
+fn top_left_available(mb_x: usize, mb_y: usize, bx: usize, by: usize, field: bool) -> bool {
+    let has_top = if field { mb_y >= 2 } else { mb_y > 0 };
     if by > 0 {
         bx > 0 || mb_x > 0
     } else if bx > 0 {
-        mb_y > 0
+        has_top
     } else {
-        mb_x > 0 && mb_y > 0
+        mb_x > 0 && has_top
     }
 }
 
@@ -477,11 +546,11 @@ fn mode_allowed(mode: u8, has_top: bool, has_left: bool) -> bool {
 }
 
 /// Sum of absolute differences between a source block and a prediction.
-fn sad_block(src: &[u8], stride: usize, x: usize, y: usize, pred: &[u8], n: usize) -> u32 {
+fn sad_block(src: &[u8], view: MbView, x: usize, y: usize, pred: &[u8], n: usize) -> u32 {
     let mut sum = 0u32;
     for j in 0..n {
         for i in 0..n {
-            sum += u32::from(src[(y + j) * stride + x + i].abs_diff(pred[j * n + i]));
+            sum += u32::from(src[view.at(x + i, y + j)].abs_diff(pred[j * n + i]));
         }
     }
     sum
@@ -783,6 +852,12 @@ pub struct MbCoder {
     /// Whether the stream is MBAFF (`mb_adaptive_frame_field_flag = 1`):
     /// each macroblock pair then carries `mb_field_decoding_flag` in CAVLC.
     mbaff: bool,
+    /// Whether every pair of the picture is coded in field mode (M1). The
+    /// two macroblocks of a pair are then the two fields of one 32-row frame
+    /// region, so samples are addressed with a doubled stride (H.264 6.4.3).
+    field_pairs: bool,
+    /// Per-MB `mb_field_decoding_flag` as written for the current picture.
+    mb_field: Vec<bool>,
     /// Whether the current pair's `mb_field_decoding_flag` was already
     /// written: CAVLC places it once, after a flushed `mb_skip_run` or before
     /// the top macroblock's data.
@@ -855,6 +930,8 @@ impl MbCoder {
             // when constrained_intra_pred_flag is 0 (this stream signals 0).
             intra_modes: vec![2; mb_width * 4 * mb_height * 4],
             mbaff: false,
+            field_pairs: false,
+            mb_field: vec![false; mb_width * mb_height],
             pair_field_written: false,
         }
     }
@@ -865,16 +942,108 @@ impl MbCoder {
         self.mbaff = mbaff;
     }
 
+    /// Codes every pair of the picture in field mode (M1, I pictures only):
+    /// `mb_field_decoding_flag = 1` and field sample addressing.
+    pub fn set_field_pairs(&mut self, field_pairs: bool) {
+        self.field_pairs = field_pairs;
+    }
+
     /// Writes `mb_field_decoding_flag` for the current pair if the syntax
-    /// still needs it. M0 codes every pair in frame mode, so the flag is 0.
+    /// still needs it, and records the mode of both macroblocks of the pair.
     ///
     /// CAVLC reads it at the top macroblock of a pair, right after a flushed
     /// `mb_skip_run` when the run ends there (FFmpeg h264_cavlc.c:689-701).
-    fn put_pair_field_flag(&mut self, bw: &mut BitWriter) {
+    fn put_pair_field_flag(&mut self, bw: &mut BitWriter, mb_x: usize, mb_y: usize) {
         if self.mbaff && !self.pair_field_written {
-            bw.put_bit(false); // mb_field_decoding_flag: frame-coded pair
+            bw.put_bit(self.field_pairs); // mb_field_decoding_flag
             self.pair_field_written = true;
         }
+        self.note_pair_field(mb_x, mb_y);
+    }
+
+    /// Records the pair mode of `(mb_x, mb_y)` for both macroblocks of the
+    /// pair; the flag applies to the whole pair (H.264 7.4.4).
+    fn note_pair_field(&mut self, mb_x: usize, mb_y: usize) {
+        if !self.mbaff {
+            return;
+        }
+        let field = self.field_pairs;
+        let pair_top = mb_y & !1;
+        for row in pair_top..pair_top + 2 {
+            self.mb_field[row * self.mb_width + mb_x] = field;
+        }
+    }
+
+    /// Whether the macroblock at `(mb_x, mb_y)` is field-coded in this
+    /// picture.
+    fn is_field(&self, mb_x: usize, mb_y: usize) -> bool {
+        self.mbaff && self.mb_field[mb_y * self.mb_width + mb_x]
+    }
+
+    /// Sample view of one macroblock: the offset of its first coded sample
+    /// and the distance between successive coded rows.
+    ///
+    /// A field-coded MBAFF macroblock addresses one field of the pair's
+    /// 32-frame-row region, so rows are two frame rows apart (H.264 6.4.3,
+    /// FFmpeg h264_mb_template.c MB_FIELD linesize adjustment).
+    fn view(&self, mb_x: usize, mb_y: usize, stride: usize, mb_rows: usize) -> MbView {
+        if self.is_field(mb_x, mb_y) {
+            let pair_top = mb_y & !1;
+            MbView {
+                base: (pair_top * mb_rows + (mb_y & 1)) * stride,
+                stride: 2 * stride,
+            }
+        } else {
+            MbView {
+                base: mb_y * mb_rows * stride,
+                stride,
+            }
+        }
+    }
+
+    /// Luma sample view of the macroblock (16 rows per MB).
+    fn luma_view(&self, mb_x: usize, mb_y: usize) -> MbView {
+        self.view(mb_x, mb_y, self.luma_stride, 16)
+    }
+
+    /// Chroma sample view of the macroblock (8 rows per MB in 4:2:0).
+    fn chroma_view(&self, mb_x: usize, mb_y: usize) -> MbView {
+        self.view(mb_x, mb_y, self.chroma_stride, 8)
+    }
+
+    /// Whether the top neighbour exists for intra prediction. In field mode
+    /// the row above is the previous field row, two frame rows up, so the
+    /// first pair has none.
+    fn has_top_mb(&self, mb_x: usize, mb_y: usize) -> bool {
+        if self.is_field(mb_x, mb_y) {
+            mb_y >= 2
+        } else {
+            mb_y > 0
+        }
+    }
+
+    /// Frame-domain indices of the MB left of and above `(mb_x, mb_y)` for
+    /// neighbour context derivation (H.264 6.4.7, FFmpeg fill_decode_neighbors).
+    ///
+    /// In field mode the macroblock above is the one two rows up (the previous
+    /// field row) when the pair above is field-coded, and the bottom MB of
+    /// that pair when it is frame-coded (h264_mvpred.h:530-537).
+    fn context_neighbors(&self, mb_x: usize, mb_y: usize) -> (Option<usize>, Option<usize>) {
+        let idx = mb_y * self.mb_width + mb_x;
+        let left = if mb_x > 0 { Some(idx - 1) } else { None };
+        let top = if mb_y == 0 {
+            None
+        } else if !self.is_field(mb_x, mb_y) {
+            Some(idx - self.mb_width)
+        } else if mb_y < 2 {
+            None
+        } else if mb_y % 2 == 1 || self.mb_field[(mb_y - 2) * self.mb_width + mb_x] {
+            Some(idx - 2 * self.mb_width)
+        } else {
+            // Pair above is frame-coded: its bottom MB holds the field row above.
+            Some(idx - self.mb_width)
+        };
+        (left, top)
     }
 
     /// Sets the number of active list-0 references of the slice.
@@ -950,6 +1119,8 @@ impl MbCoder {
                 qp: self.qp,
                 list_count: if ref_pocs[1].is_empty() { 1 } else { 2 },
                 transform_8x8,
+                // The pair's field flag drives the field-aware edge filters.
+                mb_field: self.mb_field[mb_idx],
                 ..MbDeblockInfo::default()
             };
             for y4 in 0..4 {
@@ -1000,15 +1171,22 @@ impl MbCoder {
     }
 
     /// Non-zero count of the 4x4 luma block to the left of / above `(x4, y4)`.
-    fn nc_luma(&self, x4: usize, y4: usize) -> i32 {
+    fn nc_luma(&self, mb_x: usize, mb_y: usize, bx: usize, by: usize) -> i32 {
         let width = self.mb_width * 4;
+        let x4 = mb_x * 4 + bx;
+        let y4 = mb_y * 4 + by;
         let left = if x4 > 0 {
             Some(self.nnz_luma[y4 * width + x4 - 1])
         } else {
             None
         };
-        let top = if y4 > 0 {
+        // In field mode the block above row 0 is the last row of the previous
+        // field macroblock, not of the frame row above (FFmpeg fill_decode_caches).
+        let top = if by > 0 {
             Some(self.nnz_luma[(y4 - 1) * width + x4])
+        } else if let Some(top_mb) = self.context_neighbors(mb_x, mb_y).1 {
+            let row = (top_mb / self.mb_width) * 4 + 3;
+            Some(self.nnz_luma[row * width + x4])
         } else {
             None
         };
@@ -1016,20 +1194,25 @@ impl MbCoder {
     }
 
     /// Non-zero count of the chroma 4x4 block to the left of / above `(x2, y2)`.
-    fn nc_chroma(&self, plane: usize, x2: usize, y2: usize) -> i32 {
+    fn nc_chroma(&self, plane: usize, mb_x: usize, mb_y: usize, bx: usize, by: usize) -> i32 {
         let width = self.mb_width * 2;
         let nz = if plane == 0 {
             &self.nnz_cb
         } else {
             &self.nnz_cr
         };
+        let x2 = mb_x * 2 + bx;
+        let y2 = mb_y * 2 + by;
         let left = if x2 > 0 {
             Some(nz[y2 * width + x2 - 1])
         } else {
             None
         };
-        let top = if y2 > 0 {
+        let top = if by > 0 {
             Some(nz[(y2 - 1) * width + x2])
+        } else if let Some(top_mb) = self.context_neighbors(mb_x, mb_y).1 {
+            let row = (top_mb / self.mb_width) * 2 + 1;
+            Some(nz[row * width + x2])
         } else {
             None
         };
@@ -1090,7 +1273,7 @@ impl MbCoder {
         if self.mbaff && mb_y.is_multiple_of(2) {
             // Every pair of an I slice is coded: the flag is at the top MB.
             self.pair_field_written = false;
-            self.put_pair_field_flag(bw);
+            self.put_pair_field_flag(bw, mb_x, mb_y);
         }
         if pcm == PcmMode::Force {
             self.write_pcm(bw, source, recon, mb_x, mb_y, 0);
@@ -1185,15 +1368,12 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
     ) -> u8 {
-        let chroma_stride = self.chroma_stride;
+        let view = self.chroma_view(mb_x, mb_y);
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
-        let has_top = mb_y > 0;
+        let has_top = self.has_top_mb(mb_x, mb_y);
         let has_left = mb_x > 0;
-        let (top_cb, left_cb, tl_cb) =
-            gather::<8>(&recon.cb, chroma_stride, cx, cy, has_top, has_left);
-        let (top_cr, left_cr, tl_cr) =
-            gather::<8>(&recon.cr, chroma_stride, cx, cy, has_top, has_left);
+        let (top_cb, left_cb, tl_cb) = gather::<8>(&recon.cb, view, cx, 0, has_top, has_left);
+        let (top_cr, left_cr, tl_cr) = gather::<8>(&recon.cr, view, cx, 0, has_top, has_left);
         let mut chroma_mode = 0u8;
         let mut best_chroma_pred = ([0u8; 64], [0u8; 64]);
         let mut best_chroma_sad = u32::MAX;
@@ -1223,8 +1403,8 @@ impl MbCoder {
                 has_top,
                 has_left,
             );
-            let sad = sad_block(&source.cb, chroma_stride, cx, cy, &pred_cb, 8)
-                + sad_block(&source.cr, chroma_stride, cx, cy, &pred_cr, 8);
+            let sad = sad_block(&source.cb, view, cx, 0, &pred_cb, 8)
+                + sad_block(&source.cr, view, cx, 0, &pred_cr, 8);
             if sad < best_chroma_sad {
                 best_chroma_sad = sad;
                 chroma_mode = mode;
@@ -1236,7 +1416,7 @@ impl MbCoder {
             (&mut recon.cr, &best_chroma_pred.1),
         ] {
             for j in 0..8 {
-                let row = (cy + j) * chroma_stride + cx;
+                let row = view.at(cx, j);
                 plane[row..row + 8].copy_from_slice(&pred[j * 8..(j + 1) * 8]);
             }
         }
@@ -1249,15 +1429,16 @@ impl MbCoder {
     fn try_code_4x4(
         &self,
         source: &PaddedPlanes,
+        view: MbView,
         x: usize,
         y: usize,
         pred: &[u8; 16],
+        scan: &[u8; 16],
     ) -> ([i32; 16], [u8; 16], u64) {
-        let stride = self.luma_stride;
         let mut residual = [0i32; 16];
         for j in 0..4 {
             for i in 0..4 {
-                let idx = (y + j) * stride + x + i;
+                let idx = view.at(x + i, y + j);
                 residual[j * 4 + i] = i32::from(source.luma[idx]) - i32::from(pred[j * 4 + i]);
             }
         }
@@ -1265,12 +1446,12 @@ impl MbCoder {
         let dequant_luma = &self.dequant.coeffs[0][self.qp as usize];
         let mut levels = [0i32; 16];
         for (k, level) in levels.iter_mut().enumerate() {
-            let raster = ZIGZAG_SCAN_4X4[k] as usize;
+            let raster = scan[k] as usize;
             *level = quantize_ac(coeffs[raster], dequant_luma[raster], raster);
         }
         let mut coeffs = [0i16; 16];
         for k in 0..16 {
-            coeffs[ZIGZAG_SCAN_4X4[k] as usize] = levels[k] as i16;
+            coeffs[scan[k] as usize] = levels[k] as i16;
         }
         dequant::dequant_4x4(&mut coeffs, dequant_luma);
         let mut block = *pred;
@@ -1278,7 +1459,7 @@ impl MbCoder {
         let mut ssd = 0u64;
         for j in 0..4 {
             for i in 0..4 {
-                let idx = (y + j) * stride + x + i;
+                let idx = view.at(x + i, y + j);
                 ssd += u64::from(source.luma[idx].abs_diff(block[j * 4 + i])).pow(2);
             }
         }
@@ -1289,15 +1470,15 @@ impl MbCoder {
     fn try_code_8x8(
         &mut self,
         source: &PaddedPlanes,
+        view: MbView,
         x: usize,
         y: usize,
         pred: &[u8; 64],
     ) -> ([i32; 64], [u8; 64], u64) {
-        let stride = self.luma_stride;
         let mut residual = [0i32; 64];
         for j in 0..8 {
             for i in 0..8 {
-                let idx = (y + j) * stride + x + i;
+                let idx = view.at(x + i, y + j);
                 residual[j * 8 + i] = i32::from(source.luma[idx]) - i32::from(pred[j * 8 + i]);
             }
         }
@@ -1315,7 +1496,7 @@ impl MbCoder {
         let mut ssd = 0u64;
         for j in 0..8 {
             for i in 0..8 {
-                let idx = (y + j) * stride + x + i;
+                let idx = view.at(x + i, y + j);
                 ssd += u64::from(source.luma[idx].abs_diff(block[j * 8 + i])).pow(2);
             }
         }
@@ -1351,17 +1532,22 @@ impl MbCoder {
         let bx = raster % 4;
         let by = raster / 4;
         let width4 = self.mb_width * 4;
+        let (left_mb, top_mb) = self.context_neighbors(mb_x, mb_y);
         let left = if bx > 0 {
             cache[raster - 1]
-        } else if mb_x > 0 {
-            self.intra_modes[(mb_y * 4 + by) * width4 + mb_x * 4 - 1] as i8
+        } else if let Some(lm) = left_mb {
+            let row = (lm / self.mb_width) * 4 + by;
+            self.intra_modes[row * width4 + (lm % self.mb_width) * 4 + 3] as i8
         } else {
             -1
         };
+        // In field mode the MB above is the previous field row, so its bottom
+        // row is the row above block row 0 (FFmpeg fill_decode_caches).
         let top = if by > 0 {
             cache[raster - 4]
-        } else if mb_y > 0 {
-            self.intra_modes[(mb_y * 4 - 1) * width4 + mb_x * 4 + bx] as i8
+        } else if let Some(tm) = top_mb {
+            let row = (tm / self.mb_width) * 4 + 3;
+            self.intra_modes[row * width4 + (tm % self.mb_width) * 4 + bx] as i8
         } else {
             -1
         };
@@ -1464,10 +1650,11 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
     ) -> I4Coded {
-        let stride = self.luma_stride;
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
+        let field = self.is_field(mb_x, mb_y);
         let mb_width = self.mb_width;
         let x0 = mb_x * 16;
-        let y0 = mb_y * 16;
 
         let mut modes = [2u8; 16];
         let mut levels = [[0i32; 16]; 16];
@@ -1479,12 +1666,12 @@ impl MbCoder {
             let bx = raster % 4;
             let by = raster / 4;
             let x = x0 + bx * 4;
-            let y = y0 + by * 4;
-            let has_top = by > 0 || mb_y > 0;
+            let y = by * 4;
+            let has_top = by > 0 || if field { mb_y >= 2 } else { mb_y > 0 };
             let has_left = bx > 0 || mb_x > 0;
-            let has_top_right = top_right_4x4(mb_x, mb_y, mb_width, bx, by, self.mbaff);
+            let has_top_right = top_right_4x4(mb_x, mb_y, mb_width, bx, by, self.mbaff, field);
             let (top, left, top_left) =
-                gather_4x4(&recon.luma, stride, x, y, has_top, has_left, has_top_right);
+                gather_4x4(&recon.luma, luma, x, y, has_top, has_left, has_top_right);
 
             let mut best_mode = 2u8;
             let mut best_ssd = u64::MAX;
@@ -1506,7 +1693,8 @@ impl MbCoder {
                     has_left,
                     has_top_right,
                 );
-                let (block_levels, block, block_ssd) = self.try_code_4x4(source, x, y, &pred);
+                let (block_levels, block, block_ssd) =
+                    self.try_code_4x4(source, luma, x, y, &pred, coeff_scan_4x4(field));
                 if block_ssd < best_ssd {
                     best_ssd = block_ssd;
                     best_mode = mode;
@@ -1515,7 +1703,7 @@ impl MbCoder {
                 }
             }
             for j in 0..4 {
-                let row = (y + j) * stride + x;
+                let row = luma.at(x, y + j);
                 recon.luma[row..row + 4].copy_from_slice(&best_block[j * 4..j * 4 + 4]);
             }
             modes[raster] = best_mode;
@@ -1531,12 +1719,10 @@ impl MbCoder {
         let chroma = self.code_chroma(source, recon, mb_x, mb_y);
 
         // Chroma distortion of the reconstruction.
-        let chroma_stride = self.chroma_stride;
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
         for j in 0..8 {
             for i in 0..8 {
-                let idx = (cy + j) * chroma_stride + cx + i;
+                let idx = chroma_v.at(cx + i, j);
                 ssd += u64::from(source.cb[idx].abs_diff(recon.cb[idx])).pow(2);
                 ssd += u64::from(source.cr[idx].abs_diff(recon.cr[idx])).pow(2);
             }
@@ -1589,7 +1775,7 @@ impl MbCoder {
             let by = raster / 4;
             let group = (by / 2) * 2 + bx / 2;
             let nz = if coded.luma_cbp & (1 << group) != 0 {
-                let nc = self.nc_luma(mb_x * 4 + bx, mb_y * 4 + by);
+                let nc = self.nc_luma(mb_x, mb_y, bx, by);
                 write_residual_block(bw, &coded.levels[raster], 16, nc)
             } else {
                 0
@@ -1611,10 +1797,11 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
     ) -> I8Coded {
-        let stride = self.luma_stride;
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
+        let field = self.is_field(mb_x, mb_y);
         let mb_width = self.mb_width;
         let x0 = mb_x * 16;
-        let y0 = mb_y * 16;
 
         let mut modes = [2u8; 16];
         let mut levels = [[0i32; 64]; 4];
@@ -1625,13 +1812,13 @@ impl MbCoder {
             let bx8 = i8x8 % 2;
             let by8 = i8x8 / 2;
             let x = x0 + bx8 * 8;
-            let y = y0 + by8 * 8;
-            let has_top = by8 > 0 || mb_y > 0;
+            let y = by8 * 8;
+            let has_top = by8 > 0 || if field { mb_y >= 2 } else { mb_y > 0 };
             let has_left = bx8 > 0 || mb_x > 0;
-            let has_top_right = top_right_8x8(mb_x, mb_y, mb_width, bx8, by8, self.mbaff);
-            let has_top_left = top_left_available(mb_x, mb_y, bx8, by8);
+            let has_top_right = top_right_8x8(mb_x, mb_y, mb_width, bx8, by8, self.mbaff, field);
+            let has_top_left = top_left_available(mb_x, mb_y, bx8, by8, field);
             let (top, left, top_left) =
-                gather_8x8(&recon.luma, stride, x, y, has_top, has_left, has_top_right);
+                gather_8x8(&recon.luma, luma, x, y, has_top, has_left, has_top_right);
 
             let mut best_mode = 2u8;
             let mut best_ssd = u64::MAX;
@@ -1654,7 +1841,7 @@ impl MbCoder {
                     has_top_left,
                     has_top_right,
                 );
-                let (block_levels, block, block_ssd) = self.try_code_8x8(source, x, y, &pred);
+                let (block_levels, block, block_ssd) = self.try_code_8x8(source, luma, x, y, &pred);
                 if block_ssd < best_ssd {
                     best_ssd = block_ssd;
                     best_mode = mode;
@@ -1663,7 +1850,7 @@ impl MbCoder {
                 }
             }
             for j in 0..8 {
-                let row = (y + j) * stride + x;
+                let row = luma.at(x, y + j);
                 recon.luma[row..row + 8].copy_from_slice(&best_block[j * 8..j * 8 + 8]);
             }
             for k in 0..4 {
@@ -1681,12 +1868,10 @@ impl MbCoder {
         let chroma = self.code_chroma(source, recon, mb_x, mb_y);
 
         // Chroma distortion of the reconstruction.
-        let chroma_stride = self.chroma_stride;
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
         for j in 0..8 {
             for i in 0..8 {
-                let idx = (cy + j) * chroma_stride + cx + i;
+                let idx = chroma_v.at(cx + i, j);
                 ssd += u64::from(source.cb[idx].abs_diff(recon.cb[idx])).pow(2);
                 ssd += u64::from(source.cr[idx].abs_diff(recon.cr[idx])).pow(2);
             }
@@ -1745,8 +1930,8 @@ impl MbCoder {
                 let by = raster / 4;
                 let position = (mb_y * 4 + by) * mb_width * 4 + mb_x * 4 + bx;
                 if luma_cbp & (1 << i8x8) != 0 {
-                    let nc = self.nc_luma(mb_x * 4 + bx, mb_y * 4 + by);
-                    let sub = &ZIGZAG_SCAN_8X8_CAVLC[i4x4];
+                    let nc = self.nc_luma(mb_x, mb_y, bx, by);
+                    let sub = &coeff_scan_8x8_cavlc(self.is_field(mb_x, mb_y))[i4x4];
                     let mut block = [0i32; 16];
                     for (k, coeff) in block.iter_mut().enumerate() {
                         *coeff = coded.levels[i8x8][sub[k] as usize];
@@ -1784,9 +1969,10 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
     ) -> ChromaCoding {
-        let chroma_stride = self.chroma_stride;
+        let view = self.chroma_view(mb_x, mb_y);
+        let field = self.is_field(mb_x, mb_y);
+        let scan = coeff_scan_4x4(field);
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
         let mut ac_levels = [[[0i32; 15]; 4]; 2];
         let mut dc_levels = [[0i32; 4]; 2];
         let mut has_ac = false;
@@ -1800,7 +1986,7 @@ impl MbCoder {
                 let mut residual = [0i32; 16];
                 for j in 0..4 {
                     for i in 0..4 {
-                        let idx = (cy + by * 4 + j) * chroma_stride + cx + bx * 4 + i;
+                        let idx = view.at(cx + bx * 4 + i, by * 4 + j);
                         let (s, p) = if plane == 0 {
                             (source.cb[idx], recon.cb[idx])
                         } else {
@@ -1813,7 +1999,7 @@ impl MbCoder {
                 dc_values[blk] = coeffs[0];
                 let dequant = &self.dequant.coeffs[1 + plane][cqp];
                 for k in 1..16 {
-                    let raster = ZIGZAG_SCAN_4X4[k] as usize;
+                    let raster = scan[k] as usize;
                     let level = quantize_ac(coeffs[raster], dequant[raster], raster);
                     ac_levels[plane][blk][k - 1] = level;
                     has_ac |= level != 0;
@@ -1854,21 +2040,22 @@ impl MbCoder {
             for blk in 0..4 {
                 let bx = blk % 2;
                 let by = blk / 2;
-                let offset = (cy + by * 4) * chroma_stride + cx + bx * 4;
+                let offset = view.at(cx + bx * 4, by * 4);
                 if cbp >= 2 {
                     let mut coeffs = [0i16; 16];
                     for k in 1..16 {
-                        coeffs[ZIGZAG_SCAN_4X4[k] as usize] = ac_levels[plane][blk][k - 1] as i16;
+                        let raster = scan[k] as usize;
+                        coeffs[raster] = ac_levels[plane][blk][k - 1] as i16;
                     }
                     coeffs[0] = dc_out[blk] as i16;
                     dequant::dequant_4x4(&mut coeffs, &self.dequant.coeffs[1 + plane][cqp]);
                     coeffs[0] = dc_out[blk] as i16;
-                    idct::idct4x4_add(&mut plane_data[offset..], chroma_stride, &mut coeffs);
+                    idct::idct4x4_add(&mut plane_data[offset..], view.stride, &mut coeffs);
                 } else if cbp == 1 {
                     let dc_add = (dc_out[blk] + 32) >> 6;
                     for j in 0..4 {
                         for i in 0..4 {
-                            let idx = offset + j * chroma_stride + i;
+                            let idx = offset + j * view.stride + i;
                             plane_data[idx] =
                                 (i32::from(plane_data[idx]) + dc_add).clamp(0, 255) as u8;
                         }
@@ -1905,7 +2092,7 @@ impl MbCoder {
                 let by = blk / 2;
                 let idx = (mb_y * 2 + by) * width + mb_x * 2 + bx;
                 let nz = if chroma.cbp == 2 {
-                    let nc = self.nc_chroma(plane, mb_x * 2 + bx, mb_y * 2 + by);
+                    let nc = self.nc_chroma(plane, mb_x, mb_y, bx, by);
                     write_residual_block(bw, &chroma.ac_levels[plane][blk], 15, nc)
                 } else {
                     0
@@ -1930,15 +2117,16 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
     ) -> I16Coded {
-        let luma_stride = self.mb_width * 16;
-        let chroma_stride = self.mb_width * 8;
-        let has_top = mb_y > 0;
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
+        let field = self.is_field(mb_x, mb_y);
+        let scan = coeff_scan_4x4(field);
+        let has_top = self.has_top_mb(mb_x, mb_y);
         let has_left = mb_x > 0;
         let x = mb_x * 16;
-        let y = mb_y * 16;
 
         // --- Luma 16x16 prediction: SAD over V/H/DC/plane. ---
-        let (top, left, top_left) = gather::<16>(&recon.luma, luma_stride, x, y, has_top, has_left);
+        let (top, left, top_left) = gather::<16>(&recon.luma, luma, x, 0, has_top, has_left);
         let mut best_pred = [0u8; 256];
         let mut best_mode = 2u8;
         let mut best_sad = u32::MAX;
@@ -1950,7 +2138,7 @@ impl MbCoder {
             intra_pred::predict_16x16(
                 &mut pred, 16, mode, &top, &left, top_left, has_top, has_left,
             );
-            let sad = sad_block(&source.luma, luma_stride, x, y, &pred, 16);
+            let sad = sad_block(&source.luma, luma, x, 0, &pred, 16);
             if sad < best_sad {
                 best_sad = sad;
                 best_mode = mode;
@@ -1960,7 +2148,7 @@ impl MbCoder {
         // The decoder predicts and then adds the residual, so the reference
         // buffer must hold the prediction before reconstruction.
         for j in 0..16 {
-            let row = (y + j) * luma_stride + x;
+            let row = luma.at(x, j);
             recon.luma[row..row + 16].copy_from_slice(&best_pred[j * 16..(j + 1) * 16]);
         }
 
@@ -1975,7 +2163,7 @@ impl MbCoder {
                 let mut residual = [0i32; 16];
                 for j in 0..4 {
                     for i in 0..4 {
-                        let s = source.luma[(y + by * 4 + j) * luma_stride + x + bx * 4 + i];
+                        let s = source.luma[luma.at(x + bx * 4 + i, by * 4 + j)];
                         let p = best_pred[(by * 4 + j) * 16 + bx * 4 + i];
                         residual[j * 4 + i] = i32::from(s) - i32::from(p);
                     }
@@ -1983,7 +2171,7 @@ impl MbCoder {
                 let coeffs = forward_4x4(&residual);
                 dc_values[blk] = coeffs[0];
                 for k in 1..16 {
-                    let raster = ZIGZAG_SCAN_4X4[k] as usize;
+                    let raster = scan[k] as usize;
                     let level = quantize_ac(coeffs[raster], dequant_luma[raster], raster);
                     ac_levels[blk][k - 1] = level;
                     block_has_ac[blk] |= level != 0;
@@ -2021,22 +2209,22 @@ impl MbCoder {
         for by in 0..4 {
             for bx in 0..4 {
                 let blk = by * 4 + bx;
-                let offset = (y + by * 4) * luma_stride + x + bx * 4;
+                let offset = luma.at(x + bx * 4, by * 4);
                 let group = (by / 2) * 2 + bx / 2;
                 if luma_cbp & (1 << group) != 0 {
                     let mut coeffs = [0i16; 16];
                     for k in 1..16 {
-                        coeffs[ZIGZAG_SCAN_4X4[k] as usize] = ac_levels[blk][k - 1] as i16;
+                        coeffs[scan[k] as usize] = ac_levels[blk][k - 1] as i16;
                     }
                     coeffs[0] = dc_out[blk] as i16;
                     dequant::dequant_4x4(&mut coeffs, &self.dequant.coeffs[0][self.qp as usize]);
                     coeffs[0] = dc_out[blk] as i16;
-                    idct::idct4x4_add(&mut recon.luma[offset..], luma_stride, &mut coeffs);
+                    idct::idct4x4_add(&mut recon.luma[offset..], luma.stride, &mut coeffs);
                 } else {
                     let dc_add = (dc_out[blk] + 32) >> 6;
                     for j in 0..4 {
                         for i in 0..4 {
-                            let idx = offset + j * luma_stride + i;
+                            let idx = offset + j * luma.stride + i;
                             recon.luma[idx] =
                                 (i32::from(recon.luma[idx]) + dc_add).clamp(0, 255) as u8;
                         }
@@ -2047,7 +2235,6 @@ impl MbCoder {
 
         // --- Chroma: mode decision over both planes, then coding. ---
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
         let chroma_mode = self.predict_chroma(source, recon, mb_x, mb_y);
 
         let chroma = self.code_chroma(source, recon, mb_x, mb_y);
@@ -2056,14 +2243,15 @@ impl MbCoder {
         let mut ssd = 0u64;
         for j in 0..16 {
             for i in 0..16 {
-                let s = source.luma[(y + j) * luma_stride + x + i];
-                let r = recon.luma[(y + j) * luma_stride + x + i];
+                let idx = luma.at(x + i, j);
+                let s = source.luma[idx];
+                let r = recon.luma[idx];
                 ssd += u64::from(s.abs_diff(r)).pow(2);
             }
         }
         for j in 0..8 {
             for i in 0..8 {
-                let idx = (cy + j) * chroma_stride + cx + i;
+                let idx = chroma_v.at(cx + i, j);
                 ssd += u64::from(source.cb[idx].abs_diff(recon.cb[idx])).pow(2);
                 ssd += u64::from(source.cr[idx].abs_diff(recon.cr[idx])).pow(2);
             }
@@ -2101,12 +2289,13 @@ impl MbCoder {
         bw.put_se(i32::from(self.qp) - self.last_qp);
         self.last_qp = i32::from(self.qp);
 
-        // Luma DC in zigzag scan order.
+        // Luma DC in the macroblock's coefficient scan order.
+        let scan = coeff_scan_4x4(self.is_field(mb_x, mb_y));
         let mut dc_scan = [0i32; 16];
         for (k, slot) in dc_scan.iter_mut().enumerate() {
-            *slot = coded.dc_levels[ZIGZAG_SCAN_4X4[k] as usize];
+            *slot = coded.dc_levels[scan[k] as usize];
         }
-        let nc = self.nc_luma(mb_x * 4, mb_y * 4);
+        let nc = self.nc_luma(mb_x, mb_y, 0, 0);
         write_residual_block(bw, &dc_scan, 16, nc);
 
         // Luma AC blocks in H.264 block scan order.
@@ -2115,7 +2304,7 @@ impl MbCoder {
                 let raster = SCAN_TO_RASTER[scan_idx];
                 let bx = raster % 4;
                 let by = raster / 4;
-                let nc = self.nc_luma(mb_x * 4 + bx, mb_y * 4 + by);
+                let nc = self.nc_luma(mb_x, mb_y, bx, by);
                 let nz = write_residual_block(bw, &coded.ac_levels[raster], 15, nc);
                 self.nnz_luma[(mb_y * 4 + by) * self.mb_width * 4 + mb_x * 4 + bx] = nz;
             }
@@ -2140,25 +2329,25 @@ impl MbCoder {
     ) {
         bw.put_ue(MB_TYPE_I_PCM + mb_type_offset);
         bw.byte_align_zero();
-        let luma_stride = self.mb_width * 16;
-        let chroma_stride = self.mb_width * 8;
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
         let x = mb_x * 16;
-        let y = mb_y * 16;
+        // I_PCM samples of a field-coded pair follow the field addressing
+        // (the decoder's luma_mb_offset path), not the frame raster.
         for j in 0..16 {
             for i in 0..16 {
-                bw.put_bits(u32::from(source.luma[(y + j) * luma_stride + x + i]), 8);
+                bw.put_bits(u32::from(source.luma[luma.at(x + i, j)]), 8);
             }
         }
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
         for plane in [&source.cb, &source.cr] {
             for j in 0..8 {
                 for i in 0..8 {
-                    bw.put_bits(u32::from(plane[(cy + j) * chroma_stride + cx + i]), 8);
+                    bw.put_bits(u32::from(plane[chroma_v.at(cx + i, j)]), 8);
                 }
             }
         }
-        copy_mb(source, recon, mb_x, mb_y, luma_stride, chroma_stride);
+        copy_mb(source, recon, mb_x, mb_y, luma, chroma_v);
         // The decoder marks every I_PCM block as fully non-zero (there is no
         // residual to count), and those values feed the CAVLC nC context of
         // the following macroblocks, so the encoder must store the same.
@@ -2236,7 +2425,7 @@ impl MbCoder {
         }
         if pcm == PcmMode::Force {
             bw.put_ue(skip_run);
-            self.put_pair_field_flag(bw);
+            self.put_pair_field_flag(bw, mb_x, mb_y);
             self.write_pcm(bw, source, recon, mb_x, mb_y, P_SLICE_INTRA_OFFSET);
             self.set_mv_intra(mb_x, mb_y);
             self.is_intra[mb_y * self.mb_width + mb_x] = true;
@@ -2356,7 +2545,7 @@ impl MbCoder {
 
         // A coded macroblock ends the current skip run.
         bw.put_ue(skip_run);
-        self.put_pair_field_flag(bw);
+        self.put_pair_field_flag(bw, mb_x, mb_y);
         match best_mode {
             1 => {
                 self.write_p16x16(
@@ -2654,16 +2843,16 @@ impl MbCoder {
             modes: [0u8; 16],
             transform_8x8: self.transform_8x8[mb_y * self.mb_width + mb_x],
         };
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
         let x = mb_x * 16;
-        let y = mb_y * 16;
         for j in 0..16 {
-            let row = (y + j) * self.luma_stride + x;
+            let row = luma.at(x, j);
             state.luma[j * 16..(j + 1) * 16].copy_from_slice(&recon.luma[row..row + 16]);
         }
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
         for j in 0..8 {
-            let row = (cy + j) * self.chroma_stride + cx;
+            let row = chroma_v.at(cx, j);
             state.cb[j * 8..(j + 1) * 8].copy_from_slice(&recon.cb[row..row + 8]);
             state.cr[j * 8..(j + 1) * 8].copy_from_slice(&recon.cr[row..row + 8]);
         }
@@ -2698,16 +2887,16 @@ impl MbCoder {
         mb_y: usize,
         state: SamplesState,
     ) {
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
         let x = mb_x * 16;
-        let y = mb_y * 16;
         for j in 0..16 {
-            let row = (y + j) * self.luma_stride + x;
+            let row = luma.at(x, j);
             recon.luma[row..row + 16].copy_from_slice(&state.luma[j * 16..(j + 1) * 16]);
         }
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
         for j in 0..8 {
-            let row = (cy + j) * self.chroma_stride + cx;
+            let row = chroma_v.at(cx, j);
             recon.cb[row..row + 8].copy_from_slice(&state.cb[j * 8..(j + 1) * 8]);
             recon.cr[row..row + 8].copy_from_slice(&state.cr[j * 8..(j + 1) * 8]);
         }
@@ -2764,16 +2953,16 @@ impl MbCoder {
             (state.mv_l1[blk], state.ref_idx_l1[blk]) =
                 self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
         }
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
         let x = mb_x * 16;
-        let y = mb_y * 16;
         for j in 0..16 {
-            let row = (y + j) * self.luma_stride + x;
+            let row = luma.at(x, j);
             state.luma[j * 16..(j + 1) * 16].copy_from_slice(&recon.luma[row..row + 16]);
         }
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
         for j in 0..8 {
-            let row = (cy + j) * self.chroma_stride + cx;
+            let row = chroma_v.at(cx, j);
             state.cb[j * 8..(j + 1) * 8].copy_from_slice(&recon.cb[row..row + 8]);
             state.cr[j * 8..(j + 1) * 8].copy_from_slice(&recon.cr[row..row + 8]);
         }
@@ -2810,16 +2999,16 @@ impl MbCoder {
         state: MbState,
     ) {
         bw.rollback(state.bw);
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
         let x = mb_x * 16;
-        let y = mb_y * 16;
         for j in 0..16 {
-            let row = (y + j) * self.luma_stride + x;
+            let row = luma.at(x, j);
             recon.luma[row..row + 16].copy_from_slice(&state.luma[j * 16..(j + 1) * 16]);
         }
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
         for j in 0..8 {
-            let row = (cy + j) * self.chroma_stride + cx;
+            let row = chroma_v.at(cx, j);
             recon.cb[row..row + 8].copy_from_slice(&state.cb[j * 8..(j + 1) * 8]);
             recon.cr[row..row + 8].copy_from_slice(&state.cr[j * 8..(j + 1) * 8]);
         }
@@ -3667,7 +3856,7 @@ impl MbCoder {
             let bx = raster % 4;
             let by = raster / 4;
             let group = (by / 2) * 2 + bx / 2;
-            let nc = self.nc_luma(mb_x * 4 + bx, mb_y * 4 + by);
+            let nc = self.nc_luma(mb_x, mb_y, bx, by);
             let nz = if luma_cbp & (1 << group) != 0 {
                 write_residual_block(bw, &coded.levels[raster], 16, nc)
             } else {
@@ -3702,7 +3891,9 @@ impl MbCoder {
         if mb_x > 0 && self.transform_8x8[mb_y * self.mb_width + mb_x - 1] {
             ts += 1;
         }
-        if mb_y > 0 && self.transform_8x8[(mb_y - 1) * self.mb_width + mb_x] {
+        if let Some(top) = self.context_neighbors(mb_x, mb_y).1
+            && self.transform_8x8[top]
+        {
             ts += 1;
         }
         ts
@@ -3721,6 +3912,10 @@ impl MbCoder {
         self.is_intra[mb_y * self.mb_width + mb_x] = true;
         self.mb_kind[mb_y * self.mb_width + mb_x] = MBK_INTRA;
         self.transform_8x8[mb_y * self.mb_width + mb_x] = false;
+        if self.mbaff {
+            // The CABAC writer already wrote the pair's field flag.
+            self.note_pair_field(mb_x, mb_y);
+        }
 
         // I_16x16 trial.
         let checkpoint = cabac.checkpoint(mb_x, mb_y);
@@ -3812,10 +4007,11 @@ impl MbCoder {
         cabac.chroma_pred_mode(mb_x, mb_y, coded.chroma_mode);
         cabac.qp_delta(i32::from(self.qp));
 
-        // Luma DC in significance-map (zigzag) order.
+        // Luma DC in the macroblock's coefficient scan order.
+        let scan = coeff_scan_4x4(self.is_field(mb_x, mb_y));
         let mut dc_scan = [0i32; 16];
         for (k, slot) in dc_scan.iter_mut().enumerate() {
-            *slot = coded.dc_levels[ZIGZAG_SCAN_4X4[k] as usize];
+            *slot = coded.dc_levels[scan[k] as usize];
         }
         let dc_nz = {
             let nnz = self.nnz_view();
@@ -3944,10 +4140,11 @@ impl MbCoder {
                 let mut nz = 0u8;
                 if coded.luma_cbp & (1 << i8x8) != 0 {
                     // The quantizer emits raster-order levels; the 8x8
-                    // significance map runs in zigzag scan order.
+                    // significance map runs in the macroblock's scan order.
+                    let order = coeff_scan_8x8(self.is_field(mb_x, mb_y));
                     let mut scan = [0i32; 64];
                     for (k, slot) in scan.iter_mut().enumerate() {
-                        *slot = coded.levels[i8x8][ZIGZAG_SCAN_8X8[k] as usize];
+                        *slot = coded.levels[i8x8][order[k] as usize];
                     }
                     nz = cabac.luma_8x8(&scan).min(16);
                 }
@@ -5654,7 +5851,7 @@ impl MbCoder {
         }
         if pcm == PcmMode::Force {
             bw.put_ue(skip_run);
-            self.put_pair_field_flag(bw);
+            self.put_pair_field_flag(bw, mb_x, mb_y);
             self.write_pcm(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET);
             self.set_mv_intra(mb_x, mb_y);
             self.is_intra[mb_idx] = true;
@@ -5837,7 +6034,7 @@ impl MbCoder {
             return skip_run + 1;
         }
         bw.put_ue(skip_run);
-        self.put_pair_field_flag(bw);
+        self.put_pair_field_flag(bw, mb_x, mb_y);
         match best_mode {
             1 => {
                 self.write_b_direct_cavlc(bw, source, recon, past, future, &blocks, mb_x, mb_y);
@@ -6653,20 +6850,18 @@ fn copy_mb(
     source: &PaddedPlanes,
     recon: &mut PaddedPlanes,
     mb_x: usize,
-    mb_y: usize,
-    luma_stride: usize,
-    chroma_stride: usize,
+    _mb_y: usize,
+    luma: MbView,
+    chroma_v: MbView,
 ) {
     let x = mb_x * 16;
-    let y = mb_y * 16;
     for j in 0..16 {
-        let row = (y + j) * luma_stride + x;
+        let row = luma.at(x, j);
         recon.luma[row..row + 16].copy_from_slice(&source.luma[row..row + 16]);
     }
     let cx = mb_x * 8;
-    let cy = mb_y * 8;
     for j in 0..8 {
-        let row = (cy + j) * chroma_stride + cx;
+        let row = chroma_v.at(cx, j);
         recon.cb[row..row + 8].copy_from_slice(&source.cb[row..row + 8]);
         recon.cr[row..row + 8].copy_from_slice(&source.cr[row..row + 8]);
     }

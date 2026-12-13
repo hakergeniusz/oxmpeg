@@ -152,8 +152,11 @@ pub struct H264Encoder {
     intra: IntraModes,
     /// Whether the High profile PPS `transform_8x8_mode_flag` is signalled.
     transform_8x8_mode: bool,
-    /// Code the stream as MBAFF interlaced (all pairs frame-coded in M0).
+    /// Code the stream as MBAFF interlaced.
     mbaff: bool,
+    /// Code the pairs of I pictures in field mode (each pair is the two
+    /// fields of one 32-row frame region).
+    field_pairs: bool,
     /// `frame_num` of the next reference picture (H.264 7.4.3).
     frame_num: u32,
     /// Number of B pictures between reference pictures (0 disables B).
@@ -206,11 +209,12 @@ impl H264Encoder {
         ) {
             return Err(Error::InvalidArgument);
         }
-        // Interlaced coding: M0 implements MBAFF frame pairs (field pairs are
-        // later milestones), so only `mbaff` is accepted.
-        let mbaff = match builder.options.get("interlaced") {
-            Some("mbaff") => true,
-            Some("none") | None => false,
+        // Interlaced coding: `mbaff` codes frame pairs, `mbaff-field` codes
+        // the pairs of I pictures in field mode.
+        let (mbaff, field_pairs) = match builder.options.get("interlaced") {
+            Some("mbaff") => (true, false),
+            Some("mbaff-field") => (true, true),
+            Some("none") | None => (false, false),
             Some(_) => return Err(Error::InvalidArgument),
         };
         let params = EncoderParams::new_with_scan(builder.width, builder.height, mbaff)?;
@@ -331,6 +335,7 @@ impl H264Encoder {
             intra: IntraModes { i4x4, i8x8 },
             transform_8x8_mode: i8x8,
             mbaff,
+            field_pairs,
             frame_num: 0,
             bframes,
             b_qp_offset: b_qp_offset as i32,
@@ -494,6 +499,9 @@ impl H264Encoder {
         if self.mbaff {
             coder.set_mbaff(true);
         }
+        if self.field_pairs {
+            coder.set_field_pairs(true);
+        }
         if self.cabac {
             Self::cabac_align(&mut bw);
             let mut cabac = CabacSlice::new(
@@ -515,7 +523,7 @@ impl H264Encoder {
             ) {
                 if self.mbaff && mb_y.is_multiple_of(2) {
                     // I slices have no skip flags: the pair flag is here.
-                    cabac.field_flag(mb_x, mb_y);
+                    cabac.field_flag(mb_x, mb_y, self.field_pairs);
                 }
                 coder.encode_mb_cabac(&mut cabac, &picture.source, &mut picture.recon, mb_x, mb_y);
                 coded += 1;
@@ -1284,6 +1292,7 @@ mod tests {
         i8x8: bool,
         interlaced: bool,
         cabac: bool,
+        pair_field: bool,
     ) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
         const W: u32 = 48;
         const H: u32 = 32;
@@ -1299,7 +1308,10 @@ mod tests {
             builder.options.set("i8x8", "1");
         }
         if interlaced {
-            builder.options.set("interlaced", "mbaff");
+            builder.options.set(
+                "interlaced",
+                if pair_field { "mbaff-field" } else { "mbaff" },
+            );
         }
         if cabac {
             builder.options.set("entropy", "cabac");
@@ -1400,8 +1412,9 @@ mod tests {
     /// decoder sees. Checked with the filter on and off.
     #[test]
     fn deblocked_reference_matches_decoder_reconstruction() {
-        let (on_decoded, on_refs, width, height) = encode_and_decode(true, false, false, false);
-        let (off_decoded, off_refs, _, _) = encode_and_decode(false, false, false, false);
+        let (on_decoded, on_refs, width, height) =
+            encode_and_decode(true, false, false, false, false);
+        let (off_decoded, off_refs, _, _) = encode_and_decode(false, false, false, false, false);
 
         // The filter must actually alter this content, otherwise the
         // comparison would be vacuous.
@@ -1425,7 +1438,7 @@ mod tests {
     fn i8x8_reference_matches_decoder_reconstruction() {
         for deblock in [true, false] {
             let (decoded, references, width, height) =
-                encode_and_decode(deblock, true, false, false);
+                encode_and_decode(deblock, true, false, false, false);
             for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                 assert_reference_matches(frame, reference, t, width, height);
             }
@@ -1440,9 +1453,27 @@ mod tests {
         for cabac in [false, true] {
             for deblock in [true, false] {
                 let (decoded, references, width, height) =
-                    encode_and_decode(deblock, false, true, cabac);
+                    encode_and_decode(deblock, false, true, cabac, false);
                 for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                     assert_reference_matches(frame, reference, t, width, height);
+                }
+            }
+        }
+    }
+
+    /// MBAFF field pairs: both macroblocks of a pair are one field each.
+    /// The encoder's reference must equal the decoder's reconstruction in
+    /// CAVLC and CABAC, filter on/off, including the 8x8-transform path.
+    #[test]
+    fn mbaff_field_reference_matches_decoder_reconstruction() {
+        for cabac in [false, true] {
+            for deblock in [true, false] {
+                for i8x8 in [false, true] {
+                    let (decoded, references, width, height) =
+                        encode_and_decode(deblock, i8x8, true, cabac, true);
+                    for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+                        assert_reference_matches(frame, reference, t, width, height);
+                    }
                 }
             }
         }

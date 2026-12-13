@@ -13,8 +13,10 @@
 
 use oxmpeg_codec_h264::cabac_tables::{
     COEFF_ABS_LEVEL_M1_OFFSET, COEFF_ABS_LEVEL_TRANSITION, COEFF_ABS_LEVEL1_CTX,
-    COEFF_ABS_LEVELGT1_CTX, LAST_COEFF_FLAG_OFFSET, LAST_COEFF_FLAG_OFFSET_8X8,
-    SIGNIFICANT_COEFF_FLAG_OFFSET, SIGNIFICANT_COEFF_FLAG_OFFSET_8X8,
+    COEFF_ABS_LEVELGT1_CTX, LAST_COEFF_FLAG_FIELD_OFFSET, LAST_COEFF_FLAG_OFFSET,
+    LAST_COEFF_FLAG_OFFSET_8X8, SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET,
+    SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET_8X8, SIGNIFICANT_COEFF_FLAG_OFFSET,
+    SIGNIFICANT_COEFF_FLAG_OFFSET_8X8,
 };
 
 use crate::cabac::{CabacCheckpoint, CabacWriter, init_contexts};
@@ -117,9 +119,12 @@ pub struct CabacSlice {
     /// Whether the stream is MBAFF: `mb_skip_flag` is then followed by
     /// `mb_field_decoding_flag` when the pair needs it.
     mbaff: bool,
-    /// Per-MB `mb_field_decoding_flag` as written so far (M0: all false),
-    /// read by the field-flag context derivation.
+    /// Per-MB `mb_field_decoding_flag` as written so far, read by the
+    /// field-flag context derivation and the neighbour lookups.
     mb_field: Vec<bool>,
+    /// Whether the macroblock being coded is field-coded: its residual uses
+    /// the field significance-map contexts (FFmpeg h264_cabac.c:1661-1664).
+    cur_field: bool,
 }
 
 impl CabacSlice {
@@ -150,6 +155,7 @@ impl CabacSlice {
             ref_cache: [[-1; 40]; 2],
             mbaff: false,
             mb_field: vec![false; total],
+            cur_field: false,
         }
     }
 
@@ -161,20 +167,49 @@ impl CabacSlice {
     }
 
     /// Code `mb_field_decoding_flag` (context 70, FFmpeg
-    /// h264_cabac.c:1292-1302). M0 codes every pair in frame mode, so the bin
-    /// is always 0; the context counts the left and above-pair field flags.
-    pub fn field_flag(&mut self, mb_x: usize, mb_y: usize) {
-        let mb = mb_y * self.mb_width + mb_x;
+    /// h264_cabac.c:1292-1302). The context counts the left and above-pair
+    /// field flags; the value applies to both macroblocks of the pair.
+    pub fn field_flag(&mut self, mb_x: usize, mb_y: usize, field: bool) {
         let pair_top = mb_y & !1;
         let mut ctx = 0usize;
         if mb_x > 0 && self.mb_field[pair_top * self.mb_width + mb_x - 1] {
             ctx += 1;
         }
         if pair_top >= 2 && self.mb_field[(pair_top - 2) * self.mb_width + mb_x] {
-            ctx += 2;
+            // condTermFlagB contributes 1, like condTermFlagA (H.264
+            // 9.3.3.2.3, FFmpeg h264_cabac.c:1297).
+            ctx += 1;
         }
-        self.writer.encode_bin(&mut self.ctx[70 + ctx], false);
-        self.mb_field[mb] = false;
+        self.writer.encode_bin(&mut self.ctx[70 + ctx], field);
+        for row in pair_top..pair_top + 2 {
+            self.mb_field[row * self.mb_width + mb_x] = field;
+        }
+        self.cur_field = field;
+    }
+
+    /// Frame-domain MB index above `(mb_x, mb_y)` for context derivation.
+    ///
+    /// A field-coded macroblock takes its top context from the previous field
+    /// row: two MB rows up when that pair is field-coded too, or the bottom MB
+    /// of the pair above when it is frame-coded (FFmpeg fill_decode_neighbors).
+    fn top_mb(&self, mb_x: usize, mb_y: usize) -> Option<usize> {
+        if mb_y == 0 {
+            return None;
+        }
+        let idx = mb_y * self.mb_width + mb_x;
+        if self.mbaff && self.mb_field[idx] {
+            if mb_y < 2 {
+                return None;
+            }
+            let above = idx - 2 * self.mb_width;
+            if mb_y % 2 == 1 || self.mb_field[above] {
+                Some(above)
+            } else {
+                Some(above + self.mb_width)
+            }
+        } else {
+            Some(idx - self.mb_width)
+        }
     }
 
     /// Write the pair's field flag after a skip flag when the syntax needs
@@ -186,7 +221,9 @@ impl CabacSlice {
             return;
         }
         if mb_y.is_multiple_of(2) || self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
-            self.field_flag(mb_x, mb_y);
+            // M1 codes field pairs only in I pictures, which never reach
+            // the skip path: a skipped pair is frame-coded.
+            self.field_flag(mb_x, mb_y, false);
         }
     }
 
@@ -266,12 +303,20 @@ impl CabacSlice {
     /// (FFmpeg h264_mvpred.h: fill_decode_caches).
     fn neighbor_cbp(&self, mb_x: usize, mb_y: usize, dx: isize, dy: isize, is_intra: bool) -> u32 {
         let default = if is_intra { 0x7CF } else { 0x00F };
-        let x = mb_x as isize + dx;
-        let y = mb_y as isize + dy;
-        if x < 0 || y < 0 {
-            return default;
-        }
-        self.cbp[y as usize * self.mb_width + x as usize]
+        let idx = if dy < 0 {
+            match self.top_mb(mb_x, mb_y) {
+                Some(top) => top,
+                None => return default,
+            }
+        } else if dx < 0 {
+            if mb_x == 0 {
+                return default;
+            }
+            mb_y * self.mb_width + mb_x - 1
+        } else {
+            mb_y * self.mb_width + mb_x
+        };
+        self.cbp[idx]
     }
 
     /// Left and top non-zero counts of a 4x4 block, in picture coordinates.
@@ -284,16 +329,21 @@ impl CabacSlice {
         mb_y: usize,
     ) -> (u8, u8) {
         if block_idx < 16 {
-            let x = mb_x * 4 + block_idx % 4;
-            let y = mb_y * 4 + block_idx / 4;
+            let bx = block_idx % 4;
+            let by = block_idx / 4;
+            let x = mb_x * 4 + bx;
             let w = nnz.luma_width;
             let a = if x > 0 {
-                nnz.luma[y * w + x - 1]
+                nnz.luma[(mb_y * 4 + by) * w + x - 1]
             } else {
                 unavail
             };
-            let b = if y > 0 {
-                nnz.luma[(y - 1) * w + x]
+            // Field blocks read the row above from the previous field MB.
+            let b = if by > 0 {
+                nnz.luma[(mb_y * 4 + by - 1) * w + x]
+            } else if let Some(top) = self.top_mb(mb_x, mb_y) {
+                let row = (top / self.mb_width) * 4 + 3;
+                nnz.luma[row * w + x]
             } else {
                 unavail
             };
@@ -302,12 +352,24 @@ impl CabacSlice {
             let rel = block_idx - 16;
             let plane = rel / 4;
             let i = rel % 4;
-            let x = mb_x * 2 + i % 2;
-            let y = mb_y * 2 + i / 2;
+            let bx = i % 2;
+            let by = i / 2;
+            let x = mb_x * 2 + bx;
             let arr = if plane == 0 { nnz.cb } else { nnz.cr };
             let w = nnz.chroma_width;
-            let a = if x > 0 { arr[y * w + x - 1] } else { unavail };
-            let b = if y > 0 { arr[(y - 1) * w + x] } else { unavail };
+            let a = if x > 0 {
+                arr[(mb_y * 2 + by) * w + x - 1]
+            } else {
+                unavail
+            };
+            let b = if by > 0 {
+                arr[(mb_y * 2 + by - 1) * w + x]
+            } else if let Some(top) = self.top_mb(mb_x, mb_y) {
+                let row = (top / self.mb_width) * 2 + 1;
+                arr[row * w + x]
+            } else {
+                unavail
+            };
             (a, b)
         }
     }
@@ -366,8 +428,19 @@ impl CabacSlice {
     /// luma category (5) the significance contexts are remapped through the
     /// 8x8 offset tables, exactly like the decoder.
     pub fn residual(&mut self, cat: usize, levels: &[i32], max_coeff: usize) -> u8 {
-        let sig_base = SIGNIFICANT_COEFF_FLAG_OFFSET[cat] as usize;
-        let last_base = LAST_COEFF_FLAG_OFFSET[cat] as usize;
+        // Field-coded MBAFF macroblocks use separate significance-map
+        // context bases (FFmpeg h264_cabac.c:1661-1664).
+        let (sig_base, last_base) = if self.cur_field {
+            (
+                SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET[cat] as usize,
+                LAST_COEFF_FLAG_FIELD_OFFSET[cat] as usize,
+            )
+        } else {
+            (
+                SIGNIFICANT_COEFF_FLAG_OFFSET[cat] as usize,
+                LAST_COEFF_FLAG_OFFSET[cat] as usize,
+            )
+        };
         let abs_base = COEFF_ABS_LEVEL_M1_OFFSET[cat] as usize;
         let is_8x8 = cat == CAT_LUMA_8X8;
 
@@ -388,7 +461,12 @@ impl CabacSlice {
         for p in 0..max_coeff - 1 {
             let nz = levels[p] != 0;
             let sig_ctx = if is_8x8 {
-                sig_base + SIGNIFICANT_COEFF_FLAG_OFFSET_8X8[p] as usize
+                sig_base
+                    + if self.cur_field {
+                        SIGNIFICANT_COEFF_FLAG_FIELD_OFFSET_8X8[p] as usize
+                    } else {
+                        SIGNIFICANT_COEFF_FLAG_OFFSET_8X8[p] as usize
+                    }
             } else {
                 sig_base + p
             };
@@ -804,7 +882,9 @@ impl CabacSlice {
         if mb_x > 0 && self.mb_intra16x16_or_pcm[mb_y * self.mb_width + mb_x - 1] {
             c += 1;
         }
-        if mb_y > 0 && self.mb_intra16x16_or_pcm[(mb_y - 1) * self.mb_width + mb_x] {
+        if let Some(top) = self.top_mb(mb_x, mb_y)
+            && self.mb_intra16x16_or_pcm[top]
+        {
             c += 1;
         }
         c
@@ -905,7 +985,9 @@ impl CabacSlice {
         if mb_x > 0 && self.chroma_pred_mode[mb_y * self.mb_width + mb_x - 1] != 0 {
             c += 1;
         }
-        if mb_y > 0 && self.chroma_pred_mode[(mb_y - 1) * self.mb_width + mb_x] != 0 {
+        if let Some(top) = self.top_mb(mb_x, mb_y)
+            && self.chroma_pred_mode[top] != 0
+        {
             c += 1;
         }
         self.writer.encode_bin(&mut self.ctx[64 + c], mode != 0);
