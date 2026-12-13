@@ -88,7 +88,7 @@ const MAX_MERGE_CAND: u32 = 5;
 /// entries plus the future anchor make ref_idx > 0 select a distinct picture.
 const MAX_B_NEG: usize = 2;
 /// Maximum number of references kept per list for the explicit-prediction RD.
-const MAX_EXPLICIT_REFS: usize = 2;
+const MAX_EXPLICIT_REFS: usize = 3;
 
 /// Tightly packed 8-bit 4:2:0 planes of one picture.
 struct PackedPlanes {
