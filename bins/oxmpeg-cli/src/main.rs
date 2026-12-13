@@ -17,6 +17,7 @@
 // opt_filter_complex(), fftools/cmdutils.c parse_time(),
 // fftools/ffmpeg_filter.c graph setup.
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io;
 use std::path::Path;
@@ -96,7 +97,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::{Rational, reduce, rescale_q};
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
-use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph};
+use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph, find_filter_by_name};
 use oxmpeg_format::context::{InputContext, OutputContext};
 use oxmpeg_format::demuxer::{ProbeData, Stream};
 use oxmpeg_format::registry as format_registry;
@@ -1186,6 +1187,270 @@ fn parse_filter_complex_chain(chain: &str) -> Result<FilterChain, String> {
 }
 
 // ---------------------------------------------------------------------------
+// -filter_complex resolution
+// ---------------------------------------------------------------------------
+
+/// One input stream visible to `-filter_complex` input-link binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputStreamInfo {
+    /// Index of the stream inside its input file.
+    pub index: usize,
+    pub media_type: MediaType,
+}
+
+/// A `-filter_complex` graph resolved to the single-input/single-output path
+/// this CLI can execute.
+///
+/// FFmpeg keeps the whole graph and binds every input pad to a decoder and
+/// every output pad to an encoder (`fg_create` + `fg_complex_bind_input`,
+/// fftools/ffmpeg_filter.c). Oxmpeg's pipeline carries at most one filter
+/// graph per selected stream, so the graph is resolved to the linear path
+/// between the source stream and the consumed output; other branches would
+/// need multi-source graphs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComplexGraphPlan {
+    /// Input file index the graph source binds to (`0` in `[0:v]`).
+    pub source_file: usize,
+    /// Stream index inside that input file.
+    pub source_stream: usize,
+    /// Media type shared by the source pad and the selected output pad.
+    pub media_type: MediaType,
+    /// Filters along the path from the source to the selected output.
+    pub filters: Vec<FilterSpec>,
+    /// Label of the selected output, `None` when it was unlabeled.
+    pub output_label: Option<String>,
+}
+
+/// Parse a `-filter_complex` input link label such as `0:v` or `1:a:2` into
+/// the file index, media type and stream index (FFmpeg `[file_id:stream_spec]`,
+/// fftools/ffmpeg_filter.c fg_complex_bind_input()).
+pub fn parse_stream_label(label: &str) -> Result<(usize, MediaType, usize), String> {
+    let parts: Vec<&str> = label.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return Err(format!(
+            "Invalid stream specifier '{label}' in filter graph (expected [file:v|a[:index]])"
+        ));
+    }
+    let file: usize = parts[0]
+        .parse()
+        .map_err(|_| format!("Invalid file index in filter graph label '[{label}]'"))?;
+    let media_type = match parts[1] {
+        "v" => MediaType::Video,
+        "a" => MediaType::Audio,
+        other => {
+            return Err(format!(
+                "Unsupported stream specifier '{other}' in filter graph label '[{label}]'"
+            ));
+        }
+    };
+    let index = match parts.get(2) {
+        Some(text) => text
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid stream index in filter graph label '[{label}]'"))?,
+        None => 0,
+    };
+    Ok((file, media_type, index))
+}
+
+/// Resolve a parsed `-filter_complex` graph to the path this CLI runs:
+/// one input stream, a chain of filters and one selected output.
+///
+/// Output selection follows FFmpeg: `-map [label]` picks a labelled output,
+/// otherwise every unlabeled output pad becomes an output stream and the last
+/// one wins here. Input binding follows `fg_complex_bind_input()`: a label
+/// first resolves against another chain's output and then against an input
+/// stream (`[file:type[:index]]`); an unlabeled input takes the first unbound
+/// input stream of the pad's media type.
+pub fn resolve_filter_complex(
+    graph: &FilterComplexGraph,
+    maps: &[MapTarget],
+    inputs: &[Vec<InputStreamInfo>],
+) -> oxmpeg_core::Result<ComplexGraphPlan> {
+    let fail = |msg: String| Error::Other(msg);
+
+    // Output labels defined by the graph, and the unlabeled output pads in
+    // chain order (a chain without a `[label]` ends in one).
+    let mut label_defs: HashMap<&str, (usize, usize)> = HashMap::new();
+    let mut unlabeled_outputs: Vec<(usize, usize)> = Vec::new();
+    for (chain_idx, chain) in graph.chains.iter().enumerate() {
+        if chain.outputs.is_empty() {
+            unlabeled_outputs.push((chain_idx, 0));
+        }
+        for (slot, label) in chain.outputs.iter().enumerate() {
+            if label_defs
+                .insert(label.as_str(), (chain_idx, slot))
+                .is_some()
+            {
+                return Err(fail(format!(
+                    "Duplicate output label '[{label}]' in filter graph"
+                )));
+            }
+        }
+    }
+
+    // Which output the encoder consumes.
+    let mapped: Vec<&str> = maps
+        .iter()
+        .filter_map(|m| match m {
+            MapTarget::Label(label) => Some(label.as_str()),
+            _ => None,
+        })
+        .collect();
+    let (target_chain, target_slot, output_label) = match mapped.as_slice() {
+        [] => {
+            let &(chain_idx, slot) = unlabeled_outputs.last().ok_or_else(|| {
+                fail("No unlabeled output in -filter_complex; map one with -map [label]".into())
+            })?;
+            (chain_idx, slot, None)
+        }
+        [label] => {
+            let &(chain_idx, slot) = label_defs.get(label).ok_or_else(|| {
+                fail(format!(
+                    "Output with label '{label}' does not exist in any defined filter graph, or was already used elsewhere."
+                ))
+            })?;
+            (chain_idx, slot, Some((*label).to_string()))
+        }
+        _ => {
+            return Err(fail(
+                "Only one -filter_complex output can be mapped to an output stream".into(),
+            ));
+        }
+    };
+    if target_slot != 0 {
+        return Err(fail(format!(
+            "Output pad {target_slot} of a filter is not supported; only the first output pad can be mapped"
+        )));
+    }
+
+    // Walk the selected output back to its source, following labels across
+    // chains and collecting the filters on the way.
+    let mut chain_path = Vec::new();
+    let mut source_label = None;
+    let mut current = target_chain;
+    let mut visited = HashSet::new();
+    loop {
+        if !visited.insert(current) {
+            return Err(fail(format!(
+                "Filter graph contains a cycle or a repeated chain through chain {current}"
+            )));
+        }
+        chain_path.push(current);
+        let chain = &graph.chains[current];
+        if chain.inputs.len() > 1 {
+            return Err(fail(format!(
+                "Filter chains with multiple inputs are not supported (chain {current} has {})",
+                chain.inputs.len()
+            )));
+        }
+        match chain.inputs.first() {
+            Some(label) => match label_defs.get(label.as_str()) {
+                Some(&(prev, slot)) => {
+                    if slot != 0 {
+                        return Err(fail(format!(
+                            "Input link '[{label}]' uses output pad {slot}, which is not supported"
+                        )));
+                    }
+                    current = prev;
+                }
+                None => {
+                    source_label = Some(label.clone());
+                    break;
+                }
+            },
+            None => break,
+        }
+    }
+    chain_path.reverse();
+    let filters: Vec<FilterSpec> = chain_path
+        .iter()
+        .flat_map(|&chain_idx| graph.chains[chain_idx].filters.iter().cloned())
+        .collect();
+
+    // The first filter's input pad decides the media type of the source.
+    let first = filters
+        .first()
+        .ok_or_else(|| fail("Empty filter chain in -filter_complex".into()))?;
+    let first_desc = find_filter_by_name(&first.name)
+        .ok_or_else(|| fail(format!("No such filter: '{}'", first.name)))?
+        .descriptor();
+    let input_pad = first_desc
+        .inputs
+        .first()
+        .ok_or_else(|| fail(format!("Filter '{}' has no input pads", first.name)))?;
+
+    let (source_file, source_stream) = match &source_label {
+        Some(label) => {
+            let (file, label_type, index) = parse_stream_label(label).map_err(fail)?;
+            if label_type != input_pad.media_type {
+                return Err(fail(format!(
+                    "Mismatched pads: input link '[{label}]' is {label_type} but filter '{}' has a {} input pad",
+                    first.name, input_pad.media_type
+                )));
+            }
+            let streams = inputs.get(file).ok_or_else(|| {
+                fail(format!(
+                    "Invalid file index {file} in filtergraph description; only {} input file(s)",
+                    inputs.len()
+                ))
+            })?;
+            let stream = streams
+                .iter()
+                .filter(|s| s.media_type == label_type)
+                .nth(index)
+                .ok_or_else(|| {
+                    fail(format!(
+                        "Stream specifier '{label}' in filtergraph description matches no streams"
+                    ))
+                })?;
+            (file, stream.index)
+        }
+        None => {
+            let mut bound = None;
+            'search: for (file, streams) in inputs.iter().enumerate() {
+                for stream in streams {
+                    if stream.media_type == input_pad.media_type {
+                        bound = Some((file, stream.index));
+                        break 'search;
+                    }
+                }
+            }
+            bound.ok_or_else(|| {
+                fail(format!(
+                    "No {} input stream to feed the filter graph",
+                    input_pad.media_type
+                ))
+            })?
+        }
+    };
+
+    // The pipeline runs one media type end to end: the sink pad must match
+    // the source pad so the same decoder/encoder slot can carry the frames.
+    let last = filters.last().expect("filters is not empty");
+    let last_desc = find_filter_by_name(&last.name)
+        .ok_or_else(|| fail(format!("No such filter: '{}'", last.name)))?
+        .descriptor();
+    let output_pad = last_desc
+        .outputs
+        .first()
+        .ok_or_else(|| fail(format!("Filter '{}' has no output pads", last.name)))?;
+    if output_pad.media_type != input_pad.media_type {
+        return Err(fail(format!(
+            "Media type conversion in -filter_complex is not supported ({} input, {} output)",
+            input_pad.media_type, output_pad.media_type
+        )));
+    }
+
+    Ok(ComplexGraphPlan {
+        source_file,
+        source_stream,
+        media_type: input_pad.media_type,
+        filters,
+        output_label,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -1955,10 +2220,75 @@ fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
         })?
     };
 
-    let selections = select_streams(opts, &inputs)?;
+    // -filter_complex: resolve the graph to the single path this CLI can run
+    // and use it in place of -vf/-af (FFmpeg's init_complex_filtergraph() +
+    // fg_complex_bind_input(), fftools/ffmpeg_filter.c).
+    let mut complex_plan = None;
+    if let Some(graph) = &opts.filter_complex {
+        if !opts.video_filters.is_empty() || !opts.audio_filters.is_empty() {
+            return Err(Error::Other(
+                "Simple and complex filtering cannot be used together for the same stream (-vf/-af with -filter_complex)"
+                    .into(),
+            ));
+        }
+        if opts.copy_video || opts.copy_audio {
+            return Err(Error::Other(
+                "Filtering and stream copy cannot be used together (-filter_complex with -c copy)"
+                    .into(),
+            ));
+        }
+        if opts.maps.iter().any(|m| !matches!(m, MapTarget::Label(_))) {
+            return Err(Error::Other(
+                "Mixing -map stream specifiers with -filter_complex is not supported".into(),
+            ));
+        }
+        let input_infos: Vec<Vec<InputStreamInfo>> = inputs
+            .iter()
+            .map(|input| {
+                input
+                    .streams
+                    .iter()
+                    .map(|stream| InputStreamInfo {
+                        index: stream.index,
+                        media_type: stream.codec_params.media_type,
+                    })
+                    .collect()
+            })
+            .collect();
+        let plan = resolve_filter_complex(graph, &opts.maps, &input_infos)?;
+        if plan.media_type == MediaType::Video && opts.video_disabled {
+            return Err(Error::Other(
+                "Video is needed by -filter_complex but disabled with -vn".into(),
+            ));
+        }
+        if plan.media_type == MediaType::Audio && opts.audio_disabled {
+            return Err(Error::Other(
+                "Audio is needed by -filter_complex but disabled with -an".into(),
+            ));
+        }
+        complex_plan = Some(plan);
+    }
+
+    let selections = if let Some(plan) = &complex_plan {
+        vec![InputSelection {
+            file: plan.source_file,
+            video: (plan.media_type == MediaType::Video).then_some(plan.source_stream),
+            audio: (plan.media_type == MediaType::Audio).then_some(plan.source_stream),
+        }]
+    } else {
+        select_streams(opts, &inputs)?
+    };
 
     // Video filters: -r behaves like an implicit fps filter on transcode.
     let mut video_filter_specs = opts.video_filters.clone();
+    let mut audio_filter_specs = opts.audio_filters.clone();
+    if let Some(plan) = &complex_plan {
+        if plan.media_type == MediaType::Video {
+            video_filter_specs = plan.filters.clone();
+        } else {
+            audio_filter_specs = plan.filters.clone();
+        }
+    }
     if !opts.copy_video {
         if let Some(rate) = &opts.frame_rate {
             let parsed = parse_frame_rate(rate)
@@ -1980,7 +2310,6 @@ fn cmd_transcode(opts: &CliOptions) -> oxmpeg_core::Result<()> {
     }
     // Audio filters: -ar is applied by the pipeline as an aresample to the
     // encoder's rate (see build_pipeline), like FFmpeg's -ar -> lavfi path.
-    let audio_filter_specs = opts.audio_filters.clone();
     if opts.copy_audio && opts.sample_rate.is_some() {
         eprintln!("Warning: -ar is ignored with stream copy (-c:a copy)");
     }
@@ -2048,6 +2377,10 @@ struct SelectionPipeline {
     audio_encoder: Option<Box<dyn Encoder>>,
     video_graph: Option<Graph>,
     audio_graph: Option<Graph>,
+    /// Index of the video/audio stream in the muxer's stream list, used to
+    /// stamp encoded packets (FFmpeg's OutputStream index).
+    video_out_stream: Option<usize>,
+    audio_out_stream: Option<usize>,
 }
 
 /// Create decoders/encoders for one selection's streams and append their
@@ -2069,9 +2402,13 @@ fn build_pipeline(
     let mut audio_encoder = None;
     let mut video_graph = None;
     let mut audio_graph = None;
+    let mut video_out_stream = None;
+    let mut audio_out_stream = None;
 
     // --- Video ---
     if let Some(idx) = video_stream_idx {
+        // The video branch appends exactly one muxer stream (copy or encode).
+        video_out_stream = Some(output_streams.len());
         let in_stream = &input.streams[idx];
         let in_params = &in_stream.codec_params;
 
@@ -2196,6 +2533,8 @@ fn build_pipeline(
 
     // --- Audio ---
     if let Some(idx) = audio_stream_idx {
+        // The audio branch appends exactly one muxer stream (copy or encode).
+        audio_out_stream = Some(output_streams.len());
         let in_stream = &input.streams[idx];
         let in_params = &in_stream.codec_params;
 
@@ -2340,6 +2679,8 @@ fn build_pipeline(
         audio_encoder,
         video_graph,
         audio_graph,
+        video_out_stream,
+        audio_out_stream,
     })
 }
 
@@ -2375,6 +2716,10 @@ fn run_pipeline(
 ) -> oxmpeg_core::Result<u64> {
     let video_stream_idx = pipeline.video_stream_idx;
     let audio_stream_idx = pipeline.audio_stream_idx;
+    // Muxer stream indices for stamped encoder packets, which can differ from
+    // the demuxer's stream indices.
+    let video_out_stream_idx = pipeline.video_out_stream.unwrap_or(0);
+    let audio_out_stream_idx = pipeline.audio_out_stream.unwrap_or(0);
     let window = time_window(opts, input, video_stream_idx, audio_stream_idx);
     let mut video_frames_out = 0u64;
     let mut packets_out = 0u64;
@@ -2451,7 +2796,7 @@ fn run_pipeline(
                                     drain_encoder_to_output(
                                         &mut **enc,
                                         output,
-                                        video_stream_idx.unwrap_or(0),
+                                        video_out_stream_idx,
                                     )?;
                                     video_frames_out += 1;
                                     packets_out += 1;
@@ -2490,11 +2835,7 @@ fn run_pipeline(
                             let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
                             for frame in frames {
                                 enc.send_frame(Some(&frame))?;
-                                drain_encoder_to_output(
-                                    &mut **enc,
-                                    output,
-                                    audio_stream_idx.unwrap_or(0),
-                                )?;
+                                drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
                                 packets_out += 1;
                             }
                         }
@@ -2523,7 +2864,7 @@ fn run_pipeline(
                 && let Some(enc) = pipeline.video_encoder.as_mut()
             {
                 enc.send_frame(Some(&frame))?;
-                drain_encoder_to_output(&mut **enc, output, video_stream_idx.unwrap_or(0))?;
+                drain_encoder_to_output(&mut **enc, output, video_out_stream_idx)?;
                 video_frames_out += 1;
                 packets_out += 1;
             }
@@ -2541,11 +2882,7 @@ fn run_pipeline(
                     for frame in frames {
                         if video_frames_out < frame_limit {
                             enc.send_frame(Some(&frame))?;
-                            drain_encoder_to_output(
-                                &mut **enc,
-                                output,
-                                video_stream_idx.unwrap_or(0),
-                            )?;
+                            drain_encoder_to_output(&mut **enc, output, video_out_stream_idx)?;
                             video_frames_out += 1;
                             packets_out += 1;
                         }
@@ -2556,7 +2893,7 @@ fn run_pipeline(
             }
         }
         enc.send_frame(None)?;
-        drain_encoder_to_output(&mut **enc, output, video_stream_idx.unwrap_or(0))?;
+        drain_encoder_to_output(&mut **enc, output, video_out_stream_idx)?;
     }
 
     if let Some(graph) = pipeline.audio_graph.as_mut() {
@@ -2564,7 +2901,7 @@ fn run_pipeline(
         for frame in graph.drain() {
             if let Some(enc) = pipeline.audio_encoder.as_mut() {
                 enc.send_frame(Some(&frame))?;
-                drain_encoder_to_output(&mut **enc, output, audio_stream_idx.unwrap_or(0))?;
+                drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
                 packets_out += 1;
             }
         }
@@ -2577,7 +2914,7 @@ fn run_pipeline(
                     let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
                     for frame in frames {
                         enc.send_frame(Some(&frame))?;
-                        drain_encoder_to_output(&mut **enc, output, audio_stream_idx.unwrap_or(0))?;
+                        drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
                         packets_out += 1;
                     }
                 }
@@ -2586,7 +2923,7 @@ fn run_pipeline(
             }
         }
         enc.send_frame(None)?;
-        drain_encoder_to_output(&mut **enc, output, audio_stream_idx.unwrap_or(0))?;
+        drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
     }
 
     print_stats(

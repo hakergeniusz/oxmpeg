@@ -11,13 +11,15 @@
 mod cli;
 
 use cli::{
-    CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, MapTarget, OptionScope,
-    aresample_rate, build_graph, parse_args_from, parse_filter_chain, parse_filter_complex,
-    parse_frame_rate, parse_map_spec, parse_time,
+    CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, InputStreamInfo,
+    MapTarget, OptionScope, aresample_rate, build_graph, parse_args_from, parse_filter_chain,
+    parse_filter_complex, parse_frame_rate, parse_map_spec, parse_stream_label, parse_time,
+    resolve_filter_complex,
 };
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::frame::{Frame, FramePlane};
+use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
@@ -348,6 +350,168 @@ fn filter_complex_is_wired_into_cli_options() {
     let opts = ok(&["-i", "in.mp4", "-lavfi", "anull", "out.wav"]);
     assert_eq!(opts.filter_complex.as_ref().unwrap().chains.len(), 1);
     assert!(err(&["-i", "in.mp4", "-filter_complex", "[0", "out.mp4"]).contains("filter graph"));
+}
+
+/// Input stream tables for `resolve_filter_complex`: one entry per input
+/// file, each `(stream index, media type)`.
+fn input_infos(files: &[&[(usize, MediaType)]]) -> Vec<Vec<InputStreamInfo>> {
+    files
+        .iter()
+        .map(|streams| {
+            streams
+                .iter()
+                .map(|&(index, media_type)| InputStreamInfo { index, media_type })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn complex_graph_binds_labelled_input_and_output() {
+    // `-filter_complex '[0:v]hflip[v]' -map '[v]'`: the graph source is input
+    // 0's video stream and the encoder consumes the `[v]` output.
+    let graph = parse_filter_complex("[0:v]hflip[v]").unwrap();
+    let plan = resolve_filter_complex(
+        &graph,
+        &[MapTarget::Label("v".into())],
+        &input_infos(&[&[(0, MediaType::Video)]]),
+    )
+    .unwrap();
+    assert_eq!(plan.source_file, 0);
+    assert_eq!(plan.source_stream, 0);
+    assert_eq!(plan.media_type, MediaType::Video);
+    assert_eq!(
+        plan.filters,
+        vec![FilterSpec {
+            name: "hflip".into(),
+            args: Vec::new(),
+        }]
+    );
+    assert_eq!(plan.output_label.as_deref(), Some("v"));
+
+    // `[0:v]` picks the first video stream, not raw stream 0.
+    let plan = resolve_filter_complex(
+        &graph,
+        &[MapTarget::Label("v".into())],
+        &input_infos(&[&[(0, MediaType::Audio), (1, MediaType::Video)]]),
+    )
+    .unwrap();
+    assert_eq!(plan.source_stream, 1);
+
+    // A second input file is addressed by its index.
+    let graph = parse_filter_complex("[1:a]anull[out]").unwrap();
+    let plan = resolve_filter_complex(
+        &graph,
+        &[MapTarget::Label("out".into())],
+        &input_infos(&[
+            &[(0, MediaType::Video)],
+            &[(0, MediaType::Audio), (1, MediaType::Audio)],
+        ]),
+    )
+    .unwrap();
+    assert_eq!(plan.source_file, 1);
+    assert_eq!(plan.source_stream, 0);
+    assert_eq!(plan.media_type, MediaType::Audio);
+}
+
+#[test]
+fn complex_graph_defaults_to_last_unlabeled_output() {
+    // No labels at all: the first video stream feeds the chain and the last
+    // unlabeled output is the one the encoder consumes.
+    let graph = parse_filter_complex("format=rgb24,format=yuv420p").unwrap();
+    let plan =
+        resolve_filter_complex(&graph, &[], &input_infos(&[&[(3, MediaType::Video)]])).unwrap();
+    assert_eq!(plan.source_file, 0);
+    assert_eq!(plan.source_stream, 3);
+    assert_eq!(plan.output_label, None);
+    assert_eq!(
+        plan.filters
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["format", "format"]
+    );
+
+    // An unlabeled input binds to the first stream of the pad's type, across
+    // files.
+    let plan = resolve_filter_complex(
+        &graph,
+        &[],
+        &input_infos(&[&[(0, MediaType::Audio)], &[(0, MediaType::Video)]]),
+    )
+    .unwrap();
+    assert_eq!(plan.source_file, 1);
+
+    // With several unlabeled outputs the last one wins.
+    let graph = parse_filter_complex("[0:v]hflip;[0:v]vflip").unwrap();
+    let plan =
+        resolve_filter_complex(&graph, &[], &input_infos(&[&[(0, MediaType::Video)]])).unwrap();
+    assert_eq!(plan.filters.last().unwrap().name, "vflip");
+
+    // A labelled output is never used implicitly (FFmpeg leaves it
+    // unconnected and errors).
+    let graph = parse_filter_complex("[0:v]hflip[v]").unwrap();
+    let err =
+        resolve_filter_complex(&graph, &[], &input_infos(&[&[(0, MediaType::Video)]])).unwrap_err();
+    assert!(err.to_string().contains("No unlabeled output"), "{err}");
+}
+
+#[test]
+fn complex_graph_follows_labels_across_chains() {
+    let graph = parse_filter_complex("[0:v]hflip[a];[a]vflip[b]").unwrap();
+    let plan = resolve_filter_complex(
+        &graph,
+        &[MapTarget::Label("b".into())],
+        &input_infos(&[&[(0, MediaType::Video)]]),
+    )
+    .unwrap();
+    assert_eq!(
+        plan.filters
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["hflip", "vflip"]
+    );
+    assert_eq!(plan.output_label.as_deref(), Some("b"));
+}
+
+#[test]
+fn complex_graph_rejects_unknown_labels_and_pad_mismatches() {
+    let graph = parse_filter_complex("[0:v]hflip[v]").unwrap();
+    let err = resolve_filter_complex(
+        &graph,
+        &[MapTarget::Label("nope".into())],
+        &input_infos(&[&[(0, MediaType::Video)]]),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("does not exist"), "{err}");
+
+    // Video link into an audio filter: the pads do not match.
+    let graph = parse_filter_complex("[0:v]anull").unwrap();
+    let err =
+        resolve_filter_complex(&graph, &[], &input_infos(&[&[(0, MediaType::Video)]])).unwrap_err();
+    assert!(err.to_string().contains("Mismatched pads"), "{err}");
+
+    // Unknown input file index.
+    let graph = parse_filter_complex("[3:v]hflip").unwrap();
+    let err =
+        resolve_filter_complex(&graph, &[], &input_infos(&[&[(0, MediaType::Video)]])).unwrap_err();
+    assert!(err.to_string().contains("Invalid file index 3"), "{err}");
+
+    // No stream of the requested type.
+    let graph = parse_filter_complex("[0:a]anull").unwrap();
+    let err =
+        resolve_filter_complex(&graph, &[], &input_infos(&[&[(0, MediaType::Video)]])).unwrap_err();
+    assert!(err.to_string().contains("matches no streams"), "{err}");
+}
+
+#[test]
+fn stream_labels_parse_like_ffmpeg() {
+    assert_eq!(parse_stream_label("0:v"), Ok((0, MediaType::Video, 0)));
+    assert_eq!(parse_stream_label("2:a:3"), Ok((2, MediaType::Audio, 3)));
+    for bad in ["", "v", "0", "0:x", "a:v", "0:v:1:2"] {
+        assert!(parse_stream_label(bad).is_err(), "accepted {bad:?}");
+    }
 }
 
 #[test]
@@ -1107,5 +1271,200 @@ fn cli_af_rate_change_works_end_to_end() {
         (data_len as i64 - 800 * 4).abs() < 64,
         "data chunk {data_len} bytes"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end through the CLI binary: -filter_complex
+// ---------------------------------------------------------------------------
+
+/// Path of a FATE sample when the suite is available (FATE_SUITE env var).
+fn fate_sample(rel: &str) -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("FATE_SUITE")?;
+    let path = std::path::PathBuf::from(root).join(rel);
+    path.is_file().then_some(path)
+}
+
+/// Run ffmpeg on `input` through `chain` and return the packed yuv420p bytes
+/// of the first frame, or None when ffmpeg is missing or fails.
+fn ffmpeg_reference_yuv420p(input: &std::path::Path, chain: &str) -> Option<Vec<u8>> {
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(input)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            chain,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        eprintln!("ffmpeg failed: {}", String::from_utf8_lossy(&output.stderr));
+        return None;
+    }
+    Some(output.stdout)
+}
+
+/// Pack the visible bytes of a decoded yuv420p frame, dropping row padding.
+fn frame_yuv420p_bytes(frame: &Frame) -> Vec<u8> {
+    let video = frame.video().expect("video frame");
+    assert_eq!(video.format, PixelFormat::Yuv420p, "expected yuv420p");
+    let dims = [
+        (video.width, video.height),
+        (video.width.div_ceil(2), video.height.div_ceil(2)),
+        (video.width.div_ceil(2), video.height.div_ceil(2)),
+    ];
+    let mut out = Vec::new();
+    for (plane, (width, height)) in video.planes.iter().zip(dims) {
+        let data = plane.buffer.data();
+        for row in 0..height as usize {
+            let start = plane.offset + row * plane.linesize;
+            out.extend_from_slice(&data[start..start + width as usize]);
+        }
+    }
+    out
+}
+
+fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len(), "frame sizes differ");
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+/// Decode the first video frame of `path` with the oxmpeg demuxer/decoder
+/// registrations linked into this test binary.
+fn decode_first_video_frame(path: &std::path::Path) -> Frame {
+    use oxmpeg_codec::decoder::DecoderBuilder;
+    use oxmpeg_format::context::InputContext;
+
+    let mut input = InputContext::open(path.to_str().unwrap()).expect("open filtered output");
+    let (stream_index, codec_params) = input
+        .streams
+        .iter()
+        .find(|s| s.codec_params.media_type == MediaType::Video)
+        .map(|s| (s.index, s.codec_params.clone()))
+        .expect("video stream in filtered output");
+    let mut decoder = DecoderBuilder::new(codec_params)
+        .open()
+        .expect("open decoder");
+    loop {
+        let packet = match input.read_packet() {
+            Ok(packet) => packet,
+            Err(_) => break,
+        };
+        if packet.stream_index != stream_index {
+            continue;
+        }
+        decoder.send_packet(Some(&packet)).expect("send packet");
+        if let Ok(frame) = decoder.receive_frame() {
+            return frame;
+        }
+    }
+    decoder.send_packet(None).expect("flush decoder");
+    decoder.receive_frame().expect("no decoded frame")
+}
+
+/// Run one `-filter_complex` graph through the CLI, decode its H.264 output
+/// and compare it with ffmpeg doing `reference_chain` via `-vf`.
+///
+/// The encoder runs at a very high bitrate so its error stays far below the
+/// documented MAE tolerance; a filter that does nothing would not.
+fn run_filter_complex_case(
+    sample: &std::path::Path,
+    dir: &std::path::Path,
+    graph: &str,
+    label: Option<&str>,
+    reference_chain: &str,
+) {
+    let output_path = dir.join(format!("fc-{}.mp4", label.unwrap_or("default")));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"));
+    command
+        .args(["-hide_banner", "-v", "error", "-i"])
+        .arg(sample);
+    command.args(["-frames:v", "1", "-filter_complex", graph]);
+    if let Some(label) = label {
+        command.args(["-map", &format!("[{label}]")]);
+    }
+    command
+        .args(["-c:v", "h264", "-b:v", "50M", "-y"])
+        .arg(&output_path);
+    let out = command.output().unwrap();
+    assert!(
+        out.status.success(),
+        "CLI failed for {graph:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let frame = decode_first_video_frame(&output_path);
+    let ours = frame_yuv420p_bytes(&frame);
+
+    let Some(reference) = ffmpeg_reference_yuv420p(sample, reference_chain) else {
+        eprintln!("SKIP: ffmpeg not available for the content comparison");
+        return;
+    };
+    assert_eq!(ours.len(), reference.len(), "frame sizes differ");
+    let mae = mean_abs_diff(&ours, &reference);
+    eprintln!("-filter_complex {graph:?} mean abs diff vs ffmpeg: {mae:.3}");
+    assert!(
+        mae < 8.0,
+        "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"
+    );
+}
+
+#[test]
+fn cli_filter_complex_works_end_to_end() {
+    let Some(sample) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-fc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Unlabeled graph: its last output feeds the encoder.
+    run_filter_complex_case(
+        &sample,
+        &dir,
+        "format=rgb24,format=yuv420p",
+        None,
+        "format=rgb24,format=yuv420p",
+    );
+    // Labelled graph selected with -map [out].
+    run_filter_complex_case(&sample, &dir, "[0:v]hflip[out]", Some("out"), "hflip");
+
+    // Error cases: the binary must reject the graph before running it.
+    for (graph, map, needle) in [
+        ("[0:v]hflip[", None, "Invalid filter graph"),
+        ("[0:v]hflip[v]", Some("nope"), "does not exist"),
+        ("[0:v]anull", None, "Mismatched pads"),
+    ] {
+        let output_path = dir.join("err.mp4");
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"));
+        command
+            .args(["-hide_banner", "-v", "error", "-i"])
+            .arg(&sample);
+        command.args(["-filter_complex", graph]);
+        if let Some(label) = map {
+            command.args(["-map", &format!("[{label}]")]);
+        }
+        command.args(["-c:v", "h264", "-y"]).arg(&output_path);
+        let out = command.output().unwrap();
+        assert!(!out.status.success(), "graph {graph:?} was accepted");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(needle),
+            "graph {graph:?}: stderr {stderr:?} lacks {needle:?}"
+        );
+    }
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
