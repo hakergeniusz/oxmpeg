@@ -307,15 +307,18 @@ fn ffprobe_check(path: &Path, input_samples: usize) {
     assert_eq!(fields.get("sample_rate").map(String::as_str), Some("44100"));
     assert_eq!(fields.get("channels").map(String::as_str), Some("1"));
 
-    // ffprobe estimates the ADTS duration from the bitrate, not the frame
-    // count, so it is only approximate (FFmpeg's own ADTS output is ~15% off
-    // for the same reason).  The exact duration is checked from the demuxer's
-    // packet timeline below.
+    // ffprobe's ADTS duration is a heuristic, not a measurement: the ADTS
+    // header carries no duration, so ffprobe averages the bitrate of the
+    // first frames it probes and extrapolates it over the file size.  It
+    // therefore tracks how the encoder spreads bits in the first second and
+    // can be far off even for a correct stream (the reference FFmpeg encoder
+    // is ~18% long on this fixture).  Only a sanity bound is kept here; the
+    // exact duration is checked from the demuxer's packet timeline below.
     let duration: f64 = fields["duration"].parse().unwrap();
     let expected = input_samples as f64 / SAMPLE_RATE as f64;
-    eprintln!("ffprobe duration {duration:.3} s (expected ~{expected:.3} s)");
+    eprintln!("ffprobe duration {duration:.3} s (expected ~{expected:.3} s; heuristic)");
     assert!(
-        (duration - expected).abs() < 0.25,
+        (duration - expected).abs() < 0.2 * expected,
         "ffprobe duration {duration} vs expected {expected}"
     );
 }
