@@ -124,6 +124,31 @@ w("#[allow(dead_code)] // consumed by M2 (TNS)")
 w("pub static TNS_MIN_SFB_LONG: [u8; 16] = [")
 w(fmt_list(c_ints(aacenctab_h, "tns_min_sfb_long"), 16))
 w("];")
+w("/// `tns_min_sfb_short`.")
+w("pub static TNS_MIN_SFB_SHORT: [u8; 16] = [")
+w(fmt_list(c_ints(aacenctab_h, "tns_min_sfb_short"), 16))
+w("];")
+w("")
+w("/// `ff_tns_tmp2_map`, indexed by `2 * coef_compress + coef_res`.")
+w("pub static TNS_TMP2_MAP: [&[f32]; 4] = [")
+for tns_name in (
+    "tns_tmp2_map_0_3",
+    "tns_tmp2_map_0_4",
+    "tns_tmp2_map_1_3",
+    "tns_tmp2_map_1_4",
+):
+    w("    &[")
+    w(fmt_list(c_floats(aactab_c, tns_name), 4))
+    w("    ],")
+w("];")
+w("/// `ff_tns_max_bands_1024`.")
+w("pub static TNS_MAX_BANDS_1024: [u8; 13] = [")
+w(fmt_list(c_ints(aactab_c, "ff_tns_max_bands_1024"), 13))
+w("];")
+w("/// `ff_tns_max_bands_128`.")
+w("pub static TNS_MAX_BANDS_128: [u8; 13] = [")
+w(fmt_list(c_ints(aactab_c, "ff_tns_max_bands_128"), 13))
+w("];")
 w("")
 w("/// `swb_size_1024_48`, the 1024-window scalefactor band sizes at 44.1/48 kHz")
 w("/// (`ff_aac_swb_size_1024[4]`, 49 bands).")

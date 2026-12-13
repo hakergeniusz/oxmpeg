@@ -8,8 +8,8 @@
 //! LGPL-2.1-or-later).
 //!
 //! Current scope: mono and stereo (CPE with a common window and M/S),
-//! 44.1 kHz, AAC-LC, all four window sequences with sine/KBD windows, no
-//! TNS/PNS/I-S/pulse.  The quantizer is FFmpeg's
+//! 44.1 kHz, AAC-LC, all four window sequences with sine/KBD windows, TNS,
+//! no PNS/I-S/pulse.  The quantizer is FFmpeg's
 //! `search_for_quantizers_twoloop` with the `codebook_trellis_rate`
 //! sectioner, and the psychoacoustic model is the 3GPP TS26.403-inspired
 //! model in `psy3gpp.rs`.
@@ -21,6 +21,7 @@ mod psy;
 mod psy3gpp;
 mod quant;
 mod tables;
+mod tns;
 mod twoloop;
 mod windows;
 
@@ -88,6 +89,8 @@ pub struct FrameLog {
     pub ms_bands: u16,
     /// Whether both channels of a CPE shared one ICS (`common_window`).
     pub common_window: bool,
+    /// Number of TNS filters accepted per channel.
+    pub tns_filters: [u8; 2],
 }
 
 /// `apply_only_long_window`.
@@ -186,6 +189,8 @@ pub struct AacEncoder {
     last_frame_bits: i32,
     /// Per-packet window decisions, for diagnostics and tests.
     frame_log: Vec<FrameLog>,
+    /// Whether TNS is searched and applied (`-aac_tns` in FFmpeg).
+    tns_enabled: bool,
 }
 
 impl AacEncoder {
@@ -234,6 +239,7 @@ impl AacEncoder {
                 .clamp(8000, b.sample_rate as i64 / 2) as u32,
             last_frame_bits: 0,
             frame_log: Vec::new(),
+            tns_enabled: true,
         })
     }
 
@@ -257,6 +263,12 @@ impl AacEncoder {
     /// Window sequence and grouping of every packet encoded so far.
     pub fn frame_log(&self) -> &[FrameLog] {
         &self.frame_log
+    }
+
+    /// Enable or disable temporal noise shaping.  TNS is on by default;
+    /// FFmpeg exposes the same switch as `-aac_tns`.
+    pub fn set_tns_enabled(&mut self, enabled: bool) {
+        self.tns_enabled = enabled;
     }
 
     /// Append one audio frame's samples, converted to per-channel `f32`.
@@ -404,10 +416,12 @@ impl AacEncoder {
             && wi[0].window_shape == wi[1].window_shape
             && (0..wi[0].num_windows).all(|w| wi[0].grouping[w] == wi[1].grouping[w]);
 
-        // Window the 3072-sample buffer (prev | cur | next) and transform,
-        // keeping the pristine spectrum for the rate-control retries.
-        let mut pristine = [[0.0f32; FRAME_SIZE]; 2];
+        // Window the 3072-sample buffer (prev | cur | next) and transform.
+        // The windowed time-domain frame is kept for the TNS direction
+        // decision, the spectrum for the rate-control retries.
+        let mut wbufs = [[0.0f32; 2 * FRAME_SIZE]; 2];
         for c in 0..self.channels {
+            let wbuf = &mut wbufs[c];
             let kb = [wi[c].window_shape != 0, self.ch[c].use_kb_window[0]];
             self.ch[c].set_window(wi[c].window_type[0], kb, wi[c].grouping);
             let mut audio = [0.0f32; 3 * FRAME_SIZE];
@@ -416,12 +430,11 @@ impl AacEncoder {
             if let Some(la) = la {
                 audio[2 * FRAME_SIZE..].copy_from_slice(&la[c][512..]);
             }
-            let mut wbuf = [0.0f32; 2 * FRAME_SIZE];
             match self.ch[c].window_sequence {
-                ONLY_LONG_SEQUENCE => apply_only_long_window(&mut wbuf, &audio, kb),
-                LONG_START_SEQUENCE => apply_long_start_window(&mut wbuf, &audio, kb),
-                EIGHT_SHORT_SEQUENCE => apply_eight_short_window(&mut wbuf, &audio, kb),
-                _ => apply_long_stop_window(&mut wbuf, &audio, kb),
+                ONLY_LONG_SEQUENCE => apply_only_long_window(wbuf, &audio, kb),
+                LONG_START_SEQUENCE => apply_long_start_window(wbuf, &audio, kb),
+                EIGHT_SHORT_SEQUENCE => apply_eight_short_window(wbuf, &audio, kb),
+                _ => apply_long_stop_window(wbuf, &audio, kb),
             }
             if self.ch[c].window_sequence == EIGHT_SHORT_SEQUENCE {
                 for i in (0..FRAME_SIZE).step_by(128) {
@@ -431,9 +444,8 @@ impl AacEncoder {
                     );
                 }
             } else {
-                mdct(&wbuf, &mut self.ch[c].coeffs);
+                mdct(wbuf, &mut self.ch[c].coeffs);
             }
-            pristine[c] = self.ch[c].coeffs;
         }
 
         // Psychoacoustic analysis, once per channel.  The reference hands each
@@ -446,6 +458,31 @@ impl AacEncoder {
                 self.last_frame_bits / self.channels as i32,
                 &mut bands[c],
             );
+        }
+
+        // TNS: search and filter the pristine spectrum before quantization,
+        // so the quantizer allocates on the coefficients actually coded.  The
+        // decoder inverts M/S first and TNS afterwards (aacdec.c applies TNS
+        // at output time), which matches this order.  `finalize_bands` raises
+        // max_sfb so the decoder's filter range equals the encoder's.
+        let mut tns_filters = [0u8; 2];
+        let mut pristine = [[0.0f32; FRAME_SIZE]; 2];
+        for c in 0..self.channels {
+            if self.tns_enabled {
+                let mmm = crate::tns::tns_max_bands(&self.ch[c]);
+                crate::tns::search_for_tns(&mut self.ch[c], &bands[c], &wbufs[c]);
+                crate::tns::apply_tns(&mut self.ch[c], mmm);
+                tns_filters[c] = self.ch[c]
+                    .tns
+                    .order
+                    .iter()
+                    .flatten()
+                    .filter(|&&o| o != 0)
+                    .count() as u8;
+            } else {
+                self.ch[c].tns = crate::tns::Tns::default();
+            }
+            pristine[c] = self.ch[c].coeffs;
         }
 
         // Rate control: quantize, measure and retry until the frame lands in
@@ -553,6 +590,7 @@ impl AacEncoder {
             ms_mode,
             ms_bands: ms_mask.iter().filter(|&&b| b).count() as u16,
             common_window: self.common_window,
+            tns_filters,
         });
 
         let mut pkt = Packet::from_slice(&data);

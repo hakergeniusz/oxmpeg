@@ -4,7 +4,7 @@
 //! `encode_scale_factors`, `encode_spectral_coeffs`,
 //! `encode_individual_channel`, `adjust_frame_information`).
 //!
-//! Scope: no TNS/PNS/I-S/pulse.  Mono (SCE) and stereo (CPE with a common
+//! Scope: TNS, no PNS/I-S/pulse.  Mono (SCE) and stereo (CPE with a common
 //! window and M/S) are supported; short windows (8 x 128) and the four window
 //! sequences are supported; the scalefactor-band tables follow
 //! `ics.num_windows`.  Sections are written by the trellis in `twoloop.rs`.
@@ -15,6 +15,7 @@ use crate::tables::{
     SCALE_DIFF_ZERO, SCALE_DIV_512, SCALE_MAX_DIFF, SCALE_MAX_POS, SCALE_ONE_POS, SCALEFACTOR_BITS,
     SCALEFACTOR_CODES, SWB_SIZES_128_44100, SWB_SIZES_1024_44100,
 };
+use crate::tns::{Tns, encode_tns_info};
 use crate::twoloop::codebook_trellis_rate;
 
 /// Window sequence: only long windows (2-bit field value 0).
@@ -88,6 +89,8 @@ pub struct SingleChannelElement {
     pub swb_sizes: &'static [u8],
     /// Cumulative scalefactor band offsets within one window.
     pub swb_offset: [u16; MAX_SWB + 1],
+    /// Temporal noise shaping state of this channel.
+    pub tns: Tns,
 }
 
 impl Default for SingleChannelElement {
@@ -105,6 +108,7 @@ impl Default for SingleChannelElement {
             num_swb: NUM_SWB_LONG,
             swb_sizes: &SWB_SIZES_1024_44100,
             swb_offset: [0; MAX_SWB + 1],
+            tns: Tns::default(),
         };
         sce.set_window(ONLY_LONG_SEQUENCE, [false; 2], [1, 0, 0, 0, 0, 0, 0, 0]);
         sce
@@ -145,6 +149,7 @@ impl SingleChannelElement {
         self.band_type = [0; 128];
         self.zeroes = [0; 128];
         self.max_sfb = 0;
+        self.tns = Tns::default();
     }
 
     /// Byte offset of band `g` inside one window of [`Self::coeffs`].
@@ -182,6 +187,14 @@ impl SingleChannelElement {
             }
             maxsfb = maxsfb.max(cmaxsfb);
             w += gl;
+        }
+        // TNS filters run over the spectrum before quantization; the
+        // decoder clamps its inverse filter to `min(tns_max_bands, max_sfb)`.
+        // A backward filter starts at the region top and must see all of it,
+        // so max_sfb has to cover it; a forward filter is causal and a
+        // truncated prefix still reconstructs exactly.
+        if self.tns.present && self.tns.raise_max_sfb {
+            maxsfb = maxsfb.max(self.tns.top_band);
         }
         self.max_sfb = maxsfb;
 
@@ -490,7 +503,8 @@ pub fn encode_individual_channel(
     encode_band_info(bw, sce);
     encode_scale_factors(bw, sce);
     bw.put_bits(1, 0); // pulse_data_present
-    bw.put_bits(1, 0); // tns_data_present
+    bw.put_bits(1, u32::from(sce.tns.present)); // tns_data_present
+    encode_tns_info(bw, sce);
     bw.put_bits(1, 0); // gain_control_data_present
     encode_spectral_coeffs(bw, sce, lambda);
 }
