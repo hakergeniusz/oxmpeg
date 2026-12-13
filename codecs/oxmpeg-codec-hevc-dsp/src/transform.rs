@@ -152,10 +152,42 @@ macro_rules! scale_v {
     }};
 }
 
+/// Odd-part accumulation shared by `TR_8`, `TR_16` and `TR_32`:
+/// `o[i] += transform[tstride * j][i] * src[soff + j * sstep]` for odd `j < end`.
+///
+/// `o.len() * 2` is the full transform size, so when `end` covers it the
+/// loop is a constant range that the compiler fully unrolls and folds the
+/// table entries into constants.
+macro_rules! tr_odd {
+    ($o:expr, $src:expr, $soff:expr, $sstep:expr, $tstride:expr, $end:expr) => {{
+        if $end >= $o.len() * 2 {
+            for jj in 0..$o.len() {
+                let j = 2 * jj + 1;
+                let t = &TRANSFORM[$tstride * j];
+                let s = $src[$soff + j * $sstep];
+                for (o, &t) in $o.iter_mut().zip(t.iter()) {
+                    *o += i32::from(t) * s;
+                }
+            }
+        } else {
+            let mut j = 1;
+            while j < $end {
+                let t = &TRANSFORM[$tstride * j];
+                let s = $src[$soff + j * $sstep];
+                for (o, &t) in $o.iter_mut().zip(t.iter()) {
+                    *o += i32::from(t) * s;
+                }
+                j += 2;
+            }
+        }
+    }};
+}
+
 /// `TR_4` from `libavcodec/hevc/dsp_template.c`.
 macro_rules! tr4 {
     ($dst:expr, $dst_off:expr, $dstep:expr, $src:expr, $src_off:expr, $sstep:expr,
-     $assign:ident, $shift:expr, $add:expr) => {{
+     $assign:ident, $shift:expr, $add:expr, $end:expr) => {{
+        let _ = $end;
         let s0 = $src[$src_off];
         let s1 = $src[$src_off + $sstep];
         let s2 = $src[$src_off + 2 * $sstep];
@@ -177,12 +209,8 @@ macro_rules! tr8 {
      $assign:ident, $shift:expr, $add:expr, $end:expr) => {{
         let mut e_8 = [0i32; 4];
         let mut o_8 = [0i32; 4];
-        for i in 0..4 {
-            for j in (1..$end).step_by(2) {
-                o_8[i] += i32::from(TRANSFORM[4 * j][i]) * $src[$src_off + j * $sstep];
-            }
-        }
-        tr4!(e_8, 0, 1, $src, $src_off, 2 * $sstep, set_v, 0, 0);
+        tr_odd!(o_8, $src, $src_off, $sstep, 4, $end);
+        tr4!(e_8, 0, 1, $src, $src_off, 2 * $sstep, set_v, 0, 0, 0);
         for i in 0..4 {
             $assign!($dst[$dst_off + i * $dstep], e_8[i] + o_8[i], $shift, $add);
             $assign!(
@@ -201,11 +229,7 @@ macro_rules! tr16 {
      $assign:ident, $shift:expr, $add:expr, $end:expr) => {{
         let mut e_16 = [0i32; 8];
         let mut o_16 = [0i32; 8];
-        for i in 0..8 {
-            for j in (1..$end).step_by(2) {
-                o_16[i] += i32::from(TRANSFORM[2 * j][i]) * $src[$src_off + j * $sstep];
-            }
-        }
+        tr_odd!(o_16, $src, $src_off, $sstep, 2, $end);
         // FFmpeg hardcodes `end = 8` here (not `$end / 2`).
         tr8!(e_16, 0, 1, $src, $src_off, 2 * $sstep, set_v, 0, 0, 8);
         for i in 0..8 {
@@ -226,11 +250,7 @@ macro_rules! tr32 {
      $assign:ident, $shift:expr, $add:expr, $end:expr) => {{
         let mut e_32 = [0i32; 16];
         let mut o_32 = [0i32; 16];
-        for i in 0..16 {
-            for j in (1..$end).step_by(2) {
-                o_32[i] += i32::from(TRANSFORM[j][i]) * $src[$src_off + j * $sstep];
-            }
-        }
+        tr_odd!(o_32, $src, $src_off, $sstep, 1, $end);
         tr16!(
             e_32,
             0,
@@ -255,26 +275,59 @@ macro_rules! tr32 {
     }};
 }
 
-macro_rules! tr_dispatch {
-    ($log2:expr, $dst:expr, $dst_off:expr, $dstep:expr, $src:expr, $src_off:expr,
-     $sstep:expr, $assign:ident, $shift:expr, $add:expr, $end:expr) => {{
-        match $log2 {
-            2 => tr4!(
-                $dst, $dst_off, $dstep, $src, $src_off, $sstep, $assign, $shift, $add
-            ),
-            3 => tr8!(
-                $dst, $dst_off, $dstep, $src, $src_off, $sstep, $assign, $shift, $add, $end
-            ),
-            4 => tr16!(
-                $dst, $dst_off, $dstep, $src, $src_off, $sstep, $assign, $shift, $add, $end
-            ),
-            5 => tr32!(
-                $dst, $dst_off, $dstep, $src, $src_off, $sstep, $assign, $shift, $add, $end
-            ),
-            _ => unreachable!("validated by check_size"),
+/// One full inverse transform of an `N x N` block (`FUNC(idct_HxH)`),
+/// expanded once per transform size so every loop bound and table index is a
+/// literal: the butterfly unrolls and the transform table folds to constants.
+macro_rules! define_idct {
+    ($name:ident, $tr:ident, $n:literal) => {
+        fn $name(coeffs: &mut [i16], col_limit: usize, bit_depth: u8) {
+            const N: usize = $n;
+            let mut tmp = [0i32; N * N];
+            let src = &coeffs[..N * N];
+            for (t, &c) in tmp.iter_mut().zip(src) {
+                *t = i32::from(c);
+            }
+
+            // FFmpeg keeps this limit in a signed `int`; it may become negative
+            // after several column groups, at which point the odd-coefficient
+            // loops are empty.
+            let mut limit2 = col_limit.saturating_add(4).min(N) as i32;
+            for i in 0..N {
+                $tr!(
+                    tmp,
+                    i,
+                    N,
+                    tmp,
+                    i,
+                    N,
+                    scale_v,
+                    7,
+                    1 << 6,
+                    limit2.max(0) as usize
+                );
+                if limit2 < N as i32 && i % 4 == 0 && i != 0 {
+                    limit2 -= 4;
+                }
+            }
+
+            let limit = col_limit.min(N);
+            let shift2 = 20 - i32::from(bit_depth);
+            let add2 = 1 << (shift2 - 1);
+            for i in 0..N {
+                $tr!(tmp, i * N, 1, tmp, i * N, 1, scale_v, shift2, add2, limit);
+            }
+
+            for (c, &t) in coeffs.iter_mut().zip(tmp.iter()) {
+                *c = t as i16;
+            }
         }
-    }};
+    };
 }
+
+define_idct!(idct4, tr4, 4);
+define_idct!(idct8, tr8, 8);
+define_idct!(idct16, tr16, 16);
+define_idct!(idct32, tr32, 32);
 
 /// `FUNC(dequant)`, ITU-T H.265 8.6.3.
 pub fn dequant(coeffs: &mut [i16], log2_size: u8, bit_depth: u8) -> Result<()> {
@@ -394,56 +447,12 @@ pub fn idct(coeffs: &mut [i16], log2_size: u8, col_limit: usize, bit_depth: u8) 
             have: coeffs.len(),
         });
     }
-    let mut tmp = vec![0i32; size * size];
-    for i in 0..size * size {
-        tmp[i] = i32::from(coeffs[i]);
-    }
-
-    // FFmpeg keeps this limit in a signed `int`; it may become negative after
-    // several column groups, at which point the odd-coefficient loops are empty.
-    let mut limit2 = col_limit.saturating_add(4).min(size) as i32;
-    let shift1 = 7;
-    let add1 = 1 << (shift1 - 1);
-    for i in 0..size {
-        tr_dispatch!(
-            log2_size,
-            tmp,
-            i,
-            size,
-            tmp,
-            i,
-            size,
-            scale_v,
-            shift1,
-            add1,
-            limit2.max(0) as usize
-        );
-        if limit2 < size as i32 && i % 4 == 0 && i != 0 {
-            limit2 -= 4;
-        }
-    }
-
-    let limit = col_limit.min(size);
-    let shift2 = 20 - i32::from(bit_depth);
-    let add2 = 1 << (shift2 - 1);
-    for i in 0..size {
-        tr_dispatch!(
-            log2_size,
-            tmp,
-            i * size,
-            1,
-            tmp,
-            i * size,
-            1,
-            scale_v,
-            shift2,
-            add2,
-            limit
-        );
-    }
-
-    for i in 0..size * size {
-        coeffs[i] = tmp[i] as i16;
+    match size {
+        4 => idct4(coeffs, col_limit, bit_depth),
+        8 => idct8(coeffs, col_limit, bit_depth),
+        16 => idct16(coeffs, col_limit, bit_depth),
+        32 => idct32(coeffs, col_limit, bit_depth),
+        _ => unreachable!("validated by check_size"),
     }
     Ok(())
 }
