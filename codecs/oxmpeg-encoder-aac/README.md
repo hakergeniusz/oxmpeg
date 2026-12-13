@@ -108,6 +108,33 @@ the avoidance never touches material inside the sample range.
 from the FFmpeg reference implementation (a small C harness driving
 `ff_psy_init` + `analyze` directly).
 
+## Parity against the reference encoder
+
+`tests/m9_reference_parity.rs` reproduces FATE's `fate-aac-aref-encode`
+(`tests/fate/aac.mak`): both encoders run at 512 kbit/s on the 6 s
+`tests/audiogen` signal at 44.1 kHz, with the fast coder and every AAC tool
+off in the reference (`-aac_coder fast -aac_is 0 -aac_pns 0 -aac_ms 0
+-aac_tns 0 -fflags +bitexact -flags +bitexact`), and the decoded 16-bit PCM
+is compared to the source with `CMP = stddev` from `tests/tiny_psnr.c`.
+This encoder runs with `set_is_enabled(false)`, `set_pns_enabled(false)` and
+`set_tns_enabled(false)`; it has no M/S switch (the search always runs) and
+its quantizer is the twoloop coder.
+
+| Fixture | Encoder | stddev (CMP) | SNR vs source | Bitrate |
+|---|---|---|---|---|
+| mono | reference (fast coder) | 643.97 | 21.85 dB | 133 kbit/s |
+| mono | oxmpeg (twoloop) | 556.77 | 23.11 dB | 171 kbit/s |
+| stereo | reference (fast coder) | 642.66 | 21.89 dB | 275 kbit/s |
+| stereo | oxmpeg (twoloop) | 581.61 | 22.76 dB | 260 kbit/s |
+
+The reference encoder primes the decoder with a frame of delay (two frames
+in stereo), which is what FATE's `CMP_SHIFT` compensates (`-2048` bytes
+mono, `-4096` stereo).  This encoder primes no delay, so its numbers are
+measured at shift 0; applying the FATE shifts to its output would misalign it
+by a frame (stddev 11472.40 / 11012.96).  The 512 kbit/s request is far above
+what this content needs, so both encoders undershoot it.  The test pins this
+encoder's own caps (610 and 640, about 10% over the measured stddev), not the
+reference's.
 ## Next
 
 The FFT-based MDCT, pulse coding, and full rate-control retry parity.
