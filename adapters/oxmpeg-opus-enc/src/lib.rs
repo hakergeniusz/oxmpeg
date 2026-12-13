@@ -1,0 +1,519 @@
+#![forbid(unsafe_code)]
+//! Opus encoder adapter backed by the pure-Rust `rusty-opus` crate
+//! (RFC 6716). No upstream source is copied here: the crate provides the
+//! codec, and this adapter only converts oxmpeg frame/packet types and
+//! registers the encoder.
+//!
+//! `extradata` is the RFC 7845 `OpusHead` identification header that Ogg and
+//! Matroska need to describe an Opus stream. The encoder delay it declares
+//! (pre-skip) is the codec lookahead in 48 kHz samples: 120 for CELT-only
+//! (restricted low delay), 312 for SILK/hybrid modes.
+
+use std::collections::VecDeque;
+
+use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
+use oxmpeg_codec::encoder::{Encoder as WEncoder, EncoderBuilder};
+use oxmpeg_codec::options::CodecOptions;
+use oxmpeg_codec::registry::EncoderFactory;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::frame::Frame as WFrame;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::{Packet as WPacket, PacketFlags as WPacketFlags};
+use oxmpeg_core::rational::{Rational, rescale_q};
+use oxmpeg_core::sample_format::SampleFormat as WSample;
+use oxmpeg_core::timestamp::NOPTS_VALUE;
+use rusty_opus::{Application, OpusEncoder};
+
+/// Largest legal Opus packet: 1275 bytes (RFC 6716 §3.2).
+pub const MAX_PACKET_SIZE: usize = 1275;
+
+/// Default frame size: 20 ms at 48 kHz.
+pub const DEFAULT_FRAME_SIZE: usize = 960;
+
+fn to_w_error(e: rusty_opus::Error) -> Error {
+    Error::Other(format!("rusty-opus: {e}"))
+}
+
+fn parse_application(opts: &CodecOptions) -> Result<Application> {
+    match opts.get("application").unwrap_or("lowdelay") {
+        "voip" => Ok(Application::Voip),
+        "audio" => Ok(Application::Audio),
+        "lowdelay" | "low-delay" | "restricted-lowdelay" | "restricted_lowdelay" => {
+            Ok(Application::RestrictedLowDelay)
+        }
+        other => Err(Error::Other(format!("opus: unknown application '{other}'"))),
+    }
+}
+
+/// Frame sizes rusty-opus accepts at `rate` (opus_encoder.c
+/// `frame_size_select`): 2.5/5/10/20/40 ms, then multiples of 20 ms.
+fn valid_frame_size(rate: usize, frame_size: usize) -> bool {
+    [
+        rate / 400,
+        rate / 200,
+        rate / 100,
+        rate / 50,
+        rate / 25,
+        3 * rate / 50,
+        4 * rate / 50,
+        5 * rate / 50,
+        6 * rate / 50,
+    ]
+    .contains(&frame_size)
+}
+
+/// Encoder lookahead in 48 kHz samples, i.e. the RFC 7845 pre-skip: the CELT
+/// overlap is Fs/400 and SILK/hybrid coding adds Fs/250.
+fn pre_skip_for(application: Application) -> u16 {
+    match application {
+        Application::RestrictedLowDelay => 120,
+        _ => 312,
+    }
+}
+
+/// RFC 7845 §5.1 OpusHead identification header for mapping family 0
+/// (mono/stereo): magic, version, channels, pre-skip, input rate, gain and
+/// mapping family.
+fn opus_head(channels: u8, pre_skip: u16, input_rate: u32) -> Vec<u8> {
+    let mut head = Vec::with_capacity(19);
+    head.extend_from_slice(b"OpusHead");
+    head.push(1); // version
+    head.push(channels);
+    head.extend_from_slice(&pre_skip.to_le_bytes());
+    head.extend_from_slice(&input_rate.to_le_bytes());
+    head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+    head.push(0); // channel mapping family
+    head
+}
+
+/// Read one sample of `fmt` from its little-endian bytes as f32 in [-1, 1).
+fn read_sample(fmt: WSample, bytes: &[u8]) -> f32 {
+    match fmt {
+        WSample::U8 | WSample::U8p => (f32::from(bytes[0]) - 128.0) / 128.0,
+        WSample::S16 | WSample::S16p => {
+            f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0
+        }
+        WSample::S32 | WSample::S32p => {
+            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 2_147_483_648.0
+        }
+        WSample::S64 | WSample::S64p => {
+            i64::from_le_bytes(bytes[..8].try_into().unwrap()) as f32 / 9_223_372_036_854_775_808.0
+        }
+        WSample::Flt | WSample::Fltp => {
+            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        }
+        WSample::Dbl | WSample::Dblp => f64::from_le_bytes(bytes[..8].try_into().unwrap()) as f32,
+        WSample::None => 0.0,
+    }
+}
+
+/// Interleave a frame's audio planes into f32 samples, converting from the
+/// frame's sample format.
+fn interleaved_f32(frame: &WFrame, channels: usize) -> Result<Vec<f32>> {
+    let audio = frame.audio().ok_or(Error::InvalidData)?;
+    let fmt = audio.format;
+    let bytes_per_sample = fmt.bytes_per_sample();
+    if bytes_per_sample == 0 {
+        return Err(Error::InvalidData);
+    }
+    let nb_samples = audio.nb_samples as usize;
+    let mut out = Vec::with_capacity(nb_samples * channels);
+    if fmt.is_planar() {
+        if audio.planes.len() < channels {
+            return Err(Error::InvalidData);
+        }
+        for i in 0..nb_samples {
+            for plane in audio.planes.iter().take(channels) {
+                let data = &plane.buffer.data()[plane.offset..];
+                let offset = i * bytes_per_sample;
+                let sample = data
+                    .get(offset..offset + bytes_per_sample)
+                    .ok_or(Error::InvalidData)?;
+                out.push(read_sample(fmt, sample));
+            }
+        }
+    } else {
+        let plane = audio.planes.first().ok_or(Error::InvalidData)?;
+        let data = &plane.buffer.data()[plane.offset..];
+        for i in 0..nb_samples * channels {
+            let offset = i * bytes_per_sample;
+            let sample = data
+                .get(offset..offset + bytes_per_sample)
+                .ok_or(Error::InvalidData)?;
+            out.push(read_sample(fmt, sample));
+        }
+    }
+    Ok(out)
+}
+
+struct RustyOpusEncoder {
+    inner: OpusEncoder,
+    pending: VecDeque<WPacket>,
+    channels: usize,
+    sample_rate: u32,
+    /// Samples per channel in one packet.
+    frame_size: usize,
+    /// Interleaved f32 input that does not yet cover a whole frame.
+    input: Vec<f32>,
+    /// Samples per channel consumed so far, for packet timestamps.
+    samples_in: u64,
+    /// PTS of the first input frame, added to every packet timestamp.
+    pts_offset: Option<i64>,
+    time_base: Rational,
+    extradata: Vec<u8>,
+    output: Vec<u8>,
+    draining: bool,
+}
+
+impl RustyOpusEncoder {
+    fn new(b: &EncoderBuilder) -> Result<Self> {
+        let sample_rate = if b.sample_rate == 0 {
+            48_000
+        } else {
+            b.sample_rate
+        };
+        let channels = b.channel_layout.nb_channels.max(1) as usize;
+        if channels > 2 {
+            return Err(Error::Other(format!(
+                "opus: encoder supports 1 or 2 channels, got {channels} \
+                 (multistream is not wired yet)"
+            )));
+        }
+        let application = parse_application(&b.options)?;
+        let frame_size = b
+            .options
+            .get_i64("frame_size")
+            .map_or(DEFAULT_FRAME_SIZE, |v| v as usize);
+        if !valid_frame_size(sample_rate as usize, frame_size) {
+            return Err(Error::Other(format!(
+                "opus: invalid frame size {frame_size} at {sample_rate} Hz"
+            )));
+        }
+
+        let mut inner =
+            OpusEncoder::new(sample_rate as i32, channels, application).map_err(to_w_error)?;
+        let bitrate = if b.bit_rate > 0 {
+            b.bit_rate
+        } else {
+            b.options.get_i64("bitrate").unwrap_or(64_000)
+        };
+        inner.bitrate_bps = i32::try_from(bitrate).map_err(|_| Error::InvalidArgument)?;
+        inner.use_cbr = b.options.get_bool("cbr").unwrap_or(true);
+        if let Some(complexity) = b.options.get_i64("complexity") {
+            inner.complexity = complexity.clamp(0, 10) as i32;
+        }
+
+        Ok(Self {
+            inner,
+            pending: VecDeque::new(),
+            channels,
+            sample_rate,
+            frame_size,
+            input: Vec::new(),
+            samples_in: 0,
+            pts_offset: None,
+            time_base: b.time_base,
+            extradata: opus_head(channels as u8, pre_skip_for(application), sample_rate),
+            // 64 kbps at 20 ms is ~160 bytes; leave room for high bitrates
+            // while still rejecting a runaway encoder.
+            output: vec![0; 8192],
+            draining: false,
+        })
+    }
+
+    /// Timestamp of the next packet in `time_base` units.
+    fn next_pts(&self) -> i64 {
+        self.pts_offset.unwrap_or(0)
+            + rescale_q(
+                self.samples_in as i64,
+                Rational::new(1, self.sample_rate as i32),
+                self.time_base,
+            )
+    }
+
+    fn push_packet(&mut self, written: usize) {
+        let mut pkt = WPacket::from_slice(&self.output[..written]);
+        let pts = self.next_pts();
+        pkt.pts = pts;
+        pkt.dts = pts;
+        pkt.duration = rescale_q(
+            self.frame_size as i64,
+            Rational::new(1, self.sample_rate as i32),
+            self.time_base,
+        );
+        pkt.flags.insert(WPacketFlags::KEY);
+        self.pending.push_back(pkt);
+        self.samples_in += self.frame_size as u64;
+    }
+
+    /// Encode every complete frame buffered in `input`.
+    fn encode_ready(&mut self) -> Result<()> {
+        let frame_samples = self.frame_size * self.channels;
+        while self.input.len() >= frame_samples {
+            let written = self
+                .inner
+                .encode(
+                    &self.input[..frame_samples],
+                    self.frame_size,
+                    &mut self.output,
+                )
+                .map_err(to_w_error)?;
+            self.input.drain(..frame_samples);
+            self.push_packet(written);
+        }
+        Ok(())
+    }
+}
+
+impl WEncoder for RustyOpusEncoder {
+    fn send_frame(&mut self, frame: Option<&WFrame>) -> Result<()> {
+        match frame {
+            Some(frame) => {
+                if self.pts_offset.is_none() && frame.pts != NOPTS_VALUE {
+                    self.pts_offset = Some(frame.pts);
+                }
+                let samples = interleaved_f32(frame, self.channels)?;
+                self.input.extend_from_slice(&samples);
+                self.encode_ready()
+            }
+            None => {
+                if !self.draining {
+                    self.draining = true;
+                    if !self.input.is_empty() {
+                        // Pad the final partial frame with silence, like
+                        // libopus does at end of stream.
+                        self.input.resize(self.frame_size * self.channels, 0.0);
+                        self.encode_ready()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn receive_packet(&mut self) -> Result<WPacket> {
+        if let Some(pkt) = self.pending.pop_front() {
+            return Ok(pkt);
+        }
+        if self.draining {
+            Err(Error::Eof)
+        } else {
+            Err(Error::Again)
+        }
+    }
+
+    fn flush(&mut self) {
+        self.pending.clear();
+        self.input.clear();
+        self.samples_in = 0;
+        self.pts_offset = None;
+        self.draining = false;
+    }
+
+    fn extradata(&self) -> Option<Vec<u8>> {
+        Some(self.extradata.clone())
+    }
+}
+
+struct RustyOpusEncoderFactory;
+
+impl EncoderFactory for RustyOpusEncoderFactory {
+    fn descriptor(&self) -> &oxmpeg_codec::encoder::EncoderDescriptor {
+        static DESC: oxmpeg_codec::encoder::EncoderDescriptor =
+            oxmpeg_codec::encoder::EncoderDescriptor {
+                codec_id: CodecId::Opus,
+                name: "opus_rusty",
+                long_name: "Opus Audio [pure-Rust rusty-opus encoder]",
+                media_type: MediaType::Audio,
+                capabilities: CodecCapabilities::empty(),
+                properties: CodecProperties::LOSSY,
+                supported_sample_formats: &[
+                    WSample::U8,
+                    WSample::S16,
+                    WSample::S32,
+                    WSample::S64,
+                    WSample::Flt,
+                    WSample::Dbl,
+                    WSample::U8p,
+                    WSample::S16p,
+                    WSample::S32p,
+                    WSample::S64p,
+                    WSample::Fltp,
+                    WSample::Dblp,
+                ],
+                supported_pixel_formats: &[],
+                priority: 50,
+            };
+        &DESC
+    }
+
+    fn create(&self, builder: EncoderBuilder) -> Result<Box<dyn WEncoder>> {
+        Ok(Box::new(RustyOpusEncoder::new(&builder)?))
+    }
+}
+
+inventory::submit!(&RustyOpusEncoderFactory as &dyn EncoderFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_core::buffer::Buffer;
+    use oxmpeg_core::channel_layout::ChannelLayout;
+    use oxmpeg_core::frame::{FrameData, FramePlane};
+
+    fn builder() -> EncoderBuilder {
+        let mut b = EncoderBuilder::new(CodecId::Opus, MediaType::Audio);
+        b.sample_rate = 48_000;
+        b.channel_layout = ChannelLayout::mono();
+        b.time_base = Rational::new(1, 48_000);
+        b.bit_rate = 64_000;
+        b
+    }
+
+    fn audio_frame(samples: &[f32], channels: usize) -> WFrame {
+        let layout = if channels == 1 {
+            ChannelLayout::mono()
+        } else {
+            ChannelLayout::stereo()
+        };
+        let mut frame = WFrame::new_audio(
+            (samples.len() / channels) as u32,
+            WSample::Flt,
+            48_000,
+            layout,
+        );
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        if let FrameData::Audio(audio) = &mut frame.data {
+            audio.planes = vec![FramePlane {
+                buffer: Buffer::from_slice(&bytes),
+                offset: 0,
+                linesize: bytes.len(),
+            }];
+        }
+        frame
+    }
+
+    fn sine(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin())
+            .collect()
+    }
+
+    fn encode_all(enc: &mut RustyOpusEncoder, samples: &[f32]) -> Vec<WPacket> {
+        for chunk in samples.chunks(960) {
+            enc.send_frame(Some(&audio_frame(chunk, 1))).unwrap();
+        }
+        enc.send_frame(None).unwrap();
+        let mut packets = Vec::new();
+        while let Ok(pkt) = enc.receive_packet() {
+            packets.push(pkt);
+        }
+        packets
+    }
+
+    /// The identification header must be a complete family-0 OpusHead with
+    /// the CELT-only lookahead and the 48 kHz input rate.
+    #[test]
+    fn extradata_is_rfc7845_opus_head() {
+        let enc = RustyOpusEncoder::new(&builder()).unwrap();
+        let head = enc.extradata().expect("Opus always has extradata");
+        assert_eq!(head.len(), 19);
+        assert_eq!(&head[..8], b"OpusHead");
+        assert_eq!(head[8], 1); // version
+        assert_eq!(head[9], 1); // channels
+        assert_eq!(u16::from_le_bytes([head[10], head[11]]), 120); // pre-skip
+        assert_eq!(
+            u32::from_le_bytes([head[12], head[13], head[14], head[15]]),
+            48_000
+        );
+        assert_eq!(i16::from_le_bytes([head[16], head[17]]), 0); // gain
+        assert_eq!(head[18], 0); // mapping family
+    }
+
+    /// SILK/hybrid applications carry the extra Fs/250 delay in pre-skip.
+    #[test]
+    fn audio_application_declares_312_pre_skip() {
+        let b = builder().option("application", "audio");
+        let enc = RustyOpusEncoder::new(&b).unwrap();
+        let head = enc.extradata().unwrap();
+        assert_eq!(u16::from_le_bytes([head[10], head[11]]), 312);
+    }
+
+    /// 64 kbps CBR mono 20 ms packets must stay inside the RFC 6716 limit.
+    #[test]
+    fn packet_size_is_bounded() {
+        let mut enc = RustyOpusEncoder::new(&builder()).unwrap();
+        let packets = encode_all(&mut enc, &sine(48_000));
+        assert_eq!(packets.len(), 50);
+        for pkt in &packets {
+            assert!(
+                pkt.size() <= MAX_PACKET_SIZE,
+                "packet of {} bytes exceeds the Opus limit",
+                pkt.size()
+            );
+            assert!(pkt.size() > 0);
+        }
+        // Timestamps advance by one frame in the 1/48000 time base.
+        assert_eq!(packets[0].pts, 0);
+        assert_eq!(packets[1].pts, 960);
+        assert_eq!(packets[0].duration, 960);
+    }
+
+    /// A partial final frame is padded and emitted when the stream drains.
+    #[test]
+    fn partial_frame_is_padded_on_drain() {
+        let mut enc = RustyOpusEncoder::new(&builder()).unwrap();
+        enc.send_frame(Some(&audio_frame(&sine(1000), 1))).unwrap();
+        assert!(enc.receive_packet().is_ok());
+        assert_eq!(enc.receive_packet().unwrap_err(), Error::Again);
+        enc.send_frame(None).unwrap();
+        assert!(enc.receive_packet().is_ok());
+        assert_eq!(enc.receive_packet().unwrap_err(), Error::Eof);
+    }
+
+    #[test]
+    fn invalid_frame_size_is_rejected() {
+        let b = builder().option("frame_size", "100");
+        assert!(RustyOpusEncoder::new(&b).is_err());
+    }
+
+    #[test]
+    fn more_than_two_channels_is_rejected() {
+        let mut b = builder();
+        b.channel_layout = ChannelLayout::surround_5_1();
+        assert!(RustyOpusEncoder::new(&b).is_err());
+    }
+
+    /// Stereo input is interleaved channel by channel and survives the
+    /// encode path (rusty-opus accepts coupled frames).
+    #[test]
+    fn stereo_input_encodes() {
+        let mut b = builder();
+        b.channel_layout = ChannelLayout::stereo();
+        let mut enc = RustyOpusEncoder::new(&b).unwrap();
+        let mono = sine(960);
+        let stereo: Vec<f32> = mono.iter().flat_map(|&s| [s, -s]).collect();
+        enc.send_frame(Some(&audio_frame(&stereo, 2))).unwrap();
+        let pkt = enc.receive_packet().unwrap();
+        assert!(pkt.size() <= MAX_PACKET_SIZE);
+    }
+
+    /// Planar input (the format the Opus decoder emits) is converted too.
+    #[test]
+    fn planar_float_input_encodes() {
+        let mut enc = RustyOpusEncoder::new(&builder()).unwrap();
+        let samples = sine(960);
+        let mut frame = WFrame::new_audio(960, WSample::Fltp, 48_000, ChannelLayout::mono());
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        if let FrameData::Audio(audio) = &mut frame.data {
+            audio.planes = vec![FramePlane {
+                buffer: Buffer::from_slice(&bytes),
+                offset: 0,
+                linesize: bytes.len(),
+            }];
+        }
+        enc.send_frame(Some(&frame)).unwrap();
+        assert!(enc.receive_packet().is_ok());
+    }
+}
