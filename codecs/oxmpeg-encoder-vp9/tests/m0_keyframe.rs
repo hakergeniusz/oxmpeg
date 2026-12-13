@@ -1,10 +1,9 @@
-//! M0 gate: the encoded keyframe, muxed as IVF, decodes with oxmpeg's own
-//! VP9 decoder to exactly one 320x240 frame.
+//! Keyframe plumbing gate: the encoded keyframe, muxed as IVF, decodes with
+//! oxmpeg's own VP9 decoder to exactly one 320x240 frame.
 //!
-//! The DC-only, zero-residual keyframe predicts 128 everywhere (the first
-//! block averages the unavailable-neighbour sentinels 127/129 to 128, and
-//! every later block averages already-128 neighbours), so the decoded frame
-//! must be a flat 128 in all three planes.
+//! M1 codes a residual, so a gradient input must no longer decode to the flat
+//! 128 picture M0 produced; the flat-prediction path is covered separately in
+//! `m1_residual.rs`.
 
 use std::io::SeekFrom;
 use std::sync::{Arc, Mutex};
@@ -91,7 +90,7 @@ impl IoContext for MemoryIo {
     }
 }
 
-/// A 320x240 gradient frame; M0 discards the samples, but the input is real.
+/// A 320x240 gradient frame.
 fn test_frame() -> Frame {
     let mut frame = Frame::new_video(WIDTH, HEIGHT, PixelFormat::Yuv420p);
     let video = frame.video_mut().unwrap();
@@ -182,11 +181,18 @@ fn keyframe_decodes_to_one_320x240_frame() {
         (chroma_w, chroma_h),
         (chroma_w, chroma_h),
     ]) {
+        let mut flat = true;
         for y in 0..h {
             for x in 0..w {
                 let sample = plane.buffer.data()[plane.offset + y * plane.linesize + x];
-                assert_eq!(sample, 128, "plane sample at ({x}, {y})");
+                flat &= sample == 128;
             }
         }
+        // M1 codes a residual, so a gradient input no longer decodes to the
+        // flat 128 picture M0 produced.
+        assert!(
+            !flat,
+            "plane {w}x{h} still flat 128: residual was not coded"
+        );
     }
 }

@@ -16,10 +16,6 @@ const SYNC_CODE: u32 = 0x49_83_42;
 const PROFILE: bool = false;
 /// BT.601 colour space (Table 9 in the VP9 spec).
 const COLOR_SPACE_BT601: u32 = 1;
-/// Base quantiser index. Must be non-zero: `base_q_idx == 0` with all deltas
-/// zero selects lossless, and the decoder then skips the tx-mode bits.
-const BASE_Q_IDX: u32 = 60;
-
 /// MSB-first bit writer for the uncompressed header.
 struct BitWriter {
     buffer: Vec<u8>,
@@ -66,6 +62,7 @@ pub(crate) fn write_uncompressed_header(
     width: u32,
     height: u32,
     compressed_header_size: u16,
+    base_q_idx: u8,
 ) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.put_bits(FRAME_MARKER, 2);
@@ -90,8 +87,9 @@ pub(crate) fn write_uncompressed_header(
     w.put_bits(0, 6); // filter_level
     w.put_bits(0, 3); // sharpness_level
     w.put_bit(false); // mode_ref_delta_enabled
-    // Quantization.
-    w.put_bits(BASE_Q_IDX, 8);
+    // Quantization. `base_q_idx` must be non-zero: index 0 with all deltas
+    // zero selects lossless, whose compressed header omits the tx-mode bits.
+    w.put_bits(u32::from(base_q_idx), 8);
     w.put_bit(false); // y_dc_delta_q present
     w.put_bit(false); // uv_dc_delta_q present
     w.put_bit(false); // uv_ac_delta_q present
@@ -149,7 +147,7 @@ mod tests {
 
     #[test]
     fn uncompressed_header_is_byte_aligned() {
-        let bytes = write_uncompressed_header(320, 240, 4);
+        let bytes = write_uncompressed_header(320, 240, 4, 60);
         // 96 header bits + the 16-bit compressed-header size = 14 bytes.
         assert_eq!(bytes.len(), 14);
         // Frame marker 0b10, profile 0, show_existing 0, keyframe 0, show 1,
