@@ -64,14 +64,27 @@ use crate::transform::{self, chroma_qp};
 
 /// Chroma samples per CTB side for 4:2:0.
 const CHROMA_CTB: usize = CTB_SIZE as usize / 2;
-/// Inter partition of one CU, the alternatives the minimum-CB RD search
-/// compares. `P2Nx2N` is the only partition H.265 allows above the minimum CB.
+/// Inter partition of one CU, the alternatives the RD search compares.
+/// `P2Nx2N` is the only partition H.265 allows above the minimum CB unless
+/// asymmetric motion partitions are enabled; the four `Amp*` variants are
+/// then allowed too (never at the minimum CB size).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InterPart {
     P2Nx2N,
     P2NxN,
     PNx2N,
+    Amp2NxnU,
+    Amp2NxnD,
+    AmpNLx2N,
+    AmpNRx2N,
 }
+
+impl InterPart {
+    fn is_2n2n(self) -> bool {
+        self == InterPart::P2Nx2N
+    }
+}
+
 /// Intra part-mode policy (`intra_part` option): RD choice (default), or a
 /// forced mode for tests and A/B comparisons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -914,262 +927,9 @@ impl<'a> SliceCoder<'a> {
 
     /// One P-slice coding unit: intra or inter, chosen by RD cost.
     fn encode_cu_p(&mut self, x0: usize, y0: usize, log2: u32) {
-        if log2 == self.sps.log2_min_cb_size {
-            self.encode_cu_p_min_cb(x0, y0, log2);
-            return;
-        }
-        let size = 1usize << log2;
-        let csize = size >> 1;
-        let x_ctb = (x0 / CTB_SIZE as usize) as i32;
-        let y_ctb = (y0 / CTB_SIZE as usize) as i32;
-        let flags = self.ctb_flags(x_ctb, y_ctb);
-        let na = set_neighbour_available(
-            x0 as i32,
-            y0 as i32,
-            size as i32,
-            size as i32,
-            CTB_LOG2,
-            flags,
-        );
-        let log2_min_cb = self.sps.log2_min_cb_size;
-        let x_cb = x0 >> log2_min_cb;
-        let y_cb = y0 >> log2_min_cb;
-        let left_avail = flags.ctb_left_flag || (x0 & (CTB_SIZE as usize - 1)) != 0;
-        let up_avail = flags.ctb_up_flag || (y0 & (CTB_SIZE as usize - 1)) != 0;
-        let left_skip = left_avail && self.skip_at(x_cb, y_cb, -1, 0);
-        let above_skip = up_avail && self.skip_at(x_cb, y_cb, 0, -1);
-        let skip_inc = left_skip as usize + above_skip as usize;
-
-        let stride = self.params.width as usize;
-        let cstride = stride / 2;
-
-        // Intra candidate.
-        let (luma_mode, luma_i) = self.choose_luma(x0, y0, log2);
-        let (chroma_idx, cb_i, cr_i) = self.choose_chroma(x0, y0, log2, luma_mode);
-        let intra_sse = intra::sse(
-            &self.planes.luma[y0 * stride + x0..],
-            stride,
-            &luma_i.recon,
-            size,
-        ) + intra::sse(
-            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &cb_i.recon,
-            csize,
-        ) + intra::sse(
-            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &cr_i.recon,
-            csize,
-        );
-        let intra_nz = nonzero(&luma_i) + nonzero(&cb_i) + nonzero(&cr_i);
-        let lambda2 = self.lambda2();
-        let intra_cost = intra_sse as f64 + lambda2 * (24.0 + 2.0 * intra_nz as f64);
-
-        let reference = self.reference.expect("P slice has a reference picture");
-
-        // Merge candidates: derive each index exactly like the decoder, then
-        // score its motion-compensated prediction.
-        let mut merge_mvs: Vec<Mv> = Vec::new();
-        let mut best_merge: Option<(usize, MvField, PredBlock, u64)> = None;
-        {
-            let mvc = MvCtx {
-                geo: self.geo,
-                na,
-                mvf: &self.mvf,
-                rpl: &self.rpl,
-                sh: &self.sh,
-            };
-            for idx in 0..self.sh.max_num_merge_cand as usize {
-                let field = inter::merge_candidate(
-                    &mvc,
-                    x0 as i32,
-                    y0 as i32,
-                    size as i32,
-                    size as i32,
-                    oxmpeg_codec_hevc_refs::PartMode::N2Nx2N,
-                    0,
-                    log2,
-                    x0 as i32,
-                    y0 as i32,
-                    idx,
-                );
-                if !field.pred_flag.has_l0() {
-                    continue;
-                }
-                let mv = field.mv[0];
-                merge_mvs.push(mv);
-                let pred = inter::mc_predict(reference, mv, Block::new(x0, y0, size, size));
-                let sse = self.pred_sse(&pred, x0, y0, log2);
-                if best_merge.as_ref().is_none_or(|c| sse < c.3) {
-                    best_merge = Some((idx, field, pred, sse));
-                }
-            }
-        }
-        let (merge_idx, merge_field, merge_pred, merge_sse) =
-            best_merge.expect("zero merge candidate always exists");
-
-        // AMVP candidate: motion search from the merge/zero predictors.
-        let src_luma = &self.planes.luma[y0 * stride + x0..];
-        let target = inter::motion_estimate(
-            src_luma,
-            stride,
-            reference,
-            &merge_mvs,
-            Block::new(x0, y0, size, size),
-        );
-        let mvp = {
-            let mvc = MvCtx {
-                geo: self.geo,
-                na,
-                mvf: &self.mvf,
-                rpl: &self.rpl,
-                sh: &self.sh,
-            };
-            inter::amvp_candidates(&mvc, x0 as i32, y0 as i32, size as i32, size as i32)
-        };
-        let dist = |a: Mv, b: Mv| -> i32 {
-            i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
-        };
-        let (mvp_flag, mvp_sel) = if dist(target, mvp[0]) <= dist(target, mvp[1]) {
-            (false, mvp[0])
-        } else {
-            (true, mvp[1])
-        };
-        let mvd = Mv {
-            x: target.x.wrapping_sub(mvp_sel.x),
-            y: target.y.wrapping_sub(mvp_sel.y),
-        };
-        let amvp_pred = inter::mc_predict(reference, target, Block::new(x0, y0, size, size));
-        let amvp_sse = self.pred_sse(&amvp_pred, x0, y0, log2);
-
-        // Prefer merge unless AMVP pays for its MVD with a clearly better
-        // prediction.
-        let merge_penalty = 2.0 + merge_idx as f64;
-        let amvp_penalty = 4.0 + f64::from(mvd_bits(mvd));
-        let use_merge =
-            merge_sse as f64 + lambda2 * merge_penalty <= amvp_sse as f64 + lambda2 * amvp_penalty;
-        let (pred, pred_sse) = if use_merge {
-            (merge_pred, merge_sse)
-        } else {
-            (amvp_pred, amvp_sse)
-        };
-
-        // Residual of the chosen inter prediction.
-        let qp_c = chroma_qp(self.qp);
-        let luma = code_block(
-            src_luma,
-            stride,
-            &pred.luma,
-            log2,
-            self.qp,
-            ScanType::Diag,
-            0,
-            false,
-        );
-        let cb = code_block(
-            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &pred.cb,
-            log2 - 1,
-            qp_c,
-            ScanType::Diag,
-            1,
-            false,
-        );
-        let cr = code_block(
-            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &pred.cr,
-            log2 - 1,
-            qp_c,
-            ScanType::Diag,
-            2,
-            false,
-        );
-        let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
-        let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
-        // A merge 2Nx2N CU with no residual is coded as a skip CU, which has
-        // no transform tree at all.
-        let skip = use_merge && all_zero;
-        let inter_cost = if skip {
-            pred_sse as f64 + lambda2 * (3.0 + merge_idx as f64)
-        } else if use_merge {
-            pred_sse as f64 + lambda2 * (8.0 + merge_idx as f64 + 2.0 * inter_nz as f64)
-        } else {
-            pred_sse as f64 + lambda2 * (8.0 + f64::from(mvd_bits(mvd)) + 2.0 * inter_nz as f64)
-        };
-
-        if inter_cost < intra_cost {
-            self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, skip);
-            if skip {
-                self.encode_merge_idx(merge_idx);
-                self.store_inter(x0, y0, log2, &pred.luma, &pred.cb, &pred.cr);
-            } else {
-                self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, false);
-                self.encode_bin(ctx::PART_MODE_OFFSET, true);
-                self.encode_bin(ctx::MERGE_FLAG_OFFSET, use_merge);
-                if use_merge {
-                    self.encode_merge_idx(merge_idx);
-                } else {
-                    self.encode_mvd(mvd);
-                    self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, mvp_flag);
-                }
-                if !use_merge {
-                    self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, !all_zero);
-                }
-                if use_merge || !all_zero {
-                    self.encode_residual_tree(
-                        x0,
-                        y0,
-                        log2,
-                        &luma,
-                        &cb,
-                        &cr,
-                        true,
-                        ScanType::Diag,
-                        ScanType::Diag,
-                    );
-                }
-                self.store_inter(x0, y0, log2, &luma.recon, &cb.recon, &cr.recon);
-            }
-            let field = if use_merge {
-                merge_field
-            } else {
-                MvField {
-                    mv: [target, Mv::ZERO],
-                    ref_idx: [0, 0],
-                    pred_flag: PredFlag::L0,
-                }
-            };
-            self.store_mvf(x0, y0, log2, field);
-            self.set_skip(x0, y0, log2, skip);
-            self.cu_events.push((x0, y0, log2));
-        } else {
-            self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, false);
-            self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, true);
-            if log2 >= self.sps.pcm.log2_min_pcm_cb_size
-                && log2 <= self.sps.pcm.log2_max_pcm_cb_size
-            {
-                self.cabac.encode_terminate(&mut self.bw, false); // pcm_flag
-            }
-            self.encode_intra_body(
-                x0,
-                y0,
-                log2,
-                IntraCoding {
-                    luma_mode,
-                    luma: luma_i,
-                    chroma_idx,
-                    cb: cb_i,
-                    cr: cr_i,
-                },
-            );
-            self.set_skip(x0, y0, log2, false);
-        }
+        self.encode_cu_p_rd(x0, y0, log2);
     }
 
-    /// \`skip_flag\` context increment: the left and above minimum CBs' skip
     /// flags (8.4.3), from the CTB neighbour flags.
     fn skip_inc(&self, x0: usize, y0: usize) -> usize {
         let x_ctb = (x0 / CTB_SIZE as usize) as i32;
@@ -1185,20 +945,31 @@ impl<'a> SliceCoder<'a> {
         left_skip as usize + above_skip as usize
     }
 
-    /// Exact-RD decision for a minimum-size P CU: inter 2Nx2N, 2NxN or Nx2N,
-    /// against the intra part modes. Every alternative is fully coded on a
-    /// scratch copy of the parse state, so its rate is the real written bit
-    /// count and its distortion the real reconstruction error; the winner's
-    /// state is kept. Ties keep the earlier (simpler) alternative.
-    fn encode_cu_p_min_cb(&mut self, x0: usize, y0: usize, log2: u32) {
-        debug_assert_eq!(log2, self.sps.log2_min_cb_size);
+    /// Exact-RD decision for a P CU: the inter partitions the size allows
+    /// (2Nx2N, 2NxN and Nx2N everywhere, the four AMP modes above the minimum
+    /// CB when amp_enabled_flag is set) against the intra part modes. Every
+    /// alternative is fully coded on a scratch copy of the parse state, so
+    /// its rate is the real written bit count and its distortion the real
+    /// reconstruction error; the winner's state is kept. Ties keep the
+    /// earlier (simpler) alternative.
+    fn encode_cu_p_rd(&mut self, x0: usize, y0: usize, log2: u32) {
         let lambda2 = self.lambda2();
         let skip_inc = self.skip_inc(x0, y0);
         let saved = self.clone();
         let mut best_cost = f64::INFINITY;
         let mut best_state: Option<Self> = None;
 
-        for part in [InterPart::P2Nx2N, InterPart::P2NxN, InterPart::PNx2N] {
+        let mut parts = vec![InterPart::P2Nx2N, InterPart::P2NxN, InterPart::PNx2N];
+        // AMP needs a CU above the minimum CB size (7.3.8.5).
+        if log2 > self.sps.log2_min_cb_size && self.sps.amp_enabled {
+            parts.extend([
+                InterPart::Amp2NxnU,
+                InterPart::Amp2NxnD,
+                InterPart::AmpNLx2N,
+                InterPart::AmpNRx2N,
+            ]);
+        }
+        for part in parts {
             *self = saved.clone();
             let rate0 = self.rate_state();
             self.code_inter_cu(x0, y0, log2, part, skip_inc);
@@ -1215,13 +986,41 @@ impl<'a> SliceCoder<'a> {
             IntraPart::Auto => &[IntraPart::Force2Nx2N, IntraPart::ForceNxN],
         };
         for &alt in intra_alts {
+            // NxN intra exists only at the minimum CB size.
+            if log2 > self.sps.log2_min_cb_size && alt == IntraPart::ForceNxN {
+                continue;
+            }
             *self = saved.clone();
             let rate0 = self.rate_state();
             self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, false);
             self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, true);
-            match alt {
-                IntraPart::ForceNxN => self.encode_intra_nxn(x0, y0, log2),
-                _ => self.encode_intra_2nx2n_part(x0, y0, log2),
+            if log2 > self.sps.log2_min_cb_size {
+                // Above the minimum CB intra part_mode is inferred 2Nx2N (no
+                // bin); pcm_flag follows when the size allows PCM.
+                let pcm_allowed = log2 >= self.sps.pcm.log2_min_pcm_cb_size
+                    && log2 <= self.sps.pcm.log2_max_pcm_cb_size;
+                let (luma_mode, luma) = self.choose_luma(x0, y0, log2);
+                let (chroma_idx, cb, cr) = self.choose_chroma(x0, y0, log2, luma_mode);
+                if pcm_allowed {
+                    self.cabac.encode_terminate(&mut self.bw, false);
+                }
+                self.encode_intra_body(
+                    x0,
+                    y0,
+                    log2,
+                    IntraCoding {
+                        luma_mode,
+                        luma,
+                        chroma_idx,
+                        cb,
+                        cr,
+                    },
+                );
+            } else {
+                match alt {
+                    IntraPart::ForceNxN => self.encode_intra_nxn(x0, y0, log2),
+                    _ => self.encode_intra_2nx2n_part(x0, y0, log2),
+                }
             }
             let cost = self.cu_sse(x0, y0, log2) as f64 + lambda2 * self.rate_delta(rate0);
             if cost < best_cost {
@@ -1254,6 +1053,10 @@ impl<'a> SliceCoder<'a> {
         );
         let reference = self.reference.expect("P slice has a reference picture");
         let lambda2 = self.lambda2();
+        let quarter = size / 4;
+        // PU geometry exactly like the decoder's hls_coding_unit: nU/nD split
+        // the 2NxN pair at a quarter from the top/bottom, nL/nR the Nx2N pair
+        // at a quarter from the left/right.
         let (pu_list, pu_count, part_mode) = match part {
             InterPart::P2Nx2N => (
                 [(x0, y0, size, size), (0, 0, 0, 0)],
@@ -1275,6 +1078,38 @@ impl<'a> SliceCoder<'a> {
                 ],
                 2,
                 PartMode::Nx2N,
+            ),
+            InterPart::Amp2NxnU => (
+                [
+                    (x0, y0, size, quarter),
+                    (x0, y0 + quarter, size, size - quarter),
+                ],
+                2,
+                PartMode::N2xnU,
+            ),
+            InterPart::Amp2NxnD => (
+                [
+                    (x0, y0, size, size - quarter),
+                    (x0, y0 + size - quarter, size, quarter),
+                ],
+                2,
+                PartMode::N2xnD,
+            ),
+            InterPart::AmpNLx2N => (
+                [
+                    (x0, y0, quarter, size),
+                    (x0 + quarter, y0, size - quarter, size),
+                ],
+                2,
+                PartMode::NLx2N,
+            ),
+            InterPart::AmpNRx2N => (
+                [
+                    (x0, y0, size - quarter, size),
+                    (x0 + size - quarter, y0, quarter, size),
+                ],
+                2,
+                PartMode::NRx2N,
             ),
         };
 
@@ -1401,11 +1236,18 @@ impl<'a> SliceCoder<'a> {
             });
         }
 
-        // Residuals. 2Nx2N keeps the single CU-sized luma TU; every other
-        // partition codes one 4x4 luma TU per quadrant.
+        // Residuals. 2Nx2N keeps the single CU-sized luma TU with CU-sized
+        // chroma; every other partition forces the depth-0 split, so four
+        // child luma TUs are coded (8x8 for a 16x16 CU, 4x4 at the minimum).
+        // Child TUs of 8x8 or more carry their own 4x4 chroma; 4x4 children
+        // share one CU-sized chroma block coded with the last TU.
         let qp_c = chroma_qp(self.qp);
+        let child_log2 = log2 - 1;
+        let child_size = 1usize << child_log2;
         let mut luma_blocks: Vec<CodedBlock> = Vec::new();
-        if part == InterPart::P2Nx2N {
+        let mut cb_blocks: Vec<CodedBlock> = Vec::new();
+        let mut cr_blocks: Vec<CodedBlock> = Vec::new();
+        if part.is_2n2n() {
             luma_blocks.push(code_block(
                 &self.planes.luma[y0 * stride + x0..],
                 stride,
@@ -1416,70 +1258,119 @@ impl<'a> SliceCoder<'a> {
                 0,
                 false,
             ));
+            cb_blocks.push(code_block(
+                &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+                cstride,
+                &cb_pred,
+                log2 - 1,
+                qp_c,
+                ScanType::Diag,
+                1,
+                false,
+            ));
+            cr_blocks.push(code_block(
+                &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+                cstride,
+                &cr_pred,
+                log2 - 1,
+                qp_c,
+                ScanType::Diag,
+                2,
+                false,
+            ));
         } else {
             for k in 0..4usize {
-                let tx = x0 + (k & 1) * 4;
-                let ty = y0 + (k >> 1) * 4;
-                let mut pred4 = vec![0u16; 16];
-                for yy in 0..4 {
-                    for xx in 0..4 {
-                        pred4[yy * 4 + xx] = luma_pred[(ty - y0 + yy) * size + tx - x0 + xx];
+                let tx = x0 + (k & 1) * child_size;
+                let ty = y0 + (k >> 1) * child_size;
+                let mut pred = vec![0u16; child_size * child_size];
+                for yy in 0..child_size {
+                    for xx in 0..child_size {
+                        pred[yy * child_size + xx] =
+                            luma_pred[(ty - y0 + yy) * size + tx - x0 + xx];
                     }
                 }
                 luma_blocks.push(code_block(
                     &self.planes.luma[ty * stride + tx..],
                     stride,
-                    &pred4,
-                    2,
+                    &pred,
+                    child_log2,
                     self.qp,
                     ScanType::Diag,
                     0,
                     false,
                 ));
+                if child_log2 > 2 {
+                    let cchild = child_size / 2;
+                    let mut cpred_cb = vec![0u16; cchild * cchild];
+                    let mut cpred_cr = vec![0u16; cchild * cchild];
+                    for yy in 0..cchild {
+                        for xx in 0..cchild {
+                            cpred_cb[yy * cchild + xx] =
+                                cb_pred[(ty / 2 - y0 / 2 + yy) * csize + tx / 2 - x0 / 2 + xx];
+                            cpred_cr[yy * cchild + xx] =
+                                cr_pred[(ty / 2 - y0 / 2 + yy) * csize + tx / 2 - x0 / 2 + xx];
+                        }
+                    }
+                    cb_blocks.push(code_block(
+                        &self.planes.cb[(ty / 2) * cstride + tx / 2..],
+                        cstride,
+                        &cpred_cb,
+                        child_log2 - 1,
+                        qp_c,
+                        ScanType::Diag,
+                        1,
+                        false,
+                    ));
+                    cr_blocks.push(code_block(
+                        &self.planes.cr[(ty / 2) * cstride + tx / 2..],
+                        cstride,
+                        &cpred_cr,
+                        child_log2 - 1,
+                        qp_c,
+                        ScanType::Diag,
+                        2,
+                        false,
+                    ));
+                }
+            }
+            if child_log2 == 2 {
+                // 4x4 luma children: no child chroma syntax, the CU's chroma
+                // residual is coded with the last TU at the chroma origin.
+                cb_blocks.push(code_block(
+                    &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+                    cstride,
+                    &cb_pred,
+                    log2 - 1,
+                    qp_c,
+                    ScanType::Diag,
+                    1,
+                    false,
+                ));
+                cr_blocks.push(code_block(
+                    &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+                    cstride,
+                    &cr_pred,
+                    log2 - 1,
+                    qp_c,
+                    ScanType::Diag,
+                    2,
+                    false,
+                ));
             }
         }
-        let cb = code_block(
-            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &cb_pred,
-            log2 - 1,
-            qp_c,
-            ScanType::Diag,
-            1,
-            false,
-        );
-        let cr = code_block(
-            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &cr_pred,
-            log2 - 1,
-            qp_c,
-            ScanType::Diag,
-            2,
-            false,
-        );
-        let all_zero =
-            luma_blocks.iter().all(|b| b.info.is_none()) && cb.info.is_none() && cr.info.is_none();
+        let all_zero = luma_blocks.iter().all(|b| b.info.is_none())
+            && cb_blocks.iter().all(|b| b.info.is_none())
+            && cr_blocks.iter().all(|b| b.info.is_none());
         // A merge 2Nx2N CU with no residual is coded as a skip CU, which has
         // no transform tree at all.
-        let skip = part == InterPart::P2Nx2N && choices[0].merge && all_zero;
+        let skip = part.is_2n2n() && choices[0].merge && all_zero;
 
         self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, skip);
         if skip {
             self.encode_merge_idx(choices[0].merge_idx);
         } else {
             self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, false);
-            match part {
-                InterPart::P2Nx2N => self.encode_bin(ctx::PART_MODE_OFFSET, true),
-                InterPart::P2NxN => {
-                    self.encode_bin(ctx::PART_MODE_OFFSET, false);
-                    self.encode_bin(ctx::PART_MODE_OFFSET + 1, true);
-                }
-                InterPart::PNx2N => {
-                    self.encode_bin(ctx::PART_MODE_OFFSET, false);
-                    self.encode_bin(ctx::PART_MODE_OFFSET + 1, false);
-                }
-            }
+            self.encode_part_mode(part, log2);
             for choice in &choices {
                 self.encode_bin(ctx::MERGE_FLAG_OFFSET, choice.merge);
                 if choice.merge {
@@ -1489,92 +1380,198 @@ impl<'a> SliceCoder<'a> {
                     self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, choice.mvp_flag);
                 }
             }
-            let merged_2n2n = part == InterPart::P2Nx2N && choices[0].merge;
+            let merged_2n2n = part.is_2n2n() && choices[0].merge;
             // rqt_root_cbf is inferred 1 for a merge 2Nx2N CU (7.3.8.5).
             if !merged_2n2n {
                 self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, !all_zero);
             }
             if merged_2n2n || !all_zero {
-                if part == InterPart::P2Nx2N {
+                if part.is_2n2n() {
                     self.encode_residual_tree(
                         x0,
                         y0,
                         log2,
                         &luma_blocks[0],
-                        &cb,
-                        &cr,
+                        &cb_blocks[0],
+                        &cr_blocks[0],
                         true,
                         ScanType::Diag,
                         ScanType::Diag,
                     );
                 } else {
-                    self.encode_inter_tt_split(x0, y0, &luma_blocks, &cb, &cr);
+                    self.encode_inter_tt_split(x0, y0, log2, &luma_blocks, &cb_blocks, &cr_blocks);
                 }
             }
         }
 
         // Reconstruction. With no coded residual the reconstruction is the
         // prediction itself (\`code_block\` returns it unchanged).
-        if part == InterPart::P2Nx2N {
-            self.store_inter(x0, y0, log2, &luma_blocks[0].recon, &cb.recon, &cr.recon);
+        if part.is_2n2n() {
+            self.store_inter(
+                x0,
+                y0,
+                log2,
+                &luma_blocks[0].recon,
+                &cb_blocks[0].recon,
+                &cr_blocks[0].recon,
+            );
         } else {
             let mut luma_rec = luma_pred;
             for (k, block) in luma_blocks.iter().enumerate() {
-                let ox = (k & 1) * 4;
-                let oy = (k >> 1) * 4;
-                for yy in 0..4 {
-                    for xx in 0..4 {
-                        luma_rec[(oy + yy) * size + ox + xx] = block.recon[yy * 4 + xx];
+                let ox = (k & 1) * child_size;
+                let oy = (k >> 1) * child_size;
+                for yy in 0..child_size {
+                    for xx in 0..child_size {
+                        luma_rec[(oy + yy) * size + ox + xx] = block.recon[yy * child_size + xx];
                     }
                 }
             }
-            self.store_inter(x0, y0, log2, &luma_rec, &cb.recon, &cr.recon);
+            let mut cb_rec = vec![0u16; csize * csize];
+            let mut cr_rec = vec![0u16; csize * csize];
+            if child_log2 > 2 {
+                let cchild = child_size / 2;
+                for (k, (cb_b, cr_b)) in cb_blocks.iter().zip(cr_blocks.iter()).enumerate() {
+                    let ox = (k & 1) * cchild;
+                    let oy = (k >> 1) * cchild;
+                    for yy in 0..cchild {
+                        for xx in 0..cchild {
+                            cb_rec[(oy + yy) * csize + ox + xx] = cb_b.recon[yy * cchild + xx];
+                            cr_rec[(oy + yy) * csize + ox + xx] = cr_b.recon[yy * cchild + xx];
+                        }
+                    }
+                }
+            } else {
+                cb_rec.clone_from(&cb_blocks[0].recon);
+                cr_rec.clone_from(&cr_blocks[0].recon);
+            }
+            self.store_inter(x0, y0, log2, &luma_rec, &cb_rec, &cr_rec);
         }
         self.set_skip(x0, y0, log2, skip);
-        if part == InterPart::P2Nx2N || skip || all_zero {
+        if part.is_2n2n() || skip || all_zero {
             self.cu_events.push((x0, y0, log2));
         } else {
             for k in 0..4usize {
-                self.cu_events
-                    .push((x0 + (k & 1) * 4, y0 + (k >> 1) * 4, 2));
+                self.cu_events.push((
+                    x0 + (k & 1) * child_size,
+                    y0 + (k >> 1) * child_size,
+                    child_log2,
+                ));
             }
         }
     }
 
+    /// part_mode() (H.265 7.3.8.5) for an inter CU, mirroring the decoder's
+    /// decode_part_mode: one bin at the minimum CB size, two above it, and
+    /// the AMP binarisation when amp_enabled_flag is set.
+    fn encode_part_mode(&mut self, part: InterPart, log2: u32) {
+        if part.is_2n2n() {
+            self.encode_bin(ctx::PART_MODE_OFFSET, true);
+            return;
+        }
+        self.encode_bin(ctx::PART_MODE_OFFSET, false);
+        if log2 == self.sps.log2_min_cb_size || !self.sps.amp_enabled {
+            self.encode_bin(ctx::PART_MODE_OFFSET + 1, part == InterPart::P2NxN);
+            return;
+        }
+        let vertical = matches!(
+            part,
+            InterPart::P2NxN | InterPart::Amp2NxnU | InterPart::Amp2NxnD
+        );
+        self.encode_bin(ctx::PART_MODE_OFFSET + 1, vertical);
+        match part {
+            InterPart::P2NxN | InterPart::PNx2N => {
+                self.encode_bin(ctx::PART_MODE_OFFSET + 3, true);
+            }
+            InterPart::Amp2NxnU | InterPart::AmpNLx2N => {
+                self.encode_bin(ctx::PART_MODE_OFFSET + 3, false);
+                self.encode_bypass(false);
+            }
+            InterPart::Amp2NxnD | InterPart::AmpNRx2N => {
+                self.encode_bin(ctx::PART_MODE_OFFSET + 3, false);
+                self.encode_bypass(true);
+            }
+            InterPart::P2Nx2N => unreachable!("2Nx2N returns early"),
+        }
+    }
+
     /// Transform tree of an inter CU coded with a partition other than
-    /// 2Nx2N at the minimum CB size.
+    /// 2Nx2N.
     ///
     /// \`max_transform_hierarchy_depth_inter = 0\` makes the depth-0 split
-    /// inferred (7.3.8.8), so the split flag is never written: the chroma CBFs
-    /// are coded at depth 0, then each of the four 4x4 luma TUs codes its own
-    /// CBF and residual. The chroma residual is coded with the last luma TU,
-    /// at the CU's chroma origin.
+    /// inferred (7.3.8.8), so the split flag is never written: the depth-0
+    /// chroma CBFs are coded first, then each of the four child TUs codes its
+    /// own luma CBF and residual.
+    ///
+    /// The chroma residual follows the child TU size. For 8x8 children (a
+    /// 16x16 CU) each child is a chroma TU of its own: its 4x4 chroma CBFs
+    /// are coded after the depth-0 ones (and only when the depth-0 CBF is
+    /// set), and its 4x4 chroma residual sits at the child's chroma origin.
+    /// For 4x4 children (the 8x8 CU) no child chroma syntax exists, so the
+    /// chroma residual is coded with the last luma TU at the CU's chroma
+    /// origin. cb/cr hold four blocks for the 8x8-child case and one for the
+    /// 4x4-child case.
     fn encode_inter_tt_split(
         &mut self,
         x0: usize,
         y0: usize,
+        log2: u32,
         luma: &[CodedBlock],
-        cb: &CodedBlock,
-        cr: &CodedBlock,
+        cb: &[CodedBlock],
+        cr: &[CodedBlock],
     ) {
-        self.encode_bin(ctx::CBF_CB_CR_OFFSET, cb.info.is_some());
-        self.encode_bin(ctx::CBF_CB_CR_OFFSET, cr.info.is_some());
+        let child_log2 = log2 - 1;
+        let child_size = 1usize << child_log2;
+        let per_child_chroma = child_log2 > 2;
+        let cbf_cb0 = if per_child_chroma {
+            cb.iter().any(|b| b.info.is_some())
+        } else {
+            cb[0].info.is_some()
+        };
+        let cbf_cr0 = if per_child_chroma {
+            cr.iter().any(|b| b.info.is_some())
+        } else {
+            cr[0].info.is_some()
+        };
+        self.encode_bin(ctx::CBF_CB_CR_OFFSET, cbf_cb0);
+        self.encode_bin(ctx::CBF_CB_CR_OFFSET, cbf_cr0);
         for (k, block) in luma.iter().enumerate() {
-            let (tx, ty) = (x0 + (k & 1) * 4, y0 + (k >> 1) * 4);
-            // trafo_depth 1: cbf_luma uses context offset 0 (7.3.8.8).
+            let (tx, ty) = (x0 + (k & 1) * child_size, y0 + (k >> 1) * child_size);
+            // A child chroma TU codes its CBF only under a set parent CBF, at
+            // trafo_depth 1 (7.3.8.8).
+            if per_child_chroma {
+                if cbf_cb0 {
+                    self.encode_bin(ctx::CBF_CB_CR_OFFSET + 1, cb[k].info.is_some());
+                }
+                if cbf_cr0 {
+                    self.encode_bin(ctx::CBF_CB_CR_OFFSET + 1, cr[k].info.is_some());
+                }
+            }
+            // trafo_depth 1: cbf_luma uses context offset 0.
             self.encode_bin(ctx::CBF_LUMA_OFFSET, block.info.is_some());
             if let Some(info) = &block.info {
-                self.encode_residual_block(&block.levels, info, 0, 2, ScanType::Diag);
-                self.mark_cbf_luma(tx, ty, 2);
+                self.encode_residual_block(&block.levels, info, 0, child_log2, ScanType::Diag);
+                self.mark_cbf_luma(tx, ty, child_log2);
             }
-            if k == luma.len() - 1 {
-                for (c_idx, block) in [(1usize, cb), (2usize, cr)] {
+            if per_child_chroma {
+                for (c_idx, block) in [(1usize, &cb[k]), (2usize, &cr[k])] {
+                    if let Some(info) = &block.info {
+                        self.encode_residual_block(
+                            &block.levels,
+                            info,
+                            c_idx,
+                            child_log2 - 1,
+                            ScanType::Diag,
+                        );
+                    }
+                }
+            } else if k == luma.len() - 1 {
+                for (c_idx, block) in [(1usize, &cb[0]), (2usize, &cr[0])] {
                     if let Some(info) = &block.info {
                         self.encode_residual_block(&block.levels, info, c_idx, 2, ScanType::Diag);
                     }
                 }
             }
-            self.cu_events.push((tx, ty, 2));
+            self.cu_events.push((tx, ty, child_log2));
         }
     }
 
@@ -1676,12 +1673,6 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    /// Store a P_L0 motion field for every minimum-PU entry of one CU.
-    fn store_mvf(&mut self, x0: usize, y0: usize, log2: u32, field: MvField) {
-        let size = 1usize << log2;
-        self.store_mvf_block(x0, y0, size, size, field);
-    }
-
     /// Store inter reconstruction samples and reset the intra mode map to DC
     /// (the decoder's `intra_defaults` for inter/skip CUs).
     fn store_inter(
@@ -1708,29 +1699,6 @@ impl<'a> SliceCoder<'a> {
                 }
             }
         }
-    }
-
-    fn pred_sse(&self, pred: &PredBlock, x0: usize, y0: usize, log2: u32) -> u64 {
-        let stride = self.params.width as usize;
-        let cstride = stride / 2;
-        let size = 1usize << log2;
-        let csize = size >> 1;
-        intra::sse(
-            &self.planes.luma[y0 * stride + x0..],
-            stride,
-            &pred.luma,
-            size,
-        ) + intra::sse(
-            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &pred.cb,
-            csize,
-        ) + intra::sse(
-            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &pred.cr,
-            csize,
-        )
     }
 
     /// `lambda^2` used by the rate-distortion decisions.
@@ -2132,11 +2100,6 @@ impl<'a> SliceCoder<'a> {
     }
 }
 
-/// Count nonzero quantised levels in a block.
-fn nonzero(block: &CodedBlock) -> u64 {
-    block.levels.iter().filter(|&&v| v != 0).count() as u64
-}
-
 /// Residual scan for an intra transform block: when the luma TU is smaller
 /// than 16x16, the decoder picks the vertical scan for angular modes 6..14
 /// and the horizontal scan for 22..30 (FFmpeg's `hls_transform_unit`), for
@@ -2315,6 +2278,7 @@ impl HevcEncoder {
         };
         // SAO is pointless on lossless PCM-only sessions.
         params.sao = builder.options.get_bool("sao").unwrap_or(true) && !force_pcm;
+        params.amp = builder.options.get_bool("amp").unwrap_or(true);
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
