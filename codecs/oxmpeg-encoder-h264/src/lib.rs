@@ -85,6 +85,13 @@
 //! - `deblock` (default on): run the in-loop deblocking filter and signal it
 //!   in the slice header. Forced I_PCM mode always disables it to stay
 //!   lossless.
+//! - `interlaced` (`none` or `mbaff`, default `none`): `mbaff` codes the stream
+//!   as MBAFF interlaced (SPS `frame_mbs_only_flag = 0`,
+//!   `mb_adaptive_frame_field_flag = 1`). Every macroblock pair is frame-coded
+//!   (M0): the picture height rounds up to whole macroblock pairs, the slice
+//!   headers signal `field_pic_flag = 0` and each pair carries its
+//!   `mb_field_decoding_flag`. Macroblock pairs are coded in pair order (top,
+//!   then bottom of each column). B pictures are not supported with MBAFF yet.
 //! - `entropy` (`cavlc` or `cabac`, default `cavlc`): CABAC switches the SPS to
 //!   Main profile (High when `i8x8` is on) and the PPS to arithmetic coding.
 //!   I_PCM is only available with CAVLC, and CABAC coding covers the
