@@ -3,14 +3,14 @@
 //!
 //! Ported from FFmpeg's `libavformat/mpegts.c` (with `mpegts.h`) with the same
 //! architecture: 188-byte packet synchronisation, PSI section reassembly for
-//! PAT/PMT, PID-to-stream mapping, and a PES assembly state machine carrying
-//! PTS/DTS.
+//! PAT/PMT/SDT, PID-to-stream mapping, and a PES assembly state machine
+//! carrying PTS/DTS.
 //!
 //! Fibre to the home:
 //!  - `constants.rs` - FFmpeg's TS constants copied verbatim
 //!  - `section.rs` - PSI section reassembly and CRC
 //!  - `pes.rs` - PES assembly and timestamp parsing
-//!  - this file - TS packet handling, PAT/PMT callbacks, `Demuxer` trait
+//!  - this file - TS packet handling, PAT/PMT/SDT callbacks, `Demuxer` trait
 
 mod constants;
 mod pes;
@@ -202,7 +202,7 @@ impl MpegTsDemuxer {
         Ok(())
     }
 
-    /// Route a complete PSI section to the PAT or PMT callback.
+    /// Route a complete PSI section to the PAT, PMT or SDT callback.
     fn dispatch_section(&mut self, pid: u16, section: Vec<u8>) {
         let Some(h) = parse_section_header(&section) else {
             return;
@@ -217,7 +217,26 @@ impl MpegTsDemuxer {
         match filter.kind {
             SectionKind::Pat => self.handle_pat(&h, &section),
             SectionKind::Pmt => self.handle_pmt(&h, &section, pid),
+            SectionKind::Sdt => self.handle_sdt(&h, &section),
         }
+    }
+
+    /// The program with the given service id, created on first sight like
+    /// FFmpeg's `av_new_program()`. The PAT and the SDT both report services
+    /// by id and may arrive in either order.
+    fn program_mut(&mut self, sid: u16) -> &mut Program {
+        if let Some(idx) = self.programs.iter().position(|p| p.id == u32::from(sid)) {
+            return &mut self.programs[idx];
+        }
+        self.programs.push(Program {
+            id: u32::from(sid),
+            program_num: 0,
+            pmt_pid: 0,
+            pcr_pid: 0,
+            stream_indices: Vec::new(),
+            metadata: Metadata::new(),
+        });
+        self.programs.last_mut().unwrap()
     }
 
     /// `pat_cb()` in FFmpeg `mpegts.c`.
@@ -241,19 +260,9 @@ impl MpegTsDemuxer {
             }
             trace!(sid, pmt_pid, "PAT entry");
             // FFmpeg's av_new_program(): one AVProgram per PAT program number.
-            if let Some(program) = self.programs.iter_mut().find(|p| p.id == u32::from(sid)) {
-                program.program_num = u32::from(sid);
-                program.pmt_pid = pmt_pid;
-            } else {
-                self.programs.push(Program {
-                    id: u32::from(sid),
-                    program_num: u32::from(sid),
-                    pmt_pid,
-                    pcr_pid: 0,
-                    stream_indices: Vec::new(),
-                    metadata: Metadata::new(),
-                });
-            }
+            let program = self.program_mut(sid);
+            program.program_num = u32::from(sid);
+            program.pmt_pid = pmt_pid;
             self.sections
                 .entry(pmt_pid)
                 .or_insert_with(|| SectionFilter::new(SectionKind::Pmt, true));
@@ -375,11 +384,96 @@ impl MpegTsDemuxer {
         }
     }
 
+    /// `sdt_cb()` in FFmpeg `mpegts.c`: the service descriptor of each SDT
+    /// entry names a service; store it on the matching program.
+    fn handle_sdt(&mut self, h: &section::SectionHeader, section: &[u8]) {
+        if h.tid != constants::SDT_TID || h.current_next == 0 {
+            return;
+        }
+        let end = section.len() - 4;
+        let mut p = 8usize;
+        // original_network_id + reserved_future_use byte.
+        if p + 3 > end {
+            return;
+        }
+        p += 3;
+        while p + 5 <= end {
+            let sid = u16::from_be_bytes([section[p], section[p + 1]]);
+            p += 2;
+            p += 1; // reserved bits + running_status + free_ca_mode
+            let desc_list_len = u16::from_be_bytes([section[p], section[p + 1]]) as usize & 0x0fff;
+            p += 2;
+            // FFmpeg breaks out of the service loop when the descriptor
+            // list overruns the section.
+            let Some(desc_list_end) = p.checked_add(desc_list_len).filter(|&e| e <= end) else {
+                break;
+            };
+            while p + 2 <= desc_list_end {
+                let tag = section[p];
+                let len = section[p + 1] as usize;
+                p += 2;
+                if p + len > desc_list_end {
+                    break;
+                }
+                if tag == descriptor::SERVICE {
+                    let mut dp = p;
+                    let desc_end = p + len;
+                    let mut service_type = 0u8;
+                    if dp < desc_end {
+                        service_type = section[dp];
+                        dp += 1;
+                    }
+                    let provider = getstr8(section, &mut dp, desc_end);
+                    let name = getstr8(section, &mut dp, desc_end);
+                    if let Some(name) = name {
+                        let program = self.program_mut(sid);
+                        program.metadata.set("service_name", name);
+                        if let Some(provider) = provider {
+                            program.metadata.set("service_provider", provider);
+                        }
+                        program
+                            .metadata
+                            .set("service_type", service_type.to_string());
+                    }
+                }
+                p += len;
+            }
+            p = desc_list_end;
+        }
+    }
+
     /// Flush partial PES payloads after a seek (FFmpeg `handle_packets()`).
     fn flush_pes(&mut self) {
         for pes in self.pes.values_mut() {
             pes.flush();
         }
+    }
+}
+
+/// `getstr8()` in FFmpeg `mpegts.c`: read one length-prefixed DVB string.
+/// `p` advances past the string; `None` means the length overruns `end`.
+fn getstr8(section: &[u8], p: &mut usize, end: usize) -> Option<String> {
+    let len = *section.get(*p)? as usize;
+    *p += 1;
+    if len > end.checked_sub(*p)? {
+        return None;
+    }
+    let bytes = &section[*p..*p + len];
+    *p += len;
+    Some(decode_dvb_string(bytes))
+}
+
+/// Decode a DVB string to UTF-8. `0x15` marks UTF-8 and
+/// `0x10 0x00 0x0n` selects ISO-8859-n; DVB's default is ISO-6937. Only the
+/// UTF-8 marker is decoded exactly; the single-byte encodings are mapped
+/// byte-for-byte (identical to ASCII and exact for ISO-8859-1/15).
+fn decode_dvb_string(bytes: &[u8]) -> String {
+    match bytes {
+        [0x15, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0x10, 0x00, n, rest @ ..] if (0x01..=0x0f).contains(n) => {
+            rest.iter().map(|&b| char::from(b)).collect()
+        }
+        _ => bytes.iter().map(|&b| char::from(b)).collect(),
     }
 }
 
@@ -484,6 +578,10 @@ impl Demuxer for MpegTsDemuxer {
         self.sections.insert(
             constants::PAT_PID,
             SectionFilter::new(SectionKind::Pat, true),
+        );
+        self.sections.insert(
+            constants::SDT_PID,
+            SectionFilter::new(SectionKind::Sdt, true),
         );
 
         let max_packets = if size > 0 {
@@ -802,6 +900,39 @@ mod tests {
         ts_packet(pid, true, 0, &payload)
     }
 
+    /// Length-prefixed ASCII DVB string.
+    fn str8(s: &str) -> Vec<u8> {
+        let mut out = vec![s.len() as u8];
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    /// Length-prefixed UTF-8 DVB string (the 0x15 marker).
+    fn utf8_str8(s: &str) -> Vec<u8> {
+        let mut out = vec![s.len() as u8 + 1, 0x15];
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    /// One SDT section with a single service descriptor.
+    fn sdt(sid: u16, service_type: u8, provider: &[u8], name: &[u8]) -> Vec<u8> {
+        let mut desc = vec![constants::descriptor::SERVICE];
+        let mut payload = vec![service_type];
+        payload.extend_from_slice(provider);
+        payload.extend_from_slice(name);
+        desc.push(payload.len() as u8);
+        desc.extend_from_slice(&payload);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_be_bytes()); // original_network_id
+        body.push(0xff); // reserved_future_use
+        body.extend_from_slice(&sid.to_be_bytes());
+        body.push(0xfc); // no EIT schedule, running_status = 4
+        body.extend_from_slice(&(0x8000u16 | desc.len() as u16).to_be_bytes());
+        body.extend_from_slice(&desc);
+        section(constants::SDT_TID, 1, &body)
+    }
+
     fn synthetic_stream() -> Vec<u8> {
         let mut data = Vec::new();
         // PAT, PMT with H264 (0x1b) on 0x100 and MP3 (0x03) on 0x101.
@@ -895,6 +1026,66 @@ mod tests {
         let header = demuxer.read_header(&mut io).unwrap();
         assert_eq!(header.streams.len(), 0); // only PAT, no PMT
         assert_eq!(demuxer.raw_packet_size, TS_FEC_PACKET_SIZE);
+    }
+
+    #[test]
+    fn parses_sdt_service_metadata() {
+        // The muxer writes SDT before PAT; the SDT may also arrive after it.
+        for sdt_first in [true, false] {
+            let mut data = Vec::new();
+            let sdt_pkt = ts_with_section(
+                constants::SDT_PID,
+                &sdt(1, 1, &str8("ProviderX"), &utf8_str8("Haber Türk")),
+            );
+            let pat_pkt = ts_with_section(constants::PAT_PID, &pat(0x1000));
+            let pmt_pkt = ts_with_section(0x1000, &pmt(&[(0x1b, 0x100)]));
+            for pkt in if sdt_first {
+                [sdt_pkt, pat_pkt, pmt_pkt]
+            } else {
+                [pat_pkt, pmt_pkt, sdt_pkt]
+            } {
+                data.extend_from_slice(&pkt);
+            }
+
+            let mut io = mem_io(data);
+            let mut demuxer = MpegTsDemuxer::new();
+            let header = demuxer.read_header(&mut io).unwrap();
+            assert_eq!(header.programs.len(), 1, "sdt_first = {sdt_first}");
+            let p = &header.programs[0];
+            assert_eq!(p.id, 1);
+            assert_eq!(p.program_num, 1);
+            assert_eq!(p.pmt_pid, 0x1000);
+            assert_eq!(p.metadata.get("service_name"), Some("Haber Türk"));
+            assert_eq!(p.metadata.get("service_provider"), Some("ProviderX"));
+            assert_eq!(p.metadata.get("service_type"), Some("1"));
+        }
+    }
+
+    #[test]
+    fn sdt_creates_programs_unknown_to_the_pat() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            constants::SDT_PID,
+            &sdt(7, 2, &str8("P"), &str8("Radio")),
+        ));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        let radio = header.programs.iter().find(|p| p.id == 7).unwrap();
+        assert_eq!(radio.program_num, 0, "the PAT never mentioned service 7");
+        assert_eq!(radio.metadata.get("service_name"), Some("Radio"));
+        assert_eq!(radio.metadata.get("service_type"), Some("2"));
+    }
+
+    #[test]
+    fn decodes_dvb_strings() {
+        assert_eq!(decode_dvb_string(b"plain"), "plain");
+        assert_eq!(decode_dvb_string(&[0x15, 0xc3, 0xbc]), "ü");
+        // ISO-8859-1 selector: 0xfc is ü.
+        assert_eq!(decode_dvb_string(&[0x10, 0x00, 0x01, 0xfc]), "ü");
+        // Default ISO-6937: ASCII passes through, high bytes map one-to-one.
+        assert_eq!(decode_dvb_string(&[b'a', 0xe9]), "aé");
     }
 
     #[test]

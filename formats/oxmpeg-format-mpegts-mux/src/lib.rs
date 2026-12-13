@@ -50,6 +50,15 @@ const PCR_TIME_BASE: i64 = 27_000_000;
 const SYSTEM_CLOCK_FREQUENCY_DIVISOR: i64 = 300;
 const PAT_PERIOD: i64 = 2_700_000; // 100 ms in the PCR time base
 const SDT_PERIOD: i64 = 13_500_000; // 500 ms in the PCR time base
+/// FFmpeg's `PCR_RETRANS_TIME`: PCR retransmission interval in milliseconds
+/// for a dedicated PCR PID.
+const PCR_RETRANS_TIME_MS: i64 = 20;
+/// PCR period of a dedicated PCR PID in the 27 MHz time base.
+const PCR_ONLY_PERIOD: i64 = PCR_RETRANS_TIME_MS * PCR_TIME_BASE / 1000;
+/// `FIRST_OTHER_PID` / `LAST_OTHER_PID` in FFmpeg `mpegts.h`: the range a
+/// user-specified PCR PID must fall in.
+const FIRST_OTHER_PID: u16 = 0x0020;
+const LAST_OTHER_PID: u16 = 0x1ffa;
 
 const DEFAULT_PES_HEADER_FREQ: usize = 16;
 const DEFAULT_PES_PAYLOAD_SIZE: usize = (DEFAULT_PES_HEADER_FREQ - 1) * 184 + 170;
@@ -212,6 +221,26 @@ fn write_section(
     Ok(())
 }
 
+/// Write a single transport packet with a PCR and no payload
+/// (FFmpeg's `mpegts_insert_pcr_only_pid()`). The continuity counter does
+/// not increment for adaptation-only packets (ISO/IEC 13818-1 2.4.3.3).
+fn write_pcr_only_packet(
+    io: &mut BufferedIo,
+    total_size: &mut i64,
+    pid: u16,
+    pcr: i64,
+) -> Result<()> {
+    let mut packet = [STUFFING_BYTE; TS_PACKET_SIZE];
+    packet[0] = SYNC_BYTE;
+    packet[1] = (pid >> 8) as u8 & 0x1f;
+    packet[2] = pid as u8;
+    packet[3] = 0x20; // adaptation field only
+    packet[4] = (TS_PACKET_SIZE - 5) as u8; // adaptation field length
+    packet[5] = 0x10; // adaptation flags: PCR present
+    write_pcr_bits(&mut packet[6..], pcr);
+    write_ts_packet(io, total_size, &packet)
+}
+
 /// Encode a string the way FFmpeg's `encode_str8()` does: length-prefixed,
 /// with a 0x15 UTF-8 marker when the string has multibyte characters.
 fn encode_str8(s: &str) -> Result<Vec<u8>> {
@@ -295,6 +324,14 @@ struct StreamState {
     last_pcr: i64,
 }
 
+/// PCR scheduling for a dedicated PCR PID (one that is not an output
+/// stream), mirroring FFmpeg's `pcr_stream_pcr_period` /
+/// `pcr_stream_last_pcr`.
+struct PcrOnlyState {
+    pid: u16,
+    last_pcr: i64,
+}
+
 /// Mirrors FFmpeg's `MpegTSService`: one DVB service per program.
 struct ServiceState {
     /// PAT/PMT program number (FFmpeg's `MpegTSService::sid`).
@@ -314,6 +351,8 @@ struct ServiceState {
 struct MpegTsMuxer {
     streams: Vec<StreamState>,
     services: Vec<ServiceState>,
+    /// Dedicated PCR PIDs, one entry per distinct PID outside the streams.
+    pcr_only: Vec<PcrOnlyState>,
     pat_cc: u8,
     sdt_cc: u8,
     transport_stream_id: u16,
@@ -337,6 +376,7 @@ impl MpegTsMuxer {
         Self {
             streams: Vec::new(),
             services: Vec::new(),
+            pcr_only: Vec::new(),
             pat_cc: 15,
             sdt_cc: 15,
             transport_stream_id: 0x0001,
@@ -419,8 +459,12 @@ impl MpegTsMuxer {
                     return Err(Error::StreamNotFound);
                 }
                 let pcr_pid = if program.pcr_pid != 0 {
+                    // A PCR PID outside the stream list is a dedicated PCR
+                    // PID: it gets adaptation-only PCR packets, like FFmpeg's
+                    // `ts->pcr_pid >= FIRST_OTHER_PID` path.
                     if program.pcr_pid != 0x1fff
                         && !self.streams.iter().any(|s| s.pid == program.pcr_pid)
+                        && !(FIRST_OTHER_PID..=LAST_OTHER_PID).contains(&program.pcr_pid)
                     {
                         return Err(Error::InvalidArgument);
                     }
@@ -463,6 +507,20 @@ impl MpegTsMuxer {
         for st in &mut self.streams {
             st.pcr_period = 0;
             st.last_pcr = 0;
+        }
+        self.pcr_only.clear();
+        for service in &self.services {
+            let pid = service.pcr_pid;
+            if pid == 0x1fff
+                || self.streams.iter().any(|s| s.pid == pid)
+                || self.pcr_only.iter().any(|p| p.pid == pid)
+            {
+                continue;
+            }
+            self.pcr_only.push(PcrOnlyState {
+                pid,
+                last_pcr: self.first_pcr.wrapping_sub(PCR_ONLY_PERIOD),
+            });
         }
 
         self.build_sections();
@@ -646,6 +704,24 @@ impl MpegTsMuxer {
             };
             self.retransmit_si_info(io, force_pat, pcr)?;
             force_pat = false;
+
+            // Dedicated PCR PID: when a program's PCR PID is not one of the
+            // output streams, carry the PCR in adaptation-only packets
+            // (FFmpeg's `ts->pcr_pid >= FIRST_OTHER_PID` VBR path).
+            if is_start && pcr != NOPTS_VALUE {
+                let mut due = Vec::new();
+                for state in &mut self.pcr_only {
+                    if pcr.wrapping_sub(state.last_pcr) >= PCR_ONLY_PERIOD {
+                        state.last_pcr = pcr
+                            .wrapping_sub(PCR_ONLY_PERIOD)
+                            .max(state.last_pcr.wrapping_add(PCR_ONLY_PERIOD));
+                        due.push(state.pid);
+                    }
+                }
+                for pid in due {
+                    write_pcr_only_packet(io, &mut self.total_size, pid, pcr)?;
+                }
+            }
 
             let st = &mut self.streams[si];
             let mut write_pcr = false;
@@ -1262,9 +1338,13 @@ mod tests {
             (vec![program(1, 0x0001, 0, vec![0])], Error::InvalidArgument),
             // Program number 0 is the NIT.
             (vec![program(0, 0x1000, 0, vec![0])], Error::InvalidArgument),
-            // PCR PID that is not an output stream.
+            // PCR PID outside the legal range.
             (
-                vec![program(1, 0x1000, 0x0200, vec![0])],
+                vec![program(1, 0x1000, 0x0010, vec![0])],
+                Error::InvalidArgument,
+            ),
+            (
+                vec![program(1, 0x1000, 0x1ffb, vec![0])],
                 Error::InvalidArgument,
             ),
             // Stream index out of range.
@@ -1280,6 +1360,81 @@ mod tests {
         // The muxer state is unchanged: the default program still works.
         assert_eq!(muxer.services.len(), 1);
         assert_eq!(muxer.services[0].service_id, 1);
+    }
+
+    /// Collect `(pid, afc, has_pcr_flag, pcr)` for every packet.
+    fn packets(out: &[u8]) -> Vec<(u16, u8, bool, i64)> {
+        out.chunks(TS_PACKET_SIZE)
+            .map(|packet| {
+                let afc = (packet[3] >> 4) & 3;
+                let mut has_pcr = false;
+                let mut pcr = 0i64;
+                if afc & 2 != 0 && packet[4] >= 7 && packet[5] & 0x10 != 0 {
+                    has_pcr = true;
+                    let b = &packet[6..12];
+                    let base = (u64::from(b[0]) << 25)
+                        | (u64::from(b[1]) << 17)
+                        | (u64::from(b[2]) << 9)
+                        | (u64::from(b[3]) << 1)
+                        | u64::from(b[4] >> 7);
+                    pcr = (base * 300 + u64::from(b[4] & 1) * 256 + u64::from(b[5])) as i64;
+                }
+                (pid(packet), afc, has_pcr, pcr)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dedicated_pcr_pid_gets_pcr_only_packets() {
+        let streams = [stream(CodecId::H264, MediaType::Video, 0)];
+        let (io, shared) = MemoryIo::new();
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = MpegTsMuxer::new();
+        muxer.write_header(&mut io, &streams).unwrap();
+        // PCR on 0x200, which is not one of the output streams.
+        muxer
+            .set_programs(&[program(1, 0x1000, 0x0200, vec![0])])
+            .unwrap();
+        for i in 0..8i64 {
+            let mut packet = Packet::from_slice(&[0xaa; 16]);
+            packet.stream_index = 0;
+            packet.pts = i * 3600;
+            packet.dts = i * 3600;
+            packet.duration = 3600;
+            packet.flags = if i == 0 {
+                PacketFlags::KEY
+            } else {
+                PacketFlags::empty()
+            };
+            muxer.write_packet(&mut io, &packet).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        let out = shared.lock().unwrap().clone();
+
+        let pkts = packets(&out);
+        let pcr_only: Vec<i64> = pkts
+            .iter()
+            .filter(|(pid, afc, has_pcr, _)| *pid == 0x0200 && *afc == 2 && *has_pcr)
+            .map(|(_, _, _, pcr)| *pcr)
+            .collect();
+        assert!(
+            pcr_only.len() >= 2,
+            "expected repeated PCR-only packets, got {pcr_only:?}"
+        );
+        assert!(
+            pcr_only.windows(2).all(|w| w[0] < w[1]),
+            "PCR must increase: {pcr_only:?}"
+        );
+        // The PCR-only PID carries no payload.
+        assert!(
+            pkts.iter()
+                .all(|(pid, afc, _, _)| *pid != 0x0200 || *afc == 2)
+        );
+        // The PMT advertises the dedicated PCR PID.
+        let pmt = pkts.iter().position(|(p, _, _, _)| *p == 0x1000).unwrap();
+        let pmt_bytes = &out[pmt * TS_PACKET_SIZE..(pmt + 1) * TS_PACKET_SIZE];
+        assert_eq!(&pmt_bytes[4 + 1 + 8..4 + 1 + 10], &[0xe2, 0x00]);
     }
 
     #[test]
