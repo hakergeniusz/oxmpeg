@@ -15,11 +15,11 @@
 //!   like the decoder's, temporal candidate included) or AMVP (MVP per list
 //!   from the AMVP candidate list, signalled MVD), with L0, L1 or averaged
 //!   bi-prediction through the decoder's DSP kernels;
-//! - B-slice CUs additionally RD-compare the sub-CU partitions 2NxN, Nx2N
-//!   and NxN against 2Nx2N: each PU is decided in z-scan order (its own
-//!   merge/AMVP list, direction and vectors), and a non-2Nx2N part mode
-//!   splits the transform tree by inference (7.3.8.8) into four 8x8 luma
-//!   TUs with 4x4 chroma TUs;
+//! - inter CUs in P and B slices additionally RD-compare the sub-CU
+//!   partitions 2NxN, Nx2N and NxN against 2Nx2N: each PU is decided in
+//!   z-scan order (its own merge/AMVP list, direction and vectors), and a
+//!   non-2Nx2N part mode splits the transform tree by inference (7.3.8.8)
+//!   into four 8x8 luma TUs with 4x4 chroma TUs;
 //! - each inter CTB picks intra or inter, and the merge/AMVP and prediction
 //!   direction, by rate-distortion cost.
 //!
@@ -293,7 +293,6 @@ struct PuCoding {
     ip: InterPredIdc,
     field: MvField,
     pred: PredBlock,
-    sse: u64,
     bits: f64,
     mvd: [Mv; 2],
     mvp_flag: [bool; 2],
@@ -371,6 +370,9 @@ struct SliceCoder<'a> {
     cbf_luma: Vec<u8>,
     /// Per minimum-PU PCM map (decoder's `is_pcm`).
     is_pcm: Vec<u8>,
+    /// Per minimum-CB split transform trees that carry residual: the decoder
+    /// derives boundary strengths per 8x8 leaf TU for these CUs.
+    split_tu: Vec<u8>,
     /// SAO parameters to code and apply, `None` for the analysis pass.
     sao: Option<SaoPlan>,
 }
@@ -416,6 +418,7 @@ impl<'a> SliceCoder<'a> {
             min_cb_width,
             cbf_luma: vec![0u8; min_tb_width * min_tb_height],
             is_pcm: vec![0u8; (min_pu_width + 1) * (min_pu_height + 1)],
+            split_tu: vec![0u8; min_cb_width * min_cb_height],
             sao: setup.sao,
         }
     }
@@ -516,23 +519,45 @@ impl<'a> SliceCoder<'a> {
             dpic.sao.clone_from(plan);
         }
 
-        // One 16x16 CU with one 16x16 TU per CTB, so the decoder derives
-        // boundary strengths exactly once per CTB, at the CTB size. With
-        // deblocking disabled the strengths stay zero and the deblock pass of
-        // `filter_picture` is a no-op, but SAO still has to run.
+        // The decoder derives boundary strengths per transform unit: one
+        // 16x16 TU for a 2Nx2N inter CU (or any CU without residual), but
+        // four 8x8 leaf TUs when a split part mode inferred a split transform
+        // tree and the CU carries residual. With deblocking disabled the
+        // strengths stay zero and the deblock pass of `filter_picture` is a
+        // no-op, but SAO still has to run.
         if !self.sh.disable_deblocking_filter_flag {
             for ctb_y in 0..sps.ctb_height {
                 for ctb_x in 0..sps.ctb_width {
-                    boundary_strengths(
-                        &mut dpic,
-                        sps,
-                        &self.rpl,
-                        (ctb_x * CTB_SIZE) as i32,
-                        (ctb_y * CTB_SIZE) as i32,
-                        CTB_LOG2,
-                        true,
-                        Some(pps),
-                    );
+                    let x0 = (ctb_x * CTB_SIZE) as i32;
+                    let y0 = (ctb_y * CTB_SIZE) as i32;
+                    let idx = ctb_y as usize * sps.ctb_width as usize + ctb_x as usize;
+                    if self.split_tu.get(idx).copied().unwrap_or(0) != 0 {
+                        for dy in [0, 8] {
+                            for dx in [0, 8] {
+                                boundary_strengths(
+                                    &mut dpic,
+                                    sps,
+                                    &self.rpl,
+                                    x0 + dx,
+                                    y0 + dy,
+                                    3,
+                                    true,
+                                    Some(pps),
+                                );
+                            }
+                        }
+                    } else {
+                        boundary_strengths(
+                            &mut dpic,
+                            sps,
+                            &self.rpl,
+                            x0,
+                            y0,
+                            CTB_LOG2,
+                            true,
+                            Some(pps),
+                        );
+                    }
                 }
             }
         }
@@ -732,6 +757,57 @@ impl<'a> SliceCoder<'a> {
         self.pic
             .store_block(2, x0 / 2, y0 / 2, CHROMA_CTB, &cr.recon);
         intra::update_ipm(&mut self.ipm, self.min_pu_width, x0, y0, luma_mode);
+    }
+
+    /// Squared error of one coded CU reconstruction against the source.
+    fn recon_sse(
+        &self,
+        x0: usize,
+        y0: usize,
+        luma: &CodedBlock,
+        cb: &CodedBlock,
+        cr: &CodedBlock,
+    ) -> u64 {
+        let stride = self.params.width as usize;
+        let cstride = stride / 2;
+        intra::sse(
+            &self.planes.luma[y0 * stride + x0..],
+            stride,
+            &luma.recon,
+            CTB_SIZE as usize,
+        ) + intra::sse(
+            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &cb.recon,
+            CHROMA_CTB,
+        ) + intra::sse(
+            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &cr.recon,
+            CHROMA_CTB,
+        )
+    }
+
+    /// Squared error of one split transform tree leaf against the source.
+    fn tu_recon_sse(&self, x0: usize, y0: usize, tu: &SplitTu) -> u64 {
+        let stride = self.params.width as usize;
+        let cstride = stride / 2;
+        intra::sse(
+            &self.planes.luma[(y0 + tu.y) * stride + x0 + tu.x..],
+            stride,
+            &tu.luma.recon,
+            8,
+        ) + intra::sse(
+            &self.planes.cb[((y0 + tu.y) / 2) * cstride + (x0 + tu.x) / 2..],
+            cstride,
+            &tu.cb.recon,
+            4,
+        ) + intra::sse(
+            &self.planes.cr[((y0 + tu.y) / 2) * cstride + (x0 + tu.x) / 2..],
+            cstride,
+            &tu.cr.recon,
+            4,
+        )
     }
 
     /// Squared error of one PU prediction against the source.
@@ -994,7 +1070,6 @@ impl<'a> SliceCoder<'a> {
                 ip: InterPredIdc::PredL0,
                 field: merge_field,
                 pred: merge_pred,
-                sse: merge_sse,
                 bits: merge_penalty,
                 mvd: [Mv::ZERO; 2],
                 mvp_flag: [false; 2],
@@ -1006,7 +1081,6 @@ impl<'a> SliceCoder<'a> {
                 ip: explicit.ip,
                 field: explicit.field,
                 pred: explicit.pred,
-                sse: explicit.sse,
                 bits: f64::from(explicit.bits),
                 mvd: explicit.mvd,
                 mvp_flag: explicit.mvp_flag,
@@ -1068,13 +1142,13 @@ impl<'a> SliceCoder<'a> {
         })
     }
 
-    /// RD search over the B-slice sub-CU partitions of one 16x16 CU.
+    /// RD search over the P/B-slice sub-CU partitions of one 16x16 CU.
     /// Each PU is decided in z-scan order against the PU fields already
     /// stored in the trial motion field, mirroring the decoder's parse
     /// order. The residual of the winner is coded under the split
     /// transform tree the chosen part mode implies.
     fn search_split_modes(&self, x0: usize, y0: usize) -> Option<SplitChoice> {
-        if self.slice_type != SliceType::B || !self.params.subcu_parts {
+        if !self.params.subcu_parts {
             return None;
         }
         let flags = self.ctb_flags(
@@ -1090,7 +1164,6 @@ impl<'a> SliceCoder<'a> {
             let mut cb = vec![0u16; CHROMA_CTB * CHROMA_CTB];
             let mut cr = vec![0u16; CHROMA_CTB * CHROMA_CTB];
             let mut pus = Vec::new();
-            let mut sse = 0u64;
             let mut bits = f64::from(part.mode_bins());
             for &spec in part.pus() {
                 let coding = self.choose_pu(x0, y0, spec, part, &mvf, flags);
@@ -1132,7 +1205,6 @@ impl<'a> SliceCoder<'a> {
                     spec.w / 2,
                     spec.h / 2,
                 );
-                sse += coding.sse;
                 bits += coding.bits;
                 pus.push((spec, coding));
             }
@@ -1144,13 +1216,14 @@ impl<'a> SliceCoder<'a> {
                 .iter()
                 .map(|t| nonzero(&t.luma) + nonzero(&t.cb) + nonzero(&t.cr))
                 .sum();
+            let recon_sse: u64 = tus.iter().map(|t| self.tu_recon_sse(x0, y0, t)).sum();
             let any_cb = tus.iter().any(|t| t.cb.info.is_some());
             let any_cr = tus.iter().any(|t| t.cr.info.is_some());
             // skip, pred_mode, rqt_root_cbf, parent chroma CBFs, leaf luma
             // CBFs, and the child chroma CBFs when their parent is coded.
             let tree_bins =
                 3.0 + 2.0 + 4.0 + if any_cb { 4.0 } else { 0.0 } + if any_cr { 4.0 } else { 0.0 };
-            let cost = sse as f64 + lambda2 * (bits + tree_bins + 2.0 * nz as f64);
+            let cost = recon_sse as f64 + lambda2 * (bits + tree_bins + 2.0 * nz as f64);
             if best.as_ref().is_none_or(|b| cost < b.cost) {
                 best = Some(SplitChoice {
                     part,
@@ -1209,7 +1282,10 @@ impl<'a> SliceCoder<'a> {
             if coding.merge {
                 self.encode_merge_idx(coding.merge_idx);
             } else {
-                self.encode_inter_pred_idc(coding.ip);
+                // inter_pred_idc is not present in P slices (7.3.8.5).
+                if self.slice_type == SliceType::B {
+                    self.encode_inter_pred_idc(coding.ip);
+                }
                 for list in 0..2 {
                     let used = match list {
                         L0 => coding.field.pred_flag.has_l0(),
@@ -1250,6 +1326,12 @@ impl<'a> SliceCoder<'a> {
                 .store_block(2, (x0 + tu.x) / 2, (y0 + tu.y) / 2, 4, &tu.cr.recon);
         }
         self.set_skip(x0, y0, false);
+        if choice.any_residual {
+            let idx = (y0 >> CTB_LOG2) * self.min_cb_width + (x0 >> CTB_LOG2);
+            if let Some(v) = self.split_tu.get_mut(idx) {
+                *v = 1;
+            }
+        }
         for j in 0..2 {
             for i in 0..2 {
                 let idx = ((y0 >> 3) + j) * self.min_pu_width + (x0 >> 3) + i;
@@ -1532,15 +1614,10 @@ impl<'a> SliceCoder<'a> {
         let merge_penalty = 2.0 + merge_idx as f64;
         let use_merge = merge_sse as f64 + lambda2 * merge_penalty
             <= explicit.sse as f64 + lambda2 * f64::from(explicit.bits);
-        let (field, pred, pred_sse, pred_bits) = if use_merge {
-            (merge_field, merge_pred, merge_sse, merge_penalty)
+        let (field, pred, pred_bits) = if use_merge {
+            (merge_field, merge_pred, merge_penalty)
         } else {
-            (
-                explicit.field,
-                explicit.pred,
-                explicit.sse,
-                f64::from(explicit.bits),
-            )
+            (explicit.field, explicit.pred, f64::from(explicit.bits))
         };
 
         // Residual of the chosen inter prediction.
@@ -1562,16 +1639,21 @@ impl<'a> SliceCoder<'a> {
         );
         let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
         let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
+        // The distortion is the reconstruction error, like the intra cost:
+        // the prediction SSE alone cannot tell how much of it the quantised
+        // residual will actually remove. A skipped CU has no residual, so its
+        // reconstruction is the prediction and the two coincide.
+        let recon_sse = self.recon_sse(x0, y0, &luma, &cb, &cr);
         // A merge 2Nx2N CU with no residual is coded as a skip CU, which has
         // no transform tree at all.
         let skip = use_merge && all_zero;
         let inter_cost = if skip {
-            pred_sse as f64 + lambda2 * (3.0 + merge_idx as f64)
+            recon_sse as f64 + lambda2 * (3.0 + merge_idx as f64)
         } else {
-            pred_sse as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
+            recon_sse as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
         };
 
-        // Sub-CU B partitions: each candidate is fully re-decided (PUs in
+        // Sub-CU P/B partitions: each candidate is fully re-decided (PUs in
         // z-scan order, split transform tree) and only replaces the 2Nx2N
         // choice when its RD cost is lower.
         if let Some(choice) = self.search_split_modes(x0, y0)

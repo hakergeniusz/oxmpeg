@@ -55,8 +55,8 @@ pub struct EncoderParams {
     /// Number of B pictures between two anchors (0 = P-only low delay).
     /// Nonzero enables reordering, temporal MVP and a larger DPB in the SPS.
     pub bframes: u32,
-    /// Search the B-slice sub-CU inter partitions (2NxN, Nx2N, NxN) in
-    /// addition to 2Nx2N.
+    /// Search the P and B slice sub-CU inter partitions (2NxN, Nx2N, NxN)
+    /// in addition to 2Nx2N.
     pub subcu_parts: bool,
 }
 
