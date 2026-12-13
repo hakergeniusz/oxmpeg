@@ -65,6 +65,91 @@ pub fn seconds_to_timestamp(secs: f64, time_base: Rational) -> i64 {
     (secs * f64::from(time_base.den) / f64::from(time_base.num)) as i64
 }
 
+/// Convert a timestamp in `time_base` units to seconds.
+pub fn timestamp_to_seconds(ts: i64, time_base: Rational) -> f64 {
+    if time_base.num <= 0 || time_base.den <= 0 {
+        return 0.0;
+    }
+    ts as f64 * f64::from(time_base.num) / f64::from(time_base.den)
+}
+
+/// Index of the chapter containing `pos` (seconds), or `None` before the
+/// first chapter.
+///
+/// Mirrors ffplay's `current_chapter()`, which walks the chapters in
+/// container order and returns `i - 1` (so -1 before the first one). The
+/// caller only needs the "which chapter are we in" answer, so the -1 is
+/// modelled as `None`.
+pub fn current_chapter(starts: &[f64], pos: f64) -> Option<usize> {
+    let mut i = 0;
+    while i < starts.len() && pos >= starts[i] {
+        i += 1;
+    }
+    i.checked_sub(1)
+}
+
+/// Target of ffplay's `seek_chapter(index)`: the chapter index clamped to the
+/// list and its start time, or `None` when the index is past the last chapter
+/// (ffplay returns without seeking there).
+pub fn chapter_target(starts: &[f64], index: isize) -> Option<(usize, f64)> {
+    let index = index.max(0) as usize;
+    starts.get(index).map(|&start| (index, start))
+}
+
+/// Display-side pause and frame-step state.
+///
+/// Mirrors the `paused`/`step` pair of ffplay flags: a seek while paused
+/// unpauses and shows exactly one frame (`step_to_next_frame`), and the next
+/// displayed frame re-pauses playback. `toggle` is a user pause/unpause and
+/// cancels a pending step.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PauseState {
+    paused: bool,
+    step: bool,
+}
+
+impl PauseState {
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Whether a one-frame step is in flight.
+    pub fn is_stepping(&self) -> bool {
+        self.step
+    }
+
+    /// ffplay's `toggle_pause()`: flip pause and cancel a pending step.
+    pub fn toggle(&mut self) {
+        self.paused = !self.paused;
+        self.step = false;
+    }
+
+    /// ffplay's `step_to_next_frame()`: if paused, unpause, then show one frame.
+    pub fn step_to_next_frame(&mut self) {
+        self.paused = false;
+        self.step = true;
+    }
+
+    /// ffplay's read-thread seek completion: `if (is->paused)
+    /// step_to_next_frame(is)`.
+    pub fn on_seeked(&mut self) {
+        if self.paused {
+            self.step_to_next_frame();
+        }
+    }
+
+    /// ffplay's `video_refresh()` tail: `if (is->step && !is->paused)
+    /// stream_toggle_pause(is)`. Returns true when the step just re-paused
+    /// playback (the caller then applies the pause side effects).
+    pub fn on_frame_displayed(&mut self) -> bool {
+        if self.step && !self.paused {
+            self.paused = true;
+            return true;
+        }
+        false
+    }
+}
+
 /// Measurements collected for one seek epoch (the span between two seeks).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct EpochStats {
@@ -214,6 +299,76 @@ mod tests {
         let stats = v.finish();
         // Deltas: 5.2-5.0 = 0.2, |5.2-5.4| = 0.2, |5.1-5.4| = 0.3.
         assert!((stats.max_av_delta - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn timestamp_to_seconds_inverts_seconds_to_timestamp() {
+        let tb = Rational::new(1, 1000);
+        assert!((timestamp_to_seconds(2000, tb) - 2.0).abs() < 1e-9);
+        assert!((timestamp_to_seconds(seconds_to_timestamp(1.5, tb), tb) - 1.5).abs() < 1e-9);
+        assert_eq!(timestamp_to_seconds(5, Rational::new(0, 1)), 0.0);
+    }
+
+    #[test]
+    fn current_chapter_matches_ffplay() {
+        let starts = [0.0, 5.0, 12.0];
+        assert_eq!(current_chapter(&starts, -1.0), None);
+        assert_eq!(current_chapter(&starts, 0.0), Some(0));
+        assert_eq!(current_chapter(&starts, 4.999), Some(0));
+        assert_eq!(current_chapter(&starts, 5.0), Some(1));
+        assert_eq!(current_chapter(&starts, 19.0), Some(2));
+        assert_eq!(current_chapter(&[], 3.0), None);
+    }
+
+    #[test]
+    fn chapter_target_clamps_like_ffplay() {
+        let starts = [0.0, 5.0, 12.0];
+        // PageUp from before the first chapter: current -1, +1 -> chapter 0.
+        assert_eq!(chapter_target(&starts, -1 + 1), Some((0, 0.0)));
+        // PageDown from chapter 0: index -1 clamps to 0 (ffplay seeks to 0 again).
+        assert_eq!(chapter_target(&starts, 0 - 1), Some((0, 0.0)));
+        assert_eq!(chapter_target(&starts, 1 + 1), Some((2, 12.0)));
+        // Past the last chapter: ffplay returns without seeking.
+        assert_eq!(chapter_target(&starts, 2 + 1), None);
+        assert_eq!(chapter_target(&[], 0), None);
+    }
+
+    #[test]
+    fn pause_state_matches_ffplay_step_semantics() {
+        let mut p = PauseState::default();
+        assert!(!p.is_paused());
+
+        // Seek while playing: nothing changes.
+        p.on_seeked();
+        assert!(!p.is_paused());
+        assert!(!p.is_stepping());
+
+        // Pause, then seek: unpause and step exactly one frame.
+        p.toggle();
+        assert!(p.is_paused());
+        p.on_seeked();
+        assert!(!p.is_paused());
+        assert!(p.is_stepping());
+
+        // The displayed frame re-pauses; the step flag stays set like ffplay.
+        assert!(p.on_frame_displayed());
+        assert!(p.is_paused());
+        assert!(!p.on_frame_displayed());
+
+        // A user toggle clears the step.
+        p.toggle();
+        assert!(!p.is_paused());
+        assert!(!p.is_stepping());
+    }
+
+    #[test]
+    fn step_key_unpauses_only_when_paused() {
+        let mut p = PauseState::default();
+        p.step_to_next_frame();
+        assert!(!p.is_paused());
+        assert!(p.is_stepping());
+        assert!(p.on_frame_displayed());
+        assert!(p.is_paused());
     }
 
     #[test]

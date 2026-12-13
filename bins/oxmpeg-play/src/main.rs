@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use seek::{EpochVerifier, SerialGate, clamp_target, seconds_to_timestamp};
+use seek::{
+    EpochVerifier, PauseState, SerialGate, chapter_target, clamp_target, current_chapter,
+    seconds_to_timestamp, timestamp_to_seconds,
+};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::HeapRb;
@@ -217,16 +220,28 @@ struct VideoFrame {
     pts_sec: f64,
     color_matrix: u32,
     full_range: u32,
+    /// Byte position of the packet this frame came from (ffplay's `vp->pos`),
+    /// used as the anchor for relative byte seeks.
+    pos: i64,
     /// Playback serial this frame was decoded under (see `seek`).
     serial: u64,
+}
+
+/// Where a seek should land.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SeekTarget {
+    /// Absolute position in seconds (avformat_seek_file).
+    Time(f64),
+    /// Absolute byte offset in the input (AVSEEK_FLAG_BYTE).
+    Byte(u64),
 }
 
 /// Commands sent from the main thread to the read thread.
 enum Command {
     Quit,
-    /// Seek to an absolute position in seconds.
+    /// Seek to an absolute position (time or byte offset).
     Seek {
-        target: f64,
+        target: SeekTarget,
     },
 }
 
@@ -284,11 +299,14 @@ enum DecodeEvent {
     /// Demuxer seek succeeded; `serial` is the new epoch.
     Seeked {
         serial: u64,
-        target: f64,
+        /// Landing time in seconds, for time-based seeks.
+        target: Option<f64>,
+        /// Byte offset the demuxer seeked to, for byte-based seeks.
+        byte_pos: Option<u64>,
     },
     /// Demuxer seek failed; playback continues on the old serial.
     SeekFailed {
-        target: f64,
+        target: String,
         error: String,
     },
 }
@@ -365,13 +383,18 @@ struct App {
     eof: bool,
     audio_playing: bool,
     first_audio_pts: Option<f64>,
-    paused: bool,
+    /// ffplay's `paused`/`step` display state.
+    pause: PauseState,
     pause_start: Option<Instant>,
     current_volume: f32,
     has_first_frame: bool,
     /// PTS of the last displayed video frame, used as the position for
     /// relative seeks when audio is not the master.
     last_video_pts: f64,
+    /// Chapter start times in seconds, in container order.
+    chapters: Vec<f64>,
+    /// Set when the input supports byte seeking (ffplay's `seek_by_bytes`).
+    byte_seek: Option<ByteSeek>,
 
     // Frame pacing (ffplay's frame_timer + compute_target_delay pattern)
     frame_timer: Option<Instant>,
@@ -386,6 +409,42 @@ struct App {
     init_error: Option<String>,
 }
 
+/// Byte-seek anchor for inputs whose demuxer supports `SeekFlags::BYTE`.
+///
+/// ffplay keeps `seek_by_bytes` plus the input bitrate and the last frame's
+/// packet position; relative seeks are converted from seconds to bytes with
+/// that bitrate (180 kB/s fallback). Here the size and duration give the same
+/// estimate.
+struct ByteSeek {
+    /// Size of the input in bytes.
+    size: u64,
+    /// Input duration in seconds (0 when unknown).
+    duration: f64,
+    /// Last known byte position (packet position of a queued frame, or the
+    /// last byte seek target).
+    pos: i64,
+}
+
+impl ByteSeek {
+    /// Byte offset for a relative seek of `delta` seconds (ffplay's byte
+    /// branch of `do_seek`), clamped to the input.
+    fn target(&self, delta: f64) -> u64 {
+        let bitrate = if self.duration > 0.0 {
+            self.size as f64 * 8.0 / self.duration
+        } else {
+            0.0
+        };
+        let incr = delta
+            * if bitrate > 0.0 {
+                bitrate / 8.0
+            } else {
+                180_000.0
+            };
+        let base = self.pos.max(0) as f64;
+        (base + incr).clamp(0.0, self.size as f64) as u64
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -396,7 +455,7 @@ fn main() {
     let mut scale: Option<usize> = None;
     let mut file = None;
     let mut seek_test = false;
-    let mut seek_targets: Vec<f64> = Vec::new();
+    let mut seek_cases: Vec<SeekCase> = Vec::new();
     let mut seek_tolerance = 2.0f64;
     let mut av_bound = 0.5f64;
 
@@ -412,13 +471,39 @@ fn main() {
                 scale = Some(if s == 0 { 1 } else { s });
             }
             "--seek-test" => seek_test = true,
-            "--seek-at" => {
+            "--seek-at" | "--paused-seek-at" => {
+                let paused = args[i] == "--paused-seek-at";
                 i += 1;
                 let target = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
-                    eprintln!("--seek-at requires a timestamp in seconds");
+                    eprintln!("{} requires a timestamp in seconds", args[i - 1]);
                     std::process::exit(1);
                 });
-                seek_targets.push(target);
+                seek_cases.push(SeekCase {
+                    kind: SeekKind::Time(target),
+                    paused,
+                });
+            }
+            "--seek-chapter" => {
+                i += 1;
+                let index = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--seek-chapter requires a chapter index");
+                    std::process::exit(1);
+                });
+                seek_cases.push(SeekCase {
+                    kind: SeekKind::Chapter(index),
+                    paused: false,
+                });
+            }
+            "--seek-byte" => {
+                i += 1;
+                let pos = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--seek-byte requires a byte offset");
+                    std::process::exit(1);
+                });
+                seek_cases.push(SeekCase {
+                    kind: SeekKind::Byte(pos),
+                    paused: false,
+                });
             }
             "--seek-tolerance" => {
                 i += 1;
@@ -451,13 +536,15 @@ fn main() {
              \n\
              Scripted seek test (headless, no window or audio device):\n\
              oxmpeg-play <input-file> --seek-test [--seek-at SECONDS]...\n\
-             \x20   [--seek-tolerance SECONDS] [--av-bound SECONDS]"
+             \x20   [--paused-seek-at SECONDS]... [--seek-chapter INDEX]...\n\
+             \x20   [--seek-byte OFFSET]... [--seek-tolerance SECONDS]\n\
+             \x20   [--av-bound SECONDS]"
         );
         std::process::exit(1);
     });
 
     let result = if seek_test {
-        run_seek_test(&file, &seek_targets, seek_tolerance, av_bound)
+        run_seek_test(&file, &seek_cases, seek_tolerance, av_bound)
     } else {
         run(&file, scale)
     };
@@ -478,11 +565,16 @@ struct StreamSetup {
     vid_time_base: Rational,
     audio_time_base: Rational,
     src_sample_rate: u32,
+    /// File size when the input supports byte seeking, else `None`.
+    byte_seek_size: Option<u64>,
 }
 
 /// Open an input file and prepare the video/audio decoders.
 fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
-    let ctx = InputContext::open(path)?;
+    let mut ctx = InputContext::open(path)?;
+    // ffplay's seek_by_bytes auto-detection: the demuxer must support byte
+    // seeking and the source must report a size.
+    let byte_seek_size = ctx.byte_seek_size();
 
     // Find video and audio streams.
     let video_info: Option<(usize, u32, u32, _, _)> = ctx
@@ -541,8 +633,17 @@ fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
             .map(|a| a.2)
             .unwrap_or(Rational::new(1, 1)),
         src_sample_rate: audio_info.as_ref().map(|a| a.1).unwrap_or(0),
+        byte_seek_size,
     };
     Ok((ctx, setup))
+}
+
+/// Chapter start times in seconds, in container order (ffplay's chapters[]).
+fn chapter_starts(ctx: &InputContext) -> Vec<f64> {
+    ctx.chapters
+        .iter()
+        .map(|ch| timestamp_to_seconds(ch.start, ch.time_base))
+        .collect()
 }
 
 fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
@@ -687,6 +788,19 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
     let init_win_w = (vid_width as usize * scale) as u32;
     let init_win_h = (vid_height as usize * scale) as u32;
 
+    // Chapter list and byte-seek anchor are read from the input before the
+    // read thread takes ownership of the context.
+    let chapters = chapter_starts(&ctx);
+    let byte_seek = setup.byte_seek_size.map(|size| ByteSeek {
+        size,
+        duration: if ctx.duration > 0 {
+            ctx.duration as f64 / 1_000_000.0
+        } else {
+            0.0
+        },
+        pos: 0,
+    });
+
     // --- Thread architecture (matches ffplay) ---
     let pipeline = spawn_pipeline(
         ctx,
@@ -726,11 +840,13 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
         eof: false,
         audio_playing: false,
         first_audio_pts: None,
-        paused: false,
+        pause: PauseState::default(),
         pause_start: None,
         current_volume: 1.0,
         has_first_frame: false,
         last_video_pts: 0.0,
+        chapters,
+        byte_seek,
         frame_timer: None,
         frame_duration: 1.0 / 24.0, // default; updated from actual PTS gaps
         fps_last_print: None,
@@ -883,36 +999,45 @@ const SEEK_TEST_FRAMES_PER_EPOCH: usize = 30;
 const SEEK_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Check one epoch's measurements against the seek-test contract.
+///
+/// `target` is the expected landing time; byte seeks have none (a byte offset
+/// does not map to a timestamp), so they only check that frames arrived and
+/// timestamps stayed monotonic.
 fn check_epoch(
-    target: f64,
+    target: Option<f64>,
     stats: &seek::EpochStats,
     tolerance: f64,
     av_bound: f64,
     has_audio: bool,
 ) -> oxmpeg_core::Result<()> {
-    let first = stats.first_pts.ok_or_else(|| {
-        Error::Other(format!(
-            "no video frames delivered after seek to {target:.3}s"
-        ))
-    })?;
-    if first < target - tolerance || first > target + tolerance {
+    let label = target.map_or_else(
+        || "byte seek".to_string(),
+        |target| format!("seek to {target:.3}s"),
+    );
+    let first = stats
+        .first_pts
+        .ok_or_else(|| Error::Other(format!("no video frames delivered after {label}")))?;
+    if let Some(target) = target
+        && (first < target - tolerance || first > target + tolerance)
+    {
         return Err(Error::Other(format!(
             "seek to {target:.3}s landed at {first:.3}s (tolerance {tolerance:.3}s)"
         )));
     }
     if stats.out_of_order > 0 {
         return Err(Error::Other(format!(
-            "{} non-monotonic frame timestamp(s) after seek to {target:.3}s",
+            "{} non-monotonic frame timestamp(s) after {label}",
             stats.out_of_order
         )));
     }
     if has_audio && stats.max_av_delta > av_bound {
         return Err(Error::Other(format!(
-            "A/V PTS delta {:.3}s exceeds bound {av_bound:.3}s after seek to {target:.3}s",
+            "A/V PTS delta {:.3}s exceeds bound {av_bound:.3}s after {label}",
             stats.max_av_delta
         )));
     }
     if has_audio
+        && let Some(target) = target
         && let Some(audio) = stats.first_audio_pts
         && (audio - target).abs() > tolerance
     {
@@ -923,21 +1048,82 @@ fn check_epoch(
     Ok(())
 }
 
+/// One scripted seek for the headless harness.
+#[derive(Debug, Clone, Copy)]
+struct SeekCase {
+    kind: SeekKind,
+    /// The seek is requested while playback is paused: the harness then
+    /// expects exactly one displayed frame and a return to the paused state
+    /// (ffplay's step_to_next_frame semantics).
+    paused: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SeekKind {
+    /// Absolute time in seconds.
+    Time(f64),
+    /// Chapter index; the chapter start is the target.
+    Chapter(usize),
+    /// Absolute byte offset (byte-seek-capable demuxers only).
+    Byte(u64),
+}
+
 /// Run the player pipeline headlessly with a scripted seek sequence.
 ///
 /// Reuses the exact read/decode threads (and serial filtering) of normal
 /// playback, but consumes frames directly instead of uploading them to the
-/// GPU or pushing them to an audio device. Each target starts a new epoch:
+/// GPU or pushing them to an audio device. Each case starts a new epoch:
 /// the first frame of the epoch must land near the target, timestamps must
-/// stay monotonic, and the audio/video PTS delta must stay bounded.
+/// stay monotonic, and the audio/video PTS delta must stay bounded. A case
+/// marked `paused` also checks the ffplay step semantics: exactly one frame
+/// is displayed and playback returns to the paused state.
 fn run_seek_test(
     path: &str,
-    targets: &[f64],
+    cases: &[SeekCase],
     tolerance: f64,
     av_bound: f64,
 ) -> oxmpeg_core::Result<()> {
     let (ctx, setup) = open_input(path)?;
     let has_audio = setup.audio_idx.is_some();
+    let chapters = chapter_starts(&ctx);
+    if chapters.len() > 1 {
+        eprintln!(
+            "seek-test: chapters=[{}]",
+            chapters
+                .iter()
+                .map(|c| format!("{c:.3}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    // Resolve every case before spawning threads so a bad script fails fast.
+    // `Some(time)` is the expected landing time; byte seeks have none.
+    let mut resolved: Vec<(SeekCase, Option<f64>)> = Vec::with_capacity(cases.len());
+    for case in cases {
+        let target = match case.kind {
+            SeekKind::Time(t) => Some(t),
+            SeekKind::Chapter(index) => Some(*chapters.get(index).ok_or_else(|| {
+                Error::Other(format!(
+                    "chapter {index} not found (input has {} chapters)",
+                    chapters.len()
+                ))
+            })?),
+            SeekKind::Byte(pos) => {
+                let size = setup
+                    .byte_seek_size
+                    .ok_or_else(|| Error::Other("input does not support byte seeking".into()))?;
+                if pos >= size {
+                    return Err(Error::Other(format!(
+                        "byte offset {pos} is past the input size {size}"
+                    )));
+                }
+                None
+            }
+        };
+        resolved.push((*case, target));
+    }
+
     let sample_rate = if setup.src_sample_rate > 0 {
         setup.src_sample_rate
     } else {
@@ -948,18 +1134,26 @@ fn run_seek_test(
 
     let mut current_serial = pipeline.serial.load(Ordering::Acquire);
     let mut verifier = EpochVerifier::new(current_serial);
-    let mut epoch_target = 0.0f64;
+    // Current epoch (the one started by the previous seek completion).
+    let mut epoch_label = "start".to_string();
+    let mut epoch_target: Option<f64> = Some(0.0);
+    let mut epoch_paused = false;
     let mut epoch_start = Instant::now();
     let mut last_video_pts = 0.0f64;
     let mut held_audio: VecDeque<AudioData> = VecDeque::new();
     let mut frames_in_epoch = 0usize;
-    let mut next_target = 0usize;
+    let mut frames_to_collect = SEEK_TEST_FRAMES_PER_EPOCH;
+    let mut next_case = 0usize;
+    // Case that was sent and whose Seeked event is still outstanding.
+    let mut pending: Option<(SeekCase, Option<f64>, String)> = None;
     let mut seek_pending = false;
     let mut next_seek_now = false;
     let mut done = false;
     let mut last_progress = Instant::now();
     let deadline = Instant::now() + SEEK_TEST_TIMEOUT;
-    let mut reports: Vec<(f64, seek::EpochStats)> = Vec::new();
+    let mut reports: Vec<(String, Option<f64>, seek::EpochStats)> = Vec::new();
+    // Display-side pause/step state, the same state machine as the player.
+    let mut pause = PauseState::default();
     // Audio may run this far ahead of the displayed video before it is held
     // back; the player's ring buffer plays the same role.
     let audio_lookahead = av_bound * 0.5;
@@ -972,24 +1166,53 @@ fn run_seek_test(
         // Seek completions first, like the player's poll_data.
         while let Ok(evt) = pipeline.event_rx.try_recv() {
             match evt {
-                DecodeEvent::Seeked { serial, target } => {
+                DecodeEvent::Seeked {
+                    serial,
+                    target,
+                    byte_pos: _,
+                } => {
                     let stats =
                         std::mem::replace(&mut verifier, EpochVerifier::new(serial)).finish();
-                    check_epoch(epoch_target, &stats, tolerance, av_bound, has_audio)?;
-                    reports.push((epoch_target, stats));
+                    check_epoch(
+                        epoch_target,
+                        &stats,
+                        tolerance,
+                        av_bound,
+                        has_audio && !epoch_paused,
+                    )?;
+                    if epoch_paused && stats.frames != 1 {
+                        return Err(Error::Other(format!(
+                            "paused seek displayed {} frames, expected exactly 1",
+                            stats.frames
+                        )));
+                    }
+                    reports.push((epoch_label.clone(), epoch_target, stats));
+
+                    let (case, case_target, label) = pending.take().ok_or_else(|| {
+                        Error::Other("seek completed without a pending case".into())
+                    })?;
                     current_serial = serial;
+                    epoch_label = label;
                     epoch_target = target;
+                    epoch_paused = case.paused;
                     epoch_start = Instant::now();
-                    last_video_pts = target;
+                    frames_to_collect = if epoch_paused {
+                        1
+                    } else {
+                        SEEK_TEST_FRAMES_PER_EPOCH
+                    };
+                    if let Some(target) = case_target {
+                        last_video_pts = target;
+                    }
                     held_audio.clear();
                     frames_in_epoch = 0;
                     seek_pending = false;
                     last_progress = Instant::now();
+                    // ffplay: a seek while paused steps exactly one frame.
+                    pause.on_seeked();
                 }
                 DecodeEvent::SeekFailed { target, error } => {
-                    return Err(Error::Other(format!(
-                        "seek to {target:.3}s failed: {error}"
-                    )));
+                    return Err(Error::Other(format!("seek to {target} failed: {error}")));
                 }
                 DecodeEvent::Eof => {
                     // End the epoch on EOF, but only once the seek it may
@@ -1009,28 +1232,43 @@ fn run_seek_test(
 
         // Consume one video frame (or notice the decode side went away),
         // paced to real time so the audio decoder can keep up like it does
-        // during playback. Frames from before a seek are not paced.
-        match pipeline.video_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(frame) => {
-                if frame.serial == current_serial {
-                    loop {
-                        let due = epoch_target + epoch_start.elapsed().as_secs_f64();
-                        if frame.pts_sec <= due {
-                            break;
+        // during playback. Frames from before a seek are not paced, and a
+        // paused display consumes nothing until the seek completion steps it.
+        // Once a seek is in flight the epoch is closed: anything still queued
+        // belongs to the old serial and is discarded after the Seeked event.
+        if pause.is_paused() || seek_pending {
+            thread::sleep(Duration::from_millis(10));
+        } else {
+            match pipeline.video_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(frame) => {
+                    if frame.serial == current_serial {
+                        if let Some(target) = epoch_target {
+                            loop {
+                                let due = target + epoch_start.elapsed().as_secs_f64();
+                                if frame.pts_sec <= due {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_secs_f64(
+                                    (frame.pts_sec - due).min(0.02),
+                                ));
+                            }
                         }
-                        thread::sleep(Duration::from_secs_f64((frame.pts_sec - due).min(0.02)));
+                        last_video_pts = frame.pts_sec;
+                        if verifier.on_video(frame.serial, frame.pts_sec) {
+                            frames_in_epoch += 1;
+                            last_progress = Instant::now();
+                            // The stepped frame re-pauses playback.
+                            if pause.is_stepping() {
+                                pause.on_frame_displayed();
+                            }
+                        }
+                    } else {
+                        verifier.on_video(frame.serial, frame.pts_sec);
                     }
-                    last_video_pts = frame.pts_sec;
-                    if verifier.on_video(frame.serial, frame.pts_sec) {
-                        frames_in_epoch += 1;
-                        last_progress = Instant::now();
-                    }
-                } else {
-                    verifier.on_video(frame.serial, frame.pts_sec);
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => done = true,
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => done = true,
         }
 
         // Queue audio (bounded, like the ring buffer), then release only what
@@ -1055,17 +1293,33 @@ fn run_seek_test(
 
         // Request the next seek once the current epoch has enough frames,
         // or once EOF cut the epoch short.
-        if !seek_pending && frames_in_epoch >= SEEK_TEST_FRAMES_PER_EPOCH {
+        if !seek_pending && frames_in_epoch >= frames_to_collect {
             next_seek_now = true;
         }
         if next_seek_now {
             next_seek_now = false;
-            if next_target < targets.len() {
-                let target = targets[next_target];
-                next_target += 1;
+            if next_case < resolved.len() {
+                let (case, target) = resolved[next_case];
+                next_case += 1;
+                // The pause state the seek is requested from: a paused case
+                // is requested while paused, a running case after resuming.
+                if case.paused != pause.is_paused() {
+                    pause.toggle();
+                }
                 seek_pending = true;
                 frames_in_epoch = 0;
-                let _ = pipeline.cmd_tx.send(Command::Seek { target });
+                let label = match case.kind {
+                    SeekKind::Time(t) if case.paused => format!("paused@{t:.3}"),
+                    SeekKind::Time(t) => format!("time@{t:.3}"),
+                    SeekKind::Chapter(i) => format!("chapter[{i}]"),
+                    SeekKind::Byte(pos) => format!("byte@{pos}"),
+                };
+                pending = Some((case, target, label));
+                let command = match case.kind {
+                    SeekKind::Byte(pos) => SeekTarget::Byte(pos),
+                    _ => SeekTarget::Time(target.unwrap_or(0.0)),
+                };
+                let _ = pipeline.cmd_tx.send(Command::Seek { target: command });
             } else {
                 done = true;
             }
@@ -1073,14 +1327,30 @@ fn run_seek_test(
     }
 
     let stats = verifier.finish();
-    check_epoch(epoch_target, &stats, tolerance, av_bound, has_audio)?;
-    reports.push((epoch_target, stats));
+    check_epoch(
+        epoch_target,
+        &stats,
+        tolerance,
+        av_bound,
+        has_audio && !epoch_paused,
+    )?;
+    if epoch_paused && stats.frames != 1 {
+        return Err(Error::Other(format!(
+            "paused seek displayed {} frames, expected exactly 1",
+            stats.frames
+        )));
+    }
+    reports.push((epoch_label, epoch_target, stats));
 
-    for (target, stats) in &reports {
+    for (label, target, stats) in &reports {
         let first = stats.first_pts.unwrap_or(f64::NAN);
+        let landing = target.map_or_else(
+            || "  n/a ".to_string(),
+            |target| format!("{:+6.3}s", first - target),
+        );
         eprintln!(
-            "seek-test: target={target:7.3}s first_pts={first:7.3}s landing={:+6.3}s frames={} stale={} out_of_order={} max_av_delta={:.3}s audio=[{:?}..{:?}]",
-            first - target,
+            "seek-test: case={label} target={} first_pts={first:7.3}s landing={landing} frames={} stale={} out_of_order={} max_av_delta={:.3}s audio=[{:?}..{:?}]",
+            target.map_or_else(|| "  byte ".to_string(), |t| format!("{t:7.3}s")),
             stats.frames,
             stats.stale_frames,
             stats.out_of_order,
@@ -1105,14 +1375,18 @@ impl App {
         while let Ok(evt) = self.event_rx.try_recv() {
             match evt {
                 DecodeEvent::Eof => self.eof = true,
-                DecodeEvent::Seeked { serial, target } => self.on_seeked(serial, target),
+                DecodeEvent::Seeked {
+                    serial,
+                    target,
+                    byte_pos,
+                } => self.on_seeked(serial, target, byte_pos),
                 DecodeEvent::SeekFailed { target, error } => {
-                    eprintln!("seek to {target:.3}s failed: {error}");
+                    eprintln!("seek to {target} failed: {error}");
                 }
             }
         }
 
-        if self.paused {
+        if self.pause.is_paused() {
             return;
         }
 
@@ -1175,6 +1449,10 @@ impl App {
             match self.video_rx.try_recv() {
                 Ok(frame) => {
                     if self.serial_gate.accepts(frame.serial) {
+                        // ffplay's frame_queue_last_pos: anchor for byte seeks.
+                        if let Some(bs) = self.byte_seek.as_mut() {
+                            bs.pos = frame.pos;
+                        }
                         self.pending_video.push_back(frame);
                     }
                 }
@@ -1183,7 +1461,7 @@ impl App {
         }
 
         // Start audio playback once pre-buffered (~100ms).
-        if self.has_audio && !self.audio_playing && !self.paused {
+        if self.has_audio && !self.audio_playing && !self.pause.is_paused() {
             let buffered = self.rb_prod.capacity().get() - self.rb_prod.vacant_len();
             let threshold = (self.device_sample_rate as usize * self.device_channels) / 10;
             if buffered >= threshold || self.eof {
@@ -1197,38 +1475,58 @@ impl App {
 
     /// Pause/unpause matching ffplay's stream_toggle_pause (line 1540).
     fn toggle_pause(&mut self) {
-        if self.paused {
-            // Unpausing — adjust frame_timer for pause duration
-            // (matches ffplay stream_toggle_pause line 1543).
-            let now_inst = Instant::now();
-            if let (Some(ft), Some(ps)) = (self.frame_timer, self.pause_start) {
-                self.frame_timer = Some(ft + now_inst.duration_since(ps));
-            }
-            // Re-anchor audio clock pts_drift to current wall time
-            // (matches ffplay line 1547: set_clock(vidclk, get_clock(vidclk))).
-            {
-                let now = wall_time();
-                let mut clk = self.audio_clock.lock().unwrap();
-                let pts = clk.get(now);
-                clk.paused = false;
-                clk.set_at(pts, now);
-            }
-            // Resume audio stream.
-            if self.audio_playing
-                && let Some(ref s) = self.audio_stream
-            {
-                let _ = s.play();
-            }
-            self.pause_start = None;
+        self.pause.toggle();
+        if self.pause.is_paused() {
+            self.apply_pause();
         } else {
-            // Pausing — freeze audio and record pause start.
-            if let Some(ref s) = self.audio_stream {
-                let _ = s.pause();
-            }
-            self.audio_clock.lock().unwrap().paused = true;
-            self.pause_start = Some(Instant::now());
+            self.apply_unpause();
         }
-        self.paused = !self.paused;
+    }
+
+    /// Side effects of entering the paused state (ffplay's
+    /// stream_toggle_pause pausing branch).
+    fn apply_pause(&mut self) {
+        if let Some(ref s) = self.audio_stream {
+            let _ = s.pause();
+        }
+        self.audio_clock.lock().unwrap().paused = true;
+        self.pause_start = Some(Instant::now());
+    }
+
+    /// Side effects of leaving the paused state (ffplay's
+    /// stream_toggle_pause unpausing branch).
+    fn apply_unpause(&mut self) {
+        // Adjust frame_timer for pause duration (ffplay line 1543).
+        let now_inst = Instant::now();
+        if let (Some(ft), Some(ps)) = (self.frame_timer, self.pause_start) {
+            self.frame_timer = Some(ft + now_inst.duration_since(ps));
+        }
+        // Re-anchor audio clock pts_drift to current wall time
+        // (ffplay line 1547: set_clock(vidclk, get_clock(vidclk))).
+        {
+            let now = wall_time();
+            let mut clk = self.audio_clock.lock().unwrap();
+            let pts = clk.get(now);
+            clk.paused = false;
+            clk.set_at(pts, now);
+        }
+        // Resume audio stream.
+        if self.audio_playing
+            && let Some(ref s) = self.audio_stream
+        {
+            let _ = s.play();
+        }
+        self.pause_start = None;
+    }
+
+    /// ffplay's `step_to_next_frame()`: unpause and show exactly one frame;
+    /// `render()` re-pauses once that frame has been displayed.
+    fn step_to_next_frame(&mut self) {
+        let was_paused = self.pause.is_paused();
+        self.pause.step_to_next_frame();
+        if was_paused {
+            self.apply_unpause();
+        }
     }
 
     /// Current playback position in seconds, used for relative seeks.
@@ -1242,36 +1540,84 @@ impl App {
 
     /// Request a seek relative to the current position (ffplay's `do_seek`).
     fn request_seek(&mut self, delta: f64) {
+        if let Some(bs) = &self.byte_seek {
+            // ffplay's byte branch: the increment is converted with the input
+            // bitrate (180 kB/s when unknown) and the position is the last
+            // queued frame's packet offset.
+            let target = bs.target(delta);
+            if let Some(bs) = self.byte_seek.as_mut() {
+                bs.pos = target as i64;
+            }
+            let _ = self.cmd_tx.send(Command::Seek {
+                target: SeekTarget::Byte(target),
+            });
+            return;
+        }
         let target = (self.current_position() + delta).max(0.0);
+        self.request_seek_absolute(target);
+    }
+
+    /// Request a seek to an absolute time in seconds.
+    fn request_seek_absolute(&mut self, target: f64) {
         // Point the audio clock's base at the target before the serial bump so
         // the callback never interpolates from the pre-seek position.
         self.audio_pts_shared
             .store(f64::to_bits(target), Ordering::Relaxed);
-        let _ = self.cmd_tx.send(Command::Seek { target });
+        let _ = self.cmd_tx.send(Command::Seek {
+            target: SeekTarget::Time(target),
+        });
+    }
+
+    /// ffplay's PageUp/PageDown handler: seek to the next/previous chapter,
+    /// or 10 minutes in that direction when there is at most one chapter.
+    fn seek_chapter(&mut self, direction: isize) {
+        if self.chapters.len() <= 1 {
+            self.request_seek(if direction > 0 { 600.0 } else { -600.0 });
+            return;
+        }
+        let current = current_chapter(&self.chapters, self.current_position())
+            .map(|i| i as isize)
+            .unwrap_or(-1);
+        if let Some((index, target)) = chapter_target(&self.chapters, current + direction) {
+            eprintln!("chapter: seek to {index} at {target:.3}s");
+            self.request_seek_absolute(target);
+        }
     }
 
     /// Apply a completed seek: drop pre-seek data and re-anchor clocks.
-    fn on_seeked(&mut self, serial: u64, target: f64) {
+    fn on_seeked(&mut self, serial: u64, target: Option<f64>, byte_pos: Option<u64>) {
         // The packet queues were flushed by bumping the serial; the decoded
         // queues are ours to drop (ffplay's frame_queue_flush).
         self.pending_video.clear();
         self.pending_audio.clear();
         self.eof = false;
         self.frame_timer = None;
-        self.last_video_pts = target;
         self.first_audio_pts = None;
         self.audio_playing = false;
-        {
+        if let Some(target) = target {
+            self.last_video_pts = target;
             let now = wall_time();
             let mut clock = self.audio_clock.lock().unwrap();
             clock.paused = false;
             clock.set_at(target, now);
+        } else if let Some(pos) = byte_pos {
+            // ffplay sets the external clock to NAN after a byte seek: there
+            // is no landing time to re-anchor to. Keep the byte anchor.
+            if let Some(bs) = self.byte_seek.as_mut() {
+                bs.pos = pos as i64;
+            }
         }
-        if self.paused {
-            // ffplay's step_to_next_frame: seeking while paused resumes.
-            self.toggle_pause();
+        // ffplay's read-thread seek completion: while paused, step one frame.
+        if self.pause.is_paused() {
+            self.step_to_next_frame();
         }
-        eprintln!("seek: serial={serial} target={target:.3}s");
+        eprintln!(
+            "seek: serial={serial} target={}",
+            target.map_or_else(
+                || format!("byte {}", byte_pos.unwrap_or(0)),
+                |t| format!("{t:.3}s")
+            )
+        );
     }
 
     /// Compute target delay for A/V sync (port of ffplay's compute_target_delay).
@@ -1328,7 +1674,7 @@ impl App {
                 }
 
                 // Skip frame timing when paused (ffplay line 1668: goto display).
-                if self.paused {
+                if self.pause.is_paused() {
                     break;
                 }
 
@@ -1379,7 +1725,10 @@ impl App {
                         }
                     };
                     let ft = self.frame_timer.unwrap();
-                    if now.duration_since(ft).as_secs_f64() > next_dur {
+                    // ffplay disables late drops while stepping: the stepped
+                    // frame must be shown even if it is late.
+                    if !self.pause.is_stepping() && now.duration_since(ft).as_secs_f64() > next_dur
+                    {
                         self.pending_video.pop_front();
                         self.fps_dropped += 1;
                         continue 'retry; // ffplay: goto retry
@@ -1397,6 +1746,10 @@ impl App {
                     self.has_first_frame = true;
                     self.frame_count += 1;
                     self.fps_frame_count += 1;
+                }
+                // ffplay's video_refresh tail: a stepped frame re-pauses.
+                if self.pause.on_frame_displayed() {
+                    self.apply_pause();
                 }
                 break;
             }
@@ -1544,6 +1897,12 @@ impl ApplicationHandler for App {
                             event_loop.exit();
                         }
                         Key::Named(NamedKey::Space) => self.toggle_pause(),
+                        // ffplay's `s`: show exactly one frame while paused.
+                        Key::Character(ref c) if c == "s" => self.step_to_next_frame(),
+                        // ffplay's PageUp/PageDown: next/previous chapter (or
+                        // 10 minutes when the input has no chapter list).
+                        Key::Named(NamedKey::PageUp) => self.seek_chapter(1),
+                        Key::Named(NamedKey::PageDown) => self.seek_chapter(-1),
                         Key::Named(NamedKey::ArrowUp) => {
                             self.current_volume = (self.current_volume + 0.1).min(2.0);
                             self.volume
@@ -2162,33 +2521,49 @@ fn seek_demuxer(
     ctx: &mut InputContext,
     video_idx: Option<usize>,
     audio_idx: Option<usize>,
-    target: f64,
+    target: SeekTarget,
     serial: &SerialGate,
     event_tx: &mpsc::Sender<DecodeEvent>,
 ) {
-    let duration = if ctx.duration > 0 {
-        ctx.duration as f64 / 1_000_000.0
-    } else {
-        0.0
-    };
-    let target = clamp_target(target, duration);
     // avformat_seek_file with stream_index -1 uses the default stream; the
     // player picks video first, then audio.
     let Some(stream_index) = video_idx.or(audio_idx) else {
         return;
     };
-    let timestamp = seconds_to_timestamp(target, ctx.streams[stream_index].time_base);
-    match ctx.seek(stream_index, timestamp, SeekFlags::empty()) {
+    let duration = if ctx.duration > 0 {
+        ctx.duration as f64 / 1_000_000.0
+    } else {
+        0.0
+    };
+    let time_base = ctx.streams[stream_index].time_base;
+    let (timestamp, flags, landing, byte_pos) = match target {
+        SeekTarget::Time(target) => {
+            let target = clamp_target(target, duration);
+            (
+                seconds_to_timestamp(target, time_base),
+                SeekFlags::empty(),
+                Some(target),
+                None,
+            )
+        }
+        // AVSEEK_FLAG_BYTE: the timestamp is a byte offset into the input.
+        SeekTarget::Byte(pos) => (pos as i64, SeekFlags::BYTE, None, Some(pos)),
+    };
+    match ctx.seek(stream_index, timestamp, flags) {
         Ok(()) => {
             let new_serial = serial.bump();
             let _ = event_tx.send(DecodeEvent::Seeked {
                 serial: new_serial,
-                target,
+                target: landing,
+                byte_pos,
             });
         }
         Err(e) => {
             let _ = event_tx.send(DecodeEvent::SeekFailed {
-                target,
+                target: match target {
+                    SeekTarget::Time(t) => format!("{t:.3}s"),
+                    SeekTarget::Byte(p) => format!("byte {p}"),
+                },
                 error: e.to_string(),
             });
         }
@@ -2229,12 +2604,14 @@ fn video_decode_thread(args: VideoDecodeArgs) {
                 if packet_serial != serial.load(Ordering::Acquire) {
                     continue;
                 }
+                let packet_pos = packet.pos;
                 if decoder.send_packet(Some(&packet)).is_ok() {
                     drain_video_frames(
                         &mut *decoder,
                         vid_time_base,
                         &frame_tx,
                         packet_serial,
+                        packet_pos,
                         &serial,
                     );
                 }
@@ -2247,6 +2624,7 @@ fn video_decode_thread(args: VideoDecodeArgs) {
                     vid_time_base,
                     &frame_tx,
                     pkt_serial.unwrap_or(0),
+                    -1,
                     &serial,
                 );
                 break;
@@ -2261,6 +2639,7 @@ fn drain_video_frames(
     vid_time_base: Rational,
     frame_tx: &mpsc::SyncSender<VideoFrame>,
     frame_serial: u64,
+    packet_pos: i64,
     serial: &AtomicU64,
 ) {
     loop {
@@ -2314,6 +2693,7 @@ fn drain_video_frames(
                     pts_sec,
                     color_matrix,
                     full_range,
+                    pos: packet_pos,
                     serial: frame_serial,
                 };
                 // Blocking send — this thread only handles video, so blocking
@@ -2678,4 +3058,30 @@ fn map_channels(samples: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f32> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_seek_target_uses_bitrate_and_clamps() {
+        // 8 MB over 8 s is 1 MB/s, matching ffplay's bit_rate/8 increment.
+        let bs = ByteSeek {
+            size: 8_000_000,
+            duration: 8.0,
+            pos: 4_000_000,
+        };
+        assert_eq!(bs.target(1.0), 5_000_000);
+        assert_eq!(bs.target(-10.0), 0);
+        assert_eq!(bs.target(10.0), 8_000_000);
+
+        // Unknown duration: ffplay's 180 kB/s fallback.
+        let bs = ByteSeek {
+            size: 8_000_000,
+            duration: 0.0,
+            pos: 0,
+        };
+        assert_eq!(bs.target(1.0), 180_000);
+    }
 }

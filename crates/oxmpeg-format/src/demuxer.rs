@@ -245,6 +245,17 @@ pub trait Demuxer: Send {
         timestamp: i64,
         flags: SeekFlags,
     ) -> Result<()>;
+
+    /// Whether this demuxer implements byte-based seeking
+    /// (`SeekFlags::BYTE` with a byte offset as the timestamp).
+    ///
+    /// Mirrors the capability encoded by FFmpeg's `AVFMT_NO_BYTE_SEEK` format
+    /// flag: the default is "no", and demuxers that can seek to a byte offset
+    /// override it. Players use it to decide whether relative seeks may work
+    /// on byte positions (ffplay's `seek_by_bytes` auto-detection).
+    fn supports_byte_seek(&self) -> bool {
+        false
+    }
 }
 
 /// Descriptor for an input format.
