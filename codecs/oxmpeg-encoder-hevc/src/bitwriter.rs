@@ -5,7 +5,7 @@
 //! of arbitrary bit length can be appended without intermediate buffers.
 
 /// Writes bits most-significant-bit first into a byte buffer.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct BitWriter {
     data: Vec<u8>,
     /// Number of bits already used in the last byte of `data` (0..=7).
@@ -75,6 +75,11 @@ impl BitWriter {
 
     pub fn is_byte_aligned(&self) -> bool {
         self.used == 0
+    }
+
+    /// Number of bits written so far.
+    pub fn bits_written(&self) -> usize {
+        self.data.len() * 8 - usize::from((8 - self.used) & 7)
     }
 
     /// `pcm_alignment_zero_bit` (H.265 7.3.8.7): zero bits up to a byte boundary.
