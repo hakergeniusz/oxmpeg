@@ -2712,6 +2712,13 @@ fn build_pipeline(
                 enc_builder.bit_rate = br;
             }
 
+            // Apply codec-private options (as the video branch does): this is
+            // how `-application audio`, `-frame_size`, `-cbr` and friends
+            // reach the audio encoder.
+            for (key, value) in &opts.codec_options {
+                enc_builder.options.set(key, value);
+            }
+
             let enc = enc_builder.open()?;
             let encoder_extradata = enc.extradata();
             audio_encoder = Some(enc);
