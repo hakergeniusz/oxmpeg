@@ -56,6 +56,10 @@ pub struct EncoderParams {
     pub sao: bool,
     /// Asymmetric motion partitions enabled in the SPS.
     pub amp: bool,
+    /// Number of reference pictures kept in the DPB (1..=4). The SPS
+    /// short-term RPS lists the previous `refs` pictures and the PPS makes
+    /// them all active by default.
+    pub refs: usize,
 }
 
 impl EncoderParams {
@@ -97,6 +101,7 @@ impl EncoderParams {
             deblock_tc_div2: 0,
             sao: true,
             amp: true,
+            refs: 1,
         })
     }
 
@@ -135,8 +140,9 @@ impl EncoderParams {
         bw.put_bits(0xFFFF, 16); // vps_reserved_0xffff_16bits
         self.profile_tier_level(&mut bw);
         bw.put_bit(false); // vps_sub_layer_ordering_info_present_flag
-        // One reference picture plus the current one must fit the DPB.
-        bw.put_ue(2); // vps_max_dec_pic_buffering_minus1[0]
+        // The reference pictures plus the current one must fit the DPB.
+        // (refs = 1 keeps the historical value 2.)
+        bw.put_ue(self.refs.max(2) as u32); // vps_max_dec_pic_buffering_minus1[0]
         bw.put_ue(0); // vps_max_num_reorder_pics[0]
         bw.put_ue(0); // vps_max_latency_increase_plus1[0]
         bw.put_bits(0, 6); // vps_max_layer_id
@@ -163,7 +169,7 @@ impl EncoderParams {
         bw.put_ue(0); // bit_depth_chroma_minus8
         bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
         bw.put_bit(false); // sps_sub_layer_ordering_info_present_flag
-        bw.put_ue(2); // sps_max_dec_pic_buffering_minus1[0]
+        bw.put_ue(self.refs.max(2) as u32); // sps_max_dec_pic_buffering_minus1[0]
         bw.put_ue(0); // sps_max_num_reorder_pics[0]
         bw.put_ue(0); // sps_max_latency_increase_plus1[0]
         bw.put_ue(MIN_CB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3
@@ -181,12 +187,17 @@ impl EncoderParams {
         bw.put_ue(CTB_LOG2 - 3); // log2_min_pcm_luma_coding_block_size_minus3
         bw.put_ue(0); // log2_diff_max_min_pcm_luma_coding_block_size
         bw.put_bit(true); // pcm_loop_filter_disabled_flag
-        // One short-term RPS: the previous picture (delta POC 1, used).
+        // One short-term RPS: the previous `refs` pictures (delta POC 1..N,
+        // all used), so L0 is [poc-1, poc-2, ...] exactly like the decoder.
         bw.put_ue(1); // num_short_term_ref_pic_sets
-        bw.put_ue(1); // num_negative_pics
+        bw.put_ue(self.refs as u32); // num_negative_pics
         bw.put_ue(0); // num_positive_pics
-        bw.put_ue(0); // delta_poc_s0_minus1[0]
-        bw.put_bit(true); // used_by_curr_pic_s0_flag[0]
+        for _ in 0..self.refs {
+            // delta_poc_s0_minus1 is the step from the previous entry: zero
+            // makes the cumulative deltas -1, -2, ...
+            bw.put_ue(0);
+            bw.put_bit(true); // used_by_curr_pic_s0_flag
+        }
         bw.put_bit(false); // long_term_ref_pics_present_flag
         bw.put_bit(false); // sps_temporal_mvp_enabled_flag
         bw.put_bit(false); // strong_intra_smoothing_enabled_flag
@@ -206,8 +217,8 @@ impl EncoderParams {
         bw.put_bits(0, 3); // num_extra_slice_header_bits
         bw.put_bit(false); // sign_data_hiding_enabled_flag
         bw.put_bit(false); // cabac_init_present_flag
-        bw.put_ue(0); // num_ref_idx_l0_default_active_minus1
-        bw.put_ue(0); // num_ref_idx_l1_default_active_minus1
+        bw.put_ue((self.refs - 1) as u32); // num_ref_idx_l0_default_active_minus1
+        bw.put_ue((self.refs - 1) as u32); // num_ref_idx_l1_default_active_minus1
         bw.put_se(0); // init_qp_minus26
         bw.put_bit(false); // constrained_intra_pred_flag
         bw.put_bit(false); // transform_skip_enabled_flag
@@ -278,6 +289,22 @@ mod tests {
         assert_eq!(sps.st_rps[0].num_negative_pics, 1);
         assert_eq!(sps.st_rps[0].delta_poc[0], -1);
         assert_eq!(sps.st_rps[0].used & 1, 1);
+    }
+
+    #[test]
+    fn multiple_references_roundtrip_through_decoder_parser() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.refs = 3;
+        let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
+        assert_eq!(sps.st_rps.len(), 1);
+        assert_eq!(sps.st_rps[0].num_negative_pics, 3);
+        for i in 0..3 {
+            assert_eq!(sps.st_rps[0].delta_poc[i], -(i as i32) - 1);
+            assert_eq!(sps.st_rps[0].used & (1 << i), 1 << i);
+        }
+        let pps = parse_pps(&params.pps_rbsp(), &sps).unwrap();
+        assert_eq!(pps.num_ref_idx_l0_default_active, 3);
+        assert_eq!(pps.num_ref_idx_l1_default_active, 3);
     }
 
     #[test]

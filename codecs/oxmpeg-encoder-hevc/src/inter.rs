@@ -317,9 +317,16 @@ pub fn merge_candidate(
     )
 }
 
-/// The two AMVP candidates for L0, exactly as the decoder derives them for a
-/// PU of size `n_pb_w` x `n_pb_h`.
-pub fn amvp_candidates(ctx: &MvCtx<'_>, x0: i32, y0: i32, n_pb_w: i32, n_pb_h: i32) -> [Mv; 2] {
+/// The two AMVP candidates for L0 at reference index `ref_idx`, exactly as
+/// the decoder derives them for a PU of size `n_pb_w` x `n_pb_h`.
+pub fn amvp_candidates(
+    ctx: &MvCtx<'_>,
+    x0: i32,
+    y0: i32,
+    n_pb_w: i32,
+    n_pb_h: i32,
+    ref_idx: usize,
+) -> [Mv; 2] {
     let params = MvpParams {
         geo: ctx.geo,
         na: ctx.na,
@@ -331,7 +338,7 @@ pub fn amvp_candidates(ctx: &MvCtx<'_>, x0: i32, y0: i32, n_pb_w: i32, n_pb_h: i
     let mut out = [Mv::ZERO; 2];
     for (flag, slot) in out.iter_mut().enumerate() {
         let mut field = MvField {
-            ref_idx: [0, 0],
+            ref_idx: [ref_idx as i8, 0],
             pred_flag: oxmpeg_codec_hevc_refs::PredFlag::L0,
             ..Default::default()
         };
