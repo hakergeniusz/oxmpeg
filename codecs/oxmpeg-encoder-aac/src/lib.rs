@@ -205,6 +205,8 @@ pub struct AacEncoder {
     is_enabled: bool,
     /// Intensity-stereo mask of the last encoded frame.
     is_mask: [bool; 128],
+    /// Rate-control retry count of every packet encoded so far.
+    rc_iters: Vec<u8>,
 }
 
 impl AacEncoder {
@@ -262,6 +264,7 @@ impl AacEncoder {
             random_state: 0x1f2e_3d4c,
             is_enabled: true,
             is_mask: [false; 128],
+            rc_iters: Vec::new(),
         })
     }
 
@@ -284,6 +287,12 @@ impl AacEncoder {
     /// Window sequence and grouping of every packet encoded so far.
     pub fn frame_log(&self) -> &[FrameLog] {
         &self.frame_log
+    }
+
+    /// Rate-control retry count of every packet encoded so far (0 means the
+    /// first attempt was already within 10% and the loop broke early).
+    pub fn rc_iterations(&self) -> &[u8] {
+        &self.rc_iters
     }
 
     /// Enable or disable temporal noise shaping.  TNS is on by default;
@@ -500,6 +509,8 @@ impl AacEncoder {
         // at output time), which matches this order.  `finalize_bands` raises
         // max_sfb so the decoder's filter range equals the encoder's.
         let mut tns_filters = [0u8; 2];
+        // Pristine spectrum: the TNS-filtered coefficients the quantizer
+        // allocates on.  Every rate-control retry restores from it.
         let mut pristine = [[0.0f32; FRAME_SIZE]; 2];
         for c in 0..self.channels {
             if self.tns_enabled {
@@ -519,32 +530,71 @@ impl AacEncoder {
             pristine[c] = self.ch[c].coeffs;
         }
 
-        // Rate control: quantize, measure and retry until the frame lands in
-        // the bit corridor (FFmpeg's ABR branch, the default when
-        // bit_rate_tolerance is non-zero).  The psy's bit-reservoir
-        // allocation targets the frame size; the per-channel allocations are
-        // summed for the pair.
-        let cap = 6144.0 * self.channels as f32 - 3.0;
+        // Rate control (FFmpeg's ABR branch, the default because
+        // bit_rate_tolerance is non-zero): quantize, measure and retry until
+        // the frame lands in the bit corridor.  Every retry restores the
+        // pristine spectrum and re-quantizes; when the frame still overflows
+        // the decoder buffer after the lambda retries, the bandwidth is
+        // reduced and the frame re-encoded.
+        let cap: i32 = 6144 * self.channels as i32 - 3;
         let rate_bits =
-            ((self.bit_rate * FRAME_SIZE as i64 / self.sample_rate as i64) as f32).min(cap);
+            ((self.bit_rate * FRAME_SIZE as i64 / self.sample_rate as i64) as i32).min(cap);
+        // The psy allocation is taken from the frame's single analysis;
+        // only lambda moves across retries.  The reference re-runs the psy
+        // model on every retry but rewinds its carried state, so the
+        // allocation it sees is unchanged; it does rescale target_bits by the
+        // retry lambda, which this port does not (documented divergence, see
+        // the M2 plan).
         let mut psy_alloc = [0i32; 2];
-        let mut alloc_sum = 0i32;
+        let mut target_bits = 0i32;
         for c in 0..self.channels {
             psy_alloc[c] = self.psy[c].bitres_alloc();
-            alloc_sum += psy_alloc[c];
+            if psy_alloc[c] > 0 {
+                target_bits += (psy_alloc[c] as f32 * (self.lambda / 120.0)) as i32;
+            }
         }
-        let target_bits = (alloc_sum as f32 * (self.lambda / 120.0)).min(cap);
-        let too_many = target_bits.max(rate_bits);
-        let too_few = (rate_bits - rate_bits / 4.0).max(target_bits).min(too_many);
-        let mut its = 0;
+        let mut its = 0i32;
+        let mut cutoff = 1024usize;
         let mut bw;
         let mut is_mask = [false; 128];
         let mut ms_mask = [false; 128];
         let mut ms_mode;
         loop {
+            if its > 0 {
+                // Retry: restore the pristine spectrum (PNS and the stereo
+                // tools rewrite coefficients in place) and re-apply a
+                // bandwidth reduction.
+                if cutoff < 1024 {
+                    for c in 0..self.channels {
+                        let nw = self.ch[c].num_windows;
+                        let len = FRAME_SIZE / nw;
+                        let cut = cutoff / nw;
+                        for w in 0..nw {
+                            pristine[c][w * len + cut..(w + 1) * len].fill(0.0);
+                        }
+                    }
+                }
+                // The reference clears the PNS/intensity codebooks before
+                // each retry; the quantizer only rewrites bands it codes.
+                for c in 0..self.channels {
+                    for bt in &mut self.ch[c].band_type {
+                        if *bt > coder::RESERVED_BT {
+                            *bt = 0;
+                        }
+                    }
+                }
+            }
+
+            // Corridor centre from the frame's psy allocation.
+            let too_many = target_bits.max(rate_bits).min(cap);
+            let too_few = (rate_bits - rate_bits / 4).max(target_bits).min(too_many);
+
             ms_mask.fill(false);
             is_mask.fill(false);
             for c in 0..self.channels {
+                // Every attempt starts from the pristine spectrum: M/S
+                // rewrites the coefficients in place.
+                self.ch[c].coeffs = pristine[c];
                 if self.pns_enabled {
                     // Candidacy uses this iteration's lambda; the psy bands
                     // are untouched by the quantizer.
@@ -558,9 +608,6 @@ impl AacEncoder {
                 } else {
                     self.ch[c].can_pns = [0; 128];
                 }
-                // Every retry starts from the pristine spectrum: M/S rewrites
-                // the coefficients in place.
-                self.ch[c].coeffs = pristine[c];
                 search_for_quantizers_twoloop(
                     &mut self.ch[c],
                     &bands[c],
@@ -622,18 +669,26 @@ impl AacEncoder {
             } else {
                 encode_sce(&mut bw, &mut self.ch[0], self.lambda);
             }
-            let frame_bits = bw.bit_count() as f32;
+            let frame_bits = bw.bit_count() as i32;
+
+            // Still over the decoder buffer after every lambda retry: shed
+            // bandwidth and try again (an empty spectrum always fits).
+            if frame_bits >= cap && its >= 16 && cutoff > 0 {
+                cutoff = cutoff * 3 / 4;
+                its += 1;
+                continue;
+            }
 
             // Corridor with the ABR hysteresis.
-            let too_few_bits = too_few - too_few / 8.0;
-            let too_many_bits = too_many + too_many / 2.0;
+            let too_few_bits = too_few - too_few / 8;
+            let too_many_bits = too_many + too_many / 2;
             let retry = its == 0
                 || (its < 5 && (frame_bits < too_few_bits || frame_bits > too_many_bits))
                 || (frame_bits >= cap && its < 16);
             if !retry {
                 break;
             }
-            let mut ratio = rate_bits / frame_bits;
+            let mut ratio = rate_bits as f32 / frame_bits as f32;
             if frame_bits >= too_few_bits && frame_bits <= too_many_bits {
                 // Steady-state Q-scale tracking: adjust slowly.
                 ratio = ratio.sqrt().sqrt().clamp(0.9, 1.1);
@@ -642,7 +697,7 @@ impl AacEncoder {
             }
             if frame_bits >= cap {
                 self.lambda = self.lambda.min(INITIAL_LAMBDA);
-                ratio = ratio.min(0.9f32.min(cap / frame_bits));
+                ratio = ratio.min(0.9f32.min(cap as f32 / frame_bits as f32));
             }
             self.lambda = (self.lambda * ratio).clamp(f32::EPSILON, 65536.0);
             if ratio > 0.9 && ratio < 1.1 {
@@ -650,6 +705,11 @@ impl AacEncoder {
             }
             its += 1;
         }
+        // A bandwidth-reduced frame leaves lambda at the nominal value.
+        if cutoff < 1024 {
+            self.lambda = INITIAL_LAMBDA;
+        }
+        self.rc_iters.push(its.min(255) as u8);
 
         // End element, byte alignment.
         bw.put_bits(3, 7); // TYPE_END
@@ -762,6 +822,7 @@ impl Encoder for AacEncoder {
         self.last_frame_bits = 0;
         self.random_state = 0x1f2e_3d4c;
         self.frame_log.clear();
+        self.rc_iters.clear();
     }
 }
 
