@@ -20,7 +20,7 @@ use oxmpeg_codec_h264::tables::{ZIGZAG_SCAN_4X4, ZIGZAG_SCAN_8X8, ZIGZAG_SCAN_8X
 use crate::bitwriter::{BitWriter, BitWriterCheckpoint, se_len, ue_len};
 use crate::cabac_syntax::{CabacSlice, NnzView};
 use crate::cavlc::{write_cbp_inter, write_cbp_intra4x4, write_residual_block};
-use crate::me::MotionEstimator;
+use crate::me::{MeCacheRef, MotionEstimator};
 use crate::picture::PaddedPlanes;
 use crate::transform::{Quant8, forward_4x4, hadamard_2x2, hadamard_4x4, quantize, quantize_ac};
 
@@ -812,6 +812,7 @@ impl MbCoder {
         b8x8: bool,
         b16x8: bool,
         b_l1: bool,
+        me_cache: MeCacheRef,
     ) -> Self {
         let cqp = chroma_qp(qp);
         let lambda = 0.85 * 2f64.powf((f64::from(qp) - 12.0) / 6.0);
@@ -830,7 +831,7 @@ impl MbCoder {
             nnz_cr: vec![0; mb_width * 2 * mb_height * 2],
             mv_ctx: MvContext::new(mb_width as u32, mb_height as u32),
             mc_scratch: McScratch::new(),
-            me: MotionEstimator::new(),
+            me: MotionEstimator::with_cache(me_cache),
             luma_stride: mb_width * 16,
             chroma_stride: mb_width * 8,
             pic_width: (mb_width * 16) as u32,

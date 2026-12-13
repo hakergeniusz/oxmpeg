@@ -16,8 +16,50 @@
 //! refined locally.
 
 use oxmpeg_codec_h264::mc::{McScratch, mc_luma};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use crate::picture::PaddedPlanes;
+
+/// Identity of one motion search: everything MotionEstimator::search_block
+/// reads that can change its result. The reference field is the address of
+/// the reference picture's planes, which stay put while it is in the DPB.
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+struct MeKey {
+    reference: usize,
+    x: u32,
+    y: u32,
+    w: u8,
+    h: u8,
+    pred_count: u8,
+    preds: [[i16; 2]; 3],
+}
+
+/// Memoized motion-search results, shared by every coding pass of one
+/// picture: the fallback and refinement passes re-search blocks the main
+/// pass already searched, and so does the reference-list reorder pass.
+#[derive(Default)]
+pub struct MeCache {
+    entries: HashMap<MeKey, [i16; 2]>,
+}
+
+impl MeCache {
+    /// Drops every entry; called when a picture starts, since entries are
+    /// only valid while the DPB and the source picture are unchanged.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Shared handle to one picture's motion-search cache. The encoder is Send,
+/// so the cache is an Arc<Mutex>; the lock is uncontended because one thread
+/// codes a picture.
+pub type MeCacheRef = Arc<Mutex<MeCache>>;
+
+/// Creates an empty picture motion-search cache.
+pub fn new_me_cache() -> MeCacheRef {
+    Arc::new(Mutex::new(MeCache::default()))
+}
 
 /// Integer-pel search radius around the primary predictor.
 const SEARCH_RANGE: i32 = 8;
@@ -81,6 +123,7 @@ fn satd_block(
 pub struct MotionEstimator {
     scratch: McScratch,
     pred: [u8; 256],
+    cache: MeCacheRef,
 }
 
 impl Default for MotionEstimator {
@@ -91,9 +134,16 @@ impl Default for MotionEstimator {
 
 impl MotionEstimator {
     pub fn new() -> Self {
+        Self::with_cache(new_me_cache())
+    }
+
+    /// Motion estimator whose searches are memoized in the cache, shared
+    /// with the other coding passes of the same picture.
+    pub fn with_cache(cache: MeCacheRef) -> Self {
         Self {
             scratch: McScratch::new(),
             pred: [0u8; 256],
+            cache,
         }
     }
 
@@ -150,6 +200,25 @@ impl MotionEstimator {
         pic_height: u32,
     ) -> [i16; 2] {
         debug_assert!(w > 0 && h > 0 && w <= 16 && h <= 16);
+        debug_assert!(!predictors.is_empty() && predictors.len() <= 3);
+        let key = MeKey {
+            reference: reference as *const PaddedPlanes as usize,
+            x: x as u32,
+            y: y as u32,
+            w: w as u8,
+            h: h as u8,
+            pred_count: predictors.len() as u8,
+            preds: [
+                predictors[0],
+                *predictors.get(1).unwrap_or(&[0, 0]),
+                *predictors.get(2).unwrap_or(&[0, 0]),
+            ],
+        };
+        if let Ok(cache) = self.cache.lock()
+            && let Some(&mv) = cache.entries.get(&key)
+        {
+            return mv;
+        }
         let base_x = x as i32;
         let base_y = y as i32;
         let mut best_satd = u32::MAX;
@@ -221,10 +290,14 @@ impl MotionEstimator {
             }
         }
 
-        [
+        let mv = [
             (best_x * 4 + i32::from(best_dx) - base_x * 4) as i16,
             (best_y * 4 + i32::from(best_dy) - base_y * 4) as i16,
-        ]
+        ];
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.entries.insert(key, mv);
+        }
+        mv
     }
 }
 
@@ -266,6 +339,40 @@ mod tests {
             height as u32,
         );
         assert_eq!(mv, [-12, 8]);
+    }
+
+    #[test]
+    fn repeated_search_is_served_from_the_cache() {
+        let width = 64;
+        let height = 48;
+        let f = |x: i32, y: i32| ((x * 37 + y * 101 + (x * y).rem_euclid(17) * 7) % 251) as u8;
+        let reference = plane(width, height, |x, y| f(x as i32, y as i32));
+        let source = plane(width, height, |x, y| f(x as i32 - 3, y as i32 + 2));
+        let cache = new_me_cache();
+        let mut me = MotionEstimator::with_cache(cache.clone());
+        let first = me.search(
+            &source,
+            &reference,
+            1,
+            1,
+            [0, 0],
+            width,
+            width as u32,
+            height as u32,
+        );
+        let entries = cache.lock().unwrap().entries.len();
+        let second = me.search(
+            &source,
+            &reference,
+            1,
+            1,
+            [0, 0],
+            width,
+            width as u32,
+            height as u32,
+        );
+        assert_eq!(first, second);
+        assert_eq!(cache.lock().unwrap().entries.len(), entries);
     }
 
     #[test]

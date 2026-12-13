@@ -30,6 +30,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use crate::bitwriter::BitWriter;
 use crate::cabac_syntax::CabacSlice;
 use crate::mb::{BRefs, ColocatedPic, IntraModes, MbCoder, PcmMode};
+use crate::me::{MeCacheRef, new_me_cache};
 use crate::nal::{
     NAL_TYPE_IDR, NAL_TYPE_NON_IDR, NAL_TYPE_PPS, NAL_TYPE_SPS, nal_to_annexb, nal_to_raw,
 };
@@ -184,6 +185,9 @@ pub struct H264Encoder {
     /// Default list 0 initialization orders short-term references exactly like
     /// this, so no list modification is ever needed.
     dpb: VecDeque<RefPic>,
+    /// Motion-search results of the picture being coded, shared by its
+    /// coding passes (fallbacks, refinement, reference-list reorder).
+    me_cache: MeCacheRef,
     /// Configured reference count (`refs` option).
     refs_max: u32,
     /// DPB capacity: `refs_max`, but at least two with B pictures so both
@@ -329,6 +333,7 @@ impl H264Encoder {
             b_queue: VecDeque::new(),
             idr_display_base: 0,
             dpb: VecDeque::new(),
+            me_cache: new_me_cache(),
             refs_max,
             ref_capacity,
             colocated: None,
@@ -507,6 +512,7 @@ impl H264Encoder {
             self.b8x8,
             self.b16x8,
             self.b_l1,
+            self.me_cache.clone(),
         );
         if self.cabac {
             Self::cabac_align(&mut bw);
@@ -754,6 +760,7 @@ impl H264Encoder {
             self.b8x8,
             self.b16x8,
             self.b_l1,
+            self.me_cache.clone(),
         );
         coder.set_ref_count(num_refs);
         if self.cabac {
@@ -887,6 +894,7 @@ impl H264Encoder {
             self.b8x8,
             self.b16x8,
             self.b_l1,
+            self.me_cache.clone(),
         );
         coder.set_ref_counts(num_l0, num_l1);
         coder.set_direct(self.direct_spatial, poc, list1[0].poc);
@@ -1095,6 +1103,11 @@ impl H264Encoder {
 
     /// Codes one picture of the given kind at display index `display`.
     fn code_picture(&mut self, frame: &Frame, kind: PicKind, display: u32) -> Result<Packet> {
+        // Motion-search entries are only valid while the source picture and
+        // the DPB are unchanged, so each picture starts from an empty cache.
+        if let Ok(mut cache) = self.me_cache.lock() {
+            cache.clear();
+        }
         let rc_kind = match kind {
             PicKind::I => PictureKind::I,
             PicKind::P => PictureKind::P,
