@@ -1565,7 +1565,7 @@ impl HevcEncoder {
         let bframes = if force_pcm {
             0
         } else {
-            builder.options.get_i64("bframes").unwrap_or(0).clamp(0, 2) as u32
+            builder.options.get_i64("bframes").unwrap_or(0).clamp(0, 3) as u32
         };
         params.bframes = bframes;
         let vps_rbsp = params.vps_rbsp();

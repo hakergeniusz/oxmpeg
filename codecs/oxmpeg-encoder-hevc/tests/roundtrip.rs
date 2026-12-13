@@ -626,6 +626,34 @@ fn b_slice_poc_wraps_roundtrips() {
     }
 }
 
+/// Three B pictures per anchor interval (the deepest B pyramid) roundtrip
+/// in display order and both decoders reconstruct every picture identically.
+#[test]
+fn b_slice_three_b_roundtrips() {
+    let frames = moving_clip(64, 48, 12);
+    for qp in [22i64, 34] {
+        let mut b = builder(64, 48);
+        b.options.set("bframes", "3");
+        b.options.set("qp", qp.to_string());
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let packets = encode_frames(&mut enc, &frames);
+        let decoded = decode_packets(&packets);
+        assert_eq!(decoded.len(), frames.len());
+        let stream: Vec<u8> = packets.concat();
+        let mut oxmpeg = Vec::new();
+        for frame in &decoded {
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        let tag = format!("b3-{qp}");
+        if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+            assert_eq!(
+                oxmpeg, ffmpeg,
+                "QP {qp}: decoders differ with three B pictures"
+            );
+        }
+    }
+}
+
 /// One B picture per anchor interval also roundtrips, in display order.
 #[test]
 fn b_slice_one_b_roundtrips() {
