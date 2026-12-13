@@ -51,6 +51,7 @@ use oxmpeg_format_ogg as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
 use oxmpeg_rav1d as _;
+use oxmpeg_rav1e as _;
 use oxmpeg_symphonia as _;
 
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
