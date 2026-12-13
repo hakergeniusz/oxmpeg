@@ -4,10 +4,11 @@
 //! `encode_scale_factors`, `encode_spectral_coeffs`,
 //! `encode_individual_channel`, `adjust_frame_information`).
 //!
-//! Scope: TNS, no PNS/I-S/pulse.  Mono (SCE) and stereo (CPE with a common
-//! window and M/S) are supported; short windows (8 x 128) and the four window
-//! sequences are supported; the scalefactor-band tables follow
-//! `ics.num_windows`.  Sections are written by the trellis in `twoloop.rs`.
+//! Scope: TNS, PNS and intensity stereo, no pulse.  Mono (SCE) and stereo
+//! (CPE with a common window and M/S) are supported; short windows (8 x 128)
+//! and the four window sequences are supported; the scalefactor-band tables
+//! follow `ics.num_windows`.  Sections are written by the trellis in
+//! `twoloop.rs`.
 
 use crate::bitwriter::BitWriter;
 use crate::quant::{abs_pow34, encode_band, find_max_val, find_min_book, quantize_band_cost};
@@ -742,11 +743,12 @@ fn sfdelta_can_replace(
 pub fn search_for_ms(
     ch: &mut [SingleChannelElement; 2],
     psy: &[[PsyBand; 128]; 2],
+    ms_mask: &mut [bool; 128],
+    is_mask: &[bool; 128],
     lambda: f32,
-) -> [bool; 128] {
+) {
     let [sce0, sce1] = ch;
     let mslambda = lambda.min(120.0) / 120.0;
-    let mut ms_mask = [false; 128];
     let nextband0 = init_nextband_map(sce0);
     let nextband1 = init_nextband_map(sce1);
     let mut prev_mid = sce0.sf_idx[0];
@@ -768,7 +770,10 @@ pub fn search_for_ms(
             let size = sce0.swb_sizes[g] as usize;
             let idx = w * 16 + g;
             let bmax = bval2bmax(g as f32 * 17.0 / num_swb as f32) / 0.0045;
-            if sce0.zeroes[idx] == 0 && sce1.zeroes[idx] == 0 {
+            if !is_mask[idx] {
+                ms_mask[idx] = false;
+            }
+            if sce0.zeroes[idx] == 0 && sce1.zeroes[idx] == 0 && !is_mask[idx] {
                 let mut mmax = 0.0f32;
                 let mut smax = 0.0f32;
                 // Must compute the mid/side SF and book for the whole window
@@ -888,20 +893,23 @@ pub fn search_for_ms(
             if sce0.zeroes[idx] == 0 && sce0.band_type[idx] < RESERVED_BT {
                 prev_mid = sce0.sf_idx[idx];
             }
-            if sce1.zeroes[idx] == 0 && sce1.band_type[idx] < RESERVED_BT {
+            if sce1.zeroes[idx] == 0 && !is_mask[idx] && sce1.band_type[idx] < RESERVED_BT {
                 prev_side = sce1.sf_idx[idx];
             }
             start += size;
         }
         w += gl;
     }
-    ms_mask
 }
 
 /// `apply_mid_side_stereo` (`aacenc.c`): rewrite the masked bands as
 /// mid/side in place.  The decoder reconstructs `L = M + S`, `R = M - S`, so
 /// the encoder stores `M = (L+R)/2` and `S = M - R`.
-pub fn apply_mid_side_stereo(ch: &mut [SingleChannelElement; 2], ms_mask: &[bool; 128]) {
+pub fn apply_mid_side_stereo(
+    ch: &mut [SingleChannelElement; 2],
+    ms_mask: &[bool; 128],
+    is_mask: &[bool; 128],
+) {
     let [sce0, sce1] = ch;
     let num_windows = sce0.num_windows;
     let num_swb = sce0.num_swb;
@@ -915,6 +923,7 @@ pub fn apply_mid_side_stereo(ch: &mut [SingleChannelElement; 2], ms_mask: &[bool
                 // ms_mask also carries the PNS/I-S phase signal, so the
                 // transform only runs on plain spectral bands.
                 if !ms_mask[idx]
+                    || is_mask[idx]
                     || sce0.band_type[idx] >= NOISE_BT
                     || sce1.band_type[idx] >= NOISE_BT
                 {

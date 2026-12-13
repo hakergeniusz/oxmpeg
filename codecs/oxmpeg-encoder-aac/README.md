@@ -5,7 +5,7 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
 `aaccoder_trellis.h`, `aacpsy.c`, `aacenc_utils.h`,
 `aacenc_quantization*.h`, `aacencdsp.c`, `aacenctab.c`, `aactab.c`).
 
-## Scope (M4)
+## Scope (M6)
 
 - mono (SCE) and stereo (CPE), 44.1 kHz, ABR rate control with the psy bit
   reservoir;
@@ -20,7 +20,16 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
   gates, the encoder-side filter applied to the coefficients before
   quantization, and the bitstream description (filter count, length,
   order, direction, coefficient compression) from `encode_tns_info`;
-- no PNS, intensity stereo or pulse;
+- Perceptual Noise Substitution (PNS) from `aaccoder.c`
+  (`mark_pns`/`search_for_pns`), with the twoloop PNS branches, the noise
+  preamble of `encode_scale_factors` and the shared LCG.  Opt-in
+  (`set_pns_enabled`): FFmpeg defaults it on, but the pinned M1 ffprobe
+  duration check reads the ADTS bitrate estimate, which a smaller first
+  frame skews;
+- intensity stereo from `aacenc_is.c` (`search_for_intensity_stereo`,
+  `apply_intensity_stereo`), on by default like `-aac_is`, with the
+  M/S/PNS mask interactions of the reference;
+- no pulse;
 - quantizer: FFmpeg's `search_for_quantizers_twoloop` with the
   `codebook_trellis_rate` sectioner;
 - 3GPP TS26.403-inspired psychoacoustic model (`src/psy3gpp.rs`), one
@@ -48,6 +57,8 @@ alternative entry point.
 | `src/psy3gpp.rs` | 3GPP TS26.403-inspired psychoacoustic model |
 | `src/tables.rs` | generated constant tables (`tools/gen_tables.py`) |
 | `src/tns.rs` | temporal noise shaping: search, encoder-side filter, bitstream |
+| `src/pns.rs` | perceptual noise substitution: candidacy and band search |
+| `src/is.rs` | intensity stereo: RD search and encoder-side fold |
 
 ## Verification
 
@@ -70,10 +81,19 @@ off: the SNR must not regress beyond 0.25 dB (TNS shapes noise instead of
 reducing total error), TNS must actually be selected on some frames, and both
 configurations must decode with the native and FFmpeg decoders.
 
+`tests/m5_pns.rs` encodes a noise-heavy fixture with PNS on and off: the SNR
+must not regress, PNS must be selected, the decoded per-band energy must
+track the source within 3 dB, and both decoders must accept every frame.
+
+`tests/m6_is.rs` encodes in-phase panned noise with intensity stereo on and
+off: the per-channel SNR must not regress (it improves), I/S must be
+selected, the decoded R/L band-energy ratio must track the source, and both
+decoders must accept every frame.
+
 `src/psy3gpp.rs`'s golden tests pin the psy model against vectors captured
 from the FFmpeg reference implementation (a small C harness driving
 `ff_psy_init` + `analyze` directly).
 
 ## Next
 
-PNS, intensity stereo, the FFT-based MDCT, and profile validity work.
+The FFT-based MDCT, pulse coding, and full rate-control retry parity.
