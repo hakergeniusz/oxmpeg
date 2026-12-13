@@ -7,10 +7,11 @@
 //!
 //! Superblocks are coded with 4x4 transforms. Every partition node is searched
 //! (NONE / H / V / SPLIT where the decoder allows them) with a Lagrangian
-//! cost of reconstructed SSE plus ideal entropy bits; the chosen plan is then
-//! re-coded exactly. A leaf block's luma and chroma intra modes are searched
-//! over all ten bitstream modes, and the residual is transformed, quantised
-//! and reconstructed in a closed loop.
+//! cost of reconstructed SSE plus the actual boolean-coder output bits; the
+//! chosen plan is then re-coded exactly. A leaf block's luma and chroma intra
+//! modes are searched over all ten bitstream modes, each candidate fully
+//! coded and scored by the same SSE-plus-real-bits cost, and the residual is
+//! transformed, quantised and reconstructed in a closed loop.
 
 use oxmpeg_codec_vp9::context::{AboveContext, LeftContext};
 use oxmpeg_codec_vp9::data::{
@@ -23,7 +24,10 @@ use oxmpeg_codec_vp9::types::{BlockPartition, BlockSize, IntraMode};
 
 use crate::bool_encoder::BoolEncoder;
 use crate::coeff::{scan_4x4, write_coeffs_block};
-use crate::residual::{ReconFrame, SourceFrame, choose_luma_mode, choose_uv_mode, process_block};
+use crate::residual::{
+    ReconFrame, SbCoeffs, SourceFrame, choose_luma_mode, choose_uv_mode, process_block,
+    rank_luma_modes, rank_uv_modes, restore, snapshot,
+};
 
 /// Per-block-size partition context values written by `update_ctx`.
 ///
@@ -62,7 +66,8 @@ struct FrameParams<'a> {
     cols_4x4: usize,
     rows_4x4: usize,
     skip_probs: [u8; 3],
-    /// Distortion per bit for the partition search (`0.85 * ac_q^2`).
+    /// Distortion per bit for the partition and mode searches
+    /// (`0.85 * ac_q^2`).
     lambda: f64,
 }
 
@@ -152,12 +157,13 @@ fn bs_from_bl_bp(bl: usize, bp: usize) -> BlockSize {
     BlockSize::try_from((bl * 3 + bp) as u8).expect("valid block size")
 }
 
-/// Accumulated cost of coding a subtree: distortion plus entropy bits.
+/// Accumulated cost of coding a subtree: distortion plus rate.
 #[derive(Clone, Copy, Default)]
 struct Cost {
     /// Sum of squared errors over reconstructed pixels.
     sse: u64,
-    /// Ideal entropy bits (`BoolEncoder::bits` delta).
+    /// Boolean-coder output bits (`BoolEncoder::output_bits` delta): the
+    /// real coded length, not the ideal entropy estimate.
     bits: f64,
 }
 
@@ -304,6 +310,7 @@ fn plan_sb(
     let mut best: Option<(Plan, Cost, TileState)> = None;
     for bp in candidates {
         let mut trial = st.clone();
+        let bits_before = trial.be.output_bits();
         // Edge overhang nodes read a single bit (p[1] or p[2]), not the tree.
         if col + hbs < cols && row + hbs < rows {
             write_partition(&mut trial.be, &p, bp);
@@ -312,7 +319,7 @@ fn plan_sb(
         } else {
             trial.be.put(bp == BlockPartition::Split, p[2]);
         }
-        let (plan, cost) = if bp == BlockPartition::Split {
+        let (plan, mut cost) = if bp == BlockPartition::Split {
             let mut total = Cost::default();
             let mut plans = Vec::with_capacity(split_children.len());
             for &(r, c) in &split_children {
@@ -325,6 +332,9 @@ fn plan_sb(
             let cost = write_partition_blocks(&mut trial, fp, row, col, bl, bp, true);
             (Plan::Blocks(bp), cost)
         };
+        // Charge the partition tree symbols to this candidate: the child
+        // costs only cover the leaf blocks.
+        cost.bits = trial.be.output_bits() - bits_before;
         let better = match &best {
             None => true,
             Some((_, incumbent, _)) => cost.rd(fp.lambda) < incumbent.rd(fp.lambda),
@@ -404,32 +414,38 @@ fn emit_sb(
 ///
 /// Mirrors `zero_nnz_ctx` in block.rs (`SPLAT_ZERO_YUV` in vp9block.c) for
 /// 4:2:0.
-fn zero_nnz_ctx(st: &mut TileState, bs: BlockSize, col: usize, row: usize) {
+fn zero_nnz_ctx(
+    above: &mut AboveContext,
+    left: &mut LeftContext,
+    bs: BlockSize,
+    col: usize,
+    row: usize,
+) {
     let w4 = BWH_TAB[1][bs as usize][0] as usize; // 8x8 units
     let h4 = BWH_TAB[1][bs as usize][1] as usize;
 
     let base_a = col;
-    let end_a = (base_a + w4 * 2).min(st.above.coef[0].len());
+    let end_a = (base_a + w4 * 2).min(above.coef[0].len());
     if base_a < end_a {
-        st.above.coef[0][base_a..end_a].fill(0);
+        above.coef[0][base_a..end_a].fill(0);
     }
 
     let base_l = row & 15;
     let end_l = (base_l + h4 * 2).min(16);
     if base_l < end_l {
-        st.left.coef[0][base_l..end_l].fill(0);
+        left.coef[0][base_l..end_l].fill(0);
     }
 
     let uv_col = col >> 1;
     let uv_row = (row & 15) >> 1;
     for pl in 1..3usize {
-        let end_ua = (uv_col + w4).min(st.above.coef[pl].len());
+        let end_ua = (uv_col + w4).min(above.coef[pl].len());
         if uv_col < end_ua {
-            st.above.coef[pl][uv_col..end_ua].fill(0);
+            above.coef[pl][uv_col..end_ua].fill(0);
         }
         let end_ul = (uv_row + h4).min(16);
         if uv_row < end_ul {
-            st.left.coef[pl][uv_row..end_ul].fill(0);
+            left.coef[pl][uv_row..end_ul].fill(0);
         }
     }
 }
@@ -454,9 +470,15 @@ impl NnzCtx<'_> {
     }
 }
 
-/// Write one block's luma coefficient blocks.
+/// Write one block's luma coefficient blocks into `be`, updating the
+/// luma neighbour context in `above` / `left`.
+// The arguments mirror the decoder's separate coder and neighbour-context
+// state; bundling them into a struct would obscure that correspondence.
+#[allow(clippy::too_many_arguments)]
 fn write_coef_luma(
-    st: &mut TileState,
+    be: &mut BoolEncoder,
+    above: &mut AboveContext,
+    left: &mut LeftContext,
     coefs: &[[i32; 16]],
     mode: IntraMode,
     col: usize,
@@ -469,26 +491,31 @@ fn write_coef_luma(
 
     let above_base = col;
     let left_base = row & 15;
-    let above_len = end_x.min(st.above.coef[0].len().saturating_sub(above_base));
+    let above_len = end_x.min(above.coef[0].len().saturating_sub(above_base));
     let left_len = end_y.min(16 - left_base.min(16));
     let mut ctx = NnzCtx {
-        above: &mut st.above.coef[0][above_base..above_base + above_len],
-        left: &mut st.left.coef[0][left_base..left_base + left_len],
+        above: &mut above.coef[0][above_base..above_base + above_len],
+        left: &mut left.coef[0][left_base..left_base + left_len],
     };
 
     for y_off in 0..end_y {
         for x_off in 0..end_x {
             let idx = y_off * end_x + x_off;
             let nnz = ctx.nnz(x_off, y_off);
-            let eob = write_coeffs_block(&mut st.be, &coefs[idx], p, nnz, scan, nb);
+            let eob = write_coeffs_block(be, &coefs[idx], p, nnz, scan, nb);
             ctx.update(x_off, y_off, eob > 0);
         }
     }
 }
 
-/// Write one chroma plane's coefficient blocks.
+/// Write one chroma plane's coefficient blocks into `be`, updating that
+/// plane's neighbour context.
+// See `write_coef_luma`.
+#[allow(clippy::too_many_arguments)]
 fn write_coef_chroma(
-    st: &mut TileState,
+    be: &mut BoolEncoder,
+    above: &mut AboveContext,
+    left: &mut LeftContext,
     plane: usize,
     coefs: &[[i32; 16]],
     col: usize,
@@ -501,28 +528,36 @@ fn write_coef_chroma(
 
     let above_base = col >> 1;
     let left_base = (row & 15) >> 1;
-    let above_len = end_x.min(st.above.coef[plane].len().saturating_sub(above_base));
+    let above_len = end_x.min(above.coef[plane].len().saturating_sub(above_base));
     let left_len = end_y.min(16 - left_base.min(16));
     let mut ctx = NnzCtx {
-        above: &mut st.above.coef[plane][above_base..above_base + above_len],
-        left: &mut st.left.coef[plane][left_base..left_base + left_len],
+        above: &mut above.coef[plane][above_base..above_base + above_len],
+        left: &mut left.coef[plane][left_base..left_base + left_len],
     };
 
     for y_off in 0..end_y {
         for x_off in 0..end_x {
             let idx = y_off * end_x + x_off;
             let nnz = ctx.nnz(x_off, y_off);
-            let eob = write_coeffs_block(&mut st.be, &coefs[idx], p, nnz, scan, nb);
+            let eob = write_coeffs_block(be, &coefs[idx], p, nnz, scan, nb);
             ctx.update(x_off, y_off, eob > 0);
         }
     }
 }
 
+/// Luma modes fully coded in the RD mode search. The whole bitstream list
+/// is searched: at equal rate this beat every pruned subset measured.
+const LUMA_TRIALS: usize = 10;
+/// Chroma modes fully coded in the RD mode search.
+const UV_TRIALS: usize = 10;
+
 /// Code one leaf block: skip flag, modes, coefficients and context updates.
 ///
-/// With `cheap` the mode search only ranks predictions; otherwise the best
-/// few modes are fully coded and compared by reconstructed SSE. Returns the
-/// block's distortion and written bits.
+/// With `cheap` the mode search only ranks predictions and codes the best
+/// once. Otherwise the best luma and chroma candidates are fully coded and
+/// compared by a Lagrangian cost of reconstructed SSE plus the actual
+/// boolean-coder output bits, and the winner is coded for real. Returns the
+/// block's distortion and coded bits.
 fn write_block(
     st: &mut TileState,
     fp: &FrameParams<'_>,
@@ -531,20 +566,126 @@ fn write_block(
     bs: BlockSize,
     cheap: bool,
 ) -> Cost {
-    let bits_before = st.be.bits();
-    let row7 = (row >> 1) & 7;
+    let bits_before = st.be.output_bits();
     let end_x = (BWH_TAB[1][bs as usize][0] as usize * 2).min(fp.cols_4x4.saturating_sub(col));
     let end_y = (BWH_TAB[1][bs as usize][1] as usize * 2).min(fp.rows_4x4.saturating_sub(row));
 
     // --- residual first: the skip flag says whether anything was coded ---
-    let (mode, uv_mode) = if end_x == 0 || end_y == 0 {
-        (IntraMode::DcPred, IntraMode::DcPred)
+    let (mode, uv_mode, coefs, sse) = if end_x == 0 || end_y == 0 {
+        let mode = IntraMode::DcPred;
+        let (coefs, sse) = process_block(
+            &mut st.recon,
+            &fp.src,
+            row,
+            col,
+            bs,
+            mode,
+            mode,
+            fp.qp,
+            true,
+        );
+        (mode, mode, coefs, sse)
+    } else if cheap {
+        // Rank-only decision: code the best prediction-SSE modes once.
+        let mode = choose_luma_mode(&mut st.recon, &fp.src, row, col, bs, fp.qp, false);
+        let uv_mode = choose_uv_mode(&mut st.recon, &fp.src, row, col, bs, fp.qp, false);
+        let (coefs, sse) = process_block(
+            &mut st.recon,
+            &fp.src,
+            row,
+            col,
+            bs,
+            mode,
+            uv_mode,
+            fp.qp,
+            true,
+        );
+        (mode, uv_mode, coefs, sse)
     } else {
-        // Luma first: the chroma mode's probability context depends on it.
-        let mode = choose_luma_mode(&mut st.recon, &fp.src, row, col, bs, fp.qp, !cheap);
-        let uv_mode = choose_uv_mode(&mut st.recon, &fp.src, row, col, bs, fp.qp, !cheap);
-        (mode, uv_mode)
+        rd_search_block(st, fp, row, col, bs, end_x, end_y)
     };
+
+    write_block_syntax(
+        &mut st.be,
+        &mut st.above,
+        &mut st.left,
+        fp.skip_probs,
+        &coefs,
+        mode,
+        uv_mode,
+        row,
+        col,
+        bs,
+        end_x,
+        end_y,
+    );
+
+    Cost {
+        sse,
+        bits: st.be.output_bits() - bits_before,
+    }
+}
+
+/// Joint luma/chroma mode search for one block under a Lagrangian cost of
+/// reconstructed SSE plus the real coded bits.
+///
+/// Candidates are ranked by prediction SSE, then the best few are fully
+/// coded (prediction, transform, quantisation, reconstruction and token
+/// writing) and scored. Returns the winning modes with their committed
+/// residual; the reconstruction is left at the winner.
+fn rd_search_block(
+    st: &mut TileState,
+    fp: &FrameParams<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    end_x: usize,
+    end_y: usize,
+) -> (IntraMode, IntraMode, SbCoeffs, u64) {
+    let y_ranked = rank_luma_modes(&mut st.recon, &fp.src, row, col, bs);
+    let uv_ranked = rank_uv_modes(&mut st.recon, &fp.src, row, col, bs);
+
+    let x0 = col * 4;
+    let y0 = row * 4;
+    let w = end_x * 4;
+    let h = end_y * 4;
+    let uv_x0 = (col >> 1) * 4;
+    let uv_y0 = (row >> 1) * 4;
+    let uv_w = (end_x >> 1) * 4;
+    let uv_h = (end_y >> 1) * 4;
+    let snap_y = snapshot(&st.recon.y, x0, y0, w, h);
+    let snap_u = snapshot(&st.recon.u, uv_x0, uv_y0, uv_w, uv_h);
+    let snap_v = snapshot(&st.recon.v, uv_x0, uv_y0, uv_w, uv_h);
+
+    let mut best: Option<(f64, IntraMode, IntraMode)> = None;
+    for &(_, y_mode) in y_ranked.iter().take(LUMA_TRIALS) {
+        for &(_, uv_mode) in uv_ranked.iter().take(UV_TRIALS) {
+            restore(&mut st.recon.y, x0, y0, w, h, &snap_y);
+            restore(&mut st.recon.u, uv_x0, uv_y0, uv_w, uv_h, &snap_u);
+            restore(&mut st.recon.v, uv_x0, uv_y0, uv_w, uv_h, &snap_v);
+            let (coefs, sse) = process_block(
+                &mut st.recon,
+                &fp.src,
+                row,
+                col,
+                bs,
+                y_mode,
+                uv_mode,
+                fp.qp,
+                true,
+            );
+            let bits = syntax_bits(st, fp, &coefs, y_mode, uv_mode, row, col, bs, end_x, end_y);
+            let rd = sse as f64 + fp.lambda * bits;
+            if best.is_none_or(|(incumbent, _, _)| rd < incumbent) {
+                best = Some((rd, y_mode, uv_mode));
+            }
+        }
+    }
+    let (_, mode, uv_mode) = best.expect("ranked candidate lists are non-empty");
+
+    restore(&mut st.recon.y, x0, y0, w, h, &snap_y);
+    restore(&mut st.recon.u, uv_x0, uv_y0, uv_w, uv_h, &snap_u);
+    restore(&mut st.recon.v, uv_x0, uv_y0, uv_w, uv_h, &snap_v);
     let (coefs, sse) = process_block(
         &mut st.recon,
         &fp.src,
@@ -556,41 +697,117 @@ fn write_block(
         fp.qp,
         true,
     );
+    (mode, uv_mode, coefs, sse)
+}
+
+/// Actual coded bits of one block's syntax (skip flag, modes, tokens),
+/// measured by coding it into a scratch copy of the current coder state.
+#[allow(clippy::too_many_arguments)]
+fn syntax_bits(
+    st: &TileState,
+    fp: &FrameParams<'_>,
+    coefs: &SbCoeffs,
+    mode: IntraMode,
+    uv_mode: IntraMode,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    end_x: usize,
+    end_y: usize,
+) -> f64 {
+    let mut be = st.be.clone();
+    let mut above = st.above.clone();
+    let mut left = st.left.clone();
+    let before = be.output_bits();
+    write_block_syntax(
+        &mut be,
+        &mut above,
+        &mut left,
+        fp.skip_probs,
+        coefs,
+        mode,
+        uv_mode,
+        row,
+        col,
+        bs,
+        end_x,
+        end_y,
+    );
+    be.output_bits() - before
+}
+
+/// Write one block's syntax and update the neighbour contexts.
+#[allow(clippy::too_many_arguments)]
+fn write_block_syntax(
+    be: &mut BoolEncoder,
+    above: &mut AboveContext,
+    left: &mut LeftContext,
+    skip_probs: [u8; 3],
+    coefs: &SbCoeffs,
+    mode: IntraMode,
+    uv_mode: IntraMode,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    end_x: usize,
+    end_y: usize,
+) {
+    let row7 = (row >> 1) & 7;
     let skip = coefs.is_empty();
 
     // --- skip flag ---
-    let skip_c = (usize::from(st.left.skip[row7])
-        + usize::from(st.above.skip.get(col).copied().unwrap_or(0)))
+    let skip_c = (usize::from(left.skip[row7])
+        + usize::from(above.skip.get(col).copied().unwrap_or(0)))
     .min(2);
-    st.be.put(skip, fp.skip_probs[skip_c]);
+    be.put(skip, skip_probs[skip_c]);
 
     // --- intra modes ---
-    let a = (st.above.y_mode.get(col * 2).copied().unwrap_or(2) as usize).min(9);
-    let l = (st.left.y_mode[row7 * 2] as usize).min(9);
-    write_intra_mode(&mut st.be, mode, &KF_Y_MODE_PROBS[a][l]);
+    let a = (above.y_mode.get(col * 2).copied().unwrap_or(2) as usize).min(9);
+    let l = (left.y_mode[row7 * 2] as usize).min(9);
+    write_intra_mode(be, mode, &KF_Y_MODE_PROBS[a][l]);
     let last_y = (mode as usize).min(9);
-    write_intra_mode(&mut st.be, uv_mode, &KF_UV_MODE_PROBS[last_y]);
+    write_intra_mode(be, uv_mode, &KF_UV_MODE_PROBS[last_y]);
 
     // --- update_mode_ctx (non-sub-8x8 path) ---
     let mode_val = mode as u8;
     let bw = BWH_TAB[0][bs as usize][0] as usize; // 4x4 units
     let bh = BWH_TAB[1][bs as usize][1] as usize; // 8x8 units
     let base_a = col * 2;
-    let end_a = (base_a + bw * 2).min(st.above.y_mode.len());
+    let end_a = (base_a + bw * 2).min(above.y_mode.len());
     if base_a < end_a {
-        st.above.y_mode[base_a..end_a].fill(mode_val);
+        above.y_mode[base_a..end_a].fill(mode_val);
     }
     let base_l = row7 * 2;
-    let end_l = (base_l + bh * 2).min(st.left.y_mode.len());
-    st.left.y_mode[base_l..end_l].fill(mode_val);
+    let end_l = (base_l + bh * 2).min(left.y_mode.len());
+    left.y_mode[base_l..end_l].fill(mode_val);
 
     // --- coefficients ---
     if skip {
-        zero_nnz_ctx(st, bs, col, row);
+        zero_nnz_ctx(above, left, bs, col, row);
     } else {
-        write_coef_luma(st, &coefs.y, mode, col, row, end_x, end_y);
-        write_coef_chroma(st, 1, &coefs.u, col, row, end_x >> 1, end_y >> 1);
-        write_coef_chroma(st, 2, &coefs.v, col, row, end_x >> 1, end_y >> 1);
+        write_coef_luma(be, above, left, &coefs.y, mode, col, row, end_x, end_y);
+        write_coef_chroma(
+            be,
+            above,
+            left,
+            1,
+            &coefs.u,
+            col,
+            row,
+            end_x >> 1,
+            end_y >> 1,
+        );
+        write_coef_chroma(
+            be,
+            above,
+            left,
+            2,
+            &coefs.v,
+            col,
+            row,
+            end_x >> 1,
+            end_y >> 1,
+        );
     }
 
     // --- update_ctx (keyframe subset) ---
@@ -600,28 +817,23 @@ fn write_block(
     let left_part = LEFT_PARTITION_CTX[bs as usize];
     for i in 0..w4 {
         let c = col + i;
-        if c < st.above.skip.len() {
-            st.above.skip[c] = u8::from(skip);
+        if c < above.skip.len() {
+            above.skip[c] = u8::from(skip);
         }
-        if c < st.above.tx_size.len() {
-            st.above.tx_size[c] = 0; // TX_4X4
+        if c < above.tx_size.len() {
+            above.tx_size[c] = 0; // TX_4X4
         }
-        if c < st.above.partition.len() {
-            st.above.partition[c] = above_part;
+        if c < above.partition.len() {
+            above.partition[c] = above_part;
         }
     }
     for i in 0..h4 {
         let r = row7 + i;
         if r < 8 {
-            st.left.skip[r] = u8::from(skip);
-            st.left.tx_size[r] = 0;
-            st.left.partition[r] = left_part;
+            left.skip[r] = u8::from(skip);
+            left.tx_size[r] = 0;
+            left.partition[r] = left_part;
         }
-    }
-
-    Cost {
-        sse,
-        bits: st.be.bits() - bits_before,
     }
 }
 

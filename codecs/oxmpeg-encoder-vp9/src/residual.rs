@@ -85,7 +85,7 @@ pub(crate) struct SourceFrame<'a> {
 // ---------------------------------------------------------------------------
 
 /// Copy a rectangular region of `plane` out, row by row.
-fn snapshot(plane: &PlaneBuf, x0: usize, y0: usize, w: usize, h: usize) -> Vec<u8> {
+pub(crate) fn snapshot(plane: &PlaneBuf, x0: usize, y0: usize, w: usize, h: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(w * h);
     for row in 0..h {
         let off = (y0 + row) * plane.stride + x0;
@@ -95,7 +95,7 @@ fn snapshot(plane: &PlaneBuf, x0: usize, y0: usize, w: usize, h: usize) -> Vec<u
 }
 
 /// Write a region copied by [`snapshot`] back into `plane`.
-fn restore(plane: &mut PlaneBuf, x0: usize, y0: usize, w: usize, h: usize, data: &[u8]) {
+pub(crate) fn restore(plane: &mut PlaneBuf, x0: usize, y0: usize, w: usize, h: usize, data: &[u8]) {
     for row in 0..h {
         let off = (y0 + row) * plane.stride + x0;
         plane.data[off..off + w].copy_from_slice(&data[row * w..(row + 1) * w]);
@@ -496,18 +496,15 @@ fn luma_predict_sse(
 /// reconstructed-SSE evaluation.
 const FULL_TRIALS: usize = 10;
 
-/// Pick the luma intra mode for this block: rank every bitstream mode by
-/// prediction SSE, then fully code the best few and keep the one with the
-/// lowest reconstructed SSE.
-pub(crate) fn choose_luma_mode(
+/// Rank every bitstream luma intra mode by prediction SSE, best first,
+/// restoring the block region afterwards.
+pub(crate) fn rank_luma_modes(
     recon: &mut ReconFrame,
     src: &SourceFrame<'_>,
     row: usize,
     col: usize,
     bs: BlockSize,
-    qp: u8,
-    full: bool,
-) -> IntraMode {
+) -> Vec<(u64, IntraMode)> {
     let geom = BlockGeom::new(src, row, col, bs);
     let x0 = col * 4;
     let y0 = row * 4;
@@ -523,7 +520,33 @@ pub(crate) fn choose_luma_mode(
             )
         })
         .collect();
+    restore(&mut recon.y, x0, y0, w, h, &snap);
     ranked.sort_by_key(|&(sse, _)| sse);
+    ranked
+}
+
+/// Pick the luma intra mode for this block: rank every bitstream mode by
+/// prediction SSE, then fully code the best few and keep the one with the
+/// lowest reconstructed SSE.
+pub(crate) fn choose_luma_mode(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    qp: u8,
+    full: bool,
+) -> IntraMode {
+    let ranked = rank_luma_modes(recon, src, row, col, bs);
+    if !full {
+        return ranked[0].1;
+    }
+    let geom = BlockGeom::new(src, row, col, bs);
+    let x0 = col * 4;
+    let y0 = row * 4;
+    let w = geom.end_x * 4;
+    let h = geom.end_y * 4;
+    let snap = snapshot(&recon.y, x0, y0, w, h);
     let dc_q = i32::from(get_dc_quant(qp, 0, 8));
     let ac_q = i32::from(get_ac_quant(qp, 0, 8));
     let mut best = ranked[0].1;
@@ -607,17 +630,15 @@ fn chroma_predict_sse(
     sse
 }
 
-/// Pick the chroma intra mode for this block with the same two-stage search
-/// as luma: prediction-SSE ranking, then full reconstructed SSE.
-pub(crate) fn choose_uv_mode(
+/// Rank every bitstream chroma intra mode by prediction SSE, best first,
+/// restoring the block regions afterwards.
+pub(crate) fn rank_uv_modes(
     recon: &mut ReconFrame,
     src: &SourceFrame<'_>,
     row: usize,
     col: usize,
     bs: BlockSize,
-    qp: u8,
-    full: bool,
-) -> IntraMode {
+) -> Vec<(u64, IntraMode)> {
     let geom = BlockGeom::new(src, row, col, bs);
     let w = (geom.end_x >> 1) * 4;
     let h = (geom.end_y >> 1) * 4;
@@ -634,7 +655,34 @@ pub(crate) fn choose_uv_mode(
             )
         })
         .collect();
+    restore(&mut recon.u, x0, y0, w, h, &snap_u);
+    restore(&mut recon.v, x0, y0, w, h, &snap_v);
     ranked.sort_by_key(|&(sse, _)| sse);
+    ranked
+}
+
+/// Pick the chroma intra mode for this block with the same two-stage search
+/// as luma: prediction-SSE ranking, then full reconstructed SSE.
+pub(crate) fn choose_uv_mode(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    qp: u8,
+    full: bool,
+) -> IntraMode {
+    let ranked = rank_uv_modes(recon, src, row, col, bs);
+    if !full {
+        return ranked[0].1;
+    }
+    let geom = BlockGeom::new(src, row, col, bs);
+    let w = (geom.end_x >> 1) * 4;
+    let h = (geom.end_y >> 1) * 4;
+    let x0 = (col >> 1) * 4;
+    let y0 = (row >> 1) * 4;
+    let snap_u = snapshot(&recon.u, x0, y0, w, h);
+    let snap_v = snapshot(&recon.v, x0, y0, w, h);
     let dc_q = i32::from(get_dc_quant(qp, 0, 8));
     let ac_q = i32::from(get_ac_quant(qp, 0, 8));
     let mut best = ranked[0].1;

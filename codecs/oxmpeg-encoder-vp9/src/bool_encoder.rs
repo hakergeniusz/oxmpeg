@@ -22,10 +22,6 @@ pub(crate) struct BoolEncoder {
     count: i32,
     /// Emitted bytes.
     buffer: Vec<u8>,
-    /// Ideal code length of everything written so far, in bits
-    /// (`-log2(p)` summed per symbol). Used only as an RD cost by the
-    /// encoder's search; it does not affect the bitstream.
-    bits: f64,
 }
 
 /// Number of left shifts needed to normalise `range` into [128, 256).
@@ -45,7 +41,6 @@ impl BoolEncoder {
             range: 255,
             count: -24,
             buffer: Vec::new(),
-            bits: 0.0,
         };
         // libvpx's vpx_start_encode writes one equiprobable zero bit first;
         // it primes the interval without emitting a byte. In VP9 this bit is
@@ -58,12 +53,6 @@ impl BoolEncoder {
     /// Encode one boolean with probability `prob` (the value the decoder will
     /// pass to `BoolDecoder::get_prob`).
     pub(crate) fn put(&mut self, bit: bool, prob: u8) {
-        let p = if bit {
-            f64::from(prob.max(1)) / 256.0
-        } else {
-            f64::from(256 - u32::from(prob)) / 256.0
-        };
-        self.bits -= p.max(f64::MIN_POSITIVE).log2();
         let split = 1 + (((self.range - 1) * prob as u32) >> 8);
         let mut range = split;
         if bit {
@@ -97,9 +86,15 @@ impl BoolEncoder {
         self.range = range;
     }
 
-    /// Ideal code length written so far, in bits.
-    pub(crate) fn bits(&self) -> f64 {
-        self.bits
+    /// Actual output length so far, in bits: whole emitted bytes plus the
+    /// bits buffered in the current interval window.
+    ///
+    /// Unlike an ideal -log2(p) estimate, this is what the arithmetic coder
+    /// really produces, byte rounding included. RD decisions compare it so
+    /// they do not pay for fractional bits the coder never emits.
+    pub(crate) fn output_bits(&self) -> f64 {
+        debug_assert!(self.count >= -24);
+        (self.buffer.len() as f64) * 8.0 + f64::from(self.count + 24)
     }
 
     /// Encode one equiprobable bit.
