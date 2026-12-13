@@ -601,7 +601,11 @@ fn mean_luma_psnr(frames: &[Frame], decoded: &[Frame]) -> f64 {
 fn rate_control_hits_target_bitrate_and_matches_ffmpeg_framecrc() {
     let frames = moving_clip(64, 48, 30);
     let fps = 25.0;
-    for target in [150_000u64, 300_000] {
+    // Targets stay well below the encoder's QP-1 ceiling on this clip: the
+    // controller can only spend bits the encoder can produce, and the
+    // partition search lowered that ceiling. The assertions below still pin
+    // the controller to the target and the decoders to each other.
+    for target in [60_000u64, 120_000] {
         let mut b = builder(64, 48);
         b.options.set("bitrate", target.to_string());
         b.options.set("framerate", "25");
@@ -644,7 +648,8 @@ fn rate_control_hits_target_bitrate_and_matches_ffmpeg_framecrc() {
 fn vbv_rate_control_hits_target_and_matches_ffmpeg_framecrc() {
     let frames = moving_clip(64, 48, 30);
     let fps = 25.0;
-    let target = 300_000u64;
+    // Reachable target on this clip (see the rate-control test above).
+    let target = 120_000u64;
     let mut b = builder(64, 48);
     b.options.set("bitrate", target.to_string());
     b.options.set("framerate", "25");
