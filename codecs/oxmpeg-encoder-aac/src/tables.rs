@@ -45,12 +45,13 @@ pub static AAC_CB_OUT_MAP: [u8; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13,
 #[allow(dead_code)] // consumed by M2 (trellis sectioning)
 pub static AAC_CB_IN_MAP: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 12, 13, 14];
 /// `run_value_bits_long`.
-#[allow(dead_code)] // consumed by M2 (trellis sectioning)
 pub static RUN_VALUE_BITS_LONG: [u8; 64] = [
     5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
     10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
     10, 10, 10, 10, 10, 10, 10, 10, 15,
 ];
+/// `run_value_bits_short` (the int16 variant is not generated).
+pub static RUN_VALUE_BITS_SHORT: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 6, 6, 6, 6, 6, 6, 6, 6, 9];
 /// `tns_min_sfb_long`.
 #[allow(dead_code)] // consumed by M2 (TNS)
 pub static TNS_MIN_SFB_LONG: [u8; 16] = [
@@ -63,6 +64,10 @@ pub static SWB_SIZES_1024_44100: [u8; 49] = [
     4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12, 12, 16, 16, 20, 20, 24, 24, 28,
     28, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 96,
 ];
+
+/// `swb_size_128_48`, the 128-window scalefactor band sizes at 44.1/48 kHz
+/// (`ff_aac_swb_size_128[4]`, 14 bands).
+pub static SWB_SIZES_128_44100: [u8; 14] = [4, 4, 4, 4, 4, 8, 8, 8, 12, 12, 12, 16, 16, 16];
 
 /// `ff_aac_spectral_codes` (codebooks 1-11, indexed by vector index).
 pub static SPECTRAL_CODES: [&[u16]; 11] = [
