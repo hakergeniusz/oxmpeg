@@ -23,7 +23,9 @@ use oxmpeg_format::context::InputContext;
 
 // Link the registrations used by the tests.
 use oxmpeg_codec_h264 as _;
+use oxmpeg_filter_crop as _;
 use oxmpeg_filter_format as _;
+use oxmpeg_filter_pad as _;
 use oxmpeg_format_h264 as _;
 
 const VIDEO_CFG: FilterLinkConfig = FilterLinkConfig {
@@ -550,5 +552,128 @@ fn graph_auto_scales_geometry_like_ffmpeg() {
     assert!(
         mae < 8.0,
         "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"
+    );
+}
+
+/// Run a `-vf` chain built from a real filter (crop/pad) plus the encoder-sized
+/// sink the CLI always adds, and compare the result with ffmpeg.
+///
+/// The CLI builds `buffer(decoded size) -> <chain> -> scale(format) ->
+/// buffersink(encoder size)`: a chain filter that changes the size must
+/// propagate its geometry so the graph inserts the scaler back to the encoder
+/// size. The reference chain is the same filters followed by the same
+/// `scale` back to the original size.
+fn check_resize_chain_against_ffmpeg(chain: &str, reference_chain: &str) {
+    let Some(path) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let frame = decode_first_frame(&path);
+    let (width, height) = {
+        let video = frame.video().expect("decoded video frame");
+        (video.width, video.height)
+    };
+    let size = format!("{width}x{height}");
+
+    // Same graph as the CLI: the sink stands for the encoder and fixes the
+    // frame size, so a chain that resizes needs a scaler back to it.
+    let mut graph = Graph::new();
+    let src = graph
+        .add_node_with_options(
+            "src",
+            "buffer",
+            &[("pix_fmt", "yuv420p"), ("video_size", &size)],
+        )
+        .unwrap();
+    let mut prev = src;
+    for (n, spec) in chain.split(',').enumerate() {
+        let (name, args) = spec.split_once('=').unwrap_or((spec, ""));
+        let options: Vec<(&str, &str)> = args
+            .split(':')
+            .filter(|arg| !arg.is_empty())
+            .map(|arg| arg.split_once('=').unwrap_or((arg, "")))
+            .collect();
+        let node = graph
+            .add_node_with_options(format!("f{n}"), name, &options)
+            .unwrap();
+        graph.link(prev, 0, node, 0, VIDEO_CFG).unwrap();
+        prev = node;
+    }
+    let fmt = graph
+        .add_node_with_options("fmt", "scale", &[("format", "yuv420p")])
+        .unwrap();
+    graph.link(prev, 0, fmt, 0, VIDEO_CFG).unwrap();
+    let sink = graph
+        .add_node_with_options("sink", "buffersink", &[("video_size", &size)])
+        .unwrap();
+    graph.link(fmt, 0, sink, 0, VIDEO_CFG).unwrap();
+    graph.config().unwrap();
+
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .any(|node| node.instance_name.starts_with("auto_scale")),
+        "the resized chain must negotiate a scaler back to the sink size"
+    );
+
+    let out = graph.process(frame).unwrap();
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().expect("video frame");
+    assert_eq!((video.width, video.height), (width, height));
+
+    let Some(reference) = ffmpeg_yuv420p(&path, reference_chain) else {
+        eprintln!("SKIP: ffmpeg not available for the content comparison");
+        return;
+    };
+    let w = width as usize;
+    let h = height as usize;
+    let mut ours = plane_bytes(&out[0], 0, w, h);
+    ours.extend(plane_bytes(&out[0], 1, w.div_ceil(2), h.div_ceil(2)));
+    ours.extend(plane_bytes(&out[0], 2, w.div_ceil(2), h.div_ceil(2)));
+    let mae = mean_abs_diff(&ours, &reference);
+    eprintln!("{chain} mean abs diff vs ffmpeg: {mae:.3}");
+    assert!(
+        mae < 8.0,
+        "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"
+    );
+}
+
+#[test]
+fn graph_crop_chain_matches_ffmpeg() {
+    let Some(path) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let frame = decode_first_frame(&path);
+    let (width, height) = {
+        let video = frame.video().expect("decoded video frame");
+        (video.width, video.height)
+    };
+    // Even crop rectangle, like the CLI's `crop=W:H` on a 4:2:0 stream.
+    let crop_w = (width / 2) & !1;
+    let crop_h = (height / 2) & !1;
+    check_resize_chain_against_ffmpeg(
+        &format!("crop=w={crop_w}:h={crop_h}"),
+        &format!("crop={crop_w}:{crop_h},format=yuv420p,scale={width}:{height}"),
+    );
+}
+
+#[test]
+fn graph_pad_chain_matches_ffmpeg() {
+    let Some(path) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let frame = decode_first_frame(&path);
+    let (width, height) = {
+        let video = frame.video().expect("decoded video frame");
+        (video.width, video.height)
+    };
+    let pad_w = width + 32;
+    let pad_h = height + 16;
+    check_resize_chain_against_ffmpeg(
+        &format!("pad=w={pad_w}:h={pad_h}"),
+        &format!("pad={pad_w}:{pad_h},format=yuv420p,scale={width}:{height}"),
     );
 }
