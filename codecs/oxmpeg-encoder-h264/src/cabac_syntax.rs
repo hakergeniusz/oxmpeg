@@ -119,6 +119,12 @@ pub struct CabacSlice {
     /// scan8-style direct-mode map of the macroblock being coded, used by the
     /// B-slice `ref_idx` context (FFmpeg `h->direct_cache`).
     direct_cache: [u8; 40],
+    /// Whether the stream is MBAFF: `mb_skip_flag` is then followed by
+    /// `mb_field_decoding_flag` when the pair needs it.
+    mbaff: bool,
+    /// Per-MB `mb_field_decoding_flag` as written so far (M0: all false),
+    /// read by the field-flag context derivation.
+    mb_field: Vec<bool>,
 }
 
 impl CabacSlice {
@@ -150,6 +156,45 @@ impl CabacSlice {
             mb_is8x8: vec![false; total],
             part_direct: vec![[false; 4]; total],
             direct_cache: [0; 40],
+            mbaff: false,
+            mb_field: vec![false; total],
+        }
+    }
+
+    /// Enables MBAFF pair syntax: `mb_skip_flag` is followed by
+    /// `mb_field_decoding_flag` at the top of each pair, or at the bottom when
+    /// the top was skipped and the bottom is coded.
+    pub fn set_mbaff(&mut self, mbaff: bool) {
+        self.mbaff = mbaff;
+    }
+
+    /// Code `mb_field_decoding_flag` (context 70, FFmpeg
+    /// h264_cabac.c:1292-1302). M0 codes every pair in frame mode, so the bin
+    /// is always 0; the context counts the left and above-pair field flags.
+    pub fn field_flag(&mut self, mb_x: usize, mb_y: usize) {
+        let mb = mb_y * self.mb_width + mb_x;
+        let pair_top = mb_y & !1;
+        let mut ctx = 0usize;
+        if mb_x > 0 && self.mb_field[pair_top * self.mb_width + mb_x - 1] {
+            ctx += 1;
+        }
+        if pair_top >= 2 && self.mb_field[(pair_top - 2) * self.mb_width + mb_x] {
+            ctx += 2;
+        }
+        self.writer.encode_bin(&mut self.ctx[70 + ctx], false);
+        self.mb_field[mb] = false;
+    }
+
+    /// Write the pair's field flag after a skip flag when the syntax needs
+    /// it: at the top MB of a pair, or at the bottom MB when the top was
+    /// skipped (the decoder pre-reads the bottom skip flag, then the field
+    /// flag, FFmpeg h264_cabac.c:1938-1962).
+    fn field_flag_after_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool) {
+        if !self.mbaff || skip {
+            return;
+        }
+        if mb_y.is_multiple_of(2) || self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
+            self.field_flag(mb_x, mb_y);
         }
     }
 
@@ -592,6 +637,7 @@ impl CabacSlice {
             c += 1;
         }
         self.writer.encode_bin(&mut self.ctx[11 + c], skip);
+        self.field_flag_after_skip(mb_x, mb_y, skip);
     }
 
     /// Code `mb_skip_flag` of a B macroblock (contexts 24-26).

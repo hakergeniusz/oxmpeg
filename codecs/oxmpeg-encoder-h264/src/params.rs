@@ -54,6 +54,11 @@ pub struct EncoderParams {
     /// `max_num_ref_frames` signalled in the SPS: 1 for a P chain, 2 when B
     /// pictures keep both anchors in the DPB.
     pub num_ref_frames: u32,
+    /// Code the stream as MBAFF interlaced (SPS `frame_mbs_only_flag = 0`,
+    /// `mb_adaptive_frame_field_flag = 1`). Every macroblock pair is
+    /// frame-coded in M0, but the picture height is a multiple of two
+    /// macroblocks and the cropping unit doubles (H.264 7.4.2.1.1).
+    pub interlaced: bool,
 }
 
 impl EncoderParams {
@@ -74,6 +79,17 @@ impl EncoderParams {
 
     /// Validate the picture size and derive macroblock counts and cropping.
     pub fn new(width: u32, height: u32) -> oxmpeg_core::Result<Self> {
+        Self::new_with_scan(width, height, false)
+    }
+
+    /// Like [`Self::new`], with `interlaced` selecting MBAFF frame coding.
+    ///
+    /// An MBAFF picture has an even macroblock height (`pic_height_in_map_units`
+    /// counts two macroblock rows), and its cropping unit is
+    /// `CropUnitY = SubHeightC * (2 - frame_mbs_only_flag) = 4` luma samples for
+    /// 4:2:0 (H.264 7.4.2.1.1), so the padded height must exceed the visible
+    /// height by a multiple of 4.
+    pub fn new_with_scan(width: u32, height: u32, interlaced: bool) -> oxmpeg_core::Result<Self> {
         use oxmpeg_core::Error;
         if width == 0 || height == 0 {
             return Err(Error::InvalidArgument);
@@ -84,18 +100,22 @@ impl EncoderParams {
             return Err(Error::InvalidArgument);
         }
         let mb_width = width.div_ceil(16);
-        let mb_height = height.div_ceil(16);
+        let mut mb_height = height.div_ceil(16);
+        if interlaced {
+            // PicHeightInMapUnits * 2: the SPS counts map units, not MB rows.
+            mb_height = mb_height.div_ceil(2) * 2;
+        }
         let padded_width = mb_width * 16;
         let padded_height = mb_height * 16;
+        let crop_unit_y = if interlaced { 4 } else { 2 };
+        let crop_bottom = padded_height - height;
+        if !crop_bottom.is_multiple_of(crop_unit_y) {
+            return Err(Error::InvalidArgument);
+        }
         let crop = if padded_width != width || padded_height != height {
-            // CropUnitX = SubWidthC = 2, CropUnitY = SubHeightC = 2 for 4:2:0
-            // progressive frames (H.264 7.4.2.1.1).
-            Some([
-                0,
-                (padded_width - width) / 2,
-                0,
-                (padded_height - height) / 2,
-            ])
+            // CropUnitX = SubWidthC = 2; CropUnitY = SubHeightC for progressive
+            // frames and SubHeightC * 2 for interlaced ones (H.264 7.4.2.1.1).
+            Some([0, (padded_width - width) / 2, 0, crop_bottom / crop_unit_y])
         } else {
             None
         };
@@ -109,6 +129,7 @@ impl EncoderParams {
             high_profile: false,
             cabac: false,
             num_ref_frames: 1,
+            interlaced,
         })
     }
 
@@ -144,8 +165,17 @@ impl EncoderParams {
         bw.put_ue(self.num_ref_frames); // max_num_ref_frames
         bw.put_bit(false); // gaps_in_frame_num_value_allowed_flag
         bw.put_ue(self.mb_width - 1); // pic_width_in_mbs_minus1
-        bw.put_ue(self.mb_height - 1); // pic_height_in_map_units_minus1
-        bw.put_bit(true); // frame_mbs_only_flag
+        // Interlaced pictures count map units (two MB rows each) in the SPS.
+        let map_units = if self.interlaced {
+            self.mb_height / 2
+        } else {
+            self.mb_height
+        };
+        bw.put_ue(map_units - 1); // pic_height_in_map_units_minus1
+        bw.put_bit(!self.interlaced); // frame_mbs_only_flag
+        if self.interlaced {
+            bw.put_bit(true); // mb_adaptive_frame_field_flag
+        }
         bw.put_bit(true); // direct_8x8_inference_flag
         match self.crop {
             Some([left, right, top, bottom]) => {
@@ -218,6 +248,38 @@ mod tests {
         assert_eq!(sps.mb_height, 12); // 180 -> 192
         assert_eq!(sps.height(), 180);
         assert_eq!(sps.width(), 320);
+    }
+
+    #[test]
+    fn interlaced_sps_roundtrips_through_decoder_parser() {
+        let params = EncoderParams::new_with_scan(720, 480, true).unwrap();
+        assert_eq!(params.mb_height, 30);
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert!(!sps.frame_mbs_only_flag);
+        assert!(sps.mb_aff);
+        assert_eq!(sps.mb_width, 45);
+        assert_eq!(sps.mb_height, 30);
+        assert_eq!(sps.width(), 720);
+        assert_eq!(sps.height(), 480);
+    }
+
+    #[test]
+    fn interlaced_sps_pads_to_even_macroblock_rows() {
+        // 320x240 is 15 MB rows: MBAFF rounds up to 16 and crops 16 luma
+        // samples (CropUnitY = 4) back to the visible height.
+        let params = EncoderParams::new_with_scan(320, 240, true).unwrap();
+        assert_eq!(params.mb_height, 16);
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert_eq!(sps.mb_height, 16);
+        assert_eq!(sps.crop_bottom, 16);
+        assert_eq!(sps.height(), 240);
+    }
+
+    #[test]
+    fn interlaced_rejects_height_missing_the_crop_unit() {
+        // 242 luma rows pad to 256: the 14-sample remainder is not a multiple
+        // of CropUnitY = 4.
+        assert!(EncoderParams::new_with_scan(320, 242, true).is_err());
     }
 
     #[test]

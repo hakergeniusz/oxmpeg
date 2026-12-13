@@ -62,6 +62,22 @@ fn usage_order(usage: &[u32; 8], count: usize) -> Vec<usize> {
     order
 }
 
+/// Macroblock coding order: raster for progressive pictures; for MBAFF,
+/// macroblock pairs in pair-row order, top then bottom of each column
+/// (H.264 7.4.1.2.4: CurrMbAddr advances by macroblock pairs).
+fn mb_coding_order(mb_width: usize, mb_height: usize, mbaff: bool) -> Vec<(usize, usize)> {
+    if !mbaff {
+        (0..mb_height)
+            .flat_map(|y| (0..mb_width).map(move |x| (x, y)))
+            .collect()
+    } else {
+        (0..mb_height)
+            .step_by(2)
+            .flat_map(|y| (0..mb_width).flat_map(move |x| [(x, y), (x, y + 1)]))
+            .collect()
+    }
+}
+
 /// Which picture type one coded picture is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PicKind {
@@ -164,6 +180,8 @@ pub struct H264Encoder {
     intra: IntraModes,
     /// Whether the High profile PPS `transform_8x8_mode_flag` is signalled.
     transform_8x8_mode: bool,
+    /// Code the stream as MBAFF interlaced (all pairs frame-coded in M0).
+    mbaff: bool,
     /// `frame_num` of the next reference picture (H.264 7.4.3).
     frame_num: u32,
     /// Number of B pictures between reference pictures (0 disables B).
@@ -216,7 +234,14 @@ impl H264Encoder {
         ) {
             return Err(Error::InvalidArgument);
         }
-        let params = EncoderParams::new(builder.width, builder.height)?;
+        // Interlaced coding: M0 implements MBAFF frame pairs (field pairs are
+        // later milestones), so only `mbaff` is accepted.
+        let mbaff = match builder.options.get("interlaced") {
+            Some("mbaff") => true,
+            Some("none") | None => false,
+            Some(_) => return Err(Error::InvalidArgument),
+        };
+        let params = EncoderParams::new_with_scan(builder.width, builder.height, mbaff)?;
 
         let qp = match builder.options.get_i64("qp") {
             Some(qp) => u8::try_from(qp.clamp(0, 51)).map_err(|_| Error::InvalidArgument)?,
@@ -273,6 +298,10 @@ impl H264Encoder {
         if bframes == 0 {
             b_qp_offset = 0;
         }
+        if mbaff && bframes > 0 {
+            // B pictures inside MBAFF pairs are a later milestone (M4).
+            return Err(Error::InvalidArgument);
+        }
 
         let cabac = match builder.options.get("entropy") {
             Some("cavlc") | None => false,
@@ -320,6 +349,7 @@ impl H264Encoder {
             deblock,
             intra: IntraModes { i4x4, i8x8 },
             transform_8x8_mode: i8x8,
+            mbaff,
             frame_num: 0,
             bframes,
             b_qp_offset: b_qp_offset as i32,
@@ -353,12 +383,22 @@ impl H264Encoder {
         }
     }
 
+    /// `field_pic_flag = 0` for an MBAFF frame picture (H.264 7.3.3): the
+    /// flag is present whenever the SPS signals `frame_mbs_only_flag = 0`.
+    /// M0 codes frame pictures only, so `bottom_field_flag` never follows.
+    fn put_field_pic_flag(&self, bw: &mut BitWriter) {
+        if self.mbaff {
+            bw.put_bit(false); // field_pic_flag: frame picture
+        }
+    }
+
     /// Slice header for an IDR I slice (H.264 7.3.3).
     fn slice_header_idr(&self, bw: &mut BitWriter, filter: bool) {
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(7); // slice_type: I, and all slices of the picture have this type
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(0, 4); // frame_num: must be 0 for an IDR picture
+        self.put_field_pic_flag(bw);
         bw.put_ue(self.idr_pic_id); // idr_pic_id
         bw.put_bits(0, 4); // pic_order_cnt_lsb: PicOrderCnt is 0 for IDR
         // dec_ref_pic_marking(), IdrPicFlag = 1
@@ -398,6 +438,7 @@ impl H264Encoder {
         bw.put_ue(0); // slice_type: P, and all slices of the picture have this type
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(self.frame_num, 4); // frame_num
+        self.put_field_pic_flag(bw);
         bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
         if num_refs > 1 {
             bw.put_bit(true); // num_ref_idx_active_override_flag
@@ -457,6 +498,7 @@ impl H264Encoder {
         bw.put_ue(1); // slice_type: B
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(self.frame_num, 4); // frame_num
+        self.put_field_pic_flag(bw);
         bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
         bw.put_bit(self.direct_spatial); // direct_spatial_mv_pred_flag
         if num_l0 > 1 || num_l1 > 1 {
@@ -508,6 +550,9 @@ impl H264Encoder {
             self.b16x8,
             self.b_l1,
         );
+        if self.mbaff {
+            coder.set_mbaff(true);
+        }
         if self.cabac {
             Self::cabac_align(&mut bw);
             let mut cabac = CabacSlice::new(
@@ -517,18 +562,25 @@ impl H264Encoder {
                 true,
                 0,
             );
+            if self.mbaff {
+                cabac.set_mbaff(true);
+            }
             let total = self.params.mb_width * self.params.mb_height;
             let mut coded = 0;
-            for mb_y in 0..self.params.mb_height as usize {
-                for mb_x in 0..self.params.mb_width as usize {
-                    coder.encode_mb_cabac(
-                        &mut cabac,
-                        &picture.source,
-                        &mut picture.recon,
-                        mb_x,
-                        mb_y,
-                    );
-                    coded += 1;
+            for (mb_x, mb_y) in mb_coding_order(
+                self.params.mb_width as usize,
+                self.params.mb_height as usize,
+                self.mbaff,
+            ) {
+                if self.mbaff && mb_y.is_multiple_of(2) {
+                    // I slices have no skip flags: the pair flag is here.
+                    cabac.field_flag(mb_x, mb_y);
+                }
+                coder.encode_mb_cabac(&mut cabac, &picture.source, &mut picture.recon, mb_x, mb_y);
+                coded += 1;
+                // A pair is one CABAC unit: end_of_slice_flag follows the
+                // bottom macroblock (FFmpeg h264_slice.c:2759).
+                if !self.mbaff || !mb_y.is_multiple_of(2) {
                     cabac.end_of_slice(coded == total);
                 }
             }
@@ -536,17 +588,19 @@ impl H264Encoder {
             data.extend(cabac.finish());
             return (data, coder.deblock_info([&[], &[]]));
         }
-        for mb_y in 0..self.params.mb_height as usize {
-            for mb_x in 0..self.params.mb_width as usize {
-                coder.encode_mb(
-                    &mut bw,
-                    &picture.source,
-                    &mut picture.recon,
-                    mb_x,
-                    mb_y,
-                    pcm,
-                );
-            }
+        for (mb_x, mb_y) in mb_coding_order(
+            self.params.mb_width as usize,
+            self.params.mb_height as usize,
+            self.mbaff,
+        ) {
+            coder.encode_mb(
+                &mut bw,
+                &picture.source,
+                &mut picture.recon,
+                mb_x,
+                mb_y,
+                pcm,
+            );
         }
         bw.rbsp_trailing_bits();
         (bw.into_bytes(), coder.deblock_info([&[], &[]]))
@@ -756,6 +810,9 @@ impl H264Encoder {
             self.b_l1,
         );
         coder.set_ref_count(num_refs);
+        if self.mbaff {
+            coder.set_mbaff(true);
+        }
         if self.cabac {
             Self::cabac_align(&mut bw);
             let mut cabac = CabacSlice::new(
@@ -765,20 +822,29 @@ impl H264Encoder {
                 false,
                 0,
             );
+            if self.mbaff {
+                cabac.set_mbaff(true);
+            }
             let total = self.params.mb_width * self.params.mb_height;
             let mut coded = 0;
-            for mb_y in 0..self.params.mb_height as usize {
-                for mb_x in 0..self.params.mb_width as usize {
-                    coder.encode_p_mb_cabac(
-                        &mut cabac,
-                        &picture.source,
-                        &mut picture.recon,
-                        &refs,
-                        mb_x,
-                        mb_y,
-                    );
-                    coder.note_mb_refs(mb_x, mb_y);
-                    coded += 1;
+            for (mb_x, mb_y) in mb_coding_order(
+                self.params.mb_width as usize,
+                self.params.mb_height as usize,
+                self.mbaff,
+            ) {
+                coder.encode_p_mb_cabac(
+                    &mut cabac,
+                    &picture.source,
+                    &mut picture.recon,
+                    &refs,
+                    mb_x,
+                    mb_y,
+                );
+                coder.note_mb_refs(mb_x, mb_y);
+                coded += 1;
+                // A pair is one CABAC unit: end_of_slice_flag follows the
+                // bottom macroblock (FFmpeg h264_slice.c:2759).
+                if !self.mbaff || !mb_y.is_multiple_of(2) {
                     cabac.end_of_slice(coded == total);
                 }
             }
@@ -795,20 +861,22 @@ impl H264Encoder {
             };
         }
         let mut skip_run = 0u32;
-        for mb_y in 0..self.params.mb_height as usize {
-            for mb_x in 0..self.params.mb_width as usize {
-                skip_run = coder.encode_p_mb(
-                    &mut bw,
-                    &picture.source,
-                    &mut picture.recon,
-                    &refs,
-                    mb_x,
-                    mb_y,
-                    pcm,
-                    skip_run,
-                );
-                coder.note_mb_refs(mb_x, mb_y);
-            }
+        for (mb_x, mb_y) in mb_coding_order(
+            self.params.mb_width as usize,
+            self.params.mb_height as usize,
+            self.mbaff,
+        ) {
+            skip_run = coder.encode_p_mb(
+                &mut bw,
+                &picture.source,
+                &mut picture.recon,
+                &refs,
+                mb_x,
+                mb_y,
+                pcm,
+                skip_run,
+            );
+            coder.note_mb_refs(mb_x, mb_y);
         }
         if skip_run > 0 {
             bw.put_ue(skip_run);
@@ -973,15 +1041,30 @@ impl H264Encoder {
         };
         let slice_params = [SliceDeblockParams::default()];
         let slice_table = vec![0u16; mb_info.len()];
-        for mb_y in 0..mb_height {
-            deblock::deblock_row(
-                &mut pic,
-                mb_info,
-                &slice_table,
-                &slice_params,
-                mb_y,
-                mb_width,
-            );
+        if self.mbaff {
+            // MBAFF filters column-first in pair rows, exactly like the
+            // decoder's delayed loop (thread_pool.rs deblock_row_mbaff).
+            for pair_row in 0..mb_height / 2 {
+                deblock::deblock_row_mbaff(
+                    &mut pic,
+                    mb_info,
+                    &slice_table,
+                    &slice_params,
+                    pair_row,
+                    mb_width,
+                );
+            }
+        } else {
+            for mb_y in 0..mb_height {
+                deblock::deblock_row(
+                    &mut pic,
+                    mb_info,
+                    &slice_table,
+                    &slice_params,
+                    mb_y,
+                    mb_width,
+                );
+            }
         }
         recon.luma = pic.y;
         recon.cb = pic.u;
@@ -1362,7 +1445,12 @@ mod tests {
     /// Encodes five pictures at QP 40 (where the deblocking filter is
     /// active), returning the decoded frames and the encoder's reference
     /// reconstruction after each picture.
-    fn encode_and_decode(deblock: bool, i8x8: bool) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
+    fn encode_and_decode(
+        deblock: bool,
+        i8x8: bool,
+        interlaced: bool,
+        cabac: bool,
+    ) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
         const W: u32 = 48;
         const H: u32 = 32;
         let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
@@ -1375,6 +1463,12 @@ mod tests {
         }
         if i8x8 {
             builder.options.set("i8x8", "1");
+        }
+        if interlaced {
+            builder.options.set("interlaced", "mbaff");
+        }
+        if cabac {
+            builder.options.set("entropy", "cabac");
         }
         let mut enc = H264Encoder::new(&builder).unwrap();
         let mut dec =
@@ -1472,8 +1566,8 @@ mod tests {
     /// decoder sees. Checked with the filter on and off.
     #[test]
     fn deblocked_reference_matches_decoder_reconstruction() {
-        let (on_decoded, on_refs, width, height) = encode_and_decode(true, false);
-        let (off_decoded, off_refs, _, _) = encode_and_decode(false, false);
+        let (on_decoded, on_refs, width, height) = encode_and_decode(true, false, false, false);
+        let (off_decoded, off_refs, _, _) = encode_and_decode(false, false, false, false);
 
         // The filter must actually alter this content, otherwise the
         // comparison would be vacuous.
@@ -1496,11 +1590,81 @@ mod tests {
     #[test]
     fn i8x8_reference_matches_decoder_reconstruction() {
         for deblock in [true, false] {
-            let (decoded, references, width, height) = encode_and_decode(deblock, true);
+            let (decoded, references, width, height) =
+                encode_and_decode(deblock, true, false, false);
             for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                 assert_reference_matches(frame, reference, t, width, height);
             }
         }
+    }
+
+    /// MBAFF frame pairs: with the interlaced SPS and per-pair field flags in
+    /// the stream, the encoder's reference must still equal the decoder's
+    /// reconstruction picture by picture, in CAVLC and CABAC, filter on/off.
+    #[test]
+    fn mbaff_reference_matches_decoder_reconstruction() {
+        for cabac in [false, true] {
+            for deblock in [true, false] {
+                let (decoded, references, width, height) =
+                    encode_and_decode(deblock, false, true, cabac);
+                for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+                    assert_reference_matches(frame, reference, t, width, height);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mbaff_parameter_sets_and_slice_headers_parse() {
+        use oxmpeg_codec_h264::nal::NalUnitType;
+        use oxmpeg_codec_h264::pps::{Pps, parse_pps};
+        use oxmpeg_codec_h264::slice::parse_slice_header;
+        use oxmpeg_codec_h264::sps::{Sps, parse_sps};
+
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = 48;
+        builder.height = 32;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("interlaced", "mbaff");
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        let frame = test_frame(48, 32, 0);
+        let packet = enc.encode_frame(&frame).unwrap();
+
+        // Parameter sets: parsed back through the public decoder parsers.
+        let sps = parse_sps(&enc.sps_rbsp).unwrap();
+        assert!(!sps.frame_mbs_only_flag, "frame_mbs_only_flag");
+        assert!(sps.mb_aff, "mb_adaptive_frame_field_flag");
+        assert_eq!(sps.mb_height, 2);
+        assert_eq!(sps.height(), 32);
+        let mut sps_list: [Option<Sps>; 32] = Default::default();
+        sps_list[0] = Some(sps);
+        let pps = parse_pps(&enc.pps_rbsp, &sps_list).unwrap();
+        let mut pps_list: [Option<Pps>; 256] = std::array::from_fn(|_| None);
+        pps_list[0] = Some(pps);
+
+        // The IDR slice NAL: strip the start code and NAL header, undo
+        // emulation prevention, parse the slice header.
+        let data = packet.data.data();
+        let start = data
+            .windows(4)
+            .rposition(|w| w == [0, 0, 0, 1])
+            .expect("start code");
+        let nal = &data[start + 5..]; // start code and NAL header
+        let mut rbsp = Vec::with_capacity(nal.len());
+        let mut i = 0;
+        while i < nal.len() {
+            if i + 2 < nal.len() && nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] == 3 {
+                rbsp.push(0);
+                rbsp.push(0);
+                i += 3;
+            } else {
+                rbsp.push(nal[i]);
+                i += 1;
+            }
+        }
+        let hdr = parse_slice_header(&rbsp, NalUnitType::Idr, 3, &sps_list, &pps_list).unwrap();
+        assert!(!hdr.field_pic_flag, "field_pic_flag");
+        assert!(!hdr.bottom_field_flag);
     }
 
     /// A textured picture with strong per-frame change (the roundtrip

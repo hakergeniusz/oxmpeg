@@ -448,9 +448,20 @@ fn gather_8x8(
 /// been reconstructed: they belong to block `(bx+1, by-1)`, which the 8x8-group
 /// block scan has visited unless it lies in a later group or outside the
 /// macroblock to the right.
-fn top_right_4x4(mb_x: usize, mb_y: usize, mb_width: usize, bx: usize, by: usize) -> bool {
+fn top_right_4x4(
+    mb_x: usize,
+    mb_y: usize,
+    mb_width: usize,
+    bx: usize,
+    by: usize,
+    mbaff: bool,
+) -> bool {
     if by == 0 {
-        mb_y > 0 && (bx < 3 || mb_x + 1 < mb_width)
+        // MBAFF codes a picture in macroblock pairs (top, bottom per column),
+        // so the MB to the right of a pair-bottom MB is not reconstructed yet
+        // and the decoder treats its samples as unavailable.
+        let right_coded = mb_x + 1 < mb_width && !(mbaff && !mb_y.is_multiple_of(2));
+        mb_y > 0 && (bx < 3 || right_coded)
     } else if bx == 3 {
         false
     } else {
@@ -462,9 +473,19 @@ fn top_right_4x4(mb_x: usize, mb_y: usize, mb_width: usize, bx: usize, by: usize
 /// been reconstructed: the top-right block is in the previous picture row when
 /// it is above the macroblock, and only the left block of the bottom row has
 /// it inside the macroblock.
-fn top_right_8x8(mb_x: usize, mb_y: usize, mb_width: usize, bx8: usize, by8: usize) -> bool {
+fn top_right_8x8(
+    mb_x: usize,
+    mb_y: usize,
+    mb_width: usize,
+    bx8: usize,
+    by8: usize,
+    mbaff: bool,
+) -> bool {
     if by8 == 0 {
-        mb_y > 0 && (bx8 == 0 || mb_x + 1 < mb_width)
+        // See top_right_4x4: the right neighbour of a pair-bottom MB is coded
+        // later in MBAFF pair order.
+        let right_coded = mb_x + 1 < mb_width && !(mbaff && !mb_y.is_multiple_of(2));
+        mb_y > 0 && (bx8 == 0 || right_coded)
     } else {
         bx8 == 0
     }
@@ -794,6 +815,13 @@ pub struct MbCoder {
     /// across the picture (an 8x8 mode is broadcast to its four sub-blocks).
     /// Neighbouring macroblocks read it for the most-probable-mode syntax.
     intra_modes: Vec<u8>,
+    /// Whether the stream is MBAFF (`mb_adaptive_frame_field_flag = 1`):
+    /// each macroblock pair then carries `mb_field_decoding_flag` in CAVLC.
+    mbaff: bool,
+    /// Whether the current pair's `mb_field_decoding_flag` was already
+    /// written: CAVLC places it once, after a flushed `mb_skip_run` or before
+    /// the top macroblock's data.
+    pair_field_written: bool,
 }
 
 impl MbCoder {
@@ -858,6 +886,26 @@ impl MbCoder {
             // Decoders treat a neighbour that is not I_NxN as Intra_4x4 DC
             // when constrained_intra_pred_flag is 0 (this stream signals 0).
             intra_modes: vec![2; mb_width * 4 * mb_height * 4],
+            mbaff: false,
+            pair_field_written: false,
+        }
+    }
+
+    /// Enables MBAFF pair syntax: CAVLC then writes
+    /// `mb_field_decoding_flag` once per macroblock pair.
+    pub fn set_mbaff(&mut self, mbaff: bool) {
+        self.mbaff = mbaff;
+    }
+
+    /// Writes `mb_field_decoding_flag` for the current pair if the syntax
+    /// still needs it. M0 codes every pair in frame mode, so the flag is 0.
+    ///
+    /// CAVLC reads it at the top macroblock of a pair, right after a flushed
+    /// `mb_skip_run` when the run ends there (FFmpeg h264_cavlc.c:689-701).
+    fn put_pair_field_flag(&mut self, bw: &mut BitWriter) {
+        if self.mbaff && !self.pair_field_written {
+            bw.put_bit(false); // mb_field_decoding_flag: frame-coded pair
+            self.pair_field_written = true;
         }
     }
 
@@ -1099,6 +1147,11 @@ impl MbCoder {
         self.is_intra[mb_y * self.mb_width + mb_x] = true;
         self.mb_kind[mb_y * self.mb_width + mb_x] = MBK_INTRA;
         self.transform_8x8[mb_y * self.mb_width + mb_x] = false;
+        if self.mbaff && mb_y.is_multiple_of(2) {
+            // Every pair of an I slice is coded: the flag is at the top MB.
+            self.pair_field_written = false;
+            self.put_pair_field_flag(bw);
+        }
         if pcm == PcmMode::Force {
             self.write_pcm(bw, source, recon, mb_x, mb_y, 0);
             self.mark_dc_modes(mb_x, mb_y);
@@ -1489,7 +1542,7 @@ impl MbCoder {
             let y = y0 + by * 4;
             let has_top = by > 0 || mb_y > 0;
             let has_left = bx > 0 || mb_x > 0;
-            let has_top_right = top_right_4x4(mb_x, mb_y, mb_width, bx, by);
+            let has_top_right = top_right_4x4(mb_x, mb_y, mb_width, bx, by, self.mbaff);
             let (top, left, top_left) =
                 gather_4x4(&recon.luma, stride, x, y, has_top, has_left, has_top_right);
 
@@ -1635,7 +1688,7 @@ impl MbCoder {
             let y = y0 + by8 * 8;
             let has_top = by8 > 0 || mb_y > 0;
             let has_left = bx8 > 0 || mb_x > 0;
-            let has_top_right = top_right_8x8(mb_x, mb_y, mb_width, bx8, by8);
+            let has_top_right = top_right_8x8(mb_x, mb_y, mb_width, bx8, by8, self.mbaff);
             let has_top_left = top_left_available(mb_x, mb_y, bx8, by8);
             let (top, left, top_left) =
                 gather_8x8(&recon.luma, stride, x, y, has_top, has_left, has_top_right);
@@ -2238,8 +2291,12 @@ impl MbCoder {
         skip_run: u32,
     ) -> u32 {
         self.is_intra[mb_y * self.mb_width + mb_x] = false;
+        if self.mbaff && mb_y.is_multiple_of(2) {
+            self.pair_field_written = false;
+        }
         if pcm == PcmMode::Force {
             bw.put_ue(skip_run);
+            self.put_pair_field_flag(bw);
             self.write_pcm(bw, source, recon, mb_x, mb_y, P_SLICE_INTRA_OFFSET);
             self.set_mv_intra(mb_x, mb_y);
             self.is_intra[mb_y * self.mb_width + mb_x] = true;
@@ -2359,6 +2416,7 @@ impl MbCoder {
 
         // A coded macroblock ends the current skip run.
         bw.put_ue(skip_run);
+        self.put_pair_field_flag(bw);
         match best_mode {
             1 => {
                 self.write_p16x16(
@@ -5951,8 +6009,12 @@ impl MbCoder {
         let mb_idx = mb_y * self.mb_width + mb_x;
         self.is_intra[mb_idx] = false;
         self.transform_8x8[mb_idx] = false;
+        if self.mbaff && mb_y.is_multiple_of(2) {
+            self.pair_field_written = false;
+        }
         if pcm == PcmMode::Force {
             bw.put_ue(skip_run);
+            self.put_pair_field_flag(bw);
             self.write_pcm(bw, source, recon, mb_x, mb_y, B_SLICE_INTRA_OFFSET);
             self.set_mv_intra(mb_x, mb_y);
             self.is_intra[mb_idx] = true;
@@ -6129,6 +6191,7 @@ impl MbCoder {
             return skip_run + 1;
         }
         bw.put_ue(skip_run);
+        self.put_pair_field_flag(bw);
         match best_mode {
             1 => {
                 self.write_b_direct_cavlc(bw, source, recon, refs, &blocks, mb_x, mb_y);
