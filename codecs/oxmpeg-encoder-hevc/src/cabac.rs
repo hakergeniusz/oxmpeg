@@ -147,6 +147,14 @@ impl CabacEncoder {
         }
     }
 
+    /// Fractional bits of the codeword not yet written to the `BitWriter`:
+    /// pending carry-propagation bits plus the information still held in the
+    /// current interval. Added to the written-bit count this gives a smooth
+    /// rate estimate for RD comparisons between trial encodings.
+    pub fn pending_cost(&self) -> f64 {
+        self.outstanding as f64 + (512.0 / f64::from(self.range)).log2()
+    }
+
     /// `EncodeDecision` (H.265 9.3.5.5): one context-coded bin, updating the
     /// context model exactly as the decoder's 9.3.4.3.2.2 transition does.
     pub fn encode_bin(&mut self, out: &mut BitWriter, state: &mut u8, bin: bool) {
