@@ -83,6 +83,7 @@ use oxmpeg_sub_image_oxideav as _;
 use oxmpeg_subtitle_oxideav as _;
 use oxmpeg_symphonia as _;
 use oxmpeg_vorbis_enc as _;
+use vp9_native as _;
 
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
 use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
