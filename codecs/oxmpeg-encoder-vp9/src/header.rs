@@ -63,6 +63,7 @@ pub(crate) fn write_uncompressed_header(
     height: u32,
     compressed_header_size: u16,
     base_q_idx: u8,
+    filter_level: u8,
 ) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.put_bits(FRAME_MARKER, 2);
@@ -83,8 +84,9 @@ pub(crate) fn write_uncompressed_header(
     w.put_bit(false); // refresh_frame_context
     w.put_bit(false); // frame_parallel_decoding_mode
     w.put_bits(0, 2); // frame_context_idx (ignored for keyframes)
-    // Loop filter: level 0 disables filtering.
-    w.put_bits(0, 6); // filter_level
+    // Loop filter. Level 0 disables filtering; the level is chosen by the
+    // encoder from the reconstructed frame (see tile::choose_filter_level).
+    w.put_bits(u32::from(filter_level), 6); // filter_level
     w.put_bits(0, 3); // sharpness_level
     w.put_bit(false); // mode_ref_delta_enabled
     // Quantization. `base_q_idx` must be non-zero: index 0 with all deltas
@@ -118,22 +120,43 @@ pub(crate) fn write_uncompressed_header(
     w.into_bytes()
 }
 
-/// Write the compressed header for a keyframe whose only tx size is 4x4.
+/// Write the compressed header for a keyframe that selects 4x4 or 8x8
+/// transforms per block.
 ///
 /// Mirrors the compressed-header section of `decode_frame_header`: marker
-/// bit, tx mode (two literal bits when not lossless), the coefficient
-/// probability update flag for TX_4X4, and the three skip probability
-/// update flags. All updates are declined, so the decoder keeps the default
-/// probabilities.
-pub(crate) fn write_compressed_header() -> Vec<u8> {
+/// bit, tx mode (two literal bits when not lossless, plus the select bit),
+/// the tx probability update flags, one coefficient probability update flag
+/// per tx size in the frame, and the three skip probability update flags.
+/// `tx_select` false keeps ONLY_4X4. All updates are declined, so the
+/// decoder keeps the default probabilities.
+pub(crate) fn write_compressed_header(tx_select: bool) -> Vec<u8> {
     // `BoolEncoder::new` writes the priming bit, which is the compressed
     // header marker bit.
     let mut be = BoolEncoder::new();
-    // tx_mode: two literal bits, 0 = ONLY_4X4.
-    be.put_bit(false);
-    be.put_bit(false);
-    // Coefficient probability update flag (one tx size in use).
-    be.put_bit(false);
+    if tx_select {
+        // tx_mode: two literal bits "11" then one more bit, 4 = SELECT.
+        be.put_bit(true);
+        be.put_bit(true);
+        be.put_bit(true);
+        // Tx probability updates (tx8p, tx16p, tx32p), all declined.
+        for _ in 0..2 {
+            be.put(false, 252);
+        }
+        for _ in 0..4 {
+            be.put(false, 252);
+        }
+        for _ in 0..6 {
+            be.put(false, 252);
+        }
+    } else {
+        // tx_mode: two literal bits, 0 = ONLY_4X4.
+        be.put_bit(false);
+        be.put_bit(false);
+    }
+    // Coefficient probability update flags, one per tx size in use.
+    for _ in 0..if tx_select { 4 } else { 1 } {
+        be.put_bit(false);
+    }
     // Skip probability updates.
     for _ in 0..3 {
         be.put(false, 252);
@@ -147,7 +170,7 @@ mod tests {
 
     #[test]
     fn uncompressed_header_is_byte_aligned() {
-        let bytes = write_uncompressed_header(320, 240, 4, 60);
+        let bytes = write_uncompressed_header(320, 240, 4, 60, 0);
         // 96 header bits + the 16-bit compressed-header size = 14 bytes.
         assert_eq!(bytes.len(), 14);
         // Frame marker 0b10, profile 0, show_existing 0, keyframe 0, show 1,

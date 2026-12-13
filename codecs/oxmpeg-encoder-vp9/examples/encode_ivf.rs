@@ -1,6 +1,7 @@
 //! Encode a raw YUV 4:2:0 file into a VP9 keyframe IVF.
 //!
-//! Usage: `encode_ivf <input.yuv> <width> <height> <output.ivf> [frames] [qp]`
+//! Usage: `encode_ivf <input.yuv> <width> <height> <output.ivf> [frames] [qp]
+//! [tx_select] [tx_lambda_pct]`
 //!
 //! Every frame is coded as an intra keyframe with a searched intra mode and a
 //! quantised residual. `qp` is the VP9 `base_q_idx` (default 60).
@@ -62,6 +63,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     builder.height = height;
     builder.pixel_format = PixelFormat::Yuv420p;
     builder.options.set("qp", qp.to_string());
+    if let Some(tx) = args.get(7) {
+        builder.options.set("tx_select", tx.clone());
+    }
+    if let Some(pct) = args.get(8) {
+        builder.options.set("tx_lambda_pct", pct.clone());
+    }
     let mut encoder = Vp9Encoder::new(&builder)?;
 
     let io = FileIo::create(&args[4])?;

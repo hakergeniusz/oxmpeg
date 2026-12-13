@@ -31,6 +31,11 @@ pub struct Vp9Encoder {
     height: u32,
     /// Base quantiser index (`base_q_idx`), 1..=255.
     qp: u8,
+    /// Whether the per-block RD search may pick 8x8 transforms
+    /// (`tx_mode = TX_MODE_SELECT`). Off forces 4x4 only.
+    tx_select: bool,
+    /// Lambda scale (percent) for the transform-size part of the RD search.
+    tx_lambda_pct: u32,
     pending: VecDeque<Frame>,
     draining: bool,
 }
@@ -53,10 +58,18 @@ impl Vp9Encoder {
         if qp == 0 {
             return Err(Error::InvalidArgument);
         }
+        let tx_select = builder.options.get_i64("tx_select").unwrap_or(1) != 0;
+        let tx_lambda_pct = builder
+            .options
+            .get_i64("tx_lambda_pct")
+            .unwrap_or(100)
+            .clamp(0, 10000) as u32;
         Ok(Self {
             width: builder.width,
             height: builder.height,
             qp,
+            tx_select,
+            tx_lambda_pct,
             pending: VecDeque::new(),
             draining: false,
         })
@@ -123,9 +136,22 @@ impl Vp9Encoder {
     fn encode_keyframe(&self, frame: &Frame) -> Result<Vec<u8>> {
         let (width, height) = self.geometry(frame)?;
         let src = self.source(frame, width, height)?;
-        let compressed = write_compressed_header();
-        let tile = write_tile(width, height, self.qp, &src);
-        let mut data = write_uncompressed_header(width, height, compressed.len() as u16, self.qp);
+        let compressed = write_compressed_header(self.tx_select);
+        let tile = write_tile(
+            width,
+            height,
+            self.qp,
+            &src,
+            self.tx_select,
+            self.tx_lambda_pct,
+        );
+        let mut data = write_uncompressed_header(
+            width,
+            height,
+            compressed.len() as u16,
+            self.qp,
+            tile.filter_level,
+        );
         data.extend_from_slice(&compressed);
         data.extend_from_slice(&tile.data);
         // A frame whose last byte is in 0xc0..=0xff is read as a VP9

@@ -136,7 +136,7 @@ pub struct SegmentationParams {
 }
 
 /// All parsed fields from one VP9 frame header.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FrameHeader {
     pub profile: BitstreamProfile,
     pub show_existing_frame: bool,

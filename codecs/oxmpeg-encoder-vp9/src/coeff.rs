@@ -9,27 +9,41 @@
 //! the values already coded in this block, exactly as the decoder does it.
 
 use oxmpeg_codec_vp9::data::{
-    COL_SCAN_4X4, COL_SCAN_4X4_NB, DEFAULT_SCAN_4X4, DEFAULT_SCAN_4X4_NB, PARETO8, ROW_SCAN_4X4,
-    ROW_SCAN_4X4_NB,
+    COL_SCAN_4X4, COL_SCAN_4X4_NB, COL_SCAN_8X8, COL_SCAN_8X8_NB, DEFAULT_SCAN_4X4,
+    DEFAULT_SCAN_4X4_NB, DEFAULT_SCAN_8X8, DEFAULT_SCAN_8X8_NB, PARETO8, ROW_SCAN_4X4,
+    ROW_SCAN_4X4_NB, ROW_SCAN_8X8, ROW_SCAN_8X8_NB,
 };
+use oxmpeg_codec_vp9::types::TxSize;
 
 use crate::bool_encoder::BoolEncoder;
 
-/// Coefficient counts per band for a 4x4 transform.
+/// Coefficient counts per band for a transform size.
 ///
-/// Mirrors `BAND_COUNTS[TX_4X4]` in `oxmpeg-codec-vp9/src/block.rs`
-/// (FFmpeg's `band_counts`, vp9block.c); the six bands cover the 16 positions.
-pub(crate) const BAND_COUNTS_4X4: [i16; 6] = [1, 2, 3, 4, 3, 3];
+/// Mirrors `BAND_COUNTS` in `oxmpeg-codec-vp9/src/block.rs` (FFmpeg's
+/// `band_counts`, vp9block.c); the six bands cover every coefficient.
+pub(crate) fn band_counts(tx_size: TxSize) -> [i16; 6] {
+    match tx_size {
+        TxSize::Tx4x4 => [1, 2, 3, 4, 3, 3],
+        _ => [1, 2, 3, 4, 11, 43],
+    }
+}
 
-/// Select the 4x4 scan order and neighbour table for a transform type.
+/// Select the scan order and neighbour table for a luma transform block.
 ///
 /// `txtp` is the decoder's `TxType` value: 0 = DCT_DCT, 1 = DCT_ADST,
 /// 2 = ADST_DCT, 3 = ADST_ADST. Mirrors `select_scan_y` in block.rs.
-pub(crate) fn scan_4x4(txtp: usize) -> (&'static [i16; 16], &'static [[i16; 2]; 16]) {
-    match txtp {
-        1 => (&COL_SCAN_4X4, &COL_SCAN_4X4_NB),
-        2 => (&ROW_SCAN_4X4, &ROW_SCAN_4X4_NB),
-        _ => (&DEFAULT_SCAN_4X4, &DEFAULT_SCAN_4X4_NB),
+pub(crate) fn scan_y(tx_size: TxSize, txtp: usize) -> (&'static [i16], &'static [[i16; 2]]) {
+    match tx_size {
+        TxSize::Tx4x4 => match txtp {
+            1 => (&COL_SCAN_4X4, &COL_SCAN_4X4_NB),
+            2 => (&ROW_SCAN_4X4, &ROW_SCAN_4X4_NB),
+            _ => (&DEFAULT_SCAN_4X4, &DEFAULT_SCAN_4X4_NB),
+        },
+        _ => match txtp {
+            1 => (&COL_SCAN_8X8, &COL_SCAN_8X8_NB),
+            2 => (&ROW_SCAN_8X8, &ROW_SCAN_8X8_NB),
+            _ => (&DEFAULT_SCAN_8X8, &DEFAULT_SCAN_8X8_NB),
+        },
     }
 }
 
@@ -147,28 +161,30 @@ fn write_magnitude(be: &mut BoolEncoder, val: i32, tp: &[u8; 11]) {
 /// intra/inter class, `nnz` the neighbour context for the first coefficient.
 pub(crate) fn write_coeffs_block(
     be: &mut BoolEncoder,
-    q: &[i32; 16],
+    q: &[i32],
     p: &[[[u8; 3]; 6]; 6],
     nnz: usize,
-    scan: &[i16; 16],
-    nb: &[[i16; 2]; 16],
+    scan: &[i16],
+    nb: &[[i16; 2]],
+    band_counts: &[i16; 6],
 ) -> usize {
     // End of block: one past the last non-zero coefficient in scan order.
     let eob = scan
         .iter()
+        .take(q.len())
         .rposition(|&rc| q[rc as usize] != 0)
         .map_or(0, |i| i + 1);
 
     let mut nnz = nnz.min(5);
     let mut band = 0usize;
-    let mut band_left = BAND_COUNTS_4X4[0] as usize;
-    let mut cache = [0u8; 16];
+    let mut band_left = band_counts[0] as usize;
+    let mut cache = [0u8; 1024];
     let mut i = 0usize;
     // The decoder reads an EOB flag before the first coefficient and after
     // every non-zero one.
     let mut read_eob = true;
 
-    while i < 16 {
+    while i < q.len() {
         if read_eob {
             let tp = expand_coef_prob(&p[band][nnz]);
             let more = i < eob;
@@ -187,7 +203,7 @@ pub(crate) fn write_coeffs_block(
             if band_left == 0 {
                 band += 1;
                 if band < 6 {
-                    band_left = BAND_COUNTS_4X4[band] as usize;
+                    band_left = band_counts[band] as usize;
                 }
             }
             let c0 = cache[nb[i][0] as usize];
@@ -202,7 +218,7 @@ pub(crate) fn write_coeffs_block(
             if band_left == 0 {
                 band += 1;
                 if band < 6 {
-                    band_left = BAND_COUNTS_4X4[band] as usize;
+                    band_left = band_counts[band] as usize;
                 }
             }
             be.put_bit(val < 0);
@@ -221,14 +237,14 @@ pub(crate) fn write_coeffs_block(
 mod tests {
     use super::*;
     use oxmpeg_codec_vp9::bool_decoder::BoolDecoder;
-    use oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS;
+    use oxmpeg_codec_vp9::data::{DEFAULT_COEF_PROBS, DEFAULT_SCAN_8X8, DEFAULT_SCAN_8X8_NB};
 
     /// Round-trip a block through the encoder and a decoder-side model of
     /// `decode_coeffs_block`'s token reads (same tree, same contexts), and
     /// check the coefficients come back unchanged.
     #[test]
     fn tokens_roundtrip_through_the_decoder_tree() {
-        let p = &DEFAULT_COEF_PROBS[0][0][0];
+        let p4 = &DEFAULT_COEF_PROBS[0][0][0];
         let cases: [[i32; 16]; 3] = [
             [0; 16],
             [40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -236,25 +252,80 @@ mod tests {
         ];
         for q in cases {
             let mut be = BoolEncoder::new();
-            write_coeffs_block(&mut be, &q, p, 0, &DEFAULT_SCAN_4X4, &DEFAULT_SCAN_4X4_NB);
+            write_coeffs_block(
+                &mut be,
+                &q,
+                p4,
+                0,
+                &DEFAULT_SCAN_4X4,
+                &DEFAULT_SCAN_4X4_NB,
+                &band_counts(TxSize::Tx4x4),
+            );
             let data = be.finish();
             let mut bd = BoolDecoder::new(&data).expect("stream");
             assert!(!bd.get_prob(128), "marker bit");
-            let decoded = read_block(&mut bd, p);
+            let decoded = read_block(
+                &mut bd,
+                p4,
+                &DEFAULT_SCAN_4X4,
+                &DEFAULT_SCAN_4X4_NB,
+                &band_counts(TxSize::Tx4x4),
+                16,
+            );
             assert_eq!(decoded, q.to_vec());
         }
     }
 
+    /// The same round trip for an 8x8 transform block.
+    #[test]
+    fn tokens_roundtrip_8x8() {
+        let p8 = &DEFAULT_COEF_PROBS[1][0][0];
+        let mut q = [0i32; 64];
+        q[0] = 12;
+        q[1] = -5;
+        q[9] = 3;
+        q[63] = 1;
+        let mut be = BoolEncoder::new();
+        write_coeffs_block(
+            &mut be,
+            &q,
+            p8,
+            0,
+            &DEFAULT_SCAN_8X8,
+            &DEFAULT_SCAN_8X8_NB,
+            &band_counts(TxSize::Tx8x8),
+        );
+        let data = be.finish();
+        let mut bd = BoolDecoder::new(&data).expect("stream");
+        assert!(!bd.get_prob(128), "marker bit");
+        let decoded = read_block(
+            &mut bd,
+            p8,
+            &DEFAULT_SCAN_8X8,
+            &DEFAULT_SCAN_8X8_NB,
+            &band_counts(TxSize::Tx8x8),
+            64,
+        );
+        assert_eq!(decoded, q.to_vec());
+    }
+
     /// Minimal decoder-side reader mirroring `decode_coeffs_block`.
-    fn read_block(bd: &mut BoolDecoder<'_>, p: &[[[u8; 3]; 6]; 6]) -> Vec<i32> {
-        let mut out = vec![0i32; 16];
+    fn read_block(
+        bd: &mut BoolDecoder<'_>,
+        p: &[[[u8; 3]; 6]; 6],
+        scan: &[i16],
+        nb: &[[i16; 2]],
+        band_counts: &[i16; 6],
+        n: usize,
+    ) -> Vec<i32> {
+        let mut out = vec![0i32; n];
         let mut nnz = 0usize;
         let mut band = 0usize;
-        let mut band_left = BAND_COUNTS_4X4[0] as usize;
-        let mut cache = [0u8; 16];
+        let mut band_left = band_counts[0] as usize;
+        let mut cache = [0u8; 1024];
         let mut i = 0usize;
         'outer: loop {
-            if i >= 16 {
+            if i >= n {
                 break;
             }
             let tp = expand_coef_prob(&p[band][nnz]);
@@ -268,16 +339,16 @@ mod tests {
                     if band_left == 0 {
                         band += 1;
                         if band < 6 {
-                            band_left = BAND_COUNTS_4X4[band] as usize;
+                            band_left = band_counts[band] as usize;
                         }
                     }
-                    let rc = DEFAULT_SCAN_4X4[i] as usize;
+                    let rc = scan[i] as usize;
                     cache[rc] = 0;
-                    let c0 = cache[DEFAULT_SCAN_4X4_NB[i][0] as usize];
-                    let c1 = cache[DEFAULT_SCAN_4X4_NB[i][1] as usize];
+                    let c0 = cache[nb[i][0] as usize];
+                    let c1 = cache[nb[i][1] as usize];
                     nnz = (((1 + u32::from(c0) + u32::from(c1)) >> 1) as usize).min(5);
                     i += 1;
-                    if i >= 16 {
+                    if i >= n {
                         break 'outer;
                     }
                     continue;
@@ -330,15 +401,15 @@ mod tests {
             if band_left == 0 {
                 band += 1;
                 if band < 6 {
-                    band_left = BAND_COUNTS_4X4[band] as usize;
+                    band_left = band_counts[band] as usize;
                 }
             }
-            let rc = DEFAULT_SCAN_4X4[i] as usize;
+            let rc = scan[i] as usize;
             let sign = bd.get();
             out[rc] = if sign { -val } else { val };
             cache[rc] = cache_class(val);
-            let c0 = cache[DEFAULT_SCAN_4X4_NB[i][0] as usize];
-            let c1 = cache[DEFAULT_SCAN_4X4_NB[i][1] as usize];
+            let c0 = cache[nb[i][0] as usize];
+            let c1 = cache[nb[i][1] as usize];
             nnz = (((1 + u32::from(c0) + u32::from(c1)) >> 1) as usize).min(5);
             i += 1;
         }
