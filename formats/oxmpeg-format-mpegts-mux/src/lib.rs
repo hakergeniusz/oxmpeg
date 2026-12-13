@@ -6,11 +6,13 @@
 //! emits the mandatory PSI tables (PAT, PMT, SDT) and wraps elementary
 //! stream data in PES packets with PTS/DTS and PCR where applicable.
 //!
-//! Only the default, non-multiprogram, VBR mode of the FFmpeg muxer is
-//! implemented: one DVB service, PMT on PID 0x1000, elementary streams on
-//! PIDs starting at 0x0100, PCR carried on the first video stream. Options
-//! such as `latm`, `system_b`, `m2ts`, `nit` and `resend_headers` are not
-//! available through the frozen `Muxer` trait.
+//! VBR mode of the FFmpeg muxer. By default there is one DVB service: PMT on
+//! PID 0x1000, elementary streams on PIDs starting at 0x0100, PCR carried on
+//! the first video stream. `Muxer::set_programs()` instead writes one service
+//! per supplied [`Program`] (PAT program number, PMT PID, PCR PID and the
+//! streams listed by the program), mirroring FFmpeg's `s->nb_programs` path
+//! in `mpegts_init()`. Options such as `latm`, `system_b`, `m2ts`, `nit`
+//! and `resend_headers` are not available through the frozen `Muxer` trait.
 
 mod crc;
 
@@ -21,7 +23,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_core::timestamp::NOPTS_VALUE;
-use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::demuxer::{Program, Stream};
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
@@ -293,19 +295,33 @@ struct StreamState {
     last_pcr: i64,
 }
 
-struct MpegTsMuxer {
-    streams: Vec<StreamState>,
-    pat_cc: u8,
-    sdt_cc: u8,
-    pmt_cc: u8,
-    transport_stream_id: u16,
-    original_network_id: u16,
+/// Mirrors FFmpeg's `MpegTSService`: one DVB service per program.
+struct ServiceState {
+    /// PAT/PMT program number (FFmpeg's `MpegTSService::sid`).
     service_id: u16,
-    tables_version: u8,
+    /// PID carrying this program's PMT.
     pmt_pid: u16,
+    /// PID carrying this program's PCR.
     pcr_pid: u16,
+    pmt_cc: u8,
+    pmt_section: Vec<u8>,
+    /// Indices into `MpegTsMuxer::streams` advertised by this program's PMT.
+    stream_indices: Vec<usize>,
     encoded_service_name: Vec<u8>,
     encoded_provider_name: Vec<u8>,
+}
+
+struct MpegTsMuxer {
+    streams: Vec<StreamState>,
+    services: Vec<ServiceState>,
+    pat_cc: u8,
+    sdt_cc: u8,
+    transport_stream_id: u16,
+    original_network_id: u16,
+    tables_version: u8,
+    /// Programs supplied through `Muxer::set_programs()`. Empty means the
+    /// default single program derived from the output streams.
+    programs: Vec<Program>,
     pes_payload_size: usize,
     first_pcr: i64,
     first_dts_checked: bool,
@@ -313,7 +329,6 @@ struct MpegTsMuxer {
     last_pat_ts: i64,
     last_sdt_ts: i64,
     pat_section: Vec<u8>,
-    pmt_section: Vec<u8>,
     sdt_section: Vec<u8>,
 }
 
@@ -321,17 +336,13 @@ impl MpegTsMuxer {
     fn new() -> Self {
         Self {
             streams: Vec::new(),
+            services: Vec::new(),
             pat_cc: 15,
             sdt_cc: 15,
-            pmt_cc: 15,
             transport_stream_id: 0x0001,
             original_network_id: 0xff01, // DVB_PRIVATE_NETWORK_START
-            service_id: 0x0001,
             tables_version: 0,
-            pmt_pid: PMT_START_PID,
-            pcr_pid: 0x1fff,
-            encoded_service_name: Vec::new(),
-            encoded_provider_name: Vec::new(),
+            programs: Vec::new(),
             pes_payload_size: (DEFAULT_PES_PAYLOAD_SIZE + 14).div_ceil(184) * 184 - 14,
             first_pcr: FIRST_PCR,
             first_dts_checked: false,
@@ -339,18 +350,134 @@ impl MpegTsMuxer {
             last_pat_ts: NOPTS_VALUE,
             last_sdt_ts: NOPTS_VALUE,
             pat_section: Vec::new(),
-            pmt_section: Vec::new(),
             sdt_section: Vec::new(),
         }
     }
 
+    /// Pick the PCR stream of a program like FFmpeg's `select_pcr_streams()`:
+    /// the first video stream, otherwise the first stream. Returns 0x1fff when
+    /// the program has no streams.
+    fn select_pcr_pid(&self, stream_indices: &[usize]) -> u16 {
+        let mut pcr_pid = 0x1fff;
+        let mut pcr_is_video = false;
+        for &si in stream_indices {
+            let st = &self.streams[si];
+            let is_video = st.media_type == MediaType::Video;
+            if pcr_pid == 0x1fff || (!pcr_is_video && is_video) {
+                pcr_pid = st.pid;
+                pcr_is_video = is_video;
+            }
+        }
+        pcr_pid
+    }
+
+    /// (Re)build the service list from `programs` (or the default single
+    /// program) and regenerate the PAT/PMT/SDT sections. Mirrors the service
+    /// setup in FFmpeg's `mpegts_init()`.
+    fn rebuild_services(&mut self) -> Result<()> {
+        self.services.clear();
+
+        if self.programs.is_empty() {
+            let stream_indices: Vec<usize> = (0..self.streams.len()).collect();
+            self.services.push(ServiceState {
+                service_id: 1,
+                pmt_pid: PMT_START_PID,
+                pcr_pid: self.select_pcr_pid(&stream_indices),
+                pmt_cc: 15,
+                pmt_section: Vec::new(),
+                stream_indices,
+                encoded_service_name: encode_str8(&format!("{DEFAULT_SERVICE_NAME}01"))?,
+                encoded_provider_name: encode_str8(DEFAULT_PROVIDER_NAME)?,
+            });
+        } else {
+            for (i, program) in self.programs.iter().enumerate() {
+                // FFmpeg uses AVProgram::id as the service id; fall back to
+                // program_num so metadata read from a demuxer roundtrips.
+                let service_id = if program.program_num != 0 {
+                    program.program_num
+                } else {
+                    program.id
+                };
+                if service_id == 0 || service_id > u32::from(u16::MAX) {
+                    return Err(Error::InvalidArgument);
+                }
+                let pmt_pid = if program.pmt_pid != 0 {
+                    program.pmt_pid
+                } else {
+                    PMT_START_PID.wrapping_add(i as u16)
+                };
+                if pmt_pid <= 0x000f || pmt_pid == 0x1fff {
+                    return Err(Error::InvalidArgument);
+                }
+                let stream_indices: Vec<usize> = if program.stream_indices.is_empty() {
+                    // No explicit mapping: advertise every output stream.
+                    (0..self.streams.len()).collect()
+                } else {
+                    program.stream_indices.clone()
+                };
+                if stream_indices.iter().any(|&si| si >= self.streams.len()) {
+                    return Err(Error::StreamNotFound);
+                }
+                let pcr_pid = if program.pcr_pid != 0 {
+                    if program.pcr_pid != 0x1fff
+                        && !self.streams.iter().any(|s| s.pid == program.pcr_pid)
+                    {
+                        return Err(Error::InvalidArgument);
+                    }
+                    program.pcr_pid
+                } else {
+                    self.select_pcr_pid(&stream_indices)
+                };
+                let service_name = program
+                    .metadata
+                    .get("service_name")
+                    .or_else(|| program.metadata.get("title"))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{DEFAULT_SERVICE_NAME}{:02}", i + 1));
+                let provider_name = program
+                    .metadata
+                    .get("service_provider")
+                    .unwrap_or(DEFAULT_PROVIDER_NAME);
+                self.services.push(ServiceState {
+                    service_id: service_id as u16,
+                    pmt_pid,
+                    pcr_pid,
+                    pmt_cc: 15,
+                    pmt_section: Vec::new(),
+                    stream_indices,
+                    encoded_service_name: encode_str8(&service_name)?,
+                    encoded_provider_name: encode_str8(provider_name)?,
+                });
+            }
+            // Duplicate program numbers or PMT PIDs make an ambiguous TS.
+            for (i, a) in self.services.iter().enumerate() {
+                for b in &self.services[i + 1..] {
+                    if a.service_id == b.service_id || a.pmt_pid == b.pmt_pid {
+                        return Err(Error::InvalidArgument);
+                    }
+                }
+            }
+        }
+
+        // A new service layout restarts PCR scheduling for the affected pids.
+        for st in &mut self.streams {
+            st.pcr_period = 0;
+            st.last_pcr = 0;
+        }
+
+        self.build_sections();
+        Ok(())
+    }
+
     /// Build the PAT/PMT/SDT sections. FFmpeg emits them lazily on the first
     /// PES packet; we only prepare them here.
-    fn build_sections(&mut self) -> Result<()> {
-        // PAT: program_number -> PMT pid.
-        let mut pat_body = Vec::with_capacity(4);
-        pat_body.extend_from_slice(&self.service_id.to_be_bytes());
-        pat_body.extend_from_slice(&(0xe000 | self.pmt_pid).to_be_bytes());
+    fn build_sections(&mut self) {
+        // PAT: one program_number -> PMT pid entry per service.
+        let mut pat_body = Vec::with_capacity(4 * self.services.len());
+        for service in &self.services {
+            pat_body.extend_from_slice(&service.service_id.to_be_bytes());
+            pat_body.extend_from_slice(&(0xe000 | service.pmt_pid).to_be_bytes());
+        }
         self.pat_section = build_section(
             PAT_TID,
             self.transport_stream_id,
@@ -359,49 +486,59 @@ impl MpegTsMuxer {
             &pat_body,
         );
 
-        // PMT: PCR pid, program_info_length = 0, then one entry per stream.
-        let mut pmt_body = Vec::with_capacity(5 + 5 * self.streams.len());
-        pmt_body.extend_from_slice(&(0xe000 | self.pcr_pid).to_be_bytes());
-        pmt_body.extend_from_slice(&0xf000u16.to_be_bytes());
-        for st in &self.streams {
-            pmt_body.push(st.stream_type);
-            pmt_body.extend_from_slice(&(0xe000 | st.pid).to_be_bytes());
-            let desc_len = st
-                .language_descriptor
-                .as_ref()
-                .map_or(0, |d| d.len() as u16);
-            pmt_body.extend_from_slice(&(0xf000 | desc_len).to_be_bytes());
-            if let Some(desc) = &st.language_descriptor {
-                pmt_body.extend_from_slice(desc);
+        // PMT per service: PCR pid, program_info_length = 0, then one entry
+        // per advertised stream.
+        for service in &mut self.services {
+            let mut pmt_body = Vec::with_capacity(5 + 5 * service.stream_indices.len());
+            pmt_body.extend_from_slice(&(0xe000 | service.pcr_pid).to_be_bytes());
+            pmt_body.extend_from_slice(&0xf000u16.to_be_bytes());
+            for &si in &service.stream_indices {
+                let st = &self.streams[si];
+                pmt_body.push(st.stream_type);
+                pmt_body.extend_from_slice(&(0xe000 | st.pid).to_be_bytes());
+                let desc_len = st
+                    .language_descriptor
+                    .as_ref()
+                    .map_or(0, |d| d.len() as u16);
+                pmt_body.extend_from_slice(&(0xf000 | desc_len).to_be_bytes());
+                if let Some(desc) = &st.language_descriptor {
+                    pmt_body.extend_from_slice(desc);
+                }
             }
+            service.pmt_section = build_section(
+                PMT_TID,
+                service.service_id,
+                self.tables_version,
+                0xb000,
+                &pmt_body,
+            );
         }
-        self.pmt_section = build_section(
-            PMT_TID,
-            self.service_id,
-            self.tables_version,
-            0xb000,
-            &pmt_body,
-        );
 
-        // SDT: one service descriptor with provider and service name.
-        let mut desc = Vec::with_capacity(
-            3 + self.encoded_provider_name.len() + self.encoded_service_name.len(),
-        );
-        desc.push(SERVICE_DESCRIPTOR);
-        desc.push((1 + self.encoded_provider_name.len() + self.encoded_service_name.len()) as u8);
-        desc.push(MPEGTS_SERVICE_TYPE_DIGITAL_TV);
-        desc.extend_from_slice(&self.encoded_provider_name);
-        desc.extend_from_slice(&self.encoded_service_name);
-
-        let mut sdt_body = Vec::with_capacity(3 + 5 + desc.len());
+        // SDT: one service descriptor with provider and service name per
+        // service.
+        let mut sdt_body = Vec::with_capacity(3 + 5 * self.services.len());
         sdt_body.extend_from_slice(&self.original_network_id.to_be_bytes());
         sdt_body.push(0xff); // reserved_future_use
-        sdt_body.extend_from_slice(&self.service_id.to_be_bytes());
-        sdt_body.push(0xfc); // no EIT information
-        // running_status = 4 ("running") gives the top bit; free_ca_mode = 0.
-        let desc_list_len = 0x8000u16 | desc.len() as u16;
-        sdt_body.extend_from_slice(&desc_list_len.to_be_bytes());
-        sdt_body.extend_from_slice(&desc);
+        for service in &self.services {
+            let mut desc = Vec::with_capacity(
+                3 + service.encoded_provider_name.len() + service.encoded_service_name.len(),
+            );
+            desc.push(SERVICE_DESCRIPTOR);
+            desc.push(
+                (1 + service.encoded_provider_name.len() + service.encoded_service_name.len())
+                    as u8,
+            );
+            desc.push(MPEGTS_SERVICE_TYPE_DIGITAL_TV);
+            desc.extend_from_slice(&service.encoded_provider_name);
+            desc.extend_from_slice(&service.encoded_service_name);
+
+            sdt_body.extend_from_slice(&service.service_id.to_be_bytes());
+            sdt_body.push(0xfc); // no EIT information
+            // running_status = 4 ("running") gives the top bit; free_ca_mode = 0.
+            let desc_list_len = 0x8000u16 | desc.len() as u16;
+            sdt_body.extend_from_slice(&desc_list_len.to_be_bytes());
+            sdt_body.extend_from_slice(&desc);
+        }
         self.sdt_section = build_section(
             SDT_TID,
             self.transport_stream_id,
@@ -409,7 +546,6 @@ impl MpegTsMuxer {
             0xf000,
             &sdt_body,
         );
-        Ok(())
     }
 
     /// FFmpeg's `retransmit_si_info()`: send SDT, then PAT and PMT when their
@@ -439,14 +575,16 @@ impl MpegTsMuxer {
             }
             let pat = self.pat_section.clone();
             write_section(io, &mut self.total_size, &mut self.pat_cc, PAT_PID, &pat)?;
-            let pmt = self.pmt_section.clone();
-            write_section(
-                io,
-                &mut self.total_size,
-                &mut self.pmt_cc,
-                self.pmt_pid,
-                &pmt,
-            )?;
+            for service in &mut self.services {
+                let pmt = service.pmt_section.clone();
+                write_section(
+                    io,
+                    &mut self.total_size,
+                    &mut service.pmt_cc,
+                    service.pmt_pid,
+                    &pmt,
+                )?;
+            }
         }
         Ok(())
     }
@@ -455,8 +593,13 @@ impl MpegTsMuxer {
     /// frame rate is available (FFmpeg uses `avg_frame_rate`, which Oxmpeg's
     /// `Stream` does not expose).
     fn ensure_pcr_period(&mut self, si: usize, packet: &Packet) {
+        let pid = self.streams[si].pid;
+        // Only the stream a program selected as its PCR carrier generates PCR.
+        if !self.services.iter().any(|s| s.pcr_pid == pid) {
+            return;
+        }
         let st = &mut self.streams[si];
-        if st.pcr_period != 0 || st.media_type != MediaType::Video {
+        if st.pcr_period != 0 {
             return;
         }
         let frame_period = if packet.duration > 0 {
@@ -651,10 +794,32 @@ impl MpegTsMuxer {
 }
 
 impl Muxer for MpegTsMuxer {
-    fn write_header(&mut self, _io: &mut BufferedIo, streams: &[Stream]) -> Result<()> {
-        self.encoded_provider_name = encode_str8(DEFAULT_PROVIDER_NAME)?;
-        self.encoded_service_name = encode_str8(&format!("{DEFAULT_SERVICE_NAME}01"))?;
+    /// Store the programs to advertise and rebuild the service list.
+    ///
+    /// PSI is written lazily before the first PES packet, so this also works
+    /// after `write_header()` (the `OutputContext::create()` path) as long as
+    /// no packet has been written yet. An empty slice restores the default
+    /// single program.
+    fn set_programs(&mut self, programs: &[Program]) -> Result<()> {
+        if self.total_size > 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let previous = std::mem::replace(&mut self.programs, programs.to_vec());
+        if self.streams.is_empty() {
+            return Ok(());
+        }
+        match self.rebuild_services() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // Restore the previous, valid service list.
+                self.programs = previous;
+                self.rebuild_services().ok();
+                Err(err)
+            }
+        }
+    }
 
+    fn write_header(&mut self, _io: &mut BufferedIo, streams: &[Stream]) -> Result<()> {
         for (i, stream) in streams.iter().enumerate() {
             let par = &stream.codec_params;
             let media_type = par.media_type;
@@ -693,21 +858,13 @@ impl Muxer for MpegTsMuxer {
             });
         }
 
-        // PCR is carried on the first video stream, as in FFmpeg's
-        // `select_pcr_streams()`.
-        if let Some(st) = self
-            .streams
-            .iter()
-            .find(|s| s.media_type == MediaType::Video)
-        {
-            self.pcr_pid = st.pid;
-        }
-
-        self.build_sections()?;
+        // PCR carrier per program, as in FFmpeg's `select_pcr_streams()`.
+        self.rebuild_services()?;
         debug!(
             streams = streams.len(),
-            pmt_pid = self.pmt_pid,
-            pcr_pid = self.pcr_pid,
+            services = self.services.len(),
+            pmt_pid = self.services.first().map(|s| s.pmt_pid).unwrap_or(0),
+            pcr_pid = self.services.first().map(|s| s.pcr_pid).unwrap_or(0x1fff),
             "MPEG-TS muxer initialized"
         );
         Ok(())
@@ -1018,5 +1175,129 @@ mod tests {
         assert_eq!(desc.video_codec, CodecId::Mpeg2video);
         assert_eq!(desc.audio_codec, CodecId::Mp2);
         assert!(factory.create().is_ok());
+    }
+
+    fn program(id: u32, pmt_pid: u16, pcr_pid: u16, stream_indices: Vec<usize>) -> Program {
+        Program {
+            id,
+            program_num: id,
+            pmt_pid,
+            pcr_pid,
+            stream_indices,
+            metadata: Default::default(),
+        }
+    }
+
+    #[test]
+    fn set_programs_rewrites_pat_and_pmt() {
+        let streams = [
+            stream(CodecId::H264, MediaType::Video, 0),
+            stream(CodecId::Aac, MediaType::Audio, 48_000),
+        ];
+        let (io, shared) = MemoryIo::new();
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = MpegTsMuxer::new();
+        muxer.write_header(&mut io, &streams).unwrap();
+        // Programs may arrive after the header as long as no packet was
+        // written: the PSI is emitted lazily.
+        muxer
+            .set_programs(&[program(42, 0x1234, 0x0101, vec![0, 1])])
+            .unwrap();
+        for (si, byte, flags) in [
+            (0usize, 0xaau8, PacketFlags::KEY),
+            (1, 0xbb, PacketFlags::KEY),
+        ] {
+            let mut packet = Packet::from_slice(&[byte; 16]);
+            packet.stream_index = si;
+            packet.pts = 0;
+            packet.dts = 0;
+            packet.duration = 3600;
+            packet.flags = flags;
+            muxer.write_packet(&mut io, &packet).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        let out = shared.lock().unwrap().clone();
+
+        // SDT, PAT, then the single PMT on the program's PID.
+        assert_eq!(pid(&out[188..376]), PAT_PID);
+        assert_eq!(
+            &out[188 + 13..188 + 17],
+            &[0x00, 0x2a, 0xf2, 0x34],
+            "PAT entry: program 42 -> PMT 0x1234"
+        );
+        assert_eq!(pid(&out[376..564]), 0x1234);
+        assert_eq!(&out[376 + 13..376 + 15], &[0xe1, 0x01], "PCR pid 0x101");
+        // H.264 on 0x100, AAC on 0x101.
+        assert_eq!(&out[376 + 17..376 + 22], &[0x1b, 0xe1, 0x00, 0xf0, 0x00]);
+        assert_eq!(&out[376 + 22..376 + 27], &[0x0f, 0xe1, 0x01, 0xf0, 0x00]);
+    }
+
+    #[test]
+    fn invalid_programs_are_rejected() {
+        let streams = [stream(CodecId::H264, MediaType::Video, 0)];
+        let (io, _shared) = MemoryIo::new();
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = MpegTsMuxer::new();
+        muxer.write_header(&mut io, &streams).unwrap();
+
+        let cases: Vec<(Vec<Program>, Error)> = vec![
+            // Duplicate program number.
+            (
+                vec![
+                    program(1, 0x1000, 0, vec![0]),
+                    program(1, 0x1001, 0, vec![0]),
+                ],
+                Error::InvalidArgument,
+            ),
+            // Duplicate PMT PID.
+            (
+                vec![
+                    program(1, 0x1000, 0, vec![0]),
+                    program(2, 0x1000, 0, vec![0]),
+                ],
+                Error::InvalidArgument,
+            ),
+            // Reserved PMT PID.
+            (vec![program(1, 0x0001, 0, vec![0])], Error::InvalidArgument),
+            // Program number 0 is the NIT.
+            (vec![program(0, 0x1000, 0, vec![0])], Error::InvalidArgument),
+            // PCR PID that is not an output stream.
+            (
+                vec![program(1, 0x1000, 0x0200, vec![0])],
+                Error::InvalidArgument,
+            ),
+            // Stream index out of range.
+            (vec![program(1, 0x1000, 0, vec![5])], Error::StreamNotFound),
+        ];
+        for (programs, expected) in &cases {
+            assert_eq!(
+                muxer.set_programs(programs).err(),
+                Some(expected.clone()),
+                "programs: {programs:?}"
+            );
+        }
+        // The muxer state is unchanged: the default program still works.
+        assert_eq!(muxer.services.len(), 1);
+        assert_eq!(muxer.services[0].service_id, 1);
+    }
+
+    #[test]
+    fn set_programs_after_first_packet_is_rejected() {
+        let streams = [stream(CodecId::H264, MediaType::Video, 0)];
+        let (io, _shared) = MemoryIo::new();
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = MpegTsMuxer::new();
+        muxer.write_header(&mut io, &streams).unwrap();
+        let mut packet = Packet::from_slice(&[0xaa; 16]);
+        packet.pts = 0;
+        packet.dts = 0;
+        packet.duration = 3600;
+        packet.flags = PacketFlags::KEY;
+        muxer.write_packet(&mut io, &packet).unwrap();
+        assert_eq!(
+            muxer.set_programs(&[program(2, 0x1001, 0, vec![0])]).err(),
+            Some(Error::InvalidArgument)
+        );
     }
 }

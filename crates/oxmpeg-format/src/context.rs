@@ -152,7 +152,7 @@ impl OutputContext {
         let muxer = factory.create()?;
         let file_io = FileIo::create(path)?;
         let io = BufferedIo::new(Box::new(file_io));
-        Self::create_with_io_and_chapters(muxer, io, streams, options, metadata, &[])
+        Self::create_with_io_and_chapters(muxer, io, streams, options, metadata, &[], &[])
     }
 
     /// Create an output file with chapters already available to the muxer.
@@ -171,12 +171,30 @@ impl OutputContext {
         let muxer = factory.create()?;
         let file_io = FileIo::create(path)?;
         let io = BufferedIo::new(Box::new(file_io));
-        Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], chapters)
+        Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], chapters, &[])
     }
 
-    /// Shared creation path: push options/metadata/chapters into the muxer,
-    /// then write the header. Kept separate so tests can exercise the ordering
-    /// without touching the filesystem or the inventory registry.
+    /// Create an output file with programs already available to the muxer.
+    ///
+    /// FFmpeg's `avformat_write_header()` reads `AVFormatContext->programs`,
+    /// so muxers that write program tables in the header (MPEG-TS PAT/PMT)
+    /// must receive them before the header is written.
+    pub fn create_with_programs(
+        path: &str,
+        format_name: &str,
+        streams: &[Stream],
+        programs: &[Program],
+    ) -> Result<Self> {
+        let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
+        let muxer = factory.create()?;
+        let file_io = FileIo::create(path)?;
+        let io = BufferedIo::new(Box::new(file_io));
+        Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], &[], programs)
+    }
+
+    /// Shared creation path: push options/metadata/chapters/programs into the
+    /// muxer, then write the header. Kept separate so tests can exercise the
+    /// ordering without touching the filesystem or the inventory registry.
     fn create_with_io_and_chapters(
         mut muxer: Box<dyn Muxer>,
         mut io: BufferedIo,
@@ -184,6 +202,7 @@ impl OutputContext {
         options: &[(String, String)],
         metadata: &[(String, String)],
         chapters: &[Chapter],
+        programs: &[Program],
     ) -> Result<Self> {
         for (key, value) in options {
             muxer.set_option(key, value)?;
@@ -193,6 +212,9 @@ impl OutputContext {
         }
         if !chapters.is_empty() {
             muxer.set_chapters(chapters)?;
+        }
+        if !programs.is_empty() {
+            muxer.set_programs(programs)?;
         }
         muxer.write_header(&mut io, streams)?;
         Ok(Self { muxer, io })
@@ -219,6 +241,14 @@ impl OutputContext {
     /// `AVFormatContext->chapters`).
     pub fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
         self.muxer.set_chapters(chapters)
+    }
+
+    /// Forward programs to the underlying muxer. Must be called before the
+    /// header is written for muxers that emit program tables in the header;
+    /// the MPEG-TS muxer emits its PSI lazily and accepts them until the first
+    /// packet.
+    pub fn set_programs(&mut self, programs: &[Program]) -> Result<()> {
+        self.muxer.set_programs(programs)
     }
 
     /// Write a single packet.
@@ -349,9 +379,16 @@ mod tests {
         let options = vec![("movflags".to_string(), "+faststart".to_string())];
         let metadata = vec![("title".to_string(), "Demo".to_string())];
 
-        let _ctx =
-            OutputContext::create_with_io_and_chapters(muxer, io, &[], &options, &metadata, &[])
-                .unwrap();
+        let _ctx = OutputContext::create_with_io_and_chapters(
+            muxer,
+            io,
+            &[],
+            &options,
+            &metadata,
+            &[],
+            &[],
+        )
+        .unwrap();
 
         assert_eq!(
             *calls.lock().unwrap(),
@@ -370,8 +407,9 @@ mod tests {
         let io = BufferedIo::new(Box::new(MemIo::default()));
         let chapters = [Chapter::new(1, Rational::new(1, 1000), 0, 1000)];
 
-        let _ctx = OutputContext::create_with_io_and_chapters(muxer, io, &[], &[], &[], &chapters)
-            .unwrap();
+        let _ctx =
+            OutputContext::create_with_io_and_chapters(muxer, io, &[], &[], &[], &chapters, &[])
+                .unwrap();
 
         assert_eq!(*calls.lock().unwrap(), vec!["chapters:1", "header"]);
     }
