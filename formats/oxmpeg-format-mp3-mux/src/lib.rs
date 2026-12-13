@@ -624,6 +624,12 @@ mod tests {
         let seekable = mux_with(&mut Mp3Muxer::new(), stereo_stream(44100), &packets, true);
         let streamed = mux_with(&mut Mp3Muxer::new(), stereo_stream(44100), &packets, false);
         assert_eq!(seekable, streamed);
+        // Both modes patch the frame count: the seekable path by rewriting the
+        // reserved frame in the trailer, the non-seekable one before writing it.
+        for data in [&seekable, &streamed] {
+            let view = xing_view(data);
+            assert_eq!(be32(data, view.tag_off + 8), 3, "Xing frame count");
+        }
     }
 
     #[test]
@@ -897,21 +903,16 @@ mod tests {
             frames.len()
         );
 
-        let mut params = CodecParameters::new(CodecId::Mp3, MediaType::Audio);
-        params.sample_rate = 44100;
-        params.channel_layout = ChannelLayout::stereo();
-        params.bit_rate = 128_000;
-        let stream = Stream::new(0, params);
+        // Mux in memory, in both output modes, so the byte-level checks never
+        // depend on filesystem write-back: the trailer patches the Xing frame
+        // by seeking back over the file, and network filesystems (this suite
+        // may run with TMPDIR on an sshfs mount) can reorder that small write
+        // behind the streamed audio and lose it.
+        let packets: Vec<Packet> = frames.iter().map(|f| Packet::from_slice(f)).collect();
+        let muxed = mux_with(&mut Mp3Muxer::new(), stereo_stream(44100), &packets, true);
+        let buffered = mux_with(&mut Mp3Muxer::new(), stereo_stream(44100), &packets, false);
+        assert_eq!(muxed, buffered, "seekable and buffered output must agree");
 
-        let out = dir.path("muxed.mp3");
-        let mut output =
-            oxmpeg_format::context::OutputContext::create(&out, "mp3", &[stream]).unwrap();
-        for frame in &frames {
-            output.write_packet(&Packet::from_slice(frame)).unwrap();
-        }
-        output.finish().unwrap();
-
-        let muxed = std::fs::read(&out).unwrap();
         let view = xing_view(&muxed);
         assert_eq!(
             be32(&muxed, view.tag_off + 8) as usize,
@@ -923,6 +924,9 @@ mod tests {
             b"Xing",
             "VBR source should keep the Xing tag"
         );
+
+        let out = dir.path("muxed.mp3");
+        std::fs::write(&out, &muxed).unwrap();
 
         let source_duration = ffprobe_duration(&ffprobe, &src);
         let muxed_duration = ffprobe_duration(&ffprobe, &out);
