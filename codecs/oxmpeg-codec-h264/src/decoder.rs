@@ -1617,7 +1617,22 @@ impl H264Decoder {
 
                         // Pre-compute implicit weights for weighted_bipred_idc=2
                         if pps.weighted_bipred_idc == 2 {
-                            fdc.compute_implicit_weights();
+                            // Field-view POCs of each list entry, in FFmpeg's
+                            // ref_list[16 + 2*i + q] domain: index 2*i+q is
+                            // field q of the i-th reference frame.
+                            let field_pocs = |list: &[crate::refs::RefListEntry]| -> Vec<i32> {
+                                list.iter()
+                                    .flat_map(|e| {
+                                        self.dpb
+                                            .get(e.dpb_idx)
+                                            .map(|d| d.field_poc)
+                                            .unwrap_or([0, 0])
+                                    })
+                                    .collect()
+                            };
+                            let l0_fp = field_pocs(&self.ref_list_l0);
+                            let l1_fp = field_pocs(&self.ref_list_l1);
+                            fdc.compute_implicit_weights(self.current_field_poc, &l0_fp, &l1_fp);
                         }
 
                         // Field-aware temporal direct inputs (FFmpeg

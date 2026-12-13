@@ -944,10 +944,13 @@ pub fn reconstruct_inter_mb_hires(
         };
 
         let implicit_w0 = if use_l0 && use_l1 && slice_hdr.weighted_bipred_idc == 2 {
-            ctx.implicit_weight
-                .get(ref0 as usize)
-                .and_then(|row| row.get(ref1 as usize))
-                .copied()
+            ctx.implicit_weight_at(
+                ref0 as usize,
+                ref1 as usize,
+                raw0.max(0) as u8,
+                raw1.max(0) as u8,
+                mb_y,
+            )
         } else {
             None
         };

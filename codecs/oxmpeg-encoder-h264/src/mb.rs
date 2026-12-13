@@ -4757,7 +4757,7 @@ impl MbCoder {
             MB_TYPE_P_L0_8X16
         });
         cabac.begin_inter_mb(mb_x, mb_y);
-        if self.ref_count_l0 > 1 {
+        if self.active_ref_count(mb_x, mb_y) > 1 {
             for part in parts.iter() {
                 cabac.partition_ref(
                     0,
@@ -4888,7 +4888,7 @@ impl MbCoder {
         // MVDs in sub-partition coding order; the CABAC context cache sees
         // earlier partitions of this macroblock as neighbours.
         cabac.begin_inter_mb(mb_x, mb_y);
-        if self.ref_count_l0 > 1 {
+        if self.active_ref_count(mb_x, mb_y) > 1 {
             for (i, plan) in plans.iter().enumerate() {
                 cabac.partition_ref(
                     0,

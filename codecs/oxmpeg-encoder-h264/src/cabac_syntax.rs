@@ -128,6 +128,9 @@ pub struct CabacSlice {
     /// Per-MB `mb_field_decoding_flag` as written so far, read by the
     /// field-flag context derivation and the neighbour lookups.
     mb_field: Vec<bool>,
+    /// Running `mb_field_decoding_flag`, the value FFmpeg carries in
+    /// `sl->mb_field_decoding_flag` across skipped pairs.
+    running_field: bool,
     /// Whether the macroblock being coded is field-coded: its residual uses
     /// the field significance-map contexts (FFmpeg h264_cabac.c:1661-1664).
     cur_field: bool,
@@ -167,6 +170,7 @@ impl CabacSlice {
             direct_cache: [0; 40],
             mbaff: false,
             mb_field: vec![false; total],
+            running_field: false,
             cur_field: false,
             slice_table: vec![0u16; total],
         }
@@ -185,13 +189,21 @@ impl CabacSlice {
         self.cur_field = field;
     }
 
+    /// Encode one context bin.
+    fn bin(&mut self, idx: usize, bin: bool) {
+        self.writer.encode_bin(&mut self.ctx[idx], bin);
+    }
+
     /// Code `mb_field_decoding_flag` (context 70, FFmpeg
     /// h264_cabac.c:1292-1302). The context counts the left and above-pair
     /// field flags; the value applies to both macroblocks of the pair.
     pub fn field_flag(&mut self, mb_x: usize, mb_y: usize, field: bool) {
         let pair_top = mb_y & !1;
         let mut ctx = 0usize;
-        if mb_x > 0 && self.mb_field[pair_top * self.mb_width + mb_x - 1] {
+        // Left context is the running mb_field_decoding_flag: FFmpeg
+        // h264_cabac.c:1298 reads sl->mb_field_decoding_flag, which a skipped
+        // pair leaves untouched (the stored per-MB flag can be stale).
+        if mb_x > 0 && self.running_field {
             ctx += 1;
         }
         if pair_top >= 2 && self.mb_field[(pair_top - 2) * self.mb_width + mb_x] {
@@ -199,7 +211,8 @@ impl CabacSlice {
             // 9.3.3.2.3, FFmpeg h264_cabac.c:1297).
             ctx += 1;
         }
-        self.writer.encode_bin(&mut self.ctx[70 + ctx], field);
+        self.bin(70 + ctx, field);
+        self.running_field = field;
         for row in pair_top..pair_top + 2 {
             self.mb_field[row * self.mb_width + mb_x] = field;
         }
@@ -451,8 +464,7 @@ impl CabacSlice {
                 }
             }
         }
-        self.writer
-            .encode_bin(&mut self.ctx[CBF_CTX_BASE[cat] + c], has_coeff);
+        self.bin(CBF_CTX_BASE[cat] + c, has_coeff);
         has_coeff
     }
 
@@ -505,7 +517,7 @@ impl CabacSlice {
             } else {
                 sig_base + p
             };
-            self.writer.encode_bin(&mut self.ctx[sig_ctx], nz);
+            self.bin(sig_ctx, nz);
             if nz {
                 positions[count] = p;
                 count += 1;
@@ -515,7 +527,7 @@ impl CabacSlice {
                 } else {
                     last_base + p
                 };
-                self.writer.encode_bin(&mut self.ctx[last_ctx], is_last);
+                self.bin(last_ctx, is_last);
                 if is_last {
                     break;
                 }
@@ -533,19 +545,19 @@ impl CabacSlice {
             let abs = level.unsigned_abs();
             let ctx1 = abs_base + COEFF_ABS_LEVEL1_CTX[node_ctx] as usize;
             if abs == 1 {
-                self.writer.encode_bin(&mut self.ctx[ctx1], false);
+                self.bin(ctx1, false);
                 node_ctx = COEFF_ABS_LEVEL_TRANSITION[0][node_ctx] as usize;
             } else {
-                self.writer.encode_bin(&mut self.ctx[ctx1], true);
+                self.bin(ctx1, true);
                 let ctx_gt1 = abs_base + COEFF_ABS_LEVELGT1_CTX[0][node_ctx] as usize;
                 node_ctx = COEFF_ABS_LEVEL_TRANSITION[1][node_ctx] as usize;
                 let mut val = 2u32;
                 while val < 15 && val < abs {
-                    self.writer.encode_bin(&mut self.ctx[ctx_gt1], true);
+                    self.bin(ctx_gt1, true);
                     val += 1;
                 }
                 if val < 15 {
-                    self.writer.encode_bin(&mut self.ctx[ctx_gt1], false);
+                    self.bin(ctx_gt1, false);
                 } else {
                     // Exp-Golomb suffix for levels >= 15 (H.264 9.3.2.3).
                     let v = abs - 14;
@@ -695,9 +707,9 @@ impl CabacSlice {
         let delta = qp - self.last_qp;
         let ctx0 = usize::from(self.last_delta != 0);
         if delta == 0 {
-            self.writer.encode_bin(&mut self.ctx[60 + ctx0], false);
+            self.bin(60 + ctx0, false);
         } else {
-            self.writer.encode_bin(&mut self.ctx[60 + ctx0], true);
+            self.bin(60 + ctx0, true);
             let val = if delta > 0 {
                 (2 * delta - 1) as u32
             } else {
@@ -705,10 +717,10 @@ impl CabacSlice {
             };
             let mut ctx = 2usize;
             for _ in 1..val {
-                self.writer.encode_bin(&mut self.ctx[60 + ctx], true);
+                self.bin(60 + ctx, true);
                 ctx = 3;
             }
-            self.writer.encode_bin(&mut self.ctx[60 + ctx], false);
+            self.bin(60 + ctx, false);
         }
         self.last_delta = delta;
         self.last_qp = qp;
@@ -718,6 +730,12 @@ impl CabacSlice {
     /// `mb_field_decoding_flag`, written after the flag when the syntax
     /// needs it.
     pub fn p_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool, field: bool) {
+        // FFmpeg predict_field_decoding_flag (h264_slice.c:2630) runs at the end
+        // of the previous pair row: the first pair of a row inherits the flag of
+        // the macroblock above, not the last pair of the previous row.
+        if self.mbaff && mb_y.is_multiple_of(2) && mb_x == 0 && mb_y >= 2 {
+            self.running_field = self.mb_field[(mb_y - 1) * self.mb_width];
+        }
         let mut c = 0usize;
         if self.mbaff {
             // MBAFF skip context is pair-level and field-aware (FFmpeg
@@ -752,8 +770,12 @@ impl CabacSlice {
                 c += 1;
             }
         }
-        self.writer.encode_bin(&mut self.ctx[11 + c], skip);
+        self.bin(11 + c, skip);
         self.field_flag_after_skip(mb_x, mb_y, skip, field);
+        // FFmpeg stores the running flag per macroblock
+        // (h->cur_pic.mb_type[...] IS_INTERLACED); a skipped pair leaves it
+        // untouched, so record it here for later left/above contexts.
+        self.mb_field[mb_y * self.mb_width + mb_x] = self.running_field;
     }
 
     /// Code `mb_skip_flag` of a B macroblock (contexts 24-26).
@@ -765,7 +787,7 @@ impl CabacSlice {
         if mb_y > 0 && !self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
             c += 1;
         }
-        self.writer.encode_bin(&mut self.ctx[24 + c], skip);
+        self.bin(24 + c, skip);
     }
 
     /// Neighbour context of the B `mb_type` first bin (H.264 9.3.3.1.1.4):
@@ -790,21 +812,21 @@ impl CabacSlice {
     /// Code `mb_type` B_Direct_16x16.
     pub fn b_direct_type(&mut self, mb_x: usize, mb_y: usize) {
         let c = self.b_type_ctx(mb_x, mb_y);
-        self.writer.encode_bin(&mut self.ctx[27 + c], false);
+        self.bin(27 + c, false);
     }
 
     /// Code a B-slice inter `mb_type` (H.264 Table 7-14, 1..=22) with the
     /// decoder's binarization (Table 9-34).
     pub fn b_inter_type(&mut self, mb_x: usize, mb_y: usize, mb_type: u32) {
         let c = self.b_type_ctx(mb_x, mb_y);
-        self.writer.encode_bin(&mut self.ctx[27 + c], true);
+        self.bin(27 + c, true);
         match mb_type {
             1 | 2 => {
-                self.writer.encode_bin(&mut self.ctx[30], false);
-                self.writer.encode_bin(&mut self.ctx[32], mb_type == 2);
+                self.bin(30, false);
+                self.bin(32, mb_type == 2);
             }
             _ => {
-                self.writer.encode_bin(&mut self.ctx[30], true);
+                self.bin(30, true);
                 // Four-bit code read as `bits` by the decoder.
                 let bits = match mb_type {
                     22 => 15u32,
@@ -812,14 +834,13 @@ impl CabacSlice {
                     3..=10 => mb_type - 3,
                     _ => (mb_type + 4) >> 1,
                 };
-                self.writer.encode_bin(&mut self.ctx[31], bits & 8 != 0);
-                self.writer.encode_bin(&mut self.ctx[32], bits & 4 != 0);
-                self.writer.encode_bin(&mut self.ctx[32], bits & 2 != 0);
-                self.writer.encode_bin(&mut self.ctx[32], bits & 1 != 0);
+                self.bin(31, bits & 8 != 0);
+                self.bin(32, bits & 4 != 0);
+                self.bin(32, bits & 2 != 0);
+                self.bin(32, bits & 1 != 0);
                 // mb_types 12..=21 carry one extra bit of the extended code.
                 if (12..=21).contains(&mb_type) {
-                    self.writer
-                        .encode_bin(&mut self.ctx[32], (mb_type + 4) & 1 != 0);
+                    self.bin(32, (mb_type + 4) & 1 != 0);
                 }
             }
         }
@@ -838,35 +859,35 @@ impl CabacSlice {
     /// Code one B `sub_mb_type` (H.264 Table 7-18, FFmpeg h264_cabac.c:1459).
     pub fn b_sub_mb_type(&mut self, sub_mb_type: u8) {
         if sub_mb_type == 0 {
-            self.writer.encode_bin(&mut self.ctx[36], false);
+            self.bin(36, false);
             return;
         }
-        self.writer.encode_bin(&mut self.ctx[36], true);
+        self.bin(36, true);
         if sub_mb_type <= 2 {
-            self.writer.encode_bin(&mut self.ctx[37], false);
-            self.writer.encode_bin(&mut self.ctx[39], sub_mb_type == 2);
+            self.bin(37, false);
+            self.bin(39, sub_mb_type == 2);
             return;
         }
-        self.writer.encode_bin(&mut self.ctx[37], true);
+        self.bin(37, true);
         match sub_mb_type {
             3..=6 => {
-                self.writer.encode_bin(&mut self.ctx[38], false);
+                self.bin(38, false);
                 let v = sub_mb_type - 3;
-                self.writer.encode_bin(&mut self.ctx[39], v & 2 != 0);
-                self.writer.encode_bin(&mut self.ctx[39], v & 1 != 0);
+                self.bin(39, v & 2 != 0);
+                self.bin(39, v & 1 != 0);
             }
             7..=10 => {
-                self.writer.encode_bin(&mut self.ctx[38], true);
-                self.writer.encode_bin(&mut self.ctx[39], false);
+                self.bin(38, true);
+                self.bin(39, false);
                 let v = sub_mb_type - 7;
-                self.writer.encode_bin(&mut self.ctx[39], v & 2 != 0);
-                self.writer.encode_bin(&mut self.ctx[39], v & 1 != 0);
+                self.bin(39, v & 2 != 0);
+                self.bin(39, v & 1 != 0);
             }
             _ => {
                 // 11 or 12: the 4x4 bi-prediction tail.
-                self.writer.encode_bin(&mut self.ctx[38], true);
-                self.writer.encode_bin(&mut self.ctx[39], true);
-                self.writer.encode_bin(&mut self.ctx[39], sub_mb_type == 12);
+                self.bin(38, true);
+                self.bin(39, true);
+                self.bin(39, sub_mb_type == 12);
             }
         }
     }
@@ -875,12 +896,12 @@ impl CabacSlice {
     /// value 13 (1101) selects an intra macroblock.
     fn b_intra_escape(&mut self, mb_x: usize, mb_y: usize) {
         let c = self.b_type_ctx(mb_x, mb_y);
-        self.writer.encode_bin(&mut self.ctx[27 + c], true);
-        self.writer.encode_bin(&mut self.ctx[30], true);
-        self.writer.encode_bin(&mut self.ctx[31], true);
-        self.writer.encode_bin(&mut self.ctx[32], true);
-        self.writer.encode_bin(&mut self.ctx[32], false);
-        self.writer.encode_bin(&mut self.ctx[32], true);
+        self.bin(27 + c, true);
+        self.bin(30, true);
+        self.bin(31, true);
+        self.bin(32, true);
+        self.bin(32, false);
+        self.bin(32, true);
     }
 
     /// Code a B-slice intra I_16x16 macroblock type.
@@ -900,7 +921,7 @@ impl CabacSlice {
     /// 8x8 transform flag that follows distinguishes I_8x8).
     pub fn b_intra_nxn(&mut self, mb_x: usize, mb_y: usize) {
         self.b_intra_escape(mb_x, mb_y);
-        self.writer.encode_bin(&mut self.ctx[32], false);
+        self.bin(32, false);
     }
 
     /// Code the intra/inter decision and the inter `mb_type` of a P slice.
@@ -910,15 +931,15 @@ impl CabacSlice {
     /// decoder's (Table 9-34): one bin for intra/inter, one for the
     /// 16x16/8x8 group, then one bin selecting within the group.
     pub fn p_inter_type(&mut self, mb_type: u32) {
-        self.writer.encode_bin(&mut self.ctx[14], false); // inter
+        self.bin(14, false); // inter
         match mb_type {
             0 | 3 => {
-                self.writer.encode_bin(&mut self.ctx[15], false); // 16x16 or 8x8
-                self.writer.encode_bin(&mut self.ctx[16], mb_type == 3);
+                self.bin(15, false); // 16x16 or 8x8
+                self.bin(16, mb_type == 3);
             }
             _ => {
-                self.writer.encode_bin(&mut self.ctx[15], true); // 16x8 or 8x16
-                self.writer.encode_bin(&mut self.ctx[17], mb_type == 1); // 16x8 vs 8x16
+                self.bin(15, true); // 16x8 or 8x16
+                self.bin(17, mb_type == 1); // 16x8 vs 8x16
             }
         }
     }
@@ -932,7 +953,7 @@ impl CabacSlice {
         chroma_cbp: u32,
         luma_cbp: bool,
     ) {
-        self.writer.encode_bin(&mut self.ctx[14], true); // intra
+        self.bin(14, true); // intra
         self.intra_mb_type(mb_x, mb_y, 17, false, pred_mode, chroma_cbp, luma_cbp);
     }
 
@@ -958,34 +979,33 @@ impl CabacSlice {
     /// transform flag is set).
     pub fn intra_nxn(&mut self, mb_x: usize, mb_y: usize, ctx_base: usize, intra_slice: bool) {
         let c = self.intra_mb_type_ctx(mb_x, mb_y, intra_slice);
-        self.writer.encode_bin(&mut self.ctx[ctx_base + c], false);
+        self.bin(ctx_base + c, false);
     }
 
     /// Code the intra/inter decision and I_NxN `mb_type` bin of a P slice.
     pub fn p_intra_nxn(&mut self) {
-        self.writer.encode_bin(&mut self.ctx[14], true); // intra
-        self.writer.encode_bin(&mut self.ctx[17], false); // I_4x4/I_8x8
+        self.bin(14, true); // intra
+        self.bin(17, false); // I_4x4/I_8x8
     }
 
     /// Code one Intra_4x4/Intra_8x8 prediction mode (FFmpeg
     /// h264_cabac.c:1373-1385). `predicted` is the most probable mode.
     pub fn intra_pred_mode(&mut self, predicted: u8, mode: u8) {
         if mode == predicted {
-            self.writer.encode_bin(&mut self.ctx[68], true);
+            self.bin(68, true);
             return;
         }
-        self.writer.encode_bin(&mut self.ctx[68], false);
+        self.bin(68, false);
         let mut rem = if mode < predicted { mode } else { mode - 1 };
         for _ in 0..3 {
-            self.writer.encode_bin(&mut self.ctx[69], rem & 1 != 0);
+            self.bin(69, rem & 1 != 0);
             rem >>= 1;
         }
     }
 
     /// Code `transform_size_8x8_flag` (context 399 + neighbour flags).
     pub fn transform_size(&mut self, neighbor_ts: usize, flag: bool) {
-        self.writer
-            .encode_bin(&mut self.ctx[399 + neighbor_ts], flag);
+        self.bin(399 + neighbor_ts, flag);
     }
 
     /// Code `mb_type` for an intra macroblock.
@@ -1004,43 +1024,40 @@ impl CabacSlice {
         luma_cbp: bool,
     ) {
         let c = self.intra_mb_type_ctx(mb_x, mb_y, intra_slice);
-        self.writer.encode_bin(&mut self.ctx[ctx_base + c], true); // not I_4x4
+        self.bin(ctx_base + c, true); // not I_4x4
         self.writer.encode_terminate(false); // not I_PCM
 
         let intra_offset = usize::from(intra_slice);
         let s = ctx_base + if intra_slice { 3 } else { 1 };
-        self.writer.encode_bin(&mut self.ctx[s], luma_cbp);
-        self.writer.encode_bin(&mut self.ctx[s + 1], chroma_cbp > 0);
+        self.bin(s, luma_cbp);
+        self.bin(s + 1, chroma_cbp > 0);
         if chroma_cbp > 0 {
-            self.writer
-                .encode_bin(&mut self.ctx[s + 1 + intra_offset], chroma_cbp == 2);
+            self.bin(s + 1 + intra_offset, chroma_cbp == 2);
         }
-        self.writer
-            .encode_bin(&mut self.ctx[s + 2 + intra_offset], pred_mode & 2 != 0);
-        self.writer
-            .encode_bin(&mut self.ctx[s + 2 + 2 * intra_offset], pred_mode & 1 != 0);
+        self.bin(s + 2 + intra_offset, pred_mode & 2 != 0);
+        self.bin(s + 2 + 2 * intra_offset, pred_mode & 1 != 0);
     }
 
     /// Code the intra/inter decision and P_8x8 `mb_type` of a P slice.
     pub fn p_inter_8x8(&mut self) {
-        self.writer.encode_bin(&mut self.ctx[14], false); // inter
-        self.writer.encode_bin(&mut self.ctx[15], false); // 16x16 or 8x8
-        self.writer.encode_bin(&mut self.ctx[16], true); // 8x8
+        self.bin(14, false); // inter
+        self.bin(15, false); // 16x16 or 8x8
+        self.bin(16, true); // 8x8
     }
 
     /// Code one P `sub_mb_type` (H.264 Table 9-39, FFmpeg h264_cabac.c:1449-1458).
     pub fn p_sub_mb_type(&mut self, sub_mb_type: u8) {
         if sub_mb_type == 0 {
-            self.writer.encode_bin(&mut self.ctx[21], true); // 8x8
+            self.bin(21, true); // 8x8
             return;
         }
-        self.writer.encode_bin(&mut self.ctx[21], false);
+        self.bin(21, false);
         if sub_mb_type == 1 {
-            self.writer.encode_bin(&mut self.ctx[22], false); // 8x4
+            self.bin(22, false); // 8x4
             return;
         }
-        self.writer.encode_bin(&mut self.ctx[22], true);
-        self.writer.encode_bin(&mut self.ctx[23], sub_mb_type == 2); // 4x8 vs 4x4
+        self.bin(22, true);
+        self.bin(23, sub_mb_type == 2); // 4x8 vs 4x4
     }
 
     /// Code `intra_chroma_pred_mode`.
@@ -1054,11 +1071,11 @@ impl CabacSlice {
         {
             c += 1;
         }
-        self.writer.encode_bin(&mut self.ctx[64 + c], mode != 0);
+        self.bin(64 + c, mode != 0);
         if mode != 0 {
-            self.writer.encode_bin(&mut self.ctx[67], mode != 1);
+            self.bin(67, mode != 1);
             if mode != 1 {
-                self.writer.encode_bin(&mut self.ctx[67], mode == 3);
+                self.bin(67, mode == 3);
             }
         }
     }
@@ -1071,22 +1088,22 @@ impl CabacSlice {
         // Bit 0: left from bit 1 of a, top from bit 2 of b.
         let c = usize::from(a & 0x02 == 0) + 2 * usize::from(b & 0x04 == 0);
         let bin = cbp_luma & 1 != 0;
-        self.writer.encode_bin(&mut self.ctx[73 + c], bin);
+        self.bin(73 + c, bin);
         coded |= u32::from(bin);
         // Bit 1: left from bit 0 of coded, top from bit 3 of b.
         let c = usize::from(coded & 0x01 == 0) + 2 * usize::from(b & 0x08 == 0);
         let bin = cbp_luma & 2 != 0;
-        self.writer.encode_bin(&mut self.ctx[73 + c], bin);
+        self.bin(73 + c, bin);
         coded |= u32::from(bin) << 1;
         // Bit 2: left from bit 3 of a, top from bit 0 of coded.
         let c = usize::from(a & 0x08 == 0) + 2 * usize::from(coded & 0x01 == 0);
         let bin = cbp_luma & 4 != 0;
-        self.writer.encode_bin(&mut self.ctx[73 + c], bin);
+        self.bin(73 + c, bin);
         coded |= u32::from(bin) << 2;
         // Bit 3: left from bit 2 of coded, top from bit 1 of coded.
         let c = usize::from(coded & 0x04 == 0) + 2 * usize::from(coded & 0x02 == 0);
         let bin = cbp_luma & 8 != 0;
-        self.writer.encode_bin(&mut self.ctx[73 + c], bin);
+        self.bin(73 + c, bin);
     }
 
     /// Code chroma CBP of an inter macroblock.
@@ -1101,8 +1118,7 @@ impl CabacSlice {
         if b > 0 {
             c += 2;
         }
-        self.writer
-            .encode_bin(&mut self.ctx[77 + c], cbp_chroma > 0);
+        self.bin(77 + c, cbp_chroma > 0);
         if cbp_chroma == 0 {
             return;
         }
@@ -1113,8 +1129,7 @@ impl CabacSlice {
         if b == 2 {
             c += 2;
         }
-        self.writer
-            .encode_bin(&mut self.ctx[77 + c], cbp_chroma == 2);
+        self.bin(77 + c, cbp_chroma == 2);
     }
 
     /// Initialize the MVD context cache for one inter macroblock, mirroring
@@ -1276,11 +1291,11 @@ impl CabacSlice {
         };
         let mut v = 0u32;
         while v < u32::from(ref_idx) {
-            self.writer.encode_bin(&mut self.ctx[54 + ctx], true);
+            self.bin(54 + ctx, true);
             v += 1;
             ctx = (ctx >> 2) + 4;
         }
-        self.writer.encode_bin(&mut self.ctx[54 + ctx], false);
+        self.bin(54 + ctx, false);
         for by in y4..y4 + h4 {
             for bx in x4..x4 + w4 {
                 self.ref_cache[list][(1 + by) * 8 + 4 + bx] = ref_idx as i8;
@@ -1341,17 +1356,15 @@ impl CabacSlice {
         let abs = value.unsigned_abs();
 
         if abs == 0 {
-            self.writer
-                .encode_bin(&mut self.ctx[ctx_base + offset], false);
+            self.bin(ctx_base + offset, false);
             return 0;
         }
-        self.writer
-            .encode_bin(&mut self.ctx[ctx_base + offset], true);
+        self.bin(ctx_base + offset, true);
 
         let mut ctx = ctx_base + 3;
         let mut v = 1u32;
         while v < 9 && v < abs {
-            self.writer.encode_bin(&mut self.ctx[ctx], true);
+            self.bin(ctx, true);
             if v < 4 {
                 ctx += 1;
             }
@@ -1369,7 +1382,7 @@ impl CabacSlice {
                 self.writer.encode_bypass((val >> k) & 1 != 0);
             }
         } else {
-            self.writer.encode_bin(&mut self.ctx[ctx], false);
+            self.bin(ctx, false);
         }
         self.writer.encode_bypass(value < 0);
         abs.min(70) as u8
