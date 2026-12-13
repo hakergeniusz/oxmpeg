@@ -7,23 +7,31 @@ use oxmpeg_codec::encoder::{Encoder, EncoderBuilder, EncoderDescriptor};
 use oxmpeg_codec::registry::EncoderFactory;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::frame::Frame;
+use oxmpeg_core::frame::{Frame, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat;
 
 use crate::header::{write_compressed_header, write_uncompressed_header};
+use crate::residual::SourceFrame;
 use crate::tile::write_tile;
+
+/// Default `base_q_idx` when the `qp` option is absent (the M0 value).
+const DEFAULT_QP: u8 = 60;
 
 /// Native VP9 encoder.
 ///
-/// M0 produces one intra keyframe per input frame: a single tile of 64x64
-/// superblocks coded as PARTITION_NONE with DC prediction and no residual.
+/// M1 produces one intra keyframe per input frame: a single tile of 64x64
+/// superblocks with 4x4 transforms, a searched DC/V/H/TM luma intra mode, DC
+/// chroma and a quantised residual. Superblocks are PARTITION_NONE, except
+/// at frame edges where the partition follows the decoder's edge rules.
 pub struct Vp9Encoder {
     /// Frame width from the builder; 0 means "take it from the input frame".
     width: u32,
     /// Frame height from the builder; 0 means "take it from the input frame".
     height: u32,
+    /// Base quantiser index (`base_q_idx`), 1..=255.
+    qp: u8,
     pending: VecDeque<Frame>,
     draining: bool,
 }
@@ -37,9 +45,19 @@ impl Vp9Encoder {
         ) {
             return Err(Error::InvalidArgument);
         }
+        let qp = match builder.options.get_i64("qp") {
+            None => DEFAULT_QP,
+            Some(v) => u8::try_from(v).map_err(|_| Error::InvalidArgument)?,
+        };
+        // base_q_idx 0 selects lossless, which uses a different header layout
+        // and the WHT inverse transform; not supported yet.
+        if qp == 0 {
+            return Err(Error::InvalidArgument);
+        }
         Ok(Self {
             width: builder.width,
             height: builder.height,
+            qp,
             pending: VecDeque::new(),
             draining: false,
         })
@@ -67,14 +85,50 @@ impl Vp9Encoder {
         Ok((width, height))
     }
 
+    /// Borrow the frame's three planes as tight source rows.
+    fn source<'a>(&self, frame: &'a Frame, width: u32, height: u32) -> Result<SourceFrame<'a>> {
+        let video = frame.video().ok_or(Error::InvalidArgument)?;
+        let y = video.planes.first().ok_or(Error::InvalidArgument)?;
+        let u = video.planes.get(1).ok_or(Error::InvalidArgument)?;
+        let v = video.planes.get(2).ok_or(Error::InvalidArgument)?;
+        let uv_w = (width as usize).div_ceil(2);
+        let uv_h = (height as usize).div_ceil(2);
+        let check = |plane: &FramePlane, w: usize, h: usize| -> Result<()> {
+            let data = plane.buffer.data();
+            if plane.linesize < w
+                || plane.offset > data.len()
+                || plane.offset + (h - 1) * plane.linesize + w > data.len()
+            {
+                return Err(Error::InvalidArgument);
+            }
+            Ok(())
+        };
+        check(y, width as usize, height as usize)?;
+        check(u, uv_w, uv_h)?;
+        check(v, uv_w, uv_h)?;
+        Ok(SourceFrame {
+            y: &y.buffer.data()[y.offset..],
+            u: &u.buffer.data()[u.offset..],
+            v: &v.buffer.data()[v.offset..],
+            y_stride: y.linesize,
+            u_stride: u.linesize,
+            v_stride: v.linesize,
+            width: width as usize,
+            height: height as usize,
+            uv_width: uv_w,
+            uv_height: uv_h,
+        })
+    }
+
     /// Code one keyframe: uncompressed header, compressed header, tile data.
     fn encode_keyframe(&self, frame: &Frame) -> Result<Vec<u8>> {
         let (width, height) = self.geometry(frame)?;
+        let src = self.source(frame, width, height)?;
         let compressed = write_compressed_header();
-        let tile = write_tile(width, height);
-        let mut data = write_uncompressed_header(width, height, compressed.len() as u16);
+        let tile = write_tile(width, height, self.qp, &src);
+        let mut data = write_uncompressed_header(width, height, compressed.len() as u16, self.qp);
         data.extend_from_slice(&compressed);
-        data.extend_from_slice(&tile);
+        data.extend_from_slice(&tile.data);
         Ok(data)
     }
 }

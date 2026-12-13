@@ -1,9 +1,9 @@
 //! Encode a raw YUV 4:2:0 file into a VP9 keyframe IVF.
 //!
-//! Usage: `encode_ivf <input.yuv> <width> <height> <output.ivf> [frames]`
+//! Usage: `encode_ivf <input.yuv> <width> <height> <output.ivf> [frames] [qp]`
 //!
-//! M0 codes every frame as an intra keyframe with DC prediction and no
-//! residual; the decoded picture is a flat 128.
+//! Every frame is coded as an intra keyframe with a searched intra mode and a
+//! quantised residual. `qp` is the VP9 `base_q_idx` (default 60).
 
 use std::env;
 use std::fs;
@@ -36,12 +36,15 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 5 {
-        return Err("usage: encode_ivf <input.yuv> <width> <height> <output.ivf> [frames]".into());
+        return Err(
+            "usage: encode_ivf <input.yuv> <width> <height> <output.ivf> [frames] [qp]".into(),
+        );
     }
     let width: u32 = args[2].parse()?;
     let height: u32 = args[3].parse()?;
     let input = fs::read(&args[1])?;
     let max_frames: Option<usize> = args.get(5).map(|s| s.parse()).transpose()?;
+    let qp: u8 = args.get(6).map(|s| s.parse()).transpose()?.unwrap_or(60);
 
     let chroma_w = width.div_ceil(2);
     let chroma_h = height.div_ceil(2);
@@ -58,6 +61,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     builder.width = width;
     builder.height = height;
     builder.pixel_format = PixelFormat::Yuv420p;
+    builder.options.set("qp", qp.to_string());
     let mut encoder = Vp9Encoder::new(&builder)?;
 
     let io = FileIo::create(&args[4])?;
