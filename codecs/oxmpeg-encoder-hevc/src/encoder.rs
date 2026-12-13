@@ -2692,7 +2692,6 @@ impl HevcEncoder {
         let refs = std::mem::take(&mut self.refs);
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
         let b_slice = slice_type == SliceType::B;
-        let use_sps_rps = !b_slice && self.bframes == 0;
 
         // Past references on the DPB, nearest first. The DPB keeps the
         // current mini-GOP's pictures, so a B picture can predict from the
@@ -2701,14 +2700,14 @@ impl HevcEncoder {
         // carries two distinct past pictures, so ref_idx > 0 selects a
         // different reference instead of the same pair swapped. P pictures
         // keep a single reference.
-        let mut neg: Vec<i32> = if b_slice {
-            refs.iter()
-                .filter(|e| e.pic.poc < poc)
-                .map(|e| e.pic.poc)
-                .collect()
-        } else {
-            vec![before]
-        };
+        let mut neg: Vec<i32> = refs
+            .iter()
+            .filter(|e| e.pic.poc < poc)
+            .map(|e| e.pic.poc)
+            .collect();
+        if neg.is_empty() {
+            neg.push(before);
+        }
         neg.sort_unstable_by(|a, b| b.cmp(a));
         neg.dedup();
         neg.truncate(MAX_B_NEG);
@@ -2716,11 +2715,14 @@ impl HevcEncoder {
             neg.push(before);
         }
         let pos: Vec<i32> = after.into_iter().collect();
+        // The SPS RPS carries exactly one past picture: use it only when that
+        // is all this slice references.
+        let use_sps_rps = !b_slice && self.bframes == 0 && neg.len() == 1 && pos.is_empty();
         let nb_refs: [u32; 2] = if b_slice {
             let n = (neg.len() + pos.len()) as u32;
             [n, n]
         } else {
-            [1, 0]
+            [neg.len() as u32, 0]
         };
 
         // L0 = ST_CURR_BEF then ST_CURR_AFT; L1 = ST_CURR_AFT then
