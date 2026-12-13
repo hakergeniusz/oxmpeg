@@ -21,10 +21,9 @@ const DEFAULT_QP: u8 = 60;
 
 /// Native VP9 encoder.
 ///
-/// M1 produces one intra keyframe per input frame: a single tile of 64x64
-/// superblocks with 4x4 transforms, a searched DC/V/H/TM luma intra mode, DC
-/// chroma and a quantised residual. Superblocks are PARTITION_NONE, except
-/// at frame edges where the partition follows the decoder's edge rules.
+/// Produces one intra keyframe per input frame: a single tile of 64x64
+/// superblocks with 4x4 transforms, a searched partition tree, searched luma
+/// and chroma intra modes (all ten bitstream modes) and a quantised residual.
 pub struct Vp9Encoder {
     /// Frame width from the builder; 0 means "take it from the input frame".
     width: u32,
@@ -129,6 +128,13 @@ impl Vp9Encoder {
         let mut data = write_uncompressed_header(width, height, compressed.len() as u16, self.qp);
         data.extend_from_slice(&compressed);
         data.extend_from_slice(&tile.data);
+        // A frame whose last byte is in 0xc0..=0xff is read as a VP9
+        // superframe marker plus index by decoders (libvpx, FFmpeg), which
+        // then reject the frame. One zero padding byte keeps it out of the
+        // marker range and is ignored as trailing data.
+        if data.last().is_some_and(|&b| b & 0xe0 == 0xc0) {
+            data.push(0);
+        }
         Ok(data)
     }
 }

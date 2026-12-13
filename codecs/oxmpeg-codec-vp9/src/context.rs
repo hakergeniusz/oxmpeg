@@ -15,6 +15,7 @@
 /// Above-row context arrays, one element per 4×4-pixel column in the frame.
 ///
 /// Corresponds to the `above_*` arrays in VP9Context (vp9dec.h).
+#[derive(Clone)]
 pub struct AboveContext {
     /// Partition context per 8×8 column (above_partition_ctx, cols entries).
     pub partition: Vec<u8>,
@@ -113,6 +114,7 @@ impl AboveContext {
 ///
 /// Corresponds to the `left_*` arrays in VP9TileData (vp9dec.h).
 /// Index 0 is the top row of 4×4 blocks in the current SB row.
+#[derive(Clone)]
 pub struct LeftContext {
     /// Partition context per 8×8 row (left_partition_ctx, 8 entries).
     pub partition: [u8; 8],
