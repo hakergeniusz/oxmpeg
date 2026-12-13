@@ -32,9 +32,10 @@ flags `-reinit_filter 0 -noautorotate -an`. Earlier current values were
 The 5 remaining are reference limitations, not Oxmpeg bugs: the two damaged
 streams `tile_row_order_damaged.hevc` and `two_first_slice.mp4` have
 thread-dependent reference output (no deterministic oracle;
-`two_first_slice.mp4` is also truncated, Oxmpeg 30 vs reference 34 frames), and
-three vectors the reference itself cannot decode (`hdr10plus-padded-1f.mp4`,
-`EXT_A_ericsson_3.bit`, `TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
+`two_first_slice.mp4` is also truncated; Oxmpeg 34 frames vs reference 34
+frames, with 4 frames differing), and three vectors the reference itself
+cannot decode (`hdr10plus-padded-1f.mp4`, `EXT_A_ericsson_3.bit`,
+`TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
 `cbf_cr_cb_TUDepth_4_circle.h265`, and two trivial 384-byte constant

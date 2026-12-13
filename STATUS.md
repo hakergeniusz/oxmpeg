@@ -81,9 +81,10 @@ dates and commits; the numbers below are the current ones.
   `-reinit_filter 0 -noautorotate -an` (221/227 with the shared script
   unchanged, plus `dv84.mov`, whose reference command needs both flags).
   The 5 remaining are `tile_row_order_damaged.hevc` (no deterministic
-  reference oracle), `two_first_slice.mp4` (truncated; Oxmpeg 30 vs reference
-  34 frames) and three vectors the reference itself cannot decode
-  (`hdr10plus-padded-1f.mp4`, `EXT_A_ericsson_3.bit`,
+  reference oracle), `two_first_slice.mp4` (truncated; Oxmpeg 34 frames vs
+  reference 34 frames, with 4 frames differing because the reference output is
+  thread-dependent on the damaged stream) and three vectors the reference
+  itself cannot decode (`hdr10plus-padded-1f.mp4`, `EXT_A_ericsson_3.bit`,
   `TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
   `DSLICE_B_HHI_5.bit` has timed out occasionally under load but decodes
   normally when run directly on both decoders, so it is an environmental flake.
@@ -214,6 +215,10 @@ Verified pre-deblock bit-exact against JM 19.0 for all 400 frames of both
 vectors.
 
 ## SP1_BT_A closed (2026-11-28, no Oxmpeg action)
+
+Historical: superseded by "SP/SI reconstruction landed (2026-12-07)" above,
+which makes `SP1_BT_A` match the ITU reference MD5. The analysis below is kept
+for the record.
 
 The ITU official golden YUV MD5 ca0b3580... is correct and must not be changed. FFmpeg w62 debug (`ffmpeg_g -threads 1 -bitexact`) produces MD5 8f1fe866... byte-identical to Oxmpeg for all 400 frames. ITU diverges from frame 10 onward (first diff Y(0,0): ITU 27 vs FFmpeg/Wedo 33; 390/400 frames differ). Every 10th frame is an SP slice (slice_type=3) with sp_for_switch_flag=0.
 

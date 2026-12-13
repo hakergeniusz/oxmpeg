@@ -101,8 +101,10 @@ Single-threaded gap: oxmpeg is **12x slower** than FFmpeg (scalar Rust vs C+NEON
   the JM/ITU golden MD5s. See `STATUS.md`, `H264.md` and `PAFF_RESEARCH.md`.
 - **HEVC (5 of 227 vectors still non-matching).** `tile_row_order_damaged.hevc`
   (no deterministic reference oracle), `two_first_slice.mp4` (truncated;
-  Oxmpeg 30 vs reference 34 frames), and three vectors the reference itself
-  cannot decode (`hdr10plus-padded-1f.mp4`, `EXT_A_ericsson_3.bit`,
+  Oxmpeg 34 frames vs reference 34 frames, with 4 frames differing because the
+  reference output is thread-dependent on the damaged stream), and three
+  vectors the reference itself cannot decode (`hdr10plus-padded-1f.mp4`,
+  `EXT_A_ericsson_3.bit`,
   `TSUNEQBD_A_MAIN10_Technicolor_2.bit`). Older classified clusters (77 inter
   prediction / MV / reference propagation, 74 bitstream / DPB / output format,
   24 deblock + SAO) are kept in `HEVC_GAPS.md` as history.
