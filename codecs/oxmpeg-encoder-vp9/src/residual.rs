@@ -451,6 +451,186 @@ pub(crate) fn process_block(
     (coefs, sse)
 }
 
+/// Code the luma plane of one inter block into `recon`: the prediction is
+/// already there (motion compensation), so this only transforms, quantises
+/// and reconstructs the residual. Inter blocks always use DCT_DCT.
+#[allow(clippy::too_many_arguments)]
+fn code_luma_inter(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    dc_q: i32,
+    ac_q: i32,
+    tx_size: TxSize,
+) -> (Vec<Vec<i32>>, u64) {
+    let geom = BlockGeom::new(src, row, col, bs);
+    let tx_step = 1usize << (tx_size as usize);
+    let tx_px = tx_step * 4;
+    let stride = recon.y.stride;
+    let mut sse = 0u64;
+    let mut coefs = Vec::with_capacity(geom.end_x * geom.end_y);
+
+    for ty in (0..geom.end_y).step_by(tx_step) {
+        for tx in (0..geom.end_x).step_by(tx_step) {
+            let px = (col + tx) * 4;
+            let py = (row + ty) * 4;
+            let off = py * stride + px;
+
+            let mut residual = vec![0i32; tx_px * tx_px];
+            for yy in 0..tx_px {
+                for xx in 0..tx_px {
+                    let sx = (px + xx).min(src.width - 1);
+                    let sy = (py + yy).min(src.height - 1);
+                    let pred = i32::from(recon.y.data[off + yy * stride + xx]);
+                    residual[yy * tx_px + xx] = i32::from(src.y[sy * src.y_stride + sx]) - pred;
+                }
+            }
+            let coef = if tx_size == TxSize::Tx4x4 {
+                forward_4x4(&residual, TxType::DctDct)
+            } else {
+                forward_8x8(&residual, TxType::DctDct)
+            };
+            let q = quantize(&coef, dc_q, ac_q);
+            let dq = dequantize(&q, dc_q, ac_q);
+            itxfm_add(
+                &mut recon.y.data[off..],
+                stride,
+                &dq,
+                tx_size,
+                TxType::DctDct,
+                8,
+                eob(&dq),
+            );
+            for yy in 0..tx_px {
+                for xx in 0..tx_px {
+                    let sx = (px + xx).min(src.width - 1);
+                    let sy = (py + yy).min(src.height - 1);
+                    let rec = i32::from(recon.y.data[off + yy * stride + xx]);
+                    let d = i32::from(src.y[sy * src.y_stride + sx]) - rec;
+                    sse += (d * d) as u64;
+                }
+            }
+            coefs.push(q);
+        }
+    }
+    (coefs, sse)
+}
+
+/// Chroma counterpart of [`code_luma_inter`].
+#[allow(clippy::too_many_arguments)]
+fn code_chroma_inter(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    dc_q: i32,
+    ac_q: i32,
+    uv_tx: TxSize,
+) -> (Vec<Vec<i32>>, Vec<Vec<i32>>, u64) {
+    let geom = BlockGeom::new(src, row, col, bs);
+    let end_x_uv = geom.end_x >> 1;
+    let end_y_uv = geom.end_y >> 1;
+    let col_uv = col >> 1;
+    let row_uv = row >> 1;
+    let tx_step = 1usize << (uv_tx as usize);
+    let tx_px = tx_step * 4;
+    let mut sse = 0u64;
+    let mut coefs_u = Vec::with_capacity(end_x_uv * end_y_uv);
+    let mut coefs_v = Vec::with_capacity(end_x_uv * end_y_uv);
+
+    for pl in 0..2 {
+        let (plane, src_plane, src_stride) = if pl == 0 {
+            (&mut recon.u, src.u, src.u_stride)
+        } else {
+            (&mut recon.v, src.v, src.v_stride)
+        };
+        let stride = plane.stride;
+        for ty in (0..end_y_uv).step_by(tx_step) {
+            for tx in (0..end_x_uv).step_by(tx_step) {
+                let px = (col_uv + tx) * 4;
+                let py = (row_uv + ty) * 4;
+                let off = py * stride + px;
+
+                let mut residual = vec![0i32; tx_px * tx_px];
+                for yy in 0..tx_px {
+                    for xx in 0..tx_px {
+                        let sx = (px + xx).min(src.uv_width - 1);
+                        let sy = (py + yy).min(src.uv_height - 1);
+                        let pred = i32::from(plane.data[off + yy * stride + xx]);
+                        residual[yy * tx_px + xx] =
+                            i32::from(src_plane[sy * src_stride + sx]) - pred;
+                    }
+                }
+                let coef = if uv_tx == TxSize::Tx4x4 {
+                    forward_4x4(&residual, TxType::DctDct)
+                } else {
+                    forward_8x8(&residual, TxType::DctDct)
+                };
+                let q = quantize(&coef, dc_q, ac_q);
+                let dq = dequantize(&q, dc_q, ac_q);
+                itxfm_add(
+                    &mut plane.data[off..],
+                    stride,
+                    &dq,
+                    uv_tx,
+                    TxType::DctDct,
+                    8,
+                    eob(&dq),
+                );
+                for yy in 0..tx_px {
+                    for xx in 0..tx_px {
+                        let sx = (px + xx).min(src.uv_width - 1);
+                        let sy = (py + yy).min(src.uv_height - 1);
+                        let rec = i32::from(plane.data[off + yy * stride + xx]);
+                        let d = i32::from(src_plane[sy * src_stride + sx]) - rec;
+                        sse += (d * d) as u64;
+                    }
+                }
+                if pl == 0 {
+                    coefs_u.push(q);
+                } else {
+                    coefs_v.push(q);
+                }
+            }
+        }
+    }
+    (coefs_u, coefs_v, sse)
+}
+
+/// Code one inter block: motion-compensate into `recon` from `reference`,
+/// then code the luma and chroma residuals.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_block_inter(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    reference: &ReconFrame,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    mv: [i16; 2],
+    qp: u8,
+    tx_size: TxSize,
+    filter: u8,
+) -> (SbCoeffs, u64) {
+    crate::inter::predict_block(recon, reference, src, row, col, bs, mv, filter);
+    let dc_q = i32::from(get_dc_quant(qp, 0, 8));
+    let ac_q = i32::from(get_ac_quant(qp, 0, 8));
+    let (y, mut sse) = code_luma_inter(recon, src, row, col, bs, dc_q, ac_q, tx_size);
+    let mut coefs = SbCoeffs {
+        y,
+        ..SbCoeffs::default()
+    };
+    let uv_tx = uv_tx_size(bs, tx_size, true, true);
+    let (u, v, chroma_sse) = code_chroma_inter(recon, src, row, col, bs, dc_q, ac_q, uv_tx);
+    coefs.u = u;
+    coefs.v = v;
+    sse += chroma_sse;
+    (coefs, sse)
+}
+
 /// Every bitstream intra mode, in bitstream order.
 pub(crate) const INTRA_CANDIDATES: [IntraMode; 10] = [
     IntraMode::VertPred,
