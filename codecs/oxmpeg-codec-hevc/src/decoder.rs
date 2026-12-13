@@ -388,13 +388,19 @@ impl HevcDecoder {
         self.skipping_frame = false;
 
         if first_slice {
-            // FFmpeg's decode_slice (hevcdec.c:4499-4506): a first slice
-            // arriving while a picture is still open in this packet is
-            // rejected ("Two slices reporting being the first in the same
-            // frame"). The open picture is kept and finished at the end of
-            // the packet; the rejected NALU is skipped.
-            if self.cur_ref.is_some() {
-                return Err(Error::InvalidData);
+            if let Some(open) = self.cur_ref {
+                // A packet may carry several access units: a raw Annex B
+                // stream fed as one packet, like the CLI tests do. A first
+                // slice with a different POC starts the next AU, so finish
+                // the open picture and decode this one. A first slice that
+                // repeats the open picture's POC is the damaged-stream case
+                // FFmpeg rejects ("Two slices reporting being the first in
+                // the same frame", hevcdec.c:4499): skip this NALU and keep
+                // the open picture, which finishes at the end of the packet.
+                if open.poc == sh.poc {
+                    return Err(Error::InvalidData);
+                }
+                self.finish_frame()?;
             }
             self.start_frame(&sh, &sps, sps_id, nal_type).map_err(|e| {
                 trace!(error = ?e, pps_id, sps_id, poc = sh.poc, "HEVC start_frame failed");
