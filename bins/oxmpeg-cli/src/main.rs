@@ -78,6 +78,7 @@ use oxmpeg_format_webm as _;
 use oxmpeg_h264_rusty as _;
 use oxmpeg_h265_oxideav as _;
 use oxmpeg_mpeg4_oxideav as _;
+use oxmpeg_opus_enc as _;
 use oxmpeg_prores_oxideav as _;
 use oxmpeg_rav1d as _;
 use oxmpeg_rav1e as _;

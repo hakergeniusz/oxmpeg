@@ -2484,6 +2484,7 @@ dependencies = [
  "oxmpeg-h264-rusty",
  "oxmpeg-h265-oxideav",
  "oxmpeg-mpeg4-oxideav",
+ "oxmpeg-opus-enc",
  "oxmpeg-prores-oxideav",
  "oxmpeg-rav1d",
  "oxmpeg-rav1e",
@@ -3110,6 +3111,17 @@ dependencies = [
  "oxideav-mpeg4video",
  "oxmpeg-codec",
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-opus-enc"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-symphonia",
+ "rusty-opus",
 ]
 
 [[package]]

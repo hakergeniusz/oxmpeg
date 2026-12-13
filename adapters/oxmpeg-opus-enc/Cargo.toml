@@ -1,0 +1,22 @@
+[package]
+name = "oxmpeg-opus-enc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Opus encoder adapter for oxmpeg backed by the pure-Rust rusty-opus crate"
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+rusty-opus = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-symphonia = { workspace = true }
+
+[lints]
+workspace = true

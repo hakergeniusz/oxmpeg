@@ -42,6 +42,7 @@ oxmpeg-prores-oxideav = { workspace = true }
 oxmpeg-mpeg4-oxideav = { workspace = true }
 oxmpeg-ffv1-oxideav = { workspace = true }
 oxmpeg-vorbis-enc = { workspace = true }
+oxmpeg-opus-enc = { workspace = true }
 oxmpeg-subtitle-oxideav = { workspace = true }
 oxmpeg-ass-oxideav = { workspace = true }
 oxmpeg-sub-image-oxideav = { workspace = true }
