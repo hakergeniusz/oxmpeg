@@ -212,6 +212,42 @@ impl ScaleFilter {
             dst_sar,
         }
     }
+
+    /// Output SAR of a resize, from `vf_scale.c` `config_props()`:
+    ///
+    /// ```c
+    /// if (scale->reset_sar)
+    ///     outlink->sample_aspect_ratio = (AVRational){1, 1};
+    /// else if (inlink0->sample_aspect_ratio.num) {
+    ///     AVRational q = av_div_q((AVRational){inlink0->w, inlink0->h}, (AVRational){outlink->w, outlink->h});
+    ///     outlink->sample_aspect_ratio = av_mul_q(q, inlink0->sample_aspect_ratio);
+    /// } else
+    ///     outlink->sample_aspect_ratio = inlink0->sample_aspect_ratio;
+    /// ```
+    ///
+    /// i.e. the display aspect ratio is preserved: `sar_out = sar_in *
+    /// in_w * out_h / (in_h * out_w)`. `None` is returned while a dimension is
+    /// still unknown; an input SAR of 0 is kept unchanged like FFmpeg does.
+    fn output_sar(
+        sar: Option<Rational>,
+        in_w: Option<u32>,
+        in_h: Option<u32>,
+        out_w: Option<u32>,
+        out_h: Option<u32>,
+    ) -> Option<Rational> {
+        let sar = sar?;
+        let (in_w, in_h, out_w, out_h) = (in_w?, in_h?, out_w?, out_h?);
+        if sar.num <= 0 || sar.den <= 0 || in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 {
+            return Some(sar);
+        }
+        // av_reduce(&sar.num, &sar.den, sar.num * out_h * in_w, sar.den * out_w * in_h, INT_MAX)
+        let (num, den, _) = oxmpeg_core::rational::reduce(
+            sar.num as i64 * out_h as i64 * in_w as i64,
+            sar.den as i64 * out_w as i64 * in_h as i64,
+            i32::MAX as i64,
+        );
+        Some(Rational::new(num, den))
+    }
 }
 
 impl Filter for ScaleFilter {
@@ -245,19 +281,43 @@ impl Filter for ScaleFilter {
         Ok(())
     }
 
+    fn transform_geometry(&self, input: FilterGeometry) -> FilterGeometry {
+        // vf_scale.c config_props(): unset w/h default to the input size, and
+        // the output SAR is the DAR-preserving recomputation unless the graph
+        // explicitly negotiated a target SAR (FFmpeg's reset_sar case).
+        let width = self.dst_width.or(input.width);
+        let height = self.dst_height.or(input.height);
+        FilterGeometry {
+            width,
+            height,
+            sample_aspect_ratio: match self.dst_sar {
+                Some(sar) => Some(sar),
+                None => Self::output_sar(
+                    input.sample_aspect_ratio,
+                    input.width,
+                    input.height,
+                    width,
+                    height,
+                ),
+            },
+        }
+    }
+
     fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
         let mut frame = frame;
-        let video = frame.video().ok_or(Error::InvalidData)?;
-        let (cur_w, cur_h) = (video.width, video.height);
+        let (in_w, in_h, in_sar) = {
+            let video = frame.video().ok_or(Error::InvalidData)?;
+            (video.width, video.height, video.sample_aspect_ratio)
+        };
 
         // Resize first, in yuv420p (the only format the swscale port scales),
         // then convert to the negotiated format.
         let target = match (self.dst_width, self.dst_height) {
             (None, None) => None,
-            (width, height) => Some((width.unwrap_or(cur_w), height.unwrap_or(cur_h))),
+            (width, height) => Some((width.unwrap_or(in_w), height.unwrap_or(in_h))),
         };
         if let Some((target_w, target_h)) = target
-            && (target_w, target_h) != (cur_w, cur_h)
+            && (target_w, target_h) != (in_w, in_h)
         {
             let source_format = frame.video().ok_or(Error::InvalidData)?.format;
             if source_format != PixelFormat::Yuv420p {
@@ -276,7 +336,24 @@ impl Filter for ScaleFilter {
                 frame = oxmpeg_scale::convert_frame(&frame, dst)?;
             }
         }
-        if let Some(sar) = self.dst_sar
+
+        let (out_w, out_h) = {
+            let video = frame.video().ok_or(Error::InvalidData)?;
+            (video.width, video.height)
+        };
+        // vf_scale.c filter_frame(): av_reduce(&out->sar.num, &out->sar.den,
+        // in->sar.num * outlink->h * link->w, in->sar.den * outlink->w * link->h, INT_MAX)
+        // with `link` the input link. An explicitly negotiated SAR wins.
+        let sar = self.dst_sar.or_else(|| {
+            Self::output_sar(
+                Some(in_sar),
+                Some(in_w),
+                Some(in_h),
+                Some(out_w),
+                Some(out_h),
+            )
+        });
+        if let Some(sar) = sar
             && let Some(video) = frame.video_mut()
         {
             video.sample_aspect_ratio = sar;

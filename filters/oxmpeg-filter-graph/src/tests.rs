@@ -1296,10 +1296,154 @@ fn geometry_propagates_through_pass_through_filters() {
     );
 }
 
+#[test]
+fn auto_scale_recomputes_sar_to_preserve_dar() {
+    // vf_scale.c config_props(): sar_out = sar_in * (in_w/in_h) / (out_w/out_h).
+    let mut g = Graph::new();
+    let src = g
+        .add_node_with_options(
+            "src",
+            "buffer",
+            &[
+                ("pix_fmt", "yuv420p"),
+                ("video_size", "352x288"),
+                ("sar", "2:1"),
+            ],
+        )
+        .unwrap();
+    let sink = g
+        .add_node_with_options("sink", "buffersink", &[("video_size", "176x288")])
+        .unwrap();
+    let in_link = g.link(src, 0, sink, 0, VIDEO_CFG).unwrap();
+
+    g.config().unwrap();
+    assert_eq!(g.nb_nodes(), 3, "one auto scale must be inserted");
+    assert_eq!(
+        g.link_geometry(in_link),
+        Some(&FilterGeometry {
+            width: Some(352),
+            height: Some(288),
+            sample_aspect_ratio: Some(Rational::new(2, 1)),
+        }),
+        "source link keeps the source SAR"
+    );
+    // 2/1 * (352/288) / (176/288) = 4/1.
+    assert_eq!(
+        g.link_geometry(1),
+        Some(&FilterGeometry {
+            width: Some(176),
+            height: Some(288),
+            sample_aspect_ratio: Some(Rational::new(4, 1)),
+        }),
+        "the scaler preserves the display aspect ratio"
+    );
+
+    let mut frame = solid_yuv420p_frame(352, 288, 3);
+    frame.video_mut().unwrap().sample_aspect_ratio = Rational::new(2, 1);
+    let out = g.process(frame).unwrap();
+    assert_eq!(out.len(), 1);
+    let video = out[0].video().unwrap();
+    assert_eq!((video.width, video.height), (176, 288));
+    assert_eq!(video.sample_aspect_ratio, Rational::new(4, 1));
+}
+
+#[test]
+fn format_only_scale_keeps_geometry_and_sar() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node_with_options(
+            "src",
+            "buffer",
+            &[
+                ("pix_fmt", "yuv420p"),
+                ("video_size", "352x288"),
+                ("sar", "2:1"),
+            ],
+        )
+        .unwrap();
+    // rgb24 forces a scale for the format change; no size is involved.
+    let conv = g
+        .add_node(
+            "conv",
+            Box::new(DummyFilter::new(&DUMMY_V1O1, "D").with_formats(&[PixelFormat::Rgb24])),
+        )
+        .unwrap();
+    let sink = g.add_node_by_name("sink", "buffersink").unwrap();
+    g.link(src, 0, conv, 0, VIDEO_CFG).unwrap();
+    g.link(conv, 0, sink, 0, VIDEO_CFG).unwrap();
+
+    g.config().unwrap();
+    let scale = g
+        .nodes()
+        .iter()
+        .position(|node| node.filter_name == "scale")
+        .expect("scale converter not inserted");
+    // Unset w/h keep the input size; equal sizes keep the SAR.
+    assert_eq!(
+        g.node_formats(scale).unwrap().outputs[0].geometry,
+        FilterGeometry {
+            width: Some(352),
+            height: Some(288),
+            sample_aspect_ratio: Some(Rational::new(2, 1)),
+        }
+    );
+
+    let mut frame = solid_yuv420p_frame(352, 288, 4);
+    frame.video_mut().unwrap().sample_aspect_ratio = Rational::new(2, 1);
+    let out = g.process(frame).unwrap();
+    let video = out[0].video().unwrap();
+    assert_eq!((video.width, video.height), (352, 288));
+    assert_eq!(video.sample_aspect_ratio, Rational::new(2, 1));
+}
+
+#[test]
+fn explicit_downstream_sar_wins_over_recomputation() {
+    let mut g = Graph::new();
+    let src = g
+        .add_node_with_options(
+            "src",
+            "buffer",
+            &[
+                ("pix_fmt", "yuv420p"),
+                ("video_size", "352x288"),
+                ("sar", "2:1"),
+            ],
+        )
+        .unwrap();
+    // The downstream end fixes the SAR to 3:1, contradicting the 2:1 source,
+    // so a scale is inserted with an explicitly negotiated target SAR.
+    let conv = g
+        .add_node(
+            "conv",
+            Box::new(
+                DummyFilter::new(&DUMMY_V1O1, "D")
+                    .with_formats(&[PixelFormat::Rgb24])
+                    .with_geometry(FilterGeometry {
+                        width: None,
+                        height: None,
+                        sample_aspect_ratio: Some(Rational::new(3, 1)),
+                    }),
+            ),
+        )
+        .unwrap();
+    let sink = g.add_node_by_name("sink", "buffersink").unwrap();
+    g.link(src, 0, conv, 0, VIDEO_CFG).unwrap();
+    g.link(conv, 0, sink, 0, VIDEO_CFG).unwrap();
+
+    g.config().unwrap();
+    let mut frame = solid_yuv420p_frame(352, 288, 5);
+    frame.video_mut().unwrap().sample_aspect_ratio = Rational::new(2, 1);
+    let out = g.process(frame).unwrap();
+    assert_eq!(
+        out[0].video().unwrap().sample_aspect_ratio,
+        Rational::new(3, 1),
+        "an explicitly negotiated SAR must not be recomputed"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Buffer source options (libavfilter/buffersrc.c)
 // ---------------------------------------------------------------------------
-
 #[test]
 fn buffer_source_options_restrict_negotiation() {
     let mut g = Graph::new();

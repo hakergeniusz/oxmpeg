@@ -611,7 +611,9 @@ impl Graph {
         // A scaler can satisfy both ends of a geometry mismatch: its output
         // takes the downstream requirement and keeps upstream dimensions the
         // downstream leaves open (FFmpeg's scale defaults to the input size
-        // for unset w/h).
+        // for unset w/h). Only the downstream SAR is a negotiated target; an
+        // upstream SAR is not copied to the output because scale recomputes it
+        // from the input SAR and the size change (vf_scale.c config_props()).
         let src_geometry = self.node_formats[src_node].outputs[src_pad].geometry;
         let dst_geometry = self.node_formats[dst_node].inputs[dst_pad].geometry;
         let target_geometry = dst_geometry.or(src_geometry);
@@ -633,7 +635,7 @@ impl Graph {
                         dst_format,
                         target_geometry.width,
                         target_geometry.height,
-                        target_geometry.sample_aspect_ratio,
+                        dst_geometry.sample_aspect_ratio,
                     )),
                 )
             }

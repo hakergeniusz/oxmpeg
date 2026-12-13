@@ -1026,6 +1026,124 @@ fn build_graph_does_not_scale_matching_geometry() {
     );
 }
 
+#[test]
+fn build_graph_propagates_crop_geometry() {
+    // crop=176:144 already produces what the sink wants: no scaler.
+    let specs = parse_filter_chain("crop=176:144", true).unwrap();
+    let mut graph = build_graph(
+        &specs,
+        Rational::new(1, 25),
+        Rational::new(1, 25),
+        true,
+        FilterFormat::Pixel(PixelFormat::Yuv420p),
+        GraphGeometry {
+            source: Some((352, 288)),
+            sink: Some((176, 144)),
+        },
+    )
+    .unwrap()
+    .expect("graph");
+    assert!(
+        !graph
+            .nodes()
+            .iter()
+            .any(|node| node.instance_name.starts_with("auto_scale")),
+        "crop output already matches the sink size"
+    );
+    let out = graph.process(yuv420p_frame(352, 288)).unwrap();
+    let video = out[0].video().unwrap();
+    assert_eq!((video.width, video.height), (176, 144));
+
+    // With the encoder still at the source size the cropped frame must be
+    // scaled back: the crop geometry propagates to the sink negotiation.
+    let specs = parse_filter_chain("crop=176:144", true).unwrap();
+    let mut graph = build_graph(
+        &specs,
+        Rational::new(1, 25),
+        Rational::new(1, 25),
+        true,
+        FilterFormat::Pixel(PixelFormat::Yuv420p),
+        GraphGeometry {
+            source: Some((352, 288)),
+            sink: Some((352, 288)),
+        },
+    )
+    .unwrap()
+    .expect("graph");
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .any(|node| node.instance_name.starts_with("auto_scale")),
+        "the cropped frame must be scaled back to the encoder size"
+    );
+    let out = graph.process(yuv420p_frame(352, 288)).unwrap();
+    let video = out[0].video().unwrap();
+    assert_eq!((video.width, video.height), (352, 288));
+}
+
+#[test]
+fn build_graph_propagates_pad_geometry() {
+    // pad=400:320 already produces what the sink wants: no scaler.
+    let specs = parse_filter_chain("pad=400:320", true).unwrap();
+    let mut graph = build_graph(
+        &specs,
+        Rational::new(1, 25),
+        Rational::new(1, 25),
+        true,
+        FilterFormat::Pixel(PixelFormat::Yuv420p),
+        GraphGeometry {
+            source: Some((352, 288)),
+            sink: Some((400, 320)),
+        },
+    )
+    .unwrap()
+    .expect("graph");
+    assert!(
+        !graph
+            .nodes()
+            .iter()
+            .any(|node| node.instance_name.starts_with("auto_scale")),
+        "pad output already matches the sink size"
+    );
+    let out = graph.process(yuv420p_frame(352, 288)).unwrap();
+    let video = out[0].video().unwrap();
+    assert_eq!((video.width, video.height), (400, 320));
+    // The padded border is black; the input sits at the top-left corner.
+    let plane = &video.planes[0];
+    let data = plane.buffer.data();
+    assert_eq!(data[plane.offset + 399], 16, "top row border is black");
+    assert_eq!(data[plane.offset + 319 * plane.linesize], 16);
+    assert_eq!(data[plane.offset], 128, "input pixel kept at the origin");
+
+    // With the encoder still at the source size the padded frame must be
+    // scaled back down.
+    let specs = parse_filter_chain("pad=400:320", true).unwrap();
+    let mut graph = build_graph(
+        &specs,
+        Rational::new(1, 25),
+        Rational::new(1, 25),
+        true,
+        FilterFormat::Pixel(PixelFormat::Yuv420p),
+        GraphGeometry {
+            source: Some((352, 288)),
+            sink: Some((352, 288)),
+        },
+    )
+    .unwrap()
+    .expect("graph");
+    assert!(
+        graph
+            .nodes()
+            .iter()
+            .any(|node| node.instance_name.starts_with("auto_scale")),
+        "the padded frame must be scaled back to the encoder size"
+    );
+    let out = graph.process(yuv420p_frame(352, 288)).unwrap();
+    let video = out[0].video().unwrap();
+    assert_eq!((video.width, video.height), (352, 288));
+}
+
 // ---------------------------------------------------------------------------
 // End-to-end through the CLI binary: -af with a rate change
 // ---------------------------------------------------------------------------

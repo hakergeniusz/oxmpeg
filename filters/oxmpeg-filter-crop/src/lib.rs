@@ -30,7 +30,9 @@ use oxmpeg_filter::registry::FilterFactory;
 // registry and format negotiation without adding a direct `oxmpeg-filter`
 // dependency to the harness.
 pub use oxmpeg_filter::Filter;
-pub use oxmpeg_filter::formats::{FilterFormat, FilterFormats, FormatsConfig, PadFormats};
+pub use oxmpeg_filter::formats::{
+    FilterFormat, FilterFormats, FilterGeometry, FormatsConfig, PadFormats,
+};
 pub use oxmpeg_filter::registry;
 
 // ---------------------------------------------------------------------------
@@ -410,6 +412,45 @@ impl Filter for Crop {
         // list, and frames are never converted by this filter.
         cfg.set_common_pixel_formats(SUPPORTED_FORMATS);
         Ok(())
+    }
+
+    fn transform_geometry(&self, input: FilterGeometry) -> FilterGeometry {
+        // vf_crop.c config_crop_area(): out_w/out_h default to iw/ih and the
+        // rectangle must fit inside the input.
+        let (Some(in_w), Some(in_h)) = (input.width, input.height) else {
+            return input;
+        };
+        let w = self.width.map_or(in_w, |w| w.max(0) as u32);
+        let h = self.height.map_or(in_h, |h| h.max(0) as u32);
+        if w == 0 || h == 0 || w > in_w || h > in_h {
+            return input;
+        }
+        // The pixel format is not negotiated yet when this hook runs, so the
+        // chroma alignment of config_crop_area() (`w &= ~((1 << hsub) - 1)`)
+        // cannot be applied here; the frame path rounds with the real format.
+        // An inserted scaler is a no-op when the runtime size already matches.
+        let sample_aspect_ratio = if self.keep_aspect {
+            // Same DAR-preserving formula as `crop_frame()`:
+            // dar = sar * (in_w/in_h); out_sar = dar * h / w.
+            let sar = input.sample_aspect_ratio.unwrap_or(Rational::new(1, 1));
+            if sar.num > 0 && sar.den > 0 {
+                let dar_num = sar.num as i64 * in_w as i64;
+                let dar_den = sar.den as i64 * in_h as i64;
+                let (num, den, _) = reduce(dar_num * h as i64, dar_den * w as i64, i32::MAX as i64);
+                Some(Rational::new(num, den))
+            } else {
+                input.sample_aspect_ratio
+            }
+        } else {
+            // config_output(): link->sample_aspect_ratio = s->out_sar, and
+            // s->out_sar is the input SAR unless keep_aspect is set.
+            input.sample_aspect_ratio
+        };
+        FilterGeometry {
+            width: Some(w),
+            height: Some(h),
+            sample_aspect_ratio,
+        }
     }
 
     fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
@@ -896,5 +937,72 @@ mod tests {
         );
         assert!(registry::create_filter_with_options("crop", &[("w", "iw/2")]).is_err());
         assert!(registry::create_filter_with_options("crop", &[("bogus", "1")]).is_err());
+    }
+
+    #[test]
+    fn transform_geometry_reduces_to_the_crop_rectangle() {
+        // vf_crop.c config_output(): link->w/h = s->w/h.
+        let crop = Crop::with_options(Some(2), Some(1), Some(4), Some(4));
+        assert_eq!(
+            crop.transform_geometry(FilterGeometry::new(8, 6)),
+            FilterGeometry::new(4, 4)
+        );
+
+        // Unset width/height keep the input dimension.
+        let crop = Crop::with_options(None, None, Some(4), None);
+        assert_eq!(
+            crop.transform_geometry(FilterGeometry::new(8, 6)),
+            FilterGeometry::new(4, 6)
+        );
+    }
+
+    #[test]
+    fn transform_geometry_keeps_the_sample_aspect_ratio() {
+        // config_crop_area(): s->out_sar = link->sample_aspect_ratio unless
+        // keep_aspect is set.
+        let crop = Crop::with_options(Some(0), Some(0), Some(4), Some(4));
+        let input = FilterGeometry {
+            width: Some(8),
+            height: Some(8),
+            sample_aspect_ratio: Some(Rational::new(4, 3)),
+        };
+        let geometry = crop.transform_geometry(input);
+        assert_eq!(geometry.width, Some(4));
+        assert_eq!(geometry.height, Some(4));
+        assert_eq!(geometry.sample_aspect_ratio, Some(Rational::new(4, 3)));
+    }
+
+    #[test]
+    fn transform_geometry_preserves_dar_with_keep_aspect() {
+        // dar = sar * (in_w/in_h) = 2/1; cropping to 8x8 doubles the SAR.
+        let crop = Crop::with_options(Some(0), Some(0), Some(8), Some(8)).with_keep_aspect(true);
+        let input = FilterGeometry {
+            width: Some(16),
+            height: Some(8),
+            sample_aspect_ratio: Some(Rational::new(1, 1)),
+        };
+        let geometry = crop.transform_geometry(input);
+        assert_eq!((geometry.width, geometry.height), (Some(8), Some(8)));
+        assert_eq!(geometry.sample_aspect_ratio, Some(Rational::new(2, 1)));
+    }
+
+    #[test]
+    fn transform_geometry_needs_input_dimensions() {
+        let crop = Crop::with_options(Some(0), Some(0), Some(4), Some(4));
+        assert_eq!(
+            crop.transform_geometry(FilterGeometry::any()),
+            FilterGeometry::any()
+        );
+    }
+
+    #[test]
+    fn transform_geometry_keeps_input_for_invalid_rectangle() {
+        // Bigger than the input: config_crop_area() would reject it, so the
+        // geometry hook leaves the constraint untouched.
+        let crop = Crop::with_options(Some(0), Some(0), Some(8), Some(4));
+        assert_eq!(
+            crop.transform_geometry(FilterGeometry::new(4, 4)),
+            FilterGeometry::new(4, 4)
+        );
     }
 }

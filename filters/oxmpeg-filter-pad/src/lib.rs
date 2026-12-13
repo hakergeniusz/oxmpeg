@@ -21,7 +21,9 @@ use oxmpeg_filter::{FilterDescriptor, FilterFlags, FilterPadDescriptor, FilterPa
 /// and look up the registered factory without depending on `oxmpeg-filter`
 /// directly.
 pub use oxmpeg_filter::Filter;
-pub use oxmpeg_filter::formats::{FilterFormat, FilterFormats, FormatsConfig, PadFormats};
+pub use oxmpeg_filter::formats::{
+    FilterFormat, FilterFormats, FilterGeometry, FormatsConfig, PadFormats,
+};
 pub use oxmpeg_filter::registry::{create_filter_with_options, find_filter_by_name};
 
 /// Alignment of allocated plane strides, matching FFmpeg's `ALIGN` in
@@ -829,12 +831,16 @@ impl PadFilter {
 
     /// Resolve the configured expressions against an input frame size using
     /// the same evaluation order as `config_input()` in `vf_pad.c`.
+    ///
+    /// `hsub`/`vsub` are the log2 chroma shifts of the negotiated pixel format
+    /// (zero when the format is unknown, e.g. during geometry negotiation).
     fn resolve(
         &self,
         in_w: i32,
         in_h: i32,
         sar: oxmpeg_core::rational::Rational,
-        info: &FormatInfo,
+        hsub: u32,
+        vsub: u32,
     ) -> Result<(i32, i32, i32, i32)> {
         let aspect = if in_h != 0 {
             in_w as f64 / in_h as f64
@@ -857,8 +863,8 @@ impl PadFilter {
             a: aspect,
             sar: sar_f64,
             dar: aspect * sar_f64,
-            hsub: (1u64 << info.hsub_max()) as f64,
-            vsub: (1u64 << info.vsub_max()) as f64,
+            hsub: (1u64 << hsub) as f64,
+            vsub: (1u64 << vsub) as f64,
         };
 
         // Evaluate width and height, then evaluate width again since it may
@@ -891,8 +897,6 @@ impl PadFilter {
             y = (h - in_h) / 2;
         }
 
-        let hsub = info.hsub_max();
-        let vsub = info.vsub_max();
         let w = round_down_to_sub(w, hsub);
         let h = round_down_to_sub(h, vsub);
         let x = round_down_to_sub(x, hsub);
@@ -956,6 +960,29 @@ impl Filter for PadFilter {
         Ok(())
     }
 
+    fn transform_geometry(&self, input: FilterGeometry) -> FilterGeometry {
+        // vf_pad.c config_input() evaluates w/h against the input link and
+        // config_output() sets outlink->w/h from them. The output SAR is left
+        // untouched, so avfilter_config_links() copies the input SAR even when
+        // the padded size is set explicitly.
+        let (Some(in_w), Some(in_h)) = (input.width, input.height) else {
+            return input;
+        };
+        let sar = input
+            .sample_aspect_ratio
+            .unwrap_or(oxmpeg_core::rational::Rational::new(1, 1));
+        // The pixel format is negotiated after this hook runs, so the chroma
+        // subsampling used for rounding is unknown: evaluate with 1x1.
+        let Ok((w, h, _, _)) = self.resolve(in_w as i32, in_h as i32, sar, 0, 0) else {
+            return input;
+        };
+        FilterGeometry {
+            width: u32::try_from(w).ok(),
+            height: u32::try_from(h).ok(),
+            sample_aspect_ratio: input.sample_aspect_ratio,
+        }
+    }
+
     fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>> {
         let (planes, out_w, out_h) = {
             let video = frame.video().ok_or(Error::InvalidData)?;
@@ -965,7 +992,8 @@ impl Filter for PadFilter {
                 video.width as i32,
                 video.height as i32,
                 video.sample_aspect_ratio,
-                &info,
+                info.hsub_max(),
+                info.vsub_max(),
             )?;
             let templates =
                 color_templates(&info, self.color, video.color_space, video.color_range);
@@ -1306,6 +1334,69 @@ mod tests {
 
         assert!(
             oxmpeg_filter::registry::create_filter_with_options("pad", &[("bogus", "1")]).is_err()
+        );
+    }
+
+    #[test]
+    fn transform_geometry_reports_the_padded_size() {
+        // vf_pad.c config_output(): outlink->w/h are the evaluated s->w/h.
+        let filter = PadFilter::new(400, 320, 16, 16);
+        let geometry = filter.transform_geometry(FilterGeometry::new(352, 288));
+        assert_eq!(
+            geometry,
+            FilterGeometry {
+                width: Some(400),
+                height: Some(320),
+                sample_aspect_ratio: None,
+            }
+        );
+    }
+
+    #[test]
+    fn transform_geometry_keeps_the_input_sar() {
+        // vf_pad.c never sets outlink->sample_aspect_ratio, so
+        // avfilter_config_links() copies the input SAR even when the padded
+        // size is set explicitly.
+        let filter = PadFilter::new(400, 320, 16, 16);
+        let input = FilterGeometry {
+            width: Some(352),
+            height: Some(288),
+            sample_aspect_ratio: Some(Rational::new(4, 3)),
+        };
+        let geometry = filter.transform_geometry(input);
+        assert_eq!(geometry.width, Some(400));
+        assert_eq!(geometry.height, Some(320));
+        assert_eq!(geometry.sample_aspect_ratio, Some(Rational::new(4, 3)));
+    }
+
+    #[test]
+    fn transform_geometry_evaluates_expressions() {
+        let filter = PadFilter::from_options([("w", "iw+32"), ("h", "ih+16")]).unwrap();
+        let geometry = filter.transform_geometry(FilterGeometry::new(352, 288));
+        assert_eq!((geometry.width, geometry.height), (Some(384), Some(304)));
+
+        // FFmpeg: a zero height falls back to ih, then width is re-evaluated
+        // with the resolved output height.
+        let filter = PadFilter::from_options([("w", "iw+32"), ("h", "0")]).unwrap();
+        let geometry = filter.transform_geometry(FilterGeometry::new(352, 288));
+        assert_eq!((geometry.width, geometry.height), (Some(384), Some(288)));
+    }
+
+    #[test]
+    fn transform_geometry_defaults_to_the_input_size() {
+        let filter = PadFilter::default();
+        assert_eq!(
+            filter.transform_geometry(FilterGeometry::new(352, 288)),
+            FilterGeometry::new(352, 288)
+        );
+    }
+
+    #[test]
+    fn transform_geometry_needs_input_dimensions() {
+        let filter = PadFilter::new(400, 320, 0, 0);
+        assert_eq!(
+            filter.transform_geometry(FilterGeometry::any()),
+            FilterGeometry::any()
         );
     }
 }
