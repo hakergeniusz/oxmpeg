@@ -112,7 +112,7 @@ impl EncoderParams {
 
     /// Pictures held for display reordering.
     fn max_num_reorder_pics(&self) -> u32 {
-        self.bframes.min(2)
+        self.bframes
     }
 
     /// `profile_tier_level( profilePresentFlag = 1, maxNumSubLayersMinus1 = 0 )`
