@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
+mod seek;
+
 use std::collections::VecDeque;
 use std::env;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use seek::{EpochVerifier, SerialGate, clamp_target, seconds_to_timestamp};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ringbuf::HeapRb;
@@ -63,6 +67,7 @@ use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::{MediaType, Packet};
 use oxmpeg_format::context::InputContext;
+use oxmpeg_format::demuxer::SeekFlags;
 use oxmpeg_resample::{Quality, Resampler};
 
 // ---------------------------------------------------------------------------
@@ -212,11 +217,17 @@ struct VideoFrame {
     pts_sec: f64,
     color_matrix: u32,
     full_range: u32,
+    /// Playback serial this frame was decoded under (see `seek`).
+    serial: u64,
 }
 
 /// Commands sent from the main thread to the read thread.
 enum Command {
     Quit,
+    /// Seek to an absolute position in seconds.
+    Seek {
+        target: f64,
+    },
 }
 
 /// Arguments for the read thread (reads packets, dispatches to per-stream decode threads).
@@ -232,6 +243,8 @@ struct ReadThreadArgs {
     /// stream_has_enough_packets check, lines 2854/3131-3141).
     video_pkt_count: Arc<AtomicU64>,
     audio_pkt_count: Arc<AtomicU64>,
+    /// Playback serial; bumped after every successful seek.
+    serial: Arc<AtomicU64>,
 }
 
 /// Arguments for the video decode thread.
@@ -241,6 +254,7 @@ struct VideoDecodeArgs {
     frame_tx: mpsc::SyncSender<VideoFrame>,
     vid_time_base: Rational,
     pkt_count: Arc<AtomicU64>,
+    serial: Arc<AtomicU64>,
 }
 
 /// Arguments for the audio decode thread.
@@ -253,22 +267,39 @@ struct AudioDecodeArgs {
     device_sample_rate: u32,
     device_channels: usize,
     pkt_count: Arc<AtomicU64>,
+    serial: Arc<AtomicU64>,
 }
 
 /// Audio samples with PTS.
 struct AudioData {
     samples: Vec<f32>,
     pts_sec: f64,
+    /// Playback serial this chunk was decoded under (see `seek`).
+    serial: u64,
 }
 
 /// Non-blocking events from decode thread.
 enum DecodeEvent {
     Eof,
+    /// Demuxer seek succeeded; `serial` is the new epoch.
+    Seeked {
+        serial: u64,
+        target: f64,
+    },
+    /// Demuxer seek failed; playback continues on the old serial.
+    SeekFailed {
+        target: f64,
+        error: String,
+    },
 }
 
 /// Messages sent to per-stream decode threads.
 enum PacketMsg {
-    Packet(Packet),
+    Packet {
+        packet: Packet,
+        /// Serial current when the packet was read.
+        serial: u64,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -312,6 +343,8 @@ struct App {
     audio_rx: mpsc::Receiver<AudioData>,
     event_rx: mpsc::Receiver<DecodeEvent>,
     cmd_tx: mpsc::Sender<Command>,
+    /// Serial a consumer should accept; data from older seeks is discarded.
+    serial_gate: SerialGate,
 
     // Audio shared state
     audio_clock: Arc<Mutex<AudioClock>>,
@@ -336,6 +369,9 @@ struct App {
     pause_start: Option<Instant>,
     current_volume: f32,
     has_first_frame: bool,
+    /// PTS of the last displayed video frame, used as the position for
+    /// relative seeks when audio is not the master.
+    last_video_pts: f64,
 
     // Frame pacing (ffplay's frame_timer + compute_target_delay pattern)
     frame_timer: Option<Instant>,
@@ -359,6 +395,10 @@ fn main() {
 
     let mut scale: Option<usize> = None;
     let mut file = None;
+    let mut seek_test = false;
+    let mut seek_targets: Vec<f64> = Vec::new();
+    let mut seek_tolerance = 2.0f64;
+    let mut av_bound = 0.5f64;
 
     let mut i = 1;
     while i < args.len() {
@@ -370,6 +410,29 @@ fn main() {
                     std::process::exit(1);
                 });
                 scale = Some(if s == 0 { 1 } else { s });
+            }
+            "--seek-test" => seek_test = true,
+            "--seek-at" => {
+                i += 1;
+                let target = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--seek-at requires a timestamp in seconds");
+                    std::process::exit(1);
+                });
+                seek_targets.push(target);
+            }
+            "--seek-tolerance" => {
+                i += 1;
+                seek_tolerance = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--seek-tolerance requires a number of seconds");
+                    std::process::exit(1);
+                });
+            }
+            "--av-bound" => {
+                i += 1;
+                av_bound = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--av-bound requires a number of seconds");
+                    std::process::exit(1);
+                });
             }
             s if s.starts_with('-') => {
                 eprintln!("Unknown option: {s}");
@@ -383,29 +446,54 @@ fn main() {
     }
 
     let file = file.unwrap_or_else(|| {
-        eprintln!("Usage: oxmpeg-play <input-file> [--scale N]");
+        eprintln!(
+            "Usage: oxmpeg-play <input-file> [--scale N]\n\
+             \n\
+             Scripted seek test (headless, no window or audio device):\n\
+             oxmpeg-play <input-file> --seek-test [--seek-at SECONDS]...\n\
+             \x20   [--seek-tolerance SECONDS] [--av-bound SECONDS]"
+        );
         std::process::exit(1);
     });
 
-    if let Err(e) = run(&file, scale) {
+    let result = if seek_test {
+        run_seek_test(&file, &seek_targets, seek_tolerance, av_bound)
+    } else {
+        run(&file, scale)
+    };
+    if let Err(e) = result {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
+/// Streams and decoders discovered for an input file.
+struct StreamSetup {
+    video_idx: Option<usize>,
+    audio_idx: Option<usize>,
+    video_decoder: Option<Box<dyn oxmpeg_codec::decoder::Decoder>>,
+    audio_decoder: Option<Box<dyn oxmpeg_codec::decoder::Decoder>>,
+    vid_width: u32,
+    vid_height: u32,
+    vid_time_base: Rational,
+    audio_time_base: Rational,
+    src_sample_rate: u32,
+}
+
+/// Open an input file and prepare the video/audio decoders.
+fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
     let ctx = InputContext::open(path)?;
 
     // Find video and audio streams.
-    let video_info: Option<(usize, usize, usize, _, _)> = ctx
+    let video_info: Option<(usize, u32, u32, _, _)> = ctx
         .streams
         .iter()
         .find(|s| s.codec_params.media_type == MediaType::Video)
         .map(|s| {
             (
                 s.index,
-                s.codec_params.width as usize,
-                s.codec_params.height as usize,
+                s.codec_params.width,
+                s.codec_params.height,
                 s.time_base,
                 s.codec_params.clone(),
             )
@@ -428,34 +516,44 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
         return Err(Error::StreamNotFound);
     }
 
-    let has_audio = audio_info.is_some();
-
-    // Video setup.
-    let video_idx = video_info.as_ref().map(|v| v.0);
-    let (vid_width, vid_height) = video_info
-        .as_ref()
-        .map(|v| (v.1, v.2))
-        .unwrap_or((640, 480));
-    let vid_time_base = video_info
-        .as_ref()
-        .map(|v| v.3)
-        .unwrap_or(Rational::new(1, 25));
-
     let video_decoder = video_info
-        .map(|v| DecoderBuilder::new(v.4).open())
-        .transpose()?;
-
-    // Audio setup.
-    let audio_idx = audio_info.as_ref().map(|a| a.0);
-    let src_sample_rate = audio_info.as_ref().map(|a| a.1).unwrap_or(0);
-    let audio_time_base = audio_info
         .as_ref()
-        .map(|a| a.2)
-        .unwrap_or(Rational::new(1, 1));
-
-    let audio_decoder = audio_info
-        .map(|a| DecoderBuilder::new(a.3).open())
+        .map(|v| DecoderBuilder::new(v.4.clone()).open())
         .transpose()?;
+    let audio_decoder = audio_info
+        .as_ref()
+        .map(|a| DecoderBuilder::new(a.3.clone()).open())
+        .transpose()?;
+
+    let setup = StreamSetup {
+        video_idx: video_info.as_ref().map(|v| v.0),
+        audio_idx: audio_info.as_ref().map(|a| a.0),
+        video_decoder,
+        audio_decoder,
+        vid_width: video_info.as_ref().map(|v| v.1).unwrap_or(640),
+        vid_height: video_info.as_ref().map(|v| v.2).unwrap_or(480),
+        vid_time_base: video_info
+            .as_ref()
+            .map(|v| v.3)
+            .unwrap_or(Rational::new(1, 25)),
+        audio_time_base: audio_info
+            .as_ref()
+            .map(|a| a.2)
+            .unwrap_or(Rational::new(1, 1)),
+        src_sample_rate: audio_info.as_ref().map(|a| a.1).unwrap_or(0),
+    };
+    Ok((ctx, setup))
+}
+
+fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
+    let (ctx, setup) = open_input(path)?;
+    let has_audio = setup.audio_idx.is_some();
+    let vid_width = setup.vid_width;
+    let vid_height = setup.vid_height;
+
+    // Playback serial shared by the read thread (bumps it after a seek),
+    // the decode threads, the cpal callback and the display thread.
+    let serial = Arc::new(AtomicU64::new(0));
 
     // Audio output via cpal.
     let audio_clock = Arc::new(Mutex::new(AudioClock::new()));
@@ -513,9 +611,11 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
         let pts_shared = audio_pts_shared.clone();
         let samples_written = audio_samples_written.clone();
         let samples_read = audio_samples_read.clone();
+        let serial = Arc::clone(&serial);
         let cb_rate = device_sample_rate as f64;
         let cb_ch = device_channels as f64;
         let mut audio_consumer = rb_cons;
+        let mut cb_serial = 0u64;
 
         let stream = cpal_device
             .as_ref()
@@ -523,6 +623,24 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
             .build_output_stream(
                 &stream_config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    // ffplay flushes the audio queue when the serial changes;
+                    // here the ring buffer is the queue, so discard everything
+                    // queued from the previous epoch and stay silent until the
+                    // first chunk of the new epoch arrives.
+                    let current = serial.load(Ordering::Acquire);
+                    if current != cb_serial {
+                        cb_serial = current;
+                        let mut scratch = [0f32; 1024];
+                        loop {
+                            let n = audio_consumer.pop_slice(&mut scratch);
+                            if n == 0 {
+                                break;
+                            }
+                            samples_read.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        data.fill(0.0);
+                        return;
+                    }
                     let gain = f32::from_bits(vol.load(Ordering::Relaxed));
                     let filled = audio_consumer.pop_slice(data);
                     for sample in &mut data[..filled] {
@@ -563,17 +681,108 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
     // Window size — auto-scale so small videos aren't tiny, HD stays 1:1.
     let scale = initial_scale.unwrap_or_else(|| {
         let target: usize = 1280;
-        let dim = vid_width.max(vid_height);
+        let dim = vid_width.max(vid_height) as usize;
         target.checked_div(dim).unwrap_or(1).max(1)
     });
-    let init_win_w = (vid_width * scale) as u32;
-    let init_win_h = (vid_height * scale) as u32;
+    let init_win_w = (vid_width as usize * scale) as u32;
+    let init_win_h = (vid_height as usize * scale) as u32;
 
     // --- Thread architecture (matches ffplay) ---
-    // Read thread:        reads packets, dispatches to per-stream packet channels.
-    // Video decode thread: decodes video packets → sends VideoFrames (blocks only on own queue).
-    // Audio decode thread: decodes audio packets → sends AudioData  (blocks only on own queue).
-    // This ensures video decode NEVER stalls audio decode, and vice versa.
+    let pipeline = spawn_pipeline(
+        ctx,
+        setup,
+        device_sample_rate,
+        device_channels,
+        Arc::clone(&serial),
+    );
+
+    // Create event loop and application.
+    let event_loop = EventLoop::new().map_err(|e| Error::Other(format!("event loop: {e}")))?;
+
+    let mut app = App {
+        path: path.to_string(),
+        vid_width,
+        vid_height,
+        has_audio,
+        device_sample_rate,
+        device_channels,
+        init_win_size: (init_win_w, init_win_h),
+        video_rx: pipeline.video_rx,
+        audio_rx: pipeline.audio_rx,
+        event_rx: pipeline.event_rx,
+        cmd_tx: pipeline.cmd_tx,
+        serial_gate: SerialGate::new(Arc::clone(&pipeline.serial)),
+        audio_clock,
+        audio_pts_shared,
+        audio_samples_written,
+        volume,
+        rb_prod,
+        audio_stream,
+        window: None,
+        gpu: None,
+        pending_video: VecDeque::new(),
+        pending_audio: Vec::new(),
+        frame_count: 0,
+        eof: false,
+        audio_playing: false,
+        first_audio_pts: None,
+        paused: false,
+        pause_start: None,
+        current_volume: 1.0,
+        has_first_frame: false,
+        last_video_pts: 0.0,
+        frame_timer: None,
+        frame_duration: 1.0 / 24.0, // default; updated from actual PTS gaps
+        fps_last_print: None,
+        fps_frame_count: 0,
+        fps_dropped: 0,
+        init_error: None,
+    };
+
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| Error::Other(format!("event loop: {e}")))?;
+
+    if let Some(err) = app.init_error {
+        return Err(Error::Other(err));
+    }
+
+    eprintln!("Played {} video frames", app.frame_count);
+    Ok(())
+}
+
+/// Handles for the demux/decode threads of one playback session.
+struct Pipeline {
+    video_rx: mpsc::Receiver<VideoFrame>,
+    audio_rx: mpsc::Receiver<AudioData>,
+    event_rx: mpsc::Receiver<DecodeEvent>,
+    cmd_tx: mpsc::Sender<Command>,
+    serial: Arc<AtomicU64>,
+}
+
+/// Spawn the read thread and the per-stream decode threads.
+///
+/// Matches ffplay's thread split: the read thread reads packets and dispatches
+/// them to per-stream packet channels; video and audio decode in their own
+/// threads so neither can stall the other. Backpressure comes from the bounded
+/// frame channels, never from the packet channels.
+fn spawn_pipeline(
+    ctx: InputContext,
+    setup: StreamSetup,
+    device_sample_rate: u32,
+    device_channels: usize,
+    serial: Arc<AtomicU64>,
+) -> Pipeline {
+    let StreamSetup {
+        video_idx,
+        audio_idx,
+        video_decoder,
+        audio_decoder,
+        vid_time_base,
+        audio_time_base,
+        src_sample_rate,
+        ..
+    } = setup;
 
     // Output channels (decode threads → display thread).
     let (video_tx, video_rx) = mpsc::sync_channel::<VideoFrame>(8);
@@ -606,6 +815,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
     // Spawn video decode thread.
     if let (Some(dec), Some(pkt_rx)) = (video_decoder, video_pkt_rx) {
         let cnt = Arc::clone(&video_pkt_count);
+        let serial = Arc::clone(&serial);
         thread::spawn(move || {
             video_decode_thread(VideoDecodeArgs {
                 decoder: dec,
@@ -613,6 +823,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
                 frame_tx: video_tx,
                 vid_time_base,
                 pkt_count: cnt,
+                serial,
             });
         });
     }
@@ -620,6 +831,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
     // Spawn audio decode thread.
     if let (Some(dec), Some(pkt_rx)) = (audio_decoder, audio_pkt_rx) {
         let cnt = Arc::clone(&audio_pkt_count);
+        let serial = Arc::clone(&serial);
         thread::spawn(move || {
             audio_decode_thread(AudioDecodeArgs {
                 decoder: dec,
@@ -630,11 +842,13 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
                 device_sample_rate,
                 device_channels,
                 pkt_count: cnt,
+                serial,
             });
         });
     }
 
     // Spawn read thread.
+    let read_serial = Arc::clone(&serial);
     let _read_handle = thread::spawn(move || {
         read_thread_fn(ReadThreadArgs {
             ctx,
@@ -646,59 +860,236 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
             cmd_rx,
             video_pkt_count,
             audio_pkt_count,
+            serial: read_serial,
         });
     });
 
-    // Create event loop and application.
-    let event_loop = EventLoop::new().map_err(|e| Error::Other(format!("event loop: {e}")))?;
-
-    let mut app = App {
-        path: path.to_string(),
-        vid_width: vid_width as u32,
-        vid_height: vid_height as u32,
-        has_audio,
-        device_sample_rate,
-        device_channels,
-        init_win_size: (init_win_w, init_win_h),
+    Pipeline {
         video_rx,
         audio_rx,
         event_rx,
         cmd_tx,
-        audio_clock,
-        audio_pts_shared,
-        audio_samples_written,
-        volume,
-        rb_prod,
-        audio_stream,
-        window: None,
-        gpu: None,
-        pending_video: VecDeque::new(),
-        pending_audio: Vec::new(),
-        frame_count: 0,
-        eof: false,
-        audio_playing: false,
-        first_audio_pts: None,
-        paused: false,
-        pause_start: None,
-        current_volume: 1.0,
-        has_first_frame: false,
-        frame_timer: None,
-        frame_duration: 1.0 / 24.0, // default; updated from actual PTS gaps
-        fps_last_print: None,
-        fps_frame_count: 0,
-        fps_dropped: 0,
-        init_error: None,
+        serial,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripted seek test (headless: no window, no audio device)
+// ---------------------------------------------------------------------------
+
+/// Frames to collect in each epoch before requesting the next seek.
+const SEEK_TEST_FRAMES_PER_EPOCH: usize = 30;
+/// Upper bound for the whole scripted run.
+const SEEK_TEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Check one epoch's measurements against the seek-test contract.
+fn check_epoch(
+    target: f64,
+    stats: &seek::EpochStats,
+    tolerance: f64,
+    av_bound: f64,
+    has_audio: bool,
+) -> oxmpeg_core::Result<()> {
+    let first = stats.first_pts.ok_or_else(|| {
+        Error::Other(format!(
+            "no video frames delivered after seek to {target:.3}s"
+        ))
+    })?;
+    if first < target - tolerance || first > target + tolerance {
+        return Err(Error::Other(format!(
+            "seek to {target:.3}s landed at {first:.3}s (tolerance {tolerance:.3}s)"
+        )));
+    }
+    if stats.out_of_order > 0 {
+        return Err(Error::Other(format!(
+            "{} non-monotonic frame timestamp(s) after seek to {target:.3}s",
+            stats.out_of_order
+        )));
+    }
+    if has_audio && stats.max_av_delta > av_bound {
+        return Err(Error::Other(format!(
+            "A/V PTS delta {:.3}s exceeds bound {av_bound:.3}s after seek to {target:.3}s",
+            stats.max_av_delta
+        )));
+    }
+    if has_audio
+        && let Some(audio) = stats.first_audio_pts
+        && (audio - target).abs() > tolerance
+    {
+        return Err(Error::Other(format!(
+            "audio after seek to {target:.3}s started at {audio:.3}s (tolerance {tolerance:.3}s)"
+        )));
+    }
+    Ok(())
+}
+
+/// Run the player pipeline headlessly with a scripted seek sequence.
+///
+/// Reuses the exact read/decode threads (and serial filtering) of normal
+/// playback, but consumes frames directly instead of uploading them to the
+/// GPU or pushing them to an audio device. Each target starts a new epoch:
+/// the first frame of the epoch must land near the target, timestamps must
+/// stay monotonic, and the audio/video PTS delta must stay bounded.
+fn run_seek_test(
+    path: &str,
+    targets: &[f64],
+    tolerance: f64,
+    av_bound: f64,
+) -> oxmpeg_core::Result<()> {
+    let (ctx, setup) = open_input(path)?;
+    let has_audio = setup.audio_idx.is_some();
+    let sample_rate = if setup.src_sample_rate > 0 {
+        setup.src_sample_rate
+    } else {
+        48000
     };
+    let serial = Arc::new(AtomicU64::new(0));
+    let pipeline = spawn_pipeline(ctx, setup, sample_rate, 2, serial);
 
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| Error::Other(format!("event loop: {e}")))?;
+    let mut current_serial = pipeline.serial.load(Ordering::Acquire);
+    let mut verifier = EpochVerifier::new(current_serial);
+    let mut epoch_target = 0.0f64;
+    let mut epoch_start = Instant::now();
+    let mut last_video_pts = 0.0f64;
+    let mut held_audio: VecDeque<AudioData> = VecDeque::new();
+    let mut frames_in_epoch = 0usize;
+    let mut next_target = 0usize;
+    let mut seek_pending = false;
+    let mut next_seek_now = false;
+    let mut done = false;
+    let mut last_progress = Instant::now();
+    let deadline = Instant::now() + SEEK_TEST_TIMEOUT;
+    let mut reports: Vec<(f64, seek::EpochStats)> = Vec::new();
+    // Audio may run this far ahead of the displayed video before it is held
+    // back; the player's ring buffer plays the same role.
+    let audio_lookahead = av_bound * 0.5;
 
-    if let Some(err) = app.init_error {
-        return Err(Error::Other(err));
+    while !done {
+        if Instant::now() > deadline {
+            return Err(Error::Other("seek test timed out".into()));
+        }
+
+        // Seek completions first, like the player's poll_data.
+        while let Ok(evt) = pipeline.event_rx.try_recv() {
+            match evt {
+                DecodeEvent::Seeked { serial, target } => {
+                    let stats =
+                        std::mem::replace(&mut verifier, EpochVerifier::new(serial)).finish();
+                    check_epoch(epoch_target, &stats, tolerance, av_bound, has_audio)?;
+                    reports.push((epoch_target, stats));
+                    current_serial = serial;
+                    epoch_target = target;
+                    epoch_start = Instant::now();
+                    last_video_pts = target;
+                    held_audio.clear();
+                    frames_in_epoch = 0;
+                    seek_pending = false;
+                    last_progress = Instant::now();
+                }
+                DecodeEvent::SeekFailed { target, error } => {
+                    return Err(Error::Other(format!(
+                        "seek to {target:.3}s failed: {error}"
+                    )));
+                }
+                DecodeEvent::Eof => {
+                    // End the epoch on EOF, but only once the seek it may
+                    // belong to has completed.
+                    if !seek_pending && frames_in_epoch > 0 {
+                        next_seek_now = true;
+                    }
+                }
+            }
+        }
+
+        // A pending seek or a live stream always makes progress; give up on
+        // an epoch that has stalled instead of waiting for the global timeout.
+        if !seek_pending && last_progress.elapsed() > Duration::from_secs(10) {
+            done = true;
+        }
+
+        // Consume one video frame (or notice the decode side went away),
+        // paced to real time so the audio decoder can keep up like it does
+        // during playback. Frames from before a seek are not paced.
+        match pipeline.video_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(frame) => {
+                if frame.serial == current_serial {
+                    loop {
+                        let due = epoch_target + epoch_start.elapsed().as_secs_f64();
+                        if frame.pts_sec <= due {
+                            break;
+                        }
+                        thread::sleep(Duration::from_secs_f64((frame.pts_sec - due).min(0.02)));
+                    }
+                    last_video_pts = frame.pts_sec;
+                    if verifier.on_video(frame.serial, frame.pts_sec) {
+                        frames_in_epoch += 1;
+                        last_progress = Instant::now();
+                    }
+                } else {
+                    verifier.on_video(frame.serial, frame.pts_sec);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => done = true,
+        }
+
+        // Queue audio (bounded, like the ring buffer), then release only what
+        // the lookahead allows so the A/V PTS delta stays meaningful.
+        while held_audio.len() < 32 {
+            match pipeline.audio_rx.try_recv() {
+                Ok(audio) => held_audio.push_back(audio),
+                Err(_) => break,
+            }
+        }
+        while let Some(front) = held_audio.front() {
+            if front.serial != current_serial {
+                held_audio.pop_front();
+                continue;
+            }
+            if front.pts_sec > last_video_pts + audio_lookahead {
+                break;
+            }
+            let audio = held_audio.pop_front().unwrap();
+            verifier.on_audio(audio.serial, audio.pts_sec);
+        }
+
+        // Request the next seek once the current epoch has enough frames,
+        // or once EOF cut the epoch short.
+        if !seek_pending && frames_in_epoch >= SEEK_TEST_FRAMES_PER_EPOCH {
+            next_seek_now = true;
+        }
+        if next_seek_now {
+            next_seek_now = false;
+            if next_target < targets.len() {
+                let target = targets[next_target];
+                next_target += 1;
+                seek_pending = true;
+                frames_in_epoch = 0;
+                let _ = pipeline.cmd_tx.send(Command::Seek { target });
+            } else {
+                done = true;
+            }
+        }
     }
 
-    eprintln!("Played {} video frames", app.frame_count);
+    let stats = verifier.finish();
+    check_epoch(epoch_target, &stats, tolerance, av_bound, has_audio)?;
+    reports.push((epoch_target, stats));
+
+    for (target, stats) in &reports {
+        let first = stats.first_pts.unwrap_or(f64::NAN);
+        eprintln!(
+            "seek-test: target={target:7.3}s first_pts={first:7.3}s landing={:+6.3}s frames={} stale={} out_of_order={} max_av_delta={:.3}s audio=[{:?}..{:?}]",
+            first - target,
+            stats.frames,
+            stats.stale_frames,
+            stats.out_of_order,
+            stats.max_av_delta,
+            stats.first_audio_pts,
+            stats.last_audio_pts
+        );
+    }
+    eprintln!("seek-test: PASS ({} epochs)", reports.len());
     Ok(())
 }
 
@@ -709,6 +1100,18 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
 impl App {
     /// Poll decoded data from separate channels and push audio to the ring buffer.
     fn poll_data(&mut self) {
+        // Events first: a completed seek resets queues and clocks and must be
+        // applied before data from the new epoch is queued.
+        while let Ok(evt) = self.event_rx.try_recv() {
+            match evt {
+                DecodeEvent::Eof => self.eof = true,
+                DecodeEvent::Seeked { serial, target } => self.on_seeked(serial, target),
+                DecodeEvent::SeekFailed { target, error } => {
+                    eprintln!("seek to {target:.3}s failed: {error}");
+                }
+            }
+        }
+
         if self.paused {
             return;
         }
@@ -731,7 +1134,15 @@ impl App {
                 break;
             }
             match self.audio_rx.try_recv() {
-                Ok(AudioData { samples, pts_sec }) => {
+                Ok(audio) => {
+                    // Data decoded before a seek: ffplay discards it in
+                    // audio_decode_frame when the serial no longer matches.
+                    if !self.serial_gate.accepts(audio.serial) {
+                        continue;
+                    }
+                    let AudioData {
+                        samples, pts_sec, ..
+                    } = audio;
                     if self.first_audio_pts.is_none() {
                         self.first_audio_pts = Some(pts_sec);
                     }
@@ -758,17 +1169,16 @@ impl App {
         // Poll video channel — keep pending_video small (like ffplay's
         // VIDEO_PICTURE_QUEUE_SIZE=3). The decode thread blocks on the
         // frame channel when full, providing natural backpressure.
+        // Frames from before a seek are discarded (ffplay's video_refresh
+        // drops vp->serial != videoq.serial).
         while self.pending_video.len() < 3 {
             match self.video_rx.try_recv() {
-                Ok(frame) => self.pending_video.push_back(frame),
+                Ok(frame) => {
+                    if self.serial_gate.accepts(frame.serial) {
+                        self.pending_video.push_back(frame);
+                    }
+                }
                 Err(_) => break,
-            }
-        }
-
-        // Poll events.
-        while let Ok(evt) = self.event_rx.try_recv() {
-            match evt {
-                DecodeEvent::Eof => self.eof = true,
             }
         }
 
@@ -819,6 +1229,49 @@ impl App {
             self.pause_start = Some(Instant::now());
         }
         self.paused = !self.paused;
+    }
+
+    /// Current playback position in seconds, used for relative seeks.
+    fn current_position(&self) -> f64 {
+        if self.has_audio && self.audio_playing {
+            self.audio_clock.lock().unwrap().get(wall_time())
+        } else {
+            self.last_video_pts
+        }
+    }
+
+    /// Request a seek relative to the current position (ffplay's `do_seek`).
+    fn request_seek(&mut self, delta: f64) {
+        let target = (self.current_position() + delta).max(0.0);
+        // Point the audio clock's base at the target before the serial bump so
+        // the callback never interpolates from the pre-seek position.
+        self.audio_pts_shared
+            .store(f64::to_bits(target), Ordering::Relaxed);
+        let _ = self.cmd_tx.send(Command::Seek { target });
+    }
+
+    /// Apply a completed seek: drop pre-seek data and re-anchor clocks.
+    fn on_seeked(&mut self, serial: u64, target: f64) {
+        // The packet queues were flushed by bumping the serial; the decoded
+        // queues are ours to drop (ffplay's frame_queue_flush).
+        self.pending_video.clear();
+        self.pending_audio.clear();
+        self.eof = false;
+        self.frame_timer = None;
+        self.last_video_pts = target;
+        self.first_audio_pts = None;
+        self.audio_playing = false;
+        {
+            let now = wall_time();
+            let mut clock = self.audio_clock.lock().unwrap();
+            clock.paused = false;
+            clock.set_at(target, now);
+        }
+        if self.paused {
+            // ffplay's step_to_next_frame: seeking while paused resumes.
+            self.toggle_pause();
+        }
+        eprintln!("seek: serial={serial} target={target:.3}s");
     }
 
     /// Compute target delay for A/V sync (port of ffplay's compute_target_delay).
@@ -935,6 +1388,7 @@ impl App {
 
                 // Display this frame (ffplay line 1734: frame_queue_next).
                 if let Some(frame) = self.pending_video.pop_front() {
+                    self.last_video_pts = frame.pts_sec;
                     let gpu = self.gpu.as_mut().unwrap();
                     if frame.width != gpu.tex_width || frame.height != gpu.tex_height {
                         gpu.recreate_textures(frame.width, frame.height);
@@ -1100,6 +1554,8 @@ impl ApplicationHandler for App {
                             self.volume
                                 .store(f32::to_bits(self.current_volume), Ordering::Relaxed);
                         }
+                        Key::Named(NamedKey::ArrowLeft) => self.request_seek(-10.0),
+                        Key::Named(NamedKey::ArrowRight) => self.request_seek(10.0),
                         _ => {}
                     }
                 }
@@ -1600,7 +2056,9 @@ fn read_thread_fn(args: ReadThreadArgs) {
         cmd_rx,
         video_pkt_count,
         audio_pkt_count,
+        serial,
     } = args;
+    let gate = SerialGate::new(serial);
     let mut eof = false;
 
     /// Minimum buffered packets before read thread considers throttling
@@ -1621,6 +2079,15 @@ fn read_thread_fn(args: ReadThreadArgs) {
         if let Some(cmd) = cmd {
             match cmd {
                 Command::Quit => break,
+                Command::Seek { target } => {
+                    // ffplay's read_thread seek block (lines 3484-3520):
+                    // seek the demuxer, then flush the packet queues. Here the
+                    // flush is the serial bump: decode threads discard packets
+                    // tagged with an older serial.
+                    seek_demuxer(&mut ctx, video_idx, audio_idx, target, &gate, &event_tx);
+                    eof = false;
+                    continue;
+                }
             }
         }
 
@@ -1637,13 +2104,21 @@ fn read_thread_fn(args: ReadThreadArgs) {
         }
 
         // Read one packet and dispatch to the correct decode thread.
+        // The packet carries the serial current at read time; after a seek
+        // the decode threads drop packets from older serials.
         match ctx.read_packet() {
             Ok(packet) => {
                 let idx = packet.stream_index;
+                let packet_serial = gate.current();
                 if Some(idx) == audio_idx {
                     audio_pkt_count.fetch_add(1, Ordering::Relaxed);
                     if let Some(ref tx) = audio_pkt_tx
-                        && tx.send(PacketMsg::Packet(packet)).is_err()
+                        && tx
+                            .send(PacketMsg::Packet {
+                                packet,
+                                serial: packet_serial,
+                            })
+                            .is_err()
                     {
                         break;
                     }
@@ -1651,7 +2126,13 @@ fn read_thread_fn(args: ReadThreadArgs) {
                     && let Some(ref tx) = video_pkt_tx
                 {
                     video_pkt_count.fetch_add(1, Ordering::Relaxed);
-                    if tx.send(PacketMsg::Packet(packet)).is_err() {
+                    if tx
+                        .send(PacketMsg::Packet {
+                            packet,
+                            serial: packet_serial,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1670,6 +2151,50 @@ fn read_thread_fn(args: ReadThreadArgs) {
     }
 }
 
+/// Seek the demuxer and bump the playback serial on success.
+///
+/// Rust counterpart of ffplay's read-thread seek block: `avformat_seek_file`
+/// followed by `packet_queue_flush` on every stream queue (each flush
+/// increments the queue serial) and a reset of the external clock to the
+/// target. Here one shared serial covers both streams, and the decode threads
+/// discard packets from older serials instead of the queues being emptied.
+fn seek_demuxer(
+    ctx: &mut InputContext,
+    video_idx: Option<usize>,
+    audio_idx: Option<usize>,
+    target: f64,
+    serial: &SerialGate,
+    event_tx: &mpsc::Sender<DecodeEvent>,
+) {
+    let duration = if ctx.duration > 0 {
+        ctx.duration as f64 / 1_000_000.0
+    } else {
+        0.0
+    };
+    let target = clamp_target(target, duration);
+    // avformat_seek_file with stream_index -1 uses the default stream; the
+    // player picks video first, then audio.
+    let Some(stream_index) = video_idx.or(audio_idx) else {
+        return;
+    };
+    let timestamp = seconds_to_timestamp(target, ctx.streams[stream_index].time_base);
+    match ctx.seek(stream_index, timestamp, SeekFlags::empty()) {
+        Ok(()) => {
+            let new_serial = serial.bump();
+            let _ = event_tx.send(DecodeEvent::Seeked {
+                serial: new_serial,
+                target,
+            });
+        }
+        Err(e) => {
+            let _ = event_tx.send(DecodeEvent::SeekFailed {
+                target,
+                error: e.to_string(),
+            });
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Video decode thread — decodes video packets into YUV frames.
 // Matches ffplay's video_thread (lines 2216-2317).
@@ -1683,20 +2208,47 @@ fn video_decode_thread(args: VideoDecodeArgs) {
         frame_tx,
         vid_time_base,
         pkt_count,
+        serial,
     } = args;
 
+    let mut pkt_serial: Option<u64> = None;
     loop {
         match pkt_rx.recv() {
-            Ok(PacketMsg::Packet(packet)) => {
+            Ok(PacketMsg::Packet {
+                packet,
+                serial: packet_serial,
+            }) => {
                 pkt_count.fetch_sub(1, Ordering::Relaxed);
+                // ffplay's decoder_decode_frame: flush the codec when the
+                // packet serial changes, then discard packets that are
+                // already obsolete.
+                if pkt_serial != Some(packet_serial) {
+                    decoder.flush();
+                    pkt_serial = Some(packet_serial);
+                }
+                if packet_serial != serial.load(Ordering::Acquire) {
+                    continue;
+                }
                 if decoder.send_packet(Some(&packet)).is_ok() {
-                    drain_video_frames(&mut *decoder, vid_time_base, &frame_tx);
+                    drain_video_frames(
+                        &mut *decoder,
+                        vid_time_base,
+                        &frame_tx,
+                        packet_serial,
+                        &serial,
+                    );
                 }
             }
             Err(mpsc::RecvError) => {
                 // Channel closed (EOF or quit) — flush decoder.
                 let _ = decoder.send_packet(None);
-                drain_video_frames(&mut *decoder, vid_time_base, &frame_tx);
+                drain_video_frames(
+                    &mut *decoder,
+                    vid_time_base,
+                    &frame_tx,
+                    pkt_serial.unwrap_or(0),
+                    &serial,
+                );
                 break;
             }
         }
@@ -1708,6 +2260,8 @@ fn drain_video_frames(
     decoder: &mut dyn oxmpeg_codec::decoder::Decoder,
     vid_time_base: Rational,
     frame_tx: &mpsc::SyncSender<VideoFrame>,
+    frame_serial: u64,
+    serial: &AtomicU64,
 ) {
     loop {
         match decoder.receive_frame() {
@@ -1744,6 +2298,12 @@ fn drain_video_frames(
                     0
                 };
 
+                // Drop frames decoded for an obsolete epoch; ffplay does
+                // this in video_refresh (vp->serial != videoq.serial).
+                if frame_serial != serial.load(Ordering::Acquire) {
+                    continue;
+                }
+
                 let pts_sec = pts_to_sec(frame.pts, vid_time_base);
                 let vf = VideoFrame {
                     y_data,
@@ -1754,6 +2314,7 @@ fn drain_video_frames(
                     pts_sec,
                     color_matrix,
                     full_range,
+                    serial: frame_serial,
                 };
                 // Blocking send — this thread only handles video, so blocking
                 // here is fine. It provides backpressure on decode without
@@ -1784,6 +2345,7 @@ fn audio_decode_thread(args: AudioDecodeArgs) {
         device_sample_rate,
         device_channels,
         pkt_count,
+        serial,
     } = args;
 
     let mut resampler: Option<Resampler> =
@@ -1804,10 +2366,27 @@ fn audio_decode_thread(args: AudioDecodeArgs) {
             None
         };
 
+    let mut pkt_serial: Option<u64> = None;
     loop {
         match pkt_rx.recv() {
-            Ok(PacketMsg::Packet(packet)) => {
+            Ok(PacketMsg::Packet {
+                packet,
+                serial: packet_serial,
+            }) => {
                 pkt_count.fetch_sub(1, Ordering::Relaxed);
+                // ffplay's decoder_decode_frame: flush the codec (and here
+                // the resampler tail) when the packet serial changes, then
+                // discard packets that are already obsolete.
+                if pkt_serial != Some(packet_serial) {
+                    decoder.flush();
+                    if let Some(ref mut rs) = resampler {
+                        let _ = rs.flush();
+                    }
+                    pkt_serial = Some(packet_serial);
+                }
+                if packet_serial != serial.load(Ordering::Acquire) {
+                    continue;
+                }
                 if decoder.send_packet(Some(&packet)).is_ok() {
                     drain_audio_frames(
                         &mut *decoder,
@@ -1815,18 +2394,23 @@ fn audio_decode_thread(args: AudioDecodeArgs) {
                         device_channels,
                         audio_time_base,
                         &frame_tx,
+                        packet_serial,
+                        &serial,
                     );
                 }
             }
             Err(mpsc::RecvError) => {
                 // Channel closed (EOF or quit) — flush decoder + resampler.
                 let _ = decoder.send_packet(None);
+                let last_serial = pkt_serial.unwrap_or(0);
                 drain_audio_frames(
                     &mut *decoder,
                     &mut resampler,
                     device_channels,
                     audio_time_base,
                     &frame_tx,
+                    last_serial,
+                    &serial,
                 );
                 if let Some(ref mut rs) = resampler
                     && let Ok(tail) = rs.flush()
@@ -1835,6 +2419,7 @@ fn audio_decode_thread(args: AudioDecodeArgs) {
                     let _ = frame_tx.send(AudioData {
                         samples: tail,
                         pts_sec: 0.0,
+                        serial: last_serial,
                     });
                 }
                 break;
@@ -1850,14 +2435,28 @@ fn drain_audio_frames(
     dst_channels: usize,
     audio_time_base: Rational,
     frame_tx: &mpsc::SyncSender<AudioData>,
+    frame_serial: u64,
+    serial: &AtomicU64,
 ) {
     loop {
         match decoder.receive_frame() {
             Ok(frame) => {
+                // ffplay's audio_decode_frame drops frames whose serial no
+                // longer matches the audio queue.
+                if frame_serial != serial.load(Ordering::Acquire) {
+                    continue;
+                }
                 let pts_sec = pts_to_sec(frame.pts, audio_time_base);
                 match decode_audio_to_f32(&frame, resampler, dst_channels) {
                     Ok(samples) => {
-                        if frame_tx.send(AudioData { samples, pts_sec }).is_err() {
+                        if frame_tx
+                            .send(AudioData {
+                                samples,
+                                pts_sec,
+                                serial: frame_serial,
+                            })
+                            .is_err()
+                        {
                             return;
                         }
                     }
