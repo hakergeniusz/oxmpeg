@@ -443,6 +443,31 @@ fn p_slice_multi_frame_roundtrips() {
     }
 }
 
+/// Low-delay B pictures (both lists from already coded references) must
+/// decode identically in oxmpeg and FFmpeg.
+#[test]
+fn b_slice_stream_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 5);
+    let mut b = builder(64, 48);
+    b.options.set("refs", "2");
+    b.options.set("bframes", "1");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let mut stream = Vec::new();
+    for frame in &frames {
+        stream.extend_from_slice(&encode(&mut enc, frame));
+    }
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "b-lowdelay") else {
+        return;
+    };
+    assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
+}
+
 /// At equal QP, P pictures must beat all-intra on moving content.
 #[test]
 fn p_slice_improves_psnr_over_all_intra() {

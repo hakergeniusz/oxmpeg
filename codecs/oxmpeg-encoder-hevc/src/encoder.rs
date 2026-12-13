@@ -38,8 +38,8 @@ use oxmpeg_codec_hevc_cabac::tables::{HEVC_CONTEXTS, INIT_VALUES, ctx};
 use oxmpeg_codec_hevc_dsp::sao::{SaoParams, SaoType};
 use oxmpeg_codec_hevc_ps::{Pps, SliceHeader, SliceType, Sps, parse_pps, parse_sps};
 use oxmpeg_codec_hevc_refs::{
-    L0, Mv, MvField, MvFieldTable, NeighbourCtbFlags, PartMode, PredFlag, RefGeometry, RefPicList,
-    set_neighbour_available,
+    L0, L1, Mv, MvField, MvFieldTable, NeighbourAvailability, NeighbourCtbFlags, PartMode,
+    PredFlag, RefGeometry, RefPicList, set_neighbour_available,
 };
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
@@ -166,6 +166,18 @@ struct IntraCoding {
     cr: CodedBlock,
 }
 
+/// Best explicit-AMVP alternative for one PU in one reference list.
+struct AmvpChoice {
+    ref_idx: usize,
+    mv: Mv,
+    mvp_flag: bool,
+    mvd: Mv,
+    pred: PredBlock,
+    sse: u64,
+    /// Approximate syntax cost in bins (MVD, ref_idx, mvp flag).
+    penalty: f64,
+}
+
 /// Setup for one picture's slice data writer.
 struct SliceSetup<'a> {
     params: &'a EncoderParams,
@@ -240,8 +252,12 @@ struct SliceCoder<'a> {
 impl<'a> SliceCoder<'a> {
     fn new(setup: SliceSetup<'a>, ctb_count: u32) -> Self {
         let qp = setup.qp;
-        // I slices use initType 0, P slices 1 (9.3.2.2); cabac_init_flag is 0.
-        let init_type = if setup.p_slice { 1 } else { 0 };
+        // I/P/B slices use initType 0/1/2 (9.3.2.2); cabac_init_flag is 0.
+        let init_type = match setup.sh.slice_type {
+            SliceType::I => 0,
+            SliceType::P => 1,
+            SliceType::B => 2,
+        };
         let mut ctx = [0u8; HEVC_CONTEXTS];
         for (i, &init) in INIT_VALUES[init_type].iter().enumerate() {
             ctx[i] = init_context(init, qp);
@@ -1045,6 +1061,10 @@ impl<'a> SliceCoder<'a> {
     /// (\`max_transform_hierarchy_depth_inter = 0\`), so a minimum-size CU codes
     /// four 4x4 luma TUs and the chroma residual rides on the last one.
     fn code_inter_cu(&mut self, x0: usize, y0: usize, log2: u32, part: InterPart, skip_inc: usize) {
+        if self.sh.slice_type == SliceType::B {
+            self.code_inter_cu_b(x0, y0, log2, part, skip_inc);
+            return;
+        }
         let size = 1usize << log2;
         let csize = size >> 1;
         let stride = self.params.width as usize;
@@ -1194,7 +1214,7 @@ impl<'a> SliceCoder<'a> {
                         sh: &self.sh,
                     };
                     inter::amvp_candidates(
-                        &mvc, px as i32, py as i32, pw as i32, ph as i32, ref_idx,
+                        &mvc, px as i32, py as i32, pw as i32, ph as i32, ref_idx, L0,
                     )
                 };
                 let dist = |a: Mv, b: Mv| -> i32 {
@@ -1490,6 +1510,657 @@ impl<'a> SliceCoder<'a> {
                 ));
             }
         }
+    }
+
+    /// Motion compensation of one stored motion field, honouring its
+    /// prediction direction and per-list reference indices.
+    fn mc_field(&self, field: MvField, block: Block) -> PredBlock {
+        let references = self.references;
+        if field.pred_flag == PredFlag::BI {
+            inter::mc_predict_bi(
+                &references[field.ref_idx[0].max(0) as usize],
+                field.mv[0],
+                &references[field.ref_idx[1].max(0) as usize],
+                field.mv[1],
+                block,
+            )
+        } else if field.pred_flag.has_l0() {
+            inter::mc_predict(
+                &references[field.ref_idx[0].max(0) as usize],
+                field.mv[0],
+                block,
+            )
+        } else {
+            inter::mc_predict(
+                &references[field.ref_idx[1].max(0) as usize],
+                field.mv[1],
+                block,
+            )
+        }
+    }
+
+    /// Best AMVP alternative for one PU in one reference list: motion search
+    /// against every available reference (starting from that list's merge
+    /// MVs), MVP derivation per reference index, scored by SSD plus the
+    /// syntax the choice spends.
+    #[allow(clippy::too_many_arguments)] // PU geometry and list state, mirrors the C helpers
+    fn amvp_search_list(
+        &self,
+        na: NeighbourAvailability,
+        px: usize,
+        py: usize,
+        pw: usize,
+        ph: usize,
+        list: usize,
+        predictors: &[Mv],
+    ) -> Option<AmvpChoice> {
+        let references = self.references;
+        let stride = self.params.width as usize;
+        let num_refs = self.sh.nb_refs[list] as usize;
+        let src_luma = &self.planes.luma[py * stride + px..];
+        let block = Block::new(px, py, pw, ph);
+        let mut best: Option<AmvpChoice> = None;
+        for ref_idx in 0..references.len() {
+            let reference = &references[ref_idx];
+            let target = inter::motion_estimate(src_luma, stride, reference, predictors, block);
+            let mvp = {
+                let mvc = MvCtx {
+                    geo: self.geo,
+                    na,
+                    mvf: &self.mvf,
+                    rpl: &self.rpl,
+                    sh: &self.sh,
+                };
+                inter::amvp_candidates(
+                    &mvc, px as i32, py as i32, pw as i32, ph as i32, ref_idx, list,
+                )
+            };
+            let dist = |a: Mv, b: Mv| -> i32 {
+                i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
+            };
+            let (mvp_flag, mvp_sel) = if dist(target, mvp[0]) <= dist(target, mvp[1]) {
+                (false, mvp[0])
+            } else {
+                (true, mvp[1])
+            };
+            let mvd = Mv {
+                x: target.x.wrapping_sub(mvp_sel.x),
+                y: target.y.wrapping_sub(mvp_sel.y),
+            };
+            let pred = inter::mc_predict(reference, target, block);
+            let sse = self.pred_sse_block(&pred, px, py, pw, ph);
+            let penalty = f64::from(mvd_bits(mvd))
+                + f64::from(ref_idx_bins(ref_idx, num_refs))
+                + if mvp_flag { 1.0 } else { 0.0 };
+            let better = best.as_ref().is_none_or(|c| {
+                sse as f64 + self.lambda2() * penalty < c.sse as f64 + self.lambda2() * c.penalty
+            });
+            if better {
+                best = Some(AmvpChoice {
+                    ref_idx,
+                    mv: target,
+                    mvp_flag,
+                    mvd,
+                    pred,
+                    sse,
+                    penalty,
+                });
+            }
+        }
+        best
+    }
+
+    /// Code one inter CU of a B slice with the given PU partition.
+    ///
+    /// Each PU chooses between the merge list (entries may be L0, L1 or bi)
+    /// and explicit AMVP for L0, L1 or bi-prediction. Both lists come from
+    /// the same past references (low-delay B), and bi-prediction averages
+    /// the two motion-compensated predictions exactly like the decoder's
+    /// bi_luma/bi_chroma.
+    fn code_inter_cu_b(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        part: InterPart,
+        skip_inc: usize,
+    ) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum PuSel {
+            Merge,
+            L0,
+            L1,
+            Bi,
+        }
+        struct PuChoice {
+            merge: bool,
+            merge_idx: usize,
+            inter: PredFlag,
+            ref_idx: [usize; 2],
+            mvd: [Mv; 2],
+            mvp_flag: [bool; 2],
+            pw: usize,
+            ph: usize,
+        }
+        let size = 1usize << log2;
+        let csize = size >> 1;
+        let stride = self.params.width as usize;
+        let cstride = stride / 2;
+        let flags = self.ctb_flags(
+            (x0 / CTB_SIZE as usize) as i32,
+            (y0 / CTB_SIZE as usize) as i32,
+        );
+        let lambda2 = self.lambda2();
+        let quarter = size / 4;
+        let (pu_list, pu_count, part_mode) = match part {
+            InterPart::P2Nx2N => (
+                [(x0, y0, size, size), (0, 0, 0, 0)],
+                1usize,
+                PartMode::N2Nx2N,
+            ),
+            InterPart::P2NxN => (
+                [
+                    (x0, y0, size, size / 2),
+                    (x0, y0 + size / 2, size, size / 2),
+                ],
+                2,
+                PartMode::N2xN,
+            ),
+            InterPart::PNx2N => (
+                [
+                    (x0, y0, size / 2, size),
+                    (x0 + size / 2, y0, size / 2, size),
+                ],
+                2,
+                PartMode::Nx2N,
+            ),
+            InterPart::Amp2NxnU => (
+                [
+                    (x0, y0, size, quarter),
+                    (x0, y0 + quarter, size, size - quarter),
+                ],
+                2,
+                PartMode::N2xnU,
+            ),
+            InterPart::Amp2NxnD => (
+                [
+                    (x0, y0, size, size - quarter),
+                    (x0, y0 + size - quarter, size, quarter),
+                ],
+                2,
+                PartMode::N2xnD,
+            ),
+            InterPart::AmpNLx2N => (
+                [
+                    (x0, y0, quarter, size),
+                    (x0 + quarter, y0, size - quarter, size),
+                ],
+                2,
+                PartMode::NLx2N,
+            ),
+            InterPart::AmpNRx2N => (
+                [
+                    (x0, y0, size - quarter, size),
+                    (x0 + size - quarter, y0, quarter, size),
+                ],
+                2,
+                PartMode::NRx2N,
+            ),
+        };
+
+        let mut choices: Vec<PuChoice> = Vec::with_capacity(pu_count);
+        let mut luma_pred = vec![0u16; size * size];
+        let mut cb_pred = vec![0u16; csize * csize];
+        let mut cr_pred = vec![0u16; csize * csize];
+
+        for (idx, &(px, py, pw, ph)) in pu_list[..pu_count].iter().enumerate() {
+            let na = set_neighbour_available(
+                px as i32, py as i32, pw as i32, ph as i32, CTB_LOG2, flags,
+            );
+            let block = Block::new(px, py, pw, ph);
+
+            // Merge candidates carry their own direction and reference
+            // indices; references that do not exist yet are kept in the list
+            // but cannot be predicted.
+            let mut merge_l0: Vec<Mv> = Vec::new();
+            let mut merge_l1: Vec<Mv> = Vec::new();
+            let mut best_merge: Option<(usize, MvField, PredBlock, u64)> = None;
+            {
+                let mvc = MvCtx {
+                    geo: self.geo,
+                    na,
+                    mvf: &self.mvf,
+                    rpl: &self.rpl,
+                    sh: &self.sh,
+                };
+                for mi in 0..self.sh.max_num_merge_cand as usize {
+                    let field = inter::merge_candidate(
+                        &mvc, px as i32, py as i32, pw as i32, ph as i32, part_mode, idx, log2,
+                        x0 as i32, y0 as i32, mi,
+                    );
+                    if field.pred_flag.is_intra() {
+                        continue;
+                    }
+                    let ref_ok = |list: usize| -> bool {
+                        self.references
+                            .get(field.ref_idx[list].max(0) as usize)
+                            .is_some()
+                    };
+                    if field.pred_flag.has_l0() && !ref_ok(L0) {
+                        continue;
+                    }
+                    if field.pred_flag.has_l1() && !ref_ok(L1) {
+                        continue;
+                    }
+                    if field.pred_flag.has_l0() {
+                        merge_l0.push(field.mv[0]);
+                    }
+                    if field.pred_flag.has_l1() {
+                        merge_l1.push(field.mv[1]);
+                    }
+                    let pred = self.mc_field(field, block);
+                    let sse = self.pred_sse_block(&pred, px, py, pw, ph);
+                    if best_merge.as_ref().is_none_or(|c| sse < c.3) {
+                        best_merge = Some((mi, field, pred, sse));
+                    }
+                }
+            }
+            let (merge_idx, merge_field, merge_pred, merge_sse) =
+                best_merge.expect("zero merge candidate always exists");
+
+            let a0 = self.amvp_search_list(na, px, py, pw, ph, L0, &merge_l0);
+            let a1 = self.amvp_search_list(na, px, py, pw, ph, L1, &merge_l1);
+            // 4x8 and 8x4 PUs can only signal L0 or L1, never bi (7.3.8.6).
+            let bi = match (&a0, &a1) {
+                (Some(l0), Some(l1)) if pw + ph != 12 => {
+                    let pred = inter::mc_predict_bi(
+                        &self.references[l0.ref_idx],
+                        l0.mv,
+                        &self.references[l1.ref_idx],
+                        l1.mv,
+                        block,
+                    );
+                    let sse = self.pred_sse_block(&pred, px, py, pw, ph);
+                    let penalty =
+                        l0.penalty + l1.penalty + f64::from(inter_pred_bins(pw, ph, PredFlag::BI));
+                    Some((pred, sse, penalty))
+                }
+                _ => None,
+            };
+
+            // Cheapest direction; the penalties approximate the syntax each
+            // path spends (merge_idx, inter_pred_idc, ref_idx, MVD, MVP flag).
+            let mut best_sel = PuSel::Merge;
+            let mut best_cost = merge_sse as f64 + lambda2 * (2.0 + merge_idx as f64);
+            if let Some(l0) = &a0 {
+                let cost = l0.sse as f64
+                    + lambda2
+                        * (4.0 + f64::from(inter_pred_bins(pw, ph, PredFlag::L0)) + l0.penalty);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_sel = PuSel::L0;
+                }
+            }
+            if let Some(l1) = &a1 {
+                let cost = l1.sse as f64
+                    + lambda2
+                        * (4.0 + f64::from(inter_pred_bins(pw, ph, PredFlag::L1)) + l1.penalty);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_sel = PuSel::L1;
+                }
+            }
+            if let Some((_, sse, penalty)) = &bi {
+                let cost = *sse as f64 + lambda2 * (4.0 + *penalty);
+                if cost < best_cost {
+                    best_sel = PuSel::Bi;
+                }
+            }
+            let (pred, field, choice) = match best_sel {
+                PuSel::Merge => (
+                    merge_pred,
+                    merge_field,
+                    PuChoice {
+                        merge: true,
+                        merge_idx,
+                        inter: merge_field.pred_flag,
+                        ref_idx: [0; 2],
+                        mvd: [Mv::ZERO; 2],
+                        mvp_flag: [false; 2],
+                        pw,
+                        ph,
+                    },
+                ),
+                PuSel::L0 => {
+                    let l0 = a0.expect("selected AMVP L0");
+                    (
+                        l0.pred,
+                        MvField {
+                            mv: [l0.mv, Mv::ZERO],
+                            ref_idx: [l0.ref_idx as i8, 0],
+                            pred_flag: PredFlag::L0,
+                        },
+                        PuChoice {
+                            merge: false,
+                            merge_idx: 0,
+                            inter: PredFlag::L0,
+                            ref_idx: [l0.ref_idx, 0],
+                            mvd: [l0.mvd, Mv::ZERO],
+                            mvp_flag: [l0.mvp_flag, false],
+                            pw,
+                            ph,
+                        },
+                    )
+                }
+                PuSel::L1 => {
+                    let l1 = a1.expect("selected AMVP L1");
+                    (
+                        l1.pred,
+                        MvField {
+                            mv: [Mv::ZERO, l1.mv],
+                            ref_idx: [0, l1.ref_idx as i8],
+                            pred_flag: PredFlag::L1,
+                        },
+                        PuChoice {
+                            merge: false,
+                            merge_idx: 0,
+                            inter: PredFlag::L1,
+                            ref_idx: [0, l1.ref_idx],
+                            mvd: [Mv::ZERO, l1.mvd],
+                            mvp_flag: [false, l1.mvp_flag],
+                            pw,
+                            ph,
+                        },
+                    )
+                }
+                PuSel::Bi => {
+                    let l0 = a0.expect("bi-prediction needs L0");
+                    let l1 = a1.expect("bi-prediction needs L1");
+                    let (pred, _, _) = bi.expect("bi-prediction was scored");
+                    (
+                        pred,
+                        MvField {
+                            mv: [l0.mv, l1.mv],
+                            ref_idx: [l0.ref_idx as i8, l1.ref_idx as i8],
+                            pred_flag: PredFlag::BI,
+                        },
+                        PuChoice {
+                            merge: false,
+                            merge_idx: 0,
+                            inter: PredFlag::BI,
+                            ref_idx: [l0.ref_idx, l1.ref_idx],
+                            mvd: [l0.mvd, l1.mvd],
+                            mvp_flag: [l0.mvp_flag, l1.mvp_flag],
+                            pw,
+                            ph,
+                        },
+                    )
+                }
+            };
+            for yy in 0..ph {
+                for xx in 0..pw {
+                    luma_pred[(py - y0 + yy) * size + px - x0 + xx] = pred.luma[yy * pw + xx];
+                }
+            }
+            let (cpw, cph) = (pw / 2, ph / 2);
+            for yy in 0..cph {
+                for xx in 0..cpw {
+                    cb_pred[(py / 2 - y0 / 2 + yy) * csize + px / 2 - x0 / 2 + xx] =
+                        pred.cb[yy * cpw + xx];
+                    cr_pred[(py / 2 - y0 / 2 + yy) * csize + px / 2 - x0 / 2 + xx] =
+                        pred.cr[yy * cpw + xx];
+                }
+            }
+            self.store_mvf_block(px, py, pw, ph, field);
+            choices.push(choice);
+        }
+
+        // Residuals, exactly like the P path: 2Nx2N keeps one CU-sized TU,
+        // any other partition forces the depth-0 transform split.
+        let qp_c = chroma_qp(self.qp);
+        let child_log2 = log2 - 1;
+        let child_size = 1usize << child_log2;
+        let mut luma_blocks: Vec<CodedBlock> = Vec::new();
+        let mut cb_blocks: Vec<CodedBlock> = Vec::new();
+        let mut cr_blocks: Vec<CodedBlock> = Vec::new();
+        if part.is_2n2n() {
+            luma_blocks.push(code_block(
+                &self.planes.luma[y0 * stride + x0..],
+                stride,
+                &luma_pred,
+                log2,
+                self.qp,
+                ScanType::Diag,
+                0,
+                false,
+            ));
+            cb_blocks.push(code_block(
+                &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+                cstride,
+                &cb_pred,
+                log2 - 1,
+                qp_c,
+                ScanType::Diag,
+                1,
+                false,
+            ));
+            cr_blocks.push(code_block(
+                &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+                cstride,
+                &cr_pred,
+                log2 - 1,
+                qp_c,
+                ScanType::Diag,
+                2,
+                false,
+            ));
+        } else {
+            for k in 0..4usize {
+                let tx = x0 + (k & 1) * child_size;
+                let ty = y0 + (k >> 1) * child_size;
+                let mut pred = vec![0u16; child_size * child_size];
+                for yy in 0..child_size {
+                    for xx in 0..child_size {
+                        pred[yy * child_size + xx] =
+                            luma_pred[(ty - y0 + yy) * size + tx - x0 + xx];
+                    }
+                }
+                luma_blocks.push(code_block(
+                    &self.planes.luma[ty * stride + tx..],
+                    stride,
+                    &pred,
+                    child_log2,
+                    self.qp,
+                    ScanType::Diag,
+                    0,
+                    false,
+                ));
+                if child_log2 > 2 {
+                    let cchild = child_size / 2;
+                    let mut cpred_cb = vec![0u16; cchild * cchild];
+                    let mut cpred_cr = vec![0u16; cchild * cchild];
+                    for yy in 0..cchild {
+                        for xx in 0..cchild {
+                            cpred_cb[yy * cchild + xx] =
+                                cb_pred[(ty / 2 - y0 / 2 + yy) * csize + tx / 2 - x0 / 2 + xx];
+                            cpred_cr[yy * cchild + xx] =
+                                cr_pred[(ty / 2 - y0 / 2 + yy) * csize + tx / 2 - x0 / 2 + xx];
+                        }
+                    }
+                    cb_blocks.push(code_block(
+                        &self.planes.cb[(ty / 2) * cstride + tx / 2..],
+                        cstride,
+                        &cpred_cb,
+                        child_log2 - 1,
+                        qp_c,
+                        ScanType::Diag,
+                        1,
+                        false,
+                    ));
+                    cr_blocks.push(code_block(
+                        &self.planes.cr[(ty / 2) * cstride + tx / 2..],
+                        cstride,
+                        &cpred_cr,
+                        child_log2 - 1,
+                        qp_c,
+                        ScanType::Diag,
+                        2,
+                        false,
+                    ));
+                }
+            }
+            if child_log2 == 2 {
+                cb_blocks.push(code_block(
+                    &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+                    cstride,
+                    &cb_pred,
+                    log2 - 1,
+                    qp_c,
+                    ScanType::Diag,
+                    1,
+                    false,
+                ));
+                cr_blocks.push(code_block(
+                    &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+                    cstride,
+                    &cr_pred,
+                    log2 - 1,
+                    qp_c,
+                    ScanType::Diag,
+                    2,
+                    false,
+                ));
+            }
+        }
+        let all_zero = luma_blocks.iter().all(|b| b.info.is_none())
+            && cb_blocks.iter().all(|b| b.info.is_none())
+            && cr_blocks.iter().all(|b| b.info.is_none());
+        let skip = part.is_2n2n() && choices[0].merge && all_zero;
+
+        self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, skip);
+        if skip {
+            self.encode_merge_idx(choices[0].merge_idx);
+        } else {
+            self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, false);
+            self.encode_part_mode(part, log2);
+            for choice in &choices {
+                self.encode_bin(ctx::MERGE_FLAG_OFFSET, choice.merge);
+                if choice.merge {
+                    self.encode_merge_idx(choice.merge_idx);
+                } else {
+                    self.encode_inter_pred_idc(choice.inter, choice.pw, choice.ph, log2);
+                    for list in [L0, L1] {
+                        let present = if list == L0 {
+                            choice.inter.has_l0()
+                        } else {
+                            choice.inter.has_l1()
+                        };
+                        if !present {
+                            continue;
+                        }
+                        if self.sh.nb_refs[list] > 1 {
+                            self.encode_ref_idx_lx(
+                                choice.ref_idx[list],
+                                self.sh.nb_refs[list] as usize,
+                            );
+                        }
+                        self.encode_mvd(choice.mvd[list]);
+                        self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, choice.mvp_flag[list]);
+                    }
+                }
+            }
+            let merged_2n2n = part.is_2n2n() && choices[0].merge;
+            if !merged_2n2n {
+                self.encode_bin(ctx::NO_RESIDUAL_DATA_FLAG_OFFSET, !all_zero);
+            }
+            if merged_2n2n || !all_zero {
+                if part.is_2n2n() {
+                    self.encode_residual_tree(
+                        x0,
+                        y0,
+                        log2,
+                        &luma_blocks[0],
+                        &cb_blocks[0],
+                        &cr_blocks[0],
+                        true,
+                        ScanType::Diag,
+                        ScanType::Diag,
+                    );
+                } else {
+                    self.encode_inter_tt_split(x0, y0, log2, &luma_blocks, &cb_blocks, &cr_blocks);
+                }
+            }
+        }
+
+        // Reconstruction, exactly like the P path.
+        if part.is_2n2n() {
+            self.store_inter(
+                x0,
+                y0,
+                log2,
+                &luma_blocks[0].recon,
+                &cb_blocks[0].recon,
+                &cr_blocks[0].recon,
+            );
+        } else {
+            let mut luma_rec = luma_pred;
+            for (k, block) in luma_blocks.iter().enumerate() {
+                let ox = (k & 1) * child_size;
+                let oy = (k >> 1) * child_size;
+                for yy in 0..child_size {
+                    for xx in 0..child_size {
+                        luma_rec[(oy + yy) * size + ox + xx] = block.recon[yy * child_size + xx];
+                    }
+                }
+            }
+            let mut cb_rec = vec![0u16; csize * csize];
+            let mut cr_rec = vec![0u16; csize * csize];
+            if child_log2 > 2 {
+                let cchild = child_size / 2;
+                for (k, (cb_b, cr_b)) in cb_blocks.iter().zip(cr_blocks.iter()).enumerate() {
+                    let ox = (k & 1) * cchild;
+                    let oy = (k >> 1) * cchild;
+                    for yy in 0..cchild {
+                        for xx in 0..cchild {
+                            cb_rec[(oy + yy) * csize + ox + xx] = cb_b.recon[yy * cchild + xx];
+                            cr_rec[(oy + yy) * csize + ox + xx] = cr_b.recon[yy * cchild + xx];
+                        }
+                    }
+                }
+            } else {
+                cb_rec.clone_from(&cb_blocks[0].recon);
+                cr_rec.clone_from(&cr_blocks[0].recon);
+            }
+            self.store_inter(x0, y0, log2, &luma_rec, &cb_rec, &cr_rec);
+        }
+        self.set_skip(x0, y0, log2, skip);
+        if part.is_2n2n() || skip || all_zero {
+            self.cu_events.push((x0, y0, log2));
+        } else {
+            for k in 0..4usize {
+                self.cu_events.push((
+                    x0 + (k & 1) * child_size,
+                    y0 + (k >> 1) * child_size,
+                    child_log2,
+                ));
+            }
+        }
+    }
+
+    /// inter_pred_idc (7.3.8.6): one bin for 4x8/8x4 PUs (L0/L1 only), else
+    /// one bin for bi and a second bin to separate L0 from L1.
+    fn encode_inter_pred_idc(&mut self, pred: PredFlag, pw: usize, ph: usize, log2: u32) {
+        let depth = (CTB_LOG2 - log2) as usize;
+        if pw + ph == 12 {
+            self.encode_bin(ctx::INTER_PRED_IDC_OFFSET + 4, pred.has_l1());
+            return;
+        }
+        if pred == PredFlag::BI {
+            self.encode_bin(ctx::INTER_PRED_IDC_OFFSET + depth, true);
+            return;
+        }
+        self.encode_bin(ctx::INTER_PRED_IDC_OFFSET + depth, false);
+        self.encode_bin(ctx::INTER_PRED_IDC_OFFSET + 4, pred.has_l1());
     }
 
     /// part_mode() (H.265 7.3.8.5) for an inter CU, mirroring the decoder's
@@ -2200,6 +2871,16 @@ fn plane_sse(
 }
 
 /// Rough CABAC cost of an MVD pair, for RD comparisons only.
+/// Number of CABAC bins `inter_pred_idc` spends: one for 4x8/8x4 PUs (only
+/// L0 or L1), one for bi, two otherwise.
+fn inter_pred_bins(pw: usize, ph: usize, pred: PredFlag) -> u32 {
+    if pw + ph == 12 || pred == PredFlag::BI {
+        1
+    } else {
+        2
+    }
+}
+
 /// Number of CABAC bins `ref_idx_lx` spends on `idx` with `num_refs` active
 /// references, matching [`SliceCoder::encode_ref_idx_lx`].
 fn ref_idx_bins(idx: usize, num_refs: usize) -> u32 {
@@ -2300,6 +2981,8 @@ pub struct HevcEncoder {
     pcm_fallback: bool,
     /// Intra part-mode policy.
     intra_part: IntraPart,
+    /// B pictures between reference pictures (0 keeps every inter picture P).
+    b_frames: usize,
     /// POC of the next picture.
     poc: i32,
     /// Reconstructed reference pictures in L0 order: index 0 is the most
@@ -2368,6 +3051,7 @@ impl HevcEncoder {
         // Reference pictures kept in the DPB. The SPS RPS, the PPS active
         // counts and the encoder's own reference buffer all follow this.
         params.refs = builder.options.get_i64("refs").unwrap_or(1).clamp(1, 4) as usize;
+        let b_frames = builder.options.get_i64("bframes").unwrap_or(0).clamp(0, 3) as usize;
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
@@ -2387,6 +3071,7 @@ impl HevcEncoder {
             force_pcm,
             pcm_fallback,
             intra_part,
+            b_frames,
             poc: 0,
             references: Vec::new(),
             #[cfg(test)]
@@ -2497,9 +3182,10 @@ impl HevcEncoder {
         out
     }
 
-    /// Slice header and slice data of a P picture predicting from
-    /// `self.references`.
-    fn p_slice_rbsp(&mut self, planes: &PackedPlanes) -> Vec<u8> {
+    /// Slice header and slice data of an inter picture (P or B) predicting
+    /// from `self.references`.
+    fn inter_slice_rbsp(&mut self, planes: &PackedPlanes, slice_type: SliceType) -> Vec<u8> {
+        let b_slice = slice_type == SliceType::B;
         let references = std::mem::take(&mut self.references);
         let poc = self.poc;
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
@@ -2514,6 +3200,11 @@ impl HevcEncoder {
             rpl[L0].list[i] = reference.poc;
         }
         rpl[L0].nb_refs = active;
+        if b_slice {
+            // No positive pictures in the RPS, so slice_rpl builds L1 from
+            // ST_CURR_BEF as well: L1 is L0 entry for entry.
+            rpl[L1] = rpl[L0];
+        }
         let short_term_rps = if use_sps_rps {
             self.sps.st_rps.first().cloned()
         } else {
@@ -2530,12 +3221,13 @@ impl HevcEncoder {
         };
         let sh = SliceHeader {
             first_slice_in_pic_flag: true,
-            slice_type: SliceType::P,
+            slice_type,
             pic_order_cnt_lsb: (poc & 15) as u32,
             poc,
             short_term_rps,
             slice_temporal_mvp_enabled_flag: false,
-            nb_refs: [active as u32, 0],
+            nb_refs: [active as u32, if b_slice { active as u32 } else { 0 }],
+            mvd_l1_zero_flag: false,
             max_num_merge_cand: MAX_MERGE_CAND,
             slice_qp: self.qp,
             slice_qp_delta: self.qp - 26,
@@ -2553,7 +3245,7 @@ impl HevcEncoder {
         bw.put_bit(true); // first_slice_segment_in_pic_flag
         // No no_output_of_prior_pics_flag: not an IRAP picture.
         bw.put_ue(0); // slice_pic_parameter_set_id
-        bw.put_ue(1); // slice_type: P
+        bw.put_ue(if b_slice { 0 } else { 1 }); // slice_type: B = 0, P = 1
         bw.put_bits((poc & 15) as u32, 4); // slice_pic_order_cnt_lsb
         if use_sps_rps {
             bw.put_bit(true); // short_term_ref_pic_set_sps_flag
@@ -2580,6 +3272,12 @@ impl HevcEncoder {
         } else {
             bw.put_bit(true); // num_ref_idx_active_override_flag
             bw.put_ue(active as u32 - 1); // num_ref_idx_l0_active_minus1
+            if b_slice {
+                bw.put_ue(active as u32 - 1); // num_ref_idx_l1_active_minus1
+            }
+        }
+        if b_slice {
+            bw.put_bit(false); // mvd_l1_zero_flag: every L1 MVD is coded
         }
         bw.put_ue(0); // five_minus_max_num_merge_cand
         bw.put_se(self.qp - 26); // slice_qp_delta
@@ -2646,10 +3344,18 @@ impl HevcEncoder {
         if let Some(rc) = &self.rate_control {
             self.qp = rc.qp_for_picture(idr);
         }
+        // Inter picture type: a repeating B...B P pattern when `bframes` is
+        // set (low-delay B: both lists come from already coded pictures, so
+        // no reordering is needed), plain P otherwise.
+        let b_slice = !idr
+            && self.b_frames > 0
+            && self.poc >= 2
+            && ((self.poc as usize - 2) % (self.b_frames + 1) < self.b_frames);
         let (slice_rbsp, nal_type) = if idr {
             (self.idr_slice_rbsp(&planes), NAL_TYPE_IDR_W_RADL)
         } else {
-            (self.p_slice_rbsp(&planes), NAL_TYPE_TRAIL_R)
+            let slice_type = if b_slice { SliceType::B } else { SliceType::P };
+            (self.inter_slice_rbsp(&planes, slice_type), NAL_TYPE_TRAIL_R)
         };
 
         let mut data = Vec::with_capacity(
@@ -2978,6 +3684,26 @@ mod tests {
             let mut enc = HevcEncoder::new(&b).unwrap();
             let dec = encode_decode_sequence(&mut enc, &refs);
             assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        }
+    }
+
+    /// B pictures (L0/L1 from past references) must reconstruct bit-exactly,
+    /// including bi-predicted and L1-only PUs.
+    #[test]
+    fn b_slice_reconstruction_matches_decoder() {
+        let frames: Vec<Frame> = (0..5)
+            .map(|i| frame(64, 48, move |x, y| ((x * 7 + y * 5 + i * 31) % 256) as u8))
+            .collect();
+        let refs: Vec<&Frame> = frames.iter().collect();
+        for bframes in [1i64, 2] {
+            for qp in [22i64, 34] {
+                let mut b = builder(64, 48, qp);
+                b.options.set("refs", "2");
+                b.options.set("bframes", bframes.to_string());
+                let mut enc = HevcEncoder::new(&b).unwrap();
+                let dec = encode_decode_sequence(&mut enc, &refs);
+                assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+            }
         }
     }
 

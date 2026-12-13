@@ -1,6 +1,6 @@
 //! HEVC / H.265 IDR intra encoder for oxmpeg.
 //!
-//! Pictures are single-slice IDR_W_RADL (intra) or TRAIL_R (P) pictures of
+//! Pictures are single-slice IDR_W_RADL (intra) or TRAIL_R (P/B) pictures of
 //! 16x16 coding tree units, producing Annex B output with in-band VPS/SPS/PPS.
 //! Each CTB is a coding quadtree down to 8x8 coding units; intra CUs are
 //! 2Nx2N with a single luma transform block and half-size chroma blocks, or
@@ -48,6 +48,13 @@
 //! - `amp` (default on): enable asymmetric motion partitions in the SPS and
 //!   let the partition search use 2NxnU/2NxnD/nLx2N/nRx2N above the minimum
 //!   CB size. Set to 0 for the baseline without AMP.
+//! - `refs` (1..=4, default 1): reference pictures kept in the DPB. The SPS
+//!   short-term RPS lists the previous `refs` pictures and all of them are
+//!   active; motion estimation and the ref_idx rate term run over every
+//!   reference.
+//! - `bframes` (0..=3, default 0): low-delay B pictures between reference
+//!   pictures. Both lists come from already coded references; each PU may
+//!   be L0, L1 or bi-predicted.
 
 #![forbid(unsafe_code)]
 

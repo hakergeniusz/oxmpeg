@@ -7,7 +7,9 @@
 //! Merge and AMVP candidate derivation mirrors the decoder through
 //! `oxmpeg-codec-hevc-refs`.
 
-use oxmpeg_codec_hevc_dsp::inter::{McParams, uni_chroma, uni_luma};
+use oxmpeg_codec_hevc_dsp::inter::{
+    McParams, bi_chroma, bi_luma, put_chroma, put_luma, uni_chroma, uni_luma,
+};
 use oxmpeg_codec_hevc_ps::SliceHeader;
 use oxmpeg_codec_hevc_refs::{
     L0, Mv, MvField, MvFieldTable, MvpParams, NeighbourAvailability, PartMode, RefGeometry,
@@ -317,8 +319,8 @@ pub fn merge_candidate(
     )
 }
 
-/// The two AMVP candidates for L0 at reference index `ref_idx`, exactly as
-/// the decoder derives them for a PU of size `n_pb_w` x `n_pb_h`.
+/// The two AMVP candidates for `list` at reference index `ref_idx`, exactly
+/// as the decoder derives them for a PU of size `n_pb_w` x `n_pb_h`.
 pub fn amvp_candidates(
     ctx: &MvCtx<'_>,
     x0: i32,
@@ -326,6 +328,7 @@ pub fn amvp_candidates(
     n_pb_w: i32,
     n_pb_h: i32,
     ref_idx: usize,
+    list: usize,
 ) -> [Mv; 2] {
     let params = MvpParams {
         geo: ctx.geo,
@@ -338,12 +341,123 @@ pub fn amvp_candidates(
     let mut out = [Mv::ZERO; 2];
     for (flag, slot) in out.iter_mut().enumerate() {
         let mut field = MvField {
-            ref_idx: [ref_idx as i8, 0],
-            pred_flag: oxmpeg_codec_hevc_refs::PredFlag::L0,
+            ref_idx: [0, 0],
+            pred_flag: if list == L0 {
+                oxmpeg_codec_hevc_refs::PredFlag::L0
+            } else {
+                oxmpeg_codec_hevc_refs::PredFlag::L1
+            },
             ..Default::default()
         };
-        luma_mv_mvp_mode(&params, x0, y0, n_pb_w, n_pb_h, &mut field, flag, L0);
-        *slot = field.mv[0];
+        field.ref_idx[list] = ref_idx as i8;
+        luma_mv_mvp_mode(&params, x0, y0, n_pb_w, n_pb_h, &mut field, flag, list);
+        *slot = field.mv[list];
     }
     out
+}
+
+/// 14-bit luma prediction of one reference at `mv` (FFmpeg's
+/// `put_hevc_qpel`), the domain the bi-prediction average runs in.
+fn luma_14bit(reference: &RefPicture, mv: Mv, block: Block) -> Vec<i16> {
+    let Block { x0, y0, w, h } = block;
+    let params = McParams::new(8, (mv.x & 3) as usize, (mv.y & 3) as usize)
+        .expect("quarter-pel fractions are valid");
+    let mut out = vec![0i16; h * oxmpeg_codec_hevc_dsp::MAX_PB_SIZE];
+    put_luma(
+        &mut out,
+        oxmpeg_codec_hevc_dsp::MAX_PB_SIZE,
+        &reference.planes[0],
+        reference.strides[0],
+        w,
+        h,
+        (PAD + x0) as i64 + i64::from(mv.x >> 2),
+        (PAD + y0) as i64 + i64::from(mv.y >> 2),
+        params,
+    )
+    .expect("reference picture is padded for every filter tap");
+    out
+}
+
+/// 14-bit chroma prediction of one reference at `mv`.
+fn chroma_14bit(reference: &RefPicture, plane: usize, mv: Mv, block: Block) -> Vec<i16> {
+    let Block { x0, y0, w, h } = block;
+    let (cw, ch) = (w / 2, h / 2);
+    let params = McParams::new(
+        8,
+        (i32::from(mv.x) & 7) as usize,
+        (i32::from(mv.y) & 7) as usize,
+    )
+    .expect("eighth-pel fractions are valid");
+    let mut out = vec![0i16; ch * oxmpeg_codec_hevc_dsp::MAX_PB_SIZE];
+    put_chroma(
+        &mut out,
+        oxmpeg_codec_hevc_dsp::MAX_PB_SIZE,
+        &reference.planes[plane],
+        reference.strides[plane],
+        cw,
+        ch,
+        (PAD + x0 / 2) as i64 + i64::from(mv.x >> 3),
+        (PAD + y0 / 2) as i64 + i64::from(mv.y >> 3),
+        params,
+    )
+    .expect("reference picture is padded for every filter tap");
+    out
+}
+
+/// Bi-predicted MC of one PU: L0 at `mv0` from `r0`, L1 at `mv1` from `r1`,
+/// averaged exactly like the decoder's `bi_luma`/`bi_chroma` (both 14-bit
+/// predictions summed, rounded and clipped).
+pub fn mc_predict_bi(
+    r0: &RefPicture,
+    mv0: Mv,
+    r1: &RefPicture,
+    mv1: Mv,
+    block: Block,
+) -> PredBlock {
+    let Block { x0, y0, w, h } = block;
+    let first = luma_14bit(r0, mv0, block);
+    let mut luma = vec![0u16; w * h];
+    let params = McParams::new(8, (mv1.x & 3) as usize, (mv1.y & 3) as usize)
+        .expect("quarter-pel fractions are valid");
+    bi_luma(
+        &mut luma,
+        w,
+        &r1.planes[0],
+        r1.strides[0],
+        &first,
+        oxmpeg_codec_hevc_dsp::MAX_PB_SIZE,
+        w,
+        h,
+        (PAD + x0) as i64 + i64::from(mv1.x >> 2),
+        (PAD + y0) as i64 + i64::from(mv1.y >> 2),
+        params,
+    )
+    .expect("reference picture is padded for every filter tap");
+    let (cw, ch) = (w / 2, h / 2);
+    let mut cb = vec![0u16; cw * ch];
+    let mut cr = vec![0u16; cw * ch];
+    for (plane, dst) in [(1usize, &mut cb), (2usize, &mut cr)] {
+        let first = chroma_14bit(r0, plane, mv0, block);
+        let params = McParams::new(
+            8,
+            (i32::from(mv1.x) & 7) as usize,
+            (i32::from(mv1.y) & 7) as usize,
+        )
+        .expect("eighth-pel fractions are valid");
+        bi_chroma(
+            dst,
+            cw,
+            &r1.planes[plane],
+            r1.strides[plane],
+            &first,
+            oxmpeg_codec_hevc_dsp::MAX_PB_SIZE,
+            cw,
+            ch,
+            (PAD + x0 / 2) as i64 + i64::from(mv1.x >> 3),
+            (PAD + y0 / 2) as i64 + i64::from(mv1.y >> 3),
+            params,
+        )
+        .expect("reference picture is padded for every filter tap");
+    }
+    PredBlock { luma, cb, cr }
 }
