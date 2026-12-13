@@ -160,7 +160,7 @@ struct ExplicitChoice {
     field: MvField,
     pred: PredBlock,
     sse: u64,
-    bits: u32,
+    bits: f64,
     mvd: [Mv; 2],
     mvp_flag: [bool; 2],
 }
@@ -298,6 +298,10 @@ struct PuCoding {
     mvp_flag: [bool; 2],
 }
 
+/// One evaluated explicit PU: prediction direction and the reference
+/// candidate of each list (index, motion vector, prediction SSE).
+type ExplicitCombo = (InterPredIdc, (u32, Mv, u64), (u32, Mv, u64));
+
 /// One leaf of the split transform tree: an 8x8 luma TU with its 4x4 chroma
 /// TUs, at a quarter offset of the CU.
 struct SplitTu {
@@ -434,6 +438,25 @@ impl<'a> SliceCoder<'a> {
 
     fn encode_bypass_bits(&mut self, value: u32, count: u32) {
         self.cabac.encode_bypass_bits(&mut self.bw, value, count);
+    }
+
+    /// Entropy cost in bits of `f`'s syntax under the CABAC models, with the
+    /// coder state, contexts and bit writer restored afterwards. `f` may only
+    /// write syntax; the luma CBF map it updates is saved here too.
+    fn probe_cost(&mut self, f: impl FnOnce(&mut Self)) -> f64 {
+        let saved_ctx = self.ctx;
+        let saved_cabac = self.cabac.clone();
+        let saved_bw = std::mem::take(&mut self.bw);
+        let saved_cbf = std::mem::take(&mut self.cbf_luma);
+        let before = self.cabac.cost;
+        self.cabac.track_cost = true;
+        f(self);
+        let cost = self.cabac.cost - before;
+        self.ctx = saved_ctx;
+        self.cabac = saved_cabac;
+        self.bw = saved_bw;
+        self.cbf_luma = saved_cbf;
+        cost
     }
 
     /// Code the whole picture's slice data and return the RBSP bytes.
@@ -839,7 +862,7 @@ impl<'a> SliceCoder<'a> {
     /// for one PU of a split CU. `mvf` carries the PU fields already coded in
     /// this CU, exactly like the decoder's `tab_mvf` at this point.
     fn choose_pu(
-        &self,
+        &mut self,
         cu_x: usize,
         cu_y: usize,
         spec: PuSpec,
@@ -855,11 +878,12 @@ impl<'a> SliceCoder<'a> {
         let b_slice = self.slice_type == SliceType::B;
         let nb_lists = if b_slice { 2 } else { 1 };
         let stride = self.params.width as usize;
+        let lambda2 = self.lambda2();
 
         // Merge candidates: derive each index exactly like the decoder (the
         // PU's own part mode, index and size), then score its prediction.
         let mut merge_mvs: [Vec<Mv>; 2] = [Vec::new(), Vec::new()];
-        let mut best_merge: Option<(usize, MvField, PredBlock, u64)> = None;
+        let mut merge_cands: Vec<(usize, MvField, PredBlock, u64)> = Vec::new();
         {
             let temporal = self.temporal_ctx();
             let mvc = MvCtx {
@@ -898,13 +922,27 @@ impl<'a> SliceCoder<'a> {
                     merge_mvs[1].push(field.mv[1]);
                 }
                 let sse = self.block_sse(&pred, x0, y0, w, h);
-                if best_merge.as_ref().is_none_or(|c| sse < c.3) {
-                    best_merge = Some((idx, field, pred, sse));
-                }
+                merge_cands.push((idx, field, pred, sse));
             }
         }
-        let (merge_idx, merge_field, merge_pred, merge_sse) =
-            best_merge.expect("zero merge candidate always exists");
+
+        // Best merge candidate by J = SSE + lambda^2 * exact syntax cost.
+        let mut merge_pick = 0usize;
+        let mut merge_bits = 0.0;
+        let mut best_cost = f64::INFINITY;
+        for (i, cand) in merge_cands.iter().enumerate() {
+            let bits = self.probe_cost(|s| s.write_merge_syntax(cand.0));
+            let cost = cand.3 as f64 + lambda2 * bits;
+            if cost < best_cost {
+                best_cost = cost;
+                merge_pick = i;
+                merge_bits = bits;
+            }
+        }
+        let (merge_idx, merge_field, merge_pred, merge_sse) = {
+            let c = merge_cands.swap_remove(merge_pick);
+            (c.0, c.1, c.2, c.3)
+        };
 
         // Per-list motion search over the active references, keeping the best
         // two of each list so bi pairs can combine real alternatives.
@@ -925,144 +963,124 @@ impl<'a> SliceCoder<'a> {
             ref_cands[list].truncate(MAX_EXPLICIT_REFS);
         }
 
-        let ref_bits = |idx: u32, n: u32| -> u32 {
-            if n <= 1 {
-                0
-            } else if idx + 1 >= n {
-                idx
-            } else {
-                idx + 1
+        // Every kept reference combination, in the old evaluation order.
+        let mut combos: Vec<ExplicitCombo> = Vec::new();
+        for &c0 in &ref_cands[0] {
+            combos.push((InterPredIdc::PredL0, c0, c0));
+        }
+        if b_slice {
+            for &c1 in &ref_cands[1] {
+                combos.push((InterPredIdc::PredL1, c1, c1));
             }
-        };
+            for &c0 in &ref_cands[0] {
+                for &c1 in &ref_cands[1] {
+                    combos.push((InterPredIdc::PredBi, c0, c1));
+                }
+            }
+        }
 
+        // Best explicit coding by J = SSE + lambda^2 * exact syntax cost.
         let mut best_explicit: Option<ExplicitChoice> = None;
         let mut best_cost = f64::INFINITY;
-        {
-            let temporal = self.temporal_ctx();
-            let mvc = MvCtx {
-                geo: self.geo,
-                na,
-                mvf,
-                rpl: &self.rpl,
-                sh: &self.sh,
-                temporal: temporal.as_ref(),
+        for &(ip, r0, r1) in &combos {
+            let mut field = MvField {
+                pred_flag: match ip {
+                    InterPredIdc::PredL0 => PredFlag::L0,
+                    InterPredIdc::PredL1 => PredFlag::L1,
+                    InterPredIdc::PredBi => PredFlag::BI,
+                },
+                ..Default::default()
             };
-            let dist = |a: Mv, b: Mv| -> i32 {
-                i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
-            };
-            let mvp_mvd = |list: usize, ref_idx: u32, mv: Mv| -> (Mv, bool) {
-                let mvp = inter::amvp_candidates(
-                    &mvc,
-                    x0 as i32,
-                    y0 as i32,
-                    w as i32,
-                    h as i32,
-                    list,
-                    ref_idx as i8,
+            let mut mvd = [Mv::ZERO; 2];
+            let mut mvp_flag = [false; 2];
+            for (list, cand) in [(L0, r0), (L1, r1)] {
+                let used = match list {
+                    L0 => field.pred_flag.has_l0(),
+                    _ => field.pred_flag.has_l1(),
+                };
+                if !used {
+                    continue;
+                }
+                field.ref_idx[list] = cand.0 as i8;
+                field.mv[list] = cand.1;
+            }
+            if ip == InterPredIdc::PredBi {
+                let (mv0, mv1) = inter::refine_bipred(
+                    (
+                        self.ref_pics[0][r0.0 as usize],
+                        self.ref_pics[1][r1.0 as usize],
+                    ),
+                    (field.mv[0], field.mv[1]),
+                    src_luma,
+                    stride,
+                    block,
                 );
-                let (flag, sel) = if dist(mv, mvp[0]) <= dist(mv, mvp[1]) {
+                field.mv = [mv0, mv1];
+            }
+            for list in 0..nb_lists {
+                let used = match list {
+                    L0 => field.pred_flag.has_l0(),
+                    _ => field.pred_flag.has_l1(),
+                };
+                if !used {
+                    continue;
+                }
+                let mvp = {
+                    let temporal = self.temporal_ctx();
+                    let mvc = MvCtx {
+                        geo: self.geo,
+                        na,
+                        mvf,
+                        rpl: &self.rpl,
+                        sh: &self.sh,
+                        temporal: temporal.as_ref(),
+                    };
+                    inter::amvp_candidates(
+                        &mvc,
+                        x0 as i32,
+                        y0 as i32,
+                        w as i32,
+                        h as i32,
+                        list,
+                        field.ref_idx[list],
+                    )
+                };
+                let dist = |a: Mv, b: Mv| -> i32 {
+                    i32::from(a.x.wrapping_sub(b.x)).abs() + i32::from(a.y.wrapping_sub(b.y)).abs()
+                };
+                let (flag, sel) = if dist(field.mv[list], mvp[0]) <= dist(field.mv[list], mvp[1]) {
                     (false, mvp[0])
                 } else {
                     (true, mvp[1])
                 };
-                (
-                    Mv {
-                        x: mv.x.wrapping_sub(sel.x),
-                        y: mv.y.wrapping_sub(sel.y),
-                    },
-                    flag,
-                )
-            };
-            let mut eval = |ip: InterPredIdc, r0: (u32, Mv, u64), r1: (u32, Mv, u64)| {
-                let mut field = MvField {
-                    pred_flag: match ip {
-                        InterPredIdc::PredL0 => PredFlag::L0,
-                        InterPredIdc::PredL1 => PredFlag::L1,
-                        InterPredIdc::PredBi => PredFlag::BI,
-                    },
-                    ..Default::default()
+                mvd[list] = Mv {
+                    x: field.mv[list].x.wrapping_sub(sel.x),
+                    y: field.mv[list].y.wrapping_sub(sel.y),
                 };
-                let mut mvd = [Mv::ZERO; 2];
-                let mut mvp_flag = [false; 2];
-                let mut bits = match ip {
-                    InterPredIdc::PredL0 | InterPredIdc::PredL1 => 4,
-                    InterPredIdc::PredBi => 8,
-                };
-                for (list, cand) in [(L0, r0), (L1, r1)] {
-                    let used = match list {
-                        L0 => field.pred_flag.has_l0(),
-                        _ => field.pred_flag.has_l1(),
-                    };
-                    if !used {
-                        continue;
-                    }
-                    field.ref_idx[list] = cand.0 as i8;
-                    field.mv[list] = cand.1;
-                }
-                if ip == InterPredIdc::PredBi {
-                    let (mv0, mv1) = inter::refine_bipred(
-                        (
-                            self.ref_pics[0][r0.0 as usize],
-                            self.ref_pics[1][r1.0 as usize],
-                        ),
-                        (field.mv[0], field.mv[1]),
-                        src_luma,
-                        stride,
-                        block,
-                    );
-                    field.mv = [mv0, mv1];
-                }
-                for list in 0..nb_lists {
-                    let used = match list {
-                        L0 => field.pred_flag.has_l0(),
-                        _ => field.pred_flag.has_l1(),
-                    };
-                    if !used {
-                        continue;
-                    }
-                    let (m, flag) = mvp_mvd(list, field.ref_idx[list] as u32, field.mv[list]);
-                    mvd[list] = m;
-                    mvp_flag[list] = flag;
-                    bits +=
-                        ref_bits(field.ref_idx[list] as u32, self.sh.nb_refs[list]) + mvd_bits(m);
-                }
-                let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block)
-                else {
-                    return;
-                };
-                let sse = self.block_sse(&pred, x0, y0, w, h);
-                let cost = sse as f64 + self.lambda2() * f64::from(bits);
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_explicit = Some(ExplicitChoice {
-                        ip,
-                        field,
-                        pred,
-                        sse,
-                        bits,
-                        mvd,
-                        mvp_flag,
-                    });
-                }
-            };
-            for &c0 in &ref_cands[0] {
-                eval(InterPredIdc::PredL0, c0, c0);
+                mvp_flag[list] = flag;
             }
-            if b_slice {
-                for &c1 in &ref_cands[1] {
-                    eval(InterPredIdc::PredL1, c1, c1);
-                }
-                for &c0 in &ref_cands[0] {
-                    for &c1 in &ref_cands[1] {
-                        eval(InterPredIdc::PredBi, c0, c1);
-                    }
-                }
+            let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block) else {
+                continue;
+            };
+            let sse = self.block_sse(&pred, x0, y0, w, h);
+            let bits = self.probe_cost(|s| s.write_amvp_syntax(ip, field, mvd, mvp_flag));
+            let cost = sse as f64 + lambda2 * bits;
+            if cost < best_cost {
+                best_cost = cost;
+                best_explicit = Some(ExplicitChoice {
+                    ip,
+                    field,
+                    pred,
+                    sse,
+                    bits,
+                    mvd,
+                    mvp_flag,
+                });
             }
         }
         let explicit = best_explicit.expect("L0 prediction always available");
-        let merge_penalty = 2.0 + merge_idx as f64;
-        let use_merge = merge_sse as f64 + self.lambda2() * merge_penalty
-            <= explicit.sse as f64 + self.lambda2() * f64::from(explicit.bits);
+        let use_merge = merge_sse as f64 + lambda2 * merge_bits
+            <= explicit.sse as f64 + lambda2 * explicit.bits;
         if use_merge {
             PuCoding {
                 merge: true,
@@ -1070,7 +1088,7 @@ impl<'a> SliceCoder<'a> {
                 ip: InterPredIdc::PredL0,
                 field: merge_field,
                 pred: merge_pred,
-                bits: merge_penalty,
+                bits: merge_bits,
                 mvd: [Mv::ZERO; 2],
                 mvp_flag: [false; 2],
             }
@@ -1081,7 +1099,7 @@ impl<'a> SliceCoder<'a> {
                 ip: explicit.ip,
                 field: explicit.field,
                 pred: explicit.pred,
-                bits: f64::from(explicit.bits),
+                bits: explicit.bits,
                 mvd: explicit.mvd,
                 mvp_flag: explicit.mvp_flag,
             }
@@ -1147,7 +1165,7 @@ impl<'a> SliceCoder<'a> {
     /// stored in the trial motion field, mirroring the decoder's parse
     /// order. The residual of the winner is coded under the split
     /// transform tree the chosen part mode implies.
-    fn search_split_modes(&self, x0: usize, y0: usize) -> Option<SplitChoice> {
+    fn search_split_modes(&mut self, x0: usize, y0: usize) -> Option<SplitChoice> {
         if !self.params.subcu_parts {
             return None;
         }
@@ -1278,32 +1296,7 @@ impl<'a> SliceCoder<'a> {
             self.encode_bin(ctx::PART_MODE_OFFSET + 2, choice.part == PartChoice::Nx2N);
         }
         for (spec, coding) in &choice.pus {
-            self.encode_bin(ctx::MERGE_FLAG_OFFSET, coding.merge);
-            if coding.merge {
-                self.encode_merge_idx(coding.merge_idx);
-            } else {
-                // inter_pred_idc is not present in P slices (7.3.8.5).
-                if self.slice_type == SliceType::B {
-                    self.encode_inter_pred_idc(coding.ip);
-                }
-                for list in 0..2 {
-                    let used = match list {
-                        L0 => coding.field.pred_flag.has_l0(),
-                        _ => coding.field.pred_flag.has_l1(),
-                    };
-                    if !used {
-                        continue;
-                    }
-                    if self.sh.nb_refs[list] > 1 {
-                        self.encode_ref_idx(
-                            coding.field.ref_idx[list] as u32,
-                            self.sh.nb_refs[list],
-                        );
-                    }
-                    self.encode_mvd(coding.mvd[list]);
-                    self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, coding.mvp_flag[list]);
-                }
-            }
+            self.write_pu_syntax(coding);
             store_field(
                 &mut self.mvf,
                 x0 + spec.x,
@@ -1588,7 +1581,7 @@ impl<'a> SliceCoder<'a> {
                         field,
                         pred,
                         sse,
-                        bits,
+                        bits: f64::from(bits),
                         mvd,
                         mvp_flag,
                     });
@@ -1613,11 +1606,11 @@ impl<'a> SliceCoder<'a> {
         // clearly better prediction.
         let merge_penalty = 2.0 + merge_idx as f64;
         let use_merge = merge_sse as f64 + lambda2 * merge_penalty
-            <= explicit.sse as f64 + lambda2 * f64::from(explicit.bits);
+            <= explicit.sse as f64 + lambda2 * explicit.bits;
         let (field, pred, pred_bits) = if use_merge {
             (merge_field, merge_pred, merge_penalty)
         } else {
-            (explicit.field, explicit.pred, f64::from(explicit.bits))
+            (explicit.field, explicit.pred, explicit.bits)
         };
 
         // Residual of the chosen inter prediction.
@@ -2216,6 +2209,50 @@ impl<'a> SliceCoder<'a> {
             if a >= 1 {
                 self.encode_bypass(negative);
             }
+        }
+    }
+
+    /// Merge or AMVP syntax of one PU.
+    fn write_pu_syntax(&mut self, coding: &PuCoding) {
+        if coding.merge {
+            self.write_merge_syntax(coding.merge_idx);
+        } else {
+            self.write_amvp_syntax(coding.ip, coding.field, coding.mvd, coding.mvp_flag);
+        }
+    }
+
+    /// merge_flag and merge_idx of one merge PU.
+    fn write_merge_syntax(&mut self, merge_idx: usize) {
+        self.encode_bin(ctx::MERGE_FLAG_OFFSET, true);
+        self.encode_merge_idx(merge_idx);
+    }
+
+    /// merge_flag = 0 and the AMVP syntax of one explicit PU.
+    fn write_amvp_syntax(
+        &mut self,
+        ip: InterPredIdc,
+        field: MvField,
+        mvd: [Mv; 2],
+        mvp_flag: [bool; 2],
+    ) {
+        self.encode_bin(ctx::MERGE_FLAG_OFFSET, false);
+        // inter_pred_idc is not present in P slices (7.3.8.5).
+        if self.slice_type == SliceType::B {
+            self.encode_inter_pred_idc(ip);
+        }
+        for list in 0..2 {
+            let used = match list {
+                L0 => field.pred_flag.has_l0(),
+                _ => field.pred_flag.has_l1(),
+            };
+            if !used {
+                continue;
+            }
+            if self.sh.nb_refs[list] > 1 {
+                self.encode_ref_idx(field.ref_idx[list] as u32, self.sh.nb_refs[list]);
+            }
+            self.encode_mvd(mvd[list]);
+            self.encode_bin(ctx::MVP_LX_FLAG_OFFSET, mvp_flag[list]);
         }
     }
 }
