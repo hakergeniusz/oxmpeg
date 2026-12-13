@@ -7,14 +7,19 @@
 //! second B predicts from the first), with L0/L1 reference lists derived
 //! exactly like the decoder's `slice_rpl` and display-order output via the
 //! SPS reorder fields. Each CTB is one unsplit 16x16 coding unit coded as
-//! 2Nx2N intra, merge/skip or AMVP inter (L0, L1 or bi-predicted) with a
-//! single 16x16 luma transform block and two 8x8 chroma transform blocks
-//! (`max_transform_hierarchy_depth_intra = 0`). Modes are chosen per CTB by
-//! rate-distortion cost, residuals are forward-transformed, quantised and
-//! coded with the CABAC residual syntax of H.265 7.3.8.11, and the
-//! prediction loop reconstructs with the decoder's own inverse transform,
-//! intra prediction and motion-compensation kernels so its samples match the
-//! decoder bit for bit.
+//! 2Nx2N intra, merge/skip or AMVP inter (L0, L1 or bi-predicted). The
+//! residual quadtree splits the 16x16 luma transform block into 8x8 blocks
+//! when that is rate-distortion cheaper, and with `tu_depth = 2` an 8x8 block
+//! can split again into 4x4 TUs; the 4x4 chroma of such a node is carried and
+//! coded once at its last 4x4 child, exactly like the decoder's
+//! `blk_idx == 3` path (`max_transform_hierarchy_depth_intra`, default
+//! `tu_depth = 1`; 0 forces a single TU). Depth 2 is bit-exact but its
+//! rate-distortion gain is content dependent, so it is opt-in.
+//! Modes are chosen per CTB by rate-distortion cost, residuals are
+//! forward-transformed, quantised and coded with the CABAC residual syntax of
+//! H.265 7.3.8.11, and the prediction loop reconstructs with the decoder's
+//! own inverse transform, intra prediction and motion-compensation kernels so
+//! its samples match the decoder bit for bit.
 //!
 //! I_PCM (H.265 7.3.8.7) is kept as the lossless fallback: it is used for
 //! `qp = 0` and when the `intra = pcm` option is set.

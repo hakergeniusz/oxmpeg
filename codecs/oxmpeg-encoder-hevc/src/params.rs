@@ -3,8 +3,9 @@
 //!
 //! The encoder emits one VPS, SPS and PPS for the whole session: Main
 //! profile, 8-bit 4:2:0, a 16x16 CTB that is also the minimum coding block,
-//! 4x4..16x16 transform blocks with no intra transform split, PCM enabled
-//! with a 16x16 PCM block, one sub-layer and no VUI.
+//! 4x4..16x16 transform blocks with a residual quadtree up to
+//! `tu_depth` splits, PCM enabled with a 16x16 PCM block, one sub-layer and
+//! no VUI.
 
 use crate::bitwriter::BitWriter;
 
@@ -52,6 +53,9 @@ pub struct EncoderParams {
     pub deblock_tc_div2: i32,
     /// Sample adaptive offset enabled in the SPS.
     pub sao: bool,
+    /// `max_transform_hierarchy_depth_intra`/`_inter`: how many times a
+    /// transform tree may split below the CU size (0 = one TU per CU).
+    pub tu_depth: u32,
     /// Number of B pictures between two anchors (0 = P-only low delay).
     /// Nonzero enables reordering, temporal MVP and a larger DPB in the SPS.
     pub bframes: u32,
@@ -95,6 +99,7 @@ impl EncoderParams {
             deblock_beta_div2: 0,
             deblock_tc_div2: 0,
             sao: true,
+            tu_depth: 0,
             bframes: 0,
         })
     }
@@ -180,8 +185,8 @@ impl EncoderParams {
         bw.put_ue(0); // log2_diff_max_min_luma_coding_block_size
         bw.put_ue(0); // log2_min_luma_transform_block_size_minus2: 4x4
         bw.put_ue(2); // log2_diff_max_min_luma_transform_block_size: 16x16
-        bw.put_ue(0); // max_transform_hierarchy_depth_inter
-        bw.put_ue(0); // max_transform_hierarchy_depth_intra: the TU never splits
+        bw.put_ue(self.tu_depth); // max_transform_hierarchy_depth_inter
+        bw.put_ue(self.tu_depth); // max_transform_hierarchy_depth_intra
         bw.put_bit(false); // scaling_list_enabled_flag
         bw.put_bit(false); // amp_enabled_flag
         bw.put_bit(self.sao); // sample_adaptive_offset_enabled_flag
@@ -276,7 +281,7 @@ mod tests {
         assert_eq!(sps.log2_min_cb_size, CTB_LOG2);
         assert_eq!(sps.log2_min_tb_size, 2);
         assert_eq!(sps.log2_max_trafo_size, 4);
-        assert_eq!(sps.max_transform_hierarchy_depth_intra, 0);
+        assert_eq!(sps.max_transform_hierarchy_depth_intra, params.tu_depth);
         assert!(sps.sao_enabled);
         assert!(sps.pcm_enabled);
         assert_eq!(sps.pcm.log2_min_pcm_cb_size, CTB_LOG2);

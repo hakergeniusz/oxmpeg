@@ -20,7 +20,7 @@
 //! `idct`/`idct_dc`), so the encoder's prediction loop sees exactly the
 //! samples the decoder will produce.
 
-use oxmpeg_codec_hevc_dsp::transform::{TRANSFORM, idct, idct_dc};
+use oxmpeg_codec_hevc_dsp::transform::{TRANSFORM, idct, idct_dc, transform_4x4_luma};
 
 /// `level_scale` from H.265 8.6.3 (the decoder's dequantisation table).
 pub const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
@@ -115,6 +115,7 @@ pub fn reconstruct(
     bit_depth: u8,
     max_xy: i32,
     col_limit: i32,
+    intra_luma_4x4: bool,
 ) -> Vec<i16> {
     let n = 1usize << log2_size;
     // The decoder applies the flat scaling-list factor 16 to every
@@ -133,7 +134,12 @@ pub fn reconstruct(
         *dst = v.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
     }
 
-    if max_xy == 0 {
+    // The decoder dispatches intra luma 4x4 blocks to the dedicated
+    // transform (H.265 8.6.4.2) before the DC-only shortcut, so the encoder's
+    // prediction loop must do the same to stay bit-exact.
+    if intra_luma_4x4 {
+        transform_4x4_luma(&mut coeffs, bit_depth).expect("validated block size");
+    } else if max_xy == 0 {
         idct_dc(&mut coeffs, log2_size as u8, bit_depth).expect("validated block size");
     } else {
         idct(
@@ -158,7 +164,7 @@ mod tests {
             let residual = [100i32; 256];
             let fdct = forward(&residual, 4);
             let levels = quantize(&fdct, 4, qp);
-            let recon = reconstruct(&levels, 4, qp, 8, 0, 0);
+            let recon = reconstruct(&levels, 4, qp, 8, 0, 0, false);
             for (i, &v) in recon.iter().enumerate() {
                 assert!(
                     (i32::from(v) - 100).abs() <= 2,
@@ -174,7 +180,7 @@ mod tests {
         let residual: Vec<i32> = (0..256).map(|i| (i % 16) * 4 + (i / 16) * 2 - 40).collect();
         let fdct = forward(&residual, 4);
         let levels = quantize(&fdct, 4, 12);
-        let recon = reconstruct(&levels, 4, 12, 8, 15, 16);
+        let recon = reconstruct(&levels, 4, 12, 8, 15, 16, false);
         let mut sse = 0i64;
         for (i, &v) in recon.iter().enumerate() {
             let e = i64::from(v) - i64::from(residual[i]);
