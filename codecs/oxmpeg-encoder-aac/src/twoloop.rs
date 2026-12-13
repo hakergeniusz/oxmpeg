@@ -2,7 +2,7 @@
 //! `libavcodec/aaccoder_twoloop.h` (`search_for_quantizers_twoloop`) and
 //! `libavcodec/aaccoder_trellis.h` (`codebook_trellis_rate`).
 //!
-//! PNS, intensity stereo and M/S are not implemented, so the branches that
+//! PNS and intensity stereo are not implemented, so the branches that
 //! depend on `can_pns` / noise substitution are omitted; everything else
 //! follows the reference line by line (including its quirks, which are
 //! commented where they matter).

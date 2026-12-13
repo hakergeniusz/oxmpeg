@@ -5,7 +5,7 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
 `aaccoder_trellis.h`, `aacpsy.c`, `aacenc_utils.h`,
 `aacenc_quantization*.h`, `aacencdsp.c`, `aacenctab.c`, `aactab.c`).
 
-## Scope (M3)
+## Scope (M4)
 
 - mono (SCE) and stereo (CPE), 44.1 kHz, ABR rate control with the psy bit
   reservoir;
@@ -15,7 +15,12 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
 - all four window sequences (long, long start, eight short, long stop),
   with the LAME-based window decision and energy-homogeneous grouping;
 - sine and KBD windows;
-- no TNS, PNS, intensity stereo or pulse;
+- Temporal Noise Shaping (TNS) from `aacenc_tns.c`: per-window/per-group
+  LPC search on the weighted spectrum with predicted- and measured-gain
+  gates, the encoder-side filter applied to the coefficients before
+  quantization, and the bitstream description (filter count, length,
+  order, direction, coefficient compression) from `encode_tns_info`;
+- no PNS, intensity stereo or pulse;
 - quantizer: FFmpeg's `search_for_quantizers_twoloop` with the
   `codebook_trellis_rate` sectioner;
 - 3GPP TS26.403-inspired psychoacoustic model (`src/psy3gpp.rs`), one
@@ -42,6 +47,7 @@ alternative entry point.
 | `src/psy.rs` | LAME window decision and grouping |
 | `src/psy3gpp.rs` | 3GPP TS26.403-inspired psychoacoustic model |
 | `src/tables.rs` | generated constant tables (`tools/gen_tables.py`) |
+| `src/tns.rs` | temporal noise shaping: search, encoder-side filter, bitstream |
 
 ## Verification
 
@@ -59,10 +65,15 @@ stream with both decoders.
 is actually selected on the correlated section, measures the per-channel SNR
 and cross-decodes with both decoders.
 
+`tests/m4_tns.rs` encodes audiogen and a transient fixture with TNS on and
+off: the SNR must not regress beyond 0.25 dB (TNS shapes noise instead of
+reducing total error), TNS must actually be selected on some frames, and both
+configurations must decode with the native and FFmpeg decoders.
+
 `src/psy3gpp.rs`'s golden tests pin the psy model against vectors captured
 from the FFmpeg reference implementation (a small C harness driving
 `ff_psy_init` + `analyze` directly).
 
 ## Next
 
-Intensity stereo, TNS, PNS, the FFT-based MDCT, and profile validity work.
+PNS, intensity stereo, the FFT-based MDCT, and profile validity work.
