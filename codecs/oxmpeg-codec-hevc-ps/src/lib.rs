@@ -19,6 +19,7 @@ use oxmpeg_core as _;
 mod bitreader;
 mod nal;
 mod pps;
+mod probe;
 mod ps;
 mod ptl;
 mod rps;
@@ -39,7 +40,9 @@ pub use nal::{
     parse_nal_unit,
 };
 pub use pps::{Pps, TileInfo, parse_pps};
-pub use ps::{ParamSets, ParameterSetKind, SliceHeaderParams, decode_extradata, decode_nal_units};
+pub use ps::{
+    ParamSets, ParameterSetKind, SliceHeaderParams, decode_extradata, decode_nal_units, is_hvcc,
+};
 pub use ptl::{ProfileTierLevel, SubLayerProfileTierLevel};
 pub use rps::{ShortTermRps, parse_short_term_rps};
 pub use scaling::{ScalingList, parse_scaling_list_data, scaling_list_defaults};

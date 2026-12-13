@@ -26,6 +26,7 @@ pub mod mvpred;
 pub mod nal;
 pub mod pixel;
 pub mod pps;
+pub mod probe;
 pub mod refs;
 pub mod sei;
 pub mod shared_picture;

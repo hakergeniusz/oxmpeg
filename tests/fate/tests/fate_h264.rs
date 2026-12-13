@@ -79,7 +79,12 @@ fn decode_all_frames(path: &Path) -> Vec<(u32, u32, PixelFormat, usize)> {
 
     let mut input = InputContext::open(path.to_str().unwrap())
         .unwrap_or_else(|e| panic!("Failed to open {}: {:?}", path.display(), e));
+    decode_frames(&mut input)
+}
 
+/// Decode every frame left in an already opened input.
+/// Returns a list of (width, height, pixel_format, data_size) for each decoded frame.
+fn decode_frames(input: &mut InputContext) -> Vec<(u32, u32, PixelFormat, usize)> {
     // Find the video stream
     let stream = &input.streams[0];
     let params = stream.codec_params.clone();
@@ -824,4 +829,47 @@ fn fate_h264_high10_inter_bitexact() {
         .collect();
     assert!(!oxmpeg_crcs.is_empty());
     assert_eq!(oxmpeg_crcs, ffmpeg_crcs);
+}
+
+/// When the container header carries no SPS, find_stream_info() must recover
+/// the geometry from the packets, and the buffered packets must replay so the
+/// same frames decode as without it.
+#[test]
+fn fate_h264_find_stream_info_recovers_missing_sps() {
+    let path = conformance_file("SVA_Base_B.264");
+    if !path.exists() {
+        return;
+    }
+
+    // Prepend an Annex B filler NAL larger than the demuxer's 64 KiB header
+    // read, so read_header() sees no SPS and leaves the geometry unknown.
+    let sample = std::fs::read(&path).unwrap();
+    let mut data = Vec::with_capacity(sample.len() + 65_541);
+    data.extend_from_slice(&[0, 0, 0, 1, 0x0c]); // filler NAL header
+    data.resize(data.len() + 65_536, 0xff);
+    data.extend_from_slice(&sample);
+    let headerless =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("find_stream_info_headerless.h264");
+    std::fs::write(&headerless, &data).unwrap();
+
+    let mut input = InputContext::open(headerless.to_str().unwrap()).unwrap();
+    assert_eq!(
+        input.streams[0].codec_params.width, 0,
+        "header must not carry the SPS"
+    );
+    assert!(input.needs_stream_info());
+    input.find_stream_info().unwrap();
+    let cp = &input.streams[0].codec_params;
+    assert_eq!(cp.codec_id, CodecId::H264);
+    assert!(cp.width > 0 && cp.height > 0);
+    assert_ne!(cp.pixel_format, PixelFormat::None);
+
+    // The probed packets replay: decoding after find_stream_info matches a
+    // plain open.
+    let probed_frames = decode_frames(&mut input);
+    let plain_frames = decode_all_frames(&headerless);
+    assert!(!probed_frames.is_empty());
+    assert_eq!(probed_frames, plain_frames);
+
+    std::fs::remove_file(&headerless).ok();
 }

@@ -21,6 +21,7 @@ mod decoder;
 mod huffman;
 mod ics;
 pub mod imdct;
+mod probe;
 mod ps;
 mod sbr;
 mod sbr_tables;

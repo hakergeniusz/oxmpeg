@@ -9,7 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-// Link the demuxer registration into this test binary.
+// Link the demuxer and codec registrations into this test binary.
+use oxmpeg_codec_h264 as _;
 use oxmpeg_format_mpegts_demux as _;
 
 use md5::{Digest, Md5};
@@ -292,4 +293,27 @@ fn eof_is_reported_after_last_packet() {
     }
     assert!(packets > 10, "expected several demuxed PES packets");
     assert_eq!(ctx.read_packet().err(), Some(Error::Eof));
+}
+
+/// The MPEG-TS header only names the codec; find_stream_info() fills the
+/// geometry from the H.264 SPS carried in the packets.
+#[test]
+fn fate_find_stream_info_fills_mpegts_geometry() {
+    let Some(path) = fate_path("mpegts/h264small.ts") else {
+        return;
+    };
+    let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        ctx.stream(0).unwrap().codec_params.width,
+        0,
+        "MPEG-TS header must not carry the geometry"
+    );
+    assert!(ctx.needs_stream_info());
+    ctx.find_stream_info().unwrap();
+    let cp = &ctx.stream(0).unwrap().codec_params;
+    assert_eq!(cp.codec_id, CodecId::H264);
+    assert!(
+        cp.width > 0 && cp.height > 0,
+        "SPS geometry must be discovered from the packets"
+    );
 }

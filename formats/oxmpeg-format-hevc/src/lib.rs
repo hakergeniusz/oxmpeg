@@ -873,4 +873,51 @@ mod tests {
             trace!(packets, name, "lossless HEVC demux");
         }
     }
+
+    /// find_stream_info() recovers the geometry from packets when the header
+    /// carries no SPS, and the buffered packets replay losslessly.
+    #[test]
+    fn find_stream_info_recovers_missing_sps() {
+        let Ok(suite) = std::env::var("FATE_SUITE") else {
+            return;
+        };
+        let path = std::path::Path::new(&suite)
+            .join("hevc")
+            .join("flush-reuse.hevc");
+        let Ok(sample) = std::fs::read(&path) else {
+            return;
+        };
+
+        // Prepend a filler NAL larger than the demuxer's 64 KiB header read.
+        let mut data = Vec::with_capacity(sample.len() + 65_542);
+        data.extend_from_slice(&[0, 0, 0, 1, 0x4c, 0x01]); // filler NAL header
+        data.resize(data.len() + 65_536, 0xff);
+        data.extend_from_slice(&sample);
+        let headerless = std::env::temp_dir().join("oxmpeg_find_stream_info_headerless.hevc");
+        std::fs::write(&headerless, &data).unwrap();
+
+        let mut ctx =
+            oxmpeg_format::context::InputContext::open(headerless.to_str().unwrap()).unwrap();
+        assert_eq!(
+            ctx.streams[0].codec_params.width, 0,
+            "header must not carry the SPS"
+        );
+        assert!(ctx.needs_stream_info());
+        ctx.find_stream_info().unwrap();
+        let cp = &ctx.streams[0].codec_params;
+        assert!(cp.width > 0 && cp.height > 0);
+        assert_ne!(
+            cp.pixel_format,
+            oxmpeg_core::pixel_format::PixelFormat::None
+        );
+
+        // The probed packets replay: the elementary stream is reassembled
+        // byte-identically.
+        let mut reassembled = Vec::new();
+        while let Ok(pkt) = ctx.read_packet() {
+            reassembled.extend_from_slice(pkt.data.data());
+        }
+        assert_eq!(reassembled, data, "replay changed the elementary stream");
+        std::fs::remove_file(&headerless).ok();
+    }
 }
