@@ -299,6 +299,123 @@ pub fn mc_predict_field(
     Some(PredBlock { luma, cb, cr })
 }
 
+/// SSD of a bi-predicted luma block: `first` is the already filtered block
+/// of the fixed list, `moving` the reference of the candidate MV.
+fn bi_luma_ssd(
+    first: &[i16],
+    moving: &RefPicture,
+    mv: Mv,
+    source: &[u8],
+    stride: usize,
+    block: Block,
+) -> Option<u64> {
+    let Block { x0, y0, w, h } = block;
+    let params = McParams::new(
+        8,
+        (i32::from(mv.x) & 3) as usize,
+        (i32::from(mv.y) & 3) as usize,
+    )
+    .expect("quarter-pel fractions are valid");
+    let mut pred = vec![0u16; w * h];
+    bi_luma(
+        &mut pred,
+        w,
+        &moving.planes[0],
+        moving.strides[0],
+        first,
+        w,
+        w,
+        h,
+        (PAD + x0) as i64 + i64::from(mv.x >> 2),
+        (PAD + y0) as i64 + i64::from(mv.y >> 2),
+        params,
+    )
+    .ok()?;
+    let mut ssd = 0u64;
+    for y in 0..h {
+        for x in 0..w {
+            let e = i64::from(source[y * stride + x]) - i64::from(pred[y * w + x]);
+            ssd += (e * e) as u64;
+        }
+    }
+    Some(ssd)
+}
+
+/// Joint quarter-pel refinement of a bi-predicted MV pair: each list's motion
+/// search only minimises its own prediction error, but the coded signal is
+/// their average, so both vectors are re-optimised against the bi-predicted
+/// luma. One vector is refined while the other stays fixed, alternating.
+pub fn refine_bipred(
+    refs: (&RefPicture, &RefPicture),
+    mvs: (Mv, Mv),
+    source: &[u8],
+    stride: usize,
+    block: Block,
+) -> (Mv, Mv) {
+    const STEPS: [(i16, i16); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+    let Block { x0, y0, w, h } = block;
+    let mut pair = mvs;
+    for pass in 0..2 {
+        let (fixed_ref, fixed_mv, moving_ref, moving_mv, slot) = if pass % 2 == 0 {
+            (refs.1, pair.1, refs.0, pair.0, 0)
+        } else {
+            (refs.0, pair.0, refs.1, pair.1, 1)
+        };
+        let params = McParams::new(
+            8,
+            (i32::from(fixed_mv.x) & 3) as usize,
+            (i32::from(fixed_mv.y) & 3) as usize,
+        )
+        .expect("quarter-pel fractions are valid");
+        let mut first = vec![0i16; w * h];
+        if put_luma(
+            &mut first,
+            w,
+            &fixed_ref.planes[0],
+            fixed_ref.strides[0],
+            w,
+            h,
+            (PAD + x0) as i64 + i64::from(fixed_mv.x >> 2),
+            (PAD + y0) as i64 + i64::from(fixed_mv.y >> 2),
+            params,
+        )
+        .is_err()
+        {
+            break;
+        }
+        let Some(mut best) = bi_luma_ssd(&first, moving_ref, moving_mv, source, stride, block)
+        else {
+            break;
+        };
+        for (dx, dy) in STEPS {
+            let cand = Mv {
+                x: moving_mv.x.wrapping_add(dx),
+                y: moving_mv.y.wrapping_add(dy),
+            };
+            if let Some(ssd) = bi_luma_ssd(&first, moving_ref, cand, source, stride, block)
+                && ssd < best
+            {
+                best = ssd;
+                if slot == 0 {
+                    pair.0 = cand;
+                } else {
+                    pair.1 = cand;
+                }
+            }
+        }
+    }
+    pair
+}
+
 /// Sum of absolute differences of a luma block at an integer-pel offset.
 fn sad_at(reference: &RefPicture, source: &[u8], stride: usize, block: Block, mv: Mv) -> u32 {
     let Block { x0, y0, w, h } = block;
