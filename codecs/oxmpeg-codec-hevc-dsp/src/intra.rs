@@ -206,8 +206,12 @@ pub fn ref_filter_3tap(corner: u16, left: &mut [u16], top: &mut [u16]) -> Result
         });
     }
     let n = 2 * size;
-    let mut fl = vec![0u16; n];
-    let mut ft = vec![0u16; n];
+    // `n` is at most 2 * MAX_TB_SIZE; fixed buffers avoid two allocations per
+    // filtered block.
+    let mut fl_buf = [0u16; 2 * MAX_TB_SIZE];
+    let mut ft_buf = [0u16; 2 * MAX_TB_SIZE];
+    let fl = &mut fl_buf[..n];
+    let ft = &mut ft_buf[..n];
     fl[n - 1] = left[n - 1];
     ft[n - 1] = top[n - 1];
     for i in (0..n - 1).rev() {
@@ -226,8 +230,8 @@ pub fn ref_filter_3tap(corner: u16, left: &mut [u16], top: &mut [u16]) -> Result
     }
     let new_corner =
         ((u32::from(left[0]) + 2 * u32::from(corner) + u32::from(top[0]) + 2) >> 2) as u16;
-    left.copy_from_slice(&fl);
-    top.copy_from_slice(&ft);
+    left.copy_from_slice(&fl[..]);
+    top.copy_from_slice(&ft[..]);
     Ok(new_corner)
 }
 
@@ -364,15 +368,22 @@ pub fn intra_predict_with_neighbors(
 /// `FUNC(pred_planar)`: bilateral interpolation between the four edges.
 fn pred_planar(dst: &mut [u16], stride: usize, log2_size: u8, refs: &IntraRefSamples) {
     let size = 1usize << log2_size;
+    let shift = log2_size + 1;
+    let top_right = i32::from(refs.top[size]);
+    let bottom_left = i32::from(refs.left[size]);
+    let tops = &refs.top[..size];
     for y in 0..size {
-        for x in 0..size {
-            let v = ((size - 1 - x) as i32 * i32::from(refs.left[y])
-                + (x + 1) as i32 * i32::from(refs.top[size])
-                + (size - 1 - y) as i32 * i32::from(refs.top[x])
-                + (y + 1) as i32 * i32::from(refs.left[size])
-                + size as i32)
-                >> (log2_size + 1);
-            dst[x + y * stride] = v as u16;
+        let left_y = i32::from(refs.left[y]);
+        // `(size - 1 - x) * left_y + (x + 1) * top_right` is affine in x:
+        // evaluate it at x = 0 and add the constant step per column.
+        let mut a = (size as i32 - 1) * left_y + top_right;
+        let step = top_right - left_y;
+        let c = (y + 1) as i32 * bottom_left + size as i32;
+        let lsy = (size - 1 - y) as i32;
+        let row = &mut dst[y * stride..y * stride + size];
+        for (d, &tx) in row.iter_mut().zip(tops) {
+            *d = ((a + lsy * i32::from(tx) + c) >> shift) as u16;
+            a += step;
         }
     }
 }
@@ -386,9 +397,7 @@ fn pred_dc(dst: &mut [u16], stride: usize, log2_size: u8, c_idx: usize, refs: &I
     }
     dc >>= log2_size + 1;
     for y in 0..size {
-        for x in 0..size {
-            dst[x + y * stride] = dc as u16;
-        }
+        dst[y * stride..y * stride + size].fill(dc as u16);
     }
     if c_idx == 0 && size < 32 {
         dst[0] = ((i32::from(refs.left[0]) + 2 * dc + i32::from(refs.top[0]) + 2) >> 2) as u16;
@@ -420,7 +429,7 @@ fn pred_angular(
     let last = (size as i32 * angle) >> 5;
 
     // FFmpeg's ref_array[3 * MAX_TB_SIZE + 4] with `ref_tmp = ref_array + size`.
-    let mut ref_array: Vec<i32> = vec![0; 3 * MAX_TB_SIZE + 4];
+    let mut ref_array = [0i32; 3 * MAX_TB_SIZE + 4];
     let base = size;
     let set_ref = |v: i32| clip_pixel(v, bit_depth);
 

@@ -240,13 +240,23 @@ impl Picture {
             let y0 = PAD + crop_top as usize / cs_y;
             let bytes_per_sample = usize::from(self.bit_depth > 8) + 1;
             let mut plane = Vec::with_capacity(cw * ch * bytes_per_sample);
-            for y in 0..ch {
-                for x in 0..cw {
-                    let v = self.planes[c][(y0 + y) * self.stride[c] + x0 + x];
-                    if bytes_per_sample == 1 {
-                        plane.push(v as u8);
-                    } else {
-                        plane.extend_from_slice(&v.to_le_bytes());
+            let stride = self.stride[c];
+            // One branch per plane instead of one per sample; 16-bit samples
+            // are written as little-endian byte pairs, exactly like
+            // `to_le_bytes`.
+            if bytes_per_sample == 1 {
+                for y in 0..ch {
+                    let row = &self.planes[c][(y0 + y) * stride + x0..][..cw];
+                    plane.extend(row.iter().map(|&v| v as u8));
+                }
+            } else {
+                for y in 0..ch {
+                    let row = &self.planes[c][(y0 + y) * stride + x0..][..cw];
+                    let start = plane.len();
+                    plane.resize(start + cw * 2, 0);
+                    for (out, &v) in plane[start..].chunks_exact_mut(2).zip(row) {
+                        out[0] = v as u8;
+                        out[1] = (v >> 8) as u8;
                     }
                 }
             }

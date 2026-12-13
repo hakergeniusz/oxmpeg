@@ -134,45 +134,57 @@ pub fn decode_residual(
     let matrix_id = usize::from(!ctx.is_intra) * 3 + c_idx;
 
     if !ctx.cu_transquant_bypass {
-        let dc_scale = sl.map_or(16, |list| {
-            if log2_trafo_size >= 4 {
+        if let Some(list) = sl {
+            let dc_scale = if log2_trafo_size >= 4 {
                 list.sl_dc[(log2_trafo_size - 4) as usize][matrix_id]
             } else {
                 16
+            };
+            for y in 0..size {
+                for x in 0..size {
+                    let i = y * size + x;
+                    if coeffs[i] == 0 {
+                        continue;
+                    }
+                    let mut scale_m = dc_scale;
+                    if y != 0 || x != 0 || log2_trafo_size < 4 {
+                        let pos = match log2_trafo_size {
+                            3 => (y << 3) + x,
+                            4 => ((y >> 1) << 3) + (x >> 1),
+                            5 => ((y >> 2) << 3) + (x >> 2),
+                            _ => (y << 2) + x,
+                        };
+                        if size_id < 4 {
+                            scale_m = list.sl[size_id][matrix_id][pos.min(63)];
+                        }
+                    }
+                    let level = (i64::from(coeffs[i]) * i64::from(scale) * i64::from(scale_m)
+                        + i64::from(add))
+                        >> shift;
+                    coeffs[i] = level.clamp(-32768, 32767) as i32;
+                }
             }
-        });
-        for y in 0..size {
-            for x in 0..size {
-                let i = y * size + x;
-                if coeffs[i] == 0 {
+        } else {
+            // No scaling list: the per-coefficient matrix entry is always 16,
+            // so fold it into the QP scale and do a single multiply.
+            let combined = i64::from(scale) * 16;
+            let add64 = i64::from(add);
+            for c in coeffs.iter_mut().take(size * size) {
+                if *c == 0 {
                     continue;
                 }
-                let mut scale_m = dc_scale;
-                if let Some(list) = sl
-                    && (y != 0 || x != 0 || log2_trafo_size < 4)
-                {
-                    let pos = match log2_trafo_size {
-                        3 => (y << 3) + x,
-                        4 => ((y >> 1) << 3) + (x >> 1),
-                        5 => ((y >> 2) << 3) + (x >> 2),
-                        _ => (y << 2) + x,
-                    };
-                    if size_id < 4 {
-                        scale_m = list.sl[size_id][matrix_id][pos.min(63)];
-                    }
-                }
-                let level = (i64::from(coeffs[i]) * i64::from(scale) * i64::from(scale_m)
-                    + i64::from(add))
-                    >> shift;
-                coeffs[i] = level.clamp(-32768, 32767) as i32;
+                *c = ((i64::from(*c) * combined + add64) >> shift).clamp(-32768, 32767) as i32;
             }
         }
     }
 
     // ---- inverse transform ----
-    let mut transformed = vec![0i16; size * size];
-    for (i, &v) in coeffs.iter().take(size * size).enumerate() {
-        transformed[i] = v as i16;
+    // The largest HEVC transform block is 32x32, so a fixed stack buffer covers
+    // every size and avoids one heap allocation per residual block.
+    let mut transformed_buf = [0i16; 1024];
+    let transformed = &mut transformed_buf[..size * size];
+    for (t, &v) in transformed.iter_mut().zip(coeffs.iter()) {
+        *t = v as i16;
     }
     if ctx.cu_transquant_bypass {
         if info.explicit_rdpcm_flag != 0
@@ -185,7 +197,7 @@ pub fn decode_residual(
             } else {
                 info.explicit_rdpcm_dir_flag as u8
             };
-            dsp::transform::transform_rdpcm(&mut transformed, log2_trafo_size as u8, mode)
+            dsp::transform::transform_rdpcm(transformed, log2_trafo_size as u8, mode)
                 .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
         }
     } else if info.transform_skip_flag != 0 {
@@ -197,7 +209,7 @@ pub fn decode_residual(
                 transformed.swap(i, 15 - i);
             }
         }
-        dsp::transform::dequant(&mut transformed, log2_trafo_size as u8, bit_depth)
+        dsp::transform::dequant(transformed, log2_trafo_size as u8, bit_depth)
             .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
         if info.explicit_rdpcm_flag != 0
             || (sps.range_ext.implicit_rdpcm_enabled
@@ -209,18 +221,18 @@ pub fn decode_residual(
             } else {
                 u8::from(pred_mode_intra == 26)
             };
-            dsp::transform::transform_rdpcm(&mut transformed, log2_trafo_size as u8, mode)
+            dsp::transform::transform_rdpcm(transformed, log2_trafo_size as u8, mode)
                 .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
         }
     } else if ctx.is_intra && c_idx == 0 && log2_trafo_size == 2 {
-        dsp::transform::transform_4x4_luma(&mut transformed, bit_depth)
+        dsp::transform::transform_4x4_luma(transformed, bit_depth)
             .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
     } else if info.max_xy == 0 {
-        dsp::transform::idct_dc(&mut transformed, log2_trafo_size as u8, bit_depth)
+        dsp::transform::idct_dc(transformed, log2_trafo_size as u8, bit_depth)
             .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
     } else {
         dsp::transform::idct(
-            &mut transformed,
+            transformed,
             log2_trafo_size as u8,
             info.col_limit.max(0) as usize,
             bit_depth,
@@ -241,7 +253,7 @@ pub fn decode_residual(
     }
     if let Some(out) = luma_out {
         out.clear();
-        out.extend_from_slice(&transformed);
+        out.extend_from_slice(transformed);
     }
 
     // ---- add residual (FFmpeg's FUNC(add_residual)) ----
@@ -251,11 +263,15 @@ pub fn decode_residual(
         (x0 >> sps.hshift[1], y0 >> sps.vshift[1])
     };
     let max = ((1u32 << bit_depth) - 1) as i32;
+    let stride = picture.stride[c_idx];
+    let base = picture.index(c_idx, px, py);
+    let plane = &mut picture.planes[c_idx];
     for j in 0..size {
-        for i in 0..size {
-            let pidx = picture.index(c_idx, px + i, py + j);
-            let v = i32::from(picture.planes[c_idx][pidx]) + i32::from(transformed[j * size + i]);
-            picture.planes[c_idx][pidx] = v.clamp(0, max) as u16;
+        let row = base + j * stride;
+        let dst = &mut plane[row..row + size];
+        let res = &transformed[j * size..(j + 1) * size];
+        for (d, &r) in dst.iter_mut().zip(res) {
+            *d = (i32::from(*d) + i32::from(r)).clamp(0, max) as u16;
         }
     }
     Ok(())
