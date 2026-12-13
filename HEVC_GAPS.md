@@ -23,6 +23,18 @@ input, such as `DBLK_D_VIXS_1.bit`, now return `InvalidData` early. This is
 intentional: it is better to reject a stream than to emit silently wrong
 pixels.
 
+### I_PCM and the SAO restore rectangle
+
+`restore_tqb_pixels()` (FFmpeg `filter.c:228`) copies the saved pre-SAO samples
+back over I_PCM (or transquant-bypass) CUs. Its PU rectangle is
+`x_max = (x0_luma + width_component) >> log2_min_pu`: the luma CTB origin plus
+the *component* CTB width/height, so for chroma only the top-left quarter of a
+CTB is ever restored. Oxmpeg used to restore every I_PCM sample after the SAO
+pass, so its output differed from FFmpeg whenever SAO touched PCM chroma
+samples in the lower/right part of a CTB - the one-sample mismatch seen when
+8x8 PCM CUs were allowed. `sao_ctb()` now reproduces FFmpeg's rectangle per
+CTB, so streams mixing PCM and SAO decode identically in both decoders.
+
 ## Overall parity
 
 Current: **222/227** bit-exact vectors (97.8%, 2026-12-08) with the reference

@@ -52,51 +52,6 @@ pub fn filter_picture(
     }
 
     if sps.sao_enabled {
-        // FFmpeg's sao_filter_CTB() calls restore_tqb_pixels() after each
-        // CTB when pcm_loop_filter_disabled (or transquant_bypass) is set:
-        // SAO must not change I_PCM samples. Save them before the SAO pass
-        // and write them back after it.
-        let pcmf = (sps.pcm_enabled && sps.pcm.pcm_loop_filter_disabled)
-            || pps.transquant_bypass_enable_flag;
-        let mut pcm_saved: Vec<(usize, usize, u16)> = Vec::new();
-        if pcmf {
-            let min_pu = 1usize << sps.log2_min_pu_size;
-            let comp_count = if sps.chroma_format_idc != 0 { 3 } else { 1 };
-            for py in 0..sps.min_pu_height as usize {
-                for px in 0..pic.min_pu_width {
-                    if pic
-                        .is_pcm
-                        .get(py * pic.min_pu_width + px)
-                        .copied()
-                        .unwrap_or(0)
-                        == 0
-                    {
-                        continue;
-                    }
-                    let x0 = px << sps.log2_min_pu_size;
-                    let y0 = py << sps.log2_min_pu_size;
-                    for c in 0..comp_count {
-                        let (hs, vs) = if c == 0 {
-                            (0, 0)
-                        } else {
-                            (sps.hshift[c], sps.vshift[c])
-                        };
-                        let (pw, ph) = pic.plane_size[c];
-                        for j in 0..(min_pu >> vs) {
-                            for i in 0..(min_pu >> hs) {
-                                let x = (x0 >> hs) + i;
-                                let y = (y0 >> vs) + j;
-                                if x < pw && y < ph {
-                                    let idx = pic.index(c, x, y);
-                                    pcm_saved.push((c, idx, pic.planes[c][idx]));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         // FFmpeg's `hevcdec.c:150-166` allocates one `sao_pixel_buffer_h/v`
         // pair per component. Each plane has its own width/height, so a
         // single shared buffer indexed with the component's plane size lets
@@ -121,9 +76,6 @@ pub fn filter_picture(
                     ry * ctb_size,
                 )?;
             }
-        }
-        for (c, idx, value) in pcm_saved {
-            pic.planes[c][idx] = value;
         }
     }
     Ok(())
@@ -730,6 +682,11 @@ fn sao_ctb(
         } else {
             sps.bit_depth_chroma
         } as u8;
+        // FFmpeg's sao_filter_CTB() calls restore_tqb_pixels() after each
+        // component when pcm_loop_filter_disabled (or transquant_bypass) is
+        // set, copying the saved pre-SAO samples back over the PCM CUs.
+        let pcmf = (sps.pcm_enabled && sps.pcm.pcm_loop_filter_disabled)
+            || pps.transquant_bypass_enable_flag;
 
         match sao_type {
             SaoType::Band => {
@@ -772,6 +729,9 @@ fn sao_ctb(
                     for xx in 0..width {
                         pic.set_sample(c_idx, x0 + xx, y0 + yy, filtered[yy * width + xx]);
                     }
+                }
+                if pcmf {
+                    restore_tqb_pixels(pic, sps, &original, width, x, y, width, height, c_idx);
                 }
                 params.type_idx[c_idx] = SaoType::Applied;
             }
@@ -916,6 +876,19 @@ fn sao_ctb(
                         );
                     }
                 }
+                if pcmf {
+                    restore_tqb_pixels(
+                        pic,
+                        sps,
+                        &padded[src_offset..],
+                        dstride,
+                        x,
+                        y,
+                        width,
+                        height,
+                        c_idx,
+                    );
+                }
                 params.type_idx[c_idx] = SaoType::Applied;
             }
             SaoType::Applied | SaoType::NotApplied => unreachable!(),
@@ -923,6 +896,61 @@ fn sao_ctb(
     }
     pic.sao[ctb_addr_rs] = params;
     Ok(())
+}
+
+/// FFmpeg's `restore_tqb_pixels()` (filter.c:228-269): copy I_PCM (or
+/// transquant-bypass) samples from the saved pre-SAO CTB back into the picture.
+///
+/// Faithful to FFmpeg's rectangle arithmetic, including its quirk: the PU
+/// bounds come from the luma CTB origin plus the *component* CTB
+/// width/height, so for chroma only the top-left quarter of the CTB is
+/// restored (`x_max = (x0_luma + chroma_width) >> log2_min_pu`).
+#[allow(clippy::too_many_arguments)]
+fn restore_tqb_pixels(
+    pic: &mut Picture,
+    sps: &Sps,
+    pre: &[u16],
+    pre_stride: usize,
+    x0: i32,
+    y0: i32,
+    width: usize,
+    height: usize,
+    c_idx: usize,
+) {
+    let log2_min_pu = sps.log2_min_pu_size;
+    let hshift = if c_idx == 0 { 0 } else { sps.hshift[c_idx] };
+    let vshift = if c_idx == 0 { 0 } else { sps.vshift[c_idx] };
+    let min_pu = 1usize << log2_min_pu;
+    let x_min = (x0 as usize) >> log2_min_pu;
+    let y_min = (y0 as usize) >> log2_min_pu;
+    let x_max = ((x0 as usize) + width) >> log2_min_pu;
+    let y_max = ((y0 as usize) + height) >> log2_min_pu;
+    let (pw, ph) = pic.plane_size[c_idx];
+    for y in y_min..y_max {
+        for x in x_min..x_max {
+            if pic
+                .is_pcm
+                .get(y * pic.min_pu_width + x)
+                .copied()
+                .unwrap_or(0)
+                == 0
+            {
+                continue;
+            }
+            for n in 0..(min_pu >> vshift) {
+                for i in 0..(min_pu >> hshift) {
+                    let pre_x = (((x << log2_min_pu) as i32 - x0) >> hshift) as usize + i;
+                    let pre_y = (((y << log2_min_pu) as i32 - y0) >> vshift) as usize + n;
+                    let dx = (x0 as usize >> hshift) + pre_x;
+                    let dy = (y0 as usize >> vshift) + pre_y;
+                    if dx < pw && dy < ph && pre_y * pre_stride + pre_x < pre.len() {
+                        let value = pre[pre_y * pre_stride + pre_x];
+                        pic.set_sample(c_idx, dx, dy, value);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

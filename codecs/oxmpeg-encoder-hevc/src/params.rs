@@ -4,7 +4,7 @@
 //! The encoder emits one VPS, SPS and PPS for the whole session: Main
 //! profile, 8-bit 4:2:0, a configurable 16x16 or 32x32 CTB that may split down
 //! to 8x8 coding blocks, 4x4..CTB transform blocks with no transform split at
-//! the chosen CU size, PCM enabled from 16x16 up to the CTB size, one
+//! the chosen CU size, PCM enabled from 8x8 up to the CTB size, one
 //! sub-layer and no VUI.
 
 use crate::bitwriter::BitWriter;
@@ -15,9 +15,10 @@ pub const MIN_CB_LOG2: u32 = 3;
 pub const MIN_CTB_LOG2: u32 = 4;
 /// Largest supported CTB `log2`: 32x32.
 pub const MAX_CTB_LOG2: u32 = 5;
-/// Smallest PCM CU `log2`: 16x16. PCM below the CTB size only appears at
-/// partial CTB edges, and 16x16 keeps the PCM syntax on the well-tested path.
-pub const MIN_PCM_LOG2: u32 = 4;
+/// Smallest PCM CU `log2`: 8x8, the minimum coding block. The PCM syntax
+/// (7.3.8.5/7.3.8.7) is the same at every size, so the RD fallback may pick
+/// PCM down to the minimum CB.
+pub const MIN_PCM_LOG2: u32 = 3;
 /// Default CTB `log2` when the caller does not choose one: 32x32, measured
 /// better than 16x16 in BD-rate at equal QP.
 pub const DEFAULT_CTB_LOG2: u32 = 5;
@@ -94,9 +95,10 @@ impl EncoderParams {
     /// row/column may be partial.
     pub fn with_ctb_log2(width: u32, height: u32, ctb_log2: u32) -> oxmpeg_core::Result<Self> {
         use oxmpeg_core::Error;
-        // 16-aligned sizes: the PCM path codes 16x16 CUs at picture edges,
-        // so every edge CU can still be I_PCM at any CTB size.
-        let edge = 1u32 << MIN_PCM_LOG2;
+        // 16-aligned sizes: the coding tree and the PCM path are exercised on
+        // 16-aligned pictures, so every edge CU can still be I_PCM at any CTB
+        // size.
+        let edge = 16u32;
         if width == 0
             || height == 0
             || !width.is_multiple_of(edge)
