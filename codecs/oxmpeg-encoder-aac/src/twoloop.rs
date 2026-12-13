@@ -2,13 +2,15 @@
 //! `libavcodec/aaccoder_twoloop.h` (`search_for_quantizers_twoloop`) and
 //! `libavcodec/aaccoder_trellis.h` (`codebook_trellis_rate`).
 //!
-//! PNS and intensity stereo are not implemented, so the branches that
-//! depend on `can_pns` / noise substitution are omitted; everything else
+//! The PNS branches follow the reference (`can_pns`, the noise-band bit
+//! estimate and the "zero the least-spread overdistorted bands" block);
+//! intensity-stereo branches are not part of the quantizer.  Everything else
 //! follows the reference line by line (including its quirks, which are
 //! commented where they matter).
 
 use crate::bitwriter::BitWriter;
 use crate::coder::{PsyBand, SingleChannelElement};
+use crate::pns::NOISE_LOW_LIMIT;
 use crate::quant::{
     abs_pow34, band_template, coef2minsf, find_form_factor, find_max_val, find_min_book,
     quantize_band_cost,
@@ -27,6 +29,15 @@ fn run_value_bits(short: bool, run: usize) -> u8 {
         RUN_VALUE_BITS_SHORT[run]
     } else {
         RUN_VALUE_BITS_LONG[run]
+    }
+}
+
+/// `ff_pns_bits`: cost of changing codebooks into (or out of) a noise band.
+fn pns_bits(sce: &SingleChannelElement, w: usize, g: usize) -> i32 {
+    if g == 0 || sce.zeroes[w * 16 + g - 1] == 0 || sce.can_pns[w * 16 + g - 1] == 0 {
+        9
+    } else {
+        5
     }
 }
 
@@ -212,8 +223,11 @@ pub fn codebook_trellis_rate(
     }
 }
 
-/// `search_for_quantizers_twoloop` (`aaccoder_twoloop.h`), PNS branches
-/// omitted.
+/// `search_for_quantizers_twoloop` (`aaccoder_twoloop.h`).
+///
+/// `pns` mirrors `s->options.pns`: it gates the noise-band bit estimate and
+/// the band-zeroing pass, which rely on `can_pns` from
+/// [`crate::pns::mark_pns`].
 #[allow(clippy::too_many_arguments)]
 pub fn search_for_quantizers_twoloop(
     sce: &mut SingleChannelElement,
@@ -224,6 +238,7 @@ pub fn search_for_quantizers_twoloop(
     channels: usize,
     bandwidth: u32,
     psy_alloc: i32,
+    pns: bool,
 ) {
     let mut destbits = (bit_rate as f64 * 1024.0 / sample_rate as f64 / channels as f64
         * (lambda / 120.0) as f64) as i32;
@@ -268,6 +283,8 @@ pub fn search_for_quantizers_twoloop(
     // Bands above the coding bandwidth are zeroed.
     let wlen = 1024 / sce.num_windows;
     let cutoff = bandwidth as usize * 2 * wlen / sample_rate as usize;
+    // PNS only considers bands above NOISE_LOW_LIMIT.
+    let pns_start_pos = NOISE_LOW_LIMIT as usize * 2 * wlen / sample_rate as usize;
 
     destbits = destbits.min(5800);
     toomanybits = toomanybits.min(5800);
@@ -277,6 +294,11 @@ pub fn search_for_quantizers_twoloop(
     let mut allz = false;
     let num_windows = sce.num_windows;
     let num_swb = sce.num_swb;
+    // Energy-to-threshold ranking of noise candidates, for the PNS zeroing
+    // pass below.
+    let mut spread_thr_r = [0.0f32; 128];
+    let mut min_spread_thr_r = -1.0f32;
+    let mut max_spread_thr_r = -1.0f32;
     let mut w = 0;
     while w < num_windows {
         let gl = sce.group_len[w] as usize;
@@ -285,6 +307,7 @@ pub fn search_for_quantizers_twoloop(
             let mut nz = 0;
             let mut uplim = 0.0f32;
             let mut energy = 0.0f32;
+            let mut spread = 0.0f32;
             for w2 in 0..gl {
                 let band = &psy[(w + w2) * 16 + g];
                 if start >= cutoff
@@ -305,6 +328,7 @@ pub fn search_for_quantizers_twoloop(
                     }
                     uplim += band.threshold;
                     energy += band.energy;
+                    spread += band.spread;
                     nz2 += 1;
                 }
                 nz = nz2;
@@ -314,6 +338,16 @@ pub fn search_for_quantizers_twoloop(
             nzs[w * 16 + g] = nz;
             sce.zeroes[w * 16 + g] = u8::from(nz == 0);
             allz |= nz != 0;
+            if nz != 0 && sce.can_pns[w * 16 + g] != 0 {
+                spread_thr_r[w * 16 + g] = energy * nz as f32 / (uplim * spread);
+                if min_spread_thr_r < 0.0 {
+                    min_spread_thr_r = spread_thr_r[w * 16 + g];
+                    max_spread_thr_r = spread_thr_r[w * 16 + g];
+                } else {
+                    min_spread_thr_r = min_spread_thr_r.min(spread_thr_r[w * 16 + g]);
+                    max_spread_thr_r = max_spread_thr_r.max(spread_thr_r[w * 16 + g]);
+                }
+            }
             start += sce.swb_sizes[g] as usize;
         }
         w += gl;
@@ -449,6 +483,10 @@ pub fn search_for_quantizers_twoloop(
                     let mut bits = 0i32;
                     if sce.zeroes[w * 16 + g] != 0 || sce.sf_idx[w * 16 + g] >= 218 {
                         start += sce.swb_sizes[g] as usize;
+                        if pns && sce.can_pns[w * 16 + g] != 0 {
+                            // PNS isn't free.
+                            tbits += pns_bits(sce, w, g);
+                        }
                         continue;
                     }
                     let cb = find_min_book(maxvals[w * 16 + g], sce.sf_idx[w * 16 + g]);
@@ -535,6 +573,10 @@ pub fn search_for_quantizers_twoloop(
                         let mut bits = 0i32;
                         if sce.zeroes[w * 16 + g] != 0 || sce.sf_idx[w * 16 + g] >= 218 {
                             start += sce.swb_sizes[g] as usize;
+                            if pns && sce.can_pns[w * 16 + g] != 0 {
+                                // PNS isn't free.
+                                tbits += pns_bits(sce, w, g);
+                            }
                             continue;
                         }
                         let cb = find_min_book(maxvals[w * 16 + g], sce.sf_idx[w * 16 + g]);
@@ -569,9 +611,104 @@ pub fn search_for_quantizers_twoloop(
                     w += gl;
                 }
             }
-            // PNS zeroing block omitted: PNS is not implemented.
-            overdist = false;
-            recomprd = false;
+            if i == 0 && pns && its > maxits / 2 && tbits > toofewbits {
+                let mut maxoverdist = 0.0f32;
+                let ovrfactor = 1.0 + (maxits - its) as f32 * 16.0 / maxits as f32;
+                overdist = false;
+                recomprd = false;
+                let mut w = 0;
+                while w < num_windows {
+                    for g in 0..num_swb {
+                        let idx = w * 16 + g;
+                        if sce.zeroes[idx] == 0
+                            && sce.sf_idx[idx] > SCALE_ONE_POS
+                            && dists[idx] > uplims[idx] * ovrfactor
+                        {
+                            maxoverdist =
+                                maxoverdist.max(dists[idx] / uplims[idx].max(euplims[idx]));
+                            overdist = true;
+                        }
+                    }
+                    w += sce.group_len[w] as usize;
+                }
+                if overdist {
+                    // Overdistorted bands exist: trade them for zeroes (that
+                    // can become noise), lowest spread-energy rank first.
+                    let mut minspread = max_spread_thr_r;
+                    let mut maxspread = min_spread_thr_r;
+                    let mut zeroable = 0usize;
+                    let mut zeroed = 0usize;
+                    let mut w = 0;
+                    while w < num_windows {
+                        let mut start = 0usize;
+                        for g in 0..num_swb {
+                            let idx = w * 16 + g;
+                            if start >= pns_start_pos
+                                && sce.zeroes[idx] == 0
+                                && sce.can_pns[idx] != 0
+                            {
+                                minspread = minspread.min(spread_thr_r[idx]);
+                                maxspread = maxspread.max(spread_thr_r[idx]);
+                                zeroable += 1;
+                            }
+                            start += sce.swb_sizes[g] as usize;
+                        }
+                        w += sce.group_len[w] as usize;
+                    }
+                    let mut zspread = (maxspread - minspread) * 0.0125 + minspread;
+                    // Don't PNS everything even if allowed: a fraction of the
+                    // spread range depending on how starved for bits we are,
+                    // further PNS is left to search_for_pns.
+                    zspread = (min_spread_thr_r * 8.0).min(zspread).min(
+                        ((toomanybits - tbits) as f32 * min_spread_thr_r
+                            + (tbits - toofewbits) as f32 * max_spread_thr_r)
+                            / (toomanybits - toofewbits + 1) as f32,
+                    );
+                    let maxzeroed =
+                        zeroable.min(1usize.max((zeroable * its + maxits - 1) / (2 * maxits)));
+                    for zloop in 0..2 {
+                        // Two passes: first distorted stuff, then anything viable.
+                        let loopovrfactor = if zloop != 0 { 1.0 } else { ovrfactor };
+                        let loopminsf = if zloop != 0 {
+                            SCALE_ONE_POS - SCALE_DIV_512
+                        } else {
+                            SCALE_ONE_POS
+                        };
+                        let mut g = num_swb - 1;
+                        while g > 0 && zeroed < maxzeroed {
+                            if (sce.swb_offset[g] as usize) < pns_start_pos {
+                                g -= 1;
+                                continue;
+                            }
+                            let mut w = 0;
+                            while w < num_windows {
+                                let idx = w * 16 + g;
+                                let mcb = find_min_book(maxvals[idx], sce.sf_idx[idx]);
+                                if sce.zeroes[idx] == 0
+                                    && sce.can_pns[idx] != 0
+                                    && spread_thr_r[idx] <= zspread
+                                    && sce.sf_idx[idx] > loopminsf
+                                    && (dists[idx] > loopovrfactor * uplims[idx]
+                                        || mcb == 0
+                                        || (mcb <= 1 && dists[idx] > uplims[idx].min(euplims[idx])))
+                                {
+                                    sce.zeroes[idx] = 1;
+                                    sce.band_type[idx] = 0;
+                                    zeroed += 1;
+                                }
+                                w += sce.group_len[w] as usize;
+                            }
+                            g -= 1;
+                        }
+                    }
+                    if zeroed > 0 {
+                        recomprd = true;
+                        fflag = true;
+                    }
+                } else {
+                    overdist = false;
+                }
+            }
             i += 1;
         }
 
@@ -788,7 +925,7 @@ pub fn search_for_quantizers_twoloop(
 }
 
 /// `ff_init_nextband_map`: chain of non-zero, non-special bands.
-fn init_nextband_map(sce: &SingleChannelElement) -> [u8; 128] {
+pub(crate) fn init_nextband_map(sce: &SingleChannelElement) -> [u8; 128] {
     let mut nextband = [0u8; 128];
     for (g, n) in nextband.iter_mut().enumerate() {
         *n = g as u8;
@@ -810,7 +947,7 @@ fn init_nextband_map(sce: &SingleChannelElement) -> [u8; 128] {
 }
 
 /// `ff_sfdelta_can_remove_band`.
-fn sfdelta_can_remove_band(
+pub(crate) fn sfdelta_can_remove_band(
     sce: &SingleChannelElement,
     nextband: &[u8; 128],
     prev_sf: i32,

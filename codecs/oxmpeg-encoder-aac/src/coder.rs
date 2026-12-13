@@ -37,6 +37,20 @@ pub const MAX_WINDOWS: usize = 8;
 /// First band type that is not a regular spectral codebook
 /// (`RESERVED_BT` in `aac.h`).
 pub const RESERVED_BT: u8 = 12;
+/// Perceptual noise substitution (PNS) band type (`NOISE_BT`).
+pub const NOISE_BT: u8 = 13;
+/// Intensity stereo band type, second phase (`INTENSITY_BT2`).
+pub const INTENSITY_BT2: u8 = 14;
+/// Intensity stereo band type (`INTENSITY_BT`).
+pub const INTENSITY_BT: u8 = 15;
+
+/// Preamble written for the first noise band (`NOISE_PRE` in `aac.h`).
+const NOISE_PRE: i32 = 256;
+/// Bit length of the noise preamble (`NOISE_PRE_BITS`).
+const NOISE_PRE_BITS: u32 = 9;
+/// Offset subtracted from the global gain for the noise preamble
+/// (`NOISE_OFFSET`).
+const NOISE_OFFSET: i32 = 90;
 
 /// Number of scalefactor bands for a 1024 window at 44.1 kHz
 /// (`NUM_SWB_1024[4]`).
@@ -91,6 +105,14 @@ pub struct SingleChannelElement {
     pub swb_offset: [u16; MAX_SWB + 1],
     /// Temporal noise shaping state of this channel.
     pub tns: Tns,
+    /// Codebook per band before PNS rewrote it (`band_alt`).
+    pub band_alt: [u8; 128],
+    /// Bands the psy model allows to become noise (`can_pns`).
+    pub can_pns: [u8; 128],
+    /// Perceptual noise energy of each band (`pns_ener`).
+    pub pns_ener: [f32; 128],
+    /// Energy scale of intensity-stereo bands (`is_ener`).
+    pub is_ener: [f32; 128],
 }
 
 impl Default for SingleChannelElement {
@@ -109,6 +131,10 @@ impl Default for SingleChannelElement {
             swb_sizes: &SWB_SIZES_1024_44100,
             swb_offset: [0; MAX_SWB + 1],
             tns: Tns::default(),
+            band_alt: [0; 128],
+            can_pns: [0; 128],
+            pns_ener: [0.0; 128],
+            is_ener: [0.0; 128],
         };
         sce.set_window(ONLY_LONG_SEQUENCE, [false; 2], [1, 0, 0, 0, 0, 0, 0, 0]);
         sce
@@ -150,6 +176,10 @@ impl SingleChannelElement {
         self.zeroes = [0; 128];
         self.max_sfb = 0;
         self.tns = Tns::default();
+        self.band_alt = [0; 128];
+        self.can_pns = [0; 128];
+        self.pns_ener = [0.0; 128];
+        self.is_ener = [0.0; 128];
     }
 
     /// Byte offset of band `g` inside one window of [`Self::coeffs`].
@@ -419,9 +449,75 @@ fn put_ics_info(bw: &mut BitWriter, sce: &SingleChannelElement) {
     }
 }
 
+/// `set_special_band_scalefactors` (`aaccoder.c`): noise and intensity
+/// bands get an energy-derived scalefactor, then are delta-clamped against
+/// the previous band of the same kind.
+fn set_special_band_scalefactors(sce: &mut SingleChannelElement) {
+    let mut prevscaler_n: i32 = -255;
+    let mut prevscaler_i: i32 = 0;
+    let mut bands = 0usize;
+
+    let mut w = 0;
+    while w < sce.num_windows {
+        for g in 0..sce.num_swb {
+            let idx = w * 16 + g;
+            if sce.zeroes[idx] != 0 {
+                continue;
+            }
+            match sce.band_type[idx] {
+                INTENSITY_BT | INTENSITY_BT2 => {
+                    sce.sf_idx[idx] =
+                        ((sce.is_ener[idx].log2() * 2.0).round() as i32).clamp(-155, 100);
+                    bands += 1;
+                }
+                NOISE_BT => {
+                    sce.sf_idx[idx] =
+                        ((3.0 + (sce.pns_ener[idx].log2() * 2.0).ceil()) as i32).clamp(-100, 155);
+                    if prevscaler_n == -255 {
+                        prevscaler_n = sce.sf_idx[idx];
+                    }
+                    bands += 1;
+                }
+                _ => {}
+            }
+        }
+        w += sce.group_len[w] as usize;
+    }
+
+    if bands == 0 {
+        return;
+    }
+
+    // Clip the scalefactor indices.
+    let mut w = 0;
+    while w < sce.num_windows {
+        for g in 0..sce.num_swb {
+            let idx = w * 16 + g;
+            if sce.zeroes[idx] != 0 {
+                continue;
+            }
+            match sce.band_type[idx] {
+                INTENSITY_BT | INTENSITY_BT2 => {
+                    prevscaler_i = sce.sf_idx[idx]
+                        .clamp(prevscaler_i - SCALE_MAX_DIFF, prevscaler_i + SCALE_MAX_DIFF);
+                    sce.sf_idx[idx] = prevscaler_i;
+                }
+                NOISE_BT => {
+                    prevscaler_n = sce.sf_idx[idx]
+                        .clamp(prevscaler_n - SCALE_MAX_DIFF, prevscaler_n + SCALE_MAX_DIFF);
+                    sce.sf_idx[idx] = prevscaler_n;
+                }
+                _ => {}
+            }
+        }
+        w += sce.group_len[w] as usize;
+    }
+}
+
 /// Section data (`encode_band_info`): the trellis sectioner per window
 /// group, which also finalizes each band's codebook and zero flags.
 fn encode_band_info(bw: &mut BitWriter, sce: &mut SingleChannelElement) {
+    set_special_band_scalefactors(sce);
     let mut w = 0;
     while w < sce.num_windows {
         let gl = sce.group_len[w] as usize;
@@ -431,25 +527,53 @@ fn encode_band_info(bw: &mut BitWriter, sce: &mut SingleChannelElement) {
 }
 
 /// Scalefactor data (`encode_scale_factors`).
+///
+/// Noise bands use their own delta chain, whose first band is written as a
+/// 9-bit preamble relative to `global_gain - NOISE_OFFSET` instead of the
+/// scalefactor Huffman code; intensity bands chain from an initial zero.
 fn encode_scale_factors(bw: &mut BitWriter, sce: &SingleChannelElement) {
     let mut off_sf = sce.sf_idx[0];
+    let mut off_pns = sce.sf_idx[0] - NOISE_OFFSET;
+    let mut off_is = 0i32;
+    let mut noise_flag = 1i32;
     let mut w = 0;
     while w < sce.num_windows {
         for i in 0..sce.max_sfb {
-            if sce.zeroes[w * 16 + i] != 0 {
+            let idx = w * 16 + i;
+            if sce.zeroes[idx] != 0 {
                 continue;
             }
-            let sf = sce.sf_idx[w * 16 + i];
-            let diff = sf - off_sf;
-            off_sf = sf;
-            let idx = diff + SCALE_DIFF_ZERO;
+            let sf = sce.sf_idx[idx];
+            let diff = match sce.band_type[idx] {
+                NOISE_BT => {
+                    let diff = sf - off_pns;
+                    off_pns = sf;
+                    if noise_flag > 0 {
+                        noise_flag -= 1;
+                        bw.put_bits(NOISE_PRE_BITS, (diff + NOISE_PRE) as u32);
+                        continue;
+                    }
+                    diff
+                }
+                INTENSITY_BT | INTENSITY_BT2 => {
+                    let diff = sf - off_is;
+                    off_is = sf;
+                    diff
+                }
+                _ => {
+                    let diff = sf - off_sf;
+                    off_sf = sf;
+                    diff
+                }
+            };
+            let sfdiff = diff + SCALE_DIFF_ZERO;
             debug_assert!(
-                (0..=120).contains(&idx),
+                (0..=120).contains(&sfdiff),
                 "scalefactor delta {diff} out of range"
             );
             bw.put_bits(
-                SCALEFACTOR_BITS[idx as usize] as u32,
-                SCALEFACTOR_CODES[idx as usize],
+                SCALEFACTOR_BITS[sfdiff as usize] as u32,
+                SCALEFACTOR_CODES[sfdiff as usize],
             );
         }
         w += sce.group_len[w] as usize;
@@ -464,11 +588,13 @@ fn encode_spectral_coeffs(bw: &mut BitWriter, sce: &SingleChannelElement, lambda
         let mut start = 0;
         for i in 0..sce.max_sfb {
             let size = sce.swb_sizes[i] as usize;
-            if sce.zeroes[w * 16 + i] != 0 {
+            let bt = sce.band_type[w * 16 + i];
+            if sce.zeroes[w * 16 + i] != 0 || bt >= NOISE_BT {
+                // Zero, noise and intensity bands carry no spectral bits.
                 start += size;
                 continue;
             }
-            let cb = sce.band_type[w * 16 + i].max(1);
+            let cb = bt.max(1);
             for w2 in 0..gl {
                 let off = start + (w + w2) * 128;
                 encode_band(
@@ -611,8 +737,8 @@ fn sfdelta_can_replace(
 /// scalefactors (boosted by up to three steps on the side channel).  On
 /// adopted bands the channel scalefactors and codebooks are replaced with the
 /// mid/side ones, exactly like the reference.  Returns the M/S mask indexed by
-/// `w*16 + g`; PNS and I/S are not implemented, so their mask interactions
-/// reduce to nothing.
+/// `w*16 + g`.  Bands already carrying PNS (or intensity) keep their band
+/// type and scalefactors; the mask then only records their phase.
 pub fn search_for_ms(
     ch: &mut [SingleChannelElement; 2],
     psy: &[[PsyBand; 128]; 2],
@@ -670,8 +796,10 @@ pub fn search_for_ms(
                     let mididx = minidx.clamp(0, SCALE_MAX_POS - SCALE_DIV_512);
                     let sididx =
                         (minidx - sid_sf_boost * 3).clamp(0, SCALE_MAX_POS - SCALE_DIV_512);
-                    if !sfdelta_can_replace(sce0, &nextband0, prev_mid, mididx, idx)
-                        || !sfdelta_can_replace(sce1, &nextband1, prev_side, sididx, idx)
+                    if sce0.band_type[idx] != NOISE_BT
+                        && sce1.band_type[idx] != NOISE_BT
+                        && (!sfdelta_can_replace(sce0, &nextband0, prev_mid, mididx, idx)
+                            || !sfdelta_can_replace(sce1, &nextband1, prev_side, sididx, idx))
                     {
                         // Scalefactor range violation: would decrease quality
                         // unacceptably.
@@ -739,10 +867,17 @@ pub fn search_for_ms(
                     }
                     ms_mask[idx] = dist2 <= dist1 && b1 < b0;
                     if ms_mask[idx] {
-                        sce0.sf_idx[idx] = mididx;
-                        sce1.sf_idx[idx] = sididx;
-                        sce0.band_type[idx] = midcb;
-                        sce1.band_type[idx] = sidcb;
+                        if sce0.band_type[idx] != NOISE_BT && sce1.band_type[idx] != NOISE_BT {
+                            sce0.sf_idx[idx] = mididx;
+                            sce1.sf_idx[idx] = sididx;
+                            sce0.band_type[idx] = midcb;
+                            sce1.band_type[idx] = sidcb;
+                        } else if (sce0.band_type[idx] != NOISE_BT)
+                            ^ (sce1.band_type[idx] != NOISE_BT)
+                        {
+                            // ms_mask is unneeded and confuses some decoders.
+                            ms_mask[idx] = false;
+                        }
                         break;
                     } else if b1 > b0 {
                         // More boost won't fix this.
@@ -777,8 +912,12 @@ pub fn apply_mid_side_stereo(ch: &mut [SingleChannelElement; 2], ms_mask: &[bool
             let mut start = (w + w2) * 128;
             for g in 0..num_swb {
                 let idx = w * 16 + g;
-                // No PNS/I-S: the mask alone gates the transform.
-                if !ms_mask[idx] {
+                // ms_mask also carries the PNS/I-S phase signal, so the
+                // transform only runs on plain spectral bands.
+                if !ms_mask[idx]
+                    || sce0.band_type[idx] >= NOISE_BT
+                    || sce1.band_type[idx] >= NOISE_BT
+                {
                     start += sce0.swb_sizes[g] as usize;
                     continue;
                 }
