@@ -54,6 +54,8 @@ pub struct EncoderParams {
     pub deblock_tc_div2: i32,
     /// Sample adaptive offset enabled in the SPS.
     pub sao: bool,
+    /// Asymmetric motion partitions enabled in the SPS.
+    pub amp: bool,
 }
 
 impl EncoderParams {
@@ -94,6 +96,7 @@ impl EncoderParams {
             deblock_beta_div2: 0,
             deblock_tc_div2: 0,
             sao: true,
+            amp: true,
         })
     }
 
@@ -170,7 +173,7 @@ impl EncoderParams {
         bw.put_ue(0); // max_transform_hierarchy_depth_inter
         bw.put_ue(0); // max_transform_hierarchy_depth_intra: the TU never splits
         bw.put_bit(false); // scaling_list_enabled_flag
-        bw.put_bit(false); // amp_enabled_flag
+        bw.put_bit(self.amp); // amp_enabled_flag
         bw.put_bit(self.sao); // sample_adaptive_offset_enabled_flag
         bw.put_bit(true); // pcm_enabled_flag
         bw.put_bits(7, 4); // pcm_sample_bit_depth_luma_minus1
@@ -264,6 +267,7 @@ mod tests {
         assert_eq!(sps.log2_max_trafo_size, 4);
         assert_eq!(sps.max_transform_hierarchy_depth_intra, 0);
         assert!(sps.sao_enabled);
+        assert!(sps.amp_enabled);
         assert!(sps.pcm_enabled);
         assert_eq!(sps.pcm.log2_min_pcm_cb_size, CTB_LOG2);
         assert_eq!(sps.pcm.log2_max_pcm_cb_size, CTB_LOG2);
@@ -296,6 +300,14 @@ mod tests {
         params.sao = false;
         let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
         assert!(!sps.sao_enabled);
+    }
+
+    #[test]
+    fn amp_can_be_disabled_in_the_sps() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.amp = false;
+        let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
+        assert!(!sps.amp_enabled);
     }
 
     #[test]

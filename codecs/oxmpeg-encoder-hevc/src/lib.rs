@@ -45,6 +45,9 @@
 //!   (default) compares 2Nx2N with NxN by rate-distortion cost at the minimum
 //!   CB size, where H.265 allows NxN; the other values force one mode for
 //!   tests and A/B comparisons.
+//! - `amp` (default on): enable asymmetric motion partitions in the SPS and
+//!   let the partition search use 2NxnU/2NxnD/nLx2N/nRx2N above the minimum
+//!   CB size. Set to 0 for the baseline without AMP.
 
 #![forbid(unsafe_code)]
 
