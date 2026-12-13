@@ -8,10 +8,10 @@
 //! The Oxmpeg `Muxer` trait passes encoded packets with a stream time base but
 //! no granule field, so the granule position is derived the same way FFmpeg's
 //! `ogg_write_packet_internal()` does it: `granule = pts + duration` rescaled
-//! into granule units (the Vorbis stream rate, or 48 kHz for Opus), plus the
-//! codec initial padding (OpusHead pre-skip) for Opus. Packets without a PTS
-//! fall back to accumulating decoded durations (`VorbisParser` block sizes /
-//! the Opus TOC byte) and then PTS deltas.
+//! into granule units (the Vorbis stream rate, or 48 kHz for Opus). Packets
+//! without a PTS fall back to accumulating decoded durations (`VorbisParser`
+//! block sizes / the Opus TOC byte) and then PTS deltas. The Opus pre-skip is
+//! added once to the final page granule (see `write_trailer`).
 //!
 //! Pages flush when full, when the remaining space is smaller than the next
 //! packet, or once the page spans the default `page_duration` of 1 second.
@@ -59,6 +59,11 @@ pub(crate) struct StreamState {
     pub(crate) page_start: Option<i64>,
     pub(crate) last_pts: i64,
     pub(crate) have_pts: bool,
+    /// Stream duration in `time_base` units when the header knows it. The
+    /// final page granule is capped at `duration + pre_skip`, like FFmpeg's
+    /// oggenc, so the padding packet the encoder emits to flush its lookahead
+    /// does not stretch the reported stream duration.
+    pub(crate) stream_duration: Option<i64>,
 }
 
 impl StreamState {
@@ -69,6 +74,7 @@ impl StreamState {
         serial: u32,
         vorbis_parser: Option<VorbisParser>,
         pre_skip: i64,
+        stream_duration: Option<i64>,
     ) -> Self {
         Self {
             codec,
@@ -82,6 +88,7 @@ impl StreamState {
             page_start: None,
             last_pts: 0,
             have_pts: false,
+            stream_duration,
         }
     }
 
@@ -119,14 +126,18 @@ impl StreamState {
     /// Update the granule position for a packet.
     ///
     /// FFmpeg's `ogg_write_packet_internal()` uses
-    /// `granule = pkt->pts + pkt->duration` (rescaled into granule units),
-    /// plus the codec's initial padding for Opus. Only when the packet
-    /// carries no PTS does it fall back to accumulating decoded durations.
+    /// `granule = pkt->pts + pkt->duration` (rescaled into granule units):
+    /// the granule counts decoded samples, including the codec delay at the
+    /// start, so the Opus pre-skip is *not* added here (measured against
+    /// `ffmpeg -c:a libopus`: a 2 s file has data page granules 48000 and
+    /// 96000). Only when the packet carries no PTS does it fall back to
+    /// accumulating decoded durations. The pre-skip is added once to the
+    /// final page granule in `write_trailer`.
     fn advance_granule(&mut self, data: &[u8], packet: &Packet) {
         if packet.pts != i64::MIN {
             let rate = Rational::new(1, self.granule_rate as i32);
             let end = packet.pts.wrapping_add(packet.duration.max(0));
-            let granule = rescale_q(end, self.time_base, rate).wrapping_add(self.pre_skip);
+            let granule = rescale_q(end, self.time_base, rate);
             if self.page_start.is_none() {
                 self.page_start = Some(rescale_q(packet.pts, self.time_base, rate));
             }
@@ -339,6 +350,7 @@ impl Muxer for OggMuxer {
                     base_serial.wrapping_add(i as u32),
                     parser,
                     pre_skip,
+                    (stream.duration > 0).then_some(stream.duration),
                 ),
                 headers,
             ));
@@ -386,10 +398,28 @@ impl Muxer for OggMuxer {
             return Ok(());
         }
         for state in &mut self.streams {
-            if state.page.is_empty() {
-                // Even a header-only stream ends with an EOS page.
-                state.page.set_granule(state.granule);
+            // The last page granule is the end of the stream. When the stream
+            // duration is known, cap it at `duration + pre-skip`: FFmpeg's
+            // oggenc writes exactly that (measured: a 2 s audio-mode Opus file
+            // ends with granule 96312 = 96000 + 312), so the padding packet
+            // emitted to flush the encoder lookahead is end-trimmed instead of
+            // extending the duration by one frame.
+            if state.codec == OggAudioCodec::Opus
+                && let Some(duration) = state.stream_duration
+            {
+                let end = rescale_q(
+                    duration,
+                    state.time_base,
+                    Rational::new(1, state.granule_rate as i32),
+                )
+                .saturating_add(state.pre_skip);
+                if end >= 0 && (end as u64) < state.granule {
+                    state.granule = end as u64;
+                }
             }
+            // The granule of the last completed packet may have been capped
+            // above; the page must carry the final value.
+            state.page.set_granule(state.granule);
             state.page.flush(io, true)?;
         }
         self.finished = true;
