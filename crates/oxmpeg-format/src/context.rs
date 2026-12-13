@@ -61,6 +61,8 @@ pub struct InputContext {
     buffered_packets: VecDeque<Packet>,
     /// Whether [`Self::find_stream_info`] already ran.
     stream_info_found: bool,
+    /// Whether [`Self::close`] already ran, so `read_close` is called once.
+    closed: bool,
 }
 
 impl InputContext {
@@ -118,7 +120,28 @@ impl InputContext {
             programs: header.programs,
             buffered_packets: VecDeque::new(),
             stream_info_found: false,
+            closed: false,
         })
+    }
+
+    /// Close the input: run the demuxer's [`Demuxer::read_close`] once, then
+    /// close the I/O context. Mirrors FFmpeg's `avformat_close_input()`.
+    ///
+    /// Idempotent: later calls after the first do nothing. Further reads
+    /// after closing are not supported.
+    pub fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        // Set the flag first so a failing or re-entrant close cannot run the
+        // demuxer's read_close twice.
+        self.closed = true;
+        let demux_result = self.demuxer.read_close(&mut self.io);
+        // The I/O context is closed even when the demuxer cleanup failed,
+        // like FFmpeg's avformat_close_input(), which ignores read_close's
+        // return value and always closes the AVIOContext.
+        let io_result = self.io.close();
+        demux_result.and(io_result)
     }
 
     /// Read the next packet.
@@ -281,6 +304,15 @@ impl InputContext {
     /// Number of streams.
     pub fn nb_streams(&self) -> usize {
         self.streams.len()
+    }
+}
+
+impl Drop for InputContext {
+    fn drop(&mut self) {
+        // FFmpeg runs read_close when the input is closed; dropping the
+        // context is the Rust equivalent. Errors are ignored, like
+        // avformat_close_input()'s void return.
+        let _ = self.close();
     }
 }
 
@@ -684,6 +716,7 @@ mod tests {
             programs: Vec::new(),
             buffered_packets: VecDeque::new(),
             stream_info_found: false,
+            closed: false,
         }
     }
 
@@ -761,5 +794,125 @@ mod tests {
 
         ctx.seek(0, 0, SeekFlags::BACKWARD).unwrap();
         assert!(ctx.buffered_packets.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // read_close lifecycle
+    // -----------------------------------------------------------------------
+
+    /// Demuxer that records every `read_close` call into shared state.
+    struct CloseTrackingDemuxer {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Demuxer for CloseTrackingDemuxer {
+        fn read_header(&mut self, _io: &mut BufferedIo) -> Result<DemuxerHeader> {
+            Err(Error::PatchwelcomeNotImplemented)
+        }
+
+        fn read_packet(&mut self, _io: &mut BufferedIo) -> Result<Packet> {
+            Err(Error::Eof)
+        }
+
+        fn seek(
+            &mut self,
+            _io: &mut BufferedIo,
+            _stream_index: usize,
+            _timestamp: i64,
+            _flags: SeekFlags,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn read_close(&mut self, _io: &mut BufferedIo) -> Result<()> {
+            self.events.lock().unwrap().push("demuxer read_close");
+            Ok(())
+        }
+    }
+
+    /// In-memory I/O that records its `close` call in the same log.
+    struct CloseRecordingIo {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl IoContext for CloseRecordingIo {
+        fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn seek(&mut self, _pos: SeekFrom) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        fn close(&mut self) -> Result<()> {
+            self.events.lock().unwrap().push("io close");
+            Ok(())
+        }
+    }
+
+    fn close_tracking_context(events: &Arc<Mutex<Vec<&'static str>>>) -> InputContext {
+        InputContext {
+            demuxer: Box::new(CloseTrackingDemuxer {
+                events: Arc::clone(events),
+            }),
+            io: BufferedIo::new(Box::new(CloseRecordingIo {
+                events: Arc::clone(events),
+            })),
+            streams: Vec::new(),
+            metadata: Metadata::new(),
+            duration: 0,
+            start_time: 0,
+            chapters: Vec::new(),
+            programs: Vec::new(),
+            buffered_packets: VecDeque::new(),
+            stream_info_found: false,
+            closed: false,
+        }
+    }
+
+    /// Dropping the input runs the demuxer's read_close once, then closes I/O.
+    #[test]
+    fn read_close_runs_exactly_once_on_drop() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let _ctx = close_tracking_context(&events);
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["demuxer read_close", "io close"]
+        );
+    }
+
+    /// An explicit close runs the hooks once; further close calls and the
+    /// later drop are no-ops.
+    #[test]
+    fn read_close_is_idempotent_across_close_and_drop() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = close_tracking_context(&events);
+
+        ctx.close().unwrap();
+        ctx.close().unwrap();
+        drop(ctx);
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["demuxer read_close", "io close"]
+        );
     }
 }

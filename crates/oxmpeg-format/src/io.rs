@@ -59,6 +59,19 @@ pub trait IoContext: Send + Sync {
     /// is set. The default is a no-op so existing implementations stay valid;
     /// [`BufferedIo`] still checks the handle between transfers.
     fn set_interrupt(&mut self, _interrupt: Interrupt) {}
+
+    /// Release the underlying source (FFmpeg's `avio_closep()`).
+    ///
+    /// Called by [`BufferedIo::close`] after the demuxer's `read_close`.
+    /// The default is a no-op: RAII sources (files, memory) release their
+    /// handle in `Drop`. Protocol-style sources (sockets, pipes) can
+    /// override it to shut down, so a reader blocked elsewhere returns.
+    ///
+    /// Must tolerate repeated calls: closing an already closed source is a
+    /// no-op.
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// File-based I/O context.
@@ -404,6 +417,18 @@ impl BufferedIo {
     /// Flush buffered write data to the underlying IoContext.
     pub fn flush(&mut self) -> Result<()> {
         self.flush_write()
+    }
+
+    /// Close the underlying I/O context (FFmpeg's `avio_closep()`): discard
+    /// the read buffer, flush buffered writes, then release the source
+    /// through [`IoContext::close`]. Both steps run even if one fails; the
+    /// first error is returned.
+    pub fn close(&mut self) -> Result<()> {
+        self.read_pos = 0;
+        self.read_len = 0;
+        let flush_result = self.flush_write();
+        let close_result = self.inner.close();
+        flush_result.and(close_result)
     }
 
     fn flush_write(&mut self) -> Result<()> {
