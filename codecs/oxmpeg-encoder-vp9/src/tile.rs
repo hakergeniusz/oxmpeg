@@ -3,10 +3,14 @@
 //! Mirrors the keyframe path of `decode_sb` / `decode_block` in
 //! `oxmpeg-codec-vp9/src/block.rs`, including the above-row / left-column
 //! neighbour context bookkeeping and the partition rules at the frame edges,
-//! so the decoder derives exactly the probabilities used here. Superblocks are
-//! coded with 4x4 transforms; a leaf block's luma intra mode is searched among
-//! DC/V/H/TM, chroma is coded as DC, and the residual is transformed,
-//! quantised and reconstructed in a closed loop.
+//! so the decoder derives exactly the probabilities used here.
+//!
+//! Superblocks are coded with 4x4 transforms. Every partition node is searched
+//! (NONE / H / V / SPLIT where the decoder allows them) with a Lagrangian
+//! cost of reconstructed SSE plus ideal entropy bits; the chosen plan is then
+//! re-coded exactly. A leaf block's luma and chroma intra modes are searched
+//! over all ten bitstream modes, and the residual is transformed, quantised
+//! and reconstructed in a closed loop.
 
 use oxmpeg_codec_vp9::context::{AboveContext, LeftContext};
 use oxmpeg_codec_vp9::data::{
@@ -14,11 +18,12 @@ use oxmpeg_codec_vp9::data::{
     KF_UV_MODE_PROBS, KF_Y_MODE_PROBS,
 };
 use oxmpeg_codec_vp9::header::default_prob_context;
-use oxmpeg_codec_vp9::types::{BlockSize, IntraMode};
+use oxmpeg_codec_vp9::quant::get_ac_quant;
+use oxmpeg_codec_vp9::types::{BlockPartition, BlockSize, IntraMode};
 
 use crate::bool_encoder::BoolEncoder;
 use crate::coeff::{scan_4x4, write_coeffs_block};
-use crate::residual::{ReconFrame, SourceFrame, choose_luma_mode, process_block};
+use crate::residual::{ReconFrame, SourceFrame, choose_luma_mode, choose_uv_mode, process_block};
 
 /// Per-block-size partition context values written by `update_ctx`.
 ///
@@ -42,6 +47,7 @@ pub(crate) struct TileResult {
 }
 
 /// Mutable per-frame coding state carried through the partition recursion.
+#[derive(Clone)]
 struct TileState {
     be: BoolEncoder,
     above: AboveContext,
@@ -56,6 +62,8 @@ struct FrameParams<'a> {
     cols_4x4: usize,
     rows_4x4: usize,
     skip_probs: [u8; 3],
+    /// Distortion per bit for the partition search (`0.85 * ac_q^2`).
+    lambda: f64,
 }
 
 /// Write the tile bitstream for one keyframe.
@@ -83,12 +91,18 @@ pub(crate) fn write_tile(width: u32, height: u32, qp: u8, src: &SourceFrame<'_>)
         // Keyframes keep the default probability context; only the skip
         // probabilities are read in the tile for a skipped block.
         skip_probs: default_prob_context().skip,
+        lambda: 0.85 * f64::from(get_ac_quant(qp, 0, 8)).powi(2),
     };
 
     for sb_row in 0..sb_rows {
         st.left.reset(true);
         for sb_col in 0..sb_cols {
-            code_sb(&mut st, &fp, sb_row * 16, sb_col * 16, 0);
+            let base = st.clone();
+            let (plan, _) = plan_sb(&mut st, &fp, sb_row * 16, sb_col * 16, 0);
+            // The search ran with cheap block coding; re-code the chosen
+            // plan for real so every leaf gets the full mode search.
+            st = base;
+            emit_sb(&mut st, &fp, sb_row * 16, sb_col * 16, 0, &plan);
         }
     }
     TileResult {
@@ -97,34 +111,38 @@ pub(crate) fn write_tile(width: u32, height: u32, qp: u8, src: &SourceFrame<'_>)
     }
 }
 
-/// Walk `tree` from the root to `target` and return the branch bits.
-fn tree_path(tree: &[[i8; 2]], target: i8) -> Vec<bool> {
-    fn walk(tree: &[[i8; 2]], node: usize, target: i8, bits: &mut Vec<bool>) -> bool {
+/// Walk `tree` from the root to `target` and return
+/// `(tree node, branch bit)` pairs along the path.
+///
+/// The node index matters: probability tables are indexed by tree node, and
+/// some paths skip nodes (HOR_UP visits 0,1,2,3,6,7,8).
+fn tree_path(tree: &[[i8; 2]], target: i8) -> Vec<(usize, bool)> {
+    fn walk(tree: &[[i8; 2]], node: usize, target: i8, path: &mut Vec<(usize, bool)>) -> bool {
         for branch in 0..2 {
             let next = tree[node][branch];
-            bits.push(branch == 1);
+            path.push((node, branch == 1));
             if next == -target {
                 return true;
             }
-            if next > 0 && walk(tree, next as usize, target, bits) {
+            if next > 0 && walk(tree, next as usize, target, path) {
                 return true;
             }
-            bits.pop();
+            path.pop();
         }
         false
     }
-    let mut bits = Vec::new();
+    let mut path = Vec::new();
     assert!(
-        walk(tree, 0, target, &mut bits),
+        walk(tree, 0, target, &mut path),
         "mode {target} not in tree"
     );
-    bits
+    path
 }
 
 /// Write one intra mode through `tree` using `probs` per tree node.
 fn write_intra_mode(be: &mut BoolEncoder, mode: IntraMode, probs: &[u8; 9]) {
-    for (node, bit) in tree_path(&INTRAMODE_TREE, mode as i8).iter().enumerate() {
-        be.put(*bit, probs[node]);
+    for (node, bit) in tree_path(&INTRAMODE_TREE, mode as i8) {
+        be.put(bit, probs[node]);
     }
 }
 
@@ -134,13 +152,42 @@ fn bs_from_bl_bp(bl: usize, bp: usize) -> BlockSize {
     BlockSize::try_from((bl * 3 + bp) as u8).expect("valid block size")
 }
 
-/// Code one node of the partition tree, mirroring `decode_sb`.
+/// Accumulated cost of coding a subtree: distortion plus entropy bits.
+#[derive(Clone, Copy, Default)]
+struct Cost {
+    /// Sum of squared errors over reconstructed pixels.
+    sse: u64,
+    /// Ideal entropy bits (`BoolEncoder::bits` delta).
+    bits: f64,
+}
+
+impl Cost {
+    /// Lagrangian rate-distortion cost.
+    fn rd(self, lambda: f64) -> f64 {
+        self.sse as f64 + lambda * self.bits
+    }
+
+    /// Sum of two costs.
+    fn merge(self, other: Self) -> Self {
+        Self {
+            sse: self.sse + other.sse,
+            bits: self.bits + other.bits,
+        }
+    }
+}
+
+/// Partition structure chosen for one subtree.
+enum Plan {
+    /// Leaf blocks coded with this partition type (NONE, H or V).
+    Blocks(BlockPartition),
+    /// Sub-blocks, in decoder coding order.
+    Split(Vec<Plan>),
+}
+
+/// Partition context index and probability table for one node.
 ///
-/// `bl` is the block level (0 = 64x64). At frame edges the decoder drops
-/// branches that cannot fit, so the writer follows the same path and only
-/// emits the bits the decoder will read.
-fn code_sb(st: &mut TileState, fp: &FrameParams<'_>, row: usize, col: usize, bl: usize) {
-    let hbs = 8 >> bl;
+/// Mirrors the context derivation at the top of `decode_sb`.
+fn partition_p(st: &TileState, row: usize, col: usize, bl: usize) -> (usize, [u8; 3]) {
     let row7 = (row >> 1) & 7;
     let above_bit = if col < st.above.partition.len() {
         (st.above.partition[col] >> (3 - bl as u8)) & 1
@@ -149,32 +196,207 @@ fn code_sb(st: &mut TileState, fp: &FrameParams<'_>, row: usize, col: usize, bl:
     };
     let left_bit = (st.left.partition[row7] >> (3 - bl as u8)) & 1;
     let c = (above_bit | (left_bit << 1)) as usize;
-    let p = KF_PARTITION_PROBS[bl][c];
+    (c, KF_PARTITION_PROBS[bl][c])
+}
+
+/// Write the partition tree bits for a fully-inside node.
+fn write_partition(be: &mut BoolEncoder, p: &[u8; 3], bp: BlockPartition) {
+    match bp {
+        BlockPartition::None => be.put(false, p[0]),
+        BlockPartition::H => {
+            be.put(true, p[0]);
+            be.put(false, p[1]);
+        }
+        BlockPartition::V => {
+            be.put(true, p[0]);
+            be.put(true, p[1]);
+            be.put(false, p[2]);
+        }
+        BlockPartition::Split => {
+            be.put(true, p[0]);
+            be.put(true, p[1]);
+            be.put(true, p[2]);
+        }
+    }
+}
+
+/// Code the leaf blocks of a H/V/NONE partition and return the cost.
+fn write_partition_blocks(
+    st: &mut TileState,
+    fp: &FrameParams<'_>,
+    row: usize,
+    col: usize,
+    bl: usize,
+    bp: BlockPartition,
+    cheap: bool,
+) -> Cost {
+    let hbs = 8 >> bl;
+    let bs = bs_from_bl_bp(bl, bp as usize);
+    let mut cost = write_block(st, fp, row, col, bs, cheap);
+    // At a row/column overhang the decoder codes only the half block that
+    // still intersects the frame.
+    if bp == BlockPartition::H && row + hbs < fp.rows_4x4 {
+        cost = cost.merge(write_block(st, fp, row + hbs, col, bs, cheap));
+    } else if bp == BlockPartition::V && col + hbs < fp.cols_4x4 {
+        cost = cost.merge(write_block(st, fp, row, col + hbs, bs, cheap));
+    }
+    cost
+}
+
+/// Search one node of the partition tree and commit the cheapest choice to
+/// `st`, returning the plan and its (approximate) cost.
+///
+/// `bl` is the block level (0 = 64x64). At frame edges the decoder drops
+/// branches that cannot fit, so the search follows the same path and only
+/// considers partitions the decoder can read.
+fn plan_sb(
+    st: &mut TileState,
+    fp: &FrameParams<'_>,
+    row: usize,
+    col: usize,
+    bl: usize,
+) -> (Plan, Cost) {
+    let hbs = 8 >> bl;
+    let (_, p) = partition_p(st, row, col, bl);
     let cols = fp.cols_4x4;
     let rows = fp.rows_4x4;
 
     if bl == 3 {
-        // 8x8 is the leaf level: always a full partition tree.
+        // 8x8 is the leaf level: always a full partition tree, always NONE.
         st.be.put(false, p[0]);
-        write_block(st, fp, row, col, bs_from_bl_bp(bl, 0));
-    } else if col + hbs < cols {
-        if row + hbs < rows {
-            st.be.put(false, p[0]);
-            write_block(st, fp, row, col, bs_from_bl_bp(bl, 0));
+        let cost = write_block(st, fp, row, col, bs_from_bl_bp(bl, 0), true);
+        return (Plan::Blocks(BlockPartition::None), cost);
+    }
+
+    // Candidate partitions and the child coordinates each one covers.
+    let (candidates, split_children): (Vec<BlockPartition>, Vec<(usize, usize)>) =
+        if col + hbs < cols && row + hbs < rows {
+            (
+                vec![
+                    BlockPartition::None,
+                    BlockPartition::H,
+                    BlockPartition::V,
+                    BlockPartition::Split,
+                ],
+                vec![
+                    (row, col),
+                    (row, col + hbs),
+                    (row + hbs, col),
+                    (row + hbs, col + hbs),
+                ],
+            )
+        } else if col + hbs < cols {
+            (
+                vec![BlockPartition::H, BlockPartition::Split],
+                vec![(row, col), (row, col + hbs)],
+            )
+        } else if row + hbs < rows {
+            (
+                vec![BlockPartition::V, BlockPartition::Split],
+                vec![(row, col), (row + hbs, col)],
+            )
         } else {
-            // Row overhang: only H or SPLIT.
-            st.be.put(false, p[1]);
-            write_block(st, fp, row, col, bs_from_bl_bp(bl, 1));
+            // Corner: SPLIT is forced and only the top-left child exists.
+            let (plan, cost) = plan_sb(st, fp, row, col, bl + 1);
+            return (Plan::Split(vec![plan]), cost);
+        };
+
+    let mut best: Option<(Plan, Cost, TileState)> = None;
+    for bp in candidates {
+        let mut trial = st.clone();
+        // Edge overhang nodes read a single bit (p[1] or p[2]), not the tree.
+        if col + hbs < cols && row + hbs < rows {
+            write_partition(&mut trial.be, &p, bp);
+        } else if col + hbs < cols {
+            trial.be.put(bp == BlockPartition::Split, p[1]);
+        } else {
+            trial.be.put(bp == BlockPartition::Split, p[2]);
         }
-    } else if row + hbs < rows {
-        // Column overhang: only V or SPLIT.
-        st.be.put(false, p[2]);
-        write_block(st, fp, row, col, bs_from_bl_bp(bl, 2));
-    } else {
-        // Corner: SPLIT is forced, no partition bit is read. Only the
-        // top-left quadrant can still intersect the frame, so the decoder
-        // recurses into that one alone.
-        code_sb(st, fp, row, col, bl + 1);
+        let (plan, cost) = if bp == BlockPartition::Split {
+            let mut total = Cost::default();
+            let mut plans = Vec::with_capacity(split_children.len());
+            for &(r, c) in &split_children {
+                let (plan, child) = plan_sb(&mut trial, fp, r, c, bl + 1);
+                plans.push(plan);
+                total = total.merge(child);
+            }
+            (Plan::Split(plans), total)
+        } else {
+            let cost = write_partition_blocks(&mut trial, fp, row, col, bl, bp, true);
+            (Plan::Blocks(bp), cost)
+        };
+        let better = match &best {
+            None => true,
+            Some((_, incumbent, _)) => cost.rd(fp.lambda) < incumbent.rd(fp.lambda),
+        };
+        if better {
+            best = Some((plan, cost, trial));
+        }
+    }
+    let (plan, cost, state) = best.expect("at least one partition candidate");
+    *st = state;
+    (plan, cost)
+}
+
+/// Emit a chosen partition plan, coding every leaf with the full mode search.
+fn emit_sb(
+    st: &mut TileState,
+    fp: &FrameParams<'_>,
+    row: usize,
+    col: usize,
+    bl: usize,
+    plan: &Plan,
+) -> Cost {
+    let hbs = 8 >> bl;
+    let (_, p) = partition_p(st, row, col, bl);
+    let cols = fp.cols_4x4;
+    let rows = fp.rows_4x4;
+
+    if bl == 3 {
+        st.be.put(false, p[0]);
+        return write_block(st, fp, row, col, bs_from_bl_bp(bl, 0), false);
+    }
+
+    match plan {
+        Plan::Blocks(bp) => {
+            if col + hbs < cols && row + hbs < rows {
+                write_partition(&mut st.be, &p, *bp);
+            } else if col + hbs < cols {
+                st.be.put(false, p[1]);
+            } else {
+                st.be.put(false, p[2]);
+            }
+            write_partition_blocks(st, fp, row, col, bl, *bp, false)
+        }
+        Plan::Split(children) => {
+            if col + hbs < cols && row + hbs < rows {
+                write_partition(&mut st.be, &p, BlockPartition::Split);
+            } else if col + hbs < cols {
+                st.be.put(true, p[1]);
+            } else if row + hbs < rows {
+                st.be.put(true, p[2]);
+            }
+            // Corner nodes write no partition bit at all.
+            let coords: Vec<(usize, usize)> = if col + hbs < cols && row + hbs < rows {
+                vec![
+                    (row, col),
+                    (row, col + hbs),
+                    (row + hbs, col),
+                    (row + hbs, col + hbs),
+                ]
+            } else if col + hbs < cols {
+                vec![(row, col), (row, col + hbs)]
+            } else if row + hbs < rows {
+                vec![(row, col), (row + hbs, col)]
+            } else {
+                vec![(row, col)]
+            };
+            let mut total = Cost::default();
+            for (child, &(r, c)) in children.iter().zip(&coords) {
+                total = total.merge(emit_sb(st, fp, r, c, bl + 1, child));
+            }
+            total
+        }
     }
 }
 
@@ -297,18 +519,43 @@ fn write_coef_chroma(
 }
 
 /// Code one leaf block: skip flag, modes, coefficients and context updates.
-fn write_block(st: &mut TileState, fp: &FrameParams<'_>, row: usize, col: usize, bs: BlockSize) {
+///
+/// With `cheap` the mode search only ranks predictions; otherwise the best
+/// few modes are fully coded and compared by reconstructed SSE. Returns the
+/// block's distortion and written bits.
+fn write_block(
+    st: &mut TileState,
+    fp: &FrameParams<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    cheap: bool,
+) -> Cost {
+    let bits_before = st.be.bits();
     let row7 = (row >> 1) & 7;
     let end_x = (BWH_TAB[1][bs as usize][0] as usize * 2).min(fp.cols_4x4.saturating_sub(col));
     let end_y = (BWH_TAB[1][bs as usize][1] as usize * 2).min(fp.rows_4x4.saturating_sub(row));
 
     // --- residual first: the skip flag says whether anything was coded ---
-    let mode = if end_x == 0 || end_y == 0 {
-        IntraMode::DcPred
+    let (mode, uv_mode) = if end_x == 0 || end_y == 0 {
+        (IntraMode::DcPred, IntraMode::DcPred)
     } else {
-        choose_luma_mode(&st.recon, &fp.src, row, col, bs, fp.qp)
+        // Luma first: the chroma mode's probability context depends on it.
+        let mode = choose_luma_mode(&mut st.recon, &fp.src, row, col, bs, fp.qp, !cheap);
+        let uv_mode = choose_uv_mode(&mut st.recon, &fp.src, row, col, bs, fp.qp, !cheap);
+        (mode, uv_mode)
     };
-    let (coefs, _sse) = process_block(&mut st.recon, &fp.src, row, col, bs, mode, fp.qp, true);
+    let (coefs, sse) = process_block(
+        &mut st.recon,
+        &fp.src,
+        row,
+        col,
+        bs,
+        mode,
+        uv_mode,
+        fp.qp,
+        true,
+    );
     let skip = coefs.is_empty();
 
     // --- skip flag ---
@@ -322,7 +569,7 @@ fn write_block(st: &mut TileState, fp: &FrameParams<'_>, row: usize, col: usize,
     let l = (st.left.y_mode[row7 * 2] as usize).min(9);
     write_intra_mode(&mut st.be, mode, &KF_Y_MODE_PROBS[a][l]);
     let last_y = (mode as usize).min(9);
-    write_intra_mode(&mut st.be, IntraMode::DcPred, &KF_UV_MODE_PROBS[last_y]);
+    write_intra_mode(&mut st.be, uv_mode, &KF_UV_MODE_PROBS[last_y]);
 
     // --- update_mode_ctx (non-sub-8x8 path) ---
     let mode_val = mode as u8;
@@ -370,6 +617,11 @@ fn write_block(st: &mut TileState, fp: &FrameParams<'_>, row: usize, col: usize,
             st.left.tx_size[r] = 0;
             st.left.partition[r] = left_part;
         }
+    }
+
+    Cost {
+        sse,
+        bits: st.be.bits() - bits_before,
     }
 }
 

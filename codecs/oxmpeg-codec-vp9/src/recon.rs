@@ -463,8 +463,12 @@ static EDGE_NEEDS: [EdgeNeeds; 15] = [
 /// * `mode`        — bitstream intra mode (0..9).
 ///
 /// Returns the resolved mode.
+///
+/// Public so the VP9 encoder can predict with exactly the decoder's edge
+/// handling (padding, mode fallbacks, top-right and top-left pixels) instead
+/// of duplicating it.
 #[allow(clippy::too_many_arguments)]
-fn prepare_intra_edges<P: Sample>(
+pub fn prepare_intra_edges<P: Sample>(
     plane_buf: &[P],
     stride: usize,
     px: usize,

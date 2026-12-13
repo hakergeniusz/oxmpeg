@@ -3,15 +3,17 @@
 //!
 //! Everything here mirrors the keyframe reconstruction path of
 //! `oxmpeg-codec-vp9` (`recon.rs` + `idct.rs`): the encoder predicts from
-//! the same neighbour pixels, with the same edge padding and mode fallbacks,
-//! and reconstructs with the decoder's own inverse transform. The reference
-//! frames therefore equal what a decoder builds from the emitted bitstream;
-//! `tile.rs`'s tests prove that equality through the real decoder.
+//! the same neighbour pixels, with the same edge padding and mode fallbacks
+//! (it calls the decoder's own `prepare_intra_edges`), and reconstructs with
+//! the decoder's own inverse transform. The reference frames therefore equal
+//! what a decoder builds from the emitted bitstream; `tile.rs`'s tests prove
+//! that equality through the real decoder.
 
-use oxmpeg_codec_vp9::data::BWH_TAB;
+use oxmpeg_codec_vp9::data::{BWH_TAB, INTRA_TXFM_TYPE};
 use oxmpeg_codec_vp9::idct::itxfm_add;
 use oxmpeg_codec_vp9::intra_pred::intra_pred;
 use oxmpeg_codec_vp9::quant::{get_ac_quant, get_dc_quant};
+use oxmpeg_codec_vp9::recon::prepare_intra_edges;
 use oxmpeg_codec_vp9::types::{BlockSize, IntraMode, TxSize, TxType};
 
 use crate::forward::{dequantize, eob, forward_4x4, quantize};
@@ -79,151 +81,45 @@ pub(crate) struct SourceFrame<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// Neighbour preparation  (mirrors prepare_intra_edges in recon.rs)
+// Region snapshots
 // ---------------------------------------------------------------------------
 
-/// Pixel neighbour requirements of one (resolved) intra mode.
-struct EdgeNeeds {
-    top: bool,
-    left: bool,
-    topleft: bool,
+/// Copy a rectangular region of `plane` out, row by row.
+fn snapshot(plane: &PlaneBuf, x0: usize, y0: usize, w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h);
+    for row in 0..h {
+        let off = (y0 + row) * plane.stride + x0;
+        out.extend_from_slice(&plane.data[off..off + w]);
+    }
+    out
 }
 
-/// Which neighbours each mode reads. Mirrors `EDGE_NEEDS` in recon.rs for
-/// the modes this encoder can reach; none of them needs top-right pixels.
-fn edge_needs(mode: IntraMode) -> EdgeNeeds {
-    use IntraMode::{
-        Dc127Pred, Dc128Pred, Dc129Pred, DcPred, DiagDownLeftPred, DiagDownRightPred, HorDownPred,
-        HorPred, HorUpPred, LeftDcPred, TmVp8Pred, TopDcPred, VertLeftPred, VertPred,
-        VertRightPred,
-    };
-    let (top, left, topleft) = match mode {
-        VertPred | TopDcPred | DiagDownLeftPred | VertLeftPred => (true, false, false),
-        HorPred | LeftDcPred | HorUpPred => (false, true, false),
-        DcPred => (true, true, false),
-        DiagDownRightPred | VertRightPred | HorDownPred | TmVp8Pred => (true, true, true),
-        Dc128Pred | Dc127Pred | Dc129Pred => (false, false, false),
-    };
-    EdgeNeeds { top, left, topleft }
-}
-
-/// `mode_conv[mode][have_left][have_top]`: the fallback mode when a neighbour
-/// is missing. Mirrors `MODE_CONV` in recon.rs (vp9recon.c).
-fn mode_conv(mode: IntraMode) -> [[IntraMode; 2]; 2] {
-    use IntraMode::{
-        Dc127Pred, Dc128Pred, Dc129Pred, DcPred, DiagDownLeftPred, DiagDownRightPred, HorDownPred,
-        HorPred, HorUpPred, LeftDcPred, TmVp8Pred, TopDcPred, VertLeftPred, VertPred,
-        VertRightPred,
-    };
-    match mode {
-        VertPred => [[Dc127Pred, VertPred], [Dc127Pred, VertPred]],
-        HorPred => [[Dc129Pred, Dc129Pred], [HorPred, HorPred]],
-        DcPred => [[Dc128Pred, TopDcPred], [LeftDcPred, DcPred]],
-        DiagDownLeftPred => [[Dc127Pred, DiagDownLeftPred], [Dc127Pred, DiagDownLeftPred]],
-        DiagDownRightPred => [
-            [DiagDownRightPred, DiagDownRightPred],
-            [DiagDownRightPred, DiagDownRightPred],
-        ],
-        VertRightPred => [
-            [VertRightPred, VertRightPred],
-            [VertRightPred, VertRightPred],
-        ],
-        HorDownPred => [[HorDownPred, HorDownPred], [HorDownPred, HorDownPred]],
-        VertLeftPred => [[Dc127Pred, VertLeftPred], [Dc127Pred, VertLeftPred]],
-        HorUpPred => [[Dc129Pred, Dc129Pred], [HorUpPred, HorUpPred]],
-        TmVp8Pred => [[Dc129Pred, VertPred], [HorPred, TmVp8Pred]],
-        // The remaining modes are only produced as fallbacks, never as input.
-        _ => [[mode, mode], [mode, mode]],
+/// Write a region copied by [`snapshot`] back into `plane`.
+fn restore(plane: &mut PlaneBuf, x0: usize, y0: usize, w: usize, h: usize, data: &[u8]) {
+    for row in 0..h {
+        let off = (y0 + row) * plane.stride + x0;
+        plane.data[off..off + w].copy_from_slice(&data[row * w..(row + 1) * w]);
     }
 }
 
-/// Fill the `above` (top row), `left` (left column, bottom-to-top) and
-/// `top_left` neighbour pixels for one 4x4 transform block and return the
-/// resolved prediction mode.
-///
-/// A direct mirror of `prepare_intra_edges` in `oxmpeg-codec-vp9::recon`
-/// for 4x4 blocks of an 8-bit frame.
-#[allow(clippy::too_many_arguments)]
-fn prepare_edges(
-    plane: &[u8],
-    stride: usize,
-    px: usize,
-    py: usize,
-    frame_w: usize,
-    frame_h: usize,
-    tile_col_start_px: usize,
-    mode: IntraMode,
-    above: &mut [u8; 8],
-    left: &mut [u8; 4],
-    top_left: &mut u8,
-) -> IntraMode {
-    const LOW: u8 = 127;
-    const HIGH: u8 = 129;
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
 
-    let have_top = py > 0;
-    let have_left = px > tile_col_start_px;
-    let resolved = mode_conv(mode)[have_left as usize][have_top as usize];
-    let needs = edge_needs(resolved);
-    debug_assert!(!matches!(
-        resolved,
-        IntraMode::DiagDownLeftPred | IntraMode::VertLeftPred
-    ));
-
-    if needs.top {
-        let n_px_have = frame_w.saturating_sub(px);
-        if have_top && (!needs.topleft || have_left) && 4 <= n_px_have {
-            for i in 0..4 {
-                above[i] = plane[(py - 1) * stride + px + i];
-            }
-        } else if have_top {
-            let avail = n_px_have.min(4);
-            for i in 0..avail {
-                above[i] = plane[(py - 1) * stride + px + i];
-            }
-            let pad = if avail > 0 {
-                plane[(py - 1) * stride + px + avail - 1]
-            } else {
-                LOW
-            };
-            above[avail..4].fill(pad);
-        } else {
-            above[..4].fill(LOW);
-        }
-        if needs.topleft {
-            *top_left = if have_left && have_top {
-                plane[(py - 1) * stride + px - 1]
-            } else if have_top {
-                HIGH
-            } else {
-                LOW
-            };
-        }
-    }
-
-    if needs.left {
-        let n_have_rows = frame_h.saturating_sub(py).min(4);
-        if have_left {
-            if n_have_rows >= 4 {
-                for i in 0..4 {
-                    left[3 - i] = plane[(py + i) * stride + px - 1];
-                }
-            } else {
-                for i in 0..n_have_rows {
-                    left[3 - i] = plane[(py + i) * stride + px - 1];
-                }
-                let pad = if n_have_rows > 0 {
-                    plane[(py + n_have_rows - 1) * stride + px - 1]
-                } else {
-                    HIGH
-                };
-                left[..4 - n_have_rows].fill(pad);
-            }
-        } else {
-            left.fill(HIGH);
-        }
-    }
-
-    resolved
+/// Coded block extent in 4x4 units: the block size clipped by the frame grid.
+fn block_end(
+    bs: BlockSize,
+    row: usize,
+    col: usize,
+    cols_4x4: usize,
+    rows_4x4: usize,
+) -> (usize, usize) {
+    let w4 = BWH_TAB[1][bs as usize][0] as usize * 2;
+    let h4 = BWH_TAB[1][bs as usize][1] as usize * 2;
+    (
+        w4.min(cols_4x4.saturating_sub(col)),
+        h4.min(rows_4x4.saturating_sub(row)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -231,13 +127,61 @@ fn prepare_edges(
 // ---------------------------------------------------------------------------
 
 /// The transform type the decoder derives from an intra mode.
+///
+/// Reads the decoder's own `INTRA_TXFM_TYPE` table so the encoder can never
+/// drift from it (every bitstream mode has an entry).
 fn tx_type_for(mode: IntraMode) -> TxType {
-    match mode {
-        IntraMode::VertPred => TxType::AdstDct,
-        IntraMode::HorPred => TxType::DctAdst,
-        IntraMode::TmVp8Pred => TxType::AdstAdst,
-        _ => TxType::DctDct,
-    }
+    TxType::try_from(INTRA_TXFM_TYPE[mode as usize]).unwrap_or(TxType::DctDct)
+}
+
+// ---------------------------------------------------------------------------
+// Prediction helpers
+// ---------------------------------------------------------------------------
+
+/// Predict one 4x4 luma transform block in place and return the resolved
+/// mode (the bitstream mode after the decoder's fallback mapping).
+#[allow(clippy::too_many_arguments)]
+fn predict_luma_4x4(
+    plane: &mut [u8],
+    stride: usize,
+    px: usize,
+    py: usize,
+    frame_w: usize,
+    frame_h: usize,
+    have_right: bool,
+    mode: IntraMode,
+) {
+    let mut above = [128u8; 9];
+    let mut left = [129u8; 4];
+    let resolved = prepare_intra_edges(
+        plane, stride, px, py, frame_w, frame_h, 0, 4, &mut above, &mut left, mode, have_right, 8,
+    );
+    let off = py * stride + px;
+    intra_pred(
+        &mut plane[off..],
+        stride,
+        &above[1..],
+        &left,
+        above[0],
+        resolved,
+        4,
+        8,
+    );
+}
+
+/// Predict one 4x4 chroma transform block in place.
+#[allow(clippy::too_many_arguments)]
+fn predict_chroma_4x4(
+    plane: &mut [u8],
+    stride: usize,
+    px: usize,
+    py: usize,
+    frame_w: usize,
+    frame_h: usize,
+    have_right: bool,
+    mode: IntraMode,
+) {
+    predict_luma_4x4(plane, stride, px, py, frame_w, frame_h, have_right, mode);
 }
 
 // ---------------------------------------------------------------------------
@@ -267,82 +211,75 @@ impl SbCoeffs {
     }
 }
 
-/// Code one prediction block into `recon`: predict, transform, quantise and
-/// reconstruct every 4x4 transform block in the decoder's order.
-///
-/// `row`/`col` are the block's position in 4x4 units; the block can be
-/// clipped by the frame edge (a partial superblock), in which case only the
-/// cells inside the frame grid are coded. Returns the quantised coefficients
-/// and the sum of squared errors against the source over the reconstructed
-/// area. `with_chroma` is false during the luma mode search, where the
-/// chroma decision cannot change.
+/// Frame geometry shared by every transform block of one coded block.
+struct BlockGeom {
+    end_x: usize,
+    end_y: usize,
+    /// Full block width in 4x4 units (`BWH_TAB[1]` doubled); `have_right`
+    /// is computed against it, not against the frame-clipped `end_x`.
+    w4: usize,
+    frame_w: usize,
+    frame_h: usize,
+}
+
+impl BlockGeom {
+    fn new(src: &SourceFrame<'_>, row: usize, col: usize, bs: BlockSize) -> Self {
+        let cols_4x4 = src.width.div_ceil(8) * 2;
+        let rows_4x4 = src.height.div_ceil(8) * 2;
+        let (end_x, end_y) = block_end(bs, row, col, cols_4x4, rows_4x4);
+        Self {
+            end_x,
+            end_y,
+            w4: BWH_TAB[1][bs as usize][0] as usize * 2,
+            frame_w: src.width.div_ceil(8) * 8,
+            frame_h: src.height.div_ceil(8) * 8,
+        }
+    }
+}
+
+/// Code the luma plane of one block into `recon`: predict, transform,
+/// quantise and reconstruct every 4x4 transform block in the decoder's order.
+/// Returns the quantised coefficients and the squared error.
+// Mirrors the decoder's per-transform-block loop; bundling the geometry
+// and quantiser into structs would obscure the correspondence.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn process_block(
+fn code_luma(
     recon: &mut ReconFrame,
     src: &SourceFrame<'_>,
     row: usize,
     col: usize,
     bs: BlockSize,
     mode: IntraMode,
-    qp: u8,
-    with_chroma: bool,
-) -> (SbCoeffs, u64) {
-    let width = src.width;
-    let height = src.height;
-    let cols_4x4 = width.div_ceil(8) * 2;
-    let rows_4x4 = height.div_ceil(8) * 2;
-    let frame_w = width.div_ceil(8) * 8;
-    let frame_h = height.div_ceil(8) * 8;
-
-    let end_x = (BWH_TAB[1][bs as usize][0] as usize * 2).min(cols_4x4.saturating_sub(col));
-    let end_y = (BWH_TAB[1][bs as usize][1] as usize * 2).min(rows_4x4.saturating_sub(row));
-
-    let dc_q = i32::from(get_dc_quant(qp, 0, 8));
-    let ac_q = i32::from(get_ac_quant(qp, 0, 8));
+    dc_q: i32,
+    ac_q: i32,
+) -> (Vec<[i32; 16]>, u64) {
+    let geom = BlockGeom::new(src, row, col, bs);
     let tx_type = tx_type_for(mode);
-
+    let stride = recon.y.stride;
     let mut sse = 0u64;
-    let mut coefs = SbCoeffs::default();
+    let mut coefs = Vec::with_capacity(geom.end_x * geom.end_y);
 
-    // Luma: one 4x4 transform per 4x4 cell, raster order.
-    for ty in 0..end_y {
-        for tx in 0..end_x {
+    for ty in 0..geom.end_y {
+        for tx in 0..geom.end_x {
             let px = (col + tx) * 4;
             let py = (row + ty) * 4;
-            let off = py * recon.y.stride + px;
-            let stride = recon.y.stride;
-            let mut above = [0u8; 8];
-            let mut left = [0u8; 4];
-            let mut top_left = 0u8;
-            let resolved = prepare_edges(
-                &recon.y.data,
+            let off = py * stride + px;
+            predict_luma_4x4(
+                &mut recon.y.data,
                 stride,
                 px,
                 py,
-                frame_w,
-                frame_h,
-                0,
+                geom.frame_w,
+                geom.frame_h,
+                tx + 1 < geom.w4,
                 mode,
-                &mut above,
-                &mut left,
-                &mut top_left,
-            );
-            intra_pred(
-                &mut recon.y.data[off..],
-                stride,
-                &above,
-                &left,
-                top_left,
-                resolved,
-                4,
-                8,
             );
 
             let mut residual = [0i32; 16];
             for yy in 0..4 {
                 for xx in 0..4 {
-                    let sx = (px + xx).min(width - 1);
-                    let sy = (py + yy).min(height - 1);
+                    let sx = (px + xx).min(src.width - 1);
+                    let sy = (py + yy).min(src.height - 1);
                     let pred = i32::from(recon.y.data[off + yy * stride + xx]);
                     residual[yy * 4 + xx] = i32::from(src.y[sy * src.y_stride + sx]) - pred;
                 }
@@ -361,28 +298,44 @@ pub(crate) fn process_block(
             );
             for yy in 0..4 {
                 for xx in 0..4 {
-                    let sx = (px + xx).min(width - 1);
-                    let sy = (py + yy).min(height - 1);
+                    let sx = (px + xx).min(src.width - 1);
+                    let sy = (py + yy).min(src.height - 1);
                     let rec = i32::from(recon.y.data[off + yy * stride + xx]);
                     let d = i32::from(src.y[sy * src.y_stride + sx]) - rec;
                     sse += (d * d) as u64;
                 }
             }
-            coefs.y.push(q);
+            coefs.push(q);
         }
     }
+    (coefs, sse)
+}
 
-    if !with_chroma {
-        return (coefs, sse);
-    }
-
-    // Chroma: DC mode only, 4x4 transforms on the subsampled grid.
-    let uv_frame_w = width.div_ceil(8) * 4;
-    let uv_frame_h = height.div_ceil(8) * 4;
-    let end_x_uv = end_x >> 1;
-    let end_y_uv = end_y >> 1;
+/// Code both chroma planes of one block into `recon` with the same 4x4
+/// transform pipeline (chroma always uses DCT_DCT, like the decoder).
+// See `code_luma`.
+#[allow(clippy::too_many_arguments)]
+fn code_chroma(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    mode: IntraMode,
+    dc_q: i32,
+    ac_q: i32,
+) -> (Vec<[i32; 16]>, Vec<[i32; 16]>, u64) {
+    let geom = BlockGeom::new(src, row, col, bs);
+    let uv_frame_w = src.width.div_ceil(8) * 4;
+    let uv_frame_h = src.height.div_ceil(8) * 4;
+    let end_x_uv = geom.end_x >> 1;
+    let end_y_uv = geom.end_y >> 1;
     let col_uv = col >> 1;
     let row_uv = row >> 1;
+    let uv_w4 = geom.w4 >> 1;
+    let mut sse = 0u64;
+    let mut coefs_u = Vec::with_capacity(end_x_uv * end_y_uv);
+    let mut coefs_v = Vec::with_capacity(end_x_uv * end_y_uv);
 
     for pl in 0..2 {
         let (plane, src_plane, src_stride) = if pl == 0 {
@@ -396,31 +349,15 @@ pub(crate) fn process_block(
                 let px = (col_uv + tx) * 4;
                 let py = (row_uv + ty) * 4;
                 let off = py * stride + px;
-                let mut above = [0u8; 8];
-                let mut left = [0u8; 4];
-                let mut top_left = 0u8;
-                let resolved = prepare_edges(
-                    &plane.data,
+                predict_chroma_4x4(
+                    &mut plane.data,
                     stride,
                     px,
                     py,
                     uv_frame_w,
                     uv_frame_h,
-                    0,
-                    IntraMode::DcPred,
-                    &mut above,
-                    &mut left,
-                    &mut top_left,
-                );
-                intra_pred(
-                    &mut plane.data[off..],
-                    stride,
-                    &above,
-                    &left,
-                    top_left,
-                    resolved,
-                    4,
-                    8,
+                    tx + 1 < uv_w4,
+                    mode,
                 );
 
                 let mut residual = [0i32; 16];
@@ -454,44 +391,266 @@ pub(crate) fn process_block(
                     }
                 }
                 if pl == 0 {
-                    coefs.u.push(q);
+                    coefs_u.push(q);
                 } else {
-                    coefs.v.push(q);
+                    coefs_v.push(q);
                 }
             }
         }
     }
+    (coefs_u, coefs_v, sse)
+}
 
+/// Code one prediction block into `recon`: luma with `y_mode`, chroma with
+/// `uv_mode` when `with_chroma` is set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_block(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    y_mode: IntraMode,
+    uv_mode: IntraMode,
+    qp: u8,
+    with_chroma: bool,
+) -> (SbCoeffs, u64) {
+    let dc_q = i32::from(get_dc_quant(qp, 0, 8));
+    let ac_q = i32::from(get_ac_quant(qp, 0, 8));
+
+    let (y, mut sse) = code_luma(recon, src, row, col, bs, y_mode, dc_q, ac_q);
+    let mut coefs = SbCoeffs {
+        y,
+        ..SbCoeffs::default()
+    };
+    if with_chroma {
+        let (u, v, chroma_sse) = code_chroma(recon, src, row, col, bs, uv_mode, dc_q, ac_q);
+        coefs.u = u;
+        coefs.v = v;
+        sse += chroma_sse;
+    }
     (coefs, sse)
 }
 
-/// Candidate luma intra modes for the superblock search.
-pub(crate) const LUMA_CANDIDATES: [IntraMode; 4] = [
-    IntraMode::DcPred,
+/// Every bitstream intra mode, in bitstream order.
+pub(crate) const INTRA_CANDIDATES: [IntraMode; 10] = [
     IntraMode::VertPred,
     IntraMode::HorPred,
+    IntraMode::DcPred,
+    IntraMode::DiagDownLeftPred,
+    IntraMode::DiagDownRightPred,
+    IntraMode::VertRightPred,
+    IntraMode::HorDownPred,
+    IntraMode::VertLeftPred,
+    IntraMode::HorUpPred,
     IntraMode::TmVp8Pred,
 ];
 
-/// Pick the luma mode with the lowest reconstructed SSE for this block,
-/// trying each candidate with the full residual pipeline.
+/// Squared error of predicting the luma block with `mode`, restoring the
+/// block region afterwards. `snap` is the region's saved contents.
+fn luma_predict_sse(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    mode: IntraMode,
+    snap: &[u8],
+) -> u64 {
+    let geom = BlockGeom::new(src, row, col, bs);
+    let x0 = col * 4;
+    let y0 = row * 4;
+    restore(&mut recon.y, x0, y0, geom.end_x * 4, geom.end_y * 4, snap);
+    let stride = recon.y.stride;
+    let mut sse = 0u64;
+    for ty in 0..geom.end_y {
+        for tx in 0..geom.end_x {
+            let px = (col + tx) * 4;
+            let py = (row + ty) * 4;
+            let off = py * stride + px;
+            predict_luma_4x4(
+                &mut recon.y.data,
+                stride,
+                px,
+                py,
+                geom.frame_w,
+                geom.frame_h,
+                tx + 1 < geom.w4,
+                mode,
+            );
+            for yy in 0..4 {
+                for xx in 0..4 {
+                    let sx = (px + xx).min(src.width - 1);
+                    let sy = (py + yy).min(src.height - 1);
+                    let pred = i32::from(recon.y.data[off + yy * stride + xx]);
+                    let d = i32::from(src.y[sy * src.y_stride + sx]) - pred;
+                    sse += (d * d) as u64;
+                }
+            }
+        }
+    }
+    sse
+}
+
+/// Number of modes that survive the prediction-SSE ranking and get a full
+/// reconstructed-SSE evaluation.
+const FULL_TRIALS: usize = 10;
+
+/// Pick the luma intra mode for this block: rank every bitstream mode by
+/// prediction SSE, then fully code the best few and keep the one with the
+/// lowest reconstructed SSE.
 pub(crate) fn choose_luma_mode(
-    recon: &ReconFrame,
+    recon: &mut ReconFrame,
     src: &SourceFrame<'_>,
     row: usize,
     col: usize,
     bs: BlockSize,
     qp: u8,
+    full: bool,
 ) -> IntraMode {
-    let mut best = IntraMode::DcPred;
-    let mut best_sse = u64::MAX;
-    for cand in LUMA_CANDIDATES {
-        let mut trial = recon.clone();
-        let (_, sse) = process_block(&mut trial, src, row, col, bs, cand, qp, false);
-        if sse < best_sse {
-            best_sse = sse;
-            best = cand;
+    let geom = BlockGeom::new(src, row, col, bs);
+    let x0 = col * 4;
+    let y0 = row * 4;
+    let w = geom.end_x * 4;
+    let h = geom.end_y * 4;
+    let snap = snapshot(&recon.y, x0, y0, w, h);
+    let mut ranked: Vec<(u64, IntraMode)> = INTRA_CANDIDATES
+        .iter()
+        .map(|&cand| {
+            (
+                luma_predict_sse(recon, src, row, col, bs, cand, &snap),
+                cand,
+            )
+        })
+        .collect();
+    ranked.sort_by_key(|&(sse, _)| sse);
+    let dc_q = i32::from(get_dc_quant(qp, 0, 8));
+    let ac_q = i32::from(get_ac_quant(qp, 0, 8));
+    let mut best = ranked[0].1;
+    if full {
+        let mut best_sse = u64::MAX;
+        for &(_, cand) in ranked.iter().take(FULL_TRIALS) {
+            restore(&mut recon.y, x0, y0, w, h, &snap);
+            let (_, sse) = code_luma(recon, src, row, col, bs, cand, dc_q, ac_q);
+            if sse < best_sse {
+                best_sse = sse;
+                best = cand;
+            }
         }
+        restore(&mut recon.y, x0, y0, w, h, &snap);
+    }
+    best
+}
+
+/// Squared error of predicting the chroma block with `mode`, restoring the
+/// block regions afterwards.
+// See `code_luma`.
+#[allow(clippy::too_many_arguments)]
+fn chroma_predict_sse(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    mode: IntraMode,
+    snap_u: &[u8],
+    snap_v: &[u8],
+) -> u64 {
+    let geom = BlockGeom::new(src, row, col, bs);
+    let uv_frame_w = src.width.div_ceil(8) * 4;
+    let uv_frame_h = src.height.div_ceil(8) * 4;
+    let end_x_uv = geom.end_x >> 1;
+    let end_y_uv = geom.end_y >> 1;
+    let col_uv = col >> 1;
+    let row_uv = row >> 1;
+    let uv_w4 = geom.w4 >> 1;
+    let w = end_x_uv * 4;
+    let h = end_y_uv * 4;
+    let x0 = col_uv * 4;
+    let y0 = row_uv * 4;
+    let mut sse = 0u64;
+    for pl in 0..2 {
+        let (plane, src_plane, src_stride, snap) = if pl == 0 {
+            (&mut recon.u, src.u, src.u_stride, snap_u)
+        } else {
+            (&mut recon.v, src.v, src.v_stride, snap_v)
+        };
+        restore(plane, x0, y0, w, h, snap);
+        let stride = plane.stride;
+        for ty in 0..end_y_uv {
+            for tx in 0..end_x_uv {
+                let px = (col_uv + tx) * 4;
+                let py = (row_uv + ty) * 4;
+                let off = py * stride + px;
+                predict_chroma_4x4(
+                    &mut plane.data,
+                    stride,
+                    px,
+                    py,
+                    uv_frame_w,
+                    uv_frame_h,
+                    tx + 1 < uv_w4,
+                    mode,
+                );
+                for yy in 0..4 {
+                    for xx in 0..4 {
+                        let sx = (px + xx).min(src.uv_width - 1);
+                        let sy = (py + yy).min(src.uv_height - 1);
+                        let pred = i32::from(plane.data[off + yy * stride + xx]);
+                        let d = i32::from(src_plane[sy * src_stride + sx]) - pred;
+                        sse += (d * d) as u64;
+                    }
+                }
+            }
+        }
+    }
+    sse
+}
+
+/// Pick the chroma intra mode for this block with the same two-stage search
+/// as luma: prediction-SSE ranking, then full reconstructed SSE.
+pub(crate) fn choose_uv_mode(
+    recon: &mut ReconFrame,
+    src: &SourceFrame<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    qp: u8,
+    full: bool,
+) -> IntraMode {
+    let geom = BlockGeom::new(src, row, col, bs);
+    let w = (geom.end_x >> 1) * 4;
+    let h = (geom.end_y >> 1) * 4;
+    let x0 = (col >> 1) * 4;
+    let y0 = (row >> 1) * 4;
+    let snap_u = snapshot(&recon.u, x0, y0, w, h);
+    let snap_v = snapshot(&recon.v, x0, y0, w, h);
+    let mut ranked: Vec<(u64, IntraMode)> = INTRA_CANDIDATES
+        .iter()
+        .map(|&cand| {
+            (
+                chroma_predict_sse(recon, src, row, col, bs, cand, &snap_u, &snap_v),
+                cand,
+            )
+        })
+        .collect();
+    ranked.sort_by_key(|&(sse, _)| sse);
+    let dc_q = i32::from(get_dc_quant(qp, 0, 8));
+    let ac_q = i32::from(get_ac_quant(qp, 0, 8));
+    let mut best = ranked[0].1;
+    if full {
+        let mut best_sse = u64::MAX;
+        for &(_, cand) in ranked.iter().take(FULL_TRIALS) {
+            restore(&mut recon.u, x0, y0, w, h, &snap_u);
+            restore(&mut recon.v, x0, y0, w, h, &snap_v);
+            let (_, _, sse) = code_chroma(recon, src, row, col, bs, cand, dc_q, ac_q);
+            if sse < best_sse {
+                best_sse = sse;
+                best = cand;
+            }
+        }
+        restore(&mut recon.u, x0, y0, w, h, &snap_u);
+        restore(&mut recon.v, x0, y0, w, h, &snap_v);
     }
     best
 }
@@ -505,10 +664,9 @@ mod tests {
     #[test]
     fn first_block_predicts_128() {
         let plane = vec![0u8; 64 * 64];
-        let mut above = [0u8; 8];
-        let mut left = [0u8; 4];
-        let mut top_left = 0u8;
-        let resolved = prepare_edges(
+        let mut above = [128u8; 9];
+        let mut left = [129u8; 4];
+        let resolved = prepare_intra_edges(
             &plane,
             64,
             0,
@@ -516,10 +674,12 @@ mod tests {
             64,
             64,
             0,
-            IntraMode::DcPred,
+            4,
             &mut above,
             &mut left,
-            &mut top_left,
+            IntraMode::DcPred,
+            true,
+            8,
         );
         assert_eq!(resolved, IntraMode::Dc128Pred);
     }

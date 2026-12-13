@@ -12,6 +12,7 @@
 // once it is final, propagating a carry into already written bytes.
 
 /// VP9 boolean arithmetic encoder.
+#[derive(Clone)]
 pub(crate) struct BoolEncoder {
     /// Pending low bits of the current interval (24-bit window plus carry).
     low: u32,
@@ -21,6 +22,10 @@ pub(crate) struct BoolEncoder {
     count: i32,
     /// Emitted bytes.
     buffer: Vec<u8>,
+    /// Ideal code length of everything written so far, in bits
+    /// (`-log2(p)` summed per symbol). Used only as an RD cost by the
+    /// encoder's search; it does not affect the bitstream.
+    bits: f64,
 }
 
 /// Number of left shifts needed to normalise `range` into [128, 256).
@@ -40,6 +45,7 @@ impl BoolEncoder {
             range: 255,
             count: -24,
             buffer: Vec::new(),
+            bits: 0.0,
         };
         // libvpx's vpx_start_encode writes one equiprobable zero bit first;
         // it primes the interval without emitting a byte. In VP9 this bit is
@@ -52,6 +58,12 @@ impl BoolEncoder {
     /// Encode one boolean with probability `prob` (the value the decoder will
     /// pass to `BoolDecoder::get_prob`).
     pub(crate) fn put(&mut self, bit: bool, prob: u8) {
+        let p = if bit {
+            f64::from(prob.max(1)) / 256.0
+        } else {
+            f64::from(256 - u32::from(prob)) / 256.0
+        };
+        self.bits -= p.max(f64::MIN_POSITIVE).log2();
         let split = 1 + (((self.range - 1) * prob as u32) >> 8);
         let mut range = split;
         if bit {
@@ -83,6 +95,11 @@ impl BoolEncoder {
         }
         self.low <<= shift;
         self.range = range;
+    }
+
+    /// Ideal code length written so far, in bits.
+    pub(crate) fn bits(&self) -> f64 {
+        self.bits
     }
 
     /// Encode one equiprobable bit.
