@@ -68,7 +68,9 @@ fn scan_tables(log2_size: u32, scan: ScanType) -> ScanTables {
             },
         },
         // Horizontal and vertical scans only occur for intra TUs of at most
-        // 8x8 (the decoder selects them when log2_trafo_size < 4).
+        // 8x8 (the decoder selects them when log2_trafo_size < 4). Both the
+        // coefficient-group and the in-group scans follow the same direction
+        // (cabac.c: HORIZ_SCAN2X2/4X4 for horizontal, swapped for vertical).
         ScanType::Horiz => ScanTables {
             cg_x: &HORIZ_SCAN2X2_X,
             cg_y: &HORIZ_SCAN2X2_Y,

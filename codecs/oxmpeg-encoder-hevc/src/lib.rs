@@ -9,8 +9,12 @@
 //! SPS reorder fields. Each CTB is one unsplit 16x16 coding unit coded as
 //! 2Nx2N intra, merge/skip or AMVP inter (L0, L1 or bi-predicted). The
 //! residual quadtree splits the 16x16 luma transform block into 8x8 blocks
-//! when that is rate-distortion cheaper (`max_transform_hierarchy_depth_intra
-//! = 1`, `tu_depth = 0` forces a single TU); chroma follows the same tree.
+//! when that is rate-distortion cheaper, and with `tu_depth = 2` an 8x8 block
+//! can split again into 4x4 TUs; the 4x4 chroma of such a node is carried and
+//! coded once at its last 4x4 child, exactly like the decoder's
+//! `blk_idx == 3` path (`max_transform_hierarchy_depth_intra`, default
+//! `tu_depth = 1`; 0 forces a single TU). Depth 2 is bit-exact but its
+//! rate-distortion gain is content dependent, so it is opt-in.
 //! Modes are chosen per CTB by rate-distortion cost, residuals are
 //! forward-transformed, quantised and coded with the CABAC residual syntax of
 //! H.265 7.3.8.11, and the prediction loop reconstructs with the decoder's

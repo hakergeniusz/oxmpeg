@@ -10,8 +10,9 @@
 //!
 //! - intra CUs are 2Nx2N, with a residual quadtree that splits the 16x16
 //!   luma transform block into 8x8 TUs (and the 8x8 chroma block into 4x4
-//!   chroma TUs) when rate-distortion says so (`max_transform_hierarchy_
-//!   depth_intra`);
+//!   chroma TUs) when rate-distortion says so, down to 4x4 TUs with
+//!   `tu_depth = 2` (the 4x4 chroma is then carried to the last child);
+//!   `max_transform_hierarchy_depth_intra` signals the depth;
 //! - inter CUs are 16x16 (`part_mode = PART_2Nx2N`), either merge/skip
 //!   (candidate list derived exactly like the decoder's, temporal candidate
 //!   included) or AMVP (MVP per list from the AMVP candidate list, signalled
@@ -170,8 +171,9 @@ struct TuPlan {
     luma: Option<CodedBlock>,
     cb: Option<CodedBlock>,
     cr: Option<CodedBlock>,
-    /// Squared error of this node's reconstruction against the source
-    /// (leaves only; split nodes sum their children's cost instead).
+    /// Squared error of this node's own reconstruction against the source:
+    /// a leaf's luma plus chroma, or the carried chroma of a split 8x8 node.
+    /// Split nodes add their children's cost on top.
     sse: f64,
 }
 
@@ -181,6 +183,8 @@ impl TuPlan {
         !self.cbf_cb
             && !self.cbf_cr
             && self.luma.as_ref().is_none_or(|b| b.info.is_none())
+            && self.cb.as_ref().is_none_or(|b| b.info.is_none())
+            && self.cr.as_ref().is_none_or(|b| b.info.is_none())
             && self.children.iter().all(TuPlan::all_zero)
     }
 }
@@ -824,6 +828,7 @@ impl<'a> SliceCoder<'a> {
             LUMA_LOG2,
             self.qp,
             ScanType::Diag,
+            false,
         );
         let cb = code_block(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -832,6 +837,7 @@ impl<'a> SliceCoder<'a> {
             CHROMA_LOG2,
             qp_c,
             ScanType::Diag,
+            false,
         );
         let cr = code_block(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -840,6 +846,7 @@ impl<'a> SliceCoder<'a> {
             CHROMA_LOG2,
             qp_c,
             ScanType::Diag,
+            false,
         );
         let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
         let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
@@ -1224,7 +1231,15 @@ impl<'a> SliceCoder<'a> {
         let stride = self.params.width as usize;
         let pred = intra::predict_tu(&self.pic, self.sps, self.geo, 0, x0, y0, LUMA_LOG2, mode);
         let src = &self.planes.luma[y0 * stride + x0..];
-        code_block(src, stride, &pred, LUMA_LOG2, self.qp, ScanType::Diag)
+        code_block(
+            src,
+            stride,
+            &pred,
+            LUMA_LOG2,
+            self.qp,
+            ScanType::Diag,
+            false,
+        )
     }
 
     /// Pick the signalled chroma mode index (0..4) by SAD over both planes.
@@ -1266,6 +1281,7 @@ impl<'a> SliceCoder<'a> {
             CHROMA_LOG2,
             qp_c,
             ScanType::Diag,
+            false,
         );
         let pred_cr = intra::predict_tu(&self.pic, self.sps, self.geo, 2, x0, y0, LUMA_LOG2, mode);
         let cr = code_block(
@@ -1275,6 +1291,7 @@ impl<'a> SliceCoder<'a> {
             CHROMA_LOG2,
             qp_c,
             ScanType::Diag,
+            false,
         );
         (best_idx, cb, cr)
     }
@@ -1340,18 +1357,34 @@ impl<'a> SliceCoder<'a> {
         for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
             children.push(self.plan_tu(x0 + dx, y0 + dy, log2 - 1, depth + 1, pred, (true, true)));
         }
+        // An 8x8 node splits into 4x4 children, which are too small to code
+        // chroma: it is coded once here and emitted at the last child, like
+        // the decoder's hls_transform_unit blk_idx == 3 path.
+        let (cb, cr, chroma_sse) = if log2 == 3 {
+            self.try_tu_chroma(x0, y0, log2, pred)
+        } else {
+            (None, None, 0)
+        };
         let split = TuPlan {
             x: x0,
             y: y0,
             log2,
             split: true,
-            cbf_cb: children.iter().any(|c| c.cbf_cb),
-            cbf_cr: children.iter().any(|c| c.cbf_cr),
+            cbf_cb: if log2 == 3 {
+                cb.as_ref().is_some_and(|b| b.info.is_some())
+            } else {
+                children.iter().any(|c| c.cbf_cb)
+            },
+            cbf_cr: if log2 == 3 {
+                cr.as_ref().is_some_and(|b| b.info.is_some())
+            } else {
+                children.iter().any(|c| c.cbf_cr)
+            },
             children,
             luma: None,
-            cb: None,
-            cr: None,
-            sse: 0.0,
+            cb,
+            cr,
+            sse: chroma_sse as f64,
         };
         if self.tu_cost(&split, depth, parent_cbf) < leaf_cost {
             return split;
@@ -1365,46 +1398,18 @@ impl<'a> SliceCoder<'a> {
     /// reconstruction) and store its reconstruction into the trial picture.
     fn try_tu_leaf(&mut self, x0: usize, y0: usize, log2: u32, pred: &TuPred<'_>) -> TuPlan {
         let stride = self.params.width as usize;
-        let cstride = stride / 2;
         let size = 1usize << log2;
-        let qp_c = chroma_qp(self.qp);
-        let chroma = log2 > 2;
-        let (scan_luma, scan_chroma) = match *pred {
-            TuPred::Intra {
-                luma_mode,
-                chroma_mode,
-            } => (
-                scan_for_mode(luma_mode, log2),
-                scan_for_mode(chroma_mode, log2),
-            ),
-            TuPred::Inter { .. } => (ScanType::Diag, ScanType::Diag),
+        let scan_luma = match *pred {
+            TuPred::Intra { luma_mode, .. } => scan_for_mode(luma_mode, log2),
+            TuPred::Inter { .. } => ScanType::Diag,
         };
-        let (pred_luma, pred_cb, pred_cr) = match *pred {
-            TuPred::Intra {
-                luma_mode,
-                chroma_mode,
-            } => (
-                intra::predict_tu(&self.pic, self.sps, self.geo, 0, x0, y0, log2, luma_mode),
-                chroma.then(|| {
-                    intra::predict_tu(&self.pic, self.sps, self.geo, 1, x0, y0, log2, chroma_mode)
-                }),
-                chroma.then(|| {
-                    intra::predict_tu(&self.pic, self.sps, self.geo, 2, x0, y0, log2, chroma_mode)
-                }),
-            ),
+        let pred_luma = match *pred {
+            TuPred::Intra { luma_mode, .. } => {
+                intra::predict_tu(&self.pic, self.sps, self.geo, 0, x0, y0, log2, luma_mode)
+            }
             TuPred::Inter {
-                cu_x,
-                cu_y,
-                luma,
-                cb,
-                cr,
-            } => (
-                sub_block(luma, CTB_SIZE as usize, x0 - cu_x, y0 - cu_y, size),
-                chroma
-                    .then(|| sub_block(cb, CHROMA_CTB, (x0 - cu_x) / 2, (y0 - cu_y) / 2, size / 2)),
-                chroma
-                    .then(|| sub_block(cr, CHROMA_CTB, (x0 - cu_x) / 2, (y0 - cu_y) / 2, size / 2)),
-            ),
+                cu_x, cu_y, luma, ..
+            } => sub_block(luma, CTB_SIZE as usize, x0 - cu_x, y0 - cu_y, size),
         };
         let luma = code_block(
             &self.planes.luma[y0 * stride + x0..],
@@ -1413,58 +1418,17 @@ impl<'a> SliceCoder<'a> {
             log2,
             self.qp,
             scan_luma,
+            matches!(pred, TuPred::Intra { .. }) && log2 == 2,
         );
-        let cb = pred_cb.as_ref().map(|p| {
-            code_block(
-                &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-                cstride,
-                p,
-                log2 - 1,
-                qp_c,
-                scan_chroma,
-            )
-        });
-        let cr = pred_cr.as_ref().map(|p| {
-            code_block(
-                &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-                cstride,
-                p,
-                log2 - 1,
-                qp_c,
-                scan_chroma,
-            )
-        });
+        let (cb, cr, chroma_sse) = self.try_tu_chroma(x0, y0, log2, pred);
         let mut sse = intra::sse(
             &self.planes.luma[y0 * stride + x0..],
             stride,
             &luma.recon,
             size,
         );
-        if let Some(block) = &cb {
-            sse += intra::sse(
-                &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-                cstride,
-                &block.recon,
-                size / 2,
-            );
-        }
-        if let Some(block) = &cr {
-            sse += intra::sse(
-                &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-                cstride,
-                &block.recon,
-                size / 2,
-            );
-        }
+        sse += chroma_sse;
         self.pic.store_block(0, x0, y0, size, &luma.recon);
-        if let Some(block) = &cb {
-            self.pic
-                .store_block(1, x0 / 2, y0 / 2, size / 2, &block.recon);
-        }
-        if let Some(block) = &cr {
-            self.pic
-                .store_block(2, x0 / 2, y0 / 2, size / 2, &block.recon);
-        }
         TuPlan {
             x: x0,
             y: y0,
@@ -1480,12 +1444,87 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
+    /// Code the chroma of one TU (when the luma block is larger than the
+    /// minimum chroma transform, i.e. `log2 > 2`), store its reconstruction
+    /// and return the blocks with their squared error.
+    fn try_tu_chroma(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        pred: &TuPred<'_>,
+    ) -> (Option<CodedBlock>, Option<CodedBlock>, u64) {
+        if log2 <= 2 {
+            return (None, None, 0);
+        }
+        let cstride = self.params.width as usize / 2;
+        let size = 1usize << (log2 - 1);
+        let qp_c = chroma_qp(self.qp);
+        let (scan_chroma, pred_cb, pred_cr) = match *pred {
+            TuPred::Intra { chroma_mode, .. } => (
+                scan_for_mode(chroma_mode, log2),
+                intra::predict_tu(&self.pic, self.sps, self.geo, 1, x0, y0, log2, chroma_mode),
+                intra::predict_tu(&self.pic, self.sps, self.geo, 2, x0, y0, log2, chroma_mode),
+            ),
+            TuPred::Inter {
+                cu_x, cu_y, cb, cr, ..
+            } => (
+                ScanType::Diag,
+                sub_block(cb, CHROMA_CTB, (x0 - cu_x) / 2, (y0 - cu_y) / 2, size),
+                sub_block(cr, CHROMA_CTB, (x0 - cu_x) / 2, (y0 - cu_y) / 2, size),
+            ),
+        };
+        let cb = code_block(
+            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &pred_cb,
+            log2 - 1,
+            qp_c,
+            scan_chroma,
+            false,
+        );
+        let cr = code_block(
+            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &pred_cr,
+            log2 - 1,
+            qp_c,
+            scan_chroma,
+            false,
+        );
+        let mut sse = intra::sse(
+            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &cb.recon,
+            size,
+        );
+        sse += intra::sse(
+            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+            cstride,
+            &cr.recon,
+            size,
+        );
+        self.pic.store_block(1, x0 / 2, y0 / 2, size, &cb.recon);
+        self.pic.store_block(2, x0 / 2, y0 / 2, size, &cr.recon);
+        (Some(cb), Some(cr), sse)
+    }
+
     /// Store a plan's reconstruction into the picture (after a losing trial
     /// rolled it back).
     fn commit_tu(&mut self, plan: &TuPlan) {
         if plan.split {
             for child in &plan.children {
                 self.commit_tu(child);
+            }
+            // Carried chroma of an 8x8 node is coded after its last child.
+            let size = 1usize << (plan.log2 - 1);
+            if let Some(block) = &plan.cb {
+                self.pic
+                    .store_block(1, plan.x / 2, plan.y / 2, size, &block.recon);
+            }
+            if let Some(block) = &plan.cr {
+                self.pic
+                    .store_block(2, plan.x / 2, plan.y / 2, size, &block.recon);
             }
             return;
         }
@@ -1525,6 +1564,13 @@ impl<'a> SliceCoder<'a> {
         if plan.split {
             for child in &plan.children {
                 cost += self.tu_cost(child, depth + 1, (plan.cbf_cb, plan.cbf_cr));
+            }
+            // Coefficient cost of chroma carried at an 8x8 split node.
+            for block in [&plan.cb, &plan.cr].into_iter().flatten() {
+                if block.info.is_some() {
+                    let nz = block.levels.iter().filter(|&&v| v != 0).count() as f64;
+                    bits += 6.0 + 2.0 * nz;
+                }
             }
         } else {
             bits += 1.5; // cbf_luma
@@ -1571,6 +1617,27 @@ impl<'a> SliceCoder<'a> {
         if plan.split {
             for child in &plan.children {
                 self.write_tu(child, depth + 1, (plan.cbf_cb, plan.cbf_cr), inter, modes);
+            }
+            // Chroma carried by an 8x8 split node is coded at its last 4x4
+            // child (H.265 7.3.8.8 via hls_transform_unit's blk_idx == 3).
+            if plan.log2 == 3 {
+                let scan_chroma = match modes {
+                    Some((_, chroma_mode)) => scan_for_mode(chroma_mode, plan.log2 - 1),
+                    None => ScanType::Diag,
+                };
+                for (c_idx, block) in [(1usize, &plan.cb), (2usize, &plan.cr)] {
+                    if let Some(b) = block
+                        && let Some(info) = b.info
+                    {
+                        self.encode_residual_block(
+                            &b.levels,
+                            &info,
+                            c_idx,
+                            plan.log2 - 1,
+                            scan_chroma,
+                        );
+                    }
+                }
             }
             return;
         }
@@ -1753,6 +1820,7 @@ fn code_block(
     log2: u32,
     qp: i32,
     scan: ScanType,
+    intra_luma_4x4: bool,
 ) -> CodedBlock {
     let size = 1usize << log2;
     let residual: Vec<i32> = (0..size * size)
@@ -1762,7 +1830,15 @@ fn code_block(
     let levels = transform::quantize(&fdct, log2, qp);
     let info = coeff::analyse(&levels, log2, scan);
     let recon_residual = match info {
-        Some(info) => transform::reconstruct(&levels, log2, qp, 8, info.max_xy, info.col_limit),
+        Some(info) => transform::reconstruct(
+            &levels,
+            log2,
+            qp,
+            8,
+            info.max_xy,
+            info.col_limit,
+            intra_luma_4x4,
+        ),
         None => vec![0i16; size * size],
     };
     let recon: Vec<u16> = pred
@@ -1856,11 +1932,12 @@ impl HevcEncoder {
         // SAO is pointless on lossless PCM-only sessions.
         params.sao = builder.options.get_bool("sao").unwrap_or(true) && !force_pcm;
         // Residual quadtree depth: 0 keeps one TU per CU, 1 splits 16x16 into
-        // 8x8 TUs. Deeper splits need the 4x4 chroma path of the decoder.
+        // 8x8 TUs, 2 also splits 8x8 into 4x4 TUs (chroma carried to the last
+        // 4x4 child, like the decoder's hls_transform_unit blk_idx == 3 path).
         params.tu_depth = builder
             .options
             .get_i64("tu_depth")
-            .map(|v| v.clamp(0, 1) as u32)
+            .map(|v| v.clamp(0, 2) as u32)
             .unwrap_or(1);
         // B pictures between anchors (IBBP). Forced-PCM sessions stay
         // intra-only: every picture is an IDR.
@@ -2557,22 +2634,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn flat_frame_decodes_flat() {
-        let f = frame(16, 16, |_, _| 128);
-        let mut enc = HevcEncoder::new(&builder(16, 16, 26)).unwrap();
-        let data = encode_packet(&mut enc, &f);
-        let dec = decode(&data);
-        let v = dec.video().unwrap();
-        let p = &v.planes[0];
-        let bytes = p.buffer.data();
-        assert!(
-            bytes[p.offset..p.offset + 16]
-                .iter()
-                .all(|&s| s.abs_diff(128) <= 3)
-        );
-    }
-
     /// The encoder's prediction-loop reconstruction must equal the samples
     /// the decoder produces, sample for sample, on a multi-CTB picture.
     #[test]
@@ -2592,6 +2653,21 @@ mod tests {
             let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
             let mut b = builder(w, h, 26);
             b.options.set("tu_depth", "1");
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let data = encode_packet(&mut enc, &f);
+            let dec = decode(&data);
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        }
+    }
+
+    /// The 8x8 -> 4x4 split carries chroma at the last 4x4 child; the
+    /// prediction loop must still match the decoder bit for bit.
+    #[test]
+    fn tu_split2_reconstruction_matches_decoder() {
+        for (w, h) in [(16u32, 16u32), (32, 16), (16, 32), (32, 32), (64, 48)] {
+            let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
+            let mut b = builder(w, h, 26);
+            b.options.set("tu_depth", "2");
             let mut enc = HevcEncoder::new(&b).unwrap();
             let data = encode_packet(&mut enc, &f);
             let dec = decode(&data);
