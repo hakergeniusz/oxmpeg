@@ -65,6 +65,14 @@
 //!   reference before the B pictures between it and the previous reference.
 //!   L1 then points to a genuinely future picture instead of repeating L0, at
 //!   the cost of one picture of coding delay.
+//! - `hier` (0, 4 or 8, default 0): hierarchical B pyramid period. 4 codes
+//!   anchors every four pictures and two B levels recursively between two
+//!   anchors (coding order 0, 4, 2, 1, 3, 8, 6, 5, 7, ...); 8 adds a third
+//!   level. Every picture carries its own RPS with the references it uses
+//!   plus the ones later pictures still need, and L0/L1 are the past/future
+//!   pictures around it in display order. Implies reordering.
+//! - `hier_qp_offset` (-6..=6, default 0): QP added per B pyramid level
+//!   (`level * offset`), so deeper B pictures can be quantized coarser.
 
 #![forbid(unsafe_code)]
 

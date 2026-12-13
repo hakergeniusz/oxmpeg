@@ -26,7 +26,7 @@
 //! I_PCM (7.3.8.7) is kept as a lossless fallback for `qp = 0` and as a forced
 //! mode; forced-PCM sessions stay intra-only (every picture is an IDR).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
 use oxmpeg_codec::encoder::{Encoder, EncoderBuilder, EncoderDescriptor};
@@ -3021,7 +3021,13 @@ pub struct HevcEncoder {
     sps: Sps,
     pps: Pps,
     geo: RefGeometry,
+    /// QP of the picture being coded (base QP plus rate control and the
+    /// per-level pyramid offset).
     qp: i32,
+    /// The configured QP, before rate control and per-level offsets.
+    base_qp: i32,
+    /// QP added per B pyramid level when `hier` is on.
+    hier_qp_offset: i32,
     /// Requested target bitrate in bits/s; `None` keeps the QP fixed.
     target_bitrate: Option<u64>,
     /// Bitrate rate controller, when a target bitrate was requested.
@@ -3037,10 +3043,18 @@ pub struct HevcEncoder {
     /// Pyramid reordering: a future reference is coded before the B pictures
     /// between it and the previous reference, so L1 points forward.
     reorder: bool,
-    /// Frames waiting to be coded, in coding order, with their display POC.
-    ready: VecDeque<(Frame, i32)>,
-    /// One display-order frame held back until its future reference arrives.
+    /// Hierarchical B pyramid period (0 = off): anchors every `hier`
+    /// pictures with B pictures recursively between them.
+    hier: u32,
+    /// Frames waiting to be coded, in coding order, with their display POC
+    /// and pyramid level (0 for anchors).
+    ready: VecDeque<(Frame, i32, u8)>,
+    /// One display-order frame held back until its future reference arrives
+    /// (single-level reordering only).
     held: Option<(Frame, i32)>,
+    /// Frames buffered until the next anchor closes their pyramid interval,
+    /// keyed by display POC.
+    pyramid: BTreeMap<i32, Frame>,
     /// Display index of the next input picture.
     poc: i32,
     /// Reconstructed reference pictures in L0 order: index 0 is the most
@@ -3120,7 +3134,20 @@ impl HevcEncoder {
         // Pyramid reordering: code the future reference first and the B in
         // between second, so L1 points at a genuinely future picture.
         let reorder = builder.options.get_bool("reorder").unwrap_or(false);
-        params.reorder = reorder;
+        // Hierarchical B pyramids: an anchor every `hier` pictures with the
+        // B levels recursively between two anchors. Periods 4 and 8 are
+        // supported; anything else leaves the encoder on the flat schedule.
+        let hier = match builder.options.get_i64("hier") {
+            Some(period @ (4 | 8)) => period as u32,
+            _ => 0,
+        };
+        let hier_qp_offset = builder
+            .options
+            .get_i64("hier_qp_offset")
+            .unwrap_or(0)
+            .clamp(-6, 6) as i32;
+        params.hier = hier;
+        params.reorder = reorder || hier > 0;
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
@@ -3135,6 +3162,8 @@ impl HevcEncoder {
             pps,
             geo,
             qp,
+            base_qp: qp,
+            hier_qp_offset,
             target_bitrate,
             rate_control,
             force_pcm,
@@ -3143,8 +3172,10 @@ impl HevcEncoder {
             b_frames,
             collocated_ref_idx,
             reorder,
+            hier,
             ready: VecDeque::new(),
             held: None,
+            pyramid: BTreeMap::new(),
             poc: 0,
             references: Vec::new(),
             #[cfg(test)]
@@ -3277,8 +3308,62 @@ impl HevcEncoder {
         let references = std::mem::take(&mut self.references);
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
         let mut rpl = [RefPicList::default(); 2];
-        let (num_neg, num_pos, use_sps_rps);
-        if self.reorder {
+        // Short-term RPS entries as (POC, used_by_curr_pic): negative deltas
+        // in L0 order, then positive deltas in L1 order. The order is the one
+        // the decoder's slice_rpl rebuilds ST_CURR_BEF / ST_CURR_AFT from, so
+        // the encoder's lists and the decoder's agree entry for entry.
+        let mut neg: Vec<(i32, bool)> = Vec::new();
+        let mut pos: Vec<(i32, bool)> = Vec::new();
+        let use_sps_rps;
+        // Pictures the decoder must still hold after this one (hier mode).
+        let mut keep: Vec<i32> = Vec::new();
+        if self.hier > 0 {
+            // Hierarchical pyramid: both lists are the pictures around this
+            // one in display order (closest first). The RPS also keeps what
+            // later pictures of the open interval will still reference,
+            // marked unused so those pictures stay in the DPB without
+            // joining a list.
+            let mut past: Vec<i32> = references
+                .iter()
+                .map(|r| r.poc())
+                .filter(|&p| p < poc)
+                .collect();
+            past.sort_by_key(|&p| poc - p);
+            past.truncate(1);
+            let mut future: Vec<i32> = references
+                .iter()
+                .map(|r| r.poc())
+                .filter(|&p| p > poc)
+                .collect();
+            future.sort_by_key(|&p| p - poc);
+            future.truncate(1);
+            keep = self.keep_set(poc, &past, &future);
+            // Only already decoded pictures can be named by this RPS.
+            let avail: Vec<i32> = references.iter().map(|r| r.poc()).collect();
+            for &p in keep
+                .iter()
+                .rev()
+                .filter(|&&p| p < poc && avail.contains(&p))
+            {
+                neg.push((p, past.contains(&p)));
+            }
+            for &p in keep.iter().filter(|&&p| p > poc && avail.contains(&p)) {
+                pos.push((p, future.contains(&p)));
+            }
+            for &(p, used) in &neg {
+                if used {
+                    rpl[L0].list[rpl[L0].nb_refs] = p;
+                    rpl[L0].nb_refs += 1;
+                }
+            }
+            for &(p, used) in &pos {
+                if used {
+                    rpl[L1].list[rpl[L1].nb_refs] = p;
+                    rpl[L1].nb_refs += 1;
+                }
+            }
+            use_sps_rps = false;
+        } else if self.reorder {
             // Pyramid order: L0 is every past picture (closest first), L1 the
             // future reference, exactly the list order the decoder's
             // slice_rpl builds from ST_CURR_BEF / ST_CURR_AFT.
@@ -3296,6 +3381,12 @@ impl HevcEncoder {
                 .collect();
             future.sort_by_key(|&p| p - poc);
             future.truncate(1);
+            for &p in &past {
+                neg.push((p, true));
+            }
+            for &p in &future {
+                pos.push((p, true));
+            }
             for (i, &p) in past.iter().enumerate() {
                 rpl[L0].list[i] = p;
             }
@@ -3304,8 +3395,6 @@ impl HevcEncoder {
                 rpl[L1].list[i] = p;
             }
             rpl[L1].nb_refs = future.len();
-            num_neg = past.len() as u32;
-            num_pos = future.len() as u32;
             use_sps_rps = false;
         } else {
             // L0 is the short-term RPS in order: [poc-1, poc-2, ...]. Until
@@ -3324,13 +3413,19 @@ impl HevcEncoder {
                 // from ST_CURR_BEF as well: L1 is L0 entry for entry.
                 rpl[L1] = rpl[L0];
             }
-            num_neg = active as u32;
-            num_pos = 0;
+            for &p in &rpl[L0].list[..active] {
+                neg.push((p, true));
+            }
         }
         // Temporal MVP needs a collocated picture with a real motion field:
         // the IDR is the only intra picture, so every picture after the first
-        // P has one. The collocated picture is L0[0] by default.
-        let collocated_list = L0;
+        // P has one. A B picture takes it from L1 (the future reference, the
+        // one HM picks for B slices), everything else from L0.
+        let collocated_list = if b_slice && rpl[L1].nb_refs > 0 {
+            L1
+        } else {
+            L0
+        };
         let tmvp = self.params.tmvp && poc >= 2 && rpl[collocated_list].nb_refs >= 1;
         let collocated_ref_idx = self
             .collocated_ref_idx
@@ -3339,23 +3434,31 @@ impl HevcEncoder {
             self.sps.st_rps.first().cloned()
         } else {
             let mut rps = oxmpeg_codec_hevc_ps::ShortTermRps {
-                num_negative_pics: num_neg,
-                num_delta_pocs: num_neg + num_pos,
-                used: (1u32 << (num_neg + num_pos)) - 1,
+                num_negative_pics: neg.len() as u32,
+                num_delta_pocs: (neg.len() + pos.len()) as u32,
                 ..Default::default()
             };
-            for i in 0..num_neg as usize {
-                rps.delta_poc[i] = rpl[L0].list[i] - poc;
+            for (i, &(p, used)) in neg.iter().enumerate() {
+                rps.delta_poc[i] = p - poc;
+                if used {
+                    rps.used |= 1 << i;
+                }
             }
-            for i in 0..num_pos as usize {
-                rps.delta_poc[num_neg as usize + i] = rpl[L1].list[i] - poc;
+            for (i, &(p, used)) in pos.iter().enumerate() {
+                let k = neg.len() + i;
+                rps.delta_poc[k] = p - poc;
+                if used {
+                    rps.used |= 1 << k;
+                }
             }
             Some(rps)
         };
+        let poc_bits = self.sps.log2_max_poc_lsb;
+        let poc_lsb = (poc as u32) & ((1 << poc_bits) - 1);
         let sh = SliceHeader {
             first_slice_in_pic_flag: true,
             slice_type,
-            pic_order_cnt_lsb: (poc & 15) as u32,
+            pic_order_cnt_lsb: poc_lsb,
             poc,
             short_term_rps,
             slice_temporal_mvp_enabled_flag: tmvp,
@@ -3384,7 +3487,7 @@ impl HevcEncoder {
         // No no_output_of_prior_pics_flag: not an IRAP picture.
         bw.put_ue(0); // slice_pic_parameter_set_id
         bw.put_ue(if b_slice { 0 } else { 1 }); // slice_type: B = 0, P = 1
-        bw.put_bits((poc & 15) as u32, 4); // slice_pic_order_cnt_lsb
+        bw.put_bits(poc_lsb, poc_bits); // slice_pic_order_cnt_lsb
         if use_sps_rps {
             bw.put_bit(true); // short_term_ref_pic_set_sps_flag
         // One short-term RPS in the SPS: no short_term_ref_pic_set_idx
@@ -3394,21 +3497,21 @@ impl HevcEncoder {
             // short_term_ref_pic_set(stRpsIdx = num_short_term_ref_pic_sets):
             // stRpsIdx != 0, so the prediction flag comes first.
             bw.put_bit(false); // inter_ref_pic_set_prediction_flag
-            bw.put_ue(num_neg); // num_negative_pics
-            bw.put_ue(num_pos); // num_positive_pics
+            bw.put_ue(neg.len() as u32); // num_negative_pics
+            bw.put_ue(pos.len() as u32); // num_positive_pics
             let mut prev = 0i32;
-            for i in 0..num_neg as usize {
-                let delta = rpl[L0].list[i] - poc;
+            for &(p, used) in &neg {
+                let delta = p - poc;
                 bw.put_ue((prev - delta - 1) as u32); // delta_poc_s0_minus1
                 prev = delta;
-                bw.put_bit(true); // used_by_curr_pic_s0_flag
+                bw.put_bit(used); // used_by_curr_pic_s0_flag
             }
             let mut prev = 0i32;
-            for i in 0..num_pos as usize {
-                let delta = rpl[L1].list[i] - poc;
+            for &(p, used) in &pos {
+                let delta = p - poc;
                 bw.put_ue((delta - prev - 1) as u32); // delta_poc_s1_minus1
                 prev = delta;
-                bw.put_bit(true); // used_by_curr_pic_s1_flag
+                bw.put_bit(used); // used_by_curr_pic_s1_flag
             }
         }
         if self.params.tmvp {
@@ -3478,9 +3581,8 @@ impl HevcEncoder {
         {
             self.last_recon = Some(recon.to_u8_planes());
         }
-        // The new picture becomes L0[0]; the oldest reference falls out of
-        // the RPS (and the DPB) once `refs` are kept. Its DPB frame carries
-        // the motion field and reference lists temporal MVP will read.
+        // The new picture joins the DPB. Its DPB frame carries the motion
+        // field and reference lists temporal MVP will read.
         self.references = references;
         self.references.insert(
             0,
@@ -3495,7 +3597,14 @@ impl HevcEncoder {
                 },
             ),
         );
-        if self.reorder {
+        if self.hier > 0 {
+            // The RPS of this picture is exactly what the decoder keeps (it
+            // releases everything else), and the picture itself stays until
+            // a later RPS drops it.
+            self.references
+                .retain(|r| r.poc() == poc || keep.contains(&r.poc()));
+            self.references.sort_by_key(|r| std::cmp::Reverse(r.poc()));
+        } else if self.reorder {
             // Keep a window of `refs` past pictures around the future one.
             self.references.sort_by_key(|r| std::cmp::Reverse(r.poc()));
             self.references.truncate(self.params.refs + 1);
@@ -3508,7 +3617,51 @@ impl HevcEncoder {
         out
     }
 
-    fn encode_frame(&mut self, frame: &Frame, poc: i32) -> Result<Packet> {
+    /// POCs the RPS of the picture at `poc` must keep in the DPB: its own
+    /// list entries plus every picture the not-yet-coded pictures of the open
+    /// pyramid interval will need. A future picture can only reference its
+    /// nearest already-coded neighbour on each side, so keeping those is
+    /// enough; anything else is released exactly like the decoder releases
+    /// pictures missing from the RPS.
+    /// Pyramid coding order for the interval `(lo, hi]`, `hi` already
+    /// emitted as the anchor: recursively the midpoint, then the two halves.
+    /// `mid` gets `level`, its children `level + 1`.
+    fn emit_pyramid(&self, lo: i32, hi: i32, level: u8, out: &mut Vec<(i32, u8)>) {
+        if hi - lo <= 1 {
+            return;
+        }
+        let mid = (lo + hi) / 2;
+        out.push((mid, level));
+        self.emit_pyramid(lo, mid, level + 1, out);
+        self.emit_pyramid(mid, hi, level + 1, out);
+    }
+
+    fn keep_set(&self, poc: i32, past: &[i32], future: &[i32]) -> Vec<i32> {
+        let mut keep: Vec<i32> = past.iter().chain(future).copied().collect();
+        let mut coded: Vec<i32> = self.references.iter().map(|r| r.poc()).collect();
+        coded.push(poc);
+        for entry in &self.ready {
+            let q = entry.1;
+            let mut lo: Option<i32> = None;
+            let mut hi: Option<i32> = None;
+            for &c in &coded {
+                if c < q && lo.is_none_or(|l| c > l) {
+                    lo = Some(c);
+                }
+                if c > q && hi.is_none_or(|h| c < h) {
+                    hi = Some(c);
+                }
+            }
+            keep.extend(lo);
+            keep.extend(hi);
+            coded.push(q);
+        }
+        keep.sort_unstable();
+        keep.dedup();
+        keep
+    }
+
+    fn encode_frame(&mut self, frame: &Frame, poc: i32, level: u8) -> Result<Packet> {
         let video = frame.video().ok_or(Error::InvalidData)?;
         if video.width != self.params.width || video.height != self.params.height {
             return Err(Error::InvalidArgument);
@@ -3516,16 +3669,30 @@ impl HevcEncoder {
         let planes = PackedPlanes::from_frame(video)?;
         let idr = self.references.is_empty() || self.force_pcm;
         // Rate control picks this picture's QP from the sizes of the
-        // pictures coded so far; the first picture keeps the base QP.
-        if let Some(rc) = &self.rate_control {
-            self.qp = rc.qp_for_picture(idr);
-        }
+        // pictures coded so far; the first picture keeps the base QP. In a
+        // pyramid the B level adds its offset on top: deeper (less referenced)
+        // pictures are cheaper, so they spend fewer bits for the same
+        // distortion budget.
+        let base_qp = if let Some(rc) = &self.rate_control {
+            rc.qp_for_picture(idr)
+        } else {
+            self.base_qp
+        };
+        let level_offset = if self.hier > 0 {
+            self.hier_qp_offset * i32::from(level)
+        } else {
+            0
+        };
+        self.qp = (base_qp + level_offset).clamp(0, 51);
         // Inter picture type. Without reordering: a repeating B...B P pattern
         // when `bframes` is set (low-delay B, both lists from already coded
         // pictures). With reordering: odd pictures are B between the previous
         // and the next even picture, which was coded first; a final odd
-        // picture with no future reference stays P.
-        let b_slice = if self.reorder {
+        // picture with no future reference stays P. In a pyramid every
+        // non-anchor level is B when both sides are coded.
+        let b_slice = if self.hier > 0 {
+            !idr && level > 0 && self.references.iter().any(|r| r.poc() > poc)
+        } else if self.reorder {
             !idr && poc % 2 == 1 && self.references.iter().any(|r| r.poc() > poc)
         } else {
             !idr && self.b_frames > 0
@@ -3590,34 +3757,70 @@ impl Encoder for HevcEncoder {
 
     fn receive_packet(&mut self) -> Result<Packet> {
         loop {
-            if let Some((frame, poc)) = self.ready.pop_front() {
-                return self.encode_frame(&frame, poc);
+            if let Some((frame, poc, level)) = self.ready.pop_front() {
+                return self.encode_frame(&frame, poc, level);
             }
             if let Some(frame) = self.pending.pop_front() {
                 let poc = self.poc;
                 self.poc += 1;
+                if self.hier > 0 {
+                    // Hierarchical schedule: buffer frames until the anchor
+                    // that closes their interval arrives, then emit the whole
+                    // interval in pyramid order.
+                    if poc == 0 {
+                        return self.encode_frame(&frame, 0, 0);
+                    }
+                    self.pyramid.insert(poc, frame);
+                    let period = self.hier as i32;
+                    if poc % period == 0 {
+                        let lo = poc - period;
+                        let mut order = vec![(poc, 0u8)];
+                        self.emit_pyramid(lo, poc, 1, &mut order);
+                        for (p, level) in order {
+                            if let Some(f) = self.pyramid.remove(&p) {
+                                self.ready.push_back((f, p, level));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if !self.reorder {
-                    return self.encode_frame(&frame, poc);
+                    return self.encode_frame(&frame, poc, 0);
                 }
                 // Pyramid schedule: the IDR is coded at once, an odd picture
                 // is held until its future reference arrives, and an even
                 // picture is coded together with the held B before it.
                 if poc == 0 {
-                    return self.encode_frame(&frame, 0);
+                    return self.encode_frame(&frame, 0, 0);
                 }
                 if poc % 2 == 1 {
                     self.held = Some((frame, poc));
                     continue;
                 }
-                self.ready.push_back((frame, poc));
-                if let Some(held) = self.held.take() {
-                    self.ready.push_back(held);
+                self.ready.push_back((frame, poc, 0));
+                if let Some((held, hpoc)) = self.held.take() {
+                    self.ready.push_back((held, hpoc, 0));
                 }
                 continue;
             }
             if self.draining {
-                if let Some(held) = self.held.take() {
-                    self.ready.push_back(held);
+                if self.hier > 0 {
+                    // Tail shorter than one pyramid interval: code the
+                    // highest remaining POC first, then the rest in
+                    // descending display order so every picture has its
+                    // future reference coded before it.
+                    let mut pocs: Vec<i32> = self.pyramid.keys().copied().collect();
+                    pocs.sort_unstable_by(|a, b| b.cmp(a));
+                    for (i, p) in pocs.into_iter().enumerate() {
+                        if let Some(f) = self.pyramid.remove(&p) {
+                            self.ready.push_back((f, p, u8::from(i > 0)));
+                        }
+                    }
+                    if !self.ready.is_empty() {
+                        continue;
+                    }
+                } else if let Some((held, hpoc)) = self.held.take() {
+                    self.ready.push_back((held, hpoc, 0));
                     continue;
                 }
                 return Err(Error::Eof);
@@ -3630,6 +3833,7 @@ impl Encoder for HevcEncoder {
         self.pending.clear();
         self.ready.clear();
         self.held = None;
+        self.pyramid.clear();
         self.draining = false;
         self.references.clear();
         self.poc = 0;

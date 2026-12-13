@@ -547,6 +547,103 @@ fn reordered_stream_outputs_display_order() {
     }
 }
 
+/// Encode a clip with the given options and return the Annex B stream.
+fn encode_clip(frames: &[Frame], options: &[(&str, &str)]) -> Vec<u8> {
+    let mut b = builder(
+        frames[0].video().unwrap().width,
+        frames[0].video().unwrap().height,
+    );
+    for (k, v) in options {
+        b.options.set(*k, *v);
+    }
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let mut stream = Vec::new();
+    // Reordering holds frames back: one input frame can yield zero, one or
+    // two packets, so do not drain after each frame.
+    for frame in frames {
+        enc.send_frame(Some(frame)).unwrap();
+        while let Ok(p) = enc.receive_packet() {
+            stream.extend_from_slice(p.data.data());
+        }
+    }
+    enc.send_frame(None).unwrap();
+    while let Ok(p) = enc.receive_packet() {
+        stream.extend_from_slice(p.data.data());
+    }
+    stream
+}
+
+/// The decoded pictures come back in display order: every frame but the
+/// lossy IDR lines up with its source frame.
+fn assert_display_order(decoded: &[Frame], frames: &[Frame]) {
+    assert_eq!(decoded.len(), frames.len());
+    for (i, frame) in decoded.iter().enumerate().skip(1) {
+        let a = frame.video().unwrap();
+        let e = frames[i].video().unwrap();
+        assert_eq!((a.width, a.height), (e.width, e.height));
+        let (pa, pe) = (&a.planes[0], &e.planes[0]);
+        let (da, de) = (pa.buffer.data(), pe.buffer.data());
+        let mut sse = 0u64;
+        for y in 0..a.height as usize {
+            for x in 0..a.width as usize {
+                let d = i64::from(da[pa.offset + y * pa.linesize + x])
+                    - i64::from(de[pe.offset + y * pe.linesize + x]);
+                sse += (d * d) as u64;
+            }
+        }
+        let mse = sse as f64 / (a.width as f64 * a.height as f64);
+        let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10();
+        assert!(psnr > 25.0, "frame {i}: luma PSNR {psnr:.2} dB");
+    }
+}
+
+/// Hierarchical B (GOP 4): anchors first, then the midpoint, then the
+/// quarter points. Oxmpeg and FFmpeg must decode the stream identically.
+#[test]
+fn hierarchical_b_gop4_stream_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 9);
+    // A per-level QP offset exercises the pyramid QP path too.
+    let stream = encode_clip(
+        &frames,
+        &[("refs", "2"), ("hier", "4"), ("hier_qp_offset", "2")],
+    );
+    let decoded = decode(&stream);
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "b-hier4") else {
+        return;
+    };
+    assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
+}
+
+/// Hierarchical B (GOP 8): three B levels, still output in display order.
+#[test]
+fn hierarchical_b_gop8_stream_decodes_identically_with_ffmpeg() {
+    // Long enough for the POC LSB to wrap (18 frames, 6-bit LSB).
+    let frames = moving_clip(64, 48, 18);
+    let stream = encode_clip(&frames, &[("refs", "2"), ("hier", "8")]);
+    let decoded = decode(&stream);
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "b-hier8") else {
+        return;
+    };
+    assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
+}
+
+/// Reordered pictures are coded in pyramid order but output in display
+/// order, so the decoder returns the frames sorted by POC.
+#[test]
+fn hierarchical_b_outputs_display_order() {
+    let frames = moving_clip(64, 48, 9);
+    let stream = encode_clip(&frames, &[("refs", "2"), ("hier", "4")]);
+    assert_display_order(&decode(&stream), &frames);
+}
+
 /// At equal QP, P pictures must beat all-intra on moving content.
 #[test]
 fn p_slice_improves_psnr_over_all_intra() {

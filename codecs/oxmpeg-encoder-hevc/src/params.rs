@@ -66,8 +66,12 @@ pub struct EncoderParams {
     pub tmvp: bool,
     /// Pictures are coded out of display order (a future reference before the
     /// B pictures between it and the previous reference), so the SPS
-    /// advertises one reordered picture and a deeper DPB.
+    /// advertises reordered pictures and a deeper DPB.
     pub reorder: bool,
+    /// Hierarchical B pyramid period (0 = off): an anchor every `hier`
+    /// pictures with B pictures recursively between anchors. Only 4 and 8
+    /// are supported.
+    pub hier: u32,
 }
 
 impl EncoderParams {
@@ -112,6 +116,7 @@ impl EncoderParams {
             refs: 1,
             tmvp: true,
             reorder: false,
+            hier: 0,
         })
     }
 
@@ -119,7 +124,32 @@ impl EncoderParams {
     /// every kept reference plus the current picture, and two more pictures
     /// when reordering delays output.
     fn max_dec_pic_buffering_minus1(&self) -> u32 {
-        self.refs.max(2) as u32 + if self.reorder { 2 } else { 0 }
+        if self.hier > 0 {
+            // The pyramid holds the bracketing anchors of the open interval
+            // plus the pictures waiting for display-order output.
+            self.hier + self.refs.max(2) as u32 - 1
+        } else {
+            self.refs.max(2) as u32 + if self.reorder { 2 } else { 0 }
+        }
+    }
+
+    /// `log2_max_pic_order_cnt_lsb_minus4`: POC LSB width minus 4. Four bits
+    /// (16 values) are enough while consecutive coded POCs stay less than
+    /// eight apart; a GOP8 pyramid jumps nine (last quarter to the next
+    /// anchor), so it needs six bits to keep the wrap unambiguous.
+    fn log2_max_poc_lsb_minus4(&self) -> u32 {
+        if self.hier >= 8 { 2 } else { 0 }
+    }
+
+    /// `max_num_reorder_pics`: how many pictures may precede the current one
+    /// in output order while following it in decoding order. A pyramid of
+    /// period `hier` delays the anchor by `hier` - 1 pictures.
+    fn max_num_reorder_pics(&self) -> u32 {
+        if self.hier > 0 {
+            self.hier - 1
+        } else {
+            u32::from(self.reorder)
+        }
     }
 
     /// `profile_tier_level( profilePresentFlag = 1, maxNumSubLayersMinus1 = 0 )`
@@ -160,7 +190,7 @@ impl EncoderParams {
         // The reference pictures plus the current one must fit the DPB.
         // (refs = 1 keeps the historical value 2.)
         bw.put_ue(self.max_dec_pic_buffering_minus1()); // vps_max_dec_pic_buffering_minus1[0]
-        bw.put_ue(u32::from(self.reorder)); // vps_max_num_reorder_pics[0]
+        bw.put_ue(self.max_num_reorder_pics()); // vps_max_num_reorder_pics[0]
         bw.put_ue(0); // vps_max_latency_increase_plus1[0]
         bw.put_bits(0, 6); // vps_max_layer_id
         bw.put_ue(0); // vps_num_layer_sets_minus1
@@ -184,10 +214,10 @@ impl EncoderParams {
         bw.put_bit(false); // conformance_window_flag
         bw.put_ue(0); // bit_depth_luma_minus8
         bw.put_ue(0); // bit_depth_chroma_minus8
-        bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        bw.put_ue(self.log2_max_poc_lsb_minus4()); // log2_max_pic_order_cnt_lsb_minus4
         bw.put_bit(false); // sps_sub_layer_ordering_info_present_flag
         bw.put_ue(self.max_dec_pic_buffering_minus1()); // sps_max_dec_pic_buffering_minus1[0]
-        bw.put_ue(u32::from(self.reorder)); // sps_max_num_reorder_pics[0]
+        bw.put_ue(self.max_num_reorder_pics()); // sps_max_num_reorder_pics[0]
         bw.put_ue(0); // sps_max_latency_increase_plus1[0]
         bw.put_ue(MIN_CB_LOG2 - 3); // log2_min_luma_coding_block_size_minus3
         bw.put_ue(CTB_LOG2 - MIN_CB_LOG2); // log2_diff_max_min_luma_coding_block_size
