@@ -2,9 +2,9 @@
 //! `libavcodec/aacenc_utils.h`, `libavcodec/aacencdsp.c` and the
 //! `quantize_and_encode_band_cost_template` of `libavcodec/aaccoder.c`.
 //!
-//! M1 only ever uses codebooks 0-11 on long windows, so the template here
-//! covers the ZERO, signed, unsigned, pair and escape variants; the noise and
-//! stereo pseudo-codebooks are not reachable and are rejected.
+//! The template covers the ZERO, signed, unsigned, pair and escape variants
+//! plus the noise and intensity pseudo-codebooks, which carry no spectral
+//! bits (their cost is the unquantized band energy).
 
 use std::sync::OnceLock;
 
@@ -197,7 +197,21 @@ pub fn band_template(
     lambda: f32,
     uplim: f32,
 ) -> BandCost {
-    assert!(cb <= 11, "unsupported codebook {cb} in M1");
+    // Noise and intensity pseudo-codebooks write no spectral bits: like
+    // FFmpeg's BT_NOISE/BT_STEREO template branches, their cost is the
+    // unquantized band energy and they contribute no rate.
+    if cb >= 13 {
+        let mut cost = 0.0f32;
+        for &v in &input[..size] {
+            cost += v * v;
+        }
+        return BandCost {
+            cost: cost * lambda,
+            bits: 0,
+            energy: 0.0,
+        };
+    }
+    assert!(cb <= 11, "unsupported codebook {cb}");
     let q_idx = (POW_SF2_ZERO as i32 - scale_idx + SCALE_ONE_POS - SCALE_DIV_512) as usize;
     let q = pow2sf_tab()[q_idx];
     let q34 = pow34sf_tab()[q_idx];
