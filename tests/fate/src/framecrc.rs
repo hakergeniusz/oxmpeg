@@ -59,6 +59,7 @@ use oxmpeg_h265_oxideav as _;
 use oxmpeg_mpeg4_oxideav as _;
 use oxmpeg_prores_oxideav as _;
 use oxmpeg_rav1d as _;
+use oxmpeg_rav1e as _;
 use oxmpeg_sub_image_oxideav as _;
 use oxmpeg_subtitle_oxideav as _;
 use oxmpeg_symphonia as _;
