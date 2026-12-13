@@ -1948,7 +1948,10 @@ fn b_coding_tools_are_selected() {
             ("b_l1", "0"),
             ("b16mix", "0"),
             ("b8dir", "0"),
-            ("b_weight", "1"),
+            // Weighting defaults on for CABAC and off for CAVLC, so the
+            // value that must change the stream is the opposite of the
+            // default in each case.
+            ("b_weight", if entropy == "cabac" { "0" } else { "1" }),
             ("p8x8_sub", "0"),
             ("direct", "temporal"),
         ] {
@@ -1962,6 +1965,30 @@ fn b_coding_tools_are_selected() {
                 changed,
                 "{entropy}: {key}={value} must change a stream: the tool was never selected"
             );
+        }
+    }
+}
+
+/// Implicit weighted bi-prediction defaults on for CABAC and off for CAVLC:
+/// the default stream must equal the explicit setting of that mode.
+#[test]
+fn b_weight_default_follows_entropy_mode() {
+    let frames = moving_clip(64, 48, 10);
+    for (entropy, default_on) in [("cavlc", false), ("cabac", true)] {
+        let base = [("qp", "26"), ("bframes", "2"), ("entropy", entropy)];
+        let default = encode_b_stream(&frames, 64, 48, &base);
+        assert!(count_b_pictures(&default) > 0, "{entropy}");
+        let mut on = base.to_vec();
+        on.push(("b_weight", "1"));
+        let on = encode_b_stream(&frames, 64, 48, &on);
+        let mut off = base.to_vec();
+        off.push(("b_weight", "0"));
+        let off = encode_b_stream(&frames, 64, 48, &off);
+        assert_ne!(on, off, "{entropy}: b_weight must change the stream");
+        if default_on {
+            assert_eq!(default, on, "{entropy}: weighting must default on");
+        } else {
+            assert_eq!(default, off, "{entropy}: weighting must default off");
         }
     }
 }
