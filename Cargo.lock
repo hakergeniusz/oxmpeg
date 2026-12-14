@@ -2464,6 +2464,7 @@ dependencies = [
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
+ "oxmpeg-format-ac3",
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-avi-demux",
@@ -2736,6 +2737,7 @@ dependencies = [
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
+ "oxmpeg-format-ac3",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -2878,6 +2880,19 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format-wav",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-ac3"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "md-5",
+ "oxmpeg-ac3-oxideav",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
  "tracing",
 ]
 
