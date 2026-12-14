@@ -61,6 +61,7 @@ use oxmpeg_filter_vflip as _;
 use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
 use oxmpeg_format_avi_demux as _;
+use oxmpeg_format_flac as _;
 use oxmpeg_format_flv_demux as _;
 use oxmpeg_format_flv_mux as _;
 use oxmpeg_format_h264 as _;
