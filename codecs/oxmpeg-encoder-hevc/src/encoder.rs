@@ -2753,6 +2753,14 @@ pub struct HevcEncoder {
     pps: Pps,
     geo: RefGeometry,
     qp: i32,
+    /// The configured QP, before the per-picture offsets.
+    base_qp: i32,
+    /// Per-B-level QP offsets: index = B index within the mini-GOP.
+    b_level_qp: Vec<i32>,
+    /// QP offset applied to anchor P pictures.
+    anchor_qp: i32,
+    /// B pictures coded since the last anchor (the current B level).
+    b_index: u32,
     /// Requested target bitrate in bits/s; `None` keeps the QP fixed.
     target_bitrate: Option<u64>,
     /// Bitrate rate controller, when a target bitrate was requested.
@@ -2772,6 +2780,9 @@ pub struct HevcEncoder {
     /// Reconstruction of the last encoded picture (test diagnostics).
     #[cfg(test)]
     last_recon: Option<[Vec<u8>; 3]>,
+    /// QP of every coded picture, in coding order (test diagnostics).
+    #[cfg(test)]
+    qp_trace: Vec<i32>,
     pending: VecDeque<Frame>,
     draining: bool,
     vps_rbsp: Vec<u8>,
@@ -2800,6 +2811,25 @@ impl HevcEncoder {
             Some(qp) => i32::try_from(qp.clamp(0, 51)).map_err(|_| Error::InvalidArgument)?,
             None => DEFAULT_QP,
         };
+        // Per-picture QP offsets for fixed-QP coding: a hierarchical B
+        // allocation (`b_level_qp`, one offset per B of the mini-GOP) and
+        // anchor prioritisation (`anchor_qp`). The defaults are the measured
+        // RD-best point on the encoder's test clips.
+        let b_level_qp: Vec<i32> = builder
+            .options
+            .get("b_level_qp")
+            .map(|spec| {
+                spec.split(',')
+                    .filter_map(|v| v.trim().parse::<i64>().ok())
+                    .map(|v| v.clamp(-6, 6) as i32)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![2, 4]);
+        let anchor_qp = builder
+            .options
+            .get_i64("anchor_qp")
+            .unwrap_or(-1)
+            .clamp(-6, 6) as i32;
         let force_pcm = matches!(builder.options.get("intra"), Some("pcm")) || qp <= 0;
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
         // Rate control (see rate_control.rs): a target bitrate turns the
@@ -2854,6 +2884,10 @@ impl HevcEncoder {
             pps,
             geo,
             qp,
+            base_qp: qp,
+            b_level_qp,
+            anchor_qp,
+            b_index: 0,
             target_bitrate,
             rate_control,
             force_pcm,
@@ -2865,6 +2899,8 @@ impl HevcEncoder {
             bframes,
             #[cfg(test)]
             last_recon: None,
+            #[cfg(test)]
+            qp_trace: Vec::new(),
             pending: VecDeque::new(),
             draining: false,
             vps_rbsp,
@@ -2907,6 +2943,39 @@ impl HevcEncoder {
             .filter(|e| e.anchor && e.pic.poc > poc)
             .map(|e| e.pic.poc)
             .min()
+    }
+
+    /// QP offset of B level `level`: the configured entry, or the last one
+    /// once the list runs out.
+    fn b_level_offset(&self, level: usize) -> i32 {
+        match self.b_level_qp.get(level) {
+            Some(&offset) => offset,
+            None => self.b_level_qp.last().copied().unwrap_or(0),
+        }
+    }
+
+    /// QP of the picture about to be coded: the configured QP plus the
+    /// hierarchical B and anchor offsets. Rate control picks its own base QP
+    /// instead.
+    fn picture_qp(&mut self, kind: SliceType) -> i32 {
+        let offset = match kind {
+            SliceType::B => {
+                let level = self.b_index as usize;
+                self.b_index += 1;
+                self.b_level_offset(level)
+            }
+            SliceType::P => {
+                self.b_index = 0;
+                // Without B pictures the anchor offset has nothing to
+                // prioritise: every picture is an anchor.
+                if self.bframes > 0 { self.anchor_qp } else { 0 }
+            }
+            SliceType::I => {
+                self.b_index = 0;
+                0
+            }
+        };
+        (self.base_qp + offset).clamp(0, 51)
     }
 
     /// Store one reconstructed picture in the reference DPB. Only anchors
@@ -3260,6 +3329,8 @@ impl HevcEncoder {
         let idr = kind == SliceType::I;
         // Rate control picks this picture's QP from the sizes of the
         // pictures coded so far; the first picture keeps the base QP.
+        // Without it the fixed QP is offset per picture: B level and anchor
+        // priority.
         if let Some(rc) = &self.rate_control {
             let rc_kind = match kind {
                 SliceType::I => PictureKind::I,
@@ -3267,7 +3338,11 @@ impl HevcEncoder {
                 SliceType::B => PictureKind::B,
             };
             self.qp = rc.qp_for_picture(rc_kind);
+        } else {
+            self.qp = self.picture_qp(kind);
         }
+        #[cfg(test)]
+        self.qp_trace.push(self.qp);
         let (slice_rbsp, nal_type) = match kind {
             SliceType::I => (self.idr_slice_rbsp(&planes, poc), NAL_TYPE_IDR_W_RADL),
             SliceType::P => {
@@ -3618,6 +3693,54 @@ mod tests {
         }
         let dec = decode_packets(&packets);
         assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// Encode 12 frames with a B pyramid; returns the packets, the QP of each
+    /// coded picture in coding order and the last reconstruction.
+    fn encode_qp_trace(b: &EncoderBuilder) -> (Vec<Vec<u8>>, Vec<i32>, [Vec<u8>; 3]) {
+        let f = |t: u32| frame(64, 48, move |x, y| ((x * (5 + t) + y * 11) % 256) as u8);
+        let mut enc = HevcEncoder::new(b).unwrap();
+        let mut packets = Vec::new();
+        for t in 0..12 {
+            enc.send_frame(Some(&f(t))).unwrap();
+            while let Ok(p) = enc.receive_packet() {
+                packets.push(p.data.data().to_vec());
+            }
+        }
+        enc.send_frame(None).unwrap();
+        while let Ok(p) = enc.receive_packet() {
+            packets.push(p.data.data().to_vec());
+        }
+        let recon = enc.last_recon.take().unwrap();
+        (packets, enc.qp_trace, recon)
+    }
+
+    /// Per-B-level QP offsets apply in coding order and reset at each anchor;
+    /// every picture still reconstructs exactly like the decoder.
+    #[test]
+    fn b_level_qp_offsets_and_reconstruction() {
+        let mut b = builder(64, 48, 30);
+        b.options.set("bframes", "3");
+        b.options.set("b_level_qp", "0,2,4");
+        b.options.set("anchor_qp", "0");
+        let (packets, qps, recon) = encode_qp_trace(&b);
+        // Coding order: I0, P4, B(0), B(+2), B(+4), P8, B(0), B(+2), B(+4):
+        // the trailing B pictures are drained as P anchors.
+        assert_eq!(qps, [30, 30, 30, 32, 34, 30, 30, 32, 34, 30, 30, 30]);
+        let dec = decode_packets(&packets);
+        assert_recon_matches(&dec, &recon);
+    }
+
+    /// The measured default allocation: the first B of a mini-GOP 2 QP above
+    /// the base, later B pictures 4, anchors one below.
+    #[test]
+    fn default_b_qp_allocation() {
+        let mut b = builder(64, 48, 30);
+        b.options.set("bframes", "3");
+        let (packets, qps, recon) = encode_qp_trace(&b);
+        assert_eq!(qps, [30, 29, 32, 34, 34, 29, 32, 34, 34, 29, 29, 29]);
+        let dec = decode_packets(&packets);
+        assert_recon_matches(&dec, &recon);
     }
 
     /// A lower QP must reconstruct closer to the source than a higher one.
