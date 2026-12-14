@@ -1,0 +1,180 @@
+//! CLI encode gate: WAV -> oxmpeg-cli -c:a vorbis -f ogg -> decode and compare.
+//!
+//! The Vorbis encoder adapter is registered in the CLI binary; this test runs
+//! the real binary end to end and checks the produced Ogg stream decodes back
+//! to the source signal.
+
+use std::process::Command;
+
+use oxmpeg_codec::decoder::DecoderBuilder;
+use oxmpeg_core::error::Error;
+use oxmpeg_format::context::InputContext;
+
+// Keep the native registrations linked into the test binary.
+use oxmpeg_codec_pcm as _;
+use oxmpeg_format_ogg as _;
+use oxmpeg_format_wav as _;
+use oxmpeg_symphonia as _;
+
+const SAMPLE_RATE: u32 = 44_100;
+const CHANNELS: usize = 2;
+const SECONDS: usize = 2;
+
+fn tmp_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("oxmpeg-cli-vorbis-encode");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Deterministic stereo chirp (200 Hz -> 2 kHz) with a second harmonic.
+fn source_samples() -> Vec<i16> {
+    let n = SAMPLE_RATE as usize * SECONDS;
+    let mut out = Vec::with_capacity(n * CHANNELS);
+    let mut phase = 0.0f64;
+    for i in 0..n {
+        let t = i as f64 / SAMPLE_RATE as f64;
+        let freq = 200.0 + 1800.0 * t / SECONDS as f64;
+        phase += 2.0 * std::f64::consts::PI * freq / SAMPLE_RATE as f64;
+        let envelope = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * t / SECONDS as f64).sin();
+        let left = (envelope * (0.4 * phase.sin() + 0.15 * (2.0 * phase).sin())) as f32;
+        let right = (envelope * (0.4 * (phase + 0.3).sin() + 0.15 * (2.0 * phase).sin())) as f32;
+        out.push((left * 32767.0) as i16);
+        out.push((right * 32767.0) as i16);
+    }
+    out
+}
+
+fn write_wav(path: &std::path::Path, samples: &[i16]) {
+    let data_len = (samples.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&(CHANNELS as u16).to_le_bytes());
+    bytes.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    bytes.extend_from_slice(&(SAMPLE_RATE * CHANNELS as u32 * 2).to_le_bytes());
+    bytes.extend_from_slice(&((CHANNELS as u16) * 2).to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Decode every packet of `path` and return interleaved f32 samples.
+fn decode_to_f32(path: &str) -> Vec<f32> {
+    let mut ctx = InputContext::open(path).unwrap();
+    let params = ctx.streams[0].codec_params.clone();
+    let mut decoder = DecoderBuilder::new(params).open().unwrap();
+    let mut out = Vec::new();
+    let mut drain =
+        |decoder: &mut dyn oxmpeg_codec::decoder::Decoder| loop {
+            match decoder.receive_frame() {
+                Ok(frame) => {
+                    if let Some(audio) = frame.audio() {
+                        for plane in &audio.planes {
+                            let bytes = &plane.buffer.data()[plane.offset..];
+                            match audio.format {
+                                oxmpeg_core::sample_format::SampleFormat::S16 => {
+                                    out.extend(bytes.chunks_exact(2).map(|c| {
+                                        i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0
+                                    }));
+                                }
+                                _ => out.extend(
+                                    bytes
+                                        .chunks_exact(4)
+                                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                                ),
+                            }
+                        }
+                    }
+                }
+                Err(Error::Again | Error::Eof) => break,
+                Err(e) => panic!("decode error: {e}"),
+            }
+        };
+    loop {
+        match ctx.read_packet() {
+            Ok(pkt) => {
+                decoder.send_packet(Some(&pkt)).unwrap();
+                drain(&mut *decoder);
+            }
+            Err(Error::Eof) => break,
+            Err(e) => panic!("demux error: {e}"),
+        }
+    }
+    decoder.send_packet(None).unwrap();
+    drain(&mut *decoder);
+    out
+}
+
+fn compute_snr(reference: &[f32], test: &[f32]) -> f64 {
+    let n = reference.len().min(test.len());
+    let mut signal = 0.0f64;
+    let mut noise = 0.0f64;
+    for i in 0..n {
+        let r = reference[i] as f64;
+        let t = test[i] as f64;
+        signal += r * r;
+        noise += (r - t) * (r - t);
+    }
+    if noise == 0.0 {
+        return f64::INFINITY;
+    }
+    10.0 * (signal / noise).log10()
+}
+
+#[test]
+fn test_cli_encodes_wav_to_ogg_vorbis() {
+    let dir = tmp_dir();
+    let wav = dir.join("in.wav");
+    let ogg = dir.join("out.ogg");
+    let samples = source_samples();
+    write_wav(&wav, &samples);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args([
+            "-y",
+            "-i",
+            wav.to_str().unwrap(),
+            "-c:a",
+            "vorbis",
+            "-f",
+            "ogg",
+            ogg.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run oxmpeg-cli");
+    assert!(
+        output.status.success(),
+        "oxmpeg-cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let bytes = std::fs::read(&ogg).unwrap();
+    assert!(bytes.starts_with(b"OggS"), "output is not an Ogg stream");
+    assert!(bytes.len() > 1000, "Ogg output suspiciously small");
+
+    let decoded = decode_to_f32(ogg.to_str().unwrap());
+    let source: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+    assert!(!decoded.is_empty(), "decoded no samples");
+    assert!(
+        decoded.len() + CHANNELS * 128 >= source.len(),
+        "decoded stream shorter than source: decoded={} source={}",
+        decoded.len(),
+        source.len()
+    );
+
+    // Measured 39.5 dB on this machine; keep a wide margin.
+    const SNR_FLOOR_DB: f64 = 30.0;
+    let snr = compute_snr(&source, &decoded);
+    eprintln!("CLI vorbis encode: symphonia SNR={snr:.2} dB");
+    assert!(
+        snr > SNR_FLOOR_DB,
+        "CLI Vorbis encode SNR too low: {snr:.2} dB (floor {SNR_FLOOR_DB} dB)"
+    );
+}
