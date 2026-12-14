@@ -2432,13 +2432,15 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;
     for pipeline in &mut pipelines {
+        let input_path = opts.inputs[pipeline.file].clone();
         total_video_frames += run_pipeline(
             opts,
             &mut inputs[pipeline.file],
             pipeline,
             &mut output,
             interrupt,
-        )?;
+        )
+        .map_err(|e| e.with_context_if_failure(format!("while processing '{input_path}'")))?;
     }
 
     output.finish()?;
@@ -2791,6 +2793,17 @@ fn rate_time_base(rate: u32) -> Rational {
     Rational::new(1, i32::try_from(rate).unwrap_or(i32::MAX))
 }
 
+/// Annotate a decoder failure with the codec and stream it came from.
+///
+/// Control-flow signals (`Again` while a decoder needs more input) pass
+/// through untouched so the drain loops can keep matching on them.
+fn decoder_error(err: Error, codec: Option<&'static str>, stream_index: usize) -> Error {
+    err.with_context_if_failure(format!(
+        "decoder '{}' failed on stream #{stream_index}",
+        codec.unwrap_or("unknown")
+    ))
+}
+
 /// Demux -> decode -> (filter) -> encode -> mux for one selected input,
 /// draining filters, decoders and encoders at EOF. Returns the video frame
 /// count for the final `Output:` summary.
@@ -2808,6 +2821,16 @@ fn run_pipeline(
     let video_out_stream_idx = pipeline.video_out_stream.unwrap_or(0);
     let audio_out_stream_idx = pipeline.audio_out_stream.unwrap_or(0);
     let window = time_window(opts, input, video_stream_idx, audio_stream_idx);
+    // Codec names for error context; captured before the decoders are
+    // borrowed mutably by the loop below.
+    let video_decoder_name = pipeline
+        .video_decoder
+        .as_ref()
+        .map(|decoder| decoder.descriptor().name);
+    let audio_decoder_name = pipeline
+        .audio_decoder
+        .as_ref()
+        .map(|decoder| decoder.descriptor().name);
     let mut video_frames_out = 0u64;
     let mut packets_out = 0u64;
     let mut last_time_us = 0i64;
@@ -2868,7 +2891,8 @@ fn run_pipeline(
             } else if let (Some(dec), Some(enc)) =
                 (&mut pipeline.video_decoder, &mut pipeline.video_encoder)
             {
-                dec.send_packet(Some(&packet))?;
+                dec.send_packet(Some(&packet))
+                    .map_err(|e| decoder_error(e, video_decoder_name, stream_idx))?;
                 video_pending += 1;
                 if video_pending >= DECODE_BATCH {
                     video_pending = 0;
@@ -2894,7 +2918,9 @@ fn run_pipeline(
                                 }
                             }
                             Err(Error::Again) => break,
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                return Err(decoder_error(e, video_decoder_name, stream_idx));
+                            }
                         }
                     }
                 }
@@ -2919,7 +2945,8 @@ fn run_pipeline(
             } else if let (Some(dec), Some(enc)) =
                 (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder)
             {
-                dec.send_packet(Some(&packet))?;
+                dec.send_packet(Some(&packet))
+                    .map_err(|e| decoder_error(e, audio_decoder_name, stream_idx))?;
                 loop {
                     match dec.receive_frame() {
                         Ok(frame) => {
@@ -2931,7 +2958,9 @@ fn run_pipeline(
                             }
                         }
                         Err(Error::Again) => break,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            return Err(decoder_error(e, audio_decoder_name, stream_idx));
+                        }
                     }
                 }
             }
@@ -2962,7 +2991,9 @@ fn run_pipeline(
         }
     }
     if let (Some(dec), Some(enc)) = (&mut pipeline.video_decoder, &mut pipeline.video_encoder) {
-        dec.send_packet(None)?;
+        let stream_index = video_stream_idx.unwrap_or(0);
+        dec.send_packet(None)
+            .map_err(|e| decoder_error(e, video_decoder_name, stream_index))?;
         loop {
             match dec.receive_frame() {
                 Ok(frame) => {
@@ -2980,7 +3011,9 @@ fn run_pipeline(
                     }
                 }
                 Err(Error::Eof | Error::Again) => break,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return Err(decoder_error(e, video_decoder_name, stream_index));
+                }
             }
         }
         enc.send_frame(None)?;
@@ -2998,7 +3031,9 @@ fn run_pipeline(
         }
     }
     if let (Some(dec), Some(enc)) = (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder) {
-        dec.send_packet(None)?;
+        let stream_index = audio_stream_idx.unwrap_or(0);
+        dec.send_packet(None)
+            .map_err(|e| decoder_error(e, audio_decoder_name, stream_index))?;
         loop {
             match dec.receive_frame() {
                 Ok(frame) => {
@@ -3010,7 +3045,9 @@ fn run_pipeline(
                     }
                 }
                 Err(Error::Eof | Error::Again) => break,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return Err(decoder_error(e, audio_decoder_name, stream_index));
+                }
             }
         }
         enc.send_frame(None)?;

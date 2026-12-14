@@ -68,7 +68,8 @@ pub struct FileIo {
 
 impl FileIo {
     pub fn open(path: &str) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
+        let file = std::fs::File::open(path)
+            .map_err(|e| Error::from(e).with_context(format!("failed to open '{path}'")))?;
         Ok(Self { file })
     }
 
@@ -78,7 +79,8 @@ impl FileIo {
             .write(true)
             .create(true)
             .truncate(true)
-            .open(path)?;
+            .open(path)
+            .map_err(|e| Error::from(e).with_context(format!("failed to create '{path}'")))?;
         Ok(Self { file })
     }
 }
@@ -614,6 +616,23 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "write took {elapsed:?}, expected prompt cancellation"
+        );
+    }
+
+    /// A missing input names the path it tried to open, and the underlying
+    /// I/O cause stays reachable.
+    #[test]
+    fn open_missing_file_reports_path_and_cause() {
+        let path = "/nonexistent/oxmpeg-error-context-test.mkv";
+        let Err(err) = FileIo::open(path) else {
+            panic!("opening a missing file must fail");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains(path), "Display should name the path: {msg}");
+        assert!(msg.contains("failed to open"), "Display: {msg}");
+        assert!(
+            matches!(err.root_cause(), Error::Io(_)),
+            "cause should be the I/O error: {err:?}"
         );
     }
 }
