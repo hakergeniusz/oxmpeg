@@ -102,7 +102,11 @@
 //!   to whole macroblock pairs, the slice headers signal
 //!   `field_pic_flag = 0` and each pair carries its
 //!   `mb_field_decoding_flag`. Macroblock pairs are coded in pair order (top,
-//!   then bottom of each column). B pictures are not supported with MBAFF yet.
+//!   then bottom of each column), B pictures included. B pairs follow the
+//!   same field flag: field-coded B macroblocks code field reference lists
+//!   (one `ref_idx` per partition and list), field-view motion compensation
+//!   and direct prediction when the colocated macroblock is field-coded too.
+//!   Field-pair B pictures are CAVLC-only; CABAC codes B in frame pairs.
 //! - `entropy` (`cavlc` or `cabac`, default `cavlc`): CABAC switches the SPS to
 //!   Main profile (High when `i8x8` is on) and the PPS to arithmetic coding.
 //!   I_PCM is only available with CAVLC, and CABAC coding covers the
