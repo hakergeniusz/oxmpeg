@@ -20,6 +20,7 @@ members = [
     "formats/oxmpeg-format-adts",
     "formats/oxmpeg-format-adts-mux",
     "formats/oxmpeg-format-mp3-mux",
+    "formats/oxmpeg-format-subtitle-mux",
     "formats/oxmpeg-format-mp4",
     "codecs/oxmpeg-codec-vp9",
     "formats/oxmpeg-format-ivf",
@@ -220,4 +221,5 @@ oxmpeg-format-hevc = { path = "formats/oxmpeg-format-hevc", version = "0.3.0" }
 oxmpeg-format-adts = { path = "formats/oxmpeg-format-adts", version = "0.3.0" }
 oxmpeg-format-adts-mux = { path = "formats/oxmpeg-format-adts-mux", version = "0.3.0" }
 oxmpeg-format-mp3-mux = { path = "formats/oxmpeg-format-mp3-mux", version = "0.3.0" }
+oxmpeg-format-subtitle-mux = { path = "formats/oxmpeg-format-subtitle-mux", version = "0.3.0" }
 oxmpeg-encoder-aac = { path = "codecs/oxmpeg-encoder-aac", version = "0.3.0" }

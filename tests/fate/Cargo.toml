@@ -31,6 +31,7 @@ oxmpeg-format-wav = { workspace = true }
 oxmpeg-format-h264 = { workspace = true }
 oxmpeg-format-mp4 = { workspace = true }
 oxmpeg-format-mp3-mux = { workspace = true }
+oxmpeg-format-subtitle-mux = { workspace = true }
 oxmpeg-symphonia = { workspace = true }
 oxmpeg-rav1d = { workspace = true }
 oxmpeg-rav1e = { workspace = true }
