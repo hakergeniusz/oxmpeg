@@ -2353,6 +2353,7 @@ dependencies = [
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
+ "oxmpeg-format-mxf",
  "oxmpeg-format-ogg",
  "oxmpeg-format-wav",
  "oxmpeg-rav1e",
@@ -2501,6 +2502,7 @@ dependencies = [
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
+ "oxmpeg-format-mxf",
  "oxmpeg-format-ogg",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
@@ -3119,6 +3121,17 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mpegts-mux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-mxf"
 version = "0.3.0"
 dependencies = [
  "inventory",
