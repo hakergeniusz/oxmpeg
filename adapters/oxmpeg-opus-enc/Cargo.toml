@@ -16,6 +16,8 @@ inventory = { workspace = true }
 rusty-opus = { workspace = true }
 
 [dev-dependencies]
+oxmpeg-format = { workspace = true }
+oxmpeg-format-ogg = { workspace = true }
 oxmpeg-symphonia = { workspace = true }
 
 [lints]
