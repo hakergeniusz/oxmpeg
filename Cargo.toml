@@ -75,6 +75,8 @@ members = [
     "codecs/oxmpeg-codec-mpegvideo",
     "codecs/oxmpeg-codec-mpeg12",
     "codecs/oxmpeg-codec-vp8",
+    "codecs/oxmpeg-codec-webp",
+    "formats/oxmpeg-format-webp",
     "codecs/oxmpeg-codec-hevc-ps",
     "codecs/oxmpeg-codec-hevc-cabac",
     "codecs/oxmpeg-codec-hevc-dsp",
@@ -222,6 +224,8 @@ oxmpeg-codec-aac = { path = "codecs/oxmpeg-codec-aac", version = "0.3.0" }
 oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.3.0" }
 oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.3.0" }
 oxmpeg-codec-vp8 = { path = "codecs/oxmpeg-codec-vp8", version = "0.3.0" }
+oxmpeg-codec-webp = { path = "codecs/oxmpeg-codec-webp", version = "0.3.0" }
+oxmpeg-format-webp = { path = "formats/oxmpeg-format-webp", version = "0.3.0" }
 oxmpeg-codec-hevc-ps = { path = "codecs/oxmpeg-codec-hevc-ps", version = "0.3.0" }
 oxmpeg-codec-hevc-cabac = { path = "codecs/oxmpeg-codec-hevc-cabac", version = "0.3.0" }
 oxmpeg-codec-hevc-dsp = { path = "codecs/oxmpeg-codec-hevc-dsp", version = "0.3.0" }

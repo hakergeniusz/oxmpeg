@@ -19,6 +19,7 @@ pub enum CodecId {
     Theora = 30,  // AV_CODEC_ID_THEORA
     Vp8 = 139,    // AV_CODEC_ID_VP8
     Vp9 = 167,    // AV_CODEC_ID_VP9
+    Webp = 171,   // AV_CODEC_ID_WEBP
     Hevc = 173,   // AV_CODEC_ID_HEVC
     Av1 = 225,    // AV_CODEC_ID_AV1
     Ffv1 = 33,    // AV_CODEC_ID_FFV1
@@ -91,6 +92,7 @@ impl CodecId {
             CodecId::Theora => "theora",
             CodecId::Vp8 => "vp8",
             CodecId::Vp9 => "vp9",
+            CodecId::Webp => "webp",
             CodecId::Av1 => "av1",
             CodecId::Hevc => "hevc",
             CodecId::Ffv1 => "ffv1",
@@ -159,6 +161,7 @@ impl CodecId {
             "theora" => Self::Theora,
             "vp8" | "libvpx" => Self::Vp8,
             "vp9" | "libvpx-vp9" => Self::Vp9,
+            "webp" => Self::Webp,
             "av1" | "libaom-av1" | "librav1e" | "libsvtav1" => Self::Av1,
             "hevc" | "h265" | "libx265" => Self::Hevc,
             "ffv1" => Self::Ffv1,
@@ -232,6 +235,7 @@ mod tests {
             CodecId::Theora,
             CodecId::Vp8,
             CodecId::Vp9,
+            CodecId::Webp,
             CodecId::Hevc,
             CodecId::Av1,
             CodecId::Ffv1,
@@ -287,6 +291,14 @@ mod tests {
                 id.name()
             );
         }
+    }
+
+    #[test]
+    fn webp_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_WEBP follows AV_CODEC_ID_G2M after VP9 in codec_id.h.
+        assert_eq!(CodecId::Webp as u32, 171);
+        assert_eq!(CodecId::Webp.name(), "webp");
+        assert_eq!(CodecId::from_name("webp"), Some(CodecId::Webp));
     }
 
     #[test]

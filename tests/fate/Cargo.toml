@@ -67,6 +67,8 @@ oxmpeg-codec-flac-native = { workspace = true }
 oxmpeg-codec-mpegvideo = { workspace = true }
 oxmpeg-codec-mpeg12 = { workspace = true }
 oxmpeg-codec-vp8 = { workspace = true }
+oxmpeg-codec-webp = { workspace = true }
+oxmpeg-format-webp = { workspace = true }
 oxmpeg-codec-hevc-ps = { workspace = true }
 oxmpeg-codec-hevc-cabac = { workspace = true }
 oxmpeg-codec-hevc-dsp = { workspace = true }

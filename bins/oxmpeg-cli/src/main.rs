@@ -45,6 +45,7 @@ use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
+use oxmpeg_codec_webp as _;
 use oxmpeg_encoder_aac as _;
 use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
@@ -79,6 +80,7 @@ use oxmpeg_format_mxf as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
+use oxmpeg_format_webp as _;
 use oxmpeg_h264_rusty as _;
 use oxmpeg_h265_oxideav as _;
 use oxmpeg_mpeg4_oxideav as _;
@@ -3265,6 +3267,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Theora
         | CodecId::Vp8
         | CodecId::Vp9
+        | CodecId::Webp
         | CodecId::Hevc
         | CodecId::Av1
         | CodecId::Ffv1
@@ -3359,6 +3362,7 @@ mod media_type_tests {
             (CodecId::Theora, MediaType::Video),
             (CodecId::Vp8, MediaType::Video),
             (CodecId::Vp9, MediaType::Video),
+            (CodecId::Webp, MediaType::Video),
             (CodecId::Hevc, MediaType::Video),
             (CodecId::Av1, MediaType::Video),
             (CodecId::Ffv1, MediaType::Video),

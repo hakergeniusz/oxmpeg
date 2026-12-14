@@ -12,7 +12,7 @@ use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperti
 use oxmpeg_codec::registry::DecoderFactory;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::frame::Frame;
+use oxmpeg_core::frame::{ColorRange, ColorSpace, Frame, FrameData};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use tracing::debug;
@@ -311,7 +311,20 @@ impl Vp8Decoder {
         self.lf_delta = info.lf_delta;
 
         if !info.invisible {
-            let frame = cur.to_frame(pts, self.params.time_base);
+            let mut frame = cur.to_frame(pts, self.params.time_base);
+            // FFmpeg's vp78_decode_frame: colorspace defaults to BT470BG
+            // unless the header bit says unspecified, and fullrange selects
+            // JPEG range instead of MPEG range. Planes are passed through.
+            if let FrameData::Video(video) = &mut frame.data {
+                video.color_range = if info.fullrange {
+                    ColorRange::Jpeg
+                } else {
+                    ColorRange::Mpeg
+                };
+                if !info.colorspace {
+                    video.color_space = ColorSpace::Bt470bg;
+                }
+            }
             self.output_queue.push_back(frame);
         }
         Ok(())
