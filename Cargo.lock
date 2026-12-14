@@ -2479,6 +2479,7 @@ dependencies = [
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
+ "oxmpeg-format-rawvideo",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-h264-rusty",
@@ -2749,6 +2750,7 @@ dependencies = [
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
+ "oxmpeg-format-rawvideo",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-rav1d",
@@ -3047,6 +3049,16 @@ dependencies = [
  "oxmpeg-core",
  "oxmpeg-format",
  "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-rawvideo"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
 ]
 
 [[package]]

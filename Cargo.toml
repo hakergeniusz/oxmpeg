@@ -9,6 +9,7 @@ members = [
     "crates/oxmpeg-scale",
     "crates/oxmpeg-limits",
     "formats/oxmpeg-format-hevc",
+    "formats/oxmpeg-format-rawvideo",
     "codecs/oxmpeg-codec-pcm",
     "codecs/oxmpeg-encoder-h264",
     "codecs/oxmpeg-encoder-aac",
@@ -217,6 +218,7 @@ oxmpeg-codec-hevc-refs = { path = "codecs/oxmpeg-codec-hevc-refs", version = "0.
 oxmpeg-codec-hevc = { path = "codecs/oxmpeg-codec-hevc", version = "0.2.0" }
 oxmpeg-limits = { path = "crates/oxmpeg-limits", version = "0.2.0" }
 oxmpeg-format-hevc = { path = "formats/oxmpeg-format-hevc", version = "0.2.0" }
+oxmpeg-format-rawvideo = { path = "formats/oxmpeg-format-rawvideo", version = "0.2.0" }
 oxmpeg-format-adts = { path = "formats/oxmpeg-format-adts", version = "0.2.0" }
 oxmpeg-format-adts-mux = { path = "formats/oxmpeg-format-adts-mux", version = "0.2.0" }
 oxmpeg-format-mp3-mux = { path = "formats/oxmpeg-format-mp3-mux", version = "0.2.0" }

@@ -66,37 +66,75 @@ pub struct InputContext {
 impl InputContext {
     /// Open a file and auto-detect the format.
     pub fn open(path: &str) -> Result<Self> {
-        Self::open_inner(path, None)
+        Self::open_inner(path, None, &[], None)
     }
 
     /// Open a file with an interrupt handle installed before probing and
     /// header parsing, mirroring FFmpeg setting
     /// `AVFormatContext::interrupt_callback` before `avformat_open_input()`.
     pub fn open_with_interrupt(path: &str, interrupt: Interrupt) -> Result<Self> {
-        Self::open_inner(path, Some(interrupt))
+        Self::open_inner(path, None, &[], Some(interrupt))
     }
 
-    fn open_inner(path: &str, interrupt: Option<Interrupt>) -> Result<Self> {
+    /// Open a file with an explicit demuxer name and private options,
+    /// mirroring FFmpeg's `-f <format>` plus the demuxer's AVOptions
+    /// (e.g. `pixel_format`, `video_size` and `framerate` for rawvideo).
+    ///
+    /// With an explicit format no probe data is read, so this also works on
+    /// inputs whose first bytes must not be consumed before the header.
+    pub fn open_with_format(
+        path: &str,
+        format_name: &str,
+        options: &[(&str, &str)],
+    ) -> Result<Self> {
+        Self::open_inner(path, Some(format_name), options, None)
+    }
+
+    /// Like [`Self::open_with_format`], with an interrupt handle installed
+    /// before the header is read.
+    pub fn open_with_format_and_interrupt(
+        path: &str,
+        format_name: &str,
+        options: &[(&str, &str)],
+        interrupt: Interrupt,
+    ) -> Result<Self> {
+        Self::open_inner(path, Some(format_name), options, Some(interrupt))
+    }
+
+    fn open_inner(
+        path: &str,
+        format_name: Option<&str>,
+        options: &[(&str, &str)],
+        interrupt: Option<Interrupt>,
+    ) -> Result<Self> {
         let file_io = FileIo::open(path)?;
         let mut io = BufferedIo::new(Box::new(file_io));
         if let Some(interrupt) = interrupt {
             io.set_interrupt(interrupt);
         }
 
-        // Read probe data (up to 4096 bytes, file may be smaller)
-        let file_size = io.size().unwrap_or(4096);
-        let probe_size = file_size.min(4096) as usize;
-        let probe_buf = io.read_bytes(probe_size)?;
-        io.seek(0)?;
+        let factory = match format_name {
+            Some(name) => registry::find_demuxer_by_name(name).ok_or(Error::DemuxerNotFound)?,
+            None => {
+                // Read probe data (up to 4096 bytes, file may be smaller)
+                let file_size = io.size().unwrap_or(4096);
+                let probe_size = file_size.min(4096) as usize;
+                let probe_buf = io.read_bytes(probe_size)?;
+                io.seek(0)?;
 
-        let probe_data = ProbeData {
-            filename: path,
-            buf: &probe_buf,
+                let probe_data = ProbeData {
+                    filename: path,
+                    buf: &probe_buf,
+                };
+
+                registry::probe(&probe_data).ok_or(Error::DemuxerNotFound)?
+            }
         };
 
-        let factory = registry::probe(&probe_data).ok_or(Error::DemuxerNotFound)?;
-
         let mut demuxer = factory.create()?;
+        for (key, value) in options {
+            demuxer.set_option(key, value)?;
+        }
         let header = demuxer.read_header(&mut io)?;
 
         let format_name = factory.descriptor().name;
