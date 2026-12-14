@@ -2468,6 +2468,7 @@ dependencies = [
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-avi-demux",
+ "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
  "oxmpeg-format-h264",
@@ -2740,6 +2741,7 @@ dependencies = [
  "oxmpeg-format",
  "oxmpeg-format-ac3",
  "oxmpeg-format-avi-demux",
+ "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
  "oxmpeg-format-h264",
@@ -2928,6 +2930,18 @@ version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-flac"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-flac-native",
  "oxmpeg-core",
  "oxmpeg-format",
  "tracing",

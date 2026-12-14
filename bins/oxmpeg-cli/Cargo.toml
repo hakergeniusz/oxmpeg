@@ -72,6 +72,7 @@ oxmpeg-format-mpegts-demux = { workspace = true }
 oxmpeg-format-mpegts-mux = { workspace = true }
 oxmpeg-format-matroska-mux = { workspace = true }
 oxmpeg-format-ogg = { workspace = true }
+oxmpeg-format-flac = { workspace = true }
 oxmpeg-bsf-h264-mp4toannexb = { workspace = true }
 oxmpeg-bsf-hevc-mp4toannexb = { workspace = true }
 oxmpeg-bsf-aac-adtstoasc = { workspace = true }

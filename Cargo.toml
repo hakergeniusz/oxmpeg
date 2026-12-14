@@ -62,6 +62,7 @@ members = [
     "formats/oxmpeg-format-mpegts-mux",
     "formats/oxmpeg-format-matroska-mux",
     "formats/oxmpeg-format-ogg",
+    "formats/oxmpeg-format-flac",
     "codecs/oxmpeg-bsf-h264-mp4toannexb",
     "codecs/oxmpeg-bsf-hevc-mp4toannexb",
     "codecs/oxmpeg-bsf-aac-adtstoasc",
@@ -120,6 +121,7 @@ oxmpeg-resample = { path = "crates/oxmpeg-resample", version = "0.3.0" }
 oxmpeg-scale = { path = "crates/oxmpeg-scale", version = "0.3.0" }
 oxmpeg-codec-pcm = { path = "codecs/oxmpeg-codec-pcm", version = "0.3.0" }
 oxmpeg-format-wav = { path = "formats/oxmpeg-format-wav", version = "0.3.0" }
+oxmpeg-format-flac = { path = "formats/oxmpeg-format-flac", version = "0.3.0" }
 oxmpeg-codec-h264 = { path = "codecs/oxmpeg-codec-h264", version = "0.3.0" }
 oxmpeg-encoder-h264 = { path = "codecs/oxmpeg-encoder-h264", version = "0.3.0" }
 oxmpeg-encoder-hevc = { path = "codecs/oxmpeg-encoder-hevc", version = "0.3.0" }
