@@ -22,6 +22,8 @@ pub enum CodecId {
     Hevc = 173,   // AV_CODEC_ID_HEVC
     Av1 = 225,    // AV_CODEC_ID_AV1
     Ffv1 = 33,    // AV_CODEC_ID_FFV1
+    Vc1 = 70,     // AV_CODEC_ID_VC1
+    Wmv3 = 71,    // AV_CODEC_ID_WMV3
     Prores = 147, // AV_CODEC_ID_PRORES
 
     // Audio codecs — start at 0x10000 per FFmpeg
@@ -94,6 +96,8 @@ impl CodecId {
             CodecId::Av1 => "av1",
             CodecId::Hevc => "hevc",
             CodecId::Ffv1 => "ffv1",
+            CodecId::Vc1 => "vc1",
+            CodecId::Wmv3 => "wmv3",
             CodecId::Prores => "prores",
             CodecId::PcmS16le => "pcm_s16le",
             CodecId::PcmS16be => "pcm_s16be",
@@ -162,6 +166,8 @@ impl CodecId {
             "av1" | "libaom-av1" | "librav1e" | "libsvtav1" => Self::Av1,
             "hevc" | "h265" | "libx265" => Self::Hevc,
             "ffv1" => Self::Ffv1,
+            "vc1" => Self::Vc1,
+            "wmv3" => Self::Wmv3,
             "prores" => Self::Prores,
             "pcm_s16le" => Self::PcmS16le,
             "pcm_s16be" => Self::PcmS16be,
@@ -235,6 +241,8 @@ mod tests {
             CodecId::Hevc,
             CodecId::Av1,
             CodecId::Ffv1,
+            CodecId::Vc1,
+            CodecId::Wmv3,
             CodecId::Prores,
             CodecId::PcmS16le,
             CodecId::PcmS16be,

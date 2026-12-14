@@ -2620,6 +2620,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-vc1"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
 name = "oxmpeg-codec-vp8"
 version = "0.3.0"
 dependencies = [
