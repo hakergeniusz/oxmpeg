@@ -3205,6 +3205,11 @@ fn parse_bitrate(s: &str) -> i64 {
     }
 }
 
+/// Classify a codec id for the `-codecs` listing and stream selection.
+///
+/// The match is exhaustive on purpose: a new `CodecId` variant must be
+/// classified here instead of silently falling into the audio arm (which is
+/// how PGS was once reported as an audio codec).
 fn media_type_for_codec(id: CodecId) -> MediaType {
     match id {
         CodecId::None => MediaType::Data,
@@ -3218,19 +3223,55 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Mpeg4
         | CodecId::Rawvideo
         | CodecId::H264
+        | CodecId::Theora
         | CodecId::Vp8
         | CodecId::Vp9
         | CodecId::Hevc
-        | CodecId::Av1 => MediaType::Video,
+        | CodecId::Av1
+        | CodecId::Ffv1
+        | CodecId::Prores => MediaType::Video,
+        CodecId::PcmS16le
+        | CodecId::PcmS16be
+        | CodecId::PcmU16le
+        | CodecId::PcmU16be
+        | CodecId::PcmS8
+        | CodecId::PcmU8
+        | CodecId::PcmMulaw
+        | CodecId::PcmAlaw
+        | CodecId::PcmS32le
+        | CodecId::PcmS32be
+        | CodecId::PcmU32le
+        | CodecId::PcmU32be
+        | CodecId::PcmS24le
+        | CodecId::PcmS24be
+        | CodecId::PcmU24le
+        | CodecId::PcmU24be
+        | CodecId::PcmF32be
+        | CodecId::PcmF32le
+        | CodecId::PcmF64be
+        | CodecId::PcmF64le
+        | CodecId::AdpcmImaWav
+        | CodecId::AdpcmMs
+        | CodecId::Mp1
+        | CodecId::Mp2
+        | CodecId::Mp3
+        | CodecId::Aac
+        | CodecId::Ac3
+        | CodecId::Eac3
+        | CodecId::Vorbis
+        | CodecId::Flac
+        | CodecId::Alac
+        | CodecId::WavPack
+        | CodecId::Opus => MediaType::Audio,
         CodecId::SubDvdSubtitle
         | CodecId::SubDvbSubtitle
         | CodecId::SubText
         | CodecId::SubXsub
         | CodecId::SubSsa
         | CodecId::SubMovText
+        | CodecId::SubPgs
         | CodecId::SubSrt
         | CodecId::SubWebvtt => MediaType::Subtitle,
-        _ => MediaType::Audio,
     }
 }
 
@@ -3251,5 +3292,110 @@ mod interrupt_tests {
         assert!(!interrupt.is_cancelled());
         signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
         assert!(interrupt.is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod media_type_tests {
+    use super::*;
+
+    /// Every `CodecId` variant with the media type it must report. The
+    /// function's match is exhaustive, so a new variant cannot compile until
+    /// it is classified; this table pins what each classification must be.
+    #[test]
+    fn every_codec_id_is_classified() {
+        let cases = [
+            (CodecId::None, MediaType::Data),
+            // Video.
+            (CodecId::Mpeg1video, MediaType::Video),
+            (CodecId::Mpeg2video, MediaType::Video),
+            (CodecId::H261, MediaType::Video),
+            (CodecId::H263, MediaType::Video),
+            (CodecId::Rv10, MediaType::Video),
+            (CodecId::Rv20, MediaType::Video),
+            (CodecId::Mjpeg, MediaType::Video),
+            (CodecId::Mpeg4, MediaType::Video),
+            (CodecId::Rawvideo, MediaType::Video),
+            (CodecId::H264, MediaType::Video),
+            (CodecId::Theora, MediaType::Video),
+            (CodecId::Vp8, MediaType::Video),
+            (CodecId::Vp9, MediaType::Video),
+            (CodecId::Hevc, MediaType::Video),
+            (CodecId::Av1, MediaType::Video),
+            (CodecId::Ffv1, MediaType::Video),
+            (CodecId::Prores, MediaType::Video),
+            // Audio.
+            (CodecId::PcmS16le, MediaType::Audio),
+            (CodecId::PcmS16be, MediaType::Audio),
+            (CodecId::PcmU16le, MediaType::Audio),
+            (CodecId::PcmU16be, MediaType::Audio),
+            (CodecId::PcmS8, MediaType::Audio),
+            (CodecId::PcmU8, MediaType::Audio),
+            (CodecId::PcmMulaw, MediaType::Audio),
+            (CodecId::PcmAlaw, MediaType::Audio),
+            (CodecId::PcmS32le, MediaType::Audio),
+            (CodecId::PcmS32be, MediaType::Audio),
+            (CodecId::PcmU32le, MediaType::Audio),
+            (CodecId::PcmU32be, MediaType::Audio),
+            (CodecId::PcmS24le, MediaType::Audio),
+            (CodecId::PcmS24be, MediaType::Audio),
+            (CodecId::PcmU24le, MediaType::Audio),
+            (CodecId::PcmU24be, MediaType::Audio),
+            (CodecId::PcmF32be, MediaType::Audio),
+            (CodecId::PcmF32le, MediaType::Audio),
+            (CodecId::PcmF64be, MediaType::Audio),
+            (CodecId::PcmF64le, MediaType::Audio),
+            (CodecId::AdpcmImaWav, MediaType::Audio),
+            (CodecId::AdpcmMs, MediaType::Audio),
+            (CodecId::Mp1, MediaType::Audio),
+            (CodecId::Mp2, MediaType::Audio),
+            (CodecId::Mp3, MediaType::Audio),
+            (CodecId::Aac, MediaType::Audio),
+            (CodecId::Ac3, MediaType::Audio),
+            (CodecId::Eac3, MediaType::Audio),
+            (CodecId::Vorbis, MediaType::Audio),
+            (CodecId::Flac, MediaType::Audio),
+            (CodecId::Alac, MediaType::Audio),
+            (CodecId::WavPack, MediaType::Audio),
+            (CodecId::Opus, MediaType::Audio),
+            // Subtitles.
+            (CodecId::SubDvdSubtitle, MediaType::Subtitle),
+            (CodecId::SubDvbSubtitle, MediaType::Subtitle),
+            (CodecId::SubText, MediaType::Subtitle),
+            (CodecId::SubXsub, MediaType::Subtitle),
+            (CodecId::SubSsa, MediaType::Subtitle),
+            (CodecId::SubMovText, MediaType::Subtitle),
+            (CodecId::SubPgs, MediaType::Subtitle),
+            (CodecId::SubSrt, MediaType::Subtitle),
+            (CodecId::SubWebvtt, MediaType::Subtitle),
+        ];
+        for (id, expected) in cases {
+            assert_eq!(
+                media_type_for_codec(id),
+                expected,
+                "wrong media type for {id:?}"
+            );
+        }
+    }
+
+    /// Regression: the old wildcard arm classified every unlisted codec as
+    /// audio, so PGS was listed as an audio codec. Every subtitle codec must
+    /// be a subtitle, never audio.
+    #[test]
+    fn subtitle_codecs_are_never_audio() {
+        let subtitle = [
+            CodecId::SubDvdSubtitle,
+            CodecId::SubDvbSubtitle,
+            CodecId::SubText,
+            CodecId::SubXsub,
+            CodecId::SubSsa,
+            CodecId::SubMovText,
+            CodecId::SubPgs,
+            CodecId::SubSrt,
+            CodecId::SubWebvtt,
+        ];
+        for id in subtitle {
+            assert_eq!(media_type_for_codec(id), MediaType::Subtitle, "{id:?}");
+        }
     }
 }
