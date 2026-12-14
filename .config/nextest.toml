@@ -50,6 +50,26 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 leak-timeout = "2s"
 test-group = "fate-integration"
 
+# Encoder roundtrip/reconstruction suites legitimately exceed the default
+# profile's 60s slow-timeout (10s x 6): measured 70-162s per test on
+# ubuntu-latest in run 49353912308, where they passed per-crate but timed
+# out under full-workspace load. Give them a 300s CI cap, same pattern as
+# the fate-integration override above.
+[[profile.ci.overrides]]
+filter = "package(oxmpeg-encoder-h264)"
+slow-timeout = { period = "30s", terminate-after = 10 }
+leak-timeout = "2s"
+
+[[profile.ci.overrides]]
+filter = "package(oxmpeg-encoder-hevc)"
+slow-timeout = { period = "30s", terminate-after = 10 }
+leak-timeout = "2s"
+
+[[profile.ci.overrides]]
+filter = "package(oxmpeg-encoder-aac)"
+slow-timeout = { period = "30s", terminate-after = 10 }
+leak-timeout = "2s"
+
 # --- Test groups ---
 # FATE tests write to shared /tmp/oxmpeg-fate/ directories — limit concurrency
 # to avoid filename collisions on files like asynth-44100-2.wav
