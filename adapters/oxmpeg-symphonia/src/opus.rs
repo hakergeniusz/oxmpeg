@@ -4,7 +4,9 @@ use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
 use oxmpeg_codec::registry::DecoderFactory;
 use oxmpeg_core::buffer::Buffer;
-use oxmpeg_core::channel_layout::{Channel, ChannelLayout, ChannelOrder};
+use oxmpeg_core::channel_layout::{
+    ChannelLayout, VORBIS_CHANNEL_LAYOUT_OFFSETS, vorbis_channel_layout,
+};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
@@ -71,65 +73,6 @@ impl OpusHead {
             mapping,
         })
     }
-}
-
-/// `ff_vorbis_channel_layout_offsets` (FFmpeg `libavcodec/vorbis_data.c`):
-/// for each output channel in FFmpeg order, its index in Vorbis order.
-const VORBIS_CHANNEL_LAYOUT_OFFSETS: [&[u8]; 8] = [
-    &[0],
-    &[0, 1],
-    &[0, 2, 1],
-    &[0, 1, 2, 3],
-    &[0, 2, 1, 3, 4],
-    &[0, 2, 1, 5, 3, 4],
-    &[0, 2, 1, 6, 5, 3, 4],
-    &[0, 2, 1, 7, 5, 6, 3, 4],
-];
-
-/// FFmpeg's native channel layout for an Opus mapping-family-1 stream with
-/// `channels` channels, matching `ff_vorbis_ch_layouts` (vorbis_data.c).
-fn vorbis_channel_layout(channels: usize) -> Option<ChannelLayout> {
-    use Channel::*;
-    let channels_vec: &[Channel] = match channels {
-        1 => &[FrontCenter],
-        2 => &[FrontLeft, FrontRight],
-        3 => &[FrontLeft, FrontRight, FrontCenter],
-        4 => &[FrontLeft, FrontRight, BackLeft, BackRight],
-        5 => &[FrontLeft, FrontRight, FrontCenter, BackLeft, BackRight],
-        6 => &[
-            FrontLeft,
-            FrontRight,
-            FrontCenter,
-            LowFrequency,
-            BackLeft,
-            BackRight,
-        ],
-        7 => &[
-            FrontLeft,
-            FrontRight,
-            FrontCenter,
-            LowFrequency,
-            BackLeft,
-            BackRight,
-            BackCenter,
-        ],
-        8 => &[
-            FrontLeft,
-            FrontRight,
-            FrontCenter,
-            LowFrequency,
-            BackLeft,
-            BackRight,
-            SideLeft,
-            SideRight,
-        ],
-        _ => return None,
-    };
-    Some(ChannelLayout {
-        order: ChannelOrder::Native,
-        nb_channels: channels as i32,
-        channels: channels_vec.to_vec(),
-    })
 }
 
 /// Opus decoder wrapper using the `rusty-opus` crate.

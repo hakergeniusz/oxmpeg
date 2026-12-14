@@ -3347,6 +3347,8 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-ogg",
  "oxmpeg-symphonia",
  "rusty-opus",
 ]
