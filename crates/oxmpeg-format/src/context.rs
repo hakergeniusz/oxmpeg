@@ -49,6 +49,8 @@ fn has_codec_parameters(params: &CodecParameters) -> bool {
 pub struct InputContext {
     demuxer: Box<dyn Demuxer>,
     io: BufferedIo,
+    /// Name of the demuxer selected by probing, used to annotate errors.
+    format_name: &'static str,
     pub streams: Vec<Stream>,
     pub metadata: Metadata,
     pub duration: i64,
@@ -86,20 +88,29 @@ impl InputContext {
         // Read probe data (up to 4096 bytes, file may be smaller)
         let file_size = io.size().unwrap_or(4096);
         let probe_size = file_size.min(4096) as usize;
-        let probe_buf = io.read_bytes(probe_size)?;
-        io.seek(0)?;
+        let probe_buf = io
+            .read_bytes(probe_size)
+            .map_err(|e| e.with_context(format!("failed to read '{path}'")))?;
+        io.seek(0)
+            .map_err(|e| e.with_context(format!("failed to rewind '{path}'")))?;
 
         let probe_data = ProbeData {
             filename: path,
             buf: &probe_buf,
         };
 
-        let factory = registry::probe(&probe_data).ok_or(Error::DemuxerNotFound)?;
-
-        let mut demuxer = factory.create()?;
-        let header = demuxer.read_header(&mut io)?;
-
+        let factory = registry::probe(&probe_data).ok_or_else(|| {
+            Error::DemuxerNotFound.with_context(format!("could not detect format of '{path}'"))
+        })?;
         let format_name = factory.descriptor().name;
+
+        let mut demuxer = factory
+            .create()
+            .map_err(|e| e.with_context(format!("failed to create {format_name} demuxer")))?;
+        let header = demuxer.read_header(&mut io).map_err(|e| {
+            e.with_context(format!("failed to read {format_name} header from '{path}'"))
+        })?;
+
         debug!(
             path,
             format = format_name,
@@ -110,6 +121,7 @@ impl InputContext {
         Ok(Self {
             demuxer,
             io,
+            format_name,
             streams: header.streams,
             metadata: header.metadata,
             duration: header.duration,
@@ -121,12 +133,19 @@ impl InputContext {
         })
     }
 
+    /// Name of the demuxer selected for this input (e.g. `"matroska"`).
+    pub fn format_name(&self) -> &'static str {
+        self.format_name
+    }
+
     /// Read the next packet.
     pub fn read_packet(&mut self) -> Result<Packet> {
         if let Some(packet) = self.buffered_packets.pop_front() {
             return Ok(packet);
         }
-        self.demuxer.read_packet(&mut self.io)
+        self.demuxer.read_packet(&mut self.io).map_err(|e| {
+            e.with_context_if_failure(format!("{}: failed to read packet", self.format_name))
+        })
     }
 
     /// Whether any stream still lacks parameters that a registered codec
@@ -169,7 +188,12 @@ impl InputContext {
                 let packet = match self.demuxer.read_packet(&mut self.io) {
                     Ok(packet) => packet,
                     Err(Error::Eof) => break,
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        return Err(err.with_context_if_failure(format!(
+                            "{}: failed to read packet while probing stream info",
+                            self.format_name
+                        )));
+                    }
                 };
                 read_size += packet.data.size();
                 count += 1;
@@ -258,6 +282,12 @@ impl InputContext {
         self.buffered_packets.clear();
         self.demuxer
             .seek(&mut self.io, stream_index, timestamp, flags)
+            .map_err(|e| {
+                e.with_context_if_failure(format!(
+                    "{}: failed to seek stream #{stream_index} to {timestamp}",
+                    self.format_name
+                ))
+            })
     }
 
     /// File size when this input supports byte-based seeking, or `None`.
@@ -676,6 +706,7 @@ mod tests {
                 packets: VecDeque::from(packets),
             }),
             io: BufferedIo::new(Box::new(MemIo::default())),
+            format_name: "probe_test",
             streams: vec![Stream::new(0, codec_params)],
             metadata: Metadata::new(),
             duration: 0,
@@ -761,5 +792,59 @@ mod tests {
 
         ctx.seek(0, 0, SeekFlags::BACKWARD).unwrap();
         assert!(ctx.buffered_packets.is_empty());
+    }
+
+    /// Demuxer whose packet reads always fail with a fixed error.
+    struct FailingDemuxer(Error);
+
+    impl Demuxer for FailingDemuxer {
+        fn read_header(&mut self, _io: &mut BufferedIo) -> Result<DemuxerHeader> {
+            Err(Error::PatchwelcomeNotImplemented)
+        }
+
+        fn read_packet(&mut self, _io: &mut BufferedIo) -> Result<Packet> {
+            Err(self.0.clone())
+        }
+
+        fn seek(
+            &mut self,
+            _io: &mut BufferedIo,
+            _stream_index: usize,
+            _timestamp: i64,
+            _flags: SeekFlags,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_packet_error_carries_format_context() {
+        let params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        let mut ctx = probe_context(Vec::new(), params);
+        ctx.demuxer = Box::new(FailingDemuxer(Error::InvalidData));
+
+        let err = ctx.read_packet().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "probe_test: failed to read packet: Invalid data found when processing input"
+        );
+        assert_eq!(err.root_cause(), &Error::InvalidData);
+    }
+
+    /// EOF stays matchable by read loops; it must not gain a context layer.
+    #[test]
+    fn read_packet_keeps_eof_unwrapped() {
+        let params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        let mut ctx = probe_context(Vec::new(), params);
+        assert_eq!(ctx.read_packet().unwrap_err(), Error::Eof);
+    }
+
+    #[test]
+    fn open_missing_file_names_the_path() {
+        let path = "/nonexistent/oxmpeg-context-open-test.mkv";
+        let err = InputContext::open(path).err().expect("open must fail");
+        let msg = err.to_string();
+        assert!(msg.contains(path), "Display should name the path: {msg}");
+        assert!(msg.contains("failed to open"), "Display: {msg}");
     }
 }

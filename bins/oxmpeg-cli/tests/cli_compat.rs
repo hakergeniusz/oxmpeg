@@ -1586,3 +1586,69 @@ fn cli_filter_complex_works_end_to_end() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Error context: the CLI prints the full where/why chain
+// ---------------------------------------------------------------------------
+
+/// Run the CLI binary with `args`, returning (success, stderr).
+fn run_cli(args: &[&str]) -> (bool, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(args)
+        .output()
+        .expect("failed to run oxmpeg-cli");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn missing_input_file_prints_path_and_cause() {
+    let path = "/nonexistent/oxmpeg-cli-missing.mkv";
+    let (ok, stderr) = run_cli(&["-hide_banner", "-i", path]);
+    assert!(!ok, "opening a missing file must fail");
+    assert!(
+        stderr.contains(path),
+        "stderr should name the path: {stderr}"
+    );
+    assert!(stderr.contains("failed to open"), "stderr: {stderr}");
+    assert!(stderr.contains("I/O error"), "stderr: {stderr}");
+}
+
+#[test]
+fn corrupt_stream_prints_format_and_path() {
+    // A RIFF/WAVE header that passes the WAV probe but whose `fmt ` chunk is
+    // too small, so read_header fails with InvalidData.
+    let mut data = Vec::new();
+    data.extend_from_slice(b"RIFF");
+    data.extend_from_slice(&100u32.to_le_bytes());
+    data.extend_from_slice(b"WAVE");
+    data.extend_from_slice(b"fmt ");
+    data.extend_from_slice(&4u32.to_le_bytes());
+    data.extend_from_slice(&[0u8; 4]);
+    data.resize(64, 0);
+
+    let path = std::env::temp_dir().join(format!(
+        "oxmpeg-cli-corrupt-context-{}.wav",
+        std::process::id()
+    ));
+    std::fs::write(&path, &data).unwrap();
+    let path_str = path.to_str().unwrap();
+    let (ok, stderr) = run_cli(&["-hide_banner", "-i", path_str]);
+    std::fs::remove_file(&path).ok();
+
+    assert!(!ok, "a corrupt WAV header must fail");
+    assert!(
+        stderr.contains("failed to read wav header"),
+        "stderr should name the format: {stderr}"
+    );
+    assert!(
+        stderr.contains(path_str),
+        "stderr should name the path: {stderr}"
+    );
+    assert!(
+        stderr.contains("Invalid data found when processing input"),
+        "stderr should keep the cause: {stderr}"
+    );
+}

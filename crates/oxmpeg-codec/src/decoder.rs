@@ -1,6 +1,6 @@
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
-use oxmpeg_core::error::Result;
+use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
@@ -110,9 +110,19 @@ impl DecoderBuilder {
     /// Consume the builder and open a decoder.
     /// Uses the codec registry to find the appropriate decoder.
     pub fn open(self) -> Result<Box<dyn Decoder>> {
-        crate::registry::find_decoder(self.params.codec_id)
-            .ok_or(oxmpeg_core::Error::DecoderNotFound)?
+        let codec = self.params.codec_id;
+        crate::registry::find_decoder(codec)
+            .ok_or_else(|| {
+                Error::DecoderNotFound
+                    .with_context(format!("no decoder for codec '{}'", codec.name()))
+            })?
             .create(self.params)
+            .map_err(|e| {
+                e.with_context(format!(
+                    "failed to open decoder for codec '{}'",
+                    codec.name()
+                ))
+            })
     }
 
     pub fn params(&self) -> &CodecParameters {
@@ -133,4 +143,21 @@ pub struct DecoderDescriptor {
     /// decoders support the same codec_id. Native implementations use 100,
     /// wrapper/adapter implementations use 50.
     pub priority: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_without_decoder_reports_codec() {
+        // No decoder is registered for CodecId::None, so the registry lookup
+        // fails; the error names the codec and keeps the base error.
+        let params = CodecParameters::new(CodecId::None, MediaType::Data);
+        let Err(err) = DecoderBuilder::new(params).open() else {
+            panic!("CodecId::None must not have a decoder");
+        };
+        assert!(matches!(err.root_cause(), Error::DecoderNotFound));
+        assert!(err.to_string().contains("codec 'none'"), "Display: {err}");
+    }
 }
