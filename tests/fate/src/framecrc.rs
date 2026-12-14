@@ -11,6 +11,9 @@ use std::env;
 use std::io::{self, Write};
 
 // Ensure codec/format registrations are linked.
+use oxmpeg_aac_oxideav as _;
+use oxmpeg_ac3_oxideav as _;
+use oxmpeg_ass_oxideav as _;
 use oxmpeg_bsf_aac_adtstoasc as _;
 use oxmpeg_bsf_h264_mp4toannexb as _;
 use oxmpeg_bsf_hevc_mp4toannexb as _;
@@ -26,6 +29,7 @@ use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
+use oxmpeg_ffv1_oxideav as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
 use oxmpeg_filter_format as _;
@@ -51,7 +55,12 @@ use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
+use oxmpeg_h265_oxideav as _;
+use oxmpeg_mpeg4_oxideav as _;
+use oxmpeg_prores_oxideav as _;
 use oxmpeg_rav1d as _;
+use oxmpeg_sub_image_oxideav as _;
+use oxmpeg_subtitle_oxideav as _;
 use oxmpeg_symphonia as _;
 
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
