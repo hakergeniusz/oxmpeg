@@ -1997,6 +1997,33 @@ impl ApplicationHandler for App {
 // GPU state management
 // ---------------------------------------------------------------------------
 
+/// Pick a present mode the surface actually advertises.
+///
+/// Preference: Mailbox, then Fifo, then Immediate, then the first supported
+/// mode. An empty list falls back to Fifo (the one mode wgpu guarantees).
+/// Requesting an unlisted mode (e.g. Immediate on Wayland) panics in
+/// `Surface::configure`, so never pick outside `supported` when non-empty.
+fn choose_present_mode(supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    use wgpu::PresentMode;
+    if supported.contains(&PresentMode::Mailbox) {
+        PresentMode::Mailbox
+    } else if supported.contains(&PresentMode::Fifo) {
+        PresentMode::Fifo
+    } else if supported.contains(&PresentMode::Immediate) {
+        PresentMode::Immediate
+    } else {
+        supported.first().copied().unwrap_or(PresentMode::Fifo)
+    }
+}
+
+/// Pick the first advertised alpha mode, falling back to Auto if none.
+fn choose_alpha_mode(supported: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
+    supported
+        .first()
+        .copied()
+        .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+}
+
 impl GpuState {
     fn new(window: Arc<Window>, vid_width: u32, vid_height: u32) -> Result<Self, String> {
         pollster::block_on(Self::new_async(window, vid_width, vid_height))
@@ -2027,18 +2054,34 @@ impl GpuState {
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
-        let surface_format = caps.formats[0];
+        // First format is the surface's preferred one; empty means the
+        // surface is incompatible with this adapter.
+        let surface_format = caps
+            .formats
+            .first()
+            .copied()
+            .ok_or("surface has no compatible formats")?;
         // Use non-sRGB view format so the shader outputs gamma-space values directly
         // (video YUV→RGB values are already gamma-encoded).
         let render_format = surface_format.remove_srgb_suffix();
+        // RENDER_ATTACHMENT is the one usage wgpu guarantees; keep it.
+        let present_mode = choose_present_mode(&caps.present_modes);
+        let alpha_mode = choose_alpha_mode(&caps.alpha_modes);
+        tracing::info!(
+            present_mode = ?present_mode,
+            alpha_mode = ?alpha_mode,
+            format = ?surface_format,
+            supported_present_modes = ?caps.present_modes,
+            "configured wgpu surface"
+        );
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Immediate,
-            alpha_mode: caps.alpha_modes[0],
+            present_mode,
+            alpha_mode,
             view_formats: if render_format != surface_format {
                 vec![render_format]
             } else {
@@ -3088,5 +3131,61 @@ mod tests {
             pos: 0,
         };
         assert_eq!(bs.target(1.0), 180_000);
+    }
+
+    #[test]
+    fn present_mode_prefers_mailbox_then_fifo_then_immediate() {
+        use wgpu::PresentMode;
+        // Wayland/Vulkan surface from the crash report: no Immediate.
+        assert_eq!(
+            choose_present_mode(&[PresentMode::Mailbox, PresentMode::Fifo]),
+            PresentMode::Mailbox
+        );
+        assert_eq!(choose_present_mode(&[PresentMode::Fifo]), PresentMode::Fifo);
+        assert_eq!(
+            choose_present_mode(&[PresentMode::Immediate, PresentMode::Mailbox]),
+            PresentMode::Mailbox
+        );
+        assert_eq!(
+            choose_present_mode(&[PresentMode::Immediate]),
+            PresentMode::Immediate
+        );
+        assert_eq!(
+            choose_present_mode(&[
+                PresentMode::AutoVsync,
+                PresentMode::AutoNoVsync,
+                PresentMode::Fifo,
+                PresentMode::FifoRelaxed,
+                PresentMode::Immediate,
+                PresentMode::Mailbox,
+            ]),
+            PresentMode::Mailbox
+        );
+    }
+
+    #[test]
+    fn present_mode_falls_back_without_panicking() {
+        use wgpu::PresentMode;
+        // Empty capability list: Fifo is the guaranteed mode.
+        assert_eq!(choose_present_mode(&[]), PresentMode::Fifo);
+        // No preferred mode advertised: take the first supported one.
+        assert_eq!(
+            choose_present_mode(&[PresentMode::FifoRelaxed]),
+            PresentMode::FifoRelaxed
+        );
+        assert_eq!(
+            choose_present_mode(&[PresentMode::AutoVsync]),
+            PresentMode::AutoVsync
+        );
+    }
+
+    #[test]
+    fn alpha_mode_uses_first_supported_or_auto() {
+        use wgpu::CompositeAlphaMode;
+        assert_eq!(
+            choose_alpha_mode(&[CompositeAlphaMode::Opaque, CompositeAlphaMode::Inherit]),
+            CompositeAlphaMode::Opaque
+        );
+        assert_eq!(choose_alpha_mode(&[]), CompositeAlphaMode::Auto);
     }
 }

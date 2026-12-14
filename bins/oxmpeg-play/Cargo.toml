@@ -30,6 +30,7 @@ oxmpeg-symphonia = { workspace = true }
 cpal = { workspace = true }
 pollster = { workspace = true }
 ringbuf = { workspace = true }
+tracing = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
 

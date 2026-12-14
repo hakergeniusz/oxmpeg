@@ -3335,6 +3335,7 @@ dependencies = [
  "oxmpeg-symphonia",
  "pollster",
  "ringbuf",
+ "tracing",
  "wgpu",
  "winit",
 ]
