@@ -68,6 +68,8 @@ oxmpeg-codec-hevc-cabac = { workspace = true }
 oxmpeg-codec-hevc-dsp = { workspace = true }
 oxmpeg-codec-hevc-refs = { workspace = true }
 oxmpeg-codec-hevc = { workspace = true }
+oxmpeg-subtitle-oxideav = { workspace = true }
+oxmpeg-ass-oxideav = { workspace = true }
 
 oxmpeg-format-hevc = { workspace = true }
 

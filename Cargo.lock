@@ -2708,6 +2708,7 @@ version = "0.3.0"
 dependencies = [
  "adler2",
  "md-5",
+ "oxmpeg-ass-oxideav",
  "oxmpeg-bsf-aac-adtstoasc",
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
@@ -2753,6 +2754,7 @@ dependencies = [
  "oxmpeg-format-webm",
  "oxmpeg-rav1d",
  "oxmpeg-rav1e",
+ "oxmpeg-subtitle-oxideav",
  "oxmpeg-symphonia",
  "tracing-subscriber",
 ]
