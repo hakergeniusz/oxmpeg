@@ -2754,6 +2754,7 @@ dependencies = [
  "oxmpeg-rav1d",
  "oxmpeg-rav1e",
  "oxmpeg-symphonia",
+ "oxmpeg-vorbis-enc",
  "tracing-subscriber",
 ]
 
