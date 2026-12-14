@@ -79,6 +79,8 @@ oxmpeg-codec-hevc = { workspace = true }
 oxmpeg-codec-aac = { workspace = true }
 oxmpeg-encoder-aac = { workspace = true }
 oxmpeg-prores-oxideav = { workspace = true }
+oxmpeg-subtitle-oxideav = { workspace = true }
+oxmpeg-ass-oxideav = { workspace = true }
 
 oxmpeg-format-hevc = { workspace = true }
 oxmpeg-format-adts = { workspace = true }
@@ -87,9 +89,7 @@ oxmpeg-aac-oxideav = { workspace = true }
 oxmpeg-mpeg4-oxideav = { workspace = true }
 oxmpeg-ffv1-oxideav = { workspace = true }
 oxmpeg-h265-oxideav = { workspace = true }
-oxmpeg-subtitle-oxideav = { workspace = true }
 oxmpeg-sub-image-oxideav = { workspace = true }
-oxmpeg-ass-oxideav = { workspace = true }
 oxmpeg-format-mjpeg-demux = { workspace = true }
 
 [lints]

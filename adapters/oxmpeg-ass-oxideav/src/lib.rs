@@ -44,7 +44,7 @@ use oxmpeg_core::frame::{Frame as WFrame, FrameData, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet as WPacket, PacketFlags as WPacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat as WPixel;
-use oxmpeg_core::rational::Rational;
+use oxmpeg_core::rational::{Rational, rescale_q};
 
 const NOPTS: i64 = i64::MIN;
 const STYLE_KEY: &str = "oxmpeg.subtitle.style";
@@ -65,6 +65,68 @@ fn to_w_error(e: oxideav_core::Error) -> Error {
 
 fn us_time_base() -> Rational {
     Rational::new(1, 1_000_000)
+}
+
+/// Input timestamp base for packets fed to the decoder. CodecParameters
+/// normally leaves this unset (0/1); an unset base keeps the historical
+/// contract that packet timestamps are already microseconds. Callers that
+/// demux from Matroska pass the stream time base (usually 1/1000) here so
+/// block timestamps rescale to microseconds instead of being read as-is.
+fn input_time_base(params: &WParams) -> Rational {
+    let tb = params.time_base;
+    if tb.num > 0 && tb.den > 0 && tb != Rational::new(1, 1) {
+        tb
+    } else {
+        us_time_base()
+    }
+}
+
+fn to_us(value: i64, tb: Rational) -> i64 {
+    rescale_q(value, tb, us_time_base())
+}
+
+fn format_ass_timestamp(us: i64) -> String {
+    let cs = us.max(0) / 10_000;
+    format!(
+        "{}:{:02}:{:02}.{:02}",
+        cs / 360_000,
+        (cs / 6_000) % 60,
+        (cs / 100) % 60,
+        cs % 100
+    )
+}
+
+/// Adapt a packet payload to the form the oxideav parser accepts.
+///
+/// Matroska ASS blocks have the FFmpeg assdec form
+/// `<readorder>,<layer>,<Style,Name,Margins,Effect,Text>` with the
+/// timing in the block timestamps; the oxideav parser expects a full
+/// Dialogue line. Synthesize one from the microsecond packet
+/// timestamps when the payload has no Dialogue prefix.
+fn adapt_ass_payload(data: &[u8], start_us: i64, duration_us: i64) -> Vec<u8> {
+    let text = String::from_utf8_lossy(data);
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let trimmed = line.trim_start();
+    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("dialogue:") {
+        return data.to_vec();
+    }
+    let Some(first) = line.find(',') else {
+        return data.to_vec();
+    };
+    let Some(second) = line[first + 1..].find(',').map(|i| first + 1 + i) else {
+        return data.to_vec();
+    };
+    let layer = &line[first + 1..second];
+    let rest = &line[second + 1..];
+    let end_us = start_us.saturating_add(duration_us.max(0));
+    format!(
+        "Dialogue: {},{},{},{}",
+        layer,
+        format_ass_timestamp(start_us),
+        format_ass_timestamp(end_us),
+        rest
+    )
+    .into_bytes()
 }
 
 fn decoder_params(p: &WParams) -> OParams {
@@ -169,16 +231,20 @@ fn frame_to_subtitle(frame: &WFrame) -> Result<WSubtitle> {
 
 pub struct OxideavAssDecoder {
     inner: Box<dyn ODecoder>,
+    /// Timestamp base of incoming packets (see input_time_base).
+    input_tb: Rational,
     frames: VecDeque<WFrame>,
     draining: bool,
 }
 
 impl OxideavAssDecoder {
     pub fn new(params: WParams) -> Result<Self> {
+        let input_tb = input_time_base(&params);
         let inner =
             oxideav_ass::codec::make_decoder(&decoder_params(&params)).map_err(to_w_error)?;
         Ok(Self {
             inner,
+            input_tb,
             frames: VecDeque::new(),
             draining: false,
         })
@@ -203,19 +269,26 @@ impl WDecoder for OxideavAssDecoder {
         self.drain_frames()?;
         match packet {
             Some(pkt) => {
-                let mut op = OPacket::new(
-                    0,
-                    oxideav_core::TimeBase::new(1, 1_000_000),
-                    pkt.data.data().to_vec(),
-                );
+                let start_us = if pkt.pts != NOPTS {
+                    to_us(pkt.pts, self.input_tb)
+                } else {
+                    0
+                };
+                let duration_us = if pkt.duration > 0 {
+                    to_us(pkt.duration, self.input_tb)
+                } else {
+                    0
+                };
+                let data = adapt_ass_payload(pkt.data.data(), start_us, duration_us);
+                let mut op = OPacket::new(0, oxideav_core::TimeBase::new(1, 1_000_000), data);
                 if pkt.pts != NOPTS {
-                    op.pts = Some(pkt.pts);
+                    op.pts = Some(start_us);
                 }
                 if pkt.dts != NOPTS {
-                    op.dts = Some(pkt.dts);
+                    op.dts = Some(to_us(pkt.dts, self.input_tb));
                 }
                 if pkt.duration > 0 {
-                    op.duration = Some(pkt.duration);
+                    op.duration = Some(duration_us);
                 }
                 if pkt.flags.contains(WPacketFlags::KEY) {
                     op.flags.keyframe = true;
@@ -452,6 +525,28 @@ mod tests {
         let out = String::from_utf8_lossy(packet.data.data()).into_owned();
         assert!(out.starts_with("Dialogue:"), "encoded ASS: {out}");
         assert!(out.contains("{\\b1}Hello{\\b0}"), "encoded ASS: {out}");
+    }
+
+    #[test]
+    fn matroska_ass_payload_decodes_with_packet_timestamps() {
+        // S_TEXT/ASS blocks carry <readorder>,<layer>,<rest> with no
+        // Dialogue prefix and no times (FFmpeg assdec form); timing is
+        // in the block timestamps (milliseconds via params.time_base).
+        let mut params = WParams::new(CodecId::SubSsa, MediaType::Subtitle);
+        params.time_base = Rational::new(1, 1000);
+        let mut dec = OxideavAssDecoder::new(params).unwrap();
+        let mut pkt = WPacket::from_slice(b"0,0,Default,,0,0,0,,Hello Oxmpeg\\Nsecond line");
+        pkt.pts = 1000;
+        pkt.dts = 1000;
+        pkt.duration = 2500;
+        dec.send_packet(Some(&pkt)).unwrap();
+        let frame = dec.receive_frame().unwrap();
+        assert_eq!(frame.pts, 1_000_000);
+        assert_eq!(frame.duration, 2_500_000);
+        assert_eq!(frame.metadata.get(STYLE_KEY), Some("Default"));
+        let text = carrier_text(&frame).unwrap();
+        assert!(text.contains("Hello Oxmpeg"), "carrier: {text}");
+        assert!(text.contains("second line"), "carrier: {text}");
     }
 
     #[test]
