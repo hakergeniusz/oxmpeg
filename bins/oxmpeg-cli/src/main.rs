@@ -45,6 +45,7 @@ use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
+use oxmpeg_codec_webp as _;
 use oxmpeg_encoder_aac as _;
 use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
@@ -75,6 +76,7 @@ use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
+use oxmpeg_format_webp as _;
 use oxmpeg_h264_rusty as _;
 use oxmpeg_h265_oxideav as _;
 use oxmpeg_mpeg4_oxideav as _;
@@ -2418,17 +2420,6 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     let mut output =
         OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
 
-    // FFmpeg copies chapters from the first input file that has them
-    // (ffmpeg_mux_init.c copy_chapters()) before avformat_write_header():
-    // header-based muxers such as Ogg write them into the comment header.
-    let chapters: &[Chapter] = inputs
-        .iter()
-        .find(|i| !i.chapters.is_empty())
-        .map(|i| i.chapters.as_slice())
-        .unwrap_or(&[]);
-    let mut output =
-        OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
-
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;
     for pipeline in &mut pipelines {
@@ -3274,6 +3265,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Theora
         | CodecId::Vp8
         | CodecId::Vp9
+        | CodecId::Webp
         | CodecId::Hevc
         | CodecId::Av1
         | CodecId::Ffv1
@@ -3368,6 +3360,7 @@ mod media_type_tests {
             (CodecId::Theora, MediaType::Video),
             (CodecId::Vp8, MediaType::Video),
             (CodecId::Vp9, MediaType::Video),
+            (CodecId::Webp, MediaType::Video),
             (CodecId::Hevc, MediaType::Video),
             (CodecId::Av1, MediaType::Video),
             (CodecId::Ffv1, MediaType::Video),
