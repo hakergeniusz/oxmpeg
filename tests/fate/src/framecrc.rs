@@ -42,6 +42,7 @@ use oxmpeg_filter_pad as _;
 use oxmpeg_filter_scale as _;
 use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
+use oxmpeg_format_aiff as _;
 use oxmpeg_format_avi_demux as _;
 use oxmpeg_format_flv_demux as _;
 use oxmpeg_format_flv_mux as _;
