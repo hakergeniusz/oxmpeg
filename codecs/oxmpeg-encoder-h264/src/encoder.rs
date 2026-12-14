@@ -214,11 +214,13 @@ impl H264Encoder {
         }
         // Interlaced coding: `mbaff` codes frame pairs, `mbaff-field` codes
         // every pair in field mode, `mbaff-mixed` alternates pairs so
-        // neighbouring pairs disagree on field/frame.
+        // neighbouring pairs disagree on field/frame, `mbaff-adaptive`
+        // decides every pair by rate-distortion.
         let (mbaff, field_mode) = match builder.options.get("interlaced") {
             Some("mbaff") => (true, PairFieldMode::Frame),
             Some("mbaff-field") => (true, PairFieldMode::Field),
             Some("mbaff-mixed") => (true, PairFieldMode::Mixed),
+            Some("mbaff-adaptive") => (true, PairFieldMode::Adaptive),
             Some("none") | None => (false, PairFieldMode::Frame),
             Some(_) => return Err(Error::InvalidArgument),
         };
@@ -300,6 +302,11 @@ impl H264Encoder {
             // Mixed field/frame pairs are only verified with CAVLC: the
             // reference decoder rejects the mixed-pair CABAC streams this
             // encoder produces today.
+            return Err(Error::InvalidArgument);
+        }
+        if cabac && field_mode == PairFieldMode::Adaptive {
+            // The adaptive pair decision trials the CAVLC macroblock path;
+            // field-pair CABAC has a known open defect anyway.
             return Err(Error::InvalidArgument);
         }
 
@@ -1622,21 +1629,18 @@ mod tests {
         }
     }
 
-    /// Measured PSNR of field pairs against frame pairs at QP 26, on combed
-    /// and non-combed moving content. Printed for the M2 report; the two
-    /// modes must both produce a valid stream.
-    #[test]
-    fn mbaff_field_vs_frame_psnr() {
-        const W: u32 = 64;
-        const H: u32 = 48;
-        let plain: Vec<Frame> = (0..8u32).map(|t| gen_frame(W, H, t)).collect();
-        // Combed content: the two fields of one frame show consecutive time
-        // instants, like interlaced capture of vertical motion.
-        let mut combed = Vec::new();
-        for t in 0..8u32 {
-            let mut frame = Frame::new_video(W, H, PixelFormat::Yuv420p);
+    /// Combed frames at `width`x`height`: the two fields of one picture show
+    /// consecutive time instants, like interlaced capture of vertical motion.
+    fn gen_combed_frames(width: u32, height: u32, count: u32) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        for t in 0..count {
+            let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
             let video = frame.video_mut().unwrap();
-            for (w, h, plane) in [(W, H, 0u32), (W / 2, H / 2, 1), (W / 2, H / 2, 2)] {
+            for (w, h, plane) in [
+                (width, height, 0u32),
+                (width / 2, height / 2, 1),
+                (width / 2, height / 2, 2),
+            ] {
                 let mut data = Vec::with_capacity((w * h) as usize);
                 for y in 0..h {
                     for x in 0..w {
@@ -1659,10 +1663,49 @@ mod tests {
                     linesize: w as usize,
                 });
             }
-            combed.push(frame);
+            frames.push(frame);
         }
+        frames
+    }
+
+    /// Adaptive pairs: the encoder trials frame and field coding of every
+    /// pair and keeps the cheaper. The encoder reference must equal the
+    /// decoder's reconstruction with the filter on and off, and the field
+    /// path must actually win somewhere on combed content.
+    #[test]
+    fn mbaff_adaptive_reference_matches_decoder_reconstruction() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames = gen_combed_frames(W, H, 8);
+        for deblock in [true, false] {
+            let options = [
+                ("qp", "26"),
+                ("interlaced", "mbaff-adaptive"),
+                ("deblock", if deblock { "1" } else { "0" }),
+            ];
+            let (decoded, references, field_inter) = encode_decode_count(&frames, W, H, &options);
+            assert_eq!(decoded.len(), references.len(), "{options:?}");
+            for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+                assert_reference_matches(frame, reference, t, W, H);
+            }
+            assert!(
+                field_inter > 0,
+                "{options:?}: no field-coded inter macroblock was coded"
+            );
+        }
+    }
+
+    /// Measured PSNR of field pairs against frame pairs at QP 26, on combed
+    /// and non-combed moving content. Printed for the M2/M3 report; every
+    /// mode must produce a valid stream.
+    #[test]
+    fn mbaff_field_vs_frame_psnr() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let plain: Vec<Frame> = (0..8u32).map(|t| gen_frame(W, H, t)).collect();
+        let combed = gen_combed_frames(W, H, 8);
         for (name, frames) in [("plain", &plain), ("combed", &combed)] {
-            for interlaced in ["mbaff", "mbaff-field"] {
+            for interlaced in ["mbaff", "mbaff-field", "mbaff-adaptive"] {
                 let (decoded, references, field_inter) =
                     encode_decode_count(frames, W, H, &[("qp", "26"), ("interlaced", interlaced)]);
                 assert_eq!(decoded.len(), references.len());
