@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 // WebM/Matroska container demuxer for oxmpeg.
 //
-// WebM is a subset of the Matroska container format. Video and Opus/AAC
-// audio tracks are exposed as streams; other track kinds are skipped.
+// WebM is a subset of the Matroska container format. Video, audio and
+// subtitle tracks (SubRip, ASS/SSA, WebVTT, VobSub, DVB) are exposed as
+// streams; other track kinds are skipped.
 //
 // Format reference: https://www.matroska.org/technical/elements.html
 // EBML spec: https://matroska-org.github.io/libebml/specs.html
@@ -117,6 +118,7 @@ const ATTACHMENTS: u32 = 0x1941_A469;
 // Matroska track types
 const TRACK_TYPE_VIDEO: u8 = 1;
 const TRACK_TYPE_AUDIO: u8 = 2;
+const TRACK_TYPE_SUBTITLE: u8 = 0x11;
 
 // ---------------------------------------------------------------------------
 // EBML variable-length integer reading
@@ -322,6 +324,17 @@ fn codec_id_from_matroska(s: &str) -> CodecId {
         "A_OPUS" => CodecId::Opus,
         "A_AAC" => CodecId::Aac,
         "A_VORBIS" => CodecId::Vorbis,
+        // D_WEBVTT/SUBTITLES is the track kind our muxer writes;
+        // CAPTIONS/DESCRIPTIONS/METADATA share the WebVTT codec.
+        "D_WEBVTT/SUBTITLES"
+        | "D_WEBVTT/CAPTIONS"
+        | "D_WEBVTT/DESCRIPTIONS"
+        | "D_WEBVTT/METADATA" => CodecId::SubWebvtt,
+        "S_TEXT/UTF8" => CodecId::SubSrt,
+        "S_TEXT/ASCII" => CodecId::SubText,
+        "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => CodecId::SubSsa,
+        "S_VOBSUB" => CodecId::SubDvdSubtitle,
+        "S_DVBSUB" => CodecId::SubDvbSubtitle,
         _ => CodecId::None,
     }
 }
@@ -333,7 +346,7 @@ fn codec_id_from_matroska(s: &str) -> CodecId {
 struct TrackInfo {
     /// Matroska track number (used in SimpleBlock headers).
     number: u64,
-    /// Track type (1 = video, 2 = audio).
+    /// Track type (1 = video, 2 = audio, 0x11 = subtitle).
     track_type: u8,
     /// Mapped codec ID.
     codec_id: CodecId,
@@ -483,7 +496,7 @@ impl WebmDemuxer {
         let stream_index = match self.find_stream_index(track_number) {
             Some(idx) => idx,
             None => {
-                trace!(track_number, "skipping block for non-video track");
+                trace!(track_number, "skipping block for unexposed track");
                 return Ok(None);
             }
         };
@@ -737,7 +750,10 @@ impl WebmDemuxer {
             }
         }
 
-        if track_type != TRACK_TYPE_VIDEO && track_type != TRACK_TYPE_AUDIO {
+        if track_type != TRACK_TYPE_VIDEO
+            && track_type != TRACK_TYPE_AUDIO
+            && track_type != TRACK_TYPE_SUBTITLE
+        {
             trace!(track_number, track_type, "skipping unsupported track");
             return Ok(());
         }
@@ -1137,24 +1153,30 @@ impl Demuxer for WebmDemuxer {
         // 4. Build output streams.
         let mut streams = Vec::with_capacity(self.tracks.len());
         for track in &self.tracks {
-            let media_type = if track.track_type == TRACK_TYPE_AUDIO {
-                MediaType::Audio
-            } else {
-                MediaType::Video
+            let media_type = match track.track_type {
+                TRACK_TYPE_AUDIO => MediaType::Audio,
+                TRACK_TYPE_SUBTITLE => MediaType::Subtitle,
+                _ => MediaType::Video,
             };
             let mut params = CodecParameters::new(track.codec_id, media_type);
-            if media_type == MediaType::Video {
-                params.width = track.width;
-                params.height = track.height;
-                params.pixel_format = PixelFormat::Yuv420p; // decoder refines
-            } else {
-                params.sample_rate = track.sample_rate;
-                params.sample_format = SampleFormat::S16;
-                params.channel_layout = match track.channels {
-                    1 => ChannelLayout::mono(),
-                    2 => ChannelLayout::stereo(),
-                    n => ChannelLayout::unspec(n as i32),
-                };
+            match media_type {
+                MediaType::Video => {
+                    params.width = track.width;
+                    params.height = track.height;
+                    params.pixel_format = PixelFormat::Yuv420p; // decoder refines
+                }
+                MediaType::Audio => {
+                    params.sample_rate = track.sample_rate;
+                    params.sample_format = SampleFormat::S16;
+                    params.channel_layout = match track.channels {
+                        1 => ChannelLayout::mono(),
+                        2 => ChannelLayout::stereo(),
+                        n => ChannelLayout::unspec(n as i32),
+                    };
+                }
+                // Subtitles carry their header (ASS script info, WebVTT
+                // header) in CodecPrivate, which becomes extradata.
+                _ => {}
             }
             // Matroska AV1 CodecPrivate is a configuration record, not a
             // decodable OBU frame. rav1d wants in-band sequence headers, so
