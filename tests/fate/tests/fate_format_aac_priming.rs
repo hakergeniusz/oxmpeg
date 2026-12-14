@@ -53,6 +53,115 @@ fn generate(ffmpeg: &str, path: &str) {
     assert!(status.success(), "ffmpeg failed to generate {path}");
 }
 
+/// Encode 1 s with the native AAC encoder, mux it into MP4 and check that the
+/// edit list makes both decoders return exactly the input length.
+#[test]
+fn aac_mp4_muxed_by_oxmpeg_decodes_to_input_length() {
+    use oxmpeg_codec::encoder::{Encoder, EncoderBuilder};
+    use oxmpeg_core::buffer::Buffer;
+    use oxmpeg_core::channel_layout::ChannelLayout;
+    use oxmpeg_core::codec_id::CodecId;
+    use oxmpeg_core::frame::{Frame, FramePlane};
+    use oxmpeg_core::media_type::MediaType;
+    use oxmpeg_core::sample_format::SampleFormat;
+    use oxmpeg_encoder_aac::AacEncoder;
+    use oxmpeg_format::demuxer::Stream;
+    use oxmpeg_format::io::{BufferedIo, FileIo};
+    use oxmpeg_format::muxer::Muxer;
+    use oxmpeg_format_mp4::muxer::Mp4Muxer;
+
+    const RATE: u32 = 44_100;
+
+    let tmp = TempDir::new("aac_mp4_editlist");
+    let path = tmp.path("oxmpeg.m4a");
+
+    // 1 s of a 440 Hz sine, the encoder's only supported rate.
+    let samples: Vec<f32> = (0..RATE)
+        .map(|i| (440.0 * i as f32 * std::f32::consts::TAU / RATE as f32).sin() * 0.5)
+        .collect();
+
+    let mut b = EncoderBuilder::new(CodecId::Aac, MediaType::Audio);
+    b.sample_rate = RATE;
+    b.sample_format = SampleFormat::Fltp;
+    b.channel_layout = ChannelLayout::mono();
+    b.bit_rate = 128_000;
+    let mut enc = AacEncoder::new(&b).expect("open AAC encoder");
+
+    let mut params = oxmpeg_codec::decoder::CodecParameters::new(CodecId::Aac, MediaType::Audio);
+    params.sample_rate = RATE;
+    params.sample_format = SampleFormat::Fltp;
+    params.channel_layout = ChannelLayout::mono();
+    params.extradata = enc.extradata().expect("AAC encoder exposes ASC extradata");
+
+    let mut muxer = Mp4Muxer::new();
+    let mut io = BufferedIo::new(Box::new(FileIo::create(&path).expect("create output")));
+    muxer
+        .write_header(&mut io, &[Stream::new(0, params)])
+        .expect("mux header");
+
+    for chunk in samples.chunks(1024) {
+        let mut frame = Frame::new_audio(
+            chunk.len() as u32,
+            SampleFormat::Fltp,
+            RATE,
+            ChannelLayout::mono(),
+        );
+        let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_ne_bytes()).collect();
+        frame.audio_mut().unwrap().planes.push(FramePlane {
+            buffer: Buffer::from_slice(&bytes),
+            offset: 0,
+            linesize: bytes.len(),
+        });
+        enc.send_frame(Some(&frame)).expect("send frame");
+        while let Ok(pkt) = enc.receive_packet() {
+            muxer.write_packet(&mut io, &pkt).expect("write packet");
+        }
+    }
+    enc.send_frame(None).expect("drain encoder");
+    while let Ok(pkt) = enc.receive_packet() {
+        muxer.write_packet(&mut io, &pkt).expect("write packet");
+    }
+    muxer.write_trailer(&mut io).expect("mux trailer");
+    io.flush().unwrap();
+    drop(io);
+
+    // Our demuxer maps the edit list onto packet trims and the native AAC
+    // decoder honours them: exactly the input length remains.
+    let (decoded, trim_start, trim_end) = oxmpeg_decoded_samples(Path::new(&path));
+    assert_eq!(trim_start, 0, "no priming delay in this encoder");
+    assert!(trim_end > 0, "tail padding trimmed by the edit list");
+    assert_eq!(decoded, u64::from(RATE), "exactly one second decoded");
+
+    // FFmpeg reads the same edit list.
+    if let Some(ffmpeg) = find_program("ffmpeg") {
+        assert_eq!(
+            ffmpeg_decoded_samples(&ffmpeg, Path::new(&path)),
+            u64::from(RATE),
+            "FFmpeg must decode exactly one second"
+        );
+    }
+    if let Some(ffprobe) = find_program("ffprobe") {
+        let out = Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                &path,
+            ])
+            .output()
+            .expect("run ffprobe");
+        assert!(out.status.success(), "ffprobe failed");
+        let duration: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        assert!(
+            (duration - 1.0).abs() < 0.05,
+            "ffprobe duration {duration}, expected 1 s"
+        );
+    }
+}
+
 fn oxmpeg_decoded_samples(path: &Path) -> (u64, u64, u64) {
     let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
     let params = input.stream(0).unwrap().codec_params.clone();

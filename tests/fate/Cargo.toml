@@ -69,6 +69,7 @@ oxmpeg-codec-hevc-dsp = { workspace = true }
 oxmpeg-codec-hevc-refs = { workspace = true }
 oxmpeg-codec-hevc = { workspace = true }
 oxmpeg-codec-aac = { workspace = true }
+oxmpeg-encoder-aac = { workspace = true }
 oxmpeg-prores-oxideav = { workspace = true }
 
 oxmpeg-format-hevc = { workspace = true }

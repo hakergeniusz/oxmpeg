@@ -188,6 +188,9 @@ pub struct AacEncoder {
     lambda: f32,
     /// Presentation timestamp of the next packet, in samples.
     next_pts: i64,
+    /// Samples fed by the caller, used to size the padding trim of the last
+    /// packet.
+    input_samples: u64,
     /// Channel elements of the current frame (one SCE, or a CPE's two).
     ch: [Sce; 2],
     /// Block-switching state, one per channel.
@@ -256,6 +259,7 @@ impl AacEncoder {
             pending: VecDeque::new(),
             lambda: INITIAL_LAMBDA,
             next_pts: 0,
+            input_samples: 0,
             ch: [Sce::default(), Sce::default()],
             window_state,
             psy: [
@@ -377,6 +381,7 @@ impl AacEncoder {
             }
             _ => return Err(Error::PatchwelcomeNotImplemented),
         }
+        self.input_samples += n as u64;
         Ok(())
     }
 
@@ -452,6 +457,14 @@ impl AacEncoder {
         if self.primed {
             // Final overlap half, so the last frame decodes completely.
             self.encode_frame(&[[0.0; FRAME_SIZE]; 2], None)?;
+        }
+        // The last packet carries the padding: everything the coded frames
+        // hold beyond the real input samples. There is no priming delay to
+        // trim: decoded frame k already reconstructs source frame k (the
+        // first frame is only the low-quality warm-up frame).
+        let trailing = (self.next_pts as u64).saturating_sub(self.input_samples);
+        if let Some(last) = self.pending.back_mut() {
+            last.trim_end = trailing.min(u64::from(u32::MAX)) as u32;
         }
         self.drained = true;
         Ok(())
@@ -869,6 +882,15 @@ impl Encoder for AacEncoder {
         }
     }
 
+    /// AudioSpecificConfig for the stream: AAC-LC, 44.1 kHz and the channel
+    /// configuration. MP4 stores it as the `esds` DecoderSpecificInfo.
+    fn extradata(&self) -> Option<Vec<u8>> {
+        // 5 bits object type (2 = AAC-LC), 4 bits sampling frequency index
+        // (4 = 44100 Hz), 4 bits channel configuration, 3 bits zero.
+        let value = (2u16 << 11) | (4u16 << 7) | ((self.channels as u16) << 3);
+        Some(value.to_be_bytes().to_vec())
+    }
+
     fn flush(&mut self) {
         for input in &mut self.input {
             input.clear();
@@ -881,6 +903,7 @@ impl Encoder for AacEncoder {
         self.pending.clear();
         self.lambda = INITIAL_LAMBDA;
         self.next_pts = 0;
+        self.input_samples = 0;
         for c in 0..2 {
             self.ch[c].reset();
             self.ch[c].set_window(ONLY_LONG_SEQUENCE, [false; 2], [1, 0, 0, 0, 0, 0, 0, 0]);
