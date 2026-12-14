@@ -68,7 +68,7 @@ pub(crate) static FORMAT_DESCRIPTOR: FilterDescriptor = FilterDescriptor {
 /// All pixel formats representable by `oxmpeg_core::PixelFormat`.
 ///
 /// FFmpeg iterates `av_pix_fmt_descriptors[]` for name lookup and accepts any
-/// numeric value with a descriptor; wedEO can only represent the variants in
+/// numeric value with a descriptor; Oxmpeg can only represent the variants in
 /// this table, so numeric values outside it are rejected.
 const ALL_PIXEL_FORMATS: &[PixelFormat] = &[
     PixelFormat::Yuv420p,

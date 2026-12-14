@@ -43,7 +43,7 @@ fn main() -> oxmpeg::Result<()> {
 - **Audio**: PCM native + Symphonia adapter (AAC, FLAC, MP3, Vorbis, Opus)
 - **Formats**: MP4/MOV, WAV, H.264 Annex B raw bitstream
 
-See the [repository](https://github.com/sharifhsn/wedeo) for full status
+See the [repository](https://github.com/hakergeniusz/oxmpeg) for full status
 and architecture details.
 
 ## License

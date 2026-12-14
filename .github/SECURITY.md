@@ -3,7 +3,7 @@
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in oxmpeg, please report it by
-[opening a private security advisory](https://github.com/sharifhsn/wedeo/security/advisories/new).
+[opening a private security advisory](https://github.com/hakergeniusz/oxmpeg/security/advisories/new).
 
 Do not open a public issue for security vulnerabilities.
 

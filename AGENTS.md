@@ -7,9 +7,12 @@ no c2rust, no FFI.** Pure Rust. Licensed under **LGPL-2.1-or-later** (same as FF
 Verification target: **bit-for-bit output parity** with FFmpeg's FATE test suite.
 See `H264.md` for decoder architecture, module map, and conformance status.
 
-This repo is a fork of `sharifhsn/wedeo` (`origin`). It stays on the 0.2.0 line;
-the upstream v3 merge was rejected because of 52 conflicts. Only verified main
-integration commits get pushed to `fork`; subagents do not push.
+This repo is `hakergeniusz/oxmpeg` and is the `origin` remote. It started as a
+fork of `sharifhsn/wedeo`, which is kept as the read-only `upstream` remote
+(push is disabled on it); the upstream v3 merge was rejected because of 52
+conflicts, so this tree stays on the 0.2.0 line and is now largely independent
+of upstream. Only verified main integration commits get pushed to `origin`;
+subagents do not push.
 
 Measured state at HEAD `bfa97e3` (2026-11-28), from `STATUS.md`:
 
@@ -89,7 +92,7 @@ vectors in `/var/cache/zstd5/wedeo-ref/jvt-vectors`, debug FFmpeg at
    stale subagent report.
 2. `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
 3. Full workspace tests plus the relevant full suite (not just a triage subset).
-4. Confirm git state directly: `git log`, `git status`, `git ls-remote fork refs/heads/main`.
+4. Confirm git state directly: `git log`, `git status`, `git ls-remote origin refs/heads/main`.
 5. Push only when local gates and CI are green. Revert patches with no measurable
    gate improvement.
 
@@ -161,7 +164,7 @@ vectors in `/var/cache/zstd5/wedeo-ref/jvt-vectors`, debug FFmpeg at
   `grit commit --staged` after intentional `grit add -- <paths>` staging.
 - For raw Git commands grit does not implement, such as `ls-remote` or
   `--no-pager`, call `/usr/bin/git` explicitly.
-- Push only verified integration commits; use `grit push fork main` and
+- Push only verified integration commits; use `grit push origin main` and
   confirm the remote ref afterwards.
 
 ## Reference
