@@ -67,6 +67,8 @@ members = [
     "codecs/oxmpeg-bsf-h264-mp4toannexb",
     "codecs/oxmpeg-bsf-hevc-mp4toannexb",
     "codecs/oxmpeg-bsf-aac-adtstoasc",
+    "codecs/oxmpeg-bsf-vp9-superframe",
+    "codecs/oxmpeg-bsf-vp9-superframe-split",
     "codecs/oxmpeg-codec-flac-native",
     "codecs/oxmpeg-codec-aac",
     "codecs/oxmpeg-codec-mpegvideo",
@@ -211,6 +213,8 @@ oxmpeg-format-ogg = { path = "formats/oxmpeg-format-ogg", version = "0.3.0" }
 oxmpeg-bsf-h264-mp4toannexb = { path = "codecs/oxmpeg-bsf-h264-mp4toannexb", version = "0.3.0" }
 oxmpeg-bsf-hevc-mp4toannexb = { path = "codecs/oxmpeg-bsf-hevc-mp4toannexb", version = "0.3.0" }
 oxmpeg-bsf-aac-adtstoasc = { path = "codecs/oxmpeg-bsf-aac-adtstoasc", version = "0.3.0" }
+oxmpeg-bsf-vp9-superframe = { path = "codecs/oxmpeg-bsf-vp9-superframe", version = "0.3.0" }
+oxmpeg-bsf-vp9-superframe-split = { path = "codecs/oxmpeg-bsf-vp9-superframe-split", version = "0.3.0" }
 oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.3.0" }
 oxmpeg-codec-aac = { path = "codecs/oxmpeg-codec-aac", version = "0.3.0" }
 oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.3.0" }
