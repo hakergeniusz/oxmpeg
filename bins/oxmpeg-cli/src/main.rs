@@ -1611,7 +1611,7 @@ fn print_usage() {
     println!("  -shortest              finish when the shortest selected stream ends");
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");
     println!("  -metadata key=value    set output metadata");
-    println!("  -movflags +flag        container flags (parsed; muxer options not exposed yet)");
+    println!("  -movflags +flag        container flags (e.g. +faststart, +frag_keyframe)");
     println!();
     println!("Codec-private options of the form -key value are passed to the encoder.");
     println!();
@@ -2385,13 +2385,6 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
             "Warning: subtitle codec selection is parsed but subtitles are not supported yet"
         );
     }
-    if !opts.movflags.is_empty() {
-        eprintln!(
-            "Warning: -movflags {:?} is parsed but muxer options are not exposed by the framework yet",
-            opts.movflags
-        );
-    }
-
     // Build the muxer stream list and the per-input pipelines.
     let mut output_streams: Vec<Stream> = Vec::new();
     let mut pipelines: Vec<SelectionPipeline> = Vec::with_capacity(selections.len());
@@ -2415,19 +2408,20 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         .find(|i| !i.chapters.is_empty())
         .map(|i| i.chapters.as_slice())
         .unwrap_or(&[]);
-    let mut output =
-        OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
-
-    // FFmpeg copies chapters from the first input file that has them
-    // (ffmpeg_mux_init.c copy_chapters()) before avformat_write_header():
-    // header-based muxers such as Ogg write them into the comment header.
-    let chapters: &[Chapter] = inputs
-        .iter()
-        .find(|i| !i.chapters.is_empty())
-        .map(|i| i.chapters.as_slice())
-        .unwrap_or(&[]);
-    let mut output =
-        OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
+    // Muxer options (-movflags ...) are applied before the header is written,
+    // like FFmpeg's av_dict_set() on the output context.
+    let muxer_options: Vec<(String, String)> = if opts.movflags.is_empty() {
+        Vec::new()
+    } else {
+        vec![("movflags".to_string(), opts.movflags.join("+"))]
+    };
+    let mut output = OutputContext::create_with_options_and_chapters(
+        output_path,
+        &format_name,
+        &output_streams,
+        &muxer_options,
+        chapters,
+    )?;
 
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;

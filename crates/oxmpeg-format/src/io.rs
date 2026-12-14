@@ -62,14 +62,21 @@ pub trait IoContext: Send + Sync {
 }
 
 /// File-based I/O context.
+///
+/// The position is tracked here instead of asking the file descriptor, so
+/// `tell()` works on non-seekable files such as a pipe: `lseek()` fails with
+/// ESPIPE there, exactly like FFmpeg's `AVIOContext` which keeps `pos` in
+/// memory.
 pub struct FileIo {
     file: std::fs::File,
+    /// Position of the next byte read or written.
+    pos: u64,
 }
 
 impl FileIo {
     pub fn open(path: &str) -> Result<Self> {
         let file = std::fs::File::open(path)?;
-        Ok(Self { file })
+        Ok(Self { file, pos: 0 })
     }
 
     pub fn create(path: &str) -> Result<Self> {
@@ -79,25 +86,30 @@ impl FileIo {
             .create(true)
             .truncate(true)
             .open(path)?;
-        Ok(Self { file })
+        Ok(Self { file, pos: 0 })
     }
 }
 
 impl IoContext for FileIo {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        Ok(self.file.read(buf)?)
+        let n = self.file.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
     }
 
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        Ok(self.file.write(buf)?)
+        let n = self.file.write(buf)?;
+        self.pos += n as u64;
+        Ok(n)
     }
 
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
-        Ok(self.file.seek(pos)?)
+        self.pos = self.file.seek(pos)?;
+        Ok(self.pos)
     }
 
     fn tell(&mut self) -> Result<u64> {
-        Ok(self.file.stream_position()?)
+        Ok(self.pos)
     }
 
     fn size(&mut self) -> Result<u64> {

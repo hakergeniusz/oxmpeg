@@ -320,6 +320,25 @@ impl OutputContext {
         Self::create_with_io_and_chapters(muxer, io, streams, options, metadata, &[], &[])
     }
 
+    /// Create an output file with both muxer options and chapters.
+    ///
+    /// The CLI needs the two together: `-movflags +frag_keyframe` must reach
+    /// the muxer through [`Muxer::set_option`] before `avformat_write_header()`
+    /// while `-map_chapters` chapters are already known at the same point.
+    pub fn create_with_options_and_chapters(
+        path: &str,
+        format_name: &str,
+        streams: &[Stream],
+        options: &[(String, String)],
+        chapters: &[Chapter],
+    ) -> Result<Self> {
+        let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
+        let muxer = factory.create()?;
+        let file_io = FileIo::create(path)?;
+        let io = BufferedIo::new(Box::new(file_io));
+        Self::create_with_io_and_chapters(muxer, io, streams, options, &[], chapters, &[])
+    }
+
     /// Create an output file with chapters already available to the muxer.
     ///
     /// FFmpeg's `avformat_write_header()` reads `AVFormatContext->chapters`,
