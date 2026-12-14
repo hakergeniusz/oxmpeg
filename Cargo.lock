@@ -3167,6 +3167,7 @@ dependencies = [
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
  "oxmpeg-format-wav",
+ "oxmpeg-format-webm",
  "oxmpeg-rav1d",
  "oxmpeg-resample",
  "oxmpeg-scale",
