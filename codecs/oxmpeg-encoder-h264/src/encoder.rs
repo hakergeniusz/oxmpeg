@@ -284,11 +284,6 @@ impl H264Encoder {
         if bframes == 0 {
             b_qp_offset = 0;
         }
-        if mbaff && bframes > 0 {
-            // B pictures inside MBAFF pairs are a later milestone (M4).
-            return Err(Error::InvalidArgument);
-        }
-
         let cabac = match builder.options.get("entropy") {
             Some("cavlc") | None => false,
             Some("cabac") => true,
@@ -307,6 +302,21 @@ impl H264Encoder {
         if cabac && field_mode == PairFieldMode::Adaptive {
             // The adaptive pair decision trials the CAVLC macroblock path;
             // field-pair CABAC has a known open defect anyway.
+            return Err(Error::InvalidArgument);
+        }
+        if cabac && bframes > 0 && field_mode != PairFieldMode::Frame {
+            // B macroblocks in field-coded CABAC pairs are not implemented:
+            // their skip, reference and MVD contexts are still frame-only.
+            // CAVLC codes them, and frame pairs work in both entropies.
+            return Err(Error::InvalidArgument);
+        }
+        if b_weight
+            && bframes > 0
+            && matches!(field_mode, PairFieldMode::Field | PairFieldMode::Mixed)
+        {
+            // Implicit bi-prediction weights of field-coded pairs derive from
+            // per-field picture order counts; the encoder computes frame
+            // weights only.
             return Err(Error::InvalidArgument);
         }
 
@@ -837,6 +847,10 @@ impl H264Encoder {
         } else {
             32
         });
+        if self.mbaff {
+            coder.set_mbaff(true);
+            coder.set_pair_field_mode(self.field_mode);
+        }
         if self.cabac {
             Self::cabac_align(&mut bw);
             let mut cabac = CabacSlice::new(
@@ -846,21 +860,30 @@ impl H264Encoder {
                 false,
                 0,
             );
+            if self.mbaff {
+                cabac.set_mbaff(true);
+            }
             let total = self.params.mb_width * self.params.mb_height;
             let mut coded = 0;
-            for mb_y in 0..self.params.mb_height as usize {
-                for mb_x in 0..self.params.mb_width as usize {
-                    coder.encode_b_mb_cabac(
-                        &mut cabac,
-                        &picture.source,
-                        &mut picture.recon,
-                        past,
-                        future,
-                        col,
-                        mb_x,
-                        mb_y,
-                    );
-                    coded += 1;
+            for (mb_x, mb_y) in mb_coding_order(
+                self.params.mb_width as usize,
+                self.params.mb_height as usize,
+                self.mbaff,
+            ) {
+                coder.encode_b_mb_cabac(
+                    &mut cabac,
+                    &picture.source,
+                    &mut picture.recon,
+                    past,
+                    future,
+                    col,
+                    mb_x,
+                    mb_y,
+                );
+                coded += 1;
+                // A pair is one CABAC unit: end_of_slice_flag follows the
+                // bottom macroblock (FFmpeg h264_slice.c:2759).
+                if !self.mbaff || !mb_y.is_multiple_of(2) {
                     cabac.end_of_slice(coded == total);
                 }
             }
@@ -869,21 +892,23 @@ impl H264Encoder {
             return (data, coder.deblock_info(ref_ids));
         }
         let mut skip_run = 0u32;
-        for mb_y in 0..self.params.mb_height as usize {
-            for mb_x in 0..self.params.mb_width as usize {
-                skip_run = coder.encode_b_mb(
-                    &mut bw,
-                    &picture.source,
-                    &mut picture.recon,
-                    past,
-                    future,
-                    col,
-                    mb_x,
-                    mb_y,
-                    pcm,
-                    skip_run,
-                );
-            }
+        for (mb_x, mb_y) in mb_coding_order(
+            self.params.mb_width as usize,
+            self.params.mb_height as usize,
+            self.mbaff,
+        ) {
+            skip_run = coder.encode_b_mb(
+                &mut bw,
+                &picture.source,
+                &mut picture.recon,
+                past,
+                future,
+                col,
+                mb_x,
+                mb_y,
+                pcm,
+                skip_run,
+            );
         }
         if skip_run > 0 {
             bw.put_ue(skip_run);
@@ -1936,6 +1961,226 @@ mod tests {
             let mean = psnr_sum / frames.len() as f64;
             println!("{options:?}: mean PSNR {mean:.2} dB");
             assert!(mean > 34.0, "{options:?}: mean PSNR {mean:.2} dB");
+        }
+    }
+
+    /// B pictures inside MBAFF: pair-order coding, the pair flag, pair-level
+    /// skip contexts and pair-order deblocking must reconstruct exactly what
+    /// the decoder does, for CAVLC and CABAC, filter on and off.
+    #[test]
+    fn b_picture_mbaff_reconstruction_matches_decoder() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames: Vec<Frame> = (0..12u32).map(|t| gen_frame(W, H, t)).collect();
+        for options in [
+            vec![("qp", "26"), ("bframes", "2"), ("interlaced", "mbaff")],
+            vec![
+                ("qp", "26"),
+                ("bframes", "3"),
+                ("interlaced", "mbaff"),
+                ("deblock", "0"),
+            ],
+            vec![
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("interlaced", "mbaff"),
+                ("entropy", "cabac"),
+            ],
+            // Field-coded pairs: field reference lists, field views and the
+            // field-aware deblock path (CAVLC only for B in field pairs).
+            vec![
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("interlaced", "mbaff-field"),
+            ],
+            vec![
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("interlaced", "mbaff-field"),
+                ("deblock", "0"),
+            ],
+            vec![
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("interlaced", "mbaff-mixed"),
+            ],
+            // P pairs are RD-adaptive; B pairs stay frame-coded.
+            vec![
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("interlaced", "mbaff-adaptive"),
+            ],
+        ] {
+            let (packets, recons, _) = encode_and_collect(&frames, W, H, &options);
+            let decoded = decode_packets(&packets);
+            assert_eq!(decoded.len(), recons.len(), "{options:?}");
+            for (t, (frame, (_, recon))) in decoded.iter().zip(&recons).enumerate() {
+                assert_reference_matches(frame, recon, t, W, H);
+            }
+        }
+    }
+
+    /// Measured mean PSNR of B pictures with field pairs against frame pairs
+    /// at the same QP, on combed content. Printed for the M4 report; both
+    /// modes must decode to exactly the encoder's reconstruction.
+    #[test]
+    fn b_picture_mbaff_field_vs_frame_psnr() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames = gen_combed_frames(W, H, 12);
+        let mut streams = Vec::new();
+        for interlaced in ["mbaff", "mbaff-field"] {
+            let options = [("qp", "26"), ("bframes", "2"), ("interlaced", interlaced)];
+            let (packets, recons, _) = encode_and_collect(&frames, W, H, &options);
+            let decoded = decode_packets(&packets);
+            assert_eq!(decoded.len(), recons.len(), "{interlaced}");
+            for (t, (frame, (_, recon))) in decoded.iter().zip(&recons).enumerate() {
+                assert_reference_matches(frame, recon, t, W, H);
+            }
+            println!(
+                "{interlaced}: B-picture mean PSNR {:.2} dB",
+                mean_psnr(&frames, &decoded)
+            );
+            let mut stream = Vec::new();
+            for packet in &packets {
+                stream.extend_from_slice(packet.data.data());
+            }
+            streams.push(stream);
+        }
+        // The pair flag and the field paths must actually change the stream,
+        // otherwise the comparison above would be vacuous.
+        assert_ne!(streams[0], streams[1], "field pairs must change the stream");
+    }
+
+    /// First luma sample where a decoded picture differs from the encoder's
+    /// reconstruction, if any.
+    fn first_luma_mismatch(
+        frame: &Frame,
+        reference: &PaddedPlanes,
+        width: u32,
+        height: u32,
+    ) -> Option<(usize, usize)> {
+        let video = frame.video().unwrap();
+        let plane = &video.planes[0];
+        let stride = width.div_ceil(16) as usize * 16;
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let d = plane.buffer.data()[plane.offset + y * plane.linesize + x];
+                if d != reference.luma[y * stride + x] {
+                    return Some((x, y));
+                }
+            }
+        }
+        None
+    }
+
+    /// Builds a frame from tightly packed yuv420p bytes.
+    fn frame_from_yuv(raw: &[u8], width: u32, height: u32) -> Frame {
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        let video = frame.video_mut().unwrap();
+        let cw = width.div_ceil(2) as usize;
+        let ch = height.div_ceil(2) as usize;
+        let y_size = (width * height) as usize;
+        let c_size = cw * ch;
+        for (data, linesize) in [
+            (&raw[..y_size], width as usize),
+            (&raw[y_size..y_size + c_size], cw),
+            (&raw[y_size + c_size..], cw),
+        ] {
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(data),
+                offset: 0,
+                linesize,
+            });
+        }
+        frame
+    }
+
+    /// Full-scale M4 gate on an external YUV file: set `OXM_ENC_GATE_YUV` to
+    /// a raw yuv420p file (and optionally `OXM_ENC_GATE_W`/`_H`, default
+    /// 720x480). Every picture of every configuration must reconstruct
+    /// exactly what the decoder reconstructs, with the filter on and off,
+    /// and the field-pair mean PSNR is printed next to the frame-pair one.
+    #[test]
+    fn mbaff_b_gate_on_external_yuv() {
+        let Ok(path) = std::env::var("OXM_ENC_GATE_YUV") else {
+            return;
+        };
+        let width: u32 = std::env::var("OXM_ENC_GATE_W")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(720);
+        let height: u32 = std::env::var("OXM_ENC_GATE_H")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(480);
+        let data = std::fs::read(path).unwrap();
+        let cw = width.div_ceil(2) as usize;
+        let ch = height.div_ceil(2) as usize;
+        let frame_size = (width * height) as usize + 2 * cw * ch;
+        let limit: usize = std::env::var("OXM_ENC_GATE_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX);
+        let frames: Vec<Frame> = data
+            .chunks_exact(frame_size)
+            .take(limit)
+            .map(|raw| frame_from_yuv(raw, width, height))
+            .collect();
+        assert!(!frames.is_empty(), "no complete frame in the gate file");
+        let bframes: u32 = std::env::var("OXM_ENC_GATE_BFRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let bframes = bframes.to_string();
+        // Extra encoder options for bisection: `key=value,key=value`.
+        let extra: Vec<(String, String)> = std::env::var("OXM_ENC_GATE_OPTS")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|kv| kv.split_once('='))
+                    .map(|(k, val)| (k.to_string(), val.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for interlaced in ["mbaff", "mbaff-field"] {
+            for deblock in ["1", "0"] {
+                let mut options = vec![
+                    ("qp", "26"),
+                    ("bframes", bframes.as_str()),
+                    ("interlaced", interlaced),
+                    ("deblock", deblock),
+                ];
+                for (k, v) in &extra {
+                    options.push((k.as_str(), v.as_str()));
+                }
+                println!(
+                    "config: interlaced={interlaced} deblock={deblock} bframes={bframes} frames={} extra={extra:?}",
+                    frames.len()
+                );
+                let (packets, recons, _) = encode_and_collect(&frames, width, height, &options);
+                let decoded = decode_packets(&packets);
+                assert_eq!(
+                    decoded.len(),
+                    recons.len(),
+                    "{interlaced} deblock={deblock}"
+                );
+                // Collect every picture that diverges instead of stopping at
+                // the first, so a bad reference picture is visible too.
+                let mut failures = Vec::new();
+                for (t, (frame, (_, recon))) in decoded.iter().zip(&recons).enumerate() {
+                    if let Some(pos) = first_luma_mismatch(frame, recon, width, height) {
+                        failures.push((t, pos));
+                    }
+                }
+                assert!(
+                    failures.is_empty(),
+                    "{interlaced} deblock={deblock} bframes={bframes}: (display, (x, y)) mismatches {failures:?}"
+                );
+                println!(
+                    "{interlaced} deblock={deblock}: mean PSNR {:.2} dB",
+                    mean_psnr(&frames, &decoded)
+                );
+            }
         }
     }
 
