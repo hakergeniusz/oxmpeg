@@ -3114,6 +3114,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-nvcodec"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "libloading",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-opus-enc"
 version = "0.2.0"
 dependencies = [

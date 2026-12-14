@@ -26,6 +26,7 @@ members = [
     "formats/oxmpeg-format-webm",
     "adapters/oxmpeg-symphonia",
     "adapters/oxmpeg-rav1d",
+    "adapters/oxmpeg-nvcodec",
     "adapters/oxmpeg-rav1e",
     "adapters/oxmpeg-h264-rusty",
     "adapters/oxmpeg-h265-oxideav",
