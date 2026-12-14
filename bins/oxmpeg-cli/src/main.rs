@@ -103,7 +103,7 @@ use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph, find_filter_by_name};
 use oxmpeg_format::context::{InputContext, OutputContext};
-use oxmpeg_format::demuxer::{Chapter, ProbeData, Stream};
+use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::Interrupt;
 use oxmpeg_format::registry as format_registry;
 
@@ -1566,6 +1566,7 @@ fn print_usage() {
         "usage: oxmpeg-cli [global_options] [input_options] -i input_file [output_options] output_file"
     );
     println!("       oxmpeg-cli -i input_file                    (probe input)");
+    println!("       (use - or pipe:0 for stdin, - or pipe:1 for stdout)");
     println!("       oxmpeg-cli -codecs | -formats | -decoders | -encoders");
     println!();
     println!("Global options:");
@@ -1631,18 +1632,6 @@ fn print_usage() {
 // Probe (ffprobe equivalent)
 // ---------------------------------------------------------------------------
 
-fn probe_format_name(path: &str) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; 4096];
-    let n = io::Read::read(&mut file, &mut buf).ok()?;
-    buf.truncate(n);
-    let data = ProbeData {
-        filename: path,
-        buf: &buf,
-    };
-    format_registry::probe(&data).map(|f| f.descriptor().name.to_string())
-}
-
 fn format_duration(us: i64) -> String {
     let secs = us as f64 / 1_000_000.0;
     let h = (secs / 3600.0) as u32;
@@ -1656,7 +1645,7 @@ fn cmd_probe(path: &str, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     // Complete streams whose parameters the container header does not carry
     // (FFmpeg's avformat_find_stream_info()).
     ctx.find_stream_info()?;
-    let format_name = probe_format_name(path).unwrap_or_else(|| "unknown".to_string());
+    let format_name = &ctx.format_name;
 
     eprintln!("Input #0, {format_name}, from '{path}':");
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -2237,8 +2226,10 @@ fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
 fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     let output_path = opts.output.as_deref().unwrap();
 
-    // Check overwrite
-    if !opts.overwrite && Path::new(output_path).exists() {
+    // Check overwrite. Pipes are not files and are never refused
+    // (fftools/ffmpeg_mux_init.c skips the check for "-").
+    let output_is_pipe = output_path == "-" || output_path.starts_with("pipe:");
+    if !output_is_pipe && !opts.overwrite && Path::new(output_path).exists() {
         return Err(Error::Other(format!(
             "File '{output_path}' already exists.{}",
             if opts.no_overwrite {

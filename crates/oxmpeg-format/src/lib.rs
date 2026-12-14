@@ -4,5 +4,6 @@ pub mod demuxer;
 pub mod id3v2;
 pub mod io;
 pub mod muxer;
+pub mod pipe;
 pub mod protocol;
 pub mod registry;
