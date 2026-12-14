@@ -9,6 +9,9 @@ use oxmpeg_format::registry::MuxerFactory;
 
 mod demux;
 
+#[cfg(test)]
+mod mux_tests;
+
 /// WAVE format codes
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
@@ -32,6 +35,44 @@ fn codec_id_to_wav_format(codec_id: CodecId) -> Option<(u16, u16)> {
     }
 }
 
+/// RF64 selection, mirroring FFmpeg's `rf64` AVOption (libavformat/wavenc.c).
+/// The default stays "never" so a normal WAV file is a plain RIFF file,
+/// byte-identical to FFmpeg's default output.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rf64Mode {
+    Never,
+    /// Reserve a ds64 slot and switch to RF64 when the file exceeds 4 GiB.
+    Auto,
+    /// Write an RF64 header from the start.
+    Always,
+}
+
+/// The 16-byte `fmt ` payload, shared by the header writer and the RF64
+/// conversion in [`WavMuxer::write_trailer`].
+#[derive(Clone, Copy)]
+struct WavFmt {
+    format_tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    byte_rate: u32,
+    block_align: u16,
+    bits_per_sample: u16,
+}
+
+impl WavFmt {
+    fn write_chunk(&self, io: &mut BufferedIo) -> Result<()> {
+        io.write_bytes(b"fmt ")?;
+        io.write_u32le(16)?; // fmt chunk size (PCM = 16 bytes)
+        io.write_u16le(self.format_tag)?;
+        io.write_u16le(self.channels)?;
+        io.write_u32le(self.sample_rate)?;
+        io.write_u32le(self.byte_rate)?;
+        io.write_u16le(self.block_align)?;
+        io.write_u16le(self.bits_per_sample)?;
+        Ok(())
+    }
+}
+
 /// WAV muxer state.
 struct WavMuxer {
     /// Position of the data chunk payload start.
@@ -42,6 +83,33 @@ struct WavMuxer {
     riff_size_pos: u64,
     /// Position of the data chunk size field.
     data_size_pos: u64,
+    /// Start of the fmt chunk id. In RF64 auto mode fmt + JUNK is overwritten
+    /// by ds64 + fmt when the file turns out to be larger than 4 GiB.
+    fmt_pos: u64,
+    /// Start of the 28-byte ds64 payload (RF64 always mode).
+    ds64_pos: u64,
+    /// RF64 output mode.
+    rf64: Rf64Mode,
+    /// Format fields, kept for the RF64 auto-mode header rewrite.
+    fmt: Option<WavFmt>,
+    /// Applied options, for introspection.
+    options: Vec<(String, String)>,
+}
+
+impl WavMuxer {
+    fn new() -> Self {
+        Self {
+            data_offset: 0,
+            data_size: 0,
+            riff_size_pos: 0,
+            data_size_pos: 0,
+            fmt_pos: 0,
+            ds64_pos: 0,
+            rf64: Rf64Mode::Never,
+            fmt: None,
+            options: Vec::new(),
+        }
+    }
 }
 
 impl Muxer for WavMuxer {
@@ -58,27 +126,66 @@ impl Muxer for WavMuxer {
         let sample_rate = params.sample_rate;
         let block_align = nb_channels * (bits_per_sample / 8);
         let byte_rate = sample_rate * block_align as u32;
+        let fmt = WavFmt {
+            format_tag,
+            channels: nb_channels,
+            sample_rate,
+            byte_rate,
+            block_align,
+            bits_per_sample,
+        };
+        self.fmt = Some(fmt);
 
-        // RIFF header
-        io.write_bytes(b"RIFF")?;
-        self.riff_size_pos = 4; // position of the size field
-        io.write_u32le(0)?; // placeholder for RIFF size
-        io.write_bytes(b"WAVE")?;
+        // RF64 auto mode cannot patch the header on a non-seekable output
+        // (wav_init() in wavenc.c demotes it to "never").
+        if self.rf64 == Rf64Mode::Auto && !io.is_seekable() {
+            self.rf64 = Rf64Mode::Never;
+        }
+
+        if self.rf64 == Rf64Mode::Always {
+            // RF64 header: the real sizes live in ds64.
+            io.write_bytes(b"RF64")?;
+            self.riff_size_pos = 4;
+            io.write_u32le(u32::MAX)?;
+            io.write_bytes(b"WAVE")?;
+
+            io.write_bytes(b"ds64")?;
+            io.write_u32le(28)?;
+            self.ds64_pos = io.tell()?;
+            io.write_u64le(0)?; // RF64 chunk size
+            io.write_u64le(0)?; // data chunk size
+            io.write_u64le(0)?; // sample count
+            io.write_u32le(0)?; // table entries for non-'data' chunks
+        } else {
+            // RIFF header
+            io.write_bytes(b"RIFF")?;
+            self.riff_size_pos = 4; // position of the size field
+            io.write_u32le(0)?; // placeholder for RIFF size
+            io.write_bytes(b"WAVE")?;
+        }
 
         // fmt chunk
-        io.write_bytes(b"fmt ")?;
-        io.write_u32le(16)?; // fmt chunk size (PCM = 16 bytes)
-        io.write_u16le(format_tag)?;
-        io.write_u16le(nb_channels)?;
-        io.write_u32le(sample_rate)?;
-        io.write_u32le(byte_rate)?;
-        io.write_u16le(block_align)?;
-        io.write_u16le(bits_per_sample)?;
+        self.fmt_pos = io.tell()?;
+        fmt.write_chunk(io)?;
+
+        if self.rf64 == Rf64Mode::Auto {
+            // Reserve the ds64 slot: at trailer time fmt + JUNK is overwritten
+            // by ds64 + fmt if the file grew past 4 GiB.
+            io.write_bytes(b"JUNK")?;
+            io.write_u32le(28)?;
+            for _ in 0..28 {
+                io.write_u8(0)?;
+            }
+        }
 
         // data chunk header
         io.write_bytes(b"data")?;
         self.data_size_pos = io.tell()?;
-        io.write_u32le(0)?; // placeholder for data size
+        io.write_u32le(if self.rf64 == Rf64Mode::Always {
+            u32::MAX
+        } else {
+            0 // placeholder for data size
+        })?;
         self.data_offset = io.tell()?;
 
         io.flush()?;
@@ -95,27 +202,94 @@ impl Muxer for WavMuxer {
     fn write_trailer(&mut self, io: &mut BufferedIo) -> Result<()> {
         io.flush()?;
 
-        if io.is_seekable() {
-            // Pad to even boundary if data size is odd
-            if !self.data_size.is_multiple_of(2) {
-                io.write_u8(0)?;
-                io.flush()?;
-            }
+        if !io.is_seekable() {
+            return Ok(());
+        }
 
-            // Patch RIFF size: data_size + 36 (WAVE tag + fmt chunk + data chunk header)
-            // 36 = 4 (WAVE) + 8 (fmt header) + 16 (fmt data) + 8 (data header)
-            let riff_size = self.data_size + 36;
-            io.seek(self.riff_size_pos)?;
-            io.write_u32le(riff_size as u32)?;
-
-            // Patch data chunk size
-            io.seek(self.data_size_pos)?;
-            io.write_u32le(self.data_size as u32)?;
-
+        // Pad to even boundary if data size is odd
+        if !self.data_size.is_multiple_of(2) {
+            io.write_u8(0)?;
             io.flush()?;
         }
 
+        let file_size = io.tell()?;
+        let riff_size = file_size.saturating_sub(8);
+        // Same trigger as wavenc.c: the size fields no longer fit in 32 bits.
+        let needs_rf64 = riff_size > u64::from(u32::MAX) || self.data_size > u64::from(u32::MAX);
+        let samples = match &self.fmt {
+            Some(fmt) if fmt.block_align > 0 => self.data_size / u64::from(fmt.block_align),
+            _ => 0,
+        };
+
+        match self.rf64 {
+            Rf64Mode::Always => {
+                // Fill the ds64 chunk reserved by write_header().
+                io.seek(self.ds64_pos)?;
+                io.write_u64le(riff_size)?;
+                io.write_u64le(self.data_size)?;
+                io.write_u64le(samples)?;
+                io.write_u32le(0)?;
+            }
+            Rf64Mode::Auto if needs_rf64 => {
+                // Rewrite RIFF as RF64 and fmt + JUNK as ds64 + fmt, exactly
+                // like wav_write_trailer().
+                let fmt = self.fmt.ok_or(Error::InvalidData)?;
+                io.seek(0)?;
+                io.write_bytes(b"RF64")?;
+                io.write_u32le(u32::MAX)?;
+
+                io.seek(self.fmt_pos)?;
+                io.write_bytes(b"ds64")?;
+                io.write_u32le(28)?;
+                io.write_u64le(riff_size)?;
+                io.write_u64le(self.data_size)?;
+                io.write_u64le(samples)?;
+                io.write_u32le(0)?;
+                fmt.write_chunk(io)?;
+
+                // The data chunk size field is 0xFFFFFFFF in RF64.
+                io.seek(self.data_size_pos)?;
+                io.write_u32le(u32::MAX)?;
+            }
+            _ => {
+                if self.data_size < u64::from(u32::MAX) {
+                    io.seek(self.data_size_pos)?;
+                    io.write_u32le(self.data_size as u32)?;
+                }
+                if riff_size > u64::from(u32::MAX) {
+                    tracing::warn!(
+                        riff_size,
+                        "WAV file size exceeds 4 GiB: use rf64=auto or rf64=always"
+                    );
+                } else {
+                    io.seek(self.riff_size_pos)?;
+                    io.write_u32le(riff_size as u32)?;
+                }
+            }
+        }
+
+        io.seek(file_size)?;
+        io.flush()?;
         Ok(())
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
+        if key != "rf64" {
+            return Ok(());
+        }
+        self.rf64 = match value {
+            "always" | "1" => Rf64Mode::Always,
+            "auto" | "-1" => Rf64Mode::Auto,
+            "never" | "0" => Rf64Mode::Never,
+            _ => return Err(Error::InvalidArgument),
+        };
+        self.options.retain(|(k, _)| k != key);
+        self.options.push((key.to_string(), value.to_string()));
+        Ok(())
+    }
+
+    fn options(&self) -> &[(String, String)] {
+        &self.options
     }
 }
 
@@ -138,12 +312,7 @@ impl MuxerFactory for WavMuxerFactory {
     }
 
     fn create(&self) -> Result<Box<dyn Muxer>> {
-        Ok(Box::new(WavMuxer {
-            data_offset: 0,
-            data_size: 0,
-            riff_size_pos: 0,
-            data_size_pos: 0,
-        }))
+        Ok(Box::new(WavMuxer::new()))
     }
 }
 
