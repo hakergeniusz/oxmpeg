@@ -11,7 +11,7 @@ use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::Muxer;
 
-use crate::atoms;
+use crate::atoms::{self, FragSample};
 
 /// Per-track state accumulated during muxing.
 pub struct TrackState {
@@ -74,6 +74,12 @@ pub struct TrackState {
     /// Whether the last subtitle sample written is an empty end sample
     /// (FFmpeg's `last_sample_is_subtitle_end` in movenc.c).
     pub subtitle_last_is_end: bool,
+
+    // Fragmented output (only used when fragmentation is enabled).
+    /// Samples buffered for the fragment currently being built.
+    pub frag_samples: Vec<FragSample>,
+    /// DTS of the first sample of the track; the `tfdt` base.
+    pub start_dts: Option<i64>,
 }
 
 /// One ASS `[V4+ Styles]` row, reduced to what timed-text styling needs.
@@ -104,11 +110,32 @@ impl TrackState {
     }
 }
 
+/// Fragmentation knobs, the subset of FFmpeg's `movflags` that changes the
+/// file layout. Enabling fragmentation switches the muxer to the streaming
+/// layout of `movflags +frag_keyframe+empty_moov`: `ftyp` + `moov` with
+/// `mvex` first, then one `moof`+`mdat` per fragment, so no box size ever has
+/// to be patched and the output can go to a non-seekable pipe.
+#[derive(Clone, Copy, Default)]
+pub struct FragmentOptions {
+    /// Start a new fragment at every video keyframe.
+    pub frag_keyframe: bool,
+    /// Start a new fragment at every packet.
+    pub frag_every_frame: bool,
+    /// Start a new fragment once the pending data reaches this many bytes
+    /// (0 = no size limit).
+    pub frag_size: u32,
+    /// Signal `default-base-is-moof` in tfhd instead of an absolute
+    /// `base_data_offset` (`-movflags +default_base_moof`).
+    pub default_base_moof: bool,
+}
+
 /// Options for controlling MP4 muxer behavior.
 #[derive(Default)]
 pub struct Mp4MuxerOptions {
     /// Place moov before mdat for progressive playback (equivalent to `-movflags +faststart`).
     pub faststart: bool,
+    /// Write fragmented MP4 (`None` = regular two-pass MP4).
+    pub fragment: Option<FragmentOptions>,
 }
 
 /// MP4 muxer state.
@@ -124,6 +151,10 @@ pub struct Mp4Muxer {
     faststart: bool,
     /// Chapters to write into moov/udta/chpl.
     chapters: Vec<Chapter>,
+    /// Fragmented output options (`None` = regular two-pass MP4).
+    fragment: Option<FragmentOptions>,
+    /// Sequence number of the next `moof` (mfhd).
+    frag_sequence: u32,
 }
 
 impl Default for Mp4Muxer {
@@ -141,6 +172,9 @@ impl Mp4Muxer {
             movie_timescale: 1000,
             faststart: false,
             chapters: Vec::new(),
+            fragment: None,
+            // FFmpeg's mov->fragments is zero-initialized and written as-is.
+            frag_sequence: 0,
         }
     }
 
@@ -152,6 +186,8 @@ impl Mp4Muxer {
             movie_timescale: 1000,
             faststart: options.faststart,
             chapters: Vec::new(),
+            fragment: options.fragment,
+            frag_sequence: 0,
         }
     }
 
@@ -168,8 +204,9 @@ impl Muxer for Mp4Muxer {
             return Err(Error::StreamNotFound);
         }
 
-        // Two-pass muxing requires seek to patch mdat size
-        if !io.is_seekable() {
+        // Two-pass muxing requires seek to patch mdat size; fragmented
+        // output is fully sequential and works on a pipe.
+        if self.fragment.is_none() && !io.is_seekable() {
             return Err(Error::Other("MP4 muxer requires seekable output".into()));
         }
 
@@ -224,6 +261,8 @@ impl Muxer for Mp4Muxer {
                 tx3g_bg_color: sub_defaults.bg_color,
                 ass_styles: sub_defaults.ass_styles,
                 subtitle_last_is_end: false,
+                frag_samples: Vec::new(),
+                start_dts: None,
             });
         }
 
@@ -255,6 +294,17 @@ impl Muxer for Mp4Muxer {
         let ftyp = atoms::write_ftyp(has_video, has_audio);
         io.write_bytes(&ftyp)?;
 
+        if self.fragment.is_some() {
+            // Streaming layout: ftyp + moov (with mvex) now, moof+mdat per
+            // fragment later. faststart does not apply (movenc.c ignores it
+            // for fragmented output too).
+            let moov =
+                atoms::write_moov_fragmented(&self.tracks, self.movie_timescale, &self.chapters);
+            io.write_bytes(&moov)?;
+            io.flush()?;
+            return Ok(());
+        }
+
         // Write extended mdat header (16 bytes: size=1 + "mdat" + largesize placeholder)
         self.mdat_pos = io.tell()?;
         io.write_u32be(1)?; // size = 1 means "use largesize"
@@ -270,6 +320,14 @@ impl Muxer for Mp4Muxer {
         let track_idx = self
             .find_track(packet.stream_index)
             .ok_or(Error::StreamNotFound)?;
+
+        // Fragmented output takes every packet (any media type) into the
+        // fragment buffer first, like FFmpeg's mov_write_packet() fragment
+        // path, because the streaming layout has no ordinary mdat to write
+        // into and the sample tables stay empty.
+        if self.fragment.is_some() {
+            return self.write_packet_fragmented(io, packet, track_idx);
+        }
 
         // Subtitle samples need cue-boundary handling (empty samples at
         // gaps and at the ends) plus tx3g sample conversion.
@@ -328,6 +386,13 @@ impl Muxer for Mp4Muxer {
     }
 
     fn write_trailer(&mut self, io: &mut BufferedIo) -> Result<()> {
+        if self.fragment.is_some() {
+            // Flush the last fragment; no mdat size or moov patching here.
+            self.flush_fragment(io)?;
+            io.flush()?;
+            return Ok(());
+        }
+
         io.flush()?;
 
         // Terminate dangling subtitle cues with an empty end sample, like
@@ -371,6 +436,32 @@ impl Muxer for Mp4Muxer {
         }
 
         Ok(())
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "movflags" => {
+                for flag in value.split('+').filter(|flag| !flag.is_empty()) {
+                    match flag {
+                        "faststart" => self.faststart = true,
+                        "frag_keyframe" => self.frag_options().frag_keyframe = true,
+                        "frag_every_frame" => self.frag_options().frag_every_frame = true,
+                        "default_base_moof" => self.frag_options().default_base_moof = true,
+                        // empty_moov is implied by our fragmented layout (the
+                        // moov is always written before any sample) and the
+                        // remaining FFmpeg flags do not change our box layout.
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            "frag_size" => {
+                self.frag_options().frag_size =
+                    value.parse().map_err(|_| Error::InvalidArgument)?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -462,6 +553,124 @@ impl Mp4Muxer {
             ))
         })?;
         self.write_subtitle_sample(io, track_idx, &sample, duration)
+    }
+
+    /// Fragmentation options, creating them on first use (enabling
+    /// fragmentation).
+    fn frag_options(&mut self) -> &mut FragmentOptions {
+        self.fragment.get_or_insert_with(FragmentOptions::default)
+    }
+
+    /// Fragment path of [`Muxer::write_packet`]: buffer the sample and cut a
+    /// fragment at keyframes, exactly like the flush conditions in FFmpeg's
+    /// `mov_write_single_packet()`.
+    fn write_packet_fragmented(
+        &mut self,
+        io: &mut BufferedIo,
+        packet: &Packet,
+        track_idx: usize,
+    ) -> Result<()> {
+        let options = self.fragment.unwrap_or_default();
+        // FFmpeg defaults to frag_keyframe when fragmenting without a trigger.
+        let frag_keyframe =
+            options.frag_keyframe || (!options.frag_every_frame && options.frag_size == 0);
+        let pending_bytes: u64 = self
+            .tracks
+            .iter()
+            .flat_map(|t| t.frag_samples.iter())
+            .map(|s| s.data.len() as u64)
+            .sum();
+        let data_len = packet.data.data().len() as u64;
+        let is_key = packet.flags.contains(PacketFlags::KEY);
+        let is_video = self.tracks[track_idx].media_type == MediaType::Video;
+        let track_pending = !self.tracks[track_idx].frag_samples.is_empty();
+        let cut = (frag_keyframe && is_video && track_pending && is_key)
+            || options.frag_every_frame
+            || (options.frag_size > 0 && pending_bytes + data_len >= options.frag_size as u64);
+        if cut {
+            self.flush_fragment(io)?;
+        }
+
+        let dts = if packet.dts != i64::MIN {
+            packet.dts
+        } else if packet.pts != i64::MIN {
+            packet.pts
+        } else {
+            0
+        };
+        let duration = if packet.duration > 0 {
+            packet.duration as u32
+        } else {
+            1
+        };
+        let cts = if packet.pts != i64::MIN && packet.dts != i64::MIN {
+            (packet.pts - packet.dts) as i32
+        } else {
+            0
+        };
+
+        let track = &mut self.tracks[track_idx];
+        track.start_dts.get_or_insert(dts);
+        track.frag_samples.push(FragSample {
+            data: packet.data.data().to_vec(),
+            dts,
+            duration,
+            cts,
+            is_key,
+        });
+        track.duration_ts += duration as u64;
+        Ok(())
+    }
+
+    /// Write the buffered samples as one `moof`+`mdat` pair and reset the
+    /// buffers (`mov_flush_fragment()` in movenc.c).
+    fn flush_fragment(&mut self, io: &mut BufferedIo) -> Result<()> {
+        if self.tracks.iter().all(|t| t.frag_samples.is_empty()) {
+            return Ok(());
+        }
+        let options = self.fragment.unwrap_or_default();
+        let moof_start = io.tell()?;
+
+        // First pass: measure the moof with a zero data offset. Every field is
+        // fixed-width, so the second pass with the real offsets is the same
+        // size (mov_write_moof_tag() also builds the box twice).
+        let probe = atoms::write_moof(
+            self.frag_sequence,
+            &self.tracks,
+            moof_start,
+            options.default_base_moof,
+            0,
+        );
+        let moof_size = probe.len() as u64;
+        let moof = atoms::write_moof(
+            self.frag_sequence,
+            &self.tracks,
+            moof_start,
+            options.default_base_moof,
+            moof_size,
+        );
+        debug_assert_eq!(moof.len() as u64, moof_size);
+
+        let payload_size: u64 = self
+            .tracks
+            .iter()
+            .flat_map(|t| t.frag_samples.iter())
+            .map(|s| s.data.len() as u64)
+            .sum();
+        let mdat_size = u32::try_from(payload_size + 8)
+            .map_err(|_| Error::Other("fragment mdat too large".into()))?;
+
+        io.write_bytes(&moof)?;
+        io.write_u32be(mdat_size)?;
+        io.write_bytes(b"mdat")?;
+        for track in &mut self.tracks {
+            for sample in track.frag_samples.drain(..) {
+                io.write_bytes(&sample.data)?;
+            }
+        }
+        self.frag_sequence += 1;
+        io.flush()?;
+        Ok(())
     }
 
     /// Build moov with chunk offsets adjusted for faststart relocation.
@@ -1546,6 +1755,139 @@ mod tests {
         }
     }
 
+    /// Non-seekable writer that shares its buffer, so a test can inspect the
+    /// bytes a pipe would have received.
+    #[derive(Clone)]
+    struct SharedPipeWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl oxmpeg_format::io::IoContext for SharedPipeWriter {
+        fn read(&mut self, _buf: &mut [u8]) -> oxmpeg_core::error::Result<usize> {
+            Ok(0)
+        }
+        fn write(&mut self, buf: &[u8]) -> oxmpeg_core::error::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn seek(&mut self, _pos: std::io::SeekFrom) -> oxmpeg_core::error::Result<u64> {
+            Err(Error::Other("not seekable".into()))
+        }
+        fn tell(&mut self) -> oxmpeg_core::error::Result<u64> {
+            Ok(self.0.lock().unwrap().len() as u64)
+        }
+        fn size(&mut self) -> oxmpeg_core::error::Result<u64> {
+            Ok(self.0.lock().unwrap().len() as u64)
+        }
+        fn is_seekable(&self) -> bool {
+            false
+        }
+    }
+
+    /// Fragment a short H.264 stream into a non-seekable sink and read it back
+    /// with the demuxer: ftyp+moov(mvex) then one moof+mdat per keyframe.
+    #[test]
+    fn test_fragmented_output_non_seekable_roundtrip() {
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+            fragment: Some(FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut io = BufferedIo::new(Box::new(SharedPipeWriter(sink.clone())));
+
+        muxer.write_header(&mut io, &[stream]).unwrap();
+
+        let payloads: Vec<Vec<u8>> = (0..5).map(|i| vec![0xA0 + i as u8; 100 + i * 7]).collect();
+        for (i, payload) in payloads.iter().enumerate() {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(payload);
+            pkt.stream_index = 0;
+            pkt.pts = i as i64;
+            pkt.dts = i as i64;
+            pkt.duration = 1;
+            // Keyframes at 0 and 3 cut fragments of 3 and 2 samples.
+            if i == 0 || i == 3 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = sink.lock().unwrap().clone();
+
+        // Sequential layout: no size patching, one moof+mdat per fragment.
+        let boxes = parse_top_level_boxes(&data);
+        let types: Vec<&str> = boxes.iter().map(|(t, _, _)| t.as_str()).collect();
+        assert_eq!(types, vec!["ftyp", "moov", "moof", "mdat", "moof", "mdat"]);
+        for name in [
+            b"mvex", b"trex", b"mfhd", b"traf", b"tfhd", b"tfdt", b"trun",
+        ] {
+            assert!(
+                data.windows(4).any(|w| w == name),
+                "missing box {}",
+                String::from_utf8_lossy(name)
+            );
+        }
+
+        // Demux it back: same packets, same PTS/DTS.
+        let path = std::env::temp_dir().join("oxmpeg_test_mp4_frag_roundtrip.mp4");
+        std::fs::write(&path, &data).expect("write fragmented mp4");
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::H264);
+        assert!(header.duration > 0, "fragmented duration must be derived");
+
+        let mut got = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            got.push((pkt.dts, pkt.pts, pkt.data.data().to_vec()));
+        }
+        assert_eq!(got.len(), payloads.len());
+        for (i, (dts, pts, data)) in got.iter().enumerate() {
+            assert_eq!(*dts, i as i64);
+            assert_eq!(*pts, i as i64);
+            assert_eq!(data, &payloads[i]);
+        }
+        std::fs::remove_file(&path).ok();
+
+        // And ffprobe must accept the pipe bytes.
+        let probe_path = std::env::temp_dir().join("oxmpeg_test_mp4_frag_probe.mp4");
+        std::fs::write(&probe_path, &data).unwrap();
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+                probe_path.to_str().unwrap(),
+            ])
+            .output();
+        std::fs::remove_file(&probe_path).ok();
+        if let Ok(result) = output {
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(stdout.contains("\"codec_type\": \"video\""));
+            assert!(stdout.contains("\"width\": 320"));
+        }
+    }
+
     /// Non-seekable I/O for testing the seekable guard.
     struct NonSeekableIo(Vec<u8>);
 
@@ -1764,6 +2106,8 @@ mod tests {
             tx3g_bg_color: 0,
             ass_styles: Vec::new(),
             subtitle_last_is_end: false,
+            frag_samples: Vec::new(),
+            start_dts: None,
         };
 
         let moov = atoms::write_moov(&[track], 1000, &[]);
@@ -1803,7 +2147,10 @@ mod tests {
         params.extradata = test_avcc();
         let stream = Stream::new(0, params);
 
-        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions { faststart: true });
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+            faststart: true,
+            ..Default::default()
+        });
         let file_io = FileIo::create(tmp_path).expect("create file");
         let mut io = BufferedIo::new(Box::new(file_io));
 
@@ -1850,7 +2197,10 @@ mod tests {
         params.extradata = test_avcc();
         let stream = Stream::new(0, params);
 
-        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions { faststart: true });
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+            faststart: true,
+            ..Default::default()
+        });
         let file_io = FileIo::create(tmp_path).expect("create file");
         let mut io = BufferedIo::new(Box::new(file_io));
 
@@ -1907,7 +2257,10 @@ mod tests {
         params.extradata = test_avcc();
         let stream = Stream::new(0, params);
 
-        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions { faststart: true });
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+            faststart: true,
+            ..Default::default()
+        });
         let file_io = FileIo::create(tmp_path).expect("create file");
         let mut io = BufferedIo::new(Box::new(file_io));
 
@@ -2135,7 +2488,10 @@ mod tests {
         params.extradata = test_avcc();
         let stream = Stream::new(0, params);
 
-        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions { faststart: true });
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+            faststart: true,
+            ..Default::default()
+        });
         let file_io = FileIo::create(tmp_path).expect("create file");
         let mut io = BufferedIo::new(Box::new(file_io));
         muxer.write_header(&mut io, &[stream]).unwrap();
