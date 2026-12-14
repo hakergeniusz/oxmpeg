@@ -87,6 +87,7 @@ members = [
     "codecs/oxmpeg-codec-hevc-dsp",
     "codecs/oxmpeg-codec-hevc-refs",
     "codecs/oxmpeg-codec-hevc",
+    "codecs/oxmpeg-codec-jpegxl",
 ]
 resolver = "3"
 

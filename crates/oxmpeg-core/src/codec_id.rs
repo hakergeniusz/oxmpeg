@@ -24,6 +24,7 @@ pub enum CodecId {
     Av1 = 225,    // AV_CODEC_ID_AV1
     Ffv1 = 33,    // AV_CODEC_ID_FFV1
     Prores = 147, // AV_CODEC_ID_PRORES
+    JpegXl = 255, // AV_CODEC_ID_JPEGXL
 
     // Audio codecs — start at 0x10000 per FFmpeg
     PcmS16le = 0x10000,
@@ -97,6 +98,7 @@ impl CodecId {
             CodecId::Hevc => "hevc",
             CodecId::Ffv1 => "ffv1",
             CodecId::Prores => "prores",
+            CodecId::JpegXl => "jpegxl",
             CodecId::PcmS16le => "pcm_s16le",
             CodecId::PcmS16be => "pcm_s16be",
             CodecId::PcmU16le => "pcm_u16le",
@@ -166,6 +168,7 @@ impl CodecId {
             "hevc" | "h265" | "libx265" => Self::Hevc,
             "ffv1" => Self::Ffv1,
             "prores" => Self::Prores,
+            "jpegxl" | "libjxl" | "jxl" => Self::JpegXl,
             "pcm_s16le" => Self::PcmS16le,
             "pcm_s16be" => Self::PcmS16be,
             "pcm_u16le" => Self::PcmU16le,
@@ -240,6 +243,7 @@ mod tests {
             CodecId::Av1,
             CodecId::Ffv1,
             CodecId::Prores,
+            CodecId::JpegXl,
             CodecId::PcmS16le,
             CodecId::PcmS16be,
             CodecId::PcmU16le,
@@ -307,6 +311,17 @@ mod tests {
         // that starts at AV_CODEC_ID_FIRST_SUBTITLE = 0x17000.
         assert_eq!(CodecId::SubPgs as u32, 0x17006);
         assert_eq!(CodecId::SubPgs.name(), "hdmv_pgs_subtitle");
+    }
+
+    #[test]
+    fn jpegxl_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_JPEGXL = 255 in current FFmpeg (libavcodec/codec_id.h,
+        // verified by compiling against the system header). The neighbouring
+        // WebP slot (170) is deliberately not claimed here.
+        assert_eq!(CodecId::JpegXl as u32, 255);
+        assert_eq!(CodecId::JpegXl.name(), "jpegxl");
+        assert_eq!(CodecId::from_name("libjxl"), Some(CodecId::JpegXl));
+        assert_eq!(CodecId::from_name("jxl"), Some(CodecId::JpegXl));
     }
 
     #[test]

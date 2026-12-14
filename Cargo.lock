@@ -2628,6 +2628,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-jpegxl"
+version = "0.3.0"
+dependencies = [
+ "oxmpeg-core",
+]
+
+[[package]]
 name = "oxmpeg-codec-mjpeg"
 version = "0.3.0"
 dependencies = [
@@ -3302,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-nvcodec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "libloading",
