@@ -75,6 +75,7 @@ fn c_copy_alias_preserves_verified_remux_options() {
     let opts = ok(&["-i", "in.mp4", "-c", "copy", "-y", "out.mkv"]);
     assert!(opts.copy_video);
     assert!(opts.copy_audio);
+    assert!(opts.copy_subtitle);
     assert!(opts.overwrite);
     assert_eq!(opts.inputs, vec!["in.mp4"]);
     assert_eq!(opts.output.as_deref(), Some("out.mkv"));
@@ -95,7 +96,20 @@ fn stream_specific_codec_aliases() {
     ]);
     assert!(opts.copy_video);
     assert_eq!(opts.audio_codec.as_deref(), Some("pcm_s16le"));
-    assert_eq!(opts.subtitle_codec.as_deref(), Some("copy"));
+    assert!(opts.copy_subtitle);
+    assert_eq!(opts.subtitle_codec, None);
+
+    // -c:s <codec> clears a previous copy and selects the encoder.
+    let opts = ok(&[
+        "-i", "in.mkv", "-c:s", "copy", "-c:s", "srt", "-map", "0:s:0", "out.mkv",
+    ]);
+    assert!(!opts.copy_subtitle);
+    assert_eq!(opts.subtitle_codec.as_deref(), Some("srt"));
+
+    // -c <video codec> does not apply to subtitle streams, -c copy does.
+    let opts = ok(&["-i", "in.mkv", "-c", "h264", "out.mkv"]);
+    assert_eq!(opts.subtitle_codec, None);
+    assert!(!opts.copy_subtitle);
 }
 
 #[test]
@@ -181,6 +195,14 @@ fn map_specs_supported_and_rejected() {
         parse_map_spec("0:a:1"),
         Ok(MapTarget::Audio { file: 0, index: 1 })
     );
+    assert_eq!(
+        parse_map_spec("0:s"),
+        Ok(MapTarget::Subtitle { file: 0, index: 0 })
+    );
+    assert_eq!(
+        parse_map_spec("0:s:2"),
+        Ok(MapTarget::Subtitle { file: 0, index: 2 })
+    );
 
     // Multi-input: any file index is accepted now.
     assert_eq!(parse_map_spec("1"), Ok(MapTarget::All { file: 1 }));
@@ -201,7 +223,7 @@ fn map_specs_supported_and_rejected() {
     );
 
     for bad in [
-        "-0:v", "0:s", "0:v:x", "0:v:1:2", "abc", "0:t:0", "[]", "[a b]", "[v", "1.5",
+        "-0:v", "0:d", "0:v:x", "0:v:1:2", "abc", "0:t:0", "[]", "[a b]", "[v", "1.5",
     ] {
         let e = parse_map_spec(bad).unwrap_err();
         assert!(!e.is_empty(), "empty error for {bad}");
@@ -1583,6 +1605,297 @@ fn cli_filter_complex_works_end_to_end() {
             "graph {graph:?}: stderr {stderr:?} lacks {needle:?}"
         );
     }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end through the CLI binary: subtitle -map / -c:s
+// ---------------------------------------------------------------------------
+
+/// Write a Matroska file with one video, one audio and one SubRip track.
+///
+/// The video/audio payloads are opaque (only the subtitle stream is ever
+/// selected), but their parameters are complete so stream probing has
+/// nothing to decode.
+fn write_subtitle_source_mkv(path: &std::path::Path) {
+    use oxmpeg_codec::decoder::CodecParameters;
+    use oxmpeg_core::codec_id::CodecId;
+    use oxmpeg_core::packet::{Packet, PacketFlags};
+    use oxmpeg_format::context::OutputContext;
+    use oxmpeg_format::demuxer::Stream;
+
+    // VP9 and Opus: codecs both the Matroska muxer and the WebM demuxer know,
+    // so the fixture reads back as a normal three-track file.
+    let mut video_params = CodecParameters::new(CodecId::Vp9, MediaType::Video);
+    video_params.width = 32;
+    video_params.height = 32;
+    video_params.pixel_format = PixelFormat::Yuv420p;
+    let mut video = Stream::new(0, video_params);
+    video.time_base = Rational::new(1, 1000);
+
+    let mut audio_params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
+    audio_params.sample_rate = 48000;
+    audio_params.sample_format = SampleFormat::S16;
+    audio_params.channel_layout = ChannelLayout::mono();
+    let mut audio = Stream::new(1, audio_params);
+    audio.time_base = Rational::new(1, 1000);
+
+    let sub_params = CodecParameters::new(CodecId::SubSrt, MediaType::Subtitle);
+    let mut subtitle = Stream::new(2, sub_params);
+    subtitle.time_base = Rational::new(1, 1000);
+
+    let mut out = OutputContext::create(
+        path.to_str().unwrap(),
+        "matroska",
+        &[video, audio, subtitle],
+    )
+    .unwrap();
+
+    let mut video_pkt = Packet::from_slice(&[0u8; 64]);
+    video_pkt.pts = 0;
+    video_pkt.dts = 0;
+    video_pkt.duration = 1000;
+    video_pkt.flags.insert(PacketFlags::KEY);
+    out.write_packet(&video_pkt).unwrap();
+
+    let mut audio_pkt = Packet::from_slice(&[0u8; 512]);
+    audio_pkt.stream_index = 1;
+    audio_pkt.pts = 0;
+    audio_pkt.dts = 0;
+    audio_pkt.duration = 1000;
+    out.write_packet(&audio_pkt).unwrap();
+
+    // Matroska S_TEXT/UTF8 blocks hold the SubRip cue itself (timing line and
+    // text, without the numeric index), so the stream decodes as SRT.
+    for (pts, duration, text) in SUBTITLE_CUES {
+        let mut pkt = Packet::from_slice(text.as_bytes());
+        pkt.stream_index = 2;
+        pkt.pts = pts;
+        pkt.dts = pts;
+        pkt.duration = duration;
+        out.write_packet(&pkt).unwrap();
+    }
+    out.finish().unwrap();
+}
+
+/// (pts ms, duration ms, SRT cue payload) of the fixture's subtitle track.
+const SUBTITLE_CUES: [(i64, i64, &str); 2] = [
+    (
+        1000,
+        2000,
+        "00:00:01,000 --> 00:00:03,000
+Hello oxmpeg",
+    ),
+    (
+        4000,
+        1500,
+        "00:00:04,000 --> 00:00:05,500
+Second cue",
+    ),
+];
+
+/// Demux `path` and return (codec id, payload) of every subtitle packet.
+fn read_subtitle_packets(path: &std::path::Path) -> Vec<(oxmpeg_core::codec_id::CodecId, Vec<u8>)> {
+    use oxmpeg_format::context::InputContext;
+
+    let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
+    ctx.find_stream_info().unwrap();
+    let mut out = Vec::new();
+    loop {
+        match ctx.read_packet() {
+            Ok(p) => {
+                let stream = &ctx.streams[p.stream_index];
+                assert_eq!(stream.codec_params.media_type, MediaType::Subtitle);
+                out.push((stream.codec_params.codec_id, p.data.data().to_vec()));
+            }
+            Err(oxmpeg_core::error::Error::Eof) => break,
+            Err(e) => panic!("read_packet: {e}"),
+        }
+    }
+    out
+}
+
+/// Cue text carried by a subtitle frame (plane 0 of a zero-sized video frame,
+/// see the oxmpeg-subtitle-oxideav adapter).
+fn subtitle_carrier_text(frame: &Frame) -> String {
+    let video = frame.video().expect("subtitle carrier frame");
+    let plane = video.planes.first().expect("carrier plane");
+    let bytes = plane.buffer.data();
+    let start = plane.offset.min(bytes.len());
+    let end = start.saturating_add(plane.linesize).min(bytes.len());
+    String::from_utf8_lossy(&bytes[start..end]).into_owned()
+}
+
+/// Decode every subtitle packet of `path` back to cue text.
+fn decode_subtitle_texts(path: &std::path::Path) -> Vec<String> {
+    use oxmpeg_codec::decoder::DecoderBuilder;
+    use oxmpeg_format::context::InputContext;
+
+    let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
+    ctx.find_stream_info().unwrap();
+    assert_eq!(ctx.streams.len(), 1, "expected one output stream");
+    let mut dec = DecoderBuilder::new(ctx.streams[0].codec_params.clone())
+        .open()
+        .unwrap();
+    let mut texts = Vec::new();
+    loop {
+        match ctx.read_packet() {
+            Ok(p) => {
+                dec.send_packet(Some(&p)).unwrap();
+                while let Ok(frame) = dec.receive_frame() {
+                    texts.push(subtitle_carrier_text(&frame));
+                }
+            }
+            Err(oxmpeg_core::error::Error::Eof) => break,
+            Err(e) => panic!("read_packet: {e}"),
+        }
+    }
+    dec.send_packet(None).unwrap();
+    while let Ok(frame) = dec.receive_frame() {
+        texts.push(subtitle_carrier_text(&frame));
+    }
+    texts
+}
+
+/// Extract the first subtitle stream of `path` with FFmpeg as SRT and return
+/// its cue text lines, or None when ffmpeg is missing or fails.
+fn ffmpeg_subtitle_texts(path: &std::path::Path) -> Option<Vec<String>> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:s:0", "-f", "srt", "-"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cues = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.contains("-->") || line.parse::<u32>().is_ok() {
+            continue;
+        }
+        cues.push(line.to_string());
+    }
+    Some(cues)
+}
+
+#[test]
+fn subtitle_stream_mapping_and_transcoding_end_to_end() {
+    use oxmpeg_core::codec_id::CodecId;
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-sub-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.mkv");
+    write_subtitle_source_mkv(&input);
+
+    let run = |args: &[&str], output: &std::path::Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .args(args)
+            .arg("-y")
+            .arg(output)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // -c:s copy: cue payloads are remuxed unchanged.
+    let copied = dir.join("copy.mkv");
+    run(
+        &[
+            "-i",
+            input.to_str().unwrap(),
+            "-map",
+            "0:s:0",
+            "-c:s",
+            "copy",
+        ],
+        &copied,
+    );
+    let packets = read_subtitle_packets(&copied);
+    assert_eq!(packets.len(), 2);
+    assert!(packets.iter().all(|(id, _)| *id == CodecId::SubSrt));
+    for (packet, (_, _, text)) in packets.iter().zip(SUBTITLE_CUES) {
+        assert_eq!(packet.1, text.as_bytes(), "copy must be bit-exact");
+    }
+
+    // Cross-check the source cues with FFmpeg when it is installed.
+    if let Some(cues) = ffmpeg_subtitle_texts(&input) {
+        assert_eq!(cues, vec!["Hello oxmpeg", "Second cue"]);
+    }
+
+    // -c:s srt: decode to cues and re-encode; timings survive.
+    let encoded = dir.join("encoded.mkv");
+    run(
+        &[
+            "-i",
+            input.to_str().unwrap(),
+            "-map",
+            "0:s:0",
+            "-c:s",
+            "srt",
+        ],
+        &encoded,
+    );
+    let packets = read_subtitle_packets(&encoded);
+    assert_eq!(packets.len(), 2);
+    let first = String::from_utf8_lossy(&packets[0].1).into_owned();
+    assert!(first.contains("00:00:01,000 --> 00:00:03,000"), "{first:?}");
+    assert!(first.contains("Hello oxmpeg"), "{first:?}");
+    let second = String::from_utf8_lossy(&packets[1].1).into_owned();
+    assert!(
+        second.contains("00:00:04,000 --> 00:00:05,500"),
+        "{second:?}"
+    );
+    let texts = decode_subtitle_texts(&encoded);
+    assert_eq!(texts, vec!["Hello oxmpeg", "Second cue"], "{texts:?}");
+
+    // -c:s webvtt: converted to the WebVTT text encoder.
+    let webvtt = dir.join("webvtt.mkv");
+    run(
+        &[
+            "-i",
+            input.to_str().unwrap(),
+            "-map",
+            "0:s:0",
+            "-c:s",
+            "webvtt",
+        ],
+        &webvtt,
+    );
+    let packets = read_subtitle_packets(&webvtt);
+    assert!(packets.iter().all(|(id, _)| *id == CodecId::SubWebvtt));
+    let first = String::from_utf8_lossy(&packets[0].1).into_owned();
+    assert!(first.contains("Hello oxmpeg"), "{first}");
+
+    // -sn rejects an explicit subtitle map.
+    let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args([
+            "-i",
+            input.to_str().unwrap(),
+            "-sn",
+            "-map",
+            "0:s:0",
+            "-c:s",
+            "copy",
+            "-y",
+        ])
+        .arg(dir.join("disabled.mkv"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("disabled with -sn"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

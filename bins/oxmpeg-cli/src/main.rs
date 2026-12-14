@@ -138,7 +138,9 @@ pub enum MapTarget {
     Video { file: usize, index: u32 },
     /// The Nth audio stream of the given input file.
     Audio { file: usize, index: u32 },
-    /// A bare file id: the default (first video and first audio) streams.
+    /// The Nth subtitle stream of the given input file.
+    Subtitle { file: usize, index: u32 },
+    /// A bare file id: the default (first video, audio and subtitle) streams.
     All { file: usize },
     /// A labelled output of `-filter_complex`, e.g. `[v]`.
     Label(String),
@@ -150,6 +152,7 @@ impl MapTarget {
         match self {
             MapTarget::Video { file, .. }
             | MapTarget::Audio { file, .. }
+            | MapTarget::Subtitle { file, .. }
             | MapTarget::All { file } => Some(*file),
             MapTarget::Label(_) => None,
         }
@@ -215,6 +218,7 @@ pub struct CliOptions {
     pub shortest: bool,
     pub copy_video: bool,
     pub copy_audio: bool,
+    pub copy_subtitle: bool,
     pub video_disabled: bool,
     pub audio_disabled: bool,
     pub subtitle_disabled: bool,
@@ -273,6 +277,7 @@ impl CliOptions {
             shortest: false,
             copy_video: false,
             copy_audio: false,
+            copy_subtitle: false,
             video_disabled: false,
             audio_disabled: false,
             subtitle_disabled: false,
@@ -404,17 +409,12 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             "-c:s" | "-scodec" | "-codec:s" => {
                 let value = take_value!(arg);
                 opts.record(scope_at(args, i, input_index), arg, &value);
-                if value == "copy" {
-                    opts.subtitle_codec = Some("copy".to_string());
-                } else {
-                    opts.subtitle_codec = Some(value);
-                }
+                set_codec(&mut opts, MediaType::Subtitle, &value);
             }
             "-c" | "-codec" => {
                 let value = take_value!(arg);
                 opts.record(scope_at(args, i, input_index), arg, &value);
-                set_codec(&mut opts, MediaType::Video, &value);
-                set_codec(&mut opts, MediaType::Audio, &value);
+                set_codec_all(&mut opts, &value);
             }
 
             "-f" | "-format" => {
@@ -731,9 +731,10 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
         i += 1;
     }
 
-    // At most one video and one audio stream can be mapped per input file.
+    // At most one stream of each type can be mapped per input file.
     let mut mapped_video: Vec<(usize, u32)> = Vec::new();
     let mut mapped_audio: Vec<(usize, u32)> = Vec::new();
+    let mut mapped_subtitle: Vec<(usize, u32)> = Vec::new();
     let maps = opts.maps.clone();
     for target in &maps {
         match target {
@@ -747,12 +748,20 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                     return opts;
                 }
             }
+            MapTarget::Subtitle { file, index } => {
+                if !note_mapped(&mut mapped_subtitle, *file, *index, "subtitle", &mut opts) {
+                    return opts;
+                }
+            }
             MapTarget::All { file } => {
-                // A bare file id maps the first video and first audio streams.
+                // A bare file id maps the first stream of each type.
                 if !note_mapped(&mut mapped_video, *file, 0, "video", &mut opts) {
                     return opts;
                 }
                 if !note_mapped(&mut mapped_audio, *file, 0, "audio", &mut opts) {
+                    return opts;
+                }
+                if !note_mapped(&mut mapped_subtitle, *file, 0, "subtitle", &mut opts) {
                     return opts;
                 }
             }
@@ -793,11 +802,27 @@ fn set_codec(opts: &mut CliOptions, media_type: MediaType, value: &str) {
         match media_type {
             MediaType::Video => opts.copy_video = true,
             MediaType::Audio => opts.copy_audio = true,
-            _ => {}
+            _ => opts.copy_subtitle = true,
         }
         *slot = None;
     } else {
+        if media_type == MediaType::Subtitle {
+            opts.copy_subtitle = false;
+        }
         *slot = Some(value.to_string());
+    }
+}
+
+/// `-c <codec>` applies to every stream type, like FFmpeg's per-type codec
+/// matching: `copy` reaches subtitles too, while a video/audio encoder name
+/// only applies to streams it can encode.
+fn set_codec_all(opts: &mut CliOptions, value: &str) {
+    set_codec(opts, MediaType::Video, value);
+    set_codec(opts, MediaType::Audio, value);
+    if value == "copy"
+        || CodecId::from_name(value).map(media_type_for_codec) == Some(MediaType::Subtitle)
+    {
+        set_codec(opts, MediaType::Subtitle, value);
     }
 }
 
@@ -960,9 +985,7 @@ pub fn parse_map_spec(spec: &str) -> Result<MapTarget, String> {
             match parts[1] {
                 "v" => Ok(MapTarget::Video { file, index }),
                 "a" => Ok(MapTarget::Audio { file, index }),
-                "s" => Err(format!(
-                    "subtitle stream mapping is not supported: '{spec}'"
-                )),
+                "s" => Ok(MapTarget::Subtitle { file, index }),
                 _ => Err(format!("unsupported stream specifier: '{spec}'")),
             }
         }
@@ -1580,13 +1603,13 @@ fn print_usage() {
     println!("  -i <file>              input file (repeatable for multiple inputs)");
     println!("  -ss <time>             start at time (seconds, HH:MM:SS, or Ns/Nm/Nh/Nms)");
     println!("  -t <duration>          stop after duration");
-    println!("  -map <spec>            map input stream: file[:v[:N]|a[:N]], or [label]");
+    println!("  -map <spec>            map input stream: file[:v[:N]|a[:N]|s[:N]], or [label]");
     println!("  -filter_complex <gr>   build a filter graph; use -map [label] to select outputs");
     println!("  -lavfi <gr>            alias of -filter_complex");
     println!("  -c, -codec <codec>     select encoder for all streams ('copy' to remux)");
     println!("  -c:v, -vcodec <codec>  select video encoder ('copy' to remux video)");
     println!("  -c:a, -acodec <codec>  select audio encoder ('copy' to remux audio)");
-    println!("  -c:s, -scodec <codec>  select subtitle codec (subtitles not supported yet)");
+    println!("  -c:s, -scodec <codec>  select subtitle encoder ('copy' to remux subtitles)");
     println!(
         "  -f <format>            force format: before -i the input demuxer (rawvideo), after it the output container"
     );
@@ -1785,6 +1808,7 @@ pub struct InputSelection {
     pub file: usize,
     pub video: Option<usize>,
     pub audio: Option<usize>,
+    pub subtitle: Option<usize>,
 }
 
 /// Resolve `-map` targets to per-file stream selections, or apply the default
@@ -1793,11 +1817,13 @@ pub struct InputSelection {
 fn select_streams(
     opts: &CliOptions,
     inputs: &[InputContext],
+    mux_subtitles: bool,
 ) -> oxmpeg_core::Result<Vec<InputSelection>> {
     let mut selections = Vec::new();
     for (file, input) in inputs.iter().enumerate() {
         let mut video = None;
         let mut audio = None;
+        let mut subtitle = None;
 
         let file_maps: Vec<&MapTarget> = opts
             .maps
@@ -1840,12 +1866,34 @@ fn select_streams(
                         }
                         audio = Some(idx);
                     }
+                    MapTarget::Subtitle { index, .. } => {
+                        if opts.subtitle_disabled {
+                            return Err(Error::Other(
+                                "subtitle stream mapped with -map but disabled with -sn".into(),
+                            ));
+                        }
+                        let idx =
+                            nth_stream(input, MediaType::Subtitle, *index).ok_or_else(|| {
+                                Error::Other(format!(
+                                    "Stream specifier '{file}:s:{index}' matches no streams"
+                                ))
+                            })?;
+                        if subtitle.is_some() && subtitle != Some(idx) {
+                            return Err(Error::Other(
+                                "Only one subtitle stream can be mapped".into(),
+                            ));
+                        }
+                        subtitle = Some(idx);
+                    }
                     MapTarget::All { .. } => {
                         if !opts.video_disabled && video.is_none() {
                             video = nth_stream(input, MediaType::Video, 0);
                         }
                         if !opts.audio_disabled && audio.is_none() {
                             audio = nth_stream(input, MediaType::Audio, 0);
+                        }
+                        if mux_subtitles && !opts.subtitle_disabled && subtitle.is_none() {
+                            subtitle = nth_stream(input, MediaType::Subtitle, 0);
                         }
                     }
                     // Labelled `-map [label]` entries have no input stream;
@@ -1855,7 +1903,9 @@ fn select_streams(
             }
         } else if opts.maps.is_empty() {
             // No -map anywhere: default to the first video/audio stream of
-            // every input, like FFmpeg with default mappings.
+            // every input, like FFmpeg with default mappings. Subtitles are
+            // only auto-mapped when the muxer can carry them
+            // (map_auto_subtitle() checks the muxer's subtitle encoder).
             for stream in &input.streams {
                 match stream.codec_params.media_type {
                     MediaType::Video if !opts.video_disabled && video.is_none() => {
@@ -1864,6 +1914,11 @@ fn select_streams(
                     MediaType::Audio if !opts.audio_disabled && audio.is_none() => {
                         audio = Some(stream.index);
                     }
+                    MediaType::Subtitle
+                        if mux_subtitles && !opts.subtitle_disabled && subtitle.is_none() =>
+                    {
+                        subtitle = Some(stream.index);
+                    }
                     _ => {}
                 }
             }
@@ -1871,8 +1926,13 @@ fn select_streams(
         // When -map was given but nothing targets this file, no streams are
         // selected from it, matching FFmpeg.
 
-        if video.is_some() || audio.is_some() {
-            selections.push(InputSelection { file, video, audio });
+        if video.is_some() || audio.is_some() || subtitle.is_some() {
+            selections.push(InputSelection {
+                file,
+                video,
+                audio,
+                subtitle,
+            });
         }
     }
 
@@ -1899,13 +1959,14 @@ fn time_window(
     input: &InputContext,
     video: Option<usize>,
     audio: Option<usize>,
+    subtitle: Option<usize>,
 ) -> Option<TimeWindow> {
     let start_us = opts.seek_us.unwrap_or(0).max(0);
     let mut end_us = opts.duration_us.map(|d| start_us.saturating_add(d.max(0)));
 
     if opts.shortest {
         let mut shortest = None;
-        for idx in [video, audio].into_iter().flatten() {
+        for idx in [video, audio, subtitle].into_iter().flatten() {
             if let Some(stream) = input.streams.get(idx) {
                 let d = stream_duration_us(stream, input.duration);
                 if d > 0 {
@@ -2331,14 +2392,19 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         complex_plan = Some(plan);
     }
 
+    // Matroska and WebM are the muxers that can carry subtitle tracks;
+    // default mappings only pick subtitles for them (FFmpeg's
+    // map_auto_subtitle() requires a muxer subtitle encoder).
+    let mux_subtitles = matches!(format_name.as_str(), "matroska" | "webm");
     let selections = if let Some(plan) = &complex_plan {
         vec![InputSelection {
             file: plan.source_file,
             video: (plan.media_type == MediaType::Video).then_some(plan.source_stream),
             audio: (plan.media_type == MediaType::Audio).then_some(plan.source_stream),
+            subtitle: None,
         }]
     } else {
-        select_streams(opts, &inputs)?
+        select_streams(opts, &inputs, mux_subtitles)?
     };
 
     // Video filters: -r behaves like an implicit fps filter on transcode.
@@ -2379,11 +2445,6 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         return Err(Error::Other(
             "-af cannot be used with stream copy (-c:a copy)".into(),
         ));
-    }
-    if opts.subtitle_codec.is_some() && !opts.subtitle_disabled {
-        eprintln!(
-            "Warning: subtitle codec selection is parsed but subtitles are not supported yet"
-        );
     }
     if !opts.movflags.is_empty() {
         eprintln!(
@@ -2446,16 +2507,20 @@ struct SelectionPipeline {
     file: usize,
     video_stream_idx: Option<usize>,
     audio_stream_idx: Option<usize>,
+    subtitle_stream_idx: Option<usize>,
     video_decoder: Option<Box<dyn Decoder>>,
     video_encoder: Option<Box<dyn Encoder>>,
     audio_decoder: Option<Box<dyn Decoder>>,
     audio_encoder: Option<Box<dyn Encoder>>,
+    subtitle_decoder: Option<Box<dyn Decoder>>,
+    subtitle_encoder: Option<Box<dyn Encoder>>,
     video_graph: Option<Graph>,
     audio_graph: Option<Graph>,
-    /// Index of the video/audio stream in the muxer's stream list, used to
-    /// stamp encoded packets (FFmpeg's OutputStream index).
+    /// Index of the video/audio/subtitle stream in the muxer's stream list,
+    /// used to stamp encoded packets (FFmpeg's OutputStream index).
     video_out_stream: Option<usize>,
     audio_out_stream: Option<usize>,
+    subtitle_out_stream: Option<usize>,
 }
 
 /// Create decoders/encoders for one selection's streams and append their
@@ -2471,14 +2536,18 @@ fn build_pipeline(
 ) -> oxmpeg_core::Result<SelectionPipeline> {
     let video_stream_idx = sel.video;
     let audio_stream_idx = sel.audio;
+    let subtitle_stream_idx = sel.subtitle;
     let mut video_decoder = None;
     let mut video_encoder = None;
     let mut audio_decoder = None;
     let mut audio_encoder = None;
+    let mut subtitle_decoder = None;
+    let mut subtitle_encoder = None;
     let mut video_graph = None;
     let mut audio_graph = None;
     let mut video_out_stream = None;
     let mut audio_out_stream = None;
+    let mut subtitle_out_stream = None;
 
     // --- Video ---
     if let Some(idx) = video_stream_idx {
@@ -2744,18 +2813,98 @@ fn build_pipeline(
         }
     }
 
+    // --- Subtitle ---
+    if let Some(idx) = subtitle_stream_idx {
+        // The subtitle branch appends exactly one muxer stream (copy or
+        // encode). Subtitle packets carry one cue each; the registry facade
+        // (oxmpeg-subtitle-oxideav) carries the cue text in a zero-sized
+        // video frame's first plane.
+        subtitle_out_stream = Some(output_streams.len());
+        let in_stream = &input.streams[idx];
+        let in_params = &in_stream.codec_params;
+
+        if opts.copy_subtitle {
+            let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
+            out_stream.time_base = in_stream.time_base;
+            out_stream.duration = in_stream.duration;
+            apply_metadata(&mut out_stream, &opts.metadata);
+            output_streams.push(out_stream);
+        } else {
+            let out_codec_id = if let Some(ref name) = opts.subtitle_codec {
+                let id = CodecId::from_name(name)
+                    .ok_or_else(|| Error::Other(format!("Unknown subtitle codec: '{name}'")))?;
+                if media_type_for_codec(id) != MediaType::Subtitle {
+                    return Err(Error::Other(format!(
+                        "Codec '{name}' is not a subtitle codec"
+                    )));
+                }
+                id
+            } else if format_name == "webm" {
+                // WebM only allows WebVTT text tracks.
+                CodecId::SubWebvtt
+            } else {
+                // Matroska's default subtitle codec is S_TEXT/UTF8 (SubRip).
+                CodecId::SubSrt
+            };
+            if codec_registry::find_encoder(out_codec_id).is_none() {
+                return Err(Error::Other(format!(
+                    "No subtitle encoder for '{}'; use -c:s copy to remux it",
+                    out_codec_id.name()
+                )));
+            }
+
+            // Subtitle timestamps are microseconds (AV_TIME_BASE), like
+            // FFmpeg's AVSubtitle pts and the adapters' carrier frames.
+            let subtitle_time_base = Rational::new(1, 1_000_000);
+            let dec = DecoderBuilder::new(in_params.clone()).open().map_err(|e| {
+                Error::Other(format!(
+                    "Cannot decode subtitle stream #{idx} ({}): {e}; use -c:s copy to remux it",
+                    in_params.codec_id.name()
+                ))
+            })?;
+            subtitle_decoder = Some(dec);
+
+            let mut enc_builder = EncoderBuilder::new(out_codec_id, MediaType::Subtitle);
+            enc_builder.time_base = subtitle_time_base;
+            for (key, value) in &opts.codec_options {
+                enc_builder.options.set(key, value);
+            }
+            let enc = enc_builder.open()?;
+            let encoder_extradata = enc.extradata();
+            subtitle_encoder = Some(enc);
+
+            let mut out_params =
+                oxmpeg_codec::decoder::CodecParameters::new(out_codec_id, MediaType::Subtitle);
+            out_params.extradata = encoder_extradata.unwrap_or_default();
+            out_params.time_base = subtitle_time_base;
+            let mut out_stream = Stream::new(output_streams.len(), out_params);
+            out_stream.time_base = subtitle_time_base;
+            out_stream.duration = if in_stream.time_base.num != 0 && in_stream.time_base.den != 0 {
+                rescale_q(in_stream.duration, in_stream.time_base, subtitle_time_base)
+            } else {
+                in_stream.duration
+            };
+            apply_metadata(&mut out_stream, &opts.metadata);
+            output_streams.push(out_stream);
+        }
+    }
+
     Ok(SelectionPipeline {
         file: sel.file,
         video_stream_idx,
         audio_stream_idx,
+        subtitle_stream_idx,
         video_decoder,
         video_encoder,
         audio_decoder,
         audio_encoder,
+        subtitle_decoder,
+        subtitle_encoder,
         video_graph,
         audio_graph,
         video_out_stream,
         audio_out_stream,
+        subtitle_out_stream,
     })
 }
 
@@ -2792,11 +2941,19 @@ fn run_pipeline(
 ) -> oxmpeg_core::Result<u64> {
     let video_stream_idx = pipeline.video_stream_idx;
     let audio_stream_idx = pipeline.audio_stream_idx;
+    let subtitle_stream_idx = pipeline.subtitle_stream_idx;
     // Muxer stream indices for stamped encoder packets, which can differ from
     // the demuxer's stream indices.
     let video_out_stream_idx = pipeline.video_out_stream.unwrap_or(0);
     let audio_out_stream_idx = pipeline.audio_out_stream.unwrap_or(0);
-    let window = time_window(opts, input, video_stream_idx, audio_stream_idx);
+    let subtitle_out_stream_idx = pipeline.subtitle_out_stream.unwrap_or(0);
+    let window = time_window(
+        opts,
+        input,
+        video_stream_idx,
+        audio_stream_idx,
+        subtitle_stream_idx,
+    );
     let mut video_frames_out = 0u64;
     let mut packets_out = 0u64;
     let mut last_time_us = 0i64;
@@ -2824,7 +2981,9 @@ fn run_pipeline(
         };
 
         let stream_idx = packet.stream_index;
-        let selected = Some(stream_idx) == video_stream_idx || Some(stream_idx) == audio_stream_idx;
+        let selected = Some(stream_idx) == video_stream_idx
+            || Some(stream_idx) == audio_stream_idx
+            || Some(stream_idx) == subtitle_stream_idx;
         if !selected {
             continue;
         }
@@ -2933,6 +3092,29 @@ fn run_pipeline(
                     last_time_us,
                 );
             }
+            continue;
+        }
+
+        // Subtitle stream
+        if Some(stream_idx) == subtitle_stream_idx {
+            if opts.copy_subtitle {
+                // Stamp the muxer stream index: the demuxer index can differ
+                // when -map selects a stream that is not first in the file.
+                let mut pkt = packet.clone();
+                pkt.stream_index = subtitle_out_stream_idx;
+                output.write_packet(&pkt)?;
+                packets_out += 1;
+            } else if let (Some(dec), Some(enc)) = (
+                &mut pipeline.subtitle_decoder,
+                &mut pipeline.subtitle_encoder,
+            ) {
+                // Subtitle decoders work in AV_TIME_BASE units: FFmpeg's
+                // decode.c rescales the packet from pkt_timebase to
+                // AV_TIME_BASE_Q before handing it to the decoder.
+                let pkt = rescale_subtitle_packet(&packet, input.streams[stream_idx].time_base);
+                dec.send_packet(Some(&pkt))?;
+                drain_subtitle_frames(dec.as_mut(), enc.as_mut(), output, subtitle_out_stream_idx)?;
+            }
         }
     }
 
@@ -3006,6 +3188,16 @@ fn run_pipeline(
         drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
     }
 
+    if let (Some(dec), Some(enc)) = (
+        &mut pipeline.subtitle_decoder,
+        &mut pipeline.subtitle_encoder,
+    ) {
+        dec.send_packet(None)?;
+        drain_subtitle_frames(dec.as_mut(), enc.as_mut(), output, subtitle_out_stream_idx)?;
+        enc.send_frame(None)?;
+        drain_subtitle_encoder(enc.as_mut(), output, subtitle_out_stream_idx, 0)?;
+    }
+
     print_stats(
         opts.stats,
         video_frames_out,
@@ -3060,6 +3252,74 @@ fn drain_encoder_to_output(
             Ok(mut pkt) => {
                 // Encoders do not know the output stream index; stamp it here
                 // so the muxer routes audio and video to the right tracks.
+                pkt.stream_index = stream_index;
+                output.write_packet(&pkt)?;
+            }
+            Err(Error::Again | Error::Eof) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Rescale a demuxed packet to the subtitle decoders' microsecond time base
+/// (FFmpeg's AVSubtitle pts is in AV_TIME_BASE units; libavcodec/decode.c
+/// rescales the packet from `pkt_timebase` before decoding).
+fn rescale_subtitle_packet(packet: &Packet, tb: Rational) -> Packet {
+    if tb.num == 0 || tb.den == 0 {
+        return packet.clone();
+    }
+    let us = Rational::new(1, 1_000_000);
+    let mut out = packet.clone();
+    if out.pts != NOPTS_VALUE {
+        out.pts = rescale_q(out.pts, tb, us);
+    }
+    if out.dts != NOPTS_VALUE {
+        out.dts = rescale_q(out.dts, tb, us);
+    }
+    if out.duration > 0 {
+        out.duration = rescale_q(out.duration, tb, us);
+    }
+    out
+}
+
+/// Decode the cues buffered by the subtitle decoder and re-encode each one.
+fn drain_subtitle_frames(
+    dec: &mut dyn Decoder,
+    enc: &mut dyn Encoder,
+    output: &mut OutputContext,
+    stream_index: usize,
+) -> oxmpeg_core::Result<()> {
+    loop {
+        match dec.receive_frame() {
+            Ok(frame) => {
+                let duration = frame.duration;
+                enc.send_frame(Some(&frame))?;
+                drain_subtitle_encoder(enc, output, stream_index, duration)?;
+            }
+            Err(Error::Again | Error::Eof) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Drain encoded subtitle packets, stamping the muxer stream index and
+/// filling a missing packet duration from the cue: FFmpeg's
+/// do_subtitle_out() sets `pkt->duration` from the subtitle display time in
+/// AV_TIME_BASE units.
+fn drain_subtitle_encoder(
+    enc: &mut dyn Encoder,
+    output: &mut OutputContext,
+    stream_index: usize,
+    fallback_duration: i64,
+) -> oxmpeg_core::Result<()> {
+    loop {
+        match enc.receive_packet() {
+            Ok(mut pkt) => {
+                if pkt.duration <= 0 {
+                    pkt.duration = fallback_duration;
+                }
                 pkt.stream_index = stream_index;
                 output.write_packet(&pkt)?;
             }
