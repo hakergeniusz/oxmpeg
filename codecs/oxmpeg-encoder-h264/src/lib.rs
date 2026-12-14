@@ -85,8 +85,13 @@
 //! - `deblock` (default on): run the in-loop deblocking filter and signal it
 //!   in the slice header. Forced I_PCM mode always disables it to stay
 //!   lossless.
-//! - `interlaced` (`none`, `mbaff`, `mbaff-field` or `mbaff-mixed`,
-//!   default `none`): `mbaff` codes the stream as MBAFF interlaced (SPS
+//! - `interlaced` (`none`, `mbaff`, `mbaff-field`, `mbaff-mixed` or
+//!   `paff`, default `none`): `paff` codes each field of an input frame as
+//!   its own picture (SPS `frame_mbs_only_flag = 0`,
+//!   `mb_adaptive_frame_field_flag = 0`), with per-field slice headers,
+//!   field macroblock addressing and field deblocking; for now every PAFF
+//!   picture is an IDR I field pair (CAVLC only, no field references yet).
+//!   `mbaff` codes the stream as MBAFF interlaced (SPS
 //!   `frame_mbs_only_flag = 0`, `mb_adaptive_frame_field_flag = 1`) with
 //!   frame-coded pairs; `mbaff-field` codes every pair in field mode
 //!   (`mb_field_decoding_flag = 1`: each macroblock is one field of the

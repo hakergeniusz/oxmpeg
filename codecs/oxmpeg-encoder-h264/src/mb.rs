@@ -858,6 +858,11 @@ pub struct MbCoder {
     field_mode: PairFieldMode,
     /// Per-MB `mb_field_decoding_flag` as written for the current picture.
     mb_field: Vec<bool>,
+    /// When the picture is a PAFF field picture: `Some(bottom)` (false =
+    /// top field). Every macroblock is then field-coded, because
+    /// `mb_field_decoding_flag` is inferred from `field_pic_flag = 1`
+    /// (H.264 7.4.4) and never written; rows address every other frame row.
+    field_picture: Option<bool>,
     /// Whether the current pair's `mb_field_decoding_flag` was already
     /// written: CAVLC places it once, after a flushed `mb_skip_run` or before
     /// the top macroblock's data.
@@ -969,6 +974,7 @@ impl MbCoder {
             mbaff: false,
             field_mode: PairFieldMode::Frame,
             mb_field: vec![false; mb_width * mb_height],
+            field_picture: None,
             pair_field_written: false,
             current_pair_field: false,
             last_pair_field: false,
@@ -987,6 +993,16 @@ impl MbCoder {
     /// decoding.
     pub fn set_pair_field_mode(&mut self, mode: PairFieldMode) {
         self.field_mode = mode;
+    }
+
+    /// Codes the picture as one PAFF field: every macroblock is field-coded
+    /// (no pair flag is written) and rows of `bottom`'s parity are addressed
+    /// through a doubled stride. Macroblock coordinates stay in frame space
+    /// (row `2r + bottom` for field row `r`), exactly like the decoder's
+    /// field MB addressing.
+    pub fn set_field_picture(&mut self, bottom: bool) {
+        self.field_picture = Some(bottom);
+        self.mb_field.fill(true);
     }
 
     /// Starts a macroblock pair: fixes its field/frame decision and the mode
@@ -1039,9 +1055,10 @@ impl MbCoder {
     }
 
     /// Whether the macroblock at `(mb_x, mb_y)` is field-coded in this
-    /// picture.
+    /// picture: a PAFF field picture is field-coded throughout, an MBAFF pair
+    /// carries the decision in `mb_field_decoding_flag`.
     fn is_field(&self, mb_x: usize, mb_y: usize) -> bool {
-        self.mbaff && self.mb_field[mb_y * self.mb_width + mb_x]
+        (self.mbaff || self.field_picture.is_some()) && self.mb_field[mb_y * self.mb_width + mb_x]
     }
 
     /// Sample view of one macroblock: the offset of its first coded sample
