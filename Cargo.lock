@@ -2474,6 +2474,7 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
@@ -2744,6 +2745,7 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
@@ -2991,6 +2993,20 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-mp3-demux"
+version = "0.2.0"
+dependencies = [
+ "adler2",
+ "inventory",
+ "md-5",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-symphonia",
  "tracing",
 ]
 
