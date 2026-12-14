@@ -696,6 +696,17 @@ impl DemuxerFactory for HevcDemuxerFactory {
             0
         };
 
+        // ISO BMFF (MP4/MOV) box fields contain start-code-like 00 00 00 01
+        // patterns; a raw HEVC stream never starts with a box header.
+        if buf.len() >= 8
+            && matches!(
+                &buf[4..8],
+                b"ftyp" | b"styp" | b"moov" | b"moof" | b"mdat" | b"free" | b"wide"
+            )
+        {
+            return 0;
+        }
+
         let scan_len = buf.len().min(PROBE_SCAN_LIMIT);
         let scan_buf = &buf[..scan_len];
         let mut pos = 0usize;
@@ -798,6 +809,20 @@ mod tests {
             buf: &data,
         };
         assert_eq!(HevcDemuxerFactory.probe(&probe), PROBE_SCORE_MAX);
+    }
+
+    #[test]
+    fn probe_rejects_isobmff_containers() {
+        // MP4 header (size + ftyp) followed by a box field 00 00 00 01 and a
+        // byte that looks like an HEVC VPS header.
+        let data = [
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', 0x00, 0x00, 0x00, 0x01, 0x40, 0x01,
+        ];
+        let probe = ProbeData {
+            filename: "clip.mp4",
+            buf: &data,
+        };
+        assert_eq!(HevcDemuxerFactory.probe(&probe), 0);
     }
 
     #[test]

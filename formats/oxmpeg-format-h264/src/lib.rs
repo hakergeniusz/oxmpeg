@@ -54,6 +54,17 @@ const READ_CHUNK_SIZE: usize = 32 * 1024;
 
 /// Find the next Annex B start code in `data` starting at position `pos`.
 ///
+/// Whether `buf` starts with an ISO BMFF box header (MP4/MOV and friends).
+fn is_isobmff_header(buf: &[u8]) -> bool {
+    buf.len() >= 8
+        && matches!(
+            &buf[4..8],
+            b"ftyp" | b"styp" | b"moov" | b"moof" | b"mdat" | b"free" | b"wide"
+        )
+}
+
+/// Find the next Annex B start code in `data` starting at `pos`.
+///
 /// Returns `Some((start_code_pos, start_code_len))` where `start_code_len` is
 /// 3 for `0x000001` or 4 for `0x00000001`. Returns `None` if no start code found.
 fn find_start_code(data: &[u8], pos: usize) -> Option<(usize, usize)> {
@@ -823,6 +834,13 @@ impl DemuxerFactory for H264DemuxerFactory {
             return 0;
         }
 
+        // ISO BMFF (MP4/MOV) is a different container too: its box fields
+        // (tfhd/trun flags 0x000001) contain start-code-like 00 00 00 01
+        // patterns followed by bytes that can look like an SPS.
+        if is_isobmff_header(buf) {
+            return 0;
+        }
+
         // Check file extension for a baseline score
         let ext_score = {
             let filename = data.filename.to_lowercase();
@@ -886,3 +904,22 @@ impl DemuxerFactory for H264DemuxerFactory {
 }
 
 inventory::submit!(&H264DemuxerFactory as &dyn DemuxerFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_rejects_isobmff_containers() {
+        // MP4 header (size + ftyp) followed by a box field 00 00 00 01 and a
+        // byte that looks like an H.264 SPS header.
+        let data = [
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', 0x00, 0x00, 0x00, 0x01, 0x67, 0x42,
+        ];
+        let probe = ProbeData {
+            filename: "clip.mp4",
+            buf: &data,
+        };
+        assert_eq!(H264DemuxerFactory.probe(&probe), 0);
+    }
+}

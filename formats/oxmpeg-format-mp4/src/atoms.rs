@@ -131,6 +131,27 @@ fn track_movie_duration(track: &TrackState, movie_timescale: u32) -> u64 {
 
 /// Build the complete moov box for all tracks (and chapters, if any).
 pub fn write_moov(tracks: &[TrackState], movie_timescale: u32, chapters: &[Chapter]) -> Vec<u8> {
+    write_moov_inner(tracks, movie_timescale, chapters, false)
+}
+
+/// Build the initial moov of a fragmented file: the regular moov plus an
+/// `mvex` box declaring one `trex` per track (`mov_write_mvex_tag()` in
+/// movenc.c). Sample tables are empty because the samples live in the
+/// `moof`/`mdat` fragments written after the moov.
+pub fn write_moov_fragmented(
+    tracks: &[TrackState],
+    movie_timescale: u32,
+    chapters: &[Chapter],
+) -> Vec<u8> {
+    write_moov_inner(tracks, movie_timescale, chapters, true)
+}
+
+fn write_moov_inner(
+    tracks: &[TrackState],
+    movie_timescale: u32,
+    chapters: &[Chapter],
+    fragmented: bool,
+) -> Vec<u8> {
     // Compute movie duration (max of all track durations, scaled to movie timescale)
     let movie_duration: u64 = tracks
         .iter()
@@ -148,6 +169,11 @@ pub fn write_moov(tracks: &[TrackState], movie_timescale: u32, chapters: &[Chapt
         let track_duration_movie = track_movie_duration(track, movie_timescale);
         let trak = write_trak(track, track_id, track_duration_movie, movie_timescale);
         moov_content.extend_from_slice(&trak);
+    }
+
+    // QuickTime requires the traks to precede mvex (mov_write_moov_tag).
+    if fragmented {
+        moov_content.extend_from_slice(&write_mvex(tracks));
     }
 
     // FFmpeg writes udta after every trak (mov_write_udta_tag in movenc.c).
@@ -872,6 +898,247 @@ fn build_es_descriptor(track: &TrackState) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// Fragmented output (mvex/moof)
+//
+// Mirrors FFmpeg's mov_write_mvex_tag(), mov_write_moof_tag_internal(),
+// mov_write_traf_tag(), mov_write_tfhd_tag(), mov_write_tfdt_tag() and
+// mov_write_trun_tag() in movenc.c.
+// ---------------------------------------------------------------------------
+
+/// One buffered sample of a fragment (FFmpeg's `MOVIentry`).
+pub struct FragSample {
+    pub data: Vec<u8>,
+    pub dts: i64,
+    pub duration: u32,
+    /// Composition offset (PTS - DTS).
+    pub cts: i32,
+    pub is_key: bool,
+}
+
+// tfhd flags (ISO 14496-12 8.8.7.1, MOV_TFHD_* in isom.h).
+const TFHD_BASE_DATA_OFFSET: u32 = 0x000001;
+const TFHD_DEFAULT_DURATION: u32 = 0x000008;
+const TFHD_DEFAULT_SIZE: u32 = 0x000010;
+const TFHD_DEFAULT_FLAGS: u32 = 0x000020;
+const TFHD_DEFAULT_BASE_IS_MOOF: u32 = 0x020000;
+
+// trun flags (ISO 14496-12 8.8.8.1, MOV_TRUN_* in isom.h).
+const TRUN_DATA_OFFSET: u32 = 0x000001;
+const TRUN_FIRST_SAMPLE_FLAGS: u32 = 0x000004;
+const TRUN_SAMPLE_DURATION: u32 = 0x000100;
+const TRUN_SAMPLE_SIZE: u32 = 0x000200;
+const TRUN_SAMPLE_FLAGS: u32 = 0x000400;
+const TRUN_SAMPLE_CTS: u32 = 0x000800;
+
+// Sample flags (MOV_FRAG_SAMPLE_FLAG_* in isom.h).
+const FRAG_SAMPLE_FLAG_IS_NON_SYNC: u32 = 0x0001_0000;
+const FRAG_SAMPLE_FLAG_DEPENDS_YES: u32 = 0x0100_0000;
+const FRAG_SAMPLE_FLAG_DEPENDS_NO: u32 = 0x0200_0000;
+
+/// Sample flags for one sample (`get_sample_flags()` in movenc.c).
+fn frag_sample_flags(is_key: bool) -> u32 {
+    if is_key {
+        FRAG_SAMPLE_FLAG_DEPENDS_NO
+    } else {
+        FRAG_SAMPLE_FLAG_DEPENDS_YES | FRAG_SAMPLE_FLAG_IS_NON_SYNC
+    }
+}
+
+/// Track extends box (`mov_write_trex_tag()`).
+fn write_trex(track_id: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(24);
+    c.extend_from_slice(&track_id.to_be_bytes());
+    c.extend_from_slice(&1u32.to_be_bytes()); // default sample description index
+    c.extend_from_slice(&0u32.to_be_bytes()); // default sample duration
+    c.extend_from_slice(&0u32.to_be_bytes()); // default sample size
+    c.extend_from_slice(&0u32.to_be_bytes()); // default sample flags
+    full_box(b"trex", 0, 0, &c)
+}
+
+/// Movie extends box (`mov_write_mvex_tag()`).
+fn write_mvex(tracks: &[TrackState]) -> Vec<u8> {
+    let mut c = Vec::new();
+    for i in 0..tracks.len() {
+        c.extend_from_slice(&write_trex(i as u32 + 1));
+    }
+    mp4_box(b"mvex", &c)
+}
+
+/// Movie fragment header (`mov_write_mfhd_tag()`).
+fn write_mfhd(sequence_number: u32) -> Vec<u8> {
+    full_box(b"mfhd", 0, 0, &sequence_number.to_be_bytes())
+}
+
+/// Build one `moof` for the samples buffered in `tracks`.
+///
+/// `base_data_offset` is the file position of the moof start and `moof_size`
+/// its final size. The caller measures the size with a first pass, exactly like
+/// `mov_write_moof_tag()`: every `trun` data offset points past the moof at the
+/// matching `mdat` payload, and the moof size is fixed-width so the second pass
+/// is stable.
+pub fn write_moof(
+    sequence_number: u32,
+    tracks: &[TrackState],
+    base_data_offset: u64,
+    default_base_moof: bool,
+    moof_size: u64,
+) -> Vec<u8> {
+    let mut content = Vec::new();
+    content.extend_from_slice(&write_mfhd(sequence_number));
+    // Track payloads are laid out in track order inside the shared mdat.
+    let mut data_offset = moof_size + 8; // past the moof and the mdat header
+    for (i, track) in tracks.iter().enumerate() {
+        if track.frag_samples.is_empty() {
+            continue;
+        }
+        content.extend_from_slice(&write_traf(
+            track,
+            i as u32 + 1,
+            base_data_offset,
+            default_base_moof,
+            data_offset,
+        ));
+        data_offset += track
+            .frag_samples
+            .iter()
+            .map(|s| s.data.len() as u64)
+            .sum::<u64>();
+    }
+    mp4_box(b"moof", &content)
+}
+
+/// Track fragment (`mov_write_traf_tag()`).
+fn write_traf(
+    track: &TrackState,
+    track_id: u32,
+    base_data_offset: u64,
+    default_base_moof: bool,
+    data_offset: u64,
+) -> Vec<u8> {
+    let samples = &track.frag_samples;
+    let default_duration = samples[0].duration;
+    let default_size = samples[0].data.len() as u32;
+    // Set the default flags from the second sample, if available; the first
+    // sample can be signalled separately in the trun (mov_write_tfhd_tag).
+    let default_flags = if samples.len() > 1 {
+        frag_sample_flags(samples[1].is_key)
+    } else if track.media_type == MediaType::Video {
+        FRAG_SAMPLE_FLAG_DEPENDS_YES | FRAG_SAMPLE_FLAG_IS_NON_SYNC
+    } else {
+        FRAG_SAMPLE_FLAG_DEPENDS_NO
+    };
+
+    let mut content = Vec::new();
+    content.extend_from_slice(&write_tfhd(
+        track_id,
+        base_data_offset,
+        default_base_moof,
+        default_duration,
+        default_size,
+        default_flags,
+    ));
+    let start_dts = track.start_dts.unwrap_or(samples[0].dts);
+    content.extend_from_slice(&write_tfdt(samples[0].dts - start_dts));
+    content.extend_from_slice(&write_trun(
+        samples,
+        default_duration,
+        default_size,
+        default_flags,
+        data_offset,
+    ));
+    mp4_box(b"traf", &content)
+}
+
+/// Track fragment header (`mov_write_tfhd_tag()`).
+fn write_tfhd(
+    track_id: u32,
+    base_data_offset: u64,
+    default_base_moof: bool,
+    default_duration: u32,
+    default_size: u32,
+    default_flags: u32,
+) -> Vec<u8> {
+    let mut flags = TFHD_DEFAULT_DURATION | TFHD_DEFAULT_SIZE | TFHD_DEFAULT_FLAGS;
+    if default_base_moof {
+        flags |= TFHD_DEFAULT_BASE_IS_MOOF;
+    } else {
+        flags |= TFHD_BASE_DATA_OFFSET;
+    }
+    let mut c = Vec::with_capacity(28);
+    c.extend_from_slice(&track_id.to_be_bytes());
+    if !default_base_moof {
+        c.extend_from_slice(&base_data_offset.to_be_bytes());
+    }
+    c.extend_from_slice(&default_duration.to_be_bytes());
+    c.extend_from_slice(&default_size.to_be_bytes());
+    c.extend_from_slice(&default_flags.to_be_bytes());
+    full_box(b"tfhd", 0, flags, &c)
+}
+
+/// Track fragment decode time (`mov_write_tfdt_tag()`).
+fn write_tfdt(base_media_decode_time: i64) -> Vec<u8> {
+    let time = base_media_decode_time.max(0) as u64;
+    full_box(b"tfdt", 1, 0, &time.to_be_bytes())
+}
+
+/// Track fragment run (`mov_write_trun_tag()`).
+fn write_trun(
+    samples: &[FragSample],
+    default_duration: u32,
+    default_size: u32,
+    default_flags: u32,
+    data_offset: u64,
+) -> Vec<u8> {
+    let mut flags = TRUN_DATA_OFFSET;
+    for (i, sample) in samples.iter().enumerate() {
+        if sample.duration != default_duration {
+            flags |= TRUN_SAMPLE_DURATION;
+        }
+        if sample.data.len() as u32 != default_size {
+            flags |= TRUN_SAMPLE_SIZE;
+        }
+        if i > 0 && frag_sample_flags(sample.is_key) != default_flags {
+            flags |= TRUN_SAMPLE_FLAGS;
+        }
+    }
+    if flags & TRUN_SAMPLE_FLAGS == 0 && frag_sample_flags(samples[0].is_key) != default_flags {
+        flags |= TRUN_FIRST_SAMPLE_FLAGS;
+    }
+    let has_cts = samples.iter().any(|s| s.cts != 0);
+    if has_cts {
+        flags |= TRUN_SAMPLE_CTS;
+    }
+    // Version 1 carries signed composition offsets (negative CTS).
+    let version = if samples.iter().any(|s| s.cts < 0) {
+        1
+    } else {
+        0
+    };
+
+    let mut c = Vec::new();
+    c.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    c.extend_from_slice(&(data_offset as u32).to_be_bytes());
+    if flags & TRUN_FIRST_SAMPLE_FLAGS != 0 {
+        c.extend_from_slice(&frag_sample_flags(samples[0].is_key).to_be_bytes());
+    }
+    for sample in samples {
+        if flags & TRUN_SAMPLE_DURATION != 0 {
+            c.extend_from_slice(&sample.duration.to_be_bytes());
+        }
+        if flags & TRUN_SAMPLE_SIZE != 0 {
+            c.extend_from_slice(&(sample.data.len() as u32).to_be_bytes());
+        }
+        if flags & TRUN_SAMPLE_FLAGS != 0 {
+            c.extend_from_slice(&frag_sample_flags(sample.is_key).to_be_bytes());
+        }
+        if flags & TRUN_SAMPLE_CTS != 0 {
+            c.extend_from_slice(&(sample.cts as u32).to_be_bytes());
+        }
+    }
+    full_box(b"trun", version, flags, &c)
+}
+
+// ---------------------------------------------------------------------------
 // Run-length encoding helpers
 // ---------------------------------------------------------------------------
 
@@ -975,6 +1242,7 @@ mod tests {
             duration_ts: 49_152,
             edit_trim_start: 1_024,
             edit_trim_end: 128,
+
             tx3g_config: None,
             tx3g_fonts: Vec::new(),
             tx3g_default_font_id: 1,
@@ -984,6 +1252,8 @@ mod tests {
             tx3g_bg_color: 0,
             ass_styles: Vec::new(),
             subtitle_last_is_end: false,
+            frag_samples: Vec::new(),
+            start_dts: None,
         };
 
         let edts = write_edts(&track, 48_000);
