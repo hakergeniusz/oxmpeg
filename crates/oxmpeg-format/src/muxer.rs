@@ -157,6 +157,8 @@ pub struct OutputFormatDescriptor {
     pub flags: OutputFormatFlags,
     pub audio_codec: CodecId,
     pub video_codec: CodecId,
+    /// Default subtitle codec (FFmpeg's `AVOutputFormat.subtitle_codec`).
+    pub subtitle_codec: CodecId,
 }
 
 #[cfg(test)]
