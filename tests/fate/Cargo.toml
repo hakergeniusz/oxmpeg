@@ -28,6 +28,7 @@ oxmpeg-codec-vp9 = { workspace = true }
 oxmpeg-format-ivf = { workspace = true }
 oxmpeg-format-webm = { workspace = true }
 oxmpeg-format-wav = { workspace = true }
+oxmpeg-format-aiff = { workspace = true }
 oxmpeg-format-h264 = { workspace = true }
 oxmpeg-format-mp4 = { workspace = true }
 oxmpeg-format-mp3-mux = { workspace = true }

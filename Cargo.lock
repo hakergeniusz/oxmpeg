@@ -2342,6 +2342,7 @@ dependencies = [
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
+ "oxmpeg-format-aiff",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -2466,6 +2467,7 @@ dependencies = [
  "oxmpeg-format",
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
+ "oxmpeg-format-aiff",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -2736,6 +2738,7 @@ dependencies = [
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
+ "oxmpeg-format-aiff",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -2899,6 +2902,17 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-aiff"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
  "tracing",
