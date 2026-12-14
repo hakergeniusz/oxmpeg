@@ -2752,6 +2752,7 @@ dependencies = [
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-core",
+ "oxmpeg-encoder-aac",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
