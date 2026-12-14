@@ -97,6 +97,10 @@ pub struct CabacEncoder {
     first_bit: bool,
     /// `bitsOutstanding`: pending carry-propagation bits.
     outstanding: u64,
+    /// Accumulated entropy cost in bits while `track_cost` is set.
+    pub cost: f64,
+    /// Whether context-coded bins accumulate their entropy cost.
+    pub track_cost: bool,
 }
 
 impl Default for CabacEncoder {
@@ -113,6 +117,8 @@ impl CabacEncoder {
             range: 510,
             first_bit: true,
             outstanding: 0,
+            cost: 0.0,
+            track_cost: false,
         }
     }
 
@@ -151,6 +157,17 @@ impl CabacEncoder {
     /// context model exactly as the decoder's 9.3.4.3.2.2 transition does.
     pub fn encode_bin(&mut self, out: &mut BitWriter, state: &mut u8, bin: bool) {
         let lps = u32::from(LPS_RANGE[2 * (self.range & 0xC0) as usize + *state as usize]);
+        if self.track_cost {
+            // Probability of this bin under the current model: the MPS gets
+            // the interval left after the LPS sub-interval.
+            let mps = *state & 1 == 1;
+            let p = if bin == mps {
+                (self.range - lps) as f64
+            } else {
+                lps as f64
+            };
+            self.cost -= (p / self.range as f64).log2();
+        }
         self.range -= lps;
         let mps = *state & 1 == 1;
         if bin != mps {
@@ -169,6 +186,9 @@ impl CabacEncoder {
     /// three cases below emit the resolved bit, a zero, or a pending bit that
     /// a later carry may flip.
     pub fn encode_bypass(&mut self, out: &mut BitWriter, bin: bool) {
+        if self.track_cost {
+            self.cost += 1.0;
+        }
         self.low <<= 1;
         if bin {
             self.low += self.range;
@@ -194,6 +214,11 @@ impl CabacEncoder {
     /// `EncodeTerminate` (H.265 9.3.5.6): `pcm_flag`,
     /// `end_of_slice_segment_flag` and `end_of_subset_one_bit`.
     pub fn encode_terminate(&mut self, out: &mut BitWriter, bin: bool) {
+        if self.track_cost {
+            // The terminate bin has no context model; charge the one or two
+            // bits its range split and flush actually spend.
+            self.cost += if bin { 2.0 } else { 1.0 };
+        }
         self.range -= 2;
         if bin {
             self.low += self.range;
@@ -225,6 +250,31 @@ mod tests {
         assert_eq!(init_context(184, 26), 1);
         // init_value 154 (CNU) at QP 26 also yields state 1.
         assert_eq!(init_context(154, 26), 1);
+    }
+
+    #[test]
+    fn entropy_cost_follows_the_context_model() {
+        let mut out = BitWriter::default();
+        let mut enc = CabacEncoder::new();
+        enc.track_cost = true;
+        let before = enc.cost;
+        // The MPS bin costs less than the LPS bin under the same model.
+        let mut state = init_context(184, 26);
+        enc.encode_bin(&mut out, &mut state, true);
+        let mps = enc.cost - before;
+        let mut state = init_context(184, 26);
+        enc.encode_bin(&mut out, &mut state, false);
+        let lps = enc.cost - before - mps;
+        assert!(mps > 0.0 && lps > mps, "mps={mps} lps={lps}");
+        // A bypass bin is exactly one bit and terminate(false) one more.
+        enc.encode_bypass(&mut out, true);
+        enc.encode_terminate(&mut out, false);
+        assert!((enc.cost - before - mps - lps - 2.0).abs() < 1e-9);
+        // Tracking off leaves the accumulator alone.
+        enc.track_cost = false;
+        let cost = enc.cost;
+        enc.encode_bypass(&mut out, false);
+        assert_eq!(enc.cost, cost);
     }
 
     #[test]

@@ -147,6 +147,7 @@ struct CodedBlock {
 }
 
 /// The chosen intra coding of one CTB: the signalled modes.
+#[derive(Clone, Copy)]
 struct IntraCoding {
     luma_mode: u8,
     chroma_idx: u8,
@@ -487,6 +488,33 @@ impl<'a> SliceCoder<'a> {
         self.cabac.encode_bypass_bits(&mut self.bw, value, count);
     }
 
+    /// Exact entropy cost in bits of a trial syntax write: the arithmetic
+    /// coder, context state and every side map the write touches are saved,
+    /// the trial runs with cost tracking on, and the accumulated entropy cost
+    /// is returned. All side effects are rolled back, so the coder is exactly
+    /// where it started.
+    fn probe_cost(&mut self, trial: impl FnOnce(&mut Self)) -> f64 {
+        let saved_ctx = self.ctx;
+        let saved_cabac = self.cabac.clone();
+        let saved_bw = std::mem::take(&mut self.bw);
+        let saved_cbf_luma = std::mem::take(&mut self.cbf_luma);
+        // The trial reads the mode map for MPM derivation, so it must stay
+        // intact and is restored by copy.
+        let saved_ipm = self.ipm.clone();
+        let saved_events = self.tu_events.len();
+        let before = self.cabac.cost;
+        self.cabac.track_cost = true;
+        trial(self);
+        let cost = self.cabac.cost - before;
+        self.ctx = saved_ctx;
+        self.cabac = saved_cabac;
+        self.bw = saved_bw;
+        self.cbf_luma = saved_cbf_luma;
+        self.ipm = saved_ipm;
+        self.tu_events.truncate(saved_events);
+        cost
+    }
+
     /// Code the whole picture's slice data and return the RBSP bytes.
     fn encode_picture(&mut self) -> Vec<u8> {
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
@@ -782,6 +810,39 @@ impl<'a> SliceCoder<'a> {
                 luma_mode,
                 intra::chroma_mode_from_idx(luma_mode, chroma_idx),
             )),
+        );
+        intra::update_ipm(&mut self.ipm, self.min_pu_width, x0, y0, luma_mode);
+    }
+
+    /// The intra CU syntax in an inter slice: skip/pred_mode/part_mode,
+    /// pcm_flag, the mode signals and the planned transform tree. Used both
+    /// to probe the exact rate and to write the winning candidate, so the
+    /// probed cost is exactly the written cost.
+    fn write_intra_ctb(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        skip_inc: usize,
+        coding: IntraCoding,
+        plan: &TuPlan,
+    ) {
+        let IntraCoding {
+            luma_mode,
+            chroma_idx,
+        } = coding;
+        self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, false);
+        self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, true);
+        self.encode_bin(ctx::PART_MODE_OFFSET, true);
+        self.cabac.encode_terminate(&mut self.bw, false); // pcm_flag
+        self.encode_luma_mode(x0, y0, luma_mode);
+        self.encode_chroma_mode(chroma_idx);
+        let chroma_mode = intra::chroma_mode_from_idx(luma_mode, chroma_idx);
+        self.write_tu(
+            plan,
+            0,
+            (false, false),
+            false,
+            Some((luma_mode, chroma_mode)),
         );
         intra::update_ipm(&mut self.ipm, self.min_pu_width, x0, y0, luma_mode);
     }
@@ -1330,28 +1391,28 @@ impl<'a> SliceCoder<'a> {
         let b_slice = self.slice_type == SliceType::B;
         let nb_lists = if b_slice { 2 } else { 1 };
 
-        // Intra candidate.
-        let (luma_mode, luma_i) = self.choose_luma(x0, y0);
-        let (chroma_idx, cb_i, cr_i) = self.choose_chroma(x0, y0, luma_mode);
-        let intra_sse = intra::sse(
-            &self.planes.luma[y0 * stride + x0..],
-            stride,
-            &luma_i.recon,
-            size,
-        ) + intra::sse(
-            &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &cb_i.recon,
-            CHROMA_CTB,
-        ) + intra::sse(
-            &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
-            cstride,
-            &cr_i.recon,
-            CHROMA_CTB,
-        );
-        let intra_nz = nonzero(&luma_i) + nonzero(&cb_i) + nonzero(&cr_i);
+        // Intra candidate. The SAD shortlist selects the modes; the finalist
+        // is priced by its exact CABAC cost, the same syntax the write path
+        // emits, so intra and inter are compared on real rate.
+        let (luma_mode, _) = self.choose_luma(x0, y0);
+        let (chroma_idx, _, _) = self.choose_chroma(x0, y0, luma_mode);
+        let intra_coding = IntraCoding {
+            luma_mode,
+            chroma_idx,
+        };
+        let pred_intra = TuPred::Intra {
+            luma_mode,
+            chroma_mode: intra::chroma_mode_from_idx(luma_mode, chroma_idx),
+        };
+        let saved_pic = self.pic.clone();
+        let plan_i = self.plan_tu(x0, y0, CTB_LOG2, 0, &pred_intra, (false, false));
         let lambda2 = self.lambda2();
-        let intra_cost = intra_sse as f64 + lambda2 * (24.0 + 2.0 * intra_nz as f64);
+        let intra_bits =
+            self.probe_cost(|s| s.write_intra_ctb(x0, y0, skip_inc, intra_coding, &plan_i));
+        let intra_cost = plan_sse_total(&plan_i) + lambda2 * intra_bits;
+        // The trial left its reconstruction in the picture; later decisions
+        // must predict from the pre-CTB state.
+        self.pic = saved_pic;
 
         // Merge candidates: derive each index exactly like the decoder, then
         // score its motion-compensated prediction (L0, L1 or bi).
@@ -1699,18 +1760,10 @@ impl<'a> SliceCoder<'a> {
             self.store_mvf(x0, y0, field);
             self.set_skip(x0, y0, skip);
         } else {
-            self.encode_bin(ctx::SKIP_FLAG_OFFSET + skip_inc, false);
-            self.encode_bin(ctx::PRED_MODE_FLAG_OFFSET, true);
-            self.encode_bin(ctx::PART_MODE_OFFSET, true);
-            self.cabac.encode_terminate(&mut self.bw, false); // pcm_flag
-            self.encode_intra_body(
-                x0,
-                y0,
-                IntraCoding {
-                    luma_mode,
-                    chroma_idx,
-                },
-            );
+            // The intra trial was rolled back; restore the winning plan's
+            // reconstruction, then write the same syntax that was priced.
+            self.commit_tu(&plan_i);
+            self.write_intra_ctb(x0, y0, skip_inc, intra_coding, &plan_i);
             self.set_skip(x0, y0, false);
         }
     }
@@ -2662,6 +2715,11 @@ fn store_field(mvf: &mut MvFieldTable, x0: usize, y0: usize, w: usize, h: usize,
 /// Count nonzero quantised levels in a block.
 fn nonzero(block: &CodedBlock) -> u64 {
     block.levels.iter().filter(|&&v| v != 0).count() as u64
+}
+
+/// Total reconstruction squared error of a planned transform tree.
+fn plan_sse_total(plan: &TuPlan) -> f64 {
+    plan.sse + plan.children.iter().map(plan_sse_total).sum::<f64>()
 }
 
 /// Rough CABAC cost of an MVD pair, for RD comparisons only.
