@@ -2424,6 +2424,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-bsf-vp9-superframe"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-bsf-vp9-superframe-split",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-bsf-vp9-superframe-split"
+version = "0.2.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
 name = "oxmpeg-cli"
 version = "0.2.0"
 dependencies = [
