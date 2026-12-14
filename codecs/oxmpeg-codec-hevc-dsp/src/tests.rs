@@ -39,11 +39,17 @@ fn assert_i16(name: &str, got: &[i16]) {
     }
 }
 
+fn ref_array(v: Vec<u16>) -> [u16; 2 * MAX_TB_SIZE] {
+    let mut a = [0u16; 2 * MAX_TB_SIZE];
+    a[..v.len()].copy_from_slice(&v);
+    a
+}
+
 fn intra_refs(size: usize) -> IntraRefSamples {
     IntraRefSamples {
         corner: pixels(&format!("INTRA_CORNER_{size}"))[0],
-        top: pixels(&format!("INTRA_REF_TOP_{size}")),
-        left: pixels(&format!("INTRA_REF_LEFT_{size}")),
+        top: ref_array(pixels(&format!("INTRA_REF_TOP_{size}"))),
+        left: ref_array(pixels(&format!("INTRA_REF_LEFT_{size}"))),
     }
 }
 
@@ -106,8 +112,8 @@ fn intra_reference_inference_covers_all_availability_cases() {
 
     let refs = build_reference_samples(2, IntraNeighbors::default(), bit_depth).unwrap();
     assert_eq!(refs.corner, 128);
-    assert!(refs.top.iter().all(|&v| v == 128));
-    assert!(refs.left.iter().all(|&v| v == 128));
+    assert!(refs.top[..8].iter().all(|&v| v == 128));
+    assert!(refs.left[..8].iter().all(|&v| v == 128));
 
     let refs = build_reference_samples(
         2,
@@ -120,7 +126,7 @@ fn intra_reference_inference_covers_all_availability_cases() {
     .unwrap();
     assert_eq!(refs.corner, 10);
     assert_eq!(&refs.top[..4], &top);
-    assert!(refs.left.iter().all(|&v| v == 10));
+    assert!(refs.left[..8].iter().all(|&v| v == 10));
 
     let refs = build_reference_samples(
         2,
@@ -135,7 +141,7 @@ fn intra_reference_inference_covers_all_availability_cases() {
     assert_eq!(&refs.left[..4], &left);
     assert_eq!(&refs.left[4..6], &[90, 100]);
     assert_eq!(refs.left[6], 100);
-    assert!(refs.top.iter().all(|&v| v == 50));
+    assert!(refs.top[..8].iter().all(|&v| v == 50));
 }
 
 #[test]
