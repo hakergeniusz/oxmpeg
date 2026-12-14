@@ -5,7 +5,10 @@
 //! profile, 8-bit 4:2:0, a 16x16 CTB that is also the minimum coding block,
 //! 4x4..16x16 transform blocks with a residual quadtree up to
 //! `tu_depth` splits, PCM enabled with a 16x16 PCM block, one sub-layer and
-//! no VUI.
+//! no VUI. Source pictures are padded (edge replication, in the encoder)
+//! up to whole CTBs; when that padding is nonzero the SPS signals the
+//! coded size in `pic_width/height_in_luma_samples` and crops it back
+//! with the conformance window, exactly like reference HEVC encoders.
 
 use crate::bitwriter::BitWriter;
 
@@ -37,7 +40,25 @@ const LEVEL_MAX_LUMA_PS: [(u8, u64); 13] = [
 /// Geometry and parameter-set state shared by all pictures of a session.
 #[derive(Debug, Clone)]
 pub struct EncoderParams {
-    /// Coded picture width in luma samples (a multiple of 16).
+    /// Source picture width in luma samples, as requested by the caller.
+    pub source_width: u32,
+    /// Source picture height in luma samples, as requested by the caller.
+    pub source_height: u32,
+    /// Visible picture width in luma samples after conformance-window
+    /// cropping. Equal to `source_width` rounded down to an even number:
+    /// 4:2:0 conformance offsets are in units of 2 luma samples
+    /// (SubWidthC/SubHeightC), so an odd source dimension cannot be
+    /// represented exactly (reference encoders likewise floor to even).
+    pub visible_width: u32,
+    /// Visible picture height in luma samples (see `visible_width`).
+    pub visible_height: u32,
+    /// `conf_win_right_offset` in signalled units (chroma samples, i.e.
+    /// 2 luma samples each for 4:2:0); 0 when no window is signalled.
+    pub conf_win_right: u32,
+    /// `conf_win_bottom_offset` in signalled units (see `conf_win_right`).
+    pub conf_win_bottom: u32,
+    /// Coded picture width in luma samples (a multiple of 16): the source
+    /// width padded up to whole CTBs, signalled in the SPS.
     pub width: u32,
     /// Coded picture height in luma samples (a multiple of 16).
     pub height: u32,
@@ -80,23 +101,42 @@ impl EncoderParams {
 
     /// Validate the picture size and derive the CTB geometry.
     ///
-    /// The coded picture is exactly the visible picture: dimensions must be
-    /// multiples of the 16x16 CTB, so no conformance window is written.
+    /// The coded picture is the source padded up to whole 16x16 CTBs
+    /// (the encoder edge-replicates the padding). When padding is needed
+    /// the SPS writes the coded size and crops it back with
+    /// `conf_win_right/bottom_offset`, in units of SubWidthC/SubHeightC
+    /// (2 luma samples for 4:2:0, H.265 7.4.3.2 and the `read_window`
+    /// derivation in FFmpeg's `ps.c`). An odd source dimension therefore
+    /// displays rounded down to the nearest even size, like libx265 under
+    /// FFmpeg; dimensions below 2 luma samples have no visible sample at
+    /// all and are rejected.
     pub fn new(width: u32, height: u32) -> oxmpeg_core::Result<Self> {
         use oxmpeg_core::Error;
-        if width == 0
-            || height == 0
-            || !width.is_multiple_of(CTB_SIZE)
-            || !height.is_multiple_of(CTB_SIZE)
-        {
+        let visible_width = width & !1;
+        let visible_height = height & !1;
+        if visible_width == 0 || visible_height == 0 {
             return Err(Error::InvalidArgument);
         }
+        let coded_width = width
+            .div_ceil(CTB_SIZE)
+            .checked_mul(CTB_SIZE)
+            .ok_or(Error::InvalidArgument)?;
+        let coded_height = height
+            .div_ceil(CTB_SIZE)
+            .checked_mul(CTB_SIZE)
+            .ok_or(Error::InvalidArgument)?;
         Ok(Self {
-            width,
-            height,
-            ctb_width: width / CTB_SIZE,
-            ctb_height: height / CTB_SIZE,
-            level_idc: Self::level_idc(width, height),
+            source_width: width,
+            source_height: height,
+            visible_width,
+            visible_height,
+            conf_win_right: (coded_width - visible_width) / 2,
+            conf_win_bottom: (coded_height - visible_height) / 2,
+            width: coded_width,
+            height: coded_height,
+            ctb_width: coded_width / CTB_SIZE,
+            ctb_height: coded_height / CTB_SIZE,
+            level_idc: Self::level_idc(coded_width, coded_height),
             deblock: true,
             deblock_beta_div2: 0,
             deblock_tc_div2: 0,
@@ -173,9 +213,17 @@ impl EncoderParams {
         self.profile_tier_level(&mut bw);
         bw.put_ue(0); // sps_seq_parameter_set_id
         bw.put_ue(1); // chroma_format_idc: 4:2:0
-        bw.put_ue(self.width); // pic_width_in_luma_samples
-        bw.put_ue(self.height); // pic_height_in_luma_samples
-        bw.put_bit(false); // conformance_window_flag
+        bw.put_ue(self.width); // pic_width_in_luma_samples (coded, CTB-padded)
+        bw.put_ue(self.height); // pic_height_in_luma_samples (coded, CTB-padded)
+        if self.conf_win_right != 0 || self.conf_win_bottom != 0 {
+            bw.put_bit(true); // conformance_window_flag
+            bw.put_ue(0); // conf_win_left_offset
+            bw.put_ue(self.conf_win_right); // conf_win_right_offset
+            bw.put_ue(0); // conf_win_top_offset
+            bw.put_ue(self.conf_win_bottom); // conf_win_bottom_offset
+        } else {
+            bw.put_bit(false); // conformance_window_flag
+        }
         bw.put_ue(0); // bit_depth_luma_minus8
         bw.put_ue(0); // bit_depth_chroma_minus8
         bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
@@ -362,10 +410,50 @@ mod tests {
     }
 
     #[test]
-    fn non_ctb_multiple_dimensions_rejected() {
+    fn non_ctb_multiple_dimensions_pad_and_crop() {
         assert!(EncoderParams::new(0, 16).is_err());
-        assert!(EncoderParams::new(24, 16).is_err());
-        assert!(EncoderParams::new(16, 8).is_err());
+        assert!(EncoderParams::new(16, 0).is_err());
+        // Below 2 luma samples the visible (even) size would be empty.
+        assert!(EncoderParams::new(1, 16).is_err());
+        assert!(EncoderParams::new(16, 1).is_err());
         assert!(EncoderParams::new(16, 16).is_ok());
+        let p = EncoderParams::new(24, 16).unwrap();
+        assert_eq!((p.width, p.height), (32, 16));
+        assert_eq!((p.visible_width, p.visible_height), (24, 16));
+        assert_eq!(p.source_width, 24);
+        assert_eq!(p.conf_win_right, 4); // (32 - 24) / 2
+        assert_eq!(p.conf_win_bottom, 0);
+        let p = EncoderParams::new(16, 8).unwrap();
+        assert_eq!((p.width, p.height), (16, 16));
+        assert_eq!((p.visible_width, p.visible_height), (16, 8));
+        assert_eq!(p.conf_win_bottom, 4); // (16 - 8) / 2
+    }
+
+    #[test]
+    fn sps_conformance_window_crops_to_source_size() {
+        // 322x242: coded 336x256 (21x16 CTBs), crop 14 luma samples each
+        // side, i.e. 7 signalled units at SubWidthC/SubHeightC = 2.
+        let p = EncoderParams::new(322, 242).unwrap();
+        assert_eq!((p.width, p.height), (336, 256));
+        assert_eq!((p.ctb_width, p.ctb_height), (21, 16));
+        let sps = parse_sps(&p.sps_rbsp(), 0).unwrap();
+        assert!(sps.conformance_window);
+        assert_eq!(sps.width, 336);
+        assert_eq!(sps.height, 256);
+        assert_eq!(sps.cropped_width(), 322);
+        assert_eq!(sps.cropped_height(), 242);
+        // read_window multiplies units by 2, so stored offsets are luma.
+        assert_eq!(sps.output_window.right_offset, 14);
+        assert_eq!(sps.output_window.bottom_offset, 14);
+        // An odd source size floors to even, like libx265 (crop unit 2).
+        let p = EncoderParams::new(321, 241).unwrap();
+        let sps = parse_sps(&p.sps_rbsp(), 0).unwrap();
+        assert_eq!(sps.cropped_width(), 320);
+        assert_eq!(sps.cropped_height(), 240);
+        // CTB-aligned sizes signal no window: bit-identical to before.
+        let p = EncoderParams::new(320, 240).unwrap();
+        let sps = parse_sps(&p.sps_rbsp(), 0).unwrap();
+        assert!(!sps.conformance_window);
+        assert_eq!(sps.cropped_width(), 320);
     }
 }
