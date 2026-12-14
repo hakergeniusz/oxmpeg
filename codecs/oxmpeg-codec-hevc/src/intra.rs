@@ -4,6 +4,7 @@
 //! `intra_prediction_unit`) and `pred_template.c` (`FUNC(intra_pred)`).
 
 use oxmpeg_codec_hevc_cabac::Cabac;
+use oxmpeg_codec_hevc_dsp::MAX_TB_SIZE;
 use oxmpeg_codec_hevc_dsp::intra::{
     IntraFilterOptions, IntraNeighbors, IntraPredMode, intra_predict_with_neighbors,
 };
@@ -545,38 +546,41 @@ pub fn intra_predict_tu(
         }
     }
 
-    let mut top_buf = vec![0u16; size];
-    let mut left_buf = vec![0u16; size];
-    let mut top_right_buf = vec![0u16; size];
-    let mut bottom_left_buf = vec![0u16; size];
+    // Fixed buffers: a TB edge needs at most MAX_TB_SIZE samples, and the
+    // per-TU heap allocations showed up in profiles of 4K intra decoding.
+    let mut top_buf = [0u16; MAX_TB_SIZE];
+    let mut left_buf = [0u16; MAX_TB_SIZE];
+    let mut top_right_buf = [0u16; MAX_TB_SIZE];
+    let mut bottom_left_buf = [0u16; MAX_TB_SIZE];
+    let mut top_right_len = 0usize;
+    let mut bottom_left_len = 0usize;
+    let stride = picture.stride[c_idx];
 
     if cand_up {
-        for i in 0..size {
-            top_buf[i] = picture.sample(c_idx, x as usize + i, y as usize - 1);
-        }
+        let off = picture.index(c_idx, x as usize, y as usize - 1);
+        top_buf[..size].copy_from_slice(&picture.planes[c_idx][off..off + size]);
     }
     if cand_left {
-        for i in 0..size {
-            left_buf[i] = picture.sample(c_idx, x as usize - 1, y as usize + i);
+        let mut off = picture.index(c_idx, x as usize - 1, y as usize);
+        for v in left_buf[..size].iter_mut() {
+            *v = picture.planes[c_idx][off];
+            off += stride;
         }
     }
     if cand_up_right {
         let n = top_right_size.min(size);
-        for i in 0..n {
-            top_right_buf[i] = picture.sample(c_idx, x as usize + size + i, y as usize - 1);
-        }
-        top_right_buf.truncate(n);
-    } else {
-        top_right_buf.clear();
+        let off = picture.index(c_idx, x as usize + size, y as usize - 1);
+        top_right_buf[..n].copy_from_slice(&picture.planes[c_idx][off..off + n]);
+        top_right_len = n;
     }
     if cand_bottom_left {
         let n = bottom_left_size.min(size);
-        for i in 0..n {
-            bottom_left_buf[i] = picture.sample(c_idx, x as usize - 1, y as usize + size + i);
+        let mut off = picture.index(c_idx, x as usize - 1, y as usize + size);
+        for v in bottom_left_buf[..n].iter_mut() {
+            *v = picture.planes[c_idx][off];
+            off += stride;
         }
-        bottom_left_buf.truncate(n);
-    } else {
-        bottom_left_buf.clear();
+        bottom_left_len = n;
     }
 
     if pps.constrained_intra_pred_flag {
@@ -586,13 +590,15 @@ pub fn intra_predict_tu(
         // substituted samples back; the existing DSP path still performs the
         // inference step.
         let default = 1u16 << (picture.bit_depth - 1);
-        let mut top = vec![default; 2 * size];
-        let mut left = vec![default; 2 * size];
+        let mut top_arr = [default; 2 * MAX_TB_SIZE];
+        let mut left_arr = [default; 2 * MAX_TB_SIZE];
+        let top = &mut top_arr[..2 * size];
+        let left = &mut left_arr[..2 * size];
         if cand_up {
-            top[..size].copy_from_slice(&top_buf);
+            top[..size].copy_from_slice(&top_buf[..size]);
         }
-        if cand_up_right && !top_right_buf.is_empty() {
-            let n = top_right_buf.len().min(size);
+        if cand_up_right && top_right_len > 0 {
+            let n = top_right_len.min(size);
             top[size..size + n].copy_from_slice(&top_right_buf[..n]);
             if n > 0 && n < size {
                 let v = top[size + n - 1];
@@ -602,10 +608,10 @@ pub fn intra_predict_tu(
             }
         }
         if cand_left {
-            left[..size].copy_from_slice(&left_buf);
+            left[..size].copy_from_slice(&left_buf[..size]);
         }
-        if cand_bottom_left && !bottom_left_buf.is_empty() {
-            let n = bottom_left_buf.len().min(size);
+        if cand_bottom_left && bottom_left_len > 0 {
+            let n = bottom_left_len.min(size);
             left[size..size + n].copy_from_slice(&bottom_left_buf[..n]);
             if n > 0 && n < size {
                 let v = left[size + n - 1];
@@ -668,7 +674,7 @@ pub fn intra_predict_tu(
                     while (j as usize) < size_max_x && !is_intra(j, -1) {
                         j += 1;
                     }
-                    extend_left_cip(&mut top, &mut top_corner, j, j + 1, &is_intra);
+                    extend_left_cip(top, &mut top_corner, j, j + 1, &is_intra);
                 }
             } else {
                 j = 0;
@@ -676,14 +682,14 @@ pub fn intra_predict_tu(
                     j += 1;
                 }
                 if j > 0 {
-                    extend_left_cip(&mut top, &mut top_corner, j, j, &is_intra);
+                    extend_left_cip(top, &mut top_corner, j, j, &is_intra);
                     top_corner = top[0];
                 }
             }
             // FFmpeg's unconditional `left[-1] = top[-1]` after both branches.
             left_corner = top_corner;
             if cand_bottom_left || cand_left {
-                extend_down_cip(&mut left, 0, size_max_y as i32, left_corner, &is_intra);
+                extend_down_cip(left, 0, size_max_y as i32, left_corner, &is_intra);
             }
             if !cand_left {
                 for v in left[..size].iter_mut() {
@@ -699,7 +705,7 @@ pub fn intra_predict_tu(
             if x0 != 0 && y0 != 0 {
                 let a = left[size_max_y - 1];
                 extend_up_cip(
-                    &mut left,
+                    left,
                     &mut left_corner,
                     size_max_y as i32 - 1,
                     size_max_y as i32,
@@ -716,7 +722,7 @@ pub fn intra_predict_tu(
             } else {
                 let a = left[size_max_y - 1];
                 extend_up_cip(
-                    &mut left,
+                    left,
                     &mut left_corner,
                     size_max_y as i32 - 1,
                     size_max_y as i32,
@@ -726,7 +732,7 @@ pub fn intra_predict_tu(
             }
             top_corner = left_corner;
             if y0 != 0 {
-                extend_right_cip(&mut top, 0, size_max_x as i32, top_corner, &is_intra);
+                extend_right_cip(top, 0, size_max_x as i32, top_corner, &is_intra);
             }
             if cand_bottom_left && bottom_left_size < size {
                 let v = left[size + bottom_left_size - 1];
@@ -742,34 +748,36 @@ pub fn intra_predict_tu(
             }
         }
 
-        top_buf.copy_from_slice(&top[..size]);
-        left_buf.copy_from_slice(&left[..size]);
-        let n = top_right_buf.len();
+        top_buf[..size].copy_from_slice(&top[..size]);
+        left_buf[..size].copy_from_slice(&left[..size]);
+        let n = top_right_len;
         if n > 0 {
-            top_right_buf.copy_from_slice(&top[size..size + n]);
+            top_right_buf[..n].copy_from_slice(&top[size..size + n]);
         }
-        let n = bottom_left_buf.len();
+        let n = bottom_left_len;
         if n > 0 {
-            bottom_left_buf.copy_from_slice(&left[size..size + n]);
+            bottom_left_buf[..n].copy_from_slice(&left[size..size + n]);
         }
     }
 
-    let mut dst = vec![0u16; size * size];
     let neighbors = IntraNeighbors {
         top_left: cand_up_left.then(|| picture.sample(c_idx, x as usize - 1, y as usize - 1)),
-        top: cand_up.then_some(top_buf.as_slice()),
-        top_right: (!top_right_buf.is_empty()).then_some(top_right_buf.as_slice()),
-        left: cand_left.then_some(left_buf.as_slice()),
-        bottom_left: (!bottom_left_buf.is_empty()).then_some(bottom_left_buf.as_slice()),
+        top: cand_up.then_some(&top_buf[..size]),
+        top_right: (top_right_len > 0).then_some(&top_right_buf[..top_right_len]),
+        left: cand_left.then_some(&left_buf[..size]),
+        bottom_left: (bottom_left_len > 0).then_some(&bottom_left_buf[..bottom_left_len]),
     };
     let options = IntraFilterOptions {
         smoothing_disabled: sps.range_ext.intra_smoothing_disabled,
         strong_smoothing: sps.strong_intra_smoothing_enabled,
         chroma_format_idc: sps.chroma_format_idc as u8,
     };
+    // Predict straight into the picture plane (FFmpeg writes to src too):
+    // the intermediate block buffer and the per-sample copy back are gone.
+    let off = picture.index(c_idx, x as usize, y as usize);
     intra_predict_with_neighbors(
-        &mut dst,
-        size,
+        &mut picture.planes[c_idx][off..],
+        stride,
         log2_size as u8,
         IntraPredMode::try_from(mode).map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?,
         c_idx,
@@ -778,12 +786,6 @@ pub fn intra_predict_tu(
         options,
     )
     .map_err(|e| oxmpeg_core::Error::Other(e.to_string()))?;
-
-    for j in 0..size {
-        for i in 0..size {
-            picture.set_sample(c_idx, x as usize + i, y as usize + j, dst[j * size + i]);
-        }
-    }
     Ok(())
 }
 

@@ -17,6 +17,13 @@ fn px(name: &str) -> Vec<u16> {
     rv::get(name).iter().map(|&v| v as u16).collect()
 }
 
+fn px_arr(name: &str) -> [u16; 2 * oxmpeg_codec_hevc_dsp::MAX_TB_SIZE] {
+    let mut a = [0u16; 2 * oxmpeg_codec_hevc_dsp::MAX_TB_SIZE];
+    let v = px(name);
+    a[..v.len()].copy_from_slice(&v);
+    a
+}
+
 fn i16v(name: &str) -> Vec<i16> {
     rv::get(name).iter().map(|&v| v as i16).collect()
 }
@@ -48,8 +55,8 @@ fn fate_hevc_dsp_intra() {
         let size = 1usize << log2;
         let refs = intra::IntraRefSamples {
             corner: px(&format!("INTRA_CORNER_{size}"))[0],
-            top: px(&format!("INTRA_REF_TOP_{size}")),
-            left: px(&format!("INTRA_REF_LEFT_{size}")),
+            top: px_arr(&format!("INTRA_REF_TOP_{size}")),
+            left: px_arr(&format!("INTRA_REF_LEFT_{size}")),
         };
         let mut dst = vec![0u16; size * size];
         for (mode, name) in [
