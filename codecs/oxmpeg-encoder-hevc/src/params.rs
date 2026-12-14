@@ -1,11 +1,12 @@
 //! Video, sequence and picture parameter set syntax writers
 //! (H.265 7.3.2.1, 7.3.2.2, 7.3.2.3 and 7.3.3).
 //!
-//! The encoder emits one VPS, SPS and PPS for the whole session: Main
-//! profile, 8-bit 4:2:0, a 16x16 CTB that is also the minimum coding block,
-//! 4x4..16x16 transform blocks with a residual quadtree up to
-//! `tu_depth` splits, PCM enabled with a 16x16 PCM block, one sub-layer and
-//! no VUI.
+//! The encoder emits one VPS and SPS for the whole session: Main profile,
+//! 8-bit 4:2:0, a 16x16 CTB that is also the minimum coding block, 4x4..16x16
+//! transform blocks with a residual quadtree up to `tu_depth` splits, PCM
+//! enabled with a 16x16 PCM block, one sub-layer and no VUI. PPS 0 is always
+//! written; with weighted prediction a PPS 1 with `weighted_pred_flag` and
+//! `weighted_bipred_flag` is sent in-band before the first slice that uses it.
 
 use crate::bitwriter::BitWriter;
 
@@ -61,6 +62,11 @@ pub struct EncoderParams {
     /// Number of B pictures between two anchors (0 = P-only low delay).
     /// Nonzero enables reordering, temporal MVP and a larger DPB in the SPS.
     pub bframes: u32,
+    /// Weighted prediction: a second PPS with `weighted_pred_flag` and
+    /// `weighted_bipred_flag` is written, and a P/B slice references it
+    /// (carrying its `pred_weight_table`) only when the per-picture weights
+    /// estimated by least squares beat the unweighted encode in RD cost.
+    pub weighted_pred: bool,
 }
 
 impl EncoderParams {
@@ -103,6 +109,7 @@ impl EncoderParams {
             sao: true,
             tu_depth: 0,
             bframes: 0,
+            weighted_pred: false,
         })
     }
 
@@ -214,10 +221,13 @@ impl EncoderParams {
         bw.into_bytes()
     }
 
-    /// The PPS RBSP (without the NAL header), `pic_parameter_set_rbsp()`.
-    pub fn pps_rbsp(&self) -> Vec<u8> {
+    /// The PPS RBSP (without the NAL header), `pic_parameter_set_rbsp()`:
+    /// `id` is the PPS id, `weighted` sets `weighted_pred_flag` and
+    /// `weighted_bipred_flag` (which make a `pred_weight_table` mandatory in
+    /// P and B slices).
+    pub fn pps_rbsp(&self, id: u32, weighted: bool) -> Vec<u8> {
         let mut bw = BitWriter::with_capacity(16);
-        bw.put_ue(0); // pps_pic_parameter_set_id
+        bw.put_ue(id); // pps_pic_parameter_set_id
         bw.put_ue(0); // pps_seq_parameter_set_id
         bw.put_bit(false); // dependent_slice_segments_enabled_flag
         bw.put_bit(false); // output_flag_present_flag
@@ -233,8 +243,8 @@ impl EncoderParams {
         bw.put_se(0); // pps_cb_qp_offset
         bw.put_se(0); // pps_cr_qp_offset
         bw.put_bit(false); // pps_slice_chroma_qp_offsets_present_flag
-        bw.put_bit(false); // weighted_pred_flag
-        bw.put_bit(false); // weighted_bipred_flag
+        bw.put_bit(weighted); // weighted_pred_flag
+        bw.put_bit(weighted); // weighted_bipred_flag
         bw.put_bit(false); // transquant_bypass_enabled_flag
         bw.put_bit(false); // tiles_enabled_flag
         bw.put_bit(false); // entropy_coding_sync_enabled_flag
@@ -301,7 +311,7 @@ mod tests {
     fn pps_roundtrips_through_decoder_parser() {
         let params = EncoderParams::new(64, 48).unwrap();
         let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
-        let pps = parse_pps(&params.pps_rbsp(), &sps).unwrap();
+        let pps = parse_pps(&params.pps_rbsp(0, false), &sps).unwrap();
         assert_eq!(pps.pps_id, 0);
         assert_eq!(pps.sps_id, 0);
         assert!(!pps.disable_dbf);
@@ -330,6 +340,20 @@ mod tests {
     }
 
     #[test]
+    fn pps_weighted_prediction_flags_roundtrip() {
+        let params = EncoderParams::new(64, 48).unwrap();
+        let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
+        let pps = parse_pps(&params.pps_rbsp(1, true), &sps).unwrap();
+        assert_eq!(pps.pps_id, 1);
+        assert!(pps.weighted_pred_flag);
+        assert!(pps.weighted_bipred_flag);
+        let pps = parse_pps(&params.pps_rbsp(0, false), &sps).unwrap();
+        assert_eq!(pps.pps_id, 0);
+        assert!(!pps.weighted_pred_flag);
+        assert!(!pps.weighted_bipred_flag);
+    }
+
+    #[test]
     fn sao_can_be_disabled_in_the_sps() {
         let mut params = EncoderParams::new(64, 48).unwrap();
         params.sao = false;
@@ -342,13 +366,13 @@ mod tests {
         let mut params = EncoderParams::new(64, 48).unwrap();
         params.deblock = false;
         let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
-        let pps = parse_pps(&params.pps_rbsp(), &sps).unwrap();
+        let pps = parse_pps(&params.pps_rbsp(0, false), &sps).unwrap();
         assert!(pps.disable_dbf);
 
         params.deblock = true;
         params.deblock_beta_div2 = 3;
         params.deblock_tc_div2 = -2;
-        let pps = parse_pps(&params.pps_rbsp(), &sps).unwrap();
+        let pps = parse_pps(&params.pps_rbsp(0, false), &sps).unwrap();
         assert!(!pps.disable_dbf);
         assert_eq!(pps.beta_offset, 6);
         assert_eq!(pps.tc_offset, -4);
