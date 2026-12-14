@@ -672,6 +672,7 @@ enum IntraCtx {
 
 /// Saved encoder state around a trial macroblock encoding, so the
 /// rate-distortion comparison can try several modes and keep one.
+#[derive(Clone, Copy)]
 struct MbState {
     bw: BitWriterCheckpoint,
     luma: [u8; 256],
@@ -683,14 +684,39 @@ struct MbState {
     /// Motion vectors and reference indices of the sixteen 4x4 blocks.
     mv: [[i16; 2]; 16],
     ref_idx: [i8; 16],
+    /// Own-domain (field for field-coded MBs) reference indices, the values
+    /// neighbour prediction rescales across a field/frame boundary.
+    raw_ref: [i8; 16],
     /// Same for list 1 (B slices).
     mv_l1: [[i16; 2]; 16],
     ref_idx_l1: [i8; 16],
+    raw_ref_l1: [i8; 16],
+    /// Whether the macroblock is field-coded in the MV context.
+    mv_field: bool,
     last_qp: i32,
     /// `transform_size_8x8_flag` of the macroblock.
     transform_8x8: bool,
     /// Intra_4x4 neighbour mode context of the sixteen 4x4 blocks.
     modes: [u8; 16],
+}
+
+/// Saved state of one macroblock pair, so the frame and field coding of the
+/// pair can both be trialled before one is kept.
+#[derive(Clone)]
+struct PairState {
+    top: MbState,
+    bottom: MbState,
+    is_intra: [bool; 2],
+    mb_kind: [u8; 2],
+    mb_field: [bool; 2],
+    pair_field_written: bool,
+    current_pair_field: bool,
+    last_pair_field: bool,
+    skip_allowed: bool,
+    field_inter_mbs: u32,
+    used_p8x8: bool,
+    used_p16x8: bool,
+    max_ref_l0: u8,
 }
 
 /// Quantized chroma residual of one macroblock, ready to be written.
@@ -888,14 +914,18 @@ pub enum PairFieldMode {
     /// Alternating pair rows, so vertically neighbouring pairs disagree and
     /// the deblocker sees mixed field/frame edges.
     Mixed,
+    /// Each pair trials frame and field coding and keeps the cheaper by
+    /// rate-distortion cost (CAVLC P pictures).
+    Adaptive,
 }
 
 /// Whether the pair at macroblock row `mb_y` is field-coded under `mode`.
 /// The decision belongs to the whole pair (H.264 7.4.4); `Mixed` alternates
-/// pair rows, so it only depends on the row.
+/// pair rows, so it only depends on the row. `Adaptive` decides per pair in
+/// [`MbCoder::decide_pair_field`], frame until then.
 pub fn pair_is_field(mode: PairFieldMode, mb_y: usize) -> bool {
     match mode {
-        PairFieldMode::Frame => false,
+        PairFieldMode::Frame | PairFieldMode::Adaptive => false,
         PairFieldMode::Field => true,
         PairFieldMode::Mixed => (mb_y >> 1) % 2 == 1,
     }
@@ -1110,6 +1140,75 @@ impl MbCoder {
         (left, top)
     }
 
+    /// Left 4x4 block source for current luma block row `row` when the left
+    /// pair is coded in the other field/frame mode.
+    ///
+    /// Mirrors FFmpeg: `left_block_options` (h264_mvpred.h:491-496) picks
+    /// which block rows of the left macroblock supply the context, and the
+    /// `left_xy` selection (h264_mvpred.h:509-540) picks which macroblock of
+    /// the left pair. A field macroblock spans the whole 32-row pair region,
+    /// so its block rows 0/2 hold the frame content of the pair's top/bottom
+    /// half. Returns `(mb_index, block_row)` in raster-order arrays.
+    fn left_luma_source(&self, mb_x: usize, mb_y: usize, row: usize) -> Option<(usize, usize)> {
+        if mb_x == 0 {
+            return None;
+        }
+        let cur_field = self.is_field(mb_x, mb_y);
+        let left = mb_y * self.mb_width + mb_x - 1;
+        if self.mb_field[left] == cur_field {
+            return Some((left, row));
+        }
+        let pair_top = mb_y & !1;
+        let left_top = pair_top * self.mb_width + mb_x - 1;
+        Some(if cur_field {
+            // Current field, left frame: rows 0-1 read the left pair's top
+            // MB, rows 2-3 its bottom MB, always at rows 0 and 2.
+            if row < 2 {
+                (left_top, [0, 2][row])
+            } else {
+                (left_top + self.mb_width, [0, 2][row - 2])
+            }
+        } else if mb_y & 1 == 0 {
+            // Top pair, current frame, left field: FFmpeg points LTOP/LBOT
+            // at the left pair's top MB, reading its rows 0,0,1,1.
+            (left_top, [0, 0, 1, 1][row])
+        } else {
+            // Bottom pair, current frame, left field: same MB, rows 2,2,3,3.
+            (left_top, [2, 2, 3, 3][row])
+        })
+    }
+
+    /// Chroma counterpart of [`Self::left_luma_source`] for 4:2:0: returns
+    /// `(mb_index, block)` with `block` in raster order (0..4) of the 2x2
+    /// chroma grid. FFmpeg's left_block chroma entries are 1 (option 0/2),
+    /// 5 (option 1) in its 4-wide chroma grid, i.e. raster 1 and 3.
+    fn left_chroma_source(&self, mb_x: usize, mb_y: usize, row: usize) -> Option<(usize, usize)> {
+        if mb_x == 0 {
+            return None;
+        }
+        let cur_field = self.is_field(mb_x, mb_y);
+        let left = mb_y * self.mb_width + mb_x - 1;
+        let right_column = row * 2 + 1;
+        if self.mb_field[left] == cur_field {
+            return Some((left, right_column));
+        }
+        let pair_top = mb_y & !1;
+        let left_top = pair_top * self.mb_width + mb_x - 1;
+        Some(if cur_field {
+            // Current field, left frame: row 0 from the left pair's top MB,
+            // row 1 from its bottom MB, both at chroma block 1.
+            if row == 0 {
+                (left_top, 1)
+            } else {
+                (left_top + self.mb_width, 1)
+            }
+        } else if mb_y & 1 == 0 {
+            (left_top, 1)
+        } else {
+            (left_top, 3)
+        })
+    }
+
     /// Sets the number of active list-0 references of the slice.
     pub fn set_ref_count(&mut self, count: usize) {
         self.ref_count_l0 = count;
@@ -1255,8 +1354,13 @@ impl MbCoder {
         let width = self.mb_width * 4;
         let x4 = mb_x * 4 + bx;
         let y4 = mb_y * 4 + by;
-        let left = if x4 > 0 {
+        let left = if bx > 0 {
             Some(self.nnz_luma[y4 * width + x4 - 1])
+        } else if let Some((mb, row)) = self.left_luma_source(mb_x, mb_y, by) {
+            Some(
+                self.nnz_luma
+                    [(mb / self.mb_width * 4 + row) * width + (mb % self.mb_width) * 4 + 3],
+            )
         } else {
             None
         };
@@ -1283,8 +1387,14 @@ impl MbCoder {
         };
         let x2 = mb_x * 2 + bx;
         let y2 = mb_y * 2 + by;
-        let left = if x2 > 0 {
+        let left = if bx > 0 {
             Some(nz[y2 * width + x2 - 1])
+        } else if let Some((mb, block)) = self.left_chroma_source(mb_x, mb_y, by) {
+            Some(
+                nz[(mb / self.mb_width * 2 + block / 2) * width
+                    + (mb % self.mb_width) * 2
+                    + block % 2],
+            )
         } else {
             None
         };
@@ -1613,11 +1723,11 @@ impl MbCoder {
         let bx = raster % 4;
         let by = raster / 4;
         let width4 = self.mb_width * 4;
-        let (left_mb, top_mb) = self.context_neighbors(mb_x, mb_y);
+        let (_, top_mb) = self.context_neighbors(mb_x, mb_y);
         let left = if bx > 0 {
             cache[raster - 1]
-        } else if let Some(lm) = left_mb {
-            let row = (lm / self.mb_width) * 4 + by;
+        } else if let Some((lm, lrow)) = self.left_luma_source(mb_x, mb_y, by) {
+            let row = (lm / self.mb_width) * 4 + lrow;
             self.intra_modes[row * width4 + (lm % self.mb_width) * 4 + 3] as i8
         } else {
             -1
@@ -2525,10 +2635,32 @@ impl MbCoder {
         pcm: PcmMode,
         skip_run: u32,
     ) -> u32 {
-        self.is_intra[mb_y * self.mb_width + mb_x] = false;
         if self.mbaff && mb_y.is_multiple_of(2) {
             self.begin_pair(mb_x, mb_y);
+            if self.field_mode == PairFieldMode::Adaptive {
+                // Trial the whole pair frame- and field-coded, keep the
+                // cheaper, then code it for real with the decision.
+                self.decide_pair_field(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run);
+            }
         }
+        self.encode_p_mb_body(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run)
+    }
+
+    /// Body of [`Self::encode_p_mb`]: the pair's field/frame decision is
+    /// already fixed and recorded when it runs.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_p_mb_body(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        refs: &[&PaddedPlanes],
+        mb_x: usize,
+        mb_y: usize,
+        pcm: PcmMode,
+        skip_run: u32,
+    ) -> u32 {
+        self.is_intra[mb_y * self.mb_width + mb_x] = false;
         self.sync_mv_field(mb_x, mb_y);
         if pcm == PcmMode::Force {
             bw.put_ue(skip_run);
@@ -2692,6 +2824,122 @@ impl MbCoder {
             self.mark_dc_modes(mb_x, mb_y);
         }
         0
+    }
+
+    /// Saves everything a pair trial can change, so frame and field coding
+    /// can both be measured and rolled back.
+    fn save_pair_state(
+        &self,
+        bw: &BitWriter,
+        recon: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> PairState {
+        let top = mb_y * self.mb_width + mb_x;
+        let bottom = top + self.mb_width;
+        PairState {
+            top: self.save_state(bw, recon, mb_x, mb_y),
+            bottom: self.save_state(bw, recon, mb_x, mb_y + 1),
+            is_intra: [self.is_intra[top], self.is_intra[bottom]],
+            mb_kind: [self.mb_kind[top], self.mb_kind[bottom]],
+            mb_field: [self.mb_field[top], self.mb_field[bottom]],
+            pair_field_written: self.pair_field_written,
+            current_pair_field: self.current_pair_field,
+            last_pair_field: self.last_pair_field,
+            skip_allowed: self.skip_allowed,
+            field_inter_mbs: self.field_inter_mbs,
+            used_p8x8: self.used_p8x8,
+            used_p16x8: self.used_p16x8,
+            max_ref_l0: self.max_ref_l0,
+        }
+    }
+
+    /// Restores a pair snapshot taken by [`Self::save_pair_state`].
+    fn restore_pair_state(
+        &mut self,
+        bw: &mut BitWriter,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        state: &PairState,
+    ) {
+        let top = mb_y * self.mb_width + mb_x;
+        let bottom = top + self.mb_width;
+        // restore_state addresses samples through the pair's field/frame
+        // view, so the macroblock field flags must be back first.
+        self.mb_field[top] = state.mb_field[0];
+        self.mb_field[bottom] = state.mb_field[1];
+        self.restore_state(bw, recon, mb_x, mb_y, state.top);
+        self.restore_state(bw, recon, mb_x, mb_y + 1, state.bottom);
+        self.is_intra[top] = state.is_intra[0];
+        self.is_intra[bottom] = state.is_intra[1];
+        self.mb_kind[top] = state.mb_kind[0];
+        self.mb_kind[bottom] = state.mb_kind[1];
+        self.pair_field_written = state.pair_field_written;
+        self.current_pair_field = state.current_pair_field;
+        self.last_pair_field = state.last_pair_field;
+        self.skip_allowed = state.skip_allowed;
+        self.field_inter_mbs = state.field_inter_mbs;
+        self.used_p8x8 = state.used_p8x8;
+        self.used_p16x8 = state.used_p16x8;
+        self.max_ref_l0 = state.max_ref_l0;
+    }
+
+    /// Codes a whole pair with one field/frame decision and returns its
+    /// rate-distortion cost `bits + ssd / lambda^2`. A skip still pending at
+    /// the end of the pair counts one bit, the same estimate the skip
+    /// candidate uses; skips flushed by a coded macroblock are already in the
+    /// measured bit count.
+    #[allow(clippy::too_many_arguments)]
+    fn trial_pair(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        refs: &[&PaddedPlanes],
+        mb_x: usize,
+        mb_y: usize,
+        pcm: PcmMode,
+        skip_run: u32,
+        field: bool,
+    ) -> f64 {
+        self.current_pair_field = field;
+        self.pair_field_written = false;
+        self.skip_allowed = field == self.last_pair_field;
+        self.note_pair_field(mb_x, mb_y);
+        let start = bw.bits_written();
+        let mut run = self.encode_p_mb_body(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run);
+        let mut ssd = self.mb_ssd(source, recon, mb_x, mb_y);
+        run = self.encode_p_mb_body(bw, source, recon, refs, mb_x, mb_y + 1, pcm, run);
+        ssd += self.mb_ssd(source, recon, mb_x, mb_y + 1);
+        let pending_skips = run.saturating_sub(skip_run) as f64;
+        (bw.bits_written() - start) as f64 + pending_skips + ssd as f64 / self.lambda2
+    }
+
+    /// Chooses frame or field coding for the pair by trialling both and
+    /// keeping the cheaper rate-distortion cost. The coder is left exactly as
+    /// the trial found it, with the decision recorded for the real coding.
+    #[allow(clippy::too_many_arguments)]
+    fn decide_pair_field(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        refs: &[&PaddedPlanes],
+        mb_x: usize,
+        mb_y: usize,
+        pcm: PcmMode,
+        skip_run: u32,
+    ) {
+        let state = self.save_pair_state(bw, recon, mb_x, mb_y);
+        let frame = self.trial_pair(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run, false);
+        self.restore_pair_state(bw, recon, mb_x, mb_y, &state);
+        let field = self.trial_pair(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run, true);
+        self.restore_pair_state(bw, recon, mb_x, mb_y, &state);
+        self.current_pair_field = field < frame;
+        self.pair_field_written = false;
+        self.skip_allowed = self.current_pair_field == self.last_pair_field;
+        self.note_pair_field(mb_x, mb_y);
     }
 
     /// Records one motion vector for all sixteen 4x4 blocks of a macroblock.
@@ -3167,16 +3415,21 @@ impl MbCoder {
             nnz_cr: [0u8; 4],
             mv: [[0i16; 2]; 16],
             ref_idx: [0i8; 16],
+            raw_ref: [0i8; 16],
             mv_l1: [[0i16; 2]; 16],
             ref_idx_l1: [0i8; 16],
+            raw_ref_l1: [0i8; 16],
+            mv_field: self.mv_ctx.mb_field[mb_y * self.mb_width + mb_x],
             last_qp: self.last_qp,
             transform_8x8: self.transform_8x8[mb_y * self.mb_width + mb_x],
             modes: [0u8; 16],
         };
         for blk in 0..16 {
             (state.mv[blk], state.ref_idx[blk]) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
+            state.raw_ref[blk] = self.mv_ctx.raw_l0(mb_x as u32, mb_y as u32, blk);
             (state.mv_l1[blk], state.ref_idx_l1[blk]) =
                 self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
+            state.raw_ref_l1[blk] = self.mv_ctx.raw_l1(mb_x as u32, mb_y as u32, blk);
         }
         let luma = self.luma_view(mb_x, mb_y);
         let chroma_v = self.chroma_view(mb_x, mb_y);
@@ -3251,21 +3504,26 @@ impl MbCoder {
             }
         }
         for blk in 0..16 {
-            self.mv_ctx.set(
+            self.mv_ctx.set_raw(
                 mb_x as u32,
                 mb_y as u32,
                 blk,
                 state.mv[blk],
                 state.ref_idx[blk],
+                state.raw_ref[blk],
             );
-            self.mv_ctx.set_l1(
+            self.mv_ctx.set_l1_raw(
                 mb_x as u32,
                 mb_y as u32,
                 blk,
                 state.mv_l1[blk],
                 state.ref_idx_l1[blk],
+                state.raw_ref_l1[blk],
             );
         }
+        // set_raw records the current MB's field mode into the MV context;
+        // the snapshot's value is the one the restored macroblock had.
+        self.mv_ctx.mb_field[mb_y * self.mb_width + mb_x] = state.mv_field;
         self.last_qp = state.last_qp;
         self.transform_8x8[mb_y * self.mb_width + mb_x] = state.transform_8x8;
         let width4 = self.mb_width * 4;
@@ -4227,7 +4485,9 @@ impl MbCoder {
     /// (FFmpeg h264_mvpred.h:928).
     fn neighbor_transform_size(&self, mb_x: usize, mb_y: usize) -> usize {
         let mut ts = 0usize;
-        if mb_x > 0 && self.transform_8x8[mb_y * self.mb_width + mb_x - 1] {
+        if let Some((left, _)) = self.left_luma_source(mb_x, mb_y, 0)
+            && self.transform_8x8[left]
+        {
             ts += 1;
         }
         if let Some(top) = self.context_neighbors(mb_x, mb_y).1
