@@ -2593,6 +2593,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-jpegxl"
+version = "0.3.0"
+dependencies = [
+ "oxmpeg-core",
+]
+
+[[package]]
 name = "oxmpeg-codec-mpeg12"
 version = "0.3.0"
 dependencies = [

@@ -2418,17 +2418,6 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     let mut output =
         OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
 
-    // FFmpeg copies chapters from the first input file that has them
-    // (ffmpeg_mux_init.c copy_chapters()) before avformat_write_header():
-    // header-based muxers such as Ogg write them into the comment header.
-    let chapters: &[Chapter] = inputs
-        .iter()
-        .find(|i| !i.chapters.is_empty())
-        .map(|i| i.chapters.as_slice())
-        .unwrap_or(&[]);
-    let mut output =
-        OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
-
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;
     for pipeline in &mut pipelines {
@@ -3277,7 +3266,8 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Hevc
         | CodecId::Av1
         | CodecId::Ffv1
-        | CodecId::Prores => MediaType::Video,
+        | CodecId::Prores
+        | CodecId::JpegXl => MediaType::Video,
         CodecId::PcmS16le
         | CodecId::PcmS16be
         | CodecId::PcmU16le
