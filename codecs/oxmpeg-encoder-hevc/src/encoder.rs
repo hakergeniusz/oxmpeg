@@ -101,41 +101,86 @@ struct PackedPlanes {
 }
 
 impl PackedPlanes {
-    /// Copy the visible area of `video` into packed planes.
-    fn from_frame(video: &VideoFrameData) -> Result<Self> {
+    /// Copy the visible area of `video` into packed planes padded to the
+    /// coded size (`coded_width` x `coded_height`, whole CTBs). Padding
+    /// replicates the edge samples: the conformance window crops it away
+    /// on display, and smooth extension keeps the prediction of the last
+    /// visible column/row sane.
+    fn from_frame(video: &VideoFrameData, coded_width: u32, coded_height: u32) -> Result<Self> {
         if video.format != PixelFormat::Yuv420p {
             return Err(Error::InvalidArgument);
         }
         if video.planes.len() < 3 {
             return Err(Error::InvalidData);
         }
+        if coded_width < video.width || coded_height < video.height {
+            return Err(Error::InvalidArgument);
+        }
         let chroma_w = video.width.div_ceil(2);
         let chroma_h = video.height.div_ceil(2);
         Ok(Self {
-            luma: pack_plane(&video.planes[0], video.width, video.height)?,
-            cb: pack_plane(&video.planes[1], chroma_w, chroma_h)?,
-            cr: pack_plane(&video.planes[2], chroma_w, chroma_h)?,
+            luma: pack_plane(
+                &video.planes[0],
+                video.width,
+                video.height,
+                coded_width,
+                coded_height,
+            )?,
+            cb: pack_plane(
+                &video.planes[1],
+                chroma_w,
+                chroma_h,
+                coded_width / 2,
+                coded_height / 2,
+            )?,
+            cr: pack_plane(
+                &video.planes[2],
+                chroma_w,
+                chroma_h,
+                coded_width / 2,
+                coded_height / 2,
+            )?,
         })
     }
 }
 
-/// Copy one plane's visible `width` x `height` samples, dropping line padding.
-fn pack_plane(plane: &FramePlane, width: u32, height: u32) -> Result<Vec<u8>> {
-    let width = width as usize;
-    let height = height as usize;
-    if width == 0 || height == 0 || plane.linesize < width {
+/// Copy one plane's visible `src_width` x `src_height` samples into a
+/// packed `dst_width` x `dst_height` plane, dropping line padding and
+/// edge-replicating any rows/columns beyond the source.
+fn pack_plane(
+    plane: &FramePlane,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<Vec<u8>> {
+    let src_width = src_width as usize;
+    let src_height = src_height as usize;
+    let dst_width = dst_width as usize;
+    let dst_height = dst_height as usize;
+    if src_width == 0
+        || src_height == 0
+        || dst_width < src_width
+        || dst_height < src_height
+        || plane.linesize < src_width
+    {
         return Err(Error::InvalidData);
     }
     let src = plane.buffer.data();
     let start = plane.offset;
-    let needed = (height - 1) * plane.linesize + width;
+    let needed = (src_height - 1) * plane.linesize + src_width;
     if start + needed > src.len() {
         return Err(Error::InvalidData);
     }
-    let mut dst = Vec::with_capacity(width * height);
-    for y in 0..height {
-        let row = &src[start + y * plane.linesize..start + y * plane.linesize + width];
+    let mut dst = Vec::with_capacity(dst_width * dst_height);
+    for y in 0..dst_height {
+        let src_y = y.min(src_height - 1);
+        let row = &src[start + src_y * plane.linesize..start + src_y * plane.linesize + src_width];
         dst.extend_from_slice(row);
+        if dst_width > src_width {
+            let edge = row[src_width - 1];
+            dst.resize(dst.len() + (dst_width - src_width), edge);
+        }
     }
     Ok(dst)
 }
@@ -3432,10 +3477,10 @@ impl HevcEncoder {
     /// Code one picture of the stream and return its packet.
     fn encode_picture(&mut self, frame: &Frame, poc: i32, kind: SliceType) -> Result<Packet> {
         let video = frame.video().ok_or(Error::InvalidData)?;
-        if video.width != self.params.width || video.height != self.params.height {
+        if video.width != self.params.source_width || video.height != self.params.source_height {
             return Err(Error::InvalidArgument);
         }
-        let planes = PackedPlanes::from_frame(video)?;
+        let planes = PackedPlanes::from_frame(video, self.params.width, self.params.height)?;
         let idr = kind == SliceType::I;
         // Rate control picks this picture's QP from the sizes of the
         // pictures coded so far; the first picture keeps the base QP.
@@ -3951,6 +3996,55 @@ mod tests {
             errors[0],
             errors[1]
         );
+    }
+
+    /// A size that is not a CTB multiple is coded at the padded CTB size
+    /// and cropped back by the conformance window: the decoder reports the
+    /// source dimensions and its samples equal the encoder reconstruction
+    /// over the visible area (encoder recon planes are coded-size, so the
+    /// comparison uses the coded stride).
+    #[test]
+    fn non_ctb_multiple_size_crops_back_to_source() {
+        for (w, h) in [(34u32, 18u32), (322, 242), (48, 34), (18, 18)] {
+            let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
+            let mut enc = HevcEncoder::new(&builder(w, h, 26)).unwrap();
+            let data = encode_packet(&mut enc, &f);
+            let dec = decode(&data);
+            let v = dec.video().unwrap();
+            assert_eq!((v.width, v.height), (w, h), "{w}x{h}");
+            let recon = enc.last_recon.as_ref().unwrap();
+            let coded_w = enc.params.width as usize;
+            for c in 0..3 {
+                let p = &v.planes[c];
+                let bytes = p.buffer.data();
+                let shift = usize::from(c > 0);
+                let vw = (w as usize) >> shift;
+                let vh = (h as usize) >> shift;
+                let coded_stride = coded_w >> shift;
+                for y in 0..vh {
+                    for x in 0..vw {
+                        assert_eq!(
+                            bytes[p.offset + y * p.linesize + x],
+                            recon[c][y * coded_stride + x],
+                            "{w}x{h} plane {c} ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Odd source sizes display at the nearest even size (the 4:2:0
+    /// conformance crop unit is 2 luma samples), still coding cleanly.
+    #[test]
+    fn odd_size_floors_to_even_visible_size() {
+        let (w, h) = (33u32, 17u32);
+        let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let mut enc = HevcEncoder::new(&builder(w, h, 26)).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        let v = dec.video().unwrap();
+        assert_eq!((v.width, v.height), (32, 16));
     }
 
     /// SAO must still run (and match the decoder) when deblocking is off.

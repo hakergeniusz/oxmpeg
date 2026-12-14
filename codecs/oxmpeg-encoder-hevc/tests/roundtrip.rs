@@ -229,9 +229,43 @@ fn frame_size_mismatch_is_rejected() {
 }
 
 #[test]
-fn non_ctb_multiple_dimensions_are_rejected() {
-    assert!(HevcEncoder::new(&builder(24, 16)).is_err());
-    assert!(HevcEncoder::new(&builder(16, 24)).is_err());
+fn non_ctb_multiple_dimensions_roundtrip_via_conformance_window() {
+    // Lossless PCM: the padded CTBs are coded, the conformance window
+    // crops them away, and the visible samples round-trip exactly.
+    for (w, h) in [(24u32, 16u32), (16, 24), (34, 18)] {
+        let frame = yuv420_frame(
+            w,
+            h,
+            |x, y| ((x * 7 + y * 13) % 256) as u8,
+            |x, y| ((x * 3 + y * 5) % 256) as u8,
+            |x, y| ((x + y * 9) % 256) as u8,
+        );
+        let mut enc = HevcEncoder::new(&pcm_builder(w, h)).unwrap();
+        let data = encode(&mut enc, &frame);
+        let frames = decode(&data);
+        assert_eq!(frames.len(), 1, "{w}x{h}");
+        assert_planes_equal(&frame, &frames[0]);
+    }
+    // The lossy path preserves the source dimensions too, and FFmpeg's
+    // decoder (which applies the same conformance window) agrees sample
+    // for sample with Oxmpeg's.
+    let (w, h) = (34u32, 18u32);
+    let frame = yuv420_frame(
+        w,
+        h,
+        |x, y| ((x * 5 + y * 11) % 256) as u8,
+        |x, y| (128 + x as i32 - y as i32).clamp(0, 255) as u8,
+        |x, y| (x ^ y) as u8,
+    );
+    let mut enc = HevcEncoder::new(&builder(w, h)).unwrap();
+    let data = encode(&mut enc, &frame);
+    let frames = decode(&data);
+    assert_eq!(frames.len(), 1);
+    let v = frames[0].video().unwrap();
+    assert_eq!((v.width, v.height), (w, h));
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&data, w, h, 1, "crop") {
+        assert_eq!(frame_to_yuv(&frames[0]), ffmpeg);
+    }
 }
 
 /// PSNR (dB) of the visible luma plane against the source.
