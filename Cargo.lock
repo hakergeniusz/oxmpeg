@@ -2877,6 +2877,7 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+ "oxmpeg-format-wav",
  "tracing",
 ]
 

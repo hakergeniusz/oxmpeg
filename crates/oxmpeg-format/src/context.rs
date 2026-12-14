@@ -14,8 +14,9 @@ use tracing::debug;
 use crate::demuxer::{
     Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream, compute_chapters_end,
 };
-use crate::io::{BufferedIo, FileIo, Interrupt};
+use crate::io::{BufferedIo, Interrupt};
 use crate::muxer::Muxer;
+use crate::protocol::{ProtocolFlags, open_url};
 use crate::registry;
 
 /// Maximum number of packets read to discover stream parameters.
@@ -77,17 +78,30 @@ impl InputContext {
     }
 
     fn open_inner(path: &str, interrupt: Option<Interrupt>) -> Result<Self> {
-        let file_io = FileIo::open(path)?;
-        let mut io = BufferedIo::new(Box::new(file_io));
+        // Plain paths and protocol URLs (tcp://, ...) all go through the
+        // protocol registry, mirroring FFmpeg's ffurl_open_whitelist().
+        let source = open_url(path, ProtocolFlags::READ)?;
+        let mut io = BufferedIo::new(source);
         if let Some(interrupt) = interrupt {
             io.set_interrupt(interrupt);
         }
 
-        // Read probe data (up to 4096 bytes, file may be smaller)
-        let file_size = io.size().unwrap_or(4096);
-        let probe_size = file_size.min(4096) as usize;
-        let probe_buf = io.read_bytes(probe_size)?;
-        io.seek(0)?;
+        // Read probe data (up to 4096 bytes; a file may be smaller and a
+        // network stream has no size at all).
+        let file_size = io.size().unwrap_or(0);
+        let probe_size = if file_size > 0 {
+            file_size.min(4096) as usize
+        } else {
+            4096
+        };
+        let probe_buf = io.read_up_to(probe_size)?;
+        if io.is_seekable() {
+            io.seek(0)?;
+        } else {
+            // A socket cannot be rewound: replay the probe bytes in front of
+            // the buffered data, like FFmpeg keeps them in the AVIOContext.
+            io.prepend(&probe_buf);
+        }
 
         let probe_data = ProbeData {
             filename: path,
@@ -315,8 +329,7 @@ impl OutputContext {
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
-        let file_io = FileIo::create(path)?;
-        let io = BufferedIo::new(Box::new(file_io));
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, options, metadata, &[], &[])
     }
 
@@ -334,8 +347,7 @@ impl OutputContext {
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
-        let file_io = FileIo::create(path)?;
-        let io = BufferedIo::new(Box::new(file_io));
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], chapters, &[])
     }
 
@@ -352,8 +364,7 @@ impl OutputContext {
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
-        let file_io = FileIo::create(path)?;
-        let io = BufferedIo::new(Box::new(file_io));
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], &[], programs)
     }
 
