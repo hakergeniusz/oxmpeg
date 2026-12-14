@@ -184,6 +184,11 @@ pub struct H264Encoder {
     transform_8x8_mode: bool,
     /// Code the stream as MBAFF interlaced.
     mbaff: bool,
+    /// Code the stream as PAFF: every field is its own picture.
+    paff: bool,
+    /// The field being coded (`Some(bottom)`) of the current picture, or
+    /// `None` for a frame picture.
+    current_field: Option<bool>,
     /// How each macroblock pair chooses between frame and field decoding
     /// (each field pair is the two fields of one 32-row frame region).
     field_mode: PairFieldMode,
@@ -245,16 +250,22 @@ impl H264Encoder {
         // Interlaced coding: `mbaff` codes frame pairs, `mbaff-field` codes
         // every pair in field mode, `mbaff-mixed` alternates pairs so
         // neighbouring pairs disagree on field/frame, `mbaff-adaptive`
-        // decides every pair by rate-distortion.
-        let (mbaff, field_mode) = match builder.options.get("interlaced") {
-            Some("mbaff") => (true, PairFieldMode::Frame),
-            Some("mbaff-field") => (true, PairFieldMode::Field),
-            Some("mbaff-mixed") => (true, PairFieldMode::Mixed),
-            Some("mbaff-adaptive") => (true, PairFieldMode::Adaptive),
-            Some("none") | None => (false, PairFieldMode::Frame),
+        // decides every pair by rate-distortion, and `paff` codes each
+        // field of a frame as its own picture.
+        let (mbaff, field_mode, paff) = match builder.options.get("interlaced") {
+            Some("mbaff") => (true, PairFieldMode::Frame, false),
+            Some("mbaff-field") => (true, PairFieldMode::Field, false),
+            Some("mbaff-mixed") => (true, PairFieldMode::Mixed, false),
+            Some("mbaff-adaptive") => (true, PairFieldMode::Adaptive, false),
+            Some("paff") => (false, PairFieldMode::Field, true),
+            Some("none") | None => (false, PairFieldMode::Frame, false),
             Some(_) => return Err(Error::InvalidArgument),
         };
-        let params = EncoderParams::new_with_scan(builder.width, builder.height, mbaff)?;
+        let params = if paff {
+            EncoderParams::new_paff(builder.width, builder.height)?
+        } else {
+            EncoderParams::new_with_scan(builder.width, builder.height, mbaff)?
+        };
 
         let qp = match builder.options.get_i64("qp") {
             Some(qp) => u8::try_from(qp.clamp(0, 51)).map_err(|_| Error::InvalidArgument)?,
@@ -314,6 +325,11 @@ impl H264Encoder {
         if bframes == 0 {
             b_qp_offset = 0;
         }
+        if paff && bframes > 0 {
+            // B pictures as PAFF field pairs are a later milestone.
+            return Err(Error::InvalidArgument);
+        }
+
         let cabac = match builder.options.get("entropy") {
             Some("cavlc") | None => false,
             Some("cabac") => true,
@@ -347,6 +363,11 @@ impl H264Encoder {
             // Implicit bi-prediction weights of field-coded pairs derive from
             // per-field picture order counts; the encoder computes frame
             // weights only.
+            return Err(Error::InvalidArgument);
+        }
+        if cabac && paff {
+            // CABAC field pictures are not wired yet; PAFF is verified with
+            // CAVLC only.
             return Err(Error::InvalidArgument);
         }
 
@@ -484,6 +505,8 @@ impl H264Encoder {
             intra: IntraModes { i4x4, i8x8 },
             transform_8x8_mode: i8x8,
             mbaff,
+            paff,
+            current_field: None,
             field_mode,
             frame_num: 0,
             bframes,
@@ -520,24 +543,29 @@ impl H264Encoder {
         }
     }
 
-    /// `field_pic_flag = 0` for an MBAFF frame picture (H.264 7.3.3): the
-    /// flag is present whenever the SPS signals `frame_mbs_only_flag = 0`.
-    /// M0 codes frame pictures only, so `bottom_field_flag` never follows.
+    /// `field_pic_flag` / `bottom_field_flag` (H.264 7.3.3): the flag is
+    /// present whenever the SPS signals `frame_mbs_only_flag = 0`. A PAFF
+    /// field picture sets it and codes its parity; an MBAFF frame picture
+    /// clears it. A progressive picture has neither field.
     fn put_field_pic_flag(&self, bw: &mut BitWriter) {
-        if self.mbaff {
+        if let Some(bottom) = self.current_field {
+            bw.put_bit(true); // field_pic_flag
+            bw.put_bit(bottom); // bottom_field_flag
+        } else if self.mbaff {
             bw.put_bit(false); // field_pic_flag: frame picture
         }
     }
 
-    /// Slice header for an IDR I slice (H.264 7.3.3).
-    fn slice_header_idr(&self, bw: &mut BitWriter, filter: bool) {
+    /// Slice header for an IDR I slice (H.264 7.3.3). `poc_lsb` is the
+    /// picture's `pic_order_cnt_lsb`: one value per field of a PAFF pair.
+    fn slice_header_idr(&self, bw: &mut BitWriter, filter: bool, poc_lsb: u32) {
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(7); // slice_type: I, and all slices of the picture have this type
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(0, 4); // frame_num: must be 0 for an IDR picture
         self.put_field_pic_flag(bw);
         bw.put_ue(self.idr_pic_id); // idr_pic_id
-        bw.put_bits(0, 4); // pic_order_cnt_lsb: PicOrderCnt is 0 for IDR
+        bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
         // dec_ref_pic_marking(), IdrPicFlag = 1
         bw.put_bit(false); // no_output_of_prior_pics_flag
         bw.put_bit(false); // long_term_reference_flag
@@ -625,12 +653,19 @@ impl H264Encoder {
         }
     }
 
-    /// One IDR I picture: every macroblock is I_16x16, I_4x4, I_8x8 or I_PCM.
-    fn i_slice_rbsp(&self, picture: &mut Picture, filter: bool) -> (Vec<u8>, Vec<MbDeblockInfo>) {
+    /// One IDR I picture (or one field of a PAFF pair): every macroblock is
+    /// I_16x16, I_4x4, I_8x8 or I_PCM. `poc_lsb` is the picture's
+    /// `pic_order_cnt_lsb`.
+    fn i_slice_rbsp(
+        &self,
+        picture: &mut Picture,
+        filter: bool,
+        poc_lsb: u32,
+    ) -> (Vec<u8>, Vec<MbDeblockInfo>) {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_idr(&mut bw, filter);
+        self.slice_header_idr(&mut bw, filter, poc_lsb);
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
@@ -650,7 +685,28 @@ impl H264Encoder {
         if self.mbaff {
             coder.set_mbaff(true);
         }
+        if let Some(bottom) = self.current_field {
+            // PAFF field picture: every macroblock is field-coded and no
+            // pair flag is written (mb_field_decoding_flag is inferred).
+            coder.set_field_picture(bottom);
+        }
         coder.set_pair_field_mode(self.field_mode);
+        // Field MBs are coded in field raster order with the frame-space row
+        // advancing by two: H.264 7.4.1.2.4, FFmpeg's "++mb_y" doubled for
+        // FIELD_OR_MBAFF_PICTURE.
+        let order: Vec<(usize, usize)> = match self.current_field {
+            Some(bottom) => (0..self.params.mb_height as usize / 2)
+                .flat_map(|r| {
+                    (0..self.params.mb_width as usize)
+                        .map(move |x| (x, 2 * r + usize::from(bottom)))
+                })
+                .collect(),
+            None => mb_coding_order(
+                self.params.mb_width as usize,
+                self.params.mb_height as usize,
+                self.mbaff,
+            ),
+        };
         if self.cabac {
             Self::cabac_align(&mut bw);
             let mut cabac = CabacSlice::new(
@@ -665,11 +721,7 @@ impl H264Encoder {
             }
             let total = self.params.mb_width * self.params.mb_height;
             let mut coded = 0;
-            for (mb_x, mb_y) in mb_coding_order(
-                self.params.mb_width as usize,
-                self.params.mb_height as usize,
-                self.mbaff,
-            ) {
+            for &(mb_x, mb_y) in &order {
                 if self.mbaff && mb_y.is_multiple_of(2) {
                     // I slices have no skip flags: the pair flag is here.
                     cabac.field_flag(mb_x, mb_y, pair_is_field(self.field_mode, mb_y));
@@ -686,11 +738,7 @@ impl H264Encoder {
             data.extend(cabac.finish());
             return (data, coder.deblock_info([&[], &[]]));
         }
-        for (mb_x, mb_y) in mb_coding_order(
-            self.params.mb_width as usize,
-            self.params.mb_height as usize,
-            self.mbaff,
-        ) {
+        for &(mb_x, mb_y) in &order {
             coder.encode_mb(
                 &mut bw,
                 &picture.source,
@@ -1075,6 +1123,25 @@ impl H264Encoder {
                     mb_width,
                 );
             }
+        } else if self.paff {
+            // A field picture filters one field row behind decode order, and
+            // the first field's last row is flushed when the second field
+            // starts (decoder.rs flush_first_field, deblock_last_row). Every
+            // row is filtered exactly once and rows of one field in
+            // increasing order, so filtering the top field's rows and then
+            // the bottom field's rows reproduces that schedule.
+            for parity in 0..2u32 {
+                for r in 0..mb_height / 2 {
+                    deblock::deblock_row(
+                        &mut pic,
+                        mb_info,
+                        &slice_table,
+                        &slice_params,
+                        2 * r + parity,
+                        mb_width,
+                    );
+                }
+            }
         } else {
             for mb_y in 0..mb_height {
                 deblock::deblock_row(
@@ -1147,8 +1214,13 @@ impl H264Encoder {
     }
 
     /// Whether a reference picture at `display` starts a new IDR period.
+    /// PAFF codes IDR I field pairs only until field references land, so every
+    /// picture is an IDR there.
     fn is_idr_at(&self, display: u32) -> bool {
-        self.force_pcm || self.dpb.is_empty() || (self.gop > 0 && display.is_multiple_of(self.gop))
+        self.paff
+            || self.force_pcm
+            || self.dpb.is_empty()
+            || (self.gop > 0 && display.is_multiple_of(self.gop))
     }
 
     /// Pops the next picture in decoding order, if enough lookahead is
@@ -1278,6 +1350,9 @@ impl H264Encoder {
 
     /// Codes one picture of the given kind at display index `display`.
     fn code_picture(&mut self, frame: &Frame, kind: PicKind, display: u32) -> Result<Packet> {
+        if self.paff {
+            return self.code_paff_pair(frame, kind, display);
+        }
         let rc_kind = match kind {
             PicKind::I => PictureKind::I,
             PicKind::P => PictureKind::P,
@@ -1338,7 +1413,7 @@ impl H264Encoder {
         let stats_frame_num = if is_idr { 0 } else { self.frame_num };
         let (slice_rbsp, mb_info) = match kind {
             PicKind::I => {
-                let coded = self.i_slice_rbsp(&mut picture, filter);
+                let coded = self.i_slice_rbsp(&mut picture, filter, poc_lsb);
                 self.idr_pic_id ^= 1;
                 self.frame_num = 1;
                 coded
@@ -1433,6 +1508,84 @@ impl H264Encoder {
         } else {
             PacketFlags::empty()
         };
+        Ok(packet)
+    }
+
+    /// One PAFF field pair: the woven frame is split into a top and a bottom
+    /// field, each coded as its own primary picture with `field_pic_flag = 1`.
+    ///
+    /// M5 codes IDR I pairs only (no field references yet): both fields share
+    /// the frame's `frame_num` (0) and `idr_pic_id`, and carry the POC pair
+    /// `2d` / `2d + 1` (top field first, so the top field is displayed
+    /// first). The second field reuses the first field's picture buffer and
+    /// DPB entry (H.264 7.4.3); the decoder weaves them into one frame.
+    fn code_paff_pair(&mut self, frame: &Frame, kind: PicKind, display: u32) -> Result<Packet> {
+        if kind != PicKind::I {
+            // Field references are a later milestone: until then every PAFF
+            // picture is an IDR I picture.
+            return Err(Error::InvalidArgument);
+        }
+        // Same QP policy as a frame I picture: rate control picks the pair's
+        // QP once and it stays in effect for the next picture.
+        if let Some(rc) = &self.rate_control {
+            self.qp = rc.qp_for_picture(PictureKind::I);
+        }
+        let video = frame.video().ok_or(Error::InvalidData)?;
+        if video.width != self.params.width || video.height != self.params.height {
+            return Err(Error::InvalidArgument);
+        }
+        self.idr_display_base = display;
+        // An IDR flushes the DPB on both sides (H.264 8.2.5.3).
+        self.dpb.clear();
+        self.colocated = None;
+        let mut picture = Picture::new(video, self.params.mb_width, self.params.mb_height)?;
+        let poc_lsb = self.poc_lsb(display);
+        let poc = 2 * (display - self.idr_display_base) as i32;
+
+        let mut data = Vec::with_capacity(
+            self.sps_rbsp.len() + self.pps_rbsp.len() + 64 + picture.source.luma.len() / 8,
+        );
+        data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_SPS, &self.sps_rbsp));
+        data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_PPS, &self.pps_rbsp));
+        let filter = self.deblock_enabled();
+        let mb_width = self.params.mb_width as usize;
+        let mb_height = self.params.mb_height as usize;
+        let mut mb_info = vec![MbDeblockInfo::default(); mb_width * mb_height];
+        for (bottom, lsb) in [(false, poc_lsb), (true, (poc_lsb + 1) % MAX_POC_LSB)] {
+            self.current_field = Some(bottom);
+            let (rbsp, info) = self.i_slice_rbsp(&mut picture, filter, lsb);
+            data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_IDR, &rbsp));
+            // Each field fills its own parity rows of the frame deblock info.
+            for row in (usize::from(bottom)..mb_height).step_by(2) {
+                let start = row * mb_width;
+                mb_info[start..start + mb_width].clone_from_slice(&info[start..start + mb_width]);
+            }
+        }
+        self.current_field = None;
+        // Both fields are coded before filtering: the decoder's row schedule
+        // is parity-sequential (see deblock_picture), so the merged info is
+        // what it filters with.
+        if filter {
+            self.deblock_picture(&mut picture.recon, &mb_info);
+        }
+        #[cfg(test)]
+        self.coded_recons.push((display, picture.recon.clone()));
+        self.idr_pic_id ^= 1;
+        self.frame_num = 1;
+        // The complementary field pair is one reference picture in the DPB.
+        self.dpb.push_front(RefPic {
+            planes: picture.recon,
+            poc,
+        });
+        self.dpb.truncate(self.ref_capacity as usize);
+        if let Some(rc) = &mut self.rate_control {
+            rc.record_picture((data.len() * 8) as u64, PictureKind::I);
+        }
+        let mut packet = Packet::from_slice(&data);
+        packet.pts = frame.pts;
+        packet.dts = frame.pts;
+        packet.duration = frame.duration;
+        packet.flags = PacketFlags::KEY;
         Ok(packet)
     }
 
@@ -1606,15 +1759,24 @@ mod tests {
     fn encode_and_decode(
         deblock: bool,
         i8x8: bool,
-        interlaced: bool,
+        interlaced: Option<&str>,
         cabac: bool,
-        pair_field: bool,
     ) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
-        const W: u32 = 48;
-        const H: u32 = 32;
+        encode_and_decode_at(deblock, i8x8, interlaced, cabac, 48, 32)
+    }
+
+    /// encode_and_decode at an explicit picture size.
+    fn encode_and_decode_at(
+        deblock: bool,
+        i8x8: bool,
+        interlaced: Option<&str>,
+        cabac: bool,
+        width: u32,
+        height: u32,
+    ) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
         let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
-        builder.width = W;
-        builder.height = H;
+        builder.width = width;
+        builder.height = height;
         builder.pixel_format = PixelFormat::Yuv420p;
         builder.options.set("qp", "40");
         if !deblock {
@@ -1623,11 +1785,8 @@ mod tests {
         if i8x8 {
             builder.options.set("i8x8", "1");
         }
-        if interlaced {
-            builder.options.set(
-                "interlaced",
-                if pair_field { "mbaff-field" } else { "mbaff" },
-            );
+        if let Some(mode) = interlaced {
+            builder.options.set("interlaced", mode);
         }
         if cabac {
             builder.options.set("entropy", "cabac");
@@ -1639,7 +1798,7 @@ mod tests {
         let mut packets = Vec::new();
         let mut references = Vec::new();
         for t in 0..5u32 {
-            let frame = test_frame(W, H, t);
+            let frame = test_frame(width, height, t);
             let packet = enc.encode_frame(&frame).unwrap();
             let mut pkt = Packet::from_slice(packet.data.data());
             pkt.pts = i64::from(t);
@@ -1659,7 +1818,7 @@ mod tests {
             decoded.push(frame);
         }
         assert_eq!(decoded.len(), references.len());
-        (decoded, references, W, H)
+        (decoded, references, width, height)
     }
 
     /// The three planes of a decoded frame as tightly packed yuv420p.
@@ -1728,9 +1887,8 @@ mod tests {
     /// decoder sees. Checked with the filter on and off.
     #[test]
     fn deblocked_reference_matches_decoder_reconstruction() {
-        let (on_decoded, on_refs, width, height) =
-            encode_and_decode(true, false, false, false, false);
-        let (off_decoded, off_refs, _, _) = encode_and_decode(false, false, false, false, false);
+        let (on_decoded, on_refs, width, height) = encode_and_decode(true, false, None, false);
+        let (off_decoded, off_refs, _, _) = encode_and_decode(false, false, None, false);
 
         // The filter must actually alter this content, otherwise the
         // comparison would be vacuous.
@@ -1754,7 +1912,7 @@ mod tests {
     fn i8x8_reference_matches_decoder_reconstruction() {
         for deblock in [true, false] {
             let (decoded, references, width, height) =
-                encode_and_decode(deblock, true, false, false, false);
+                encode_and_decode(deblock, true, None, false);
             for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                 assert_reference_matches(frame, reference, t, width, height);
             }
@@ -1769,7 +1927,7 @@ mod tests {
         for cabac in [false, true] {
             for deblock in [true, false] {
                 let (decoded, references, width, height) =
-                    encode_and_decode(deblock, false, true, cabac, false);
+                    encode_and_decode(deblock, false, Some("mbaff"), cabac);
                 for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                     assert_reference_matches(frame, reference, t, width, height);
                 }
@@ -1786,12 +1944,162 @@ mod tests {
             for deblock in [true, false] {
                 for i8x8 in [false, true] {
                     let (decoded, references, width, height) =
-                        encode_and_decode(deblock, i8x8, true, cabac, true);
+                        encode_and_decode(deblock, i8x8, Some("mbaff-field"), cabac);
                     for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                         assert_reference_matches(frame, reference, t, width, height);
                     }
                 }
             }
+        }
+    }
+
+    /// Compare one woven PAFF frame with the encoder's reference field by
+    /// field: the top field owns the even rows and the bottom field the odd
+    /// ones, and a parity-blind comparison could hide a field written into
+    /// the wrong rows.
+    fn assert_reference_matches_parity(
+        frame: &Frame,
+        reference: &PaddedPlanes,
+        t: usize,
+        width: u32,
+        height: u32,
+    ) {
+        let luma_stride = (width as usize).div_ceil(16) * 16;
+        let chroma_stride = luma_stride / 2;
+        let video = frame.video().unwrap();
+        let plane = &video.planes[0];
+        let mut parity_differs = [false; 2];
+        for parity in 0..2usize {
+            for y in (parity..height as usize).step_by(2) {
+                for x in 0..width as usize {
+                    let d = plane.buffer.data()[plane.offset + y * plane.linesize + x];
+                    assert_eq!(
+                        d,
+                        reference.luma[y * luma_stride + x],
+                        "frame {t} parity {parity} luma ({x},{y})"
+                    );
+                    if y + 1 < height as usize {
+                        parity_differs[parity] |= d != reference.luma[(y + 1) * luma_stride + x];
+                    }
+                }
+            }
+        }
+        for (plane_idx, source) in [(1usize, &reference.cb), (2, &reference.cr)] {
+            let plane = &video.planes[plane_idx];
+            for parity in 0..2usize {
+                for y in (parity..(height / 2) as usize).step_by(2) {
+                    for x in 0..(width / 2) as usize {
+                        let d = plane.buffer.data()[plane.offset + y * plane.linesize + x];
+                        assert_eq!(
+                            d,
+                            source[y * chroma_stride + x],
+                            "frame {t} parity {parity} plane {plane_idx} ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+        // Moving test content: the two fields must not be identical, or the
+        // comparison above would pass even if both fields coded the same rows.
+        assert!(
+            parity_differs[0] || parity_differs[1],
+            "frame {t}: the two field parities are identical"
+        );
+    }
+
+    /// PAFF field pairs: each field is its own picture with its own slice
+    /// header, and the decoder weaves them back into one frame. The encoder's
+    /// reference must equal the decoder's woven output on both field parities,
+    /// in CAVLC with the filter on and off and the 8x8 transform on and off.
+    #[test]
+    fn paff_field_pair_reference_matches_decoder_reconstruction() {
+        for deblock in [true, false] {
+            for i8x8 in [false, true] {
+                let (decoded, references, width, height) =
+                    encode_and_decode_at(deblock, i8x8, Some("paff"), false, 64, 64);
+                assert_eq!(decoded.len(), references.len());
+                for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+                    assert_reference_matches_parity(frame, reference, t, width, height);
+                }
+            }
+        }
+    }
+
+    /// Real-content PAFF parity check against a decoded PAFF vector.
+    ///
+    /// Set `PAFF_YUV` to a raw yuv420p file and `PAFF_YUV_SIZE` to
+    /// `<width>x<height>` (for example Sharp_MP_PAFF_1r2.jvt decoded with
+    /// ffmpeg) and run with `--ignored`: every frame is encoded as a PAFF
+    /// field pair and the encoder's reconstruction must match the oxmpeg
+    /// decoder's woven output on both field parities. Ignored by default
+    /// because it needs the external fixture and is far larger than the
+    /// synthetic tests.
+    #[test]
+    #[ignore]
+    fn paff_real_content_reference_matches_decoder() {
+        let (Ok(path), Ok(size)) = (std::env::var("PAFF_YUV"), std::env::var("PAFF_YUV_SIZE"))
+        else {
+            return;
+        };
+        let (w, h) = size
+            .split_once('x')
+            .expect("PAFF_YUV_SIZE is <width>x<height>");
+        let (width, height): (u32, u32) = (w.parse().unwrap(), h.parse().unwrap());
+        let raw = std::fs::read(path).unwrap();
+        let chroma_w = width.div_ceil(2);
+        let chroma_h = height.div_ceil(2);
+        let frame_size = (width * height + 2 * chroma_w * chroma_h) as usize;
+        let make_frame = |raw: &[u8]| {
+            let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+            let video = frame.video_mut().unwrap();
+            let y_size = (width * height) as usize;
+            let c_size = (chroma_w * chroma_h) as usize;
+            for (data, linesize) in [
+                (&raw[..y_size], width as usize),
+                (&raw[y_size..y_size + c_size], chroma_w as usize),
+                (&raw[y_size + c_size..], chroma_w as usize),
+            ] {
+                video.planes.push(FramePlane {
+                    buffer: Buffer::from_slice(data),
+                    offset: 0,
+                    linesize,
+                });
+            }
+            frame
+        };
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = width;
+        builder.height = height;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("qp", "26");
+        builder.options.set("interlaced", "paff");
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        let mut dec =
+            H264Decoder::new(CodecParameters::new(CodecId::H264, MediaType::Video)).unwrap();
+        let mut references = Vec::new();
+        let mut packets = Vec::new();
+        for (t, raw_frame) in raw.chunks_exact(frame_size).enumerate() {
+            let frame = make_frame(raw_frame);
+            let packet = enc.encode_frame(&frame).unwrap();
+            references.push(enc.dpb.front().unwrap().planes.clone());
+            let mut pkt = Packet::from_slice(packet.data.data());
+            pkt.pts = t as i64;
+            packets.push(pkt);
+        }
+        let mut decoded = Vec::new();
+        for pkt in &packets {
+            dec.send_packet(Some(pkt)).unwrap();
+            while let Ok(frame) = dec.receive_frame() {
+                decoded.push(frame);
+            }
+        }
+        dec.send_packet(None).unwrap();
+        while let Ok(frame) = dec.receive_frame() {
+            decoded.push(frame);
+        }
+        assert_eq!(decoded.len(), references.len());
+        for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+            assert_reference_matches_parity(frame, reference, t, width, height);
         }
     }
 
@@ -2057,6 +2365,80 @@ mod tests {
         let hdr = parse_slice_header(&rbsp, NalUnitType::Idr, 3, &sps_list, &pps_list).unwrap();
         assert!(!hdr.field_pic_flag, "field_pic_flag");
         assert!(!hdr.bottom_field_flag);
+    }
+
+    /// PAFF parameter sets and slice headers: the SPS clears MBAFF, and the
+    /// two IDR field NALs of one frame share frame_num and idr_pic_id while
+    /// signalling opposite parities and consecutive POC LSBs.
+    #[test]
+    fn paff_parameter_sets_and_slice_headers_parse() {
+        use oxmpeg_codec_h264::nal::NalUnitType;
+        use oxmpeg_codec_h264::pps::{Pps, parse_pps};
+        use oxmpeg_codec_h264::slice::parse_slice_header;
+        use oxmpeg_codec_h264::sps::{Sps, parse_sps};
+
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = 48;
+        builder.height = 32;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("interlaced", "paff");
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        let frame = test_frame(48, 32, 0);
+        let packet = enc.encode_frame(&frame).unwrap();
+
+        let sps = parse_sps(&enc.sps_rbsp).unwrap();
+        assert!(!sps.frame_mbs_only_flag, "frame_mbs_only_flag");
+        assert!(!sps.mb_aff, "mb_adaptive_frame_field_flag");
+        assert_eq!(sps.mb_height, 2);
+        assert_eq!(sps.height(), 32);
+        let mut sps_list: [Option<Sps>; 32] = Default::default();
+        sps_list[0] = Some(sps);
+        let pps = parse_pps(&enc.pps_rbsp, &sps_list).unwrap();
+        let mut pps_list: [Option<Pps>; 256] = std::array::from_fn(|_| None);
+        pps_list[0] = Some(pps);
+
+        // The packet holds SPS, PPS and the two IDR field NALs.
+        let data = packet.data.data();
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 4 <= data.len() {
+            if data[i..i + 4] == [0, 0, 0, 1] {
+                starts.push(i + 4);
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        assert_eq!(starts.len(), 4, "SPS, PPS and two field NALs");
+        let mut headers = Vec::new();
+        for k in 2..4 {
+            let begin = starts[k];
+            let end = starts.get(k + 1).map_or(data.len(), |s| s - 4);
+            let nal = &data[begin + 1..end]; // skip the NAL header byte
+            let mut rbsp = Vec::with_capacity(nal.len());
+            let mut i = 0;
+            while i < nal.len() {
+                if i + 2 < nal.len() && nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] == 3 {
+                    rbsp.push(0);
+                    rbsp.push(0);
+                    i += 3;
+                } else {
+                    rbsp.push(nal[i]);
+                    i += 1;
+                }
+            }
+            headers.push(
+                parse_slice_header(&rbsp, NalUnitType::Idr, 3, &sps_list, &pps_list).unwrap(),
+            );
+        }
+        assert!(headers[0].field_pic_flag);
+        assert!(!headers[0].bottom_field_flag);
+        assert!(headers[1].field_pic_flag);
+        assert!(headers[1].bottom_field_flag);
+        assert_eq!(headers[0].frame_num, headers[1].frame_num);
+        assert_eq!(headers[0].idr_pic_id, headers[1].idr_pic_id);
+        assert_eq!(headers[0].pic_order_cnt_lsb, 0);
+        assert_eq!(headers[1].pic_order_cnt_lsb, 1);
     }
 
     /// A textured picture with strong per-frame change (the roundtrip
