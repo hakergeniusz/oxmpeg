@@ -51,6 +51,23 @@
 //!   applied integrally after each picture, where the target is
 //!   bitrate/framerate and the error uses an exponential moving average
 //!   (alpha 1/4) of coded picture sizes.
+//! - `two_pass` (default off): two-pass VBR. The first pass codes the whole
+//!   input at the base QP, then the sequence budget is allocated as
+//!   `complexity^rc_alpha` and each picture's QP follows the pass-1 rate
+//!   curve. Requires a target bitrate; holds the whole input until it drains.
+//! - `pass` (`1` or `2`) with `passlogfile` (path): the memory-bounded
+//!   two-pass variant. `pass=1` streams the input and writes one record per
+//!   picture (type, QP, bits, complexity, POC, frame_num) to the log file;
+//!   `pass=2` is a fresh encode that reads the file, allocates the same plan
+//!   and validates each picture against the record. Both passes must use the
+//!   same input and picture-structure options; `pass=2` needs the bitrate.
+//! - `rc_alpha` (0.05..=4, default 0.6): exponent of the two-pass
+//!   complexity-to-bits allocation. 1 is constant quality, lower values
+//!   smooth quality more aggressively.
+//! - `rc_unit` (`picture` or `logical`, default `picture`): allocate
+//!   two-pass bits per picture, or per logical picture (a reference picture
+//!   plus its following B pictures) so the group shares one QP and
+//!   `b_qp_offset` differentiates the B pictures inside it.
 //! - `framerate` / `fps` (e.g. `30` or `30000/1001`): frame rate for the
 //!   bits-per-frame target. Falls back to a `1/N` builder time base, then 25.
 //! - `intra` (`i16x16` or `pcm`, default `i16x16`): force every macroblock to
