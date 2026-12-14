@@ -14,8 +14,9 @@ use tracing::debug;
 use crate::demuxer::{
     Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream, compute_chapters_end,
 };
-use crate::io::{BufferedIo, FileIo, Interrupt};
+use crate::io::{BufferedIo, Interrupt};
 use crate::muxer::Muxer;
+use crate::protocol::{ProtocolFlags, open_url};
 use crate::registry;
 
 /// Maximum number of packets read to discover stream parameters.
@@ -66,7 +67,9 @@ pub struct InputContext {
 }
 
 impl InputContext {
-    /// Open a file and auto-detect the format.
+    /// Open a file (or URL) and auto-detect the format.
+    ///
+    /// `-` and `pipe:0` read from stdin; see [`open_url`].
     pub fn open(path: &str) -> Result<Self> {
         Self::open_inner(path, None)
     }
@@ -79,20 +82,32 @@ impl InputContext {
     }
 
     fn open_inner(path: &str, interrupt: Option<Interrupt>) -> Result<Self> {
-        let file_io = FileIo::open(path)?;
-        let mut io = BufferedIo::new(Box::new(file_io));
+        let source = open_url(path, ProtocolFlags::READ)?;
+        let mut io = BufferedIo::new(source);
         if let Some(interrupt) = interrupt {
             io.set_interrupt(interrupt);
         }
 
-        // Read probe data (up to 4096 bytes, file may be smaller)
-        let file_size = io.size().unwrap_or(4096);
-        let probe_size = file_size.min(4096) as usize;
+        // Read probe data (up to 4096 bytes; the file may be smaller and a
+        // pipe has no size at all).
+        let file_size = io.size().unwrap_or(0);
+        let probe_size = if file_size > 0 {
+            file_size.min(4096) as usize
+        } else {
+            4096
+        };
         let probe_buf = io
-            .read_bytes(probe_size)
+            .read_up_to(probe_size)
             .map_err(|e| e.with_context(format!("failed to read '{path}'")))?;
-        io.seek(0)
-            .map_err(|e| e.with_context(format!("failed to rewind '{path}'")))?;
+        if io.is_seekable() {
+            io.seek(0)
+                .map_err(|e| e.with_context(format!("failed to rewind '{path}'")))?;
+        } else {
+            // A pipe cannot be rewound: put the probe bytes back in front of
+            // the buffered data, like FFmpeg probing into the AVIOContext
+            // buffer it later parses from.
+            io.prepend(&probe_buf);
+        }
 
         let probe_data = ProbeData {
             filename: path,
@@ -345,8 +360,7 @@ impl OutputContext {
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
-        let file_io = FileIo::create(path)?;
-        let io = BufferedIo::new(Box::new(file_io));
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, options, metadata, &[], &[])
     }
 
@@ -364,8 +378,7 @@ impl OutputContext {
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
-        let file_io = FileIo::create(path)?;
-        let io = BufferedIo::new(Box::new(file_io));
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], chapters, &[])
     }
 
@@ -382,8 +395,7 @@ impl OutputContext {
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
-        let file_io = FileIo::create(path)?;
-        let io = BufferedIo::new(Box::new(file_io));
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], &[], programs)
     }
 
