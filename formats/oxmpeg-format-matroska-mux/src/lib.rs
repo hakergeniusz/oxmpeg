@@ -133,6 +133,7 @@ fn codec_id_string(codec_id: CodecId, mode: Mode) -> Option<&'static str> {
         CodecId::SubSsa => Some("S_TEXT/ASS"),
         CodecId::SubDvdSubtitle => Some("S_VOBSUB"),
         CodecId::SubDvbSubtitle => Some("S_DVBSUB"),
+        CodecId::SubPgs => Some("S_HDMV/PGS"),
         _ => None,
     }
 }

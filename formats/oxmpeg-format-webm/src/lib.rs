@@ -335,6 +335,7 @@ fn codec_id_from_matroska(s: &str) -> CodecId {
         "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => CodecId::SubSsa,
         "S_VOBSUB" => CodecId::SubDvdSubtitle,
         "S_DVBSUB" => CodecId::SubDvbSubtitle,
+        "S_HDMV/PGS" => CodecId::SubPgs,
         _ => CodecId::None,
     }
 }
