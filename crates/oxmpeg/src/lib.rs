@@ -69,7 +69,8 @@
 //! For the full API of each sub-crate, add the individual crate as a
 //! dependency.
 //!
-//! Source: <https://github.com/sharifhsn/wedeo>
+//! Source: <https://github.com/hakergeniusz/oxmpeg> (a fork of
+//! <https://github.com/sharifhsn/wedeo>)
 
 // ---------------------------------------------------------------------------
 // Ensure implementation crates are linked for inventory registration.

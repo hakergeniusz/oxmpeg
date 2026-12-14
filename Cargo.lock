@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "oxmpeg-bsf-aac-adtstoasc",
  "oxmpeg-bsf-h264-mp4toannexb",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-aac-oxideav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxideav-aac",
@@ -2374,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-ac3-oxideav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxideav-ac3",
@@ -2386,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-ass-oxideav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxideav-ass",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-bsf-aac-adtstoasc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-bsf-h264-mp4toannexb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-bsf-hevc-mp4toannexb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "oxmpeg-aac-oxideav",
  "oxmpeg-ac3-oxideav",
@@ -2498,7 +2498,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "av-bitstream",
  "bitflags 2.13.2",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-aac"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2519,7 +2519,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-flac-native"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-h264"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "divan",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc-cabac"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc-dsp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc-ps"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2584,7 +2584,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc-refs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-mpeg12"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-mpegvideo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2612,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-pcm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2621,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-vp8"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2631,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-vp9"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "inventory",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aligned-vec",
  "bitflags 2.13.2",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-aac"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-h264"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-hevc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2692,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-vp9"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2704,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-fate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "adler2",
  "md-5",
@@ -2759,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-ffv1-oxideav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -2770,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bitflags 2.13.2",
  "inventory",
@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-copy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -2788,7 +2788,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-crop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -2797,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-format"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -2806,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-fps"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-graph"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-hflip"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-pad"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -2846,14 +2846,14 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-scale"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "oxmpeg-core",
 ]
 
 [[package]]
 name = "oxmpeg-filter-transpose"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-vflip"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -2871,7 +2871,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bitflags 2.13.2",
  "inventory",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-adts"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2894,7 +2894,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-adts-mux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-avi-demux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2917,7 +2917,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-flv-demux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-flv-mux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-h264"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-hevc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-ivf"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-ivf-mux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2985,7 +2985,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-matroska-mux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mp3-mux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3008,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mp4"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3018,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mpegts-demux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3029,7 +3029,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mpegts-mux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3040,7 +3040,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-ogg"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3051,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-wav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3062,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-webm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-h264-rusty"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-h265-oxideav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3097,14 +3097,14 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-limits"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "oxmpeg-core",
 ]
 
 [[package]]
 name = "oxmpeg-mpeg4-oxideav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-opus-enc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3126,7 +3126,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-play"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "oxmpeg-bsf-aac-adtstoasc",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-prores-oxideav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3191,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-rav1d"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "libc",
@@ -3203,7 +3203,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-rav1e"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3214,7 +3214,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-resample"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "audioadapter-buffers",
  "oxmpeg-core",
@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-scale"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dcv-color-primitives",
  "oxmpeg-core",
@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-sub-image-oxideav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3242,7 +3242,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-subtitle-oxideav"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3253,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-symphonia"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3265,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-vorbis-enc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
