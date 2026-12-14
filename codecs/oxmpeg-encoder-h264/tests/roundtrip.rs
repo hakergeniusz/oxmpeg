@@ -1105,6 +1105,48 @@ fn p_slice_decodes_identically_with_ffmpeg() {
     assert_eq!(oxmpeg, ffmpeg);
 }
 
+/// Encode a sequence with two-pass rate control, draining after every
+/// frame: the analysis pass holds all input until the encoder drains.
+fn encode_frames_two_pass(enc: &mut H264Encoder, frames: &[Frame]) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    for frame in frames {
+        enc.send_frame(Some(frame)).unwrap();
+        while let Ok(packet) = enc.receive_packet() {
+            packets.push(packet.data.data().to_vec());
+        }
+    }
+    enc.send_frame(None).unwrap();
+    while let Ok(packet) = enc.receive_packet() {
+        packets.push(packet.data.data().to_vec());
+    }
+    packets
+}
+
+/// Two-pass rate control: the analysis pass measures every picture and both
+/// decoders reconstruct the planned stream bit-identically (equal frames
+/// imply equal framecrc).
+#[test]
+fn two_pass_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 9);
+    let mut b = builder_with(64, 48, &[("two_pass", "1")]);
+    b.bit_rate = 200_000;
+    let mut enc = H264Encoder::new(&b).unwrap();
+    let packets = encode_frames_two_pass(&mut enc, &frames);
+    assert_eq!(packets.len(), frames.len());
+    assert_eq!(enc.pass1_bits().len(), frames.len());
+    let stream = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "two-pass") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg);
+}
+
 #[test]
 fn p_slice_non_macroblock_aligned_roundtrips() {
     // 34x18 -> 3x2 macroblocks, cropped back to 34x18.

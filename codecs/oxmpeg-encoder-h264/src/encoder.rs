@@ -35,7 +35,7 @@ use crate::nal::{
 };
 use crate::params::EncoderParams;
 use crate::picture::PaddedPlanes;
-use crate::rate_control::{PictureKind, RateControl, resolve_bitrate, resolve_fps};
+use crate::rate_control::{PictureKind, RateControl, TWO_PASS_ALPHA, resolve_bitrate, resolve_fps};
 
 /// Default quantization parameter.
 const DEFAULT_QP: u8 = 26;
@@ -113,6 +113,21 @@ pub struct H264Encoder {
     frame_rate: f64,
     /// Bitrate rate controller, when a target bitrate was requested.
     rate_control: Option<RateControl>,
+    /// Base QP (the `qp` option): the one-pass starting point and the QP of
+    /// the two-pass analysis pass.
+    base_qp: u8,
+    /// Two-pass rate control: analyze the buffered input at a fixed QP, then
+    /// allocate the second pass's bits from the measured picture sizes.
+    two_pass: bool,
+    /// First-pass picture sizes in display order, indexed from `plan_base`.
+    pass1_bits: Vec<u64>,
+    /// Display index of the first picture the two-pass plan covers.
+    plan_base: u32,
+    /// Whether the analysis pass ran and the pass-2 allocation is installed.
+    pass1_done: bool,
+    /// Set while the analysis pass codes pictures, so scheduling runs even
+    /// though the pass-2 plan does not exist yet.
+    in_pass1: bool,
     /// Code every macroblock as I_PCM (lossless, all pictures IDR).
     force_pcm: bool,
     /// Allow the rate-distortion I_PCM fallback for I_16x16 macroblocks.
@@ -325,6 +340,12 @@ impl H264Encoder {
         let target_bitrate = resolve_bitrate(builder)?;
         let frame_rate = resolve_fps(builder)?;
         let rate_control = target_bitrate.map(|br| RateControl::new(br, frame_rate, qp, bframes));
+        // Two-pass VBR: the first pass measures the sequence, the second
+        // spends the bitrate on it. It needs a bitrate to allocate toward.
+        let two_pass = builder.options.get_bool("two_pass").unwrap_or(false);
+        if two_pass && target_bitrate.is_none() {
+            return Err(Error::InvalidArgument);
+        }
 
         let mut params = params;
         params.high_profile = i8x8;
@@ -341,9 +362,15 @@ impl H264Encoder {
         Ok(Self {
             params,
             qp,
+            base_qp: qp,
             target_bitrate,
             frame_rate,
             rate_control,
+            two_pass,
+            pass1_bits: Vec::new(),
+            plan_base: 0,
+            pass1_done: false,
+            in_pass1: false,
             force_pcm,
             pcm_fallback,
             cabac,
@@ -1012,6 +1039,12 @@ impl H264Encoder {
         rc.achieved_bitrate(self.frame_rate)
     }
 
+    /// Picture sizes the two-pass analysis pass measured, in display order.
+    /// Empty unless a two-pass session has drained.
+    pub fn pass1_bits(&self) -> &[u64] {
+        &self.pass1_bits
+    }
+
     /// `pic_order_cnt_lsb` of a picture at `display`, counted from the last
     /// IDR in display order (POC type 0, two per display frame).
     fn poc_lsb(&self, display: u32) -> u32 {
@@ -1027,6 +1060,11 @@ impl H264Encoder {
     /// buffered: reference pictures are coded first, then the B pictures
     /// between the previous reference and them.
     fn next_scheduled(&mut self) -> Option<(Frame, PicKind, u32)> {
+        // Two-pass holds the whole input until the analysis pass has planned
+        // the allocation; the analysis itself schedules normally.
+        if self.two_pass && !self.pass1_done && !self.in_pass1 {
+            return None;
+        }
         // B pictures queued after the current anchor.
         if let Some(&d) = self.b_queue.front()
             && let Some(pos) = self.buffer.iter().position(|(_, i)| *i == d)
@@ -1076,6 +1114,62 @@ impl H264Encoder {
         None
     }
 
+    /// Restores the coding state a fresh session starts with, keeping the
+    /// configuration and the input buffer. Used between the two passes.
+    fn reset_coding_state(&mut self) {
+        self.frame_num = 0;
+        self.idr_pic_id = 0;
+        self.dpb.clear();
+        self.colocated = None;
+        self.b_queue.clear();
+        self.next_anchor = 0;
+        self.idr_display_base = 0;
+    }
+
+    /// Runs the analysis pass over the buffered input at a fixed QP with no
+    /// rate control (and no B QP offset, so picture sizes measure content
+    /// complexity, not the type mix), then resets the coder and installs the
+    /// pass-2 allocation. Only called once all input is buffered.
+    fn run_pass1(&mut self) -> Result<()> {
+        let frames: Vec<(Frame, u32)> = self.buffer.drain(..).collect();
+        self.plan_base = frames.first().map(|(_, display)| *display).unwrap_or(0);
+        let mut bits = vec![0u64; frames.len()];
+        let saved_qp = self.qp;
+        let saved_b_qp_offset = self.b_qp_offset;
+        let mut rate_control = self.rate_control.take();
+        self.qp = self.base_qp;
+        self.b_qp_offset = 0;
+        self.reset_coding_state();
+        self.buffer = frames.iter().cloned().collect();
+        self.in_pass1 = true;
+        while let Some((frame, kind, display)) = self.next_scheduled() {
+            let packet = self.code_picture(&frame, kind, display)?;
+            let index = display.saturating_sub(self.plan_base) as usize;
+            if let Some(slot) = bits.get_mut(index) {
+                *slot = (packet.data.size() * 8) as u64;
+            }
+        }
+        self.in_pass1 = false;
+        self.reset_coding_state();
+        self.buffer = frames.into();
+        self.qp = saved_qp;
+        self.b_qp_offset = saved_b_qp_offset;
+        if let (Some(rc), Some(bitrate)) = (rate_control.as_mut(), self.target_bitrate) {
+            *rc = RateControl::two_pass(
+                bitrate,
+                self.frame_rate,
+                self.base_qp,
+                self.bframes,
+                &bits,
+                TWO_PASS_ALPHA,
+            );
+        }
+        self.rate_control = rate_control;
+        self.pass1_bits = bits;
+        self.pass1_done = true;
+        Ok(())
+    }
+
     /// Codes one picture of the given kind at display index `display`.
     fn code_picture(&mut self, frame: &Frame, kind: PicKind, display: u32) -> Result<Packet> {
         let rc_kind = match kind {
@@ -1085,9 +1179,11 @@ impl H264Encoder {
         };
         // Rate control sets this picture's QP from the sizes of the pictures
         // coded so far and this picture type's share of the budget; the first
-        // picture keeps the base QP.
+        // picture keeps the base QP. The plan index is the display position
+        // within this two-pass session.
+        let plan_index = display.saturating_sub(self.plan_base);
         if let Some(rc) = &self.rate_control {
-            self.qp = rc.qp_for_picture(rc_kind);
+            self.qp = rc.qp_for_picture(rc_kind, plan_index);
         }
         // B pictures are not references: a coarser QP spends fewer bits
         // without propagating the error.
@@ -1185,7 +1281,7 @@ impl H264Encoder {
         // The coded size includes parameter sets on IDR pictures, as it
         // would in the stream a muxer writes.
         if let Some(rc) = &mut self.rate_control {
-            rc.record_picture((data.len() * 8) as u64, rc_kind);
+            rc.record_picture((data.len() * 8) as u64, rc_kind, plan_index);
         }
 
         self.qp = saved_qp;
@@ -1226,6 +1322,9 @@ impl Encoder for H264Encoder {
     }
 
     fn receive_packet(&mut self) -> Result<Packet> {
+        if self.two_pass && self.draining && !self.pass1_done {
+            self.run_pass1()?;
+        }
         if let Some((frame, kind, display)) = self.next_scheduled() {
             return self.code_picture(&frame, kind, display);
         }
@@ -1243,6 +1342,20 @@ impl Encoder for H264Encoder {
         self.colocated = None;
         self.next_anchor = self.next_display;
         self.draining = false;
+        self.pass1_done = false;
+        self.pass1_bits.clear();
+        self.in_pass1 = false;
+        self.plan_base = self.next_display;
+        // A reused encoder starts a fresh rate-control session: the old
+        // two-pass plan is indexed by the previous session's display order.
+        if let Some(bitrate) = self.target_bitrate {
+            self.rate_control = Some(RateControl::new(
+                bitrate,
+                self.frame_rate,
+                self.base_qp,
+                self.bframes,
+            ));
+        }
     }
 
     fn extradata(&self) -> Option<Vec<u8>> {
@@ -1881,6 +1994,70 @@ mod tests {
             decoded.push(frame);
         }
         decoded
+    }
+
+    /// Encodes `frames` with a bitrate target in one of the rate-control
+    /// modes, returning the packets and the achieved bitrate.
+    fn encode_with_bitrate(
+        frames: &[Frame],
+        width: u32,
+        height: u32,
+        bitrate: u64,
+        two_pass: bool,
+    ) -> (Vec<Packet>, f64) {
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = width;
+        builder.height = height;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.time_base = oxmpeg_core::rational::Rational::new(1, 25);
+        builder.bit_rate = bitrate as i64;
+        if two_pass {
+            builder.options.set("two_pass", "1");
+        }
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        let mut packets = Vec::new();
+        for frame in frames {
+            enc.send_frame(Some(frame)).unwrap();
+            while let Ok(packet) = enc.receive_packet() {
+                packets.push(packet);
+            }
+        }
+        enc.send_frame(None).unwrap();
+        while let Ok(packet) = enc.receive_packet() {
+            packets.push(packet);
+        }
+        let bytes: usize = packets.iter().map(|p| p.data.size()).sum();
+        let achieved = bytes as f64 * 8.0 * 25.0 / frames.len() as f64;
+        (packets, achieved)
+    }
+
+    #[test]
+    fn two_pass_encodes_every_picture_and_hits_the_bitrate() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        const BITRATE: u64 = 120_000;
+        let frames: Vec<Frame> = (0..24u32).map(|t| gen_frame(W, H, t)).collect();
+        let (one_pass, one_rate) = encode_with_bitrate(&frames, W, H, BITRATE, false);
+        let (two_pass, two_rate) = encode_with_bitrate(&frames, W, H, BITRATE, true);
+        assert_eq!(one_pass.len(), frames.len());
+        assert_eq!(two_pass.len(), frames.len());
+        assert_eq!(decode_packets(&two_pass).len(), frames.len());
+        for rate in [one_rate, two_rate] {
+            assert!(
+                (rate - BITRATE as f64).abs() < 0.5 * BITRATE as f64,
+                "achieved {rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_pass_requires_a_bitrate() {
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = 64;
+        builder.height = 48;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("two_pass", "1");
+        assert!(H264Encoder::new(&builder).is_err());
     }
 
     /// Every coded picture, B pictures included, must reconstruct exactly
