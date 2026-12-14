@@ -243,6 +243,13 @@ impl AacEncoder {
         for ws in &mut window_state {
             ws.set_bitrate(bit_rate, channels);
         }
+        let mut psy = [
+            Self::new_psy(b.sample_rate, bit_rate, channels),
+            Self::new_psy(b.sample_rate, bit_rate, channels),
+        ];
+        for p in &mut psy {
+            p.set_demand_scale(crate::psy3gpp::TUNED_DEMAND_SCALE);
+        }
         Ok(Self {
             sample_rate: b.sample_rate,
             bit_rate,
@@ -258,10 +265,7 @@ impl AacEncoder {
             next_pts: 0,
             ch: [Sce::default(), Sce::default()],
             window_state,
-            psy: [
-                Self::new_psy(b.sample_rate, bit_rate, channels),
-                Self::new_psy(b.sample_rate, bit_rate, channels),
-            ],
+            psy,
             common_window: false,
             ms_mask: [false; 128],
             ms_mode: 0,
@@ -886,7 +890,9 @@ impl Encoder for AacEncoder {
             self.ch[c].set_window(ONLY_LONG_SEQUENCE, [false; 2], [1, 0, 0, 0, 0, 0, 0, 0]);
             self.window_state[c].reset();
             self.window_state[c].set_bitrate(self.bit_rate, self.channels);
-            self.psy[c] = Self::new_psy(self.sample_rate, self.bit_rate, self.channels);
+            let mut psy = Self::new_psy(self.sample_rate, self.bit_rate, self.channels);
+            psy.set_demand_scale(crate::psy3gpp::TUNED_DEMAND_SCALE);
+            self.psy[c] = psy;
         }
         self.common_window = false;
         self.ms_mask = [false; 128];
