@@ -500,6 +500,46 @@ fn ipp_stream_decodes_identically_with_ffmpeg() {
     }
 }
 
+/// Weighted prediction must decode bit-identically with Oxmpeg and FFmpeg,
+/// on a fade that makes the encoder signal real weights.
+#[test]
+fn weighted_prediction_cross_decoder() {
+    let frames: Vec<Frame> = (0..6u32)
+        .map(|t| {
+            let scale = (t + 1) as i32;
+            let f = move |v: i32| (v * scale / 6).clamp(0, 255) as u8;
+            yuv420_frame(
+                64,
+                48,
+                move |x, y| f(((x * 3 + y * 5) % 200) as i32),
+                move |x, y| f(128 + x as i32 - y as i32),
+                move |x, y| f((((x * 7) ^ (y * 3)) % 200) as i32),
+            )
+        })
+        .collect();
+    for bframes in ["0", "2"] {
+        let mut b = builder(64, 48);
+        b.options.set("qp", "26");
+        b.options.set("weighted_pred", "1");
+        b.options.set("bframes", bframes);
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let mut stream = Vec::new();
+        for frame in &frames {
+            stream.extend_from_slice(&encode(&mut enc, frame));
+        }
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len());
+        let mut oxmpeg = Vec::new();
+        for frame in &decoded {
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        let tag = format!("weighted-{bframes}");
+        if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+            assert_eq!(oxmpeg, ffmpeg, "bframes={bframes}: decoders differ");
+        }
+    }
+}
+
 /// SAO must not lower quality at equal QP, and both settings must decode
 /// bit-identically with Oxmpeg and FFmpeg.
 #[test]
