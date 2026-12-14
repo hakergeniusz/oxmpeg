@@ -7,6 +7,7 @@
 // as FFmpeg leaves the codec ID unset.
 
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::pixel_format::PixelFormat;
 
 /// Map an AVI BITMAPINFOHEADER compression fourcc (little-endian u32) to a
 /// `CodecId`. Mirrors `ff_codec_get_id(ff_codec_bmp_tags, tag)`.
@@ -107,6 +108,33 @@ pub fn bmp_tag_to_codec_id(tag: u32) -> CodecId {
     }
 }
 
+/// Map a QuickTime/MOV video fourcc to a `CodecId`.
+///
+/// Mirrors the fallback in `avidec.c`: when `ff_codec_bmp_tags` has no match,
+/// FFmpeg retries with `ff_codec_movvideo_tags`. ProRes only exists in the
+/// MOV table, so an AVI carrying `apch` would otherwise stay unknown.
+pub fn mov_tag_to_codec_id(tag: u32) -> CodecId {
+    match &tag.to_le_bytes() {
+        b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => CodecId::Prores,
+        b"avc1" => CodecId::H264,
+        b"hvc1" => CodecId::Hevc,
+        b"vp09" => CodecId::Vp9,
+        _ => CodecId::None,
+    }
+}
+
+/// Pixel format implied by a video fourcc whose profile is encoded in the tag.
+///
+/// ProRes sample entries name their chroma family: 4444/4444 XQ are 4:4:4,
+/// every 422 profile is 4:2:2. The frame header remains authoritative.
+pub fn tag_pixel_format(tag: u32) -> PixelFormat {
+    match &tag.to_le_bytes() {
+        b"ap4h" | b"ap4x" => PixelFormat::Yuv444p10le,
+        b"apch" | b"apcn" | b"apcs" | b"apco" => PixelFormat::Yuv422p10le,
+        _ => PixelFormat::None,
+    }
+}
+
 /// Map a WAVEFORMAT `wFormatTag` to a `CodecId`, using the bits-per-sample
 /// refinement of `ff_wav_codec_get_id()`.
 pub fn wav_tag_to_codec_id(tag: u16, bits: u16) -> CodecId {
@@ -157,6 +185,22 @@ mod tests {
         assert_eq!(bmp_tag_to_codec_id(tag(b"MJPG")), CodecId::Mjpeg);
         assert_eq!(bmp_tag_to_codec_id(tag(b"VP90")), CodecId::Vp9);
         assert_eq!(bmp_tag_to_codec_id(tag(b"ZZZZ")), CodecId::None);
+    }
+
+    #[test]
+    fn maps_mov_video_tags() {
+        // ProRes lives only in ff_codec_movvideo_tags, which avidec falls
+        // back to when the BMP table has no match.
+        assert_eq!(mov_tag_to_codec_id(tag(b"apch")), CodecId::Prores);
+        assert_eq!(mov_tag_to_codec_id(tag(b"ap4h")), CodecId::Prores);
+        assert_eq!(mov_tag_to_codec_id(tag(b"ZZZZ")), CodecId::None);
+    }
+
+    #[test]
+    fn maps_prores_pixel_format_from_fourcc() {
+        assert_eq!(tag_pixel_format(tag(b"apch")), PixelFormat::Yuv422p10le);
+        assert_eq!(tag_pixel_format(tag(b"ap4h")), PixelFormat::Yuv444p10le);
+        assert_eq!(tag_pixel_format(tag(b"H264")), PixelFormat::None);
     }
 
     #[test]
