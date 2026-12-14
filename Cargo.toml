@@ -21,6 +21,7 @@ members = [
     "formats/oxmpeg-format-adts-mux",
     "formats/oxmpeg-format-mp3-mux",
     "formats/oxmpeg-format-mp4",
+    "formats/oxmpeg-format-mxf",
     "codecs/oxmpeg-codec-vp9",
     "formats/oxmpeg-format-ivf",
     "formats/oxmpeg-format-webm",
@@ -124,6 +125,7 @@ oxmpeg-encoder-hevc = { path = "codecs/oxmpeg-encoder-hevc", version = "0.3.0" }
 oxmpeg-encoder-vp9 = { path = "codecs/oxmpeg-encoder-vp9", version = "0.3.0" }
 oxmpeg-format-h264 = { path = "formats/oxmpeg-format-h264", version = "0.3.0" }
 oxmpeg-format-mp4 = { path = "formats/oxmpeg-format-mp4", version = "0.3.0" }
+oxmpeg-format-mxf = { path = "formats/oxmpeg-format-mxf", version = "0.3.0" }
 oxmpeg-symphonia = { path = "adapters/oxmpeg-symphonia", version = "0.3.0" }
 oxmpeg-rav1d = { path = "adapters/oxmpeg-rav1d", version = "0.3.0" }
 oxmpeg-rav1e = { path = "adapters/oxmpeg-rav1e", version = "0.3.0" }
