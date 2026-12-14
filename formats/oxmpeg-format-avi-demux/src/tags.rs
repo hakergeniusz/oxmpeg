@@ -100,6 +100,9 @@ pub fn bmp_tag_to_codec_id(tag: u32) -> CodecId {
         // RealVideo
         b"RV10" | b"rv10" => CodecId::Rv10,
         b"RV20" | b"rv20" => CodecId::Rv20,
+        // FFV1 / ProRes
+        b"FFV1" => CodecId::Ffv1,
+        b"apcn" | b"apch" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => CodecId::Prores,
         // Uncompressed / raw
         b"I420" | b"YUY2" | b"YV12" | b"IYUV" | b"NV12" | b"NV21" | b"UYVY" | b"GREY" | b"Y8  "
         | b"RGB2" | b"RV24" | b"RV32" | b"DIB " => CodecId::Rawvideo,
@@ -156,6 +159,8 @@ mod tests {
         assert_eq!(bmp_tag_to_codec_id(tag(b"VCR2")), CodecId::Mpeg2video);
         assert_eq!(bmp_tag_to_codec_id(tag(b"MJPG")), CodecId::Mjpeg);
         assert_eq!(bmp_tag_to_codec_id(tag(b"VP90")), CodecId::Vp9);
+        assert_eq!(bmp_tag_to_codec_id(tag(b"FFV1")), CodecId::Ffv1);
+        assert_eq!(bmp_tag_to_codec_id(tag(b"apcn")), CodecId::Prores);
         assert_eq!(bmp_tag_to_codec_id(tag(b"ZZZZ")), CodecId::None);
     }
 
