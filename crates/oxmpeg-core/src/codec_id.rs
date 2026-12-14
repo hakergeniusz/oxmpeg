@@ -23,6 +23,8 @@ pub enum CodecId {
     Hevc = 173,   // AV_CODEC_ID_HEVC
     Av1 = 225,    // AV_CODEC_ID_AV1
     Ffv1 = 33,    // AV_CODEC_ID_FFV1
+    Vc1 = 70,     // AV_CODEC_ID_VC1
+    Wmv3 = 71,    // AV_CODEC_ID_WMV3
     Prores = 147, // AV_CODEC_ID_PRORES
     JpegXl = 255, // AV_CODEC_ID_JPEGXL
 
@@ -97,6 +99,8 @@ impl CodecId {
             CodecId::Av1 => "av1",
             CodecId::Hevc => "hevc",
             CodecId::Ffv1 => "ffv1",
+            CodecId::Vc1 => "vc1",
+            CodecId::Wmv3 => "wmv3",
             CodecId::Prores => "prores",
             CodecId::JpegXl => "jpegxl",
             CodecId::PcmS16le => "pcm_s16le",
@@ -167,6 +171,8 @@ impl CodecId {
             "av1" | "libaom-av1" | "librav1e" | "libsvtav1" => Self::Av1,
             "hevc" | "h265" | "libx265" => Self::Hevc,
             "ffv1" => Self::Ffv1,
+            "vc1" => Self::Vc1,
+            "wmv3" => Self::Wmv3,
             "prores" => Self::Prores,
             "jpegxl" | "libjxl" | "jxl" => Self::JpegXl,
             "pcm_s16le" => Self::PcmS16le,
@@ -242,6 +248,8 @@ mod tests {
             CodecId::Hevc,
             CodecId::Av1,
             CodecId::Ffv1,
+            CodecId::Vc1,
+            CodecId::Wmv3,
             CodecId::Prores,
             CodecId::JpegXl,
             CodecId::PcmS16le,
