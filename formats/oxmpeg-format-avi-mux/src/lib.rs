@@ -702,6 +702,7 @@ impl MuxerFactory for AviMuxerFactory {
             flags: OutputFormatFlags::empty(),
             audio_codec: CodecId::Mp3,
             video_codec: CodecId::Mpeg4,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }

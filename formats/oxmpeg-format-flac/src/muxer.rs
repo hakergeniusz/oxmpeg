@@ -294,6 +294,7 @@ impl MuxerFactory for FlacMuxerFactory {
             flags: OutputFormatFlags::empty(),
             audio_codec: CodecId::Flac,
             video_codec: CodecId::None,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }

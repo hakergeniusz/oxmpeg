@@ -74,6 +74,7 @@ impl MuxerFactory for Ac3MuxerFactory {
             flags: OutputFormatFlags::NOTIMESTAMPS,
             audio_codec: CodecId::Ac3,
             video_codec: CodecId::None,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
@@ -98,6 +99,7 @@ impl MuxerFactory for Eac3MuxerFactory {
             flags: OutputFormatFlags::NOTIMESTAMPS,
             audio_codec: CodecId::Eac3,
             video_codec: CodecId::None,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }

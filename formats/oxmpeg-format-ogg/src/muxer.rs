@@ -634,6 +634,7 @@ impl MuxerFactory for OggMuxerFactory {
             flags: OutputFormatFlags::GLOBALHEADER,
             audio_codec: CodecId::Vorbis,
             video_codec: CodecId::Theora,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }

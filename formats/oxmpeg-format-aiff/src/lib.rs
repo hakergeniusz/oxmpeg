@@ -227,6 +227,7 @@ impl MuxerFactory for AiffMuxerFactory {
             flags: OutputFormatFlags::empty(),
             audio_codec: CodecId::PcmS16be,
             video_codec: CodecId::None,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }

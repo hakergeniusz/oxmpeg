@@ -307,6 +307,7 @@ impl MuxerFactory for WavMuxerFactory {
             flags: OutputFormatFlags::empty(),
             audio_codec: CodecId::PcmS16le,
             video_codec: CodecId::None,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
