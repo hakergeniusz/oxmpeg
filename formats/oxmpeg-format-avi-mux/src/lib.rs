@@ -1,0 +1,714 @@
+#![forbid(unsafe_code)]
+// AVI muxer for oxmpeg, translated from FFmpeg's libavformat/avienc.c.
+//
+// Single-RIFF layout (the `riff_id == 1` path in FFmpeg):
+//
+//   'RIFF' <size> 'AVI '
+//     LIST 'hdrl'
+//       'avih' <main AVI header>
+//       LIST 'strl' (one per stream)
+//         'strh' <stream header>
+//         'strf' <stream format: BITMAPINFOHEADER or WAVEFORMATEX>
+//         'JUNK' -> OpenDML master index placeholder
+//       'JUNK' -> 'odml' 'dmlh' placeholder
+//     LIST 'INFO' <metadata>            (optional)
+//     'JUNK' <padding>                  (1016 bytes by default)
+//     LIST 'movi'
+//       '##dc' <compressed video> / '##wb' <audio>
+//     'idx1' <index>
+//
+// The hdrl/movi/idx1 list sizes and the avih/strh frame counters are patched
+// through the seekable BufferedIo, exactly like FFmpeg's `ff_end_tag()` and
+// `avi_write_counters()`. FFmpeg's OpenDML multi-RIFF path (`avi_write_ix()`,
+// AVIX chunks once the output exceeds AVI_MAX_RIFF_SIZE) is not implemented,
+// and unlike FFmpeg's streaming path, which leaves the sizes unpatched, a
+// non-seekable output is rejected.
+
+mod riff;
+
+#[cfg(test)]
+mod tests;
+
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::rational::{Rational, rescale_q};
+use oxmpeg_core::timestamp::NOPTS_VALUE;
+use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::io::BufferedIo;
+use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
+use oxmpeg_format::registry::MuxerFactory;
+use tracing::trace;
+
+// ---------------------------------------------------------------------------
+// Constants from libavformat/avi.h and avienc.c
+// ---------------------------------------------------------------------------
+
+/// `AVI_MAX_RIFF_SIZE`: the AVI 1.0 RIFF size limit.
+const AVI_MAX_RIFF_SIZE: u64 = 0x4000_0000;
+/// `AVI_MAX_STREAM_COUNT`.
+const AVI_MAX_STREAM_COUNT: usize = 100;
+
+const AVI_MASTER_INDEX_PREFIX_SIZE: u64 = 8 + 2 + 1 + 1 + 4 + 8 + 4 + 4;
+const AVI_MASTER_INDEX_ENTRY_SIZE: u64 = 16;
+const AVI_MASTER_INDEX_SIZE_DEFAULT: u64 = 256;
+
+/// `AVIF_HASINDEX`: index at end of file.
+const AVIF_HASINDEX: u32 = 0x0000_0010;
+/// `AVIF_ISINTERLEAVED`.
+const AVIF_ISINTERLEAVED: u32 = 0x0000_0100;
+/// `AVIF_TRUSTCKTYPE`: use CKType to find key frames.
+const AVIF_TRUSTCKTYPE: u32 = 0x0000_0800;
+/// `AVIIF_INDEX`-style keyframe flag written into idx1 entries.
+const AVIIF_KEYFRAME: u32 = 0x0000_0010;
+/// `AV_TIME_BASE`.
+const AV_TIME_BASE: i32 = 1_000_000;
+
+/// RIFF INFO tags written by `ff_riff_write_info()`, in order (riffenc.c:338).
+const RIFF_TAGS: [&str; 36] = [
+    "IARL", "IART", "IAS1", "IAS2", "IAS3", "IAS4", "IAS5", "IAS6", "IAS7", "IAS8", "IAS9", "ICMS",
+    "ICMT", "ICOP", "ICRD", "ICRP", "IDIM", "IDPI", "IENG", "IGNR", "IKEY", "ILGT", "ILNG", "IMED",
+    "INAM", "IPLT", "IPRD", "IPRT", "ITRK", "ISBJ", "ISFT", "ISHP", "ISMP", "ISRC", "ISRF", "ITCH",
+];
+
+/// `ff_riff_info_conv`: standard metadata key for each RIFF INFO tag.
+const RIFF_INFO_CONV: [(&str, &str); 10] = [
+    ("IART", "artist"),
+    ("ICMT", "comment"),
+    ("ICOP", "copyright"),
+    ("ICRD", "date"),
+    ("IGNR", "genre"),
+    ("ILNG", "language"),
+    ("INAM", "title"),
+    ("IPRD", "product"),
+    ("ISFT", "encoder"),
+    ("ITCH", "encoded_by"),
+];
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+/// One entry of the idx1 index (`AVIIentry`).
+#[derive(Debug, Clone)]
+struct IndexEntry {
+    tag: [u8; 4],
+    flags: u32,
+    /// Chunk offset relative to the 'movi' fourcc.
+    pos: u32,
+    len: u32,
+}
+
+/// Per-stream muxer state (`AVIStream`).
+#[derive(Debug)]
+struct AviStreamState {
+    /// File offset of the strh `dwLength` field.
+    frames_hdr_strm: u64,
+    packet_count: u32,
+    audio_strm_length: u64,
+    entries: Vec<IndexEntry>,
+    max_size: u32,
+    last_dts: i64,
+    block_align: u32,
+    codec_type: MediaType,
+}
+
+impl AviStreamState {
+    fn new(stream: &Stream) -> Self {
+        Self {
+            frames_hdr_strm: 0,
+            packet_count: 0,
+            audio_strm_length: 0,
+            entries: Vec::new(),
+            max_size: 0,
+            last_dts: 0,
+            block_align: stream.codec_params.block_align,
+            codec_type: stream.codec_params.media_type,
+        }
+    }
+}
+
+/// AVI muxer state (`AVIContext` plus the stream list).
+struct AviMuxer {
+    streams: Vec<AviStreamState>,
+    riff_start: u64,
+    movi_list: u64,
+    frames_hdr_all: u64,
+    master_index_max_size: u64,
+    metadata: Vec<(String, String)>,
+    options: Vec<(String, String)>,
+    reserve_index_space: u32,
+    write_channel_mask: bool,
+    flipped_raw_rgb: bool,
+    io_seekable: bool,
+    header_written: bool,
+}
+
+impl AviMuxer {
+    fn new() -> Self {
+        Self {
+            streams: Vec::new(),
+            riff_start: 0,
+            movi_list: 0,
+            frames_hdr_all: 0,
+            master_index_max_size: AVI_MASTER_INDEX_SIZE_DEFAULT,
+            metadata: Vec::new(),
+            options: Vec::new(),
+            reserve_index_space: 0,
+            // FFmpeg's defaults: write_channel_mask = 1, flipped_raw_rgb = 0.
+            write_channel_mask: true,
+            flipped_raw_rgb: false,
+            io_seekable: false,
+            header_written: false,
+        }
+    }
+
+    /// Look up a container metadata value for a RIFF INFO tag, applying
+    /// FFmpeg's `ff_metadata_conv()` standard-key mapping.
+    fn metadata_value(&self, tag: &str) -> Option<&str> {
+        if let Some((_, value)) = self.metadata.iter().find(|(key, _)| key == tag) {
+            return Some(value);
+        }
+        let standard = RIFF_INFO_CONV
+            .iter()
+            .find(|(riff_tag, _)| *riff_tag == tag)?
+            .1;
+        self.metadata
+            .iter()
+            .find(|(key, _)| key == standard)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// `ff_riff_write_info()`: a `LIST INFO` chunk with the known tags, or
+    /// nothing when no tag matches.
+    fn write_riff_info(&self, io: &mut BufferedIo) -> Result<()> {
+        let entries: Vec<(&str, &str)> = RIFF_TAGS
+            .iter()
+            .filter_map(|tag| self.metadata_value(tag).map(|value| (*tag, value)))
+            .collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let list = start_tag(io, b"LIST")?;
+        io.write_bytes(b"INFO")?;
+        for (tag, value) in entries {
+            write_riff_info_tag(io, tag.as_bytes(), value)?;
+        }
+        end_tag(io, list)
+    }
+
+    /// `write_odml_master()`: reserve space for the OpenDML master index. The
+    /// chunk is a JUNK placeholder for a single-RIFF AVI.
+    fn write_odml_master(
+        &self,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        media_type: MediaType,
+    ) -> Result<()> {
+        let start = start_tag(io, b"JUNK")?;
+        io.write_u16le(4)?; // wLongsPerEntry
+        io.write_u8(0)?; // bIndexSubType (0 == frame index)
+        io.write_u8(0)?; // bIndexType (0 == AVI_INDEX_OF_INDEXES)
+        io.write_u32le(0)?; // nEntriesInUse, filled out later
+        io.write_bytes(&riff::stream2fourcc(stream_index, media_type))?; // dwChunkId
+        // dwReserved[3] + 16 bytes per master index entry.
+        let zeros = vec![0u8; (3 * 4) as usize + 16 * self.master_index_max_size as usize];
+        io.write_bytes(&zeros)?;
+        end_tag(io, start)
+    }
+
+    /// `write_skip_frames()`: pad gaps in the DTS sequence of a stream with
+    /// empty chunks so the AVI frame counter stays in sync with the DTS.
+    fn write_skip_frames(
+        &mut self,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        dts: i64,
+    ) -> Result<()> {
+        loop {
+            let st = &self.streams[stream_index];
+            let packet_count = i64::from(st.packet_count);
+            if !(st.block_align == 0
+                && dts != NOPTS_VALUE
+                && dts > packet_count
+                && packet_count != 0)
+            {
+                break;
+            }
+            if dts - packet_count > 60000 {
+                // Too large number of skipped frames.
+                return Err(Error::InvalidArgument);
+            }
+            let mut empty = Packet::new();
+            empty.stream_index = stream_index;
+            self.write_packet_internal(io, &empty)?;
+        }
+        Ok(())
+    }
+
+    /// `avi_write_packet_internal()`.
+    fn write_packet_internal(&mut self, io: &mut BufferedIo, packet: &Packet) -> Result<()> {
+        let stream_index = packet.stream_index;
+        let seekable = self.io_seekable;
+        let movi_list = self.movi_list;
+        let Some(st) = self.streams.get_mut(stream_index) else {
+            return Err(Error::InvalidArgument);
+        };
+        if packet.dts != NOPTS_VALUE {
+            st.last_dts = packet.dts.saturating_add(packet.duration);
+        }
+        st.packet_count = st.packet_count.wrapping_add(1);
+
+        let size = packet.data.size() as u32;
+        let tag = riff::stream2fourcc(stream_index, st.codec_type);
+        let flags = if packet.flags.contains(PacketFlags::KEY) {
+            AVIIF_KEYFRAME
+        } else {
+            0
+        };
+        if st.codec_type == MediaType::Audio {
+            st.audio_strm_length += u64::from(size);
+        }
+        if seekable {
+            let pos = io
+                .tell()?
+                .checked_sub(movi_list)
+                .ok_or(Error::InvalidData)?;
+            st.entries.push(IndexEntry {
+                tag: [0; 4],
+                flags,
+                pos: pos as u32,
+                len: size,
+            });
+            st.max_size = st.max_size.max(size);
+        }
+
+        io.write_bytes(&tag)?;
+        io.write_u32le(size)?;
+        io.write_bytes(packet.data.data())?;
+        if size & 1 != 0 {
+            io.write_u8(0)?;
+        }
+        Ok(())
+    }
+
+    /// `avi_write_idx1()`: the flat index, in movi chunk order.
+    fn write_idx1(&mut self, io: &mut BufferedIo) -> Result<()> {
+        let idx_chunk = start_tag(io, b"idx1")?;
+        let mut written = vec![0usize; self.streams.len()];
+        loop {
+            let mut chosen: Option<(usize, IndexEntry)> = None;
+            for (i, st) in self.streams.iter().enumerate() {
+                let Some(entry) = st.entries.get(written[i]) else {
+                    continue;
+                };
+                if chosen
+                    .as_ref()
+                    .is_none_or(|(_, candidate)| entry.pos < candidate.pos)
+                {
+                    chosen = Some((i, entry.clone()));
+                }
+            }
+            let Some((stream_index, entry)) = chosen else {
+                break;
+            };
+            let tag = if entry.tag != [0; 4] {
+                entry.tag
+            } else {
+                riff::stream2fourcc(stream_index, self.streams[stream_index].codec_type)
+            };
+            io.write_bytes(&tag)?;
+            io.write_u32le(entry.flags)?;
+            io.write_u32le(entry.pos)?;
+            io.write_u32le(entry.len)?;
+            written[stream_index] += 1;
+        }
+        end_tag(io, idx_chunk)?;
+        self.write_counters(io)
+    }
+
+    /// `avi_write_counters()`: patch dwLength in each strh and dwTotalFrames
+    /// in avih.
+    fn write_counters(&mut self, io: &mut BufferedIo) -> Result<()> {
+        let file_size = io.tell()?;
+        let mut nb_frames = 0u32;
+        for st in &self.streams {
+            io.seek(st.frames_hdr_strm)?;
+            if st.block_align == 0 {
+                io.write_u32le(st.packet_count)?;
+            } else {
+                io.write_u32le((st.audio_strm_length / u64::from(st.block_align)) as u32)?;
+            }
+            if st.codec_type == MediaType::Video {
+                nb_frames = nb_frames.max(st.packet_count);
+            }
+        }
+        io.seek(self.frames_hdr_all)?;
+        io.write_u32le(nb_frames)?;
+        io.seek(file_size)?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RIFF helpers (ff_start_tag / ff_end_tag)
+// ---------------------------------------------------------------------------
+
+/// `ff_start_tag()`: write the tag and a placeholder size, return the position
+/// of the size field + 4 (the start of the payload).
+fn start_tag(io: &mut BufferedIo, tag: &[u8; 4]) -> Result<u64> {
+    io.write_bytes(tag)?;
+    io.write_u32le(u32::MAX)?;
+    io.tell()
+}
+
+/// `ff_end_tag()`: pad to an even size if needed and patch the chunk size.
+fn end_tag(io: &mut BufferedIo, start: u64) -> Result<()> {
+    let mut pos = io.tell()?;
+    if pos & 1 != 0 {
+        io.write_u8(0)?;
+    }
+    io.seek(start.checked_sub(4).ok_or(Error::InvalidData)?)?;
+    io.write_u32le((pos - start) as u32)?;
+    pos = (pos + 1) & !1;
+    io.seek(pos)?;
+    Ok(())
+}
+
+/// `ff_riff_write_info_tag()`.
+fn write_riff_info_tag(io: &mut BufferedIo, tag: &[u8], value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let len = value.len() + 1;
+    io.write_bytes(tag)?;
+    io.write_u32le(len as u32)?;
+    io.write_bytes(value.as_bytes())?;
+    io.write_u8(0)?;
+    if len & 1 != 0 {
+        io.write_u8(0)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Muxer trait implementation
+// ---------------------------------------------------------------------------
+
+impl Muxer for AviMuxer {
+    fn write_header(&mut self, io: &mut BufferedIo, streams: &[Stream]) -> Result<()> {
+        if streams.is_empty() {
+            return Err(Error::StreamNotFound);
+        }
+        if streams.len() > AVI_MAX_STREAM_COUNT {
+            // "AVI does not support >100 streams".
+            return Err(Error::InvalidArgument);
+        }
+        if !io.is_seekable() {
+            // FFmpeg's streaming path leaves the RIFF sizes unpatched; Oxmpeg
+            // only supports seekable output where the sizes can be corrected.
+            return Err(Error::InvalidArgument);
+        }
+        self.io_seekable = true;
+
+        // avi_init(): size the OpenDML master index.
+        self.master_index_max_size = if self.reserve_index_space > 0 {
+            let size = (u64::from(self.reserve_index_space) - AVI_MASTER_INDEX_PREFIX_SIZE)
+                / AVI_MASTER_INDEX_ENTRY_SIZE;
+            size.max(16)
+        } else {
+            AVI_MASTER_INDEX_SIZE_DEFAULT
+        };
+
+        self.streams = streams.iter().map(AviStreamState::new).collect();
+
+        let mut bitrate: i64 = 0;
+        let mut video_par: Option<&CodecParameters> = None;
+        let mut video_time_base = Rational::new(0, 1);
+        let mut max_stream_duration: i64 = 0;
+        for stream in streams {
+            let par = &stream.codec_params;
+            bitrate = bitrate
+                .saturating_add(par.bit_rate)
+                .min(i64::from(i32::MAX));
+            if stream.duration > 0 {
+                let duration = rescale_q(
+                    stream.duration,
+                    stream.time_base,
+                    Rational::new(1, AV_TIME_BASE),
+                );
+                max_stream_duration = max_stream_duration.max(duration);
+            }
+            if par.media_type == MediaType::Video {
+                video_par = Some(par);
+                video_time_base = stream.time_base;
+            }
+        }
+
+        // Guess the master index size from bitrate and duration.
+        if self.reserve_index_space == 0 {
+            let duration_est = if max_stream_duration > 0 {
+                max_stream_duration as f64 / f64::from(AV_TIME_BASE)
+            } else {
+                10.0 * 60.0 * 60.0 // default to 10 hours
+            };
+            let filesize_est = duration_est * (bitrate as f64 / 8.0) * 1.10;
+            let guess = (filesize_est / AVI_MAX_RIFF_SIZE as f64).ceil() as u64 + 1;
+            self.master_index_max_size = self.master_index_max_size.max(guess);
+        }
+
+        self.riff_start = start_tag(io, b"RIFF")?;
+        io.write_bytes(b"AVI ")?;
+        let list1 = start_tag(io, b"LIST")?;
+        io.write_bytes(b"hdrl")?;
+
+        // Main AVI header.
+        io.write_bytes(b"avih")?;
+        io.write_u32le(14 * 4)?;
+        let micro_sec_per_frame = if video_par.is_some() && video_time_base.den > 0 {
+            (1_000_000i64 * i64::from(video_time_base.num) / i64::from(video_time_base.den)) as u32
+        } else {
+            0
+        };
+        io.write_u32le(micro_sec_per_frame)?;
+        io.write_u32le((bitrate / 8) as u32)?; // dwMaxBytesPerSec, not quite exact
+        io.write_u32le(0)?; // dwPaddingGranularity
+        io.write_u32le(AVIF_TRUSTCKTYPE | AVIF_HASINDEX | AVIF_ISINTERLEAVED)?; // dwFlags
+        self.frames_hdr_all = io.tell()?;
+        io.write_u32le(0)?; // dwTotalFrames, filled later
+        io.write_u32le(0)?; // dwInitialFrames
+        io.write_u32le(streams.len() as u32)?; // dwStreams
+        io.write_u32le(1024 * 1024)?; // dwSuggestedBufferSize
+        if let Some(par) = video_par {
+            io.write_u32le(par.width)?;
+            io.write_u32le(par.height)?;
+        } else {
+            io.write_u32le(0)?;
+            io.write_u32le(0)?;
+        }
+        io.write_bytes(&[0u8; 4 * 4])?; // dwReserved[4]
+
+        // Stream list.
+        for (i, stream) in streams.iter().enumerate() {
+            let par = &stream.codec_params;
+            if par.width > 65535 || par.height > 65535 {
+                // "dimensions are too big".
+                return Err(Error::InvalidArgument);
+            }
+
+            let list2 = start_tag(io, b"LIST")?;
+            io.write_bytes(b"strl")?;
+
+            // Stream generic header.
+            let strh = start_tag(io, b"strh")?;
+            match par.media_type {
+                MediaType::Subtitle => {
+                    // XSUB subtitles behave like video tracks, other
+                    // subtitles are not supported.
+                    if par.codec_id != CodecId::SubXsub {
+                        return Err(Error::PatchwelcomeNotImplemented);
+                    }
+                    io.write_bytes(b"vids")?;
+                }
+                MediaType::Video => io.write_bytes(b"vids")?,
+                MediaType::Audio => io.write_bytes(b"auds")?,
+                MediaType::Data => io.write_bytes(b"dats")?,
+                MediaType::Attachment => io.write_bytes(b"dats")?,
+            }
+            if par.media_type == MediaType::Video || par.codec_id == CodecId::SubXsub {
+                io.write_u32le(par.codec_tag)?;
+            } else {
+                io.write_u32le(1)?;
+            }
+            io.write_u32le(0)?; // dwFlags
+            io.write_u16le(0)?; // wPriority
+            io.write_u16le(0)?; // wLanguage
+            io.write_u32le(0)?; // dwInitialFrames
+
+            let (au_byterate, au_ssize, au_scale) = riff::parse_specific_params(stream);
+            let (mut au_scale, mut au_byterate) = (au_scale, au_byterate);
+            if par.media_type == MediaType::Video
+                && par.codec_id != CodecId::SubXsub
+                && au_byterate > 1000 * au_scale
+            {
+                au_byterate = 600;
+                au_scale = 1;
+            }
+            // avpriv_set_pts_info(st, 64, au_scale, au_byterate) is not
+            // applied: the caller owns the Stream and packets already arrive
+            // in the stream time base.
+            if par.codec_id == CodecId::SubXsub {
+                au_scale = 0;
+                au_byterate = 0;
+            }
+            io.write_u32le(au_scale as u32)?; // dwScale
+            io.write_u32le(au_byterate as u32)?; // dwRate
+            io.write_u32le(0)?; // dwStart
+            self.streams[i].frames_hdr_strm = io.tell()?;
+            io.write_u32le(0)?; // dwLength, filled later
+            io.write_u32le(match par.media_type {
+                MediaType::Video => 1024 * 1024,
+                MediaType::Audio => 12 * 1024,
+                _ => 0,
+            })?; // dwSuggestedBufferSize
+            io.write_u32le(u32::MAX)?; // dwQuality (-1)
+            io.write_u32le(au_ssize as u32)?; // dwSampleSize
+            io.write_u32le(0)?; // rcFrame left/top
+            io.write_u16le(par.width as u16)?;
+            io.write_u16le(par.height as u16)?;
+            end_tag(io, strh)?;
+
+            if par.media_type != MediaType::Data {
+                let strf = start_tag(io, b"strf")?;
+                match par.media_type {
+                    MediaType::Video => riff::put_bmp_header(io, par, self.flipped_raw_rgb)?,
+                    MediaType::Subtitle if par.codec_id == CodecId::SubXsub => {
+                        riff::put_bmp_header(io, par, self.flipped_raw_rgb)?;
+                    }
+                    MediaType::Audio => riff::put_wav_header(io, par, !self.write_channel_mask)?,
+                    _ => return Err(Error::InvalidArgument),
+                }
+                end_tag(io, strf)?;
+
+                if let Some(title) = stream.metadata.get("title") {
+                    write_riff_info_tag(io, b"strn", title)?;
+                }
+            }
+
+            self.write_odml_master(io, i, par.media_type)?;
+            end_tag(io, list2)?;
+        }
+
+        // AVI could become an OpenDML one if it grows beyond the 2 GB range.
+        let odml_list = start_tag(io, b"JUNK")?;
+        io.write_bytes(b"odml")?;
+        io.write_bytes(b"dmlh")?;
+        io.write_u32le(248)?;
+        io.write_bytes(&[0u8; 248])?;
+        end_tag(io, odml_list)?;
+
+        end_tag(io, list1)?;
+
+        self.write_riff_info(io)?;
+
+        // Some padding for easier tag editing.
+        let padding = 1016u32;
+        if padding != 0 {
+            let list2 = start_tag(io, b"JUNK")?;
+            io.write_bytes(&vec![0u8; padding.next_multiple_of(4) as usize])?;
+            end_tag(io, list2)?;
+        }
+
+        self.movi_list = start_tag(io, b"LIST")?;
+        io.write_bytes(b"movi")?;
+
+        self.header_written = true;
+        Ok(())
+    }
+
+    fn write_packet(&mut self, io: &mut BufferedIo, packet: &Packet) -> Result<()> {
+        if !self.header_written {
+            return Err(Error::InvalidArgument);
+        }
+        if packet.stream_index >= self.streams.len() {
+            return Err(Error::InvalidArgument);
+        }
+        // FFmpeg additionally validates the H.264 Annex B start code for
+        // streams tagged "H264"; that check never changes the output bytes.
+        self.write_skip_frames(io, packet.stream_index, packet.dts)?;
+        self.write_packet_internal(io, packet)
+    }
+
+    fn write_trailer(&mut self, io: &mut BufferedIo) -> Result<()> {
+        if !self.header_written {
+            return Ok(());
+        }
+        for i in 0..self.streams.len() {
+            let last_dts = self.streams[i].last_dts;
+            self.write_skip_frames(io, i, last_dts)?;
+        }
+
+        end_tag(io, self.movi_list)?;
+        self.write_idx1(io)?;
+        end_tag(io, self.riff_start)?;
+
+        // Patch the largest chunk size into strh.
+        let file_size = io.tell()?;
+        for st in &self.streams {
+            io.seek(st.frames_hdr_strm + 4)?;
+            io.write_u32le(st.max_size)?;
+        }
+        io.seek(file_size)?;
+
+        self.header_written = false;
+        trace!(file_size, "AVI trailer written");
+        Ok(())
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "reserve_index_space" => {
+                self.reserve_index_space = value.parse().map_err(|_| Error::InvalidArgument)?;
+            }
+            "write_channel_mask" => self.write_channel_mask = parse_bool(value)?,
+            "flipped_raw_rgb" => self.flipped_raw_rgb = parse_bool(value)?,
+            _ => {}
+        }
+        if let Some(option) = self.options.iter_mut().find(|(k, _)| k == key) {
+            option.1 = value.to_string();
+        } else {
+            self.options.push((key.to_string(), value.to_string()));
+        }
+        Ok(())
+    }
+
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
+        if let Some(entry) = self.metadata.iter_mut().find(|(k, _)| k == key) {
+            entry.1 = value.to_string();
+        } else {
+            self.metadata.push((key.to_string(), value.to_string()));
+        }
+        Ok(())
+    }
+
+    fn options(&self) -> &[(String, String)] {
+        &self.options
+    }
+}
+
+fn parse_bool(value: &str) -> Result<bool> {
+    match value {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(Error::InvalidArgument),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MuxerFactory + registration
+// ---------------------------------------------------------------------------
+
+struct AviMuxerFactory;
+
+impl MuxerFactory for AviMuxerFactory {
+    fn descriptor(&self) -> &OutputFormatDescriptor {
+        static DESC: OutputFormatDescriptor = OutputFormatDescriptor {
+            name: "avi",
+            long_name: "AVI (Audio Video Interleaved)",
+            extensions: "avi",
+            mime_types: "video/x-msvideo",
+            flags: OutputFormatFlags::empty(),
+            audio_codec: CodecId::Mp3,
+            video_codec: CodecId::Mpeg4,
+        };
+        &DESC
+    }
+
+    fn create(&self) -> Result<Box<dyn Muxer>> {
+        Ok(Box::new(AviMuxer::new()))
+    }
+}
+
+inventory::submit!(&AviMuxerFactory as &dyn MuxerFactory);

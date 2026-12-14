@@ -54,6 +54,7 @@ oxmpeg-format-ivf-mux = { workspace = true }
 oxmpeg-format-flv-demux = { workspace = true }
 oxmpeg-format-flv-mux = { workspace = true }
 oxmpeg-format-avi-demux = { workspace = true }
+oxmpeg-format-avi-mux = { workspace = true }
 oxmpeg-format-mpegts-demux = { workspace = true }
 oxmpeg-format-mpegts-mux = { workspace = true }
 oxmpeg-format-matroska-mux = { workspace = true }
