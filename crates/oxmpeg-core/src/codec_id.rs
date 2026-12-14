@@ -69,6 +69,7 @@ pub enum CodecId {
     SubXsub = 0x17003,
     SubSsa = 0x17004,
     SubMovText = 0x17005,
+    SubPgs = 0x17006, // AV_CODEC_ID_HDMV_PGS_SUBTITLE
     SubSrt = 0x17008,
     SubWebvtt = 0x17012,
 }
@@ -133,6 +134,7 @@ impl CodecId {
             CodecId::SubXsub => "xsub",
             CodecId::SubSsa => "ssa",
             CodecId::SubMovText => "mov_text",
+            CodecId::SubPgs => "hdmv_pgs_subtitle",
             CodecId::SubSrt => "srt",
             CodecId::SubWebvtt => "webvtt",
         }
@@ -200,10 +202,107 @@ impl CodecId {
             "xsub" => Self::SubXsub,
             "ssa" | "ass" => Self::SubSsa,
             "mov_text" => Self::SubMovText,
+            "hdmv_pgs_subtitle" | "pgs" => Self::SubPgs,
             "srt" | "subrip" => Self::SubSrt,
             "webvtt" => Self::SubWebvtt,
             _ => return None,
         };
         Some(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CodecId;
+
+    #[test]
+    fn names_round_trip() {
+        let all = [
+            CodecId::None,
+            CodecId::Mpeg1video,
+            CodecId::Mpeg2video,
+            CodecId::H261,
+            CodecId::H263,
+            CodecId::Rv10,
+            CodecId::Rv20,
+            CodecId::Mjpeg,
+            CodecId::Mpeg4,
+            CodecId::Rawvideo,
+            CodecId::H264,
+            CodecId::Theora,
+            CodecId::Vp8,
+            CodecId::Vp9,
+            CodecId::Hevc,
+            CodecId::Av1,
+            CodecId::Ffv1,
+            CodecId::Prores,
+            CodecId::PcmS16le,
+            CodecId::PcmS16be,
+            CodecId::PcmU16le,
+            CodecId::PcmU16be,
+            CodecId::PcmS8,
+            CodecId::PcmU8,
+            CodecId::PcmMulaw,
+            CodecId::PcmAlaw,
+            CodecId::PcmS32le,
+            CodecId::PcmS32be,
+            CodecId::PcmU32le,
+            CodecId::PcmU32be,
+            CodecId::PcmS24le,
+            CodecId::PcmS24be,
+            CodecId::PcmU24le,
+            CodecId::PcmU24be,
+            CodecId::PcmF32be,
+            CodecId::PcmF32le,
+            CodecId::PcmF64be,
+            CodecId::PcmF64le,
+            CodecId::AdpcmImaWav,
+            CodecId::AdpcmMs,
+            CodecId::Mp1,
+            CodecId::Mp2,
+            CodecId::Mp3,
+            CodecId::Aac,
+            CodecId::Ac3,
+            CodecId::Eac3,
+            CodecId::Vorbis,
+            CodecId::Flac,
+            CodecId::Alac,
+            CodecId::WavPack,
+            CodecId::Opus,
+            CodecId::SubDvdSubtitle,
+            CodecId::SubDvbSubtitle,
+            CodecId::SubText,
+            CodecId::SubXsub,
+            CodecId::SubSsa,
+            CodecId::SubMovText,
+            CodecId::SubPgs,
+            CodecId::SubSrt,
+            CodecId::SubWebvtt,
+        ];
+        for id in all {
+            assert_eq!(
+                CodecId::from_name(id.name()),
+                Some(id),
+                "name {:?} must round-trip",
+                id.name()
+            );
+        }
+    }
+
+    #[test]
+    fn pgs_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_HDMV_PGS_SUBTITLE is the 7th entry of the subtitle block
+        // that starts at AV_CODEC_ID_FIRST_SUBTITLE = 0x17000.
+        assert_eq!(CodecId::SubPgs as u32, 0x17006);
+        assert_eq!(CodecId::SubPgs.name(), "hdmv_pgs_subtitle");
+    }
+
+    #[test]
+    fn pgs_accepts_short_alias() {
+        assert_eq!(CodecId::from_name("pgs"), Some(CodecId::SubPgs));
+        assert_eq!(
+            CodecId::from_name("hdmv_pgs_subtitle"),
+            Some(CodecId::SubPgs)
+        );
     }
 }

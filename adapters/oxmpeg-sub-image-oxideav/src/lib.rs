@@ -12,12 +12,11 @@
 //! subtitles and VobSub to RGBA video frames; it encodes PGS and DVB
 //! subtitles. VobSub encoding does not exist upstream.
 //!
-//! # Codec id caveat
+//! # Codec ids
 //!
-//! oxmpeg has no PGS codec id. Until `CodecId::SubPgs` is added, PGS is
-//! registered under `CodecId::SubDvdSubtitle` (name `pgs_oxideav`, priority
-//! 50) while VobSub shares that id at priority 40. DVB subtitles use
-//! `CodecId::SubDvbSubtitle`. See the handoff report for the exact edits.
+//! PGS uses `CodecId::SubPgs` (name `pgs_oxideav`, priority 50), VobSub uses
+//! `CodecId::SubDvdSubtitle` (name `vobsub_oxideav`, priority 40) and DVB
+//! subtitles use `CodecId::SubDvbSubtitle`.
 
 use std::collections::VecDeque;
 
@@ -260,7 +259,7 @@ impl WDecoder for OxideavBitmapSubtitleDecoder {
     fn descriptor(&self) -> &oxmpeg_codec::descriptor::CodecDescriptor {
         static PGS: oxmpeg_codec::descriptor::CodecDescriptor =
             oxmpeg_codec::descriptor::CodecDescriptor {
-                id: CodecId::SubDvdSubtitle,
+                id: CodecId::SubPgs,
                 media_type: MediaType::Subtitle,
                 name: "pgs_oxideav",
                 long_name: "PGS bitmap subtitle [pure-Rust oxideav-sub-image]",
@@ -299,7 +298,7 @@ impl DecoderFactory for BitmapDecoderFactory {
     fn descriptor(&self) -> &oxmpeg_codec::decoder::DecoderDescriptor {
         static PGS: oxmpeg_codec::decoder::DecoderDescriptor =
             oxmpeg_codec::decoder::DecoderDescriptor {
-                codec_id: CodecId::SubDvdSubtitle,
+                codec_id: CodecId::SubPgs,
                 name: "pgs_oxideav",
                 long_name: "PGS bitmap subtitle [pure-Rust oxideav-sub-image]",
                 media_type: MediaType::Subtitle,
@@ -427,7 +426,7 @@ impl EncoderFactory for BitmapEncoderFactory {
     fn descriptor(&self) -> &oxmpeg_codec::encoder::EncoderDescriptor {
         static PGS: oxmpeg_codec::encoder::EncoderDescriptor =
             oxmpeg_codec::encoder::EncoderDescriptor {
-                codec_id: CodecId::SubDvdSubtitle,
+                codec_id: CodecId::SubPgs,
                 name: "pgs_oxideav",
                 long_name: "PGS bitmap subtitle [pure-Rust oxideav-sub-image encoder]",
                 media_type: MediaType::Subtitle,
@@ -509,7 +508,7 @@ mod tests {
             &[(1, [0x22, 0x44, 0x66, 0xFF])],
             &[1, 1],
         );
-        let mut params = WParams::new(CodecId::SubDvdSubtitle, MediaType::Subtitle);
+        let mut params = WParams::new(CodecId::SubPgs, MediaType::Subtitle);
         params.time_base = Rational::new(1, 90_000);
         let mut dec = OxideavBitmapSubtitleDecoder::new(params, BitmapKind::Pgs).unwrap();
         let mut pkt = WPacket::from_slice(&data);
@@ -522,7 +521,7 @@ mod tests {
         assert_eq!(video.format, WPixel::Rgba);
         assert_eq!(frame.pts, 90_000);
 
-        let mut builder = EncoderBuilder::new(CodecId::SubDvdSubtitle, MediaType::Subtitle);
+        let mut builder = EncoderBuilder::new(CodecId::SubPgs, MediaType::Subtitle);
         builder.pixel_format = WPixel::Rgba;
         builder.time_base = Rational::new(1, 90_000);
         let mut enc = OxideavBitmapSubtitleEncoder::new(&builder, BitmapKind::Pgs).unwrap();
@@ -578,12 +577,19 @@ mod tests {
         assert!(oxmpeg_codec::registry::find_encoder_by_name("pgs_oxideav").is_some());
         assert!(oxmpeg_codec::registry::find_encoder_by_name("dvbsub_oxideav").is_some());
         assert_eq!(
+            oxmpeg_codec::registry::find_decoder(CodecId::SubPgs)
+                .unwrap()
+                .descriptor()
+                .name,
+            "pgs_oxideav"
+        );
+        assert_eq!(
             oxmpeg_codec::registry::find_decoder(CodecId::SubDvdSubtitle)
                 .unwrap()
                 .descriptor()
                 .name,
-            "pgs_oxideav",
-            "PGS wins the shared DVD-subtitle codec id"
+            "vobsub_oxideav",
+            "VobSub is the only DVD-subtitle decoder left"
         );
     }
 }
