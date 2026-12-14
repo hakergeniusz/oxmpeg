@@ -66,6 +66,7 @@ oxmpeg-bsf-aac-adtstoasc = { workspace = true }
 oxmpeg-codec-flac-native = { workspace = true }
 oxmpeg-codec-mpegvideo = { workspace = true }
 oxmpeg-codec-mpeg12 = { workspace = true }
+oxmpeg-codec-mjpeg = { workspace = true }
 oxmpeg-codec-vp8 = { workspace = true }
 oxmpeg-codec-webp = { workspace = true }
 oxmpeg-format-webp = { workspace = true }
@@ -88,6 +89,7 @@ oxmpeg-h265-oxideav = { workspace = true }
 oxmpeg-subtitle-oxideav = { workspace = true }
 oxmpeg-sub-image-oxideav = { workspace = true }
 oxmpeg-ass-oxideav = { workspace = true }
+oxmpeg-format-mjpeg-demux = { workspace = true }
 
 [lints]
 workspace = true

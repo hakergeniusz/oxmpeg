@@ -74,6 +74,8 @@ members = [
     "codecs/oxmpeg-codec-aac",
     "codecs/oxmpeg-codec-mpegvideo",
     "codecs/oxmpeg-codec-mpeg12",
+    "codecs/oxmpeg-codec-mjpeg",
+    "formats/oxmpeg-format-mjpeg-demux",
     "codecs/oxmpeg-codec-vp8",
     "codecs/oxmpeg-codec-webp",
     "formats/oxmpeg-format-webp",
@@ -210,6 +212,7 @@ oxmpeg-format-flv-demux = { path = "formats/oxmpeg-format-flv-demux", version = 
 oxmpeg-format-flv-mux = { path = "formats/oxmpeg-format-flv-mux", version = "0.3.0" }
 oxmpeg-format-avi-demux = { path = "formats/oxmpeg-format-avi-demux", version = "0.3.0" }
 oxmpeg-format-avi-mux = { path = "formats/oxmpeg-format-avi-mux", version = "0.3.0" }
+oxmpeg-format-mjpeg-demux = { path = "formats/oxmpeg-format-mjpeg-demux", version = "0.3.0" }
 oxmpeg-format-mpegts-demux = { path = "formats/oxmpeg-format-mpegts-demux", version = "0.3.0" }
 oxmpeg-format-mpegts-mux = { path = "formats/oxmpeg-format-mpegts-mux", version = "0.3.0" }
 oxmpeg-format-matroska-mux = { path = "formats/oxmpeg-format-matroska-mux", version = "0.3.0" }
@@ -223,6 +226,7 @@ oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version =
 oxmpeg-codec-aac = { path = "codecs/oxmpeg-codec-aac", version = "0.3.0" }
 oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.3.0" }
 oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.3.0" }
+oxmpeg-codec-mjpeg = { path = "codecs/oxmpeg-codec-mjpeg", version = "0.3.0" }
 oxmpeg-codec-vp8 = { path = "codecs/oxmpeg-codec-vp8", version = "0.3.0" }
 oxmpeg-codec-webp = { path = "codecs/oxmpeg-codec-webp", version = "0.3.0" }
 oxmpeg-format-webp = { path = "formats/oxmpeg-format-webp", version = "0.3.0" }
