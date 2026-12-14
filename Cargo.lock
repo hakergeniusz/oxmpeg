@@ -2326,6 +2326,7 @@ dependencies = [
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mjpeg",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
@@ -2349,6 +2350,7 @@ dependencies = [
  "oxmpeg-format-hevc",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mjpeg-demux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
@@ -2442,6 +2444,7 @@ dependencies = [
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mjpeg",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
@@ -2474,6 +2477,7 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mjpeg-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
@@ -2590,6 +2594,16 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-mjpeg"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
 ]
 
 [[package]]
@@ -2719,6 +2733,7 @@ dependencies = [
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mjpeg",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
@@ -2744,6 +2759,7 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mjpeg-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
@@ -2995,6 +3011,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-mjpeg-demux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-mjpeg",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-mp3-mux"
 version = "0.3.0"
 dependencies = [
@@ -3140,6 +3168,7 @@ dependencies = [
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mjpeg",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
@@ -3162,6 +3191,7 @@ dependencies = [
  "oxmpeg-format-hevc",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mjpeg-demux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
