@@ -325,9 +325,20 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
 /// `btrt` box written by FFmpeg stays part of the extradata, exactly as
 /// FFmpeg's demuxer hands it to the decoder.
 fn parse_tx3g_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
+    if payload_size < 8 {
+        return Err(Error::InvalidData);
+    }
     io.skip(6)?; // reserved
     io.skip(2)?; // data_reference_index
-    let rest = payload_size.saturating_sub(8) as usize;
+    let rest = payload_size - 8;
+    // `payload_size` comes from the entry header and is untrusted: bound the
+    // extradata read by the bytes actually left in the input so a malformed
+    // entry cannot trigger a huge allocation.
+    let available = io.size().unwrap_or(u64::MAX).saturating_sub(io.tell()?);
+    if rest > available {
+        return Err(Error::InvalidData);
+    }
+    let rest = rest as usize;
     let extradata = if rest > 0 {
         io.read_bytes(rest)?
     } else {
@@ -902,6 +913,37 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(&entries[0].fourcc, b"s263");
         assert_eq!(&entries[1].fourcc, b"mp4v");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn parse_tx3g_entry_bounds_untrusted_payload_size() {
+        let path = std::env::temp_dir().join("oxmpeg_parse_tx3g_bounds.bin");
+        // 8 fixed header bytes followed by 4 bytes of extradata.
+        std::fs::write(&path, [0u8; 12]).unwrap();
+
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            // Shorter than the fixed header: must not skip past the entry.
+            assert!(matches!(
+                parse_tx3g_entry(&mut io, *b"tx3g", 4),
+                Err(Error::InvalidData)
+            ));
+            // Entry claims more payload than the input holds: reject instead
+            // of allocating based on the untrusted size.
+            assert!(matches!(
+                parse_tx3g_entry(&mut io, *b"tx3g", u64::MAX),
+                Err(Error::InvalidData)
+            ));
+        }
+
+        // A well-formed entry still reads its extradata.
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let entry = parse_tx3g_entry(&mut io, *b"tx3g", 12).unwrap();
+        assert_eq!(entry.extradata, vec![0u8; 4]);
 
         std::fs::remove_file(&path).ok();
     }

@@ -433,16 +433,26 @@ impl Mp4Muxer {
 
         let track_end = self.tracks[track_idx].duration_ts;
         if cue_start > track_end {
-            // Gap (or leading silence before the first cue): empty sample.
-            let gap = (cue_start - track_end) as u32;
-            self.write_subtitle_sample(io, track_idx, &[0, 0], gap)?;
+            // Gap (or leading silence before the first cue): empty samples.
+            // Split the gap because stts stores a u32 duration per sample.
+            let mut gap = cue_start - track_end;
+            while gap > 0 {
+                let part = gap.min(u32::MAX as u64);
+                self.write_subtitle_sample(io, track_idx, &[0, 0], part as u32)?;
+                gap -= part;
+            }
         } else if cue_start < track_end {
             // Overlapping cue: clamp its start to the previous cue's end.
             let overlap = track_end - cue_start;
             duration = duration.saturating_sub(overlap).max(1);
         }
 
-        self.write_subtitle_sample(io, track_idx, &sample, duration as u32)
+        let duration = u32::try_from(duration).map_err(|_| {
+            Error::Other(format!(
+                "subtitle cue duration {duration} exceeds the u32 range of stts"
+            ))
+        })?;
+        self.write_subtitle_sample(io, track_idx, &sample, duration)
     }
 
     /// Build moov with chunk offsets adjusted for faststart relocation.
@@ -954,7 +964,6 @@ fn decode_entities(text: &str) -> String {
         out.push_str(&rest[..idx]);
         rest = &rest[idx..];
         let Some(semi) = rest.find(';') else {
-            out.push_str(rest);
             break;
         };
         let entity = &rest[1..semi];
@@ -984,6 +993,7 @@ fn decode_entities(text: &str) -> String {
             }
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -1132,8 +1142,9 @@ fn strip_webvtt_header(text: &str) -> String {
     }
     // No timing line: Matroska D_WEBVTT packets are id/settings/text with
     // the two header lines possibly empty ("\n\ntext").
-    if let Some(rest) = text.strip_prefix("\n\n") {
-        rest.to_string()
+    let mut parts = text.splitn(3, '\n');
+    if let (Some(_), Some(_), Some(body)) = (parts.next(), parts.next(), parts.next()) {
+        body.to_string()
     } else if let Some(rest) = text.strip_prefix('\n') {
         rest.to_string()
     } else {
@@ -2335,5 +2346,29 @@ mod tests {
             offset += size;
         }
         boxes
+    }
+
+    #[test]
+    fn decode_entities_keeps_text_after_last_entity() {
+        assert_eq!(decode_entities("a &amp; b"), "a & b");
+        assert_eq!(decode_entities("x &lt;y&gt; z"), "x <y> z");
+        assert_eq!(decode_entities("&#65;tail"), "Atail");
+        assert_eq!(decode_entities("trailing &"), "trailing &");
+        assert_eq!(decode_entities("no entities"), "no entities");
+    }
+
+    #[test]
+    fn strip_webvtt_header_removes_id_and_settings() {
+        // Matroska D_WEBVTT packets carry id/settings/text without a timing line.
+        assert_eq!(strip_webvtt_header("\nalign:start\nHello"), "Hello");
+        assert_eq!(strip_webvtt_header("id\nalign:start\nHello"), "Hello");
+        assert_eq!(strip_webvtt_header("\n\nHello"), "Hello");
+        assert_eq!(strip_webvtt_header("\nHello"), "Hello");
+        assert_eq!(strip_webvtt_header("Hello"), "Hello");
+        // A timing line still drops everything up to and including it.
+        assert_eq!(
+            strip_webvtt_header("00:00:01.000 --> 00:00:02.000\nHello"),
+            "Hello"
+        );
     }
 }
