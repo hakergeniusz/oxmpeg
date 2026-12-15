@@ -222,7 +222,10 @@ impl AacDecoder {
         self.chan_config = chan_config;
         if chan_config != 0 {
             let tags = default_layout_map(chan_config).ok_or(Error::PatchwelcomeNotImplemented)?;
-            self.configure_layout(tags, true)?;
+            // Mono and stereo keep the permissive element handling: a CPE in
+            // a mono stream and dual-mono SCEs in a stereo stream are accepted
+            // (`ff_aac_get_che` reconfigures those cases dynamically).
+            self.configure_layout(tags, chan_config > 2)?;
         }
 
         // GASpecificConfig for the AAC-LC family: frameLengthFlag,
@@ -1543,8 +1546,7 @@ mod tests {
         let mut dec = AacDecoder::new();
         dec.setup_channel_config(6).unwrap();
         assert!(dec.remap_tags);
-        assert_eq!(dec.elem_counts, [1, 2, 0, 1]);
-        // SCE[3], CPE[2], CPE[4], LFE[0] map to center, front pair, back pair
+        assert_eq!(dec.elem_counts, [1, 2, 0, 1]); // SCE[3], CPE[2], CPE[4], LFE[0] map to center, front pair, back pair
         // and LFE by stream order, like ff_aac_get_che.
         let mut seen = [0u8; 4];
         assert_eq!(dec.element_id(TYPE_SCE, 3, &mut seen).unwrap(), 0);
@@ -1567,6 +1569,26 @@ mod tests {
         assert!(!dec.remap_tags);
         let mut seen = [0u8; 4];
         assert_eq!(dec.element_id(TYPE_CPE, 4, &mut seen).unwrap(), 4);
+    }
+
+    #[test]
+    fn mono_stereo_keep_permissive_element_types() {
+        // 12 10: stereo configuration; a dual-mono block (SCE[0], SCE[1])
+        // is still accepted.
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.extradata = vec![0x12, 0x10];
+        let dec = AacDecoder::from_params(&params).unwrap();
+        assert!(!dec.remap_tags);
+        let mut seen = [0u8; 4];
+        assert_eq!(dec.element_id(TYPE_SCE, 0, &mut seen).unwrap(), 0);
+        assert_eq!(dec.element_id(TYPE_SCE, 1, &mut seen).unwrap(), 1);
+
+        // 12 08: mono configuration; a CPE is still accepted.
+        params.extradata = vec![0x12, 0x08];
+        let dec = AacDecoder::from_params(&params).unwrap();
+        assert!(!dec.remap_tags);
+        let mut seen = [0u8; 4];
+        assert_eq!(dec.element_id(TYPE_CPE, 0, &mut seen).unwrap(), 0);
     }
 
     #[test]

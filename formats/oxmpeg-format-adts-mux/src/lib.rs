@@ -396,11 +396,8 @@ impl Muxer for AdtsMuxer {
         let mut pce_prefix: &[u8] = &[];
         if self.channel_config == 0 {
             if starts_with_pce {
-                self.pce_pending = false;
-                self.pce_written = true;
+                // The packet carries the PCE itself.
             } else if self.pce_pending {
-                self.pce_pending = false;
-                self.pce_written = true;
                 pce_prefix = &self.pce_data;
             } else if !self.pce_written {
                 return Err(Error::InvalidData);
@@ -419,6 +416,12 @@ impl Muxer for AdtsMuxer {
             io.write_bytes(pce_prefix)?;
         }
         io.write_bytes(data)?;
+        // Commit the PCE state only after the packet was written: a failed
+        // header or write leaves it pending for the next packet.
+        if starts_with_pce || !pce_prefix.is_empty() {
+            self.pce_pending = false;
+            self.pce_written = true;
+        }
         Ok(())
     }
 
@@ -533,9 +536,9 @@ mod tests {
     /// The same PCE as an in-band element.
     const PCE_5_1_SIDE: [u8; 8] = [0xa0, 0xa1, 0x08, 0x20, 0x00, 0x21, 0x10, 0x00];
 
-    /// Mux 5.1(side) packets (configuration 0) with the given extradata.
-    fn mux_5_1_side(extradata: &[u8], packets: &[&[u8]]) -> Result<Vec<u8>> {
-        let layout = ChannelLayout {
+    /// 5.1(side): no standard ADTS configuration, so the header says 0.
+    fn layout_5_1_side() -> ChannelLayout {
+        ChannelLayout {
             order: ChannelOrder::Native,
             nb_channels: 6,
             channels: vec![
@@ -546,10 +549,14 @@ mod tests {
                 Channel::SideLeft,
                 Channel::SideRight,
             ],
-        };
+        }
+    }
+
+    /// Mux 5.1(side) packets (configuration 0) with the given extradata.
+    fn mux_5_1_side(extradata: &[u8], packets: &[&[u8]]) -> Result<Vec<u8>> {
         let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
         params.sample_rate = 44100;
-        params.channel_layout = layout;
+        params.channel_layout = layout_5_1_side();
         params.extradata = extradata.to_vec();
         let (io, shared) = MemoryIo::new();
         let mut out = BufferedIo::new(Box::new(io));
@@ -621,6 +628,50 @@ mod tests {
         assert_eq!(
             mux_5_1_side(&[], &[&[0x21, 0x10]]).unwrap_err(),
             Error::InvalidData
+        );
+    }
+
+    #[test]
+    fn failed_packet_keeps_the_pce_pending() {
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout = layout_5_1_side();
+        params.extradata = ASC_5_1_SIDE.to_vec();
+        let (io, shared) = MemoryIo::new();
+        let mut out = BufferedIo::new(Box::new(io));
+        let mut muxer = AdtsMuxer::new();
+        muxer
+            .write_header(&mut out, &[Stream::new(0, params)])
+            .unwrap();
+
+        // Too large for the 13-bit frame length: rejected before any byte is
+        // written, so the PCE must stay pending.
+        let big = vec![0u8; ADTS_MAX_FRAME_BYTES];
+        assert_eq!(
+            muxer
+                .write_packet(&mut out, &Packet::from_slice(&big))
+                .err(),
+            Some(Error::InvalidArgument)
+        );
+        // Same for a packet that already starts with a PCE.
+        let mut big_pce = vec![0u8; ADTS_MAX_FRAME_BYTES];
+        big_pce[0] = 0xa0;
+        assert_eq!(
+            muxer
+                .write_packet(&mut out, &Packet::from_slice(&big_pce))
+                .err(),
+            Some(Error::InvalidArgument)
+        );
+
+        // The next packet still carries the transferred PCE.
+        muxer
+            .write_packet(&mut out, &Packet::from_slice(&[0x21, 0x10]))
+            .unwrap();
+        out.flush().unwrap();
+        let bytes = shared.lock().unwrap().clone();
+        assert_eq!(
+            &bytes[ADTS_HEADER_SIZE..ADTS_HEADER_SIZE + 8],
+            &PCE_5_1_SIDE
         );
     }
 
