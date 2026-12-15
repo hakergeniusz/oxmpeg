@@ -1,9 +1,11 @@
 //! Intra (I/BI) picture decoding for progressive pictures: MB CBP VLC,
 //! DC/AC prediction, AC coefficient VLC, 8x8 inverse transform, overlap
-//! smoothing, and frame assembly. Port of `vc1_decode_i_block` /
-//! `vc1_decode_i_block_adv`, `vc1_decode_i_blocks{,_adv}`, and
-//! `ff_vc1_i_overlap_filter` from FFmpeg `vc1_block.c` /
-//! `vc1_loopfilter.c`, restricted to the paths the M2 samples take:
+//! smoothing, in-loop deblocking (when `loop_filter` is set) and frame
+//! assembly. Port of `vc1_decode_i_block` /
+//! `vc1_decode_i_block_adv`, `vc1_decode_i_blocks{,_adv}`,
+//! `ff_vc1_i_overlap_filter` and `ff_vc1_i_loop_filter` from FFmpeg
+//! `vc1_block.c` / `vc1_loopfilter.c`, restricted to the paths the M2
+//! and loop-filter samples take:
 //! progressive frames, transposed scan tables + VC-1 integer transform
 //! (Advanced always; Simple/Main with RES_FASTTX=1, which both committed
 //! Main samples use). Other combinations are rejected by the decoder
@@ -17,7 +19,7 @@ use oxmpeg_core::rational::Rational;
 
 use crate::bitplane::Bitplane;
 use crate::bitreader::BitReader;
-use crate::dsp::{h_s_overlap, inv_trans_8x8, v_s_overlap};
+use crate::dsp::{h_s_overlap, i_loop_filter_planes, inv_trans_8x8, v_s_overlap};
 use crate::headers::{EntryPoint, FrameContext, FrameHeader, SequenceHeader};
 use crate::vlc::{decode_ac, decode_dc, decode_mb_i_cbp};
 use crate::vlctables::*;
@@ -926,13 +928,23 @@ pub fn decode_intra_frame(
         }
     }
 
-    // Assemble tight planes; put_signed mirrors vc1_put_blocks_clamped.
+    // Assemble planes; put_signed mirrors vc1_put_blocks_clamped.
+    // With loop_filter=1 the planes are assembled MB-padded (as
+    // FFmpeg's frame buffer is), filtered there, then cropped: filter
+    // windows near the picture edge read the padded MB pixels FFmpeg
+    // wrote via its delayed put_pixels loop.
     let put_signed = advanced || (ctx.overlap && pq_i >= 9);
     let cw = width.div_ceil(2) as usize;
     let ch = height.div_ceil(2) as usize;
-    let mut y_plane = vec![0u8; width as usize * height as usize];
-    let mut u_plane = vec![0u8; cw * ch];
-    let mut v_plane = vec![0u8; cw * ch];
+    let loop_filter = ctx.loop_filter;
+    let (asm_w, asm_h, asm_cw, asm_ch) = if loop_filter {
+        (mb_w * 16, mb_h * 16, mb_w * 8, mb_h * 8)
+    } else {
+        (width as usize, height as usize, cw, ch)
+    };
+    let mut y_plane = vec![0u8; asm_w * asm_h];
+    let mut u_plane = vec![0u8; asm_cw * asm_ch];
+    let mut v_plane = vec![0u8; asm_cw * asm_ch];
     let put_val = |mut v: i32, c: &IntraCtx| -> u8 {
         let _ = c;
         if !advanced && header.rangeredfrm {
@@ -959,15 +971,15 @@ pub fn decode_intra_frame(
             let blk = c.luma_blocks[by * 2 * mb_w + bx];
             for y in 0..8 {
                 let py = by * 8 + y;
-                if py >= height as usize {
+                if py >= asm_h {
                     continue;
                 }
                 for x in 0..8 {
                     let px = bx * 8 + x;
-                    if px >= width as usize {
+                    if px >= asm_w {
                         continue;
                     }
-                    y_plane[py * width as usize + px] = put_val(blk[y * 8 + x], &c);
+                    y_plane[py * asm_w + px] = put_val(blk[y * 8 + x], &c);
                 }
             }
         }
@@ -978,19 +990,33 @@ pub fn decode_intra_frame(
                 let blk = c.chroma_blocks[plane_idx][by * mb_w + bx];
                 for y in 0..8 {
                     let py = by * 8 + y;
-                    if py >= ch {
+                    if py >= asm_ch {
                         continue;
                     }
                     for x in 0..8 {
                         let px = bx * 8 + x;
-                        if px >= cw {
+                        if px >= asm_cw {
                             continue;
                         }
-                        plane[py * cw + px] = put_val(blk[y * 8 + x], &c);
+                        plane[py * asm_cw + px] = put_val(blk[y * 8 + x], &c);
                     }
                 }
             }
         }
+    }
+    if loop_filter {
+        // ff_vc1_i_loop_filter on the put pixels, strength = frame pq.
+        i_loop_filter_planes(&mut y_plane, &mut u_plane, &mut v_plane, mb_w, mb_h, pq_i);
+        let crop = |src: &[u8], src_w: usize, w: usize, h: usize| -> Vec<u8> {
+            let mut out = vec![0u8; w * h];
+            for row in 0..h {
+                out[row * w..(row + 1) * w].copy_from_slice(&src[row * src_w..row * src_w + w]);
+            }
+            out
+        };
+        y_plane = crop(&y_plane, asm_w, width as usize, height as usize);
+        u_plane = crop(&u_plane, asm_cw, cw, ch);
+        v_plane = crop(&v_plane, asm_cw, cw, ch);
     }
     let _ = (seq, _entry);
     let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);

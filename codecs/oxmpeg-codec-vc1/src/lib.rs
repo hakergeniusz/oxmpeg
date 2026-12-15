@@ -6,17 +6,18 @@
 //! extradata), `libavcodec/vc1_common.h` (profiles, start codes),
 //! `libavcodec/vc1data.c` (quantizer / bfraction / aspect tables),
 //! `libavcodec/vc1_block.c` (intra MB/block VLC decode),
-//! `libavcodec/vc1_loopfilter.c` (overlap smoothing),
-//! `libavcodec/vc1dsp.c` (8x8 integer transform, overlap),
+//! `libavcodec/vc1_loopfilter.c` (overlap smoothing, loop filter),
+//! `libavcodec/vc1dsp.c` (8x8 integer transform, overlap, loop filter),
 //! `libavcodec/unary.h` + `get_bits.h` (`get_unary`, `decode012`).
 //! LGPL-2.1-or-later; no FFI, no bindgen.
 //!
 //! M2 scope: progressive I/BI pictures (Simple/Main with RES_FASTTX,
 //! Advanced progressive) - bitplanes, MB CBP/DC/AC VLC, DC/AC
-//! prediction, 8x8 integer inverse transform, overlap smoothing.
-//! P/B pictures, interlaced/field pictures, intrax8 (x8_type), the
-//! Simple/Main non-fasttx simple-IDCT path and the in-loop deblocking
-//! filter are clean-unsupported (no frame produced) - see `VC1_M0.md`.
+//! prediction, 8x8 integer inverse transform, overlap smoothing and
+//! the in-loop deblocking filter for loop-filtered pictures.
+//! P/B pictures, interlaced/field pictures, intrax8 (x8_type) and the
+//! Simple/Main non-fasttx simple-IDCT path are clean-unsupported
+//! (no frame produced) - see `VC1_M0.md`.
 //! `WNV1` is a separate codec (`wnv1dec.c`) and is out of scope here.
 
 use inventory as _;
