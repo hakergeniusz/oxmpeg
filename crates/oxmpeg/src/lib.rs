@@ -90,6 +90,10 @@ use oxmpeg_format_mp4 as _;
 use oxmpeg_format_wav as _;
 // Note: oxmpeg-rav1d (AV1) is not available through this facade because it
 // depends on a git-only crate. Add oxmpeg-rav1d directly to use AV1 decoding.
+#[cfg(feature = "full")]
+use oxmpeg_codec_gif as _;
+#[cfg(feature = "full")]
+use oxmpeg_format_gif as _;
 #[cfg(feature = "symphonia")]
 use oxmpeg_symphonia as _;
 

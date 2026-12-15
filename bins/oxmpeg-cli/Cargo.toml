@@ -84,6 +84,8 @@ oxmpeg-codec-hevc-refs = { workspace = true }
 oxmpeg-codec-hevc = { workspace = true }
 
 oxmpeg-format-hevc = { workspace = true }
+oxmpeg-codec-gif = { workspace = true }
+oxmpeg-format-gif = { workspace = true }
 
 [lints]
 workspace = true

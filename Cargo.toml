@@ -73,6 +73,8 @@ members = [
     "codecs/oxmpeg-codec-hevc-dsp",
     "codecs/oxmpeg-codec-hevc-refs",
     "codecs/oxmpeg-codec-hevc",
+    "codecs/oxmpeg-codec-gif",
+    "formats/oxmpeg-format-gif",
 ]
 resolver = "3"
 
@@ -217,6 +219,8 @@ oxmpeg-codec-hevc-refs = { path = "codecs/oxmpeg-codec-hevc-refs", version = "0.
 oxmpeg-codec-hevc = { path = "codecs/oxmpeg-codec-hevc", version = "0.3.0" }
 oxmpeg-limits = { path = "crates/oxmpeg-limits", version = "0.3.0" }
 oxmpeg-format-hevc = { path = "formats/oxmpeg-format-hevc", version = "0.3.0" }
+oxmpeg-codec-gif = { path = "codecs/oxmpeg-codec-gif", version = "0.3.0" }
+oxmpeg-format-gif = { path = "formats/oxmpeg-format-gif", version = "0.3.0" }
 oxmpeg-format-adts = { path = "formats/oxmpeg-format-adts", version = "0.3.0" }
 oxmpeg-format-adts-mux = { path = "formats/oxmpeg-format-adts-mux", version = "0.3.0" }
 oxmpeg-format-mp3-mux = { path = "formats/oxmpeg-format-mp3-mux", version = "0.3.0" }
