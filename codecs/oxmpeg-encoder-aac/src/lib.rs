@@ -213,6 +213,9 @@ pub struct AacEncoder {
     tns_enabled: bool,
     /// Whether perceptual noise substitution is searched (`-aac_pns`).
     pns_enabled: bool,
+    /// Stereo PNS correlation gate, or `None` to disable the gate
+    /// (see [`pns::stereo_pns_blocked`]).
+    pns_stereo_corr: Option<f32>,
     /// Shared PNS LCG state (`s->random_state`), persistent across frames.
     random_state: u32,
     /// Whether intensity stereo is searched (`-aac_is`).
@@ -283,6 +286,7 @@ impl AacEncoder {
             // smaller first frame skews, and the M1-M4 gates must stay
             // unchanged.  tests/m5_pns.rs enables it with set_pns_enabled.
             pns_enabled: false,
+            pns_stereo_corr: Some(crate::pns::PNS_STEREO_CORR_THRESHOLD),
             random_state: 0x1f2e_3d4c,
             is_enabled: true,
             clip_avoidance: true,
@@ -329,6 +333,11 @@ impl AacEncoder {
     /// `-aac_pns`.
     pub fn set_pns_enabled(&mut self, enabled: bool) {
         self.pns_enabled = enabled;
+    }
+
+    /// Set the stereo PNS correlation gate, or `None` to disable it.
+    pub fn set_pns_stereo_corr(&mut self, threshold: Option<f32>) {
+        self.pns_stereo_corr = threshold;
     }
 
     /// Enable or disable intensity stereo.  On by default, like FFmpeg's
@@ -685,9 +694,14 @@ impl AacEncoder {
                         }
                     }
                 }
-                if self.pns_enabled {
-                    // Candidacy uses this iteration's lambda; the psy bands
-                    // are untouched by the quantizer.
+            }
+            // Candidacy uses this iteration's lambda; the psy bands are
+            // untouched by the quantizer.  Both channels are marked (and the
+            // stereo gate applied) before the quantizer, which reads
+            // `can_pns` for its noise-band estimates and zeroing pass.
+            let mut pns_blocked = [false; 128];
+            if self.pns_enabled {
+                for c in 0..self.channels {
                     crate::pns::mark_pns(
                         &mut self.ch[c],
                         &bands[c],
@@ -695,9 +709,27 @@ impl AacEncoder {
                         self.sample_rate,
                         self.bandwidth,
                     );
-                } else {
+                }
+                if self.channels == 2
+                    && self.common_window
+                    && let Some(threshold) = self.pns_stereo_corr
+                {
+                    pns_blocked =
+                        crate::pns::stereo_pns_blocked(&self.ch[0], &self.ch[1], threshold);
+                    for sce in &mut self.ch[..2] {
+                        for (idx, &blocked) in pns_blocked.iter().enumerate() {
+                            if blocked {
+                                sce.can_pns[idx] = 0;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for c in 0..self.channels {
                     self.ch[c].can_pns = [0; 128];
                 }
+            }
+            for c in 0..self.channels {
                 search_for_quantizers_twoloop(
                     &mut self.ch[c],
                     &bands[c],
@@ -719,6 +751,7 @@ impl AacEncoder {
                         self.sample_rate,
                         self.bandwidth,
                         &mut self.random_state,
+                        &pns_blocked,
                     );
                 }
             }

@@ -22,7 +22,13 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
   order, direction, coefficient compression) from `encode_tns_info`;
 - Perceptual Noise Substitution (PNS) from `aaccoder.c`
   (`mark_pns`/`search_for_pns`), with the twoloop PNS branches, the noise
-  preamble of `encode_scale_factors` and the shared LCG.  Opt-in
+  preamble of `encode_scale_factors` and the shared LCG.  In a CPE a band is
+  only substituted when its L/R content is uncorrelated (|ρ| <= 0.5,
+  `set_pns_stereo_corr`): the decoder synthesizes independent noise per
+  channel, so a coherent stereo image would be replaced by two unrelated
+  noises.  The twoloop coder has no imaging guard; measured on the stereo
+  audiogen at 128 kbit/s ungated PNS raises the stddev from 2993 to 3507
+  while the gate keeps it at 2987 with PNS still selected.  Opt-in
   (`set_pns_enabled`): FFmpeg defaults it on, but the pinned M1 ffprobe
   duration check reads the ADTS bitrate estimate, which a smaller first
   frame skews;
