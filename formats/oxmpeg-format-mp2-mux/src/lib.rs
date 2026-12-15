@@ -58,6 +58,7 @@ impl MuxerFactory for Mp2MuxerFactory {
             flags: OutputFormatFlags::empty(),
             audio_codec: CodecId::Mp2,
             video_codec: CodecId::None,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
