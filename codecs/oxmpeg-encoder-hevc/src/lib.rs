@@ -15,6 +15,13 @@
 //! `blk_idx == 3` path (`max_transform_hierarchy_depth_intra`, default
 //! `tu_depth = 1`; 0 forces a single TU). Depth 2 is bit-exact but its
 //! rate-distortion gain is content dependent, so it is opt-in.
+//! Weighted prediction (`weighted_pred`) is optional: the PPS then allows a
+//! `pred_weight_table` in P and B slices, each picture estimates luma and
+//! chroma weights per reference from its analysis pass, and a real encode
+//! with them is kept only when it beats the unweighted one in
+//! rate-distortion cost. Weighted motion compensation goes through the
+//! decoder's own weighted DSP kernels, so the prediction loop stays
+//! bit-exact.
 //! Modes are chosen per CTB by rate-distortion cost, residuals are
 //! forward-transformed, quantised and coded with the CABAC residual syntax of
 //! H.265 7.3.8.11, and the prediction loop reconstructs with the decoder's
@@ -50,11 +57,24 @@
 //! - `b_qp_offset` (-12..=12, default +3): QP offset applied to B pictures
 //!   under rate control; nothing predicts from them, so at equal rate they
 //!   can be coded coarser and leave bits for the anchors.
+//! - `b_level_qp` (comma list, each -6..=6, default `2,4`): per-B-level QP
+//!   offsets in fixed-QP mode, indexed by the B index within the mini-GOP.
+//!   A single value applies to every level; the last entry repeats when the
+//!   list runs out. The first B of a mini-GOP is the reference of the later
+//!   ones, so it is coded finer than them; the measured default trades a
+//!   small quality loss on B pictures for a large bit saving.
+//! - `anchor_qp` (-6..=6, default -1): QP offset applied to the anchor
+//!   (P) pictures in fixed-QP mode. Anchors are the future reference of
+//!   every B picture, so one QP finer measurably pays off.
 //! - `vbv_maxrate` / `maxrate` and `vbv_bufsize` / `bufsize` (bits/s and
 //!   bits): optional soft VBV constraint under rate control. A low buffer
 //!   raises QP before the leaky bucket underflows.
 //! - `deblock` (default on): run the in-loop deblocking filter.
 //! - `sao` (default on): enable sample adaptive offset.
+//! - `weighted_pred` (default off): enable weighted prediction. The PPS then
+//!   allows a `pred_weight_table` in P and B slices: each picture estimates
+//!   luma and chroma weights per reference by least squares over its coded
+//!   prediction and only signals them when they beat the identity table.
 //! - `pcm_fallback` (default on): let a CTB switch to I_PCM when it wins the
 //!   rate-distortion comparison.
 //! - `intra` (`pcm`): force every CTB to I_PCM (lossless output, all IDR).

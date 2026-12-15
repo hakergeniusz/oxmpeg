@@ -37,17 +37,20 @@ const FLAC_CHMODE_RIGHT_SIDE: u32 = 2;
 const FLAC_CHMODE_MID_SIDE: u32 = 3;
 
 /// `FLACFrameInfo` from flac.h.
+///
+/// Also exposes the header size so container demuxers can locate the first
+/// subframe byte while splitting frames on sync codes.
 #[derive(Clone, Debug)]
-struct FrameInfo {
-    channels: u32,
-    ch_mode: u32,
-    bps: u32,
-    blocksize: usize,
-    samplerate: u32,
-    #[allow(dead_code)] // parsed for parity with FFmpeg, unused by the decoder
-    is_var_size: bool,
-    #[allow(dead_code)] // frame/sample number does not affect decoded samples
-    frame_or_sample_num: i64,
+pub struct FrameInfo {
+    pub channels: u32,
+    pub ch_mode: u32,
+    pub bps: u32,
+    pub blocksize: usize,
+    pub samplerate: u32,
+    pub is_var_size: bool,
+    pub frame_or_sample_num: i64,
+    /// Size of the frame header in bytes, including the CRC-8 byte.
+    pub header_size: usize,
 }
 
 /// FFmpeg `av_log2`: floor(log2(v)), 0 for v == 0.
@@ -159,7 +162,18 @@ fn decode_frame_header(gb: &mut BitReader<'_>, data: &[u8]) -> Result<FrameInfo>
         samplerate,
         is_var_size,
         frame_or_sample_num,
+        header_size: crc_bytes,
     })
+}
+
+/// Parse a FLAC frame header from the start of `data`.
+///
+/// Equivalent to `ff_flac_decode_frame_header` (libavcodec/flac.c) without a
+/// codec context: the sample rate, channel count and bits per sample come from
+/// the header itself. Also validates the header CRC-8.
+pub fn parse_frame_header(data: &[u8]) -> Result<FrameInfo> {
+    let mut gb = BitReader::new(data);
+    decode_frame_header(&mut gb, data)
 }
 
 /// `get_sr_golomb_flac` from golomb.h.  Returns `i32::MIN` on error, which

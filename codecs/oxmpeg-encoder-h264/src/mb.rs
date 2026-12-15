@@ -7,7 +7,9 @@
 
 use oxmpeg_codec_h264::deblock::MbDeblockInfo;
 use oxmpeg_codec_h264::dequant::{self, Dequant4Table, Dequant8Table};
-use oxmpeg_codec_h264::direct::{MBK_8X8, MBK_8X16, MBK_16X8, MBK_16X16, MBK_INTRA};
+use oxmpeg_codec_h264::direct::{
+    MBK_8X8, MBK_8X16, MBK_16X8, MBK_16X16, MBK_INTERLACED, MBK_INTRA,
+};
 use oxmpeg_codec_h264::idct;
 use oxmpeg_codec_h264::intra_pred;
 use oxmpeg_codec_h264::mc::{
@@ -219,6 +221,11 @@ struct BPart {
     mvd0: [i16; 2],
     mv1: [i16; 2],
     mvd1: [i16; 2],
+    /// Raw (own-domain) reference indices of both lists. Frame macroblocks
+    /// always use 0; a field-coded MBAFF macroblock indexes the doubled field
+    /// list and the index selects the field parity.
+    ref0: u8,
+    ref1: u8,
     use_l0: bool,
     use_l1: bool,
     /// `B_Direct_8x8`: the MVs come from direct prediction, so no MVD is
@@ -236,6 +243,8 @@ impl BPart {
         mvd0: [0, 0],
         mv1: [0, 0],
         mvd1: [0, 0],
+        ref0: 0,
+        ref1: 0,
         use_l0: false,
         use_l1: false,
         is_direct: false,
@@ -264,8 +273,19 @@ impl BPlan8 {
 }
 
 /// Saved motion-vector context of one macroblock: `(mv, ref_idx)` of its
-/// sixteen 4x4 blocks, for both reference lists.
-type MvState = ([[i16; 2]; 16], [i8; 16], [[i16; 2]; 16], [i8; 16]);
+/// sixteen 4x4 blocks for both reference lists, the own-domain (raw)
+/// reference indices a field-coded macroblock stores, and the field flag the
+/// context recorded for it.
+#[derive(Clone, Copy)]
+struct MvState {
+    mv: [[i16; 2]; 16],
+    ref_idx: [i8; 16],
+    raw_l0: [i8; 16],
+    mv_l1: [[i16; 2]; 16],
+    ref_idx_l1: [i8; 16],
+    raw_l1: [i8; 16],
+    field: bool,
+}
 
 /// Per-4x4 direct prediction of one B macroblock: `(mv L0, ref L0, mv L1,
 /// ref L1)` for each block in raster order.
@@ -283,6 +303,8 @@ pub struct ColocatedPic {
     pub raw_l0: Vec<i8>,
     /// Per macroblock: `direct::MBK_*` classification.
     pub kind: Vec<u8>,
+    /// Per macroblock: `mb_field_decoding_flag` of the pair it belongs to.
+    pub mb_field: Vec<bool>,
 }
 
 /// H.264 block scan order (`i8x8 * 4 + i4x4`) mapped to the raster index
@@ -672,6 +694,7 @@ enum IntraCtx {
 
 /// Saved encoder state around a trial macroblock encoding, so the
 /// rate-distortion comparison can try several modes and keep one.
+#[derive(Clone, Copy)]
 struct MbState {
     bw: BitWriterCheckpoint,
     luma: [u8; 256],
@@ -683,14 +706,39 @@ struct MbState {
     /// Motion vectors and reference indices of the sixteen 4x4 blocks.
     mv: [[i16; 2]; 16],
     ref_idx: [i8; 16],
+    /// Own-domain (field for field-coded MBs) reference indices, the values
+    /// neighbour prediction rescales across a field/frame boundary.
+    raw_ref: [i8; 16],
     /// Same for list 1 (B slices).
     mv_l1: [[i16; 2]; 16],
     ref_idx_l1: [i8; 16],
+    raw_ref_l1: [i8; 16],
+    /// Whether the macroblock is field-coded in the MV context.
+    mv_field: bool,
     last_qp: i32,
     /// `transform_size_8x8_flag` of the macroblock.
     transform_8x8: bool,
     /// Intra_4x4 neighbour mode context of the sixteen 4x4 blocks.
     modes: [u8; 16],
+}
+
+/// Saved state of one macroblock pair, so the frame and field coding of the
+/// pair can both be trialled before one is kept.
+#[derive(Clone)]
+struct PairState {
+    top: MbState,
+    bottom: MbState,
+    is_intra: [bool; 2],
+    mb_kind: [u8; 2],
+    mb_field: [bool; 2],
+    pair_field_written: bool,
+    current_pair_field: bool,
+    last_pair_field: bool,
+    skip_allowed: bool,
+    field_inter_mbs: u32,
+    used_p8x8: bool,
+    used_p16x8: bool,
+    max_ref_l0: u8,
 }
 
 /// Quantized chroma residual of one macroblock, ready to be written.
@@ -858,6 +906,11 @@ pub struct MbCoder {
     field_mode: PairFieldMode,
     /// Per-MB `mb_field_decoding_flag` as written for the current picture.
     mb_field: Vec<bool>,
+    /// When the picture is a PAFF field picture: `Some(bottom)` (false =
+    /// top field). Every macroblock is then field-coded, because
+    /// `mb_field_decoding_flag` is inferred from `field_pic_flag = 1`
+    /// (H.264 7.4.4) and never written; rows address every other frame row.
+    field_picture: Option<bool>,
     /// Whether the current pair's `mb_field_decoding_flag` was already
     /// written: CAVLC places it once, after a flushed `mb_skip_run` or before
     /// the top macroblock's data.
@@ -875,6 +928,17 @@ pub struct MbCoder {
     /// Number of field-coded inter macroblocks coded (skip or 16x16), so
     /// tests can prove the field inter path was exercised.
     field_inter_mbs: u32,
+    /// Whether `B_Direct_8x8` may be used in the current B macroblock: the
+    /// direct derivation is only valid when the current and colocated
+    /// macroblocks share their field/frame coding.
+    direct8_ok: bool,
+    /// PAFF field-picture reference list (H.264 8.2.4.1): one `(pool index,
+    /// field parity)` entry per list position, in decoder list order. The
+    /// pool is the `refs` slice of the slice being coded; pool index 0 is
+    /// the current picture's first field on the second field of a pair.
+    /// `None` outside PAFF field pictures, where the frame/MBAFF-field
+    /// index domains apply.
+    paff_ref_list: Option<Vec<(usize, u8)>>,
 }
 
 /// How MBAFF macroblock pairs choose between frame and field decoding.
@@ -888,14 +952,18 @@ pub enum PairFieldMode {
     /// Alternating pair rows, so vertically neighbouring pairs disagree and
     /// the deblocker sees mixed field/frame edges.
     Mixed,
+    /// Each pair trials frame and field coding and keeps the cheaper by
+    /// rate-distortion cost (CAVLC P pictures).
+    Adaptive,
 }
 
 /// Whether the pair at macroblock row `mb_y` is field-coded under `mode`.
 /// The decision belongs to the whole pair (H.264 7.4.4); `Mixed` alternates
-/// pair rows, so it only depends on the row.
+/// pair rows, so it only depends on the row. `Adaptive` decides per pair in
+/// [`MbCoder::decide_pair_field`], frame until then.
 pub fn pair_is_field(mode: PairFieldMode, mb_y: usize) -> bool {
     match mode {
-        PairFieldMode::Frame => false,
+        PairFieldMode::Frame | PairFieldMode::Adaptive => false,
         PairFieldMode::Field => true,
         PairFieldMode::Mixed => (mb_y >> 1) % 2 == 1,
     }
@@ -969,11 +1037,14 @@ impl MbCoder {
             mbaff: false,
             field_mode: PairFieldMode::Frame,
             mb_field: vec![false; mb_width * mb_height],
+            field_picture: None,
             pair_field_written: false,
             current_pair_field: false,
             last_pair_field: false,
             skip_allowed: true,
             field_inter_mbs: 0,
+            direct8_ok: true,
+            paff_ref_list: None,
         }
     }
 
@@ -987,6 +1058,23 @@ impl MbCoder {
     /// decoding.
     pub fn set_pair_field_mode(&mut self, mode: PairFieldMode) {
         self.field_mode = mode;
+    }
+
+    /// Codes the picture as one PAFF field: every macroblock is field-coded
+    /// (no pair flag is written) and rows of `bottom`'s parity are addressed
+    /// through a doubled stride. Macroblock coordinates stay in frame space
+    /// (row `2r + bottom` for field row `r`), exactly like the decoder's
+    /// field MB addressing.
+    pub fn set_field_picture(&mut self, bottom: bool) {
+        self.field_picture = Some(bottom);
+        self.mb_field.fill(true);
+    }
+
+    /// Sets the PAFF field-picture reference list (see `paff_ref_list`):
+    /// raw reference indices of this slice are positions in `list`, not the
+    /// MBAFF field index domain.
+    pub fn set_paff_ref_list(&mut self, list: Vec<(usize, u8)>) {
+        self.paff_ref_list = Some(list);
     }
 
     /// Starts a macroblock pair: fixes its field/frame decision and the mode
@@ -1039,9 +1127,10 @@ impl MbCoder {
     }
 
     /// Whether the macroblock at `(mb_x, mb_y)` is field-coded in this
-    /// picture.
+    /// picture: a PAFF field picture is field-coded throughout, an MBAFF pair
+    /// carries the decision in `mb_field_decoding_flag`.
     fn is_field(&self, mb_x: usize, mb_y: usize) -> bool {
-        self.mbaff && self.mb_field[mb_y * self.mb_width + mb_x]
+        (self.mbaff || self.field_picture.is_some()) && self.mb_field[mb_y * self.mb_width + mb_x]
     }
 
     /// Sample view of one macroblock: the offset of its first coded sample
@@ -1110,6 +1199,75 @@ impl MbCoder {
         (left, top)
     }
 
+    /// Left 4x4 block source for current luma block row `row` when the left
+    /// pair is coded in the other field/frame mode.
+    ///
+    /// Mirrors FFmpeg: `left_block_options` (h264_mvpred.h:491-496) picks
+    /// which block rows of the left macroblock supply the context, and the
+    /// `left_xy` selection (h264_mvpred.h:509-540) picks which macroblock of
+    /// the left pair. A field macroblock spans the whole 32-row pair region,
+    /// so its block rows 0/2 hold the frame content of the pair's top/bottom
+    /// half. Returns `(mb_index, block_row)` in raster-order arrays.
+    fn left_luma_source(&self, mb_x: usize, mb_y: usize, row: usize) -> Option<(usize, usize)> {
+        if mb_x == 0 {
+            return None;
+        }
+        let cur_field = self.is_field(mb_x, mb_y);
+        let left = mb_y * self.mb_width + mb_x - 1;
+        if self.mb_field[left] == cur_field {
+            return Some((left, row));
+        }
+        let pair_top = mb_y & !1;
+        let left_top = pair_top * self.mb_width + mb_x - 1;
+        Some(if cur_field {
+            // Current field, left frame: rows 0-1 read the left pair's top
+            // MB, rows 2-3 its bottom MB, always at rows 0 and 2.
+            if row < 2 {
+                (left_top, [0, 2][row])
+            } else {
+                (left_top + self.mb_width, [0, 2][row - 2])
+            }
+        } else if mb_y & 1 == 0 {
+            // Top pair, current frame, left field: FFmpeg points LTOP/LBOT
+            // at the left pair's top MB, reading its rows 0,0,1,1.
+            (left_top, [0, 0, 1, 1][row])
+        } else {
+            // Bottom pair, current frame, left field: same MB, rows 2,2,3,3.
+            (left_top, [2, 2, 3, 3][row])
+        })
+    }
+
+    /// Chroma counterpart of [`Self::left_luma_source`] for 4:2:0: returns
+    /// `(mb_index, block)` with `block` in raster order (0..4) of the 2x2
+    /// chroma grid. FFmpeg's left_block chroma entries are 1 (option 0/2),
+    /// 5 (option 1) in its 4-wide chroma grid, i.e. raster 1 and 3.
+    fn left_chroma_source(&self, mb_x: usize, mb_y: usize, row: usize) -> Option<(usize, usize)> {
+        if mb_x == 0 {
+            return None;
+        }
+        let cur_field = self.is_field(mb_x, mb_y);
+        let left = mb_y * self.mb_width + mb_x - 1;
+        let right_column = row * 2 + 1;
+        if self.mb_field[left] == cur_field {
+            return Some((left, right_column));
+        }
+        let pair_top = mb_y & !1;
+        let left_top = pair_top * self.mb_width + mb_x - 1;
+        Some(if cur_field {
+            // Current field, left frame: row 0 from the left pair's top MB,
+            // row 1 from its bottom MB, both at chroma block 1.
+            if row == 0 {
+                (left_top, 1)
+            } else {
+                (left_top + self.mb_width, 1)
+            }
+        } else if mb_y & 1 == 0 {
+            (left_top, 1)
+        } else {
+            (left_top, 3)
+        })
+    }
+
     /// Sets the number of active list-0 references of the slice.
     pub fn set_ref_count(&mut self, count: usize) {
         self.ref_count_l0 = count;
@@ -1152,7 +1310,10 @@ impl MbCoder {
                     for g in 0..4usize {
                         // Top-left 4x4 block of the 8x8 partition.
                         let blk = (g / 2) * 8 + (g % 2) * 2;
-                        raw_l0[idx * 4 + g] = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk).1;
+                        // Own-domain index: field indices of a field-coded
+                        // macroblock, exactly what FFmpeg's ref_index holds
+                        // when direct prediction reads it back.
+                        raw_l0[idx * 4 + g] = self.mv_ctx.raw_l0(mb_x as u32, mb_y as u32, blk);
                     }
                 }
             }
@@ -1161,6 +1322,7 @@ impl MbCoder {
             blocks_l0,
             raw_l0,
             kind: self.mb_kind.clone(),
+            mb_field: self.mb_field.clone(),
         }
     }
 
@@ -1205,11 +1367,26 @@ impl MbCoder {
                         let field = info.mb_field;
                         let (mv, ref_idx) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
                         info.mv[blk] = mv;
+                        // FFmpeg's ref2frm numbers a frame reference
+                        // 4 * slot + 3 and a field reference 4 * slot + 1 +
+                        // (raw & 1): ref_index holds the parsed raw index,
+                        // the (16 + raw) ^ (mb_y & 1) field view selection
+                        // happens later in MC and never reaches it.
+                        let field_id = |poc: i32, raw: i8| poc * 4 + 1 + i32::from(raw & 1);
                         info.ref_poc[blk] = if ref_idx >= 0 {
                             let poc = ref_pocs[0].get(ref_idx as usize).copied().unwrap_or(0);
-                            if field {
+                            if let Some(list) = &self.paff_ref_list {
+                                // PAFF: the entry parity is the identity's
+                                // low bits (1 top, 2 bottom); the raw list
+                                // index alone does not carry it.
                                 let raw = self.mv_ctx.raw_l0(mb_x as u32, mb_y as u32, blk);
-                                poc * 4 + 1 + i32::from(raw & 1)
+                                let parity = list
+                                    .get(raw.max(0) as usize)
+                                    .map_or(1 + ((raw & 1) as u8), |e| e.1);
+                                poc * 4 + i32::from(parity)
+                            } else if field {
+                                let raw = self.mv_ctx.raw_l0(mb_x as u32, mb_y as u32, blk);
+                                field_id(poc, raw)
                             } else {
                                 poc * 4 + 3
                             }
@@ -1219,7 +1396,13 @@ impl MbCoder {
                         let (mv_l1, ref_idx_l1) = self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
                         info.mv_l1[blk] = mv_l1;
                         info.ref_poc_l1[blk] = if ref_idx_l1 >= 0 {
-                            ref_pocs[1].get(ref_idx_l1 as usize).copied().unwrap_or(0) * 4 + 3
+                            let poc = ref_pocs[1].get(ref_idx_l1 as usize).copied().unwrap_or(0);
+                            if field {
+                                let raw = self.mv_ctx.raw_l1(mb_x as u32, mb_y as u32, blk);
+                                field_id(poc, raw)
+                            } else {
+                                poc * 4 + 3
+                            }
                         } else {
                             i32::MIN
                         };
@@ -1255,8 +1438,13 @@ impl MbCoder {
         let width = self.mb_width * 4;
         let x4 = mb_x * 4 + bx;
         let y4 = mb_y * 4 + by;
-        let left = if x4 > 0 {
+        let left = if bx > 0 {
             Some(self.nnz_luma[y4 * width + x4 - 1])
+        } else if let Some((mb, row)) = self.left_luma_source(mb_x, mb_y, by) {
+            Some(
+                self.nnz_luma
+                    [(mb / self.mb_width * 4 + row) * width + (mb % self.mb_width) * 4 + 3],
+            )
         } else {
             None
         };
@@ -1283,8 +1471,14 @@ impl MbCoder {
         };
         let x2 = mb_x * 2 + bx;
         let y2 = mb_y * 2 + by;
-        let left = if x2 > 0 {
+        let left = if bx > 0 {
             Some(nz[y2 * width + x2 - 1])
+        } else if let Some((mb, block)) = self.left_chroma_source(mb_x, mb_y, by) {
+            Some(
+                nz[(mb / self.mb_width * 2 + block / 2) * width
+                    + (mb % self.mb_width) * 2
+                    + block % 2],
+            )
         } else {
             None
         };
@@ -1613,11 +1807,11 @@ impl MbCoder {
         let bx = raster % 4;
         let by = raster / 4;
         let width4 = self.mb_width * 4;
-        let (left_mb, top_mb) = self.context_neighbors(mb_x, mb_y);
+        let (_, top_mb) = self.context_neighbors(mb_x, mb_y);
         let left = if bx > 0 {
             cache[raster - 1]
-        } else if let Some(lm) = left_mb {
-            let row = (lm / self.mb_width) * 4 + by;
+        } else if let Some((lm, lrow)) = self.left_luma_source(mb_x, mb_y, by) {
+            let row = (lm / self.mb_width) * 4 + lrow;
             self.intra_modes[row * width4 + (lm % self.mb_width) * 4 + 3] as i8
         } else {
             -1
@@ -2505,7 +2699,13 @@ impl MbCoder {
             }
         }
         // The usage and B-direct bookkeeping is frame-domain.
-        let frame_ref = if field { best.0 >> 1 } else { best.0 };
+        let frame_ref = if let Some(list) = &self.paff_ref_list {
+            list.get(best.0 as usize).map_or(best.0, |e| e.0 as u8)
+        } else if field {
+            best.0 >> 1
+        } else {
+            best.0
+        };
         self.max_ref_l0 = self.max_ref_l0.max(frame_ref);
         best
     }
@@ -2525,10 +2725,32 @@ impl MbCoder {
         pcm: PcmMode,
         skip_run: u32,
     ) -> u32 {
-        self.is_intra[mb_y * self.mb_width + mb_x] = false;
         if self.mbaff && mb_y.is_multiple_of(2) {
             self.begin_pair(mb_x, mb_y);
+            if self.field_mode == PairFieldMode::Adaptive {
+                // Trial the whole pair frame- and field-coded, keep the
+                // cheaper, then code it for real with the decision.
+                self.decide_pair_field(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run);
+            }
         }
+        self.encode_p_mb_body(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run)
+    }
+
+    /// Body of [`Self::encode_p_mb`]: the pair's field/frame decision is
+    /// already fixed and recorded when it runs.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_p_mb_body(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        refs: &[&PaddedPlanes],
+        mb_x: usize,
+        mb_y: usize,
+        pcm: PcmMode,
+        skip_run: u32,
+    ) -> u32 {
+        self.is_intra[mb_y * self.mb_width + mb_x] = false;
         self.sync_mv_field(mb_x, mb_y);
         if pcm == PcmMode::Force {
             bw.put_ue(skip_run);
@@ -2548,12 +2770,9 @@ impl MbCoder {
         let (p16_ref, best_mv) = self.choose_p16_ref(source, refs, mb_x, mb_y, &n);
 
         // Skip candidate: prediction only, roughly one bit of skip_run.
-        let skip_parity = if self.is_field(mb_x, mb_y) {
-            1 + (mb_y & 1) as u8
-        } else {
-            3
-        };
-        let skip_ssd = self.predicted_ssd(source, refs[0], mb_x, mb_y, skip_mv, skip_parity);
+        let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
+        let skip_ssd =
+            self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity);
         let mut best_cost = if self.skip_allowed {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
@@ -2638,6 +2857,9 @@ impl MbCoder {
             self.clear_nnz(mb_x, mb_y);
             self.set_mv(mb_x, mb_y, skip_mv, 0);
             self.mark_dc_modes(mb_x, mb_y);
+            // A skipped macroblock is a 16x16 inter one for direct prediction
+            // of later B pictures (FFmpeg mb_type 16x16|SKIP).
+            self.mb_kind[mb_y * self.mb_width + mb_x] = MBK_16X16;
             if self.is_field(mb_x, mb_y) {
                 self.field_inter_mbs += 1;
             }
@@ -2694,9 +2916,129 @@ impl MbCoder {
         0
     }
 
+    /// Saves everything a pair trial can change, so frame and field coding
+    /// can both be measured and rolled back.
+    fn save_pair_state(
+        &self,
+        bw: &BitWriter,
+        recon: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> PairState {
+        let top = mb_y * self.mb_width + mb_x;
+        let bottom = top + self.mb_width;
+        PairState {
+            top: self.save_state(bw, recon, mb_x, mb_y),
+            bottom: self.save_state(bw, recon, mb_x, mb_y + 1),
+            is_intra: [self.is_intra[top], self.is_intra[bottom]],
+            mb_kind: [self.mb_kind[top], self.mb_kind[bottom]],
+            mb_field: [self.mb_field[top], self.mb_field[bottom]],
+            pair_field_written: self.pair_field_written,
+            current_pair_field: self.current_pair_field,
+            last_pair_field: self.last_pair_field,
+            skip_allowed: self.skip_allowed,
+            field_inter_mbs: self.field_inter_mbs,
+            used_p8x8: self.used_p8x8,
+            used_p16x8: self.used_p16x8,
+            max_ref_l0: self.max_ref_l0,
+        }
+    }
+
+    /// Restores a pair snapshot taken by [`Self::save_pair_state`].
+    fn restore_pair_state(
+        &mut self,
+        bw: &mut BitWriter,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        state: &PairState,
+    ) {
+        let top = mb_y * self.mb_width + mb_x;
+        let bottom = top + self.mb_width;
+        // restore_state addresses samples through the pair's field/frame
+        // view, so the macroblock field flags must be back first.
+        self.mb_field[top] = state.mb_field[0];
+        self.mb_field[bottom] = state.mb_field[1];
+        self.restore_state(bw, recon, mb_x, mb_y, state.top);
+        self.restore_state(bw, recon, mb_x, mb_y + 1, state.bottom);
+        self.is_intra[top] = state.is_intra[0];
+        self.is_intra[bottom] = state.is_intra[1];
+        self.mb_kind[top] = state.mb_kind[0];
+        self.mb_kind[bottom] = state.mb_kind[1];
+        self.pair_field_written = state.pair_field_written;
+        self.current_pair_field = state.current_pair_field;
+        self.last_pair_field = state.last_pair_field;
+        self.skip_allowed = state.skip_allowed;
+        self.field_inter_mbs = state.field_inter_mbs;
+        self.used_p8x8 = state.used_p8x8;
+        self.used_p16x8 = state.used_p16x8;
+        self.max_ref_l0 = state.max_ref_l0;
+    }
+
+    /// Codes a whole pair with one field/frame decision and returns its
+    /// rate-distortion cost `bits + ssd / lambda^2`. A skip still pending at
+    /// the end of the pair counts one bit, the same estimate the skip
+    /// candidate uses; skips flushed by a coded macroblock are already in the
+    /// measured bit count.
+    #[allow(clippy::too_many_arguments)]
+    fn trial_pair(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        refs: &[&PaddedPlanes],
+        mb_x: usize,
+        mb_y: usize,
+        pcm: PcmMode,
+        skip_run: u32,
+        field: bool,
+    ) -> f64 {
+        self.current_pair_field = field;
+        self.pair_field_written = false;
+        self.skip_allowed = field == self.last_pair_field;
+        self.note_pair_field(mb_x, mb_y);
+        let start = bw.bits_written();
+        let mut run = self.encode_p_mb_body(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run);
+        let mut ssd = self.mb_ssd(source, recon, mb_x, mb_y);
+        run = self.encode_p_mb_body(bw, source, recon, refs, mb_x, mb_y + 1, pcm, run);
+        ssd += self.mb_ssd(source, recon, mb_x, mb_y + 1);
+        let pending_skips = run.saturating_sub(skip_run) as f64;
+        (bw.bits_written() - start) as f64 + pending_skips + ssd as f64 / self.lambda2
+    }
+
+    /// Chooses frame or field coding for the pair by trialling both and
+    /// keeping the cheaper rate-distortion cost. The coder is left exactly as
+    /// the trial found it, with the decision recorded for the real coding.
+    #[allow(clippy::too_many_arguments)]
+    fn decide_pair_field(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        refs: &[&PaddedPlanes],
+        mb_x: usize,
+        mb_y: usize,
+        pcm: PcmMode,
+        skip_run: u32,
+    ) {
+        let state = self.save_pair_state(bw, recon, mb_x, mb_y);
+        let frame = self.trial_pair(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run, false);
+        self.restore_pair_state(bw, recon, mb_x, mb_y, &state);
+        let field = self.trial_pair(bw, source, recon, refs, mb_x, mb_y, pcm, skip_run, true);
+        self.restore_pair_state(bw, recon, mb_x, mb_y, &state);
+        self.current_pair_field = field < frame;
+        self.pair_field_written = false;
+        self.skip_allowed = self.current_pair_field == self.last_pair_field;
+        self.note_pair_field(mb_x, mb_y);
+    }
+
     /// Records one motion vector for all sixteen 4x4 blocks of a macroblock.
     fn set_mv(&mut self, mb_x: usize, mb_y: usize, mv: [i16; 2], ref_idx: i8) {
-        let frame_ref = if self.is_field(mb_x, mb_y) {
+        let frame_ref = if let Some(list) = &self.paff_ref_list {
+            // PAFF: the frame-domain index is the list entry's pool index.
+            list.get(ref_idx.max(0) as usize)
+                .map_or(ref_idx, |e| e.0 as i8)
+        } else if self.is_field(mb_x, mb_y) {
             ref_idx >> 1
         } else {
             ref_idx
@@ -2718,10 +3060,26 @@ impl MbCoder {
     /// field-coded MBAFF macroblock uses the field list, twice the frame count
     /// (FFmpeg `ref_count << MB_MBAFF`).
     fn active_ref_count(&self, mb_x: usize, mb_y: usize) -> usize {
-        if self.is_field(mb_x, mb_y) {
+        if let Some(list) = &self.paff_ref_list {
+            list.len()
+        } else if self.is_field(mb_x, mb_y) {
             2 * self.ref_count_l0
         } else {
             self.ref_count_l0
+        }
+    }
+
+    /// Pool index and field parity the implicit reference 0 (P_Skip) of
+    /// this macroblock addresses: entry 0 of the PAFF list in a field
+    /// picture, the current-parity field of the first frame reference in
+    /// an MBAFF field macroblock, the first frame otherwise.
+    fn skip_ref_parts(&self, mb_x: usize, mb_y: usize) -> (usize, u8) {
+        if let Some(list) = &self.paff_ref_list {
+            list.first().copied().unwrap_or((0, 1 + (mb_y & 1) as u8))
+        } else if self.is_field(mb_x, mb_y) {
+            (0, 1 + (mb_y & 1) as u8)
+        } else {
+            (0, 3)
         }
     }
 
@@ -2732,12 +3090,27 @@ impl MbCoder {
     /// `16 + 2*i + q` is field `q` of frame `i`, selected through
     /// `(16 + raw) ^ (mb_y & 1)` (FFmpeg h264_mb_template.c:83-90).
     fn ref_field_parts(&self, raw: u8, mb_x: usize, mb_y: usize) -> (usize, u8) {
+        if let Some(list) = &self.paff_ref_list {
+            // PAFF field picture: the raw index is a position in the
+            // decoder's field reference list (FFmpeg build_def_list).
+            return list
+                .get(raw as usize)
+                .copied()
+                .unwrap_or((0, 1 + (mb_y & 1) as u8));
+        }
         if self.is_field(mb_x, mb_y) {
             let entry = raw as usize ^ (mb_y & 1);
             (entry >> 1, 1 + (entry & 1) as u8)
         } else {
             (raw as usize, 3)
         }
+    }
+
+    /// Field parity (1 top, 2 bottom) a raw reference index addresses in a
+    /// field-coded macroblock: the doubled field list interleaves the fields
+    /// of every frame reference, and the pair row swaps them.
+    fn field_parity(&self, raw: u8, mb_y: usize) -> u8 {
+        1 + ((raw ^ (mb_y & 1) as u8) & 1)
     }
 
     /// Marks a macroblock as intra in the motion-vector context: H.264
@@ -3167,16 +3540,21 @@ impl MbCoder {
             nnz_cr: [0u8; 4],
             mv: [[0i16; 2]; 16],
             ref_idx: [0i8; 16],
+            raw_ref: [0i8; 16],
             mv_l1: [[0i16; 2]; 16],
             ref_idx_l1: [0i8; 16],
+            raw_ref_l1: [0i8; 16],
+            mv_field: self.mv_ctx.mb_field[mb_y * self.mb_width + mb_x],
             last_qp: self.last_qp,
             transform_8x8: self.transform_8x8[mb_y * self.mb_width + mb_x],
             modes: [0u8; 16],
         };
         for blk in 0..16 {
             (state.mv[blk], state.ref_idx[blk]) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
+            state.raw_ref[blk] = self.mv_ctx.raw_l0(mb_x as u32, mb_y as u32, blk);
             (state.mv_l1[blk], state.ref_idx_l1[blk]) =
                 self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
+            state.raw_ref_l1[blk] = self.mv_ctx.raw_l1(mb_x as u32, mb_y as u32, blk);
         }
         let luma = self.luma_view(mb_x, mb_y);
         let chroma_v = self.chroma_view(mb_x, mb_y);
@@ -3251,21 +3629,26 @@ impl MbCoder {
             }
         }
         for blk in 0..16 {
-            self.mv_ctx.set(
+            self.mv_ctx.set_raw(
                 mb_x as u32,
                 mb_y as u32,
                 blk,
                 state.mv[blk],
                 state.ref_idx[blk],
+                state.raw_ref[blk],
             );
-            self.mv_ctx.set_l1(
+            self.mv_ctx.set_l1_raw(
                 mb_x as u32,
                 mb_y as u32,
                 blk,
                 state.mv_l1[blk],
                 state.ref_idx_l1[blk],
+                state.raw_ref_l1[blk],
             );
         }
+        // set_raw records the current MB's field mode into the MV context;
+        // the snapshot's value is the one the restored macroblock had.
+        self.mv_ctx.mb_field[mb_y * self.mb_width + mb_x] = state.mv_field;
         self.last_qp = state.last_qp;
         self.transform_8x8[mb_y * self.mb_width + mb_x] = state.transform_8x8;
         let width4 = self.mb_width * 4;
@@ -3583,21 +3966,45 @@ impl MbCoder {
     }
 
     fn save_mv(&self, mb_x: usize, mb_y: usize) -> MvState {
-        let mut state = ([[0i16; 2]; 16], [0i8; 16], [[0i16; 2]; 16], [0i8; 16]);
+        let mut state = MvState {
+            mv: [[0i16; 2]; 16],
+            ref_idx: [0i8; 16],
+            raw_l0: [0i8; 16],
+            mv_l1: [[0i16; 2]; 16],
+            ref_idx_l1: [0i8; 16],
+            raw_l1: [0i8; 16],
+            field: self.mv_ctx.mb_field[mb_y * self.mb_width + mb_x],
+        };
         for blk in 0..16 {
-            (state.0[blk], state.1[blk]) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
-            (state.2[blk], state.3[blk]) = self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
+            (state.mv[blk], state.ref_idx[blk]) = self.mv_ctx.get(mb_x as u32, mb_y as u32, blk);
+            state.raw_l0[blk] = self.mv_ctx.raw_l0(mb_x as u32, mb_y as u32, blk);
+            (state.mv_l1[blk], state.ref_idx_l1[blk]) =
+                self.mv_ctx.get_l1(mb_x as u32, mb_y as u32, blk);
+            state.raw_l1[blk] = self.mv_ctx.raw_l1(mb_x as u32, mb_y as u32, blk);
         }
         state
     }
 
     fn restore_mv(&mut self, mb_x: usize, mb_y: usize, state: MvState) {
         for blk in 0..16 {
-            self.mv_ctx
-                .set(mb_x as u32, mb_y as u32, blk, state.0[blk], state.1[blk]);
-            self.mv_ctx
-                .set_l1(mb_x as u32, mb_y as u32, blk, state.2[blk], state.3[blk]);
+            self.mv_ctx.set_raw(
+                mb_x as u32,
+                mb_y as u32,
+                blk,
+                state.mv[blk],
+                state.ref_idx[blk],
+                state.raw_l0[blk],
+            );
+            self.mv_ctx.set_l1_raw(
+                mb_x as u32,
+                mb_y as u32,
+                blk,
+                state.mv_l1[blk],
+                state.ref_idx_l1[blk],
+                state.raw_l1[blk],
+            );
         }
+        self.mv_ctx.mb_field[mb_y * self.mb_width + mb_x] = state.field;
     }
 
     /// Chooses the sub-partition layout and MVs of every 8x8 partition of a
@@ -4020,6 +4427,113 @@ impl MbCoder {
         }
     }
 
+    /// Averages the list-1 prediction of one partition of a field-coded
+    /// MBAFF macroblock into `recon`, which already holds the list-0
+    /// prediction: the field-view counterpart of
+    /// [`Self::mc_partition_avg`].
+    #[allow(clippy::too_many_arguments)]
+    fn mc_partition_field_avg(
+        &mut self,
+        recon: &mut PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        part_x: usize,
+        part_y: usize,
+        w: usize,
+        h: usize,
+        mv: [i16; 2],
+        parity: u8,
+    ) {
+        debug_assert!(matches!(parity, 1 | 2));
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
+        let field_row = (parity as usize - 1) * self.luma_stride;
+        let mvx = i32::from(mv[0]);
+        let mvy = i32::from(mv[1]);
+        let px = (mb_x * 16 + part_x * 4) as i32 + mvx.div_euclid(4);
+        let py = ((mb_y >> 1) * 16 + part_y * 4) as i32 + mvy.div_euclid(4);
+        let dx = mvx.rem_euclid(4) as u8;
+        let dy = mvy.rem_euclid(4) as u8;
+        let mut tmp = [0u8; 256];
+        mc_luma(
+            &mut tmp,
+            w,
+            &reference.luma[field_row..],
+            2 * self.luma_stride,
+            px,
+            py,
+            dx,
+            dy,
+            w,
+            h,
+            self.pic_width,
+            self.pic_height / 2,
+            &mut self.mc_scratch,
+        );
+        let dst = luma.at(mb_x * 16 + part_x * 4, part_y * 4);
+        let weight = self.bi_weight;
+        if let Some(w0) = weight {
+            weighted_avg_inplace(&mut recon.luma[dst..], luma.stride, &tmp, w, w, h, w0);
+        } else {
+            avg_pixels_inplace(&mut recon.luma[dst..], luma.stride, &tmp, w, w, h);
+        }
+
+        let cw = w / 2;
+        let ch = h / 2;
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        // Opposite-parity chroma offset (FFmpeg h264_mb.c:284-287).
+        let cmvy = mvy + 2 * ((mb_y & 1) as i32 - (i32::from(parity) - 1));
+        let cx = (mb_x * 8 + part_x * 2) as i32 + mvx.div_euclid(8);
+        let cy = ((mb_y >> 1) * 8 + part_y * 2) as i32 + cmvy.div_euclid(8);
+        let cdx = mvx.rem_euclid(8) as u8;
+        let cdy = cmvy.rem_euclid(8) as u8;
+        let chroma_row = (parity as usize - 1) * self.chroma_stride;
+        let cdst = chroma_v.at(mb_x * 8 + part_x * 2, part_y * 2);
+        for plane in 0..2 {
+            let (dst, src) = if plane == 0 {
+                (&mut recon.cb, &reference.cb)
+            } else {
+                (&mut recon.cr, &reference.cr)
+            };
+            let mut ctmp = [0u8; 128];
+            mc_chroma(
+                &mut ctmp,
+                cw,
+                &src[chroma_row..],
+                2 * self.chroma_stride,
+                cx,
+                cy,
+                cdx,
+                cdy,
+                cw,
+                ch,
+                self.pic_width / 2,
+                self.pic_height / 4,
+            );
+            if let Some(w0) = weight {
+                weighted_avg_inplace(&mut dst[cdst..], chroma_v.stride, &ctmp, cw, cw, ch, w0);
+            } else {
+                mc_chroma_avg(
+                    &mut dst[cdst..],
+                    chroma_v.stride,
+                    &src[chroma_row..],
+                    2 * self.chroma_stride,
+                    cx,
+                    cy,
+                    cdx,
+                    cdy,
+                    cw,
+                    ch,
+                    self.pic_width / 2,
+                    self.pic_height / 4,
+                );
+            }
+        }
+    }
+
     /// Codes one P_8x8 macroblock: four 8x8 partitions, each with its own
     /// `sub_mb_type` and sub-partition MVs, the MVDs and the shared residual.
     // Same natural grouping as [`Self::encode_p_mb`]: pictures, position, MVs.
@@ -4227,7 +4741,9 @@ impl MbCoder {
     /// (FFmpeg h264_mvpred.h:928).
     fn neighbor_transform_size(&self, mb_x: usize, mb_y: usize) -> usize {
         let mut ts = 0usize;
-        if mb_x > 0 && self.transform_8x8[mb_y * self.mb_width + mb_x - 1] {
+        if let Some((left, _)) = self.left_luma_source(mb_x, mb_y, 0)
+            && self.transform_8x8[left]
+        {
             ts += 1;
         }
         if let Some(top) = self.context_neighbors(mb_x, mb_y).1
@@ -4256,6 +4772,7 @@ impl MbCoder {
             self.begin_pair(mb_x, mb_y);
         }
         self.sync_mv_field(mb_x, mb_y);
+        cabac.set_cur_field(self.is_field(mb_x, mb_y));
 
         // I_16x16 trial.
         let checkpoint = cabac.checkpoint(mb_x, mb_y);
@@ -4933,12 +5450,9 @@ impl MbCoder {
         );
         let (p16_ref, best_mv) = self.choose_p16_ref(source, refs, mb_x, mb_y, &n);
 
-        let skip_parity = if self.is_field(mb_x, mb_y) {
-            1 + (mb_y & 1) as u8
-        } else {
-            3
-        };
-        let skip_ssd = self.predicted_ssd(source, refs[0], mb_x, mb_y, skip_mv, skip_parity);
+        let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
+        let skip_ssd =
+            self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity);
         let mut best_cost = if self.skip_allowed {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
@@ -5220,11 +5734,33 @@ impl MbCoder {
         }
     }
 
+    /// Whether direct prediction is usable for this macroblock: the
+    /// field/frame coding of the current and the colocated macroblock must
+    /// agree (the mismatched field views are not implemented), and temporal
+    /// direct is frame-only.
+    fn direct_allowed(&self, col: &ColocatedPic, mb_x: usize, mb_y: usize) -> bool {
+        let field = self.is_field(mb_x, mb_y);
+        let col_field = col
+            .mb_field
+            .get(mb_y * self.mb_width + mb_x)
+            .copied()
+            .unwrap_or(false);
+        field == col_field && (!field || self.direct_spatial)
+    }
+
     /// Spatial direct prediction of one B macroblock. Mirrors the
     /// progressive-frame subset of the decoder's `h264_direct.c` port:
     /// reference/MV from the neighbours, then colocated zero-motion checks.
     fn derive_direct(&self, col: &ColocatedPic, mb_x: usize, mb_y: usize) -> (DirectBlocks, u8) {
+        let field = self.is_field(mb_x, mb_y);
+        // A field macroblock's derived type is interlaced; the decoder tags it
+        // so later direct pictures can see the coding.
+        let tag = |kind: u8| kind | if field { MBK_INTERLACED } else { 0 };
         if !self.direct_spatial {
+            if field {
+                // Temporal direct is implemented for frame macroblocks only.
+                return ([([0, 0], 0, [0, 0], 0); 16], tag(MBK_16X16));
+            }
             return self.derive_direct_temporal(col, mb_x, mb_y);
         }
         fn fill_2x2(
@@ -5267,11 +5803,17 @@ impl MbCoder {
             for b in out.iter_mut() {
                 *b = ([0, 0], ref_idx[0], [0, 0], ref_idx[1]);
             }
-            return (out, MBK_16X16);
+            return (out, tag(MBK_16X16));
         }
 
         let mb_addr = mb_y * self.mb_width + mb_x;
-        let col_kind = col.kind.get(mb_addr).copied().unwrap_or(MBK_INTRA);
+        // The colocated macroblock's own field/frame coding decides how its
+        // motion data is addressed. Matching codings read it directly; the
+        // mismatched field/frame views are not implemented here (the caller
+        // only uses direct in matching macroblocks).
+        let col_field = col.mb_field.get(mb_addr).copied().unwrap_or(false);
+        let col_kind = col.kind.get(mb_addr).copied().unwrap_or(MBK_INTRA)
+            | if col_field { MBK_INTERLACED } else { 0 };
         let col_intra = col_kind & MBK_INTRA != 0;
         // direct_8x8_inference_flag is set in this stream's SPS, so the
         // decoder keeps sub_8x8 true and the colocated 16x8/8x16 partition
@@ -5299,7 +5841,7 @@ impl MbCoder {
             for blk in out.iter_mut() {
                 *blk = (a, ref_idx[0], b, ref_idx[1]);
             }
-            return (out, MBK_16X16);
+            return (out, tag(MBK_16X16));
         }
 
         // Per-8x8 derivation with the colocated zero-motion override.
@@ -5329,7 +5871,7 @@ impl MbCoder {
             }
         }
         let kind = if n & 15 == 0 { MBK_16X16 } else { MBK_8X8 };
-        (out, kind)
+        (out, tag(kind))
     }
 
     /// Implicit bi-prediction weight for the two references (H.264
@@ -5425,9 +5967,31 @@ impl MbCoder {
         mb_x: usize,
         mb_y: usize,
     ) {
+        let field = self.is_field(mb_x, mb_y);
         for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
             let x4 = i4 % 4;
             let y4 = i4 / 4;
+            if field {
+                // Raw field references: the frame is half the index, the
+                // parity is the low bit swapped by the pair row.
+                if r0 >= 0 {
+                    let parity = self.field_parity(r0 as u8, mb_y);
+                    self.mc_partition_field(recon, past, mb_x, mb_y, x4, y4, 4, 4, mv0, parity);
+                }
+                if r1 >= 0 {
+                    let parity = self.field_parity(r1 as u8, mb_y);
+                    if r0 >= 0 {
+                        self.mc_partition_field_avg(
+                            recon, future, mb_x, mb_y, x4, y4, 4, 4, mv1, parity,
+                        );
+                    } else {
+                        self.mc_partition_field(
+                            recon, future, mb_x, mb_y, x4, y4, 4, 4, mv1, parity,
+                        );
+                    }
+                }
+                continue;
+            }
             if r0 >= 0 {
                 self.mc_partition(recon, past, mb_x, mb_y, x4, y4, 4, 4, mv0);
             }
@@ -5438,6 +6002,29 @@ impl MbCoder {
                     self.mc_partition(recon, future, mb_x, mb_y, x4, y4, 4, 4, mv1);
                 }
             }
+        }
+    }
+
+    /// Stores a direct prediction in the motion context: a field macroblock
+    /// keeps its raw field indices and the frame index motion compensation
+    /// resolves them to.
+    fn store_direct_blocks(&mut self, mb_x: usize, mb_y: usize, blocks: &DirectBlocks) {
+        let field = self.is_field(mb_x, mb_y);
+        for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
+            let (f0, raw0) = if field && r0 >= 0 {
+                (r0 >> 1, r0)
+            } else {
+                (r0, r0)
+            };
+            let (f1, raw1) = if field && r1 >= 0 {
+                (r1 >> 1, r1)
+            } else {
+                (r1, r1)
+            };
+            self.mv_ctx
+                .set_raw(mb_x as u32, mb_y as u32, i4, mv0, f0, raw0);
+            self.mv_ctx
+                .set_l1_raw(mb_x as u32, mb_y as u32, i4, mv1, f1, raw1);
         }
     }
 
@@ -5464,14 +6051,23 @@ impl MbCoder {
         ref_idx: i8,
         list: usize,
     ) {
+        let field = self.is_field(mb_x, mb_y);
         for by in y4..y4 + h4 {
             for bx in x4..x4 + w4 {
+                let blk = bx + by * 4;
+                // A field macroblock stores the raw field index it codes and
+                // the frame index it resolves to (FFmpeg set_ref).
+                let (frame, raw) = if field && ref_idx >= 0 {
+                    (ref_idx >> 1, ref_idx)
+                } else {
+                    (ref_idx, ref_idx)
+                };
                 if list == 0 {
                     self.mv_ctx
-                        .set(mb_x as u32, mb_y as u32, bx + by * 4, mv, ref_idx);
+                        .set_raw(mb_x as u32, mb_y as u32, blk, mv, frame, raw);
                 } else {
                     self.mv_ctx
-                        .set_l1(mb_x as u32, mb_y as u32, bx + by * 4, mv, ref_idx);
+                        .set_l1_raw(mb_x as u32, mb_y as u32, blk, mv, frame, raw);
                 }
             }
         }
@@ -5574,20 +6170,85 @@ impl MbCoder {
             predictors[1] = seed;
             2
         };
-        let mv = self.me.search_block(
-            source,
-            reference,
-            mb_x * 16 + x4 * 4,
-            mb_y * 16 + y4 * 4,
-            w4 * 4,
-            h4 * 4,
-            &predictors[..count],
-            self.luma_stride,
-            self.pic_width,
-            self.pic_height,
-        );
+        let mv = if self.is_field(mb_x, mb_y) {
+            // One field of the pair against one field of the reference:
+            // rows are two frame rows apart (H.264 6.4.3), so vertical
+            // coordinates count field rows, exactly like mc_partition_field.
+            let luma = self.luma_view(mb_x, mb_y);
+            let parity = self.field_parity(0, mb_y);
+            self.me.search_view(
+                &source.luma,
+                luma.stride,
+                mb_x * 16 + x4 * 4,
+                y4 * 4,
+                &reference.luma[(parity as usize - 1) * self.luma_stride..],
+                2 * self.luma_stride,
+                (mb_x * 16 + x4 * 4) as i32,
+                ((mb_y >> 1) * 16 + y4 * 4) as i32,
+                w4 * 4,
+                h4 * 4,
+                &predictors[..count],
+                self.pic_width,
+                self.pic_height / 2,
+            )
+        } else {
+            self.me.search_block(
+                source,
+                reference,
+                mb_x * 16 + x4 * 4,
+                mb_y * 16 + y4 * 4,
+                w4 * 4,
+                h4 * 4,
+                &predictors[..count],
+                self.luma_stride,
+                self.pic_width,
+                self.pic_height,
+            )
+        };
         self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, mv, 0, list);
         (mv, [mv[0] - mvp[0], mv[1] - mvp[1]])
+    }
+
+    /// 16x16 luma search for a B macroblock: one field of the pair against
+    /// one field of the reference in field mode, the frame otherwise.
+    fn b_search_mb(
+        &mut self,
+        source: &PaddedPlanes,
+        reference: &PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        predictor: [i16; 2],
+    ) -> [i16; 2] {
+        if self.is_field(mb_x, mb_y) {
+            let luma = self.luma_view(mb_x, mb_y);
+            let parity = self.field_parity(0, mb_y);
+            self.me.search_view(
+                &source.luma,
+                luma.stride,
+                mb_x * 16,
+                0,
+                &reference.luma[(parity as usize - 1) * self.luma_stride..],
+                2 * self.luma_stride,
+                (mb_x * 16) as i32,
+                ((mb_y >> 1) * 16) as i32,
+                16,
+                16,
+                &[predictor],
+                self.pic_width,
+                self.pic_height / 2,
+            )
+        } else {
+            self.me.search(
+                source,
+                reference,
+                mb_x,
+                mb_y,
+                predictor,
+                self.luma_stride,
+                self.pic_width,
+                self.pic_height,
+            )
+        }
     }
 
     /// Squared error of one B sub-partition's reconstruction against the
@@ -5600,22 +6261,24 @@ impl MbCoder {
         mb_y: usize,
         part: &BPart,
     ) -> u64 {
+        let luma = self.luma_view(mb_x, mb_y);
+        let chroma_v = self.chroma_view(mb_x, mb_y);
         let x = mb_x * 16 + part.x4 as usize * 4;
-        let y = mb_y * 16 + part.y4 as usize * 4;
+        let y = part.y4 as usize * 4;
         let w = part.w4 as usize * 4;
         let h = part.h4 as usize * 4;
         let mut ssd = 0u64;
         for j in 0..h {
             for i in 0..w {
-                let idx = (y + j) * self.luma_stride + x + i;
+                let idx = luma.at(x + i, y + j);
                 ssd += u64::from(source.luma[idx].abs_diff(recon.luma[idx])).pow(2);
             }
         }
         let cx = mb_x * 8 + part.x4 as usize * 2;
-        let cy = mb_y * 8 + part.y4 as usize * 2;
+        let cy = part.y4 as usize * 2;
         for j in 0..h / 2 {
             for i in 0..w / 2 {
-                let idx = (cy + j) * self.chroma_stride + cx + i;
+                let idx = chroma_v.at(cx + i, cy + j);
                 ssd += u64::from(source.cb[idx].abs_diff(recon.cb[idx])).pow(2);
                 ssd += u64::from(source.cr[idx].abs_diff(recon.cr[idx])).pow(2);
             }
@@ -5661,6 +6324,56 @@ impl MbCoder {
             part.w4 as usize,
             part.h4 as usize,
         );
+        if self.is_field(mb_x, mb_y) {
+            // Field list: the raw index picks one field of the frame
+            // reference, and the prediction addresses that field.
+            if part.use_l0 {
+                let parity = self.field_parity(part.ref0, mb_y);
+                self.mc_partition_field(
+                    recon,
+                    past,
+                    mb_x,
+                    mb_y,
+                    x4,
+                    y4,
+                    w4 * 4,
+                    h4 * 4,
+                    part.mv0,
+                    parity,
+                );
+            }
+            if part.use_l1 {
+                let parity = self.field_parity(part.ref1, mb_y);
+                if part.use_l0 {
+                    self.mc_partition_field_avg(
+                        recon,
+                        future,
+                        mb_x,
+                        mb_y,
+                        x4,
+                        y4,
+                        w4 * 4,
+                        h4 * 4,
+                        part.mv1,
+                        parity,
+                    );
+                } else {
+                    self.mc_partition_field(
+                        recon,
+                        future,
+                        mb_x,
+                        mb_y,
+                        x4,
+                        y4,
+                        w4 * 4,
+                        h4 * 4,
+                        part.mv1,
+                        parity,
+                    );
+                }
+            }
+            return;
+        }
         if part.use_l0 {
             self.mc_partition(recon, past, mb_x, mb_y, x4, y4, w4 * 4, h4 * 4, part.mv0);
         }
@@ -5764,7 +6477,7 @@ impl MbCoder {
                 0..=3usize
             };
             for sub_type in candidates {
-                if sub_type == 0 && !self.b8dir {
+                if sub_type == 0 && (!self.b8dir || !self.direct8_ok) {
                     continue;
                 }
                 let sub_type = sub_type as u8;
@@ -5909,6 +6622,15 @@ impl MbCoder {
             self.b_part_predict(recon, past, future, mb_x, mb_y, part);
         }
         bw.put_ue(mb_type);
+        // ref_idx precedes every MVD; a field-coded macroblock has a doubled
+        // list, so it codes one index per partition and list.
+        let ref_count = self.active_ref_count(mb_x, mb_y);
+        for part in parts.iter().filter(|p| p.use_l0) {
+            write_ref_idx(bw, part.ref0, ref_count);
+        }
+        for part in parts.iter().filter(|p| p.use_l1) {
+            write_ref_idx(bw, part.ref1, ref_count);
+        }
         for part in parts.iter().filter(|p| p.use_l0) {
             bw.put_se(i32::from(part.mvd0[0]));
             bw.put_se(i32::from(part.mvd0[1]));
@@ -5933,12 +6655,12 @@ impl MbCoder {
             part.h4 as usize,
         );
         if part.use_l0 {
-            self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, part.mv0, 0, 0);
+            self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, part.mv0, part.ref0 as i8, 0);
         } else {
             self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, [0, 0], -1, 0);
         }
         if part.use_l1 {
-            self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, part.mv1, 0, 1);
+            self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, part.mv1, part.ref1 as i8, 1);
         } else {
             self.set_mv_block_list(mb_x, mb_y, x4, y4, w4, h4, [0, 0], -1, 1);
         }
@@ -6004,10 +6726,7 @@ impl MbCoder {
     ) -> u64 {
         self.recon_direct(recon, past, future, blocks, mb_x, mb_y);
         bw.put_ue(MB_TYPE_B_DIRECT_16X16);
-        for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
-            self.mv_ctx.set(mb_x as u32, mb_y as u32, i4, mv0, r0);
-            self.mv_ctx.set_l1(mb_x as u32, mb_y as u32, i4, mv1, r1);
-        }
+        self.store_direct_blocks(mb_x, mb_y, blocks);
         self.write_inter_residual(bw, source, recon, mb_x, mb_y, true)
     }
 
@@ -6023,8 +6742,14 @@ impl MbCoder {
         mb_y: usize,
         mv: [i16; 2],
     ) -> u64 {
-        self.mc_mb(recon, past, mb_x, mb_y, mv);
+        if self.is_field(mb_x, mb_y) {
+            let parity = self.field_parity(0, mb_y);
+            self.mc_partition_field(recon, past, mb_x, mb_y, 0, 0, 16, 16, mv, parity);
+        } else {
+            self.mc_mb(recon, past, mb_x, mb_y, mv);
+        }
         bw.put_ue(MB_TYPE_B_L0_16X16);
+        write_ref_idx(bw, 0, self.active_ref_count(mb_x, mb_y));
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
@@ -6050,8 +6775,14 @@ impl MbCoder {
         mb_y: usize,
         mv: [i16; 2],
     ) -> u64 {
-        self.mc_mb(recon, future, mb_x, mb_y, mv);
+        if self.is_field(mb_x, mb_y) {
+            let parity = self.field_parity(0, mb_y);
+            self.mc_partition_field(recon, future, mb_x, mb_y, 0, 0, 16, 16, mv, parity);
+        } else {
+            self.mc_mb(recon, future, mb_x, mb_y, mv);
+        }
         bw.put_ue(MB_TYPE_B_L1_16X16);
+        write_ref_idx(bw, 0, self.active_ref_count(mb_x, mb_y));
         // List 0 is unused: the decoder stores it as zero MV, reference -1.
         self.set_mv(mb_x, mb_y, [0, 0], 0);
         for blk in 0..16 {
@@ -6083,9 +6814,18 @@ impl MbCoder {
         mv0: [i16; 2],
         mv1: [i16; 2],
     ) -> u64 {
-        self.mc_mb(recon, past, mb_x, mb_y, mv0);
-        self.mc_mb_avg(recon, future, mb_x, mb_y, mv1);
+        if self.is_field(mb_x, mb_y) {
+            let parity = self.field_parity(0, mb_y);
+            self.mc_partition_field(recon, past, mb_x, mb_y, 0, 0, 16, 16, mv0, parity);
+            self.mc_partition_field_avg(recon, future, mb_x, mb_y, 0, 0, 16, 16, mv1, parity);
+        } else {
+            self.mc_mb(recon, past, mb_x, mb_y, mv0);
+            self.mc_mb_avg(recon, future, mb_x, mb_y, mv1);
+        }
         bw.put_ue(MB_TYPE_B_BI_16X16);
+        let ref_count = self.active_ref_count(mb_x, mb_y);
+        write_ref_idx(bw, 0, ref_count);
+        write_ref_idx(bw, 0, ref_count);
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
@@ -6191,8 +6931,9 @@ impl MbCoder {
         self.is_intra[mb_idx] = false;
         self.transform_8x8[mb_idx] = false;
         if self.mbaff && mb_y.is_multiple_of(2) {
-            self.pair_field_written = false;
+            self.begin_pair(mb_x, mb_y);
         }
+        self.sync_mv_field(mb_x, mb_y);
         if pcm == PcmMode::Force {
             bw.put_ue(skip_run);
             self.put_pair_field_flag(bw, mb_x, mb_y);
@@ -6203,6 +6944,11 @@ impl MbCoder {
             return 0;
         }
 
+        // Direct prediction needs matching field/frame coding between this
+        // macroblock and the colocated one; otherwise every direct candidate
+        // is disabled and only explicit modes are tried.
+        let direct_ok = self.direct_allowed(col, mb_x, mb_y);
+        self.direct8_ok = direct_ok;
         let (blocks, direct_kind) = self.derive_direct(col, mb_x, mb_y);
 
         // B_Skip: direct prediction without residual.
@@ -6215,7 +6961,13 @@ impl MbCoder {
             let ssd = self.mb_ssd(source, recon, mb_x, mb_y);
             self.restore_samples(recon, mb_x, mb_y, state);
             self.restore_mv(mb_x, mb_y, mv_state);
-            best_cost = 1.0 + ssd as f64 / self.lambda2;
+            // A fully skipped pair writes no field flag, so a skip is only
+            // legal when the pair's decision equals the carried flag.
+            best_cost = if self.skip_allowed && direct_ok {
+                1.0 + ssd as f64 / self.lambda2
+            } else {
+                f64::MAX
+            };
             best_mode = 0u8;
         }
 
@@ -6228,7 +6980,7 @@ impl MbCoder {
             let bits = bw.bits_written() - start;
             self.restore_state(bw, recon, mb_x, mb_y, state);
             let cost = bits as f64 + ssd as f64 / self.lambda2;
-            if cost < best_cost {
+            if direct_ok && cost < best_cost {
                 best_cost = cost;
                 best_mode = 1;
             }
@@ -6241,16 +6993,7 @@ impl MbCoder {
         let mvp = mvpred::predict_mv(
             n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
         );
-        let l0_mv = self.me.search(
-            source,
-            past,
-            mb_x,
-            mb_y,
-            mvp,
-            self.luma_stride,
-            self.pic_width,
-            self.pic_height,
-        );
+        let l0_mv = self.b_search_mb(source, past, mb_x, mb_y, mvp);
         {
             let state = self.save_state(bw, recon, mb_x, mb_y);
             let start = bw.bits_written();
@@ -6272,16 +7015,7 @@ impl MbCoder {
             n1.mv_a, n1.mv_b, n1.mv_c, n1.ref_a, n1.ref_b, n1.ref_c, 0, n1.a_avail, n1.b_avail,
             n1.c_avail,
         );
-        let l1_mv = self.me.search(
-            source,
-            future,
-            mb_x,
-            mb_y,
-            mvp1,
-            self.luma_stride,
-            self.pic_width,
-            self.pic_height,
-        );
+        let l1_mv = self.b_search_mb(source, future, mb_x, mb_y, mvp1);
         {
             let state = self.save_state(bw, recon, mb_x, mb_y);
             let start = bw.bits_written();
@@ -6313,7 +7047,7 @@ impl MbCoder {
         // B_16x8 / B_8x16 trials: two partitions, each using L0, L1 or Bi.
         let mut best_parts16 = [BPart::EMPTY; 2];
         let mut best_mb_type16 = 0u32;
-        if self.b16x8 {
+        if self.b16x8 && !self.is_field(mb_x, mb_y) {
             for split in [true, false] {
                 for lists in B16_LISTS {
                     if !self.b16mix && lists[0] != lists[1] {
@@ -6336,6 +7070,7 @@ impl MbCoder {
         // B_8x8 decision that already wins, like P_8x8.
         let mut best_plans8 = [BPlan8::EMPTY; 4];
         if self.b8x8
+            && !self.is_field(mb_x, mb_y)
             && let (cost, _, plans) = self.try_b8x8_cavlc(
                 bw, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, false, &blocks,
             )
@@ -6366,13 +7101,18 @@ impl MbCoder {
             };
         }
 
+        // `OXM_FORCE_B_MODE` pins the B macroblock mode for bisection, like
+        // `OX_FORCE_MODE` does for P: 0 skip, 1 direct, 2 L0, 7 bi, 8 L1,
+        // 3 I_16x16, 5 I_4x4, 6 I_8x8.
+        if let Ok(v) = std::env::var("OXM_FORCE_B_MODE")
+            && let Ok(mode) = v.parse::<u8>()
+        {
+            best_mode = mode;
+        }
         if best_mode == 0 {
             self.recon_direct(recon, past, future, &blocks, mb_x, mb_y);
             self.clear_nnz(mb_x, mb_y);
-            for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
-                self.mv_ctx.set(mb_x as u32, mb_y as u32, i4, mv0, r0);
-                self.mv_ctx.set_l1(mb_x as u32, mb_y as u32, i4, mv1, r1);
-            }
+            self.store_direct_blocks(mb_x, mb_y, &blocks);
             self.mark_dc_modes(mb_x, mb_y);
             self.mb_kind[mb_idx] = direct_kind;
             return skip_run + 1;
@@ -6460,10 +7200,7 @@ impl MbCoder {
     ) -> u64 {
         self.recon_direct(recon, past, future, blocks, mb_x, mb_y);
         cabac.b_direct_type(mb_x, mb_y);
-        for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
-            self.mv_ctx.set(mb_x as u32, mb_y as u32, i4, mv0, r0);
-            self.mv_ctx.set_l1(mb_x as u32, mb_y as u32, i4, mv1, r1);
-        }
+        self.store_direct_blocks(mb_x, mb_y, blocks);
         let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
         let stored_cbp = self.write_inter_residual_cabac(
             cabac,
@@ -6832,7 +7569,16 @@ impl MbCoder {
         let mb_idx = mb_y * self.mb_width + mb_x;
         self.is_intra[mb_idx] = false;
         self.transform_8x8[mb_idx] = false;
+        if self.mbaff && mb_y.is_multiple_of(2) {
+            self.begin_pair(mb_x, mb_y);
+        }
+        self.sync_mv_field(mb_x, mb_y);
+        cabac.set_cur_field(self.is_field(mb_x, mb_y));
 
+        // Direct prediction needs matching field/frame coding between this
+        // macroblock and the colocated one (see the CAVLC path).
+        let direct_ok = self.direct_allowed(col, mb_x, mb_y);
+        self.direct8_ok = direct_ok;
         let (blocks, direct_kind) = self.derive_direct(col, mb_x, mb_y);
 
         // B_Skip: direct prediction without residual.
@@ -6845,7 +7591,13 @@ impl MbCoder {
             let ssd = self.mb_ssd(source, recon, mb_x, mb_y);
             self.restore_samples(recon, mb_x, mb_y, state);
             self.restore_mv(mb_x, mb_y, mv_state);
-            best_cost = 1.0 + ssd as f64 / self.lambda2;
+            // A fully skipped pair writes no field flag, so a skip is only
+            // legal when the pair's decision equals the carried flag.
+            best_cost = if self.skip_allowed && direct_ok {
+                1.0 + ssd as f64 / self.lambda2
+            } else {
+                f64::MAX
+            };
             best_mode = 0u8;
         }
 
@@ -6862,7 +7614,7 @@ impl MbCoder {
             self.restore_samples(recon, mb_x, mb_y, state);
             cabac.rollback(checkpoint);
             let cost = bits as f64 + ssd as f64 / self.lambda2;
-            if cost < best_cost {
+            if direct_ok && cost < best_cost {
                 best_cost = cost;
                 best_mode = 1;
             }
@@ -6875,16 +7627,7 @@ impl MbCoder {
         let mvp = mvpred::predict_mv(
             n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, 0, n.a_avail, n.b_avail, n.c_avail,
         );
-        let l0_mv = self.me.search(
-            source,
-            past,
-            mb_x,
-            mb_y,
-            mvp,
-            self.luma_stride,
-            self.pic_width,
-            self.pic_height,
-        );
+        let l0_mv = self.b_search_mb(source, past, mb_x, mb_y, mvp);
         {
             let checkpoint = cabac.checkpoint(mb_x, mb_y);
             let start = cabac.bits_written();
@@ -6910,16 +7653,7 @@ impl MbCoder {
             n1.mv_a, n1.mv_b, n1.mv_c, n1.ref_a, n1.ref_b, n1.ref_c, 0, n1.a_avail, n1.b_avail,
             n1.c_avail,
         );
-        let l1_mv = self.me.search(
-            source,
-            future,
-            mb_x,
-            mb_y,
-            mvp1,
-            self.luma_stride,
-            self.pic_width,
-            self.pic_height,
-        );
+        let l1_mv = self.b_search_mb(source, future, mb_x, mb_y, mvp1);
         {
             let checkpoint = cabac.checkpoint(mb_x, mb_y);
             let start = cabac.bits_written();
@@ -6959,7 +7693,7 @@ impl MbCoder {
         // B_16x8 / B_8x16 trials.
         let mut best_parts16 = [BPart::EMPTY; 2];
         let mut best_mb_type16 = 0u32;
-        if self.b16x8 {
+        if self.b16x8 && !self.is_field(mb_x, mb_y) {
             for split in [true, false] {
                 for lists in B16_LISTS {
                     if !self.b16mix && lists[0] != lists[1] {
@@ -6981,6 +7715,7 @@ impl MbCoder {
         // B_8x8 trial, refined into sub-partitions when it wins.
         let mut best_plans8 = [BPlan8::EMPTY; 4];
         if self.b8x8
+            && !self.is_field(mb_x, mb_y)
             && let (cost, plans) = self.try_b8x8_cabac(
                 cabac, source, recon, past, future, mb_x, mb_y, l0_mv, l1_mv, false, &blocks,
             )
@@ -7046,19 +7781,16 @@ impl MbCoder {
         }
 
         if best_mode == 0 {
-            cabac.b_skip(mb_x, mb_y, true);
+            cabac.b_skip(mb_x, mb_y, true, self.current_pair_field);
             self.recon_direct(recon, past, future, &blocks, mb_x, mb_y);
             self.clear_nnz(mb_x, mb_y);
-            for (i4, &(mv0, r0, mv1, r1)) in blocks.iter().enumerate() {
-                self.mv_ctx.set(mb_x as u32, mb_y as u32, i4, mv0, r0);
-                self.mv_ctx.set_l1(mb_x as u32, mb_y as u32, i4, mv1, r1);
-            }
+            self.store_direct_blocks(mb_x, mb_y, &blocks);
             self.mark_dc_modes(mb_x, mb_y);
             cabac.update_mb(mb_x, mb_y, true, true, false, false, 0, 0);
             self.mb_kind[mb_idx] = direct_kind;
             return self.mb_ssd(source, recon, mb_x, mb_y);
         }
-        cabac.b_skip(mb_x, mb_y, false);
+        cabac.b_skip(mb_x, mb_y, false, self.current_pair_field);
         match best_mode {
             1 => {
                 let ssd = self

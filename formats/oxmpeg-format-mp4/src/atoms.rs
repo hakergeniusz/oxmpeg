@@ -99,17 +99,42 @@ fn rescale_duration(duration_ts: u64, media_timescale: u32, movie_timescale: u32
     (duration_ts * movie_timescale as u64 + ts / 2) / ts
 }
 
+/// Convert a duration from media timescale to movie timescale, rounding up.
+///
+/// FFmpeg's movenc uses `av_rescale_rnd(..., AV_ROUND_UP)` for the edit list,
+/// tkhd and mvhd durations; plain sample durations keep round-to-nearest.
+fn rescale_duration_up(duration_ts: u64, media_timescale: u32, movie_timescale: u32) -> u64 {
+    if media_timescale == 0 {
+        return 0;
+    }
+    let ts = media_timescale as u64;
+    (duration_ts * movie_timescale as u64).div_ceil(ts)
+}
+
+/// Track duration in movie timescale. An edited track counts only the
+/// presentation duration (FFmpeg's `calc_pts_duration()`), otherwise the
+/// plain media duration is used.
+fn track_movie_duration(track: &TrackState, movie_timescale: u32) -> u64 {
+    if track.timescale == 0 || track.sample_count == 0 {
+        return 0;
+    }
+    if track.has_edit_list() {
+        rescale_duration_up(
+            track.presentation_duration_ts(),
+            track.timescale,
+            movie_timescale,
+        )
+    } else {
+        rescale_duration(track.duration_ts, track.timescale, movie_timescale)
+    }
+}
+
 /// Build the complete moov box for all tracks (and chapters, if any).
 pub fn write_moov(tracks: &[TrackState], movie_timescale: u32, chapters: &[Chapter]) -> Vec<u8> {
     // Compute movie duration (max of all track durations, scaled to movie timescale)
     let movie_duration: u64 = tracks
         .iter()
-        .map(|t| {
-            if t.timescale == 0 || t.sample_count == 0 {
-                return 0u64;
-            }
-            rescale_duration(t.duration_ts, t.timescale, movie_timescale)
-        })
+        .map(|t| track_movie_duration(t, movie_timescale))
         .max()
         .unwrap_or(0);
 
@@ -120,11 +145,7 @@ pub fn write_moov(tracks: &[TrackState], movie_timescale: u32, chapters: &[Chapt
     moov_content.extend_from_slice(&mvhd);
     for (i, track) in tracks.iter().enumerate() {
         let track_id = i as u32 + 1;
-        let track_duration_movie = if track.timescale > 0 && track.sample_count > 0 {
-            rescale_duration(track.duration_ts, track.timescale, movie_timescale)
-        } else {
-            0
-        };
+        let track_duration_movie = track_movie_duration(track, movie_timescale);
         let trak = write_trak(track, track_id, track_duration_movie, movie_timescale);
         moov_content.extend_from_slice(&trak);
     }
@@ -219,8 +240,46 @@ fn write_trak(
 ) -> Vec<u8> {
     let mut content = Vec::new();
     content.extend_from_slice(&write_tkhd(track, track_id, duration_movie));
+    // FFmpeg writes edts between tkhd and mdia.
+    if track.has_edit_list() {
+        content.extend_from_slice(&write_edts(track, movie_timescale));
+    }
     content.extend_from_slice(&write_mdia(track, movie_timescale));
     mp4_box(b"trak", &content)
+}
+
+/// Build an `edts` box with a single `elst` entry that trims the codec priming
+/// from the start of the track (FFmpeg's `mov_write_edts_tag()`).
+///
+/// The entry duration is the presentation duration in movie timescale (rounded
+/// up, like FFmpeg) and `media_time` is the number of priming samples to skip,
+/// in media timescale.
+pub fn write_edts(track: &TrackState, movie_timescale: u32) -> Vec<u8> {
+    let duration = rescale_duration_up(
+        track.presentation_duration_ts(),
+        track.timescale,
+        movie_timescale,
+    );
+    let media_time = track.edit_trim_start as i64;
+    // FFmpeg sizes the version from the entry duration; media_time only fits
+    // the 32-bit form for realistically small priming values.
+    let version: u8 = if duration < i32::MAX as u64 { 0 } else { 1 };
+
+    let mut entry = Vec::with_capacity(if version == 1 { 20 } else { 12 });
+    if version == 1 {
+        entry.extend_from_slice(&duration.to_be_bytes());
+        entry.extend_from_slice(&media_time.to_be_bytes());
+    } else {
+        entry.extend_from_slice(&(duration as u32).to_be_bytes());
+        entry.extend_from_slice(&(media_time as i32).to_be_bytes());
+    }
+    entry.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // media rate = 1.0
+
+    let mut content = Vec::with_capacity(4 + entry.len());
+    content.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+    content.extend_from_slice(&entry);
+    let elst = full_box(b"elst", version, 0, &content);
+    mp4_box(b"edts", &elst)
 }
 
 fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8> {
@@ -819,6 +878,51 @@ mod tests {
         assert_eq!(chpl[39], 6);
         assert_eq!(&chpl[40..46], b"Middle");
         assert_eq!(chpl.len(), 46);
+    }
+
+    /// edts/elst bytes must match FFmpeg's mov_write_edts_tag() for the same
+    /// edit. Reference bytes come from FFmpeg 6.1 encoding 1 s of 48 kHz AAC
+    /// (`ffmpeg -f lavfi -i sine=sample_rate=48000:duration=1 -c:a aac ref.m4a`):
+    /// 48 frames of 1024 samples (media duration 49152), 1024 priming samples
+    /// and 128 padding samples trimmed, movie timescale 48000.
+    #[test]
+    fn edts_matches_ffmpeg_elst_layout() {
+        let track = TrackState {
+            stream_index: 0,
+            codec_id: CodecId::Aac,
+            media_type: MediaType::Audio,
+            timescale: 48_000,
+            width: 0,
+            height: 0,
+            sample_rate: 48_000,
+            channels: 1,
+            bits_per_sample: 16,
+            bit_rate: 128_000,
+            extradata: vec![0x11, 0x90],
+            sample_count: 48,
+            sample_sizes: vec![100; 48],
+            sample_durations: vec![1024; 48],
+            chunk_offsets: (0..48).map(|i| 100 + i * 100).collect(),
+            sync_samples: vec![1],
+            cts_offsets: vec![0; 48],
+            has_cts: false,
+            duration_ts: 49_152,
+            edit_trim_start: 1_024,
+            edit_trim_end: 128,
+        };
+
+        let edts = write_edts(&track, 48_000);
+        #[rustfmt::skip]
+        let expected: [u8; 36] = [
+            0x00, 0x00, 0x00, 0x24, b'e', b'd', b't', b's',
+            0x00, 0x00, 0x00, 0x1c, b'e', b'l', b's', b't',
+            0x00, 0x00, 0x00, 0x00, // version 0, flags 0
+            0x00, 0x00, 0x00, 0x01, // entry_count
+            0x00, 0x00, 0xbb, 0x80, // segment duration 48000 (movie timescale)
+            0x00, 0x00, 0x04, 0x00, // media time 1024 (track timescale)
+            0x00, 0x01, 0x00, 0x00, // media rate 1.0
+        ];
+        assert_eq!(edts, expected);
     }
 
     #[test]

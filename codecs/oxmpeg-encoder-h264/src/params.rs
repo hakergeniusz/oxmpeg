@@ -57,11 +57,14 @@ pub struct EncoderParams {
     /// `weighted_bipred_idc` signalled in the PPS: 2 when B pictures use
     /// implicit weighted bi-prediction, 0 otherwise.
     pub weighted_bipred_idc: u8,
-    /// Code the stream as MBAFF interlaced (SPS `frame_mbs_only_flag = 0`,
-    /// `mb_adaptive_frame_field_flag = 1`). Every macroblock pair is
-    /// frame-coded in M0, but the picture height is a multiple of two
-    /// macroblocks and the cropping unit doubles (H.264 7.4.2.1.1).
+    /// Code the stream as interlaced (SPS `frame_mbs_only_flag = 0`).
+    /// The picture height is a multiple of two macroblocks and the cropping
+    /// unit doubles (H.264 7.4.2.1.1).
     pub interlaced: bool,
+    /// Code field pictures (PAFF, `mb_adaptive_frame_field_flag = 0`)
+    /// instead of MBAFF frame pictures (`mb_adaptive_frame_field_flag = 1`).
+    /// Only meaningful together with `interlaced`.
+    pub paff: bool,
 }
 
 impl EncoderParams {
@@ -134,7 +137,18 @@ impl EncoderParams {
             num_ref_frames: 1,
             weighted_bipred_idc: 0,
             interlaced,
+            paff: false,
         })
+    }
+
+    /// Parameter sets for PAFF field-picture coding: frame_mbs_only_flag = 0
+    /// with mb_adaptive_frame_field_flag = 0, so each field of a frame is
+    /// its own primary coded picture. Padding and cropping follow the
+    /// interlaced rules of [Self::new_with_scan].
+    pub fn new_paff(width: u32, height: u32) -> oxmpeg_core::Result<Self> {
+        let mut params = Self::new_with_scan(width, height, true)?;
+        params.paff = true;
+        Ok(params)
     }
 
     /// The SPS RBSP (without the NAL header), `seq_parameter_set_rbsp()`.
@@ -178,7 +192,9 @@ impl EncoderParams {
         bw.put_ue(map_units - 1); // pic_height_in_map_units_minus1
         bw.put_bit(!self.interlaced); // frame_mbs_only_flag
         if self.interlaced {
-            bw.put_bit(true); // mb_adaptive_frame_field_flag
+            // PAFF codes each field as its own picture; MBAFF adapts within
+            // a frame picture.
+            bw.put_bit(!self.paff); // mb_adaptive_frame_field_flag
         }
         bw.put_bit(true); // direct_8x8_inference_flag
         match self.crop {
@@ -261,6 +277,21 @@ mod tests {
         let sps = parse_sps(&params.sps_rbsp()).unwrap();
         assert!(!sps.frame_mbs_only_flag);
         assert!(sps.mb_aff);
+        assert_eq!(sps.mb_width, 45);
+        assert_eq!(sps.mb_height, 30);
+        assert_eq!(sps.width(), 720);
+        assert_eq!(sps.height(), 480);
+    }
+
+    #[test]
+    fn paff_sps_roundtrips_through_decoder_parser() {
+        // PAFF keeps frame_mbs_only_flag = 0 but signals no MBAFF: each field
+        // is a picture, so the decoder must not expect pair syntax.
+        let params = EncoderParams::new_paff(720, 480).unwrap();
+        assert_eq!(params.mb_height, 30);
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert!(!sps.frame_mbs_only_flag);
+        assert!(!sps.mb_aff);
         assert_eq!(sps.mb_width, 45);
         assert_eq!(sps.mb_height, 30);
         assert_eq!(sps.width(), 720);

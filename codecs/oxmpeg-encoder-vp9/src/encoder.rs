@@ -12,18 +12,31 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat;
 
-use crate::header::{write_compressed_header, write_uncompressed_header};
-use crate::residual::SourceFrame;
-use crate::tile::write_tile;
+use oxmpeg_codec_vp9::refs::MvRefPair;
+
+use crate::header::{
+    write_compressed_header, write_compressed_header_inter, write_uncompressed_header,
+    write_uncompressed_header_inter,
+};
+use crate::residual::{ReconFrame, SourceFrame};
+use crate::tile::{InterFrame, write_tile};
 
 /// Default `base_q_idx` when the `qp` option is absent (the M0 value).
 const DEFAULT_QP: u8 = 60;
 
+/// Whether MVs are coded at 1/8-pel precision. The encoder's MV search uses
+/// the full eighth-pel grid, so the hp bit is always available.
+const HIGH_PRECISION_MV: bool = true;
+
 /// Native VP9 encoder.
 ///
-/// Produces one intra keyframe per input frame: a single tile of 64x64
-/// superblocks with 4x4 transforms, a searched partition tree, searched luma
-/// and chroma intra modes (all ten bitstream modes) and a quantised residual.
+/// The first input frame is an intra keyframe; every later frame is an inter
+/// P-frame predicting from the previous reconstruction (single LAST
+/// reference, ZEROMV / NEARESTMV / NEWMV with a searched MV, intra blocks
+/// still allowed by the RD choice). Each frame is a single tile of 64x64
+/// superblocks with a searched partition tree, searched intra modes (all ten
+/// bitstream modes), per-block RD transform-size search and a quantised
+/// residual.
 pub struct Vp9Encoder {
     /// Frame width from the builder; 0 means "take it from the input frame".
     width: u32,
@@ -36,8 +49,17 @@ pub struct Vp9Encoder {
     tx_select: bool,
     /// Lambda scale (percent) for the transform-size part of the RD search.
     tx_lambda_pct: u32,
+    /// Whether frames after the first may be coded as inter P-frames. Off
+    /// forces every frame to be an intra keyframe (the M4 behaviour).
+    inter: bool,
     pending: VecDeque<Frame>,
     draining: bool,
+    /// Filtered reconstruction of the last coded frame (the LAST reference).
+    reference: Option<ReconFrame>,
+    /// Last frame's MV grid, the temporal predictor for the next frame.
+    prev_mv_grid: Option<Vec<MvRefPair>>,
+    /// Column count of `prev_mv_grid` in 4x4 units.
+    prev_cols_4x4: usize,
 }
 
 impl Vp9Encoder {
@@ -64,14 +86,19 @@ impl Vp9Encoder {
             .get_i64("tx_lambda_pct")
             .unwrap_or(100)
             .clamp(0, 10000) as u32;
+        let inter = builder.options.get_i64("inter").unwrap_or(1) != 0;
         Ok(Self {
             width: builder.width,
             height: builder.height,
             qp,
             tx_select,
             tx_lambda_pct,
+            inter,
             pending: VecDeque::new(),
             draining: false,
+            reference: None,
+            prev_mv_grid: None,
+            prev_cols_4x4: 0,
         })
     }
 
@@ -132,28 +159,70 @@ impl Vp9Encoder {
         })
     }
 
-    /// Code one keyframe: uncompressed header, compressed header, tile data.
-    fn encode_keyframe(&self, frame: &Frame) -> Result<Vec<u8>> {
+    /// Code one frame: the first is an intra keyframe, every later one an
+    /// inter frame predicting from the previous reconstruction.
+    ///
+    /// Returns the frame bytes and whether the frame is a keyframe.
+    fn encode_frame(&mut self, frame: &Frame) -> Result<(Vec<u8>, bool)> {
         let (width, height) = self.geometry(frame)?;
         let src = self.source(frame, width, height)?;
-        let compressed = write_compressed_header(self.tx_select);
-        let tile = write_tile(
-            width,
-            height,
-            self.qp,
-            &src,
-            self.tx_select,
-            self.tx_lambda_pct,
-        );
-        let mut data = write_uncompressed_header(
-            width,
-            height,
-            compressed.len() as u16,
-            self.qp,
-            tile.filter_level,
-        );
-        data.extend_from_slice(&compressed);
-        data.extend_from_slice(&tile.data);
+        let reference = if self.inter {
+            self.reference.take()
+        } else {
+            None
+        };
+        let (mut data, tile, is_key) = match &reference {
+            None => {
+                let compressed = write_compressed_header(self.tx_select);
+                let tile = write_tile(
+                    width,
+                    height,
+                    self.qp,
+                    &src,
+                    self.tx_select,
+                    self.tx_lambda_pct,
+                    None,
+                );
+                let mut data = write_uncompressed_header(
+                    width,
+                    height,
+                    compressed.len() as u16,
+                    self.qp,
+                    tile.filter_level,
+                );
+                data.extend_from_slice(&compressed);
+                data.extend_from_slice(&tile.data);
+                (data, tile, true)
+            }
+            Some(reference) => {
+                let inter = InterFrame {
+                    reference,
+                    prev_mv_grid: self.prev_mv_grid.as_deref(),
+                    prev_cols_4x4: self.prev_cols_4x4,
+                };
+                let compressed = write_compressed_header_inter(self.tx_select, HIGH_PRECISION_MV);
+                let tile = write_tile(
+                    width,
+                    height,
+                    self.qp,
+                    &src,
+                    self.tx_select,
+                    self.tx_lambda_pct,
+                    Some(&inter),
+                );
+                let mut data = write_uncompressed_header_inter(
+                    width,
+                    height,
+                    compressed.len() as u16,
+                    self.qp,
+                    tile.filter_level,
+                    HIGH_PRECISION_MV,
+                );
+                data.extend_from_slice(&compressed);
+                data.extend_from_slice(&tile.data);
+                (data, tile, false)
+            }
+        };
         // A frame whose last byte is in 0xc0..=0xff is read as a VP9
         // superframe marker plus index by decoders (libvpx, FFmpeg), which
         // then reject the frame. One zero padding byte keeps it out of the
@@ -161,7 +230,10 @@ impl Vp9Encoder {
         if data.last().is_some_and(|&b| b & 0xe0 == 0xc0) {
             data.push(0);
         }
-        Ok(data)
+        self.prev_mv_grid = Some(tile.mv_grid);
+        self.prev_cols_4x4 = width.div_ceil(8) as usize * 2;
+        self.reference = Some(tile.recon);
+        Ok((data, is_key))
     }
 }
 
@@ -188,12 +260,16 @@ impl Encoder for Vp9Encoder {
                 Err(Error::Again)
             };
         };
-        let data = self.encode_keyframe(&frame)?;
+        let (data, is_key) = self.encode_frame(&frame)?;
         let mut packet = Packet::from_slice(&data);
         packet.pts = frame.pts;
         packet.dts = frame.pts;
         packet.duration = frame.duration;
-        packet.flags = PacketFlags::KEY;
+        packet.flags = if is_key {
+            PacketFlags::KEY
+        } else {
+            PacketFlags::empty()
+        };
         Ok(packet)
     }
 
@@ -228,3 +304,106 @@ impl EncoderFactory for Vp9EncoderFactory {
 }
 
 inventory::submit!(&Vp9EncoderFactory as &dyn EncoderFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_codec::decoder::{CodecParameters, Decoder as _};
+    use oxmpeg_codec_vp9::decoder::Vp9Decoder;
+    use oxmpeg_core::buffer::Buffer;
+
+    /// Gradient frame shifted `shift` pixels right (edge-replicated), so the
+    /// second frame has real motion for the MV search to find.
+    fn shifted_frame(width: u32, height: u32, shift: usize) -> Frame {
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        let video = frame.video_mut().unwrap();
+        let cw = width.div_ceil(2);
+        let ch = height.div_ceil(2);
+        for (w, h) in [(width, height), (cw, ch), (cw, ch)] {
+            let mut data = Vec::with_capacity((w * h) as usize);
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let sx = (x + shift).min(w as usize - 1);
+                    data.push(((sx + y) & 0xff) as u8);
+                }
+            }
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize: w as usize,
+            });
+        }
+        frame
+    }
+
+    /// Encode two frames and check that the P-frame's closed-loop
+    /// reconstruction equals the decoder's output for the bitstream.
+    fn check_inter_closed_loop(width: u32, height: u32, qp: u8) {
+        let mut builder = EncoderBuilder::new(CodecId::Vp9, MediaType::Video);
+        builder.width = width;
+        builder.height = height;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("qp", qp.to_string());
+        let mut enc = Vp9Encoder::new(&builder).unwrap();
+
+        let frames = [
+            shifted_frame(width, height, 0),
+            shifted_frame(width, height, 2),
+        ];
+        let mut packets = Vec::new();
+        for frame in &frames {
+            enc.send_frame(Some(frame)).unwrap();
+            packets.push(enc.receive_packet().unwrap());
+        }
+        assert_eq!(packets[0].flags & PacketFlags::KEY, PacketFlags::KEY);
+        assert_eq!(packets[1].flags & PacketFlags::KEY, PacketFlags::empty());
+
+        let params = CodecParameters::new(CodecId::Vp9, MediaType::Video);
+        let mut dec = Vp9Decoder::new(params).unwrap();
+        let mut decoded = Vec::new();
+        for packet in &packets {
+            dec.send_packet(Some(packet)).unwrap();
+            dec.send_packet(None).unwrap();
+            decoded.push(dec.receive_frame().unwrap());
+        }
+
+        // The encoder's reference after the P frame is its closed-loop recon.
+        let recon = enc.reference.as_ref().expect("reference after two frames");
+        let video = decoded[1].video().unwrap();
+        let uv_w = (width as usize).div_ceil(2);
+        let uv_h = (height as usize).div_ceil(2);
+        for (index, pw, ph) in [
+            (0usize, width as usize, height as usize),
+            (1, uv_w, uv_h),
+            (2, uv_w, uv_h),
+        ] {
+            let plane = &video.planes[index];
+            let (data, stride) = match index {
+                0 => (&recon.y.data, recon.y.stride),
+                1 => (&recon.u.data, recon.u.stride),
+                _ => (&recon.v.data, recon.v.stride),
+            };
+            for row in 0..ph {
+                for x in 0..pw {
+                    let dec = plane.buffer.data()[plane.offset + row * plane.linesize + x];
+                    let enc = data[row * stride + x];
+                    assert_eq!(
+                        dec, enc,
+                        "{width}x{height} plane {index} mismatch at ({x}, {row})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inter_frame_closed_loop_matches_decoder() {
+        check_inter_closed_loop(320, 240, 60);
+    }
+
+    /// Odd dimensions exercise the frame-edge partition and clipping rules.
+    #[test]
+    fn inter_frame_closed_loop_odd_size() {
+        check_inter_closed_loop(65, 65, 90);
+    }
+}

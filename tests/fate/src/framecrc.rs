@@ -11,6 +11,9 @@ use std::env;
 use std::io::{self, Write};
 
 // Ensure codec/format registrations are linked.
+use oxmpeg_aac_oxideav as _;
+use oxmpeg_ac3_oxideav as _;
+use oxmpeg_ass_oxideav as _;
 use oxmpeg_bsf_aac_adtstoasc as _;
 use oxmpeg_bsf_h264_mp4toannexb as _;
 use oxmpeg_bsf_hevc_mp4toannexb as _;
@@ -21,11 +24,14 @@ use oxmpeg_codec_hevc_cabac as _;
 use oxmpeg_codec_hevc_dsp as _;
 use oxmpeg_codec_hevc_ps as _;
 use oxmpeg_codec_hevc_refs as _;
+use oxmpeg_codec_mjpeg as _;
 use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
+use oxmpeg_codec_webp as _;
+use oxmpeg_ffv1_oxideav as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
 use oxmpeg_filter_format as _;
@@ -36,6 +42,7 @@ use oxmpeg_filter_pad as _;
 use oxmpeg_filter_scale as _;
 use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
+use oxmpeg_format_aiff as _;
 use oxmpeg_format_avi_demux as _;
 use oxmpeg_format_flv_demux as _;
 use oxmpeg_format_flv_mux as _;
@@ -44,13 +51,22 @@ use oxmpeg_format_hevc as _;
 use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
+use oxmpeg_format_mjpeg_demux as _;
+use oxmpeg_format_mp3_demux as _;
 use oxmpeg_format_mp4 as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
+use oxmpeg_format_webp as _;
+use oxmpeg_h265_oxideav as _;
+use oxmpeg_mpeg4_oxideav as _;
+use oxmpeg_prores_oxideav as _;
 use oxmpeg_rav1d as _;
+use oxmpeg_rav1e as _;
+use oxmpeg_sub_image_oxideav as _;
+use oxmpeg_subtitle_oxideav as _;
 use oxmpeg_symphonia as _;
 
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
@@ -129,6 +145,16 @@ impl YuvGeometry {
             PixelFormat::Yuv420p9le => (1, 1, 2),
             PixelFormat::Yuv422p9le => (1, 0, 2),
             PixelFormat::Yuv444p9le => (0, 0, 2),
+            // Packed RGBA-family formats (WebP lossless is ARGB): one
+            // plane of 4 bytes per pixel, written verbatim by rawvideo.
+            PixelFormat::Argb | PixelFormat::Rgba | PixelFormat::Abgr | PixelFormat::Bgra => {
+                return Some(Self {
+                    log2_chroma_w: 0,
+                    log2_chroma_h: 0,
+                    bytes_per_sample: 4,
+                    planes: 1,
+                });
+            }
             // Newly added planar variants (e.g. yuv422p12le) are derived from
             // the FFmpeg-style format name below.
             _ => {

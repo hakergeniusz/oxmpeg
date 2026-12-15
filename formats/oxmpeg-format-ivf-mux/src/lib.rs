@@ -145,6 +145,7 @@ impl MuxerFactory for IvfMuxerFactory {
             flags: OutputFormatFlags::empty(),
             audio_codec: CodecId::None,
             video_codec: CodecId::Vp8,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
