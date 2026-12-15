@@ -20,7 +20,7 @@ use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
 use oxmpeg_codec::registry::DecoderFactory;
 use oxmpeg_core::buffer::Buffer;
-use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::channel_layout::{Channel, ChannelLayout, ChannelOrder};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
@@ -121,6 +121,8 @@ pub struct AacDecoder {
     /// Parametric Stereo state (`m4ac.ps`): -1 undecided, 0 off, 1 on.
     ps: i32,
     pce_layout: Vec<(u8, u8, u8)>,
+    /// Output channels in native layout order as `(type, id, channel)`.
+    channel_map: Vec<(u8, usize, usize)>,
     random_state: u32,
     output_queue: VecDeque<Frame>,
     draining: bool,
@@ -153,6 +155,7 @@ impl AacDecoder {
             sbr_active: false,
             ps: -1,
             pce_layout: Vec::new(),
+            channel_map: Vec::new(),
             random_state: 0x1f2e3d4c,
             output_queue: VecDeque::new(),
             draining: false,
@@ -209,12 +212,9 @@ impl AacDecoder {
         self.sample_rate = sample_rate;
         self.sampling_index = sampling_index;
         self.chan_config = chan_config;
-        if chan_config == 1 {
-            self.layout = ChannelLayout::mono();
-        } else if chan_config == 2 {
-            self.layout = ChannelLayout::stereo();
-        } else if chan_config != 0 {
-            return Err(Error::PatchwelcomeNotImplemented);
+        if chan_config != 0 {
+            let tags = default_layout_map(chan_config).ok_or(Error::PatchwelcomeNotImplemented)?;
+            self.configure_layout(tags)?;
         }
 
         // GASpecificConfig for the AAC-LC family: frameLengthFlag,
@@ -262,8 +262,8 @@ impl AacDecoder {
         Ok(())
     }
 
-    /// Reconfigure for an ADTS channel configuration (`ff_aac_set_default_channel_config`
-    /// restricted to the 1-2 channel layouts this decoder outputs).
+    /// Reconfigure for an ADTS channel configuration
+    /// (`ff_aac_set_default_channel_config`).
     fn setup_channel_config(&mut self, chan_config: u8) -> Result<()> {
         self.chan_config = chan_config;
         match chan_config {
@@ -276,7 +276,11 @@ impl AacDecoder {
                 self.layout = ChannelLayout::stereo();
                 Ok(())
             }
-            _ => Err(Error::PatchwelcomeNotImplemented),
+            n => {
+                let tags = default_layout_map(n).ok_or(Error::PatchwelcomeNotImplemented)?;
+                self.configure_layout(tags)?;
+                Ok(())
+            }
         }
     }
 
@@ -486,6 +490,9 @@ impl AacDecoder {
         if !audio_found {
             return Ok(());
         }
+        if self.layout.nb_channels > 2 {
+            return self.output_multichannel(&present, packet);
+        }
 
         let multiplier = usize::from(self.sbr_active && self.ext_sample_rate > self.sample_rate);
         let samples = FRAME_SAMPLES << multiplier;
@@ -600,6 +607,78 @@ impl AacDecoder {
         Ok(())
     }
 
+    /// Assemble a multichannel frame: decode every element, then place its
+    /// channels in native layout order.  AAC-LC only; multichannel SBR is
+    /// not supported.
+    fn output_multichannel(&mut self, present: &[(u8, usize)], packet: &Packet) -> Result<()> {
+        if self.sbr_active {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        // (element type, element id, decoded channel cores)
+        let mut cores: Vec<(u8, usize, [Vec<f32>; 2])> = Vec::new();
+        for &(ty, id) in present {
+            match ty {
+                TYPE_SCE => {
+                    let sce = self.sce[id].as_mut().ok_or(Error::InvalidData)?;
+                    if sce.tns.present {
+                        apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
+                    }
+                    let core = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
+                    cores.push((ty, id, [core.to_vec(), Vec::new()]));
+                }
+                TYPE_CPE => {
+                    let cpe = self.cpe[id].as_mut().ok_or(Error::InvalidData)?;
+                    let mut out: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+                    for ch in 0..2 {
+                        let sce = &mut cpe.ch[ch];
+                        if sce.tns.present {
+                            apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
+                        }
+                        out[ch] =
+                            imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved).to_vec();
+                    }
+                    cores.push((ty, id, out));
+                }
+                TYPE_LFE => {
+                    let sce = self.lfe[id].as_mut().ok_or(Error::InvalidData)?;
+                    if sce.tns.present {
+                        apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
+                    }
+                    let core = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
+                    cores.push((ty, id, [core.to_vec(), Vec::new()]));
+                }
+                _ => {}
+            }
+        }
+        let mut planes = Vec::with_capacity(self.channel_map.len());
+        for &(ty, id, ch) in &self.channel_map {
+            let core = cores
+                .iter()
+                .find(|(t, i, _)| *t == ty && *i == id)
+                .ok_or(Error::InvalidData)?;
+            planes.push(plane_from_samples(&core.2[ch]));
+        }
+        if planes.is_empty() || planes.len() != self.channel_map.len() {
+            return Err(Error::InvalidData);
+        }
+        let mut frame = Frame::new_audio(
+            FRAME_SAMPLES as u32,
+            SampleFormat::Fltp,
+            self.sample_rate,
+            self.layout.clone(),
+        );
+        frame.pts = packet.pts;
+        frame.pkt_dts = packet.dts;
+        frame.best_effort_timestamp = packet.pts;
+        frame.duration = FRAME_SAMPLES as i64;
+        frame.time_base = self.time_base;
+        if let FrameData::Audio(audio) = &mut frame.data {
+            audio.planes = planes;
+        }
+        self.output_queue.push_back(frame);
+        Ok(())
+    }
+
     /// Decode one extension payload, returning the number of bytes consumed
     /// (`decode_extension_payload`).  SBR payloads are decoded into the
     /// element that preceded the FIL element; PS and other payloads are
@@ -640,11 +719,11 @@ impl AacDecoder {
         Ok(cnt)
     }
 
-    /// Apply an in-band PCE layout (`ff_aac_output_configure` restricted to
-    /// mono/stereo).
+    /// Apply an in-band PCE layout (`ff_aac_output_configure`).
     fn apply_pce_layout(&mut self, tags: usize) -> Result<()> {
+        let layout: Vec<(u8, u8, u8)> = self.pce_layout[..tags].to_vec();
         let mut channels = 0usize;
-        for &(ty, _id, pos) in &self.pce_layout[..tags] {
+        for &(ty, _id, pos) in &layout {
             if pos != AAC_CHANNEL_OFF && pos != AAC_CHANNEL_CC {
                 channels += 1 + usize::from(ty == TYPE_CPE);
             }
@@ -656,9 +735,101 @@ impl AacDecoder {
                 self.layout = ChannelLayout::stereo();
                 self.ps = 0;
             }
-            _ => return Err(Error::PatchwelcomeNotImplemented),
+            _ => {
+                self.configure_layout(&layout)?;
+            }
         }
         Ok(())
+    }
+
+    /// Assign the element channels described by `tags` to native-order output
+    /// channels (`sniff_channel_order`/`che_configure` restricted to the
+    /// positions this decoder understands).
+    fn configure_layout(&mut self, tags: &[(u8, u8, u8)]) -> Result<usize> {
+        // (output channel, element type, element id, channel of the element)
+        let mut assigned: Vec<(Channel, u8, usize, usize)> = Vec::new();
+        let mut front_pairs = 0usize;
+        let mut front_sces = 0usize;
+        let mut side_pairs = 0usize;
+        let mut back_pairs = 0usize;
+        let mut back_sces = 0usize;
+        let mut lfe = 0usize;
+        for &(ty, id, pos) in tags {
+            match pos {
+                AAC_CHANNEL_OFF | AAC_CHANNEL_CC => {}
+                AAC_CHANNEL_LFE => {
+                    let ch = if lfe == 0 {
+                        Channel::LowFrequency
+                    } else {
+                        Channel::LowFrequency2
+                    };
+                    assigned.push((ch, ty, id as usize, 0));
+                    lfe += 1;
+                }
+                AAC_CHANNEL_FRONT => match ty {
+                    TYPE_CPE => {
+                        let (l, r) = if front_pairs == 0 {
+                            (Channel::FrontLeft, Channel::FrontRight)
+                        } else if front_pairs == 1 {
+                            (Channel::FrontLeftOfCenter, Channel::FrontRightOfCenter)
+                        } else {
+                            return Err(Error::PatchwelcomeNotImplemented);
+                        };
+                        assigned.push((l, ty, id as usize, 0));
+                        assigned.push((r, ty, id as usize, 1));
+                        front_pairs += 1;
+                    }
+                    _ => {
+                        if front_sces > 0 {
+                            return Err(Error::PatchwelcomeNotImplemented);
+                        }
+                        assigned.push((Channel::FrontCenter, ty, id as usize, 0));
+                        front_sces += 1;
+                    }
+                },
+                AAC_CHANNEL_SIDE => {
+                    if ty != TYPE_CPE || side_pairs > 0 {
+                        return Err(Error::PatchwelcomeNotImplemented);
+                    }
+                    assigned.push((Channel::SideLeft, ty, id as usize, 0));
+                    assigned.push((Channel::SideRight, ty, id as usize, 1));
+                    side_pairs += 1;
+                }
+                AAC_CHANNEL_BACK => match ty {
+                    TYPE_CPE => {
+                        if back_pairs > 0 {
+                            return Err(Error::PatchwelcomeNotImplemented);
+                        }
+                        assigned.push((Channel::BackLeft, ty, id as usize, 0));
+                        assigned.push((Channel::BackRight, ty, id as usize, 1));
+                        back_pairs += 1;
+                    }
+                    _ => {
+                        if back_sces > 0 {
+                            return Err(Error::PatchwelcomeNotImplemented);
+                        }
+                        assigned.push((Channel::BackCenter, ty, id as usize, 0));
+                        back_sces += 1;
+                    }
+                },
+                _ => return Err(Error::InvalidData),
+            }
+        }
+        if assigned.is_empty() {
+            return Err(Error::InvalidData);
+        }
+        assigned.sort_by_key(|&(ch, ..)| ch as i32);
+        let channels: Vec<Channel> = assigned.iter().map(|&(ch, ..)| ch).collect();
+        self.layout = ChannelLayout {
+            order: ChannelOrder::Native,
+            nb_channels: channels.len() as i32,
+            channels,
+        };
+        self.channel_map = assigned
+            .iter()
+            .map(|&(_, ty, id, ch)| (ty, id, ch))
+            .collect();
+        Ok(assigned.len())
     }
 }
 
@@ -926,6 +1097,43 @@ fn plane_from_samples(samples: &[f32]) -> FramePlane {
     }
 }
 
+/// Standard `(type, id, position)` tags for an ADTS/AudioSpecificConfig
+/// channel configuration (`ff_aac_channel_layout_map` rows 1-7).
+fn default_layout_map(chan_config: u8) -> Option<&'static [(u8, u8, u8)]> {
+    match chan_config {
+        1 => Some(&[(TYPE_SCE, 0, AAC_CHANNEL_FRONT)]),
+        2 => Some(&[(TYPE_CPE, 0, AAC_CHANNEL_FRONT)]),
+        3 => Some(&[
+            (TYPE_SCE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 0, AAC_CHANNEL_FRONT),
+        ]),
+        4 => Some(&[
+            (TYPE_SCE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_SCE, 1, AAC_CHANNEL_BACK),
+        ]),
+        5 => Some(&[
+            (TYPE_SCE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 1, AAC_CHANNEL_BACK),
+        ]),
+        6 => Some(&[
+            (TYPE_SCE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 1, AAC_CHANNEL_BACK),
+            (TYPE_LFE, 0, AAC_CHANNEL_LFE),
+        ]),
+        7 => Some(&[
+            (TYPE_SCE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 1, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 2, AAC_CHANNEL_BACK),
+            (TYPE_LFE, 0, AAC_CHANNEL_LFE),
+        ]),
+        _ => None,
+    }
+}
+
 /// `decode_pce` (table 4.2). Fills `layout` with `(type, id, position)` tags
 /// and returns the number of tags.
 fn decode_pce(
@@ -1161,6 +1369,36 @@ mod tests {
     }
 
     #[test]
+    fn adts_config_6_maps_5_1_in_native_order() {
+        let mut dec = AacDecoder::new();
+        dec.setup_channel_config(6).unwrap();
+        assert_eq!(dec.layout.nb_channels, 6);
+        assert_eq!(
+            dec.layout.channels,
+            vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::BackLeft,
+                Channel::BackRight,
+            ]
+        );
+        // Element channels in the order the decoder outputs them.
+        assert_eq!(
+            dec.channel_map,
+            vec![
+                (TYPE_CPE, 0, 0),
+                (TYPE_CPE, 0, 1),
+                (TYPE_SCE, 0, 0),
+                (TYPE_LFE, 0, 0),
+                (TYPE_CPE, 1, 0),
+                (TYPE_CPE, 1, 1),
+            ]
+        );
+    }
+
+    #[test]
     fn packet_trim_spans_frames() {
         let mut queue = VecDeque::new();
         queue.push_back(fltp_frame(1024));
@@ -1178,5 +1416,30 @@ mod tests {
         apply_packet_trim(&mut queue, 1, 100, 0);
         assert_eq!(queue[0].audio().unwrap().nb_samples, 1024);
         assert_eq!(queue[1].audio().unwrap().nb_samples, 924);
+    }
+
+    #[test]
+    fn pce_5_1_side_maps_the_side_pair() {
+        let mut dec = AacDecoder::new();
+        dec.pce_layout = vec![
+            (TYPE_SCE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 1, AAC_CHANNEL_SIDE),
+            (TYPE_LFE, 0, AAC_CHANNEL_LFE),
+        ];
+        dec.apply_pce_layout(4).unwrap();
+        assert_eq!(
+            dec.layout.channels,
+            vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::SideLeft,
+                Channel::SideRight,
+            ]
+        );
+        assert_eq!(dec.channel_map[4], (TYPE_CPE, 1, 0));
+        assert_eq!(dec.channel_map[5], (TYPE_CPE, 1, 1));
     }
 }

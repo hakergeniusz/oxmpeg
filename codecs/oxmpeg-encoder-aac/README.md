@@ -7,8 +7,15 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
 
 ## Scope (M6)
 
-- mono (SCE) and stereo (CPE), 44.1 kHz, ABR rate control with the psy bit
-  reservoir;
+- mono (SCE), stereo (CPE) and multichannel up to 8 channels, 44.1 kHz, ABR
+  rate control with the psy bit reservoir;
+- multichannel element layouts from `aacenc.c`/`aacenctab.h`: standard ADTS
+  channel configurations (mono, stereo, 3.0, 4.0, 5.0, 5.1, 7.1(wide)) and a
+  Program Config Element written at the start of every raw_data_block for
+  layouts without a standard configuration (e.g. 5.1(side)); PCE layouts
+  carry channel configuration 0 in the ADTS header and in
+  AudioSpecificConfig, so those headers never claim a standard
+  configuration the PCE contradicts;
 - CPE framing with a shared ICS (`common_window`) when both channels pick the
   same window, and per-band M/S (`ms_mask_present`, `ms_used`) from
   `search_for_ms` + `apply_mid_side_stereo`;
@@ -54,6 +61,7 @@ alternative entry point.
 | File | Contents |
 |---|---|
 | `src/lib.rs` | encoder context, 3072-sample pump, windowing, rate control, registry entry |
+| `src/layout.rs` | channel layout -> SCE/CPE/LFE element mapping and PCE writing |
 | `src/bitwriter.rs` | MSB-first bit writer (`PutBitContext` counterpart) |
 | `src/mdct.rs` | forward MDCT 1024/128 matching `av_tx` with scale 32768 |
 | `src/windows.rs` | sine and KBD window tables |
@@ -107,6 +115,13 @@ the avoidance never touches material inside the sample range.
 `src/psy3gpp.rs`'s golden tests pin the psy model against vectors captured
 from the FFmpeg reference implementation (a small C harness driving
 `ff_psy_init` + `analyze` directly).
+
+`tests/m10_multichannel.rs` encodes a synthesized 5.1 WAV at 384 kbit/s and
+checks the 5.1 roundtrip through the native decoder (per-channel SNR >= 20 dB,
+six output planes, 5.1 layout), probes the stream with `ffprobe` and decodes
+it with `ffmpeg` when available.  A second test encodes a 5.1(side) layout,
+asserts the exact PCE bytes at the start of the first raw_data_block and
+checks that the PCE restores the 5.1(side) layout on decoding.
 
 ## Parity against the reference encoder
 

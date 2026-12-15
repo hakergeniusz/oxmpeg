@@ -38,9 +38,57 @@ pub fn sample_rate_index(rate: u32) -> Option<u8> {
 
 /// Map a channel layout to the ADTS channel configuration.
 ///
-/// Only the layouts the AAC encoder produces in M1 are mapped explicitly;
-/// anything else falls back to the plain channel count (as the demuxer does).
+/// Explicit layouts matching a standard configuration (1-7) map to it;
+/// explicit layouts without one (PCE layouts such as 5.1(side)) map to 0 so
+/// the header does not claim a standard configuration the in-band PCE
+/// contradicts.  Layouts with no channel list keep the plain channel-count
+/// mapping, preserving re-muxing of streams whose layout was never resolved
+/// beyond a count.
 pub fn channel_config(layout: &oxmpeg_core::channel_layout::ChannelLayout) -> u8 {
+    use oxmpeg_core::channel_layout::Channel;
+    if !layout.channels.is_empty() {
+        return match layout.channels.as_slice() {
+            [Channel::FrontCenter] => 1,
+            [Channel::FrontLeft, Channel::FrontRight] => 2,
+            [
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+            ] => 3,
+            [
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::BackCenter,
+            ] => 4,
+            [
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::BackLeft,
+                Channel::BackRight,
+            ] => 5,
+            [
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::BackLeft,
+                Channel::BackRight,
+            ] => 6,
+            [
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::BackLeft,
+                Channel::BackRight,
+                Channel::FrontLeftOfCenter,
+                Channel::FrontRightOfCenter,
+            ] => 7,
+            _ => 0,
+        };
+    }
     match layout.nb_channels {
         1 => 1,
         2 => 2,
@@ -210,6 +258,31 @@ mod tests {
         let mut hdr = [0u8; ADTS_HEADER_SIZE];
         assert!(write_adts_header(&mut hdr, 1, 4, 1, ADTS_MAX_FRAME_BYTES).is_ok());
         assert!(write_adts_header(&mut hdr, 1, 4, 1, ADTS_MAX_FRAME_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn channel_config_maps_standard_and_pce_layouts() {
+        use oxmpeg_core::channel_layout::{Channel, ChannelLayout, ChannelOrder};
+        assert_eq!(channel_config(&ChannelLayout::mono()), 1);
+        assert_eq!(channel_config(&ChannelLayout::stereo()), 2);
+        assert_eq!(channel_config(&ChannelLayout::surround_5_1()), 6);
+        // 5.1(side) has no standard configuration: the PCE defines it.
+        let side = ChannelLayout {
+            order: ChannelOrder::Native,
+            nb_channels: 6,
+            channels: vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::SideLeft,
+                Channel::SideRight,
+            ],
+        };
+        assert_eq!(channel_config(&side), 0);
+        // Unresolved layouts keep the channel-count fallback.
+        assert_eq!(channel_config(&ChannelLayout::unspec(6)), 6);
+        assert_eq!(channel_config(&ChannelLayout::unspec(8)), 7);
     }
 
     #[test]
