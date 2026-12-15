@@ -246,6 +246,7 @@ impl XingState {
         sample_rate: u32,
         channels: i32,
         bit_rate: i64,
+        layer: u32,
         encoder: Option<&str>,
     ) -> Option<Self> {
         let mut ver = 0u32;
@@ -281,15 +282,16 @@ impl XingState {
 
         // Dummy MPEG audio header.
         let mut header = 0xffu32 << 24;
-        header |= (0x7 << 5 | ver << 3 | 0x1 << 1 | 0x1) << 16;
+        header |= (0x7 << 5 | ver << 3 | (4 - layer) << 1 | 0x1) << 16;
         header |= (srate_idx as u32) << 10;
         header |= channels << 6;
 
         let mut best_bitrate_idx = 1u32;
         let mut best_bitrate_error = u64::MAX;
         for bitrate_idx in 1..15u32 {
-            let bit_rate_kbps =
-                i64::from(MPA_BITRATE_TAB[usize::from(ver != 3)][2][bitrate_idx as usize]) * 1000;
+            let bit_rate_kbps = i64::from(
+                MPA_BITRATE_TAB[usize::from(ver != 3)][(layer - 1) as usize][bitrate_idx as usize],
+            ) * 1000;
             let error = (bit_rate_kbps - bit_rate).unsigned_abs();
             if error < best_bitrate_error {
                 best_bitrate_error = error;
@@ -569,7 +571,7 @@ mod tests {
 
     #[test]
     fn xing_frame_layout_matches_ffmpeg() {
-        let xing = XingState::new(44100, 2, 128000, None).expect("xing written");
+        let xing = XingState::new(44100, 2, 128000, 3, None).expect("xing written");
         assert_eq!(xing.xing_offset, 36);
         assert_eq!(xing.frame.len(), 417);
         assert_eq!(&xing.frame[36..40], b"Xing");
@@ -579,7 +581,7 @@ mod tests {
 
     #[test]
     fn mono_xing_uses_the_mono_offset() {
-        let xing = XingState::new(44100, 1, 128000, None).expect("xing written");
+        let xing = XingState::new(44100, 1, 128000, 3, None).expect("xing written");
         assert_eq!(xing.xing_offset, 21);
         assert_eq!(&xing.frame[21..25], b"Xing");
     }

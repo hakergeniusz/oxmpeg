@@ -167,10 +167,16 @@ impl Muxer for Mp3Muxer {
         self.header_written = true;
         if self.write_xing {
             let encoder = stream.metadata.get("encoder");
+            let layer = match stream.codec_params.codec_id {
+                CodecId::Mp1 => 1,
+                CodecId::Mp2 => 2,
+                _ => 3,
+            };
             self.xing = XingState::new(
                 stream.codec_params.sample_rate,
                 stream.codec_params.channel_layout.nb_channels,
                 stream.codec_params.bit_rate,
+                layer,
                 encoder,
             );
         }
