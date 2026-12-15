@@ -2327,10 +2327,12 @@ dependencies = [
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mjpeg",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-vp8",
+ "oxmpeg-codec-webp",
  "oxmpeg-core",
  "oxmpeg-filter",
  "oxmpeg-filter-copy",
@@ -2343,7 +2345,9 @@ dependencies = [
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
+ "oxmpeg-format-aiff",
  "oxmpeg-format-avi-demux",
+ "oxmpeg-format-avi-mux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
  "oxmpeg-format-gif",
@@ -2351,11 +2355,14 @@ dependencies = [
  "oxmpeg-format-hevc",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mjpeg-demux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
+ "oxmpeg-format-mxf",
  "oxmpeg-format-ogg",
  "oxmpeg-format-wav",
+ "oxmpeg-format-webp",
  "oxmpeg-rav1e",
  "oxmpeg-resample",
  "oxmpeg-scale",
@@ -2426,6 +2433,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-bsf-vp9-superframe"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-bsf-vp9-superframe-split",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-bsf-vp9-superframe-split"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
 name = "oxmpeg-cli"
 version = "0.3.0"
 dependencies = [
@@ -2445,11 +2471,13 @@ dependencies = [
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mjpeg",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
+ "oxmpeg-codec-webp",
  "oxmpeg-core",
  "oxmpeg-encoder-aac",
  "oxmpeg-encoder-h264",
@@ -2467,9 +2495,12 @@ dependencies = [
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
+ "oxmpeg-format-ac3",
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
+ "oxmpeg-format-aiff",
  "oxmpeg-format-avi-demux",
+ "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
  "oxmpeg-format-gif",
@@ -2478,13 +2509,17 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mjpeg-demux",
+ "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
+ "oxmpeg-format-mxf",
  "oxmpeg-format-ogg",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
+ "oxmpeg-format-webp",
  "oxmpeg-h264-rusty",
  "oxmpeg-h265-oxideav",
  "oxmpeg-mpeg4-oxideav",
@@ -2608,6 +2643,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-jpegxl"
+version = "0.3.0"
+dependencies = [
+ "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-mjpeg"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-codec-mpeg12"
 version = "0.3.0"
 dependencies = [
@@ -2635,6 +2687,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-vc1"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
 name = "oxmpeg-codec-vp8"
 version = "0.3.0"
 dependencies = [
@@ -2652,6 +2713,18 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-webp"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-vp8",
+ "oxmpeg-core",
+ "oxmpeg-limits",
  "tracing",
 ]
 
@@ -2723,10 +2796,14 @@ version = "0.3.0"
 dependencies = [
  "adler2",
  "md-5",
+ "oxmpeg-aac-oxideav",
+ "oxmpeg-ac3-oxideav",
+ "oxmpeg-ass-oxideav",
  "oxmpeg-bsf-aac-adtstoasc",
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
+ "oxmpeg-codec-aac",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
@@ -2734,12 +2811,16 @@ dependencies = [
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mjpeg",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
+ "oxmpeg-codec-webp",
  "oxmpeg-core",
+ "oxmpeg-encoder-aac",
+ "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
  "oxmpeg-filter-format",
@@ -2751,7 +2832,12 @@ dependencies = [
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
+ "oxmpeg-format-ac3",
+ "oxmpeg-format-adts",
+ "oxmpeg-format-aiff",
  "oxmpeg-format-avi-demux",
+ "oxmpeg-format-avi-mux",
+ "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
  "oxmpeg-format-h264",
@@ -2759,16 +2845,26 @@ dependencies = [
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mjpeg-demux",
+ "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
+ "oxmpeg-format-subtitle-mux",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
+ "oxmpeg-format-webp",
+ "oxmpeg-h265-oxideav",
+ "oxmpeg-mpeg4-oxideav",
+ "oxmpeg-prores-oxideav",
  "oxmpeg-rav1d",
  "oxmpeg-rav1e",
+ "oxmpeg-sub-image-oxideav",
+ "oxmpeg-subtitle-oxideav",
  "oxmpeg-symphonia",
+ "oxmpeg-vorbis-enc",
  "tracing-subscriber",
 ]
 
@@ -2892,6 +2988,20 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+ "oxmpeg-format-wav",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-ac3"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "md-5",
+ "oxmpeg-ac3-oxideav",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
  "tracing",
 ]
 
@@ -2920,11 +3030,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-aiff"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-avi-demux"
 version = "0.3.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-avi-mux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-flac"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-flac-native",
  "oxmpeg-core",
  "oxmpeg-format",
  "tracing",
@@ -3023,6 +3167,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-mjpeg-demux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-mjpeg",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-mp3-demux"
+version = "0.3.0"
+dependencies = [
+ "adler2",
+ "inventory",
+ "md-5",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-symphonia",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-mp3-mux"
 version = "0.3.0"
 dependencies = [
@@ -3067,7 +3237,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-mxf"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-ogg"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-subtitle-mux"
 version = "0.3.0"
 dependencies = [
  "inventory",
@@ -3090,6 +3282,17 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-webm"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-webp"
 version = "0.3.0"
 dependencies = [
  "inventory",
@@ -3142,6 +3345,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-nvcodec"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "libloading",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-opus-enc"
 version = "0.3.0"
 dependencies = [
@@ -3168,6 +3382,7 @@ dependencies = [
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
+ "oxmpeg-codec-mjpeg",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
@@ -3190,17 +3405,21 @@ dependencies = [
  "oxmpeg-format-hevc",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
+ "oxmpeg-format-mjpeg-demux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
  "oxmpeg-format-wav",
+ "oxmpeg-format-webm",
  "oxmpeg-rav1d",
  "oxmpeg-resample",
  "oxmpeg-scale",
  "oxmpeg-symphonia",
  "pollster",
  "ringbuf",
+ "tracing",
+ "tracing-subscriber",
  "wgpu",
  "winit",
 ]

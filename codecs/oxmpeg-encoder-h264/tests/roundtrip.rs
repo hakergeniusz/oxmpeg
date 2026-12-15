@@ -1105,6 +1105,48 @@ fn p_slice_decodes_identically_with_ffmpeg() {
     assert_eq!(oxmpeg, ffmpeg);
 }
 
+/// Encode a sequence with two-pass rate control, draining after every
+/// frame: the analysis pass holds all input until the encoder drains.
+fn encode_frames_two_pass(enc: &mut H264Encoder, frames: &[Frame]) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    for frame in frames {
+        enc.send_frame(Some(frame)).unwrap();
+        while let Ok(packet) = enc.receive_packet() {
+            packets.push(packet.data.data().to_vec());
+        }
+    }
+    enc.send_frame(None).unwrap();
+    while let Ok(packet) = enc.receive_packet() {
+        packets.push(packet.data.data().to_vec());
+    }
+    packets
+}
+
+/// Two-pass rate control: the analysis pass measures every picture and both
+/// decoders reconstruct the planned stream bit-identically (equal frames
+/// imply equal framecrc).
+#[test]
+fn two_pass_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 9);
+    let mut b = builder_with(64, 48, &[("two_pass", "1")]);
+    b.bit_rate = 200_000;
+    let mut enc = H264Encoder::new(&b).unwrap();
+    let packets = encode_frames_two_pass(&mut enc, &frames);
+    assert_eq!(packets.len(), frames.len());
+    assert_eq!(enc.pass1_bits().len(), frames.len());
+    let stream = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "two-pass") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg);
+}
+
 #[test]
 fn p_slice_non_macroblock_aligned_roundtrips() {
     // 34x18 -> 3x2 macroblocks, cropped back to 34x18.
@@ -1615,6 +1657,28 @@ fn i_nxn_framecrc_matches_ffmpeg() {
         println!("{label}: ffmpeg framecrc {ff_frames:08x?}");
         println!("{label}: oxmpeg framecrc {ox_frames:08x?}");
         assert_eq!(ff_frames, ox_frames, "{label}: framecrc differs");
+    }
+}
+
+/// PAFF field pairs: each input frame becomes a top and a bottom field
+/// picture, woven back by the decoders. The framecrc of the Oxmpeg decode
+/// must equal FFmpeg's, one woven frame per input frame.
+#[test]
+fn paff_framecrc_matches_ffmpeg() {
+    let Some(bin) = ffmpeg_bin() else { return };
+    for nframes in [1usize, 4] {
+        let frames = moving_clip(64, 48, nframes);
+        let mut enc = H264Encoder::new(&builder_with(
+            64,
+            48,
+            &[("qp", "26"), ("interlaced", "paff")],
+        ))
+        .unwrap();
+        let stream = encode_frames(&mut enc, &frames).concat();
+        let ff_frames = ffmpeg_framecrc(&bin, &stream, "paff");
+        let ox_frames = oxmpeg_framecrc(&stream);
+        assert_eq!(ff_frames.len(), nframes, "paff: woven frame count");
+        assert_eq!(ff_frames, ox_frames, "paff: framecrc differs");
     }
 }
 

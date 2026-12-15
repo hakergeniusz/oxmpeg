@@ -174,6 +174,7 @@ impl MuxerFactory for AdtsMuxerFactory {
             flags: OutputFormatFlags::empty(),
             audio_codec: CodecId::Aac,
             video_codec: CodecId::None,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }

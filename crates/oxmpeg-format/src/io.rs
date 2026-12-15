@@ -59,6 +59,19 @@ pub trait IoContext: Send + Sync {
     /// is set. The default is a no-op so existing implementations stay valid;
     /// [`BufferedIo`] still checks the handle between transfers.
     fn set_interrupt(&mut self, _interrupt: Interrupt) {}
+
+    /// Release the underlying source (FFmpeg's `avio_closep()`).
+    ///
+    /// Called by [`BufferedIo::close`] after the demuxer's `read_close`.
+    /// The default is a no-op: RAII sources (files, memory) release their
+    /// handle in `Drop`. Protocol-style sources (sockets, pipes) can
+    /// override it to shut down, so a reader blocked elsewhere returns.
+    ///
+    /// Must tolerate repeated calls: closing an already closed source is a
+    /// no-op.
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// File-based I/O context.
@@ -323,9 +336,53 @@ impl BufferedIo {
         Ok(())
     }
 
+    /// Push bytes back so they are returned by the next reads.
+    ///
+    /// Used after probing a non-seekable source (a pipe): the probe bytes were
+    /// already consumed from the source, so they are re-inserted in front of
+    /// the buffered data instead of rewinding.
+    pub fn prepend(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        // Compact the unread part of the buffer to the front first.
+        if self.read_pos > 0 {
+            self.read_buf.copy_within(self.read_pos..self.read_len, 0);
+            self.read_len -= self.read_pos;
+            self.read_pos = 0;
+        }
+        let mut buf = Vec::with_capacity(data.len() + self.read_len);
+        buf.extend_from_slice(data);
+        buf.extend_from_slice(&self.read_buf[..self.read_len]);
+        self.read_buf = buf;
+        self.read_len = self.read_buf.len();
+    }
+
     /// Seek to an absolute position.
+    ///
+    /// On non-seekable sources this mirrors FFmpeg's `avio_seek()`: a target
+    /// that is already buffered just moves the read cursor, and a target ahead
+    /// of the current position is reached by reading and discarding data.
+    /// Anything else fails, because the source cannot be rewound.
     pub fn seek(&mut self, pos: u64) -> Result<u64> {
         self.flush_write()?;
+        if !self.inner.is_seekable() {
+            if let Ok(current) = self.tell() {
+                let buffer_start = current.saturating_sub(self.read_pos as u64);
+                let buffer_end = buffer_start + self.read_len as u64;
+                if pos >= buffer_start && pos <= buffer_end {
+                    self.read_pos = (pos - buffer_start) as usize;
+                    return Ok(pos);
+                }
+                if pos > buffer_end {
+                    self.skip(pos - current)?;
+                    return Ok(pos);
+                }
+            }
+            return Err(Error::Other(
+                "cannot seek backwards past the buffer on a non-seekable source".into(),
+            ));
+        }
         self.read_pos = 0;
         self.read_len = 0;
         self.inner.seek(SeekFrom::Start(pos))
@@ -406,6 +463,18 @@ impl BufferedIo {
     /// Flush buffered write data to the underlying IoContext.
     pub fn flush(&mut self) -> Result<()> {
         self.flush_write()
+    }
+
+    /// Close the underlying I/O context (FFmpeg's `avio_closep()`): discard
+    /// the read buffer, flush buffered writes, then release the source
+    /// through [`IoContext::close`]. Both steps run even if one fails; the
+    /// first error is returned.
+    pub fn close(&mut self) -> Result<()> {
+        self.read_pos = 0;
+        self.read_len = 0;
+        let flush_result = self.flush_write();
+        let close_result = self.inner.close();
+        flush_result.and(close_result)
     }
 
     fn flush_write(&mut self) -> Result<()> {
@@ -591,6 +660,86 @@ mod tests {
             Error::Interrupted
         );
         assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    /// Minimal non-seekable source over a byte vector (a pipe-like stream).
+    struct StreamIo {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl StreamIo {
+        fn new(data: &[u8]) -> Self {
+            Self {
+                data: data.to_vec(),
+                pos: 0,
+            }
+        }
+    }
+
+    impl IoContext for StreamIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = (self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+            Err(Error::Again)
+        }
+
+        fn seek(&mut self, _pos: SeekFrom) -> Result<u64> {
+            Err(Error::Again)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn is_seekable(&self) -> bool {
+            false
+        }
+    }
+
+    /// Prepended bytes are returned before the rest of the buffered stream.
+    #[test]
+    fn prepend_replays_bytes_after_a_probe() {
+        let mut io = BufferedIo::new(Box::new(StreamIo::new(b"abcdef")));
+        let probe = io.read_up_to(4).unwrap();
+        assert_eq!(probe, b"abcd");
+        io.prepend(&probe);
+
+        let mut rest = Vec::new();
+        while let Ok(byte) = io.read_u8() {
+            rest.push(byte);
+        }
+        assert_eq!(rest, b"abcdef");
+    }
+
+    /// A seek inside the buffered window works on a non-seekable source, like
+    /// avio_seek(); far backward seeks fail, forward seeks read and discard.
+    #[test]
+    fn non_seekable_seek_uses_the_buffer() {
+        let data: Vec<u8> = (0..40_000u32).map(|i| i as u8).collect();
+        let mut io = BufferedIo::new(Box::new(StreamIo::new(&data)));
+        // More than one buffer fill, so the buffered window no longer starts at 0.
+        assert_eq!(io.read_up_to(33_000).unwrap().len(), 33_000);
+
+        // Back inside the buffer.
+        io.seek(32_900).unwrap();
+        assert_eq!(io.read_u8().unwrap(), data[32_900]);
+
+        // Forward: skip ahead without touching the source's seek.
+        io.seek(35_000).unwrap();
+        assert_eq!(io.read_u8().unwrap(), data[35_000]);
+
+        // Backwards past the buffered window is impossible on a pipe.
+        assert!(io.seek(0).is_err());
     }
 
     /// A blocked write is aborted by the same handle.

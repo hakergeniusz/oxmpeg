@@ -39,7 +39,7 @@ use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::{debug, trace};
 
-use tags::{bmp_tag_to_codec_id, wav_tag_to_codec_id};
+use tags::{bmp_tag_to_codec_id, mov_tag_to_codec_id, tag_pixel_format, wav_tag_to_codec_id};
 
 // ---------------------------------------------------------------------------
 // Constants from libavformat/avi.h and the FFmpeg source
@@ -452,13 +452,11 @@ impl AviDemuxer {
                 params.codec_id = bmp_tag_to_codec_id(compression);
                 if params.codec_id == CodecId::None {
                     // If codec is not found yet, try with the mov tags.
-                    params.codec_id = match &compression.to_le_bytes() {
-                        b"avc1" => CodecId::H264,
-                        b"hvc1" => CodecId::Hevc,
-                        b"vp09" => CodecId::Vp9,
-                        _ => CodecId::None,
-                    };
+                    params.codec_id = mov_tag_to_codec_id(compression);
                 }
+                // Codecs whose profile travels in the fourcc (ProRes) need a
+                // pixel-format hint for the decoder adapter.
+                params.pixel_format = tag_pixel_format(compression);
 
                 // This is needed to get the pict type which is necessary for
                 // generating correct pts.

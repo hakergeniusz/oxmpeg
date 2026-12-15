@@ -16,16 +16,22 @@ members = [
     "codecs/oxmpeg-encoder-vp9",
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
+    "formats/oxmpeg-format-aiff",
     "formats/oxmpeg-format-h264",
     "formats/oxmpeg-format-adts",
     "formats/oxmpeg-format-adts-mux",
+    "formats/oxmpeg-format-ac3",
     "formats/oxmpeg-format-mp3-mux",
+    "formats/oxmpeg-format-mp3-demux",
+    "formats/oxmpeg-format-subtitle-mux",
     "formats/oxmpeg-format-mp4",
+    "formats/oxmpeg-format-mxf",
     "codecs/oxmpeg-codec-vp9",
     "formats/oxmpeg-format-ivf",
     "formats/oxmpeg-format-webm",
     "adapters/oxmpeg-symphonia",
     "adapters/oxmpeg-rav1d",
+    "adapters/oxmpeg-nvcodec",
     "adapters/oxmpeg-rav1e",
     "adapters/oxmpeg-h264-rusty",
     "adapters/oxmpeg-h265-oxideav",
@@ -56,18 +62,26 @@ members = [
     "formats/oxmpeg-format-flv-demux",
     "formats/oxmpeg-format-flv-mux",
     "formats/oxmpeg-format-avi-demux",
+    "formats/oxmpeg-format-avi-mux",
     "formats/oxmpeg-format-mpegts-demux",
     "formats/oxmpeg-format-mpegts-mux",
     "formats/oxmpeg-format-matroska-mux",
     "formats/oxmpeg-format-ogg",
+    "formats/oxmpeg-format-flac",
     "codecs/oxmpeg-bsf-h264-mp4toannexb",
     "codecs/oxmpeg-bsf-hevc-mp4toannexb",
     "codecs/oxmpeg-bsf-aac-adtstoasc",
+    "codecs/oxmpeg-bsf-vp9-superframe",
+    "codecs/oxmpeg-bsf-vp9-superframe-split",
     "codecs/oxmpeg-codec-flac-native",
     "codecs/oxmpeg-codec-aac",
     "codecs/oxmpeg-codec-mpegvideo",
     "codecs/oxmpeg-codec-mpeg12",
+    "codecs/oxmpeg-codec-mjpeg",
+    "formats/oxmpeg-format-mjpeg-demux",
     "codecs/oxmpeg-codec-vp8",
+    "codecs/oxmpeg-codec-webp",
+    "formats/oxmpeg-format-webp",
     "codecs/oxmpeg-codec-hevc-ps",
     "codecs/oxmpeg-codec-hevc-cabac",
     "codecs/oxmpeg-codec-hevc-dsp",
@@ -75,6 +89,8 @@ members = [
     "codecs/oxmpeg-codec-hevc",
     "codecs/oxmpeg-codec-gif",
     "formats/oxmpeg-format-gif",
+    "codecs/oxmpeg-codec-jpegxl",
+    "codecs/oxmpeg-codec-vc1",
 ]
 resolver = "3"
 
@@ -120,12 +136,15 @@ oxmpeg-resample = { path = "crates/oxmpeg-resample", version = "0.3.0" }
 oxmpeg-scale = { path = "crates/oxmpeg-scale", version = "0.3.0" }
 oxmpeg-codec-pcm = { path = "codecs/oxmpeg-codec-pcm", version = "0.3.0" }
 oxmpeg-format-wav = { path = "formats/oxmpeg-format-wav", version = "0.3.0" }
+oxmpeg-format-flac = { path = "formats/oxmpeg-format-flac", version = "0.3.0" }
+oxmpeg-format-aiff = { path = "formats/oxmpeg-format-aiff", version = "0.3.0" }
 oxmpeg-codec-h264 = { path = "codecs/oxmpeg-codec-h264", version = "0.3.0" }
 oxmpeg-encoder-h264 = { path = "codecs/oxmpeg-encoder-h264", version = "0.3.0" }
 oxmpeg-encoder-hevc = { path = "codecs/oxmpeg-encoder-hevc", version = "0.3.0" }
 oxmpeg-encoder-vp9 = { path = "codecs/oxmpeg-encoder-vp9", version = "0.3.0" }
 oxmpeg-format-h264 = { path = "formats/oxmpeg-format-h264", version = "0.3.0" }
 oxmpeg-format-mp4 = { path = "formats/oxmpeg-format-mp4", version = "0.3.0" }
+oxmpeg-format-mxf = { path = "formats/oxmpeg-format-mxf", version = "0.3.0" }
 oxmpeg-symphonia = { path = "adapters/oxmpeg-symphonia", version = "0.3.0" }
 oxmpeg-rav1d = { path = "adapters/oxmpeg-rav1d", version = "0.3.0" }
 oxmpeg-rav1e = { path = "adapters/oxmpeg-rav1e", version = "0.3.0" }
@@ -200,6 +219,8 @@ oxmpeg-format-ivf-mux = { path = "formats/oxmpeg-format-ivf-mux", version = "0.3
 oxmpeg-format-flv-demux = { path = "formats/oxmpeg-format-flv-demux", version = "0.3.0" }
 oxmpeg-format-flv-mux = { path = "formats/oxmpeg-format-flv-mux", version = "0.3.0" }
 oxmpeg-format-avi-demux = { path = "formats/oxmpeg-format-avi-demux", version = "0.3.0" }
+oxmpeg-format-avi-mux = { path = "formats/oxmpeg-format-avi-mux", version = "0.3.0" }
+oxmpeg-format-mjpeg-demux = { path = "formats/oxmpeg-format-mjpeg-demux", version = "0.3.0" }
 oxmpeg-format-mpegts-demux = { path = "formats/oxmpeg-format-mpegts-demux", version = "0.3.0" }
 oxmpeg-format-mpegts-mux = { path = "formats/oxmpeg-format-mpegts-mux", version = "0.3.0" }
 oxmpeg-format-matroska-mux = { path = "formats/oxmpeg-format-matroska-mux", version = "0.3.0" }
@@ -207,11 +228,16 @@ oxmpeg-format-ogg = { path = "formats/oxmpeg-format-ogg", version = "0.3.0" }
 oxmpeg-bsf-h264-mp4toannexb = { path = "codecs/oxmpeg-bsf-h264-mp4toannexb", version = "0.3.0" }
 oxmpeg-bsf-hevc-mp4toannexb = { path = "codecs/oxmpeg-bsf-hevc-mp4toannexb", version = "0.3.0" }
 oxmpeg-bsf-aac-adtstoasc = { path = "codecs/oxmpeg-bsf-aac-adtstoasc", version = "0.3.0" }
+oxmpeg-bsf-vp9-superframe = { path = "codecs/oxmpeg-bsf-vp9-superframe", version = "0.3.0" }
+oxmpeg-bsf-vp9-superframe-split = { path = "codecs/oxmpeg-bsf-vp9-superframe-split", version = "0.3.0" }
 oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.3.0" }
 oxmpeg-codec-aac = { path = "codecs/oxmpeg-codec-aac", version = "0.3.0" }
 oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.3.0" }
 oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.3.0" }
+oxmpeg-codec-mjpeg = { path = "codecs/oxmpeg-codec-mjpeg", version = "0.3.0" }
 oxmpeg-codec-vp8 = { path = "codecs/oxmpeg-codec-vp8", version = "0.3.0" }
+oxmpeg-codec-webp = { path = "codecs/oxmpeg-codec-webp", version = "0.3.0" }
+oxmpeg-format-webp = { path = "formats/oxmpeg-format-webp", version = "0.3.0" }
 oxmpeg-codec-hevc-ps = { path = "codecs/oxmpeg-codec-hevc-ps", version = "0.3.0" }
 oxmpeg-codec-hevc-cabac = { path = "codecs/oxmpeg-codec-hevc-cabac", version = "0.3.0" }
 oxmpeg-codec-hevc-dsp = { path = "codecs/oxmpeg-codec-hevc-dsp", version = "0.3.0" }
@@ -223,5 +249,8 @@ oxmpeg-codec-gif = { path = "codecs/oxmpeg-codec-gif", version = "0.3.0" }
 oxmpeg-format-gif = { path = "formats/oxmpeg-format-gif", version = "0.3.0" }
 oxmpeg-format-adts = { path = "formats/oxmpeg-format-adts", version = "0.3.0" }
 oxmpeg-format-adts-mux = { path = "formats/oxmpeg-format-adts-mux", version = "0.3.0" }
+oxmpeg-format-ac3 = { path = "formats/oxmpeg-format-ac3", version = "0.3.0" }
 oxmpeg-format-mp3-mux = { path = "formats/oxmpeg-format-mp3-mux", version = "0.3.0" }
+oxmpeg-format-subtitle-mux = { path = "formats/oxmpeg-format-subtitle-mux", version = "0.3.0" }
+oxmpeg-format-mp3-demux = { path = "formats/oxmpeg-format-mp3-demux", version = "0.3.0" }
 oxmpeg-encoder-aac = { path = "codecs/oxmpeg-encoder-aac", version = "0.3.0" }

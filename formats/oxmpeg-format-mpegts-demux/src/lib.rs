@@ -724,6 +724,20 @@ impl Demuxer for MpegTsDemuxer {
     fn supports_byte_seek(&self) -> bool {
         true
     }
+
+    /// `mpegts_read_close()`: `mpegts_free()` releases the PID filters, which
+    /// here means the PES assembly buffers and the PSI section reassembly
+    /// state. Queued packets and PMT PIDs are dropped as well; the demuxer is
+    /// unusable afterwards, like FFmpeg's freed `MpegTSContext`.
+    fn read_close(&mut self, _io: &mut BufferedIo) -> Result<()> {
+        self.flush_pes();
+        self.pes.clear();
+        self.sections.clear();
+        self.pending_packets.clear();
+        self.pmt_pids.clear();
+        self.header_read = false;
+        Ok(())
+    }
 }
 
 /// FFmpeg's `seek_back()`: attempt to seek even on non-seekable sources.
@@ -1008,6 +1022,30 @@ mod tests {
         assert_eq!(packets[0].dts, 90000);
         assert_eq!(packets[1].stream_index, 1);
         assert_eq!(packets[1].data.data(), b"mp3 audio");
+    }
+
+    #[test]
+    fn decodes_then_closes_cleanly() {
+        let mut io = mem_io(synthetic_stream());
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+        let packet = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(packet.stream_index, 0);
+
+        // mpegts_read_close(): the PID filters (PES and section state) are
+        // released, and a second close is a no-op.
+        demuxer.read_close(&mut io).unwrap();
+        assert!(demuxer.pes.is_empty());
+        assert!(demuxer.sections.is_empty());
+        assert!(demuxer.pending_packets.is_empty());
+        demuxer.read_close(&mut io).unwrap();
+
+        // A closed demuxer refuses further reads instead of touching the
+        // released state.
+        assert_eq!(
+            demuxer.read_packet(&mut io).unwrap_err(),
+            Error::InvalidData
+        );
     }
 
     #[test]

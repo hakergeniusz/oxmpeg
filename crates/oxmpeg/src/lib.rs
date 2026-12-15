@@ -45,6 +45,7 @@
 //! | `h264` | yes | H.264/AVC video decoder |
 //! | `pcm` | yes | PCM audio codec |
 //! | `wav` | yes | WAV format demuxer/muxer |
+//! | `aiff` | no | AIFF/AIFF-C format demuxer/muxer |
 //! | `h264-format` | yes | H.264 Annex B raw bitstream demuxer |
 //! | `mp4` | yes | MP4/MOV demuxer/muxer |
 //! | `symphonia` | yes | Symphonia audio backend (AAC, FLAC, MP3, Vorbis, Opus, etc.) |
@@ -82,6 +83,8 @@ use oxmpeg_codec_aac as _;
 use oxmpeg_codec_h264 as _;
 #[cfg(feature = "pcm")]
 use oxmpeg_codec_pcm as _;
+#[cfg(feature = "aiff")]
+use oxmpeg_format_aiff as _;
 #[cfg(feature = "h264-format")]
 use oxmpeg_format_h264 as _;
 #[cfg(feature = "mp4")]
@@ -92,8 +95,12 @@ use oxmpeg_format_wav as _;
 // depends on a git-only crate. Add oxmpeg-rav1d directly to use AV1 decoding.
 #[cfg(feature = "full")]
 use oxmpeg_codec_gif as _;
+#[cfg(feature = "mjpeg")]
+use oxmpeg_codec_mjpeg as _;
 #[cfg(feature = "full")]
 use oxmpeg_format_gif as _;
+#[cfg(feature = "mjpeg")]
+use oxmpeg_format_mjpeg_demux as _;
 #[cfg(feature = "symphonia")]
 use oxmpeg_symphonia as _;
 

@@ -363,9 +363,40 @@ fn opus_headers_and_granule() {
     assert_eq!(pages[1].flags, 0);
     assert_eq!(packets_in_page(&pages[1]), vec![opus_tags()]);
     assert_eq!(pages[2].flags, PAGE_FLAG_EOS);
-    // granule = pts + duration + OpusHead pre-skip (1024 + 312).
-    assert_eq!(pages[2].granule, 1024 + 312);
+    // granule = pts + duration (decoded sample count): the OpusHead pre-skip
+    // is part of the decoded stream and is only added to the final granule.
+    assert_eq!(pages[2].granule, 1024);
     assert_eq!(packets_in_page(&pages[2]), vec![packet]);
+}
+
+#[test]
+fn opus_eos_granule_is_capped_at_stream_duration() {
+    let (io, shared) = MemoryIo::new();
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = OggMuxer::new();
+    muxer.set_option("serial", "3").unwrap();
+    let mut s = stream(CodecId::Opus, opus_head(), 48_000);
+    // 960 samples of real audio: the encoder then emits padding packets to
+    // flush its lookahead, which must not stretch the stream duration.
+    s.duration = 960;
+    muxer.write_header(&mut io, &[s]).unwrap();
+    for i in 0..3 {
+        let mut packet = Packet::from_slice(&[0x78, 0, 0]);
+        packet.pts = i * 960;
+        packet.duration = 960;
+        muxer.write_packet(&mut io, &packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+
+    let bytes = shared.lock().unwrap().clone();
+    let pages = parse_pages(&bytes);
+    let last = pages.last().unwrap();
+    assert_eq!(last.flags, PAGE_FLAG_EOS);
+    // The packet-derived granule would be 3*960 + 312; the known duration
+    // caps it at 960 + 312, exactly like FFmpeg's oggenc.
+    assert_eq!(last.granule, 960 + 312);
+    assert_eq!(packets_in_page(last).len(), 3);
 }
 
 #[test]

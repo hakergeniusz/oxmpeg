@@ -987,6 +987,7 @@ impl MuxerFactory for MatroskaMuxerFactory {
                 .union(OutputFormatFlags::TS_NONSTRICT),
             audio_codec: CodecId::Vorbis,
             video_codec: CodecId::H264,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
@@ -1010,6 +1011,7 @@ impl MuxerFactory for WebmMuxerFactory {
                 .union(OutputFormatFlags::TS_NONSTRICT),
             audio_codec: CodecId::Opus,
             video_codec: CodecId::Vp9,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
