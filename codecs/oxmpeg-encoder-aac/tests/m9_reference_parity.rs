@@ -53,10 +53,10 @@ const FATE_MONO_SHIFT_BYTES: i64 = -2048;
 /// This encoder's measured alignment: no priming delay.
 const OUR_SHIFT_BYTES: i64 = 0;
 
-/// Pinned stddev caps (CMP metric, shift 0), measured 2026-12-13 and rounded
-/// up by about 10%: mono 556.77, stereo 581.61.
-const MONO_STDDEV_MAX: f64 = 610.0;
-const STEREO_STDDEV_MAX: f64 = 640.0;
+/// Pinned stddev caps (CMP metric, shift 0), measured 2026-12-14 and rounded
+/// up by about 10%: mono 524.82, stereo 523.99.
+const MONO_STDDEV_MAX: f64 = 580.0;
+const STEREO_STDDEV_MAX: f64 = 580.0;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

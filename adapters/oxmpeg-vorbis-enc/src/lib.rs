@@ -227,25 +227,41 @@ impl OxideavVorbisEncoder {
                 let mut out = vec![Vec::with_capacity(nb_samples); channels];
                 match audio.format {
                     WSample::Flt => {
-                        for (i, c) in bytes.chunks_exact(4).take(nb_samples).enumerate() {
+                        for (i, c) in bytes
+                            .chunks_exact(4)
+                            .take(nb_samples * channels)
+                            .enumerate()
+                        {
                             out[i % channels].push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
                         }
                     }
                     WSample::Dbl => {
-                        for (i, c) in bytes.chunks_exact(8).take(nb_samples).enumerate() {
+                        for (i, c) in bytes
+                            .chunks_exact(8)
+                            .take(nb_samples * channels)
+                            .enumerate()
+                        {
                             out[i % channels].push(f64::from_le_bytes([
                                 c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
                             ]) as f32);
                         }
                     }
                     WSample::S16 => {
-                        for (i, c) in bytes.chunks_exact(2).take(nb_samples).enumerate() {
+                        for (i, c) in bytes
+                            .chunks_exact(2)
+                            .take(nb_samples * channels)
+                            .enumerate()
+                        {
                             let v = i16::from_le_bytes([c[0], c[1]]);
                             out[i % channels].push(v as f32 / 32768.0);
                         }
                     }
                     WSample::S32 => {
-                        for (i, c) in bytes.chunks_exact(4).take(nb_samples).enumerate() {
+                        for (i, c) in bytes
+                            .chunks_exact(4)
+                            .take(nb_samples * channels)
+                            .enumerate()
+                        {
                             let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                             out[i % channels].push(v as f32 / 2147483648.0);
                         }

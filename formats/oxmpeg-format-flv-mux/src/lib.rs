@@ -998,6 +998,7 @@ impl MuxerFactory for FlvMuxerFactory {
                 .union(OutputFormatFlags::TS_NONSTRICT),
             audio_codec: CodecId::Mp3,
             video_codec: CodecId::H263,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }

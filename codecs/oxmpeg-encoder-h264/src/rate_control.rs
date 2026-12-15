@@ -18,6 +18,23 @@
 //! first IDR) from jumping the QP. The first picture uses the `qp` option
 //! (the base QP); there is no measurement yet. With no target bitrate the
 //! controller is absent and QP stays fixed at the base value.
+//!
+//! Two-pass VBR (`two_pass = 1`, still requiring a target bitrate) replaces
+//! that feedback with a plan: a first pass codes the whole sequence at the
+//! base QP and records each picture's size as its complexity; the second
+//! pass allocates the sequence budget as `complexity^alpha` and derives each
+//! picture's QP from the pass-1 rate curve (see [`TwoPassPlan`]). The
+//! remaining-budget rescale keeps the total on target without the one-pass
+//! loop's per-picture oscillation. `rc_alpha` overrides the allocation
+//! exponent [`TWO_PASS_ALPHA`], and `rc_unit` groups the allocation into
+//! logical pictures (see [`TwoPassUnit`]).
+//!
+//! The stats-file variant (`pass = 1` / `pass = 2` with `passlogfile`) runs
+//! the same analysis as two independent encodes: pass 1 streams its input and
+//! writes each picture's record (type, QP, bits, complexity, POC,
+//! `frame_num`) to the log file, and pass 2 is a fresh encode that reads the
+//! file and installs the same [`TwoPassPlan`], so neither pass holds the
+//! sequence in memory.
 
 use oxmpeg_codec::encoder::EncoderBuilder;
 use oxmpeg_core::error::{Error, Result};
@@ -30,6 +47,23 @@ pub const MAX_QP_STEP: f64 = 6.0;
 pub const EMA_ALPHA: f64 = 0.25;
 /// Assumed frame rate when neither an option nor a usable time base says so.
 pub const DEFAULT_FPS: f64 = 25.0;
+/// Exponent of the two-pass complexity-to-bits curve: a picture twice as hard
+/// as another gets `2^TWO_PASS_ALPHA` times its bits, so quality is smoothed
+/// rather than held constant.
+pub const TWO_PASS_ALPHA: f64 = 0.6;
+/// Largest QP offset a picture's bit share may ask for relative to the
+/// anchor, so one outlier picture cannot saturate the H.264 QP range.
+pub const TWO_PASS_MAX_QP_OFFSET: f64 = 12.0;
+/// Bounds of a two-pass picture target as a multiple of the average picture,
+/// before the allocation is renormalized.
+pub const TWO_PASS_MIN_SHARE: f64 = 0.1;
+pub const TWO_PASS_MAX_SHARE: f64 = 5.0;
+/// Bounds of the remaining-budget rescale applied to a two-pass picture
+/// target, so one outlier cannot starve or blow up the rest of the sequence.
+pub const TWO_PASS_MIN_SCALE: f64 = 0.25;
+pub const TWO_PASS_MAX_SCALE: f64 = 4.0;
+/// Floor of a two-pass picture target, in bits, to keep `log2(c / t)` finite.
+pub const TWO_PASS_MIN_TARGET: f64 = 100.0;
 
 /// Which picture type one coded picture is, for the bit allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +85,209 @@ impl PictureKind {
             PictureKind::P => 1,
             PictureKind::B => 2,
         }
+    }
+
+    /// One-letter tag of this picture type in a stats file.
+    pub fn tag(self) -> char {
+        match self {
+            PictureKind::I => 'I',
+            PictureKind::P => 'P',
+            PictureKind::B => 'B',
+        }
+    }
+
+    fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "I" => Some(PictureKind::I),
+            "P" => Some(PictureKind::P),
+            "B" => Some(PictureKind::B),
+            _ => None,
+        }
+    }
+}
+
+/// Magic word of the first line of a two-pass stats file.
+pub const TWO_PASS_STATS_MAGIC: &str = "oxmpeg-two-pass-stats";
+
+/// One picture's record from the two-pass analysis pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PassOneStat {
+    /// Display index within the two-pass session.
+    pub display: u32,
+    /// Picture type the analysis pass coded.
+    pub kind: PictureKind,
+    /// QP the analysis pass coded the picture at.
+    pub qp: u8,
+    /// Coded size in bits, parameter sets included on IDR pictures.
+    pub bits: u64,
+    /// Size normalized to the analysis QP (see [`PassOneStat::complexity`]).
+    pub complexity: f64,
+    /// Exact picture order count.
+    pub poc: i32,
+    /// `frame_num` the picture's slice header carried.
+    pub frame_num: u32,
+}
+
+impl PassOneStat {
+    /// Complexity of a picture coded in `bits` bits at `qp`, normalized to
+    /// `base_qp`: `bits * 2^((qp - base_qp) / 6)`, since size scales as
+    /// `2^(-qp/6)`.
+    pub fn complexity(bits: u64, qp: u8, base_qp: u8) -> f64 {
+        bits.max(1) as f64 * 2f64.powf((f64::from(qp) - f64::from(base_qp)) / 6.0)
+    }
+}
+
+/// Contents of a two-pass stats file: the analysis-pass configuration plus
+/// one record per coded picture, in display order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TwoPassStats {
+    /// QP the analysis pass coded at; the rate model's anchor.
+    pub base_qp: u8,
+    /// B pictures between references the analysis pass used.
+    pub bframes: u32,
+    /// Frame rate the analysis pass assumed.
+    pub fps: f64,
+    /// One record per picture, sorted by display index and contiguous from
+    /// the first picture's index.
+    pub pictures: Vec<PassOneStat>,
+}
+
+impl TwoPassStats {
+    /// Header line of a stats file, written before any picture record.
+    pub fn header(base_qp: u8, bframes: u32, fps: f64) -> String {
+        // `{}` is the shortest representation that parses back exactly.
+        format!("# {TWO_PASS_STATS_MAGIC} v1 base_qp={base_qp} bframes={bframes} fps={fps}\n")
+    }
+
+    /// One picture record line, written as the analysis pass codes it.
+    pub fn picture_line(stat: &PassOneStat) -> String {
+        format!(
+            "{} {} {} {} {} {} {}\n",
+            stat.display,
+            stat.kind.tag(),
+            stat.qp,
+            stat.bits,
+            stat.complexity,
+            stat.poc,
+            stat.frame_num
+        )
+    }
+
+    /// Parse a stats file written by [`TwoPassStats::header`] and
+    /// [`TwoPassStats::picture_line`].
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut base_qp = None;
+        let mut bframes = None;
+        let mut fps = None;
+        let mut saw_magic = false;
+        let mut pictures: Vec<PassOneStat> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(comment) = line.strip_prefix('#') {
+                let mut words = comment.split_whitespace();
+                if words.next() == Some(TWO_PASS_STATS_MAGIC) {
+                    saw_magic = true;
+                }
+                for word in words {
+                    let Some((key, value)) = word.split_once('=') else {
+                        continue;
+                    };
+                    match key {
+                        "base_qp" => {
+                            base_qp = Some(value.parse::<u8>().map_err(|_| Error::InvalidData)?)
+                        }
+                        "bframes" => {
+                            bframes = Some(value.parse::<u32>().map_err(|_| Error::InvalidData)?)
+                        }
+                        "fps" => {
+                            let parsed: f64 = value.parse().map_err(|_| Error::InvalidData)?;
+                            if !parsed.is_finite() || parsed <= 0.0 {
+                                return Err(Error::InvalidData);
+                            }
+                            fps = Some(parsed);
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let display: u32 = fields
+                .next()
+                .ok_or(Error::InvalidData)?
+                .parse()
+                .map_err(|_| Error::InvalidData)?;
+            let kind = PictureKind::from_tag(fields.next().ok_or(Error::InvalidData)?)
+                .ok_or(Error::InvalidData)?;
+            let qp: u8 = fields
+                .next()
+                .ok_or(Error::InvalidData)?
+                .parse()
+                .map_err(|_| Error::InvalidData)?;
+            if qp > 51 {
+                return Err(Error::InvalidData);
+            }
+            let bits: u64 = fields
+                .next()
+                .ok_or(Error::InvalidData)?
+                .parse()
+                .map_err(|_| Error::InvalidData)?;
+            let complexity: f64 = fields
+                .next()
+                .ok_or(Error::InvalidData)?
+                .parse()
+                .map_err(|_| Error::InvalidData)?;
+            if !complexity.is_finite() || complexity <= 0.0 {
+                return Err(Error::InvalidData);
+            }
+            let poc: i32 = fields
+                .next()
+                .ok_or(Error::InvalidData)?
+                .parse()
+                .map_err(|_| Error::InvalidData)?;
+            let frame_num: u32 = fields
+                .next()
+                .ok_or(Error::InvalidData)?
+                .parse()
+                .map_err(|_| Error::InvalidData)?;
+            if fields.next().is_some() {
+                return Err(Error::InvalidData);
+            }
+            pictures.push(PassOneStat {
+                display,
+                kind,
+                qp,
+                bits,
+                complexity,
+                poc,
+                frame_num,
+            });
+        }
+        if !saw_magic || pictures.is_empty() {
+            return Err(Error::InvalidData);
+        }
+        pictures.sort_by_key(|picture| picture.display);
+        let first = pictures[0].display;
+        for (i, picture) in pictures.iter().enumerate() {
+            if picture.display != first + i as u32 {
+                return Err(Error::InvalidData);
+            }
+        }
+        Ok(Self {
+            base_qp: base_qp.ok_or(Error::InvalidData)?,
+            bframes: bframes.unwrap_or(0),
+            fps: fps.unwrap_or(DEFAULT_FPS),
+            pictures,
+        })
+    }
+
+    /// Coded sizes in display order, the complexity list of
+    /// [`RateControl::two_pass`].
+    pub fn bits(&self) -> Vec<u64> {
+        self.pictures.iter().map(|picture| picture.bits).collect()
     }
 }
 
@@ -124,6 +361,153 @@ pub struct RateControl {
     ema_bits: Option<f64>,
     frames: u64,
     total_bits: u64,
+    /// Two-pass plan and its running state, when a first pass planned the
+    /// allocation; `None` keeps the one-pass model.
+    two_pass: Option<TwoPassPlan>,
+}
+
+/// State of the second pass of two-pass VBR.
+///
+/// Each picture's QP comes from a rate model anchored at the first pass:
+/// a picture the first pass coded at `analysis_qp` in `c` bits is coded in
+/// `t` bits at `analysis_qp + 6 * log2(c / t)` (size scales as
+/// `2^(-qp/6)`). The target `t` is the planned allocation rescaled by the
+/// remaining budget, so an overspending picture is paid back by the rest of
+/// the sequence instead of being chased by a global QP average.
+#[derive(Debug, Clone)]
+struct TwoPassPlan {
+    /// Planned bit target of each picture; sums to `total_target`.
+    targets: Vec<f64>,
+    /// Complexity the QP model sees per picture: the picture itself, or its
+    /// logical unit's total.
+    model_complexity: Vec<f64>,
+    /// Target the QP model sees per picture (before the remaining-budget
+    /// rescale): the picture's own, or its logical unit's.
+    model_targets: Vec<f64>,
+    /// QP the first pass measured the complexity at.
+    analysis_qp: u8,
+    /// Bits the plan may spend over the whole sequence.
+    total_target: f64,
+    /// Bits spent by coded pictures so far.
+    spent: f64,
+    /// Planned bits of the pictures coded so far.
+    planned_spent: f64,
+}
+
+impl TwoPassPlan {
+    /// Remaining-budget rescale applied to the targets of the next picture.
+    fn scale(&self) -> f64 {
+        let remaining_budget = self.total_target - self.spent;
+        let remaining_plan = self.total_target - self.planned_spent;
+        if remaining_plan > 0.0 {
+            (remaining_budget / remaining_plan).clamp(TWO_PASS_MIN_SCALE, TWO_PASS_MAX_SCALE)
+        } else {
+            1.0
+        }
+    }
+
+    /// Effective target of the picture at `index`: its planned share
+    /// rescaled to spend exactly the remaining budget over the remaining
+    /// plan. `None` past the end of the plan.
+    fn effective_target(&self, index: u32) -> Option<f64> {
+        let &planned = self.targets.get(index as usize)?;
+        Some((planned * self.scale()).max(TWO_PASS_MIN_TARGET))
+    }
+
+    /// QP the rate model asks for the picture at `index`: its model
+    /// complexity against the rescaled model target.
+    fn qp(&self, index: u32) -> Option<u8> {
+        let complexity = *self.model_complexity.get(index as usize)?;
+        let target =
+            (*self.model_targets.get(index as usize)? * self.scale()).max(TWO_PASS_MIN_TARGET);
+        let qp = f64::from(self.analysis_qp) + 6.0 * (complexity / target).log2();
+        Some(qp.round().clamp(0.0, 51.0) as u8)
+    }
+}
+
+/// Allocate `total` bits across `weights`, clamping entry `i` to
+/// `[min(i), max(i)]` and renormalizing afterwards so the entries still sum
+/// to exactly `total`.
+fn allocate(
+    weights: &[f64],
+    total: f64,
+    min: impl Fn(usize) -> f64,
+    max: impl Fn(usize) -> f64,
+) -> Vec<f64> {
+    let weight_sum: f64 = weights.iter().sum();
+    if weights.is_empty() || weight_sum <= 0.0 {
+        return vec![0.0; weights.len()];
+    }
+    let mut targets: Vec<f64> = weights
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (total * w / weight_sum).clamp(min(i), max(i)))
+        .collect();
+    let clamped_sum: f64 = targets.iter().sum();
+    if clamped_sum > 0.0 {
+        let scale = total / clamped_sum;
+        for target in &mut targets {
+            *target *= scale;
+        }
+    }
+    targets
+}
+
+/// Everything one two-pass allocation plan is built from.
+#[derive(Debug, Clone, Copy)]
+pub struct TwoPassConfig<'a> {
+    /// Target bitrate in bits/s.
+    pub bitrate_bps: u64,
+    /// Frame rate, which turns the bitrate into bits per picture.
+    pub fps: f64,
+    /// QP the analysis pass coded at, the rate model's anchor.
+    pub base_qp: u8,
+    /// B pictures between references, which sets the one-pass fallback
+    /// weights.
+    pub bframes: u32,
+    /// Coded size of every analysis-pass picture, in display order.
+    pub pass_one_bits: &'a [u64],
+    /// Picture type of every analysis-pass picture, in display order; may be
+    /// empty, which forces per-picture allocation.
+    pub kinds: &'a [PictureKind],
+    /// Exponent of the complexity-to-bits curve.
+    pub alpha: f64,
+    /// Per-picture or per-logical-picture allocation.
+    pub unit: TwoPassUnit,
+}
+
+impl<'a> TwoPassConfig<'a> {
+    /// Per-picture allocation without picture types.
+    pub fn pictures(
+        bitrate_bps: u64,
+        fps: f64,
+        base_qp: u8,
+        bframes: u32,
+        pass_one_bits: &'a [u64],
+        alpha: f64,
+    ) -> Self {
+        Self {
+            bitrate_bps,
+            fps,
+            base_qp,
+            bframes,
+            pass_one_bits,
+            kinds: &[],
+            alpha,
+            unit: TwoPassUnit::Picture,
+        }
+    }
+}
+
+/// How two-pass targets are grouped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TwoPassUnit {
+    /// Every picture is allocated on its own.
+    Picture,
+    /// A reference picture and the B pictures that follow it in display
+    /// order form one logical picture: the group's total complexity sets one
+    /// QP for all of them, and the B QP offset differentiates within it.
+    Logical,
 }
 
 impl RateControl {
@@ -132,44 +516,201 @@ impl RateControl {
     pub fn new(bitrate_bps: u64, fps: f64, base_qp: u8, bframes: u32) -> Self {
         let mix_weight =
             (PICTURE_WEIGHT[1] + f64::from(bframes) * PICTURE_WEIGHT[2]) / f64::from(bframes + 1);
+        let target_bits_per_frame = bitrate_bps as f64 / fps;
         Self {
-            target_bits_per_frame: bitrate_bps as f64 / fps,
+            target_bits_per_frame,
             mix_weight,
             current_qp: f64::from(base_qp),
             ema_bits: None,
             frames: 0,
             total_bits: 0,
+            two_pass: None,
         }
     }
 
-    /// Bit target of one picture of `kind`: its share of the frame budget.
-    pub fn picture_target(&self, kind: PictureKind) -> f64 {
+    /// Pass-2 controller for two-pass VBR: the first pass coded the whole
+    /// sequence at `analysis_qp` and recorded each picture's size, which
+    /// allocates the second pass's bits.
+    ///
+    /// A picture of pass-1 size `c` gets a share of the total budget
+    /// proportional to `c^alpha` (see [`TWO_PASS_ALPHA`]), clamped to
+    /// [`TWO_PASS_MIN_SHARE`]..[`TWO_PASS_MAX_SHARE`] of the average picture
+    /// and renormalized to the exact total. The second pass derives each
+    /// picture's QP from the pass-1 rate curve and the remaining budget (see
+    /// [`TwoPassPlan`]), so the total converges on the sequence budget
+    /// without the one-pass controller's per-picture oscillation.
+    pub fn two_pass(
+        bitrate_bps: u64,
+        fps: f64,
+        base_qp: u8,
+        bframes: u32,
+        pass_one_bits: &[u64],
+        alpha: f64,
+    ) -> Self {
+        Self::two_pass_grouped(TwoPassConfig::pictures(
+            bitrate_bps,
+            fps,
+            base_qp,
+            bframes,
+            pass_one_bits,
+            alpha,
+        ))
+    }
+
+    /// Two-pass allocation from a full [`TwoPassConfig`]: grouped into
+    /// logical pictures when its `unit` is [`TwoPassUnit::Logical`] and
+    /// `kinds` describes every picture in display order, so a reference
+    /// picture and the B pictures that follow it form one unit whose total
+    /// complexity sets one QP for the group. Falls back to per-picture
+    /// allocation when a kind is missing.
+    pub fn two_pass_grouped(config: TwoPassConfig<'_>) -> Self {
+        let TwoPassConfig {
+            bitrate_bps,
+            fps,
+            base_qp,
+            bframes,
+            pass_one_bits,
+            kinds,
+            alpha,
+            unit,
+        } = config;
+        let mut rc = Self::new(bitrate_bps, fps, base_qp, bframes);
+        if pass_one_bits.is_empty() {
+            return rc;
+        }
+        let average = rc.target_bits_per_frame;
+        let total_target = average * pass_one_bits.len() as f64;
+        let min_target = average * TWO_PASS_MIN_SHARE;
+        let max_target = average * TWO_PASS_MAX_SHARE;
+        let (targets, model_complexity, model_targets) =
+            if unit == TwoPassUnit::Logical && kinds.len() == pass_one_bits.len() {
+                // Group display order into [anchor, following B pictures]
+                // ranges. The first picture is always an anchor in practice.
+                let mut units: Vec<(usize, usize)> = Vec::new();
+                let mut start = 0;
+                for (i, &kind) in kinds.iter().enumerate() {
+                    if i > start && kind != PictureKind::B {
+                        units.push((start, i));
+                        start = i;
+                    }
+                }
+                units.push((start, kinds.len()));
+                let complexities: Vec<f64> = units
+                    .iter()
+                    .map(|&(s, e)| pass_one_bits[s..e].iter().map(|&b| b.max(1) as f64).sum())
+                    .collect();
+                let weights: Vec<f64> = complexities.iter().map(|c| c.powf(alpha)).collect();
+                // Clamp a unit against the average picture times its size.
+                let unit_targets = allocate(
+                    &weights,
+                    total_target,
+                    |u| min_target * units[u].1.saturating_sub(units[u].0) as f64,
+                    |u| max_target * units[u].1.saturating_sub(units[u].0) as f64,
+                );
+                let mut targets = vec![0.0; pass_one_bits.len()];
+                let mut model_complexity = vec![0.0; pass_one_bits.len()];
+                let mut model_targets = vec![0.0; pass_one_bits.len()];
+                for (u, &(s, e)) in units.iter().enumerate() {
+                    let member_weights: Vec<f64> = pass_one_bits[s..e]
+                        .iter()
+                        .map(|&bits| (bits.max(1) as f64).powf(alpha))
+                        .collect();
+                    let member_sum: f64 = member_weights.iter().sum();
+                    for i in s..e {
+                        let share = if member_sum > 0.0 {
+                            member_weights[i - s] / member_sum
+                        } else {
+                            1.0 / (e - s) as f64
+                        };
+                        targets[i] = unit_targets[u] * share;
+                        model_complexity[i] = complexities[u];
+                        model_targets[i] = unit_targets[u];
+                    }
+                }
+                (targets, model_complexity, model_targets)
+            } else {
+                let weights: Vec<f64> = pass_one_bits
+                    .iter()
+                    .map(|&bits| (bits.max(1) as f64).powf(alpha))
+                    .collect();
+                let targets = allocate(&weights, total_target, |_| min_target, |_| max_target);
+                let model_complexity = pass_one_bits
+                    .iter()
+                    .map(|&bits| bits.max(1) as f64)
+                    .collect();
+                let model_targets = targets.clone();
+                (targets, model_complexity, model_targets)
+            };
+        rc.two_pass = Some(TwoPassPlan {
+            targets,
+            model_complexity,
+            model_targets,
+            analysis_qp: base_qp,
+            total_target,
+            spent: 0.0,
+            planned_spent: 0.0,
+        });
+        rc
+    }
+
+    /// Whether a first pass planned this controller's allocation.
+    pub fn is_two_pass(&self) -> bool {
+        self.two_pass.is_some()
+    }
+
+    /// Bit target of one picture of `kind` at plan index `index` (display
+    /// order): the planned target under two-pass control, else its share of
+    /// the frame budget.
+    pub fn picture_target(&self, kind: PictureKind, index: u32) -> f64 {
+        if let Some(plan) = &self.two_pass
+            && let Some(target) = plan.effective_target(index)
+        {
+            return target;
+        }
         self.target_bits_per_frame * PICTURE_WEIGHT[kind.index()] / self.mix_weight
     }
 
-    /// QP for the next picture of `kind`: the base QP until the first
-    /// measurement, then the anchor shifted by the picture's bit share.
-    pub fn qp_for_picture(&self, kind: PictureKind) -> u8 {
-        let share = PICTURE_WEIGHT[kind.index()] / self.mix_weight;
-        let offset = -6.0 * share.log2();
+    /// QP for the next picture of `kind` at plan index `index`: the rate
+    /// model QP under two-pass control, else the anchor shifted by the
+    /// picture's bit share.
+    pub fn qp_for_picture(&self, kind: PictureKind, index: u32) -> u8 {
+        if let Some(plan) = &self.two_pass
+            && let Some(qp) = plan.qp(index)
+        {
+            return qp;
+        }
+        let target = self.picture_target(kind, index);
+        let offset = (-6.0 * (target / self.target_bits_per_frame).log2())
+            .clamp(-TWO_PASS_MAX_QP_OFFSET, TWO_PASS_MAX_QP_OFFSET);
         (self.current_qp + offset).round().clamp(0.0, 51.0) as u8
     }
 
     /// QP for the next picture, assuming an average (P) picture.
     pub fn qp_for_next(&self) -> u8 {
-        self.qp_for_picture(PictureKind::P)
+        self.qp_for_picture(PictureKind::P, 0)
     }
 
     /// Record one coded picture of `bits` bits and adjust the anchor QP.
     pub fn record(&mut self, bits: u64) {
-        self.record_picture(bits, PictureKind::P);
+        self.record_picture(bits, PictureKind::P, 0);
     }
 
-    /// Record one coded picture of `kind` of `bits` bits and adjust the
-    /// anchor QP: the size is normalized to an average picture first, so a
-    /// cheap B picture does not drag the whole stream's QP down.
-    pub fn record_picture(&mut self, bits: u64, kind: PictureKind) {
-        let normalized = bits as f64 * self.mix_weight / PICTURE_WEIGHT[kind.index()];
+    /// Record one coded picture of `kind` of `bits` bits at plan index
+    /// `index` and adjust the anchor QP: the size is normalized to an
+    /// average picture first, so a cheap B picture does not drag the whole
+    /// stream's QP down.
+    pub fn record_picture(&mut self, bits: u64, kind: PictureKind, index: u32) {
+        if let Some(plan) = &mut self.two_pass
+            && let Some(&planned) = plan.targets.get(index as usize)
+        {
+            plan.spent += bits as f64;
+            plan.planned_spent += planned;
+            self.frames += 1;
+            self.total_bits += bits;
+            return;
+        }
+        let target = self.picture_target(kind, index);
+        let normalized = bits as f64 * self.target_bits_per_frame / target.max(1.0);
         let ema = match self.ema_bits {
             None => normalized,
             Some(ema) => EMA_ALPHA * normalized + (1.0 - EMA_ALPHA) * ema,
@@ -280,13 +821,14 @@ mod tests {
         // With two B pictures per anchor, B pictures get the highest QP
         // (smallest share), I pictures the lowest.
         let rc = RateControl::new(100_000, 25.0, 26, 2);
-        let i = rc.qp_for_picture(PictureKind::I);
-        let p = rc.qp_for_picture(PictureKind::P);
-        let b = rc.qp_for_picture(PictureKind::B);
+        let i = rc.qp_for_picture(PictureKind::I, 0);
+        let p = rc.qp_for_picture(PictureKind::P, 0);
+        let b = rc.qp_for_picture(PictureKind::B, 0);
         assert!(i < p && p < b, "I {i} P {p} B {b}");
         // One P and its two B pictures spend exactly three frame targets.
-        let mix =
-            (rc.picture_target(PictureKind::P) + 2.0 * rc.picture_target(PictureKind::B)) / 3.0;
+        let mix = (rc.picture_target(PictureKind::P, 0)
+            + 2.0 * rc.picture_target(PictureKind::B, 0))
+            / 3.0;
         assert!((mix - rc.target_bits_per_frame).abs() < 1e-9);
     }
 
@@ -295,10 +837,224 @@ mod tests {
         // The same raw size is a bigger overspend for a B picture (smaller
         // budget), so it raises the anchor more than a P picture would.
         let mut p = RateControl::new(100_000, 25.0, 26, 2);
-        p.record_picture(16_000, PictureKind::P);
+        p.record_picture(16_000, PictureKind::P, 0);
         let mut b = RateControl::new(100_000, 25.0, 26, 2);
-        b.record_picture(16_000, PictureKind::B);
+        b.record_picture(16_000, PictureKind::B, 0);
         assert!(b.current_qp > p.current_qp);
+    }
+
+    #[test]
+    fn two_pass_plan_spends_the_sequence_budget() {
+        let bits = [40_000, 4_000, 4_000, 8_000, 2_000];
+        let rc = RateControl::two_pass(100_000, 25.0, 26, 0, &bits, TWO_PASS_ALPHA);
+        assert!(rc.is_two_pass());
+        let total: f64 = (0..bits.len() as u32)
+            .map(|i| rc.picture_target(PictureKind::P, i))
+            .sum();
+        let expected = 4_000.0 * bits.len() as f64;
+        assert!(
+            (total - expected).abs() < 1e-6 * expected,
+            "{total} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn two_pass_gives_harder_pictures_more_bits() {
+        let bits = [2_000, 20_000];
+        let rc = RateControl::two_pass(100_000, 25.0, 26, 0, &bits, TWO_PASS_ALPHA);
+        assert!(rc.picture_target(PictureKind::P, 1) > rc.picture_target(PictureKind::P, 0));
+    }
+
+    #[test]
+    fn two_pass_alpha_one_is_constant_quality() {
+        // alpha = 1 allocates bits in proportion to complexity, which the
+        // rate model codes at one QP for every picture.
+        let bits = [2_000, 8_000, 20_000, 1_000];
+        let rc = RateControl::two_pass(100_000, 25.0, 26, 0, &bits, 1.0);
+        let q0 = rc.qp_for_picture(PictureKind::P, 0);
+        for i in 1..bits.len() as u32 {
+            assert_eq!(rc.qp_for_picture(PictureKind::P, i), q0, "picture {i}");
+        }
+    }
+
+    #[test]
+    fn two_pass_qp_follows_the_rate_model() {
+        // Every picture measured 16000 bits but is planned 4000: 4x too
+        // many bits is 6 * log2(4) = 12 QP above the analysis QP.
+        let bits = [16_000u64; 2];
+        let rc = RateControl::two_pass(100_000, 25.0, 26, 0, &bits, 1.0);
+        assert_eq!(rc.qp_for_picture(PictureKind::P, 0), 38);
+    }
+
+    #[test]
+    fn two_pass_spend_pulls_later_targets_down() {
+        let bits = [4_000u64; 4];
+        let mut rc = RateControl::two_pass(100_000, 25.0, 26, 0, &bits, 0.6);
+        let before = rc.picture_target(PictureKind::P, 1);
+        rc.record_picture(12_000, PictureKind::P, 0);
+        let after = rc.picture_target(PictureKind::P, 1);
+        assert!(after < before);
+        // Only the unspent budget remains for the last three pictures.
+        let total: f64 = (1..4).map(|i| rc.picture_target(PictureKind::P, i)).sum();
+        assert!((total - 4_000.0).abs() < 1e-6, "{total}");
+    }
+
+    #[test]
+    fn two_pass_extreme_shares_stay_bounded() {
+        let bits = [1, 1_000_000];
+        let rc = RateControl::two_pass(100_000, 25.0, 26, 0, &bits, TWO_PASS_ALPHA);
+        let trivial = rc.picture_target(PictureKind::P, 0);
+        let hard = rc.picture_target(PictureKind::P, 1);
+        // The trivial picture never gets more than the average, and the
+        // hard one gets far more, without saturating the QP range alone.
+        assert!(
+            trivial < 4_000.0 && hard > trivial * 10.0,
+            "{trivial} {hard}"
+        );
+        assert!(hard <= 4_000.0 * TWO_PASS_MAX_SHARE * (1.0 + 1e-9));
+        let total = trivial + hard;
+        assert!((total - 8_000.0).abs() < 1e-6, "{total}");
+    }
+
+    #[test]
+    fn two_pass_missing_index_falls_back_to_type_shares() {
+        let rc = RateControl::two_pass(100_000, 25.0, 26, 0, &[4_000], TWO_PASS_ALPHA);
+        assert_eq!(
+            rc.picture_target(PictureKind::I, 7),
+            rc.target_bits_per_frame * PICTURE_WEIGHT[0] / rc.mix_weight
+        );
+    }
+
+    #[test]
+    fn two_pass_records_its_own_spend() {
+        let bits = [4_000u64; 2];
+        let mut rc = RateControl::two_pass(100_000, 25.0, 26, 0, &bits, TWO_PASS_ALPHA);
+        rc.record_picture(4_000, PictureKind::P, 0);
+        assert_eq!(rc.frames(), 1);
+        assert_eq!(rc.achieved_bitrate(25.0), Some(100_000.0));
+    }
+
+    #[test]
+    fn stats_file_roundtrips() {
+        let stats = TwoPassStats {
+            base_qp: 26,
+            bframes: 2,
+            fps: 25.0,
+            pictures: vec![
+                PassOneStat {
+                    display: 0,
+                    kind: PictureKind::I,
+                    qp: 26,
+                    bits: 4_000,
+                    complexity: 4_000.0,
+                    poc: 0,
+                    frame_num: 0,
+                },
+                PassOneStat {
+                    display: 1,
+                    kind: PictureKind::B,
+                    qp: 28,
+                    bits: 800,
+                    complexity: 800.0 * 2f64.powf(2.0 / 6.0),
+                    poc: 4,
+                    frame_num: 1,
+                },
+            ],
+        };
+        let mut text = TwoPassStats::header(stats.base_qp, stats.bframes, stats.fps);
+        for picture in &stats.pictures {
+            text.push_str(&TwoPassStats::picture_line(picture));
+        }
+        let parsed = TwoPassStats::parse(&text).unwrap();
+        assert_eq!(parsed, stats);
+        assert_eq!(parsed.bits(), vec![4_000, 800]);
+    }
+
+    #[test]
+    fn stats_parse_rejects_garbage() {
+        assert!(TwoPassStats::parse("").is_err());
+        // Unknown picture type.
+        assert!(
+            TwoPassStats::parse("# oxmpeg-two-pass-stats v1 base_qp=26\n0 X 26 100 100.0 0 0\n")
+                .is_err()
+        );
+        // Non-contiguous display indices.
+        assert!(
+            TwoPassStats::parse(
+                "# oxmpeg-two-pass-stats v1 base_qp=26\n0 I 26 100 100.0 0 0\n2 P 26 100 100.0 2 1\n"
+            )
+            .is_err()
+        );
+        // Missing magic.
+        assert!(TwoPassStats::parse("0 I 26 100 100.0 0 0\n").is_err());
+    }
+
+    #[test]
+    fn logical_units_share_one_qp_per_group() {
+        let bits = [10_000u64, 1_000, 1_000, 40_000, 1_000, 1_000];
+        let kinds = [
+            PictureKind::I,
+            PictureKind::B,
+            PictureKind::B,
+            PictureKind::P,
+            PictureKind::B,
+            PictureKind::B,
+        ];
+        let rc = RateControl::two_pass_grouped(TwoPassConfig {
+            bitrate_bps: 100_000,
+            fps: 25.0,
+            base_qp: 26,
+            bframes: 2,
+            pass_one_bits: &bits,
+            kinds: &kinds,
+            alpha: TWO_PASS_ALPHA,
+            unit: TwoPassUnit::Logical,
+        });
+        // Every picture of a unit gets the unit's QP.
+        for member in [1, 2] {
+            assert_eq!(
+                rc.qp_for_picture(PictureKind::I, 0),
+                rc.qp_for_picture(PictureKind::B, member)
+            );
+        }
+        for member in [4, 5] {
+            assert_eq!(
+                rc.qp_for_picture(PictureKind::P, 3),
+                rc.qp_for_picture(PictureKind::B, member)
+            );
+        }
+        // The harder unit gets the higher QP.
+        assert!(rc.qp_for_picture(PictureKind::P, 3) > rc.qp_for_picture(PictureKind::I, 0));
+        // Unit targets still spend the whole sequence budget.
+        let total: f64 = (0..6).map(|i| rc.picture_target(PictureKind::P, i)).sum();
+        assert!((total - 4_000.0 * 6.0).abs() < 1e-6, "{total}");
+        // Without kinds the logical request falls back to per-picture.
+        let fallback = RateControl::two_pass_grouped(TwoPassConfig {
+            bitrate_bps: 100_000,
+            fps: 25.0,
+            base_qp: 26,
+            bframes: 2,
+            pass_one_bits: &bits,
+            kinds: &[],
+            alpha: TWO_PASS_ALPHA,
+            unit: TwoPassUnit::Logical,
+        });
+        let picture = RateControl::two_pass(100_000, 25.0, 26, 2, &bits, TWO_PASS_ALPHA);
+        for i in 0..6 {
+            assert_eq!(
+                fallback.qp_for_picture(PictureKind::P, i),
+                picture.qp_for_picture(PictureKind::P, i)
+            );
+        }
+    }
+
+    #[test]
+    fn two_pass_alpha_changes_the_allocation() {
+        let bits = [2_000, 8_000, 20_000, 1_000];
+        let flat = RateControl::two_pass(100_000, 25.0, 26, 0, &bits, 0.4);
+        let steep = RateControl::two_pass(100_000, 25.0, 26, 0, &bits, 0.8);
+        // A steeper exponent gives the hardest picture a larger share.
+        assert!(steep.picture_target(PictureKind::P, 2) > flat.picture_target(PictureKind::P, 2));
     }
 
     #[test]

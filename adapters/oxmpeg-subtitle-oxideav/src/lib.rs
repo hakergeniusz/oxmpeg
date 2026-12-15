@@ -45,7 +45,7 @@ use oxmpeg_core::frame::{Frame as WFrame, FrameData, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet as WPacket, PacketFlags as WPacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat as WPixel;
-use oxmpeg_core::rational::Rational;
+use oxmpeg_core::rational::{Rational, rescale_q};
 
 const NOPTS: i64 = i64::MIN;
 const CARRIER_KIND_KEY: &str = "oxmpeg.subtitle.kind";
@@ -67,6 +67,83 @@ fn to_w_error(e: oxideav_core::Error) -> Error {
 
 fn us_time_base() -> Rational {
     Rational::new(1, 1_000_000)
+}
+
+/// Input timestamp base for packets fed to the decoder. CodecParameters
+/// normally leaves this unset (0/1); an unset base keeps the historical
+/// contract that packet timestamps are already microseconds. Callers that
+/// demux from Matroska pass the stream time base (usually 1/1000) here so
+/// block timestamps rescale to microseconds instead of being read as-is.
+fn input_time_base(params: &WParams) -> Rational {
+    let tb = params.time_base;
+    if tb.num > 0 && tb.den > 0 && tb != Rational::new(1, 1) {
+        tb
+    } else {
+        us_time_base()
+    }
+}
+
+fn to_us(value: i64, tb: Rational) -> i64 {
+    rescale_q(value, tb, us_time_base())
+}
+
+fn format_srt_timestamp(us: i64) -> String {
+    let us = us.max(0);
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        us / 3_600_000_000,
+        (us / 60_000_000) % 60,
+        (us / 1_000_000) % 60,
+        (us / 1_000) % 1000
+    )
+}
+
+fn format_vtt_timestamp(us: i64) -> String {
+    let us = us.max(0);
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        us / 3_600_000_000,
+        (us / 60_000_000) % 60,
+        (us / 1_000_000) % 60,
+        (us / 1_000) % 1000
+    )
+}
+
+/// Adapt a packet payload to the form the oxideav parser accepts.
+/// Matroska carries subtitle blocks as bare text (S_TEXT/UTF8) or as
+/// id/settings/text lines (D_WEBVTT/SUBTITLES) with timing in the block
+/// timestamps (FFmpeg matroska_parse_webvtt strips the two header lines
+/// on demux). The oxideav parsers expect a timing line, so synthesize
+/// one from the microsecond packet timestamps when none is present.
+fn adapt_text_payload(kind: TextKind, data: &[u8], start_us: i64, duration_us: i64) -> Vec<u8> {
+    let text = String::from_utf8_lossy(data);
+    let has_timing = text.lines().take(2).any(|l| l.contains("-->"));
+    if has_timing {
+        return data.to_vec();
+    }
+    let end_us = start_us.saturating_add(duration_us.max(0));
+    match kind {
+        TextKind::Srt => format!(
+            "{} --> {}\n{}",
+            format_srt_timestamp(start_us),
+            format_srt_timestamp(end_us),
+            text
+        )
+        .into_bytes(),
+        TextKind::WebVtt => {
+            let body = match text.splitn(3, '\n').collect::<Vec<_>>().as_slice() {
+                [_, _, rest] => *rest,
+                _ => &text,
+            };
+            format!(
+                "{} --> {}\n{}",
+                format_vtt_timestamp(start_us),
+                format_vtt_timestamp(end_us),
+                body
+            )
+            .into_bytes()
+        }
+    }
 }
 
 /// Which upstream factory (`oxideav_subtitle::codec`) opens the stream.
@@ -228,17 +305,21 @@ fn frame_to_subtitle(frame: &WFrame, kind: TextKind) -> Result<WSubtitle> {
 pub struct OxideavTextSubtitleDecoder {
     inner: Box<dyn ODecoder>,
     kind: TextKind,
+    /// Timestamp base of incoming packets (see input_time_base).
+    input_tb: Rational,
     frames: VecDeque<WFrame>,
     draining: bool,
 }
 
 impl OxideavTextSubtitleDecoder {
     fn new(params: WParams, kind: TextKind) -> Result<Self> {
+        let input_tb = input_time_base(&params);
         let inner = oxideav_subtitle::codec::make_decoder(&decoder_params(&params, kind))
             .map_err(to_w_error)?;
         Ok(Self {
             inner,
             kind,
+            input_tb,
             frames: VecDeque::new(),
             draining: false,
         })
@@ -263,19 +344,26 @@ impl WDecoder for OxideavTextSubtitleDecoder {
         self.drain_frames()?;
         match packet {
             Some(pkt) => {
-                let mut op = OPacket::new(
-                    0,
-                    oxideav_core::TimeBase::new(1, 1_000_000),
-                    pkt.data.data().to_vec(),
-                );
+                let start_us = if pkt.pts != NOPTS {
+                    to_us(pkt.pts, self.input_tb)
+                } else {
+                    0
+                };
+                let duration_us = if pkt.duration > 0 {
+                    to_us(pkt.duration, self.input_tb)
+                } else {
+                    0
+                };
+                let data = adapt_text_payload(self.kind, pkt.data.data(), start_us, duration_us);
+                let mut op = OPacket::new(0, oxideav_core::TimeBase::new(1, 1_000_000), data);
                 if pkt.pts != NOPTS {
-                    op.pts = Some(pkt.pts);
+                    op.pts = Some(start_us);
                 }
                 if pkt.dts != NOPTS {
-                    op.dts = Some(pkt.dts);
+                    op.dts = Some(to_us(pkt.dts, self.input_tb));
                 }
                 if pkt.duration > 0 {
-                    op.duration = Some(pkt.duration);
+                    op.duration = Some(duration_us);
                 }
                 if pkt.flags.contains(WPacketFlags::KEY) {
                     op.flags.keyframe = true;
@@ -578,6 +666,49 @@ mod tests {
         assert!(oxmpeg_codec::registry::find_decoder_by_name("webvtt_oxideav").is_some());
         assert!(oxmpeg_codec::registry::find_encoder_by_name("srt_oxideav").is_some());
         assert!(oxmpeg_codec::registry::find_encoder_by_name("webvtt_oxideav").is_some());
+    }
+
+    #[test]
+    fn matroska_plain_text_payloads_decode_with_packet_timestamps() {
+        // S_TEXT/UTF8 blocks carry bare text; timing is in the block
+        // timestamps (here milliseconds, via params.time_base).
+        let mut params = WParams::new(CodecId::SubSrt, MediaType::Subtitle);
+        params.time_base = Rational::new(1, 1000);
+        let mut dec = oxmpeg_codec::registry::find_decoder(CodecId::SubSrt)
+            .expect("srt decoder factory")
+            .create(params)
+            .unwrap();
+        let mut pkt = WPacket::from_slice(b"Hello Oxmpeg\nsecond line");
+        pkt.pts = 1000;
+        pkt.dts = 1000;
+        pkt.duration = 2500;
+        dec.send_packet(Some(&pkt)).unwrap();
+        let frame = dec.receive_frame().unwrap();
+        assert_eq!(frame.pts, 1_000_000);
+        assert_eq!(frame.duration, 2_500_000);
+        let text = carrier_text(&frame).unwrap();
+        assert!(text.contains("Hello Oxmpeg"), "carrier: {text}");
+        assert!(text.contains("second line"), "carrier: {text}");
+
+        // D_WEBVTT/SUBTITLES blocks are <id>/<settings>/<text> with
+        // empty id and settings here, exactly as FFmpeg writes them.
+        let mut params = WParams::new(CodecId::SubWebvtt, MediaType::Subtitle);
+        params.time_base = Rational::new(1, 1000);
+        let mut dec = oxmpeg_codec::registry::find_decoder(CodecId::SubWebvtt)
+            .expect("webvtt decoder factory")
+            .create(params)
+            .unwrap();
+        let mut pkt = WPacket::from_slice(b"\n\nHello Oxmpeg\nsecond line");
+        pkt.pts = 5250;
+        pkt.dts = 5250;
+        pkt.duration = 1750;
+        dec.send_packet(Some(&pkt)).unwrap();
+        let frame = dec.receive_frame().unwrap();
+        assert_eq!(frame.pts, 5_250_000);
+        assert_eq!(frame.duration, 1_750_000);
+        let text = carrier_text(&frame).unwrap();
+        assert!(text.contains("Hello Oxmpeg"), "carrier: {text}");
+        assert!(text.contains("second line"), "carrier: {text}");
     }
 
     #[test]

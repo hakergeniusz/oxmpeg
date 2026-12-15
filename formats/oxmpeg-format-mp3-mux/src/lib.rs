@@ -276,6 +276,7 @@ impl MuxerFactory for Mp3MuxerFactory {
             flags: OutputFormatFlags::empty(),
             audio_codec: CodecId::Mp3,
             video_codec: CodecId::None,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }

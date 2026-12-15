@@ -58,11 +58,15 @@ pub struct IntraNeighbors<'a> {
 
 /// Reference samples in FFmpeg's layout: `top[0..2*size]`, `left[0..2*size]`
 /// plus the shared corner sample `top[-1] == left[-1]`.
+///
+/// Fixed-capacity arrays: the caller passes `log2_size` alongside, so only
+/// the first `2 * size` entries are meaningful. This keeps intra prediction
+/// allocation-free per transform block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntraRefSamples {
     pub corner: u16,
-    pub top: Vec<u16>,
-    pub left: Vec<u16>,
+    pub top: [u16; 2 * MAX_TB_SIZE],
+    pub left: [u16; 2 * MAX_TB_SIZE],
 }
 
 /// Flags controlling the reference-sample smoothing filter.
@@ -93,13 +97,27 @@ pub fn build_reference_samples(
     neighbors: IntraNeighbors<'_>,
     bit_depth: u8,
 ) -> Result<IntraRefSamples> {
-    let size = check_size(log2_size)?;
+    check_size(log2_size)?;
     check_bit_depth(bit_depth)?;
+    Ok(match log2_size {
+        2 => build_reference_samples_impl::<2>(neighbors, bit_depth),
+        3 => build_reference_samples_impl::<3>(neighbors, bit_depth),
+        4 => build_reference_samples_impl::<4>(neighbors, bit_depth),
+        5 => build_reference_samples_impl::<5>(neighbors, bit_depth),
+        _ => unreachable!("check_size rejects log2_size > 5"),
+    })
+}
 
+fn build_reference_samples_impl<const LOG2: u8>(
+    neighbors: IntraNeighbors<'_>,
+    bit_depth: u8,
+) -> IntraRefSamples {
+    let size = 1usize << LOG2;
+    let default = refs_default(bit_depth);
     let mut refs = IntraRefSamples {
-        corner: neighbors.top_left.unwrap_or(1 << (bit_depth - 1)),
-        top: vec![refs_default(bit_depth); 2 * size],
-        left: vec![refs_default(bit_depth); 2 * size],
+        corner: neighbors.top_left.unwrap_or(default),
+        top: [default; 2 * MAX_TB_SIZE],
+        left: [default; 2 * MAX_TB_SIZE],
     };
 
     let cand_up_left = neighbors.top_left.is_some();
@@ -109,16 +127,16 @@ pub fn build_reference_samples(
     let cand_bottom_left = neighbors.bottom_left.is_some();
 
     if let Some(top) = neighbors.top {
-        extend(&mut refs.top, 0, top, bit_depth);
+        extend(&mut refs.top[..2 * size], 0, top, bit_depth);
     }
     if let Some(top_right) = neighbors.top_right {
-        extend(&mut refs.top, size, top_right, bit_depth);
+        extend(&mut refs.top[..2 * size], size, top_right, bit_depth);
     }
     if let Some(left) = neighbors.left {
-        extend(&mut refs.left, 0, left, bit_depth);
+        extend(&mut refs.left[..2 * size], 0, left, bit_depth);
     }
     if let Some(bottom_left) = neighbors.bottom_left {
-        extend(&mut refs.left, size, bottom_left, bit_depth);
+        extend(&mut refs.left[..2 * size], size, bottom_left, bit_depth);
     }
 
     let extend_range = |buf: &mut [u16], start: usize, len: usize, value: u16| {
@@ -166,7 +184,7 @@ pub fn build_reference_samples(
         extend_range(&mut refs.top, size, size, v);
     }
 
-    Ok(refs)
+    refs
 }
 
 #[inline]
@@ -302,7 +320,11 @@ pub fn filter_reference_samples(
     if strong {
         refs.corner = ref_filter_strong(refs.corner, &mut refs.left, &mut refs.top);
     } else {
-        refs.corner = ref_filter_3tap(refs.corner, &mut refs.left, &mut refs.top)?;
+        refs.corner = ref_filter_3tap(
+            refs.corner,
+            &mut refs.left[..2 * size],
+            &mut refs.top[..2 * size],
+        )?;
     }
     Ok(())
 }
@@ -330,19 +352,34 @@ pub fn intra_predict(
             have: dst.len(),
         });
     }
-    if refs.top.len() < 2 * size || refs.left.len() < 2 * size {
-        return Err(DspError::BufferTooSmall {
-            what: "intra reference samples",
-            need: 2 * size,
-            have: refs.top.len().min(refs.left.len()),
-        });
+    // The reference arrays are fixed capacity (2 * MAX_TB_SIZE), and size is
+    // at most MAX_TB_SIZE, so they always hold 2 * size samples.
+    match log2_size {
+        2 => predict_block::<2>(dst, dst_stride, mode, c_idx, refs, bit_depth),
+        3 => predict_block::<3>(dst, dst_stride, mode, c_idx, refs, bit_depth),
+        4 => predict_block::<4>(dst, dst_stride, mode, c_idx, refs, bit_depth),
+        5 => predict_block::<5>(dst, dst_stride, mode, c_idx, refs, bit_depth),
+        _ => unreachable!("check_size rejects log2_size > 5"),
     }
+}
+
+/// Size-specialised mode dispatch: every kernel gets the block size as a
+/// compile-time constant, so inner loops unroll and bounds checks vanish.
+#[inline(always)]
+fn predict_block<const LOG2: u8>(
+    dst: &mut [u16],
+    dst_stride: usize,
+    mode: IntraPredMode,
+    c_idx: usize,
+    refs: &IntraRefSamples,
+    bit_depth: u8,
+) -> Result<()> {
     match mode {
-        IntraPredMode::Planar => pred_planar(dst, dst_stride, log2_size, refs),
-        IntraPredMode::DC => pred_dc(dst, dst_stride, log2_size, c_idx, refs),
-        IntraPredMode::Angular(mode_byte) => pred_angular(
-            dst, dst_stride, log2_size, c_idx, mode_byte, refs, bit_depth,
-        )?,
+        IntraPredMode::Planar => pred_planar::<LOG2>(dst, dst_stride, refs),
+        IntraPredMode::DC => pred_dc::<LOG2>(dst, dst_stride, c_idx, refs),
+        IntraPredMode::Angular(mode_byte) => {
+            pred_angular::<LOG2>(dst, dst_stride, c_idx, mode_byte, refs, bit_depth)?
+        }
     }
     Ok(())
 }
@@ -366,36 +403,37 @@ pub fn intra_predict_with_neighbors(
 }
 
 /// `FUNC(pred_planar)`: bilateral interpolation between the four edges.
-fn pred_planar(dst: &mut [u16], stride: usize, log2_size: u8, refs: &IntraRefSamples) {
-    let size = 1usize << log2_size;
-    let shift = log2_size + 1;
+fn pred_planar<const LOG2: u8>(dst: &mut [u16], stride: usize, refs: &IntraRefSamples) {
+    let size = 1usize << LOG2;
+    let shift = LOG2 + 1;
     let top_right = i32::from(refs.top[size]);
     let bottom_left = i32::from(refs.left[size]);
     let tops = &refs.top[..size];
     for y in 0..size {
         let left_y = i32::from(refs.left[y]);
-        // `(size - 1 - x) * left_y + (x + 1) * top_right` is affine in x:
-        // evaluate it at x = 0 and add the constant step per column.
-        let mut a = (size as i32 - 1) * left_y + top_right;
+        // `(size - 1 - x) * left_y + (x + 1) * top_right` is affine in x, and
+        // the remaining terms are constant per row, so each sample is one
+        // multiply-add. Written without the running accumulator so the inner
+        // loop vectorises.
+        let base =
+            (size as i32 - 1) * left_y + top_right + (y as i32 + 1) * bottom_left + size as i32;
         let step = top_right - left_y;
-        let c = (y + 1) as i32 * bottom_left + size as i32;
         let lsy = (size - 1 - y) as i32;
         let row = &mut dst[y * stride..y * stride + size];
-        for (d, &tx) in row.iter_mut().zip(tops) {
-            *d = ((a + lsy * i32::from(tx) + c) >> shift) as u16;
-            a += step;
+        for (x, (d, &tx)) in row.iter_mut().zip(tops).enumerate() {
+            *d = ((base + lsy * i32::from(tx) + step * x as i32) >> shift) as u16;
         }
     }
 }
 
 /// `FUNC(pred_dc)` with the luma first-row/first-column smoothing.
-fn pred_dc(dst: &mut [u16], stride: usize, log2_size: u8, c_idx: usize, refs: &IntraRefSamples) {
-    let size = 1usize << log2_size;
+fn pred_dc<const LOG2: u8>(dst: &mut [u16], stride: usize, c_idx: usize, refs: &IntraRefSamples) {
+    let size = 1usize << LOG2;
     let mut dc = size as i32;
     for i in 0..size {
         dc += i32::from(refs.left[i]) + i32::from(refs.top[i]);
     }
-    dc >>= log2_size + 1;
+    dc >>= LOG2 + 1;
     for y in 0..size {
         dst[y * stride..y * stride + size].fill(dc as u16);
     }
@@ -412,10 +450,9 @@ fn pred_dc(dst: &mut [u16], stride: usize, log2_size: u8, c_idx: usize, refs: &I
 
 /// `FUNC(pred_angular)`: all modes 2..=34, including the negative-angle
 /// reference extension and the luma mode 10 / mode 26 edge adjustments.
-fn pred_angular(
+fn pred_angular<const LOG2: u8>(
     dst: &mut [u16],
     stride: usize,
-    log2_size: u8,
     c_idx: usize,
     mode: u8,
     refs: &IntraRefSamples,
@@ -424,14 +461,13 @@ fn pred_angular(
     if !(2..=34).contains(&mode) {
         return Err(DspError::InvalidIntraMode(mode));
     }
-    let size = 1usize << log2_size;
+    let size = 1usize << LOG2;
     let angle = INTRA_PRED_ANGLE[usize::from(mode - 2)];
     let last = (size as i32 * angle) >> 5;
 
     // FFmpeg's ref_array[3 * MAX_TB_SIZE + 4] with `ref_tmp = ref_array + size`.
     let mut ref_array = [0i32; 3 * MAX_TB_SIZE + 4];
     let base = size;
-    let set_ref = |v: i32| clip_pixel(v, bit_depth);
 
     if mode >= 18 {
         // FFmpeg points `ref` at `top - 1` (or `left - 1`) over the full
@@ -452,14 +488,22 @@ fn pred_angular(
                 ref_array[(base as i32 + x) as usize] = i32::from(v);
             }
         }
-        let get = |k: i32| -> i32 { ref_array[(base as i32 + k) as usize] };
         for y in 0..size {
             let idx = ((y as i32 + 1) * angle) >> 5;
             let fact = ((y as i32 + 1) * angle) & 31;
-            for x in 0..size {
-                let k = x as i32 + idx + 1;
-                let v = ((32 - fact) * get(k) + fact * get(k + 1) + 16) >> 5;
-                dst[x + y * stride] = set_ref(v);
+            // One check per row, then a slice of known-relative samples.
+            let r = &ref_array[(base as i32 + idx + 1) as usize..];
+            let row = &mut dst[y * stride..y * stride + size];
+            if fact == 0 {
+                for (d, &v) in row.iter_mut().zip(r) {
+                    *d = v as u16;
+                }
+            } else {
+                let mut prev = r[0];
+                for (d, &next) in row.iter_mut().zip(&r[1..]) {
+                    *d = clip_pixel(((32 - fact) * prev + fact * next + 16) >> 5, bit_depth);
+                    prev = next;
+                }
             }
         }
         if mode == 26 && c_idx == 0 && size < 32 {
@@ -490,14 +534,21 @@ fn pred_angular(
                 ref_array[(base as i32 + x) as usize] = i32::from(v);
             }
         }
-        let get = |k: i32| -> i32 { ref_array[(base as i32 + k) as usize] };
         for x in 0..size {
             let idx = ((x as i32 + 1) * angle) >> 5;
             let fact = ((x as i32 + 1) * angle) & 31;
-            for y in 0..size {
-                let k = y as i32 + idx + 1;
-                let v = ((32 - fact) * get(k) + fact * get(k + 1) + 16) >> 5;
-                dst[x + y * stride] = set_ref(v);
+            let r = &ref_array[(base as i32 + idx + 1) as usize..];
+            if fact == 0 {
+                for (y, &v) in r.iter().take(size).enumerate() {
+                    dst[x + y * stride] = v as u16;
+                }
+            } else {
+                let mut prev = r[0];
+                for (y, &next) in r[1..].iter().take(size).enumerate() {
+                    dst[x + y * stride] =
+                        clip_pixel(((32 - fact) * prev + fact * next + 16) >> 5, bit_depth);
+                    prev = next;
+                }
             }
         }
         if mode == 10 && c_idx == 0 && size < 32 {
