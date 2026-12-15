@@ -73,57 +73,100 @@ impl InputContext {
     ///
     /// `-` and `pipe:0` read from stdin; see [`open_url`].
     pub fn open(path: &str) -> Result<Self> {
-        Self::open_inner(path, None)
+        Self::open_inner(path, None, &[], None)
     }
 
     /// Open a file with an interrupt handle installed before probing and
     /// header parsing, mirroring FFmpeg setting
     /// `AVFormatContext::interrupt_callback` before `avformat_open_input()`.
     pub fn open_with_interrupt(path: &str, interrupt: Interrupt) -> Result<Self> {
-        Self::open_inner(path, Some(interrupt))
+        Self::open_inner(path, None, &[], Some(interrupt))
     }
 
-    fn open_inner(path: &str, interrupt: Option<Interrupt>) -> Result<Self> {
+    /// Open a file with an explicit demuxer name and private options,
+    /// mirroring FFmpeg's `-f <format>` plus the demuxer's AVOptions
+    /// (e.g. `pixel_format`, `video_size` and `framerate` for rawvideo).
+    ///
+    /// With an explicit format no probe data is read, so this also works on
+    /// inputs whose first bytes must not be consumed before the header
+    /// (including pipes, e.g. rawvideo from stdin via `-` or `pipe:0`).
+    pub fn open_with_format(
+        path: &str,
+        format_name: &str,
+        options: &[(&str, &str)],
+    ) -> Result<Self> {
+        Self::open_inner(path, Some(format_name), options, None)
+    }
+
+    /// Like [`Self::open_with_format`], with an interrupt handle installed
+    /// before the header is read.
+    pub fn open_with_format_and_interrupt(
+        path: &str,
+        format_name: &str,
+        options: &[(&str, &str)],
+        interrupt: Interrupt,
+    ) -> Result<Self> {
+        Self::open_inner(path, Some(format_name), options, Some(interrupt))
+    }
+
+    fn open_inner(
+        path: &str,
+        format_name: Option<&str>,
+        options: &[(&str, &str)],
+        interrupt: Option<Interrupt>,
+    ) -> Result<Self> {
         let source = open_url(path, ProtocolFlags::READ)?;
         let mut io = BufferedIo::new(source);
         if let Some(interrupt) = interrupt {
             io.set_interrupt(interrupt);
         }
 
-        // Read probe data (up to 4096 bytes; the file may be smaller and a
-        // pipe has no size at all).
-        let file_size = io.size().unwrap_or(0);
-        let probe_size = if file_size > 0 {
-            file_size.min(4096) as usize
-        } else {
-            4096
-        };
-        let probe_buf = io
-            .read_up_to(probe_size)
-            .map_err(|e| e.with_context(format!("failed to read '{path}'")))?;
-        if io.is_seekable() {
-            io.seek(0)
-                .map_err(|e| e.with_context(format!("failed to rewind '{path}'")))?;
-        } else {
-            // A pipe cannot be rewound: put the probe bytes back in front of
-            // the buffered data, like FFmpeg probing into the AVIOContext
-            // buffer it later parses from.
-            io.prepend(&probe_buf);
-        }
+        let factory = match format_name {
+            Some(name) => registry::find_demuxer_by_name(name).ok_or_else(|| {
+                Error::DemuxerNotFound.with_context(format!("could not find demuxer '{name}'"))
+            })?,
+            None => {
+                // Read probe data (up to 4096 bytes; the file may be smaller and a
+                // pipe has no size at all).
+                let file_size = io.size().unwrap_or(0);
+                let probe_size = if file_size > 0 {
+                    file_size.min(4096) as usize
+                } else {
+                    4096
+                };
+                let probe_buf = io
+                    .read_up_to(probe_size)
+                    .map_err(|e| e.with_context(format!("failed to read '{path}'")))?;
+                if io.is_seekable() {
+                    io.seek(0)
+                        .map_err(|e| e.with_context(format!("failed to rewind '{path}'")))?;
+                } else {
+                    // A pipe cannot be rewound: put the probe bytes back in front of
+                    // the buffered data, like FFmpeg probing into the AVIOContext
+                    // buffer it later parses from.
+                    io.prepend(&probe_buf);
+                }
 
-        let probe_data = ProbeData {
-            filename: path,
-            buf: &probe_buf,
+                let probe_data = ProbeData {
+                    filename: path,
+                    buf: &probe_buf,
+                };
+
+                registry::probe(&probe_data).ok_or_else(|| {
+                    Error::DemuxerNotFound
+                        .with_context(format!("could not detect format of '{path}'"))
+                })?
+            }
         };
 
-        let factory = registry::probe(&probe_data).ok_or_else(|| {
-            Error::DemuxerNotFound.with_context(format!("could not detect format of '{path}'"))
-        })?;
         let format_name = factory.descriptor().name;
 
         let mut demuxer = factory
             .create()
             .map_err(|e| e.with_context(format!("failed to create {format_name} demuxer")))?;
+        for (key, value) in options {
+            demuxer.set_option(key, value)?;
+        }
         let header = demuxer.read_header(&mut io).map_err(|e| {
             e.with_context(format!("failed to read {format_name} header from '{path}'"))
         })?;

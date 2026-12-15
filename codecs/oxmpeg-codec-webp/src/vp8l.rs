@@ -19,10 +19,10 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
     17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 ];
 const MAX_CODE_LENGTH: usize = 15;
-const NUM_SHORT_DISTANCES: i32 = 120;
+pub(crate) const NUM_SHORT_DISTANCES: i32 = 120;
 
 // Verbatim from FFmpeg's lz77_distance_offsets table in webp.c.
-const LZ77_DISTANCE_OFFSETS: [(i32, i32); NUM_SHORT_DISTANCES as usize] = [
+pub(crate) const LZ77_DISTANCE_OFFSETS: [(i32, i32); NUM_SHORT_DISTANCES as usize] = [
     (0, 1),
     (1, 0),
     (1, 1),
