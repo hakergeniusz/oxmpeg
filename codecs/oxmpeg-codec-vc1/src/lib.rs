@@ -1,29 +1,38 @@
 #![forbid(unsafe_code)]
-//! VC-1 / WMV3 decoder, pure Rust (milestone M1: headers only).
+//! VC-1 / WMV3 decoder, pure Rust (milestone M1 headers, M2 intra pixels).
 //!
 //! FFmpeg references: `libavcodec/vc1.c` (sequence/entry-point/frame
-//! headers), `libavcodec/vc1dec.c` (frame dispatch, extradata),
-//! `libavcodec/vc1_common.h` (profiles, start codes),
+//! headers, bitplanes), `libavcodec/vc1dec.c` (frame dispatch,
+//! extradata), `libavcodec/vc1_common.h` (profiles, start codes),
 //! `libavcodec/vc1data.c` (quantizer / bfraction / aspect tables),
+//! `libavcodec/vc1_block.c` (intra MB/block VLC decode),
+//! `libavcodec/vc1_loopfilter.c` (overlap smoothing),
+//! `libavcodec/vc1dsp.c` (8x8 integer transform, overlap),
 //! `libavcodec/unary.h` + `get_bits.h` (`get_unary`, `decode012`).
 //! LGPL-2.1-or-later; no FFI, no bindgen.
 //!
-//! M1 scope: sequence header (Simple/Main/Complex + Advanced), entry
-//! point, and the common part of the frame header up to the quantizer
-//! fields. Pixel decoding (bitplanes, VLC/MB layer, IDCT, motion
-//! compensation, loop filter) is not implemented yet - see
-//! `VC1_M0.md` for the milestone plan. `WNV1` is a separate codec
-//! (`wnv1dec.c`) and is out of scope here.
+//! M2 scope: progressive I/BI pictures (Simple/Main with RES_FASTTX,
+//! Advanced progressive) - bitplanes, MB CBP/DC/AC VLC, DC/AC
+//! prediction, 8x8 integer inverse transform, overlap smoothing.
+//! P/B pictures, interlaced/field pictures, intrax8 (x8_type), the
+//! Simple/Main non-fasttx simple-IDCT path and the in-loop deblocking
+//! filter are clean-unsupported (no frame produced) - see `VC1_M0.md`.
+//! `WNV1` is a separate codec (`wnv1dec.c`) and is out of scope here.
 
 use inventory as _;
 use oxmpeg_codec as _;
 use oxmpeg_core as _;
 
+pub mod bitplane;
 pub mod bitreader;
 pub mod decoder;
+pub mod dsp;
 pub mod headers;
+pub mod intra;
 pub mod startcode;
 pub mod tables;
+pub mod vlc;
+pub mod vlctables;
 
 pub use bitreader::BitReader;
 pub use decoder::Vc1Decoder;

@@ -246,6 +246,8 @@ pub fn parse_sequence_header(br: &mut BitReader<'_>) -> Result<SequenceHeader> {
             return Err(invalid());
         }
         br.skip_bits(3); // slice code
+    } else {
+        br.skip_bits(1); // res_rtm_flag (vc1.c else-branch)
     }
     if !s.res_fasttx {
         br.skip_bits(16);
@@ -506,8 +508,29 @@ pub struct FrameHeader {
     pub rnd: Option<bool>,
     pub uvsamp: Option<bool>,
     pub refdist: Option<u32>,
-    /// Bit position where M1 parsing stopped (start of the bitplane /
-    /// MB layer in FFmpeg terms).
+    // M2 intra syntax (I/BI pictures; `None` for other picture types
+    // whose header parsing stops at the M1 boundary and whose MB layer
+    // is rejected as unsupported by the decoder):
+    pub c_ac_table_index: Option<u32>,
+    pub y_ac_table_index: Option<u32>,
+    pub dc_table_index: Option<u32>,
+    /// Advanced I/BI: ACPRED bitplane (raw flag inside).
+    pub acpred_plane: Option<crate::bitplane::Bitplane>,
+    /// Advanced I/BI with CONDOVER_SELECT: overlap-flags bitplane.
+    pub over_flags_plane: Option<crate::bitplane::Bitplane>,
+    /// Advanced CONDOVER: 0=NONE, 1=ALL, 2=SELECT.
+    pub condover: u32,
+    /// True for BI pictures (C converts BI to B with bi_type=1; M2 keeps
+    /// the Bi picture type and decodes them with the intra MB layer).
+    pub bi_type: bool,
+    pub p_frame_skipped: bool,
+    // VOP DQuant (Advanced I/BI when sequence/entry dquant != 0):
+    pub dquantfrm: bool,
+    pub dqprofile: u32,
+    pub dqsbedge: u32,
+    pub dqbilevel: bool,
+    pub altpq: u8,
+    /// Bit position where parsing stopped (MB layer start for I/BI).
     pub bits_consumed: usize,
 }
 
@@ -548,6 +571,19 @@ impl FrameHeader {
             rnd: None,
             uvsamp: None,
             refdist: None,
+            c_ac_table_index: None,
+            y_ac_table_index: None,
+            dc_table_index: None,
+            acpred_plane: None,
+            over_flags_plane: None,
+            condover: 0,
+            bi_type: false,
+            p_frame_skipped: false,
+            dquantfrm: false,
+            dqprofile: 0,
+            dqsbedge: 0,
+            dqbilevel: false,
+            altpq: 0,
             bits_consumed: 0,
         }
     }
@@ -573,6 +609,16 @@ pub struct FrameContext {
     pub postprocflag: bool,
     pub panscanflag: bool,
     pub refdist_flag: bool,
+    // Effective (entry-point overridden for Advanced) MB-layer flags:
+    pub profile: Profile,
+    pub overlap: bool,
+    pub loop_filter: bool,
+    pub dquant: u32,
+    pub vstransform: bool,
+    /// Coded MB dimensions for bitplane decoding; set by the decoder
+    /// once the coded size is resolved (0 = unknown -> I-header error).
+    pub mb_width: u32,
+    pub mb_height: u32,
 }
 
 impl FrameContext {
@@ -604,6 +650,29 @@ impl FrameContext {
             postprocflag: seq.postprocflag,
             panscanflag: entry.map(|e| e.panscanflag).unwrap_or(false),
             refdist_flag: entry.map(|e| e.refdist_flag).unwrap_or(false),
+            profile: seq.profile,
+            overlap: if adv {
+                entry.map(|e| e.overlap).unwrap_or(false)
+            } else {
+                seq.overlap.unwrap_or(false)
+            },
+            loop_filter: if adv {
+                entry.map(|e| e.loop_filter).unwrap_or(false)
+            } else {
+                seq.loop_filter.unwrap_or(false)
+            },
+            dquant: if adv {
+                entry.map(|e| e.dquant).unwrap_or(0)
+            } else {
+                seq.dquant.unwrap_or(0)
+            },
+            vstransform: if adv {
+                entry.map(|e| e.vstransform).unwrap_or(false)
+            } else {
+                seq.vstransform.unwrap_or(false)
+            },
+            mb_width: 0,
+            mb_height: 0,
         }
     }
 }
@@ -669,6 +738,20 @@ pub fn parse_frame_header_simple_main(
     } else {
         false
     };
+    f.altpq = f.pq;
+    // M2: I/BI AC/DC syntax (vc1.c end of ff_vc1_parse_frame_header).
+    // P/B continue with MV-mode/bitplane syntax that M2 rejects at the
+    // decoder level; their AC/DC fields stay None.
+    if matches!(f.picture_type, PictureType::I | PictureType::Bi) {
+        if f.picture_type == PictureType::Bi {
+            f.bi_type = true;
+        }
+        if !f.x8_type {
+            f.c_ac_table_index = Some(br.decode012()?);
+            f.y_ac_table_index = Some(br.decode012()?);
+            f.dc_table_index = Some(u32::from(br.read_flag()?));
+        }
+    }
     f.bits_consumed = br.bit_position();
     Ok(f)
 }
@@ -729,14 +812,15 @@ pub fn parse_frame_header_adv(
             PictureType::I
         };
     } else {
-        f.picture_type = match br.read_unary(false, 4)? {
-            // get_unary(gb, 0, 4)
+        let unary = br.read_unary(false, 4)?; // get_unary(gb, 0, 4)
+        f.picture_type = match unary {
             0 => PictureType::P,
             1 => PictureType::B,
             2 => PictureType::I,
             3 => PictureType::Bi,
-            _ => PictureType::P, // skipped picture (p_frame_skipped in C)
+            _ => PictureType::P, // skipped picture
         };
+        f.p_frame_skipped = unary == 4;
     }
     if ctx.tfcntrflag {
         f.tfcntr = Some(br.read_bits(8)?);
@@ -750,6 +834,10 @@ pub fn parse_frame_header_adv(
         }
     } else {
         f.tff = true;
+    }
+    if f.p_frame_skipped {
+        f.bits_consumed = br.bit_position();
+        return Ok(std::mem::take(&mut f));
     }
     // Pan-scan windows: FFmpeg reports missing feature and does not parse
     // them here (entry point only stores the flag). Mirrored: flag is in
@@ -792,7 +880,88 @@ pub fn parse_frame_header_adv(
             }
         }
     }
-    parse_common_info_adv(br, ctx, &mut f)
+    let mut f = parse_common_info_adv(br, ctx, &mut f)?;
+    // M2: progressive I/BI continue with ACPRED/CONDOVER bitplanes and
+    // AC/DC syntax (vc1.c ff_vc1_parse_frame_header_adv). Other picture
+    // types stop here; the decoder rejects them as unsupported.
+    if matches!(f.picture_type, PictureType::I | PictureType::Bi)
+        && f.fcm == FrameCodingMode::Progressive
+        && !f.field_mode
+    {
+        parse_intra_adv(br, ctx, &mut f)?;
+        f.bits_consumed = br.bit_position();
+    }
+    Ok(f)
+}
+
+/// `vop_dquant_decoding()` (`vc1.c`) for Advanced I/BI frames.
+fn parse_vop_dquant(br: &mut BitReader<'_>, f: &mut FrameHeader, dquant: u32) -> Result<()> {
+    f.altpq = f.pq;
+    if dquant != 2 {
+        f.dquantfrm = br.read_flag()?;
+        if !f.dquantfrm {
+            return Ok(());
+        }
+        f.dqprofile = br.read_bits(2)?;
+        match f.dqprofile {
+            1 | 2 => {
+                // DQPROFILE_DOUBLE_EDGES / DQPROFILE_SINGLE_EDGE
+                f.dqsbedge = br.read_bits(2)?;
+            }
+            3 => {
+                // DQPROFILE_ALL_MBS
+                f.dqbilevel = br.read_flag()?;
+                if !f.dqbilevel {
+                    f.halfpq = false;
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    let pqdiff = br.read_bits(3)?;
+    f.altpq = if pqdiff == 7 {
+        br.read_bits(5)? as u8
+    } else {
+        f.pq + pqdiff as u8 + 1
+    };
+    Ok(())
+}
+
+/// Advanced progressive I/BI tail of the frame header (`vc1.c`):
+/// ACPRED bitplane, CONDOVER, AC/DC syntax, optional VOP DQuant.
+fn parse_intra_adv(br: &mut BitReader<'_>, ctx: &FrameContext, f: &mut FrameHeader) -> Result<()> {
+    f.altpq = f.pq;
+    if ctx.mb_width == 0 || ctx.mb_height == 0 {
+        return Err(invalid());
+    }
+    f.acpred_plane = Some(crate::bitplane::decode_bitplane(
+        br,
+        ctx.mb_width as usize,
+        ctx.mb_height as usize,
+    )?);
+    f.condover = 0;
+    if ctx.overlap && f.pq <= 8 {
+        f.condover = br.decode012()?;
+        if f.condover == 2 {
+            // CONDOVER_SELECT
+            f.over_flags_plane = Some(crate::bitplane::decode_bitplane(
+                br,
+                ctx.mb_width as usize,
+                ctx.mb_height as usize,
+            )?);
+        }
+    }
+    f.c_ac_table_index = Some(br.decode012()?);
+    f.y_ac_table_index = Some(br.decode012()?);
+    f.dc_table_index = Some(u32::from(br.read_flag()?));
+    if ctx.dquant != 0 {
+        parse_vop_dquant(br, f, ctx.dquant)?;
+    }
+    if f.picture_type == PictureType::Bi {
+        f.bi_type = true;
+    }
+    Ok(())
 }
 
 fn parse_common_info_adv(
