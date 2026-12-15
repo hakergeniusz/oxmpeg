@@ -68,6 +68,23 @@
 //!   two-pass bits per picture, or per logical picture (a reference picture
 //!   plus its following B pictures) so the group shares one QP and
 //!   `b_qp_offset` differentiates the B pictures inside it.
+//! - `crf` (0..=51): constant-quality mode, this encoder's own semantics
+//!   (not x264's rate factor; no bit-exactness with x264 is claimed).
+//!   `crf` is the QP an average-complexity picture is coded at, and each
+//!   picture's spatial complexity (mean absolute luma gradient) shifts its
+//!   QP by `-0.6 * 6 * log2(C / C_ref)` against a running average `C_ref`,
+//!   clamped to `crf +- 6` and 0..=51. Twice the average complexity is
+//!   coded 3.6 QP finer, half 3.6 QP coarser, so bits follow content while
+//!   the average QP stays near `crf`. `crf` wins over `bitrate` when both
+//!   are set, and `qp` is ignored. QP 0 is the finest quantization the
+//!   transform supports but is not lossless; I_PCM (`intra=pcm`) is.
+//! - `maxrate` / `vbv_maxrate` (bits/s) and `bufsize` / `vbv_bufsize`
+//!   (bits): optional leaky-bucket VBV constraint on top of any QP mode. The
+//!   bucket starts full, refills at `maxrate` per frame time and drains by
+//!   each picture's size; when it is below half full the picture QP is
+//!   raised by up to 9 to protect against underflow. With only a `bufsize`
+//!   the refill rate is `maxrate`, else `bitrate`, else one bucket per
+//!   second; with only a `maxrate` the bucket holds one second.
 //! - `framerate` / `fps` (e.g. `30` or `30000/1001`): frame rate for the
 //!   bits-per-frame target. Falls back to a `1/N` builder time base, then 25.
 //! - `intra` (`i16x16` or `pcm`, default `i16x16`): force every macroblock to
