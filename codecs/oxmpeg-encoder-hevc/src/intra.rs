@@ -308,7 +308,7 @@ mod tests {
     fn flat_picture_predicts_flat() {
         let params = crate::params::EncoderParams::new(32, 32).unwrap();
         let sps = oxmpeg_codec_hevc_ps::parse_sps(&params.sps_rbsp(), 0).unwrap();
-        let pps = oxmpeg_codec_hevc_ps::parse_pps(&params.pps_rbsp(), &sps).unwrap();
+        let pps = oxmpeg_codec_hevc_ps::parse_pps(&params.pps_rbsp(0, false), &sps).unwrap();
         let geo = RefGeometry::from_ps(&sps, &pps);
         let pic = Picture::new(32, 32);
         let flags = NeighbourCtbFlags {

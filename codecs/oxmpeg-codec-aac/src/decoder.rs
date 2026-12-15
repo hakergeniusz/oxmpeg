@@ -676,6 +676,7 @@ impl Decoder for AacDecoder {
         if data.is_empty() {
             return Ok(());
         }
+        let first_frame = self.output_queue.len();
 
         let mut pos = 0usize;
         loop {
@@ -711,6 +712,12 @@ impl Decoder for AacDecoder {
                 break;
             }
         }
+        apply_packet_trim(
+            &mut self.output_queue,
+            first_frame,
+            packet.trim_start,
+            packet.trim_end,
+        );
         Ok(())
     }
 
@@ -841,6 +848,67 @@ fn decode_gain_control(br: &mut BitReader<'_>, ics: &Ics) {
                 };
                 br.skip_bits(bits);
             }
+        }
+    }
+}
+
+/// Trim `start` samples from the front and `end` samples from the back of a
+/// decoded planar-float frame, returning the number of samples left.
+///
+/// Plane buffers are rebuilt (offset 0, linesize = new length) because some
+/// consumers read `buffer.data()` from the start and ignore the plane offset.
+fn trim_audio_frame(frame: &mut Frame, start: usize, end: usize) -> usize {
+    let FrameData::Audio(audio) = &mut frame.data else {
+        return 0;
+    };
+    let total = audio.nb_samples as usize;
+    let new_start = start.min(total);
+    let new_end = total.saturating_sub(end).max(new_start);
+    let keep = new_end - new_start;
+    for plane in &mut audio.planes {
+        let data = plane.buffer.data();
+        let from = (plane.offset + new_start * 4).min(data.len());
+        let to = (plane.offset + new_end * 4).min(data.len());
+        plane.buffer = Buffer::from_slice(&data[from..to]);
+        plane.offset = 0;
+        plane.linesize = to - from;
+    }
+    audio.nb_samples = keep as u32;
+    frame.duration = keep as i64;
+    keep
+}
+
+/// Apply a packet's gapless trim (`trim_start`/`trim_end`) to the frames it
+/// produced, mirroring FFmpeg's generic decode.c handling of
+/// AV_PKT_DATA_SKIP_SAMPLES: priming is consumed from the front, padding from
+/// the back, and frames trimmed to nothing are dropped.
+fn apply_packet_trim(queue: &mut VecDeque<Frame>, first: usize, trim_start: u32, trim_end: u32) {
+    let samples = |frame: &Frame| frame.audio().map_or(0, |a| a.nb_samples as usize);
+
+    let mut start = trim_start as usize;
+    let mut idx = first;
+    while start > 0 && idx < queue.len() {
+        let n = samples(&queue[idx]);
+        let consumed = n.min(start);
+        let keep = trim_audio_frame(&mut queue[idx], consumed, 0);
+        start -= consumed;
+        if keep == 0 {
+            queue.remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
+
+    let mut end = trim_end as usize;
+    let mut idx = queue.len();
+    while end > 0 && idx > first {
+        idx -= 1;
+        let n = samples(&queue[idx]);
+        let consumed = n.min(end);
+        let keep = trim_audio_frame(&mut queue[idx], 0, consumed);
+        end -= consumed;
+        if keep == 0 {
+            queue.remove(idx);
         }
     }
 }
@@ -1057,5 +1125,58 @@ mod tests {
     #[test]
     fn factory_is_registered() {
         assert!(oxmpeg_codec::registry::find_decoder(CodecId::Aac).is_some());
+    }
+
+    fn fltp_frame(nb_samples: usize) -> Frame {
+        let mut frame = Frame::new_audio(
+            nb_samples as u32,
+            SampleFormat::Fltp,
+            48000,
+            ChannelLayout::mono(),
+        );
+        if let FrameData::Audio(audio) = &mut frame.data {
+            audio
+                .planes
+                .push(plane_from_samples(&vec![0.5; nb_samples]));
+        }
+        frame
+    }
+
+    #[test]
+    fn packet_trim_drops_priming_and_padding() {
+        let mut queue = VecDeque::new();
+        for _ in 0..3 {
+            queue.push_back(fltp_frame(1024));
+        }
+        apply_packet_trim(&mut queue, 0, 1024, 128);
+
+        // The whole priming frame is dropped, the last frame loses 128.
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].audio().unwrap().nb_samples, 1024);
+        assert_eq!(queue[1].audio().unwrap().nb_samples, 896);
+        assert_eq!(
+            queue[1].audio().unwrap().planes[0].buffer.data().len(),
+            896 * 4
+        );
+    }
+
+    #[test]
+    fn packet_trim_spans_frames() {
+        let mut queue = VecDeque::new();
+        queue.push_back(fltp_frame(1024));
+        queue.push_back(fltp_frame(1024));
+        apply_packet_trim(&mut queue, 0, 1500, 0);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].audio().unwrap().nb_samples, 548);
+    }
+
+    #[test]
+    fn packet_trim_only_touches_new_frames() {
+        let mut queue = VecDeque::new();
+        queue.push_back(fltp_frame(1024));
+        queue.push_back(fltp_frame(1024));
+        apply_packet_trim(&mut queue, 1, 100, 0);
+        assert_eq!(queue[0].audio().unwrap().nb_samples, 1024);
+        assert_eq!(queue[1].audio().unwrap().nb_samples, 924);
     }
 }

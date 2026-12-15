@@ -34,6 +34,7 @@ use oxmpeg_codec_hevc_cabac as _;
 use oxmpeg_codec_hevc_dsp as _;
 use oxmpeg_codec_hevc_ps as _;
 use oxmpeg_codec_hevc_refs as _;
+use oxmpeg_codec_mjpeg as _;
 use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
@@ -54,11 +55,13 @@ use oxmpeg_format_h264 as _;
 use oxmpeg_format_hevc as _;
 use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
+use oxmpeg_format_mjpeg_demux as _;
 use oxmpeg_format_mp4 as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_wav as _;
+use oxmpeg_format_webm as _;
 use oxmpeg_rav1d as _;
 use oxmpeg_symphonia as _;
 
@@ -450,6 +453,8 @@ impl ByteSeek {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    init_tracing();
+
     let args: Vec<String> = env::args().collect();
 
     let mut scale: Option<usize> = None;
@@ -543,6 +548,8 @@ fn main() {
         std::process::exit(1);
     });
 
+    tracing::info!(file = %file, seek_test = seek_test, "starting playback");
+
     let result = if seek_test {
         run_seek_test(&file, &seek_cases, seek_tolerance, av_bound)
     } else {
@@ -552,6 +559,20 @@ fn main() {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
+}
+
+/// Install the tracing subscriber, mirroring `oxmpeg-cli`'s `init_tracing`:
+/// `RUST_LOG` wins when set and parseable, otherwise the CLI's default
+/// level (`warn`) applies. Play has no `-loglevel` flag to map.
+fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_target(true)
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 /// Streams and decoders discovered for an input file.
@@ -1995,6 +2016,33 @@ impl ApplicationHandler for App {
 // GPU state management
 // ---------------------------------------------------------------------------
 
+/// Pick a present mode the surface actually advertises.
+///
+/// Preference: Mailbox, then Fifo, then Immediate, then the first supported
+/// mode. An empty list falls back to Fifo (the one mode wgpu guarantees).
+/// Requesting an unlisted mode (e.g. Immediate on Wayland) panics in
+/// `Surface::configure`, so never pick outside `supported` when non-empty.
+fn choose_present_mode(supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    use wgpu::PresentMode;
+    if supported.contains(&PresentMode::Mailbox) {
+        PresentMode::Mailbox
+    } else if supported.contains(&PresentMode::Fifo) {
+        PresentMode::Fifo
+    } else if supported.contains(&PresentMode::Immediate) {
+        PresentMode::Immediate
+    } else {
+        supported.first().copied().unwrap_or(PresentMode::Fifo)
+    }
+}
+
+/// Pick the first advertised alpha mode, falling back to Auto if none.
+fn choose_alpha_mode(supported: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
+    supported
+        .first()
+        .copied()
+        .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+}
+
 impl GpuState {
     fn new(window: Arc<Window>, vid_width: u32, vid_height: u32) -> Result<Self, String> {
         pollster::block_on(Self::new_async(window, vid_width, vid_height))
@@ -2025,18 +2073,34 @@ impl GpuState {
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
-        let surface_format = caps.formats[0];
+        // First format is the surface's preferred one; empty means the
+        // surface is incompatible with this adapter.
+        let surface_format = caps
+            .formats
+            .first()
+            .copied()
+            .ok_or("surface has no compatible formats")?;
         // Use non-sRGB view format so the shader outputs gamma-space values directly
         // (video YUV→RGB values are already gamma-encoded).
         let render_format = surface_format.remove_srgb_suffix();
+        // RENDER_ATTACHMENT is the one usage wgpu guarantees; keep it.
+        let present_mode = choose_present_mode(&caps.present_modes);
+        let alpha_mode = choose_alpha_mode(&caps.alpha_modes);
+        tracing::info!(
+            present_mode = ?present_mode,
+            alpha_mode = ?alpha_mode,
+            format = ?surface_format,
+            supported_present_modes = ?caps.present_modes,
+            "configured wgpu surface"
+        );
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Immediate,
-            alpha_mode: caps.alpha_modes[0],
+            present_mode,
+            alpha_mode,
             view_formats: if render_format != surface_format {
                 vec![render_format]
             } else {
@@ -3086,5 +3150,98 @@ mod tests {
             pos: 0,
         };
         assert_eq!(bs.target(1.0), 180_000);
+    }
+
+    #[test]
+    fn present_mode_prefers_mailbox_then_fifo_then_immediate() {
+        use wgpu::PresentMode;
+        // Wayland/Vulkan surface from the crash report: no Immediate.
+        assert_eq!(
+            choose_present_mode(&[PresentMode::Mailbox, PresentMode::Fifo]),
+            PresentMode::Mailbox
+        );
+        assert_eq!(choose_present_mode(&[PresentMode::Fifo]), PresentMode::Fifo);
+        assert_eq!(
+            choose_present_mode(&[PresentMode::Immediate, PresentMode::Mailbox]),
+            PresentMode::Mailbox
+        );
+        assert_eq!(
+            choose_present_mode(&[PresentMode::Immediate]),
+            PresentMode::Immediate
+        );
+        assert_eq!(
+            choose_present_mode(&[
+                PresentMode::AutoVsync,
+                PresentMode::AutoNoVsync,
+                PresentMode::Fifo,
+                PresentMode::FifoRelaxed,
+                PresentMode::Immediate,
+                PresentMode::Mailbox,
+            ]),
+            PresentMode::Mailbox
+        );
+    }
+
+    #[test]
+    fn present_mode_falls_back_without_panicking() {
+        use wgpu::PresentMode;
+        // Empty capability list: Fifo is the guaranteed mode.
+        assert_eq!(choose_present_mode(&[]), PresentMode::Fifo);
+        // No preferred mode advertised: take the first supported one.
+        assert_eq!(
+            choose_present_mode(&[PresentMode::FifoRelaxed]),
+            PresentMode::FifoRelaxed
+        );
+        assert_eq!(
+            choose_present_mode(&[PresentMode::AutoVsync]),
+            PresentMode::AutoVsync
+        );
+    }
+
+    #[test]
+    fn alpha_mode_uses_first_supported_or_auto() {
+        use wgpu::CompositeAlphaMode;
+        assert_eq!(
+            choose_alpha_mode(&[CompositeAlphaMode::Opaque, CompositeAlphaMode::Inherit]),
+            CompositeAlphaMode::Opaque
+        );
+        assert_eq!(choose_alpha_mode(&[]), CompositeAlphaMode::Auto);
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_with_filter(filter: &str) -> String {
+        let buffer = SharedBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_target(true)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(present_mode = "Mailbox", "configured wgpu surface");
+        });
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn fmt_subscriber_emits_info_only_when_filter_allows_it() {
+        let captured = captured_with_filter("info");
+        assert!(captured.contains("configured wgpu surface"), "{captured}");
+        assert!(captured.contains("Mailbox"), "{captured}");
+        // The default level in `init_tracing` is `warn`, which drops info.
+        assert!(captured_with_filter("warn").is_empty());
     }
 }

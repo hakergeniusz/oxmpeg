@@ -48,6 +48,12 @@ struct SampleEntry {
     is_keyframe: bool,
     /// 1-based sample description index from stsc (0 when unknown).
     stsd_index: u32,
+    /// Decoded samples to drop from the start of this packet, from the edit
+    /// list (FFmpeg's AV_PKT_DATA_SKIP_SAMPLES priming trim).
+    trim_start: u32,
+    /// Decoded samples to drop from the end of this packet, from the edit
+    /// list (FFmpeg's AV_PKT_DATA_SKIP_SAMPLES discard padding).
+    trim_end: u32,
 }
 
 /// Build the flat sample index from the parsed sample table boxes.
@@ -85,6 +91,8 @@ fn build_sample_index(
                 duration: delta,
                 is_keyframe: false,
                 stsd_index: 0,
+                trim_start: 0,
+                trim_end: 0,
             });
             dts += delta as i64;
         }
@@ -187,6 +195,8 @@ struct TrackParseState {
     chunk_offsets: Vec<u64>,
     sync_samples: Vec<u32>,
     ctts: Vec<(u32, i32)>,
+    /// Edit list entries from `edts/elst`, if present.
+    elst: Vec<boxes::ElstEntry>,
 }
 
 impl TrackParseState {
@@ -207,6 +217,7 @@ impl TrackParseState {
             chunk_offsets: Vec::new(),
             sync_samples: Vec::new(),
             ctts: Vec::new(),
+            elst: Vec::new(),
         }
     }
 
@@ -322,7 +333,7 @@ impl Demuxer for Mp4Demuxer {
                 - 1;
             let stsd = &tps.stsd_entries[primary_stsd_index];
 
-            let samples = build_sample_index(
+            let mut samples = build_sample_index(
                 &tps.stts,
                 &tps.stsc,
                 tps.fixed_sample_size,
@@ -339,12 +350,17 @@ impl Demuxer for Mp4Demuxer {
                     b"avc1" | b"avc3" => CodecId::H264,
                     b"hev1" | b"hvc1" => CodecId::Hevc,
                     b"av01" => CodecId::Av1,
+                    b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => CodecId::Prores,
                     _ => continue,
                 };
                 let mut params = CodecParameters::new(codec_id, MediaType::Video);
                 params.width = tps.width.max(stsd.width as u32);
                 params.height = tps.height.max(stsd.height as u32);
-                params.pixel_format = PixelFormat::Yuv420p;
+                params.pixel_format = if codec_id == CodecId::Prores {
+                    prores_pixel_format(&stsd.fourcc)
+                } else {
+                    PixelFormat::Yuv420p
+                };
                 params.extradata = stsd.extradata.clone();
                 params.time_base = Rational::new(1, tps.timescale as i32);
 
@@ -375,9 +391,22 @@ impl Demuxer for Mp4Demuxer {
                 params.extradata = stsd.extradata.clone();
                 params.time_base = Rational::new(1, tps.timescale as i32);
 
+                // Edit list: trim encoder priming and padding from the
+                // decoded samples (FFmpeg's mov_fix_index skip_samples).
+                apply_edit_list(
+                    &mut samples,
+                    &tps.elst,
+                    movie_timescale,
+                    tps.timescale,
+                    stsd.sample_rate,
+                );
+
                 let mut stream = Stream::new(stream_index, params);
                 stream.time_base = Rational::new(1, tps.timescale as i32);
-                stream.duration = tps.duration as i64;
+                stream.duration = edit_list_total(&tps.elst, movie_timescale, tps.timescale)
+                    .map_or(tps.duration as i64, |total| {
+                        (tps.duration as i64).min(total)
+                    });
                 stream.nb_frames = nb_frames;
                 streams.push(stream);
             }
@@ -453,6 +482,8 @@ impl Demuxer for Mp4Demuxer {
         pkt.dts = sample.dts;
         pkt.pts = sample.dts + sample.cts_offset as i64;
         pkt.duration = sample.duration as i64;
+        pkt.trim_start = sample.trim_start;
+        pkt.trim_end = sample.trim_end;
         pkt.stream_index = track.stream_index;
         pkt.pos = sample.offset as i64;
         if sample.is_keyframe {
@@ -623,6 +654,9 @@ fn parse_trak(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
             b"tref" => {
                 parse_tref(io, box_end, tps)?;
             }
+            b"edts" => {
+                parse_edts(io, box_end, tps)?;
+            }
             b"mdia" => {
                 parse_mdia(io, box_end, tps)?;
             }
@@ -648,6 +682,27 @@ fn parse_tref(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
             while io.tell()? + 4 <= box_end {
                 tps.tref_chap.push(io.read_u32be()?);
             }
+        }
+
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse an `edts` box: the edit list maps presentation time onto media time
+/// and carries the audio priming/padding for gapless playback.
+fn parse_edts(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> Result<()> {
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
+        let box_end = box_end.min(end_pos);
+        let payload_size = header.payload_size().unwrap_or(box_end - io.tell()?);
+
+        if &header.box_type == b"elst" {
+            tps.elst = boxes::parse_elst(io, payload_size)?;
         }
 
         let current = io.tell()?;
@@ -904,6 +959,126 @@ fn upsert_chapter(
     }
 }
 
+/// Rescale `value` from `src` units to `dst` units, rounding to nearest
+/// (FFmpeg's av_rescale default rounding). Non-negative inputs only.
+fn rescale_units(value: i64, dst: i64, src: i64) -> i64 {
+    if src <= 0 || value <= 0 {
+        return 0;
+    }
+    ((value as i128 * dst as i128 + (src as i128) / 2) / src as i128) as i64
+}
+
+/// Convert a media-timescale offset to decoded audio samples.
+fn rescale_samples(value: i64, sample_rate: u32, timescale: u32) -> u32 {
+    rescale_units(value, i64::from(sample_rate), i64::from(timescale)).clamp(0, i64::from(u32::MAX))
+        as u32
+}
+
+/// Keep ranges of the media timeline described by an edit list, in track
+/// timescale units. Empty edits (media_time == -1) only delay presentation
+/// and contribute no samples.
+fn edit_list_ranges(
+    elst: &[boxes::ElstEntry],
+    movie_timescale: u32,
+    timescale: u32,
+) -> Vec<(i64, i64)> {
+    let mut ranges = Vec::new();
+    if movie_timescale == 0 || timescale == 0 {
+        return ranges;
+    }
+    for edit in elst {
+        if edit.media_time < 0 {
+            continue;
+        }
+        // elst segment durations are in the movie timescale, media times in
+        // the track timescale (get_edit_list_entry).
+        let duration = rescale_units(
+            edit.duration,
+            i64::from(timescale),
+            i64::from(movie_timescale),
+        );
+        if duration <= 0 {
+            continue;
+        }
+        ranges.push((edit.media_time, edit.media_time.saturating_add(duration)));
+    }
+    ranges
+}
+
+/// Total presentation duration of an edit list in track timescale units.
+fn edit_list_total(elst: &[boxes::ElstEntry], movie_timescale: u32, timescale: u32) -> Option<i64> {
+    if elst.is_empty() || movie_timescale == 0 || timescale == 0 {
+        return None;
+    }
+    Some(
+        elst.iter()
+            .map(|e| {
+                rescale_units(
+                    e.duration.max(0),
+                    i64::from(timescale),
+                    i64::from(movie_timescale),
+                )
+            })
+            .sum(),
+    )
+}
+
+/// Translate an edit list into per-sample priming/padding trims.
+///
+/// Mirrors FFmpeg's mov_fix_index(): samples before an edit's media time are
+/// discarded (or partially skipped), samples past its end are padding. Each
+/// sample is matched to the keep range it overlaps most.
+fn apply_edit_list(
+    samples: &mut [SampleEntry],
+    elst: &[boxes::ElstEntry],
+    movie_timescale: u32,
+    timescale: u32,
+    sample_rate: u32,
+) {
+    let ranges = edit_list_ranges(elst, movie_timescale, timescale);
+    if ranges.is_empty() || sample_rate == 0 || timescale == 0 {
+        return;
+    }
+    for sample in samples.iter_mut() {
+        let start = sample.dts;
+        let end = sample.dts.saturating_add(i64::from(sample.duration));
+        let mut best: Option<(i64, i64)> = None;
+        let mut best_overlap = 0i64;
+        for &(range_start, range_end) in &ranges {
+            let overlap = end.min(range_end) - start.max(range_start);
+            if overlap > best_overlap {
+                best_overlap = overlap;
+                best = Some((range_start, range_end));
+            }
+        }
+        match best {
+            Some((range_start, range_end)) => {
+                let skip = (range_start - start).clamp(0, i64::from(sample.duration));
+                let pad = (end - range_end).clamp(0, i64::from(sample.duration));
+                sample.trim_start = rescale_samples(skip, sample_rate, timescale);
+                sample.trim_end = rescale_samples(pad, sample_rate, timescale);
+            }
+            // Entirely outside every edit: drop the whole packet.
+            None => {
+                sample.trim_start =
+                    rescale_samples(i64::from(sample.duration), sample_rate, timescale);
+                sample.trim_end = 0;
+            }
+        }
+    }
+}
+
+/// Chroma layout hinted by a ProRes sample-entry fourcc.
+///
+/// The frame header carries the authoritative profile, but the fourcc already
+/// separates 4444/4444 XQ (4:4:4) from the 422 family (4:2:2).
+fn prores_pixel_format(fourcc: &[u8; 4]) -> PixelFormat {
+    match fourcc {
+        b"ap4h" | b"ap4x" => PixelFormat::Yuv444p10le,
+        _ => PixelFormat::Yuv422p10le,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Probe function
 // ---------------------------------------------------------------------------
@@ -1045,6 +1220,67 @@ mod tests {
         assert_eq!(samples[1].offset, 110);
         assert_eq!(samples[2].offset, 200);
         assert_eq!(samples[3].offset, 230);
+    }
+
+    fn sample(dts: i64, duration: u32) -> SampleEntry {
+        SampleEntry {
+            offset: 0,
+            size: 0,
+            dts,
+            cts_offset: 0,
+            duration,
+            is_keyframe: true,
+            stsd_index: 1,
+            trim_start: 0,
+            trim_end: 0,
+        }
+    }
+
+    #[test]
+    fn test_edit_list_sets_priming_and_padding_trims() {
+        // Four AAC frames of 1024 samples; the edit keeps media [1024, 3072).
+        let mut samples = vec![
+            sample(0, 1024),
+            sample(1024, 1024),
+            sample(2048, 1024),
+            sample(3072, 1024),
+        ];
+        let elst = [boxes::ElstEntry {
+            duration: 2048,
+            media_time: 1024,
+        }];
+        apply_edit_list(&mut samples, &elst, 48000, 48000, 48000);
+
+        // Frame 0 is the priming frame: the whole packet is trimmed.
+        assert_eq!(samples[0].trim_start, 1024);
+        assert_eq!(samples[0].trim_end, 0);
+        // Frames 1 and 2 are inside the edit.
+        assert_eq!(samples[1].trim_start, 0);
+        assert_eq!(samples[1].trim_end, 0);
+        assert_eq!(samples[2].trim_start, 0);
+        assert_eq!(samples[2].trim_end, 0);
+        // Frame 3 is past the edit end: dropped.
+        assert_eq!(samples[3].trim_start, 1024);
+    }
+
+    #[test]
+    fn test_edit_list_rescales_movie_timescale() {
+        // The elst segment duration is in movie timescale units (24000 here),
+        // media_time in track timescale units (48000). 3000 movie units is
+        // 0.125 s, i.e. 6000 samples at 48 kHz.
+        let mut samples: Vec<SampleEntry> = (0..6).map(|i| sample(i * 1024, 1024)).collect();
+        let elst = [boxes::ElstEntry {
+            duration: 3000,
+            media_time: 0,
+        }];
+        apply_edit_list(&mut samples, &elst, 24000, 48000, 48000);
+        for s in &samples[..5] {
+            assert_eq!(s.trim_start, 0);
+            assert_eq!(s.trim_end, 0);
+        }
+        // Sample 5 spans [5120, 6144): 144 samples past the edit end.
+        assert_eq!(samples[5].trim_start, 0);
+        assert_eq!(samples[5].trim_end, 144);
     }
 
     #[test]

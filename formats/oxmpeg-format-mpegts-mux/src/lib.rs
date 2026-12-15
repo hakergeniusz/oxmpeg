@@ -1038,6 +1038,7 @@ impl MuxerFactory for MpegTsMuxerFactory {
             flags: OutputFormatFlags::VARIABLE_FPS.union(OutputFormatFlags::NODIMENSIONS),
             audio_codec: CodecId::Mp2,
             video_codec: CodecId::Mpeg2video,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }

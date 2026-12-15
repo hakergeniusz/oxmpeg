@@ -281,6 +281,9 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
             b"avc1" | b"avc3" => parse_avc1_entry(io, fourcc, entry_payload)?,
             b"hev1" | b"hvc1" => parse_hev1_entry(io, fourcc, entry_payload)?,
             b"av01" => parse_av01_entry(io, fourcc, entry_payload)?,
+            b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => {
+                parse_prores_entry(io, fourcc, entry_payload)?
+            }
             b"mp4a" => parse_mp4a_entry(io, fourcc, entry_payload)?,
             b"opus" | b"Opus" => parse_opus_entry(io, fourcc, entry_payload)?,
             _ => {
@@ -489,6 +492,49 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     })
 }
 
+/// Parse a ProRes visual sample entry (apch/apcn/apcs/apco/ap4h/ap4x).
+///
+/// ProRes frames are self-describing: the profile and chroma layout travel in
+/// the frame header, so the sample entry only contributes width and height.
+/// Child boxes (`fiel`, `colr`, `pasp`, `wave`, ...) are skipped.
+fn parse_prores_entry(
+    io: &mut BufferedIo,
+    fourcc: [u8; 4],
+    payload_size: u64,
+) -> Result<StsdEntry> {
+    let start_pos = io.tell()?;
+
+    io.skip(6)?; // reserved
+    io.skip(2)?; // data_reference_index
+    io.skip(2)?; // pre_defined
+    io.skip(2)?; // reserved
+    io.skip(12)?; // pre_defined
+    let width = io.read_u16be()?;
+    let height = io.read_u16be()?;
+    io.skip(4)?; // horiz_resolution
+    io.skip(4)?; // vert_resolution
+    io.skip(4)?; // reserved
+    io.skip(2)?; // frame_count
+    io.skip(32)?; // compressorname
+    io.skip(2)?; // depth
+    io.skip(2)?; // pre_defined
+
+    let end_pos = start_pos + payload_size;
+    let actual_end = io.tell()?;
+    if actual_end < end_pos {
+        io.skip(end_pos - actual_end)?;
+    }
+
+    Ok(StsdEntry {
+        fourcc,
+        width,
+        height,
+        channel_count: 0,
+        sample_rate: 0,
+        extradata: Vec::new(),
+    })
+}
+
 fn parse_mp4a_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
     let start_pos = io.tell()?;
 
@@ -657,6 +703,44 @@ fn read_descriptor_length(io: &mut BufferedIo) -> Result<u32> {
         }
     }
     Ok(len)
+}
+
+// ---------------------------------------------------------------------------
+// Edit lists
+// ---------------------------------------------------------------------------
+
+/// One entry of an `elst` (edit list) box.
+#[derive(Debug, Clone, Copy)]
+pub struct ElstEntry {
+    /// Segment duration in movie timescale units.
+    pub duration: i64,
+    /// Media time in track timescale units, or -1 for an empty edit.
+    pub media_time: i64,
+}
+
+/// elst - edit list, as read by FFmpeg's mov_read_elst().
+pub fn parse_elst(io: &mut BufferedIo, payload_size: u64) -> Result<Vec<ElstEntry>> {
+    let (version, _flags) = read_full_box_header(io)?;
+    let entry_count = io.read_u32be()? as usize;
+    let entry_size = if version == 1 { 20 } else { 12 };
+    // Tolerate a bogus entry_count, as FFmpeg does in non-strict mode: keep
+    // only the entries that actually fit in the atom.
+    let available = payload_size.saturating_sub(8) / entry_size;
+    let entry_count = (entry_count as u64).min(available) as usize;
+    let mut entries = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        let (duration, media_time) = if version == 1 {
+            (io.read_u64be()? as i64, io.read_u64be()? as i64)
+        } else {
+            (io.read_u32be()? as i64, io.read_u32be()? as i32 as i64)
+        };
+        let _rate = io.read_u32be()?; // media rate, 16.16 fixed point
+        entries.push(ElstEntry {
+            duration,
+            media_time,
+        });
+    }
+    Ok(entries)
 }
 
 // ---------------------------------------------------------------------------

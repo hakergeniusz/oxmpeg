@@ -154,6 +154,8 @@ struct RustyOpusEncoder {
     sample_rate: u32,
     /// Samples per channel in one packet.
     frame_size: usize,
+    /// Codec lookahead in samples, declared as the OpusHead pre-skip.
+    pre_skip: u16,
     /// Interleaved f32 input that does not yet cover a whole frame.
     input: Vec<f32>,
     /// Samples per channel consumed so far, for packet timestamps.
@@ -181,6 +183,7 @@ impl RustyOpusEncoder {
             )));
         }
         let application = parse_application(&b.options)?;
+        let pre_skip = pre_skip_for(application);
         let frame_size = b
             .options
             .get_i64("frame_size")
@@ -210,11 +213,12 @@ impl RustyOpusEncoder {
             channels,
             sample_rate,
             frame_size,
+            pre_skip,
             input: Vec::new(),
             samples_in: 0,
             pts_offset: None,
             time_base: b.time_base,
-            extradata: opus_head(channels as u8, pre_skip_for(application), sample_rate),
+            extradata: opus_head(channels as u8, pre_skip, sample_rate),
             // 64 kbps at 20 ms is ~160 bytes; leave room for high bitrates
             // while still rejecting a runaway encoder.
             output: vec![0; 8192],
@@ -280,12 +284,18 @@ impl WEncoder for RustyOpusEncoder {
             None => {
                 if !self.draining {
                     self.draining = true;
-                    if !self.input.is_empty() {
-                        // Pad the final partial frame with silence, like
-                        // libopus does at end of stream.
-                        self.input.resize(self.frame_size * self.channels, 0.0);
-                        self.encode_ready()?;
-                    }
+                    // The codec delays its output by the lookahead declared
+                    // as pre-skip: the last input samples only leave the
+                    // encoder after that many more samples have been pushed
+                    // in. Pad with silence up to the next frame boundary past
+                    // `fed + pre_skip` (libopus pads at end of stream too) so
+                    // the tail of the input is not lost.
+                    let fed = self.samples_in as usize + self.input.len() / self.channels;
+                    let target =
+                        (fed + self.pre_skip as usize).div_ceil(self.frame_size) * self.frame_size;
+                    self.input
+                        .resize(self.input.len() + (target - fed) * self.channels, 0.0);
+                    self.encode_ready()?;
                 }
                 Ok(())
             }
@@ -445,7 +455,9 @@ mod tests {
     fn packet_size_is_bounded() {
         let mut enc = RustyOpusEncoder::new(&builder()).unwrap();
         let packets = encode_all(&mut enc, &sine(48_000));
-        assert_eq!(packets.len(), 50);
+        // 50 input frames plus the final frame that flushes the 120-sample
+        // CELT lookahead.
+        assert_eq!(packets.len(), 51);
         for pkt in &packets {
             assert!(
                 pkt.size() <= MAX_PACKET_SIZE,
@@ -458,6 +470,19 @@ mod tests {
         assert_eq!(packets[0].pts, 0);
         assert_eq!(packets[1].pts, 960);
         assert_eq!(packets[0].duration, 960);
+    }
+
+    /// The drain frame flushes the codec lookahead: exactly one extra packet
+    /// even when the input already ends on a frame boundary.
+    #[test]
+    fn drain_flushes_the_lookahead() {
+        let mut enc = RustyOpusEncoder::new(&builder()).unwrap();
+        enc.send_frame(Some(&audio_frame(&sine(960), 1))).unwrap();
+        assert!(enc.receive_packet().is_ok());
+        assert_eq!(enc.receive_packet().unwrap_err(), Error::Again);
+        enc.send_frame(None).unwrap();
+        assert!(enc.receive_packet().is_ok());
+        assert_eq!(enc.receive_packet().unwrap_err(), Error::Eof);
     }
 
     /// A partial final frame is padded and emitted when the stream drains.
@@ -486,7 +511,7 @@ mod tests {
     }
 
     /// Stereo input is interleaved channel by channel and survives the
-    /// encode path (rusty-opus accepts coupled frames).
+    /// encode path; the TOC stereo bit (bit 2) matches the channel count.
     #[test]
     fn stereo_input_encodes() {
         let mut b = builder();
@@ -497,6 +522,12 @@ mod tests {
         enc.send_frame(Some(&audio_frame(&stereo, 2))).unwrap();
         let pkt = enc.receive_packet().unwrap();
         assert!(pkt.size() <= MAX_PACKET_SIZE);
+        assert_eq!((pkt.data.data()[0] >> 2) & 1, 1, "TOC stereo bit");
+
+        let mut enc = RustyOpusEncoder::new(&builder()).unwrap();
+        enc.send_frame(Some(&audio_frame(&mono, 1))).unwrap();
+        let pkt = enc.receive_packet().unwrap();
+        assert_eq!((pkt.data.data()[0] >> 2) & 1, 0, "TOC mono bit");
     }
 
     /// Planar input (the format the Opus decoder emits) is converted too.

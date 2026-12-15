@@ -51,6 +51,23 @@
 //!   applied integrally after each picture, where the target is
 //!   bitrate/framerate and the error uses an exponential moving average
 //!   (alpha 1/4) of coded picture sizes.
+//! - `two_pass` (default off): two-pass VBR. The first pass codes the whole
+//!   input at the base QP, then the sequence budget is allocated as
+//!   `complexity^rc_alpha` and each picture's QP follows the pass-1 rate
+//!   curve. Requires a target bitrate; holds the whole input until it drains.
+//! - `pass` (`1` or `2`) with `passlogfile` (path): the memory-bounded
+//!   two-pass variant. `pass=1` streams the input and writes one record per
+//!   picture (type, QP, bits, complexity, POC, frame_num) to the log file;
+//!   `pass=2` is a fresh encode that reads the file, allocates the same plan
+//!   and validates each picture against the record. Both passes must use the
+//!   same input and picture-structure options; `pass=2` needs the bitrate.
+//! - `rc_alpha` (0.05..=4, default 0.6): exponent of the two-pass
+//!   complexity-to-bits allocation. 1 is constant quality, lower values
+//!   smooth quality more aggressively.
+//! - `rc_unit` (`picture` or `logical`, default `picture`): allocate
+//!   two-pass bits per picture, or per logical picture (a reference picture
+//!   plus its following B pictures) so the group shares one QP and
+//!   `b_qp_offset` differentiates the B pictures inside it.
 //! - `framerate` / `fps` (e.g. `30` or `30000/1001`): frame rate for the
 //!   bits-per-frame target. Falls back to a `1/N` builder time base, then 25.
 //! - `intra` (`i16x16` or `pcm`, default `i16x16`): force every macroblock to
@@ -85,20 +102,28 @@
 //! - `deblock` (default on): run the in-loop deblocking filter and signal it
 //!   in the slice header. Forced I_PCM mode always disables it to stay
 //!   lossless.
-//! - `interlaced` (`none`, `mbaff`, `mbaff-field` or `mbaff-mixed`,
-//!   default `none`): `mbaff` codes the stream as MBAFF interlaced (SPS
-//!   `frame_mbs_only_flag = 0`, `mb_adaptive_frame_field_flag = 1`) with
-//!   frame-coded pairs; `mbaff-field` codes every pair in field mode
+//! - `interlaced` (`none`, `mbaff`, `mbaff-field`, `mbaff-mixed` or
+//!   `mbaff-adaptive`, default `none`): `mbaff` codes the stream as MBAFF
+//!   interlaced (SPS `frame_mbs_only_flag = 0`,
+//!   `mb_adaptive_frame_field_flag = 1`) with frame-coded pairs;
+//!   `mbaff-field` codes every pair in field mode
 //!   (`mb_field_decoding_flag = 1`: each macroblock is one field of the
 //!   pair's 32-row region, with field sample addressing, field motion
 //!   compensation and reference parity selection, field residual scans and
 //!   field deblocking); `mbaff-mixed` alternates field and frame pair rows so
-//!   the deblocker sees mixed field/frame edges (CAVLC only for now). Field
-//!   pairs code inter macroblocks as 16x16 partitions. The picture height rounds up
+//!   the deblocker sees mixed field/frame edges (CAVLC only for now);
+//!   `mbaff-adaptive` trials both codings of every P macroblock pair and
+//!   keeps the cheaper rate-distortion cost, including the field-flag bin
+//!   (CAVLC only). Field pairs code inter macroblocks as 16x16 partitions.
+//!   The picture height rounds up
 //!   to whole macroblock pairs, the slice headers signal
 //!   `field_pic_flag = 0` and each pair carries its
 //!   `mb_field_decoding_flag`. Macroblock pairs are coded in pair order (top,
-//!   then bottom of each column). B pictures are not supported with MBAFF yet.
+//!   then bottom of each column), B pictures included. B pairs follow the
+//!   same field flag: field-coded B macroblocks code field reference lists
+//!   (one `ref_idx` per partition and list), field-view motion compensation
+//!   and direct prediction when the colocated macroblock is field-coded too.
+//!   Field-pair B pictures are CAVLC-only; CABAC codes B in frame pairs.
 //! - `entropy` (`cavlc` or `cabac`, default `cavlc`): CABAC switches the SPS to
 //!   Main profile (High when `i8x8` is on) and the PPS to arithmetic coding.
 //!   I_PCM is only available with CAVLC, and CABAC coding covers the

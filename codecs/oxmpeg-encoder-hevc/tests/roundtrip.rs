@@ -229,9 +229,43 @@ fn frame_size_mismatch_is_rejected() {
 }
 
 #[test]
-fn non_ctb_multiple_dimensions_are_rejected() {
-    assert!(HevcEncoder::new(&builder(24, 16)).is_err());
-    assert!(HevcEncoder::new(&builder(16, 24)).is_err());
+fn non_ctb_multiple_dimensions_roundtrip_via_conformance_window() {
+    // Lossless PCM: the padded CTBs are coded, the conformance window
+    // crops them away, and the visible samples round-trip exactly.
+    for (w, h) in [(24u32, 16u32), (16, 24), (34, 18)] {
+        let frame = yuv420_frame(
+            w,
+            h,
+            |x, y| ((x * 7 + y * 13) % 256) as u8,
+            |x, y| ((x * 3 + y * 5) % 256) as u8,
+            |x, y| ((x + y * 9) % 256) as u8,
+        );
+        let mut enc = HevcEncoder::new(&pcm_builder(w, h)).unwrap();
+        let data = encode(&mut enc, &frame);
+        let frames = decode(&data);
+        assert_eq!(frames.len(), 1, "{w}x{h}");
+        assert_planes_equal(&frame, &frames[0]);
+    }
+    // The lossy path preserves the source dimensions too, and FFmpeg's
+    // decoder (which applies the same conformance window) agrees sample
+    // for sample with Oxmpeg's.
+    let (w, h) = (34u32, 18u32);
+    let frame = yuv420_frame(
+        w,
+        h,
+        |x, y| ((x * 5 + y * 11) % 256) as u8,
+        |x, y| (128 + x as i32 - y as i32).clamp(0, 255) as u8,
+        |x, y| (x ^ y) as u8,
+    );
+    let mut enc = HevcEncoder::new(&builder(w, h)).unwrap();
+    let data = encode(&mut enc, &frame);
+    let frames = decode(&data);
+    assert_eq!(frames.len(), 1);
+    let v = frames[0].video().unwrap();
+    assert_eq!((v.width, v.height), (w, h));
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&data, w, h, 1, "crop") {
+        assert_eq!(frame_to_yuv(&frames[0]), ffmpeg);
+    }
 }
 
 /// PSNR (dB) of the visible luma plane against the source.
@@ -500,6 +534,46 @@ fn ipp_stream_decodes_identically_with_ffmpeg() {
     }
 }
 
+/// Weighted prediction must decode bit-identically with Oxmpeg and FFmpeg,
+/// on a fade that makes the encoder signal real weights.
+#[test]
+fn weighted_prediction_cross_decoder() {
+    let frames: Vec<Frame> = (0..6u32)
+        .map(|t| {
+            let scale = (t + 1) as i32;
+            let f = move |v: i32| (v * scale / 6).clamp(0, 255) as u8;
+            yuv420_frame(
+                64,
+                48,
+                move |x, y| f(((x * 3 + y * 5) % 200) as i32),
+                move |x, y| f(128 + x as i32 - y as i32),
+                move |x, y| f((((x * 7) ^ (y * 3)) % 200) as i32),
+            )
+        })
+        .collect();
+    for bframes in ["0", "2"] {
+        let mut b = builder(64, 48);
+        b.options.set("qp", "26");
+        b.options.set("weighted_pred", "1");
+        b.options.set("bframes", bframes);
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let mut stream = Vec::new();
+        for frame in &frames {
+            stream.extend_from_slice(&encode(&mut enc, frame));
+        }
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len());
+        let mut oxmpeg = Vec::new();
+        for frame in &decoded {
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        let tag = format!("weighted-{bframes}");
+        if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+            assert_eq!(oxmpeg, ffmpeg, "bframes={bframes}: decoders differ");
+        }
+    }
+}
+
 /// SAO must not lower quality at equal QP, and both settings must decode
 /// bit-identically with Oxmpeg and FFmpeg.
 #[test]
@@ -734,20 +808,87 @@ fn b_slice_rate_control_hits_target() {
     }
 }
 
-/// At equal QP the B GOP must match or beat the P-only chain in mean luma
-/// PSNR while spending fewer bits on the same 12-frame clip.
+/// Least-squares polynomial fit of `ys` against `xs`, coefficients from the
+/// constant term up. The degree is `xs.len() - 1` capped at 3, matching the
+/// classic Bjontegaard metric (cubic for 4+ points, quadratic for 3).
+fn poly_fit(xs: &[f64], ys: &[f64]) -> Vec<f64> {
+    let n = xs.len().min(4);
+    let mut a = vec![vec![0.0f64; n]; n];
+    let mut b = vec![0.0f64; n];
+    for i in 0..n {
+        for j in 0..n {
+            a[i][j] = xs.iter().map(|x| x.powi((i + j) as i32)).sum();
+        }
+        b[i] = xs.iter().zip(ys).map(|(x, y)| y * x.powi(i as i32)).sum();
+    }
+    // Gaussian elimination with partial pivoting.
+    for i in 0..n {
+        let pivot = (i..n)
+            .max_by(|&r, &s| a[r][i].abs().total_cmp(&a[s][i].abs()))
+            .unwrap();
+        a.swap(i, pivot);
+        b.swap(i, pivot);
+        for r in (i + 1)..n {
+            let f = a[r][i] / a[i][i];
+            for c in i..n {
+                a[r][c] -= f * a[i][c];
+            }
+            b[r] -= f * b[i];
+        }
+    }
+    let mut coef = vec![0.0f64; n];
+    for i in (0..n).rev() {
+        coef[i] = (b[i] - (i + 1..n).map(|j| a[i][j] * coef[j]).sum::<f64>()) / a[i][i];
+    }
+    coef
+}
+
+/// Definite integral of a polynomial given by its coefficients.
+fn poly_integral(coef: &[f64], lo: f64, hi: f64) -> f64 {
+    coef.iter()
+        .enumerate()
+        .map(|(i, c)| c * (hi.powi(i as i32 + 1) - lo.powi(i as i32 + 1)) / (i as f64 + 1.0))
+        .sum()
+}
+
+/// Bjontegaard delta rate of curve `b` against curve `a`, in percent
+/// (positive: `b` needs more bits at the same quality). Curves are
+/// `(total bits, mean luma PSNR)` points measured at the same QPs.
+fn bd_rate(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
+    let rates = |c: &[(f64, f64)]| -> Vec<f64> { c.iter().map(|(r, _)| r.log10()).collect() };
+    let psnrs = |c: &[(f64, f64)]| -> Vec<f64> { c.iter().map(|(_, p)| *p).collect() };
+    let (ra, rb) = (rates(a), rates(b));
+    let (pa, pb) = (psnrs(a), psnrs(b));
+    let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    // Integrate over the PSNR range both curves cover.
+    let (lo, hi) = (min(&pa).max(min(&pb)), max(&pa).min(max(&pb)));
+    assert!(
+        hi > lo,
+        "RD curves do not overlap in PSNR ({lo:.2}..{hi:.2})"
+    );
+    let diff =
+        poly_integral(&poly_fit(&pb, &rb), lo, hi) - poly_integral(&poly_fit(&pa, &ra), lo, hi);
+    (10f64.powf(diff / (hi - lo)) - 1.0) * 100.0
+}
+
+/// Over a QP ladder the B GOP must not cost more than 1% BD-rate against the
+/// P-only chain on the same 12-frame clip. Per-QP PSNR/bit comparisons reject
+/// legitimate RD trades (B may lose one QP and win elsewhere) and flip when
+/// only the P side improves; BD-rate integrates the whole curve, so the gate
+/// only fires when the B pictures fail to pay for themselves.
 #[test]
 fn b_slices_improve_psnr_and_bits_over_p_only() {
     let frames = moving_clip(64, 48, 12);
-    for qp in [26i64, 30, 34] {
-        let mut stats = Vec::new();
-        for bframes in ["0", "2"] {
+    let mut curves = [Vec::new(), Vec::new()];
+    for qp in [22i64, 26, 30, 34, 38] {
+        for (i, bframes) in ["0", "2"].into_iter().enumerate() {
             let mut b = builder(64, 48);
             b.options.set("bframes", bframes);
             b.options.set("qp", qp.to_string());
             let mut enc = HevcEncoder::new(&b).unwrap();
             let packets = encode_frames(&mut enc, &frames);
-            let bits: usize = packets.iter().map(|p| p.len() * 8).sum();
+            let bits = packets.iter().map(|p| p.len() * 8).sum::<usize>() as f64;
             let decoded = decode_packets(&packets);
             assert_eq!(decoded.len(), frames.len());
             let psnr = decoded
@@ -757,24 +898,15 @@ fn b_slices_improve_psnr_and_bits_over_p_only() {
                 .sum::<f64>()
                 / frames.len() as f64;
             eprintln!("QP {qp} bframes={bframes}: {bits} bits, mean luma PSNR {psnr:.2} dB");
-            stats.push((bits, psnr));
+            curves[i].push((bits, psnr));
         }
-        assert!(
-            stats[1].1 >= stats[0].1 - 1e-9,
-            "QP {qp}: B GOP PSNR {:.2} below P-only {:.2}",
-            stats[1].1,
-            stats[0].1
-        );
-        // At equal QP the B GOP never loses PSNR. Bits are equal or lower
-        // except near the top of the QP range, where the 3-picture anchor
-        // distance costs nearly as much as the B pictures save: allow 1%.
-        assert!(
-            stats[1].0 <= stats[0].0 * 101 / 100,
-            "QP {qp}: B GOP {} bits above P-only {}",
-            stats[1].0,
-            stats[0].0
-        );
     }
+    let bd = bd_rate(&curves[0], &curves[1]);
+    eprintln!("BD-rate (B GOP over P-only): {bd:+.2}%");
+    assert!(
+        bd <= 1.0,
+        "B GOP costs {bd:+.2}% BD-rate over P-only (limit +1%): the B pictures do not pay for themselves"
+    );
 }
 
 // ---------------------------------------------------------------------------

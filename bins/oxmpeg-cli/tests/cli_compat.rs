@@ -99,6 +99,14 @@ fn stream_specific_codec_aliases() {
 }
 
 #[test]
+fn dash_is_accepted_as_input_and_output() {
+    let opts = ok(&["-i", "-", "-f", "wav", "-"]);
+    assert_eq!(opts.inputs, vec!["-"]);
+    assert_eq!(opts.output.as_deref(), Some("-"));
+    assert_eq!(opts.format.as_deref(), Some("wav"));
+}
+
+#[test]
 fn options_before_i_are_input_scoped_and_after_are_output_scoped() {
     let opts = ok(&[
         "-ss", "00:00:02", "-y", "-i", "in.mp4", "-t", "1.5", "-vf", "hflip", "-n", "out.mkv",

@@ -1,0 +1,20 @@
+[package]
+name = "oxmpeg-bsf-vp9-superframe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "VP9 invisible (alt-ref) frame to superframe merge bitstream filter"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-bsf-vp9-superframe-split = { workspace = true }
+
+[lints]
+workspace = true

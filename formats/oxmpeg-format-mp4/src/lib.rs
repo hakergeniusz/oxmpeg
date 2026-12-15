@@ -22,6 +22,7 @@ impl MuxerFactory for Mp4MuxerFactory {
             flags: OutputFormatFlags::GLOBALHEADER,
             audio_codec: CodecId::Aac,
             video_codec: CodecId::H264,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
