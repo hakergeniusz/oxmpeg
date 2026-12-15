@@ -1,6 +1,6 @@
 name: New codec or format
 description: Propose implementing a new codec or container format
-labels: [enhancement, codec]
+labels: [type:feature]
 body:
   - type: input
     id: codec
