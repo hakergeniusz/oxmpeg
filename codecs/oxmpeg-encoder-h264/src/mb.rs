@@ -906,6 +906,11 @@ pub struct MbCoder {
     field_mode: PairFieldMode,
     /// Per-MB `mb_field_decoding_flag` as written for the current picture.
     mb_field: Vec<bool>,
+    /// When the picture is a PAFF field picture: `Some(bottom)` (false =
+    /// top field). Every macroblock is then field-coded, because
+    /// `mb_field_decoding_flag` is inferred from `field_pic_flag = 1`
+    /// (H.264 7.4.4) and never written; rows address every other frame row.
+    field_picture: Option<bool>,
     /// Whether the current pair's `mb_field_decoding_flag` was already
     /// written: CAVLC places it once, after a flushed `mb_skip_run` or before
     /// the top macroblock's data.
@@ -927,6 +932,13 @@ pub struct MbCoder {
     /// direct derivation is only valid when the current and colocated
     /// macroblocks share their field/frame coding.
     direct8_ok: bool,
+    /// PAFF field-picture reference list (H.264 8.2.4.1): one `(pool index,
+    /// field parity)` entry per list position, in decoder list order. The
+    /// pool is the `refs` slice of the slice being coded; pool index 0 is
+    /// the current picture's first field on the second field of a pair.
+    /// `None` outside PAFF field pictures, where the frame/MBAFF-field
+    /// index domains apply.
+    paff_ref_list: Option<Vec<(usize, u8)>>,
 }
 
 /// How MBAFF macroblock pairs choose between frame and field decoding.
@@ -1025,12 +1037,14 @@ impl MbCoder {
             mbaff: false,
             field_mode: PairFieldMode::Frame,
             mb_field: vec![false; mb_width * mb_height],
+            field_picture: None,
             pair_field_written: false,
             current_pair_field: false,
             last_pair_field: false,
             skip_allowed: true,
             field_inter_mbs: 0,
             direct8_ok: true,
+            paff_ref_list: None,
         }
     }
 
@@ -1044,6 +1058,23 @@ impl MbCoder {
     /// decoding.
     pub fn set_pair_field_mode(&mut self, mode: PairFieldMode) {
         self.field_mode = mode;
+    }
+
+    /// Codes the picture as one PAFF field: every macroblock is field-coded
+    /// (no pair flag is written) and rows of `bottom`'s parity are addressed
+    /// through a doubled stride. Macroblock coordinates stay in frame space
+    /// (row `2r + bottom` for field row `r`), exactly like the decoder's
+    /// field MB addressing.
+    pub fn set_field_picture(&mut self, bottom: bool) {
+        self.field_picture = Some(bottom);
+        self.mb_field.fill(true);
+    }
+
+    /// Sets the PAFF field-picture reference list (see `paff_ref_list`):
+    /// raw reference indices of this slice are positions in `list`, not the
+    /// MBAFF field index domain.
+    pub fn set_paff_ref_list(&mut self, list: Vec<(usize, u8)>) {
+        self.paff_ref_list = Some(list);
     }
 
     /// Starts a macroblock pair: fixes its field/frame decision and the mode
@@ -1096,9 +1127,10 @@ impl MbCoder {
     }
 
     /// Whether the macroblock at `(mb_x, mb_y)` is field-coded in this
-    /// picture.
+    /// picture: a PAFF field picture is field-coded throughout, an MBAFF pair
+    /// carries the decision in `mb_field_decoding_flag`.
     fn is_field(&self, mb_x: usize, mb_y: usize) -> bool {
-        self.mbaff && self.mb_field[mb_y * self.mb_width + mb_x]
+        (self.mbaff || self.field_picture.is_some()) && self.mb_field[mb_y * self.mb_width + mb_x]
     }
 
     /// Sample view of one macroblock: the offset of its first coded sample
@@ -1343,7 +1375,16 @@ impl MbCoder {
                         let field_id = |poc: i32, raw: i8| poc * 4 + 1 + i32::from(raw & 1);
                         info.ref_poc[blk] = if ref_idx >= 0 {
                             let poc = ref_pocs[0].get(ref_idx as usize).copied().unwrap_or(0);
-                            if field {
+                            if let Some(list) = &self.paff_ref_list {
+                                // PAFF: the entry parity is the identity's
+                                // low bits (1 top, 2 bottom); the raw list
+                                // index alone does not carry it.
+                                let raw = self.mv_ctx.raw_l0(mb_x as u32, mb_y as u32, blk);
+                                let parity = list
+                                    .get(raw.max(0) as usize)
+                                    .map_or(1 + ((raw & 1) as u8), |e| e.1);
+                                poc * 4 + i32::from(parity)
+                            } else if field {
                                 let raw = self.mv_ctx.raw_l0(mb_x as u32, mb_y as u32, blk);
                                 field_id(poc, raw)
                             } else {
@@ -2658,7 +2699,13 @@ impl MbCoder {
             }
         }
         // The usage and B-direct bookkeeping is frame-domain.
-        let frame_ref = if field { best.0 >> 1 } else { best.0 };
+        let frame_ref = if let Some(list) = &self.paff_ref_list {
+            list.get(best.0 as usize).map_or(best.0, |e| e.0 as u8)
+        } else if field {
+            best.0 >> 1
+        } else {
+            best.0
+        };
         self.max_ref_l0 = self.max_ref_l0.max(frame_ref);
         best
     }
@@ -2723,12 +2770,9 @@ impl MbCoder {
         let (p16_ref, best_mv) = self.choose_p16_ref(source, refs, mb_x, mb_y, &n);
 
         // Skip candidate: prediction only, roughly one bit of skip_run.
-        let skip_parity = if self.is_field(mb_x, mb_y) {
-            1 + (mb_y & 1) as u8
-        } else {
-            3
-        };
-        let skip_ssd = self.predicted_ssd(source, refs[0], mb_x, mb_y, skip_mv, skip_parity);
+        let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
+        let skip_ssd =
+            self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity);
         let mut best_cost = if self.skip_allowed {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
@@ -2990,7 +3034,11 @@ impl MbCoder {
 
     /// Records one motion vector for all sixteen 4x4 blocks of a macroblock.
     fn set_mv(&mut self, mb_x: usize, mb_y: usize, mv: [i16; 2], ref_idx: i8) {
-        let frame_ref = if self.is_field(mb_x, mb_y) {
+        let frame_ref = if let Some(list) = &self.paff_ref_list {
+            // PAFF: the frame-domain index is the list entry's pool index.
+            list.get(ref_idx.max(0) as usize)
+                .map_or(ref_idx, |e| e.0 as i8)
+        } else if self.is_field(mb_x, mb_y) {
             ref_idx >> 1
         } else {
             ref_idx
@@ -3012,10 +3060,26 @@ impl MbCoder {
     /// field-coded MBAFF macroblock uses the field list, twice the frame count
     /// (FFmpeg `ref_count << MB_MBAFF`).
     fn active_ref_count(&self, mb_x: usize, mb_y: usize) -> usize {
-        if self.is_field(mb_x, mb_y) {
+        if let Some(list) = &self.paff_ref_list {
+            list.len()
+        } else if self.is_field(mb_x, mb_y) {
             2 * self.ref_count_l0
         } else {
             self.ref_count_l0
+        }
+    }
+
+    /// Pool index and field parity the implicit reference 0 (P_Skip) of
+    /// this macroblock addresses: entry 0 of the PAFF list in a field
+    /// picture, the current-parity field of the first frame reference in
+    /// an MBAFF field macroblock, the first frame otherwise.
+    fn skip_ref_parts(&self, mb_x: usize, mb_y: usize) -> (usize, u8) {
+        if let Some(list) = &self.paff_ref_list {
+            list.first().copied().unwrap_or((0, 1 + (mb_y & 1) as u8))
+        } else if self.is_field(mb_x, mb_y) {
+            (0, 1 + (mb_y & 1) as u8)
+        } else {
+            (0, 3)
         }
     }
 
@@ -3026,6 +3090,14 @@ impl MbCoder {
     /// `16 + 2*i + q` is field `q` of frame `i`, selected through
     /// `(16 + raw) ^ (mb_y & 1)` (FFmpeg h264_mb_template.c:83-90).
     fn ref_field_parts(&self, raw: u8, mb_x: usize, mb_y: usize) -> (usize, u8) {
+        if let Some(list) = &self.paff_ref_list {
+            // PAFF field picture: the raw index is a position in the
+            // decoder's field reference list (FFmpeg build_def_list).
+            return list
+                .get(raw as usize)
+                .copied()
+                .unwrap_or((0, 1 + (mb_y & 1) as u8));
+        }
         if self.is_field(mb_x, mb_y) {
             let entry = raw as usize ^ (mb_y & 1);
             (entry >> 1, 1 + (entry & 1) as u8)
@@ -4700,6 +4772,7 @@ impl MbCoder {
             self.begin_pair(mb_x, mb_y);
         }
         self.sync_mv_field(mb_x, mb_y);
+        cabac.set_cur_field(self.is_field(mb_x, mb_y));
 
         // I_16x16 trial.
         let checkpoint = cabac.checkpoint(mb_x, mb_y);
@@ -5377,12 +5450,9 @@ impl MbCoder {
         );
         let (p16_ref, best_mv) = self.choose_p16_ref(source, refs, mb_x, mb_y, &n);
 
-        let skip_parity = if self.is_field(mb_x, mb_y) {
-            1 + (mb_y & 1) as u8
-        } else {
-            3
-        };
-        let skip_ssd = self.predicted_ssd(source, refs[0], mb_x, mb_y, skip_mv, skip_parity);
+        let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
+        let skip_ssd =
+            self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity);
         let mut best_cost = if self.skip_allowed {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
