@@ -68,12 +68,13 @@ jobs:
         with:
           submodules: false
       # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
-      # boot without the Ubuntu archive in apt's sources, so nasm and
-      # libasound2-dev cannot be located. Re-add the archive when the packages
-      # are unknown, then retry update/install.
+      # boot without the Ubuntu archive in apt's sources, so nasm,
+      # libasound2-dev and ffmpeg cannot be located. Re-add the archive when the
+      # packages are unknown, then retry update/install. ffmpeg provides
+      # ffprobe, which fate interop tests shell out to.
       - name: Install native dependencies
         run: |
-          packages="nasm libasound2-dev"
+          packages="nasm libasound2-dev ffmpeg"
           sudo apt-get update || true
           missing=0
           for pkg in $packages; do
