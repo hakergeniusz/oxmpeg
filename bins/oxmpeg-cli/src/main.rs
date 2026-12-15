@@ -3275,7 +3275,9 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Av1
         | CodecId::Ffv1
         | CodecId::Prores
-        | CodecId::JpegXl => MediaType::Video,
+        | CodecId::JpegXl
+        | CodecId::Vc1
+        | CodecId::Wmv3 => MediaType::Video,
         CodecId::PcmS16le
         | CodecId::PcmS16be
         | CodecId::PcmU16le
