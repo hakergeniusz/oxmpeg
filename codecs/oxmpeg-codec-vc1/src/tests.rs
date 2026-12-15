@@ -244,14 +244,18 @@ fn decoder_parses_advanced_packet_headers() {
     pkt_data.extend_from_slice(&[0x00, 0x00, 0x01, CODE_FRAME]);
     pkt_data.extend_from_slice(SA00040_FRAME0);
     let packet = oxmpeg_core::packet::Packet::from_slice(&pkt_data);
-    dec.send_packet(Some(&packet)).unwrap();
+    // The embedded FRAME0 is only a 32-byte header prefix of the real
+    // SA00040 frame. Its entry point sets loop_filter=1, which is now
+    // supported, so the decoder attempts pixel decoding and fails
+    // cleanly on the truncated data instead of the old M2 Again gate.
+    // Headers are still recorded before the MB layer runs.
+    let send = dec.send_packet(Some(&packet));
     assert_eq!(dec.sequence_header().unwrap().profile, Profile::Advanced);
     assert_eq!(
         dec.last_frame_header().unwrap().picture_type,
         PictureType::I
     );
-    // M2: SA00040 entry point sets loop_filter=1, which the intra
-    // slice rejects as clean-unsupported, so no frame is queued.
+    assert!(matches!(send, Err(oxmpeg_core::error::Error::InvalidData)));
     assert!(matches!(
         dec.receive_frame(),
         Err(oxmpeg_core::error::Error::Again)
