@@ -273,6 +273,19 @@ pub trait Demuxer: Send {
     fn read_close(&mut self, _io: &mut BufferedIo) -> Result<()> {
         Ok(())
     }
+
+    /// Set a demuxer-private option, mirroring FFmpeg's `av_opt_set()` on the
+    /// demuxer's private context (its AVOption table). The rawvideo demuxer,
+    /// for example, takes `pixel_format`, `video_size` and `framerate`
+    /// because a headerless stream carries none of them.
+    ///
+    /// Additive default: a no-op, so every existing demuxer compiles
+    /// unchanged. Demuxers that expose options override this and apply the
+    /// value before [`Demuxer::read_header`] runs.
+    fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
+        let _ = (key, value);
+        Ok(())
+    }
 }
 
 /// Descriptor for an input format.
