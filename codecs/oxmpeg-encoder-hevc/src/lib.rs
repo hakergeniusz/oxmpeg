@@ -57,6 +57,15 @@
 //! - `b_qp_offset` (-12..=12, default +3): QP offset applied to B pictures
 //!   under rate control; nothing predicts from them, so at equal rate they
 //!   can be coded coarser and leave bits for the anchors.
+//! - `b_level_qp` (comma list, each -6..=6, default `2,4`): per-B-level QP
+//!   offsets in fixed-QP mode, indexed by the B index within the mini-GOP.
+//!   A single value applies to every level; the last entry repeats when the
+//!   list runs out. The first B of a mini-GOP is the reference of the later
+//!   ones, so it is coded finer than them; the measured default trades a
+//!   small quality loss on B pictures for a large bit saving.
+//! - `anchor_qp` (-6..=6, default -1): QP offset applied to the anchor
+//!   (P) pictures in fixed-QP mode. Anchors are the future reference of
+//!   every B picture, so one QP finer measurably pays off.
 //! - `vbv_maxrate` / `maxrate` and `vbv_bufsize` / `bufsize` (bits/s and
 //!   bits): optional soft VBV constraint under rate control. A low buffer
 //!   raises QP before the leaky bucket underflows.
