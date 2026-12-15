@@ -36,11 +36,12 @@ pub struct WebpDecoder {
     output_queue: VecDeque<Frame>,
     draining: bool,
     codec_descriptor: CodecDescriptor,
-    vp8: Option<Vp8Decoder>,
+    sub: SubframeDecoder,
 }
 
 impl WebpDecoder {
     pub fn new(params: CodecParameters) -> Result<Self> {
+        let sub = SubframeDecoder::new(&params);
         Ok(Self {
             params,
             output_queue: VecDeque::new(),
@@ -53,50 +54,8 @@ impl WebpDecoder {
                 properties: CodecProperties::INTRA_ONLY | CodecProperties::LOSSY,
                 profiles: &[],
             },
-            vp8: None,
+            sub,
         })
-    }
-
-    fn vp8_decoder(&mut self) -> Result<&mut Vp8Decoder> {
-        if self.vp8.is_none() {
-            let mut vp8_params = self.params.clone();
-            vp8_params.codec_id = CodecId::Vp8;
-            self.vp8 = Some(Vp8Decoder::new(vp8_params)?);
-        }
-        Ok(self.vp8.as_mut().expect("vp8 decoder just created"))
-    }
-
-    fn decode_lossy(&mut self, frame_data: &[u8], pts: i64) -> Result<Frame> {
-        // The VP8 frame tag's first bit marks keyframes; FFmpeg rejects
-        // non-keyframe VP8 chunks in WebP outright.
-        if frame_data.first().is_none_or(|tag| tag & 1 != 0) {
-            return Err(Error::InvalidData.with_context("webp: VP8 chunk is not a keyframe"));
-        }
-        let mut packet = Packet::from_slice(frame_data);
-        packet.pts = pts;
-        packet.dts = pts;
-        packet.duration = 1;
-        packet.flags = PacketFlags::KEY;
-        let decoder = self.vp8_decoder()?;
-        decoder.send_packet(Some(&packet))?;
-        decoder.receive_frame()
-    }
-
-    fn decode_alpha(alpha: &container::AlphaChunk<'_>, width: u32, height: u32) -> Result<Vec<u8>> {
-        let w = width as usize;
-        let h = height as usize;
-        let mut plane = match alpha.compression {
-            0 => {
-                if alpha.data.len() < w * h {
-                    return Err(Error::InvalidData.with_context("webp: raw ALPHA chunk too small"));
-                }
-                alpha.data[..w * h].to_vec()
-            }
-            1 => vp8l::decode_alpha_lossless(alpha.data, width, height)?,
-            _ => return Err(Error::InvalidData.with_context("webp: unsupported ALPHA compression")),
-        };
-        vp8l::apply_alpha_filter(&mut plane, w, h, alpha.filter);
-        Ok(plane)
     }
 
     fn decode_still(&mut self, data: &[u8], pts: i64) -> Result<Frame> {
@@ -107,7 +66,7 @@ impl WebpDecoder {
         }
 
         let mut frame = if let Some(vp8_data) = parsed.vp8 {
-            let mut frame = self.decode_lossy(vp8_data, pts)?;
+            let mut frame = self.sub.decode_lossy(vp8_data, pts)?;
             check_canvas(
                 &parsed,
                 frame.video().map_or(0, |v| v.width),
@@ -115,7 +74,7 @@ impl WebpDecoder {
             );
             if let Some(alpha) = parsed.alpha.filter(|a| a.is_supported()) {
                 let (w, h) = frame.video().map_or((0, 0), |v| (v.width, v.height));
-                let plane = Self::decode_alpha(&alpha, w, h)?;
+                let plane = SubframeDecoder::decode_alpha_plane(&alpha, w, h)?;
                 if let FrameData::Video(video) = &mut frame.data {
                     video.format = PixelFormat::Yuva420p;
                     video.planes.push(FramePlane {
@@ -152,6 +111,76 @@ impl WebpDecoder {
 
         attach_metadata(&mut frame, &parsed);
         Ok(frame)
+    }
+}
+
+/// Shared still-subframe decoding used by both the still decoder and
+/// the animated decoder: lossy VP8 keyframes through the native VP8
+/// decoder (exactly as FFmpeg reuses its VP8 decode with keyframe
+/// enforcement) and ALPH alpha planes (raw or VP8L).
+pub(crate) struct SubframeDecoder {
+    params: CodecParameters,
+    vp8: Option<Vp8Decoder>,
+}
+
+impl SubframeDecoder {
+    pub(crate) fn new(params: &CodecParameters) -> Self {
+        Self {
+            params: params.clone(),
+            vp8: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.vp8 = None;
+    }
+
+    fn vp8_decoder(&mut self) -> Result<&mut Vp8Decoder> {
+        if self.vp8.is_none() {
+            let mut vp8_params = self.params.clone();
+            vp8_params.codec_id = CodecId::Vp8;
+            self.vp8 = Some(Vp8Decoder::new(vp8_params)?);
+        }
+        Ok(self.vp8.as_mut().expect("vp8 decoder just created"))
+    }
+
+    pub(crate) fn decode_lossy(&mut self, frame_data: &[u8], pts: i64) -> Result<Frame> {
+        // The VP8 frame tag's first bit marks keyframes; FFmpeg rejects
+        // non-keyframe VP8 chunks in WebP outright.
+        if frame_data.first().is_none_or(|tag| tag & 1 != 0) {
+            return Err(Error::InvalidData.with_context("webp: VP8 chunk is not a keyframe"));
+        }
+        let mut packet = Packet::from_slice(frame_data);
+        packet.pts = pts;
+        packet.dts = pts;
+        packet.duration = 1;
+        packet.flags = PacketFlags::KEY;
+        let decoder = self.vp8_decoder()?;
+        decoder.send_packet(Some(&packet))?;
+        decoder.receive_frame()
+    }
+
+    pub(crate) fn decode_alpha_plane(
+        alpha: &container::AlphaChunk<'_>,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        let w = width as usize;
+        let h = height as usize;
+        let mut plane = match alpha.compression {
+            0 => {
+                if alpha.data.len() < w * h {
+                    return Err(Error::InvalidData.with_context("webp: raw ALPHA chunk too small"));
+                }
+                alpha.data[..w * h].to_vec()
+            }
+            1 => vp8l::decode_alpha_lossless(alpha.data, width, height)?,
+            _ => {
+                return Err(Error::InvalidData.with_context("webp: unsupported ALPHA compression"));
+            }
+        };
+        vp8l::apply_alpha_filter(&mut plane, w, h, alpha.filter);
+        Ok(plane)
     }
 }
 
@@ -219,7 +248,7 @@ impl Decoder for WebpDecoder {
     fn flush(&mut self) {
         self.output_queue.clear();
         self.draining = false;
-        self.vp8 = None;
+        self.sub.reset();
     }
 
     fn descriptor(&self) -> &CodecDescriptor {

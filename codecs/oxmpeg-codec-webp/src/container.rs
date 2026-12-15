@@ -1,11 +1,15 @@
-// RIFF/WEBP container parsing for still WebP images.
+// RIFF/WEBP container parsing for still and animated WebP images.
 //
 // Translated from the chunk loop in FFmpeg's libavcodec/webp.c
 // (`webp_decode_frame`): RIFF/WEBP header, VP8X canvas size and flags,
 // VP8 (lossy) / VP8L (lossless) image chunks, ALPH alpha chunk, and
-// ICCP/EXIF/XMP metadata chunks. Animation chunks (ANIM/ANMF) and the
-// VP8X animation flag are reported through `animated` so the caller can
-// reject them cleanly; animated WebP is a separate milestone.
+// ICCP/EXIF/XMP metadata chunks. Animation chunks are parsed as well:
+// the ANIM chunk (background colour, loop count) and each ANMF frame
+// chunk (position, dimensions, duration, disposal/blending flags and
+// its VP8/VP8L/ALPH sub-chunks), mirroring `webp_anim_decode_frame`
+// and the animated WebP demuxer. The still-image decoder keeps
+// rejecting animated files; the animated decoder consumes ANMF
+// packets (or a whole animated file) through `parse_anmf`.
 // LGPL-2.1-or-later, same as FFmpeg.
 
 use oxmpeg_core::error::{Error, Result};
@@ -72,8 +76,120 @@ impl AlphaChunk<'_> {
     }
 }
 
-/// The pieces of a still WebP file, as byte ranges into the input.
+/// ANMF flag: restore the frame rectangle to the background colour
+/// after the frame has been displayed (disposal method 1).
+pub const ANMF_FLAG_DISPOSE: u8 = 1 << 0;
+/// ANMF flag: do not alpha-blend this frame, overwrite the rectangle
+/// (blending method 1).
+pub const ANMF_FLAG_NO_BLEND: u8 = 1 << 1;
+
+/// Parsed ANIM chunk: canvas background colour and loop count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnimInfo {
+    /// Background colour in file order: blue, green, red, alpha bytes.
+    pub background_bgra: [u8; 4],
+    /// Loop count: 0 means loop forever.
+    pub loop_count: u16,
+}
+
+/// One sub-chunk of an ANMF frame, in file order. Unknown sub-chunks
+/// are skipped by the parser, exactly as the FFmpeg decoder skips them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnmfSubChunk<'a> {
+    /// ALPH alpha chunk (header byte removed).
+    Alpha(AlphaChunk<'a>),
+    /// Lossy VP8 keyframe bitstream from a `VP8 ` sub-chunk.
+    Vp8(&'a [u8]),
+    /// Lossless bitstream from a `VP8L` sub-chunk (signature included).
+    Vp8l(&'a [u8]),
+}
+
+/// A parsed ANMF frame chunk: 16-byte header plus its sub-chunks.
+/// Offsets are already multiplied by two and dimensions already have
+/// the stored "minus one" undone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnmfFrame<'a> {
+    /// Frame X offset on the canvas (stored value times two).
+    pub x: u32,
+    /// Frame Y offset on the canvas (stored value times two).
+    pub y: u32,
+    /// Frame width in pixels (stored value plus one).
+    pub width: u32,
+    /// Frame height in pixels (stored value plus one).
+    pub height: u32,
+    /// Frame duration in milliseconds, as stored.
+    pub duration: u32,
+    /// ANMF flags byte: `ANMF_FLAG_DISPOSE` / `ANMF_FLAG_NO_BLEND`.
+    pub flags: u8,
+    /// Sub-chunks in file order (ALPH normally precedes the image).
+    pub subchunks: Vec<AnmfSubChunk<'a>>,
+}
+
+/// Parse one ANMF chunk payload (16-byte header plus sub-chunks).
+///
+/// Mirrors `webp_anim_decode_frame` in FFmpeg's webp.c: header fields
+/// are little-endian 24-bit values, sub-chunk sizes are padded to an
+/// even boundary inside the payload, and a sub-chunk that runs past
+/// the end of the payload stops the walk (trailing junk).
+pub fn parse_anmf(payload: &[u8]) -> Result<AnmfFrame<'_>> {
+    if payload.len() < 16 {
+        return Err(Error::InvalidData.with_context("webp: truncated ANMF chunk"));
+    }
+    let le24_at = |at: usize| -> u32 {
+        u32::from(payload[at])
+            | (u32::from(payload[at + 1]) << 8)
+            | (u32::from(payload[at + 2]) << 16)
+    };
+    let frame = AnmfFrame {
+        x: le24_at(0) * 2,
+        y: le24_at(3) * 2,
+        width: le24_at(6) + 1,
+        height: le24_at(9) + 1,
+        duration: le24_at(12),
+        flags: payload[15],
+        subchunks: Vec::new(),
+    };
+    let mut frame = frame;
+    let mut offset = 16usize;
+    // FFmpeg walks while more than 8 bytes remain (a header alone with
+    // no payload does not count as a sub-chunk there either).
+    while payload.len() - offset > 8 {
+        let chunk_type = &payload[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            payload[offset + 4],
+            payload[offset + 5],
+            payload[offset + 6],
+            payload[offset + 7],
+        ]) as usize;
+        let data_start = offset + 8;
+        let padded = chunk_size + (chunk_size & 1);
+        if padded > payload.len() - data_start {
+            break;
+        }
+        let data = &payload[data_start..data_start + chunk_size];
+        match chunk_type {
+            b"ALPH" => {
+                if data.is_empty() {
+                    return Err(Error::InvalidData.with_context("webp: empty ALPHA chunk"));
+                }
+                let header = data[0];
+                frame.subchunks.push(AnmfSubChunk::Alpha(AlphaChunk {
+                    filter: (header >> 2) & 0x03,
+                    compression: header & 0x03,
+                    data: &data[1..],
+                }));
+            }
+            b"VP8 " => frame.subchunks.push(AnmfSubChunk::Vp8(data)),
+            b"VP8L" => frame.subchunks.push(AnmfSubChunk::Vp8l(data)),
+            _ => {}
+        }
+        offset = data_start + padded;
+    }
+    Ok(frame)
+}
+
+/// The pieces of a still WebP file, as byte ranges into the input.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedWebp<'a> {
     /// VP8X header, if the file uses the extended container.
     pub vp8x: Option<Vp8xInfo>,
@@ -91,6 +207,10 @@ pub struct ParsedWebp<'a> {
     pub xmp: Option<&'a [u8]>,
     /// True when the file carries animation (VP8X flag, ANIM or ANMF chunk).
     pub animated: bool,
+    /// ANIM chunk (background colour and loop count), if present.
+    pub anim: Option<AnimInfo>,
+    /// ANMF frame chunks, in file order.
+    pub frames: Vec<AnmfFrame<'a>>,
 }
 
 fn le24(data: &[u8]) -> u32 {
@@ -131,6 +251,8 @@ pub fn parse(data: &[u8]) -> Result<ParsedWebp<'_>> {
         exif: None,
         xmp: None,
         animated: false,
+        anim: None,
+        frames: Vec::new(),
     };
 
     let mut offset = 12usize;
@@ -213,8 +335,19 @@ pub fn parse(data: &[u8]) -> Result<ParsedWebp<'_>> {
                     out.xmp = Some(payload);
                 }
             }
-            b"ANIM" | b"ANMF" => {
+            b"ANIM" => {
                 out.animated = true;
+                if out.anim.is_none() && payload.len() >= 6 {
+                    out.anim = Some(AnimInfo {
+                        background_bgra: [payload[0], payload[1], payload[2], payload[3]],
+                        loop_count: u16::from_le_bytes([payload[4], payload[5]]),
+                    });
+                }
+            }
+            b"ANMF" => {
+                out.animated = true;
+                let frame = parse_anmf(payload)?;
+                out.frames.push(frame);
             }
             _ => {}
         }
@@ -283,6 +416,81 @@ mod tests {
         vp8x.extend_from_slice(&0u32.to_le_bytes()[..3]);
         let data = riff(&[(b"VP8X", &vp8x), (b"ANIM", &[0, 0, 0, 0, 0, 0])]);
         assert!(parse(&data).unwrap().animated);
+    }
+
+    fn anmf_payload(
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        dur: u32,
+        flags: u8,
+        subs: &[(&[u8; 4], &[u8])],
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for v in [x / 2, y / 2, w - 1, h - 1, dur] {
+            payload.extend_from_slice(&v.to_le_bytes()[..3]);
+        }
+        payload.push(flags);
+        for (kind, data) in subs {
+            payload.extend_from_slice(*kind);
+            payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            payload.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                payload.push(0);
+            }
+        }
+        payload
+    }
+
+    #[test]
+    fn parses_anmf_header_and_subchunks() {
+        // ALPH header 0x01 (filter 0, VP8L) + 2 data bytes, then VP8
+        // with an odd 3-byte payload exercising sub-chunk padding.
+        let payload = anmf_payload(
+            6,
+            4,
+            11,
+            9,
+            150,
+            0x03,
+            &[(b"ALPH", &[0x01, 7, 8]), (b"VP8 ", &[1, 2, 3])],
+        );
+        let frame = parse_anmf(&payload).unwrap();
+        assert_eq!((frame.x, frame.y, frame.width, frame.height), (6, 4, 11, 9));
+        assert_eq!(frame.duration, 150);
+        assert_eq!(frame.flags, ANMF_FLAG_DISPOSE | ANMF_FLAG_NO_BLEND);
+        assert_eq!(frame.subchunks.len(), 2);
+        match frame.subchunks[0] {
+            AnmfSubChunk::Alpha(alpha) => {
+                assert_eq!(alpha.data, &[7, 8][..]);
+                assert_eq!(alpha.compression, 1);
+            }
+            other => panic!("unexpected first subchunk: {other:?}"),
+        }
+        assert_eq!(frame.subchunks[1], AnmfSubChunk::Vp8(&[1, 2, 3][..]));
+        assert!(parse_anmf(&payload[..10]).is_err());
+    }
+
+    #[test]
+    fn parses_anim_background_and_loop() {
+        let mut vp8x = vec![VP8X_FLAG_ANIMATION, 0, 0, 0];
+        vp8x.extend_from_slice(&31u32.to_le_bytes()[..3]);
+        vp8x.extend_from_slice(&20u32.to_le_bytes()[..3]);
+        // Background BGRA bytes B=0x30 G=0x20 R=0x10 A=0xFF, loop = 0.
+        let anim = [0x30u8, 0x20, 0x10, 0xFF, 0, 0];
+        let frame = anmf_payload(0, 0, 4, 4, 100, 2, &[(b"VP8L", &[0x2F, 1])]);
+        let data = riff(&[(b"VP8X", &vp8x), (b"ANIM", &anim), (b"ANMF", &frame)]);
+        let parsed = parse(&data).unwrap();
+        assert!(parsed.animated);
+        let info = parsed.anim.unwrap();
+        assert_eq!(info.background_bgra, [0x30, 0x20, 0x10, 0xFF]);
+        assert_eq!(info.loop_count, 0);
+        assert_eq!(parsed.frames.len(), 1);
+        assert_eq!(
+            parsed.frames[0].subchunks[0],
+            AnmfSubChunk::Vp8l(&[0x2F, 1][..])
+        );
     }
 
     #[test]

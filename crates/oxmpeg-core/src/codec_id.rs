@@ -16,17 +16,18 @@ pub enum CodecId {
     Mpeg4 = 12,
     Rawvideo = 13,
     H264 = 27,
-    Theora = 30,  // AV_CODEC_ID_THEORA
-    Vp8 = 139,    // AV_CODEC_ID_VP8
-    Vp9 = 167,    // AV_CODEC_ID_VP9
-    Webp = 171,   // AV_CODEC_ID_WEBP
-    Hevc = 173,   // AV_CODEC_ID_HEVC
-    Av1 = 225,    // AV_CODEC_ID_AV1
-    Ffv1 = 33,    // AV_CODEC_ID_FFV1
-    Vc1 = 70,     // AV_CODEC_ID_VC1
-    Wmv3 = 71,    // AV_CODEC_ID_WMV3
-    Prores = 147, // AV_CODEC_ID_PRORES
-    JpegXl = 255, // AV_CODEC_ID_JPEGXL
+    Theora = 30,    // AV_CODEC_ID_THEORA
+    Vp8 = 139,      // AV_CODEC_ID_VP8
+    Vp9 = 167,      // AV_CODEC_ID_VP9
+    Webp = 171,     // AV_CODEC_ID_WEBP
+    WebpAnim = 273, // AV_CODEC_ID_WEBP_ANIM
+    Hevc = 173,     // AV_CODEC_ID_HEVC
+    Av1 = 225,      // AV_CODEC_ID_AV1
+    Ffv1 = 33,      // AV_CODEC_ID_FFV1
+    Vc1 = 70,       // AV_CODEC_ID_VC1
+    Wmv3 = 71,      // AV_CODEC_ID_WMV3
+    Prores = 147,   // AV_CODEC_ID_PRORES
+    JpegXl = 255,   // AV_CODEC_ID_JPEGXL
 
     // Audio codecs — start at 0x10000 per FFmpeg
     PcmS16le = 0x10000,
@@ -96,6 +97,7 @@ impl CodecId {
             CodecId::Vp8 => "vp8",
             CodecId::Vp9 => "vp9",
             CodecId::Webp => "webp",
+            CodecId::WebpAnim => "webp_anim",
             CodecId::Av1 => "av1",
             CodecId::Hevc => "hevc",
             CodecId::Ffv1 => "ffv1",
@@ -168,6 +170,7 @@ impl CodecId {
             "vp8" | "libvpx" => Self::Vp8,
             "vp9" | "libvpx-vp9" => Self::Vp9,
             "webp" => Self::Webp,
+            "webp_anim" => Self::WebpAnim,
             "av1" | "libaom-av1" | "librav1e" | "libsvtav1" => Self::Av1,
             "hevc" | "h265" | "libx265" => Self::Hevc,
             "ffv1" => Self::Ffv1,
@@ -245,6 +248,7 @@ mod tests {
             CodecId::Vp8,
             CodecId::Vp9,
             CodecId::Webp,
+            CodecId::WebpAnim,
             CodecId::Hevc,
             CodecId::Av1,
             CodecId::Ffv1,
@@ -311,6 +315,15 @@ mod tests {
         assert_eq!(CodecId::Webp as u32, 171);
         assert_eq!(CodecId::Webp.name(), "webp");
         assert_eq!(CodecId::from_name("webp"), Some(CodecId::Webp));
+    }
+
+    #[test]
+    fn webp_anim_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_WEBP_ANIM per libavcodec/codec_id.h (verified against
+        // the installed libavcodec headers).
+        assert_eq!(CodecId::WebpAnim as u32, 273);
+        assert_eq!(CodecId::WebpAnim.name(), "webp_anim");
+        assert_eq!(CodecId::from_name("webp_anim"), Some(CodecId::WebpAnim));
     }
 
     #[test]
