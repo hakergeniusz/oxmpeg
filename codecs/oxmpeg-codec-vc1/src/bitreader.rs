@@ -101,6 +101,18 @@ impl<'a> BitReader<'a> {
         Ok(i)
     }
 
+    /// FFmpeg `decode210()` (`libavcodec/get_bits.h`): `1 -> 0`,
+    /// `01 -> 1`, `00 -> 2`.
+    pub fn decode210(&mut self) -> Result<u32> {
+        if self.read_bit()? {
+            Ok(0)
+        } else if self.read_bit()? {
+            Ok(1)
+        } else {
+            Ok(2)
+        }
+    }
+
     /// FFmpeg `decode012()` (`libavcodec/get_bits.h`): truncated unary
     /// code for 0, 1, 2 - `0 -> 0`, `10 -> 1`, `11 -> 2`.
     pub fn decode012(&mut self) -> Result<u32> {

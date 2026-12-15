@@ -1,13 +1,19 @@
-//! Header-only VC-1 / WMV3 decoder (milestone M1).
+//! VC-1 / WMV3 decoder: M1 headers plus the M2 intra pixel slice.
 //!
 //! `send_packet()` parses sequence headers, entry points and frame
 //! headers from Annex-B style start codes (Advanced profile / `vc1`
 //! codec) or from extradata + raw frame bits (Simple/Main profile /
-//! `wmv3` codec). No pixels are produced yet: `receive_frame()` returns
-//! `Error::Again` until the macroblock layer (M2+) exists. This mirrors
-//! FFmpeg's `vc1_decode_frame()` split in `vc1dec.c` / `vc1.c`, where
-//! header parsing precedes MB decoding, and keeps the crate registrable
-//! via `inventory` without claiming pixel output.
+//! `wmv3` codec). Progressive I/BI pictures are decoded to
+//! `Yuv420p` frames (bitplanes, MB/block VLC, DC/AC prediction, 8x8
+//! integer transform, overlap smoothing) and queued for
+//! `receive_frame()`. Everything else - P/B pictures, interlaced or
+//! field pictures, slices, intrax8 (`x8_type`), the Simple/Main
+//! non-fasttx simple-IDCT path, in-loop deblocking (`loop_filter`)
+//! and range mapping - is clean-unsupported: no frame is queued and
+//! no pixels are fabricated, so `receive_frame()` returns
+//! `Error::Again` for those pictures. This mirrors FFmpeg's
+//! `vc1_decode_frame()` split in `vc1dec.c` / `vc1.c`, where header
+//! parsing precedes MB decoding (`vc1_decode_i_blocks{,_adv}`).
 
 use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
@@ -18,29 +24,45 @@ use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 
+use std::collections::VecDeque;
+
+use oxmpeg_core::frame::PictureType;
+
 use crate::BitReader;
 use crate::headers::{
-    EntryPoint, FrameContext, FrameHeader, SequenceHeader, parse_entry_point, parse_extradata,
-    parse_frame_header_adv, parse_frame_header_simple_main, parse_sequence_header,
-    parse_wmv3_extradata,
+    EntryPoint, FrameCodingMode, FrameContext, FrameHeader, Profile, SequenceHeader,
+    parse_entry_point, parse_extradata, parse_frame_header_adv, parse_frame_header_simple_main,
+    parse_sequence_header, parse_wmv3_extradata,
 };
 use crate::startcode::{
     CODE_ENTRYPOINT, CODE_FIELD, CODE_FRAME, CODE_SEQHDR, split_markers, unescape_buffer,
 };
 
-/// Stateful VC-1 context subset for M1 (sequence + entry point + last frame header).
+/// Stateful VC-1 context (sequence + entry point + decoded-frame queue).
 #[derive(Debug, Default)]
 pub struct Vc1Decoder {
     seq: Option<SequenceHeader>,
     entry: Option<EntryPoint>,
     last_frame_header: Option<FrameHeader>,
-    /// Packets seen, for diagnostics; pixel decoding is M2+.
+    /// Decoded I/BI frames waiting for `receive_frame()`.
+    frames: VecDeque<Frame>,
+    /// Coded size from codec parameters (demuxer), fallback for
+    /// Simple/Main streams whose sequence header carries no dimensions.
+    params_width: u32,
+    params_height: u32,
+    /// Packets seen, for diagnostics.
     packets_parsed: u64,
+    /// Pictures skipped as clean-unsupported (P/B/field/x8/fasttx/loop).
+    unsupported_pictures: u64,
 }
 
 impl Vc1Decoder {
     pub fn new(params: &CodecParameters) -> Result<Self> {
-        let mut d = Self::default();
+        let mut d = Self {
+            params_width: params.width,
+            params_height: params.height,
+            ..Self::default()
+        };
         if !params.extradata.is_empty() {
             // WMV3 extradata is raw sequence-header bits; VC1 (WVC1)
             // extradata is start-code delimited. Sniff the marker.
@@ -75,9 +97,98 @@ impl Vc1Decoder {
         self.packets_parsed
     }
 
-    fn frame_context(&self) -> Result<FrameContext> {
+    /// Pictures skipped as clean-unsupported by the M2 slice.
+    pub fn unsupported_pictures(&self) -> u64 {
+        self.unsupported_pictures
+    }
+
+    /// Resolved coded size: entry point, else sequence max-coded /
+    /// display size, else codec-parameter size (Simple/Main demuxers
+    /// supply the coded size; the WMV3 sequence header has none).
+    fn coded_size(&self) -> Option<(u32, u32)> {
+        if let Some(ep) = &self.entry
+            && ep.width > 0
+            && ep.height > 0
+        {
+            return Some((ep.width, ep.height));
+        }
+        if let Some(seq) = &self.seq {
+            if let (Some(w), Some(h)) = (seq.max_coded_width, seq.max_coded_height)
+                && w > 0
+                && h > 0
+            {
+                // Display size, when present, is the frame size FFmpeg
+                // reports for the Advanced samples (coded == display
+                // there); prefer it over the max-coded bound.
+                if let (Some(dw), Some(dh)) = (seq.display_width, seq.display_height)
+                    && dw > 0
+                    && dh > 0
+                {
+                    return Some((dw, dh));
+                }
+                return Some((w, h));
+            }
+            if let (Some(w), Some(h)) = (seq.display_width, seq.display_height)
+                && w > 0
+                && h > 0
+            {
+                return Some((w, h));
+            }
+        }
+        if self.params_width > 0 && self.params_height > 0 {
+            return Some((self.params_width, self.params_height));
+        }
+        None
+    }
+
+    fn frame_context(&self) -> Result<(FrameContext, u32, u32)> {
         let seq = self.seq.as_ref().ok_or(Error::InvalidData)?;
-        Ok(FrameContext::from_headers(seq, self.entry.as_ref()))
+        let (w, h) = self.coded_size().ok_or(Error::InvalidData)?;
+        let mut ctx = FrameContext::from_headers(seq, self.entry.as_ref());
+        ctx.mb_width = w.div_ceil(16);
+        ctx.mb_height = h.div_ceil(16);
+        Ok((ctx, w, h))
+    }
+
+    /// Whether this picture takes the M2 intra path. Unsupported
+    /// combinations return `false` (clean-unsupported, no frame).
+    fn intra_supported(&mut self, fh: &FrameHeader, ctx: &FrameContext) -> bool {
+        let seq = match &self.seq {
+            Some(s) => s,
+            None => return false,
+        };
+        let supported = matches!(fh.picture_type, PictureType::I | PictureType::Bi)
+            && !fh.field_mode
+            && fh.fcm == FrameCodingMode::Progressive
+            && !fh.p_frame_skipped
+            && !fh.x8_type
+            && !ctx.loop_filter
+            && !(ctx.profile != Profile::Advanced && !seq.res_fasttx)
+            && fh.c_ac_table_index.is_some()
+            && fh.y_ac_table_index.is_some()
+            && fh.dc_table_index.is_some()
+            && (ctx.profile != Profile::Advanced || fh.acpred_plane.is_some());
+        if !supported {
+            self.unsupported_pictures += 1;
+        }
+        supported
+    }
+
+    fn decode_intra(
+        &mut self,
+        br: &mut BitReader<'_>,
+        fh: &FrameHeader,
+        ctx: &FrameContext,
+        w: u32,
+        h: u32,
+    ) -> Result<()> {
+        if !self.intra_supported(fh, ctx) {
+            return Ok(());
+        }
+        let seq = self.seq.clone().ok_or(Error::InvalidData)?;
+        let frame = crate::intra::decode_intra_frame(br, fh, ctx, &seq, self.entry.as_ref(), w, h)?;
+        self.frames.push_back(frame);
+        Ok(())
     }
 
     fn parse_packet(&mut self, data: &[u8]) -> Result<()> {
@@ -97,16 +208,17 @@ impl Vc1Decoder {
                         self.entry = Some(parse_entry_point(&mut br, &seq)?);
                     }
                     CODE_FRAME | CODE_FIELD => {
-                        let ctx = self.frame_context()?;
+                        let (ctx, w, h) = self.frame_context()?;
                         let fh = parse_frame_header_adv(
                             &mut br,
                             &ctx,
                             false,
                             false,
                             0,
-                            crate::headers::FrameCodingMode::Progressive,
+                            FrameCodingMode::Progressive,
                         )?;
-                        self.last_frame_header = Some(fh);
+                        self.last_frame_header = Some(fh.clone());
+                        self.decode_intra(&mut br, &fh, &ctx, w, h)?;
                     }
                     _ => {}
                 }
@@ -115,11 +227,12 @@ impl Vc1Decoder {
         } else {
             // Simple/Main (WMV3): raw frame bits, sequence already parsed
             // from extradata in new(). VC1 without start codes in WVC1
-            // interlaced form is not handled at M1 (see VC1_M0.md).
-            let ctx = self.frame_context()?;
+            // interlaced form is not handled (see VC1_M0.md).
+            let (ctx, w, h) = self.frame_context()?;
             let mut br = BitReader::new(data);
             let fh = parse_frame_header_simple_main(&mut br, &ctx)?;
-            self.last_frame_header = Some(fh);
+            self.last_frame_header = Some(fh.clone());
+            self.decode_intra(&mut br, &fh, &ctx, w, h)?;
             Ok(())
         }
     }
@@ -134,13 +247,17 @@ impl Decoder for Vc1Decoder {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
-        // M1: headers only. More input (the MB layer, M2+) is needed
-        // before any pixel frame can be produced.
-        Err(Error::Again)
+        match self.frames.pop_front() {
+            Some(frame) => Ok(frame),
+            // No decoded I/BI frame buffered (more input needed, or the
+            // last picture was clean-unsupported in the M2 slice).
+            None => Err(Error::Again),
+        }
     }
 
     fn flush(&mut self) {
         self.last_frame_header = None;
+        self.frames.clear();
     }
 
     fn descriptor(&self) -> &CodecDescriptor {
@@ -148,7 +265,7 @@ impl Decoder for Vc1Decoder {
             id: CodecId::Vc1,
             media_type: MediaType::Video,
             name: "vc1",
-            long_name: "SMPTE VC-1 video (M1 headers only)",
+            long_name: "SMPTE VC-1 video (M2 intra; P/B/interlaced unsupported)",
             properties: CodecProperties::LOSSY,
             profiles: &[],
         };
