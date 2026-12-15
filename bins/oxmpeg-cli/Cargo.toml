@@ -97,6 +97,8 @@ oxmpeg-codec-hevc = { workspace = true }
 
 oxmpeg-format-hevc = { workspace = true }
 oxmpeg-format-rawvideo = { workspace = true }
+oxmpeg-codec-gif = { workspace = true }
+oxmpeg-format-gif = { workspace = true }
 
 [lints]
 workspace = true
