@@ -93,9 +93,15 @@ fn picture_bounds(src_len: usize, stride: usize) -> Option<(usize, usize, usize,
 }
 
 #[inline]
-fn sample(src: &[u16], stride: usize, x: i64, y: i64) -> Result<u16> {
+fn sample(
+    src: &[u16],
+    stride: usize,
+    bounds: Option<(usize, usize, usize, usize)>,
+    x: i64,
+    y: i64,
+) -> Result<u16> {
     let (mut x, mut y) = (x, y);
-    if let Some((x_min, x_max, y_min, y_max)) = picture_bounds(src.len(), stride) {
+    if let Some((x_min, x_max, y_min, y_max)) = bounds {
         // FFmpeg's `emulated_edge_mc()` replicates edge samples into the
         // padding whenever a filter tap crosses the picture boundary.
         x = x.clamp(x_min as i64, x_max as i64);
@@ -193,12 +199,41 @@ pub fn put_luma(
     let scale_shift = 14 - i32::from(params.bit_depth);
     let half = params.mx != 0;
     let vertical = params.my != 0;
+    let bounds = picture_bounds(src.len(), src_stride);
+    // True when every filter tap of the block lies inside the picture area, so
+    // neither edge replication nor a per-sample bounds check can trigger. The
+    // tap footprint (3 before, 3 after) is the widest of the cases below.
+    let interior = match bounds {
+        Some((x_min, x_max, y_min, y_max)) => {
+            x - 3 >= x_min as i64
+                && x + width as i64 + 3 <= x_max as i64
+                && y - 3 >= y_min as i64
+                && y + height as i64 + 3 <= y_max as i64
+        }
+        None => false,
+    };
 
     if !half && !vertical {
+        if interior {
+            let base = y as usize * src_stride + x as usize;
+            for row in 0..height {
+                let s = &src[base + row * src_stride..][..width];
+                let d = &mut dst[row * dst_stride..][..width];
+                for (dv, &sv) in d.iter_mut().zip(s) {
+                    *dv = (i32::from(sv) << scale_shift) as i16;
+                }
+            }
+            return Ok(());
+        }
         for row in 0..height {
             for col in 0..width {
-                let v = i32::from(sample(src, src_stride, x + col as i64, y + row as i64)?)
-                    << scale_shift;
+                let v = i32::from(sample(
+                    src,
+                    src_stride,
+                    bounds,
+                    x + col as i64,
+                    y + row as i64,
+                )?) << scale_shift;
                 dst[col + row * dst_stride] = v as i16;
             }
         }
@@ -210,6 +245,25 @@ pub fn put_luma(
     let pixel_shift = i32::from(params.bit_depth) - 8;
 
     if !vertical {
+        if interior {
+            let f = (*hf).map(i32::from);
+            let xs = (x - 3) as usize;
+            for row in 0..height {
+                let s = &src[(y as usize + row) * src_stride + xs..][..width + 7];
+                for col in 0..width {
+                    let v = f[0] * i32::from(s[col])
+                        + f[1] * i32::from(s[col + 1])
+                        + f[2] * i32::from(s[col + 2])
+                        + f[3] * i32::from(s[col + 3])
+                        + f[4] * i32::from(s[col + 4])
+                        + f[5] * i32::from(s[col + 5])
+                        + f[6] * i32::from(s[col + 6])
+                        + f[7] * i32::from(s[col + 7]);
+                    dst[col + row * dst_stride] = (v >> pixel_shift) as i16;
+                }
+            }
+            return Ok(());
+        }
         for row in 0..height {
             for col in 0..width {
                 let mut line = [0i32; MAX_PB_SIZE + 8];
@@ -217,6 +271,7 @@ pub fn put_luma(
                     line[k + 4] = i32::from(sample(
                         src,
                         src_stride,
+                        bounds,
                         x + col as i64 + k as i64 - 3,
                         y + row as i64,
                     )?);
@@ -229,6 +284,27 @@ pub fn put_luma(
     }
 
     if !half {
+        if interior {
+            let f = (*vf).map(i32::from);
+            let xs = x as usize;
+            for row in 0..height {
+                let base = (y as usize + row - 3) * src_stride + xs;
+                let rows: [&[u16]; 8] =
+                    std::array::from_fn(|k| &src[base + k * src_stride..][..width]);
+                for col in 0..width {
+                    let v = f[0] * i32::from(rows[0][col])
+                        + f[1] * i32::from(rows[1][col])
+                        + f[2] * i32::from(rows[2][col])
+                        + f[3] * i32::from(rows[3][col])
+                        + f[4] * i32::from(rows[4][col])
+                        + f[5] * i32::from(rows[5][col])
+                        + f[6] * i32::from(rows[6][col])
+                        + f[7] * i32::from(rows[7][col]);
+                    dst[col + row * dst_stride] = (v >> pixel_shift) as i16;
+                }
+            }
+            return Ok(());
+        }
         for row in 0..height {
             for col in 0..width {
                 let mut line = [0i32; 8];
@@ -236,6 +312,7 @@ pub fn put_luma(
                     line[k] = i32::from(sample(
                         src,
                         src_stride,
+                        bounds,
                         x + col as i64,
                         y + row as i64 + k as i64 - 3,
                     )?);
@@ -248,8 +325,45 @@ pub fn put_luma(
     }
 
     // h then v, with FFmpeg's LUMA_EXTRA_BEFORE = 3 rows of context.
-    let mut tmp = vec![0i32; (MAX_PB_SIZE + 7) * MAX_PB_SIZE];
     const EXTRA: usize = 3;
+    let mut tmp = vec![0i32; (MAX_PB_SIZE + 7) * MAX_PB_SIZE];
+    if interior {
+        let fh = (*hf).map(i32::from);
+        let fv = (*vf).map(i32::from);
+        let xs = (x - 3) as usize;
+        for row in 0..height + 7 {
+            let s = &src[(y as usize + row - EXTRA) * src_stride + xs..][..width + 7];
+            for col in 0..width {
+                let v = fh[0] * i32::from(s[col])
+                    + fh[1] * i32::from(s[col + 1])
+                    + fh[2] * i32::from(s[col + 2])
+                    + fh[3] * i32::from(s[col + 3])
+                    + fh[4] * i32::from(s[col + 4])
+                    + fh[5] * i32::from(s[col + 5])
+                    + fh[6] * i32::from(s[col + 6])
+                    + fh[7] * i32::from(s[col + 7]);
+                tmp[col + row * MAX_PB_SIZE] = v >> pixel_shift;
+            }
+        }
+        for row in 0..height {
+            let rows: [&[i32]; 8] = std::array::from_fn(|k| {
+                let base = (row + EXTRA - 3 + k) * MAX_PB_SIZE;
+                &tmp[base..][..width]
+            });
+            for col in 0..width {
+                let v = fv[0] * rows[0][col]
+                    + fv[1] * rows[1][col]
+                    + fv[2] * rows[2][col]
+                    + fv[3] * rows[3][col]
+                    + fv[4] * rows[4][col]
+                    + fv[5] * rows[5][col]
+                    + fv[6] * rows[6][col]
+                    + fv[7] * rows[7][col];
+                dst[col + row * dst_stride] = (v >> 6) as i16;
+            }
+        }
+        return Ok(());
+    }
     for row in 0..height + 7 {
         for col in 0..width {
             let mut line = [0i32; MAX_PB_SIZE + 8];
@@ -257,6 +371,7 @@ pub fn put_luma(
                 line[k + 4] = i32::from(sample(
                     src,
                     src_stride,
+                    bounds,
                     x + col as i64 + k as i64 - 3,
                     y + row as i64 - EXTRA as i64,
                 )?);
@@ -299,12 +414,39 @@ pub fn put_chroma(
     let scale_shift = 14 - i32::from(params.bit_depth);
     let half = params.mx != 0;
     let vertical = params.my != 0;
+    let bounds = picture_bounds(src.len(), src_stride);
+    // Every chroma tap lies inside the picture area (1 before, 1 after).
+    let interior = match bounds {
+        Some((x_min, x_max, y_min, y_max)) => {
+            x > x_min as i64
+                && (x + width as i64) < x_max as i64
+                && y > y_min as i64
+                && (y + height as i64) < y_max as i64
+        }
+        None => false,
+    };
 
     if !half && !vertical {
+        if interior {
+            let base = y as usize * src_stride + x as usize;
+            for row in 0..height {
+                let s = &src[base + row * src_stride..][..width];
+                let d = &mut dst[row * dst_stride..][..width];
+                for (dv, &sv) in d.iter_mut().zip(s) {
+                    *dv = (i32::from(sv) << scale_shift) as i16;
+                }
+            }
+            return Ok(());
+        }
         for row in 0..height {
             for col in 0..width {
-                let v = i32::from(sample(src, src_stride, x + col as i64, y + row as i64)?)
-                    << scale_shift;
+                let v = i32::from(sample(
+                    src,
+                    src_stride,
+                    bounds,
+                    x + col as i64,
+                    y + row as i64,
+                )?) << scale_shift;
                 dst[col + row * dst_stride] = v as i16;
             }
         }
@@ -316,6 +458,21 @@ pub fn put_chroma(
     let pixel_shift = i32::from(params.bit_depth) - 8;
 
     if !vertical {
+        if interior {
+            let f = (*hf).map(i32::from);
+            let xs = (x - 1) as usize;
+            for row in 0..height {
+                let s = &src[(y as usize + row) * src_stride + xs..][..width + 3];
+                for col in 0..width {
+                    let v = f[0] * i32::from(s[col])
+                        + f[1] * i32::from(s[col + 1])
+                        + f[2] * i32::from(s[col + 2])
+                        + f[3] * i32::from(s[col + 3]);
+                    dst[col + row * dst_stride] = (v >> pixel_shift) as i16;
+                }
+            }
+            return Ok(());
+        }
         for row in 0..height {
             for col in 0..width {
                 let mut line = [0i32; 6];
@@ -323,6 +480,7 @@ pub fn put_chroma(
                     line[k + 1] = i32::from(sample(
                         src,
                         src_stride,
+                        bounds,
                         x + col as i64 + k as i64 - 1,
                         y + row as i64,
                     )?);
@@ -335,6 +493,23 @@ pub fn put_chroma(
     }
 
     if !half {
+        if interior {
+            let f = (*vf).map(i32::from);
+            let xs = x as usize;
+            for row in 0..height {
+                let base = (y as usize + row - 1) * src_stride + xs;
+                let rows: [&[u16]; 4] =
+                    std::array::from_fn(|k| &src[base + k * src_stride..][..width]);
+                for col in 0..width {
+                    let v = f[0] * i32::from(rows[0][col])
+                        + f[1] * i32::from(rows[1][col])
+                        + f[2] * i32::from(rows[2][col])
+                        + f[3] * i32::from(rows[3][col]);
+                    dst[col + row * dst_stride] = (v >> pixel_shift) as i16;
+                }
+            }
+            return Ok(());
+        }
         for row in 0..height {
             for col in 0..width {
                 let mut line = [0i32; 4];
@@ -342,6 +517,7 @@ pub fn put_chroma(
                     line[k] = i32::from(sample(
                         src,
                         src_stride,
+                        bounds,
                         x + col as i64,
                         y + row as i64 + k as i64 - 1,
                     )?);
@@ -353,8 +529,37 @@ pub fn put_chroma(
         return Ok(());
     }
 
-    let mut tmp = vec![0i32; (MAX_PB_SIZE + 3) * MAX_PB_SIZE];
     const EXTRA: usize = 1;
+    let mut tmp = vec![0i32; (MAX_PB_SIZE + 3) * MAX_PB_SIZE];
+    if interior {
+        let fh = (*hf).map(i32::from);
+        let fv = (*vf).map(i32::from);
+        let xs = (x - 1) as usize;
+        for row in 0..height + 3 {
+            let s = &src[(y as usize + row - EXTRA) * src_stride + xs..][..width + 3];
+            for col in 0..width {
+                let v = fh[0] * i32::from(s[col])
+                    + fh[1] * i32::from(s[col + 1])
+                    + fh[2] * i32::from(s[col + 2])
+                    + fh[3] * i32::from(s[col + 3]);
+                tmp[col + row * MAX_PB_SIZE] = v >> pixel_shift;
+            }
+        }
+        for row in 0..height {
+            let rows: [&[i32]; 4] = std::array::from_fn(|k| {
+                let base = (row + EXTRA - 1 + k) * MAX_PB_SIZE;
+                &tmp[base..][..width]
+            });
+            for col in 0..width {
+                let v = fv[0] * rows[0][col]
+                    + fv[1] * rows[1][col]
+                    + fv[2] * rows[2][col]
+                    + fv[3] * rows[3][col];
+                dst[col + row * dst_stride] = (v >> 6) as i16;
+            }
+        }
+        return Ok(());
+    }
     for row in 0..height + 3 {
         for col in 0..width {
             let mut line = [0i32; 6];
@@ -362,6 +567,7 @@ pub fn put_chroma(
                 line[k + 1] = i32::from(sample(
                     src,
                     src_stride,
+                    bounds,
                     x + col as i64 + k as i64 - 1,
                     y + row as i64 - EXTRA as i64,
                 )?);
