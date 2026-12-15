@@ -3294,6 +3294,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Vp9
         | CodecId::Webp
         | CodecId::WebpAnim
+        | CodecId::Gif
         | CodecId::Hevc
         | CodecId::Av1
         | CodecId::Ffv1
