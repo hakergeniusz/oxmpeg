@@ -37,7 +37,10 @@
 //! writes each picture's record (type, QP, bits, complexity, POC,
 //! `frame_num`) to the log file, and pass 2 is a fresh encode that reads the
 //! file and installs the same [`TwoPassPlan`], so neither pass holds the
-//! sequence in memory.
+//! sequence in memory. Pass 1 is a pure analysis pass: it rejects `crf`
+//! (pass 2 anchors on the header QP and reads raw sizes) and ignores the VBV
+//! constraint, whose QP raises would distort the measurements and whose
+//! bucket belongs to the emitted pass 2 output.
 //!
 //! # Constant-quality mode (`crf`)
 //!
@@ -57,7 +60,9 @@
 //! coarser; the final clamp to 0..=51 also applies. Because the reference
 //! tracks the stream, the average QP stays near `crf`, so quality tracks the
 //! target without a bitrate target. The B-picture `b_qp_offset` still
-//! applies on top, and `crf` wins over `bitrate` when both are set.
+//! applies on top, and `crf` wins over `bitrate` when both are set. PAFF
+//! field coding bypasses this controller, so the encoder rejects `crf`
+//! together with `interlaced=paff` instead of silently ignoring it.
 //!
 //! # VBV (`maxrate` / `bufsize`)
 //!
@@ -67,7 +72,9 @@
 //! full, the picture QP is raised by `3 * log2(half_full / fullness)` QP,
 //! capped at 9, to keep the bucket from underflowing. With only a `bufsize`
 //! the refill rate is `maxrate`, else `bitrate`, else one bucket per second;
-//! with only a `maxrate` the bucket holds one second.
+//! with only a `maxrate` the bucket holds one second. The constraint is
+//! best effort, not a hard cap, and it is not applied to PAFF field coding
+//! (rejected) or to analysis pictures (parked, since they are discarded).
 
 use oxmpeg_codec::encoder::EncoderBuilder;
 use oxmpeg_core::error::{Error, Result};
@@ -841,6 +848,13 @@ impl CrfControl {
         self.last_qp = (self.base_qp + offset).round().clamp(0.0, 51.0) as u8;
         self.last_qp
     }
+
+    /// Forget the running complexity reference, so the next session starts
+    /// exactly like a freshly built controller.
+    pub fn reset(&mut self) {
+        self.log2_ref = None;
+        self.last_qp = self.base_qp.round().clamp(0.0, 51.0) as u8;
+    }
 }
 
 /// VBV parameters resolved from the builder.
@@ -922,6 +936,18 @@ impl Vbv {
     pub fn qp_offset(&self) -> i32 {
         let setpoint = self.bufsize_bits / 2.0;
         (VBV_GAIN * (setpoint / self.fullness.max(1.0)).log2()).clamp(0.0, VBV_MAX_QP_OFFSET) as i32
+    }
+
+    /// Refill the bucket to its configured size, discarding the spending
+    /// recorded by a previous session.
+    pub fn reset(&mut self) {
+        self.fullness = self.bufsize_bits;
+    }
+
+    /// Bits in the bucket after the last recorded picture (for tests).
+    #[cfg(test)]
+    pub(crate) fn fullness(&self) -> f64 {
+        self.fullness
     }
 }
 
@@ -1324,6 +1350,20 @@ mod tests {
     }
 
     #[test]
+    fn crf_reset_restarts_the_complexity_reference() {
+        let mut crf = CrfControl::new(26);
+        crf.qp_for_picture(10.0);
+        crf.qp_for_picture(10_000.0);
+        assert!(crf.log2_ref.is_some());
+        crf.reset();
+        assert_eq!(crf.log2_ref, None);
+        assert_eq!(crf.last_qp, 26);
+        // The first picture after a reset seeds the reference again instead
+        // of being adapted against the previous session's average.
+        assert_eq!(crf.qp_for_picture(500.0), 26);
+    }
+
+    #[test]
     fn luma_complexity_measures_gradient_energy() {
         // Flat plane: no gradient at all.
         assert_eq!(luma_complexity(&[7u8; 64], 8, 8, 8), 0.0);
@@ -1361,6 +1401,17 @@ mod tests {
         // It refills one frame at a time.
         vbv.record(0, 25.0);
         assert_eq!(vbv.fullness, 4_000.0);
+    }
+
+    #[test]
+    fn vbv_reset_refills_the_bucket() {
+        let mut vbv = Vbv::new(vbv_config(100_000, 8_000));
+        vbv.record(1_000_000, 25.0);
+        assert_eq!(vbv.fullness, 0.0);
+        assert_eq!(vbv.qp_offset(), 9);
+        vbv.reset();
+        assert_eq!(vbv.fullness, 8_000.0);
+        assert_eq!(vbv.qp_offset(), 0);
     }
 
     #[test]

@@ -2247,6 +2247,43 @@ fn crf_out_of_range_is_rejected() {
     assert!(H264Encoder::new(&b).is_ok());
 }
 
+/// PAFF field coding bypasses the CRF/VBV controllers, so asking for either
+/// with `interlaced=paff` is rejected instead of silently coding at the base
+/// QP (crf would also have cleared the bitrate target first).
+#[test]
+fn paff_rejects_crf_and_vbv() {
+    for options in [
+        &[("interlaced", "paff"), ("crf", "18")][..],
+        &[("interlaced", "paff"), ("maxrate", "100000")][..],
+        &[("interlaced", "paff"), ("bufsize", "100000")][..],
+        &[
+            ("interlaced", "paff"),
+            ("crf", "18"),
+            ("maxrate", "100000"),
+            ("bufsize", "50000"),
+        ][..],
+    ] {
+        let err = H264Encoder::new(&builder_with(64, 48, options))
+            .err()
+            .unwrap_or_else(|| panic!("accepted {options:?}"));
+        assert_eq!(
+            err.root_cause(),
+            &Error::InvalidArgument,
+            "{options:?}: {err}"
+        );
+    }
+    // Plain QP PAFF (and bitrate PAFF, see the two-pass test) still works.
+    let mut enc = H264Encoder::new(&builder_with(
+        64,
+        48,
+        &[("interlaced", "paff"), ("qp", "26")],
+    ))
+    .unwrap();
+    let frame = moving_clip(64, 48, 1).remove(0);
+    let stream = encode(&mut enc, &frame);
+    assert!(!stream.is_empty());
+}
+
 /// A tight VBV bucket must not spend more than the unconstrained stream, and
 /// the protected stream must still decode identically in both decoders.
 #[test]
