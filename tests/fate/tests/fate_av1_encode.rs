@@ -18,6 +18,7 @@ use oxmpeg_format_h264 as _;
 use oxmpeg_format_mp4 as _;
 use oxmpeg_rav1d as _;
 use oxmpeg_rav1e as _;
+use oxmpeg_svtav1 as _;
 
 use oxmpeg_codec::decoder::DecoderBuilder;
 use oxmpeg_codec::encoder::EncoderBuilder;
@@ -877,4 +878,203 @@ fn av1_encode_raw_obu_dual_decoder_framecrc() {
         "dual-decoder framecrc mismatch on raw OBU stream"
     );
     eprintln!("PASS: raw OBU dual decode {num_frames} frames, framecrc match: {ffmpeg_crcs:?}");
+}
+
+// ---------------------------------------------------------------------------
+// SVT-AV1 adapter: raw OBU dual-decoder framecrc agreement (5 frames)
+// ---------------------------------------------------------------------------
+
+/// Encode 64x64 frames with the SVT-AV1 adapter (system library loaded
+/// at runtime), wrap the OBU temporal units in IVF, and decode with both
+/// system FFmpeg and Oxmpeg's rav1d path. Both decoders must agree on
+/// frame count and per-frame framecrc, and no frame may be all-zero
+/// (the M0 blocker symptom: 39-byte packet, framecrc 0x00000000).
+/// Skips when FFmpeg or libSvtAv1Enc is unavailable.
+#[test]
+fn av1_svt_encode_raw_obu_dual_decoder_framecrc() {
+    if !ffmpeg_available() {
+        eprintln!("SKIP: ffmpeg not available");
+        return;
+    }
+    let (width, height, num_frames) = (64u32, 64u32, 5u32);
+
+    let mut builder = EncoderBuilder::new(CodecId::Av1, MediaType::Video);
+    builder.width = width;
+    builder.height = height;
+    builder.pixel_format = PixelFormat::Yuv420p;
+    builder.time_base = Rational::new(1, 30);
+    builder = builder.option("preset", "13");
+    builder = builder.option("crf", "32");
+    let (mut encoder, _stream_header_obu) = match oxmpeg_svtav1::create_svtav1_encoder(builder) {
+        Ok(v) => v,
+        Err(Error::Other(msg)) if msg.contains("libSvtAv1Enc") => {
+            eprintln!("SKIP: SVT-AV1 library unavailable: {msg}");
+            return;
+        }
+        Err(e) => panic!("create SVT-AV1 encoder failed: {e:?}"),
+    };
+
+    let mut packets: Vec<oxmpeg_core::packet::Packet> = Vec::new();
+    for i in 0..num_frames {
+        let frame = generate_frame(width, height, i);
+        encoder
+            .send_frame(Some(&frame))
+            .expect("svt send_frame failed");
+        loop {
+            match encoder.receive_packet() {
+                Ok(pkt) => packets.push(pkt),
+                Err(Error::Again) => break,
+                Err(e) => panic!("receive_packet error: {e:?}"),
+            }
+        }
+    }
+    encoder.send_frame(None).expect("svt flush failed");
+    loop {
+        match encoder.receive_packet() {
+            Ok(pkt) => packets.push(pkt),
+            Err(Error::Eof | Error::Again) => break,
+            Err(e) => panic!("svt drain error: {e:?}"),
+        }
+    }
+    assert_eq!(
+        packets.len(),
+        num_frames as usize,
+        "expected {num_frames} OBU packets, got {}",
+        packets.len()
+    );
+    assert!(
+        packets.iter().all(|p| !p.data.data().is_empty()),
+        "OBU packets must be non-empty"
+    );
+    assert!(
+        packets[0].flags.contains(PacketFlags::KEY),
+        "first packet should be a keyframe"
+    );
+    let raw_packets: Vec<Vec<u8>> = packets.iter().map(|p| p.data.data().to_vec()).collect();
+
+    // Wrap the packets in a raw IVF stream (one temporal unit per frame).
+    let ivf_path = test_dir().join("svt_raw_obu_dual_decode.ivf");
+    let mut ivf: Vec<u8> = Vec::new();
+    ivf.extend_from_slice(b"DKIF");
+    ivf.extend_from_slice(&0u16.to_le_bytes());
+    ivf.extend_from_slice(&32u16.to_le_bytes());
+    ivf.extend_from_slice(b"AV01");
+    ivf.extend_from_slice(&(width as u16).to_le_bytes());
+    ivf.extend_from_slice(&(height as u16).to_le_bytes());
+    ivf.extend_from_slice(&30u32.to_le_bytes());
+    ivf.extend_from_slice(&1u32.to_le_bytes());
+    ivf.extend_from_slice(&num_frames.to_le_bytes());
+    ivf.extend_from_slice(&0u32.to_le_bytes());
+    for (pts, pkt) in raw_packets.iter().enumerate() {
+        ivf.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+        ivf.extend_from_slice(&(pts as u64).to_le_bytes());
+        ivf.extend_from_slice(pkt);
+    }
+    std::fs::write(&ivf_path, &ivf).expect("write IVF stream");
+
+    // System FFmpeg decode: framecrc checksums per frame.
+    let ff_out = Command::new("ffmpeg")
+        .args([
+            "-bitexact",
+            "-v",
+            "error",
+            "-i",
+            ivf_path.to_str().unwrap(),
+            "-f",
+            "framecrc",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg failed to run");
+    assert!(
+        ff_out.status.success(),
+        "ffmpeg decode failed: {}",
+        String::from_utf8_lossy(&ff_out.stderr)
+    );
+    let ff_stdout = String::from_utf8_lossy(&ff_out.stdout);
+    let ffmpeg_crcs: Vec<u32> = ff_stdout
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| {
+            let crc = l.rsplit(',').next().expect("framecrc crc field").trim();
+            u32::from_str_radix(crc.trim_start_matches("0x"), 16)
+                .unwrap_or_else(|_| panic!("unparsable framecrc value: {crc}"))
+        })
+        .collect();
+    assert_eq!(
+        ffmpeg_crcs.len(),
+        num_frames as usize,
+        "ffmpeg decoded {} frames, expected {num_frames}",
+        ffmpeg_crcs.len()
+    );
+    assert!(
+        ffmpeg_crcs.iter().all(|c| *c != 0),
+        "decoded frames must not be all-zero (M0 blocker regression): {ffmpeg_crcs:?}"
+    );
+
+    // Oxmpeg rav1d decode of the same packets: same FFmpeg-style crc.
+    let mut decoder = DecoderBuilder::new(oxmpeg_codec::decoder::CodecParameters::new(
+        CodecId::Av1,
+        MediaType::Video,
+    ))
+    .open()
+    .expect("failed to open AV1 decoder");
+
+    let frame_crc = |frame: &Frame| -> u32 {
+        let video = frame.video().expect("video frame");
+        assert_eq!((video.width, video.height), (width, height));
+        let mut hasher = adler2::Adler32::from_checksum(0);
+        let dims = [
+            (width as usize, height as usize),
+            ((width / 2) as usize, (height / 2) as usize),
+            ((width / 2) as usize, (height / 2) as usize),
+        ];
+        for (plane, (pw, ph)) in video.planes.iter().zip(dims) {
+            let data = plane.buffer.data();
+            for row in 0..ph {
+                let start = plane.offset + row * plane.linesize;
+                hasher.write_slice(&data[start..start + pw]);
+            }
+        }
+        hasher.checksum()
+    };
+
+    let mut rav1d_crcs: Vec<u32> = Vec::new();
+    for (pts, pkt) in raw_packets.iter().enumerate() {
+        let mut packet = oxmpeg_core::packet::Packet::new();
+        packet.data = Buffer::from_slice(pkt);
+        packet.pts = pts as i64;
+        packet.duration = 1;
+        packet.stream_index = 0;
+        decoder
+            .send_packet(Some(&packet))
+            .expect("send_packet failed");
+        loop {
+            match decoder.receive_frame() {
+                Ok(frame) => rav1d_crcs.push(frame_crc(&frame)),
+                Err(Error::Again) => break,
+                Err(e) => panic!("rav1d decode error: {e:?}"),
+            }
+        }
+    }
+    decoder.send_packet(None).expect("flush decoder");
+    loop {
+        match decoder.receive_frame() {
+            Ok(frame) => rav1d_crcs.push(frame_crc(&frame)),
+            Err(Error::Eof | Error::Again) => break,
+            Err(e) => panic!("rav1d drain error: {e:?}"),
+        }
+    }
+
+    assert_eq!(
+        rav1d_crcs.len(),
+        num_frames as usize,
+        "rav1d decoded {} frames, expected {num_frames}",
+        rav1d_crcs.len()
+    );
+    assert_eq!(
+        ffmpeg_crcs, rav1d_crcs,
+        "dual-decoder framecrc mismatch on SVT-AV1 raw OBU stream"
+    );
+    eprintln!("PASS: SVT raw OBU dual decode {num_frames} frames, framecrc match: {ffmpeg_crcs:?}");
 }

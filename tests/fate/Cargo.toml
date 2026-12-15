@@ -39,6 +39,7 @@ oxmpeg-symphonia = { workspace = true }
 oxmpeg-vorbis-enc = { workspace = true }
 oxmpeg-rav1d = { workspace = true }
 oxmpeg-rav1e = { workspace = true }
+oxmpeg-svtav1 = { workspace = true }
 tracing-subscriber = { workspace = true }
 adler2 = "2.0.1"
 md-5 = "0.10.6"

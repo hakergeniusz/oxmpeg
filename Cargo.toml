@@ -34,6 +34,7 @@ members = [
     "adapters/oxmpeg-rav1d",
     "adapters/oxmpeg-nvcodec",
     "adapters/oxmpeg-rav1e",
+    "adapters/oxmpeg-svtav1",
     "adapters/oxmpeg-h264-rusty",
     "adapters/oxmpeg-h265-oxideav",
     "adapters/oxmpeg-aac-oxideav",
@@ -147,6 +148,7 @@ oxmpeg-format-mxf = { path = "formats/oxmpeg-format-mxf", version = "0.3.0" }
 oxmpeg-symphonia = { path = "adapters/oxmpeg-symphonia", version = "0.3.0" }
 oxmpeg-rav1d = { path = "adapters/oxmpeg-rav1d", version = "0.3.0" }
 oxmpeg-rav1e = { path = "adapters/oxmpeg-rav1e", version = "0.3.0" }
+oxmpeg-svtav1 = { path = "adapters/oxmpeg-svtav1", version = "0.3.0" }
 oxmpeg-h264-rusty = { path = "adapters/oxmpeg-h264-rusty", version = "0.3.0" }
 oxmpeg-h265-oxideav = { path = "adapters/oxmpeg-h265-oxideav", version = "0.3.0" }
 oxmpeg-aac-oxideav = { path = "adapters/oxmpeg-aac-oxideav", version = "0.3.0" }

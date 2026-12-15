@@ -2365,6 +2365,7 @@ dependencies = [
  "oxmpeg-rav1e",
  "oxmpeg-resample",
  "oxmpeg-scale",
+ "oxmpeg-svtav1",
  "oxmpeg-symphonia",
 ]
 
@@ -2851,6 +2852,7 @@ dependencies = [
  "oxmpeg-rav1e",
  "oxmpeg-sub-image-oxideav",
  "oxmpeg-subtitle-oxideav",
+ "oxmpeg-svtav1",
  "oxmpeg-symphonia",
  "oxmpeg-vorbis-enc",
  "tracing-subscriber",
@@ -3481,6 +3483,17 @@ dependencies = [
  "oxideav-subtitle",
  "oxmpeg-codec",
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-svtav1"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "libloading",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
 ]
 
 [[package]]
