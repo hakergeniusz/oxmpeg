@@ -114,6 +114,7 @@ impl MuxerFactory for WebpMuxerFactory {
             flags: OutputFormatFlags::VARIABLE_FPS,
             audio_codec: CodecId::None,
             video_codec: CodecId::Webp,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
