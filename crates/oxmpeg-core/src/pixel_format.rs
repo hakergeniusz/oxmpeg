@@ -105,6 +105,31 @@ pub enum PixelFormat {
     /// planar YUV 4:4:4, 27bpp, 9-bit per component, little-endian.
     /// Matches FFmpeg's `AV_PIX_FMT_YUV444P9LE`.
     Yuv444p9le = 66,
+    /// packed RGB 5:6:5, 16bpp, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_RGB565LE`.
+    Rgb565le = 37,
+    /// packed RGB 5:5:5, 16bpp, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_RGB555LE`.
+    Rgb555le = 39,
+    /// packed RGB 4:4:4, 16bpp, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_RGB444LE`.
+    Rgb444le = 52,
+    /// 8 bits gray, 8 bits alpha.
+    /// FFmpeg's `AV_PIX_FMT_YA8` is 56, but that value is already taken
+    /// by `Yuv420p16be` in this enum, so Ya8 uses the next free value.
+    Ya8 = 174,
+    /// 16 bits gray, 16 bits alpha, big-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_YA16BE`.
+    Ya16be = 109,
+    /// 16 bits gray, 16 bits alpha, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_YA16LE`.
+    Ya16le = 110,
+    /// packed RGBA 16:16:16:16, 64bpp, big-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_RGBA64BE`.
+    Rgba64be = 104,
+    /// packed RGBA 16:16:16:16, 64bpp, little-endian.
+    /// Matches FFmpeg's `AV_PIX_FMT_RGBA64LE`.
+    Rgba64le = 105,
 }
 
 impl PixelFormat {
@@ -163,6 +188,14 @@ impl PixelFormat {
             PixelFormat::Yuv420p9le => "yuv420p9le",
             PixelFormat::Yuv422p9le => "yuv422p9le",
             PixelFormat::Yuv444p9le => "yuv444p9le",
+            PixelFormat::Rgb565le => "rgb565le",
+            PixelFormat::Rgb555le => "rgb555le",
+            PixelFormat::Rgb444le => "rgb444le",
+            PixelFormat::Ya8 => "ya8",
+            PixelFormat::Ya16be => "ya16be",
+            PixelFormat::Ya16le => "ya16le",
+            PixelFormat::Rgba64be => "rgba64be",
+            PixelFormat::Rgba64le => "rgba64le",
         }
     }
 
@@ -222,6 +255,14 @@ impl PixelFormat {
             "yuv420p9le" => PixelFormat::Yuv420p9le,
             "yuv422p9le" => PixelFormat::Yuv422p9le,
             "yuv444p9le" => PixelFormat::Yuv444p9le,
+            "rgb565le" => PixelFormat::Rgb565le,
+            "rgb555le" => PixelFormat::Rgb555le,
+            "rgb444le" => PixelFormat::Rgb444le,
+            "ya8" | "gray8a" => PixelFormat::Ya8,
+            "ya16be" => PixelFormat::Ya16be,
+            "ya16le" => PixelFormat::Ya16le,
+            "rgba64be" => PixelFormat::Rgba64be,
+            "rgba64le" => PixelFormat::Rgba64le,
             _ => return None,
         };
         Some(format)

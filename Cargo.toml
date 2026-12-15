@@ -60,6 +60,8 @@ members = [
     "formats/oxmpeg-format-mpegts-mux",
     "formats/oxmpeg-format-matroska-mux",
     "formats/oxmpeg-format-ogg",
+    "formats/oxmpeg-format-pnm",
+    "formats/oxmpeg-format-bmp",
     "codecs/oxmpeg-bsf-h264-mp4toannexb",
     "codecs/oxmpeg-bsf-hevc-mp4toannexb",
     "codecs/oxmpeg-bsf-aac-adtstoasc",
@@ -202,6 +204,8 @@ oxmpeg-format-mpegts-demux = { path = "formats/oxmpeg-format-mpegts-demux", vers
 oxmpeg-format-mpegts-mux = { path = "formats/oxmpeg-format-mpegts-mux", version = "0.3.0" }
 oxmpeg-format-matroska-mux = { path = "formats/oxmpeg-format-matroska-mux", version = "0.3.0" }
 oxmpeg-format-ogg = { path = "formats/oxmpeg-format-ogg", version = "0.3.0" }
+oxmpeg-format-pnm = { path = "formats/oxmpeg-format-pnm", version = "0.3.0" }
+oxmpeg-format-bmp = { path = "formats/oxmpeg-format-bmp", version = "0.3.0" }
 oxmpeg-bsf-h264-mp4toannexb = { path = "codecs/oxmpeg-bsf-h264-mp4toannexb", version = "0.3.0" }
 oxmpeg-bsf-hevc-mp4toannexb = { path = "codecs/oxmpeg-bsf-hevc-mp4toannexb", version = "0.3.0" }
 oxmpeg-bsf-aac-adtstoasc = { path = "codecs/oxmpeg-bsf-aac-adtstoasc", version = "0.3.0" }

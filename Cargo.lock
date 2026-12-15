@@ -2467,6 +2467,7 @@ dependencies = [
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-avi-demux",
+ "oxmpeg-format-bmp",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
  "oxmpeg-format-h264",
@@ -2479,6 +2480,7 @@ dependencies = [
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
+ "oxmpeg-format-pnm",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-h264-rusty",
@@ -2916,6 +2918,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-bmp"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-limits",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-flv-demux"
 version = "0.3.0"
 dependencies = [
@@ -3046,6 +3060,18 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-pnm"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-limits",
  "tracing",
 ]
 

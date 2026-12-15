@@ -84,6 +84,8 @@ oxmpeg-codec-hevc-refs = { workspace = true }
 oxmpeg-codec-hevc = { workspace = true }
 
 oxmpeg-format-hevc = { workspace = true }
+oxmpeg-format-pnm = { workspace = true }
+oxmpeg-format-bmp = { workspace = true }
 
 [lints]
 workspace = true

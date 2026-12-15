@@ -1652,3 +1652,75 @@ fn corrupt_stream_prints_format_and_path() {
         "stderr should keep the cause: {stderr}"
     );
 }
+
+#[test]
+fn pnm_bmp_probe_formats_and_copy() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-pnmbmp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ppm_path = dir.join("in.ppm");
+    let bmp_path = dir.join("out.bmp");
+    let ppm2_path = dir.join("out2.ppm");
+    // 3x2 rgb24: row0 = (10,20,30) (40,50,60) (70,80,90), row1 = red-ish ramp.
+    let mut ppm = b"P6\n3 2\n255\n".to_vec();
+    ppm.extend_from_slice(&[
+        10, 20, 30, 40, 50, 60, 70, 80, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+    ]);
+    std::fs::write(&ppm_path, &ppm).unwrap();
+
+    // Probe reports the pnm format and the ppm stream.
+    let (ok, stderr) = run_cli(&["-hide_banner", "-i", ppm_path.to_str().unwrap()]);
+    assert!(ok, "probe failed: {stderr}");
+    assert!(stderr.contains("pnm"), "probe should name pnm: {stderr}");
+    assert!(
+        stderr.contains("ppm"),
+        "probe should name ppm codec: {stderr}"
+    );
+    assert!(
+        stderr.contains("3x2"),
+        "probe should name dimensions: {stderr}"
+    );
+
+    // BMP probe as well.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-hide_banner", "-formats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "-formats failed");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("pnm"), "-formats should list pnm: {stdout}");
+    assert!(stdout.contains("bmp"), "-formats should list bmp: {stdout}");
+
+    // Stream copy ppm -> bmp: pixels are carried by the format layer.
+    let (ok, stderr) = run_cli(&[
+        "-hide_banner",
+        "-i",
+        ppm_path.to_str().unwrap(),
+        "-c:v",
+        "copy",
+        "-y",
+        bmp_path.to_str().unwrap(),
+    ]);
+    assert!(ok, "ppm->bmp copy failed: {stderr}");
+    let bmp = std::fs::read(&bmp_path).unwrap();
+    assert_eq!(&bmp[0..2], b"BM");
+    assert_eq!(u16::from_le_bytes(bmp[28..30].try_into().unwrap()), 24);
+    // Bottom-up bgr rows: row1 (bottom) first, 9 bytes + 3 pad to 12.
+    assert_eq!(&bmp[54..63], &[93, 92, 91, 96, 95, 94, 99, 98, 97]);
+    assert_eq!(&bmp[63..66], &[0, 0, 0]);
+    assert_eq!(&bmp[66..75], &[30, 20, 10, 60, 50, 40, 90, 80, 70]);
+
+    // And back bmp -> ppm must reproduce the original file byte for byte.
+    let (ok, stderr) = run_cli(&[
+        "-hide_banner",
+        "-i",
+        bmp_path.to_str().unwrap(),
+        "-c:v",
+        "copy",
+        "-y",
+        ppm2_path.to_str().unwrap(),
+    ]);
+    assert!(ok, "bmp->ppm copy failed: {stderr}");
+    assert_eq!(std::fs::read(&ppm2_path).unwrap(), ppm);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

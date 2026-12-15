@@ -116,6 +116,13 @@ fn format_info(format: PixelFormat) -> FormatInfo {
             FormatInfo::new(0, 0, [2, 0, 0, 0], false)
         }
         PixelFormat::Rgb48be | PixelFormat::Rgb48le => FormatInfo::new(0, 0, [6, 0, 0, 0], false),
+        PixelFormat::Rgb565le
+        | PixelFormat::Rgb555le
+        | PixelFormat::Rgb444le
+        | PixelFormat::Ya8
+        | PixelFormat::Ya16be
+        | PixelFormat::Ya16le => FormatInfo::new(0, 0, [2, 0, 0, 0], false),
+        PixelFormat::Rgba64be | PixelFormat::Rgba64le => FormatInfo::new(0, 0, [8, 0, 0, 0], false),
         PixelFormat::Yuv420p10le
         | PixelFormat::Yuv420p10be
         | PixelFormat::Yuv420p16le

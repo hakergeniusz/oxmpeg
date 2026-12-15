@@ -109,6 +109,14 @@ fn format_info(format: PixelFormat) -> FormatInfo {
         }
         // Packed 48-bit RGB (step 6).
         PixelFormat::Rgb48be | PixelFormat::Rgb48le => FormatInfo::new([6, 0, 0, 0], 0, 0),
+        // Packed 16-bit RGB / gray+alpha (step 2) and 64-bit RGBA (step 8).
+        PixelFormat::Rgb565le
+        | PixelFormat::Rgb555le
+        | PixelFormat::Rgb444le
+        | PixelFormat::Ya8
+        | PixelFormat::Ya16be
+        | PixelFormat::Ya16le => FormatInfo::new([2, 0, 0, 0], 0, 0),
+        PixelFormat::Rgba64be | PixelFormat::Rgba64le => FormatInfo::new([8, 0, 0, 0], 0, 0),
         // 16-bit single plane (step 2); endianness is irrelevant because the
         // flip copies each sample's bytes verbatim.
         PixelFormat::Gray16be | PixelFormat::Gray16le => FormatInfo::new([2, 0, 0, 0], 0, 0),

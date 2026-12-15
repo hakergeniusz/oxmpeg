@@ -23,6 +23,11 @@ pub enum CodecId {
     Av1 = 225,    // AV_CODEC_ID_AV1
     Ffv1 = 33,    // AV_CODEC_ID_FFV1
     Prores = 147, // AV_CODEC_ID_PRORES
+    Ppm = 62,     // AV_CODEC_ID_PPM
+    Pbm = 63,     // AV_CODEC_ID_PBM
+    Pgm = 64,     // AV_CODEC_ID_PGM
+    Pam = 66,     // AV_CODEC_ID_PAM
+    Bmp = 78,     // AV_CODEC_ID_BMP
 
     // Audio codecs — start at 0x10000 per FFmpeg
     PcmS16le = 0x10000,
@@ -95,6 +100,11 @@ impl CodecId {
             CodecId::Hevc => "hevc",
             CodecId::Ffv1 => "ffv1",
             CodecId::Prores => "prores",
+            CodecId::Ppm => "ppm",
+            CodecId::Pbm => "pbm",
+            CodecId::Pgm => "pgm",
+            CodecId::Pam => "pam",
+            CodecId::Bmp => "bmp",
             CodecId::PcmS16le => "pcm_s16le",
             CodecId::PcmS16be => "pcm_s16be",
             CodecId::PcmU16le => "pcm_u16le",
@@ -163,6 +173,11 @@ impl CodecId {
             "hevc" | "h265" | "libx265" => Self::Hevc,
             "ffv1" => Self::Ffv1,
             "prores" => Self::Prores,
+            "ppm" => Self::Ppm,
+            "pbm" => Self::Pbm,
+            "pgm" => Self::Pgm,
+            "pam" => Self::Pam,
+            "bmp" => Self::Bmp,
             "pcm_s16le" => Self::PcmS16le,
             "pcm_s16be" => Self::PcmS16be,
             "pcm_u16le" => Self::PcmU16le,
@@ -236,6 +251,11 @@ mod tests {
             CodecId::Av1,
             CodecId::Ffv1,
             CodecId::Prores,
+            CodecId::Ppm,
+            CodecId::Pbm,
+            CodecId::Pgm,
+            CodecId::Pam,
+            CodecId::Bmp,
             CodecId::PcmS16le,
             CodecId::PcmS16be,
             CodecId::PcmU16le,

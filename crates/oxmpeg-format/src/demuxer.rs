@@ -256,6 +256,19 @@ pub trait Demuxer: Send {
     fn supports_byte_seek(&self) -> bool {
         false
     }
+
+    /// Set a demuxer-private option, mirroring FFmpeg's `av_opt_set()` on the
+    /// demuxer's private context (its AVOption table). The image pipe
+    /// demuxers, for example, take `framerate` because a still image carries
+    /// no frame rate of its own.
+    ///
+    /// Additive default: a no-op, so every existing demuxer compiles
+    /// unchanged. Demuxers that expose options override this and apply the
+    /// value before [`Demuxer::read_header`] runs.
+    fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
+        let _ = (key, value);
+        Ok(())
+    }
 }
 
 /// Descriptor for an input format.
