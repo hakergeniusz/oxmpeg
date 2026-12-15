@@ -78,13 +78,18 @@
 //!   the average QP stays near `crf`. `crf` wins over `bitrate` when both
 //!   are set, and `qp` is ignored. QP 0 is the finest quantization the
 //!   transform supports but is not lossless; I_PCM (`intra=pcm`) is.
+//!   Rejected with `interlaced=paff` (PAFF field coding bypasses the
+//!   controller) and in stats-file pass 1 (the analysis runs at a fixed QP).
 //! - `maxrate` / `vbv_maxrate` (bits/s) and `bufsize` / `vbv_bufsize`
 //!   (bits): optional leaky-bucket VBV constraint on top of any QP mode. The
 //!   bucket starts full, refills at `maxrate` per frame time and drains by
 //!   each picture's size; when it is below half full the picture QP is
 //!   raised by up to 9 to protect against underflow. With only a `bufsize`
 //!   the refill rate is `maxrate`, else `bitrate`, else one bucket per
-//!   second; with only a `maxrate` the bucket holds one second.
+//!   second; with only a `maxrate` the bucket holds one second. The
+//!   constraint is best effort, not a hard cap. It is rejected with
+//!   `interlaced=paff` and ignored by analysis passes (stats-file pass 1,
+//!   in-memory first pass), whose pictures are not emitted.
 //! - `framerate` / `fps` (e.g. `30` or `30000/1001`): frame rate for the
 //!   bits-per-frame target. Falls back to a `1/N` builder time base, then 25.
 //! - `intra` (`i16x16` or `pcm`, default `i16x16`): force every macroblock to

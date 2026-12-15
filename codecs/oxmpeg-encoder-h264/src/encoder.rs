@@ -388,9 +388,19 @@ impl H264Encoder {
         let frame_rate = resolve_fps(builder)?;
         // The VBV constraint applies on top of any mode; it resolves its
         // fallback refill rate against the requested bitrate, if any.
-        let vbv = resolve_vbv(builder, target_bitrate)?.map(Vbv::new);
+        let mut vbv = resolve_vbv(builder, target_bitrate)?.map(Vbv::new);
         // A CRF session reports no bitrate target: the mode is not bitrate-driven.
         let target_bitrate = if crf.is_some() { None } else { target_bitrate };
+        // PAFF field pairs return from code_picture through code_paff_pair
+        // before the CRF and VBV controllers run, so accepting them would
+        // silently code at the base QP (crf also clears the bitrate target
+        // first). Applying CRF/VBV to PAFF is future work: reject instead.
+        if paff && (crf.is_some() || vbv.is_some()) {
+            return Err(Error::InvalidArgument.with_context(
+                "crf and maxrate/bufsize are not supported with interlaced=paff; \
+                 use qp or bitrate instead",
+            ));
+        }
         // Two-pass VBR: the first pass measures the sequence, the second
         // spends the bitrate on it. It needs a bitrate to allocate toward.
         let two_pass = builder.options.get_bool("two_pass").unwrap_or(false);
@@ -435,6 +445,17 @@ impl H264Encoder {
         let mut pass1_done = false;
         match (pass, passlogfile) {
             (Some(1), Some(path)) => {
+                // The analysis pass measures at the fixed base QP. With crf it
+                // would code at varying QPs while the header keeps the base QP,
+                // and pass 2 reads that header QP as its rate-model anchor and
+                // the raw sizes as complexity (not the per-record complexity
+                // field), so the measurements could not be interpreted.
+                if crf.is_some() {
+                    return Err(Error::InvalidArgument.with_context(
+                        "crf is not supported in stats-file pass 1; \
+                         run the analysis pass at a fixed qp",
+                    ));
+                }
                 let file = std::fs::File::create(path).map_err(|e| Error::Io(e.kind()))?;
                 let mut writer = std::io::BufWriter::new(file);
                 writer
@@ -444,6 +465,10 @@ impl H264Encoder {
                 // The analysis pass measures at the fixed base QP with no B
                 // QP offset, so picture sizes are content complexity.
                 rate_control = None;
+                // A VBV QP raise would distort those measurements, and the
+                // analysis pictures are never emitted: they must not drain the
+                // output bucket that pass 2 starts from.
+                vbv = None;
             }
             (Some(2), Some(path)) => {
                 let bitrate = target_bitrate.ok_or(Error::InvalidArgument)?;
@@ -1473,6 +1498,10 @@ impl H264Encoder {
         let saved_qp = self.qp;
         let saved_b_qp_offset = self.b_qp_offset;
         let mut rate_control = self.rate_control.take();
+        // Analysis pictures are discarded: VBV QP raises would distort the
+        // measured sizes, and draining the bucket would leave pass 2 short of
+        // bits it never spent. Park the bucket and hand it back full.
+        let vbv = self.vbv.take();
         self.qp = self.base_qp;
         self.b_qp_offset = 0;
         self.pass1_kinds.clear();
@@ -1504,6 +1533,7 @@ impl H264Encoder {
             });
         }
         self.rate_control = rate_control;
+        self.vbv = vbv;
         self.pass1_bits = bits;
         self.pass1_done = true;
         Ok(())
@@ -1999,6 +2029,14 @@ impl Encoder for H264Encoder {
                 self.base_qp,
                 self.bframes,
             ));
+        }
+        // The CRF complexity reference and the VBV bucket are session state
+        // too: after a flush the encoder must decide like a fresh one.
+        if let Some(crf) = &mut self.crf_control {
+            crf.reset();
+        }
+        if let Some(vbv) = &mut self.vbv {
+            vbv.reset();
         }
     }
 
@@ -3370,6 +3408,85 @@ mod tests {
         }
         assert_eq!(result, Err(Error::InvalidData));
         let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn stats_pass1_rejects_crf() {
+        let log =
+            std::env::temp_dir().join(format!("oxmpeg-pass1-crf-{}.stats", std::process::id()));
+        let make = |with_crf: bool| {
+            let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+            builder.width = 64;
+            builder.height = 48;
+            builder.pixel_format = PixelFormat::Yuv420p;
+            builder.bit_rate = 120_000;
+            builder.options.set("pass", "1");
+            builder.options.set("passlogfile", log.to_str().unwrap());
+            if with_crf {
+                builder.options.set("crf", "18");
+            }
+            H264Encoder::new(&builder)
+        };
+        let err = match make(true) {
+            Ok(_) => panic!("crf accepted in pass 1"),
+            Err(err) => err,
+        };
+        assert_eq!(err.root_cause(), &Error::InvalidArgument, "{err}");
+        // Without crf the analysis pass is the supported fixed-QP mode.
+        assert!(make(false).is_ok());
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn stats_pass1_does_not_apply_vbv() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames: Vec<Frame> = (0..9u32).map(|t| gen_frame(W, H, t)).collect();
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let plain_log = base.join(format!("oxmpeg-pass1-vbv-plain-{pid}.stats"));
+        let tight_log = base.join(format!("oxmpeg-pass1-vbv-tight-{pid}.stats"));
+        encode_two_pass(&frames, W, H, 120_000, &plain_log, Some(1), &[]);
+        encode_two_pass(
+            &frames,
+            W,
+            H,
+            120_000,
+            &tight_log,
+            Some(1),
+            &[("maxrate", "4000"), ("bufsize", "4000")],
+        );
+        let plain = std::fs::read(&plain_log).unwrap();
+        let tight = std::fs::read(&tight_log).unwrap();
+        assert_eq!(plain, tight, "VBV changed the analysis pass measurements");
+        let _ = std::fs::remove_file(&plain_log);
+        let _ = std::fs::remove_file(&tight_log);
+    }
+
+    #[test]
+    fn flush_resets_the_crf_and_vbv_controllers() {
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = 64;
+        builder.height = 48;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("crf", "20");
+        builder.options.set("maxrate", "20000");
+        builder.options.set("bufsize", "4000");
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        for t in 0..6u32 {
+            let _ = enc.encode_frame(&test_frame(64, 48, t)).unwrap();
+        }
+        let drained = enc.vbv.as_ref().unwrap().fullness();
+        assert!(drained < 4000.0, "bucket was not drained: {drained}");
+        enc.flush();
+        assert_eq!(enc.vbv.as_ref().unwrap().fullness(), 4000.0);
+
+        // After the flush the next picture is decided exactly like a fresh
+        // encoder's first one: the CRF complexity reference restarted.
+        let mut fresh = H264Encoder::new(&builder).unwrap();
+        let _ = enc.encode_frame(&test_frame(64, 48, 0)).unwrap();
+        let _ = fresh.encode_frame(&test_frame(64, 48, 0)).unwrap();
+        assert_eq!(enc.current_qp(), fresh.current_qp());
     }
 
     /// Every coded picture, B pictures included, must reconstruct exactly
