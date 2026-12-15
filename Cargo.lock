@@ -3174,6 +3174,7 @@ dependencies = [
  "pollster",
  "ringbuf",
  "tracing",
+ "tracing-subscriber",
  "wgpu",
  "winit",
 ]
