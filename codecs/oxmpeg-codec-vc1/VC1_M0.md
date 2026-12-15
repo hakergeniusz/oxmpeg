@@ -1,7 +1,8 @@
 # VC-1 / WMV3 decoder - M0 scoping and M1 plan
 
-Status: M1 headers implemented in `codecs/oxmpeg-codec-vc1` (this branch).
-No pixel decoding yet. Licence: LGPL-2.1-or-later (FFmpeg). Pure Rust.
+Status: M2 intra slice implemented in `codecs/oxmpeg-codec-vc1`
+(branch `agent/vc1-m2`, on M1 base `07630ce`).
+Licence: LGPL-2.1-or-later (FFmpeg). Pure Rust.
 
 ## 1. Inventory (2026-12-14, base ebf6447)
 
@@ -123,8 +124,17 @@ predictors); check overlaps before duplicating.
 - M2: bitplane decoding (`vc1.c:bitplane_decoding`), VLC tables
   (`vc1_vlc_data.h`), I-frame MB layer (`vc1_block.c` intra paths),
   intra prediction (`vc1_pred.c` intra), IDCT/dequant, overlap
-  smoothing. Gate: `fate-vc1_sa00040` first I-frames framecrc-exact
-  (SA00040 is all-intra-friendly: check frame types via M1 headers first).
+  smoothing. Done: progressive I/BI only (Advanced progressive;
+  Simple/Main with RES_FASTTX), queued frames via `receive_frame`.
+  Measured first-frame framecrc (env-gated harness
+  `tests/m2_validate.rs`, `VC1_SAMPLES_DIR`): SMM0005 Main 720x480
+  `0xfc2e6c0f` exact, SMM0015 Main 720x576 `0x68c84e70` exact,
+  SA00050 Advanced 320x240 (loop_filter=0, CONDOVER_SELECT)
+  `0xb8830eef` exact. SA00040/SA10091/SA20021 have entry
+  loop_filter=1 and are clean-unsupported (blocked on the M4 loop
+  filter); SA10143 (IlaceField) and ilaced_twomv (IlaceFrame) are
+  gated likewise. Truncated/mutated first frames error cleanly,
+  never panic (unit test).
 - M3: P-frames - MV VLC (`vc1_mc.c`, `ff_vc1_mv_pmode_table`), 1MV/4MV,
   intensity compensation LUTs, B-frames (bfraction scaling, direct mode),
   field pictures (`ilaced_twomv`). Gate: SA/SMM framecrc suites.
@@ -150,3 +160,17 @@ vs Oxmpeg framecrc (repo `scripts/framecrc_compare.py`), plus
   (windows handled elsewhere/reports missing feature); M1 mirrors that.
 - Over-reads return `Error::InvalidData` instead of FFmpeg's padded
   zero bits past buffer end.
+
+## 7. M2 scope limits (clean-unsupported, no frame produced)
+
+- P/B pictures, interlaced frame/field modes, intrax8 (`x8_type`),
+  Simple/Main without RES_FASTTX (simple-IDCT path), range mapping,
+  slices, and any picture with entry/sequence `loop_filter=1`:
+  `receive_frame()` returns `Error::Again` and
+  `unsupported_pictures()` counts them. No pixels are fabricated.
+  (FFmpeg's entry-point debug line mislabels the loop_filter value
+  as "Postproc"; the sequence-header line prints the pre-entry
+  default 0 for Advanced - the entry-point value is authoritative.)
+- M3: P/B frames (MV VLC, MC, intensity compensation, direct mode).
+  M4 remainder: loop filter, interlaced/field paths, transform-type
+  selection (TT_8x8/8x4/4x8/4x4).
