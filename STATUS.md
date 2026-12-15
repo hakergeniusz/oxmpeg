@@ -6,6 +6,12 @@ rows stating an SNR. The HEVC sweep uses the reference flags
 `-reinit_filter 0 -noautorotate -an`. Research appendices keep their original
 dates and commits; the numbers below are the current ones.
 
+Release: **v0.3.0** (tag `v0.3.0` -> `099b389` peeled); workspace version
+0.3.0. Docs audit 2026-12-15 at `23af9fb` cross-checked release ancestry,
+crate inventory, branch ancestry (`git merge-base --is-ancestor` /
+`git cherry`) and `wc -l` counts; the suite counts below are the
+2026-12-12 measurements and were not re-run for this audit.
+
 | Area | Measured result | Details / gaps |
 |---|---|---|
 | H.264, four suites combined | **281/283** | [H264.md](H264.md) |
@@ -13,15 +19,77 @@ dates and commits; the numbers below are the current ones.
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
 | JVT-AVC_V1 | 135/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 69/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
-| H.264 encoder (native) | I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock, rate control, SATD ME, RD | `codecs/oxmpeg-encoder-h264` |
-| HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; the 5 remaining are reference limitations; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
-| HEVC encoder (native) | Intra/P/B, deblock, SAO, rate control | `codecs/oxmpeg-encoder-hevc` |
+| H.264 encoder (native) | I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock, rate control incl. two-pass, SATD ME, RD | `codecs/oxmpeg-encoder-h264` |
+| HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; the 5 remaining are 3 vectors the reference itself cannot decode plus 2 damaged-stream vectors with thread-dependent reference output; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
+| HEVC encoder (native) | Intra/P/B, deblock, SAO, rate control, weighted prediction, non-CTB sizes via conf_win cropping | `codecs/oxmpeg-encoder-hevc` |
+| VP9 encoder (native) | Through M5 inter frames (M6 is branch-only, see below) | `codecs/oxmpeg-encoder-vp9` |
+| AAC encoder (native) | AAC-LC encoder | `codecs/oxmpeg-encoder-aac` |
+| Opus encoder (adapter) | Pure-Rust rusty-opus encoder | `adapters/oxmpeg-opus-enc` |
+| AV1 encoder (adapter) | rav1e | `adapters/oxmpeg-rav1e` |
 | VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
-| AV1 FATE | **4/4** | `tests/fate/tests/fate_av1.rs` |
+| MJPEG decoder (native) | Baseline MJPEG/JPEG decoder and raw demuxer | `d09a6cc` in main; the MJPEG encoder and progressive (SOF2) decoding are branch-only, see below; `codecs/oxmpeg-codec-mjpeg` |
+| WebP decoder (native) | Still-image WebP decoder (VP8 + VP8L) | `bd7a96f` in main; the WebP encoder and animated WebP are branch-only, see below; `codecs/oxmpeg-codec-webp` |
+| AV1 FATE | **4/4** | `tests/fate/tests/fate_av1.rs` (main/v0.3.0); the 30-clip decode corpus pass is branch-only, see below |
 | Opus | SILK RFC vectors bit-exact with libopus; CELT/hybrid f32 136-161 dB SNR (the documented i16 figures, e.g. Bad Apple 105.8 dB, are the WAV quantization floor) | Resampler notes in [DIVERGENCES.md](DIVERGENCES.md) |
+
+## Landed in main since `ebf6447` (not in v0.3.0)
+
+Verified at `23af9fb` by crate inventory and main-history subjects; the
+original branch tips below are not ancestors of main (rebased equivalents
+landed under the main SHAs).
+
+- MJPEG baseline decoder and raw demuxer (`d09a6cc`), WebP still-image
+  decoder (`bd7a96f`) and MXF demuxer for OP1a/OP-Atom (`aaa1a76`).
+- Matroska H.264/HEVC track demux mapping (`0b12bd5`; patch-equivalent to
+  `agent/mkv-h264-fix` `3e9d321` per `git cherry`).
+- HEVC intra prediction perf (`8d8e610`; patch-equivalent to
+  `agent/hevc-intra-perf` `d6ffec5` per `git cherry`). The -17.4%
+  instruction figure was measured on that branch and is not re-measured
+  here. HEVC non-CTB picture sizes via conf_win cropping (`3d5e4fb`).
+- Raw SRT/WebVTT/ASS subtitle muxer library (`f62b9c6`) and the subtitle
+  Matroska roundtrip gate (`ca8221c`); see the caveat below on CLI linking.
+- FLAC demuxer/muxer (`8497e3c`, encoder excluded), MP3 demuxer
+  (`2229d97`), AC3 raw demuxer/muxer (`1f4e659`) and AIFF/AIFF-C
+  demuxer/muxer (`431d803`).
+- HTTP (`44e5d26`), TCP (`707744d`) and pipe/stdin/stdout (`d27241c`)
+  input protocols, and the feature-gated NVDEC probe/decoder adapter
+  (`c9fa293`, explicit-only).
+
+## Branch-only work (not in main at `23af9fb`)
+
+Verified by `git merge-base --is-ancestor <tip> main` (all fail) and, where
+noted, `git cherry main <branch>` (`+` = no patch-equivalent in main); no
+such crates exist at `23af9fb` for the still-image formats.
+
+- AV1 decode 30-clip corpus pass: `agent/av1-dec-corpus` (tip `d63e9bd`,
+  commits `d24b95f` + `d63e9bd`) - unmerged; the main/v0.3.0 claim is the
+  4/4 FATE row above.
+- MJPEG encoder (`agent/mjpeg-enc` `d7221ca`), progressive (SOF2) JPEG
+  decoding (`agent/mjpeg-prog` `1c4c497`), WebP lossless encoder
+  (`agent/webp-enc` `bfb84bd`) and animated WebP (`agent/webp-anim`
+  `5f27fa2`).
+- PNG (`agent/png-m1` `5fee768`), GIF (`agent/gif-m1` `3c461c3`), PNM/BMP
+  (`agent/pnm-bmp` `c2e48d4`) and TGA/PCX (`agent/tga-pcx` `09b0433`):
+  committed on those branches only.
+- FLAC encoder M1 (`agent/flac-enc` `6bb2e26`); FLAC demux/mux is in main
+  (above), encoding is not.
+- Fragmented MP4 output (`agent/mp4-frag` `a06d3f5`) and the SVT-AV1
+  encoder adapter (`agent/svt-m1` `d5ff229`, behind an `svtav1` feature).
+- VP9 encoder M6 probability adaptation/golden reference
+  (`agent/vp9-m6-final` tip `8cfe1a9`; its M5 predecessors are in main).
+- HEVC inter motion-compensation perf (`agent/hevc-inter-perf` tip
+  `ca839f2`; the intra half landed, above) and the text subtitle
+  demuxers/CLI pipeline (`agent/sub-demux` `ec472d9`).
 
 ## Current caveats
 
+- Subtitle muxing/mapping in Matroska/WebM and player seeking are implemented
+  in main/v0.3.0 (mux `cf76afb`, PGS map `3f1a1c1`, CLI classify `7dbc675`,
+  player seek `bd39f62`/`4aabdf5`, all ancestors of `099b389`/`ebf6447`).
+  Older docs saying subtitles or seeking are not implemented are stale.
+  The raw SRT/WebVTT/ASS muxers landed in main after v0.3.0 as a library
+  (`f62b9c6`); the CLI does not link that crate yet, and text subtitle
+  demuxing is branch-only (see above).
 - JVT MD5 harness audited at `f5e17a2`: ITU golden YUV is byte-identical to
   FFmpeg `rawvideo` output for the sampled vectors, and Wedeo's `--raw-yuv`
   packing matches frame count, geometry, plane order and framecrc CRCs. The
