@@ -49,6 +49,45 @@ pub struct TrackState {
     /// Samples trimmed from the end of the track by the edit list
     /// (encoder padding), accumulated from packet trims.
     pub edit_trim_end: u64,
+
+    // Subtitle (tx3g) defaults, derived from the stream extradata in
+    // `write_header`: a verbatim timed-text config when the extradata
+    // already is one (stream copy from an MP4), the ASS header styles when
+    // the extradata is an ASS script header, otherwise FFmpeg's default
+    // ASS style (Arial, 16pt, white), matching the header FFmpeg's SRT
+    // demuxer synthesizes so movtextdec round-trips stay tag-free.
+    /// Verbatim tx3g configuration bytes (display flags through the `ftab`
+    /// box), written into the sample entry unchanged when present.
+    pub tx3g_config: Option<Vec<u8>>,
+    /// Font names of the `ftab` box, in font-ID order (ID = index + 1).
+    pub tx3g_fonts: Vec<String>,
+    pub tx3g_default_font_id: u16,
+    pub tx3g_default_flags: u8,
+    pub tx3g_default_fontsize: u8,
+    /// RGBA text color of the default style record.
+    pub tx3g_default_color: u32,
+    /// RGBA background color of the default style.
+    pub tx3g_bg_color: u32,
+    /// ASS styles parsed from an ASS-header extradata, for resolving ASS
+    /// packet style names during conversion.
+    pub ass_styles: Vec<AssStyleInfo>,
+    /// Whether the last subtitle sample written is an empty end sample
+    /// (FFmpeg's `last_sample_is_subtitle_end` in movenc.c).
+    pub subtitle_last_is_end: bool,
+}
+
+/// One ASS `[V4+ Styles]` row, reduced to what timed-text styling needs.
+#[derive(Debug, Clone)]
+pub struct AssStyleInfo {
+    pub name: String,
+    pub font_name: String,
+    pub font_size: u8,
+    /// Primary color as RGBA (converted from ASS `&HAABBGGRR&`).
+    pub primary_color: u32,
+    /// Back (background) color as RGBA.
+    pub back_color: u32,
+    /// Face-style flags: 1 bold, 2 italic, 4 underline (tx3g bit order).
+    pub flags: u8,
 }
 
 impl TrackState {
@@ -149,7 +188,10 @@ impl Muxer for Mp4Muxer {
                 return Err(Error::PatchwelcomeNotImplemented);
             }
 
-            let timescale = compute_timescale(params);
+            let timescale = compute_timescale(params, stream.time_base);
+
+            // Timed-text defaults for subtitle tracks (no-ops otherwise).
+            let sub_defaults = subtitle_defaults(params);
 
             self.tracks.push(TrackState {
                 stream_index: stream.index,
@@ -173,6 +215,15 @@ impl Muxer for Mp4Muxer {
                 duration_ts: 0,
                 edit_trim_start: 0,
                 edit_trim_end: 0,
+                tx3g_config: sub_defaults.config,
+                tx3g_fonts: sub_defaults.fonts,
+                tx3g_default_font_id: sub_defaults.font_id,
+                tx3g_default_flags: sub_defaults.flags,
+                tx3g_default_fontsize: sub_defaults.fontsize,
+                tx3g_default_color: sub_defaults.color,
+                tx3g_bg_color: sub_defaults.bg_color,
+                ass_styles: sub_defaults.ass_styles,
+                subtitle_last_is_end: false,
             });
         }
 
@@ -219,6 +270,12 @@ impl Muxer for Mp4Muxer {
         let track_idx = self
             .find_track(packet.stream_index)
             .ok_or(Error::StreamNotFound)?;
+
+        // Subtitle samples need cue-boundary handling (empty samples at
+        // gaps and at the ends) plus tx3g sample conversion.
+        if self.tracks[track_idx].media_type == MediaType::Subtitle {
+            return self.write_subtitle_packet(io, track_idx, packet);
+        }
 
         let offset = io.tell()?;
         let data = packet.data.data();
@@ -273,6 +330,18 @@ impl Muxer for Mp4Muxer {
     fn write_trailer(&mut self, io: &mut BufferedIo) -> Result<()> {
         io.flush()?;
 
+        // Terminate dangling subtitle cues with an empty end sample, like
+        // FFmpeg's mov_write_trailer() -> mov_write_subtitle_end_packet().
+        // The end sample has duration 0 (its stts delta is 0).
+        for i in 0..self.tracks.len() {
+            if self.tracks[i].media_type == MediaType::Subtitle
+                && !self.tracks[i].subtitle_last_is_end
+            {
+                self.write_subtitle_sample(io, i, &[0, 0], 0)?;
+            }
+        }
+        io.flush()?;
+
         let mdat_end = io.tell()?;
         let mdat_size = mdat_end - self.mdat_pos;
 
@@ -306,6 +375,76 @@ impl Muxer for Mp4Muxer {
 }
 
 impl Mp4Muxer {
+    /// Write one already-converted tx3g sample and record it in the
+    /// track's sample tables.
+    fn write_subtitle_sample(
+        &mut self,
+        io: &mut BufferedIo,
+        track_idx: usize,
+        data: &[u8],
+        duration: u32,
+    ) -> Result<()> {
+        let offset = io.tell()?;
+        io.write_bytes(data)?;
+
+        let track = &mut self.tracks[track_idx];
+        track.sample_count += 1;
+        track.sample_sizes.push(data.len() as u32);
+        track.chunk_offsets.push(offset);
+        track.sample_durations.push(duration);
+        track.duration_ts += duration as u64;
+        track.cts_offsets.push(0);
+        track.sync_samples.push(track.sample_count);
+        track.subtitle_last_is_end = data == [0, 0];
+        Ok(())
+    }
+
+    /// Mux one subtitle packet as a tx3g sample.
+    ///
+    /// Packet timestamps are in the stream time base, which equals the
+    /// track timescale (see `compute_timescale`). Following FFmpeg's
+    /// movenc subtitle handling: an empty sample fills the gap before the
+    /// first cue and between cues whose start is past the previous cue's
+    /// end; adjacent cues get no empty sample between them.
+    fn write_subtitle_packet(
+        &mut self,
+        io: &mut BufferedIo,
+        track_idx: usize,
+        packet: &Packet,
+    ) -> Result<()> {
+        let sample = {
+            let track = &self.tracks[track_idx];
+            tx3g_sample_for_packet(track, packet)
+        };
+
+        let cue_start = if packet.pts != i64::MIN {
+            packet.pts
+        } else if packet.dts != i64::MIN {
+            packet.dts
+        } else {
+            self.tracks[track_idx].duration_ts as i64
+        }
+        .max(0) as u64;
+        let mut duration = if packet.duration > 0 {
+            packet.duration as u64
+        } else {
+            1
+        };
+
+        let track_end = self.tracks[track_idx].duration_ts;
+        if cue_start > track_end {
+            // Gap (or leading silence before the first cue): empty sample.
+            let gap = (cue_start - track_end) as u32;
+            self.write_subtitle_sample(io, track_idx, &[0, 0], gap)?;
+        } else if cue_start < track_end {
+            // Overlapping cue: clamp its start to the previous cue's end.
+            let overlap = track_end - cue_start;
+            duration = duration.saturating_sub(overlap).max(1);
+        }
+
+        self.write_subtitle_sample(io, track_idx, &sample, duration as u32)
+    }
+
     /// Build moov with chunk offsets adjusted for faststart relocation.
     ///
     /// Handles stco→co64 size convergence: adding offset bytes may push offsets
@@ -391,11 +530,31 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::PcmF32le
             | CodecId::PcmF64be
             | CodecId::PcmF64le
+            // Text subtitle codecs are converted to mov_text (tx3g) samples
+            // at the muxer level; see tx3g_sample_for_packet().
+            | CodecId::SubMovText
+            | CodecId::SubSrt
+            | CodecId::SubWebvtt
+            | CodecId::SubSsa
+            | CodecId::SubText
     )
 }
 
 /// Compute media timescale for a track from its codec parameters.
-fn compute_timescale(params: &oxmpeg_codec::decoder::CodecParameters) -> u32 {
+///
+/// `stream_tb` is the `Stream::time_base` fallback for streams whose codec
+/// parameters carry no valid time base (some demuxers only stamp the
+/// stream). Subtitles take the time-base denominator as their timescale,
+/// like FFmpeg's movenc (`track->timescale = st->time_base.den`).
+fn compute_timescale(
+    params: &oxmpeg_codec::decoder::CodecParameters,
+    stream_tb: oxmpeg_core::rational::Rational,
+) -> u32 {
+    let time_base = if params.time_base.num > 0 && params.time_base.den > 0 {
+        params.time_base
+    } else {
+        stream_tb
+    };
     match params.media_type {
         MediaType::Audio => {
             if params.sample_rate > 0 {
@@ -404,16 +563,804 @@ fn compute_timescale(params: &oxmpeg_codec::decoder::CodecParameters) -> u32 {
                 44100 // fallback
             }
         }
-        MediaType::Video => {
-            // Use the stream time_base denominator if sensible
-            if params.time_base.den > 0 {
-                params.time_base.den as u32
-            } else {
-                90000 // fallback (common for MPEG-TS / H.264)
-            }
-        }
+        // Video and subtitle tracks use the time-base denominator.
+        MediaType::Video | MediaType::Subtitle if time_base.den > 0 => time_base.den as u32,
+        MediaType::Video => 90000, // fallback (common for MPEG-TS / H.264)
         _ => 1000,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Timed-text (tx3g) subtitle conversion
+//
+// Packet payloads accepted by the MP4 muxer for subtitle tracks:
+// - SubMovText: raw tx3g samples pass through unchanged (stream copy from
+//   an MP4 source, the shape FFmpeg's mov demuxer produces); anything else
+//   is treated as bare cue text.
+// - SubSrt / SubText: bare cue text, possibly with SRT markup tags.
+// - SubWebvtt: bare cue text or the Matroska id/settings/text form.
+// - SubSsa: ASS packet form `readorder,layer,Style,Name,Margins,Effect,Text`
+//   (or a full `Dialogue:` line), with ASS override tags in the text.
+//
+// Text is converted to a plain-text tx3g sample plus `styl` style records
+// for the spans whose style differs from the track default, mirroring
+// FFmpeg's movtextenc.c (character offsets count Unicode scalars).
+// ---------------------------------------------------------------------------
+
+/// tx3g face-style flag bits (`STYLE_FLAG_*` in movtextenc.c).
+const TX3G_FLAG_BOLD: u8 = 1 << 0;
+const TX3G_FLAG_ITALIC: u8 = 1 << 1;
+const TX3G_FLAG_UNDERLINE: u8 = 1 << 2;
+
+/// A fully resolved style for one text span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResStyle {
+    font_id: u16,
+    flags: u8,
+    fontsize: u8,
+    /// RGBA.
+    color: u32,
+}
+
+impl ResStyle {
+    fn track_default(track: &TrackState) -> Self {
+        Self {
+            font_id: track.tx3g_default_font_id,
+            flags: track.tx3g_default_flags,
+            fontsize: track.tx3g_default_fontsize,
+            color: track.tx3g_default_color,
+        }
+    }
+}
+
+/// Timed-text defaults derived from a stream's extradata.
+struct SubtitleDefaults {
+    config: Option<Vec<u8>>,
+    fonts: Vec<String>,
+    font_id: u16,
+    flags: u8,
+    fontsize: u8,
+    color: u32,
+    bg_color: u32,
+    ass_styles: Vec<AssStyleInfo>,
+}
+
+impl SubtitleDefaults {
+    fn empty() -> Self {
+        Self {
+            config: None,
+            fonts: Vec::new(),
+            font_id: 1,
+            flags: 0,
+            fontsize: 0x12,
+            color: 0xFFFF_FFFF,
+            bg_color: 0,
+            ass_styles: Vec::new(),
+        }
+    }
+}
+
+/// Derive tx3g defaults from stream parameters: a verbatim tx3g config
+/// when the extradata already is one, ASS header styles when it is an ASS
+/// script header, otherwise FFmpeg's mov_text encoder defaults.
+fn subtitle_defaults(params: &oxmpeg_codec::decoder::CodecParameters) -> SubtitleDefaults {
+    let mut defaults = SubtitleDefaults::empty();
+    if params.media_type != MediaType::Subtitle {
+        return defaults;
+    }
+    if let Some(cfg) = parse_tx3g_config(&params.extradata) {
+        defaults.config = Some(params.extradata.clone());
+        defaults.fonts = cfg.fonts;
+        defaults.font_id = cfg.font_id;
+        defaults.flags = cfg.flags;
+        defaults.fontsize = cfg.fontsize;
+        defaults.color = cfg.color;
+        defaults.bg_color = cfg.bg_color;
+        return defaults;
+    }
+    let styles = parse_ass_styles(&params.extradata);
+    if !styles.is_empty() {
+        if let Some(style) = ass_default_style(&styles) {
+            defaults.fontsize = style.font_size;
+            defaults.color = style.primary_color;
+            defaults.flags = style.flags;
+            defaults.bg_color = style.back_color;
+        }
+        defaults.fonts = fonts_from_styles(&styles);
+        defaults.ass_styles = styles;
+        return defaults;
+    }
+    // FFmpeg's default ASS header (`ff_ass_subtitle_header_default`):
+    // Arial 16pt white on opaque black. Using it when no extradata
+    // describes a style keeps FFmpeg's movtextdec from wrapping every
+    // cue in <font face="..." size="..."> tags on SRT extraction.
+    defaults.fonts = vec!["Arial".to_string()];
+    defaults.fontsize = 16;
+    defaults.bg_color = 0x0000_00FF;
+    defaults
+}
+
+/// Parsed pieces of a tx3g sample-entry configuration (extradata).
+struct Tx3gConfig {
+    fonts: Vec<String>,
+    font_id: u16,
+    flags: u8,
+    fontsize: u8,
+    color: u32,
+    bg_color: u32,
+}
+
+/// Parse a tx3g config blob: display flags (4), justification (2),
+/// background color (4), box record (8), default style record (12), then
+/// the `ftab` box. Returns None when the layout does not match.
+fn parse_tx3g_config(bytes: &[u8]) -> Option<Tx3gConfig> {
+    // 30 bytes of fixed fields + 10 bytes of ftab header/entry count.
+    if bytes.len() < 40 {
+        return None;
+    }
+    let bg_color = u32::from_be_bytes(bytes[6..10].try_into().ok()?);
+    let font_id = u16::from_be_bytes(bytes[22..24].try_into().ok()?);
+    let flags = bytes[24];
+    let fontsize = bytes[25];
+    let color = u32::from_be_bytes(bytes[26..30].try_into().ok()?);
+
+    let ftab_size = u32::from_be_bytes(bytes[30..34].try_into().ok()?) as usize;
+    if ftab_size < 10 || 30 + ftab_size > bytes.len() || &bytes[34..38] != b"ftab" {
+        return None;
+    }
+    let count = u16::from_be_bytes(bytes[38..40].try_into().ok()?) as usize;
+    if count == 0 {
+        return None;
+    }
+    let mut fonts = Vec::with_capacity(count);
+    let mut pos = 40usize;
+    let ftab_end = 30 + ftab_size;
+    for _ in 0..count {
+        if pos + 3 > ftab_end {
+            return None;
+        }
+        let name_len = bytes[pos + 2] as usize;
+        pos += 3;
+        if pos + name_len > ftab_end {
+            return None;
+        }
+        fonts.push(String::from_utf8_lossy(&bytes[pos..pos + name_len]).into_owned());
+        pos += name_len;
+    }
+    Some(Tx3gConfig {
+        fonts,
+        font_id,
+        flags,
+        fontsize,
+        color,
+        bg_color,
+    })
+}
+
+/// Parse ASS color `&HAABBGGRR&` (alpha optional) into RGBA, the conversion
+/// movtextenc.c applies (`BGR_TO_RGB(c & 0xffffff) << 8 | 255 - (c >> 24)`).
+fn ass_color_to_rgba(value: u32) -> u32 {
+    let alpha = 255 - (value >> 24);
+    let bb = (value >> 16) & 0xFF;
+    let gg = (value >> 8) & 0xFF;
+    let rr = value & 0xFF;
+    (rr << 24) | (gg << 16) | (bb << 8) | alpha
+}
+
+/// Parse an ASS color literal (`&H...&`, bare hex, or decimal) into RGBA.
+fn parse_ass_color(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let hex = text
+        .strip_prefix("&H")
+        .or_else(|| text.strip_prefix("&h"))
+        .map(|rest| rest.trim_end_matches('&'))
+        .unwrap_or(text);
+    let value = if hex.len() > 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        text.parse::<u32>().ok()?
+    };
+    Some(ass_color_to_rgba(value))
+}
+
+fn ass_bool(text: &str) -> bool {
+    text.trim().parse::<i32>().is_ok_and(|v| v != 0)
+}
+
+/// Parse the `[V4+ Styles]` section of an ASS header into style rows.
+/// Returns an empty vec when the extradata is not an ASS header.
+fn parse_ass_styles(extradata: &[u8]) -> Vec<AssStyleInfo> {
+    if extradata.is_empty() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(extradata);
+    let mut in_styles = false;
+    let mut columns: Vec<&str> = vec![
+        "Name",
+        "Fontname",
+        "Fontsize",
+        "PrimaryColour",
+        "SecondaryColour",
+        "OutlineColour",
+        "BackColour",
+        "Bold",
+        "Italic",
+        "Underline",
+    ];
+    let mut styles = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_styles = line.eq_ignore_ascii_case("[V4+ Styles]");
+            continue;
+        }
+        if !in_styles {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Format:") {
+            columns = rest.split(',').map(str::trim).collect();
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("Style:") else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.trim().split(',').collect();
+        let field = |name: &str| -> &str {
+            columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(name))
+                .and_then(|i| fields.get(i).copied())
+                .unwrap_or("")
+        };
+        let mut flags = 0u8;
+        if ass_bool(field("Bold")) {
+            flags |= TX3G_FLAG_BOLD;
+        }
+        if ass_bool(field("Italic")) {
+            flags |= TX3G_FLAG_ITALIC;
+        }
+        if ass_bool(field("Underline")) {
+            flags |= TX3G_FLAG_UNDERLINE;
+        }
+        let font_size = field("Fontsize")
+            .trim()
+            .parse::<f32>()
+            .map(|v| (v + 0.5).clamp(0.0, 255.0) as u8)
+            .unwrap_or(0x12);
+        styles.push(AssStyleInfo {
+            name: field("Name").trim().to_string(),
+            font_name: field("Fontname").trim().to_string(),
+            font_size,
+            primary_color: parse_ass_color(field("PrimaryColour")).unwrap_or(0xFFFF_FFFF),
+            back_color: parse_ass_color(field("BackColour")).unwrap_or(0),
+            flags,
+        });
+    }
+    styles
+}
+
+/// The ASS default style: the row named "Default", else the first row
+/// (mirrors `ff_ass_style_get(..., "Default")` fallback in movtextenc.c).
+fn ass_default_style(styles: &[AssStyleInfo]) -> Option<&AssStyleInfo> {
+    styles
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case("Default"))
+        .or_else(|| styles.first())
+}
+
+/// Font table in movtextenc.c order: the default style's font first, then
+/// each remaining style's font that is not already listed.
+fn fonts_from_styles(styles: &[AssStyleInfo]) -> Vec<String> {
+    let mut fonts: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        if !name.is_empty() && !fonts.iter().any(|f| f == name) {
+            fonts.push(name.to_string());
+        }
+    };
+    if let Some(style) = ass_default_style(styles) {
+        push(&style.font_name);
+    }
+    for style in styles {
+        push(&style.font_name);
+    }
+    if fonts.is_empty() {
+        fonts.push("Serif".to_string());
+    }
+    fonts
+}
+
+fn font_id_for_name(fonts: &[String], name: &str) -> u16 {
+    fonts
+        .iter()
+        .position(|f| f == name)
+        .map_or(1, |i| i as u16 + 1)
+}
+
+/// Whether `data` is a raw tx3g sample: a 16-bit text length, the text,
+/// then a sequence of boxes that exactly fills the remainder.
+fn is_tx3g_sample(data: &[u8]) -> bool {
+    if data.len() < 2 {
+        return false;
+    }
+    let text_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+    if text_len > data.len() - 2 {
+        return false;
+    }
+    let mut rest = &data[2 + text_len..];
+    while !rest.is_empty() {
+        if rest.len() < 8 {
+            return false;
+        }
+        let size = u32::from_be_bytes(rest[0..4].try_into().unwrap()) as usize;
+        if size < 8 || size > rest.len() {
+            return false;
+        }
+        rest = &rest[size..];
+    }
+    true
+}
+
+/// Accumulates plain text and style spans (character offsets).
+struct SegBuilder {
+    text: String,
+    char_len: usize,
+    spans: Vec<(usize, usize, ResStyle)>,
+    cur: ResStyle,
+    seg_start: usize,
+}
+
+impl SegBuilder {
+    fn new(cur: ResStyle) -> Self {
+        Self {
+            text: String::new(),
+            char_len: 0,
+            spans: Vec::new(),
+            cur,
+            seg_start: 0,
+        }
+    }
+
+    fn push_text(&mut self, s: &str) {
+        self.char_len += s.chars().count();
+        self.text.push_str(s);
+    }
+
+    fn set_style(&mut self, style: ResStyle) {
+        if style != self.cur {
+            if self.char_len > self.seg_start {
+                self.spans.push((self.seg_start, self.char_len, self.cur));
+            }
+            self.seg_start = self.char_len;
+            self.cur = style;
+        }
+    }
+
+    fn finish(mut self) -> (String, Vec<(usize, usize, ResStyle)>) {
+        if self.char_len > self.seg_start {
+            let span = (self.seg_start, self.char_len, self.cur);
+            self.spans.push(span);
+        }
+        (self.text, self.spans)
+    }
+}
+
+fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        rest = &rest[idx..];
+        let Some(semi) = rest.find(';') else {
+            out.push_str(rest);
+            break;
+        };
+        let entity = &rest[1..semi];
+        let replacement: Option<String> = match entity {
+            "amp" => Some("&".into()),
+            "lt" => Some("<".into()),
+            "gt" => Some(">".into()),
+            "quot" => Some("\"".into()),
+            "apos" => Some("'".into()),
+            _ => {
+                let code = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()));
+                code.and_then(char::from_u32).map(|c| c.to_string())
+            }
+        };
+        match replacement {
+            Some(replacement) => {
+                out.push_str(&replacement);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out
+}
+
+fn parse_html_color(value: &str) -> Option<u32> {
+    let value = value.trim().trim_matches('"').trim_matches('\'');
+    let rgb = match value.strip_prefix('#') {
+        Some(hex) if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            let r = (v >> 8) & 0xF;
+            let g = (v >> 4) & 0xF;
+            let b = v & 0xF;
+            ((r << 4 | r) << 16) | ((g << 4 | g) << 8) | (b << 4 | b)
+        }
+        Some(hex) if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            u32::from_str_radix(hex, 16).ok()?
+        }
+        _ if value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            u32::from_str_radix(value, 16).ok()?
+        }
+        _ => match value.to_ascii_lowercase().as_str() {
+            "black" => 0x000000,
+            "white" => 0xFFFFFF,
+            "red" => 0xFF0000,
+            "green" => 0x008000,
+            "blue" => 0x0000FF,
+            "yellow" => 0xFFFF00,
+            "cyan" => 0x00FFFF,
+            "magenta" => 0xFF00FF,
+            _ => return None,
+        },
+    };
+    Some(((rgb >> 16) << 24) | (((rgb >> 8) & 0xFF) << 16) | ((rgb & 0xFF) << 8) | 0xFF)
+}
+
+/// Parse bare cue text with SRT/WebVTT markup (`<b>`, `<i>`, `<u>`,
+/// `<font color="...">`) into plain text plus style spans.
+fn parse_markup_text(input: &str, default: ResStyle) -> (String, Vec<(usize, usize, ResStyle)>) {
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let mut builder = SegBuilder::new(default);
+    let mut flags = default.flags;
+    let mut color = default.color;
+    let mut color_stack: Vec<u32> = Vec::new();
+    let apply = |builder: &mut SegBuilder, flags: u8, color: u32| {
+        builder.set_style(ResStyle {
+            flags,
+            color,
+            ..default
+        });
+    };
+
+    let bytes = normalized.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(lt_rel) = normalized[pos..].find('<') else {
+            let text = decode_entities(&normalized[pos..]);
+            builder.push_text(&text);
+            break;
+        };
+        let lt = pos + lt_rel;
+        if lt > pos {
+            let text = decode_entities(&normalized[pos..lt]);
+            builder.push_text(&text);
+        }
+        let Some(gt_rel) = normalized[lt..].find('>') else {
+            let text = decode_entities(&normalized[lt..]);
+            builder.push_text(&text);
+            break;
+        };
+        let gt = lt + gt_rel;
+        let tag = normalized[lt + 1..gt].trim().to_ascii_lowercase();
+        let (closing, name) = match tag.strip_prefix('/') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, tag.as_str()),
+        };
+        let name: String = name
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        match name.as_str() {
+            "b" => {
+                if closing {
+                    flags &= !TX3G_FLAG_BOLD;
+                } else {
+                    flags |= TX3G_FLAG_BOLD;
+                }
+                apply(&mut builder, flags, color);
+            }
+            "i" => {
+                if closing {
+                    flags &= !TX3G_FLAG_ITALIC;
+                } else {
+                    flags |= TX3G_FLAG_ITALIC;
+                }
+                apply(&mut builder, flags, color);
+            }
+            "u" => {
+                if closing {
+                    flags &= !TX3G_FLAG_UNDERLINE;
+                } else {
+                    flags |= TX3G_FLAG_UNDERLINE;
+                }
+                apply(&mut builder, flags, color);
+            }
+            "font" if !closing => {
+                if let Some(attr) = tag.find("color") {
+                    let after = tag[attr + "color".len()..]
+                        .trim_start()
+                        .strip_prefix('=')
+                        .map(str::trim_start)
+                        .unwrap_or_else(|| tag[attr + "color".len()..].trim_start());
+                    let raw = if let Some(rest) =
+                        after.strip_prefix('"').or_else(|| after.strip_prefix('\''))
+                    {
+                        let quote = after.chars().next().unwrap_or('"');
+                        rest.split(quote).next().unwrap_or(rest)
+                    } else {
+                        after.split_whitespace().next().unwrap_or("")
+                    };
+                    if let Some(parsed) = parse_html_color(raw) {
+                        color_stack.push(color);
+                        color = parsed;
+                        apply(&mut builder, flags, color);
+                    }
+                }
+            }
+            "font" => {
+                if let Some(prev) = color_stack.pop() {
+                    color = prev;
+                    apply(&mut builder, flags, color);
+                }
+            }
+            "br" if !closing => builder.push_text("\n"),
+            _ => {}
+        }
+        pos = gt + 1;
+    }
+    builder.finish()
+}
+
+fn strip_webvtt_header(text: &str) -> String {
+    let mut lines = text.lines();
+    for line in &mut lines {
+        if line.contains("-->") {
+            return lines.collect::<Vec<_>>().join("\n");
+        }
+    }
+    // No timing line: Matroska D_WEBVTT packets are id/settings/text with
+    // the two header lines possibly empty ("\n\ntext").
+    if let Some(rest) = text.strip_prefix("\n\n") {
+        rest.to_string()
+    } else if let Some(rest) = text.strip_prefix('\n') {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Resolve an ASS style name against the track's parsed header styles.
+fn resolve_ass_style<'a>(styles: &'a [AssStyleInfo], name: &str) -> Option<&'a AssStyleInfo> {
+    if !name.is_empty()
+        && let Some(style) = styles.iter().find(|s| s.name == name)
+    {
+        return Some(style);
+    }
+    ass_default_style(styles)
+}
+
+fn ass_tag_value(rest: &str) -> f64 {
+    rest.trim().parse::<f64>().unwrap_or(0.0)
+}
+
+/// Convert an ASS packet (or `Dialogue:` line) to plain text plus spans.
+fn parse_ass_packet(track: &TrackState, data: &[u8]) -> (String, Vec<(usize, usize, ResStyle)>) {
+    let full = String::from_utf8_lossy(data).into_owned();
+    let (style_name, body) = if let Some(rest) = full.strip_prefix("Dialogue:") {
+        let fields: Vec<&str> = rest.splitn(10, ',').collect();
+        if fields.len() == 10 {
+            (fields[3].trim().to_string(), fields[9].to_string())
+        } else {
+            (String::new(), full.clone())
+        }
+    } else {
+        let fields: Vec<&str> = full.splitn(9, ',').collect();
+        if fields.len() == 9 {
+            (fields[2].trim().to_string(), fields[8].to_string())
+        } else {
+            (String::new(), full.clone())
+        }
+    };
+
+    let default = ResStyle::track_default(track);
+    let base = resolve_ass_style(&track.ass_styles, &style_name)
+        .map(|s| ResStyle {
+            font_id: if s.font_name.is_empty() {
+                default.font_id
+            } else {
+                font_id_for_name(&track.tx3g_fonts, &s.font_name)
+            },
+            flags: s.flags,
+            fontsize: s.font_size,
+            color: s.primary_color,
+        })
+        .unwrap_or(default);
+    let mut builder = SegBuilder::new(base);
+    let mut cur = base;
+
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0usize;
+    let mut run_start = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '{' => {
+                if run_start < i {
+                    let run: String = chars[run_start..i].iter().collect();
+                    builder.push_text(&run);
+                }
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] != '}' {
+                    j += 1;
+                }
+                let block: String = chars[i + 1..j].iter().collect();
+                for tag in block.split('\\') {
+                    let tag = tag.trim();
+                    if tag.is_empty() {
+                        continue;
+                    }
+                    if let Some(rest) = tag.strip_prefix("1c") {
+                        if let Some(color) = parse_ass_color(rest) {
+                            cur.color = color;
+                        }
+                    } else if let Some(rest) = tag.strip_prefix("1a") {
+                        if let Some(parsed) = parse_ass_color(rest) {
+                            cur.color = (cur.color & 0xFFFF_FF00) | (parsed & 0xFF);
+                        }
+                    } else if let Some(rest) = tag.strip_prefix("fn") {
+                        let name = rest.trim();
+                        if !name.is_empty() {
+                            cur.font_id = font_id_for_name(&track.tx3g_fonts, name);
+                        }
+                    } else if let Some(rest) = tag.strip_prefix("fs") {
+                        cur.fontsize = (ass_tag_value(rest) + 0.5).clamp(0.0, 255.0) as u8;
+                    } else if let Some(rest) = tag.strip_prefix('r') {
+                        if let Some(style) = resolve_ass_style(&track.ass_styles, rest.trim()) {
+                            cur = ResStyle {
+                                font_id: if style.font_name.is_empty() {
+                                    default.font_id
+                                } else {
+                                    font_id_for_name(&track.tx3g_fonts, &style.font_name)
+                                },
+                                flags: style.flags,
+                                fontsize: style.font_size,
+                                color: style.primary_color,
+                            };
+                        } else {
+                            cur = base;
+                        }
+                    } else {
+                        let name_end = tag
+                            .find(|c: char| !c.is_ascii_alphabetic())
+                            .unwrap_or(tag.len());
+                        let (name, rest) = tag.split_at(name_end);
+                        match name {
+                            "b" => {
+                                if ass_tag_value(rest) != 0.0 {
+                                    cur.flags |= TX3G_FLAG_BOLD;
+                                } else {
+                                    cur.flags &= !TX3G_FLAG_BOLD;
+                                }
+                            }
+                            "i" => {
+                                if ass_tag_value(rest) != 0.0 {
+                                    cur.flags |= TX3G_FLAG_ITALIC;
+                                } else {
+                                    cur.flags &= !TX3G_FLAG_ITALIC;
+                                }
+                            }
+                            "u" => {
+                                if ass_tag_value(rest) != 0.0 {
+                                    cur.flags |= TX3G_FLAG_UNDERLINE;
+                                } else {
+                                    cur.flags &= !TX3G_FLAG_UNDERLINE;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    builder.set_style(cur);
+                }
+                i = if j < chars.len() { j + 1 } else { j };
+                run_start = i;
+            }
+            '\\' if i + 1 < chars.len() && matches!(chars[i + 1], 'N' | 'n' | 'h') => {
+                if run_start < i {
+                    let run: String = chars[run_start..i].iter().collect();
+                    builder.push_text(&run);
+                }
+                builder.push_text(if chars[i + 1] == 'h' { " " } else { "\n" });
+                i += 2;
+                run_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if run_start < chars.len() {
+        let run: String = chars[run_start..].iter().collect();
+        builder.push_text(&run);
+    }
+    builder.finish()
+}
+
+/// Build a tx3g sample (length-prefixed text + optional `styl` box) from
+/// plain text and style spans. Spans matching the track default style are
+/// not recorded, like movtextenc.c.
+fn build_tx3g_sample(
+    track: &TrackState,
+    text: &str,
+    spans: &[(usize, usize, ResStyle)],
+) -> Vec<u8> {
+    let default = ResStyle::track_default(track);
+    let mut text_bytes = text.as_bytes();
+    if text_bytes.len() > u16::MAX as usize {
+        let mut len = u16::MAX as usize;
+        while len > 0 && !text.is_char_boundary(len) {
+            len -= 1;
+        }
+        text_bytes = &text_bytes[..len];
+    }
+    let char_count = text[..text_bytes.len()].chars().count();
+    let records: Vec<(u16, u16, ResStyle)> = spans
+        .iter()
+        .filter(|(_, _, style)| *style != default)
+        .filter_map(|&(start, end, style)| {
+            let end = end.min(char_count) as u16;
+            let start = start.min(char_count) as u16;
+            (start < end).then_some((start, end, style))
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(2 + text_bytes.len() + 10 + records.len() * 12);
+    out.extend_from_slice(&(text_bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(text_bytes);
+    if !records.is_empty() {
+        out.extend_from_slice(&((records.len() * 12 + 10) as u32).to_be_bytes());
+        out.extend_from_slice(b"styl");
+        out.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        for (start, end, style) in records {
+            out.extend_from_slice(&start.to_be_bytes());
+            out.extend_from_slice(&end.to_be_bytes());
+            out.extend_from_slice(&style.font_id.to_be_bytes());
+            out.push(style.flags);
+            out.push(style.fontsize);
+            out.extend_from_slice(&style.color.to_be_bytes());
+        }
+    }
+    out
+}
+
+/// Convert one subtitle packet payload to a tx3g sample (see the section
+/// comment above for the accepted shapes).
+fn tx3g_sample_for_packet(track: &TrackState, packet: &Packet) -> Vec<u8> {
+    let data = packet.data.data();
+    if data.is_empty() {
+        return vec![0, 0];
+    }
+    if track.codec_id == CodecId::SubMovText && is_tx3g_sample(data) {
+        return data.to_vec();
+    }
+    let default = ResStyle::track_default(track);
+    let (text, spans) = match track.codec_id {
+        CodecId::SubSsa => parse_ass_packet(track, data),
+        CodecId::SubWebvtt => {
+            let body = strip_webvtt_header(&String::from_utf8_lossy(data));
+            parse_markup_text(&body, default)
+        }
+        _ => parse_markup_text(&String::from_utf8_lossy(data), default),
+    };
+    build_tx3g_sample(track, &text, &spans)
 }
 
 #[cfg(test)]
@@ -781,6 +1728,15 @@ mod tests {
             duration_ts: u32::MAX as u64 + 1000, // exceeds u32
             edit_trim_start: 0,
             edit_trim_end: 0,
+            tx3g_config: None,
+            tx3g_fonts: Vec::new(),
+            tx3g_default_font_id: 1,
+            tx3g_default_flags: 0,
+            tx3g_default_fontsize: 0x12,
+            tx3g_default_color: 0xFFFF_FFFF,
+            tx3g_bg_color: 0,
+            ass_styles: Vec::new(),
+            subtitle_last_is_end: false,
         };
 
         let moov = atoms::write_moov(&[track], 1000, &[]);

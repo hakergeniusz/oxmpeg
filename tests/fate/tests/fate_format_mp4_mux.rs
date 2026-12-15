@@ -13,6 +13,7 @@ use oxmpeg_format_mp4 as _;
 use common::TempDir;
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::Rational;
@@ -446,6 +447,300 @@ fn cross_decode_ffmpeg_h264() {
 
     std::fs::remove_file(&ref_path).ok();
     std::fs::remove_file(&out_path).ok();
+}
+
+/// One `styl` record: (start, end, font_id, flags, fontsize, RGBA color).
+type StylRecord = (u16, u16, u16, u8, u8, u32);
+
+fn subtitle_stream(codec: CodecId, extradata: &[u8], tb_den: i32) -> Stream {
+    let mut params = CodecParameters::new(codec, MediaType::Subtitle);
+    params.extradata = extradata.to_vec();
+    params.time_base = Rational::new(1, tb_den);
+    let mut stream = Stream::new(0, params);
+    stream.time_base = Rational::new(1, tb_den);
+    stream
+}
+
+fn subtitle_packet(pts: i64, duration: i64, data: &[u8]) -> Packet {
+    let mut pkt = Packet::from_slice(data);
+    pkt.pts = pts;
+    pkt.dts = pts;
+    pkt.duration = duration;
+    pkt.flags = PacketFlags::KEY;
+    pkt
+}
+
+/// Decode a raw tx3g sample into (text, styl records), mirroring the text
+/// and `styl`-box handling of FFmpeg's movtextdec.c.
+fn parse_tx3g_sample(data: &[u8]) -> (String, Vec<StylRecord>) {
+    assert!(data.len() >= 2, "tx3g sample too short");
+    let text_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+    assert!(2 + text_len <= data.len(), "tx3g text overruns sample");
+    let text = String::from_utf8_lossy(&data[2..2 + text_len]).into_owned();
+    let mut records = Vec::new();
+    let mut rest = &data[2 + text_len..];
+    while rest.len() >= 8 {
+        let size = u32::from_be_bytes(rest[0..4].try_into().unwrap()) as usize;
+        assert!(size >= 8 && size <= rest.len(), "bad tx3g box size {size}");
+        if &rest[4..8] == b"styl" {
+            let count = u16::from_be_bytes(rest[8..10].try_into().unwrap()) as usize;
+            assert_eq!(size, 10 + count * 12, "styl box size");
+            for i in 0..count {
+                let rec = &rest[10 + i * 12..10 + (i + 1) * 12];
+                records.push((
+                    u16::from_be_bytes(rec[0..2].try_into().unwrap()),
+                    u16::from_be_bytes(rec[2..4].try_into().unwrap()),
+                    u16::from_be_bytes(rec[4..6].try_into().unwrap()),
+                    rec[6],
+                    rec[7],
+                    u32::from_be_bytes(rec[8..12].try_into().unwrap()),
+                ));
+            }
+        }
+        rest = &rest[size..];
+    }
+    assert!(rest.is_empty(), "trailing bytes in tx3g sample");
+    (text, records)
+}
+
+/// (pts_ms, duration_ms, text, styl records) for one demuxed sample.
+type DemuxedCue = (i64, i64, String, Vec<StylRecord>);
+
+/// Demux an MP4 subtitle file, returning (codec, time base, packets with
+/// timestamps rescaled to milliseconds and samples decoded as tx3g).
+fn demux_mp4_subtitles(path: &str) -> (CodecId, Rational, Vec<DemuxedCue>) {
+    let mut input = InputContext::open(path).expect("open mp4 subtitles");
+    assert_eq!(input.nb_streams(), 1, "expected one subtitle stream");
+    let codec_id = input.streams[0].codec_params.codec_id;
+    let time_base = input.streams[0].time_base;
+    let ms_base = Rational::new(1, 1000);
+    let mut cues = Vec::new();
+    loop {
+        match input.read_packet() {
+            Ok(pkt) => {
+                assert_eq!(pkt.stream_index, 0);
+                let (text, records) = parse_tx3g_sample(pkt.data.data());
+                cues.push((
+                    oxmpeg_core::rational::rescale_q(pkt.pts, time_base, ms_base),
+                    oxmpeg_core::rational::rescale_q(pkt.duration, time_base, ms_base),
+                    text,
+                    records,
+                ));
+            }
+            Err(Error::Eof) => break,
+            Err(e) => panic!("read_packet: {e:?}"),
+        }
+    }
+    (codec_id, time_base, cues)
+}
+
+/// Mux SRT-shaped subtitle packets (millisecond time base) into an MP4 and
+/// demux them back: tx3g sample entry, cue-boundary empty samples (leading,
+/// gap and final, like FFmpeg's movenc), text and SRT markup styling.
+#[test]
+fn subtitle_srt_mux_demux_roundtrip() {
+    let tmp = TempDir::new("mp4_subtitle_srt_roundtrip");
+    let path = tmp.path("oxmpeg_fate_mp4_srt_subs.mp4");
+    let mut out =
+        OutputContext::create(&path, "mp4", &[subtitle_stream(CodecId::SubSrt, &[], 1000)])
+            .unwrap();
+    out.write_packet(&subtitle_packet(
+        1000,
+        2500,
+        b"Hello <b>bold</b> <i>italic</i>\nsecond line",
+    ))
+    .unwrap();
+    out.write_packet(&subtitle_packet(
+        5250,
+        1750,
+        b"Plain <font color=\"#FF0000\">red</font>",
+    ))
+    .unwrap();
+    out.finish().unwrap();
+
+    let data = std::fs::read(&path).unwrap();
+    assert!(has_box(&data, b"tx3g"), "tx3g sample entry missing");
+    assert!(has_box(&data, b"sbtl"), "sbtl handler missing");
+    assert!(has_box(&data, b"nmhd"), "nmhd missing");
+
+    let (codec_id, time_base, cues) = demux_mp4_subtitles(&path);
+    assert_eq!(codec_id, CodecId::SubMovText);
+    assert_eq!(time_base, Rational::new(1, 1000));
+
+    // Leading empty, cue, gap empty, cue, final empty (duration 0).
+    let non_empty: Vec<_> = cues.iter().filter(|c| !c.2.is_empty()).collect();
+    assert_eq!(non_empty.len(), 2, "cues: {cues:?}");
+    assert_eq!((cues[0].0, cues[0].1, cues[0].2.as_str()), (0, 1000, ""));
+    assert_eq!(cues[2].2, "", "gap sample");
+    assert_eq!((cues[2].0, cues[2].1), (3500, 1750));
+    assert_eq!(cues[4].2, "", "final end sample");
+    assert_eq!(cues[4].1, 0, "final end sample duration");
+
+    let (pts, dur, text, records) = &cues[1];
+    assert_eq!((*pts, *dur), (1000, 2500));
+    assert_eq!(text, "Hello bold italic\nsecond line");
+    // Bold span "bold" chars 6..10, italic span "italic" chars 11..17.
+    assert_eq!(records.len(), 2, "records: {records:?}");
+    assert_eq!((records[0].0, records[0].1, records[0].3), (6, 10, 1));
+    assert_eq!((records[1].0, records[1].1, records[1].3), (11, 17, 2));
+
+    let (pts, dur, text, records) = &cues[3];
+    assert_eq!((*pts, *dur), (5250, 1750));
+    assert_eq!(text, "Plain red");
+    assert_eq!(records.len(), 1, "records: {records:?}");
+    assert_eq!((records[0].0, records[0].1), (6, 9));
+    assert_eq!(records[0].5, 0xFF00_00FF, "font color as RGBA");
+}
+
+/// ASS packets converted through the MP4 muxer: the extradata ASS header
+/// supplies the default style and font table, packet style names and
+/// override tags become styl records.
+#[test]
+fn subtitle_ass_mux_demux_roundtrip() {
+    const ASS_HEADER: &[u8] = b"[Script Info]\nTitle: gate\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&Hffffff,&Hff0000,&H0,&H0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\nStyle: Alt,Times New Roman,24,&Hffff00,&Hff0000,&H0,&H0,1,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+    let tmp = TempDir::new("mp4_subtitle_ass_roundtrip");
+    let path = tmp.path("oxmpeg_fate_mp4_ass_subs.mp4");
+    let mut out = OutputContext::create(
+        &path,
+        "mp4",
+        &[subtitle_stream(CodecId::SubSsa, ASS_HEADER, 100)],
+    )
+    .unwrap();
+    // ASS packet form: readorder,layer,Style,Name,Margins,Effect,Text.
+    // Alt style is Times New Roman 24pt bold yellow; {\b0} turns bold off.
+    out.write_packet(&subtitle_packet(
+        100,
+        250,
+        b"0,0,Alt,,0,0,0,,{\\b0}Alt plain\\Nline",
+    ))
+    .unwrap();
+    out.finish().unwrap();
+
+    let data = std::fs::read(&path).unwrap();
+    assert!(has_box(&data, b"tx3g"));
+    // Font table carries both header fonts.
+    assert!(has_box(&data, b"ftab"));
+    assert!(data.windows(15).any(|w| w == b"Times New Roman"));
+
+    let (_codec, time_base, cues) = demux_mp4_subtitles(&path);
+    assert_eq!(time_base, Rational::new(1, 100));
+    let non_empty: Vec<_> = cues.iter().filter(|c| !c.2.is_empty()).collect();
+    assert_eq!(non_empty.len(), 1, "cues: {cues:?}");
+    let (pts, dur, text, records) = non_empty[0];
+    assert_eq!((*pts, *dur), (1000, 2500));
+    assert_eq!(text, "Alt plain\nline");
+    assert_eq!(records.len(), 1, "records: {records:?}");
+    let (start, end, font_id, flags, fontsize, color) = records[0];
+    assert_eq!((start, end), (0, text.chars().count() as u16));
+    assert_eq!(font_id, 2, "Times New Roman is font 2");
+    assert_eq!(flags, 0, "bold overridden off by override tag");
+    assert_eq!(fontsize, 24);
+    // &H00FFFF00 (AABBGGRR) -> RGBA cyan, opaque alpha.
+    assert_eq!(color, 0x00FF_FFFF);
+}
+
+/// FFmpeg interop in both directions (skipped without ffmpeg):
+/// FFmpeg-generated mov_text MP4 demuxes to exact text/timestamps; an
+/// Oxmpeg-muxed MP4 probes as mov_text and extracts to identical SRT.
+#[test]
+fn subtitle_ffmpeg_interop_roundtrip() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        eprintln!("ffmpeg not found; skipping subtitle_ffmpeg_interop_roundtrip");
+        return;
+    };
+    let Some(ffprobe) = find_program("ffprobe") else {
+        eprintln!("ffprobe not found; skipping subtitle_ffmpeg_interop_roundtrip");
+        return;
+    };
+    let tmp = TempDir::new("mp4_subtitle_ffmpeg_interop");
+    let srt_path = tmp.path("in.srt");
+    let expected_srt = "1\n\
+        00:00:01,000 --> 00:00:03,500\n\
+        Hello <b>bold</b> world\n\
+        second line\n\
+        \n\
+        2\n\
+        00:00:05,250 --> 00:00:07,000\n\
+        Plain cue\n\
+        \n";
+    std::fs::write(&srt_path, expected_srt).unwrap();
+
+    // FFmpeg: SRT -> mov_text MP4.
+    let ff_mp4 = tmp.path("ffmpeg_subs.mp4");
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y", "-v", "error", "-i", &srt_path, "-c:s", "mov_text", &ff_mp4,
+        ])
+        .status()
+        .expect("run ffmpeg srt->mp4");
+    assert!(status.success(), "ffmpeg SRT->MP4 failed");
+
+    // Oxmpeg demuxes FFmpeg's file with exact text and timestamps.
+    let (codec_id, _tb, cues) = demux_mp4_subtitles(&ff_mp4);
+    assert_eq!(codec_id, CodecId::SubMovText);
+    let non_empty: Vec<_> = cues.iter().filter(|c| !c.2.is_empty()).collect();
+    assert_eq!(non_empty.len(), 2, "cues: {cues:?}");
+    assert_eq!((non_empty[0].0, non_empty[0].1), (1000, 2500));
+    assert_eq!(non_empty[0].2, "Hello bold world\nsecond line");
+    assert!(
+        non_empty[0].3.iter().any(|r| (r.0, r.1, r.3) == (6, 10, 1)),
+        "bold styl record missing: {:?}",
+        non_empty[0].3
+    );
+    assert_eq!((non_empty[1].0, non_empty[1].1), (5250, 1750));
+    assert_eq!(non_empty[1].2, "Plain cue");
+
+    // Oxmpeg: SRT-shaped packets -> mov_text MP4.
+    let ox_mp4 = tmp.path("oxmpeg_subs.mp4");
+    let mut out = OutputContext::create(
+        &ox_mp4,
+        "mp4",
+        &[subtitle_stream(CodecId::SubSrt, &[], 1000)],
+    )
+    .unwrap();
+    out.write_packet(&subtitle_packet(
+        1000,
+        2500,
+        b"Hello <b>bold</b> world\nsecond line",
+    ))
+    .unwrap();
+    out.write_packet(&subtitle_packet(5250, 1750, b"Plain cue"))
+        .unwrap();
+    out.finish().unwrap();
+
+    // FFmpeg probes it as mov_text.
+    let probe = std::process::Command::new(&ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "s:0",
+            "-show_entries",
+            "stream=codec_name,codec_type",
+            "-of",
+            "csv=p=0",
+            &ox_mp4,
+        ])
+        .output()
+        .expect("run ffprobe");
+    assert!(probe.status.success(), "ffprobe failed");
+    let probe_out = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        probe_out.contains("mov_text"),
+        "ffprobe did not report mov_text: {probe_out}"
+    );
+
+    // FFmpeg extracts identical SRT (text, styling tags, timestamps).
+    let out_srt = tmp.path("out.srt");
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y", "-v", "error", "-i", &ox_mp4, "-map", "0:s:0", "-c:s", "srt", &out_srt,
+        ])
+        .status()
+        .expect("run ffmpeg mp4->srt");
+    assert!(status.success(), "ffmpeg MP4->SRT failed");
+    let extracted = std::fs::read_to_string(&out_srt).unwrap();
+    assert_eq!(extracted, expected_srt, "SRT roundtrip mismatch");
 }
 
 fn find_program(name: &str) -> Option<String> {

@@ -286,6 +286,7 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
             }
             b"mp4a" => parse_mp4a_entry(io, fourcc, entry_payload)?,
             b"opus" | b"Opus" => parse_opus_entry(io, fourcc, entry_payload)?,
+            b"tx3g" | b"text" => parse_tx3g_entry(io, fourcc, entry_payload)?,
             _ => {
                 // Unknown codec — skip the entry
                 if entry_payload > 0 {
@@ -312,6 +313,34 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
     }
 
     Ok(entries)
+}
+
+/// Parse a 3GPP timed-text (`tx3g`) or QuickTime `text` sample entry.
+///
+/// After the 6-byte reserved field and the data-reference index, the rest of
+/// the entry is the timed-text configuration FFmpeg carries as extradata
+/// (`mov_write_subtitle_tag()` writes the mov_text encoder's extradata
+/// verbatim there): display flags, justification, background color, box
+/// record, default style record and the `ftab` font table box. A trailing
+/// `btrt` box written by FFmpeg stays part of the extradata, exactly as
+/// FFmpeg's demuxer hands it to the decoder.
+fn parse_tx3g_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
+    io.skip(6)?; // reserved
+    io.skip(2)?; // data_reference_index
+    let rest = payload_size.saturating_sub(8) as usize;
+    let extradata = if rest > 0 {
+        io.read_bytes(rest)?
+    } else {
+        Vec::new()
+    };
+    Ok(StsdEntry {
+        fourcc,
+        width: 0,
+        height: 0,
+        channel_count: 0,
+        sample_rate: 0,
+        extradata,
+    })
 }
 
 fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {

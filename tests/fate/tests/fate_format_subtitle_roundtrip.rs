@@ -11,8 +11,9 @@
 //!
 //! Known gaps this test deliberately does not cover (tracked in the
 //! task report, not half-implemented here):
-//! - MP4 subtitle tracks (no mov_text/tx3g/wvtt/stpp mapping in the
-//!   Oxmpeg MP4 muxer or demuxer).
+//! - MP4 subtitle tracks beyond mov_text/tx3g (no wvtt/stpp mapping in
+//!   the Oxmpeg MP4 muxer or demuxer; see fate_format_mp4_mux for the
+//!   mov_text gate).
 //! - .srt/.vtt/.ass text-file demuxers/muxers.
 //! - CLI subtitle stream mapping (the unmerged agent/subtitle-cli
 //!   branch adds it for Matroska/WebM only).
@@ -23,6 +24,7 @@
 mod common;
 
 use oxmpeg_format_matroska_mux as _;
+use oxmpeg_format_mp4 as _;
 use oxmpeg_format_webm as _;
 // Link the subtitle codec adapters into the test binary.
 use oxmpeg_ass_oxideav as _;
@@ -425,23 +427,29 @@ fn subtitle_matroska_ffmpeg_interop() {
     }
 }
 
-/// Gap gate: the MP4 muxer has no subtitle sample entries
-/// (mov_text/tx3g/wvtt/stpp) and rejects subtitle codecs. This test
-/// pins the current rejection; implementing MP4 subtitles must
-/// update it. FFmpeg likewise cannot stream-copy SRT/WebVTT/ASS
-/// into MP4, it transcodes to mov_text.
+/// MP4 subtitles: the muxer accepts a SubSrt stream, converts packets to
+/// tx3g samples, and the demuxer exposes the track back as SubMovText.
+/// (Full styling and FFmpeg interop gates live in fate_format_mp4_mux.)
 #[test]
-fn subtitle_mp4_mux_is_rejected() {
-    let tmp = TempDir::new("subtitle_mp4_gap");
+fn subtitle_mp4_mux_converts_srt() {
+    let tmp = TempDir::new("subtitle_mp4_srt");
     let path = tmp.path("oxmpeg_fate_sub.mp4");
-    let result = (|| -> Result<(), Error> {
-        let mut out =
-            OutputContext::create(&path, "mp4", &[subtitle_stream(CodecId::SubSrt, &[])])?;
-        out.write_packet(&packet(1000, 2500, b"Hello Oxmpeg"))?;
-        out.finish()
-    })();
-    assert!(
-        result.is_err(),
-        "MP4 subtitle mux unexpectedly succeeded; update this gap test"
-    );
+    let mut out = OutputContext::create(&path, "mp4", &[subtitle_stream(CodecId::SubSrt, &[])])
+        .expect("create mp4 output");
+    out.write_packet(&packet(1000, 2500, b"Hello Oxmpeg"))
+        .expect("write subtitle packet");
+    out.finish().expect("finish mp4 output");
+
+    let (params, time_base, packets) = demux_packets(&path);
+    assert_eq!(params.codec_id, CodecId::SubMovText);
+    assert_eq!(params.media_type, MediaType::Subtitle);
+    assert_eq!(time_base, Rational::new(1, 1000));
+    // Leading empty sample, the cue, and the final empty end sample.
+    assert_eq!(packets.len(), 3, "packet count");
+    // tx3g sample: 2-byte length + bare text (no styles on this cue).
+    let mut expected = vec![0u8, 12];
+    expected.extend_from_slice(b"Hello Oxmpeg");
+    assert_eq!(packets[1].data.data(), &expected[..]);
+    assert_eq!(packets[1].pts, 1000);
+    assert_eq!(packets[1].duration, 2500);
 }
