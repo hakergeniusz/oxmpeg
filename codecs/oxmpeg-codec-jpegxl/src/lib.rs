@@ -19,9 +19,16 @@
 //! the two consumers FFmpeg has - an entropy-coded ICC profile after the
 //! image header, and the permuted TOC. Frame headers are therefore parsed
 //! completely (prefix + TOC) and frame bodies are skipped, so multi-frame
-//! input reaches the last frame header. Pixel decoding is still absent and
-//! no Decoder is registered with the oxmpeg registry. See SPEC.md next to
-//! this crate's manifest for the full milestone plan.
+//! input reaches the last frame header.
+//!
+//! M2b adds modular still decoding (`modular::decode_input`): DC-global,
+//! DC and AC modular groups with MA-tree predictors (including the
+//! weighted predictor), RCT, palette and squeeze transforms, for
+//! single regular non-XYB frames up to 16-bit integer samples. VarDCT
+//! and other unsupported configurations are rejected cleanly with
+//! `JxlError::Unsupported`. No Decoder is registered with the oxmpeg
+//! registry yet. See SPEC.md next to this crate's manifest for the full
+//! milestone plan.
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +38,7 @@ pub mod entropy;
 pub mod error;
 pub mod frame;
 pub mod header;
+pub mod modular;
 pub mod vlc;
 
 #[cfg(test)]
@@ -44,6 +52,7 @@ pub use header::{
     AnimationInfo, ColorSpace, ExtraChannelInfo, ExtraChannelType, ImageMetadata, Primaries,
     TransferCharacteristic, WhitePoint, parse_codestream_header,
 };
+pub use modular::{DecodedImage, decode_input};
 
 use bitstream::BitReader;
 
