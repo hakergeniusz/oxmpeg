@@ -99,6 +99,20 @@ pub struct FrameHeaderPrefix {
     /// Absolute bit position in the codestream where parsing stopped
     /// (at the permuted-TOC bit).
     pub bits_before_toc: u64,
+    /// The frame header's YCbCr alternate colour-transform bit, read when
+    /// the image header said the colour channels are not XYB-encoded
+    /// (false in the all-default form).
+    pub do_y_cb_cr: bool,
+    /// Extra-channel upsampling factors as read (the 2-bit U32 choices
+    /// mapped through [1, 2, 4, 8]); empty when the frame header is
+    /// all-default or a DC frame is in use.
+    pub extra_channel_upsampling: Vec<u32>,
+    /// Per-pass 2-bit shift values for passes before the last pass;
+    /// empty for a single pass.
+    pub pass_shifts: Vec<u32>,
+    /// (downsampling factor, last pass) pairs from the passes bundle;
+    /// empty for a single pass.
+    pub pass_downsampling: Vec<(u32, u32)>,
 }
 
 fn unpack_signed(x: u32) -> i64 {
@@ -137,6 +151,10 @@ pub(crate) fn parse_frame_header_prefix(
     let mut height: u32 = meta.coded_height;
     let mut duration: u32 = 0;
     let mut is_last = true;
+    let mut do_y_cb_cr = false;
+    let mut extra_channel_upsampling: Vec<u32> = Vec::new();
+    let mut pass_shifts: Vec<u32> = Vec::new();
+    let mut pass_downsampling: Vec<(u32, u32)> = Vec::new();
 
     if !all_default {
         frame_type = FrameType::from_raw(br.get_bits(2)?);
@@ -148,7 +166,7 @@ pub(crate) fn parse_frame_header_prefix(
         flags = jxl_u64(br)?;
         let use_lf_frame = flags & 32 != 0; // JXL_FLAG_USE_LF_FRAME
 
-        let do_y_cb_cr = if !meta.xyb_encoded {
+        do_y_cb_cr = if !meta.xyb_encoded {
             br.get_bits1()? != 0
         } else {
             false
@@ -158,7 +176,10 @@ pub(crate) fn parse_frame_header_prefix(
                 br.skip_bits(6)?; // jpeg upsampling
             }
             upsampling = jxl_u32(br, [1, 2, 4, 8], [0, 0, 0, 0])?;
-            br.skip_bits(2 * meta.num_extra_channels() as u64)?;
+            for _ in 0..meta.num_extra_channels() {
+                let choice = br.get_bits(2)?;
+                extra_channel_upsampling.push([1, 2, 4, 8][choice as usize]);
+            }
         }
 
         if matches!(encoding, FrameEncoding::Modular) {
@@ -172,10 +193,17 @@ pub(crate) fn parse_frame_header_prefix(
             num_passes = jxl_u32(br, [1, 2, 3, 4], [0, 0, 0, 3])?;
             if num_passes != 1 {
                 let num_ds = jxl_u32(br, [0, 1, 2, 3], [0, 0, 0, 1])?;
-                br.skip_bits(2 * (num_passes as u64 - 1))?;
-                br.skip_bits(2 * num_ds as u64)?;
+                for _ in 0..num_passes - 1 {
+                    pass_shifts.push(br.get_bits(2)?);
+                }
+                let mut downsamples = Vec::new();
                 for _ in 0..num_ds {
-                    let _ = jxl_u32(br, [0, 1, 2, 0], [0, 0, 0, 3])?;
+                    let choice = br.get_bits(2)?;
+                    downsamples.push([1, 2, 4, 8][choice as usize]);
+                }
+                for ds in downsamples {
+                    let last_pass = jxl_u32(br, [0, 1, 2, 0], [0, 0, 0, 3])?;
+                    pass_downsampling.push((ds, last_pass));
                 }
             }
         }
@@ -311,6 +339,10 @@ pub(crate) fn parse_frame_header_prefix(
         duration,
         is_last,
         bits_before_toc: br.bit_pos(),
+        do_y_cb_cr,
+        extra_channel_upsampling,
+        pass_shifts,
+        pass_downsampling,
     })
 }
 

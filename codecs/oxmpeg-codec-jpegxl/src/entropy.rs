@@ -367,6 +367,12 @@ pub struct EntropyState {
     num_decoded: u32,
     /// 1 << 20 symbol LZ77 window, allocated on first LZ77 bundle.
     window: Option<Vec<u32>>,
+    /// Width multiplier for the special (WebP-style) LZ77 distances.
+    /// Zero disables special distances: the distance is the expanded
+    /// token plus one. This is the ICC / TOC / MA-tree case in FFmpeg's
+    /// parser; modular channel streams pass the maximum channel width
+    /// of the stream instead (libjxl's ANS reader).
+    distance_multiplier: u32,
 }
 
 impl Default for EntropyState {
@@ -377,6 +383,7 @@ impl Default for EntropyState {
             copy_pos: 0,
             num_decoded: 0,
             window: None,
+            distance_multiplier: 0,
         }
     }
 }
@@ -419,6 +426,33 @@ impl EntropyDecoder {
     pub fn bundle(&self) -> &DistributionBundle {
         &self.bundle
     }
+
+    /// Set the LZ77 special-distance multiplier for the stream about to
+    /// be decoded with this decoder (see `EntropyState`).
+    pub fn set_distance_multiplier(&mut self, multiplier: u32) {
+        self.state.distance_multiplier = multiplier;
+    }
+
+    /// A decoder sharing this decoder's bundle tables but with fresh
+    /// ANS/LZ77 state, for another group stream that reuses the same
+    /// histograms (the global MA tree case).
+    pub fn fresh_for_stream(&self, distance_multiplier: u32) -> Self {
+        let mut state = EntropyState::new();
+        state.distance_multiplier = distance_multiplier;
+        if self.bundle.lz77_enabled {
+            state.window = Some(vec![0; 1 << 20]);
+        }
+        Self {
+            state,
+            bundle: self.bundle.clone(),
+        }
+    }
+
+    /// Current raw ANS state (-1 before the first ANS symbol), for
+    /// diagnostics and tests.
+    pub fn ans_state(&self) -> i64 {
+        self.state.state
+    }
 }
 
 /// Read a prefix-code symbol from a distribution.
@@ -454,6 +488,149 @@ fn read_ans_symbol(
     }
     state.state &= 0xFFFF_FFFF;
     Ok(symbol)
+}
+
+/// Special LZ77 distances (WebP lossless table, as used by libjxl's ANS
+/// reader when a distance multiplier is supplied): distance code `i`
+/// means `SPECIAL_DISTANCES[i][0] + multiplier * SPECIAL_DISTANCES[i][1]`,
+/// clamped below at 1.
+const SPECIAL_DISTANCES: [(i32, i32); 120] = [
+    (0, 1),
+    (1, 0),
+    (1, 1),
+    (-1, 1),
+    (0, 2),
+    (2, 0),
+    (1, 2),
+    (-1, 2),
+    (2, 1),
+    (-2, 1),
+    (2, 2),
+    (-2, 2),
+    (0, 3),
+    (3, 0),
+    (1, 3),
+    (-1, 3),
+    (3, 1),
+    (-3, 1),
+    (2, 3),
+    (-2, 3),
+    (3, 2),
+    (-3, 2),
+    (0, 4),
+    (4, 0),
+    (1, 4),
+    (-1, 4),
+    (4, 1),
+    (-4, 1),
+    (3, 3),
+    (-3, 3),
+    (2, 4),
+    (-2, 4),
+    (4, 2),
+    (-4, 2),
+    (0, 5),
+    (3, 4),
+    (-3, 4),
+    (4, 3),
+    (-4, 3),
+    (5, 0),
+    (1, 5),
+    (-1, 5),
+    (5, 1),
+    (-5, 1),
+    (2, 5),
+    (-2, 5),
+    (5, 2),
+    (-5, 2),
+    (4, 4),
+    (-4, 4),
+    (3, 5),
+    (-3, 5),
+    (5, 3),
+    (-5, 3),
+    (0, 6),
+    (6, 0),
+    (1, 6),
+    (-1, 6),
+    (6, 1),
+    (-6, 1),
+    (2, 6),
+    (-2, 6),
+    (6, 2),
+    (-6, 2),
+    (4, 5),
+    (-4, 5),
+    (5, 4),
+    (-5, 4),
+    (3, 6),
+    (-3, 6),
+    (6, 3),
+    (-6, 3),
+    (0, 7),
+    (7, 0),
+    (1, 7),
+    (-1, 7),
+    (5, 5),
+    (-5, 5),
+    (7, 1),
+    (-7, 1),
+    (4, 6),
+    (-4, 6),
+    (6, 4),
+    (-6, 4),
+    (2, 7),
+    (-2, 7),
+    (7, 2),
+    (-7, 2),
+    (3, 7),
+    (-3, 7),
+    (7, 3),
+    (-7, 3),
+    (5, 6),
+    (-5, 6),
+    (6, 5),
+    (-6, 5),
+    (8, 0),
+    (4, 7),
+    (-4, 7),
+    (7, 4),
+    (-7, 4),
+    (8, 1),
+    (8, 2),
+    (6, 6),
+    (-6, 6),
+    (8, 3),
+    (5, 7),
+    (-5, 7),
+    (7, 5),
+    (-7, 5),
+    (8, 4),
+    (6, 7),
+    (-6, 7),
+    (7, 6),
+    (-7, 6),
+    (8, 5),
+    (7, 7),
+    (-7, 7),
+    (8, 6),
+    (8, 7),
+];
+
+/// Map an expanded LZ77 distance code through the special-distance table
+/// when a multiplier is in effect (libjxl ReadHybridUintClustered).
+fn lz77_distance(code: u32, multiplier: u32) -> u32 {
+    if multiplier == 0 {
+        return code.wrapping_add(1);
+    }
+    let n = SPECIAL_DISTANCES.len() as u32;
+    if code < n {
+        let (a, b) = SPECIAL_DISTANCES[code as usize];
+        let dist = a + multiplier as i32 * b;
+        if dist > 1 { dist as u32 } else { 1 }
+    } else {
+        code + 1 - n
+    }
 }
 
 /// Decode a hybrid integer through a bundle, expanding LZ77
@@ -506,8 +683,8 @@ fn decode_hybrid_varlen_uint(
         } else {
             read_ans_symbol(br, state, lz77_dist)?
         };
-        let mut distance = lz77_dist.config.read_value(br, token)?;
-        distance = distance.wrapping_add(1);
+        let code = lz77_dist.config.read_value(br, token)?;
+        let mut distance = lz77_distance(code, state.distance_multiplier);
         distance = distance.min(state.num_decoded).min(1 << 20);
         state.copy_pos = state.num_decoded - distance;
         return decode_hybrid_varlen_uint(br, state, bundle, context);
