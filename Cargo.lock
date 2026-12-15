@@ -2451,6 +2451,7 @@ dependencies = [
  "oxmpeg-encoder-aac",
  "oxmpeg-encoder-h264",
  "oxmpeg-encoder-hevc",
+ "oxmpeg-encoder-mjpeg",
  "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
@@ -2686,6 +2687,16 @@ dependencies = [
  "oxmpeg-codec-hevc-dsp",
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-encoder-mjpeg"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
  "oxmpeg-core",
  "tracing",
 ]

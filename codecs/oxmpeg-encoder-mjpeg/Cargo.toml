@@ -1,0 +1,23 @@
+[package]
+name = "oxmpeg-encoder-mjpeg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "MJPEG/JPEG encoder for oxmpeg"
+publish = false
+
+[lib]
+name = "mjpeg_native"
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true
