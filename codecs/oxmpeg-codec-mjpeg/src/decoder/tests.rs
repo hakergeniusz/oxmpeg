@@ -456,7 +456,12 @@ fn truncated_stream_error_is_reported() {
 }
 
 #[test]
-fn progressive_sof_is_rejected() {
+fn progressive_sof2_dc_scan_decodes() {
+    // Flip the SOF0 marker (FF C0) to SOF2 (FF C2). The scan then
+    // decodes as a DC-only progressive scan (Ss=0): the DC difference
+    // of 0 leaves the predictor at 1024, the deferred IDCT of the
+    // DC-only block is 128 everywhere, and the trailing baseline EOB
+    // symbol in the entropy data is not consumed by the DC scan.
     let jpeg = make_jpeg(
         8,
         8,
@@ -472,12 +477,11 @@ fn progressive_sof_is_rejected() {
         0,
         &|_, _, _| 0,
     );
-    // Flip the SOF0 marker (FF C0) to SOF2 (FF C2).
     let mut jpeg = jpeg;
     let pos = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
     jpeg[pos + 1] = 0xC2;
-    let params = CodecParameters::new(CodecId::Mjpeg, MediaType::Video);
-    let mut decoder = MjpegDecoder::new(&params).unwrap();
-    let pkt = Packet::from_slice(&jpeg);
-    assert!(decoder.send_packet(Some(&pkt)).is_err());
+    let frame = decode_one(&jpeg);
+    let video = frame.video().unwrap();
+    assert_eq!(video.format, PixelFormat::Gray8);
+    assert_eq!(plane_bytes(&frame, 0), vec![128u8; 64]);
 }
