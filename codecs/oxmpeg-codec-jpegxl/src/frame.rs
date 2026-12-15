@@ -6,11 +6,14 @@
 //! duration/timecode presence, last-frame flag, frame name, and the
 //! restoration-filter / EPF bundles (skipped).
 //!
-//! Parsing deliberately stops at the permuted-TOC bit. Everything from
-//! there on (permuted TOC, group TOC entries, and the frame payload itself)
-//! is entropy-coded data and belongs to milestone M2 (ANS), see SPEC.md.
+//! The TOC that follows is parsed in M2a: the permuted-TOC flag and its
+//! entropy-coded Lehmer sequence (via the entropy decoder ported from the
+//! same FFmpeg file), then one size entry per group, all byte-aligned. The
+//! frame payload itself is still skipped as opaque bytes; no pixel decoding
+//! exists yet, see SPEC.md.
 
 use crate::bitstream::BitReader;
+use crate::entropy::{EntropyDecoder, toc_context};
 use crate::error::{JxlError, Result};
 use crate::header::{ImageMetadata, jxl_u32, jxl_u64, skip_extensions};
 
@@ -308,5 +311,106 @@ pub(crate) fn parse_frame_header_prefix(
         duration,
         is_last,
         bits_before_toc: br.bit_pos(),
+    })
+}
+
+/// One frame's table of contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toc {
+    /// True when a permutation was entropy-coded before the size entries.
+    pub permuted: bool,
+    /// Lehmer-coded permutation values as decoded, in read order (empty when
+    /// not permuted). FFmpeg consumes them for their side effect only; they
+    /// are kept here for diagnostics and tests.
+    pub permutation: Vec<u32>,
+    /// Size in bytes of each TOC entry, in TOC order.
+    pub entries: Vec<u32>,
+    /// Total body size described by the TOC, in bits.
+    pub body_length: u64,
+}
+
+/// A complete frame header: prefix fields plus the TOC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameHeader {
+    /// Fields parsed up to the permuted-TOC bit.
+    pub prefix: FrameHeaderPrefix,
+    /// Table of contents.
+    pub toc: Toc,
+    /// Total frame length in bits, from the first bit of the frame header
+    /// through the end of the body (FFmpeg frame.total_length).
+    pub total_length: u64,
+}
+
+/// Parse a full frame header starting at the reader's current position:
+/// the M1 prefix, then the permuted-TOC flag and its entropy-coded Lehmer
+/// sequence, then the group size entries (FFmpeg parse_frame_header).
+pub(crate) fn parse_frame_header(
+    br: &mut BitReader<'_>,
+    meta: &ImageMetadata,
+) -> Result<FrameHeader> {
+    let start = br.bit_pos();
+    let prefix = parse_frame_header_prefix(br, meta)?;
+
+    let group_dim = 128u64 << prefix.group_size_shift;
+    let lf_group_dim = group_dim << 3;
+    let width = u64::from(prefix.effective_width);
+    let height = u64::from(prefix.effective_height);
+    let num_groups = width.div_ceil(group_dim) * height.div_ceil(group_dim);
+    let num_lf_groups = width.div_ceil(lf_group_dim) * height.div_ceil(lf_group_dim);
+    let num_passes = u64::from(prefix.num_passes);
+    let toc_count = if num_groups == 1 && num_passes == 1 {
+        1
+    } else {
+        2 + num_lf_groups + num_groups * num_passes
+    };
+    if toc_count > u32::MAX as u64 {
+        return Err(JxlError::InvalidData("TOC entry count overflow"));
+    }
+    let toc_count = toc_count as u32;
+
+    // Each TOC entry takes at least 12 bits.
+    if u64::from(toc_count) * 12 > br.bits_left() {
+        return Err(JxlError::Truncated);
+    }
+
+    let permuted = br.get_bits1()? != 0;
+    let mut permutation = Vec::new();
+    if permuted {
+        // Parser sanity check against a frame larger than the image.
+        if width > u64::from(meta.coded_width) * 8 || height > u64::from(meta.coded_height) * 8 {
+            return Err(JxlError::InvalidData("frame exceeds 8x the coded size"));
+        }
+        let mut dec = EntropyDecoder::init(br, 8)?;
+        let end = dec.read_symbol(br, toc_context(toc_count))?;
+        if end > toc_count {
+            return Err(JxlError::InvalidData("TOC permutation length out of range"));
+        }
+        for _ in 0..end {
+            let context = toc_context(permutation.last().copied().unwrap_or(0));
+            permutation.push(dec.read_symbol(br, context)?);
+        }
+    }
+    br.align_to_byte();
+
+    let mut entries = Vec::with_capacity(toc_count as usize);
+    let mut body_length: u64 = 0;
+    for _ in 0..toc_count {
+        let size = jxl_u32(br, [0, 1024, 17408, 4211712], [10, 14, 22, 30])?;
+        body_length = body_length
+            .checked_add(8 * u64::from(size))
+            .ok_or(JxlError::InvalidData("frame body length overflow"))?;
+        entries.push(size);
+    }
+    br.align_to_byte();
+
+    Ok(FrameHeader {
+        prefix,
+        toc: Toc {
+            permuted,
+            permutation,
+            entries,
+            body_length,
+        },
+        total_length: body_length + (br.bit_pos() - start),
     })
 }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "JPEG XL codestream header parser for oxmpeg (M1 slice; no pixel decoding yet)"
+description = "JPEG XL codestream header and entropy parser for oxmpeg (M2a; no pixel decoding yet)"
 repository.workspace = true
 publish = false
 

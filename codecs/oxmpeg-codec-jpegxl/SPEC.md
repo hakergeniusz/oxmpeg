@@ -172,13 +172,13 @@
 //   Gate: header fields match ffprobe/djxl for the M0 corpus; truncated and
 //   mutated inputs never panic; cargo test/fmt/clippy green.
 //
-// M2a - entropy foundation (ANS + prefix + hybrid Uint + LZ77 window)
-//   Scope: port entropy_decoder_init/read paths from jpegxl_parser.c as a
-//   standalone, unit-tested decoder (distribution building: simple, flat,
-//   prefix-code with canonical codes, ANS frequency->symbol tables).
-//   This is the exact point where entropy decode begins: M1 stops at the
-//   permuted-TOC bit and at the ICC brsize; the first ANS symbol read is
-//   step one of M2a. Also enables ICC-profile skipping (frame-after-ICC).
+// M2a - entropy foundation (ANS + prefix + hybrid Uint + LZ77 window) (DONE)
+//   Landed in entropy.rs + vlc.rs: distribution bundles (simple, flat and
+//   complex histograms, cluster maps incl. nested bundles and MTF, canonical
+//   prefix codes, ANS alias tables), rANS symbol decoding with the LZ77
+//   window, and both FFmpeg consumers wired in frame.rs/lib.rs: the
+//   permuted TOC and the entropy-coded ICC profile. Every M0/M2a sample now
+//   parses to the last frame and consumes its codestream exactly.
 //   Effort: 1-2 weeks with heavy unit tests. Risk: medium-high (table
 //   building bugs are silent; needs symbol-level differential tests against
 //   FFmpeg's parser on permuted-TOC and ICC files).
