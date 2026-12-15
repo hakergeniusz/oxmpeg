@@ -36,6 +36,34 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 /// Maximum number of fmt-chunk bytes we parse. WAVEFORMATEXTENSIBLE needs 40.
 const FMT_PARSE_BYTES: u64 = 64;
 
+// Sony Wave64 GUIDs (libavformat/w64.c). A Wave64 file is a RIFF-like
+// structure whose chunk ids are 16-byte GUIDs and whose sizes are 64-bit
+// and include the 24-byte chunk header (GUID + size).
+const W64_GUID_RIFF: [u8; 16] = [
+    b'r', b'i', b'f', b'f', 0x2E, 0x91, 0xCF, 0x11, 0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00,
+];
+const W64_GUID_WAVE: [u8; 16] = [
+    b'w', b'a', b'v', b'e', 0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
+];
+const W64_GUID_FMT: [u8; 16] = [
+    b'f', b'm', b't', b' ', 0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
+];
+const W64_GUID_FACT: [u8; 16] = [
+    b'f', b'a', b'c', b't', 0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
+];
+const W64_GUID_DATA: [u8; 16] = [
+    b'd', b'a', b't', b'a', 0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
+];
+
+/// Chunk kinds the demuxer reacts to, shared by RIFF and Wave64.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkKind {
+    Fmt,
+    Data,
+    Fact,
+    Other,
+}
+
 // ---------------------------------------------------------------------------
 // Codec / format mapping (libavformat/riffdec.c, libavformat/utils.c)
 // ---------------------------------------------------------------------------
@@ -187,6 +215,8 @@ fn field_u32(data: &[u8], offset: usize, big_endian: bool) -> Option<u32> {
 struct WavDemuxer {
     /// RIFX files store integers big-endian and use big-endian PCM codecs.
     big_endian: bool,
+    /// Sony Wave64: 16-byte GUID chunk ids, 64-bit sizes including headers.
+    w64: bool,
     /// Absolute offset of the first data byte.
     data_offset: u64,
     /// Absolute offset just past the last data byte.
@@ -210,6 +240,7 @@ impl WavDemuxer {
     fn new() -> Self {
         Self {
             big_endian: false,
+            w64: false,
             data_offset: 0,
             data_end: 0,
             block_align: 1,
@@ -292,20 +323,45 @@ impl WavDemuxer {
 
 impl Demuxer for WavDemuxer {
     fn read_header(&mut self, io: &mut BufferedIo) -> Result<DemuxerHeader> {
-        // Read the chunk ID (RIFF / RIFX / RF64 / BW64).
+        // Read the chunk ID (RIFF / RIFX / RF64 / BW64) or the start of the
+        // Wave64 riff GUID.
         let tag = read_tag(io)?;
         let mut rf64 = false;
         match &tag {
             b"RIFF" => self.big_endian = false,
             b"RIFX" => self.big_endian = true,
             b"RF64" | b"BW64" => rf64 = true,
+            b"riff" => {
+                // Sony Wave64: GUID chunk ids and 64-bit chunk sizes.
+                let mut guid = [0u8; 16];
+                guid[..4].copy_from_slice(&tag);
+                io.read_exact(&mut guid[4..])?;
+                if guid != W64_GUID_RIFF {
+                    return Err(Error::InvalidData);
+                }
+                self.w64 = true;
+            }
             _ => return Err(Error::InvalidData),
         }
 
-        // RIFF chunk size (unused; RF64 keeps the real one in ds64).
-        let _riff_size = io.read_u32le()?;
-        if read_tag(io)? != *b"WAVE" {
-            return Err(Error::InvalidData);
+        if self.w64 {
+            // riff GUID is followed by the file size and the wave GUID.
+            let riff_size = io.read_u64le()?;
+            // riff + wave + fmt + sizes: FFmpeg's minimum sanity check.
+            if riff_size < 16 + 8 + 16 + 8 + 16 + 8 {
+                return Err(Error::InvalidData);
+            }
+            let mut guid = [0u8; 16];
+            io.read_exact(&mut guid)?;
+            if guid != W64_GUID_WAVE {
+                return Err(Error::InvalidData);
+            }
+        } else {
+            // RIFF chunk size (unused; RF64 keeps the real one in ds64).
+            let _riff_size = io.read_u32le()?;
+            if read_tag(io)? != *b"WAVE" {
+                return Err(Error::InvalidData);
+            }
         }
 
         let mut ds64_data_size: u64 = 0;
@@ -341,48 +397,113 @@ impl Demuxer for WavDemuxer {
         let mut got_data = false;
 
         loop {
-            let chunk_tag = match read_tag(io) {
-                Ok(t) => t,
-                Err(Error::Eof) => break,
-                Err(e) => return Err(e),
-            };
-            let size_u32 = if self.big_endian {
-                io.read_u32be()?
+            // Read the chunk id and size. RIFF-family chunks use a 4-byte tag
+            // and a 32-bit payload size; Wave64 chunks use a 16-byte GUID and
+            // a 64-bit size that includes the 24-byte chunk header.
+            let (kind, raw_size, payload_size, padding) = if self.w64 {
+                let mut guid = [0u8; 16];
+                match io.read_exact(&mut guid) {
+                    Ok(()) => {}
+                    Err(Error::Eof) => break,
+                    Err(e) => return Err(e),
+                }
+                let size = io.read_u64le()?;
+                if size <= 24 || size > i64::MAX as u64 - 8 {
+                    if got_data {
+                        break;
+                    }
+                    return Err(Error::InvalidData);
+                }
+                let kind = if guid == W64_GUID_FMT {
+                    ChunkKind::Fmt
+                } else if guid == W64_GUID_DATA {
+                    ChunkKind::Data
+                } else if guid == W64_GUID_FACT {
+                    ChunkKind::Fact
+                } else {
+                    ChunkKind::Other
+                };
+                // Wave64 chunks are padded to an 8-byte boundary.
+                (kind, size, size - 24, ((size + 7) & !7) - size)
             } else {
-                io.read_u32le()?
+                let chunk_tag = match read_tag(io) {
+                    Ok(t) => t,
+                    Err(Error::Eof) => break,
+                    Err(e) => return Err(e),
+                };
+                let size_u32 = if self.big_endian {
+                    io.read_u32be()?
+                } else {
+                    io.read_u32le()?
+                };
+                let kind = match &chunk_tag {
+                    b"fmt " => ChunkKind::Fmt,
+                    b"data" => ChunkKind::Data,
+                    b"fact" => ChunkKind::Fact,
+                    _ => ChunkKind::Other,
+                };
+                (
+                    kind,
+                    u64::from(size_u32),
+                    u64::from(size_u32),
+                    u64::from(size_u32 & 1),
+                )
             };
-            let size = u64::from(size_u32);
-            let next_tag_ofs = io.tell()?.saturating_add(size).saturating_add(size & 1);
+            let next_tag_ofs = io
+                .tell()?
+                .saturating_add(payload_size)
+                .saturating_add(padding);
 
-            if &chunk_tag == b"fmt " {
+            if kind == ChunkKind::Fmt {
                 // Only parse the first fmt chunk.
                 if !got_fmt {
-                    if size < 14 {
+                    if payload_size < 14 {
                         return Err(Error::InvalidData);
                     }
-                    let read_len = size.min(FMT_PARSE_BYTES) as usize;
+                    let read_len = payload_size.min(FMT_PARSE_BYTES) as usize;
                     let fmt_data = io.read_bytes(read_len)?;
                     self.parse_fmt(
                         &fmt_data,
-                        size,
+                        payload_size,
                         &mut channels,
                         &mut bits_per_sample,
                         &mut byte_rate,
                         &mut channel_mask,
                         &mut codec_id,
                     )?;
-                    if size > read_len as u64 {
-                        io.skip(size - read_len as u64)?;
+                    if payload_size > read_len as u64 {
+                        io.skip(payload_size - read_len as u64)?;
                     }
                     got_fmt = true;
+                    if self.w64 {
+                        // w64_read_header(): repair a broken block_align.
+                        const FF_SANE_NB_CHANNELS: u32 = 64;
+                        if self.block_align > 0
+                            && channels < FF_SANE_NB_CHANNELS
+                            && bits_per_sample < 128
+                        {
+                            let min_align =
+                                u64::from(bits_per_sample.div_ceil(8)) * u64::from(channels);
+                            if min_align > u64::from(self.block_align) {
+                                debug!(
+                                    block_align = self.block_align,
+                                    min_align, "W64: invalid block_align, broken file"
+                                );
+                                self.block_align = min_align as u32;
+                            }
+                        }
+                    }
                 }
-            } else if &chunk_tag == b"data" {
+            } else if kind == ChunkKind::Data {
                 let data_ofs = io.tell()?;
                 if rf64 {
                     // ds64 holds the real data size.
                     data_size = ds64_data_size;
-                } else if size > 0 && size_u32 != u32::MAX {
-                    data_size = size;
+                } else if self.w64 {
+                    // Wave64 chunk sizes include the 24-byte header.
+                    data_size = payload_size;
+                } else if raw_size > 0 && raw_size != u64::from(u32::MAX) {
+                    data_size = raw_size;
                 } else {
                     // Unknown length: read until EOF, like FFmpeg's INT64_MAX.
                     data_size = io.size().unwrap_or(0).saturating_sub(data_ofs);
@@ -392,16 +513,23 @@ impl Demuxer for WavDemuxer {
                 got_data = true;
                 // Stop here: some files carry junk chunks after data.
                 break;
-            } else if &chunk_tag == b"fact" && size >= 4 && sample_count == 0 {
-                let count = if self.big_endian {
-                    io.read_u32be()?
-                } else {
-                    io.read_u32le()?
-                };
-                sample_count = i64::from(count);
+            } else if kind == ChunkKind::Fact && sample_count == 0 {
+                if self.w64 {
+                    if payload_size >= 8 {
+                        // Wave64 fact holds a 64-bit sample count.
+                        sample_count = io.read_u64le()? as i64;
+                    }
+                } else if payload_size >= 4 {
+                    let count = if self.big_endian {
+                        io.read_u32be()?
+                    } else {
+                        io.read_u32le()?
+                    };
+                    sample_count = i64::from(count);
+                }
             }
 
-            // Seek/skip to the next RIFF chunk (chunks are word aligned).
+            // Seek/skip to the next chunk (chunks are word/8-byte aligned).
             match io.tell() {
                 Ok(cur) if cur < next_tag_ofs => {
                     if io.skip(next_tag_ofs - cur).is_err() {
@@ -570,14 +698,14 @@ impl Demuxer for WavDemuxer {
 // Factory / registration
 // ---------------------------------------------------------------------------
 
-struct WavDemuxerFactory;
+pub(crate) struct WavDemuxerFactory;
 
 impl DemuxerFactory for WavDemuxerFactory {
     fn descriptor(&self) -> &InputFormatDescriptor {
         static DESC: InputFormatDescriptor = InputFormatDescriptor {
             name: "wav",
             long_name: "WAV / WAVE (Waveform Audio)",
-            extensions: "wav",
+            extensions: "wav,w64",
             mime_types: "audio/x-wav",
             flags: InputFormatFlags::empty(),
             priority: 100,
@@ -603,6 +731,13 @@ impl DemuxerFactory for WavDemuxerFactory {
             {
                 return PROBE_SCORE_MAX;
             }
+        }
+        // w64_probe() from libavformat/wavdec.c.
+        if data.buf.len() > 40
+            && data.buf[0..16] == W64_GUID_RIFF
+            && data.buf[24..40] == W64_GUID_WAVE
+        {
+            return PROBE_SCORE_MAX;
         }
         0
     }
@@ -642,6 +777,125 @@ mod tests {
         assert!(pcm_default_packet_size(16, 48000, 2, 0, 0).is_err());
     }
 
+    /// Write `bytes` to a temp file and run the demuxer over it.
+    fn demux_bytes(bytes: &[u8]) -> (DemuxerHeader, Vec<Packet>) {
+        use oxmpeg_format::io::FileIo;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "oxmpeg_wav_demux_unit_{}_{}.wav",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let mut io = BufferedIo::new(Box::new(FileIo::open(path.to_str().unwrap()).unwrap()));
+        let mut demuxer = WavDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        let mut packets = Vec::new();
+        while let Ok(p) = demuxer.read_packet(&mut io) {
+            packets.push(p);
+        }
+        let _ = std::fs::remove_file(&path);
+        (header, packets)
+    }
+
+    fn pcm_fmt(channels: u16, sample_rate: u32, bits: u16, extra: usize) -> Vec<u8> {
+        let block_align = channels * bits / 8;
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+        fmt.extend_from_slice(&channels.to_le_bytes());
+        fmt.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        fmt.extend_from_slice(&block_align.to_le_bytes());
+        fmt.extend_from_slice(&bits.to_le_bytes());
+        fmt.resize(fmt.len() + extra, 0);
+        fmt
+    }
+
+    fn test_pcm() -> Vec<u8> {
+        (0..4096u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn collect_pcm(packets: &[Packet]) -> Vec<u8> {
+        packets
+            .iter()
+            .flat_map(|p| p.data.data().to_vec())
+            .collect()
+    }
+
+    /// Build a Sony Wave64 file with fmt and data GUID chunks.
+    fn make_w64(pcm: &[u8], fmt: &[u8]) -> Vec<u8> {
+        fn guid_chunk(out: &mut Vec<u8>, guid: [u8; 16], payload: &[u8]) {
+            out.extend_from_slice(&guid);
+            // Wave64 chunk sizes include the 24-byte GUID + size header.
+            out.extend_from_slice(&(24 + payload.len() as u64).to_le_bytes());
+            out.extend_from_slice(payload);
+            while !out.len().is_multiple_of(8) {
+                out.push(0);
+            }
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&W64_GUID_RIFF);
+        let riff_size_pos = out.len();
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&W64_GUID_WAVE);
+        guid_chunk(&mut out, W64_GUID_FMT, fmt);
+        guid_chunk(&mut out, W64_GUID_DATA, pcm);
+        // The riff size covers everything after the riff GUID + size field.
+        let riff_size = (out.len() - 24) as u64;
+        out[riff_size_pos..riff_size_pos + 8].copy_from_slice(&riff_size.to_le_bytes());
+        out
+    }
+
+    /// Build an RF64 file: RIFF header replaced by RF64 + ds64 64-bit sizes.
+    fn make_rf64(pcm: &[u8], fmt: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RF64");
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"ds64");
+        out.extend_from_slice(&28u32.to_le_bytes());
+        // riff size: WAVE tag + ds64 chunk + fmt chunk + data header + payload.
+        let riff_size = 4 + (8 + 28) + (8 + fmt.len() as u64) + 8 + pcm.len() as u64;
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(&(pcm.len() as u64).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes()); // sample count
+        out.extend_from_slice(&0u32.to_le_bytes()); // table entries
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        out.extend_from_slice(fmt);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(pcm);
+        out
+    }
+
+    fn assert_demuxed_pcm(bytes: &[u8], expected_pcm: &[u8]) {
+        let (header, packets) = demux_bytes(bytes);
+        assert_eq!(header.streams.len(), 1);
+        let params = &header.streams[0].codec_params;
+        assert_eq!(params.codec_id, CodecId::PcmS16le);
+        assert_eq!(params.sample_rate, 48000);
+        assert_eq!(params.block_align, 4);
+        assert_eq!(collect_pcm(&packets), expected_pcm);
+    }
+
+    #[test]
+    fn w64_demux_reads_guid_chunks() {
+        let pcm = test_pcm();
+        // 18-byte WAVEFORMATEX forces 8-byte chunk padding.
+        let fmt = pcm_fmt(2, 48000, 16, 2);
+        assert_demuxed_pcm(&make_w64(&pcm, &fmt), &pcm);
+    }
+
+    #[test]
+    fn rf64_demux_uses_ds64_sizes() {
+        let pcm = test_pcm();
+        assert_demuxed_pcm(&make_rf64(&pcm, &pcm_fmt(2, 48000, 16, 0)), &pcm);
+    }
+
     #[test]
     fn probe_matches_ffmpeg() {
         let factory = WavDemuxerFactory;
@@ -665,6 +919,22 @@ mod tests {
         let short = ProbeData {
             filename: "test.wav",
             buf: &buf[..32],
+        };
+        assert_eq!(factory.probe(&short), 0);
+
+        // Sony Wave64: riff GUID at 0, wave GUID at 24.
+        let mut w64 = vec![0u8; 64];
+        w64[0..16].copy_from_slice(&W64_GUID_RIFF);
+        w64[24..40].copy_from_slice(&W64_GUID_WAVE);
+        let probe = ProbeData {
+            filename: "test.w64",
+            buf: &w64,
+        };
+        assert_eq!(factory.probe(&probe), PROBE_SCORE_MAX);
+
+        let short = ProbeData {
+            filename: "test.w64",
+            buf: &w64[..40],
         };
         assert_eq!(factory.probe(&short), 0);
     }

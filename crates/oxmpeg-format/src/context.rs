@@ -14,8 +14,9 @@ use tracing::debug;
 use crate::demuxer::{
     Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream, compute_chapters_end,
 };
-use crate::io::{BufferedIo, FileIo, Interrupt};
+use crate::io::{BufferedIo, Interrupt};
 use crate::muxer::Muxer;
+use crate::protocol::{ProtocolFlags, open_url};
 use crate::registry;
 
 /// Maximum number of packets read to discover stream parameters.
@@ -49,6 +50,8 @@ fn has_codec_parameters(params: &CodecParameters) -> bool {
 pub struct InputContext {
     demuxer: Box<dyn Demuxer>,
     io: BufferedIo,
+    /// Name of the demuxer selected by probing, used to annotate errors.
+    format_name: &'static str,
     pub streams: Vec<Stream>,
     pub metadata: Metadata,
     pub duration: i64,
@@ -61,10 +64,14 @@ pub struct InputContext {
     buffered_packets: VecDeque<Packet>,
     /// Whether [`Self::find_stream_info`] already ran.
     stream_info_found: bool,
+    /// Whether [`Self::close`] already ran, so `read_close` is called once.
+    closed: bool,
 }
 
 impl InputContext {
-    /// Open a file and auto-detect the format.
+    /// Open a file (or URL) and auto-detect the format.
+    ///
+    /// `-` and `pipe:0` read from stdin; see [`open_url`].
     pub fn open(path: &str) -> Result<Self> {
         Self::open_inner(path, None)
     }
@@ -77,29 +84,50 @@ impl InputContext {
     }
 
     fn open_inner(path: &str, interrupt: Option<Interrupt>) -> Result<Self> {
-        let file_io = FileIo::open(path)?;
-        let mut io = BufferedIo::new(Box::new(file_io));
+        let source = open_url(path, ProtocolFlags::READ)?;
+        let mut io = BufferedIo::new(source);
         if let Some(interrupt) = interrupt {
             io.set_interrupt(interrupt);
         }
 
-        // Read probe data (up to 4096 bytes, file may be smaller)
-        let file_size = io.size().unwrap_or(4096);
-        let probe_size = file_size.min(4096) as usize;
-        let probe_buf = io.read_bytes(probe_size)?;
-        io.seek(0)?;
+        // Read probe data (up to 4096 bytes; the file may be smaller and a
+        // pipe has no size at all).
+        let file_size = io.size().unwrap_or(0);
+        let probe_size = if file_size > 0 {
+            file_size.min(4096) as usize
+        } else {
+            4096
+        };
+        let probe_buf = io
+            .read_up_to(probe_size)
+            .map_err(|e| e.with_context(format!("failed to read '{path}'")))?;
+        if io.is_seekable() {
+            io.seek(0)
+                .map_err(|e| e.with_context(format!("failed to rewind '{path}'")))?;
+        } else {
+            // A pipe cannot be rewound: put the probe bytes back in front of
+            // the buffered data, like FFmpeg probing into the AVIOContext
+            // buffer it later parses from.
+            io.prepend(&probe_buf);
+        }
 
         let probe_data = ProbeData {
             filename: path,
             buf: &probe_buf,
         };
 
-        let factory = registry::probe(&probe_data).ok_or(Error::DemuxerNotFound)?;
-
-        let mut demuxer = factory.create()?;
-        let header = demuxer.read_header(&mut io)?;
-
+        let factory = registry::probe(&probe_data).ok_or_else(|| {
+            Error::DemuxerNotFound.with_context(format!("could not detect format of '{path}'"))
+        })?;
         let format_name = factory.descriptor().name;
+
+        let mut demuxer = factory
+            .create()
+            .map_err(|e| e.with_context(format!("failed to create {format_name} demuxer")))?;
+        let header = demuxer.read_header(&mut io).map_err(|e| {
+            e.with_context(format!("failed to read {format_name} header from '{path}'"))
+        })?;
+
         debug!(
             path,
             format = format_name,
@@ -110,6 +138,7 @@ impl InputContext {
         Ok(Self {
             demuxer,
             io,
+            format_name,
             streams: header.streams,
             metadata: header.metadata,
             duration: header.duration,
@@ -118,7 +147,33 @@ impl InputContext {
             programs: header.programs,
             buffered_packets: VecDeque::new(),
             stream_info_found: false,
+            closed: false,
         })
+    }
+
+    /// Name of the demuxer selected for this input (e.g. `"matroska"`).
+    pub fn format_name(&self) -> &'static str {
+        self.format_name
+    }
+
+    /// Close the input: run the demuxer's [`Demuxer::read_close`] once, then
+    /// close the I/O context. Mirrors FFmpeg's `avformat_close_input()`.
+    ///
+    /// Idempotent: later calls after the first do nothing. Further reads
+    /// after closing are not supported.
+    pub fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        // Set the flag first so a failing or re-entrant close cannot run the
+        // demuxer's read_close twice.
+        self.closed = true;
+        let demux_result = self.demuxer.read_close(&mut self.io);
+        // The I/O context is closed even when the demuxer cleanup failed,
+        // like FFmpeg's avformat_close_input(), which ignores read_close's
+        // return value and always closes the AVIOContext.
+        let io_result = self.io.close();
+        demux_result.and(io_result)
     }
 
     /// Read the next packet.
@@ -126,7 +181,9 @@ impl InputContext {
         if let Some(packet) = self.buffered_packets.pop_front() {
             return Ok(packet);
         }
-        self.demuxer.read_packet(&mut self.io)
+        self.demuxer.read_packet(&mut self.io).map_err(|e| {
+            e.with_context_if_failure(format!("{}: failed to read packet", self.format_name))
+        })
     }
 
     /// Whether any stream still lacks parameters that a registered codec
@@ -169,7 +226,12 @@ impl InputContext {
                 let packet = match self.demuxer.read_packet(&mut self.io) {
                     Ok(packet) => packet,
                     Err(Error::Eof) => break,
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        return Err(err.with_context_if_failure(format!(
+                            "{}: failed to read packet while probing stream info",
+                            self.format_name
+                        )));
+                    }
                 };
                 read_size += packet.data.size();
                 count += 1;
@@ -258,6 +320,12 @@ impl InputContext {
         self.buffered_packets.clear();
         self.demuxer
             .seek(&mut self.io, stream_index, timestamp, flags)
+            .map_err(|e| {
+                e.with_context_if_failure(format!(
+                    "{}: failed to seek stream #{stream_index} to {timestamp}",
+                    self.format_name
+                ))
+            })
     }
 
     /// File size when this input supports byte-based seeking, or `None`.
@@ -281,6 +349,15 @@ impl InputContext {
     /// Number of streams.
     pub fn nb_streams(&self) -> usize {
         self.streams.len()
+    }
+}
+
+impl Drop for InputContext {
+    fn drop(&mut self) {
+        // FFmpeg runs read_close when the input is closed; dropping the
+        // context is the Rust equivalent. Errors are ignored, like
+        // avformat_close_input()'s void return.
+        let _ = self.close();
     }
 }
 
@@ -315,8 +392,7 @@ impl OutputContext {
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
-        let file_io = FileIo::create(path)?;
-        let io = BufferedIo::new(Box::new(file_io));
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, options, metadata, &[], &[])
     }
 
@@ -334,8 +410,7 @@ impl OutputContext {
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
-        let file_io = FileIo::create(path)?;
-        let io = BufferedIo::new(Box::new(file_io));
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], chapters, &[])
     }
 
@@ -352,8 +427,7 @@ impl OutputContext {
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
-        let file_io = FileIo::create(path)?;
-        let io = BufferedIo::new(Box::new(file_io));
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], &[], programs)
     }
 
@@ -676,6 +750,7 @@ mod tests {
                 packets: VecDeque::from(packets),
             }),
             io: BufferedIo::new(Box::new(MemIo::default())),
+            format_name: "probe_test",
             streams: vec![Stream::new(0, codec_params)],
             metadata: Metadata::new(),
             duration: 0,
@@ -684,6 +759,7 @@ mod tests {
             programs: Vec::new(),
             buffered_packets: VecDeque::new(),
             stream_info_found: false,
+            closed: false,
         }
     }
 
@@ -761,5 +837,180 @@ mod tests {
 
         ctx.seek(0, 0, SeekFlags::BACKWARD).unwrap();
         assert!(ctx.buffered_packets.is_empty());
+    }
+
+    /// Demuxer whose packet reads always fail with a fixed error.
+    struct FailingDemuxer(Error);
+
+    impl Demuxer for FailingDemuxer {
+        fn read_header(&mut self, _io: &mut BufferedIo) -> Result<DemuxerHeader> {
+            Err(Error::PatchwelcomeNotImplemented)
+        }
+
+        fn read_packet(&mut self, _io: &mut BufferedIo) -> Result<Packet> {
+            Err(self.0.clone())
+        }
+
+        fn seek(
+            &mut self,
+            _io: &mut BufferedIo,
+            _stream_index: usize,
+            _timestamp: i64,
+            _flags: SeekFlags,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_packet_error_carries_format_context() {
+        let params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        let mut ctx = probe_context(Vec::new(), params);
+        ctx.demuxer = Box::new(FailingDemuxer(Error::InvalidData));
+
+        let err = ctx.read_packet().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "probe_test: failed to read packet: Invalid data found when processing input"
+        );
+        assert_eq!(err.root_cause(), &Error::InvalidData);
+    }
+
+    /// EOF stays matchable by read loops; it must not gain a context layer.
+    #[test]
+    fn read_packet_keeps_eof_unwrapped() {
+        let params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        let mut ctx = probe_context(Vec::new(), params);
+        assert_eq!(ctx.read_packet().unwrap_err(), Error::Eof);
+    }
+
+    #[test]
+    fn open_missing_file_names_the_path() {
+        let path = "/nonexistent/oxmpeg-context-open-test.mkv";
+        let err = InputContext::open(path).err().expect("open must fail");
+        let msg = err.to_string();
+        assert!(msg.contains(path), "Display should name the path: {msg}");
+        assert!(msg.contains("failed to open"), "Display: {msg}");
+    }
+
+    // -----------------------------------------------------------------------
+    // read_close lifecycle
+    // -----------------------------------------------------------------------
+
+    /// Demuxer that records every `read_close` call into shared state.
+    struct CloseTrackingDemuxer {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Demuxer for CloseTrackingDemuxer {
+        fn read_header(&mut self, _io: &mut BufferedIo) -> Result<DemuxerHeader> {
+            Err(Error::PatchwelcomeNotImplemented)
+        }
+
+        fn read_packet(&mut self, _io: &mut BufferedIo) -> Result<Packet> {
+            Err(Error::Eof)
+        }
+
+        fn seek(
+            &mut self,
+            _io: &mut BufferedIo,
+            _stream_index: usize,
+            _timestamp: i64,
+            _flags: SeekFlags,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn read_close(&mut self, _io: &mut BufferedIo) -> Result<()> {
+            self.events.lock().unwrap().push("demuxer read_close");
+            Ok(())
+        }
+    }
+
+    /// In-memory I/O that records its `close` call in the same log.
+    struct CloseRecordingIo {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl IoContext for CloseRecordingIo {
+        fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn seek(&mut self, _pos: SeekFrom) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        fn close(&mut self) -> Result<()> {
+            self.events.lock().unwrap().push("io close");
+            Ok(())
+        }
+    }
+
+    fn close_tracking_context(events: &Arc<Mutex<Vec<&'static str>>>) -> InputContext {
+        InputContext {
+            demuxer: Box::new(CloseTrackingDemuxer {
+                events: Arc::clone(events),
+            }),
+            io: BufferedIo::new(Box::new(CloseRecordingIo {
+                events: Arc::clone(events),
+            })),
+            streams: Vec::new(),
+            metadata: Metadata::new(),
+            duration: 0,
+            start_time: 0,
+            chapters: Vec::new(),
+            programs: Vec::new(),
+            buffered_packets: VecDeque::new(),
+            stream_info_found: false,
+            closed: false,
+            format_name: "probe_test",
+        }
+    }
+
+    /// Dropping the input runs the demuxer's read_close once, then closes I/O.
+    #[test]
+    fn read_close_runs_exactly_once_on_drop() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let _ctx = close_tracking_context(&events);
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["demuxer read_close", "io close"]
+        );
+    }
+
+    /// An explicit close runs the hooks once; further close calls and the
+    /// later drop are no-ops.
+    #[test]
+    fn read_close_is_idempotent_across_close_and_drop() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = close_tracking_context(&events);
+
+        ctx.close().unwrap();
+        ctx.close().unwrap();
+        drop(ctx);
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["demuxer read_close", "io close"]
+        );
     }
 }

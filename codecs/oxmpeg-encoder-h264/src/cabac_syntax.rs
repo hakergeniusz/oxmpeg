@@ -730,33 +730,82 @@ impl CabacSlice {
         self.field_flag_after_skip(mb_x, mb_y, skip, field);
     }
 
-    /// Code `mb_skip_flag` of a B macroblock (contexts 24-26).
-    pub fn b_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool) {
+    /// Code `mb_skip_flag` of a B macroblock (contexts 24-26). `field` is
+    /// the pair's `mb_field_decoding_flag`, written after the flag when the
+    /// syntax needs it.
+    pub fn b_skip(&mut self, mb_x: usize, mb_y: usize, skip: bool, field: bool) {
         let mut c = 0usize;
-        if mb_x > 0 && !self.mb_skip[mb_y * self.mb_width + mb_x - 1] {
-            c += 1;
-        }
-        if mb_y > 0 && !self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
-            c += 1;
+        if self.mbaff {
+            // Same pair-level, field-aware geometry as P (FFmpeg
+            // h264_cabac.c:1336-1371).
+            let (left, top) = mbaff_skip_neighbors(
+                mb_x as u32,
+                mb_y as u32,
+                self.mb_width as u32,
+                true,
+                field,
+                &self.mb_field,
+                &self.slice_table,
+                0,
+            );
+            if let Some(li) = left
+                && !self.mb_skip[li]
+            {
+                c += 1;
+            }
+            if let Some(ti) = top
+                && !self.mb_skip[ti]
+            {
+                c += 1;
+            }
+        } else {
+            if mb_x > 0 && !self.mb_skip[mb_y * self.mb_width + mb_x - 1] {
+                c += 1;
+            }
+            if mb_y > 0 && !self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
+                c += 1;
+            }
         }
         self.writer.encode_bin(&mut self.ctx[24 + c], skip);
+        self.field_flag_after_skip(mb_x, mb_y, skip, field);
     }
 
     /// Neighbour context of the B `mb_type` first bin (H.264 9.3.3.1.1.4):
     /// count the neighbours that are neither direct nor skipped.
     fn b_type_ctx(&self, mb_x: usize, mb_y: usize) -> usize {
+        // MBAFF neighbours follow the pair geometry of fill_decode_neighbors:
+        // for a field macroblock the left entry may be the bottom MB of the
+        // left pair and the top entry the previous field row.
+        let (left, top) = if self.mbaff {
+            let nb = compute_mbaff_neighbors(
+                mb_x as u32,
+                mb_y as u32,
+                self.mb_width as u32,
+                true,
+                self.cur_field,
+                &self.mb_field,
+                &self.slice_table,
+                0,
+            );
+            (nb.left_idx, nb.top_idx)
+        } else {
+            (
+                (mb_x > 0).then(|| mb_y * self.mb_width + mb_x - 1),
+                (mb_y > 0).then(|| (mb_y - 1) * self.mb_width + mb_x),
+            )
+        };
         let mut c = 0usize;
-        if mb_x > 0 {
-            let i = mb_y * self.mb_width + mb_x - 1;
-            if !self.mb_direct[i] && !self.mb_skip[i] {
-                c += 1;
-            }
+        if let Some(i) = left
+            && !self.mb_direct[i]
+            && !self.mb_skip[i]
+        {
+            c += 1;
         }
-        if mb_y > 0 {
-            let i = (mb_y - 1) * self.mb_width + mb_x;
-            if !self.mb_direct[i] && !self.mb_skip[i] {
-                c += 1;
-            }
+        if let Some(i) = top
+            && !self.mb_direct[i]
+            && !self.mb_skip[i]
+        {
+            c += 1;
         }
         c
     }

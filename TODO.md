@@ -65,7 +65,7 @@ Remaining optimizations:
 - [ ] **Interruptible I/O** — needed for network streams and cancellation.
 - [x] **Buffer pool** — `BufferPool` for `PictureBuffer` reuse via `SharedPicture::Drop` reclaim.
 - [ ] **Error context** — add "where/why" info to errors. Currently errors are flat enums with no call-site context.
-- [ ] **Demuxer read_close** — the Demuxer trait has no cleanup method. Not critical (Rust's Drop handles most cases) but FFmpeg has it.
+- [x] **Demuxer read_close** — `Demuxer::read_close` (default no-op) is called exactly once by `InputContext::close`/`Drop`, then `IoContext::close` runs; MPEG-TS releases its PID filters there.
 - [ ] **Chapters/programs** - `DemuxerHeader` now carries `chapters` and `programs`; Matroska chapters are demuxed (SeekHead lookup included) and muxed back, MPEG-TS programs are exposed from PAT/PMT, MP4 chapters (`chpl` box and QuickTime chapter track) are read, ID3v2 `CHAP`/`CTOC` chapters are demuxed from MP3/ADTS and written by the MP3 muxer, and Ogg `CHAPTERxxx` Vorbis comments are read and written into the Vorbis/Opus comment header. Remaining: chapter tags beyond `title`, and other carriers.
 - [ ] **find_stream_info equivalent** — for formats that need to read some packets before stream params are fully known.
 

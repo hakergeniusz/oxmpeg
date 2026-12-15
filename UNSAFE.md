@@ -14,6 +14,11 @@ Unsafe is deliberately confined to these modules:
 - `codecs/oxmpeg-codec-vp9/src/simd.rs`: `core::arch` AVX2/SSE2/NEON kernels.
   `codecs/oxmpeg-codec-vp9/src/decoder.rs`: tile-column threading with raw
   pointers into disjoint grid ranges. The crate root denies unsafe elsewhere.
+- `adapters/oxmpeg-nvcodec/src/ffi/`: hand-written CUDA driver/NVDEC FFI
+  layouts mirroring the MIT-licensed `ffnvcodec` headers (always compiled).
+  `adapters/oxmpeg-nvcodec/src/loader.rs`: runtime `dlopen`/`dlsym` loading and
+  calls into the proprietary NVIDIA driver libraries (only with the `nvdec`
+  feature). Every block has a `SAFETY` comment.
 
 All unsafe-bearing modules also use `#![deny(unsafe_op_in_unsafe_fn)]`, so
 nested unsafe operations must be spelled out explicitly.

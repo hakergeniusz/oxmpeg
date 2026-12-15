@@ -131,6 +131,9 @@ fn codec_id_string(codec_id: CodecId, mode: Mode) -> Option<&'static str> {
         CodecId::SubWebvtt => Some("D_WEBVTT/SUBTITLES"),
         CodecId::SubSrt | CodecId::SubText => Some("S_TEXT/UTF8"),
         CodecId::SubSsa => Some("S_TEXT/ASS"),
+        CodecId::SubDvdSubtitle => Some("S_VOBSUB"),
+        CodecId::SubDvbSubtitle => Some("S_DVBSUB"),
+        CodecId::SubPgs => Some("S_HDMV/PGS"),
         _ => None,
     }
 }
@@ -173,7 +176,7 @@ impl Track {
         let par = &stream.codec_params;
         let codec_id_string = codec_id_string(par.codec_id, mode).ok_or(Error::InvalidArgument)?;
         match par.media_type {
-            MediaType::Video | MediaType::Audio => {}
+            MediaType::Video | MediaType::Audio | MediaType::Subtitle => {}
             _ => return Err(Error::InvalidArgument),
         }
         let channels = par.channel_layout.nb_channels.max(0) as u32;
@@ -214,6 +217,8 @@ struct CuePoint {
     stream_index: usize,
     cluster_pos: u64,
     relative_pos: u64,
+    /// CueDuration in file-clock units (subtitles only, 0 when absent).
+    duration: i64,
 }
 
 /// Matroska muxer state.
@@ -392,7 +397,11 @@ impl MatroskaMuxer {
                     put_length(&mut entry, audio.len() as u64);
                     entry.extend_from_slice(&audio);
                 }
-                _ => unreachable!("Track::from_stream only accepts video/audio"),
+                MediaType::Subtitle => {
+                    // MATROSKA_TRACK_TYPE_SUBTITLE.
+                    put_uint(&mut entry, ID_TRACK_TYPE, 0x11);
+                }
+                _ => unreachable!("Track::from_stream only accepts video/audio/subtitle"),
             }
 
             // AudioSpecificConfig / AVCDecoderConfigurationRecord / AV1 OBUs
@@ -623,7 +632,18 @@ impl MatroskaMuxer {
     /// Write a SimpleBlock (or a BlockGroup for subtitle durations) into the
     /// current Cluster buffer. Returns the block's offset from the start of
     /// the Cluster content, used by CueRelativePosition.
-    fn write_block(&mut self, packet: &Packet, track_index: usize, ts: i64, keyframe: bool) -> u64 {
+    ///
+    /// `duration` is in file-clock units. Subtitles with a duration are
+    /// written as a BlockGroup with an explicit BlockDuration, mirroring
+    /// `mkv_write_block()` in FFmpeg.
+    fn write_block(
+        &mut self,
+        packet: &Packet,
+        track_index: usize,
+        ts: i64,
+        keyframe: bool,
+        duration: i64,
+    ) -> u64 {
         let track = &self.tracks[track_index];
         let relative_pos = self.cluster.len() as u64;
         let data = packet.data.data();
@@ -632,20 +652,28 @@ impl MatroskaMuxer {
         put_num(&mut block, track.number, 1);
         // Blocks carry a signed 16-bit offset from the Cluster timecode.
         block.extend_from_slice(&((ts - self.cluster_pts) as i16).to_be_bytes());
-        block.push(if keyframe { 0x80 } else { 0x00 });
-        block.extend_from_slice(data);
 
-        let duration = packet.duration.max(0);
-        if duration > 0 && track.media_type == MediaType::Subtitle {
+        // The WebM spec requires WebVTT blocks to be BlockGroups even
+        // without a duration, so mkv_write_packet_internal() forces them.
+        let is_webvtt = track.codec_id_string == "D_WEBVTT/SUBTITLES";
+        if (duration > 0 && track.media_type == MediaType::Subtitle) || is_webvtt {
+            // A Block inside a BlockGroup has no keyframe flag, only the
+            // lacing bits, so the flags byte is zero.
+            block.push(0);
+            block.extend_from_slice(data);
             let mut group = Vec::new();
             put_id(&mut group, ID_BLOCK);
             put_length(&mut group, block.len() as u64);
             group.extend_from_slice(&block);
-            put_sint(&mut group, ID_BLOCK_DURATION, duration);
+            if duration > 0 {
+                put_sint(&mut group, ID_BLOCK_DURATION, duration);
+            }
             put_id(&mut self.cluster, ID_BLOCK_GROUP);
             put_length(&mut self.cluster, group.len() as u64);
             self.cluster.extend_from_slice(&group);
         } else {
+            block.push(if keyframe { 0x80 } else { 0x00 });
+            block.extend_from_slice(data);
             put_id(&mut self.cluster, ID_SIMPLE_BLOCK);
             put_length(&mut self.cluster, block.len() as u64);
             self.cluster.extend_from_slice(&block);
@@ -696,6 +724,9 @@ impl MatroskaMuxer {
                 );
                 if cue.relative_pos > 0 {
                     put_uint(&mut positions, ID_CUE_RELATIVE_POSITION, cue.relative_pos);
+                }
+                if cue.duration > 0 {
+                    put_uint(&mut positions, ID_CUE_DURATION, cue.duration as u64);
                 }
                 put_id(&mut point, ID_CUE_TRACK_POSITION);
                 put_length(&mut point, positions.len() as u64);
@@ -785,8 +816,10 @@ impl Muxer for MatroskaMuxer {
         if ts == i64::MIN || ts == i64::MAX {
             return Err(Error::InvalidArgument);
         }
-        let keyframe = packet.flags.contains(PacketFlags::KEY);
         let media_type = self.tracks[stream_index].media_type;
+        // FFmpeg treats every subtitle block as a keyframe
+        // (mkv_write_packet_internal).
+        let keyframe = media_type == MediaType::Subtitle || packet.flags.contains(PacketFlags::KEY);
         let has_video = self.tracks.iter().any(|t| t.media_type == MediaType::Video);
 
         if self.cluster_open {
@@ -807,17 +840,20 @@ impl Muxer for MatroskaMuxer {
             self.start_cluster(ts);
         }
 
-        let relative_pos = self.write_block(packet, stream_index, ts, keyframe);
+        let duration = self.to_file_time(stream_index, packet.duration);
+        let duration = if duration > 0 { duration } else { 0 };
+        let relative_pos = self.write_block(packet, stream_index, ts, keyframe, duration);
         self.tracks[stream_index].last_timestamp = ts;
-        let duration = self.to_file_time(stream_index, packet.duration).max(0);
         let end = ts.saturating_add(duration);
         self.tracks[stream_index].duration = self.tracks[stream_index].duration.max(end);
         self.duration = self.duration.max(end);
 
-        // FFmpeg indexes every video keyframe; for audio-only files it
-        // indexes just the first keyframe of each track.
+        // FFmpeg indexes every video and subtitle keyframe; for files
+        // without video it indexes just the first keyframe of each track.
         let needs_cue = keyframe
+            && self.seekable
             && (media_type == MediaType::Video
+                || media_type == MediaType::Subtitle
                 || (!has_video && !self.tracks[stream_index].has_cue));
         if needs_cue {
             self.tracks[stream_index].has_cue = true;
@@ -826,6 +862,13 @@ impl Muxer for MatroskaMuxer {
                 stream_index,
                 cluster_pos: 0, // patched when the Cluster is flushed
                 relative_pos,
+                // CueDuration lets a player keep a subtitle cue on screen
+                // until it ends; FFmpeg only sets it for subtitles.
+                duration: if media_type == MediaType::Subtitle {
+                    duration
+                } else {
+                    0
+                },
             });
         }
         trace!(
@@ -944,6 +987,7 @@ impl MuxerFactory for MatroskaMuxerFactory {
                 .union(OutputFormatFlags::TS_NONSTRICT),
             audio_codec: CodecId::Vorbis,
             video_codec: CodecId::H264,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
@@ -967,6 +1011,7 @@ impl MuxerFactory for WebmMuxerFactory {
                 .union(OutputFormatFlags::TS_NONSTRICT),
             audio_codec: CodecId::Opus,
             video_codec: CodecId::Vp9,
+            subtitle_codec: CodecId::None,
         };
         &DESC
     }
@@ -1069,6 +1114,14 @@ mod tests {
         let mut params = CodecParameters::new(codec_id, MediaType::Video);
         params.width = w;
         params.height = h;
+        let mut stream = Stream::new(0, params);
+        stream.time_base = Rational::new(1, 1000);
+        stream
+    }
+
+    fn subtitle_stream(codec_id: CodecId, extradata: &[u8]) -> Stream {
+        let mut params = CodecParameters::new(codec_id, MediaType::Subtitle);
+        params.extradata = extradata.to_vec();
         let mut stream = Stream::new(0, params);
         stream.time_base = Rational::new(1, 1000);
         stream
@@ -1203,6 +1256,37 @@ mod tests {
             .position(|w| w == marker)
             .unwrap();
         assert_eq!(&bytes[pos + marker.len()..pos + marker.len() + 4], &payload);
+    }
+
+    /// Subtitle packets with a duration are BlockGroups: a Block with a
+    /// zero flags byte (no keyframe bit), a BlockDuration child, and a
+    /// CueDuration in the index.
+    #[test]
+    fn subtitle_blockgroup_layout() {
+        let bytes = write_file(
+            Mode::Matroska,
+            &[subtitle_stream(CodecId::SubSrt, &[])],
+            &[(0, 0, 1000, b"Hello", true)],
+            true,
+        );
+        assert!(bytes.windows(11).any(|w| w == b"S_TEXT/UTF8"));
+        assert!(bytes.windows(3).any(|w| w == [0x83, 0x81, 0x11]));
+        // BlockGroup size 15 = Block (11) + BlockDuration (4).
+        let group = [
+            0xa0, 0x8f, // BlockGroup, size 15
+            0xa1, 0x89, // Block, size 9
+            0x81, // track 1
+            0x00, 0x00, // relative timestamp 0
+            0x00, // flags: no keyframe bit in a Block
+            b'H', b'e', b'l', b'l', b'o', // payload
+            0x9b, 0x82, 0x03, 0xe8, // BlockDuration 1000
+        ];
+        assert!(
+            bytes.windows(group.len()).any(|w| w == group),
+            "missing BlockGroup/Block/BlockDuration layout"
+        );
+        // The cue point for the subtitle carries the same duration.
+        assert!(bytes.windows(4).any(|w| w == [0xb2, 0x82, 0x03, 0xe8]));
     }
 
     #[test]

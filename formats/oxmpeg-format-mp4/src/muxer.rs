@@ -42,6 +42,27 @@ pub struct TrackState {
     pub has_cts: bool,
 
     pub duration_ts: u64,
+
+    /// Samples trimmed from the start of the track by the edit list
+    /// (encoder priming), accumulated from packet trims.
+    pub edit_trim_start: u64,
+    /// Samples trimmed from the end of the track by the edit list
+    /// (encoder padding), accumulated from packet trims.
+    pub edit_trim_end: u64,
+}
+
+impl TrackState {
+    /// Media duration left after the edit-list trims.
+    pub fn presentation_duration_ts(&self) -> u64 {
+        self.duration_ts
+            .saturating_sub(self.edit_trim_start)
+            .saturating_sub(self.edit_trim_end)
+    }
+
+    /// Whether the track needs an edit list for priming/padding trims.
+    pub fn has_edit_list(&self) -> bool {
+        self.edit_trim_start > 0 || self.edit_trim_end > 0
+    }
 }
 
 /// Options for controlling MP4 muxer behavior.
@@ -150,6 +171,8 @@ impl Muxer for Mp4Muxer {
                 cts_offsets: Vec::new(),
                 has_cts: false,
                 duration_ts: 0,
+                edit_trim_start: 0,
+                edit_trim_end: 0,
             });
         }
 
@@ -229,6 +252,14 @@ impl Muxer for Mp4Muxer {
         track.cts_offsets.push(cts_offset);
         if cts_offset != 0 {
             track.has_cts = true;
+        }
+
+        // Encoder priming/padding trims become the track's edit list. They
+        // are counted in decoded samples, which equal media time units for
+        // audio (the track timescale is the sample rate).
+        if track.media_type == MediaType::Audio {
+            track.edit_trim_start += u64::from(packet.trim_start);
+            track.edit_trim_end += u64::from(packet.trim_end);
         }
 
         Ok(())
@@ -748,6 +779,8 @@ mod tests {
             cts_offsets: vec![0],
             has_cts: false,
             duration_ts: u32::MAX as u64 + 1000, // exceeds u32
+            edit_trim_start: 0,
+            edit_trim_end: 0,
         };
 
         let moov = atoms::write_moov(&[track], 1000, &[]);
@@ -1207,6 +1240,119 @@ mod tests {
         assert_eq!(trak_count, 2);
         assert!(data.windows(4).any(|w| w == b"mp4a"));
         assert!(data.windows(4).any(|w| w == b"avc1"));
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// Locate the first `elst` entry in a muxed file and read the version-0
+    /// fields: (segment duration, media time).
+    fn find_elst(data: &[u8]) -> Option<(u32, i32)> {
+        let pos = data.windows(4).position(|w| w == b"elst")?;
+        assert_eq!(data[pos + 4], 0, "expected a version-0 elst");
+        let entry_count = u32::from_be_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+        assert_eq!(entry_count, 1);
+        let duration = u32::from_be_bytes(data[pos + 12..pos + 16].try_into().unwrap());
+        let media_time = i32::from_be_bytes(data[pos + 16..pos + 20].try_into().unwrap());
+        Some((duration, media_time))
+    }
+
+    /// Encoder priming/padding reported on packets must become an edit list
+    /// that trims them, and reading the file back must restore the same trims.
+    #[test]
+    fn test_edit_list_written_for_priming() {
+        let tmp_path = "/tmp/oxmpeg_test_mp4_editlist.m4a";
+
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 48000;
+        params.channel_layout.nb_channels = 1;
+        params.extradata = vec![0x11, 0x88]; // AAC-LC 48 kHz mono
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+
+        for i in 0..3 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0u8; 64]);
+            pkt.stream_index = 0;
+            pkt.pts = i * 1024;
+            pkt.dts = i * 1024;
+            pkt.duration = 1024;
+            pkt.flags = PacketFlags::KEY;
+            if i == 0 {
+                pkt.trim_start = 1024; // priming
+            }
+            if i == 2 {
+                pkt.trim_end = 128; // padding
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).expect("read file");
+
+        // 3072 coded samples - 1024 priming - 128 padding = 1920 kept, which
+        // is 40 in the 1000-unit movie timescale (rounded up).
+        let (duration, media_time) = find_elst(&data).expect("elst written");
+        assert_eq!(duration, 40);
+        assert_eq!(media_time, 1024);
+
+        // Demuxing maps the edit list back onto the packets.
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams[0].duration, 1920);
+        let mut trims = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            trims.push((pkt.trim_start, pkt.trim_end));
+        }
+        assert_eq!(trims, vec![(1024, 0), (0, 0), (0, 128)]);
+
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// A track without priming/padding gets no edit list.
+    #[test]
+    fn test_video_only_has_no_edit_list() {
+        let tmp_path = "/tmp/oxmpeg_test_mp4_no_editlist.mp4";
+
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for i in 0..3 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0u8; 100]);
+            pkt.stream_index = 0;
+            pkt.pts = i;
+            pkt.dts = i;
+            pkt.duration = 1;
+            pkt.flags = PacketFlags::KEY;
+            // Trims are an audio priming concept; a video track must ignore
+            // them rather than grow a spurious edit list.
+            pkt.trim_start = 1;
+            pkt.trim_end = 1;
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).unwrap();
+        assert!(
+            !data.windows(4).any(|w| w == b"edts"),
+            "video track must not get an edit list"
+        );
         std::fs::remove_file(tmp_path).ok();
     }
 
