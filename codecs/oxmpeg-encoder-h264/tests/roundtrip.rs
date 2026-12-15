@@ -2125,3 +2125,293 @@ fn b_mixed_partitions_decode_identically_with_ffmpeg() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// CRF (constant quality) and VBV
+// ---------------------------------------------------------------------------
+
+/// Encode `frames` with the given options, returning one `(bytes, QP)` pair
+/// per coded picture and the concatenated stream.
+fn encode_with_qps(enc: &mut H264Encoder, frames: &[Frame]) -> (Vec<Vec<u8>>, Vec<(usize, u8)>) {
+    let mut packets = Vec::new();
+    let mut qps = Vec::new();
+    for frame in frames {
+        enc.send_frame(Some(frame)).unwrap();
+        let packet = enc.receive_packet().unwrap();
+        qps.push((packet.data.data().len(), enc.current_qp()));
+        packets.push(packet.data.data().to_vec());
+    }
+    enc.send_frame(None).unwrap();
+    assert_eq!(enc.receive_packet().unwrap_err(), Error::Eof);
+    (packets, qps)
+}
+
+/// Higher crf must mean fewer bits and lower mean PSNR, every crf stream must
+/// decode identically in both decoders, and the adaptive QP must stay inside
+/// the documented `crf +- 6` band.
+#[test]
+fn crf_is_monotonic_and_decodes_identically() {
+    let frames = moving_clip(96, 64, 30);
+    let mut results: Vec<(u8, usize, f64)> = Vec::new();
+    for crf in [18u8, 26, 34] {
+        let mut enc = H264Encoder::new(&builder_with(
+            96,
+            64,
+            &[("crf", &crf.to_string()), ("framerate", "30")],
+        ))
+        .unwrap();
+        let (packets, qps) = encode_with_qps(&mut enc, &frames);
+        for (_, qp) in &qps {
+            assert!(
+                (crf.saturating_sub(6)..=crf + 6).contains(qp),
+                "crf {crf}: QP {qp} outside the documented band"
+            );
+        }
+        let stream: Vec<u8> = packets.concat();
+        let total = stream.len();
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len());
+        let psnr_db = mean_psnr(&frames, &decoded);
+        println!("crf {crf}: {total} bytes, mean PSNR {psnr_db:.2} dB");
+        if let Some(bin) = ffmpeg_bin() {
+            let ff_frames = ffmpeg_framecrc(&bin, &stream, &format!("crf{crf}"));
+            let ox_frames = oxmpeg_framecrc(&stream);
+            assert_eq!(ff_frames, ox_frames, "crf {crf}: framecrc differs");
+        }
+        results.push((crf, total, psnr_db));
+    }
+    for pair in results.windows(2) {
+        assert!(
+            pair[1].1 < pair[0].1,
+            "bits must fall as crf rises: {results:?}"
+        );
+        assert!(
+            pair[1].2 < pair[0].2,
+            "PSNR must fall as crf rises: {results:?}"
+        );
+    }
+}
+
+/// The constant-quality adaptation must actually move: flat pictures are
+/// coded coarser than their target and textured ones finer.
+#[test]
+fn crf_adapts_qp_around_the_target() {
+    let flat = yuv420_frame(96, 64, |_, _| 128, |_, _| 128, |_, _| 128);
+    let textured = moving_clip(96, 64, 1).remove(0);
+    let mut frames = Vec::new();
+    for _ in 0..6 {
+        frames.push(flat.clone());
+        frames.push(textured.clone());
+    }
+    let mut enc = H264Encoder::new(&builder_with(96, 64, &[("crf", "26")])).unwrap();
+    let (_, qps) = encode_with_qps(&mut enc, &frames);
+    let qps: Vec<u8> = qps.into_iter().map(|(_, qp)| qp).collect();
+    let flat_qps: Vec<u8> = qps.iter().step_by(2).copied().collect();
+    let textured_qps: Vec<u8> = qps.iter().skip(1).step_by(2).copied().collect();
+    println!("crf adaptive QP: flat {flat_qps:?}, textured {textured_qps:?}");
+    assert!(
+        flat_qps.iter().min() > textured_qps.iter().max(),
+        "flat {flat_qps:?} vs textured {textured_qps:?}"
+    );
+}
+
+/// crf 0 is the finest quantization the transform supports: near-lossless
+/// (very high PSNR), but not lossless - only I_PCM is.
+#[test]
+fn crf_zero_is_near_lossless() {
+    let frames = moving_clip(96, 64, 10);
+    let mut enc = H264Encoder::new(&builder_with(96, 64, &[("crf", "0")])).unwrap();
+    let (packets, qps) = encode_with_qps(&mut enc, &frames);
+    let stream: Vec<u8> = packets.concat();
+    let decoded = decode(&stream);
+    let psnr_db = mean_psnr(&frames, &decoded);
+    println!(
+        "crf 0: mean PSNR {psnr_db:.2} dB, QPs {:?}",
+        qps.iter().map(|q| q.1).collect::<Vec<_>>()
+    );
+    assert!(psnr_db > 40.0, "crf 0 PSNR {psnr_db:.2} dB");
+}
+
+/// Out-of-range or unparsable crf values are rejected.
+#[test]
+fn crf_out_of_range_is_rejected() {
+    for crf in ["-1", "52", "abc"] {
+        let mut b = builder(64, 48);
+        b.options.set("crf", crf);
+        assert!(H264Encoder::new(&b).is_err(), "crf {crf} accepted");
+    }
+    let mut b = builder(64, 48);
+    b.options.set("crf", "0");
+    assert!(H264Encoder::new(&b).is_ok());
+    b.options.set("crf", "51");
+    assert!(H264Encoder::new(&b).is_ok());
+}
+
+/// A tight VBV bucket must not spend more than the unconstrained stream, and
+/// the protected stream must still decode identically in both decoders.
+#[test]
+fn vbv_caps_spending_under_a_tight_bucket() {
+    let frames = moving_clip(96, 64, 20);
+    let options = [("qp", "22"), ("framerate", "30")];
+    let mut plain = H264Encoder::new(&builder_with(96, 64, &options)).unwrap();
+    let (plain_packets, _) = encode_with_qps(&mut plain, &frames);
+    let plain_total: usize = plain_packets.iter().map(Vec::len).sum();
+
+    let mut vbv_options = options.to_vec();
+    vbv_options.push(("maxrate", "60000"));
+    vbv_options.push(("bufsize", "30000"));
+    let mut capped = H264Encoder::new(&builder_with(96, 64, &vbv_options)).unwrap();
+    let (capped_packets, _) = encode_with_qps(&mut capped, &frames);
+    let capped_total: usize = capped_packets.iter().map(Vec::len).sum();
+    println!("vbv: plain {plain_total} bytes, capped {capped_total} bytes");
+    assert!(
+        capped_total < plain_total,
+        "VBV did not reduce spending: {capped_total} vs {plain_total}"
+    );
+    // The QP raise is applied to the coded picture, not to the reported
+    // anchor, so its effect is visible as lower quality at fewer bits.
+    let plain_stream: Vec<u8> = plain_packets.concat();
+    let capped_stream: Vec<u8> = capped_packets.concat();
+    let plain_psnr = mean_psnr(&frames, &decode(&plain_stream));
+    let capped_psnr = mean_psnr(&frames, &decode(&capped_stream));
+    println!("vbv: plain {plain_psnr:.2} dB, capped {capped_psnr:.2} dB");
+    assert!(
+        capped_psnr < plain_psnr,
+        "VBV did not coarsen the pictures: {capped_psnr:.2} vs {plain_psnr:.2} dB"
+    );
+
+    let stream = capped_stream;
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    if let Some(bin) = ffmpeg_bin() {
+        let ff_frames = ffmpeg_framecrc(&bin, &stream, "vbv");
+        let ox_frames = oxmpeg_framecrc(&stream);
+        assert_eq!(ff_frames, ox_frames, "vbv framecrc differs");
+    }
+}
+// ---------------------------------------------------------------------------
+// RD sweep (development tool, not a gate)
+// ---------------------------------------------------------------------------
+
+/// Builds a frame from tightly packed yuv420p bytes.
+fn yuv420_from_bytes(data: &[u8], width: u32, height: u32) -> Frame {
+    let w = width as usize;
+    let h = height as usize;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+    let video = frame.video_mut().unwrap();
+    push_plane(video, width, height, &|x, y| {
+        data[y as usize * w + x as usize]
+    });
+    push_plane(video, cw as u32, ch as u32, &|x, y| {
+        data[w * h + y as usize * cw + x as usize]
+    });
+    push_plane(video, cw as u32, ch as u32, &|x, y| {
+        data[w * h + cw * ch + y as usize * cw + x as usize]
+    });
+    frame
+}
+
+/// Rate-control RD sweep over raw yuv420p clips in `OXMPEG_RD_CLIP_DIR`
+/// (named `<clip>.yuv`), printing `clip,mode,value,bytes,psnr` per point and
+/// checking every stream against FFmpeg's framecrc. Run with:
+///
+/// ```sh
+/// OXMPEG_RD_CLIP_DIR=/var/cache/zstd5/h264-crf/clips \
+///   cargo test -p oxmpeg-encoder-h264 --test roundtrip rd_sweep -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "development RD sweep, not a gate"]
+fn rd_sweep() {
+    let Ok(dir) = std::env::var("OXMPEG_RD_CLIP_DIR") else {
+        eprintln!("OXMPEG_RD_CLIP_DIR not set, skipping the sweep");
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let clips = [
+        ("camp_mot352", 352u32, 288u32),
+        ("testsrc2", 176, 144),
+        ("mandelbrot", 176, 144),
+        ("mixed", 176, 144),
+    ];
+    let qps = [18u8, 22, 26, 30, 34];
+    let bitrates = [120_000u64, 240_000];
+    println!("clip,mode,value,bytes,psnr");
+    for (name, w, h) in clips {
+        let Ok(raw) = std::fs::read(dir.join(format!("{name}.yuv"))) else {
+            continue;
+        };
+        let frame_bytes = (w * h * 3 / 2) as usize;
+        let frames: Vec<Frame> = raw
+            .chunks_exact(frame_bytes)
+            .map(|data| yuv420_from_bytes(data, w, h))
+            .collect();
+        if frames.is_empty() {
+            continue;
+        }
+        for qp in qps {
+            sweep_point(
+                &frames,
+                w,
+                h,
+                name,
+                "qp",
+                &qp.to_string(),
+                &[("qp", &qp.to_string())],
+            );
+        }
+        for crf in qps {
+            sweep_point(
+                &frames,
+                w,
+                h,
+                name,
+                "crf",
+                &crf.to_string(),
+                &[("crf", &crf.to_string())],
+            );
+        }
+        for br in bitrates {
+            sweep_point(
+                &frames,
+                w,
+                h,
+                name,
+                "bitrate",
+                &br.to_string(),
+                &[("bitrate", &br.to_string()), ("qp", "26")],
+            );
+        }
+    }
+}
+
+/// Encodes one RD point, checks both decoders against each other and prints
+/// its `clip,mode,value,bytes,psnr` CSV line.
+fn sweep_point(
+    frames: &[Frame],
+    w: u32,
+    h: u32,
+    name: &str,
+    mode: &str,
+    value: &str,
+    opts: &[(&str, &str)],
+) {
+    let mut options: Vec<(&str, &str)> = opts.to_vec();
+    options.push(("framerate", "25"));
+    let mut enc = H264Encoder::new(&builder_with(w, h, &options)).unwrap();
+    let (packets, _) = encode_with_qps(&mut enc, frames);
+    let stream: Vec<u8> = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len(), "{name} {mode} {value}");
+    let psnr_db = mean_psnr(frames, &decoded);
+    if let Some(bin) = ffmpeg_bin() {
+        let ff_frames = ffmpeg_framecrc(&bin, &stream, "sweep");
+        let ox_frames = oxmpeg_framecrc(&stream);
+        assert_eq!(
+            ff_frames, ox_frames,
+            "{name} {mode} {value}: framecrc differs"
+        );
+    }
+    println!("{name},{mode},{value},{},{psnr_db:.4}", stream.len());
+}

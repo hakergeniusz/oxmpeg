@@ -37,8 +37,8 @@ use crate::nal::{
 use crate::params::EncoderParams;
 use crate::picture::PaddedPlanes;
 use crate::rate_control::{
-    PassOneStat, PictureKind, RateControl, TWO_PASS_ALPHA, TwoPassConfig, TwoPassStats,
-    TwoPassUnit, resolve_bitrate, resolve_fps,
+    CrfControl, PassOneStat, PictureKind, RateControl, TWO_PASS_ALPHA, TwoPassConfig, TwoPassStats,
+    TwoPassUnit, Vbv, luma_complexity, resolve_bitrate, resolve_fps, resolve_vbv,
 };
 
 /// Default quantization parameter.
@@ -143,6 +143,10 @@ pub struct H264Encoder {
     /// Set while the analysis pass codes pictures, so scheduling runs even
     /// though the pass-2 plan does not exist yet.
     in_pass1: bool,
+    /// Constant-quality controller, when a `crf` target was requested.
+    crf_control: Option<CrfControl>,
+    /// Optional leaky-bucket VBV constraint applied as a QP floor.
+    vbv: Option<Vbv>,
     /// Code every macroblock as I_PCM (lossless, all pictures IDR).
     force_pcm: bool,
     /// Allow the rate-distortion I_PCM fallback for I_16x16 macroblocks.
@@ -367,9 +371,26 @@ impl H264Encoder {
         }
 
         // Rate control (see rate_control.rs): a target bitrate turns the
-        // fixed `qp` into the base QP the controller adjusts around.
+        // fixed `qp` into the base QP the controller adjusts around; `crf`
+        // selects constant quality instead and wins over the bitrate. The
+        // VBV constraint applies on top of any mode.
+        let crf = match builder.options.get("crf") {
+            Some(raw) => {
+                let value: i64 = raw.parse().map_err(|_| Error::InvalidArgument)?;
+                if !(0..=51).contains(&value) {
+                    return Err(Error::InvalidArgument);
+                }
+                Some(value as u8)
+            }
+            None => None,
+        };
         let target_bitrate = resolve_bitrate(builder)?;
         let frame_rate = resolve_fps(builder)?;
+        // The VBV constraint applies on top of any mode; it resolves its
+        // fallback refill rate against the requested bitrate, if any.
+        let vbv = resolve_vbv(builder, target_bitrate)?.map(Vbv::new);
+        // A CRF session reports no bitrate target: the mode is not bitrate-driven.
+        let target_bitrate = if crf.is_some() { None } else { target_bitrate };
         // Two-pass VBR: the first pass measures the sequence, the second
         // spends the bitrate on it. It needs a bitrate to allocate toward.
         let two_pass = builder.options.get_bool("two_pass").unwrap_or(false);
@@ -451,6 +472,7 @@ impl H264Encoder {
             // complexity of B pictures.
             b_qp_offset = 0;
         }
+        let crf_control = crf.map(CrfControl::new);
 
         let mut params = params;
         params.high_profile = i8x8;
@@ -481,6 +503,8 @@ impl H264Encoder {
             stats_in,
             pass1_kinds,
             rc_unit,
+            crf_control,
+            vbv,
             force_pcm,
             pcm_fallback,
             cabac,
@@ -1495,6 +1519,11 @@ impl H264Encoder {
             PicKind::P => PictureKind::P,
             PicKind::B => PictureKind::B,
         };
+        let video = frame.video().ok_or(Error::InvalidData)?;
+        if video.width != self.params.width || video.height != self.params.height {
+            return Err(Error::InvalidArgument);
+        }
+        let mut picture = Picture::new(video, self.params.mb_width, self.params.mb_height)?;
         // Rate control sets this picture's QP from the sizes of the pictures
         // coded so far and this picture type's share of the budget; the first
         // picture keeps the base QP. The plan index is the display position
@@ -1511,20 +1540,30 @@ impl H264Encoder {
         if let Some(rc) = &self.rate_control {
             self.qp = rc.qp_for_picture(rc_kind, plan_index);
         }
+        // Constant quality shifts the QP against the running average
+        // complexity of the source pictures (see rate_control.rs).
+        if let Some(crf) = &mut self.crf_control {
+            let complexity = luma_complexity(
+                &picture.source.luma,
+                self.params.mb_width as usize * 16,
+                self.params.width as usize,
+                self.params.height as usize,
+            );
+            self.qp = crf.qp_for_picture(complexity);
+        }
         // B pictures are not references: a coarser QP spends fewer bits
         // without propagating the error.
-        let picture_qp = if kind == PicKind::B {
+        let mut picture_qp = if kind == PicKind::B {
             (i32::from(self.qp) + self.b_qp_offset).clamp(0, 51) as u8
         } else {
             self.qp
         };
+        // VBV: raise the QP when the leaky bucket is running dry.
+        if let Some(vbv) = &self.vbv {
+            picture_qp = (i32::from(picture_qp) + vbv.qp_offset()).clamp(0, 51) as u8;
+        }
         let saved_qp = self.qp;
         self.qp = picture_qp;
-        let video = frame.video().ok_or(Error::InvalidData)?;
-        if video.width != self.params.width || video.height != self.params.height {
-            return Err(Error::InvalidArgument);
-        }
-        let mut picture = Picture::new(video, self.params.mb_width, self.params.mb_height)?;
         let is_idr = kind == PicKind::I;
         if is_idr {
             self.idr_display_base = display;
@@ -1633,6 +1672,9 @@ impl H264Encoder {
         }
         if let Some(rc) = &mut self.rate_control {
             rc.record_picture(bits, rc_kind, plan_index);
+        }
+        if let Some(vbv) = &mut self.vbv {
+            vbv.record(bits, self.frame_rate);
         }
 
         self.qp = saved_qp;
