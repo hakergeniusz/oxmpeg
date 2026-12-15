@@ -182,8 +182,10 @@ const STANDARD: &[StdRow] = &[
         ],
         &[
             (TYPE_SCE, 2, 2, AAC_CHANNEL_FRONT),
-            (TYPE_CPE, 0, 1, AAC_CHANNEL_FRONT),
+            // The inner front pair is coded first (`aac_chan_maps` row 7):
+            // strict decoders assign the first front CPE to FLC/FRC.
             (TYPE_CPE, 6, 7, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 0, 1, AAC_CHANNEL_FRONT),
             (TYPE_CPE, 4, 5, AAC_CHANNEL_BACK),
             (TYPE_LFE, 3, 3, AAC_CHANNEL_LFE),
         ],
@@ -267,14 +269,23 @@ fn layout_def_pce(layout: &ChannelLayout) -> Option<LayoutDef> {
 
     let index = |ch: Channel| layout.channels.iter().position(|&c| c == ch);
 
-    // Front group: center first, then pairs (FL/FR, FLC/FRC).
+    // Front group: center first, then pairs. With both front pairs present
+    // the inner pair (FLC/FRC) comes first, matching the decoder's strict
+    // assignment order.
     if let Some(i) = index(Channel::FrontCenter) {
         push(TYPE_SCE, AAC_CHANNEL_FRONT, [i, i]);
     }
-    for (l, r) in [
+    let mut front_pairs = [
         (Channel::FrontLeft, Channel::FrontRight),
         (Channel::FrontLeftOfCenter, Channel::FrontRightOfCenter),
-    ] {
+    ];
+    if front_pairs
+        .iter()
+        .all(|&(l, r)| index(l).is_some() && index(r).is_some())
+    {
+        front_pairs.reverse();
+    }
+    for (l, r) in front_pairs {
         if let (Some(a), Some(b)) = (index(l), index(r)) {
             push(TYPE_CPE, AAC_CHANNEL_FRONT, [a, b]);
         }
@@ -320,13 +331,15 @@ fn layout_def_pce(layout: &ChannelLayout) -> Option<LayoutDef> {
     })
 }
 
-/// Write one Program Config Element (`put_pce`, without the height
-/// extension the encoder never needs).
+/// Write the body of one Program Config Element (`put_pce`, without the
+/// height extension the encoder never needs): element instance tag, object
+/// type, sampling index, element counts and tags, alignment and a
+/// zero-length comment.
 ///
-/// The PCE is followed by a zero-length comment and byte alignment, so the
-/// first channel element starts on a byte boundary.
-pub fn write_pce(bw: &mut BitWriter, def: &LayoutDef, sampling_index: u8) {
-    bw.put_bits(3, TYPE_PCE as u32);
+/// The PCE is aligned within its own enclosing bitstream, so the caller must
+/// have started the writer at the PCE's position (raw audio block or
+/// AudioSpecificConfig).
+pub fn write_pce_body(bw: &mut BitWriter, def: &LayoutDef, sampling_index: u8) {
     bw.put_bits(4, 0); // element_instance_tag
     bw.put_bits(2, 1); // object_type: AAC-LC
     bw.put_bits(4, sampling_index as u32);
@@ -354,6 +367,13 @@ pub fn write_pce(bw: &mut BitWriter, def: &LayoutDef, sampling_index: u8) {
     }
     bw.align();
     bw.put_bits(8, 0); // comment length
+}
+
+/// Write one in-band Program Config Element: the `TYPE_PCE` element id
+/// followed by the PCE body.
+pub fn write_pce(bw: &mut BitWriter, def: &LayoutDef, sampling_index: u8) {
+    bw.put_bits(3, TYPE_PCE as u32);
+    write_pce_body(bw, def, sampling_index);
 }
 
 #[cfg(test)]
@@ -445,6 +465,95 @@ mod tests {
         let def = layout_def(&layout).unwrap();
         assert_eq!(def.chan_config, 5);
         assert_eq!(def.elements[2].input, [3, 4]);
+    }
+
+    #[test]
+    fn config_7_codes_the_inner_front_pair_first() {
+        let layout = ChannelLayout {
+            order: oxmpeg_core::channel_layout::ChannelOrder::Native,
+            nb_channels: 8,
+            channels: vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::BackLeft,
+                Channel::BackRight,
+                Channel::FrontLeftOfCenter,
+                Channel::FrontRightOfCenter,
+            ],
+        };
+        let def = layout_def(&layout).unwrap();
+        assert_eq!(def.chan_config, 7);
+        let front: Vec<(u8, [usize; 2])> = def
+            .elements
+            .iter()
+            .filter(|e| e.position == AAC_CHANNEL_FRONT)
+            .map(|e| (e.tag, e.input))
+            .collect();
+        // Strict decoders assign the first front CPE to FLC/FRC.
+        assert_eq!(
+            front,
+            vec![(TYPE_SCE, [2, 2]), (TYPE_CPE, [6, 7]), (TYPE_CPE, [0, 1]),]
+        );
+    }
+
+    #[test]
+    fn pce_front_pairs_put_the_inner_pair_first() {
+        // 7.0 with both front pairs matches no standard configuration.
+        let layout = ChannelLayout {
+            order: oxmpeg_core::channel_layout::ChannelOrder::Native,
+            nb_channels: 7,
+            channels: vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::FrontLeftOfCenter,
+                Channel::FrontRightOfCenter,
+                Channel::BackLeft,
+                Channel::BackRight,
+            ],
+        };
+        let def = layout_def(&layout).unwrap();
+        assert_eq!(def.chan_config, 0);
+        let front: Vec<[usize; 2]> = def
+            .elements
+            .iter()
+            .filter(|e| e.position == AAC_CHANNEL_FRONT && e.tag == TYPE_CPE)
+            .map(|e| e.input)
+            .collect();
+        assert_eq!(front, vec![[3, 4], [0, 1]]);
+    }
+
+    #[test]
+    fn pce_body_in_audio_specific_config_for_5_1_side() {
+        let layout = ChannelLayout {
+            order: oxmpeg_core::channel_layout::ChannelOrder::Native,
+            nb_channels: 6,
+            channels: vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::SideLeft,
+                Channel::SideRight,
+            ],
+        };
+        let def = layout_def(&layout).unwrap();
+        let mut bw = BitWriter::new();
+        bw.put_bits(5, 2); // AAC-LC
+        bw.put_bits(4, 4); // 44100
+        bw.put_bits(4, 0); // configuration 0
+        bw.put_bits(1, 0); // frame length
+        bw.put_bits(1, 0); // no core coder
+        bw.put_bits(1, 0); // no extension
+        write_pce_body(&mut bw, &def, 4);
+        // The PCE is aligned inside the AudioSpecificConfig, not the raw
+        // block, so the padding differs from the in-band PCE.
+        assert_eq!(
+            bw.finish(),
+            vec![0x12, 0x00, 0x05, 0x08, 0x41, 0x00, 0x01, 0x08, 0x80, 0x00]
+        );
     }
 
     #[test]

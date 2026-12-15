@@ -36,6 +36,184 @@ pub fn sample_rate_index(rate: u32) -> Option<u8> {
         .map(|p| p as u8)
 }
 
+/// MPEG-4 audio element id of a program config element (`ID_PCE`).
+const TYPE_PCE: u32 = 5;
+
+/// MSB-first bit reader for the AudioSpecificConfig (`GetBitContext`
+/// subset). Reads past the end return zero, like FFmpeg's padded input.
+struct BitReader<'a> {
+    data: &'a [u8],
+    index: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, index: 0 }
+    }
+
+    fn get_bits(&mut self, n: usize) -> u32 {
+        let mut value = 0u32;
+        for _ in 0..n {
+            let byte = self.data.get(self.index / 8).copied().unwrap_or(0);
+            let bit = (byte >> (7 - (self.index % 8))) & 1;
+            value = (value << 1) | u32::from(bit);
+            self.index += 1;
+        }
+        value
+    }
+
+    /// `align_get_bits()`: skip to the next byte boundary.
+    fn align(&mut self) {
+        self.index = (self.index + 7) & !7;
+    }
+}
+
+/// MSB-first bit writer over a growing buffer (`PutBitContext` subset).
+#[derive(Default)]
+struct BitWriter {
+    data: Vec<u8>,
+    index: usize,
+}
+
+impl BitWriter {
+    fn put_bits(&mut self, n: usize, value: u32) {
+        for i in (0..n).rev() {
+            if self.index.is_multiple_of(8) {
+                self.data.push(0);
+            }
+            if (value >> i) & 1 != 0 {
+                let byte = self.data.len() - 1;
+                self.data[byte] |= 1 << (7 - (self.index % 8));
+            }
+            self.index += 1;
+        }
+    }
+
+    /// `align_put_bits()`: pad with zeros to the next byte boundary.
+    fn align(&mut self) {
+        while !self.index.is_multiple_of(8) {
+            self.put_bits(1, 0);
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.data
+    }
+}
+
+/// `get_object_type()` from libavcodec/mpeg4audio.c.
+fn get_object_type(gb: &mut BitReader<'_>) -> u32 {
+    let mut object_type = gb.get_bits(5);
+    if object_type == 31 {
+        object_type = 32 + gb.get_bits(6);
+    }
+    object_type
+}
+
+/// `get_sample_rate()` from libavcodec/mpeg4audio.c.
+fn get_sample_rate(gb: &mut BitReader<'_>) -> u32 {
+    let index = gb.get_bits(4);
+    if index == 0x0f {
+        gb.get_bits(24)
+    } else {
+        MPEG4_SAMPLE_RATES.get(index as usize).copied().unwrap_or(0)
+    }
+}
+
+/// `ff_pce_copy_bits()` from libavcodec/mpeg4audio_copy_pce.h.
+fn pce_copy_bits(pb: &mut BitWriter, gb: &mut BitReader<'_>, n: usize) -> u32 {
+    let el = gb.get_bits(n);
+    pb.put_bits(n, el);
+    el
+}
+
+/// `ff_copy_pce_data()`: copy one PCE, re-aligning it inside `pb`'s own
+/// bitstream. Returns the number of channel elements copied.
+fn copy_pce_data(pb: &mut BitWriter, gb: &mut BitReader<'_>) -> u32 {
+    pce_copy_bits(pb, gb, 10); // tag, object type, sampling index
+    let mut five_bit_ch = pce_copy_bits(pb, gb, 4); // front
+    five_bit_ch += pce_copy_bits(pb, gb, 4); // side
+    five_bit_ch += pce_copy_bits(pb, gb, 4); // back
+    let mut four_bit_ch = pce_copy_bits(pb, gb, 2); // LFE
+    four_bit_ch += pce_copy_bits(pb, gb, 3); // assoc data
+    five_bit_ch += pce_copy_bits(pb, gb, 4); // coupling
+    if pce_copy_bits(pb, gb, 1) != 0 {
+        pce_copy_bits(pb, gb, 4); // mono mixdown
+    }
+    if pce_copy_bits(pb, gb, 1) != 0 {
+        pce_copy_bits(pb, gb, 4); // stereo mixdown
+    }
+    if pce_copy_bits(pb, gb, 1) != 0 {
+        pce_copy_bits(pb, gb, 3); // matrix mixdown
+    }
+    let mut bits = (five_bit_ch * 5 + four_bit_ch * 4) as usize;
+    while bits > 16 {
+        pce_copy_bits(pb, gb, 16);
+        bits -= 16;
+    }
+    if bits != 0 {
+        pce_copy_bits(pb, gb, bits);
+    }
+    pb.align();
+    gb.align();
+    let mut comment_size = pce_copy_bits(pb, gb, 8);
+    while comment_size > 0 {
+        pce_copy_bits(pb, gb, 8);
+        comment_size -= 1;
+    }
+    five_bit_ch + four_bit_ch
+}
+
+/// AudioSpecificConfig fields the ADTS muxer needs.
+#[derive(Debug)]
+struct AscInfo {
+    /// ADTS channel configuration (0 for PCE-based streams).
+    chan_config: u8,
+    /// In-band PCE element to prepend to the first raw data block.
+    pce: Option<Vec<u8>>,
+}
+
+/// Parse an AudioSpecificConfig (`adts_decode_extradata`): the channel
+/// configuration for the ADTS header and, for configuration 0, the PCE
+/// rewritten as an in-band element.
+fn parse_asc(asc: &[u8]) -> Result<AscInfo> {
+    let mut gb = BitReader::new(asc);
+    let mut object_type = get_object_type(&mut gb);
+    let _sample_rate = get_sample_rate(&mut gb);
+    let chan_config = gb.get_bits(4) as u8;
+
+    if object_type == 5 || object_type == 29 {
+        let _ext_sample_rate = get_sample_rate(&mut gb);
+        object_type = get_object_type(&mut gb);
+    }
+    // ADTS carries the profile in two bits (object type minus one).
+    if object_type == 0 || object_type > 4 {
+        return Err(Error::InvalidData);
+    }
+    if chan_config > 7 {
+        return Err(Error::InvalidData);
+    }
+
+    // GASpecificConfig flags.
+    gb.get_bits(1); // frame length
+    if gb.get_bits(1) != 0 {
+        gb.get_bits(14); // core coder delay
+    }
+    gb.get_bits(1); // extension
+
+    let mut pce = None;
+    if chan_config == 0 {
+        let mut pb = BitWriter::default();
+        pb.put_bits(3, TYPE_PCE);
+        if copy_pce_data(&mut pb, &mut gb) == 0 {
+            // Configuration 0 without a PCE cannot describe its layout.
+            return Err(Error::InvalidData);
+        }
+        pce = Some(pb.finish());
+    }
+    Ok(AscInfo { chan_config, pce })
+}
+
 /// Map a channel layout to the ADTS channel configuration.
 ///
 /// Explicit layouts matching a standard configuration (1-7) map to it;
@@ -147,6 +325,12 @@ pub struct AdtsMuxer {
     profile: u8,
     sample_rate_index: u8,
     channel_config: u8,
+    /// In-band PCE to prepend to the next packet (configuration 0).
+    pce_data: Vec<u8>,
+    /// `pce_data` has not been written yet.
+    pce_pending: bool,
+    /// A PCE (in-band or transferred) was already written for this stream.
+    pce_written: bool,
     initialized: bool,
 }
 
@@ -166,6 +350,20 @@ impl AdtsMuxer {
         let idx = sample_rate_index(par.sample_rate).ok_or(Error::InvalidArgument)?;
         self.sample_rate_index = idx;
         self.channel_config = channel_config(&par.channel_layout);
+        self.pce_data.clear();
+        self.pce_pending = false;
+        self.pce_written = false;
+        if !par.extradata.is_empty() {
+            // The AudioSpecificConfig is authoritative for the header
+            // configuration; configuration 0 carries the PCE a decoder
+            // needs before the first audio element.
+            let info = parse_asc(&par.extradata)?;
+            self.channel_config = info.chan_config;
+            if let Some(pce) = info.pce {
+                self.pce_data = pce;
+                self.pce_pending = true;
+            }
+        }
         self.profile = 1; // AAC-LC: object type 2 minus one
         self.initialized = true;
         trace!(
@@ -191,15 +389,35 @@ impl Muxer for AdtsMuxer {
         if !self.initialized {
             return Err(Error::InvalidArgument);
         }
+        // Configuration 0 needs a PCE in the first raw data block: either the
+        // packet already carries one or it is transferred from the
+        // AudioSpecificConfig. Anything else cannot be configured.
+        let starts_with_pce = data.first().is_some_and(|b| (b >> 5) as u32 == TYPE_PCE);
+        let mut pce_prefix: &[u8] = &[];
+        if self.channel_config == 0 {
+            if starts_with_pce {
+                self.pce_pending = false;
+                self.pce_written = true;
+            } else if self.pce_pending {
+                self.pce_pending = false;
+                self.pce_written = true;
+                pce_prefix = &self.pce_data;
+            } else if !self.pce_written {
+                return Err(Error::InvalidData);
+            }
+        }
         let mut hdr = [0u8; ADTS_HEADER_SIZE];
         write_adts_header(
             &mut hdr,
             self.profile,
             self.sample_rate_index,
             self.channel_config,
-            ADTS_HEADER_SIZE + data.len(),
+            ADTS_HEADER_SIZE + pce_prefix.len() + data.len(),
         )?;
         io.write_bytes(&hdr)?;
+        if !pce_prefix.is_empty() {
+            io.write_bytes(pce_prefix)?;
+        }
         io.write_bytes(data)?;
         Ok(())
     }
@@ -236,8 +454,184 @@ inventory::submit!(&AdtsMuxerFactory as &dyn MuxerFactory);
 
 #[cfg(test)]
 mod tests {
+    use std::io::SeekFrom;
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use oxmpeg_codec_aac::adts::parse_adts_header_buf;
+    use oxmpeg_core::channel_layout::{Channel, ChannelLayout, ChannelOrder};
+    use oxmpeg_core::media_type::MediaType;
+    use oxmpeg_format::demuxer::Stream;
+    use oxmpeg_format::io::{BufferedIo, IoContext};
+
+    /// In-memory seekable IO shared with the caller.
+    struct MemoryIo {
+        shared: Arc<Mutex<Vec<u8>>>,
+        pos: usize,
+    }
+
+    impl MemoryIo {
+        fn new() -> (Self, Arc<Mutex<Vec<u8>>>) {
+            let shared = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    shared: Arc::clone(&shared),
+                    pos: 0,
+                },
+                shared,
+            )
+        }
+    }
+
+    impl IoContext for MemoryIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let shared = self.shared.lock().unwrap();
+            let n = buf.len().min(shared.len().saturating_sub(self.pos));
+            buf[..n].copy_from_slice(&shared[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let mut shared = self.shared.lock().unwrap();
+            let end = self.pos + buf.len();
+            if end > shared.len() {
+                shared.resize(end, 0);
+            }
+            shared[self.pos..end].copy_from_slice(buf);
+            self.pos = end;
+            Ok(buf.len())
+        }
+
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            let shared = self.shared.lock().unwrap();
+            let new = match pos {
+                SeekFrom::Start(p) => p as i64,
+                SeekFrom::End(d) => shared.len() as i64 + d,
+                SeekFrom::Current(d) => self.pos as i64 + d,
+            };
+            self.pos = new.max(0) as usize;
+            Ok(self.pos as u64)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(self.shared.lock().unwrap().len() as u64)
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+    }
+
+    /// AudioSpecificConfig of 5.1(side): AAC-LC 44100 configuration 0 with a
+    /// PCE (front SCE0, front CPE0, side CPE1, LFE0).
+    const ASC_5_1_SIDE: [u8; 10] = [0x12, 0x00, 0x05, 0x08, 0x41, 0x00, 0x01, 0x08, 0x80, 0x00];
+    /// The same PCE as an in-band element.
+    const PCE_5_1_SIDE: [u8; 8] = [0xa0, 0xa1, 0x08, 0x20, 0x00, 0x21, 0x10, 0x00];
+
+    /// Mux 5.1(side) packets (configuration 0) with the given extradata.
+    fn mux_5_1_side(extradata: &[u8], packets: &[&[u8]]) -> Result<Vec<u8>> {
+        let layout = ChannelLayout {
+            order: ChannelOrder::Native,
+            nb_channels: 6,
+            channels: vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::SideLeft,
+                Channel::SideRight,
+            ],
+        };
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout = layout;
+        params.extradata = extradata.to_vec();
+        let (io, shared) = MemoryIo::new();
+        let mut out = BufferedIo::new(Box::new(io));
+        let mut muxer = AdtsMuxer::new();
+        muxer.write_header(&mut out, &[Stream::new(0, params)])?;
+        for p in packets {
+            muxer.write_packet(&mut out, &Packet::from_slice(p))?;
+        }
+        muxer.write_trailer(&mut out)?;
+        out.flush()?;
+        let bytes = shared.lock().unwrap().clone();
+        Ok(bytes)
+    }
+
+    #[test]
+    fn asc_pce_is_rewritten_for_the_raw_block() {
+        let info = parse_asc(&ASC_5_1_SIDE).unwrap();
+        assert_eq!(info.chan_config, 0);
+        assert_eq!(info.pce.unwrap(), PCE_5_1_SIDE.to_vec());
+        // Standard configurations keep the two-byte config and no PCE.
+        let info = parse_asc(&[0x12, 0x30]).unwrap();
+        assert_eq!(info.chan_config, 6);
+        assert!(info.pce.is_none());
+    }
+
+    #[test]
+    fn asc_config_zero_without_pce_is_rejected() {
+        assert_eq!(parse_asc(&[0x12, 0x00]).unwrap_err(), Error::InvalidData);
+    }
+
+    #[test]
+    fn config_zero_pce_is_transferred_from_extradata() {
+        let out = mux_5_1_side(&ASC_5_1_SIDE, &[&[0x21, 0x10, 0x00], &[0x21, 0x10, 0x00]]).unwrap();
+        let hdr = parse_adts_header_buf(&out[..ADTS_HEADER_SIZE]).expect("header");
+        assert_eq!(hdr.chan_config, 0);
+        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + 8 + 3);
+        assert_eq!(&out[ADTS_HEADER_SIZE..ADTS_HEADER_SIZE + 8], &PCE_5_1_SIDE);
+        assert_eq!(
+            &out[ADTS_HEADER_SIZE + 8..ADTS_HEADER_SIZE + 8 + 3],
+            &[0x21, 0x10, 0x00]
+        );
+        // The PCE is written once: the second frame is copied unchanged.
+        let second = ADTS_HEADER_SIZE + 8 + 3;
+        let hdr = parse_adts_header_buf(&out[second..second + ADTS_HEADER_SIZE]).expect("header");
+        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + 3);
+        assert_eq!(&out[second + ADTS_HEADER_SIZE..], &[0x21, 0x10, 0x00]);
+    }
+
+    #[test]
+    fn config_zero_preserves_a_packet_pce() {
+        let mut first = PCE_5_1_SIDE.to_vec();
+        first.extend_from_slice(&[0x21, 0x10]);
+        let out = mux_5_1_side(&ASC_5_1_SIDE, &[&first, &[0x21, 0x10]]).unwrap();
+        let hdr = parse_adts_header_buf(&out[..ADTS_HEADER_SIZE]).unwrap();
+        assert_eq!(hdr.frame_length as usize, ADTS_HEADER_SIZE + first.len());
+        assert_eq!(&out[ADTS_HEADER_SIZE..ADTS_HEADER_SIZE + 8], &PCE_5_1_SIDE);
+        let second = ADTS_HEADER_SIZE + first.len();
+        assert_eq!(&out[second + ADTS_HEADER_SIZE..], &[0x21, 0x10]);
+
+        // Without extradata the first packet's PCE is enough for the stream.
+        let out = mux_5_1_side(&[], &[&first, &[0x21, 0x10]]).unwrap();
+        assert_eq!(&out[second + ADTS_HEADER_SIZE..], &[0x21, 0x10]);
+    }
+
+    #[test]
+    fn config_zero_without_any_pce_is_rejected() {
+        // No extradata and no in-band PCE: the decoder could not configure
+        // the stream from a configuration-0 header.
+        assert_eq!(
+            mux_5_1_side(&[], &[&[0x21, 0x10]]).unwrap_err(),
+            Error::InvalidData
+        );
+    }
+
+    #[test]
+    fn asc_channel_config_overrides_the_layout() {
+        // 12 30 is configuration 6 even though the layout maps to 0.
+        let out = mux_5_1_side(&[0x12, 0x30], &[&[0x21, 0x10]]).unwrap();
+        let hdr = parse_adts_header_buf(&out[..ADTS_HEADER_SIZE]).unwrap();
+        assert_eq!(hdr.chan_config, 6);
+        assert_eq!(&out[ADTS_HEADER_SIZE..], &[0x21, 0x10]);
+    }
 
     #[test]
     fn header_roundtrips_through_parser() {

@@ -990,12 +990,26 @@ impl Encoder for AacEncoder {
     /// configuration. MP4 stores it as the `esds` DecoderSpecificInfo.
     fn extradata(&self) -> Option<Vec<u8>> {
         // 5 bits object type (2 = AAC-LC), 4 bits sampling frequency index
-        // (4 = 44100 Hz), 4 bits channel configuration, 3 bits zero.
-        // PCE layouts carry configuration 0: the in-band PCE defines the
-        // layout (a bare channel count would claim a standard config the
-        // stream does not use, e.g. 6 for 5.1(side)).
-        let value = (2u16 << 11) | (4u16 << 7) | ((u16::from(self.layout.chan_config)) << 3);
-        Some(value.to_be_bytes().to_vec())
+        // (4 = 44100 Hz), 4 bits channel configuration, then the three
+        // GASpecificConfig flags.
+        //
+        // PCE layouts carry configuration 0 and append the PCE inside the
+        // config (`put_audio_specific_config`): decoders read it during
+        // initialization, before the first raw block is seen. A bare
+        // channel count would instead claim a standard config the stream
+        // does not use (e.g. 6 for 5.1(side)).
+        let mut bw = BitWriter::new();
+        bw.put_bits(5, 2); // AAC-LC
+        bw.put_bits(4, 4); // 44100 Hz
+        bw.put_bits(4, u32::from(self.layout.chan_config));
+        bw.put_bits(1, 0); // frame length: 1024 samples
+        bw.put_bits(1, 0); // does not depend on core coder
+        bw.put_bits(1, 0); // no extension
+        if self.layout.needs_pce() {
+            let sampling_index = layout::sample_rate_index(self.sample_rate)?;
+            layout::write_pce_body(&mut bw, &self.layout, sampling_index);
+        }
+        Some(bw.finish())
     }
 
     fn flush(&mut self) {

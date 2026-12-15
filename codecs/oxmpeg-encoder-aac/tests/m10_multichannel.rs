@@ -180,7 +180,7 @@ fn read_wav_16(path: &Path) -> (usize, Vec<i16>, Vec<Vec<f32>>) {
 }
 
 /// Encode the 5.1 WAV into raw AAC packets, returning them together with the
-/// per-channel source signal and the window log.
+/// per-channel source signal, the window log and the AudioSpecificConfig.
 fn encode(
     wav_path: &Path,
     layout: ChannelLayout,
@@ -189,6 +189,7 @@ fn encode(
     Vec<Packet>,
     Vec<Vec<f32>>,
     Vec<oxmpeg_encoder_aac::FrameLog>,
+    Vec<u8>,
 ) {
     let (channels, interleaved, source) = read_wav_16(wav_path);
     assert_eq!(channels, CHANNELS);
@@ -221,6 +222,7 @@ fn encode(
         packets.push(p);
     }
     let log = enc.frame_log().to_vec();
+    let extradata = enc.extradata().expect("extradata");
     let mut seq_counts = [0usize; 4];
     for l in &log {
         seq_counts[l.window_sequence as usize] += 1;
@@ -231,17 +233,18 @@ fn encode(
         packets.len(),
         bits as f64 / packets.len().max(1) as f64
     );
-    (packets, source, log)
+    (packets, source, log, extradata)
 }
 
 /// Mux packets into ADTS and return the stream bytes.
-fn mux(packets: &[Packet], layout: &ChannelLayout) -> Vec<u8> {
+fn mux(packets: &[Packet], layout: &ChannelLayout, extradata: Option<&[u8]>) -> Vec<u8> {
     let (io, shared) = MemoryIo::new();
     let mut out = BufferedIo::new(Box::new(io));
     let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
     params.sample_rate = SAMPLE_RATE;
     params.sample_format = SampleFormat::Fltp;
     params.channel_layout = layout.clone();
+    params.extradata = extradata.unwrap_or_default().to_vec();
     let stream = Stream::new(0, params);
     let mut muxer = AdtsMuxer::new();
     muxer.write_header(&mut out, &[stream]).expect("mux header");
@@ -420,9 +423,11 @@ fn m10_5_1_wav_roundtrip() {
     write_wav_5_1(&wav_path, &signals);
 
     let layout = ChannelLayout::surround_5_1();
-    let (packets, source, _log) = encode(&wav_path, layout.clone(), BIT_RATE);
+    let (packets, source, _log, extradata) = encode(&wav_path, layout.clone(), BIT_RATE);
     assert!(!packets.is_empty());
-    let adts = mux(&packets, &layout);
+    // Standard configuration: the two-byte AudioSpecificConfig.
+    assert_eq!(extradata, vec![0x12, 0x30]);
+    let adts = mux(&packets, &layout, Some(&extradata));
     let aac_path = artifact("m10_5_1.aac");
     std::fs::File::create(&aac_path)
         .unwrap()
@@ -468,8 +473,8 @@ fn m10_5_1_wav_roundtrip() {
 
     // Control: at double the rate the SNR must improve noticeably; if it
     // stayed flat the allocation, not the budget, would be the limit.
-    let (hi_packets, _, _) = encode(&wav_path, layout.clone(), 2 * BIT_RATE);
-    let (decoded_hi, _) = demux_decode(&mux(&hi_packets, &layout));
+    let (hi_packets, _, _, _) = encode(&wav_path, layout.clone(), 2 * BIT_RATE);
+    let (decoded_hi, _) = demux_decode(&mux(&hi_packets, &layout, None));
     let snrs_hi = report_snr("native-768k", &source, &decoded_hi);
     let mean_hi: f64 = snrs_hi.iter().sum::<f64>() / snrs_hi.len() as f64;
     let mean: f64 = snrs.iter().sum::<f64>() / snrs.len() as f64;
@@ -499,7 +504,13 @@ fn m10_pce_5_1_side() {
     let signals: [Vec<f32>; CHANNELS] = std::array::from_fn(|c| channel_signal(c, FRAMES * 1024));
     write_wav_5_1(&wav_path, &signals);
 
-    let (packets, source, _log) = encode(&wav_path, layout.clone(), BIT_RATE);
+    let (packets, source, _log, extradata) = encode(&wav_path, layout.clone(), BIT_RATE);
+    // Configuration 0: the PCE must also live in the AudioSpecificConfig,
+    // aligned in its own bitstream (3 bits of padding before the comment).
+    assert_eq!(
+        extradata,
+        vec![0x12, 0x00, 0x05, 0x08, 0x41, 0x00, 0x01, 0x08, 0x80, 0x00]
+    );
     // PCE for front SCE0 + front CPE0 + side CPE1 + LFE0, sampling index 4.
     // Hand-computed: header 37 bits, groups 19 bits (byte-aligned), then a
     // zero-length comment.
@@ -511,7 +522,7 @@ fn m10_pce_5_1_side() {
         "PCE bytes at the start of the first frame"
     );
 
-    let adts = mux(&packets, &layout);
+    let adts = mux(&packets, &layout, Some(&extradata));
     let aac_path = artifact("m10_5_1_side.aac");
     std::fs::File::create(&aac_path)
         .unwrap()
@@ -545,5 +556,74 @@ fn m10_pce_5_1_side() {
                 "M10 pce ffmpeg channel {c} SNR {s:.2} dB < mono floor"
             );
         }
+    }
+}
+
+#[test]
+fn m10_pce_in_asc_roundtrip() {
+    // Configuration 0 with the PCE only in the AudioSpecificConfig: the
+    // decoder must configure its layout at init, and the ADTS muxer must
+    // transfer the PCE into the first raw block.
+    let layout = ChannelLayout {
+        order: ChannelOrder::Native,
+        nb_channels: 6,
+        channels: vec![
+            Channel::FrontLeft,
+            Channel::FrontRight,
+            Channel::FrontCenter,
+            Channel::LowFrequency,
+            Channel::SideLeft,
+            Channel::SideRight,
+        ],
+    };
+    let wav_path = artifact("m10_5_1_side_asc.wav");
+    let signals: [Vec<f32>; CHANNELS] = std::array::from_fn(|c| channel_signal(c, FRAMES * 1024));
+    write_wav_5_1(&wav_path, &signals);
+    let (packets, source, _log, extradata) = encode(&wav_path, layout.clone(), BIT_RATE);
+
+    // Drop the in-band PCE (byte aligned at the start of every raw block) so
+    // only the ASC can configure the stream.
+    let stripped: Vec<Packet> = packets
+        .iter()
+        .map(|p| Packet::from_slice(&p.data.data()[8..]))
+        .collect();
+
+    // Direct decoder, initialized from the ASC alone.
+    let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+    params.extradata = extradata.clone();
+    let mut dec = AacDecoder::from_params(&params).expect("open decoder");
+    let mut out: Vec<Vec<f32>> = vec![Vec::new(); CHANNELS];
+    let mut frames = 0usize;
+    for pkt in &stripped {
+        dec.send_packet(Some(pkt)).expect("decode packet");
+        while let Ok(frame) = dec.receive_frame() {
+            let FrameData::Audio(audio) = &frame.data else {
+                panic!("expected audio frame");
+            };
+            assert_eq!(audio.channel_layout.channels, layout.channels);
+            frames += 1;
+            for (c, plane) in audio.planes.iter().enumerate() {
+                let bytes = &plane.buffer.data()[plane.offset..];
+                for b in bytes.chunks_exact(4) {
+                    out[c].push(f32::from_ne_bytes(b.try_into().unwrap()));
+                }
+            }
+        }
+    }
+    assert!(frames > 0, "no frames decoded");
+    let snrs = report_snr("asc", &source, &out);
+    for (c, s) in snrs.iter().enumerate() {
+        assert!(*s >= 9.0, "M10 asc channel {c} SNR {s:.2} dB < mono floor");
+    }
+
+    // ADTS muxer: the ASC PCE is prepended to the first stripped packet.
+    let (decoded, decoded_layout) = demux_decode(&mux(&stripped, &layout, Some(&extradata)));
+    assert_eq!(decoded_layout.channels, layout.channels);
+    let snrs = report_snr("asc-adts", &source, &decoded);
+    for (c, s) in snrs.iter().enumerate() {
+        assert!(
+            *s >= 9.0,
+            "M10 asc-adts channel {c} SNR {s:.2} dB < mono floor"
+        );
     }
 }

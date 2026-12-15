@@ -123,6 +123,12 @@ pub struct AacDecoder {
     pce_layout: Vec<(u8, u8, u8)>,
     /// Output channels in native layout order as `(type, id, channel)`.
     channel_map: Vec<(u8, usize, usize)>,
+    /// Standard configurations match elements by type and stream order
+    /// (`ff_aac_get_che`'s index mapping) instead of by instance tag. PCE
+    /// layouts match exact tags.
+    remap_tags: bool,
+    /// Configured element count per element type, for `remap_tags`.
+    elem_counts: [u8; 4],
     random_state: u32,
     output_queue: VecDeque<Frame>,
     draining: bool,
@@ -156,6 +162,8 @@ impl AacDecoder {
             ps: -1,
             pce_layout: Vec::new(),
             channel_map: Vec::new(),
+            remap_tags: false,
+            elem_counts: [0; 4],
             random_state: 0x1f2e3d4c,
             output_queue: VecDeque::new(),
             draining: false,
@@ -214,7 +222,7 @@ impl AacDecoder {
         self.chan_config = chan_config;
         if chan_config != 0 {
             let tags = default_layout_map(chan_config).ok_or(Error::PatchwelcomeNotImplemented)?;
-            self.configure_layout(tags)?;
+            self.configure_layout(tags, true)?;
         }
 
         // GASpecificConfig for the AAC-LC family: frameLengthFlag,
@@ -224,6 +232,17 @@ impl AacDecoder {
             br.skip_bits(14);
         }
         br.skip_bits(1);
+
+        // A zero channel configuration carries a PCE right after the flags
+        // (`decode_ga_specific_config`); its channel map is byte-aligned
+        // relative to the start of the AudioSpecificConfig.
+        if chan_config == 0 {
+            br.skip_bits(4); // element_instance_tag
+            let tags = decode_pce(&mut br, &mut self.pce_layout, 0)?;
+            if tags > 0 {
+                self.apply_pce_layout(tags)?;
+            }
+        }
 
         // syncExtensionType scan for SBR/PS after the core config.
         if !self.sbr_active {
@@ -266,6 +285,8 @@ impl AacDecoder {
     /// (`ff_aac_set_default_channel_config`).
     fn setup_channel_config(&mut self, chan_config: u8) -> Result<()> {
         self.chan_config = chan_config;
+        self.remap_tags = false;
+        self.elem_counts = [0; 4];
         match chan_config {
             0 => Ok(()),
             1 => {
@@ -278,7 +299,7 @@ impl AacDecoder {
             }
             n => {
                 let tags = default_layout_map(n).ok_or(Error::PatchwelcomeNotImplemented)?;
-                self.configure_layout(tags)?;
+                self.configure_layout(tags, true)?;
                 Ok(())
             }
         }
@@ -401,6 +422,8 @@ impl AacDecoder {
         let mut audio_found = false;
         let mut pce_found = false;
         let payload_alignment = br.bits_count();
+        // Elements seen so far per type, for the standard-config remap.
+        let mut elem_seen = [0u8; 4];
         // Last channel element seen, for SBR extension payloads.
         let mut che_prev: Option<(u8, usize)> = None;
 
@@ -409,7 +432,11 @@ impl AacDecoder {
             if elem_type == TYPE_END {
                 break;
             }
-            let elem_id = br.get_bits(4) as usize;
+            let raw_id = br.get_bits(4) as usize;
+            // Standard configurations resolve elements by type and stream
+            // order, whatever instance tags the stream uses
+            // (`ff_aac_get_che`). PCE layouts use the exact tags.
+            let elem_id = self.element_id(elem_type, raw_id, &mut elem_seen)?;
             tracing::trace!(elem_type, elem_id, bit = br.bits_count(), "element");
 
             if elem_type != TYPE_PCE && self.layout.nb_channels == 0 && self.chan_config == 0 {
@@ -719,8 +746,28 @@ impl AacDecoder {
         Ok(cnt)
     }
 
+    /// Map a bitstream element tag to the configured element slot
+    /// (`ff_aac_get_che`): standard configurations resolve by type and stream
+    /// order, PCE layouts by exact tag.
+    fn element_id(&self, elem_type: u8, raw_id: usize, seen: &mut [u8; 4]) -> Result<usize> {
+        if self.remap_tags && matches!(elem_type, TYPE_SCE | TYPE_CPE | TYPE_LFE) {
+            let ty = (elem_type & 3) as usize;
+            let id = seen[ty] as usize;
+            if id >= self.elem_counts[ty] as usize {
+                return Err(Error::InvalidData);
+            }
+            seen[ty] += 1;
+            Ok(id)
+        } else {
+            Ok(raw_id)
+        }
+    }
+
     /// Apply an in-band PCE layout (`ff_aac_output_configure`).
     fn apply_pce_layout(&mut self, tags: usize) -> Result<()> {
+        // PCE elements are matched by their exact tags.
+        self.remap_tags = false;
+        self.elem_counts = [0; 4];
         let layout: Vec<(u8, u8, u8)> = self.pce_layout[..tags].to_vec();
         let mut channels = 0usize;
         for &(ty, _id, pos) in &layout {
@@ -736,7 +783,7 @@ impl AacDecoder {
                 self.ps = 0;
             }
             _ => {
-                self.configure_layout(&layout)?;
+                self.configure_layout(&layout, false)?;
             }
         }
         Ok(())
@@ -745,7 +792,18 @@ impl AacDecoder {
     /// Assign the element channels described by `tags` to native-order output
     /// channels (`sniff_channel_order`/`che_configure` restricted to the
     /// positions this decoder understands).
-    fn configure_layout(&mut self, tags: &[(u8, u8, u8)]) -> Result<usize> {
+    fn configure_layout(&mut self, tags: &[(u8, u8, u8)], standard: bool) -> Result<usize> {
+        // Standard configurations resolve elements by type and stream order
+        // at decode time; PCE layouts keep their exact tags.
+        self.remap_tags = standard;
+        self.elem_counts = [0; 4];
+        for &(ty, _, _) in tags {
+            self.elem_counts[(ty & 3) as usize] += 1;
+        }
+        let front_cpes = tags
+            .iter()
+            .filter(|&&(ty, _, pos)| ty == TYPE_CPE && pos == AAC_CHANNEL_FRONT)
+            .count();
         // (output channel, element type, element id, channel of the element)
         let mut assigned: Vec<(Channel, u8, usize, usize)> = Vec::new();
         let mut front_pairs = 0usize;
@@ -768,12 +826,13 @@ impl AacDecoder {
                 }
                 AAC_CHANNEL_FRONT => match ty {
                     TYPE_CPE => {
-                        let (l, r) = if front_pairs == 0 {
-                            (Channel::FrontLeft, Channel::FrontRight)
-                        } else if front_pairs == 1 {
-                            (Channel::FrontLeftOfCenter, Channel::FrontRightOfCenter)
-                        } else {
-                            return Err(Error::PatchwelcomeNotImplemented);
+                        // `ff_aac_channel_map` puts the inner pair first when
+                        // two front pairs are coded: FLC/FRC, then FL/FR.
+                        let (l, r) = match (front_pairs, front_cpes) {
+                            (0, 1) => (Channel::FrontLeft, Channel::FrontRight),
+                            (0, _) => (Channel::FrontLeftOfCenter, Channel::FrontRightOfCenter),
+                            (1, _) => (Channel::FrontLeft, Channel::FrontRight),
+                            _ => return Err(Error::PatchwelcomeNotImplemented),
                         };
                         assigned.push((l, ty, id as usize, 0));
                         assigned.push((r, ty, id as usize, 1));
@@ -1441,5 +1500,92 @@ mod tests {
         );
         assert_eq!(dec.channel_map[4], (TYPE_CPE, 1, 0));
         assert_eq!(dec.channel_map[5], (TYPE_CPE, 1, 1));
+    }
+
+    #[test]
+    fn asc_pce_configures_5_1_side() {
+        // AAC-LC 44100 configuration 0 with a PCE in the GASpecificConfig:
+        // front SCE0, front CPE0, side CPE1, LFE0.
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.extradata = vec![0x12, 0x00, 0x05, 0x08, 0x41, 0x00, 0x01, 0x08, 0x80, 0x00];
+        let dec = AacDecoder::from_params(&params).unwrap();
+        assert_eq!(dec.chan_config, 0);
+        assert_eq!(
+            dec.layout.channels,
+            vec![
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::SideLeft,
+                Channel::SideRight,
+            ]
+        );
+        assert_eq!(dec.channel_map[0], (TYPE_CPE, 0, 0));
+        assert_eq!(dec.channel_map[2], (TYPE_SCE, 0, 0));
+        assert_eq!(dec.channel_map[4], (TYPE_CPE, 1, 0));
+    }
+
+    #[test]
+    fn asc_config_zero_without_pce_is_rejected() {
+        // Configuration 0 must carry a PCE in the config: decode_pce runs
+        // off the end of a bare two-byte ASC.
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.extradata = vec![0x12, 0x00];
+        assert_eq!(
+            AacDecoder::from_params(&params).err(),
+            Some(Error::InvalidData)
+        );
+    }
+
+    #[test]
+    fn standard_config_resolves_elements_by_type_order() {
+        let mut dec = AacDecoder::new();
+        dec.setup_channel_config(6).unwrap();
+        assert!(dec.remap_tags);
+        assert_eq!(dec.elem_counts, [1, 2, 0, 1]);
+        // SCE[3], CPE[2], CPE[4], LFE[0] map to center, front pair, back pair
+        // and LFE by stream order, like ff_aac_get_che.
+        let mut seen = [0u8; 4];
+        assert_eq!(dec.element_id(TYPE_SCE, 3, &mut seen).unwrap(), 0);
+        assert_eq!(dec.element_id(TYPE_CPE, 2, &mut seen).unwrap(), 0);
+        assert_eq!(dec.element_id(TYPE_CPE, 4, &mut seen).unwrap(), 1);
+        assert_eq!(dec.element_id(TYPE_LFE, 0, &mut seen).unwrap(), 0);
+        // More elements of one type than the configuration defines.
+        assert_eq!(
+            dec.element_id(TYPE_CPE, 5, &mut seen).err(),
+            Some(Error::InvalidData)
+        );
+
+        // PCE layouts keep exact tags instead.
+        dec.apply_pce_layout(0).unwrap_err();
+        dec.pce_layout = vec![
+            (TYPE_SCE, 0, AAC_CHANNEL_FRONT),
+            (TYPE_CPE, 4, AAC_CHANNEL_FRONT),
+        ];
+        dec.apply_pce_layout(2).unwrap();
+        assert!(!dec.remap_tags);
+        let mut seen = [0u8; 4];
+        assert_eq!(dec.element_id(TYPE_CPE, 4, &mut seen).unwrap(), 4);
+    }
+
+    #[test]
+    fn two_front_pairs_map_inner_pair_first() {
+        let mut dec = AacDecoder::new();
+        dec.setup_channel_config(7).unwrap();
+        let channel = |c: Channel| {
+            let i = dec.layout.channels.iter().position(|&x| x == c).unwrap();
+            dec.channel_map[i]
+        };
+        // Strict FFmpeg order: first front CPE is FLC/FRC, second FL/FR.
+        assert_eq!(channel(Channel::FrontLeftOfCenter), (TYPE_CPE, 0, 0));
+        assert_eq!(channel(Channel::FrontRightOfCenter), (TYPE_CPE, 0, 1));
+        assert_eq!(channel(Channel::FrontLeft), (TYPE_CPE, 1, 0));
+        assert_eq!(channel(Channel::FrontRight), (TYPE_CPE, 1, 1));
+
+        // A single front pair is still plain stereo.
+        dec.setup_channel_config(6).unwrap();
+        assert_eq!(dec.layout.channels[0], Channel::FrontLeft);
+        assert_eq!(dec.channel_map[0], (TYPE_CPE, 0, 0));
     }
 }
