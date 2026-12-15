@@ -87,9 +87,70 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    /// Peek `n` (at most 32) bits without consuming them, LSB first.
+    /// Fails with Truncated past the end, like every other read here:
+    /// the static VLC tables in the entropy layer look ahead up to 7 bits
+    /// and must not invent padding bits.
+    pub fn peek_bits(&self, n: u32) -> Result<u32> {
+        let mut clone = self.clone();
+        clone.get_bits(n)
+    }
+
     /// Align to the next byte boundary (FFmpeg align_get_bits).
     pub fn align_to_byte(&mut self) {
         self.bit_pos = self.bit_pos.div_ceil(8) * 8;
+    }
+}
+
+/// LSB-first bit writer for hand-built test streams (tests only).
+#[cfg(test)]
+pub(crate) struct BitWriter {
+    bytes: Vec<u8>,
+    bit_pos: u64,
+}
+
+#[cfg(test)]
+impl BitWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit_pos: 0,
+        }
+    }
+
+    /// Write one stream bit.
+    pub(crate) fn write_bit(&mut self, bit: u32) {
+        let byte_index = (self.bit_pos >> 3) as usize;
+        if byte_index == self.bytes.len() {
+            self.bytes.push(0);
+        }
+        if bit & 1 != 0 {
+            self.bytes[byte_index] |= 1u8 << (self.bit_pos & 7);
+        }
+        self.bit_pos += 1;
+    }
+
+    /// Write `n` bits of `value` LSB first (the order BitReader reads them).
+    pub(crate) fn write_bits(&mut self, value: u32, n: u32) {
+        for i in 0..n {
+            self.write_bit((value >> i) & 1);
+        }
+    }
+
+    /// Write a canonical Huffman code: the most significant bit of the
+    /// `len`-bit code goes into the stream first.
+    pub(crate) fn write_code(&mut self, code: u32, len: u32) {
+        for i in (0..len).rev() {
+            self.write_bit((code >> i) & 1);
+        }
+    }
+
+    pub(crate) fn bit_pos(&self) -> u64 {
+        self.bit_pos
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 }
 
