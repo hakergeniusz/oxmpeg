@@ -17,6 +17,7 @@ members = [
     "codecs/oxmpeg-encoder-hevc",
     "codecs/oxmpeg-encoder-vp9",
     "codecs/oxmpeg-encoder-mjpeg",
+    "codecs/oxmpeg-encoder-flac",
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
     "formats/oxmpeg-format-aiff",
@@ -259,3 +260,4 @@ oxmpeg-format-subtitle-mux = { path = "formats/oxmpeg-format-subtitle-mux", vers
 oxmpeg-format-mp3-demux = { path = "formats/oxmpeg-format-mp3-demux", version = "0.3.0" }
 oxmpeg-encoder-aac = { path = "codecs/oxmpeg-encoder-aac", version = "0.3.0" }
 oxmpeg-encoder-mp2 = { path = "codecs/oxmpeg-encoder-mp2", version = "0.3.0" }
+oxmpeg-encoder-flac = { path = "codecs/oxmpeg-encoder-flac", version = "0.3.0" }
