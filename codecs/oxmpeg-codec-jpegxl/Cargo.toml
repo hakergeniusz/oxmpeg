@@ -1,0 +1,15 @@
+[package]
+name = "oxmpeg-codec-jpegxl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "JPEG XL codestream header parser for oxmpeg (M1 slice; no pixel decoding yet)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+
+[lints]
+workspace = true

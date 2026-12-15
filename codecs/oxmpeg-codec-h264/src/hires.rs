@@ -709,6 +709,79 @@ pub fn decode_pcm_mb_hires(
     }
 }
 
+/// One chroma block of high-depth inter prediction, mirroring FFmpeg
+/// `mc_dir_part`'s chroma section (h264_mb.c:288-319).
+///
+/// `view_parity` is the parity of the reference field view (1 top, 2 bottom),
+/// matching FFmpeg's `pic->reference` after `pic_as_field()`.
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma_block_u16(
+    rp: &PictureBuffer,
+    src: &[u16],
+    c_dst_x: i32,
+    c_dst_y: i32,
+    mv: [i16; 2],
+    mb_y: u32,
+    view_parity: u8,
+    field_view: bool,
+    mb_field: bool,
+    chroma422: bool,
+    out: &mut [u16; 32],
+    max_pixel: i32,
+) {
+    let cw = 2usize;
+    let ch = if chroma422 { 4usize } else { 2usize };
+    // 4:2:2 chroma is full-resolution vertically: reference row uses
+    // `my >> 2` and the 1/8-pel phase is `(my << 1) & 7`
+    // (FFmpeg h264_mb.c mc_dir_part, ysh = 3 - (chroma_idc == 2)).
+    let mut my = mv[1] as i32;
+    // FFmpeg h264_mb.c:289-293: in 4:2:0 field-coded MBs the chroma MV is
+    // offset when predicting from a field of opposite parity. The offset
+    // feeds both the integer row and the 1/8-pel phase; `view_parity` stands
+    // in for `pic->reference` after `pic_as_field()` (1 top, 2 bottom).
+    if rp.chroma_format_idc == 1 && mb_field {
+        my += 2 * ((mb_y & 1) as i32 - (view_parity as i32 - 1));
+    }
+    let chroma_ref_y = if chroma422 {
+        c_dst_y + (my >> 2)
+    } else {
+        c_dst_y + (my >> 3)
+    };
+    let chroma_dy = if chroma422 { my << 1 & 7 } else { my & 7 };
+    let field_chroma_offset = if field_view && view_parity == 2 {
+        rp.uv_stride
+    } else {
+        0
+    };
+    let ref_chroma_stride = if field_view {
+        rp.uv_stride * 2
+    } else {
+        rp.uv_stride
+    };
+    let ref_chroma_height = if field_view && !chroma422 {
+        rp.height / 4
+    } else if chroma422 && !field_view {
+        rp.height
+    } else {
+        rp.height / 2
+    };
+    mc::mc_chroma_u16(
+        &mut out[..cw * ch],
+        cw,
+        &src[field_chroma_offset..],
+        ref_chroma_stride,
+        c_dst_x + (mv[0] as i32 >> 3),
+        chroma_ref_y,
+        (mv[0] as i32 & 7) as u8,
+        chroma_dy as u8,
+        cw,
+        ch,
+        rp.width / 2,
+        ref_chroma_height,
+        max_pixel,
+    );
+}
+
 /// Reconstruct one high-depth inter macroblock into the `u16` planes.
 ///
 /// The 8-bit inter path in `mb.rs` writes only into the `u8` planes, which the
@@ -837,49 +910,18 @@ pub fn reconstruct_inter_mb_hires(
                 };
                 let rp = unsafe { ref_pic.data() };
                 let src = if plane == 0 { &rp.u16 } else { &rp.v16 };
-                // 4:2:2 chroma is full-resolution vertically: reference row
-                // uses `my >> 2` and the 1/8-pel phase is `(my << 1) & 7`
-                // (FFmpeg h264_mb.c mc_dir_part, ysh = 3 - (chroma_idc == 2)).
-                let chroma_ref_y = if chroma422 {
-                    c_dst_y + (mv[1] as i32 >> 2)
-                } else {
-                    c_dst_y + (mv[1] as i32 >> 3)
-                };
-                let chroma_dy = if chroma422 {
-                    (mv[1] as i32) << 1 & 7
-                } else {
-                    mv[1] as i32 & 7
-                };
-                let field_chroma_offset = if field_view && view_parity == 2 {
-                    rp.uv_stride
-                } else {
-                    0
-                };
-                let ref_chroma_stride = if field_view {
-                    rp.uv_stride * 2
-                } else {
-                    rp.uv_stride
-                };
-                let ref_chroma_height = if field_view && !chroma422 {
-                    rp.height / 4
-                } else if chroma422 && !field_view {
-                    rp.height
-                } else {
-                    rp.height / 2
-                };
-                mc::mc_chroma_u16(
-                    &mut out[..cw * ch],
-                    cw,
-                    &src[field_chroma_offset..],
-                    ref_chroma_stride,
-                    c_dst_x + (mv[0] as i32 >> 3),
-                    chroma_ref_y,
-                    (mv[0] as i32 & 7) as u8,
-                    chroma_dy as u8,
-                    cw,
-                    ch,
-                    rp.width / 2,
-                    ref_chroma_height,
+                mc_chroma_block_u16(
+                    rp,
+                    src,
+                    c_dst_x,
+                    c_dst_y,
+                    mv,
+                    mb_y,
+                    view_parity,
+                    field_view,
+                    ctx_field,
+                    chroma422,
+                    out,
                     max_pixel,
                 );
             };
@@ -1132,5 +1174,128 @@ pub fn reconstruct_inter_mb_hires(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deblock::PictureBuffer;
+
+    /// High-depth picture whose chroma planes are a vertical ramp: every row
+    /// holds `row * 16`, so a one-row or 1/8-pel phase shift changes the
+    /// interpolated value.
+    fn synthetic_pic(chroma_format_idc: u8) -> PictureBuffer {
+        let width = 32u32;
+        let height = 32u32;
+        let uv_stride = 16usize;
+        let chroma_rows = if chroma_format_idc == 2 { 32 } else { 16 };
+        let chroma: Vec<u16> = (0..uv_stride * chroma_rows)
+            .map(|i| ((i / uv_stride) as u16) * 16)
+            .collect();
+        PictureBuffer {
+            y: vec![0; width as usize * height as usize],
+            u: vec![0; uv_stride * chroma_rows],
+            v: vec![0; uv_stride * chroma_rows],
+            y16: vec![0; width as usize * height as usize],
+            u16: chroma.clone(),
+            v16: chroma,
+            y_stride: width as usize,
+            uv_stride,
+            width,
+            height,
+            mb_width: width / 16,
+            mb_height: height / 16,
+            bit_depth: 10,
+            chroma_format_idc,
+        }
+    }
+
+    /// Manual bilinear expectation for `dx == 0`:
+    /// `((8 - dy) * p0 + dy * p1 + 4) >> 3`, reading the same field view.
+    fn expected(src: &[u16], field_off: usize, stride: usize, row: i32, dy: i32) -> u16 {
+        let p0 = src[field_off + row as usize * stride] as i32;
+        let p1 = src[field_off + (row as usize + 1) * stride] as i32;
+        (((8 - dy) * p0 + dy * p1 + 4) >> 3) as u16
+    }
+
+    #[test]
+    fn high_depth_420_field_chroma_applies_opposite_field_parity_offset() {
+        let pic = synthetic_pic(1);
+        let src = pic.u16.clone();
+        let max_pixel = pic.max_pixel() as i32;
+        let mut out = [0u16; 32];
+
+        // Bottom field MB (mb_y = 1) predicting from the top field view:
+        // FFmpeg adds +2 to my (7 -> 9): integer row 4 -> 5, phase 7 -> 1.
+        mc_chroma_block_u16(
+            &pic,
+            &src,
+            0,
+            4,
+            [0, 7],
+            1,
+            1,
+            true,
+            true,
+            false,
+            &mut out,
+            max_pixel,
+        );
+        assert_eq!(out[0], expected(&src, 0, 32, 5, 1));
+
+        // Top field MB (mb_y = 0) predicting from the bottom field view:
+        // FFmpeg subtracts 2 (0 -> -2): row 4 -> 3, phase 0 -> 6.
+        mc_chroma_block_u16(
+            &pic,
+            &src,
+            0,
+            4,
+            [0, 0],
+            0,
+            2,
+            true,
+            true,
+            false,
+            &mut out,
+            max_pixel,
+        );
+        assert_eq!(out[0], expected(&src, 16, 32, 3, 6));
+
+        // Frame-coded MB: no parity offset.
+        mc_chroma_block_u16(
+            &pic,
+            &src,
+            0,
+            4,
+            [0, 7],
+            1,
+            1,
+            false,
+            false,
+            false,
+            &mut out,
+            max_pixel,
+        );
+        assert_eq!(out[0], expected(&src, 0, 16, 4, 7));
+
+        // 4:2:2: FFmpeg gates the offset on chroma_idc == 1.
+        let pic422 = synthetic_pic(2);
+        let src422 = pic422.u16.clone();
+        mc_chroma_block_u16(
+            &pic422,
+            &src422,
+            0,
+            4,
+            [0, 7],
+            1,
+            1,
+            true,
+            true,
+            true,
+            &mut out,
+            max_pixel,
+        );
+        assert_eq!(out[0], expected(&src422, 0, 32, 5, 6));
     }
 }

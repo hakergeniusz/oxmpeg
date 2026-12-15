@@ -16,20 +16,24 @@
 use oxmpeg_codec_vp9::block::BlockInfo;
 use oxmpeg_codec_vp9::context::{AboveContext, LeftContext};
 use oxmpeg_codec_vp9::data::{
-    BWH_TAB, DEFAULT_COEF_PROBS, INTRA_TXFM_TYPE, INTRAMODE_TREE, KF_PARTITION_PROBS,
-    KF_UV_MODE_PROBS, KF_Y_MODE_PROBS,
+    BWH_TAB, DEFAULT_COEF_PROBS, INTER_MODE_CTX_LUT, INTER_MODE_CTX_OFF, INTER_MODE_TREE,
+    INTRA_TXFM_TYPE, INTRAMODE_TREE, KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS,
+    SIZE_GROUP,
 };
 use oxmpeg_codec_vp9::header::{FrameHeader, default_prob_context};
 use oxmpeg_codec_vp9::loopfilter::loop_filter_frame;
+use oxmpeg_codec_vp9::mvs::{MvSearchCtx, find_ref_mvs};
 use oxmpeg_codec_vp9::quant::get_ac_quant;
 use oxmpeg_codec_vp9::recon::{FrameBuffer, Plane};
-use oxmpeg_codec_vp9::types::{BlockPartition, BlockSize, IntraMode, TxSize};
+use oxmpeg_codec_vp9::refs::MvRefPair;
+use oxmpeg_codec_vp9::types::{BlockPartition, BlockSize, IntraMode, ProbContext, TxSize};
 
 use crate::bool_encoder::BoolEncoder;
 use crate::coeff::{band_counts, scan_y, write_coeffs_block};
+use crate::inter::{adjust_mv_for_hp, round_mv_comp, search_mv, write_mv};
 use crate::residual::{
     PlaneBuf, ReconFrame, SbCoeffs, SourceFrame, choose_luma_mode, choose_uv_mode, process_block,
-    rank_luma_modes, rank_uv_modes, restore, snapshot, uv_tx_size,
+    process_block_inter, rank_luma_modes, rank_uv_modes, restore, snapshot, uv_tx_size,
 };
 
 /// Per-block-size partition context values written by `update_ctx`.
@@ -47,20 +51,38 @@ const ABOVE_PARTITION_CTX: [u8; 13] = [
 pub(crate) struct TileResult {
     /// Tile payload (boolean-coded).
     pub data: Vec<u8>,
-    /// Reconstructed reference frame after the loop filter (the decoder's
-    /// output frame). Only the closed-loop test reads it; the bitstream path
-    /// ignores it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Reconstructed frame after the loop filter (the decoder's output
+    /// frame), which is the reference for the next inter frame.
     pub recon: ReconFrame,
+    /// Per-4x4 MV grid of this frame, the next frame's temporal predictor.
+    pub mv_grid: Vec<MvRefPair>,
     /// Loop filter level written in the frame header.
     pub filter_level: u8,
+}
+
+/// Reference state for coding an inter frame.
+pub(crate) struct InterFrame<'a> {
+    /// Filtered reconstruction of the previous frame (LAST reference).
+    pub reference: &'a ReconFrame,
+    /// Previous frame's MV grid, used for temporal MV prediction.
+    pub prev_mv_grid: Option<&'a [MvRefPair]>,
+    /// Previous frame's column count in 4x4 units.
+    pub prev_cols_4x4: usize,
+}
+
+/// Copy of the inter-frame reference state carried through the tile state.
+#[derive(Clone, Copy)]
+struct InterCtx<'a> {
+    reference: &'a ReconFrame,
+    prev_mv_grid: Option<&'a [MvRefPair]>,
+    prev_cols_4x4: usize,
 }
 
 /// Minimal per-block record needed by the loop filter masks.
 ///
 /// The decoder's `BlockInfo` carries modes, motion vectors and coefficients
-/// for reconstruction; the filter only reads the geometry, transform sizes
-/// and the skip flag.
+/// for reconstruction; the filter only reads the geometry, transform sizes,
+/// the skip flag and (for per-block level selection) the reference/mode.
 #[derive(Clone, Copy)]
 struct BlockRec {
     row: usize,
@@ -69,15 +91,22 @@ struct BlockRec {
     tx_size: TxSize,
     uv_tx_size: TxSize,
     skip: bool,
+    is_inter: bool,
+    ref_frame: i8,
+    inter_mode: u8,
 }
 
 /// Mutable per-frame coding state carried through the partition recursion.
 #[derive(Clone)]
-struct TileState {
+struct TileState<'a> {
     be: BoolEncoder,
     above: AboveContext,
     left: LeftContext,
     recon: ReconFrame,
+    /// Per-4x4 MV grid of this frame (written as blocks are coded).
+    mv_grid: Vec<MvRefPair>,
+    /// Inter-frame reference state; `None` on keyframes.
+    inter: Option<InterCtx<'a>>,
 }
 
 /// Immutable frame parameters shared by every block.
@@ -86,6 +115,18 @@ struct FrameParams<'a> {
     qp: u8,
     cols_4x4: usize,
     rows_4x4: usize,
+    /// Whether this frame is an intra keyframe.
+    is_keyframe: bool,
+    /// Frame-level probabilities (defaults: the encoder never updates them).
+    prob: ProbContext,
+    /// Reference sign bias for display order; all false for a single forward
+    /// reference.
+    sign_bias: [bool; 3],
+    /// Whether MVs use the high-precision (1/8 pel) coding.
+    high_precision_mv: bool,
+    /// Interpolation filter index passed to the MC kernels (1 = 8-tap
+    /// regular, matching the header's fixed filter).
+    filter: u8,
     skip_probs: [u8; 3],
     /// Whether the frame header selects transform sizes per block.
     tx_select: bool,
@@ -193,7 +234,10 @@ fn write_tx_size(
     }
 }
 
-/// Write the tile bitstream for one keyframe.
+/// Write the tile bitstream for one frame.
+///
+/// `inter` selects the frame type: `None` writes an intra keyframe, `Some`
+/// writes an inter frame that predicts from the previous reconstruction.
 pub(crate) fn write_tile(
     width: u32,
     height: u32,
@@ -201,30 +245,43 @@ pub(crate) fn write_tile(
     src: &SourceFrame<'_>,
     tx_select: bool,
     tx_lambda_pct: u32,
+    inter: Option<&InterFrame<'_>>,
 ) -> TileResult {
     // Same geometry as `TileDecodeContext::new` in the decoder.
     let cols_4x4 = width.div_ceil(8) as usize * 2;
     let rows_4x4 = height.div_ceil(8) as usize * 2;
     let sb_cols = cols_4x4.div_ceil(16);
     let sb_rows = rows_4x4.div_ceil(16);
+    let is_keyframe = inter.is_none();
 
     let mut above = AboveContext::new(cols_4x4, sb_cols);
-    above.reset(true);
+    above.reset(is_keyframe);
+    let probs = default_prob_context();
     let mut st = TileState {
         // `BoolEncoder::new` writes the priming bit, which is the tile marker.
         be: BoolEncoder::new(),
         above,
         left: LeftContext::new(),
         recon: ReconFrame::new(width, height),
+        mv_grid: vec![MvRefPair::default(); rows_4x4 * cols_4x4],
+        inter: inter.map(|i| InterCtx {
+            reference: i.reference,
+            prev_mv_grid: i.prev_mv_grid,
+            prev_cols_4x4: i.prev_cols_4x4,
+        }),
     };
-    let probs = default_prob_context();
     let fp = FrameParams {
         src: *src,
         qp,
         cols_4x4,
         rows_4x4,
-        // Keyframes keep the default probability context; only the skip
-        // probabilities are read in the tile for a skipped block.
+        is_keyframe,
+        // The frame header declines every probability update, so the tile
+        // uses the default (unadapted) context for both frame types.
+        prob: probs.clone(),
+        sign_bias: [false; 3],
+        high_precision_mv: true,
+        filter: 1,
         skip_probs: probs.skip,
         tx_select,
         tx8p: probs.tx8p,
@@ -236,7 +293,7 @@ pub(crate) fn write_tile(
 
     let mut blocks: Vec<BlockRec> = Vec::new();
     for sb_row in 0..sb_rows {
-        st.left.reset(true);
+        st.left.reset(is_keyframe);
         for sb_col in 0..sb_cols {
             let base = st.clone();
             let (plan, _) = plan_sb(&mut st, &fp, sb_row * 16, sb_col * 16, 0);
@@ -261,6 +318,7 @@ pub(crate) fn write_tile(
     TileResult {
         data: st.be.finish(),
         recon: st.recon,
+        mv_grid: st.mv_grid,
         filter_level,
     }
 }
@@ -270,7 +328,7 @@ pub(crate) fn write_tile(
 ///
 /// The node index matters: probability tables are indexed by tree node, and
 /// some paths skip nodes (HOR_UP visits 0,1,2,3,6,7,8).
-fn tree_path(tree: &[[i8; 2]], target: i8) -> Vec<(usize, bool)> {
+pub(crate) fn tree_path(tree: &[[i8; 2]], target: i8) -> Vec<(usize, bool)> {
     fn walk(tree: &[[i8; 2]], node: usize, target: i8, path: &mut Vec<(usize, bool)>) -> bool {
         for branch in 0..2 {
             let next = tree[node][branch];
@@ -342,7 +400,13 @@ enum Plan {
 /// Partition context index and probability table for one node.
 ///
 /// Mirrors the context derivation at the top of `decode_sb`.
-fn partition_p(st: &TileState, row: usize, col: usize, bl: usize) -> (usize, [u8; 3]) {
+fn partition_p(
+    st: &TileState<'_>,
+    fp: &FrameParams<'_>,
+    row: usize,
+    col: usize,
+    bl: usize,
+) -> (usize, [u8; 3]) {
     let row7 = (row >> 1) & 7;
     let above_bit = if col < st.above.partition.len() {
         (st.above.partition[col] >> (3 - bl as u8)) & 1
@@ -351,7 +415,12 @@ fn partition_p(st: &TileState, row: usize, col: usize, bl: usize) -> (usize, [u8
     };
     let left_bit = (st.left.partition[row7] >> (3 - bl as u8)) & 1;
     let c = (above_bit | (left_bit << 1)) as usize;
-    (c, KF_PARTITION_PROBS[bl][c])
+    let p = if fp.is_keyframe {
+        KF_PARTITION_PROBS[bl][c]
+    } else {
+        fp.prob.partition[bl][above_bit as usize][left_bit as usize]
+    };
+    (c, p)
 }
 
 /// Write the partition tree bits for a fully-inside node.
@@ -378,7 +447,7 @@ fn write_partition(be: &mut BoolEncoder, p: &[u8; 3], bp: BlockPartition) {
 /// Code the leaf blocks of a H/V/NONE partition and return the cost.
 #[allow(clippy::too_many_arguments)]
 fn write_partition_blocks(
-    st: &mut TileState,
+    st: &mut TileState<'_>,
     fp: &FrameParams<'_>,
     row: usize,
     col: usize,
@@ -407,14 +476,14 @@ fn write_partition_blocks(
 /// branches that cannot fit, so the search follows the same path and only
 /// considers partitions the decoder can read.
 fn plan_sb(
-    st: &mut TileState,
+    st: &mut TileState<'_>,
     fp: &FrameParams<'_>,
     row: usize,
     col: usize,
     bl: usize,
 ) -> (Plan, Cost) {
     let hbs = 8 >> bl;
-    let (_, p) = partition_p(st, row, col, bl);
+    let (_, p) = partition_p(st, fp, row, col, bl);
     let cols = fp.cols_4x4;
     let rows = fp.rows_4x4;
 
@@ -458,7 +527,7 @@ fn plan_sb(
             return (Plan::Split(vec![plan]), cost);
         };
 
-    let mut best: Option<(Plan, Cost, TileState)> = None;
+    let mut best: Option<(Plan, Cost, TileState<'_>)> = None;
     for bp in candidates {
         let mut trial = st.clone();
         let bits_before = trial.be.output_bits();
@@ -501,7 +570,7 @@ fn plan_sb(
 
 /// Emit a chosen partition plan, coding every leaf with the full mode search.
 fn emit_sb(
-    st: &mut TileState,
+    st: &mut TileState<'_>,
     fp: &FrameParams<'_>,
     row: usize,
     col: usize,
@@ -510,7 +579,7 @@ fn emit_sb(
     blocks: &mut Vec<BlockRec>,
 ) -> Cost {
     let hbs = 8 >> bl;
-    let (_, p) = partition_p(st, row, col, bl);
+    let (_, p) = partition_p(st, fp, row, col, bl);
     let cols = fp.cols_4x4;
     let rows = fp.rows_4x4;
 
@@ -659,6 +728,7 @@ fn write_coef_luma(
     left: &mut LeftContext,
     coefs: &[Vec<i32>],
     mode: IntraMode,
+    is_inter: bool,
     col: usize,
     row: usize,
     end_x: usize,
@@ -666,8 +736,14 @@ fn write_coef_luma(
     tx_size: TxSize,
 ) {
     let tx_step = 1usize << (tx_size as usize);
-    let p = &DEFAULT_COEF_PROBS[tx_size as usize][0][0];
-    let (scan, nb) = scan_y(tx_size, INTRA_TXFM_TYPE[mode as usize] as usize);
+    let p = &DEFAULT_COEF_PROBS[tx_size as usize][0][usize::from(is_inter)];
+    // Inter blocks always use the DCT_DCT scan.
+    let tx_type = if is_inter {
+        0
+    } else {
+        INTRA_TXFM_TYPE[mode as usize] as usize
+    };
+    let (scan, nb) = scan_y(tx_size, tx_type);
     let bc = band_counts(tx_size);
 
     let above_base = col;
@@ -709,6 +785,7 @@ fn write_coef_chroma(
     left: &mut LeftContext,
     plane: usize,
     coefs: &[Vec<i32>],
+    is_inter: bool,
     col: usize,
     row: usize,
     end_x: usize,
@@ -716,7 +793,7 @@ fn write_coef_chroma(
     uv_tx: TxSize,
 ) {
     let tx_step = 1usize << (uv_tx as usize);
-    let p = &DEFAULT_COEF_PROBS[uv_tx as usize][1][0];
+    let p = &DEFAULT_COEF_PROBS[uv_tx as usize][1][usize::from(is_inter)];
     let (scan, nb) = scan_y(uv_tx, 0 /* DCT_DCT */);
     let bc = band_counts(uv_tx);
 
@@ -755,16 +832,38 @@ const LUMA_TRIALS: usize = 10;
 /// Chroma modes fully coded in the RD mode search.
 const UV_TRIALS: usize = 10;
 
+/// One block's committed coding decision.
+struct CodedBlock {
+    kind: CodedKind,
+    coefs: SbCoeffs,
+    sse: u64,
+    tx_size: TxSize,
+}
+
+/// Intra or inter coding of one block.
+#[derive(Clone, Copy)]
+enum CodedKind {
+    Intra { y: IntraMode, uv: IntraMode },
+    Inter { mode: u8, mv: [i16; 2] },
+}
+
+/// Inter mode values as they appear in `INTER_MODE_TREE` (vp9shared.h).
+const NEARESTMV: u8 = 10;
+const ZEROMV: u8 = 12;
+const NEWMV: u8 = 13;
+
 /// Code one leaf block: skip flag, modes, coefficients and context updates.
 ///
 /// With `cheap` the mode search only ranks predictions and codes the best
 /// pair once with a 4x4 transform. Otherwise the joint (luma, chroma, tx)
 /// search in `rd_search_block` compares fully coded candidates by a
 /// Lagrangian cost of reconstructed SSE plus the actual boolean-coder output
-/// bits, and the winner is coded for real. Returns the block's distortion and
+/// bits, and the winner is coded for real. On inter frames the intra winner
+/// competes with the inter candidates (ZEROMV, NEARESTMV and, in the full
+/// search, NEWMV with a searched MV). Returns the block's distortion and
 /// coded bits.
 fn write_block(
-    st: &mut TileState,
+    st: &mut TileState<'_>,
     fp: &FrameParams<'_>,
     row: usize,
     col: usize,
@@ -776,8 +875,7 @@ fn write_block(
     let end_x = (BWH_TAB[1][bs as usize][0] as usize * 2).min(fp.cols_4x4.saturating_sub(col));
     let end_y = (BWH_TAB[1][bs as usize][1] as usize * 2).min(fp.rows_4x4.saturating_sub(row));
 
-    // --- residual first: the skip flag says whether anything was coded ---
-    let (mode, uv_mode, coefs, sse, tx_size) = if end_x == 0 || end_y == 0 {
+    let coded = if end_x == 0 || end_y == 0 {
         let mode = IntraMode::DcPred;
         let (coefs, sse) = process_block(
             &mut st.recon,
@@ -791,72 +889,351 @@ fn write_block(
             true,
             TxSize::Tx4x4,
         );
-        (mode, mode, coefs, sse, TxSize::Tx4x4)
-    } else if cheap {
-        // Rank-only decision: code the best prediction-SSE modes once.
-        let tx = TxSize::Tx4x4;
-        let mode = choose_luma_mode(&mut st.recon, &fp.src, row, col, bs, fp.qp, false, tx);
-        let uv_mode = choose_uv_mode(
-            &mut st.recon,
-            &fp.src,
-            row,
-            col,
-            bs,
-            fp.qp,
-            false,
-            uv_tx_size(bs, tx, true, true),
-        );
-        let (coefs, sse) = process_block(
-            &mut st.recon,
-            &fp.src,
-            row,
-            col,
-            bs,
-            mode,
-            uv_mode,
-            fp.qp,
-            true,
-            tx,
-        );
-        (mode, uv_mode, coefs, sse, tx)
+        CodedBlock {
+            kind: CodedKind::Intra { y: mode, uv: mode },
+            coefs,
+            sse,
+            tx_size: TxSize::Tx4x4,
+        }
+    } else if fp.is_keyframe {
+        let (y, uv, coefs, sse, tx) = if cheap {
+            cheap_intra(st, fp, row, col, bs)
+        } else {
+            rd_search_block(st, fp, row, col, bs, end_x, end_y)
+        };
+        CodedBlock {
+            kind: CodedKind::Intra { y, uv },
+            coefs,
+            sse,
+            tx_size: tx,
+        }
     } else {
-        rd_search_block(st, fp, row, col, bs, end_x, end_y)
+        rd_search_inter_frame(st, fp, row, col, bs, end_x, end_y, cheap)
     };
+    // Skipped inter blocks code no tx size: the decoder derives it (max_tx
+    // under TX_MODE_SELECT) and stores that in the above/left tx context.
+    let mut coded = coded;
+    if !fp.is_keyframe && matches!(coded.kind, CodedKind::Inter { .. }) && coded.coefs.is_empty() {
+        coded.tx_size = if fp.tx_select {
+            TxSize::try_from(MAX_TX_FOR_BS[bs as usize]).unwrap_or(TxSize::Tx4x4)
+        } else {
+            TxSize::Tx4x4
+        };
+    }
 
     if let Some(blocks) = blocks {
         blocks.push(BlockRec {
             row,
             col,
             bs,
-            tx_size,
-            uv_tx_size: uv_tx_size(bs, tx_size, true, true),
-            skip: coefs.is_empty(),
+            tx_size: coded.tx_size,
+            uv_tx_size: uv_tx_size(bs, coded.tx_size, true, true),
+            skip: coded.coefs.is_empty(),
+            is_inter: matches!(coded.kind, CodedKind::Inter { .. }),
+            ref_frame: match coded.kind {
+                CodedKind::Inter { .. } => 0,
+                CodedKind::Intra { .. } => -1,
+            },
+            inter_mode: match coded.kind {
+                CodedKind::Inter { mode, .. } => mode,
+                CodedKind::Intra { .. } => 0,
+            },
         });
     }
 
-    write_block_syntax(
+    write_block_bits(
         &mut st.be,
         &mut st.above,
         &mut st.left,
-        fp.skip_probs,
-        fp.tx_select,
-        fp.tx8p,
-        fp.tx16p,
-        fp.tx32p,
-        &coefs,
-        mode,
-        uv_mode,
+        &st.mv_grid,
+        st.inter,
+        fp,
+        coded.kind,
+        &coded.coefs,
+        coded.tx_size,
         row,
         col,
         bs,
         end_x,
         end_y,
-        tx_size,
+    );
+    commit_block_contexts(
+        &mut st.above,
+        &mut st.left,
+        &mut st.mv_grid,
+        fp,
+        &coded,
+        row,
+        col,
+        bs,
     );
 
     Cost {
-        sse,
+        sse: coded.sse,
         bits: st.be.output_bits() - bits_before,
+    }
+}
+
+/// Cheap intra decision: rank by prediction SSE, then code the best pair.
+fn cheap_intra(
+    st: &mut TileState<'_>,
+    fp: &FrameParams<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+) -> (IntraMode, IntraMode, SbCoeffs, u64, TxSize) {
+    let tx = TxSize::Tx4x4;
+    let mode = choose_luma_mode(&mut st.recon, &fp.src, row, col, bs, fp.qp, false, tx);
+    let uv_mode = choose_uv_mode(
+        &mut st.recon,
+        &fp.src,
+        row,
+        col,
+        bs,
+        fp.qp,
+        false,
+        uv_tx_size(bs, tx, true, true),
+    );
+    let (coefs, sse) = process_block(
+        &mut st.recon,
+        &fp.src,
+        row,
+        col,
+        bs,
+        mode,
+        uv_mode,
+        fp.qp,
+        true,
+        tx,
+    );
+    (mode, uv_mode, coefs, sse, tx)
+}
+
+/// Per-block RD search on an inter frame: the intra winner competes with the
+/// inter candidates of the single LAST reference.
+#[allow(clippy::too_many_arguments)]
+fn rd_search_inter_frame(
+    st: &mut TileState<'_>,
+    fp: &FrameParams<'_>,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    end_x: usize,
+    end_y: usize,
+    cheap: bool,
+) -> CodedBlock {
+    let x0 = col * 4;
+    let y0 = row * 4;
+    let w = end_x * 4;
+    let h = end_y * 4;
+    let uv_x0 = (col >> 1) * 4;
+    let uv_y0 = (row >> 1) * 4;
+    let uv_w = (end_x >> 1) * 4;
+    let uv_h = (end_y >> 1) * 4;
+    let snap_y = snapshot(&st.recon.y, x0, y0, w, h);
+    let snap_u = snapshot(&st.recon.u, uv_x0, uv_y0, uv_w, uv_h);
+    let snap_v = snapshot(&st.recon.v, uv_x0, uv_y0, uv_w, uv_h);
+    let restore_all = |recon: &mut ReconFrame| {
+        restore(&mut recon.y, x0, y0, w, h, &snap_y);
+        restore(&mut recon.u, uv_x0, uv_y0, uv_w, uv_h, &snap_u);
+        restore(&mut recon.v, uv_x0, uv_y0, uv_w, uv_h, &snap_v);
+    };
+
+    let (kind, coefs, sse, tx) = if cheap {
+        let (y, uv, coefs, sse, tx) = cheap_intra(st, fp, row, col, bs);
+        (CodedKind::Intra { y, uv }, coefs, sse, tx)
+    } else {
+        let (y, uv, coefs, sse, tx) = rd_search_block(st, fp, row, col, bs, end_x, end_y);
+        (CodedKind::Intra { y, uv }, coefs, sse, tx)
+    };
+    let lambda = fp.lambda;
+    let mut best = CodedBlock {
+        kind,
+        coefs,
+        sse,
+        tx_size: tx,
+    };
+    let mut best_rd = best.sse as f64
+        + lambda
+            * syntax_bits(
+                st,
+                fp,
+                best.kind,
+                &best.coefs,
+                best.tx_size,
+                row,
+                col,
+                bs,
+                end_x,
+                end_y,
+            );
+
+    if let Some(inter) = st.inter {
+        let pmv = predicted_mv(
+            fp,
+            Some(inter),
+            &st.mv_grid,
+            &st.above,
+            &st.left,
+            row,
+            col,
+            bs,
+        );
+        let mut candidates: Vec<(u8, [i16; 2])> = vec![(ZEROMV, [0, 0]), (NEARESTMV, pmv)];
+        if !cheap {
+            let searched = adjust_mv_for_hp(
+                search_mv(inter.reference, &fp.src, row, col, bs, pmv),
+                pmv,
+                fp.high_precision_mv,
+            );
+            if searched != pmv && searched != [0, 0] {
+                candidates.push((NEWMV, searched));
+            }
+        }
+        for (mode, mv) in candidates {
+            restore_all(&mut st.recon);
+            let (coefs, sse) = process_block_inter(
+                &mut st.recon,
+                &fp.src,
+                inter.reference,
+                row,
+                col,
+                bs,
+                mv,
+                fp.qp,
+                TxSize::Tx4x4,
+                fp.filter,
+            );
+            let kind = CodedKind::Inter { mode, mv };
+            let bits = syntax_bits(
+                st,
+                fp,
+                kind,
+                &coefs,
+                TxSize::Tx4x4,
+                row,
+                col,
+                bs,
+                end_x,
+                end_y,
+            );
+            let rd = sse as f64 + lambda * bits;
+            if rd < best_rd {
+                best_rd = rd;
+                best = CodedBlock {
+                    kind,
+                    coefs,
+                    sse,
+                    tx_size: TxSize::Tx4x4,
+                };
+            }
+        }
+    }
+
+    // Re-code the winner so the committed reconstruction matches the syntax
+    // that will be written.
+    restore_all(&mut st.recon);
+    match best.kind {
+        CodedKind::Intra { y, uv } => {
+            let (coefs, sse) = process_block(
+                &mut st.recon,
+                &fp.src,
+                row,
+                col,
+                bs,
+                y,
+                uv,
+                fp.qp,
+                true,
+                best.tx_size,
+            );
+            best.coefs = coefs;
+            best.sse = sse;
+        }
+        CodedKind::Inter { mv, .. } => {
+            let inter = st.inter.expect("inter candidate on an inter frame");
+            let (coefs, sse) = process_block_inter(
+                &mut st.recon,
+                &fp.src,
+                inter.reference,
+                row,
+                col,
+                bs,
+                mv,
+                fp.qp,
+                TxSize::Tx4x4,
+                fp.filter,
+            );
+            best.coefs = coefs;
+            best.sse = sse;
+        }
+    }
+    best
+}
+
+/// Predicted MV for the LAST reference, exactly as `fill_mv` computes it for
+/// NEARESTMV / NEWMV on a >= 8x8 block: `find_ref_mvs` with the nearest
+/// index, then the half-pel rounding applied when high precision is off or
+/// the MV is large.
+#[allow(clippy::too_many_arguments)]
+fn predicted_mv(
+    fp: &FrameParams<'_>,
+    inter: Option<InterCtx<'_>>,
+    grid: &[MvRefPair],
+    above: &AboveContext,
+    left: &LeftContext,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+) -> [i16; 2] {
+    let Some(inter) = inter else {
+        return [0, 0];
+    };
+    let row7 = (row >> 1) & 7;
+    let bw4 = BWH_TAB[1][bs as usize][0] as i32 * 2;
+    let bh4 = BWH_TAB[1][bs as usize][1] as i32 * 2;
+    let clamp16 = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let ctx = MvSearchCtx {
+        min_mv: [
+            clamp16(-(128 + col as i32 * 32)),
+            clamp16(-(128 + row as i32 * 32)),
+        ],
+        max_mv: [
+            clamp16(128 + (fp.cols_4x4 as i32 - col as i32 - bw4) * 32),
+            clamp16(128 + (fp.rows_4x4 as i32 - row as i32 - bh4) * 32),
+        ],
+        tile_col_start: 0,
+        cols_4x4: fp.cols_4x4,
+        rows_4x4: fp.rows_4x4,
+        sign_bias: fp.sign_bias,
+    };
+    let mut pmv = [0i16; 2];
+    find_ref_mvs(
+        &ctx,
+        grid,
+        inter.prev_mv_grid,
+        inter.prev_cols_4x4,
+        &above.mv,
+        &left.mv,
+        &mut pmv,
+        0,  // ref_idx: LAST
+        0,  // z
+        0,  // idx: nearest
+        -1, // sb: block level
+        row,
+        col,
+        row7,
+        bs,
+        &[[[0i16; 2]; 2]; 4],
+        inter.prev_mv_grid.is_some(),
+    );
+    // fill_mv rounds the prediction when high precision is off or the MV is
+    // too large.
+    let hp = fp.high_precision_mv && pmv[0].abs() < 64 && pmv[1].abs() < 64;
+    if hp {
+        pmv
+    } else {
+        [round_mv_comp(pmv[0]), round_mv_comp(pmv[1])]
     }
 }
 
@@ -871,7 +1248,7 @@ fn write_block(
 /// size with their committed residual; the reconstruction is left at the
 /// winner.
 fn rd_search_block(
-    st: &mut TileState,
+    st: &mut TileState<'_>,
     fp: &FrameParams<'_>,
     row: usize,
     col: usize,
@@ -920,7 +1297,19 @@ fn rd_search_block(
                     tx,
                 );
                 let bits = syntax_bits(
-                    st, fp, &coefs, y_mode, uv_mode, row, col, bs, end_x, end_y, tx,
+                    st,
+                    fp,
+                    CodedKind::Intra {
+                        y: y_mode,
+                        uv: uv_mode,
+                    },
+                    &coefs,
+                    tx,
+                    row,
+                    col,
+                    bs,
+                    end_x,
+                    end_y,
                 );
                 let rd = sse as f64 + lambda * bits;
                 if best.is_none_or(|(incumbent, _, _, _)| rd < incumbent) {
@@ -949,113 +1338,147 @@ fn rd_search_block(
     (mode, uv_mode, coefs, sse, tx)
 }
 
-/// Actual coded bits of one block's syntax (skip flag, modes, tokens),
-/// measured by coding it into a scratch copy of the current coder state.
+/// Actual coded bits of one block's syntax (skip flag, modes, tokens, MV),
+/// measured by coding it into a scratch copy of the current context.
 #[allow(clippy::too_many_arguments)]
 fn syntax_bits(
-    st: &TileState,
+    st: &TileState<'_>,
     fp: &FrameParams<'_>,
+    kind: CodedKind,
     coefs: &SbCoeffs,
-    mode: IntraMode,
-    uv_mode: IntraMode,
+    tx_size: TxSize,
     row: usize,
     col: usize,
     bs: BlockSize,
     end_x: usize,
     end_y: usize,
-    tx_size: TxSize,
 ) -> f64 {
     let mut be = st.be.clone();
     let mut above = st.above.clone();
     let mut left = st.left.clone();
     let before = be.output_bits();
-    write_block_syntax(
+    write_block_bits(
         &mut be,
         &mut above,
         &mut left,
-        fp.skip_probs,
-        fp.tx_select,
-        fp.tx8p,
-        fp.tx16p,
-        fp.tx32p,
+        &st.mv_grid,
+        st.inter,
+        fp,
+        kind,
         coefs,
-        mode,
-        uv_mode,
+        tx_size,
         row,
         col,
         bs,
         end_x,
         end_y,
-        tx_size,
     );
     be.output_bits() - before
 }
 
-/// Write one block's syntax and update the neighbour contexts.
+/// Write one block's syntax bits (everything the decoder reads for it).
+///
+/// `grid` is the current MV grid, read for MV prediction; context updates are
+/// not applied here (see `commit_block_contexts`), so the same function
+/// scores candidates on scratch copies and writes the winner for real.
 #[allow(clippy::too_many_arguments)]
-fn write_block_syntax(
+fn write_block_bits(
     be: &mut BoolEncoder,
     above: &mut AboveContext,
     left: &mut LeftContext,
-    skip_probs: [u8; 3],
-    tx_select: bool,
-    tx8p: [u8; 2],
-    tx16p: [[u8; 2]; 2],
-    tx32p: [[u8; 3]; 2],
+    grid: &[MvRefPair],
+    inter: Option<InterCtx<'_>>,
+    fp: &FrameParams<'_>,
+    kind: CodedKind,
     coefs: &SbCoeffs,
-    mode: IntraMode,
-    uv_mode: IntraMode,
+    tx_size: TxSize,
     row: usize,
     col: usize,
     bs: BlockSize,
     end_x: usize,
     end_y: usize,
-    tx_size: TxSize,
 ) {
     let row7 = (row >> 1) & 7;
     let skip = coefs.is_empty();
+    let is_intra = matches!(kind, CodedKind::Intra { .. });
 
     // --- skip flag ---
     let skip_c = (usize::from(left.skip[row7])
         + usize::from(above.skip.get(col).copied().unwrap_or(0)))
     .min(2);
-    be.put(skip, skip_probs[skip_c]);
+    be.put(skip, fp.skip_probs[skip_c]);
+
+    // --- intra/inter flag (inter frames only) ---
+    if !fp.is_keyframe {
+        let have_a = row > 0;
+        let have_l = col > 0;
+        let c = if have_a && have_l {
+            let ai = above.intra.get(col).copied().unwrap_or(1) as usize;
+            let li = left.intra[row7] as usize;
+            let s = ai + li;
+            s + usize::from(s == 2)
+        } else if have_a {
+            2 * above.intra.get(col).copied().unwrap_or(1) as usize
+        } else if have_l {
+            2 * left.intra[row7] as usize
+        } else {
+            0
+        };
+        be.put(!is_intra, fp.prob.intra[c.min(3)]);
+    }
 
     // --- transform size ---
-    if tx_select {
+    if fp.tx_select {
         let max_tx = MAX_TX_FOR_BS[bs as usize];
-        if max_tx > 0 {
+        // The decoder only reads a tx size for intra blocks or coded inter
+        // residuals.
+        if max_tx > 0 && (is_intra || !skip) {
             let c = tx_size_ctx(above, left, row, col, max_tx);
-            write_tx_size(be, tx8p, tx16p, tx32p, c, max_tx, tx_size);
+            write_tx_size(be, fp.tx8p, fp.tx16p, fp.tx32p, c, max_tx, tx_size);
         }
     }
 
-    // --- intra modes ---
-    let a = (above.y_mode.get(col * 2).copied().unwrap_or(2) as usize).min(9);
-    let l = (left.y_mode[row7 * 2] as usize).min(9);
-    write_intra_mode(be, mode, &KF_Y_MODE_PROBS[a][l]);
-    let last_y = (mode as usize).min(9);
-    write_intra_mode(be, uv_mode, &KF_UV_MODE_PROBS[last_y]);
-
-    // --- update_mode_ctx (non-sub-8x8 path) ---
-    let mode_val = mode as u8;
-    let bw = BWH_TAB[0][bs as usize][0] as usize; // 4x4 units
-    let bh = BWH_TAB[1][bs as usize][1] as usize; // 8x8 units
-    let base_a = col * 2;
-    let end_a = (base_a + bw * 2).min(above.y_mode.len());
-    if base_a < end_a {
-        above.y_mode[base_a..end_a].fill(mode_val);
+    // --- modes ---
+    match kind {
+        CodedKind::Intra { y, uv } => {
+            if fp.is_keyframe {
+                let a = (above.y_mode.get(col * 2).copied().unwrap_or(2) as usize).min(9);
+                let l = (left.y_mode[row7 * 2] as usize).min(9);
+                write_intra_mode(be, y, &KF_Y_MODE_PROBS[a][l]);
+                let last_y = (y as usize).min(9);
+                write_intra_mode(be, uv, &KF_UV_MODE_PROBS[last_y]);
+            } else {
+                let sz = SIZE_GROUP[bs as usize] as usize;
+                write_intra_mode(be, y, &fp.prob.y_mode[sz]);
+                let last_y = (y as usize).min(9);
+                write_intra_mode(be, uv, &fp.prob.uv_mode[last_y]);
+            }
+        }
+        CodedKind::Inter { mode, mv } => {
+            let c0 = single_ref_ctx_0(above, left, col, row7, row > 0, col > 0, 0);
+            be.put(false, fp.prob.single_ref[c0][0]); // LAST
+            let c = inter_mode_ctx(above, left, row7, col, bs);
+            for (node, bit) in tree_path(&INTER_MODE_TREE, mode as i8) {
+                be.put(bit, fp.prob.mv_mode[c][node]);
+            }
+            if mode == NEWMV {
+                let pmv = predicted_mv(fp, inter, grid, above, left, row, col, bs);
+                write_mv(be, mv, pmv, &fp.prob, fp.high_precision_mv);
+            }
+        }
     }
-    let base_l = row7 * 2;
-    let end_l = (base_l + bh * 2).min(left.y_mode.len());
-    left.y_mode[base_l..end_l].fill(mode_val);
 
     // --- coefficients ---
     if skip {
         zero_nnz_ctx(above, left, bs, col, row);
     } else {
+        let is_inter = !is_intra;
+        let y_mode = match kind {
+            CodedKind::Intra { y, .. } => y,
+            CodedKind::Inter { .. } => IntraMode::DcPred,
+        };
         write_coef_luma(
-            be, above, left, &coefs.y, mode, col, row, end_x, end_y, tx_size,
+            be, above, left, &coefs.y, y_mode, is_inter, col, row, end_x, end_y, tx_size,
         );
         let uv_tx = uv_tx_size(bs, tx_size, true, true);
         write_coef_chroma(
@@ -1064,6 +1487,7 @@ fn write_block_syntax(
             left,
             1,
             &coefs.u,
+            is_inter,
             col,
             row,
             end_x >> 1,
@@ -1076,6 +1500,7 @@ fn write_block_syntax(
             left,
             2,
             &coefs.v,
+            is_inter,
             col,
             row,
             end_x >> 1,
@@ -1083,19 +1508,44 @@ fn write_block_syntax(
             uv_tx,
         );
     }
+}
 
-    // --- update_ctx (keyframe subset) ---
+/// Apply one block's context updates, mirroring the decoder's `SET_CTXS` and
+/// MV-context bookkeeping.
+// Contexts, grid and block record: the decoder's update path takes the same
+// state, so bundling it would obscure the correspondence.
+#[allow(clippy::too_many_arguments)]
+fn commit_block_contexts(
+    above: &mut AboveContext,
+    left: &mut LeftContext,
+    grid: &mut [MvRefPair],
+    fp: &FrameParams<'_>,
+    block: &CodedBlock,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+) {
+    let row7 = (row >> 1) & 7;
+    let skip = block.coefs.is_empty();
+    let is_inter = matches!(block.kind, CodedKind::Inter { .. });
+    let mode_ctx_val = match block.kind {
+        // For >= 8x8 intra blocks all four y modes are equal.
+        CodedKind::Intra { y, .. } => y as u8,
+        CodedKind::Inter { mode, .. } => mode,
+    };
+
     let w4 = BWH_TAB[1][bs as usize][0] as usize * 2;
     let h4 = BWH_TAB[1][bs as usize][1] as usize;
     let above_part = ABOVE_PARTITION_CTX[bs as usize];
     let left_part = LEFT_PARTITION_CTX[bs as usize];
+
     for i in 0..w4 {
         let c = col + i;
         if c < above.skip.len() {
             above.skip[c] = u8::from(skip);
         }
         if c < above.tx_size.len() {
-            above.tx_size[c] = tx_size as u8;
+            above.tx_size[c] = block.tx_size as u8;
         }
         if c < above.partition.len() {
             above.partition[c] = above_part;
@@ -1105,12 +1555,200 @@ fn write_block_syntax(
         let r = row7 + i;
         if r < 8 {
             left.skip[r] = u8::from(skip);
-            left.tx_size[r] = tx_size as u8;
+            left.tx_size[r] = block.tx_size as u8;
             left.partition[r] = left_part;
+        }
+    }
+
+    if fp.is_keyframe {
+        // Keyframe mode context: 2 entries per 4x4 column / row.
+        let bw = BWH_TAB[0][bs as usize][0] as usize;
+        let bh = BWH_TAB[1][bs as usize][1] as usize;
+        let base_a = col * 2;
+        let end_a = (base_a + bw * 2).min(above.y_mode.len());
+        if base_a < end_a {
+            above.y_mode[base_a..end_a].fill(mode_ctx_val);
+        }
+        let base_l = row7 * 2;
+        let end_l = (base_l + bh * 2).min(left.y_mode.len());
+        if base_l < end_l {
+            left.y_mode[base_l..end_l].fill(mode_ctx_val);
+        }
+        return;
+    }
+
+    // Inter-frame context: 1 entry per 4x4 for intra/comp/ref, 1 per 8x8 for
+    // the mode context.
+    for i in 0..w4 {
+        let c = col + i;
+        if c < above.intra.len() {
+            above.intra[c] = u8::from(!is_inter);
+        }
+        if c < above.comp.len() {
+            above.comp[c] = 0;
+        }
+        if is_inter && c < above.ref_frame.len() {
+            above.ref_frame[c] = 0; // LAST
+        }
+    }
+    let bw = BWH_TAB[1][bs as usize][0] as usize;
+    let col8 = col / 2;
+    for i in 0..bw {
+        let c = col8 + i;
+        if c < above.y_mode.len() {
+            above.y_mode[c] = mode_ctx_val;
+        }
+    }
+    for i in 0..h4 {
+        let r = row7 + i;
+        if r < 8 {
+            left.intra[r] = u8::from(!is_inter);
+            left.comp[r] = 0;
+            if is_inter {
+                left.ref_frame[r] = 0; // LAST
+            }
+            left.y_mode[r] = mode_ctx_val;
+        }
+    }
+
+    update_mv_ctx(above, left, grid, fp, block, row, col, bs, row7);
+}
+
+/// Update the above/left MV context and this frame's MV grid after coding an
+/// inter block, mirroring the decoder's `update_mv_ctx`.
+#[allow(clippy::too_many_arguments)]
+fn update_mv_ctx(
+    above: &mut AboveContext,
+    left: &mut LeftContext,
+    grid: &mut [MvRefPair],
+    fp: &FrameParams<'_>,
+    block: &CodedBlock,
+    row: usize,
+    col: usize,
+    bs: BlockSize,
+    row7: usize,
+) {
+    let is_intra = matches!(block.kind, CodedKind::Intra { .. });
+    let mv = match block.kind {
+        CodedKind::Inter { mv, .. } => mv,
+        CodedKind::Intra { .. } => [0, 0],
+    };
+    let w4 = BWH_TAB[1][bs as usize][0] as usize;
+    let h4 = BWH_TAB[1][bs as usize][1] as usize;
+
+    if !is_intra {
+        for n in 0..w4 * 4 {
+            let idx = col * 2 + n;
+            if idx < above.mv.len() {
+                above.mv[idx] = [mv, [0, 0]];
+            }
+        }
+        for n in 0..h4 * 2 {
+            let idx = row7 * 2 + n;
+            if idx < left.mv.len() {
+                left.mv[idx] = [mv, [0, 0]];
+            }
+        }
+    }
+
+    let grid_w4 = BWH_TAB[0][bs as usize][0] as usize;
+    let grid_h4 = BWH_TAB[0][bs as usize][1] as usize;
+    for y in 0..grid_h4 {
+        let gr = row + y;
+        for x in 0..grid_w4 {
+            let gc = col + x;
+            if gc >= fp.cols_4x4 || gr >= fp.rows_4x4 {
+                continue;
+            }
+            let idx = gr * fp.cols_4x4 + gc;
+            if idx < grid.len() {
+                grid[idx] = if is_intra {
+                    MvRefPair::default()
+                } else {
+                    MvRefPair {
+                        mv: [mv, [0, 0]],
+                        ref_frame: [0, -1],
+                    }
+                };
+            }
         }
     }
 }
 
+/// First single-reference context, mirroring FFmpeg vp9block.c:446-500.
+fn single_ref_ctx_0(
+    above: &AboveContext,
+    left: &LeftContext,
+    col: usize,
+    row7: usize,
+    have_a: bool,
+    have_l: bool,
+    fcr: u8,
+) -> usize {
+    if have_a && above.intra.get(col).copied().unwrap_or(1) == 0 {
+        if have_l && left.intra[row7] == 0 {
+            let lc = left.comp[row7] != 0;
+            let ac = above.comp.get(col).copied().unwrap_or(0) != 0;
+            if lc {
+                if ac {
+                    1 + usize::from(
+                        fcr == 0
+                            || left.ref_frame[row7] == 0
+                            || above.ref_frame.get(col).copied().unwrap_or(0) == 0,
+                    )
+                } else {
+                    let ar = above.ref_frame.get(col).copied().unwrap_or(0);
+                    3 * usize::from(ar == 0) + usize::from(fcr == 0 || left.ref_frame[row7] == 0)
+                }
+            } else if ac {
+                let lr = left.ref_frame[row7];
+                3 * usize::from(lr == 0)
+                    + usize::from(fcr == 0 || above.ref_frame.get(col).copied().unwrap_or(0) == 0)
+            } else {
+                let lr = left.ref_frame[row7];
+                let ar = above.ref_frame.get(col).copied().unwrap_or(0);
+                2 * usize::from(lr == 0) + 2 * usize::from(ar == 0)
+            }
+        } else {
+            let ai = above.intra.get(col).copied().unwrap_or(1) != 0;
+            if ai {
+                2
+            } else {
+                let ac = above.comp.get(col).copied().unwrap_or(0) != 0;
+                if ac {
+                    1 + usize::from(fcr == 0 || above.ref_frame.get(col).copied().unwrap_or(0) == 0)
+                } else {
+                    4 * usize::from(above.ref_frame.get(col).copied().unwrap_or(0) == 0)
+                }
+            }
+        }
+    } else if have_l && left.intra[row7] == 0 {
+        let lc = left.comp[row7] != 0;
+        if lc {
+            1 + usize::from(fcr == 0 || left.ref_frame[row7] == 0)
+        } else {
+            4 * usize::from(left.ref_frame[row7] == 0)
+        }
+    } else {
+        2
+    }
+}
+
+/// Inter-mode tree context, mirroring `INTER_MODE_CTX_LUT` indexing in the
+/// decoder: the above/left mode entries at this block plus a size-dependent
+/// offset, clamped to the table.
+fn inter_mode_ctx(
+    above: &AboveContext,
+    left: &LeftContext,
+    row7: usize,
+    col: usize,
+    bs: BlockSize,
+) -> usize {
+    let off = INTER_MODE_CTX_OFF[bs as usize] as usize;
+    let a = above.y_mode.get(col / 2 + off).copied().unwrap_or(10) as usize;
+    let l = left.y_mode.get(row7 + off).copied().unwrap_or(10) as usize;
+    INTER_MODE_CTX_LUT[a.min(13)][l.min(13)] as usize
+}
 /// Decoder-shaped view of the reconstructed planes for the loop filter.
 fn frame_buffer(recon: &ReconFrame, width: u32, height: u32) -> FrameBuffer {
     FrameBuffer {
@@ -1140,10 +1778,10 @@ fn block_infos(blocks: &[BlockRec]) -> Vec<BlockInfo> {
             skip: b.skip,
             segment_id: 0,
             tile_col_start: 0,
-            is_inter: false,
+            is_inter: b.is_inter,
             comp: false,
-            ref_frame: [-1, -1],
-            inter_mode: [0; 4],
+            ref_frame: [b.ref_frame, -1],
+            inter_mode: [b.inter_mode; 4],
             mv: [[[0; 2]; 2]; 4],
             filter: 0,
             coefs_y: Vec::new(),
@@ -1346,7 +1984,7 @@ mod tests {
             let (y, u, v) = gradient(width, height);
             let src = source(&y, &u, &v, width, height);
             let qp = 60u8;
-            let tile = write_tile(width as u32, height as u32, qp, &src, true, 100);
+            let tile = write_tile(width as u32, height as u32, qp, &src, true, 100, None);
             let frame = decode_frame(
                 width as u32,
                 height as u32,

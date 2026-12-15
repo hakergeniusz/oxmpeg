@@ -1,0 +1,23 @@
+[package]
+name = "oxmpeg-format-ac3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Raw AC-3/E-AC-3 demuxer and muxer (FFmpeg libavformat/ac3dec.c, rawenc.c)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-ac3-oxideav = { workspace = true }
+md-5 = "0.10.6"
+
+[lints]
+workspace = true

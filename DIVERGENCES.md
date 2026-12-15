@@ -374,4 +374,39 @@ implementation-defined huge unsigned value in the `CHAP` frame.
 end time when `Chapter::end` is `NOPTS_VALUE`.
 
 **Impact**: Only affects remuxing chapter carriers that store no end time;
-chapters with a real end time are written identically.DIV_EOF_9
+chapters with a real end time are written identically.
+
+## MJPEG/JPEG decoder (M1 scope)
+
+### Unsupported coding types
+
+**FFmpeg**: Decodes progressive (SOF2), lossless (SOF3), JPEG-LS (SOF55),
+arithmetic-coded, 9-16-bit sample, and 4-component (CMYK/YUVA) JPEGs.
+
+**Oxmpeg**: The M1 decoder (`oxmpeg-codec-mjpeg`) handles 8-bit SOF0/SOF1
+sequential Huffman only (grayscale and 3-component YUV 4:4:4/4:2:2/4:2:0/
+4:1:1/4:4:0/4:1:0, interleaved and non-interleaved scans, DRI/RSTn restart
+markers) and rejects the other coding types with an error. Streams using
+them are dropped by callers that treat decode errors as non-fatal (the
+framecrc tool does this, matching FFmpeg's own CLI policy).
+
+**Impact**: Progressive JPEG stills and JPEG-LS images do not decode yet.
+Sequential streams are bit-exact against FFmpeg (simple IDCT): no pixel
+differences were measured on the validation set (see the M1 report).
+
+### Exotic sampling factors and RGB component IDs
+
+**FFmpeg**: Maps unusual per-component sampling factors onto the nearest
+pixel format and chroma-upscales (`upscale_h`/`upscale_v` in
+`ff_mjpeg_decode_sof`), and decodes `R`/`G`/`B` component IDs (or Adobe
+transform 0) as planar RGB.
+
+**Oxmpeg**: Only power-of-two chroma subsampling relative to a maximally
+sampled first component is accepted; RGB component IDs are rejected.
+Chroma planes are kept subsampled for the standard formats, exactly like
+FFmpeg.
+
+**Impact**: Cameras writing non-standard sampling grids (e.g. 2x2 luma
+with 2x1 chroma) are rejected instead of upscaled. 4:1:1 and 4:4:0 use the
+repository's `yuv411p`/`yuv440p` formats (there is no `yuvj411p`/`yuvj440p`
+variant in `PixelFormat`); the JPEG color range is still reported.DIV_EOF_9
