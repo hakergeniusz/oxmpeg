@@ -2644,6 +2644,7 @@ name = "oxmpeg-codec-jpegxl"
 version = "0.3.0"
 dependencies = [
  "oxmpeg-core",
+ "tracing",
 ]
 
 [[package]]

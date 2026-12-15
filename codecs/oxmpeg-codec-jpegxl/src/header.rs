@@ -195,6 +195,9 @@ pub struct ExtraChannelInfo {
     pub channel_type: ExtraChannelType,
     /// Alpha is associated (premultiplied); only set for alpha channels.
     pub alpha_associated: bool,
+    /// Dimension shift from the extra-channel bundle (0 for the
+    /// default-alpha form, where the bundle carries no such field).
+    pub dim_shift: u32,
 }
 
 /// Animation header presence (FFmpeg stores the bit offset and AVRational
@@ -468,10 +471,11 @@ pub(crate) fn parse_image_header(br: &mut BitReader<'_>) -> Result<ImageMetadata
     if !all_default {
         bit_depth = get_bit_depth(br)?;
 
-        // modular_16bit_buffers must equal 1.
-        if br.get_bits1()? == 0 {
-            return Err(JxlError::InvalidData("modular_16bit_buffers must be 1"));
-        }
+        // modular_16bit_buffers ("16-bit buffers sufficient"): FFmpeg's
+        // probe rejects 0, but libjxl decodes such files with wider
+        // buffers - the modular decoder here works in i32 throughout,
+        // so the bit is consumed and ignored.
+        let _ = br.get_bits1()?;
 
         let num_extra = jxl_u32(br, [0, 1, 2, 1], [0, 0, 4, 12])?;
         if num_extra > 4 {
@@ -605,6 +609,7 @@ pub(crate) fn parse_image_header(br: &mut BitReader<'_>) -> Result<ImageMetadata
 fn read_extra_channel(br: &mut BitReader<'_>) -> Result<(ExtraChannelInfo, bool, bool)> {
     let default_alpha = br.get_bits1()? != 0;
     let (channel_type, alpha_associated);
+    let mut dim_shift = 0u32;
     if !default_alpha {
         let type_raw = jxl_enum(br)?;
         if type_raw > 63 {
@@ -615,7 +620,7 @@ fn read_extra_channel(br: &mut BitReader<'_>) -> Result<(ExtraChannelInfo, bool,
             return Err(JxlError::InvalidData("black extra channel not allowed"));
         }
         let _ = get_bit_depth(br)?;
-        let _ = jxl_u32(br, [0, 3, 4, 1], [0, 0, 0, 3])?; // dim_shift
+        dim_shift = jxl_u32(br, [0, 3, 4, 1], [0, 0, 0, 3])?;
         let name_len = 8 * jxl_u32(br, [0, 0, 16, 48], [0, 4, 5, 10])? as u64;
         if br.bits_left() < name_len {
             return Err(JxlError::Truncated);
@@ -644,6 +649,7 @@ fn read_extra_channel(br: &mut BitReader<'_>) -> Result<(ExtraChannelInfo, bool,
         ExtraChannelInfo {
             channel_type,
             alpha_associated,
+            dim_shift,
         },
         is_alpha,
         alpha_associated,

@@ -1,7 +1,8 @@
 // JPEG XL support for Oxmpeg - milestone plan (M0 scoping, M1 implemented)
 //
-// Status: M0 (this document) + M1 parser slice implemented in
-// codecs/oxmpeg-codec-jpegxl. No pixel decoding exists yet.
+// Status: M0 + M1 parser + M2a entropy foundation + M2b modular still
+// decoding implemented in codecs/oxmpeg-codec-jpegxl. VarDCT pixel
+// decoding does not exist yet (clean Unsupported).
 // Reference tree used for all FFmpeg citations: /var/cache/zstd5/ffmpeg-src-w61
 // (the ./FFmpeg submodule directory in the main worktree is empty in this
 // environment). Oracle tools: cjxl/djxl v0.13.0 and system ffmpeg with
@@ -183,11 +184,26 @@
 //   building bugs are silent; needs symbol-level differential tests against
 //   FFmpeg's parser on permuted-TOC and ICC files).
 //
-// M2b - modular lossless stills (small images, no palette/transforms first)
-//   Scope: modular frame payload: MA-tree context modelling with the
-//   modular predictors (gradient/clamped-gradient), palette, RCT and
-//   channel transforms, squeeze for large images, group decoding, output
-//   conversion for 8-bit int, Gray/RGB/RGBA. Bit-exact framemd5 gate vs djxl.
+// M2b - modular lossless stills (DONE for the supported subset below)
+//   Landed in modular.rs on the M2a entropy layer: DC-global stream
+//   (global MA tree + histograms, DC-quant prologue), DC and AC modular
+//   groups (incl. permuted TOC section order and multi-pass brackets),
+//   MA-tree context modelling with all spec predictors incl. the
+//   weighted predictor, RCT (incl. YCoCg form), palette (explicit,
+//   implicit cube and delta entries, delta predictors incl. weighted),
+//   and squeeze (explicit and default parameters). Output: interleaved
+//   integer samples for single regular frames, upsampling 1, non-XYB
+//   non-YCbCr colour, integer bit depth up to 16, Gray/RGB(+alpha).
+//   Gate: bit-exact vs djxl on every modular corpus sample (small,
+//   RGBA, container/jxlp/largesize variants, ICC-carrying, and the
+//   512x512 multi-group files in both TOC orders), verified as
+//   framemd5 equality (MD5 of the interleaved payload).
+//   Remainder (clean Unsupported, entry point for later work): VarDCT
+//   frames (M3), XYB-encoded modular frames and XYB-to-RGB conversion,
+//   YCbCr colour transform with chroma subsampling, frame upsampling
+//   and extra-channel upsampling, float samples, associated alpha,
+//   patches/splines/noise/LF-frame flags, cropped/partial frames and
+//   multi-frame/animation input, decoder registry wiring.
 //   Effort: 2-4 weeks for small/single-group, more for full modular
 //   (MA predictors, palette, ICC/XYB cases). Risk: high.
 //
