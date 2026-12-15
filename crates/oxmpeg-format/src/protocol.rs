@@ -73,9 +73,9 @@ pub fn open_url(url: &str, flags: ProtocolFlags) -> Result<Box<dyn IoContext>> {
 
     // Default: try as file path
     if flags.write {
-        Ok(Box::new(crate::io::FileIo::create(url)?))
+        Ok(Box::new(FileIo::create(url)?))
     } else {
-        Ok(Box::new(crate::io::FileIo::open(url)?))
+        Ok(Box::new(FileIo::open(url)?))
     }
 }
 
