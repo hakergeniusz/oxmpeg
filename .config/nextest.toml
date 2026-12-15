@@ -51,22 +51,41 @@ leak-timeout = "2s"
 test-group = "fate-integration"
 
 # Encoder roundtrip/reconstruction suites legitimately exceed the default
-# profile's 60s slow-timeout (10s x 6): measured 70-162s per test on
-# ubuntu-latest in run 49353912308, where they passed per-crate but timed
-# out under full-workspace load. Give them a 300s CI cap, same pattern as
-# the fate-integration override above.
+# profile's 60s slow-timeout (10s x 6) under full-workspace load, while
+# passing per-crate. Caps below are sized from measured PASS durations in
+# runs 49596651810 and 49613114235 (per-crate cargo-test durations are the
+# completion time minus the first libtest ">60s" warning, plus 60s):
+# - h264: slowest PASS 293.718s and 291.132s; multi_ref_reconstruction_
+#   matches_decoder, stats_file_two_pass_matches_in_memory and
+#   b_coding_tools_are_selected TIMEOUT at 300.013-300.017s. Per-crate,
+#   b_coding_tools_are_selected takes ~414.8s, multi_ref ~240.7s and
+#   stats_file ~222.3s, and comparable passing tests run 1.28-1.38x
+#   longer in the workspace job, projecting b_coding_tools at ~530-570s.
+#   A 600s cap would be under 1.5x that projection, so h264 gets 900s.
+# - hevc: slowest PASS 280.643s and 241.960s under the old 300s cap
+#   (only ~7% headroom on the slowest run), so raise it to 600s.
+#   aac slowest PASS is 69.510s, so its 300s cap stays.
+# - vp9: psnr_beats_m0_and_degrades_monotonically_with_qp TIMEOUT at
+#   the default 60.009s in both runs (no override existed); per-crate
+#   the whole m1_residual binary finishes in 42.81s and the slowest
+#   workspace PASS is 56.922s. Add a 300s cap.
 [[profile.ci.overrides]]
 filter = "package(oxmpeg-encoder-h264)"
-slow-timeout = { period = "30s", terminate-after = 10 }
+slow-timeout = { period = "30s", terminate-after = 30 }
 leak-timeout = "2s"
 
 [[profile.ci.overrides]]
 filter = "package(oxmpeg-encoder-hevc)"
-slow-timeout = { period = "30s", terminate-after = 10 }
+slow-timeout = { period = "30s", terminate-after = 20 }
 leak-timeout = "2s"
 
 [[profile.ci.overrides]]
 filter = "package(oxmpeg-encoder-aac)"
+slow-timeout = { period = "30s", terminate-after = 10 }
+leak-timeout = "2s"
+
+[[profile.ci.overrides]]
+filter = "package(oxmpeg-encoder-vp9)"
 slow-timeout = { period = "30s", terminate-after = 10 }
 leak-timeout = "2s"
 
