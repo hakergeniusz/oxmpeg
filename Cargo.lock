@@ -2353,6 +2353,8 @@ dependencies = [
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
+ "oxmpeg-format-pcx",
+ "oxmpeg-format-tga",
  "oxmpeg-format-wav",
  "oxmpeg-rav1e",
  "oxmpeg-resample",
@@ -2479,6 +2481,8 @@ dependencies = [
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
+ "oxmpeg-format-pcx",
+ "oxmpeg-format-tga",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-h264-rusty",
@@ -3040,6 +3044,28 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-ogg"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-pcx"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-tga"
 version = "0.3.0"
 dependencies = [
  "inventory",

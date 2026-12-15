@@ -111,6 +111,12 @@ fn format_info(format: PixelFormat) -> FormatInfo {
             FormatInfo::new(0, 0, [1, 0, 0, 0], false)
         }
         PixelFormat::Pal8 => FormatInfo::new(0, 0, [1, 0, 0, 0], true),
+        // Packed 8bpp byte formats (one byte per pixel).
+        PixelFormat::Bgr8 | PixelFormat::Rgb8 | PixelFormat::Bgr4Byte | PixelFormat::Rgb4Byte => {
+            FormatInfo::new(0, 0, [1, 0, 0, 0], false)
+        }
+        // Packed RGB 5:5:5, 16bpp.
+        PixelFormat::Rgb555le => FormatInfo::new(0, 0, [2, 0, 0, 0], false),
         PixelFormat::Gray16be | PixelFormat::Gray16le => FormatInfo::new(0, 0, [2, 0, 0, 0], false),
         PixelFormat::Gray9le | PixelFormat::Gray10le | PixelFormat::Gray12le => {
             FormatInfo::new(0, 0, [2, 0, 0, 0], false)

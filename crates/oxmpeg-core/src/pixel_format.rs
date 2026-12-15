@@ -36,6 +36,16 @@ pub enum PixelFormat {
     Bgra = 30,
     Gray16be = 31,
     Gray16le = 32,
+    /// packed BGR 3:3:2, 8bpp. Matches FFmpeg AV_PIX_FMT_BGR8.
+    Bgr8 = 17,
+    /// packed BGR 1:2:1, 8bpp (one byte per pixel). Matches FFmpeg AV_PIX_FMT_BGR4_BYTE.
+    Bgr4Byte = 19,
+    /// packed RGB 3:3:2, 8bpp. Matches FFmpeg AV_PIX_FMT_RGB8.
+    Rgb8 = 20,
+    /// packed RGB 1:2:1, 8bpp (one byte per pixel). Matches FFmpeg AV_PIX_FMT_RGB4_BYTE.
+    Rgb4Byte = 22,
+    /// packed RGB 5:5:5, 16bpp little-endian. Matches FFmpeg AV_PIX_FMT_RGB555LE.
+    Rgb555le = 40,
     Yuv420p16le = 55,
     Yuv420p16be = 56,
     Rgb48be = 41,
@@ -137,6 +147,11 @@ impl PixelFormat {
             PixelFormat::Bgra => "bgra",
             PixelFormat::Gray16be => "gray16be",
             PixelFormat::Gray16le => "gray16le",
+            PixelFormat::Bgr8 => "bgr8",
+            PixelFormat::Bgr4Byte => "bgr4_byte",
+            PixelFormat::Rgb8 => "rgb8",
+            PixelFormat::Rgb4Byte => "rgb4_byte",
+            PixelFormat::Rgb555le => "rgb555le",
             PixelFormat::Yuv420p16le => "yuv420p16le",
             PixelFormat::Yuv420p16be => "yuv420p16be",
             PixelFormat::Rgb48be => "rgb48be",
@@ -196,6 +211,11 @@ impl PixelFormat {
             "bgra" => PixelFormat::Bgra,
             "gray16be" => PixelFormat::Gray16be,
             "gray16le" => PixelFormat::Gray16le,
+            "bgr8" => PixelFormat::Bgr8,
+            "bgr4_byte" => PixelFormat::Bgr4Byte,
+            "rgb8" => PixelFormat::Rgb8,
+            "rgb4_byte" => PixelFormat::Rgb4Byte,
+            "rgb555le" => PixelFormat::Rgb555le,
             "yuv420p16le" => PixelFormat::Yuv420p16le,
             "yuv420p16be" => PixelFormat::Yuv420p16be,
             "rgb48be" => PixelFormat::Rgb48be,

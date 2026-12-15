@@ -96,6 +96,12 @@ fn format_info(format: PixelFormat) -> FormatInfo {
         PixelFormat::Yuv411p => FormatInfo::new([1, 1, 1, 0], 2, 0),
         // 8-bit single plane / palette.
         PixelFormat::Gray8 | PixelFormat::Pal8 => FormatInfo::new([1, 0, 0, 0], 0, 0),
+        // Packed 8bpp byte formats (one byte per pixel).
+        PixelFormat::Bgr8 | PixelFormat::Rgb8 | PixelFormat::Bgr4Byte | PixelFormat::Rgb4Byte => {
+            FormatInfo::new([1, 0, 0, 0], 0, 0)
+        }
+        // Packed RGB 5:5:5, 16bpp.
+        PixelFormat::Rgb555le => FormatInfo::new([2, 0, 0, 0], 0, 0),
         // 1-bit bitstream formats (rejected by FFmpeg's query_formats, but
         // harmless to flip byte-wise here).
         PixelFormat::MonoWhite | PixelFormat::MonoBlack => FormatInfo::new([1, 0, 0, 0], 0, 0),

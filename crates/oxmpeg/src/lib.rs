@@ -45,6 +45,8 @@
 //! | `h264` | yes | H.264/AVC video decoder |
 //! | `pcm` | yes | PCM audio codec |
 //! | `wav` | yes | WAV format demuxer/muxer |
+//! | `tga` | no | TGA still-image demuxer/muxer |
+//! | `pcx` | no | PCX still-image demuxer/muxer |
 //! | `h264-format` | yes | H.264 Annex B raw bitstream demuxer |
 //! | `mp4` | yes | MP4/MOV demuxer/muxer |
 //! | `symphonia` | yes | Symphonia audio backend (AAC, FLAC, MP3, Vorbis, Opus, etc.) |
@@ -86,6 +88,10 @@ use oxmpeg_codec_pcm as _;
 use oxmpeg_format_h264 as _;
 #[cfg(feature = "mp4")]
 use oxmpeg_format_mp4 as _;
+#[cfg(feature = "pcx")]
+use oxmpeg_format_pcx as _;
+#[cfg(feature = "tga")]
+use oxmpeg_format_tga as _;
 #[cfg(feature = "wav")]
 use oxmpeg_format_wav as _;
 // Note: oxmpeg-rav1d (AV1) is not available through this facade because it

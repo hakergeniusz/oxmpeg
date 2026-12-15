@@ -22,6 +22,8 @@ pub enum CodecId {
     Hevc = 173,   // AV_CODEC_ID_HEVC
     Av1 = 225,    // AV_CODEC_ID_AV1
     Ffv1 = 33,    // AV_CODEC_ID_FFV1
+    Targa = 93,   // AV_CODEC_ID_TARGA
+    Pcx = 109,    // AV_CODEC_ID_PCX
     Prores = 147, // AV_CODEC_ID_PRORES
 
     // Audio codecs — start at 0x10000 per FFmpeg
@@ -94,6 +96,8 @@ impl CodecId {
             CodecId::Av1 => "av1",
             CodecId::Hevc => "hevc",
             CodecId::Ffv1 => "ffv1",
+            CodecId::Targa => "targa",
+            CodecId::Pcx => "pcx",
             CodecId::Prores => "prores",
             CodecId::PcmS16le => "pcm_s16le",
             CodecId::PcmS16be => "pcm_s16be",
@@ -162,6 +166,8 @@ impl CodecId {
             "av1" | "libaom-av1" | "librav1e" | "libsvtav1" => Self::Av1,
             "hevc" | "h265" | "libx265" => Self::Hevc,
             "ffv1" => Self::Ffv1,
+            "targa" => Self::Targa,
+            "pcx" => Self::Pcx,
             "prores" => Self::Prores,
             "pcm_s16le" => Self::PcmS16le,
             "pcm_s16be" => Self::PcmS16be,
@@ -235,6 +241,8 @@ mod tests {
             CodecId::Hevc,
             CodecId::Av1,
             CodecId::Ffv1,
+            CodecId::Targa,
+            CodecId::Pcx,
             CodecId::Prores,
             CodecId::PcmS16le,
             CodecId::PcmS16be,

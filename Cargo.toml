@@ -16,6 +16,8 @@ members = [
     "codecs/oxmpeg-encoder-vp9",
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
+    "formats/oxmpeg-format-tga",
+    "formats/oxmpeg-format-pcx",
     "formats/oxmpeg-format-h264",
     "formats/oxmpeg-format-adts",
     "formats/oxmpeg-format-adts-mux",
@@ -118,6 +120,8 @@ oxmpeg-resample = { path = "crates/oxmpeg-resample", version = "0.3.0" }
 oxmpeg-scale = { path = "crates/oxmpeg-scale", version = "0.3.0" }
 oxmpeg-codec-pcm = { path = "codecs/oxmpeg-codec-pcm", version = "0.3.0" }
 oxmpeg-format-wav = { path = "formats/oxmpeg-format-wav", version = "0.3.0" }
+oxmpeg-format-tga = { path = "formats/oxmpeg-format-tga", version = "0.3.0" }
+oxmpeg-format-pcx = { path = "formats/oxmpeg-format-pcx", version = "0.3.0" }
 oxmpeg-codec-h264 = { path = "codecs/oxmpeg-codec-h264", version = "0.3.0" }
 oxmpeg-encoder-h264 = { path = "codecs/oxmpeg-encoder-h264", version = "0.3.0" }
 oxmpeg-encoder-hevc = { path = "codecs/oxmpeg-encoder-hevc", version = "0.3.0" }
