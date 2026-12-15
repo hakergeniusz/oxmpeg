@@ -434,12 +434,21 @@ impl Mp4Muxer {
         let track_end = self.tracks[track_idx].duration_ts;
         if cue_start > track_end {
             // Gap (or leading silence before the first cue): empty samples.
-            // Split the gap because stts stores a u32 duration per sample.
-            let mut gap = cue_start - track_end;
-            while gap > 0 {
-                let part = gap.min(u32::MAX as u64);
+            // stts stores a u32 duration per sample, so a larger gap is split.
+            // Bound the count first: a bogus timestamp must not write millions
+            // of samples.
+            let gap = cue_start - track_end;
+            let samples = gap.div_ceil(u32::MAX as u64);
+            if samples > MAX_SUBTITLE_GAP_SAMPLES {
+                return Err(Error::Other(format!(
+                    "subtitle gap of {gap} ticks needs {samples} empty samples, over the limit of {MAX_SUBTITLE_GAP_SAMPLES}"
+                )));
+            }
+            let mut remaining = gap;
+            for _ in 0..samples {
+                let part = remaining.min(u32::MAX as u64);
                 self.write_subtitle_sample(io, track_idx, &[0, 0], part as u32)?;
-                gap -= part;
+                remaining -= part;
             }
         } else if cue_start < track_end {
             // Overlapping cue: clamp its start to the previous cue's end.
@@ -601,6 +610,11 @@ fn compute_timescale(
 const TX3G_FLAG_BOLD: u8 = 1 << 0;
 const TX3G_FLAG_ITALIC: u8 = 1 << 1;
 const TX3G_FLAG_UNDERLINE: u8 = 1 << 2;
+
+/// Upper bound on the empty samples written to fill one subtitle gap. `stts`
+/// stores a u32 duration per sample, so longer gaps are split; the bound keeps
+/// a bogus timestamp from writing millions of samples.
+const MAX_SUBTITLE_GAP_SAMPLES: u64 = 1024;
 
 /// A fully resolved style for one text span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1141,10 +1155,12 @@ fn strip_webvtt_header(text: &str) -> String {
         }
     }
     // No timing line: Matroska D_WEBVTT packets are id/settings/text with
-    // the two header lines possibly empty ("\n\ntext").
-    let mut parts = text.splitn(3, '\n');
-    if let (Some(_), Some(_), Some(body)) = (parts.next(), parts.next(), parts.next()) {
-        body.to_string()
+    // the two header lines possibly empty ("\n\ntext"). Bare SubWebvtt text
+    // is indistinguishable from that framing, so only leading empty lines are
+    // removed: treating the first two lines as a header would truncate a bare
+    // multiline cue.
+    if let Some(rest) = text.strip_prefix("\n\n") {
+        rest.to_string()
     } else if let Some(rest) = text.strip_prefix('\n') {
         rest.to_string()
     } else {
@@ -2358,17 +2374,54 @@ mod tests {
     }
 
     #[test]
-    fn strip_webvtt_header_removes_id_and_settings() {
-        // Matroska D_WEBVTT packets carry id/settings/text without a timing line.
-        assert_eq!(strip_webvtt_header("\nalign:start\nHello"), "Hello");
-        assert_eq!(strip_webvtt_header("id\nalign:start\nHello"), "Hello");
+    fn strip_webvtt_header_keeps_bare_multiline_text() {
+        // Empty header lines are the only Matroska framing we can detect.
         assert_eq!(strip_webvtt_header("\n\nHello"), "Hello");
         assert_eq!(strip_webvtt_header("\nHello"), "Hello");
+        // A bare multiline cue must not lose lines.
+        assert_eq!(
+            strip_webvtt_header("First\nSecond\nThird"),
+            "First\nSecond\nThird"
+        );
+        assert_eq!(
+            strip_webvtt_header("\nalign:start\nHello"),
+            "align:start\nHello"
+        );
         assert_eq!(strip_webvtt_header("Hello"), "Hello");
         // A timing line still drops everything up to and including it.
         assert_eq!(
             strip_webvtt_header("00:00:01.000 --> 00:00:02.000\nHello"),
             "Hello"
         );
+    }
+
+    #[test]
+    fn test_subtitle_gap_is_bounded() {
+        let tmp_path = "/tmp/oxmpeg_test_subtitle_gap.mp4";
+        let mut params = CodecParameters::new(CodecId::SubMovText, MediaType::Subtitle);
+        params.time_base = Rational::new(1, 1000);
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer
+            .write_header(&mut io, &[stream])
+            .expect("write_header");
+
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(b"hi");
+        pkt.stream_index = 0;
+        pkt.pts = i64::MAX;
+        pkt.dts = i64::MAX;
+        pkt.duration = 1;
+        // The gap would need ~2^31 empty samples; reject it instead of
+        // writing them.
+        assert!(matches!(
+            muxer.write_packet(&mut io, &pkt),
+            Err(Error::Other(_))
+        ));
+
+        std::fs::remove_file(tmp_path).ok();
     }
 }
