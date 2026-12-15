@@ -3264,6 +3264,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-vkvideo"
+version = "0.2.0"
+dependencies = [
+ "ash",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-vorbis-enc"
 version = "0.2.0"
 dependencies = [
