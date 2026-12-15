@@ -10,12 +10,12 @@
 //! packed S16/S32 sample output.
 
 mod bitstream;
-mod crc;
+pub mod crc;
 mod data;
 mod decoder;
 mod streaminfo;
 
-pub use decoder::FlacDecoder;
+pub use decoder::{FlacDecoder, FrameInfo, parse_frame_header};
 pub use streaminfo::StreamInfo;
 
 use oxmpeg_codec as _;

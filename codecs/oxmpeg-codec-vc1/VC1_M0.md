@@ -1,0 +1,152 @@
+# VC-1 / WMV3 decoder - M0 scoping and M1 plan
+
+Status: M1 headers implemented in `codecs/oxmpeg-codec-vc1` (this branch).
+No pixel decoding yet. Licence: LGPL-2.1-or-later (FFmpeg). Pure Rust.
+
+## 1. Inventory (2026-12-14, base ebf6447)
+
+Tree search (`rg -i 'vc-1|vc1|wmv3|wnv3'`):
+
+- No VC-1 decoder, format, or `CodecId` existed. Only incidental hits:
+  H.264 NEON asm guarded by `CONFIG_VC1DSP` (`codecs/oxmpeg-codec-h264/asm/aarch64/h264cmc_neon.S`, `build.rs` defines it 0), and fourcc tables in mp4/avi/flv/mpegts format crates.
+- `./FFmpeg` in the worktree is an uninitialised submodule (empty dir).
+  The C reference used here is `~/Projects/FFmpeg` (full checkout):
+  `libavcodec/vc1*.c/h` (13,176 lines), `vc1dec.c`, `vc1_parser.c`,
+  `libavformat/vc1dec.c` (raw `.vc1`), `libavformat/vc1test.c` (`.rcv`).
+- `/var/cache/zstd5/wedeo-ref/fate-suite` contains only `h264`,
+  `h264-conformance`, `hevc`, `hevc-conformance`, `opus` - no VC-1 assets.
+  `jvt-vectors` is H.264 only.
+- System `/usr/bin/ffmpeg` (n9.1): decoders `vc1`, `wmv3`, `vc1image`,
+  `wmv3image`, `wnv1`; encoders only `wmv1`/`wmv2` (no VC-1 encoder).
+  The pinned debug `ffmpeg_g` referenced in AGENTS.md
+  (`/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g`) no longer exists on disk.
+
+## 2. Sample acquisition
+
+`scripts/fetch-fate-suite.sh` rsyncs the whole suite from
+`rsync://fate-suite.ffmpeg.org/fate-suite/`. A list-only query showed
+the VC-1-relevant entries are small, so only those directories were
+fetched to `/var/cache/zstd5/vc1-m0/samples/` (5.6 MB total, official
+FFmpeg FATE server, same mechanism as the repo script):
+
+| Sample | Codec (ffmpeg probe) | Size/res |
+|---|---|---|
+| `vc1/SA00040.vc1` | vc1 Advanced L0 | 176x144 |
+| `vc1/SA00050.vc1` | vc1 Advanced L0 | 320x240 |
+| `vc1/SA10091.vc1` | vc1 Advanced L1 | 720x480 |
+| `vc1/SA10143.vc1` | vc1 Advanced L1, interlaced | 720x480 |
+| `vc1/SA20021.vc1` | vc1 Advanced L2 | 704x480 |
+| `vc1/ilaced_twomv.vc1` | vc1 Advanced, interlaced fields | 1920x1080 |
+| `vc1/SMM0005.rcv` | wmv3 Main (vc1test container) | 720x480 |
+| `vc1/SMM0015.rcv` | wmv3 Main (vc1test container) | 720x576 |
+| `wnv1/wnv1-codec.avi` | wnv1 (separate codec, see below) | 160x120 |
+| `wmv8/wmv8_x8intra.wmv`, `wmv_drm.wmv` | wmv2 / wmv3-DRM (ASF) | 320x240 |
+
+FATE names (FFmpeg `tests/fate/microsoft.mak`): `fate-vc1_sa00040`,
+`fate-vc1_sa00050`, `fate-vc1_sa10091`, `fate-vc1_sa10143`,
+`fate-vc1_sa20021`, `fate-vc1_ilaced_twomv`, `fate-vc1test_smm0005`,
+`fate-vc1test_smm0015`, `fate-vc1-ism` (isom/vc1-wmapro.ism, not fetched),
+`fate-wmv8-x8intra` (wmv2, not VC-1), `fate-wmv3-drm-dec/nodec`
+(ASF+WMV3 with cryptokey; sample fetched, DRM decryption out of scope).
+
+Notes:
+
+- "WNV3" in the task brief is read as WMV3 (`AV_CODEC_ID_WMV3`, the
+  Simple/Main/Complex-profile VC-1 bitstream carried in ASF/WVC1).
+  `WNV1` (`AV_CODEC_ID_WNV1`, `libavcodec/wnv1dec.c`) is an unrelated
+  still-image-ish codec; sample fetched for completeness, decoder is
+  out of scope for the VC-1 milestones below.
+- All samples decode headlessly with system ffmpeg (`-f framecrc`
+  refs in `~/Projects/FFmpeg/tests/ref/fate/vc1_*`).
+
+## 3. Bitstream entry points (FFmpeg C map)
+
+Profiles (`vc1_common.h`): 0 Simple, 1 Main, 2 Complex (WMV9-specific,
+"not fully supported" in FFmpeg), 3 Advanced. Only 4:2:0 chroma is
+supported by FFmpeg (`chromaformat != 1` is an error in Advanced).
+
+Container/bitstream shapes:
+
+- Advanced (`AV_CODEC_ID_VC1`): Annex-B-like start codes
+  `00 00 01 xx`: ENDOFSEQ 0x0A, SLICE 0x0B, FIELD 0x0C, FRAME 0x0D,
+  ENTRYPOINT 0x0E, SEQHDR 0x0F. Payloads are emulation-prevention
+  escaped (`00 00 03 xx`). Extradata (WVC1) carries SEQHDR+ENTRYPOINT;
+  `.vc1` raw files repeat them per frame (two entry points precede the
+  first frame in the SA samples - one is the parser probe pass).
+- Simple/Main (`AV_CODEC_ID_WMV3`): no start codes. Extradata is the
+  raw sequence-header bits (4 bytes in the `.rcv` vc1test container:
+  Annex L header `u24 frames, 0xC5, u32le size, <extradata>, height,
+  width, 0x0C, ...`; `libavformat/vc1test.c`). Frames are raw
+  (`u24 size, keyflag, u32le pts` in rcv packets).
+
+Decoder dispatch (`vc1dec.c:vc1_decode_frame`): scan markers, unescape
+each segment, dispatch SEQHDR/ENTRYPOINT to header parsers, FRAME data
+to `ff_vc1_parse_frame_header{,_adv}`, FIELD/slice segments to the
+field/slice paths. `ff_vc1_decode_extradata` does the same scan over
+extradata at init.
+
+## 4. Skeleton modules needed (FFmpeg -> Rust)
+
+| FFmpeg file | Lines | Rust module (M1 = done) |
+|---|---|---|
+| `vc1.c` seq/entry/frame headers | ~900 used | `headers.rs` (M1) |
+| `vc1_common.h`, `unary.h`, `get_bits.h` | - | `startcode.rs`, `bitreader.rs` (M1) |
+| `vc1data.c/h` tables | 291 | `tables.rs` (M1: pquant, bfraction, aspect, fps) |
+| `vc1.c` bitplane decoding | ~150 | `bitplane.rs` (M2) |
+| `vc1_block.c` MB/block VLC decode | 2979 | `mb.rs`, `block.rs` (M2/M3) |
+| `vc1_vlc_data.h`, `vc1acdata.h` | ~1430 | `vlc.rs` tables (M2) |
+| `h264chroma`/`intrax8` reuse in C | - | intra prediction in `pred.rs` (M2) |
+| `vc1_pred.c` | 945 | `pred.rs` (M2 intra, M3 inter) |
+| `vc1_mc.c` | 1230 | `mc.rs` (M3) |
+| `simple_idct` + `vc1dsp.c` | 1045 | `idct.rs`, `dsp.rs` (M2) |
+| `vc1_loopfilter.c` | 1242 | `loopfilter.rs` (M4) |
+| `vc1dec.c` frame/field/slice orchestration | 1474 | `decoder.rs` (M1 stub, grows) |
+| `vc1_parser.c` | 319 | parser for frame splitting (M2) |
+
+`VC1Context` carried state (`vc1.h:156ff`): sequence fields, entry-point
+overrides (Advanced loop_filter/fastuvmc/extended_mv/dquant/vstransform/
+overlap/quantizer_mode), per-frame pq/mvrange/bfraction/bitplanes.
+The existing Oxmpeg `MpegEncContext` equivalent (`oxmpeg-codec-mpegvideo`
+crate) should be reused where FFmpeg shares `MpegEncContext` (MB arrays,
+predictors); check overlaps before duplicating.
+
+## 5. Milestone plan
+
+- M0 (this doc): inventory, samples, C map. Done.
+- M1 (this branch): sequence header (all profiles), entry point,
+  frame-header common part (picture type, bfraction, pq/halfpq/
+  pquantizer, Advanced fcm/postproc, Simple/Main mvrange/respic/x8),
+  start-code split + unescape, WMV3/WVC1 extradata parsing, inventory
+  registration for `vc1`/`wmv3` (`CodecId` 70/71 added to oxmpeg-core).
+  `receive_frame` returns `Again` - header-only, no pixels. Verified
+  against system ffmpeg debug output for all 8 VC-1 samples.
+- M2: bitplane decoding (`vc1.c:bitplane_decoding`), VLC tables
+  (`vc1_vlc_data.h`), I-frame MB layer (`vc1_block.c` intra paths),
+  intra prediction (`vc1_pred.c` intra), IDCT/dequant, overlap
+  smoothing. Gate: `fate-vc1_sa00040` first I-frames framecrc-exact
+  (SA00040 is all-intra-friendly: check frame types via M1 headers first).
+- M3: P-frames - MV VLC (`vc1_mc.c`, `ff_vc1_mv_pmode_table`), 1MV/4MV,
+  intensity compensation LUTs, B-frames (bfraction scaling, direct mode),
+  field pictures (`ilaced_twomv`). Gate: SA/SMM framecrc suites.
+- M4: interlaced frame/field modes (`ILACE_FRAME`), transform-type
+  selection (TT_8x8/8x4/4x8/4x4, `tt_index`), loop filter
+  (`vc1_loopfilter.c`), deblock. Gate: SA10143 + ilaced_twomv.
+- M5: containers/parsing polish - ASF WMV3 (incl. DRM sample without
+  cryptokey handling), ISOM `vc1-wmapro.ism` (`fate-vc1-ism`), vc1test
+  demuxer in format layer, sprite/image codecs (`vc1image`/`wmv3image`)
+  only if demanded. Complex profile remains best-effort like FFmpeg.
+
+Verification per milestone: `ffmpeg -bitexact -i <sample> -f framecrc -`
+vs Oxmpeg framecrc (repo `scripts/framecrc_compare.py`), plus
+`cargo fmt --check` and `cargo clippy -D warnings` scoped gates.
+
+## 6. M1 divergences from FFmpeg (intentional, documented)
+
+- Advanced DISPLAY_INFO with aspect index 0: FFmpeg derives SAR from
+  display vs demuxer coded size (`av_reduce`); M1 exposes display dims
+  and leaves `sample_aspect_ratio = None` until coded size is known.
+  Table/custom-index aspects are stored.
+- Pan-scan windows in entry point: FFmpeg only stores the flag here
+  (windows handled elsewhere/reports missing feature); M1 mirrors that.
+- Over-reads return `Error::InvalidData` instead of FFmpeg's padded
+  zero bits past buffer end.

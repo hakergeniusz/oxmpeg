@@ -47,6 +47,7 @@ use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
+use oxmpeg_codec_webp as _;
 use oxmpeg_encoder_aac as _;
 use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
@@ -60,9 +61,12 @@ use oxmpeg_filter_hflip as _;
 use oxmpeg_filter_pad as _;
 use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
+use oxmpeg_format_ac3 as _;
 use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
+use oxmpeg_format_aiff as _;
 use oxmpeg_format_avi_demux as _;
+use oxmpeg_format_flac as _;
 use oxmpeg_format_flv_demux as _;
 use oxmpeg_format_flv_mux as _;
 use oxmpeg_format_h264 as _;
@@ -71,13 +75,16 @@ use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
 use oxmpeg_format_mjpeg_demux as _;
+use oxmpeg_format_mp3_demux as _;
 use oxmpeg_format_mp3_mux as _;
 use oxmpeg_format_mp4 as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
+use oxmpeg_format_mxf as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
+use oxmpeg_format_webp as _;
 use oxmpeg_h264_rusty as _;
 use oxmpeg_h265_oxideav as _;
 use oxmpeg_mpeg4_oxideav as _;
@@ -106,7 +113,7 @@ use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph, find_filter_by_name};
 use oxmpeg_format::context::{InputContext, OutputContext};
-use oxmpeg_format::demuxer::{Chapter, ProbeData, Stream};
+use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::Interrupt;
 use oxmpeg_format::registry as format_registry;
 
@@ -1569,6 +1576,7 @@ fn print_usage() {
         "usage: oxmpeg-cli [global_options] [input_options] -i input_file [output_options] output_file"
     );
     println!("       oxmpeg-cli -i input_file                    (probe input)");
+    println!("       (use - or pipe:0 for stdin, - or pipe:1 for stdout)");
     println!("       oxmpeg-cli -codecs | -formats | -decoders | -encoders");
     println!();
     println!("Global options:");
@@ -1634,18 +1642,6 @@ fn print_usage() {
 // Probe (ffprobe equivalent)
 // ---------------------------------------------------------------------------
 
-fn probe_format_name(path: &str) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; 4096];
-    let n = io::Read::read(&mut file, &mut buf).ok()?;
-    buf.truncate(n);
-    let data = ProbeData {
-        filename: path,
-        buf: &buf,
-    };
-    format_registry::probe(&data).map(|f| f.descriptor().name.to_string())
-}
-
 fn format_duration(us: i64) -> String {
     let secs = us as f64 / 1_000_000.0;
     let h = (secs / 3600.0) as u32;
@@ -1659,7 +1655,7 @@ fn cmd_probe(path: &str, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     // Complete streams whose parameters the container header does not carry
     // (FFmpeg's avformat_find_stream_info()).
     ctx.find_stream_info()?;
-    let format_name = probe_format_name(path).unwrap_or_else(|| "unknown".to_string());
+    let format_name = ctx.format_name();
 
     eprintln!("Input #0, {format_name}, from '{path}':");
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -2240,8 +2236,10 @@ fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
 fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     let output_path = opts.output.as_deref().unwrap();
 
-    // Check overwrite
-    if !opts.overwrite && Path::new(output_path).exists() {
+    // Check overwrite. Pipes are not files and are never refused
+    // (fftools/ffmpeg_mux_init.c skips the check for "-").
+    let output_is_pipe = output_path == "-" || output_path.starts_with("pipe:");
+    if !output_is_pipe && !opts.overwrite && Path::new(output_path).exists() {
         return Err(Error::Other(format!(
             "File '{output_path}' already exists.{}",
             if opts.no_overwrite {
@@ -2719,6 +2717,13 @@ fn build_pipeline(
 
             if let Some(br) = opts.bitrate_audio {
                 enc_builder.bit_rate = br;
+            }
+
+            // Apply codec-private options (as the video branch does): this is
+            // how `-application audio`, `-frame_size`, `-cbr` and friends
+            // reach the audio encoder.
+            for (key, value) in &opts.codec_options {
+                enc_builder.options.set(key, value);
             }
 
             let enc = enc_builder.open()?;
@@ -3266,10 +3271,14 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Theora
         | CodecId::Vp8
         | CodecId::Vp9
+        | CodecId::Webp
         | CodecId::Hevc
         | CodecId::Av1
         | CodecId::Ffv1
-        | CodecId::Prores => MediaType::Video,
+        | CodecId::Prores
+        | CodecId::JpegXl
+        | CodecId::Vc1
+        | CodecId::Wmv3 => MediaType::Video,
         CodecId::PcmS16le
         | CodecId::PcmS16be
         | CodecId::PcmU16le
@@ -3360,6 +3369,7 @@ mod media_type_tests {
             (CodecId::Theora, MediaType::Video),
             (CodecId::Vp8, MediaType::Video),
             (CodecId::Vp9, MediaType::Video),
+            (CodecId::Webp, MediaType::Video),
             (CodecId::Hevc, MediaType::Video),
             (CodecId::Av1, MediaType::Video),
             (CodecId::Ffv1, MediaType::Video),

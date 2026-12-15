@@ -40,7 +40,9 @@ use oxmpeg_codec_hevc::picture::{PAD as HEVC_PAD, Picture as HevcPicture};
 use oxmpeg_codec_hevc_cabac::tables::{HEVC_CONTEXTS, INIT_VALUES, ctx};
 use oxmpeg_codec_hevc_cabac::{InterPredIdc, ScanType};
 use oxmpeg_codec_hevc_dsp::sao::{SaoParams, SaoType};
-use oxmpeg_codec_hevc_ps::{Pps, ShortTermRps, SliceHeader, SliceType, Sps, parse_pps, parse_sps};
+use oxmpeg_codec_hevc_ps::{
+    MAX_REFS, Pps, PredWeightTable, ShortTermRps, SliceHeader, SliceType, Sps, parse_pps, parse_sps,
+};
 use oxmpeg_codec_hevc_refs::{
     HevcFrame, L0, L1, Mv, MvField, MvFieldTable, NeighbourCtbFlags, PredFlag, RefGeometry,
     RefPicList, TemporalCtx, set_neighbour_available,
@@ -55,7 +57,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use crate::bitwriter::BitWriter;
 use crate::cabac::{CabacEncoder, init_context};
 use crate::coeff::{self, ResidualInfo, ResidualParams};
-use crate::inter::{self, Block, MvCtx, PredBlock, RefPicture};
+use crate::inter::{self, Block, MvCtx, PredBlock, RefPicture, WeightStats};
 use crate::intra::{self, Picture};
 use crate::nal::{
     NAL_TYPE_IDR_W_RADL, NAL_TYPE_PPS, NAL_TYPE_SPS, NAL_TYPE_TRAIL_R, NAL_TYPE_VPS, nal_to_annexb,
@@ -99,41 +101,86 @@ struct PackedPlanes {
 }
 
 impl PackedPlanes {
-    /// Copy the visible area of `video` into packed planes.
-    fn from_frame(video: &VideoFrameData) -> Result<Self> {
+    /// Copy the visible area of `video` into packed planes padded to the
+    /// coded size (`coded_width` x `coded_height`, whole CTBs). Padding
+    /// replicates the edge samples: the conformance window crops it away
+    /// on display, and smooth extension keeps the prediction of the last
+    /// visible column/row sane.
+    fn from_frame(video: &VideoFrameData, coded_width: u32, coded_height: u32) -> Result<Self> {
         if video.format != PixelFormat::Yuv420p {
             return Err(Error::InvalidArgument);
         }
         if video.planes.len() < 3 {
             return Err(Error::InvalidData);
         }
+        if coded_width < video.width || coded_height < video.height {
+            return Err(Error::InvalidArgument);
+        }
         let chroma_w = video.width.div_ceil(2);
         let chroma_h = video.height.div_ceil(2);
         Ok(Self {
-            luma: pack_plane(&video.planes[0], video.width, video.height)?,
-            cb: pack_plane(&video.planes[1], chroma_w, chroma_h)?,
-            cr: pack_plane(&video.planes[2], chroma_w, chroma_h)?,
+            luma: pack_plane(
+                &video.planes[0],
+                video.width,
+                video.height,
+                coded_width,
+                coded_height,
+            )?,
+            cb: pack_plane(
+                &video.planes[1],
+                chroma_w,
+                chroma_h,
+                coded_width / 2,
+                coded_height / 2,
+            )?,
+            cr: pack_plane(
+                &video.planes[2],
+                chroma_w,
+                chroma_h,
+                coded_width / 2,
+                coded_height / 2,
+            )?,
         })
     }
 }
 
-/// Copy one plane's visible `width` x `height` samples, dropping line padding.
-fn pack_plane(plane: &FramePlane, width: u32, height: u32) -> Result<Vec<u8>> {
-    let width = width as usize;
-    let height = height as usize;
-    if width == 0 || height == 0 || plane.linesize < width {
+/// Copy one plane's visible `src_width` x `src_height` samples into a
+/// packed `dst_width` x `dst_height` plane, dropping line padding and
+/// edge-replicating any rows/columns beyond the source.
+fn pack_plane(
+    plane: &FramePlane,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<Vec<u8>> {
+    let src_width = src_width as usize;
+    let src_height = src_height as usize;
+    let dst_width = dst_width as usize;
+    let dst_height = dst_height as usize;
+    if src_width == 0
+        || src_height == 0
+        || dst_width < src_width
+        || dst_height < src_height
+        || plane.linesize < src_width
+    {
         return Err(Error::InvalidData);
     }
     let src = plane.buffer.data();
     let start = plane.offset;
-    let needed = (height - 1) * plane.linesize + width;
+    let needed = (src_height - 1) * plane.linesize + src_width;
     if start + needed > src.len() {
         return Err(Error::InvalidData);
     }
-    let mut dst = Vec::with_capacity(width * height);
-    for y in 0..height {
-        let row = &src[start + y * plane.linesize..start + y * plane.linesize + width];
+    let mut dst = Vec::with_capacity(dst_width * dst_height);
+    for y in 0..dst_height {
+        let src_y = y.min(src_height - 1);
+        let row = &src[start + src_y * plane.linesize..start + src_y * plane.linesize + src_width];
         dst.extend_from_slice(row);
+        if dst_width > src_width {
+            let edge = row[src_width - 1];
+            dst.resize(dst.len() + (dst_width - src_width), edge);
+        }
     }
     Ok(dst)
 }
@@ -258,6 +305,8 @@ struct SliceSetup<'a> {
     sao: Option<SaoPlan>,
     /// Intra part-mode policy.
     intra_part: IntraPart,
+    /// Gather weighted-prediction statistics (analysis pass only).
+    collect_weights: bool,
 }
 
 /// Per-picture coding state of the slice data writer.
@@ -309,6 +358,10 @@ struct SliceCoder<'a> {
     sao: Option<SaoPlan>,
     /// Intra part-mode policy.
     intra_part: IntraPart,
+    /// Gather weighted-prediction statistics (analysis pass only).
+    collect_weights: bool,
+    /// Running least-squares sums per list and reference.
+    weight_stats: WeightStats,
 }
 
 impl<'a> SliceCoder<'a> {
@@ -357,6 +410,8 @@ impl<'a> SliceCoder<'a> {
             tu_events: Vec::new(),
             sao: setup.sao,
             intra_part: setup.intra_part,
+            collect_weights: setup.collect_weights,
+            weight_stats: WeightStats::default(),
         }
     }
 
@@ -414,6 +469,37 @@ impl<'a> SliceCoder<'a> {
                 y0 / 2,
                 csize,
                 csize,
+            );
+        }
+        sse
+    }
+
+    /// Squared error of the whole reconstruction against the source.
+    fn picture_sse(&self) -> u64 {
+        let stride = self.params.width as usize;
+        let cstride = stride / 2;
+        let w = stride;
+        let h = self.params.height as usize;
+        let mut sse = plane_sse(
+            &self.planes.luma,
+            stride,
+            &self.pic.planes[0],
+            self.pic.widths[0],
+            0,
+            0,
+            w,
+            h,
+        );
+        for (c, src) in [(1usize, &self.planes.cb), (2, &self.planes.cr)] {
+            sse += plane_sse(
+                src,
+                cstride,
+                &self.pic.planes[c],
+                self.pic.widths[c],
+                0,
+                0,
+                w / 2,
+                h / 2,
             );
         }
         sse
@@ -1015,8 +1101,12 @@ impl<'a> SliceCoder<'a> {
                 if field.pred_flag.is_intra() {
                     continue;
                 }
-                let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block)
-                else {
+                let Some(pred) = inter::mc_predict_field(
+                    self.field_refs(field),
+                    field,
+                    block,
+                    self.sh.pred_weight_table.as_ref(),
+                ) else {
                     continue;
                 };
                 if field.pred_flag.has_l0() {
@@ -1046,8 +1136,44 @@ impl<'a> SliceCoder<'a> {
                 }
                 let mv =
                     inter::motion_estimate(src_luma, stride, reference, &merge_mvs[list], block);
-                let pred = inter::mc_predict_luma(reference, mv, block);
-                let ssd = intra::sse(src_luma, stride, &pred, size);
+                // The analysis pass also fits the weighted-prediction model
+                // on this reference's actual MC prediction, whatever mode the
+                // CTB ends up choosing: a fade can make intra win everywhere
+                // while the inter prediction is still the best weight source.
+                let weighted = if self.collect_weights {
+                    let mut field = MvField {
+                        pred_flag: if list == L0 {
+                            PredFlag::L0
+                        } else {
+                            PredFlag::L1
+                        },
+                        ..Default::default()
+                    };
+                    field.ref_idx[list] = ri as i8;
+                    field.mv[list] = mv;
+                    let pred = {
+                        let refs = self.field_refs(field);
+                        inter::mc_predict_field(refs, field, block, None)
+                    };
+                    if let Some(pred) = &pred {
+                        accumulate_weight_stats(
+                            &mut self.weight_stats,
+                            self.planes,
+                            stride,
+                            list,
+                            ri as i8,
+                            pred,
+                            x0,
+                            y0,
+                            log2,
+                        );
+                    }
+                    pred.map(|p| p.luma)
+                } else {
+                    None
+                };
+                let luma = weighted.unwrap_or_else(|| inter::mc_predict_luma(reference, mv, block));
+                let ssd = intra::sse(src_luma, stride, &luma, size);
                 ref_cands[list].push((ri as u32, mv, ssd));
             }
             ref_cands[list].sort_unstable_by_key(|&(_, _, ssd)| ssd);
@@ -1163,8 +1289,12 @@ impl<'a> SliceCoder<'a> {
                     bits +=
                         ref_bits(field.ref_idx[list] as u32, self.sh.nb_refs[list]) + mvd_bits(m);
                 }
-                let Some(pred) = inter::mc_predict_field(self.field_refs(field), field, block)
-                else {
+                let Some(pred) = inter::mc_predict_field(
+                    self.field_refs(field),
+                    field,
+                    block,
+                    self.sh.pred_weight_table.as_ref(),
+                ) else {
                     return;
                 };
                 let sse = self.pred_sse(&pred, x0, y0, log2);
@@ -1581,7 +1711,7 @@ impl<'a> SliceCoder<'a> {
 
     /// `lambda^2` used by the rate-distortion decisions.
     fn lambda2(&self) -> f64 {
-        0.85 * 2f64.powf((f64::from(self.qp) - 12.0) / 3.0)
+        rd_lambda2(self.qp)
     }
 
     /// Rate-distortion choice of I_PCM over transform-coded intra for one CTB.
@@ -2341,6 +2471,312 @@ impl<'a> SliceCoder<'a> {
     }
 }
 
+/// `lambda^2` of the rate-distortion trade-off at `qp`.
+fn rd_lambda2(qp: i32) -> f64 {
+    0.85 * 2f64.powf((f64::from(qp) - 12.0) / 3.0)
+}
+
+/// Bits of a `ue(v)` field.
+fn ue_bits(v: u32) -> f64 {
+    let n = u64::from(v) + 1;
+    (63 - n.leading_zeros()) as f64 * 2.0 + 1.0
+}
+
+/// Bits of an `se(v)` field: a `ue` of the mapped unsigned code.
+fn se_bits(v: i32) -> f64 {
+    let code = if v <= 0 {
+        (-i64::from(v) * 2) as u32
+    } else {
+        (i64::from(v) * 2 - 1) as u32
+    };
+    ue_bits(code)
+}
+
+/// Bits `pred_weight_table` spends on `t`: denominators, flags and the
+/// values of every signalled weight and offset.
+fn table_bits(t: &PredWeightTable, nb_refs: [u32; 2], b_slice: bool) -> f64 {
+    let luma_base = 1i32 << t.luma_log2_weight_denom;
+    let chroma_base = 1i32 << t.chroma_log2_weight_denom;
+    let mut bits = ue_bits(t.luma_log2_weight_denom)
+        + se_bits(t.chroma_log2_weight_denom as i32 - t.luma_log2_weight_denom as i32);
+    let lists = if b_slice { 2 } else { 1 };
+    for list in 0..lists {
+        for i in 0..nb_refs[list] as usize {
+            let (luma_flag, chroma_flag) = weight_flags(t, list, i);
+            bits += 2.0;
+            let (lw, lo, cw, co) = if list == L0 {
+                (
+                    t.luma_weight_l0[i],
+                    t.luma_offset_l0[i],
+                    t.chroma_weight_l0[i],
+                    t.chroma_offset_l0[i],
+                )
+            } else {
+                (
+                    t.luma_weight_l1[i],
+                    t.luma_offset_l1[i],
+                    t.chroma_weight_l1[i],
+                    t.chroma_offset_l1[i],
+                )
+            };
+            if luma_flag {
+                bits += se_bits(lw - luma_base) + se_bits(lo);
+            }
+            if chroma_flag {
+                for (j, &w) in cw.iter().enumerate() {
+                    bits += se_bits(w - chroma_base)
+                        + se_bits(co[j] + ((128 * w) >> t.chroma_log2_weight_denom) - 128);
+                }
+            }
+        }
+    }
+    bits
+}
+
+/// The luma and chroma weight flags `pred_weight_table` codes for one list
+/// and reference index: a weight or offset is only coded when it differs
+/// from the inferred identity value.
+fn weight_flags(t: &PredWeightTable, list: usize, i: usize) -> (bool, bool) {
+    let luma_base = 1 << t.luma_log2_weight_denom;
+    let chroma_base = 1 << t.chroma_log2_weight_denom;
+    let (lw, lo, cw, co) = if list == L0 {
+        (
+            t.luma_weight_l0[i],
+            t.luma_offset_l0[i],
+            t.chroma_weight_l0[i],
+            t.chroma_offset_l0[i],
+        )
+    } else {
+        (
+            t.luma_weight_l1[i],
+            t.luma_offset_l1[i],
+            t.chroma_weight_l1[i],
+            t.chroma_offset_l1[i],
+        )
+    };
+    (
+        lw != luma_base || lo != 0,
+        (0..2).any(|j| cw[j] != chroma_base || co[j] != 0),
+    )
+}
+
+/// True when the table signals no explicit weight or offset, so weighted
+/// motion compensation reproduces the unweighted samples exactly.
+fn weight_table_is_identity(t: &PredWeightTable) -> bool {
+    (0..2).all(|list| (0..MAX_REFS).all(|i| weight_flags(t, list, i) == (false, false)))
+}
+
+/// Fractional bits of the estimated luma and chroma weights.
+const WEIGHT_DENOM: u32 = 5;
+
+/// The inferred weight table: every reference keeps the identity weight.
+fn identity_weight_table() -> PredWeightTable {
+    let base = 1i32 << WEIGHT_DENOM;
+    let mut t = PredWeightTable {
+        luma_log2_weight_denom: WEIGHT_DENOM,
+        chroma_log2_weight_denom: WEIGHT_DENOM,
+        ..Default::default()
+    };
+    for i in 0..MAX_REFS {
+        t.luma_weight_l0[i] = base;
+        t.luma_weight_l1[i] = base;
+        t.chroma_weight_l0[i] = [base; 2];
+        t.chroma_weight_l1[i] = [base; 2];
+    }
+    t
+}
+
+/// Quantised weighted-prediction table for one picture, from the least
+/// squares fitted during the analysis pass.
+///
+/// Every reference gets a weight only when its squared-error gain pays for
+/// the `pred_weight_table` bits it costs (plus a small RD margin); the rest
+/// keep the inferred identity values. `luma_weight` and `chroma_weight`
+/// entries hold the actual fixed-point weight, offsets the actual integer
+/// offset, exactly as the decoder derives them.
+fn estimate_weight_table(
+    stats: &WeightStats,
+    nb_refs: [u32; 2],
+    b_slice: bool,
+    lambda2: f64,
+) -> PredWeightTable {
+    let luma_base = 1i32 << WEIGHT_DENOM;
+    let chroma_base = 1i32 << WEIGHT_DENOM;
+    let mut t = identity_weight_table();
+    // The spec allows delta_luma_weight/chroma in [-128, 127], so the
+    // fixed-point weight may exceed twice the identity value on strong
+    // fades; the RD decision keeps noise amplification in check.
+    let quantize = |a: f64, denom: u32| -> i32 {
+        let base = 1i32 << denom;
+        ((a * f64::from(base)).round() as i32).clamp(0, base + 127)
+    };
+    let lists = if b_slice { 2 } else { 1 };
+    for list in 0..lists {
+        for i in 0..nb_refs[list] as usize {
+            let mut luma = (luma_base, 0i32);
+            if let Some(est) = stats.luma[list][i].estimate() {
+                let w = quantize(est.a, WEIGHT_DENOM);
+                let o = (est.b.round() as i32).clamp(-128, 127);
+                let bits = se_bits(w - luma_base) + se_bits(o) + 1.0;
+                // A well-aligned fit must pay for its bits; the global-gain
+                // fallback only needs to be clearly away from identity, since
+                // its in-sample squared error is not the right measure.
+                let worth = if est.corr >= 0.5 {
+                    est.sse_identity - est.sse_weighted > lambda2 * (bits + 2.0)
+                } else {
+                    (est.a - 1.0).abs() > 0.1
+                };
+                // A one-step weight or offset is inside the estimate's
+                // noise: not worth the bits or an RD trial.
+                if worth && ((w - luma_base).abs() > 1 || o.abs() > 1) {
+                    luma = (w, o);
+                }
+            }
+            let mut chroma = [(chroma_base, 0i32); 2];
+            let mut chroma_gain = 0.0;
+            let mut chroma_bits = 1.0;
+            let mut chroma_worth = false;
+            for (comp, slot) in chroma.iter_mut().enumerate() {
+                let Some(est) = stats.chroma[list][i][comp].estimate() else {
+                    continue;
+                };
+                let w = quantize(est.a, WEIGHT_DENOM);
+                let o = (est.b.round() as i32).clamp(-128, 127);
+                if (w - chroma_base).abs() <= 1 && o.abs() <= 1 {
+                    continue;
+                }
+                let worth = if est.corr >= 0.5 {
+                    let gain = est.sse_identity - est.sse_weighted;
+                    chroma_gain += gain;
+                    gain > 0.0
+                } else {
+                    (est.a - 1.0).abs() > 0.1
+                };
+                if worth {
+                    *slot = (w, o);
+                    chroma_worth = true;
+                    chroma_bits +=
+                        se_bits(w - chroma_base) + se_bits(o + ((128 * w) >> WEIGHT_DENOM) - 128);
+                }
+            }
+            if !chroma_worth || (chroma_gain > 0.0 && chroma_gain <= lambda2 * (chroma_bits + 2.0))
+            {
+                chroma = [(chroma_base, 0); 2];
+            }
+            if list == L0 {
+                t.luma_weight_l0[i] = luma.0;
+                t.luma_offset_l0[i] = luma.1;
+                t.chroma_weight_l0[i] = [chroma[0].0, chroma[1].0];
+                t.chroma_offset_l0[i] = [chroma[0].1, chroma[1].1];
+            } else {
+                t.luma_weight_l1[i] = luma.0;
+                t.luma_offset_l1[i] = luma.1;
+                t.chroma_weight_l1[i] = [chroma[0].0, chroma[1].0];
+                t.chroma_offset_l1[i] = [chroma[0].1, chroma[1].1];
+            }
+        }
+    }
+    t
+}
+
+/// `pred_weight_table()` (H.265 7.3.6.2) of `t`, in the decoder's order and
+/// with the decoder's inference: an unset flag leaves the weight at
+/// `1 << denom` and the offset at zero.
+fn write_pred_weight_table(
+    bw: &mut BitWriter,
+    t: &PredWeightTable,
+    nb_refs: [u32; 2],
+    b_slice: bool,
+) {
+    bw.put_ue(t.luma_log2_weight_denom);
+    bw.put_se(t.chroma_log2_weight_denom as i32 - t.luma_log2_weight_denom as i32);
+    let luma_base = 1i32 << t.luma_log2_weight_denom;
+    let chroma_base = 1i32 << t.chroma_log2_weight_denom;
+    let lists = if b_slice { 2 } else { 1 };
+    for list in 0..lists {
+        let n = nb_refs[list] as usize;
+        for i in 0..n {
+            bw.put_bit(weight_flags(t, list, i).0);
+        }
+        for i in 0..n {
+            bw.put_bit(weight_flags(t, list, i).1);
+        }
+        for i in 0..n {
+            let (luma_flag, chroma_flag) = weight_flags(t, list, i);
+            let (lw, lo, cw, co) = if list == L0 {
+                (
+                    t.luma_weight_l0[i],
+                    t.luma_offset_l0[i],
+                    t.chroma_weight_l0[i],
+                    t.chroma_offset_l0[i],
+                )
+            } else {
+                (
+                    t.luma_weight_l1[i],
+                    t.luma_offset_l1[i],
+                    t.chroma_weight_l1[i],
+                    t.chroma_offset_l1[i],
+                )
+            };
+            if luma_flag {
+                bw.put_se(lw - luma_base);
+                bw.put_se(lo);
+            }
+            if chroma_flag {
+                for (j, &w) in cw.iter().enumerate() {
+                    bw.put_se(w - chroma_base);
+                    // Inverse of the decoder's offset derivation.
+                    bw.put_se(co[j] + ((128 * w) >> t.chroma_log2_weight_denom) - 128);
+                }
+            }
+        }
+    }
+}
+
+/// Accumulate one reference candidate's least-squares sums: the actual
+/// motion-compensated prediction of the candidate against the source.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_weight_stats(
+    stats: &mut WeightStats,
+    planes: &PackedPlanes,
+    stride: usize,
+    list: usize,
+    idx: i8,
+    pred: &PredBlock,
+    x0: usize,
+    y0: usize,
+    log2: u32,
+) {
+    let size = 1usize << log2;
+    let csize = size >> 1;
+    let cstride = stride / 2;
+    let idx = (idx.max(0) as usize).min(MAX_REFS - 1);
+    stats.luma[list][idx].add(
+        &planes.luma[y0 * stride + x0..],
+        stride,
+        &pred.luma,
+        size,
+        size,
+        size,
+    );
+    stats.chroma[list][idx][0].add(
+        &planes.cb[(y0 / 2) * cstride + x0 / 2..],
+        cstride,
+        &pred.cb,
+        csize,
+        csize,
+        csize,
+    );
+    stats.chroma[list][idx][1].add(
+        &planes.cr[(y0 / 2) * cstride + x0 / 2..],
+        cstride,
+        &pred.cr,
+        csize,
+        csize,
+        csize,
+    );
+}
+
 /// Squared error between a source region and a region of a strided
 /// reconstruction plane.
 #[allow(clippy::too_many_arguments)]
@@ -2485,6 +2921,13 @@ pub struct HevcEncoder {
     vps_rbsp: Vec<u8>,
     sps_rbsp: Vec<u8>,
     pps_rbsp: Vec<u8>,
+    /// PPS 1 with the weighted-prediction flags, when the option is on.
+    pps_weighted_rbsp: Option<Vec<u8>>,
+    /// PPS 1 has been sent in-band (it is written lazily, before the first
+    /// picture that actually uses weighted prediction).
+    pps_weighted_sent: bool,
+    /// The picture being coded selected PPS 1.
+    use_weighted_pps: bool,
 }
 
 impl HevcEncoder {
@@ -2536,6 +2979,9 @@ impl HevcEncoder {
         };
         // SAO is pointless on lossless PCM-only sessions.
         params.sao = builder.options.get_bool("sao").unwrap_or(true) && !force_pcm;
+        // Weighted prediction: the PPS enables it for P and B slices, and
+        // each picture estimates its weights before coding.
+        params.weighted_pred = builder.options.get_bool("weighted_pred").unwrap_or(false);
         // Residual quadtree depth: 0 keeps one TU per CU, 1 splits 16x16 into
         // 8x8 TUs, 2 also splits 8x8 into 4x4 TUs (chroma carried to the last
         // 4x4 child, like the decoder's hls_transform_unit blk_idx == 3 path).
@@ -2554,7 +3000,11 @@ impl HevcEncoder {
         params.bframes = bframes;
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
-        let pps_rbsp = params.pps_rbsp();
+        let pps_rbsp = params.pps_rbsp(0, false);
+        // When weighted prediction is enabled, a second PPS carries the
+        // weighted flags: a picture whose estimated weights lose the RD
+        // comparison keeps using PPS 0 and pays nothing for the feature.
+        let pps_weighted_rbsp = params.weighted_pred.then(|| params.pps_rbsp(1, true));
         // Parse our own parameter sets: the merge/AMVP derivations consume the
         // same typed SPS/PPS the decoder builds from this stream.
         let sps = parse_sps(&sps_rbsp, 0).map_err(|_| Error::InvalidArgument)?;
@@ -2583,6 +3033,9 @@ impl HevcEncoder {
             vps_rbsp,
             sps_rbsp,
             pps_rbsp,
+            pps_weighted_rbsp,
+            pps_weighted_sent: false,
+            use_weighted_pps: false,
         })
     }
 
@@ -2706,6 +3159,7 @@ impl HevcEncoder {
             rpl: [RefPicList::default(); 2],
             sao: sao_plan,
             intra_part: self.intra_part,
+            collect_weights: false,
         };
         let (slice_data, recon, mvf) = if self.params.sao {
             // Analysis pass without SAO syntax, then a final pass that codes
@@ -2809,7 +3263,7 @@ impl HevcEncoder {
 
         // Temporal MVP (and its collocated picture) is only used by B slices.
         let temporal = b_slice;
-        let sh = SliceHeader {
+        let mut sh = SliceHeader {
             first_slice_in_pic_flag: true,
             slice_type,
             pic_order_cnt_lsb: (poc & 15) as u32,
@@ -2837,9 +3291,98 @@ impl HevcEncoder {
             ..Default::default()
         };
 
+        // The active pictures of each list, in list order: the decoder's
+        // rpl_tmp entries. (rpl's unused tail is zero, and POC 0 is a real
+        // reference, so it must not be scanned.)
+        let ref_pics: [Vec<&RefPicture>; 2] = std::array::from_fn(|list| {
+            let entries = if list == L0 { &l0 } else { &l1 };
+            entries
+                .iter()
+                .map(|&p| {
+                    &refs
+                        .iter()
+                        .find(|e| e.pic.poc == p)
+                        .expect("reference present in the DPB")
+                        .pic
+                })
+                .collect()
+        });
+        let temporal_col = if temporal {
+            let col_poc = rpl[sh.collocated_list].list[sh.collocated_ref_idx as usize];
+            refs.iter()
+                .find(|e| e.pic.poc == col_poc)
+                .map(|e| (&e.frame, &e.mvf))
+        } else {
+            None
+        };
+        let make_setup =
+            |sao_plan: Option<SaoPlan>, sh: &SliceHeader, collect_weights: bool| SliceSetup {
+                params: &self.params,
+                planes,
+                qp: self.qp,
+                force_pcm: false,
+                pcm_fallback: false,
+                slice_type,
+                ref_pics: ref_pics.clone(),
+                temporal_col,
+                geo: &self.geo,
+                sps: &self.sps,
+                pps: &self.pps,
+                sh: sh.clone(),
+                rpl,
+                sao: sao_plan,
+                intra_part: self.intra_part,
+                collect_weights,
+            };
+
+        // Analysis pass: SAO parameters and weighted-prediction statistics
+        // come from one unweighted encode of the picture.
+        let weighted = self.params.weighted_pred;
+        let probe = if self.params.sao || weighted {
+            let mut probe = SliceCoder::new(make_setup(None, &sh, weighted), ctb_count);
+            let data = probe.encode_picture();
+            Some((probe, data))
+        } else {
+            None
+        };
+        let sao_plan = if self.params.sao {
+            probe.as_ref().map(|(p, _)| p.decide_sao())
+        } else {
+            None
+        };
+        // Weighted prediction: estimate the weights from the analysis pass,
+        // then keep them only when a real encode with them beats the
+        // unweighted one in rate-distortion cost.
+        let mut weighted_trial = None;
+        // 0 selects the plain PPS, 1 the weighted one.
+        let mut pps_id = 0u32;
+        if weighted {
+            let (probe_coder, probe_data) = probe.as_ref().expect("analysis pass ran");
+            let lambda2 = rd_lambda2(self.qp);
+            let table = estimate_weight_table(&probe_coder.weight_stats, nb_refs, b_slice, lambda2);
+            if !weight_table_is_identity(&table) {
+                let mut sh_w = sh.clone();
+                sh_w.pred_weight_table = Some(table.clone());
+                let mut trial = SliceCoder::new(make_setup(None, &sh_w, false), ctb_count);
+                let data = trial.encode_picture();
+                let cost = |bits: usize, sse: u64| bits as f64 + lambda2 * sse as f64;
+                let probe_cost = cost(probe_data.len() * 8, probe_coder.picture_sse());
+                // The weighted table also costs its header bits and the
+                // wider parameter set id.
+                let trial_cost = cost(data.len() * 8, trial.picture_sse())
+                    + lambda2 * (table_bits(&table, nb_refs, b_slice) + 2.0);
+                if trial_cost < probe_cost {
+                    sh.pred_weight_table = Some(table);
+                    pps_id = 1;
+                    weighted_trial = Some((data, trial.pic, trial.mvf));
+                }
+            }
+        }
+
+        // Slice segment header, with the weight table the analysis pass chose.
         let mut bw = BitWriter::with_capacity(32);
         bw.put_bit(true); // first_slice_segment_in_pic_flag
-        bw.put_ue(0); // slice_pic_parameter_set_id
+        bw.put_ue(pps_id); // slice_pic_parameter_set_id
         bw.put_ue(match slice_type {
             SliceType::B => 0,
             SliceType::P => 1,
@@ -2898,68 +3441,32 @@ impl HevcEncoder {
                 bw.put_ue(0); // collocated_ref_idx
             }
         }
+        if let Some(t) = &sh.pred_weight_table {
+            write_pred_weight_table(&mut bw, t, nb_refs, b_slice);
+        }
         bw.put_ue(0); // five_minus_max_num_merge_cand
         bw.put_se(self.qp - 26); // slice_qp_delta
         bw.byte_alignment();
 
-        // The active pictures of each list, in list order: the decoder's
-        // rpl_tmp entries. (rpl's unused tail is zero, and POC 0 is a real
-        // reference, so it must not be scanned.)
-        let ref_pics: [Vec<&RefPicture>; 2] = std::array::from_fn(|list| {
-            let entries = if list == L0 { &l0 } else { &l1 };
-            entries
-                .iter()
-                .map(|&p| {
-                    &refs
-                        .iter()
-                        .find(|e| e.pic.poc == p)
-                        .expect("reference present in the DPB")
-                        .pic
-                })
-                .collect()
-        });
-        let temporal_col = if temporal {
-            let col_poc = rpl[sh.collocated_list].list[sh.collocated_ref_idx as usize];
-            refs.iter()
-                .find(|e| e.pic.poc == col_poc)
-                .map(|e| (&e.frame, &e.mvf))
-        } else {
-            None
-        };
-        let make_setup = |sao_plan: Option<SaoPlan>| SliceSetup {
-            params: &self.params,
-            planes,
-            qp: self.qp,
-            force_pcm: false,
-            pcm_fallback: false,
-            slice_type,
-            ref_pics: ref_pics.clone(),
-            temporal_col,
-            geo: &self.geo,
-            sps: &self.sps,
-            pps: &self.pps,
-            sh: sh.clone(),
-            rpl,
-            sao: sao_plan,
-            intra_part: self.intra_part,
-        };
         let (slice_data, recon, mvf) = if self.params.sao {
-            // Analysis pass without SAO syntax, then a final pass that codes
-            // the parameters chosen from the deblocked reconstruction.
-            let plan = {
-                let mut probe = SliceCoder::new(make_setup(None), ctb_count);
-                let _ = probe.encode_picture();
-                probe.decide_sao()
-            };
-            let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
+            let mut writer = SliceCoder::new(make_setup(sao_plan, &sh, false), ctb_count);
             let data = writer.encode_picture();
             (data, writer.pic, writer.mvf)
+        } else if let Some((data, pic, mvf)) = weighted_trial {
+            // The estimated weights won the RD comparison: this encode used
+            // the weighted motion compensation.
+            (data, pic, mvf)
+        } else if let Some((probe, data)) = probe {
+            // No SAO and no weights changed the prediction: the analysis
+            // pass is the final coding of the picture.
+            (data, probe.pic, probe.mvf)
         } else {
-            let mut writer = SliceCoder::new(make_setup(None), ctb_count);
+            let mut writer = SliceCoder::new(make_setup(None, &sh, false), ctb_count);
             let data = writer.encode_picture();
             (data, writer.pic, writer.mvf)
         };
         self.refs = refs;
+        self.use_weighted_pps = pps_id == 1;
         self.finish_picture(recon, poc, slice_type, mvf, rpl);
 
         let mut out = bw.into_bytes();
@@ -2970,10 +3477,10 @@ impl HevcEncoder {
     /// Code one picture of the stream and return its packet.
     fn encode_picture(&mut self, frame: &Frame, poc: i32, kind: SliceType) -> Result<Packet> {
         let video = frame.video().ok_or(Error::InvalidData)?;
-        if video.width != self.params.width || video.height != self.params.height {
+        if video.width != self.params.source_width || video.height != self.params.source_height {
             return Err(Error::InvalidArgument);
         }
-        let planes = PackedPlanes::from_frame(video)?;
+        let planes = PackedPlanes::from_frame(video, self.params.width, self.params.height)?;
         let idr = kind == SliceType::I;
         // Rate control picks this picture's QP from the sizes of the
         // pictures coded so far; the first picture keeps the base QP.
@@ -3014,6 +3521,15 @@ impl HevcEncoder {
             data.extend_from_slice(&nal_to_annexb(NAL_TYPE_VPS, &self.vps_rbsp));
             data.extend_from_slice(&nal_to_annexb(NAL_TYPE_SPS, &self.sps_rbsp));
             data.extend_from_slice(&nal_to_annexb(NAL_TYPE_PPS, &self.pps_rbsp));
+        }
+        // The weighted PPS is written lazily, right before the first slice
+        // that references it: content that never benefits pays nothing.
+        if self.use_weighted_pps
+            && !self.pps_weighted_sent
+            && let Some(pps) = &self.pps_weighted_rbsp
+        {
+            data.extend_from_slice(&nal_to_annexb(NAL_TYPE_PPS, pps));
+            self.pps_weighted_sent = true;
         }
         data.extend_from_slice(&nal_to_annexb(nal_type, &slice_rbsp));
 
@@ -3337,6 +3853,71 @@ mod tests {
         assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
     }
 
+    /// Weighted prediction keeps the prediction loop bit-identical with the
+    /// decoder: the PPS enables the weight table, and the decoder applies it
+    /// through its own weighted motion-compensation kernels.
+    #[test]
+    fn weighted_p_slice_reconstruction_matches_decoder() {
+        let f1 = frame(64, 48, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        // A fade of the same texture: the least-squares estimate is far from
+        // the identity weight.
+        let f2 = frame(64, 48, |x, y| (((x * 5 + y * 11) % 256) / 2) as u8);
+        let f3 = frame(64, 48, |x, y| ((x * 3 + y * 7) % 200) as u8);
+        let mut b = builder(64, 48, 30);
+        b.options.set("weighted_pred", "1");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let packets = [
+            encode_packet(&mut enc, &f1),
+            encode_packet(&mut enc, &f2),
+            encode_packet(&mut enc, &f3),
+        ];
+        let dec = decode_packets(&packets);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// The same bit-identity for a B GOP with weighted bi-prediction.
+    #[test]
+    fn weighted_b_slice_reconstruction_matches_decoder() {
+        let f = |t: u32| frame(64, 48, move |x, y| ((x * (5 + t) + y * 11) % 256) as u8);
+        let mut b = builder(64, 48, 26);
+        b.options.set("weighted_pred", "1");
+        b.options.set("bframes", "2");
+        let mut enc = HevcEncoder::new(&b).unwrap();
+        let mut packets = Vec::new();
+        for t in 0..6 {
+            enc.send_frame(Some(&f(t))).unwrap();
+            while let Ok(p) = enc.receive_packet() {
+                packets.push(p.data.data().to_vec());
+            }
+        }
+        enc.send_frame(None).unwrap();
+        while let Ok(p) = enc.receive_packet() {
+            packets.push(p.data.data().to_vec());
+        }
+        let dec = decode_packets(&packets);
+        assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// The estimated table carries a fitted global gain and offset.
+    #[test]
+    fn weight_table_estimates_a_gain_and_offset() {
+        let mut stats = WeightStats::default();
+        let pred: Vec<u16> = (0..32 * 32).map(|i| (40 + (i % 80)) as u16).collect();
+        let src: Vec<u8> = pred
+            .iter()
+            .map(|&p| (2 * i32::from(p) + 5).clamp(0, 255) as u8)
+            .collect();
+        stats.luma[0][0].add(&src, 32, &pred, 32, 32, 32);
+        let t = estimate_weight_table(&stats, [1, 0], false, 0.0);
+        assert_eq!(t.luma_weight_l0[0], 2 << WEIGHT_DENOM);
+        assert_eq!(t.luma_offset_l0[0], 5);
+        // An unused reference keeps the inferred identity.
+        assert_eq!(t.luma_weight_l0[1], 1 << WEIGHT_DENOM);
+        assert_eq!(t.luma_offset_l0[1], 0);
+        assert!(weight_table_is_identity(&identity_weight_table()));
+        assert!(!weight_table_is_identity(&t));
+    }
+
     /// A lower QP must reconstruct closer to the source than a higher one.
     #[test]
     fn lower_qp_reduces_error() {
@@ -3415,6 +3996,55 @@ mod tests {
             errors[0],
             errors[1]
         );
+    }
+
+    /// A size that is not a CTB multiple is coded at the padded CTB size
+    /// and cropped back by the conformance window: the decoder reports the
+    /// source dimensions and its samples equal the encoder reconstruction
+    /// over the visible area (encoder recon planes are coded-size, so the
+    /// comparison uses the coded stride).
+    #[test]
+    fn non_ctb_multiple_size_crops_back_to_source() {
+        for (w, h) in [(34u32, 18u32), (322, 242), (48, 34), (18, 18)] {
+            let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
+            let mut enc = HevcEncoder::new(&builder(w, h, 26)).unwrap();
+            let data = encode_packet(&mut enc, &f);
+            let dec = decode(&data);
+            let v = dec.video().unwrap();
+            assert_eq!((v.width, v.height), (w, h), "{w}x{h}");
+            let recon = enc.last_recon.as_ref().unwrap();
+            let coded_w = enc.params.width as usize;
+            for c in 0..3 {
+                let p = &v.planes[c];
+                let bytes = p.buffer.data();
+                let shift = usize::from(c > 0);
+                let vw = (w as usize) >> shift;
+                let vh = (h as usize) >> shift;
+                let coded_stride = coded_w >> shift;
+                for y in 0..vh {
+                    for x in 0..vw {
+                        assert_eq!(
+                            bytes[p.offset + y * p.linesize + x],
+                            recon[c][y * coded_stride + x],
+                            "{w}x{h} plane {c} ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Odd source sizes display at the nearest even size (the 4:2:0
+    /// conformance crop unit is 2 luma samples), still coding cleanly.
+    #[test]
+    fn odd_size_floors_to_even_visible_size() {
+        let (w, h) = (33u32, 17u32);
+        let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
+        let mut enc = HevcEncoder::new(&builder(w, h, 26)).unwrap();
+        let data = encode_packet(&mut enc, &f);
+        let dec = decode(&data);
+        let v = dec.video().unwrap();
+        assert_eq!((v.width, v.height), (32, 16));
     }
 
     /// SAO must still run (and match the decoder) when deblocking is off.

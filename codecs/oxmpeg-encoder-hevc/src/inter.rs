@@ -8,11 +8,12 @@
 //! `oxmpeg-codec-hevc-refs`.
 
 use oxmpeg_codec_hevc_dsp::inter::{
-    McParams, bi_chroma, bi_luma, put_chroma, put_luma, uni_chroma, uni_luma,
+    BiWeight, McParams, UniWeight, bi_chroma, bi_luma, bi_w_chroma, bi_w_luma, put_chroma,
+    put_luma, uni_chroma, uni_luma, uni_w_chroma, uni_w_luma,
 };
-use oxmpeg_codec_hevc_ps::SliceHeader;
+use oxmpeg_codec_hevc_ps::{MAX_REFS, PredWeightTable, SliceHeader};
 use oxmpeg_codec_hevc_refs::{
-    L0, Mv, MvField, MvFieldTable, MvpParams, NeighbourAvailability, PartMode, PredFlag,
+    L0, L1, Mv, MvField, MvFieldTable, MvpParams, NeighbourAvailability, PartMode, PredFlag,
     RefGeometry, RefPicList, TemporalCtx, luma_mv_merge_mode, luma_mv_mvp_mode,
 };
 
@@ -100,6 +101,194 @@ pub struct PredBlock {
     pub cr: Vec<u16>,
 }
 
+/// Clamp a signalled reference index into the weight-table arrays.
+#[inline]
+fn ref_slot(idx: i8) -> usize {
+    (idx.max(0) as usize).min(MAX_REFS - 1)
+}
+
+/// The decoder's luma `UniWeight` of one list and reference index, `None`
+/// when the slice carries no weight table.
+fn luma_uni_weight(pwt: Option<&PredWeightTable>, list: usize, idx: usize) -> Option<UniWeight> {
+    let t = pwt?;
+    let (wx, ox) = if list == L0 {
+        (t.luma_weight_l0[idx], t.luma_offset_l0[idx])
+    } else {
+        (t.luma_weight_l1[idx], t.luma_offset_l1[idx])
+    };
+    Some(UniWeight {
+        denom: t.luma_log2_weight_denom as u8,
+        wx,
+        ox,
+    })
+}
+
+/// The decoder's chroma `UniWeight` of one list, reference index and
+/// component (`comp` 0 = Cb, 1 = Cr).
+fn chroma_uni_weight(
+    pwt: Option<&PredWeightTable>,
+    list: usize,
+    idx: usize,
+    comp: usize,
+) -> Option<UniWeight> {
+    let t = pwt?;
+    let (wx, ox) = if list == L0 {
+        (t.chroma_weight_l0[idx][comp], t.chroma_offset_l0[idx][comp])
+    } else {
+        (t.chroma_weight_l1[idx][comp], t.chroma_offset_l1[idx][comp])
+    };
+    Some(UniWeight {
+        denom: t.chroma_log2_weight_denom as u8,
+        wx,
+        ox,
+    })
+}
+
+/// The decoder's luma `BiWeight` for an L0/L1 reference-index pair.
+fn luma_bi_weight(pwt: Option<&PredWeightTable>, idx0: usize, idx1: usize) -> Option<BiWeight> {
+    let t = pwt?;
+    Some(BiWeight {
+        denom: t.luma_log2_weight_denom as u8,
+        wx0: t.luma_weight_l0[idx0],
+        wx1: t.luma_weight_l1[idx1],
+        ox: t.luma_offset_l0[idx0] + t.luma_offset_l1[idx1],
+    })
+}
+
+/// The decoder's chroma `BiWeight` for an L0/L1 reference-index pair and
+/// component.
+fn chroma_bi_weight(
+    pwt: Option<&PredWeightTable>,
+    idx0: usize,
+    idx1: usize,
+    comp: usize,
+) -> Option<BiWeight> {
+    let t = pwt?;
+    Some(BiWeight {
+        denom: t.chroma_log2_weight_denom as u8,
+        wx0: t.chroma_weight_l0[idx0][comp],
+        wx1: t.chroma_weight_l1[idx1][comp],
+        ox: t.chroma_offset_l0[idx0][comp] + t.chroma_offset_l1[idx1][comp],
+    })
+}
+
+/// Running least-squares sums of one reference's (prediction, source)
+/// sample pairs, used to estimate weighted-prediction parameters.
+#[derive(Clone, Copy, Default)]
+pub struct WeightSums {
+    /// Number of samples.
+    pub n: u64,
+    /// Sum of predictions.
+    pub sp: i64,
+    /// Sum of source samples.
+    pub ss: i64,
+    /// Sum of squared predictions.
+    pub spp: i64,
+    /// Sum of prediction times source.
+    pub sps: i64,
+    /// Sum of squared source samples.
+    pub sss: i64,
+}
+
+/// A fitted `source ~= a * prediction + b` model and the squared error of
+/// the unweighted and fitted predictions over the same samples.
+#[derive(Clone, Copy)]
+pub struct WeightEstimate {
+    pub a: f64,
+    pub b: f64,
+    /// Correlation of prediction and source: near 1 when the motion
+    /// compensation is aligned, near 0 when it is not.
+    pub corr: f64,
+    pub sse_identity: f64,
+    pub sse_weighted: f64,
+}
+
+impl WeightSums {
+    /// Accumulate one `w` x `h` block.
+    pub fn add(
+        &mut self,
+        source: &[u8],
+        source_stride: usize,
+        pred: &[u16],
+        pred_stride: usize,
+        w: usize,
+        h: usize,
+    ) {
+        for y in 0..h {
+            for x in 0..w {
+                let p = i64::from(pred[y * pred_stride + x]);
+                let s = i64::from(source[y * source_stride + x]);
+                self.n += 1;
+                self.sp += p;
+                self.ss += s;
+                self.spp += p * p;
+                self.sps += p * s;
+                self.sss += s * s;
+            }
+        }
+    }
+
+    /// Least-squares fit of the model, or `None` when the samples are too
+    /// few or the prediction is constant.
+    pub fn estimate(&self) -> Option<WeightEstimate> {
+        if self.n < 64 {
+            return None;
+        }
+        let n = self.n as f64;
+        let sp = self.sp as f64;
+        let ss = self.ss as f64;
+        let spp = self.spp as f64;
+        let sps = self.sps as f64;
+        let sss = self.sss as f64;
+        let var_p = spp - sp * sp / n;
+        let var_s = sss - ss * ss / n;
+        if var_p <= 1e-9 || var_s <= 1e-9 {
+            return None;
+        }
+        let cov = sps - sp * ss / n;
+        let corr = cov / (var_p * var_s).sqrt();
+        // Least squares is exact when the prediction is aligned with the
+        // source, but its slope is noise when it is not: a misaligned
+        // reference (a dark fade frame searched with SAD) then gets a slope
+        // near zero that flattens the prediction. With weak correlation,
+        // assume a global gain instead - the standard-deviation ratio, which
+        // is exactly right for a fade - and let the picture-level RD trial
+        // reject it when it does not pay.
+        let (a, b) = if corr >= 0.5 {
+            let det = n * spp - sp * sp;
+            if det.abs() < 1e-9 {
+                return None;
+            }
+            let a = (n * sps - sp * ss) / det;
+            (a, (ss - a * sp) / n)
+        } else {
+            let a = (var_s / var_p).sqrt();
+            (a, (ss - a * sp) / n)
+        };
+        if !a.is_finite() || !b.is_finite() {
+            return None;
+        }
+        let sse_identity = sss - 2.0 * sps + spp;
+        let sse_weighted =
+            sss - 2.0 * a * sps - 2.0 * b * ss + a * a * spp + 2.0 * a * b * sp + n * b * b;
+        Some(WeightEstimate {
+            a,
+            b,
+            corr,
+            sse_identity,
+            sse_weighted,
+        })
+    }
+}
+
+/// Per-list/reference weight statistics gathered during a picture's
+/// analysis pass: luma and both chroma components.
+#[derive(Clone, Copy, Default)]
+pub struct WeightStats {
+    pub luma: [[WeightSums; MAX_REFS]; 2],
+    pub chroma: [[[WeightSums; 2]; MAX_REFS]; 2],
+}
+
 /// Luma-only MC, for motion estimation.
 pub fn mc_predict_luma(reference: &RefPicture, mv: Mv, block: Block) -> Vec<u16> {
     let Block { x0, y0, w, h } = block;
@@ -127,10 +316,13 @@ pub fn mc_predict_luma(reference: &RefPicture, mv: Mv, block: Block) -> Vec<u16>
 ///
 /// The bi-prediction path mirrors the decoder's `mc_block` exactly: filter
 /// L0 into the 14-bit intermediate domain, then average with L1 (8.5.3.3.4).
+/// With a weight table (`pred_weight_table`), the weighted DSP variants the
+/// decoder selects for weighted slices replace the plain ones.
 pub fn mc_predict_field(
     refs: [Option<&RefPicture>; 2],
     field: MvField,
     block: Block,
+    pwt: Option<&PredWeightTable>,
 ) -> Option<PredBlock> {
     let Block { x0, y0, w, h } = block;
     let (cw, ch) = (w / 2, h / 2);
@@ -167,67 +359,133 @@ pub fn mc_predict_field(
     };
     let mv0 = field.mv[0];
     let mv1 = field.mv[1];
+    let idx0 = ref_slot(field.ref_idx[0]);
+    let idx1 = ref_slot(field.ref_idx[1]);
     match field.pred_flag {
         PredFlag::L0 => {
             let r0 = refs[0]?;
             let (rx, ry) = luma_origin(mv0);
-            uni_luma(
-                &mut luma,
-                w,
-                &r0.planes[0],
-                r0.strides[0],
-                w,
-                h,
-                rx,
-                ry,
-                luma_params(mv0),
-            )
-            .ok()?;
-            for (plane, dst) in [(1usize, &mut cb), (2usize, &mut cr)] {
-                let (rx, ry) = chroma_origin(mv0);
-                uni_chroma(
-                    dst,
-                    cw,
-                    &r0.planes[plane],
-                    r0.strides[plane],
-                    cw,
-                    ch,
+            let params = luma_params(mv0);
+            match luma_uni_weight(pwt, L0, idx0) {
+                Some(weight) => uni_w_luma(
+                    &mut luma,
+                    w,
+                    &r0.planes[0],
+                    r0.strides[0],
+                    w,
+                    h,
                     rx,
                     ry,
-                    chroma_params(mv0),
+                    params,
+                    weight,
                 )
-                .ok()?;
+                .ok()?,
+                None => uni_luma(
+                    &mut luma,
+                    w,
+                    &r0.planes[0],
+                    r0.strides[0],
+                    w,
+                    h,
+                    rx,
+                    ry,
+                    params,
+                )
+                .ok()?,
+            }
+            for (comp, plane, dst) in [(0usize, 1usize, &mut cb), (1, 2, &mut cr)] {
+                let (rx, ry) = chroma_origin(mv0);
+                let params = chroma_params(mv0);
+                match chroma_uni_weight(pwt, L0, idx0, comp) {
+                    Some(weight) => uni_w_chroma(
+                        dst,
+                        cw,
+                        &r0.planes[plane],
+                        r0.strides[plane],
+                        cw,
+                        ch,
+                        rx,
+                        ry,
+                        params,
+                        weight,
+                    )
+                    .ok()?,
+                    None => uni_chroma(
+                        dst,
+                        cw,
+                        &r0.planes[plane],
+                        r0.strides[plane],
+                        cw,
+                        ch,
+                        rx,
+                        ry,
+                        params,
+                    )
+                    .ok()?,
+                }
             }
         }
         PredFlag::L1 => {
             let r1 = refs[1]?;
             let (rx, ry) = luma_origin(mv1);
-            uni_luma(
-                &mut luma,
-                w,
-                &r1.planes[0],
-                r1.strides[0],
-                w,
-                h,
-                rx,
-                ry,
-                luma_params(mv1),
-            )
-            .ok()?;
-            for (plane, dst) in [(1usize, &mut cb), (2usize, &mut cr)] {
-                let (rx, ry) = chroma_origin(mv1);
-                uni_chroma(
-                    dst,
-                    cw,
-                    &r1.planes[plane],
-                    r1.strides[plane],
-                    cw,
-                    ch,
+            let params = luma_params(mv1);
+            match luma_uni_weight(pwt, L1, idx1) {
+                Some(weight) => uni_w_luma(
+                    &mut luma,
+                    w,
+                    &r1.planes[0],
+                    r1.strides[0],
+                    w,
+                    h,
                     rx,
                     ry,
-                    chroma_params(mv1),
+                    params,
+                    weight,
                 )
-                .ok()?;
+                .ok()?,
+                None => uni_luma(
+                    &mut luma,
+                    w,
+                    &r1.planes[0],
+                    r1.strides[0],
+                    w,
+                    h,
+                    rx,
+                    ry,
+                    params,
+                )
+                .ok()?,
+            }
+            for (comp, plane, dst) in [(0usize, 1usize, &mut cb), (1, 2, &mut cr)] {
+                let (rx, ry) = chroma_origin(mv1);
+                let params = chroma_params(mv1);
+                match chroma_uni_weight(pwt, L1, idx1, comp) {
+                    Some(weight) => uni_w_chroma(
+                        dst,
+                        cw,
+                        &r1.planes[plane],
+                        r1.strides[plane],
+                        cw,
+                        ch,
+                        rx,
+                        ry,
+                        params,
+                        weight,
+                    )
+                    .ok()?,
+                    None => uni_chroma(
+                        dst,
+                        cw,
+                        &r1.planes[plane],
+                        r1.strides[plane],
+                        cw,
+                        ch,
+                        rx,
+                        ry,
+                        params,
+                    )
+                    .ok()?,
+                }
             }
         }
         PredFlag::BI => {
@@ -248,21 +506,39 @@ pub fn mc_predict_field(
                 luma_params(mv0),
             )
             .ok()?;
-            bi_luma(
-                &mut luma,
-                w,
-                &r1.planes[0],
-                r1.strides[0],
-                &first,
-                w,
-                w,
-                h,
-                rx1,
-                ry1,
-                luma_params(mv1),
-            )
-            .ok()?;
-            for (plane, dst) in [(1usize, &mut cb), (2usize, &mut cr)] {
+            let params = luma_params(mv1);
+            match luma_bi_weight(pwt, idx0, idx1) {
+                Some(weight) => bi_w_luma(
+                    &mut luma,
+                    w,
+                    &r1.planes[0],
+                    r1.strides[0],
+                    &first,
+                    w,
+                    w,
+                    h,
+                    rx1,
+                    ry1,
+                    params,
+                    weight,
+                )
+                .ok()?,
+                None => bi_luma(
+                    &mut luma,
+                    w,
+                    &r1.planes[0],
+                    r1.strides[0],
+                    &first,
+                    w,
+                    w,
+                    h,
+                    rx1,
+                    ry1,
+                    params,
+                )
+                .ok()?,
+            }
+            for (comp, plane, dst) in [(0usize, 1usize, &mut cb), (1, 2, &mut cr)] {
                 let (rx0, ry0) = chroma_origin(mv0);
                 let (rx1, ry1) = chroma_origin(mv1);
                 let mut first = vec![0i16; ch * cw];
@@ -278,20 +554,38 @@ pub fn mc_predict_field(
                     chroma_params(mv0),
                 )
                 .ok()?;
-                bi_chroma(
-                    dst,
-                    cw,
-                    &r1.planes[plane],
-                    r1.strides[plane],
-                    &first,
-                    cw,
-                    cw,
-                    ch,
-                    rx1,
-                    ry1,
-                    chroma_params(mv1),
-                )
-                .ok()?;
+                let params = chroma_params(mv1);
+                match chroma_bi_weight(pwt, idx0, idx1, comp) {
+                    Some(weight) => bi_w_chroma(
+                        dst,
+                        cw,
+                        &r1.planes[plane],
+                        r1.strides[plane],
+                        &first,
+                        cw,
+                        cw,
+                        ch,
+                        rx1,
+                        ry1,
+                        params,
+                        weight,
+                    )
+                    .ok()?,
+                    None => bi_chroma(
+                        dst,
+                        cw,
+                        &r1.planes[plane],
+                        r1.strides[plane],
+                        &first,
+                        cw,
+                        cw,
+                        ch,
+                        rx1,
+                        ry1,
+                        params,
+                    )
+                    .ok()?,
+                }
             }
         }
         _ => return None,
@@ -609,4 +903,79 @@ pub fn amvp_candidates(
         *slot = field.mv[lx];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Accumulate a `w` x `h` block whose samples come from `f`.
+    fn sums(w: usize, h: usize, f: impl Fn(usize, usize) -> (u8, u16)) -> WeightSums {
+        let mut source = vec![0u8; w * h];
+        let mut pred = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let (s, p) = f(x, y);
+                source[y * w + x] = s;
+                pred[y * w + x] = p;
+            }
+        }
+        let mut sums = WeightSums::default();
+        sums.add(&source, w, &pred, w, w, h);
+        sums
+    }
+
+    /// An aligned prediction is fitted exactly by least squares.
+    #[test]
+    fn estimate_recovers_an_aligned_gain_and_offset() {
+        let sums = sums(32, 32, |x, y| {
+            let p = 40 + ((x * 3 + y * 5) % 80) as u16;
+            let s = (2 * i32::from(p) + 10).clamp(0, 255) as u8;
+            (s, p)
+        });
+        let est = sums.estimate().expect("enough samples");
+        assert!(est.corr > 0.99, "corr {}", est.corr);
+        assert!((est.a - 2.0).abs() < 0.05, "a {}", est.a);
+        assert!((est.b - 10.0).abs() < 1.0, "b {}", est.b);
+    }
+
+    /// A misaligned prediction keeps the global gain: the standard-deviation
+    /// ratio, not the noise slope least squares would fit.
+    #[test]
+    fn estimate_falls_back_to_the_gain_when_uncorrelated() {
+        // Two unrelated hashed patterns with different contrast.
+        let h = |x: usize, y: usize| -> u32 {
+            let mut v = (x as u32)
+                .wrapping_mul(374_761_393)
+                .wrapping_add((y as u32).wrapping_mul(668_265_263));
+            v = (v ^ (v >> 13)).wrapping_mul(1_274_126_177);
+            v ^ (v >> 16)
+        };
+        let sums = sums(64, 64, |x, y| {
+            let p = 30 + (h(x, y) % 60) as u16;
+            let s = (20 + (h(x + 7, y + 3) % 40) * 3) as u8;
+            (s, p)
+        });
+        let est = sums.estimate().expect("enough samples");
+        assert!(est.corr < 0.5, "corr {}", est.corr);
+        let n = sums.n as f64;
+        let var_p = sums.spp as f64 - (sums.sp as f64).powi(2) / n;
+        let var_s = sums.sss as f64 - (sums.ss as f64).powi(2) / n;
+        let want = (var_s / var_p).sqrt();
+        assert!((est.a - want).abs() < 0.2, "a {} want ~{want}", est.a);
+        assert!(
+            (est.a - 1.0).abs() > 0.5,
+            "a {} must follow the contrast, not the noise slope",
+            est.a
+        );
+    }
+
+    /// Too few samples or a constant prediction give no estimate.
+    #[test]
+    fn estimate_needs_enough_varying_samples() {
+        let small = sums(4, 4, |x, _| (x as u8, x as u16));
+        assert!(small.estimate().is_none());
+        let flat = sums(16, 16, |_, _| (100, 100));
+        assert!(flat.estimate().is_none());
+    }
 }

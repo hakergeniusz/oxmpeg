@@ -19,10 +19,14 @@ pub enum CodecId {
     Theora = 30,  // AV_CODEC_ID_THEORA
     Vp8 = 139,    // AV_CODEC_ID_VP8
     Vp9 = 167,    // AV_CODEC_ID_VP9
+    Webp = 171,   // AV_CODEC_ID_WEBP
     Hevc = 173,   // AV_CODEC_ID_HEVC
     Av1 = 225,    // AV_CODEC_ID_AV1
     Ffv1 = 33,    // AV_CODEC_ID_FFV1
+    Vc1 = 70,     // AV_CODEC_ID_VC1
+    Wmv3 = 71,    // AV_CODEC_ID_WMV3
     Prores = 147, // AV_CODEC_ID_PRORES
+    JpegXl = 255, // AV_CODEC_ID_JPEGXL
 
     // Audio codecs — start at 0x10000 per FFmpeg
     PcmS16le = 0x10000,
@@ -91,10 +95,14 @@ impl CodecId {
             CodecId::Theora => "theora",
             CodecId::Vp8 => "vp8",
             CodecId::Vp9 => "vp9",
+            CodecId::Webp => "webp",
             CodecId::Av1 => "av1",
             CodecId::Hevc => "hevc",
             CodecId::Ffv1 => "ffv1",
+            CodecId::Vc1 => "vc1",
+            CodecId::Wmv3 => "wmv3",
             CodecId::Prores => "prores",
+            CodecId::JpegXl => "jpegxl",
             CodecId::PcmS16le => "pcm_s16le",
             CodecId::PcmS16be => "pcm_s16be",
             CodecId::PcmU16le => "pcm_u16le",
@@ -159,10 +167,14 @@ impl CodecId {
             "theora" => Self::Theora,
             "vp8" | "libvpx" => Self::Vp8,
             "vp9" | "libvpx-vp9" => Self::Vp9,
+            "webp" => Self::Webp,
             "av1" | "libaom-av1" | "librav1e" | "libsvtav1" => Self::Av1,
             "hevc" | "h265" | "libx265" => Self::Hevc,
             "ffv1" => Self::Ffv1,
+            "vc1" => Self::Vc1,
+            "wmv3" => Self::Wmv3,
             "prores" => Self::Prores,
+            "jpegxl" | "libjxl" | "jxl" => Self::JpegXl,
             "pcm_s16le" => Self::PcmS16le,
             "pcm_s16be" => Self::PcmS16be,
             "pcm_u16le" => Self::PcmU16le,
@@ -232,10 +244,14 @@ mod tests {
             CodecId::Theora,
             CodecId::Vp8,
             CodecId::Vp9,
+            CodecId::Webp,
             CodecId::Hevc,
             CodecId::Av1,
             CodecId::Ffv1,
+            CodecId::Vc1,
+            CodecId::Wmv3,
             CodecId::Prores,
+            CodecId::JpegXl,
             CodecId::PcmS16le,
             CodecId::PcmS16be,
             CodecId::PcmU16le,
@@ -290,11 +306,30 @@ mod tests {
     }
 
     #[test]
+    fn webp_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_WEBP follows AV_CODEC_ID_G2M after VP9 in codec_id.h.
+        assert_eq!(CodecId::Webp as u32, 171);
+        assert_eq!(CodecId::Webp.name(), "webp");
+        assert_eq!(CodecId::from_name("webp"), Some(CodecId::Webp));
+    }
+
+    #[test]
     fn pgs_matches_ffmpeg_avcodec_id() {
         // AV_CODEC_ID_HDMV_PGS_SUBTITLE is the 7th entry of the subtitle block
         // that starts at AV_CODEC_ID_FIRST_SUBTITLE = 0x17000.
         assert_eq!(CodecId::SubPgs as u32, 0x17006);
         assert_eq!(CodecId::SubPgs.name(), "hdmv_pgs_subtitle");
+    }
+
+    #[test]
+    fn jpegxl_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_JPEGXL = 255 in current FFmpeg (libavcodec/codec_id.h,
+        // verified by compiling against the system header). The neighbouring
+        // WebP slot (170) is deliberately not claimed here.
+        assert_eq!(CodecId::JpegXl as u32, 255);
+        assert_eq!(CodecId::JpegXl.name(), "jpegxl");
+        assert_eq!(CodecId::from_name("libjxl"), Some(CodecId::JpegXl));
+        assert_eq!(CodecId::from_name("jxl"), Some(CodecId::JpegXl));
     }
 
     #[test]
