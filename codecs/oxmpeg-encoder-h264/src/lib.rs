@@ -102,11 +102,19 @@
 //! - `deblock` (default on): run the in-loop deblocking filter and signal it
 //!   in the slice header. Forced I_PCM mode always disables it to stay
 //!   lossless.
-//! - `interlaced` (`none`, `mbaff`, `mbaff-field`, `mbaff-mixed` or
-//!   `mbaff-adaptive`, default `none`): `mbaff` codes the stream as MBAFF
-//!   interlaced (SPS `frame_mbs_only_flag = 0`,
-//!   `mb_adaptive_frame_field_flag = 1`) with frame-coded pairs;
-//!   `mbaff-field` codes every pair in field mode
+//! - `interlaced` (`none`, `mbaff`, `mbaff-field`, `mbaff-mixed`,
+//!   `mbaff-adaptive` or `paff`, default `none`): `paff` codes each field
+//!   of an input frame as its own picture (SPS `frame_mbs_only_flag = 0`,
+//!   `mb_adaptive_frame_field_flag = 0`), with per-field slice headers,
+//!   field macroblock addressing and field deblocking. The first picture
+//!   is an IDR I field pair; later pairs are P field pairs whose fields
+//!   predict from the decoder's field reference lists (both parities of
+//!   each kept pair, plus the current first field for the second field),
+//!   in CAVLC or CABAC. `frame_num` advances once per pair and the two
+//!   fields carry consecutive POC LSBs.
+//!   `mbaff` codes the stream as MBAFF interlaced (SPS
+//!   `frame_mbs_only_flag = 0`, `mb_adaptive_frame_field_flag = 1`) with
+//!   frame-coded pairs; `mbaff-field` codes every pair in field mode
 //!   (`mb_field_decoding_flag = 1`: each macroblock is one field of the
 //!   pair's 32-row region, with field sample addressing, field motion
 //!   compensation and reference parity selection, field residual scans and

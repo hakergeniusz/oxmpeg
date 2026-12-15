@@ -1660,6 +1660,28 @@ fn i_nxn_framecrc_matches_ffmpeg() {
     }
 }
 
+/// PAFF field pairs: each input frame becomes a top and a bottom field
+/// picture, woven back by the decoders. The framecrc of the Oxmpeg decode
+/// must equal FFmpeg's, one woven frame per input frame.
+#[test]
+fn paff_framecrc_matches_ffmpeg() {
+    let Some(bin) = ffmpeg_bin() else { return };
+    for nframes in [1usize, 4] {
+        let frames = moving_clip(64, 48, nframes);
+        let mut enc = H264Encoder::new(&builder_with(
+            64,
+            48,
+            &[("qp", "26"), ("interlaced", "paff")],
+        ))
+        .unwrap();
+        let stream = encode_frames(&mut enc, &frames).concat();
+        let ff_frames = ffmpeg_framecrc(&bin, &stream, "paff");
+        let ox_frames = oxmpeg_framecrc(&stream);
+        assert_eq!(ff_frames.len(), nframes, "paff: woven frame count");
+        assert_eq!(ff_frames, ox_frames, "paff: framecrc differs");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rate control
 // ---------------------------------------------------------------------------
