@@ -25,6 +25,7 @@ use oxmpeg_core::pixel_format::PixelFormat;
 
 use crate::bitwriter::BitWriter;
 use crate::dct::{fdct, quantize};
+use crate::huffman::{BuiltTable, build_optimal_table};
 use crate::tables::{
     BITS_AC_CHROMINANCE, BITS_AC_LUMINANCE, BITS_DC_CHROMINANCE, BITS_DC_LUMINANCE, HuffTable,
     STD_CHROMINANCE_QUANT, STD_LUMINANCE_QUANT, VAL_AC_CHROMINANCE, VAL_AC_LUMINANCE, VAL_DC,
@@ -221,13 +222,32 @@ fn qscale_to_quality(q: f64) -> u8 {
         .clamp(1.0, 100.0) as u8
 }
 
-fn check_huffman_option(builder: &EncoderBuilder) -> Result<()> {
-    // FFmpeg mjpegenc option `huffman`: 0 = default, 1 = optimal.
-    // M1 implements the standard Annex K tables only.
+/// Huffman table strategy for one frame.
+///
+/// FFmpeg's mjpegenc `huffman` option spells the two strategies
+/// `0` (its default: the standard Annex K tables) and `1`/`optimal`.
+/// This encoder defaults to [`HuffmanMode::Optimized`] when the option
+/// is absent - the per-image tables are never larger than the standard
+/// ones (the builder picks per table, by exact emitted size) and match
+/// what libjpeg's `cjpeg -optimize` produces - while the FFmpeg
+/// spellings for the standard tables (`0`, `default`, `standard`)
+/// remain available for A/B comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HuffmanMode {
+    /// Per-image optimal length-limited tables, counted over the
+    /// frame's quantised coefficients (see [`crate::huffman`]).
+    Optimized,
+    /// The fixed JPEG Annex K standard tables.
+    Standard,
+}
+
+/// Resolve the Huffman mode from builder options.
+pub fn resolve_huffman_mode(builder: &EncoderBuilder) -> Result<HuffmanMode> {
     match builder.options.get("huffman") {
-        None => Ok(()),
+        None => Ok(HuffmanMode::Optimized),
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "default" | "standard" | "0" => Ok(()),
+            "optimal" | "optimized" | "optimised" | "opt" | "1" => Ok(HuffmanMode::Optimized),
+            "standard" | "default" | "0" => Ok(HuffmanMode::Standard),
             _ => Err(Error::InvalidArgument),
         },
     }
@@ -251,23 +271,122 @@ fn amplitude_bits(val: i32, category: u32) -> u32 {
     }
 }
 
-/// The four standard Huffman tables.
-#[derive(Debug, Clone, Copy)]
-struct Tables {
-    dc_luma: HuffTable,
-    dc_chroma: HuffTable,
-    ac_luma: HuffTable,
-    ac_chroma: HuffTable,
+/// Every AC symbol the encoder can emit: EOB, ZRL, and run/size pairs
+/// with run 0..=15 and magnitude size 1..=10 (162 symbols).
+const AC_SYMBOLS: [u8; 162] = {
+    let mut v = [0u8; 162];
+    v[0] = 0x00;
+    v[1] = 0xf0;
+    let mut i = 2usize;
+    let mut run = 0u8;
+    while run < 16 {
+        let mut size = 1u8;
+        while size <= 10 {
+            v[i] = (run << 4) | size;
+            i += 1;
+            size += 1;
+        }
+        run += 1;
+    }
+    v
+};
+
+/// Symbol frequencies counted over one frame, per table class.
+#[derive(Debug)]
+struct Frequencies {
+    dc_luma: [u64; 256],
+    dc_chroma: [u64; 256],
+    ac_luma: [u64; 256],
+    ac_chroma: [u64; 256],
 }
 
-impl Tables {
-    fn new() -> Self {
+/// The four Huffman tables active for one encoded frame, each ready
+/// for DHT serialisation (standard or per-image optimised).
+#[derive(Debug, Clone)]
+struct ImageTables {
+    dc_luma: BuiltTable,
+    dc_chroma: BuiltTable,
+    ac_luma: BuiltTable,
+    ac_chroma: BuiltTable,
+}
+
+impl ImageTables {
+    fn standard() -> Self {
         Self {
-            dc_luma: HuffTable::new(&BITS_DC_LUMINANCE, &VAL_DC),
-            dc_chroma: HuffTable::new(&BITS_DC_CHROMINANCE, &VAL_DC),
-            ac_luma: HuffTable::new(&BITS_AC_LUMINANCE, &VAL_AC_LUMINANCE),
-            ac_chroma: HuffTable::new(&BITS_AC_CHROMINANCE, &VAL_AC_CHROMINANCE),
+            dc_luma: BuiltTable::standard(&BITS_DC_LUMINANCE, &VAL_DC),
+            dc_chroma: BuiltTable::standard(&BITS_DC_CHROMINANCE, &VAL_DC),
+            ac_luma: BuiltTable::standard(&BITS_AC_LUMINANCE, &VAL_AC_LUMINANCE),
+            ac_chroma: BuiltTable::standard(&BITS_AC_CHROMINANCE, &VAL_AC_CHROMINANCE),
         }
+    }
+
+    fn optimized(freq: &Frequencies, color: bool) -> Self {
+        let std = Self::standard();
+        if !color {
+            return Self {
+                dc_luma: build_optimal_table(&freq.dc_luma, &VAL_DC, &BITS_DC_LUMINANCE, &VAL_DC),
+                ac_luma: build_optimal_table(
+                    &freq.ac_luma,
+                    &AC_SYMBOLS,
+                    &BITS_AC_LUMINANCE,
+                    &VAL_AC_LUMINANCE,
+                ),
+                ..std
+            };
+        }
+        Self {
+            dc_luma: build_optimal_table(&freq.dc_luma, &VAL_DC, &BITS_DC_LUMINANCE, &VAL_DC),
+            dc_chroma: build_optimal_table(&freq.dc_chroma, &VAL_DC, &BITS_DC_CHROMINANCE, &VAL_DC),
+            ac_luma: build_optimal_table(
+                &freq.ac_luma,
+                &AC_SYMBOLS,
+                &BITS_AC_LUMINANCE,
+                &VAL_AC_LUMINANCE,
+            ),
+            ac_chroma: build_optimal_table(
+                &freq.ac_chroma,
+                &AC_SYMBOLS,
+                &BITS_AC_CHROMINANCE,
+                &VAL_AC_CHROMINANCE,
+            ),
+        }
+    }
+
+    fn dc_table(&self, is_luma: bool) -> &HuffTable {
+        if is_luma {
+            &self.dc_luma.table
+        } else {
+            &self.dc_chroma.table
+        }
+    }
+
+    fn ac_table(&self, is_luma: bool) -> &HuffTable {
+        if is_luma {
+            &self.ac_luma.table
+        } else {
+            &self.ac_chroma.table
+        }
+    }
+
+    /// DHT segment payload: DC luma, DC chroma, AC luma, AC chroma
+    /// (luma pair only for grayscale), in the historical table-id order.
+    fn dht_payload(&self, color: bool) -> Vec<u8> {
+        fn put(table_id: u8, built: &BuiltTable, dht: &mut Vec<u8>) {
+            dht.push(table_id);
+            dht.extend_from_slice(&built.bits[1..]);
+            dht.extend_from_slice(&built.vals);
+        }
+        let mut dht: Vec<u8> = Vec::new();
+        if color {
+            put(0x00, &self.dc_luma, &mut dht);
+            put(0x01, &self.dc_chroma, &mut dht);
+            put(0x10, &self.ac_luma, &mut dht);
+            put(0x11, &self.ac_chroma, &mut dht);
+        } else {
+            put(0x00, &self.dc_luma, &mut dht);
+            put(0x10, &self.ac_luma, &mut dht);
+        }
+        dht
     }
 }
 
@@ -275,7 +394,7 @@ impl Tables {
 ///
 /// One packet per input frame, each a complete baseline JPEG still
 /// (SOI..EOI); every frame is a keyframe. No progressive mode, no restart
-/// markers, no optimised Huffman tables in M1.
+/// markers. Huffman tables are optimised per frame by default.
 pub struct MjpegEncoder {
     width: u32,
     height: u32,
@@ -283,7 +402,7 @@ pub struct MjpegEncoder {
     quality: u8,
     quant_luma: [u8; 64],
     quant_chroma: [u8; 64],
-    tables: Tables,
+    huffman: HuffmanMode,
     pending: VecDeque<Frame>,
     draining: bool,
 }
@@ -306,7 +425,7 @@ impl MjpegEncoder {
         if builder.width > 65535 || builder.height > 65535 {
             return Err(Error::InvalidArgument);
         }
-        check_huffman_option(builder)?;
+        let huffman = resolve_huffman_mode(builder)?;
         if let Some(raw) = builder.options.get("intra_dc_precision") {
             let precision: i64 = raw.trim().parse().map_err(|_| Error::InvalidArgument)?;
             if precision != 0 {
@@ -322,7 +441,7 @@ impl MjpegEncoder {
             quality,
             quant_luma: scaled_quant_table(&STD_LUMINANCE_QUANT, quality),
             quant_chroma: scaled_quant_table(&STD_CHROMINANCE_QUANT, quality),
-            tables: Tables::new(),
+            huffman,
             pending: VecDeque::new(),
             draining: false,
         })
@@ -331,6 +450,11 @@ impl MjpegEncoder {
     /// The resolved quality (1..=100) this encoder was opened with.
     pub fn quality(&self) -> u8 {
         self.quality
+    }
+
+    /// The resolved Huffman mode this encoder was opened with.
+    pub fn huffman_mode(&self) -> HuffmanMode {
+        self.huffman
     }
 
     fn source<'a>(&self, frame: &'a Frame) -> Result<Source<'a>> {
@@ -384,18 +508,35 @@ impl MjpegEncoder {
 
     fn encode_frame(&self, frame: &Frame) -> Result<Vec<u8>> {
         let src = self.source(frame)?;
-        encode_image(&src, &self.quant_luma, &self.quant_chroma, &self.tables)
+        encode_image(&src, &self.quant_luma, &self.quant_chroma, self.huffman)
     }
 }
 
 /// Encode one frame as a complete baseline JPEG still at `quality` (1..=100).
 ///
 /// Convenience entry point for callers that do not need the `Encoder` pump.
+/// Uses per-image optimised Huffman tables (the encoder default).
 pub fn encode_still(frame: &Frame, quality: u8) -> Result<Vec<u8>> {
+    encode_still_with_huffman(frame, quality, HuffmanMode::Optimized)
+}
+
+/// Encode one frame as a JPEG still at `quality`, with an explicit
+/// Huffman mode (optimised per-image tables or the standard Annex K
+/// tables). The quantised coefficients - and therefore the decoded
+/// pixels - are identical under both modes; only the entropy coding
+/// (and DHT segment) differs.
+pub fn encode_still_with_huffman(frame: &Frame, quality: u8, mode: HuffmanMode) -> Result<Vec<u8>> {
     let mut builder = EncoderBuilder::new(CodecId::Mjpeg, MediaType::Video);
     builder
         .options
         .set("quality", quality.clamp(1, 100).to_string());
+    builder.options.set(
+        "huffman",
+        match mode {
+            HuffmanMode::Optimized => "optimal",
+            HuffmanMode::Standard => "standard",
+        },
+    );
     let encoder = MjpegEncoder::new(&builder)?;
     encoder.encode_frame(frame)
 }
@@ -409,33 +550,33 @@ fn sample(src: &Source, plane: usize, x: usize, y: usize) -> f64 {
     f64::from(*plane.buffer.data().get(idx).unwrap_or(&128)) - 128.0
 }
 
-fn encode_block(
-    writer: &mut BitWriter,
-    coeff: &[i32; 64],
-    is_luma: bool,
-    prev_dc: &mut i32,
-    tables: &Tables,
-) -> Result<()> {
-    let (dc_table, ac_table) = if is_luma {
-        (&tables.dc_luma, &tables.ac_luma)
-    } else {
-        (&tables.dc_chroma, &tables.ac_chroma)
-    };
-    // DC coefficient, delta coded against the previous block of this component.
+/// One entropy-coded symbol of a block, as emitted by
+/// [`visit_block_symbols`]. Amplitude bits are not part of the symbol:
+/// they are table-independent, so frequency counting and writing share
+/// this stream and can never disagree about the symbol sequence.
+#[derive(Debug, Clone, Copy)]
+enum BlockSymbol {
+    /// DC difference against the previous block of the same component.
+    Dc { category: u32, diff: i32 },
+    /// AC run/size symbol with its coefficient value (`size` is the
+    /// magnitude category; 0 for the EOB and ZRL symbols, which carry
+    /// no amplitude bits).
+    Ac { sym: u8, size: u32, value: i32 },
+}
+
+/// Visit one block's symbols in coding order: the DC difference first,
+/// then AC run/size symbols in zigzag order with ZRL (0xF0) for zero
+/// runs of 16 or more, and a trailing EOB unless the last zigzag
+/// position is coded (record_block in mjpegenc.c).
+fn visit_block_symbols(coeff: &[i32; 64], prev_dc: &mut i32, emit: &mut impl FnMut(BlockSymbol)) {
     let dc = coeff[0];
     let diff = dc - *prev_dc;
     *prev_dc = dc;
-    let category = magnitude_category(diff);
-    let dc_sym = category as usize;
-    if dc_table.sizes[dc_sym] == 0 {
-        return Err(Error::InvalidData);
-    }
-    writer.write_bits(u32::from(dc_table.codes[dc_sym]), dc_table.sizes[dc_sym]);
-    if category > 0 {
-        writer.write_bits(amplitude_bits(diff, category), category as u8);
-    }
+    emit(BlockSymbol::Dc {
+        category: magnitude_category(diff),
+        diff,
+    });
 
-    // AC coefficients in zigzag order, run-length coded.
     let mut last = 0usize;
     for scan in 1..64usize {
         if coeff[ZIGZAG[scan]] != 0 {
@@ -450,28 +591,160 @@ fn encode_block(
             continue;
         }
         while run >= 16 {
-            emit_ac(writer, ac_table, 0xf0)?;
+            emit(BlockSymbol::Ac {
+                sym: 0xf0,
+                size: 0,
+                value: 0,
+            });
             run -= 16;
         }
         let size = magnitude_category(val);
-        let sym = ((run << 4) | size) as usize;
-        emit_ac(writer, ac_table, sym)?;
-        writer.write_bits(amplitude_bits(val, size), size as u8);
+        emit(BlockSymbol::Ac {
+            sym: ((run << 4) | size) as u8,
+            size,
+            value: val,
+        });
         run = 0;
     }
-    // Output EOB only if not already 64 values (record_block in mjpegenc.c).
     if last < 63 {
-        emit_ac(writer, ac_table, 0x00)?;
+        emit(BlockSymbol::Ac {
+            sym: 0x00,
+            size: 0,
+            value: 0,
+        });
     }
-    Ok(())
 }
 
-fn emit_ac(writer: &mut BitWriter, table: &HuffTable, sym: usize) -> Result<()> {
-    if table.sizes[sym] == 0 {
-        return Err(Error::InvalidData);
+/// One quantised block from pass 1, in MCU coding order.
+#[derive(Debug, Clone, Copy)]
+struct QuantizedBlock {
+    coeff: [i32; 64],
+    is_luma: bool,
+    /// Index into the per-component previous-DC array (its plane).
+    dc_index: usize,
+}
+
+/// DCT + quantise every block of the frame into coding order. This is
+/// pass 1 of the two-pass encode: the stored coefficients are the exact
+/// values both the frequency counting and the entropy writing passes
+/// consume, so the optimised tables always describe the emitted stream.
+fn collect_blocks(
+    src: &Source,
+    quant_luma: &[u8; 64],
+    quant_chroma: &[u8; 64],
+) -> Result<Vec<QuantizedBlock>> {
+    let (comps, mcu_w, mcu_h) = components_for(src.format).ok_or(Error::InvalidArgument)?;
+    let mcu_cols = (src.width as usize).div_ceil(mcu_w);
+    let mcu_rows = (src.height as usize).div_ceil(mcu_h);
+    let mut blocks: Vec<QuantizedBlock> = Vec::new();
+    let mut block = [0.0f64; 64];
+    for my in 0..mcu_rows {
+        for mx in 0..mcu_cols {
+            for comp in comps {
+                for vy in 0..comp.v {
+                    for hx in 0..comp.h {
+                        let origin_x = mx * comp.h * 8 + hx * 8;
+                        let origin_y = my * comp.v * 8 + vy * 8;
+                        for y in 0..8 {
+                            for x in 0..8 {
+                                block[y * 8 + x] =
+                                    sample(src, comp.plane, origin_x + x, origin_y + y);
+                            }
+                        }
+                        let coeffs = fdct(&block);
+                        let quant = if comp.quant == 0 {
+                            quant_luma
+                        } else {
+                            quant_chroma
+                        };
+                        blocks.push(QuantizedBlock {
+                            coeff: quantize(&coeffs, quant),
+                            is_luma: comp.quant == 0,
+                            dc_index: comp.plane.min(2),
+                        });
+                    }
+                }
+            }
+        }
     }
-    writer.write_bits(u32::from(table.codes[sym]), table.sizes[sym]);
-    Ok(())
+    Ok(blocks)
+}
+
+/// Count DC/AC symbol frequencies over the collected blocks, replaying
+/// the per-component previous-DC chain exactly as the writing pass will.
+fn count_frequencies(blocks: &[QuantizedBlock]) -> Frequencies {
+    let mut freq = Frequencies {
+        dc_luma: [0; 256],
+        dc_chroma: [0; 256],
+        ac_luma: [0; 256],
+        ac_chroma: [0; 256],
+    };
+    let mut prev_dc = [0i32; 3];
+    for block in blocks {
+        let dc_freq = if block.is_luma {
+            &mut freq.dc_luma
+        } else {
+            &mut freq.dc_chroma
+        };
+        let ac_freq = if block.is_luma {
+            &mut freq.ac_luma
+        } else {
+            &mut freq.ac_chroma
+        };
+        visit_block_symbols(
+            &block.coeff,
+            &mut prev_dc[block.dc_index],
+            &mut |sym| match sym {
+                BlockSymbol::Dc { category, .. } => dc_freq[category as usize] += 1,
+                BlockSymbol::Ac { sym, .. } => ac_freq[sym as usize] += 1,
+            },
+        );
+    }
+    freq
+}
+
+fn write_block(
+    writer: &mut BitWriter,
+    coeff: &[i32; 64],
+    is_luma: bool,
+    prev_dc: &mut i32,
+    tables: &ImageTables,
+) -> Result<()> {
+    let dc_table = tables.dc_table(is_luma);
+    let ac_table = tables.ac_table(is_luma);
+    let mut result: Result<()> = Ok(());
+    visit_block_symbols(coeff, prev_dc, &mut |sym| {
+        if result.is_err() {
+            return;
+        }
+        result = match sym {
+            BlockSymbol::Dc { category, diff } => {
+                let dc_sym = category as usize;
+                if dc_table.sizes[dc_sym] == 0 {
+                    Err(Error::InvalidData)
+                } else {
+                    writer.write_bits(u32::from(dc_table.codes[dc_sym]), dc_table.sizes[dc_sym]);
+                    if category > 0 {
+                        writer.write_bits(amplitude_bits(diff, category), category as u8);
+                    }
+                    Ok(())
+                }
+            }
+            BlockSymbol::Ac { sym, size, value } => {
+                let ac_sym = sym as usize;
+                if ac_table.sizes[ac_sym] == 0 {
+                    Err(Error::InvalidData)
+                } else {
+                    writer.write_bits(u32::from(ac_table.codes[ac_sym]), ac_table.sizes[ac_sym]);
+                    if size > 0 {
+                        writer.write_bits(amplitude_bits(value, size), size as u8);
+                    }
+                    Ok(())
+                }
+            }
+        };
+    });
+    result
 }
 
 fn push_marker(out: &mut Vec<u8>, marker: u8) {
@@ -490,10 +763,22 @@ fn encode_image(
     src: &Source,
     quant_luma: &[u8; 64],
     quant_chroma: &[u8; 64],
-    tables: &Tables,
+    mode: HuffmanMode,
 ) -> Result<Vec<u8>> {
-    let (comps, mcu_w, mcu_h) = components_for(src.format).ok_or(Error::InvalidArgument)?;
+    let (comps, _, _) = components_for(src.format).ok_or(Error::InvalidArgument)?;
     let color = comps.len() > 1;
+
+    // Pass 1: quantise every block, then (in optimised mode) count the
+    // symbol frequencies and build this frame's Huffman tables.
+    let blocks = collect_blocks(src, quant_luma, quant_chroma)?;
+    let tables = match mode {
+        HuffmanMode::Standard => ImageTables::standard(),
+        HuffmanMode::Optimized => {
+            let freq = count_frequencies(&blocks);
+            ImageTables::optimized(&freq, color)
+        }
+    };
+
     let mut out: Vec<u8> = Vec::new();
 
     push_marker(&mut out, 0xd8); // SOI
@@ -534,21 +819,7 @@ fn encode_image(
     push_segment(&mut out, 0xc0, &sof);
 
     // DHT: DC luma, DC chroma, AC luma, AC chroma (luma pair only for gray).
-    let mut dht: Vec<u8> = Vec::new();
-    let put_table = |id: u8, bits: &[u8; 17], vals: &[u8], dht: &mut Vec<u8>| {
-        dht.push(id);
-        dht.extend_from_slice(&bits[1..]);
-        dht.extend_from_slice(vals);
-    };
-    put_table(0x00, &BITS_DC_LUMINANCE, &VAL_DC, &mut dht);
-    if color {
-        put_table(0x01, &BITS_DC_CHROMINANCE, &VAL_DC, &mut dht);
-    }
-    put_table(0x10, &BITS_AC_LUMINANCE, &VAL_AC_LUMINANCE, &mut dht);
-    if color {
-        put_table(0x11, &BITS_AC_CHROMINANCE, &VAL_AC_CHROMINANCE, &mut dht);
-    }
-    push_segment(&mut out, 0xc4, &dht);
+    push_segment(&mut out, 0xc4, &tables.dht_payload(color));
 
     // SOS.
     let mut sos: Vec<u8> = Vec::new();
@@ -565,45 +836,18 @@ fn encode_image(
     sos.extend_from_slice(&[0, 63, 0]); // Ss, Se, Ah/Al
     push_segment(&mut out, 0xda, &sos);
 
-    // Entropy-coded data, MCUs in raster order, blocks per component in
-    // raster order within the MCU.
+    // Pass 2: entropy-coded data from the collected blocks (MCU raster
+    // order, blocks per component in raster order within the MCU).
     let mut writer = BitWriter::new();
     let mut prev_dc = [0i32; 3];
-    let mcu_cols = (src.width as usize).div_ceil(mcu_w);
-    let mcu_rows = (src.height as usize).div_ceil(mcu_h);
-    let mut block = [0.0f64; 64];
-    for my in 0..mcu_rows {
-        for mx in 0..mcu_cols {
-            for comp in comps {
-                for vy in 0..comp.v {
-                    for hx in 0..comp.h {
-                        let origin_x = mx * comp.h * 8 + hx * 8;
-                        let origin_y = my * comp.v * 8 + vy * 8;
-                        for y in 0..8 {
-                            for x in 0..8 {
-                                block[y * 8 + x] =
-                                    sample(src, comp.plane, origin_x + x, origin_y + y);
-                            }
-                        }
-                        let coeffs = fdct(&block);
-                        let quant = if comp.quant == 0 {
-                            quant_luma
-                        } else {
-                            quant_chroma
-                        };
-                        let values = quantize(&coeffs, quant);
-                        let dc_index = comp.plane.min(2);
-                        encode_block(
-                            &mut writer,
-                            &values,
-                            comp.quant == 0,
-                            &mut prev_dc[dc_index],
-                            tables,
-                        )?;
-                    }
-                }
-            }
-        }
+    for block in &blocks {
+        write_block(
+            &mut writer,
+            &block.coeff,
+            block.is_luma,
+            &mut prev_dc[block.dc_index],
+            &tables,
+        )?;
     }
     out.extend_from_slice(&writer.finish());
     push_marker(&mut out, 0xd9); // EOI

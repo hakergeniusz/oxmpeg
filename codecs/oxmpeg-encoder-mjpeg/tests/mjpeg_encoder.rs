@@ -4,7 +4,7 @@
 //! test suite (Cargo tests must not depend on a system ffmpeg); see the
 //! validation notes in the crate docs / commit report.
 
-use mjpeg_native::{MjpegEncoder, encode_still};
+use mjpeg_native::{HuffTable, HuffmanMode, MjpegEncoder, encode_still, encode_still_with_huffman};
 use oxmpeg_codec::encoder::{Encoder, EncoderBuilder};
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
@@ -232,13 +232,162 @@ fn quality_option_resolution() {
 }
 
 #[test]
-fn optimal_huffman_is_rejected_in_m1() {
+fn huffman_option_resolution() {
+    // Absent option: optimised tables are the default.
+    let enc = MjpegEncoder::new(&builder(PixelFormat::Yuv420p)).unwrap();
+    assert_eq!(enc.huffman_mode(), HuffmanMode::Optimized);
+
+    for spelling in ["optimal", "optimized", "1"] {
+        let mut b = builder(PixelFormat::Yuv420p);
+        b.options.set("huffman", spelling);
+        assert_eq!(
+            MjpegEncoder::new(&b).unwrap().huffman_mode(),
+            HuffmanMode::Optimized,
+            "{spelling}"
+        );
+    }
+    // FFmpeg spellings for its default (standard Annex K) tables, plus
+    // the explicit name, select standard mode for A/B comparison.
+    for spelling in ["standard", "default", "0"] {
+        let mut b = builder(PixelFormat::Yuv420p);
+        b.options.set("huffman", spelling);
+        assert_eq!(
+            MjpegEncoder::new(&b).unwrap().huffman_mode(),
+            HuffmanMode::Standard,
+            "{spelling}"
+        );
+    }
     let mut b = builder(PixelFormat::Yuv420p);
-    b.options.set("huffman", "optimal");
+    b.options.set("huffman", "bogus");
     assert!(MjpegEncoder::new(&b).is_err());
-    let mut b = builder(PixelFormat::Yuv420p);
-    b.options.set("huffman", "default");
-    assert!(MjpegEncoder::new(&b).is_ok());
+}
+
+/// Parse the DHT segment into (table id, bits with index 0 unused,
+/// symbols in canonical order) entries.
+fn dht_tables(data: &[u8]) -> Vec<(u8, [u8; 17], Vec<u8>)> {
+    let segs = segments(data);
+    let payload = segment(&segs, 0xc4);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < payload.len() {
+        let id = payload[i];
+        let mut bits = [0u8; 17];
+        bits[1..].copy_from_slice(&payload[i + 1..i + 17]);
+        let n: usize = bits[1..].iter().map(|&b| b as usize).sum();
+        let vals = payload[i + 17..i + 17 + n].to_vec();
+        out.push((id, bits, vals));
+        i += 17 + n;
+    }
+    out
+}
+
+fn assert_valid_dht_table(bits: &[u8; 17], vals: &[u8]) {
+    assert_eq!(
+        bits[1..].iter().map(|&b| b as usize).sum::<usize>(),
+        vals.len(),
+        "counts must sum to the symbol count"
+    );
+    let mut kraft: u32 = 0;
+    for (len, &count) in bits.iter().enumerate().skip(1) {
+        kraft += u32::from(count) << (16 - len);
+    }
+    assert!(kraft <= 1u32 << 16, "kraft {kraft} exceeds 1");
+    let table = HuffTable::new(bits, vals);
+    for &sym in vals {
+        let len = table.sizes[sym as usize];
+        assert!((1..=16).contains(&len), "symbol {sym:#x} uncoded");
+        assert_ne!(
+            u32::from(table.codes[sym as usize]),
+            (1u32 << len) - 1,
+            "all-ones codeword for {sym:#x}"
+        );
+    }
+    for (i, &a) in vals.iter().enumerate() {
+        for &b in &vals[i + 1..] {
+            let (la, lb) = (
+                table.sizes[a as usize] as u32,
+                table.sizes[b as usize] as u32,
+            );
+            let (ca, cb) = (
+                table.codes[a as usize] as u32,
+                table.codes[b as usize] as u32,
+            );
+            if la <= lb {
+                assert_ne!(ca, cb >> (lb - la), "prefix clash {a:#x}/{b:#x}");
+            } else {
+                assert_ne!(cb, ca >> (la - lb), "prefix clash {a:#x}/{b:#x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn optimized_and_standard_modes_share_quantisation() {
+    let frame = test_frame(64, 64, PixelFormat::Yuv420p);
+    let optimized = encode_still_with_huffman(&frame, 90, HuffmanMode::Optimized).unwrap();
+    let standard = encode_still_with_huffman(&frame, 90, HuffmanMode::Standard).unwrap();
+    let (opt_segs, std_segs) = (segments(&optimized), segments(&standard));
+    // Only entropy coding may differ: quantisation tables, frame
+    // header and scan header are byte-identical between the modes.
+    assert_eq!(segment(&opt_segs, 0xdb), segment(&std_segs, 0xdb));
+    assert_eq!(segment(&opt_segs, 0xc0), segment(&std_segs, 0xc0));
+    assert_ne!(segment(&opt_segs, 0xc4), segment(&std_segs, 0xc4));
+    assert!(
+        optimized.len() < standard.len(),
+        "optimised {} must beat standard {}",
+        optimized.len(),
+        standard.len()
+    );
+    for (_, bits, vals) in dht_tables(&optimized) {
+        assert_valid_dht_table(&bits, &vals);
+    }
+}
+
+#[test]
+fn optimized_dht_is_valid_for_gray_and_odd_sizes() {
+    let frame = test_frame(17, 9, PixelFormat::Gray8);
+    let data = encode_still_with_huffman(&frame, 75, HuffmanMode::Optimized).unwrap();
+    let tables = dht_tables(&data);
+    assert_eq!(
+        tables.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+        vec![0x00, 0x10]
+    );
+    for (_, bits, vals) in &tables {
+        assert_valid_dht_table(bits, vals);
+    }
+}
+
+fn constant_frame(w: u32, h: u32, format: PixelFormat, value: u8) -> Frame {
+    let mut frame = Frame::new_video(w, h, format);
+    let video = frame.video_mut().unwrap();
+    for (pw, ph) in plane_dims(format, w, h) {
+        video.planes.push(FramePlane {
+            buffer: Buffer::from_slice(&vec![value; (pw * ph) as usize]),
+            offset: 0,
+            linesize: pw as usize,
+        });
+    }
+    frame
+}
+
+#[test]
+fn flat_frame_uses_single_symbol_tables() {
+    // A constant frame quantises to all-zero coefficients: DC
+    // differences are all category 0 and every AC symbol is EOB, so
+    // both optimised tables collapse to a single 1-bit code.
+    let frame = constant_frame(16, 16, PixelFormat::Gray8, 128);
+    let data = encode_still_with_huffman(&frame, 90, HuffmanMode::Optimized).unwrap();
+    let tables = dht_tables(&data);
+    assert_eq!(tables.len(), 2);
+    for (_, bits, vals) in &tables {
+        assert_valid_dht_table(bits, vals);
+        assert_eq!(vals, &vec![0x00]);
+        assert_eq!(bits[1], 1, "single code of length 1");
+        assert_eq!(bits[2..].iter().sum::<u8>(), 0);
+    }
+    // And the standard mode still encodes the same flat frame.
+    let standard = encode_still_with_huffman(&frame, 90, HuffmanMode::Standard).unwrap();
+    assert!(standard.len() > data.len());
 }
 
 #[test]

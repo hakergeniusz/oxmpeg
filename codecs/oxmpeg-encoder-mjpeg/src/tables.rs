@@ -213,6 +213,42 @@ mod tests {
     }
 
     #[test]
+    fn quant_scaling_matches_libjpeg_baseline() {
+        // Expected values measured from `cjpeg -baseline` (libjpeg-turbo)
+        // DQT segments. The scaling formula itself is libjpeg's
+        // `jinit_quality` (verified identical for every quality 1..=100
+        // and both tables); the only difference to non-baseline cjpeg
+        // output is that baseline 8-bit DQT cannot represent the
+        // unclamped values above 255 that arise at very low qualities,
+        // so they clamp to 255 here.
+        assert_eq!(
+            scaled_quant_table(&STD_LUMINANCE_QUANT, 25),
+            [
+                32, 22, 20, 32, 48, 80, 102, 122, 24, 24, 28, 38, 52, 116, 120, 110, 28, 26, 32,
+                48, 80, 114, 138, 112, 28, 34, 44, 58, 102, 174, 160, 124, 36, 44, 74, 112, 136,
+                218, 206, 154, 48, 70, 110, 128, 162, 208, 226, 184, 98, 128, 156, 174, 206, 242,
+                240, 202, 144, 184, 190, 196, 224, 200, 206, 198,
+            ]
+        );
+        assert_eq!(
+            scaled_quant_table(&STD_CHROMINANCE_QUANT, 75),
+            [
+                9, 9, 12, 24, 50, 50, 50, 50, //
+                9, 11, 13, 33, 50, 50, 50, 50, //
+                12, 13, 28, 50, 50, 50, 50, 50, //
+                24, 33, 50, 50, 50, 50, 50, 50, //
+                50, 50, 50, 50, 50, 50, 50, 50, //
+                50, 50, 50, 50, 50, 50, 50, 50, //
+                50, 50, 50, 50, 50, 50, 50, 50, //
+                50, 50, 50, 50, 50, 50, 50, 50,
+            ]
+        );
+        // Quality 1 clamps at 255 in baseline representation.
+        assert_eq!(scaled_quant_table(&STD_LUMINANCE_QUANT, 1)[63], 255);
+        assert_eq!(scaled_quant_table(&STD_CHROMINANCE_QUANT, 1)[0], 255);
+    }
+
+    #[test]
     fn std_quant_tables_match_ffmpeg_k1() {
         assert_eq!(STD_LUMINANCE_QUANT[0], 16);
         assert_eq!(STD_LUMINANCE_QUANT[63], 99);

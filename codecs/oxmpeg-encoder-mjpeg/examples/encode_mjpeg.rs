@@ -1,9 +1,11 @@
 //! Encode a raw planar YUV file into a raw MJPEG elementary stream.
 //!
-//! Usage: `encode_mjpeg <input.yuv> <width> <height> <pix_fmt> <output.mjpeg> [quality] [max_frames]`
+//! Usage: `encode_mjpeg <input.yuv> <width> <height> <pix_fmt> <output.mjpeg> [quality] [max_frames] [huffman]`
 //!
 //! `pix_fmt` is one of `yuv420p`, `yuv422p`, `yuv444p`, `yuvj420p`,
 //! `yuvj422p`, `yuvj444p`, `gray8`. `quality` is 1..=100 (default 95).
+//! `huffman` is `optimal` (default, per-image optimised tables) or
+//! `standard` (fixed Annex K tables).
 //! Each input frame becomes one complete baseline JPEG packet, concatenated
 //! with no container framing - the same bytes a MJPEG-in-AVI/Matroska file
 //! carries per video frame.
@@ -80,6 +82,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     builder.height = height;
     builder.pixel_format = format;
     builder.options.set("quality", quality.to_string());
+    if let Some(huffman) = args.get(8) {
+        builder.options.set("huffman", huffman.clone());
+    }
     let mut encoder = MjpegEncoder::new(&builder)?;
 
     let mut out = fs::File::create(&args[5])?;
