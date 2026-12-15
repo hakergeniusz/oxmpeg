@@ -339,6 +339,13 @@ impl Demuxer for Mp4Demuxer {
                     b"avc1" | b"avc3" => CodecId::H264,
                     b"hev1" | b"hvc1" => CodecId::Hevc,
                     b"av01" => CodecId::Av1,
+                    // MPEG-4 Part 2. FFmpeg's ff_codec_movvideo_tags
+                    // (libavformat/isom_tags.c) maps mp4v/DIVX/XVID/3IV2 to
+                    // MPEG4; MP4V/divx/xvid are the case variants other
+                    // Oxmpeg demuxers accept.
+                    b"mp4v" | b"MP4V" | b"DIVX" | b"divx" | b"XVID" | b"xvid" | b"3IV2" => {
+                        CodecId::Mpeg4
+                    }
                     _ => continue,
                 };
                 let mut params = CodecParameters::new(codec_id, MediaType::Video);
@@ -1262,6 +1269,234 @@ mod tests {
         std::fs::remove_file(path).ok();
     }
 
+    /// Wrap `content` in a box of the given type.
+    fn test_box(box_type: &[u8; 4], content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + content.len());
+        out.extend_from_slice(&((8 + content.len()) as u32).to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// Build a minimal non-fragmented MP4 holding one video track with the
+    /// given sample-entry fourcc and two samples (10 and 12 bytes) in a
+    /// single chunk. The layout is ftyp + mdat + moov, so the first sample
+    /// sits right after the ftyp box and the mdat header, at offset 36.
+    fn write_minimal_video_mp4(path: &str, fourcc: &[u8; 4], extradata: &[u8]) {
+        // ftyp (28 bytes): major brand isom, minor version 0, compatible brands.
+        let mut ftyp_content = Vec::new();
+        ftyp_content.extend_from_slice(b"isom");
+        ftyp_content.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_content.extend_from_slice(b"isomiso2mp41");
+        let ftyp = test_box(b"ftyp", &ftyp_content);
+
+        // mdat: two samples with distinct sizes and fill bytes.
+        let mut sample_data = vec![0xAAu8; 10];
+        sample_data.extend_from_slice(&[0xBB; 12]);
+        let mdat = test_box(b"mdat", &sample_data);
+
+        // mvhd (version 0): timescale 1000, duration 2.
+        let mut mvhd_content = Vec::new();
+        mvhd_content.extend_from_slice(&0u32.to_be_bytes());
+        mvhd_content.extend_from_slice(&0u32.to_be_bytes());
+        mvhd_content.extend_from_slice(&0u32.to_be_bytes());
+        mvhd_content.extend_from_slice(&1000u32.to_be_bytes());
+        mvhd_content.extend_from_slice(&2u32.to_be_bytes());
+        let mvhd = test_box(b"mvhd", &mvhd_content);
+
+        // tkhd (version 0): track 1, 176x144 in 16.16 fixed point.
+        let mut tkhd_content = Vec::new();
+        tkhd_content.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_content.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_content.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_content.extend_from_slice(&1u32.to_be_bytes());
+        tkhd_content.extend_from_slice(&0u32.to_be_bytes());
+        tkhd_content.extend_from_slice(&2u32.to_be_bytes());
+        tkhd_content.extend_from_slice(&[0u8; 8]);
+        tkhd_content.extend_from_slice(&[0u8; 8]);
+        tkhd_content.extend_from_slice(&[0u8; 36]);
+        tkhd_content.extend_from_slice(&(176u32 << 16).to_be_bytes());
+        tkhd_content.extend_from_slice(&(144u32 << 16).to_be_bytes());
+        let tkhd = test_box(b"tkhd", &tkhd_content);
+
+        // mdhd (version 0): timescale 25, duration 2.
+        let mut mdhd_content = Vec::new();
+        mdhd_content.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_content.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_content.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_content.extend_from_slice(&25u32.to_be_bytes());
+        mdhd_content.extend_from_slice(&2u32.to_be_bytes());
+        mdhd_content.extend_from_slice(&[0u8; 4]);
+        let mdhd = test_box(b"mdhd", &mdhd_content);
+
+        // hdlr: handler type vide, empty name.
+        let mut hdlr_content = Vec::new();
+        hdlr_content.extend_from_slice(&0u32.to_be_bytes());
+        hdlr_content.extend_from_slice(&0u32.to_be_bytes());
+        hdlr_content.extend_from_slice(b"vide");
+        hdlr_content.extend_from_slice(&[0u8; 12]);
+        hdlr_content.push(0);
+        let hdlr = test_box(b"hdlr", &hdlr_content);
+
+        // VisualSampleEntry (78 bytes) followed by an esds box whose
+        // DecoderSpecificInfo descriptor carries the extradata.
+        let mut entry_content = Vec::new();
+        entry_content.extend_from_slice(&[0u8; 6]);
+        entry_content.extend_from_slice(&1u16.to_be_bytes());
+        entry_content.extend_from_slice(&[0u8; 16]);
+        entry_content.extend_from_slice(&176u16.to_be_bytes());
+        entry_content.extend_from_slice(&144u16.to_be_bytes());
+        entry_content.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        entry_content.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+        entry_content.extend_from_slice(&0u32.to_be_bytes());
+        entry_content.extend_from_slice(&1u16.to_be_bytes());
+        entry_content.extend_from_slice(&[0u8; 32]);
+        entry_content.extend_from_slice(&0x18u16.to_be_bytes());
+        entry_content.extend_from_slice(&0xFFFFu16.to_be_bytes());
+
+        let dec_specific_len = extradata.len();
+        let dec_config_len = 13;
+        let es_len = 3 + (2 + dec_config_len) + (2 + dec_specific_len);
+        let mut esds_content = Vec::new();
+        esds_content.extend_from_slice(&0u32.to_be_bytes());
+        esds_content.push(0x03);
+        esds_content.push(es_len as u8);
+        esds_content.extend_from_slice(&1u16.to_be_bytes());
+        esds_content.push(0);
+        esds_content.push(0x04);
+        esds_content.push(dec_config_len as u8);
+        esds_content.push(0x20); // objectTypeIndication: MPEG-4 video
+        esds_content.push(0x11); // streamType
+        esds_content.extend_from_slice(&[0u8; 3]);
+        esds_content.extend_from_slice(&0u32.to_be_bytes());
+        esds_content.extend_from_slice(&0u32.to_be_bytes());
+        esds_content.push(0x05);
+        esds_content.push(dec_specific_len as u8);
+        esds_content.extend_from_slice(extradata);
+        entry_content.extend_from_slice(&test_box(b"esds", &esds_content));
+        let entry = test_box(fourcc, &entry_content);
+
+        let mut stsd_content = Vec::new();
+        stsd_content.extend_from_slice(&0u32.to_be_bytes());
+        stsd_content.extend_from_slice(&1u32.to_be_bytes());
+        stsd_content.extend_from_slice(&entry);
+        let stsd = test_box(b"stsd", &stsd_content);
+
+        let mut stts_content = Vec::new();
+        stts_content.extend_from_slice(&0u32.to_be_bytes());
+        stts_content.extend_from_slice(&1u32.to_be_bytes());
+        stts_content.extend_from_slice(&2u32.to_be_bytes());
+        stts_content.extend_from_slice(&1u32.to_be_bytes());
+        let stts = test_box(b"stts", &stts_content);
+
+        let mut stsc_content = Vec::new();
+        stsc_content.extend_from_slice(&0u32.to_be_bytes());
+        stsc_content.extend_from_slice(&1u32.to_be_bytes());
+        stsc_content.extend_from_slice(&1u32.to_be_bytes());
+        stsc_content.extend_from_slice(&2u32.to_be_bytes());
+        stsc_content.extend_from_slice(&1u32.to_be_bytes());
+        let stsc = test_box(b"stsc", &stsc_content);
+
+        let mut stsz_content = Vec::new();
+        stsz_content.extend_from_slice(&0u32.to_be_bytes());
+        stsz_content.extend_from_slice(&0u32.to_be_bytes());
+        stsz_content.extend_from_slice(&2u32.to_be_bytes());
+        stsz_content.extend_from_slice(&10u32.to_be_bytes());
+        stsz_content.extend_from_slice(&12u32.to_be_bytes());
+        let stsz = test_box(b"stsz", &stsz_content);
+
+        // The single chunk starts at the first sample (see layout above).
+        let mut stco_content = Vec::new();
+        stco_content.extend_from_slice(&0u32.to_be_bytes());
+        stco_content.extend_from_slice(&1u32.to_be_bytes());
+        stco_content.extend_from_slice(&36u32.to_be_bytes());
+        let stco = test_box(b"stco", &stco_content);
+
+        let mut stbl_content = Vec::new();
+        stbl_content.extend_from_slice(&stsd);
+        stbl_content.extend_from_slice(&stts);
+        stbl_content.extend_from_slice(&stsc);
+        stbl_content.extend_from_slice(&stsz);
+        stbl_content.extend_from_slice(&stco);
+        let stbl = test_box(b"stbl", &stbl_content);
+
+        let minf = test_box(b"minf", &stbl);
+
+        let mut mdia_content = Vec::new();
+        mdia_content.extend_from_slice(&mdhd);
+        mdia_content.extend_from_slice(&hdlr);
+        mdia_content.extend_from_slice(&minf);
+        let mdia = test_box(b"mdia", &mdia_content);
+
+        let mut trak_content = Vec::new();
+        trak_content.extend_from_slice(&tkhd);
+        trak_content.extend_from_slice(&mdia);
+        let trak = test_box(b"trak", &trak_content);
+
+        let mut moov_content = Vec::new();
+        moov_content.extend_from_slice(&mvhd);
+        moov_content.extend_from_slice(&trak);
+        let moov = test_box(b"moov", &moov_content);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&ftyp);
+        file.extend_from_slice(&mdat);
+        file.extend_from_slice(&moov);
+        std::fs::write(path, &file).unwrap();
+    }
+
+    #[test]
+    fn test_demux_mpeg4_mp4v_variants() {
+        // MPEG-4 Part 2 in MP4: the mp4v sample entry plus esds extradata
+        // must surface as a CodecId::Mpeg4 stream with packets, for every
+        // fourcc FFmpeg's movvideo table (and the accepted case variants)
+        // maps to MPEG4.
+        let extradata: [u8; 6] = [0x00, 0x00, 0x01, 0x20, 0xAB, 0xCD];
+        let variants: [&[u8]; 7] = [
+            b"mp4v".as_slice(),
+            b"MP4V",
+            b"DIVX",
+            b"divx",
+            b"XVID",
+            b"xvid",
+            b"3IV2",
+        ];
+        for fourcc in variants {
+            let name = std::str::from_utf8(fourcc).unwrap();
+            let fourcc4: &[u8; 4] = fourcc.try_into().unwrap();
+            let path_buf = std::env::temp_dir().join(format!("oxmpeg_test_mp4_mpeg4_{name}.mp4"));
+            let path = path_buf.to_str().unwrap();
+            write_minimal_video_mp4(path, fourcc4, &extradata);
+
+            let mut demuxer = Mp4Demuxer::new();
+            let file_io = FileIo::open(path).expect("open file");
+            let mut io = BufferedIo::new(Box::new(file_io));
+            let header = demuxer.read_header(&mut io).unwrap();
+
+            assert_eq!(header.streams.len(), 1, "fourcc {name}");
+            let params = &header.streams[0].codec_params;
+            assert_eq!(params.codec_id, CodecId::Mpeg4, "fourcc {name}");
+            assert_eq!(params.width, 176, "fourcc {name}");
+            assert_eq!(params.height, 144, "fourcc {name}");
+            assert_eq!(params.extradata, extradata.to_vec(), "fourcc {name}");
+
+            let mut packets = Vec::new();
+            loop {
+                match demuxer.read_packet(&mut io) {
+                    Ok(pkt) => packets.push(pkt),
+                    Err(Error::Eof) => break,
+                    Err(e) => panic!("fourcc {name}: {e:?}"),
+                }
+            }
+            assert_eq!(packets.len(), 2, "fourcc {name}");
+            assert_eq!(packets[0].data.size(), 10, "fourcc {name}");
+            assert_eq!(packets[1].data.size(), 12, "fourcc {name}");
+            assert_eq!(packets[0].dts, 0, "fourcc {name}");
+            assert_eq!(packets[1].dts, 1, "fourcc {name}");
+
+            std::fs::remove_file(path).ok();
+        }
+    }
     #[test]
     fn test_demux_faststart() {
         let path = "/tmp/oxmpeg_test_mp4_demux_faststart.mp4";

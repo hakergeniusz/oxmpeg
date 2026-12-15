@@ -241,7 +241,7 @@ pub fn parse_hdlr(io: &mut BufferedIo, payload_remaining: u64) -> Result<Hdlr> {
 }
 
 // ---------------------------------------------------------------------------
-// Sample description (stsd) — avc1 + avcC, mp4a + esds
+// Sample description (stsd) - avc1 + avcC, mp4v + esds, mp4a + esds
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -253,7 +253,7 @@ pub struct StsdEntry {
     /// For audio: channel_count, sample_rate (integer part)
     pub channel_count: u16,
     pub sample_rate: u32,
-    /// Codec-specific extradata (avcC for H.264, AudioSpecificConfig for AAC)
+    /// Codec-specific extradata (avcC for H.264, esds DecoderSpecificInfo for MPEG-4/AAC)
     pub extradata: Vec<u8>,
 }
 
@@ -281,6 +281,12 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
             b"avc1" | b"avc3" => parse_avc1_entry(io, fourcc, entry_payload)?,
             b"hev1" | b"hvc1" => parse_hev1_entry(io, fourcc, entry_payload)?,
             b"av01" => parse_av01_entry(io, fourcc, entry_payload)?,
+            // MPEG-4 Part 2: FFmpeg's ff_codec_movvideo_tags in
+            // libavformat/isom_tags.c maps mp4v/DIVX/XVID/3IV2 to MPEG4;
+            // MP4V/divx/xvid are the case variants other Oxmpeg demuxers accept.
+            b"mp4v" | b"MP4V" | b"DIVX" | b"divx" | b"XVID" | b"xvid" | b"3IV2" => {
+                parse_mp4v_entry(io, fourcc, entry_payload)?
+            }
             b"mp4a" => parse_mp4a_entry(io, fourcc, entry_payload)?,
             b"opus" | b"Opus" => parse_opus_entry(io, fourcc, entry_payload)?,
             _ => {
@@ -489,6 +495,63 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     })
 }
 
+/// Parse an MPEG-4 Part 2 sample entry (mp4v and variants) -
+/// VisualSampleEntry plus an esds sub-box.
+fn parse_mp4v_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
+    let start_pos = io.tell()?;
+
+    io.skip(6)?; // reserved
+    io.skip(2)?; // data_reference_index
+    io.skip(2)?; // pre_defined
+    io.skip(2)?; // reserved
+    io.skip(12)?; // pre_defined
+    let width = io.read_u16be()?;
+    let height = io.read_u16be()?;
+    io.skip(4)?; // horiz_resolution
+    io.skip(4)?; // vert_resolution
+    io.skip(4)?; // reserved
+    io.skip(2)?; // frame_count
+    io.skip(32)?; // compressorname
+    io.skip(2)?; // depth
+    io.skip(2)?; // pre_defined
+
+    // Parse sub-boxes looking for esds. Its DecoderSpecificInfo descriptor
+    // holds the MPEG-4 VOL header the decoder expects as extradata, the
+    // same blob parse_mp4a_entry extracts for AAC. Other sub-boxes (pasp,
+    // btrt) are skipped.
+    let mut extradata = Vec::new();
+    let end_pos = start_pos + payload_size;
+
+    loop {
+        let current = io.tell()?;
+        if current + 8 > end_pos {
+            break;
+        }
+        let sub = read_box_header(io)?;
+        let sub_payload = sub.payload_size().unwrap_or(0);
+        if &sub.box_type == b"esds" {
+            extradata = parse_esds_extradata(io, sub_payload)?;
+        } else if sub_payload > 0 {
+            io.skip(sub_payload)?;
+        }
+    }
+
+    // Skip any remaining bytes
+    let actual_end = io.tell()?;
+    if actual_end < end_pos {
+        io.skip(end_pos - actual_end)?;
+    }
+
+    Ok(StsdEntry {
+        fourcc,
+        width,
+        height,
+        channel_count: 0,
+        sample_rate: 0,
+        extradata,
+    })
+}
+
 fn parse_mp4a_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
     let start_pos = io.tell()?;
 
@@ -590,7 +653,8 @@ fn parse_opus_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     })
 }
 
-/// Parse the esds box to extract the AudioSpecificConfig (DecoderSpecificInfo).
+/// Parse the esds box to extract the DecoderSpecificInfo: the
+/// AudioSpecificConfig for AAC, the VOL header for MPEG-4 Part 2 video.
 fn parse_esds_extradata(io: &mut BufferedIo, payload_size: u64) -> Result<Vec<u8>> {
     let start_pos = io.tell()?;
     let end_pos = start_pos + payload_size;
@@ -622,7 +686,7 @@ fn parse_esds_extradata(io: &mut BufferedIo, payload_size: u64) -> Result<Vec<u8
     io.skip(4)?; // maxBitrate
     io.skip(4)?; // avgBitrate
 
-    // DecoderSpecificInfo (tag 0x05) — this is the AudioSpecificConfig
+    // DecoderSpecificInfo (tag 0x05): AudioSpecificConfig or MPEG-4 VOL
     let current = io.tell()?;
     if current >= end_pos {
         return Ok(Vec::new());
@@ -774,7 +838,7 @@ mod tests {
         let mut payload = Vec::new();
         payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
         payload.extend_from_slice(&2u32.to_be_bytes()); // entry_count
-        for fourcc in [b"s263", b"mp4v"] {
+        for fourcc in [b"s263", b"zzzz"] {
             payload.extend_from_slice(&16u32.to_be_bytes()); // entry size
             payload.extend_from_slice(fourcc);
             payload.extend_from_slice(&[0u8; 8]); // entry payload
@@ -788,7 +852,7 @@ mod tests {
         let entries = parse_stsd(&mut io, payload.len() as u64).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(&entries[0].fourcc, b"s263");
-        assert_eq!(&entries[1].fourcc, b"mp4v");
+        assert_eq!(&entries[1].fourcc, b"zzzz");
 
         std::fs::remove_file(&path).ok();
     }
