@@ -6,10 +6,15 @@
 //! It drives Vc1Decoder directly (the framecrc binary does not link
 //! vc1 and there is no raw demuxer in-tree), feeds the first access
 //! unit only, and prints the FFmpeg framecrc Adler-32 (init 0) of the
-//! tight Y+U+V planes. The two Simple/Main samples (SMM0005/SMM0015)
-//! are asserted bit-exact (hard gate); the Advanced samples are
-//! reported (some are clean-unsupported by design in M2, e.g.
-//! loop_filter=1 or interlaced). Set VC1_M2_DUMP=<prefix> to also
+//! tight Y+U+V planes. The Simple/Main samples (SMM0005/SMM0015) and
+//! the unsliced progressive Advanced samples (SA00050, plus the
+//! loop-filtered SA00040) are asserted bit-exact (hard gate); the
+//! sliced samples (SA10091/SA20021, whose first slice carries
+//! pic_header_flag=1) and the interlaced samples (SA10143,
+//! ilaced_twomv) are reported only as clean-unsupported/remainder.
+//! VC1_SAMPLES_DIR may point at the samples root (with a `vc1/`
+//! subdirectory) or directly at that subdirectory. Set
+//! VC1_M2_DUMP=<prefix> to also
 //! write <prefix>-<sample>-<idx>.yuv tight dumps for diffing against
 //! ffmpeg rawvideo output.
 
@@ -73,17 +78,17 @@ const CASES: &[Case] = &[
     Case {
         sample: "SA00050.vc1",
         first_crc: 0xb8830eef,
-        hard_gate: false,
+        hard_gate: true,
     },
     Case {
         sample: "SA00040.vc1",
         first_crc: 0xa6f15db5,
-        hard_gate: false,
+        hard_gate: true,
     },
     Case {
         sample: "SA10091.vc1",
         first_crc: 0xae20b4fa,
-        hard_gate: false,
+        hard_gate: false, // sliced picture (SLICE segments), not decoded yet
     },
     Case {
         sample: "SA10143.vc1",
@@ -93,7 +98,7 @@ const CASES: &[Case] = &[
     Case {
         sample: "SA20021.vc1",
         first_crc: 0x884bc093,
-        hard_gate: false,
+        hard_gate: false, // sliced picture (SLICE segments), not decoded yet
     },
     Case {
         sample: "ilaced_twomv.vc1",
@@ -292,6 +297,11 @@ fn m2_first_frames() {
             continue;
         }
         let path: PathBuf = Path::new(&dir).join(case.sample);
+        let path = if path.exists() {
+            path
+        } else {
+            Path::new(&dir).join("vc1").join(case.sample)
+        };
         if !path.exists() {
             println!("{}: missing at {}", case.sample, path.display());
             continue;

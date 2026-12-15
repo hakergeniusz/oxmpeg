@@ -5,11 +5,12 @@
 //! codec) or from extradata + raw frame bits (Simple/Main profile /
 //! `wmv3` codec). Progressive I/BI pictures are decoded to
 //! `Yuv420p` frames (bitplanes, MB/block VLC, DC/AC prediction, 8x8
-//! integer transform, overlap smoothing) and queued for
+//! integer transform, overlap smoothing, and the in-loop deblocking
+//! filter when entry/sequence `loop_filter` is set) and queued for
 //! `receive_frame()`. Everything else - P/B pictures, interlaced or
-//! field pictures, slices, intrax8 (`x8_type`), the Simple/Main
-//! non-fasttx simple-IDCT path, in-loop deblocking (`loop_filter`)
-//! and range mapping - is clean-unsupported: no frame is queued and
+//! field pictures, sliced pictures, intrax8 (`x8_type`), the Simple/Main
+//! non-fasttx simple-IDCT path and range mapping - is
+//! clean-unsupported: no frame is queued and
 //! no pixels are fabricated, so `receive_frame()` returns
 //! `Error::Again` for those pictures. This mirrors FFmpeg's
 //! `vc1_decode_frame()` split in `vc1dec.c` / `vc1.c`, where header
@@ -35,7 +36,8 @@ use crate::headers::{
     parse_sequence_header, parse_wmv3_extradata,
 };
 use crate::startcode::{
-    CODE_ENTRYPOINT, CODE_FIELD, CODE_FRAME, CODE_SEQHDR, split_markers, unescape_buffer,
+    CODE_ENTRYPOINT, CODE_FIELD, CODE_FRAME, CODE_SEQHDR, CODE_SLICE, split_markers,
+    unescape_buffer,
 };
 
 /// Stateful VC-1 context (sequence + entry point + decoded-frame queue).
@@ -52,7 +54,7 @@ pub struct Vc1Decoder {
     params_height: u32,
     /// Packets seen, for diagnostics.
     packets_parsed: u64,
-    /// Pictures skipped as clean-unsupported (P/B/field/x8/fasttx/loop).
+    /// Pictures skipped as clean-unsupported (P/B/field/x8/fasttx).
     unsupported_pictures: u64,
 }
 
@@ -150,8 +152,11 @@ impl Vc1Decoder {
         Ok((ctx, w, h))
     }
 
-    /// Whether this picture takes the M2 intra path. Unsupported
+    /// Whether this picture takes the intra pixel path. Unsupported
     /// combinations return `false` (clean-unsupported, no frame).
+    /// Progressive loop-filtered pictures are supported (the deblocking
+    /// filter runs in `intra::decode_intra_frame`); interlaced/field
+    /// pictures stay gated by the `fcm`/`field_mode` checks below.
     fn intra_supported(&mut self, fh: &FrameHeader, ctx: &FrameContext) -> bool {
         let seq = match &self.seq {
             Some(s) => s,
@@ -162,7 +167,6 @@ impl Vc1Decoder {
             && fh.fcm == FrameCodingMode::Progressive
             && !fh.p_frame_skipped
             && !fh.x8_type
-            && !ctx.loop_filter
             && !(ctx.profile != Profile::Advanced && !seq.res_fasttx)
             && fh.c_ac_table_index.is_some()
             && fh.y_ac_table_index.is_some()
@@ -196,7 +200,7 @@ impl Vc1Decoder {
         if data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 {
             // Advanced profile, start-code delimited (vc1dec.c scan loop).
             let segs = split_markers(data);
-            for seg in &segs {
+            for (seg_idx, seg) in segs.iter().enumerate() {
                 let raw = unescape_buffer(&data[seg.start..seg.end]);
                 let mut br = BitReader::new(&raw);
                 match seg.code {
@@ -218,7 +222,19 @@ impl Vc1Decoder {
                             FrameCodingMode::Progressive,
                         )?;
                         self.last_frame_header = Some(fh.clone());
-                        self.decode_intra(&mut br, &fh, &ctx, w, h)?;
+                        // Sliced Advanced pictures (FRAME followed by
+                        // SLICE segments in the same AU) are not decoded
+                        // yet: FFmpeg collects the slices and decodes
+                        // per MB-row range, re-parsing the picture
+                        // header at pic_header_flag slices (vc1dec.c).
+                        // Skip cleanly instead of decoding the FRAME
+                        // segment as if it held the whole picture.
+                        let sliced = segs.get(seg_idx + 1).is_some_and(|s| s.code == CODE_SLICE);
+                        if sliced {
+                            self.unsupported_pictures += 1;
+                        } else {
+                            self.decode_intra(&mut br, &fh, &ctx, w, h)?;
+                        }
                     }
                     _ => {}
                 }
