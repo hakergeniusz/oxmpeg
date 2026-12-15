@@ -16,9 +16,6 @@ const SYNC_CODE: u32 = 0x49_83_42;
 const PROFILE: bool = false;
 /// BT.601 colour space (Table 9 in the VP9 spec).
 const COLOR_SPACE_BT601: u32 = 1;
-/// Reference slot that holds the previous frame (LAST / GOLDEN / ALTREF all
-/// point at it: every frame refreshes every slot).
-pub(crate) const REF_SLOT: u8 = 0;
 /// Interpolation filter written in the header: 1 = 8-tap regular
 /// (0 = smooth, 2 = sharp, 3 = bilinear).
 pub(crate) const FILTER_REGULAR: u32 = 1;
@@ -92,6 +89,7 @@ pub(crate) fn write_uncompressed_header(
     compressed_header_size: u16,
     base_q_idx: u8,
     filter_level: u8,
+    refresh_context: bool,
 ) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.put_bits(FRAME_MARKER, 2);
@@ -109,9 +107,11 @@ pub(crate) fn write_uncompressed_header(
     w.put_bits(width - 1, 16);
     w.put_bits(height - 1, 16);
     w.put_bit(false); // render size flag: same as frame size
-    w.put_bit(false); // refresh_frame_context
+    // refresh_frame_context: with parallel decoding off, the decoder adapts
+    // the saved context from this frame's symbol counts at frame end.
+    w.put_bit(refresh_context);
     w.put_bit(false); // frame_parallel_decoding_mode
-    w.put_bits(0, 2); // frame_context_idx (ignored for keyframes)
+    w.put_bits(0, 2); // frame_context_idx (forced to 0 for keyframes)
     // Loop filter. Level 0 disables filtering; the level is chosen by the
     // encoder from the reconstructed frame (see tile::choose_filter_level).
     w.put_bits(u32::from(filter_level), 6); // filter_level
@@ -147,6 +147,9 @@ pub(crate) fn write_uncompressed_header_inter(
     base_q_idx: u8,
     filter_level: u8,
     high_precision_mv: bool,
+    refresh_context: bool,
+    refresh_flags: u8,
+    ref_idx: [u8; 3],
 ) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.put_bits(FRAME_MARKER, 2);
@@ -158,9 +161,9 @@ pub(crate) fn write_uncompressed_header_inter(
     w.put_bit(false); // error_resilient_mode
     // show_frame is set, so intra_only is not read; reset_frame_context is.
     w.put_bits(0, 2); // reset_frame_context
-    w.put_bits(0xff, 8); // refresh_frame_flags: refresh every slot
-    for _ in 0..3 {
-        w.put_bits(u32::from(REF_SLOT), 3); // ref_frame_idx
+    w.put_bits(u32::from(refresh_flags), 8); // refresh_frame_flags
+    for &idx in &ref_idx {
+        w.put_bits(u32::from(idx), 3); // ref_frame_idx
         w.put_bit(false); // ref_frame_sign_bias
     }
     // Frame size: take it from reference 0 (same dimensions as this frame).
@@ -169,7 +172,7 @@ pub(crate) fn write_uncompressed_header_inter(
     w.put_bit(high_precision_mv);
     w.put_bit(false); // interpolation_filter: fixed
     w.put_bits(FILTER_REGULAR, 2);
-    w.put_bit(false); // refresh_frame_context
+    w.put_bit(refresh_context); // refresh_frame_context
     w.put_bit(false); // frame_parallel_decoding_mode
     w.put_bits(0, 2); // frame_context_idx
     w.put_bits(u32::from(filter_level), 6); // filter_level
@@ -300,7 +303,7 @@ mod tests {
 
     #[test]
     fn uncompressed_header_is_byte_aligned() {
-        let bytes = write_uncompressed_header(320, 240, 4, 60, 0);
+        let bytes = write_uncompressed_header(320, 240, 4, 60, 0, false);
         // 96 header bits + the 16-bit compressed-header size = 14 bytes.
         assert_eq!(bytes.len(), 14);
         // Frame marker 0b10, profile 0, show_existing 0, keyframe 0, show 1,
