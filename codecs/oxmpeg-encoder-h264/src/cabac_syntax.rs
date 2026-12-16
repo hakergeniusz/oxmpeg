@@ -208,6 +208,12 @@ impl CabacSlice {
             return None;
         }
         let idx = mb_y * self.mb_width + mb_x;
+        if !self.mbaff && self.cur_field {
+            // Pure PAFF field picture: the row above in this slice is two
+            // frame MB rows up (FFmpeg top_xy = mb_xy - (mb_stride <<
+            // MB_FIELD)); there is no pair flag to read it from.
+            return idx.checked_sub(2 * self.mb_width);
+        }
         if self.mbaff && self.mb_field[idx] {
             if mb_y < 2 {
                 return None;
@@ -722,7 +728,15 @@ impl CabacSlice {
             if mb_x > 0 && !self.mb_skip[mb_y * self.mb_width + mb_x - 1] {
                 c += 1;
             }
-            if mb_y > 0 && !self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
+            if self.cur_field {
+                // Pure PAFF field picture: the top neighbour is two frame
+                // MB rows up (FFmpeg decode_cabac_mb_skip,
+                // `mb_xy - (mb_stride << FIELD_PICTURE)`), not the row of
+                // the other field, which this slice never coded.
+                if mb_y >= 2 && !self.mb_skip[(mb_y - 2) * self.mb_width + mb_x] {
+                    c += 1;
+                }
+            } else if mb_y > 0 && !self.mb_skip[(mb_y - 1) * self.mb_width + mb_x] {
                 c += 1;
             }
         }

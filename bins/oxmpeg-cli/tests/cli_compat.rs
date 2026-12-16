@@ -956,6 +956,168 @@ fn rawvideo_to_hevc_rate_controlled_end_to_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// End-to-end `-f rawvideo` output: encoding raw YUV to Annex B H.264 and
+/// then re-muxing it through the rawvideo muxer with `-c:v copy` writes the
+/// packet payloads back byte for byte.
+#[test]
+fn rawvideo_output_copy_end_to_end() {
+    use std::process::Command;
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const FRAMES: u32 = 4;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-raw-mux-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.yuv");
+    let encoded = dir.join("out.h264");
+    let remuxed = dir.join("remuxed.yuv");
+    let mut raw = Vec::new();
+    for t in 0..FRAMES {
+        for y in 0..H {
+            for x in 0..W {
+                raw.push((x * 3 + y * 5 + t * 7) as u8);
+            }
+        }
+        for _plane in 0..2 {
+            for y in 0..(H / 2) {
+                for x in 0..(W / 2) {
+                    raw.push((x * 2 + y + t * 5) as u8);
+                }
+            }
+        }
+    }
+    std::fs::write(&input, &raw).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            "32x32",
+            "-framerate",
+            "25",
+            "-i",
+        ])
+        .arg(&input)
+        .args(["-c:v", "h264", "-b:v", "40k", "-y"])
+        .arg(&encoded)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The demuxer yields Annex B access units, the muxer writes them raw.
+    let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .arg("-i")
+        .arg(&encoded)
+        .args(["-c:v", "copy", "-f", "rawvideo", "-y"])
+        .arg(&remuxed)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&remuxed).unwrap(),
+        std::fs::read(&encoded).unwrap(),
+        "rawvideo muxer must write packet payloads verbatim"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Rawvideo from stdin (`-i -`): the registered demuxer reads through the
+/// pipe protocol (no probing, no seeking), producing the same Annex B
+/// stream as the identical file input.
+#[test]
+fn rawvideo_from_stdin_matches_file_input() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const FRAMES: u32 = 4;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-raw-stdin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.yuv");
+    let from_file = dir.join("from_file.h264");
+    let from_stdin = dir.join("from_stdin.h264");
+    let mut raw = Vec::new();
+    for t in 0..FRAMES {
+        for y in 0..H {
+            for x in 0..W {
+                raw.push((x * 3 + y * 5 + t * 7) as u8);
+            }
+        }
+        for _plane in 0..2 {
+            for y in 0..(H / 2) {
+                for x in 0..(W / 2) {
+                    raw.push((x * 2 + y + t * 5) as u8);
+                }
+            }
+        }
+    }
+    std::fs::write(&input, &raw).unwrap();
+
+    let args = [
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "-s",
+        "32x32",
+        "-framerate",
+        "25",
+        "-i",
+    ];
+    let tail = ["-c:v", "h264", "-b:v", "40k", "-y"];
+
+    let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(args)
+        .arg(&input)
+        .args(tail)
+        .arg(&from_file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI (file) failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(args)
+        .arg("-")
+        .args(tail)
+        .arg(&from_stdin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(&raw).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "CLI (stdin) failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdin_bytes = std::fs::read(&from_stdin).unwrap();
+    assert!(!stdin_bytes.is_empty(), "stdin encode produced no output");
+    assert_eq!(
+        stdin_bytes,
+        std::fs::read(&from_file).unwrap(),
+        "rawvideo from stdin must match the file-input encode byte for byte"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn parse_errors_are_reported_instead_of_exiting() {
     let missing_i = err(&["-i"]);

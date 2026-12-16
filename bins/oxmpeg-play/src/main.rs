@@ -453,6 +453,8 @@ impl ByteSeek {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    init_tracing();
+
     let args: Vec<String> = env::args().collect();
 
     let mut scale: Option<usize> = None;
@@ -546,6 +548,8 @@ fn main() {
         std::process::exit(1);
     });
 
+    tracing::info!(file = %file, seek_test = seek_test, "starting playback");
+
     let result = if seek_test {
         run_seek_test(&file, &seek_cases, seek_tolerance, av_bound)
     } else {
@@ -555,6 +559,20 @@ fn main() {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
+}
+
+/// Install the tracing subscriber, mirroring `oxmpeg-cli`'s `init_tracing`:
+/// `RUST_LOG` wins when set and parseable, otherwise the CLI's default
+/// level (`warn`) applies. Play has no `-loglevel` flag to map.
+fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_target(true)
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 /// Streams and decoders discovered for an input file.
@@ -3188,5 +3206,42 @@ mod tests {
             CompositeAlphaMode::Opaque
         );
         assert_eq!(choose_alpha_mode(&[]), CompositeAlphaMode::Auto);
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_with_filter(filter: &str) -> String {
+        let buffer = SharedBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_target(true)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(present_mode = "Mailbox", "configured wgpu surface");
+        });
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn fmt_subscriber_emits_info_only_when_filter_allows_it() {
+        let captured = captured_with_filter("info");
+        assert!(captured.contains("configured wgpu surface"), "{captured}");
+        assert!(captured.contains("Mailbox"), "{captured}");
+        // The default level in `init_tracing` is `warn`, which drops info.
+        assert!(captured_with_filter("warn").is_empty());
     }
 }

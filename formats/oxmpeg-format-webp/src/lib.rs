@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod muxer;
 // WebP container demuxer for oxmpeg.
 //
 // A WebP file is a single still image, so this demuxer emits the whole
