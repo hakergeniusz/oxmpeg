@@ -228,6 +228,13 @@ impl TrackParseState {
     fn is_audio(&self) -> bool {
         &self.handler_type == b"soun"
     }
+
+    /// Subtitle handler types FFmpeg's movenc writes for tx3g tracks
+    /// (`sbtl`, see `mov_write_hdlr_tag()` in movenc.c) and for generic
+    /// subtitle tracks (`text`).
+    fn is_subtitle(&self) -> bool {
+        &self.handler_type == b"sbtl" || &self.handler_type == b"text"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -309,11 +316,22 @@ impl Demuxer for Mp4Demuxer {
             return Err(Error::InvalidData);
         }
 
+        // QuickTime chapter tracks carry text samples under a `text`
+        // handler too; tracks referenced by any `tref/chap` are consumed as
+        // chapters below and must not also surface as subtitle streams.
+        let chapter_track_ids: Vec<u32> = track_states
+            .iter()
+            .flat_map(|t| t.tref_chap.iter().copied())
+            .collect();
+
         // Build streams and sample indices from parsed tracks
         let mut streams = Vec::new();
 
         for tps in &track_states {
-            if !tps.is_video() && !tps.is_audio() {
+            if !tps.is_video() && !tps.is_audio() && !tps.is_subtitle() {
+                continue;
+            }
+            if tps.is_subtitle() && tps.track_id != 0 && chapter_track_ids.contains(&tps.track_id) {
                 continue;
             }
 
@@ -369,7 +387,7 @@ impl Demuxer for Mp4Demuxer {
                 stream.duration = tps.duration as i64;
                 stream.nb_frames = nb_frames;
                 streams.push(stream);
-            } else {
+            } else if tps.is_audio() {
                 // Audio
                 let codec_id = match &stsd.fourcc {
                     b"mp4a" => CodecId::Aac,
@@ -407,6 +425,26 @@ impl Demuxer for Mp4Demuxer {
                     .map_or(tps.duration as i64, |total| {
                         (tps.duration as i64).min(total)
                     });
+                stream.nb_frames = nb_frames;
+                streams.push(stream);
+            } else {
+                // Subtitle: 3GPP timed text. Packets carry the raw tx3g
+                // samples (2-byte text length, text, then style boxes),
+                // matching FFmpeg's mov demuxer; decoding them into cue
+                // text is the mov_text decoder's job. Empty samples are
+                // cue boundaries and are delivered like any other packet.
+                let codec_id = match &stsd.fourcc {
+                    b"tx3g" | b"text" => CodecId::SubMovText,
+                    _ => continue,
+                };
+                let timescale = tps.timescale.max(1);
+                let mut params = CodecParameters::new(codec_id, MediaType::Subtitle);
+                params.extradata = stsd.extradata.clone();
+                params.time_base = Rational::new(1, timescale as i32);
+
+                let mut stream = Stream::new(stream_index, params);
+                stream.time_base = Rational::new(1, timescale as i32);
+                stream.duration = tps.duration as i64;
                 stream.nb_frames = nb_frames;
                 streams.push(stream);
             }

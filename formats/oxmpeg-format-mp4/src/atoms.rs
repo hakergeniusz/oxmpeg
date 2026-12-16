@@ -362,6 +362,9 @@ fn write_hdlr(track: &TrackState) -> Vec<u8> {
     let (handler_type, name) = match track.media_type {
         MediaType::Video => (b"vide", b"VideoHandler\0" as &[u8]),
         MediaType::Audio => (b"soun", b"SoundHandler\0" as &[u8]),
+        // FFmpeg's movenc writes `sbtl`/`SubtitleHandler` for tx3g tracks
+        // (`mov_write_hdlr_tag()` in movenc.c).
+        MediaType::Subtitle => (b"sbtl", b"SubtitleHandler\0" as &[u8]),
         _ => (b"data", b"DataHandler\0" as &[u8]),
     };
     let mut c = Vec::with_capacity(24 + name.len());
@@ -381,6 +384,7 @@ fn write_minf(track: &TrackState) -> Vec<u8> {
     match track.media_type {
         MediaType::Video => content.extend_from_slice(&write_vmhd()),
         MediaType::Audio => content.extend_from_slice(&write_smhd()),
+        MediaType::Subtitle => content.extend_from_slice(&write_nmhd()),
         _ => {}
     }
     content.extend_from_slice(&write_dinf());
@@ -394,6 +398,12 @@ fn write_vmhd() -> Vec<u8> {
     c.extend_from_slice(&[0u8; 6]); // opcolor
     // flags = 1 per spec
     full_box(b"vmhd", 0, 1, &c)
+}
+
+/// Null media header, used for subtitle tracks (FFmpeg's
+/// `mov_write_nmhd_tag()` writes an empty full box).
+fn write_nmhd() -> Vec<u8> {
+    full_box(b"nmhd", 0, 0, &[])
 }
 
 fn write_smhd() -> Vec<u8> {
@@ -443,6 +453,11 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
         CodecId::Av1 => write_av01_entry(track),
         CodecId::Prores => write_prores_entry(track),
         CodecId::Aac => write_mp4a_entry(track),
+        CodecId::SubMovText
+        | CodecId::SubSrt
+        | CodecId::SubWebvtt
+        | CodecId::SubSsa
+        | CodecId::SubText => write_tx3g_entry(track),
         _ => write_generic_audio_entry(track),
     };
     let mut c = Vec::with_capacity(4 + entry.len());
@@ -590,6 +605,57 @@ fn write_stss(track: &TrackState) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // Sample description entries
 // ---------------------------------------------------------------------------
+
+/// tx3g sample entry for timed-text subtitles.
+///
+/// Mirrors FFmpeg's `mov_write_subtitle_tag()`: a reserved field and
+/// data-reference index, then the mov_text configuration. When the track
+/// carries a verbatim tx3g config (stream copy from an MP4) it is written
+/// unchanged; otherwise the config is synthesized from the track defaults
+/// the muxer derived from the stream extradata, in the layout of
+/// `encode_sample_description()` in movtextenc.c: display flags,
+/// justification (center-bottom), background color, an all-zero box
+/// record, the default style record, and the `ftab` font table box.
+fn write_tx3g_entry(track: &TrackState) -> Vec<u8> {
+    let mut c = Vec::with_capacity(8 + 30 + 10 + 8);
+    c.extend_from_slice(&[0u8; 6]); // reserved
+    c.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+
+    if let Some(config) = &track.tx3g_config {
+        c.extend_from_slice(config);
+        return mp4_box(b"tx3g", &c);
+    }
+
+    c.extend_from_slice(&0u32.to_be_bytes()); // displayFlags
+    c.extend_from_slice(&[0x01, 0xFF]); // horizontal center, vertical bottom
+    c.extend_from_slice(&track.tx3g_bg_color.to_be_bytes());
+    c.extend_from_slice(&[0u8; 8]); // BoxRecord: top, left, bottom, right
+    // Default StyleRecord
+    c.extend_from_slice(&0u16.to_be_bytes()); // startChar
+    c.extend_from_slice(&0u16.to_be_bytes()); // endChar
+    c.extend_from_slice(&track.tx3g_default_font_id.to_be_bytes());
+    c.push(track.tx3g_default_flags);
+    c.push(track.tx3g_default_fontsize);
+    c.extend_from_slice(&track.tx3g_default_color.to_be_bytes());
+
+    // FontTableBox
+    let fonts: &[String] = if track.tx3g_fonts.is_empty() {
+        &["Arial".to_string()]
+    } else {
+        &track.tx3g_fonts
+    };
+    let ftab_size = 10 + fonts.iter().map(|f| 3 + f.len()).sum::<usize>();
+    c.extend_from_slice(&(ftab_size as u32).to_be_bytes());
+    c.extend_from_slice(b"ftab");
+    c.extend_from_slice(&(fonts.len() as u16).to_be_bytes());
+    for (i, font) in fonts.iter().enumerate() {
+        c.extend_from_slice(&((i + 1) as u16).to_be_bytes()); // font-ID
+        c.push(font.len().min(255) as u8); // font-name-length
+        c.extend_from_slice(&font.as_bytes()[..font.len().min(255)]);
+    }
+
+    mp4_box(b"tx3g", &c)
+}
 
 /// avc1 sample entry for H.264.
 fn write_avc1_entry(track: &TrackState) -> Vec<u8> {
@@ -909,6 +975,15 @@ mod tests {
             duration_ts: 49_152,
             edit_trim_start: 1_024,
             edit_trim_end: 128,
+            tx3g_config: None,
+            tx3g_fonts: Vec::new(),
+            tx3g_default_font_id: 1,
+            tx3g_default_flags: 0,
+            tx3g_default_fontsize: 0x12,
+            tx3g_default_color: 0xFFFF_FFFF,
+            tx3g_bg_color: 0,
+            ass_styles: Vec::new(),
+            subtitle_last_is_end: false,
         };
 
         let edts = write_edts(&track, 48_000);
