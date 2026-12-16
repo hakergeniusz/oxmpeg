@@ -5,9 +5,18 @@
 //! registers the encoder.
 //!
 //! `extradata` is the RFC 7845 `OpusHead` identification header that Ogg and
-//! Matroska need to describe an Opus stream. The encoder delay it declares
-//! (pre-skip) is the codec lookahead in 48 kHz samples: 120 for CELT-only
-//! (restricted low delay), 312 for SILK/hybrid modes.
+//! Matroska need to describe an Opus stream. One or two channels are a single
+//! Opus stream (channel mapping family 0); 3-8 channels use the multistream
+//! wrapper with mapping family 1, i.e. Vorbis channel order (RFC 7845
+//! §5.1.1), reordering the native-order input first. The encoder delay it
+//! declares (pre-skip) is the codec lookahead in 48 kHz samples: 120 for
+//! CELT-only (restricted low delay), 312 for SILK/hybrid modes.
+//!
+//! Options: `application` (voip, audio, lowdelay), `frame_size`, `bitrate`,
+//! `complexity`, `cbr`/`vbr`/`bitrate_mode` (cbr, vbr, cvbr), `dtx`, `fec`
+//! and `packet_loss`. The rate-control and robustness options apply to the
+//! mono/stereo encoder only; the multistream wrapper exposes just the total
+//! bitrate.
 
 use std::collections::VecDeque;
 
@@ -15,6 +24,10 @@ use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
 use oxmpeg_codec::encoder::{Encoder as WEncoder, EncoderBuilder};
 use oxmpeg_codec::options::CodecOptions;
 use oxmpeg_codec::registry::EncoderFactory;
+use oxmpeg_core::channel_layout::{
+    ChannelLayout as WChannelLayout, ChannelOrder, VORBIS_CHANNEL_LAYOUT_OFFSETS,
+    vorbis_channel_layout,
+};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::Frame as WFrame;
@@ -23,6 +36,7 @@ use oxmpeg_core::packet::{Packet as WPacket, PacketFlags as WPacketFlags};
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_core::sample_format::SampleFormat as WSample;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
+use rusty_opus::multistream::{ChannelLayout as MsChannelLayout, OpusMSEncoder};
 use rusty_opus::{Application, OpusEncoder};
 
 /// Largest legal Opus packet: 1275 bytes (RFC 6716 §3.2).
@@ -44,6 +58,32 @@ fn parse_application(opts: &CodecOptions) -> Result<Application> {
         }
         other => Err(Error::Other(format!("opus: unknown application '{other}'"))),
     }
+}
+
+/// CBR/VBR selection: an explicit `cbr` option wins, then `bitrate_mode`,
+/// then `vbr`.
+///
+/// rusty-opus's CELT rate control is always constrained VBR (libopus's
+/// `OPUS_SET_VBR_CONSTRAINT` default), so `vbr` and `cvbr` select the same
+/// path; unconstrained VBR is not exposed by the crate. The mono/stereo
+/// default stays CBR, as in M0/M1.
+fn bitrate_mode(opts: &CodecOptions) -> Result<Option<bool>> {
+    if let Some(cbr) = opts.get_bool("cbr") {
+        return Ok(Some(cbr));
+    }
+    if let Some(mode) = opts.get("bitrate_mode") {
+        return match mode {
+            "cbr" => Ok(Some(true)),
+            "vbr" | "cvbr" => Ok(Some(false)),
+            other => Err(Error::Other(format!(
+                "opus: unknown bitrate_mode '{other}' (expected cbr, vbr or cvbr)"
+            ))),
+        };
+    }
+    if let Some(vbr) = opts.get_bool("vbr") {
+        return Ok(Some(!vbr));
+    }
+    Ok(None)
 }
 
 /// Frame sizes rusty-opus accepts at `rate` (opus_encoder.c
@@ -72,19 +112,75 @@ fn pre_skip_for(application: Application) -> u16 {
     }
 }
 
-/// RFC 7845 §5.1 OpusHead identification header for mapping family 0
-/// (mono/stereo): magic, version, channels, pre-skip, input rate, gain and
-/// mapping family.
-fn opus_head(channels: u8, pre_skip: u16, input_rate: u32) -> Vec<u8> {
-    let mut head = Vec::with_capacity(19);
+/// RFC 7845 §5.1 OpusHead identification header: magic, version, channels,
+/// pre-skip, input rate, gain and mapping family. Mapping family 0
+/// (mono/stereo) ends there; family 1 (Vorbis surround) appends the stream
+/// count, the coupled stream count and the channel mapping table.
+fn opus_head(
+    channels: u8,
+    pre_skip: u16,
+    input_rate: u32,
+    ms_layout: Option<&MsChannelLayout>,
+) -> Vec<u8> {
+    let mut head = Vec::with_capacity(21 + channels as usize);
     head.extend_from_slice(b"OpusHead");
     head.push(1); // version
     head.push(channels);
     head.extend_from_slice(&pre_skip.to_le_bytes());
     head.extend_from_slice(&input_rate.to_le_bytes());
     head.extend_from_slice(&0i16.to_le_bytes()); // output gain
-    head.push(0); // channel mapping family
+    match ms_layout {
+        None => head.push(0), // channel mapping family 0
+        Some(layout) => {
+            head.push(1); // channel mapping family 1: Vorbis order
+            head.push(layout.nb_streams as u8);
+            head.push(layout.nb_coupled_streams as u8);
+            head.extend_from_slice(&layout.mapping);
+        }
+    }
     head
+}
+
+/// Reorder one interleaved frame from the native channel order into Vorbis
+/// order, the order mapping family 1 codes channels in.
+///
+/// `VORBIS_CHANNEL_LAYOUT_OFFSETS` (shared with the Opus decoder adapter)
+/// gives, for each native channel of the standard FFmpeg family-1 layout, its
+/// Vorbis position; here it is used as the inverse permutation. A frame with
+/// an unspecified layout is assumed to be in Vorbis order already.
+fn to_vorbis_order(samples: &[f32], layout: &WChannelLayout, channels: usize) -> Result<Vec<f32>> {
+    if layout.channels.is_empty() && layout.nb_channels as usize == channels {
+        return Ok(samples.to_vec());
+    }
+    if layout.channels.len() != channels || layout.order == ChannelOrder::Unspec {
+        return Err(Error::Other(format!(
+            "opus: mapping family 1 needs a channel layout naming all {channels} channels"
+        )));
+    }
+    let native = vorbis_channel_layout(channels).ok_or_else(|| {
+        Error::Other(format!(
+            "opus: mapping family 1 supports 1-8 channels, got {channels}"
+        ))
+    })?;
+    let offsets = VORBIS_CHANNEL_LAYOUT_OFFSETS[channels - 1];
+    let nb_samples = samples.len() / channels;
+    let mut out = vec![0.0f32; samples.len()];
+    for (c, channel) in layout.channels.iter().enumerate() {
+        let native_index = native
+            .channels
+            .iter()
+            .position(|n| n == channel)
+            .ok_or_else(|| {
+                Error::Other(format!(
+                    "opus: channel {channel:?} has no Vorbis mapping family 1 position"
+                ))
+            })?;
+        let vorbis_index = offsets[native_index] as usize;
+        for i in 0..nb_samples {
+            out[i * channels + vorbis_index] = samples[i * channels + c];
+        }
+    }
+    Ok(out)
 }
 
 /// Read one sample of `fmt` from its little-endian bytes as f32 in [-1, 1).
@@ -147,16 +243,26 @@ fn interleaved_f32(frame: &WFrame, channels: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+/// The underlying encoder topology: one mono/stereo Opus stream, or the
+/// multistream wrapper that codes a surround layout as several streams.
+enum InnerEncoder {
+    // OpusEncoder is ~16 KiB of state; box it so the enum stays small.
+    Single(Box<OpusEncoder>),
+    Multistream(OpusMSEncoder),
+}
+
 struct RustyOpusEncoder {
-    inner: OpusEncoder,
+    inner: InnerEncoder,
     pending: VecDeque<WPacket>,
+    /// Channels in the input frames (multistream: total, not per stream).
     channels: usize,
     sample_rate: u32,
     /// Samples per channel in one packet.
     frame_size: usize,
     /// Codec lookahead in samples, declared as the OpusHead pre-skip.
     pre_skip: u16,
-    /// Interleaved f32 input that does not yet cover a whole frame.
+    /// Interleaved f32 input in encoder channel order (Vorbis order for
+    /// multistream) that does not yet cover a whole frame.
     input: Vec<f32>,
     /// Samples per channel consumed so far, for packet timestamps.
     samples_in: u64,
@@ -164,7 +270,8 @@ struct RustyOpusEncoder {
     pts_offset: Option<i64>,
     time_base: Rational,
     extradata: Vec<u8>,
-    output: Vec<u8>,
+    /// Reused output buffer for the single-stream encoder.
+    scratch: Vec<u8>,
     draining: bool,
 }
 
@@ -176,10 +283,9 @@ impl RustyOpusEncoder {
             b.sample_rate
         };
         let channels = b.channel_layout.nb_channels.max(1) as usize;
-        if channels > 2 {
+        if channels > 8 {
             return Err(Error::Other(format!(
-                "opus: encoder supports 1 or 2 channels, got {channels} \
-                 (multistream is not wired yet)"
+                "opus: encoder supports 1-8 channels (mapping family 1), got {channels}"
             )));
         }
         let application = parse_application(&b.options)?;
@@ -193,19 +299,52 @@ impl RustyOpusEncoder {
                 "opus: invalid frame size {frame_size} at {sample_rate} Hz"
             )));
         }
-
-        let mut inner =
-            OpusEncoder::new(sample_rate as i32, channels, application).map_err(to_w_error)?;
         let bitrate = if b.bit_rate > 0 {
             b.bit_rate
         } else {
             b.options.get_i64("bitrate").unwrap_or(64_000)
         };
-        inner.bitrate_bps = i32::try_from(bitrate).map_err(|_| Error::InvalidArgument)?;
-        inner.use_cbr = b.options.get_bool("cbr").unwrap_or(true);
-        if let Some(complexity) = b.options.get_i64("complexity") {
-            inner.complexity = complexity.clamp(0, 10) as i32;
-        }
+        let bitrate = i32::try_from(bitrate).map_err(|_| Error::InvalidArgument)?;
+
+        // Up to two channels is one Opus stream (mapping family 0); more is
+        // the multistream wrapper in Vorbis order (family 1).
+        let (inner, ms_layout) = if channels <= 2 {
+            let mut inner =
+                OpusEncoder::new(sample_rate as i32, channels, application).map_err(to_w_error)?;
+            inner.bitrate_bps = bitrate;
+            inner.use_cbr = bitrate_mode(&b.options)?.unwrap_or(true);
+            if let Some(dtx) = b.options.get_bool("dtx") {
+                inner.use_dtx = dtx;
+            }
+            if let Some(fec) = b.options.get_bool("fec") {
+                inner.use_inband_fec = fec;
+            }
+            if let Some(loss) = b.options.get_i64("packet_loss") {
+                inner.packet_loss_perc = loss.clamp(0, 100) as i32;
+            }
+            if let Some(complexity) = b.options.get_i64("complexity") {
+                inner.complexity = complexity.clamp(0, 10) as i32;
+            }
+            (InnerEncoder::Single(Box::new(inner)), None)
+        } else {
+            // The multistream wrapper exposes only the total bitrate and the
+            // bandwidth; its per-stream encoders are private, so rate-control
+            // and robustness options cannot be set. Reject them rather than
+            // silently ignoring them.
+            for key in ["cbr", "vbr", "bitrate_mode", "dtx", "fec", "packet_loss"] {
+                if b.options.get(key).is_some() {
+                    return Err(Error::Other(format!(
+                        "opus: option '{key}' is not supported with multistream (>2 channels)"
+                    )));
+                }
+            }
+            let ms_layout = MsChannelLayout::surround(channels, 1)
+                .map_err(|e| Error::Other(format!("opus multistream layout: {e}")))?;
+            let mut inner = OpusMSEncoder::new(sample_rate as i32, channels, 1, application)
+                .map_err(to_w_error)?;
+            inner.set_bitrate(bitrate);
+            (InnerEncoder::Multistream(inner), Some(ms_layout))
+        };
 
         Ok(Self {
             inner,
@@ -218,10 +357,10 @@ impl RustyOpusEncoder {
             samples_in: 0,
             pts_offset: None,
             time_base: b.time_base,
-            extradata: opus_head(channels as u8, pre_skip, sample_rate),
+            extradata: opus_head(channels as u8, pre_skip, sample_rate, ms_layout.as_ref()),
             // 64 kbps at 20 ms is ~160 bytes; leave room for high bitrates
             // while still rejecting a runaway encoder.
-            output: vec![0; 8192],
+            scratch: vec![0; 8192],
             draining: false,
         })
     }
@@ -236,8 +375,8 @@ impl RustyOpusEncoder {
             )
     }
 
-    fn push_packet(&mut self, written: usize) {
-        let mut pkt = WPacket::from_slice(&self.output[..written]);
+    fn push_packet(&mut self, data: &[u8]) {
+        let mut pkt = WPacket::from_slice(data);
         let pts = self.next_pts();
         pkt.pts = pts;
         pkt.dts = pts;
@@ -255,18 +394,35 @@ impl RustyOpusEncoder {
     fn encode_ready(&mut self) -> Result<()> {
         let frame_samples = self.frame_size * self.channels;
         while self.input.len() >= frame_samples {
-            let written = self
-                .inner
-                .encode(
-                    &self.input[..frame_samples],
-                    self.frame_size,
-                    &mut self.output,
-                )
-                .map_err(to_w_error)?;
+            let data = encode_frame(
+                &mut self.inner,
+                &mut self.scratch,
+                self.frame_size,
+                &self.input[..frame_samples],
+            )?;
             self.input.drain(..frame_samples);
-            self.push_packet(written);
+            self.push_packet(&data);
         }
         Ok(())
+    }
+}
+
+/// Encode one frame (interleaved, in encoder channel order) with whichever
+/// topology is active and return its packet bytes.
+fn encode_frame(
+    inner: &mut InnerEncoder,
+    scratch: &mut [u8],
+    frame_size: usize,
+    samples: &[f32],
+) -> Result<Vec<u8>> {
+    match inner {
+        InnerEncoder::Single(enc) => {
+            let written = enc
+                .encode(samples, frame_size, scratch)
+                .map_err(to_w_error)?;
+            Ok(scratch[..written].to_vec())
+        }
+        InnerEncoder::Multistream(enc) => enc.encode(samples, frame_size).map_err(to_w_error),
     }
 }
 
@@ -277,7 +433,14 @@ impl WEncoder for RustyOpusEncoder {
                 if self.pts_offset.is_none() && frame.pts != NOPTS_VALUE {
                     self.pts_offset = Some(frame.pts);
                 }
-                let samples = interleaved_f32(frame, self.channels)?;
+                let layout = frame.audio().map(|a| &a.channel_layout);
+                let mut samples = interleaved_f32(frame, self.channels)?;
+                if matches!(self.inner, InnerEncoder::Multistream(_)) {
+                    // Mapping family 1 codes channels in Vorbis order; the
+                    // frame is in the native order.
+                    let layout = layout.ok_or(Error::InvalidData)?;
+                    samples = to_vorbis_order(&samples, layout, self.channels)?;
+                }
                 self.input.extend_from_slice(&samples);
                 self.encode_ready()
             }
@@ -504,10 +667,81 @@ mod tests {
     }
 
     #[test]
-    fn more_than_two_channels_is_rejected() {
+    fn more_than_eight_channels_is_rejected() {
+        let mut b = builder();
+        b.channel_layout = ChannelLayout::unspec(9);
+        assert!(RustyOpusEncoder::new(&b).is_err());
+    }
+
+    /// 5.1 goes through the multistream wrapper with a family-1 OpusHead:
+    /// 4 streams, 2 coupled, the standard Vorbis channel mapping.
+    #[test]
+    fn five_one_extradata_is_mapping_family_1() {
         let mut b = builder();
         b.channel_layout = ChannelLayout::surround_5_1();
-        assert!(RustyOpusEncoder::new(&b).is_err());
+        b.bit_rate = 256_000;
+        let enc = RustyOpusEncoder::new(&b).unwrap();
+        let head = enc.extradata().unwrap();
+        assert_eq!(head.len(), 27); // 21 bytes + 6 mapping entries
+        assert_eq!(&head[..8], b"OpusHead");
+        assert_eq!(head[9], 6); // channels
+        assert_eq!(head[18], 1); // mapping family
+        assert_eq!(head[19], 4); // streams
+        assert_eq!(head[20], 2); // coupled streams
+        // Vorbis order FL, FC, FR, BL, BR, LFE.
+        assert_eq!(&head[21..], &[0, 4, 1, 2, 3, 5]);
+        assert!(matches!(enc.inner, InnerEncoder::Multistream(_)));
+    }
+
+    /// Native 5.1 order is FL FR FC LFE BL BR; Vorbis order is
+    /// FL FC FR BL BR LFE, so the permutation moves FC to 1, FR to 2,
+    /// the backs down by one and LFE to 5.
+    #[test]
+    fn five_one_input_is_reordered_to_vorbis_order() {
+        let layout = ChannelLayout::surround_5_1();
+        // One sample per channel, tagged by native channel index.
+        let samples = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let out = to_vorbis_order(&samples, &layout, 6).unwrap();
+        assert_eq!(out, vec![0.0, 2.0, 1.0, 4.0, 5.0, 3.0]);
+    }
+
+    /// The bitrate-mode options pick CBR or VBR; `vbr` and `cvbr` are the
+    /// same path in rusty-opus (CELT is always constrained VBR).
+    #[test]
+    fn bitrate_mode_options() {
+        let use_cbr = |b: &EncoderBuilder| match RustyOpusEncoder::new(b).unwrap().inner {
+            InnerEncoder::Single(enc) => enc.use_cbr,
+            InnerEncoder::Multistream(_) => unreachable!(),
+        };
+        assert!(use_cbr(&builder()));
+        assert!(use_cbr(&builder().option("cbr", "1")));
+        assert!(!use_cbr(&builder().option("cbr", "0")));
+        assert!(use_cbr(&builder().option("bitrate_mode", "cbr")));
+        assert!(!use_cbr(&builder().option("bitrate_mode", "vbr")));
+        assert!(!use_cbr(&builder().option("bitrate_mode", "cvbr")));
+        assert!(!use_cbr(&builder().option("vbr", "1")));
+        // An explicit `cbr` wins over `bitrate_mode`.
+        assert!(use_cbr(
+            &builder().option("cbr", "1").option("bitrate_mode", "vbr")
+        ));
+        assert!(RustyOpusEncoder::new(&builder().option("bitrate_mode", "nope")).is_err());
+    }
+
+    /// DTX and FEC are wired to the single-stream encoder fields; the
+    /// multistream wrapper has no such controls and rejects them.
+    #[test]
+    fn dtx_and_fec_options() {
+        let enc = RustyOpusEncoder::new(&builder().option("dtx", "1").option("fec", "1")).unwrap();
+        match enc.inner {
+            InnerEncoder::Single(e) => {
+                assert!(e.use_dtx);
+                assert!(e.use_inband_fec);
+            }
+            InnerEncoder::Multistream(_) => unreachable!(),
+        }
+        let mut b = builder();
+        b.channel_layout = ChannelLayout::surround_5_1();
+        assert!(RustyOpusEncoder::new(&b.option("dtx", "1")).is_err());
     }
 
     /// Stereo input is interleaved channel by channel and survives the

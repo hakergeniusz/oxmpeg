@@ -8,6 +8,7 @@
 
 use oxmpeg_codec_vp9::data::{BWH_TAB, MV_CLASS_TREE, MV_FP_TREE, MV_JOINT_TREE};
 use oxmpeg_codec_vp9::mc::{mc_chroma, mc_luma};
+use oxmpeg_codec_vp9::prob::CountContext;
 use oxmpeg_codec_vp9::types::{BlockSize, MvCompProbs, ProbContext};
 
 use crate::bool_encoder::BoolEncoder;
@@ -35,34 +36,75 @@ fn write_tree(be: &mut BoolEncoder, tree: &[[i8; 2]], target: i8, probs: &[u8]) 
 /// 3-valued fractional tree and the high-precision bit; class `c` covers
 /// `[8 << c, 8 << (c + 1))` with `c` magnitude bits, the same fractional tree
 /// and the high-precision bit.
-fn write_mv_component(be: &mut BoolEncoder, r: i16, p: &MvCompProbs, hp: bool) {
+fn write_mv_component(
+    be: &mut BoolEncoder,
+    r: i16,
+    p: &MvCompProbs,
+    hp: bool,
+    mut counts: Option<&mut oxmpeg_codec_vp9::prob::MvCompCounts>,
+) {
     let sign = r < 0;
     let mag = i32::from(r).unsigned_abs();
     let n = mag - 1;
     be.put(sign, p.sign);
+    if let Some(c) = counts.as_deref_mut() {
+        c.sign[usize::from(sign)] += 1;
+    }
     if n < 16 {
         write_tree(be, &MV_CLASS_TREE, 0, &p.classes);
+        if let Some(c) = counts.as_deref_mut() {
+            c.classes[0] += 1;
+        }
         let class0 = n >> 3;
         be.put(class0 != 0, p.class0);
+        if let Some(c) = counts.as_deref_mut() {
+            c.class0[class0 as usize] += 1;
+        }
         let fp = ((n >> 1) & 3) as i8;
         write_tree(be, &MV_FP_TREE, fp, &p.class0_fp[class0 as usize]);
+        if let Some(c) = counts.as_deref_mut() {
+            c.class0_fp[class0 as usize][fp as usize] += 1;
+        }
         if hp {
-            be.put(n & 1 != 0, p.class0_hp);
+            let bit = n & 1 != 0;
+            be.put(bit, p.class0_hp);
+            if let Some(c) = counts.as_deref_mut() {
+                c.class0_hp[usize::from(bit)] += 1;
+            }
+        } else if let Some(c) = counts.as_deref_mut() {
+            // Matches the decoder (and libvpx): the inferred hp bit counts as 1.
+            c.class0_hp[1] += 1;
         }
     } else {
         let c = (31 - n.leading_zeros()) as usize - 3;
         write_tree(be, &MV_CLASS_TREE, c as i8, &p.classes);
+        if let Some(cn) = counts.as_deref_mut() {
+            cn.classes[c] += 1;
+        }
         // The decoder assembles `bits << 3 | fp << 1 | hp`; split n the same
         // way so it reads back exactly.
         let mantissa = n - (8 << c);
         let mag_bits = mantissa >> 3;
         for m in 0..c {
-            be.put((mag_bits >> m) & 1 != 0, p.bits[m]);
+            let bit = (mag_bits >> m) & 1 != 0;
+            be.put(bit, p.bits[m]);
+            if let Some(cn) = counts.as_deref_mut() {
+                cn.bits[m][usize::from(bit)] += 1;
+            }
         }
         let fp = ((mantissa >> 1) & 3) as i8;
         write_tree(be, &MV_FP_TREE, fp, &p.fp);
+        if let Some(cn) = counts.as_deref_mut() {
+            cn.fp[fp as usize] += 1;
+        }
         if hp {
-            be.put(mantissa & 1 != 0, p.hp);
+            let bit = mantissa & 1 != 0;
+            be.put(bit, p.hp);
+            if let Some(cn) = counts.as_deref_mut() {
+                cn.hp[usize::from(bit)] += 1;
+            }
+        } else if let Some(cn) = counts {
+            cn.hp[1] += 1;
         }
     }
 }
@@ -83,6 +125,7 @@ pub(crate) fn write_mv(
     pmv: [i16; 2],
     prob: &ProbContext,
     high_precision_mv: bool,
+    mut counts: Option<&mut CountContext>,
 ) {
     let hp = hp_for_pmv(high_precision_mv, pmv);
     let rx = mv[0].wrapping_sub(pmv[0]);
@@ -90,11 +133,16 @@ pub(crate) fn write_mv(
     // Joint value bits: 1 = horizontal (x) non-zero, 2 = vertical (y).
     let joint = u8::from(rx != 0) | (u8::from(ry != 0) << 1);
     write_tree(be, &MV_JOINT_TREE, joint as i8, &prob.mv_joint);
+    if let Some(c) = counts.as_deref_mut() {
+        c.mv_joint[joint as usize] += 1;
+    }
     if ry != 0 {
-        write_mv_component(be, ry, &prob.mv_comp[0], hp);
+        let mc = counts.as_deref_mut().map(|c| &mut c.mv_comp[0]);
+        write_mv_component(be, ry, &prob.mv_comp[0], hp, mc);
     }
     if rx != 0 {
-        write_mv_component(be, rx, &prob.mv_comp[1], hp);
+        let mc = counts.map(|c| &mut c.mv_comp[1]);
+        write_mv_component(be, rx, &prob.mv_comp[1], hp, mc);
     }
 }
 
@@ -310,7 +358,7 @@ mod tests {
                 if !hp && r.unsigned_abs() & 1 != 0 {
                     continue;
                 }
-                write_mv_component(&mut be, r, &probs.mv_comp[0], hp);
+                write_mv_component(&mut be, r, &probs.mv_comp[0], hp, None);
                 coded.push(r);
             }
             let data = be.finish();
@@ -338,7 +386,7 @@ mod tests {
             let hp = hp_for_pmv(true, pmv);
             let mv = adjust_mv_for_hp(mv, pmv, true);
             let mut be = BoolEncoder::new();
-            write_mv(&mut be, mv, pmv, &probs, true);
+            write_mv(&mut be, mv, pmv, &probs, true, None);
             let data = be.finish();
             let mut bd = BoolDecoder::new(&data).expect("stream");
             assert!(!bd.get_prob(128), "marker bit");

@@ -733,12 +733,12 @@ fn sao_ctb(
 
         match sao_type {
             SaoType::Band => {
-                let pic_ref = &*pic;
-                let original: Vec<u16> = (0..height)
-                    .flat_map(|yy| {
-                        (0..width).map(move |xx| pic_ref.sample(c_idx, x0 + xx, y0 + yy))
-                    })
-                    .collect();
+                let mut original = vec![0u16; width * height];
+                for yy in 0..height {
+                    let start = pic.index(c_idx, x0, y0 + yy);
+                    original[yy * width..(yy + 1) * width]
+                        .copy_from_slice(&pic.planes[c_idx][start..start + width]);
+                }
                 let mut filtered = vec![0u16; width * height];
                 sao_band_filter(
                     &mut filtered,
@@ -769,9 +769,9 @@ fn sao_ctb(
                     ph,
                 );
                 for yy in 0..height {
-                    for xx in 0..width {
-                        pic.set_sample(c_idx, x0 + xx, y0 + yy, filtered[yy * width + xx]);
-                    }
+                    let start = pic.index(c_idx, x0, y0 + yy);
+                    pic.planes[c_idx][start..start + width]
+                        .copy_from_slice(&filtered[yy * width..(yy + 1) * width]);
                 }
                 params.type_idx[c_idx] = SaoType::Applied;
             }
@@ -785,8 +785,18 @@ fn sao_ctb(
                         && pic.sao[ctby * sps.ctb_width as usize + ctbx].type_idx[c_idx]
                             == SaoType::Applied
                 };
-                for yy in 0..height + 3 {
-                    for xx in 0..width + 3 {
+                // Interior cells are plain picture samples: copy them row-wise
+                // and let the loop below fill only the padding perimeter.
+                for yy in 1..=height {
+                    let start = pic.index(c_idx, x0, y0 + yy - 1);
+                    padded[yy * dstride + 1..yy * dstride + 1 + width]
+                        .copy_from_slice(&pic.planes[c_idx][start..start + width]);
+                }
+                for yy in 0..height + 2 {
+                    for xx in 0..width + 2 {
+                        if (1..=height).contains(&yy) && (1..=width).contains(&xx) {
+                            continue;
+                        }
                         // FFmpeg's `sao_filter_CTB()` (filter.c:388-459) builds a
                         // block with one sample of padding on each side. The
                         // padding on an outer picture edge is left zero in
@@ -855,10 +865,10 @@ fn sao_ctb(
                     }
                 }
 
-                let mut filtered = vec![0u16; pic.stride[c_idx] * (ph + 2)];
+                let mut filtered = vec![0u16; width * height];
                 sao_edge_filter(
                     &mut filtered,
-                    pic.stride[c_idx],
+                    width,
                     &padded,
                     dstride,
                     &params.offset_val[c_idx],
@@ -878,7 +888,7 @@ fn sao_ctb(
                 let src_offset = dstride + 1;
                 sao_edge_restore(
                     &mut filtered,
-                    pic.stride[c_idx],
+                    width,
                     &padded[src_offset..],
                     dstride,
                     &params,
@@ -907,14 +917,9 @@ fn sao_ctb(
                     ph,
                 );
                 for yy in 0..height {
-                    for xx in 0..width {
-                        pic.set_sample(
-                            c_idx,
-                            x0 + xx,
-                            y0 + yy,
-                            filtered[yy * pic.stride[c_idx] + xx],
-                        );
-                    }
+                    let start = pic.index(c_idx, x0, y0 + yy);
+                    pic.planes[c_idx][start..start + width]
+                        .copy_from_slice(&filtered[yy * width..(yy + 1) * width]);
                 }
                 params.type_idx[c_idx] = SaoType::Applied;
             }
