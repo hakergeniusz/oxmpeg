@@ -3291,6 +3291,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Vp8
         | CodecId::Vp9
         | CodecId::Webp
+        | CodecId::WebpAnim
         | CodecId::Hevc
         | CodecId::Av1
         | CodecId::Ffv1
@@ -3389,6 +3390,7 @@ mod media_type_tests {
             (CodecId::Vp8, MediaType::Video),
             (CodecId::Vp9, MediaType::Video),
             (CodecId::Webp, MediaType::Video),
+            (CodecId::WebpAnim, MediaType::Video),
             (CodecId::Hevc, MediaType::Video),
             (CodecId::Av1, MediaType::Video),
             (CodecId::Ffv1, MediaType::Video),

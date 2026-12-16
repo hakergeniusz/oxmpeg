@@ -2,12 +2,17 @@
 pub mod muxer;
 // WebP container demuxer for oxmpeg.
 //
-// A WebP file is a single still image, so this demuxer emits the whole
+// A still WebP file is a single image, so this demuxer emits the whole
 // file as one packet tagged with `CodecId::Webp`; the WebP decoder
 // (oxmpeg-codec-webp) parses the RIFF chunks, mirroring FFmpeg's
-// webp_pipe demuxer feeding the native WebP decoder. The header scan
-// here only extracts canvas/image dimensions and the pixel format for
-// stream parameters.
+// webp_pipe demuxer feeding the native WebP decoder. An animated file
+// (VP8X animation flag with ANIM/ANMF chunks) instead follows FFmpeg's
+// webp_anim demuxer: the stream is tagged `CodecId::WebpAnim` with the
+// VP8X canvas size, an ARGB pixel format and a 1/1000 time base, and
+// each ANMF payload is emitted as one packet (first packet key, pts
+// accumulated from the clamped frame durations). The ANIM background
+// colour is not put into extradata and the loop count is not repeated,
+// matching FFmpeg's demuxer defaults (`usebgcolor=0`, `ignore_loop=1`).
 // LGPL-2.1-or-later, same as FFmpeg.
 
 use oxmpeg_codec::decoder::CodecParameters;
@@ -16,7 +21,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
-use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::demuxer::{
@@ -26,9 +31,38 @@ use oxmpeg_format::demuxer::{
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
 
+/// VP8X flag: animation bitstream present.
+const VP8X_FLAG_ANIMATION: u8 = 0x02;
+
+/// One ANMF frame payload inside the buffered file.
+#[derive(Debug, Clone, Copy)]
+struct AnimFrameInfo {
+    /// Byte offset of the payload (after the 8-byte chunk header).
+    start: usize,
+    /// Payload length in bytes (not counting the even padding byte).
+    len: usize,
+    /// Clamped duration in milliseconds (see `clamped_duration_ms`).
+    duration: i64,
+    /// Byte offset of the ANMF chunk header in the file.
+    pos: i64,
+}
+
+/// FFmpeg's webp_anim demuxer duration clamp: stored durations at or
+/// below the 10 ms minimum are invalid and replaced by the 100 ms
+/// default; larger values pass through (the 24-bit stored maximum is
+/// also the demuxer's maximum delay, so no upper clamp applies).
+fn clamped_duration_ms(raw: u32) -> i64 {
+    if raw <= 10 { 100 } else { i64::from(raw) }
+}
+
 struct WebpDemuxer {
     data: Vec<u8>,
     emitted: bool,
+    animated: bool,
+    anim_frames: Vec<AnimFrameInfo>,
+    anim_index: usize,
+    anim_pts: i64,
+    first_side_data: Vec<PacketSideData>,
 }
 
 impl WebpDemuxer {
@@ -36,6 +70,11 @@ impl WebpDemuxer {
         Self {
             data: Vec::new(),
             emitted: false,
+            animated: false,
+            anim_frames: Vec::new(),
+            anim_index: 0,
+            anim_pts: 0,
+            first_side_data: Vec::new(),
         }
     }
 }
@@ -76,6 +115,11 @@ struct HeaderInfo {
     width: u32,
     height: u32,
     pixel_format: PixelFormat,
+    animated: bool,
+    frames: Vec<AnimFrameInfo>,
+    iccp: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
+    xmp: Option<Vec<u8>>,
 }
 
 fn scan_header(data: &[u8]) -> Result<HeaderInfo> {
@@ -89,6 +133,11 @@ fn scan_header(data: &[u8]) -> Result<HeaderInfo> {
     let mut image_dims: Option<(u32, u32)> = None;
     let mut lossless = false;
     let mut alpha_supported = false;
+    let mut vp8x_flags: u8 = 0;
+    let mut frames: Vec<AnimFrameInfo> = Vec::new();
+    let mut iccp: Option<Vec<u8>> = None;
+    let mut exif: Option<Vec<u8>> = None;
+    let mut xmp: Option<Vec<u8>> = None;
 
     let mut offset = 12usize;
     while offset + 8 <= limit {
@@ -104,6 +153,7 @@ fn scan_header(data: &[u8]) -> Result<HeaderInfo> {
         let payload = &data[start..end];
         match chunk_type {
             b"VP8X" if payload.len() >= 10 => {
+                vp8x_flags = payload[0];
                 canvas = Some((le24(&payload[4..7]) + 1, le24(&payload[7..10]) + 1));
             }
             b"VP8 " if image_dims.is_none() => {
@@ -119,6 +169,26 @@ fn scan_header(data: &[u8]) -> Result<HeaderInfo> {
             b"ALPH" if !payload.is_empty() => {
                 alpha_supported = payload[0] & 0x03 <= 1;
             }
+            b"ANMF" if payload.len() >= 16 => {
+                // Stored duration is the 24-bit little-endian field at
+                // offset 12 of the ANMF header.
+                let raw_duration = le24(&payload[12..15]);
+                frames.push(AnimFrameInfo {
+                    start,
+                    len: payload.len(),
+                    duration: clamped_duration_ms(raw_duration),
+                    pos: offset as i64,
+                });
+            }
+            b"ICCP" if iccp.is_none() => {
+                iccp = Some(payload.to_vec());
+            }
+            b"EXIF" if exif.is_none() => {
+                exif = Some(payload.to_vec());
+            }
+            b"XMP " if xmp.is_none() => {
+                xmp = Some(payload.to_vec());
+            }
             _ => {}
         }
         offset = end + (chunk_size & 1);
@@ -127,8 +197,20 @@ fn scan_header(data: &[u8]) -> Result<HeaderInfo> {
         }
     }
 
-    let (width, height) = canvas.or(image_dims).ok_or(Error::InvalidData)?;
-    let pixel_format = if lossless {
+    let animated = vp8x_flags & VP8X_FLAG_ANIMATION != 0 || !frames.is_empty();
+    if animated && frames.is_empty() {
+        return Err(Error::InvalidData.with_context("webp: animated file has no ANMF frames"));
+    }
+    let (width, height) = if animated {
+        // The animated demuxer takes its canvas size from VP8X.
+        canvas.ok_or(Error::InvalidData)?
+    } else {
+        canvas.or(image_dims).ok_or(Error::InvalidData)?
+    };
+    let pixel_format = if animated {
+        // FFmpeg's webp_anim demuxer reports ARGB for the stream.
+        PixelFormat::Argb
+    } else if lossless {
         PixelFormat::Argb
     } else if alpha_supported {
         PixelFormat::Yuva420p
@@ -139,6 +221,11 @@ fn scan_header(data: &[u8]) -> Result<HeaderInfo> {
         width,
         height,
         pixel_format,
+        animated,
+        frames,
+        iccp,
+        exif,
+        xmp,
     })
 }
 
@@ -153,18 +240,54 @@ impl Demuxer for WebpDemuxer {
             self.data.extend_from_slice(&chunk);
         }
         let info = scan_header(&self.data)?;
+        self.animated = info.animated;
+        self.anim_frames = info.frames;
+        self.anim_index = 0;
+        self.anim_pts = 0;
+        self.first_side_data.clear();
+        if let Some(iccp) = &info.iccp {
+            self.first_side_data.push(PacketSideData {
+                data_type: PacketSideDataType::IccProfile,
+                data: iccp.clone(),
+            });
+        }
+        if let Some(exif) = &info.exif {
+            self.first_side_data.push(PacketSideData {
+                data_type: PacketSideDataType::Exif,
+                data: exif.clone(),
+            });
+        }
 
-        let mut params = CodecParameters::new(CodecId::Webp, MediaType::Video);
+        let codec_id = if info.animated {
+            CodecId::WebpAnim
+        } else {
+            CodecId::Webp
+        };
+        let mut params = CodecParameters::new(codec_id, MediaType::Video);
         params.width = info.width;
         params.height = info.height;
         params.pixel_format = info.pixel_format;
 
         let mut stream = Stream::new(0, params);
-        stream.time_base = Rational::new(1, 25);
+        stream.time_base = if info.animated {
+            Rational::new(1, 1000)
+        } else {
+            Rational::new(1, 25)
+        };
+        if info.animated {
+            stream.nb_frames = self.anim_frames.len() as i64;
+        }
+
+        let mut metadata = Metadata::new();
+        if info.animated
+            && let Some(xmp) = &info.xmp
+        {
+            metadata.set("xmp", String::from_utf8_lossy(xmp).into_owned());
+        }
 
         Ok(DemuxerHeader {
             streams: vec![stream],
-            metadata: Metadata::new(),
+            metadata,
             duration: 0,
             start_time: 0,
             chapters: Vec::new(),
@@ -173,6 +296,29 @@ impl Demuxer for WebpDemuxer {
     }
 
     fn read_packet(&mut self, _io: &mut BufferedIo) -> Result<Packet> {
+        if self.animated {
+            let Some(frame) = self.anim_frames.get(self.anim_index).copied() else {
+                return Err(Error::Eof);
+            };
+            self.anim_index += 1;
+            let payload = self
+                .data
+                .get(frame.start..frame.start + frame.len)
+                .ok_or(Error::InvalidData)?;
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(payload);
+            pkt.pts = self.anim_pts;
+            pkt.dts = self.anim_pts;
+            self.anim_pts += frame.duration;
+            pkt.duration = frame.duration;
+            pkt.stream_index = 0;
+            pkt.pos = frame.pos;
+            if self.anim_index == 1 {
+                pkt.flags = PacketFlags::KEY;
+                pkt.side_data = self.first_side_data.clone();
+            }
+            return Ok(pkt);
+        }
         if self.emitted || self.data.is_empty() {
             return Err(Error::Eof);
         }
@@ -260,6 +406,47 @@ mod tests {
         let mut inter = payload;
         inter[0] |= 1;
         assert_eq!(vp8_dimensions(&inter), None);
+    }
+
+    fn anmf_payload(duration: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for v in [0u32, 0, 3, 3, duration] {
+            payload.extend_from_slice(&v.to_le_bytes()[..3]);
+        }
+        payload.push(2);
+        payload
+    }
+
+    #[test]
+    fn scan_header_finds_animated_frames() {
+        let mut vp8x = vec![VP8X_FLAG_ANIMATION, 0, 0, 0];
+        vp8x.extend_from_slice(&30u32.to_le_bytes()[..3]);
+        vp8x.extend_from_slice(&20u32.to_le_bytes()[..3]);
+        let anim = [0x30u8, 0x20, 0x10, 0xFF, 3, 0];
+        let data = riff(&[
+            (b"VP8X", &vp8x),
+            (b"ANIM", &anim),
+            (b"ANMF", &anmf_payload(5)),
+            (b"ANMF", &anmf_payload(150)),
+        ]);
+        let info = scan_header(&data).unwrap();
+        assert!(info.animated);
+        assert_eq!((info.width, info.height), (31, 21));
+        assert_eq!(info.pixel_format, PixelFormat::Argb);
+        assert_eq!(info.frames.len(), 2);
+        // Stored 5 ms is at/below the demuxer minimum: clamped to 100.
+        assert_eq!(info.frames[0].duration, 100);
+        assert_eq!(info.frames[1].duration, 150);
+        assert_eq!(info.frames[0].len, 16);
+        assert!(info.frames[1].pos > info.frames[0].pos);
+    }
+
+    #[test]
+    fn clamped_duration_matches_ffmpeg_demuxer() {
+        assert_eq!(clamped_duration_ms(0), 100);
+        assert_eq!(clamped_duration_ms(10), 100);
+        assert_eq!(clamped_duration_ms(11), 11);
+        assert_eq!(clamped_duration_ms(0xFF_FFFF), 0xFF_FFFF);
     }
 
     #[test]
