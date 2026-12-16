@@ -648,9 +648,17 @@ pub fn encode_individual_channel(
 
 /// `encode_individual_channel` for a mono SCE, including the 3-bit element
 /// header.
-pub fn encode_sce(bw: &mut BitWriter, sce: &mut SingleChannelElement, lambda: f32) {
+pub fn encode_sce(bw: &mut BitWriter, sce: &mut SingleChannelElement, lambda: f32, instance: u8) {
     bw.put_bits(3, 0); // TYPE_SCE
-    bw.put_bits(4, 0); // element_instance_tag
+    bw.put_bits(4, instance as u32); // element_instance_tag
+    encode_individual_channel(bw, sce, false, lambda);
+}
+
+/// `encode_individual_channel` for an LFE element: one channel coded like an
+/// SCE under the TYPE_LFE tag.
+pub fn encode_lfe(bw: &mut BitWriter, sce: &mut SingleChannelElement, lambda: f32, instance: u8) {
+    bw.put_bits(3, 3); // TYPE_LFE
+    bw.put_bits(4, instance as u32); // element_instance_tag
     encode_individual_channel(bw, sce, false, lambda);
 }
 
@@ -682,9 +690,10 @@ pub fn encode_cpe(
     ms_mode: u8,
     ms_mask: &[bool; 128],
     lambda: f32,
+    instance: u8,
 ) {
     bw.put_bits(3, 1); // TYPE_CPE
-    bw.put_bits(4, 0); // element_instance_tag
+    bw.put_bits(4, instance as u32); // element_instance_tag
     bw.put_bits(1, u32::from(common_window));
     if common_window {
         put_ics_info(bw, &ch[0]);
