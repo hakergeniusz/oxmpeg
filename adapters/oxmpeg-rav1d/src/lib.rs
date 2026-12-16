@@ -6,9 +6,8 @@
 //!
 //! ## Supported pixel formats
 //!
-//! AV1 Profile 0 (8-bit 420) and Profile 0 (10-bit 420) are fully supported.
-//! 8-bit 422/444/monochrome are also handled. 10-bit 422/444 and 12-bit content
-//! (Profile 2) require `PixelFormat` variants that oxmpeg doesn't have yet.
+//! Every 8/10/12-bit AV1 layout maps onto an existing oxmpeg `PixelFormat`:
+//! 4:2:0/4:2:2/4:4:4 at 8, 10 and 12 bits, plus 8/10/12-bit monochrome.
 
 use std::collections::VecDeque;
 use std::ffi::c_int;
@@ -57,11 +56,17 @@ fn map_pixel_format(layout: Dav1dPixelLayout, bpc: c_int) -> Result<PixelFormat>
     match (layout, bpc) {
         (DAV1D_PIXEL_LAYOUT_I420, 8) => Ok(PixelFormat::Yuv420p),
         (DAV1D_PIXEL_LAYOUT_I420, 10) => Ok(PixelFormat::Yuv420p10le),
+        (DAV1D_PIXEL_LAYOUT_I420, 12) => Ok(PixelFormat::Yuv420p12le),
         (DAV1D_PIXEL_LAYOUT_I422, 8) => Ok(PixelFormat::Yuv422p),
+        (DAV1D_PIXEL_LAYOUT_I422, 10) => Ok(PixelFormat::Yuv422p10le),
+        (DAV1D_PIXEL_LAYOUT_I422, 12) => Ok(PixelFormat::Yuv422p12le),
         (DAV1D_PIXEL_LAYOUT_I444, 8) => Ok(PixelFormat::Yuv444p),
+        (DAV1D_PIXEL_LAYOUT_I444, 10) => Ok(PixelFormat::Yuv444p10le),
+        (DAV1D_PIXEL_LAYOUT_I444, 12) => Ok(PixelFormat::Yuv444p12le),
         (DAV1D_PIXEL_LAYOUT_I400, 8) => Ok(PixelFormat::Gray8),
-        // 10-bit 422/444 and all 12-bit layouts need PixelFormat variants
-        // that oxmpeg doesn't have yet (AV1 Profile 2 / Professional).
+        (DAV1D_PIXEL_LAYOUT_I400, 10) => Ok(PixelFormat::Gray10le),
+        (DAV1D_PIXEL_LAYOUT_I400, 12) => Ok(PixelFormat::Gray12le),
+        // AV1 only defines 8/10/12-bit depths; anything else is malformed.
         _ => {
             tracing::warn!("unsupported rav1d pixel format: layout={layout:?} bpc={bpc}");
             Err(Error::PatchwelcomeNotImplemented)
@@ -70,10 +75,14 @@ fn map_pixel_format(layout: Dav1dPixelLayout, bpc: c_int) -> Result<PixelFormat>
 }
 
 /// Chroma dimensions for a given layout.
+///
+/// Subsampled planes round up, matching `AV_CEIL_RSHIFT` (dav1d allocates
+/// `(w + 1) >> 1` chroma samples for odd luma dimensions, e.g. a 1x1 4:2:0
+/// picture still has one chroma sample).
 fn chroma_dims(layout: Dav1dPixelLayout, w: usize, h: usize) -> (usize, usize) {
     match layout {
-        DAV1D_PIXEL_LAYOUT_I420 => (w / 2, h / 2),
-        DAV1D_PIXEL_LAYOUT_I422 => (w / 2, h),
+        DAV1D_PIXEL_LAYOUT_I420 => (w.div_ceil(2), h.div_ceil(2)),
+        DAV1D_PIXEL_LAYOUT_I422 => (w.div_ceil(2), h),
         DAV1D_PIXEL_LAYOUT_I444 => (w, h),
         _ => (0, 0), // I400 monochrome
     }
@@ -290,10 +299,6 @@ unsafe impl Send for Rav1dDecoderWrapper {}
 struct Rav1dDecoderWrapper {
     ctx: Option<Dav1dContext>,
     pending_packets: VecDeque<Packet>,
-    /// Packet timestamps retained for pictures that rav1d returns with the
-    /// sentinel timestamp. rav1d does not always propagate `Dav1dData.m`
-    /// through to `Dav1dPicture.m`, so this is the authoritative fallback.
-    timestamps: VecDeque<(i64, i64)>,
     pending_frames: VecDeque<Frame>,
     drained: bool,
     codec_descriptor: CodecDescriptor,
@@ -347,7 +352,6 @@ impl Rav1dDecoderWrapper {
         let mut wrapper = Self {
             ctx: Some(ctx),
             pending_packets: VecDeque::new(),
-            timestamps: VecDeque::new(),
             pending_frames: VecDeque::new(),
             drained: false,
             codec_descriptor: CodecDescriptor {
@@ -471,13 +475,11 @@ impl Rav1dDecoderWrapper {
             drop(guard);
 
             match frame_result {
-                Ok(mut frame) => {
-                    if frame.pts == i64::MIN
-                        && let Some((pts, duration)) = self.timestamps.pop_front()
-                    {
-                        frame.pts = pts;
-                        frame.duration = duration;
-                    }
+                Ok(frame) => {
+                    // rav1d propagates Dav1dData.m (timestamp/duration) to
+                    // Dav1dPicture.m for every output picture, including
+                    // reordered B-frames and frames drained at EOS, so no
+                    // fallback bookkeeping is needed.
                     self.pending_frames.push_back(frame);
                 }
                 Err(e) => {
@@ -492,7 +494,6 @@ impl Decoder for Rav1dDecoderWrapper {
     fn send_packet(&mut self, packet: Option<&Packet>) -> Result<()> {
         match packet {
             Some(pkt) => {
-                self.timestamps.push_back((pkt.pts, pkt.duration));
                 self.pending_packets.push_back(pkt.clone());
                 Ok(())
             }
