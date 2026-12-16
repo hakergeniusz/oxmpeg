@@ -93,6 +93,8 @@ oxmpeg-codec-hevc-refs = { workspace = true }
 oxmpeg-codec-hevc = { workspace = true }
 
 oxmpeg-format-hevc = { workspace = true }
+oxmpeg-codec-png = { workspace = true }
+oxmpeg-format-png = { workspace = true }
 oxmpeg-format-rawvideo = { workspace = true }
 
 [lints]

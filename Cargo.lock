@@ -756,6 +756,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "crossbeam"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1014,6 +1023,16 @@ name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+
+[[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+]
 
 [[package]]
 name = "foldhash"
@@ -1608,6 +1627,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
 ]
 
 [[package]]
@@ -2330,6 +2359,7 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
+ "oxmpeg-codec-png",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-webp",
  "oxmpeg-core",
@@ -2359,6 +2389,7 @@ dependencies = [
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-mxf",
  "oxmpeg-format-ogg",
+ "oxmpeg-format-png",
  "oxmpeg-format-rawvideo",
  "oxmpeg-format-wav",
  "oxmpeg-format-webp",
@@ -2473,6 +2504,7 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
+ "oxmpeg-codec-png",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-webp",
@@ -2514,6 +2546,7 @@ dependencies = [
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-mxf",
  "oxmpeg-format-ogg",
+ "oxmpeg-format-png",
  "oxmpeg-format-rawvideo",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
@@ -2671,6 +2704,17 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-png"
+version = "0.3.0"
+dependencies = [
+ "flate2",
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
 ]
 
 [[package]]
@@ -3224,6 +3268,17 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-ogg"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-png"
 version = "0.3.0"
 dependencies = [
  "inventory",
@@ -4186,6 +4241,12 @@ dependencies = [
  "errno",
  "libc",
 ]
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simd_cesu8"
