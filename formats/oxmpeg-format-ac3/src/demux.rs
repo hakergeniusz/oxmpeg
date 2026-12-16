@@ -39,6 +39,12 @@ const INITIAL_READ_SIZE: usize = 64 * 1024;
 /// Chunk size used while waiting for the rest of a frame.
 const READ_CHUNK_SIZE: usize = 32 * 1024;
 
+/// A complete primary frame held until its dependent substreams are known.
+struct InProgressFrame {
+    data: Vec<u8>,
+    samples: i64,
+}
+
 /// Raw AC-3 or E-AC-3 file demuxer.
 ///
 /// One demuxer handles both codecs: the syncframe header decides whether a
@@ -49,6 +55,7 @@ pub struct Ac3Demuxer {
     pending: Vec<u8>,
     eof: bool,
     next_pts: i64,
+    in_progress: Option<InProgressFrame>,
 }
 
 impl Ac3Demuxer {
@@ -109,6 +116,69 @@ impl Ac3Demuxer {
                 "merging E-AC-3 dependent substream"
             );
             frame.extend(self.pending.drain(..hdr.frame_size));
+        }
+    }
+
+    fn read_primary_frame(&mut self, io: &mut BufferedIo) -> Result<InProgressFrame> {
+        loop {
+            if self.pending.len() < AC3_HEADER_SIZE && !self.eof {
+                self.fill(io)?;
+            }
+            if self.pending.len() < 2 {
+                return Err(Error::Eof);
+            }
+
+            // Resynchronize on the next syncword, dropping garbage.
+            if self.pending[0..2] != [0x0b, 0x77] {
+                match find_sync(&self.pending) {
+                    Some(pos) => {
+                        trace!(dropped = pos, "AC-3 resync");
+                        self.pending.drain(..pos);
+                    }
+                    None => {
+                        // Keep the last byte: it may be the 0x0B half of a
+                        // syncword split across reads.
+                        let keep = self.pending.len() - 1;
+                        self.pending.drain(..keep);
+                        if self.eof {
+                            return Err(Error::Eof);
+                        }
+                        self.fill(io)?;
+                        continue;
+                    }
+                }
+            }
+
+            if self.pending.len() < AC3_HEADER_SIZE {
+                if self.eof {
+                    return Err(Error::Eof);
+                }
+                self.fill(io)?;
+                continue;
+            }
+
+            let hdr = match parse_header(&self.pending) {
+                Ok(hdr) => hdr,
+                Err(err) => {
+                    trace!(?err, "invalid AC-3 header, resyncing");
+                    self.pending.drain(..1);
+                    continue;
+                }
+            };
+
+            if self.pending.len() < hdr.frame_size {
+                if self.eof {
+                    return Err(Error::Eof);
+                }
+                self.fill(io)?;
+                continue;
+            }
+
+            let data = self.pending.drain(..hdr.frame_size).collect();
+            return Ok(InProgressFrame {
+                data,
+                samples: i64::from(hdr.samples()),
+            });
         }
     }
 }
@@ -183,72 +253,23 @@ impl Demuxer for Ac3Demuxer {
     }
 
     fn read_packet(&mut self, io: &mut BufferedIo) -> Result<Packet> {
-        loop {
-            if self.pending.len() < AC3_HEADER_SIZE && !self.eof {
-                self.fill(io)?;
-            }
-            if self.pending.len() < 2 {
-                return Err(Error::Eof);
-            }
-
-            // Resynchronize on the next syncword, dropping garbage.
-            if self.pending[0..2] != [0x0b, 0x77] {
-                match find_sync(&self.pending) {
-                    Some(pos) => {
-                        trace!(dropped = pos, "AC-3 resync");
-                        self.pending.drain(..pos);
-                    }
-                    None => {
-                        // Keep the last byte: it may be the 0x0B half of a
-                        // syncword split across reads.
-                        let keep = self.pending.len() - 1;
-                        self.pending.drain(..keep);
-                        if self.eof {
-                            return Err(Error::Eof);
-                        }
-                        self.fill(io)?;
-                        continue;
-                    }
-                }
-            }
-
-            if self.pending.len() < AC3_HEADER_SIZE {
-                if self.eof {
-                    return Err(Error::Eof);
-                }
-                self.fill(io)?;
-                continue;
-            }
-
-            let hdr = match parse_header(&self.pending) {
-                Ok(hdr) => hdr,
-                Err(err) => {
-                    trace!(?err, "invalid AC-3 header, resyncing");
-                    self.pending.drain(..1);
-                    continue;
-                }
-            };
-
-            if self.pending.len() < hdr.frame_size {
-                if self.eof {
-                    return Err(Error::Eof);
-                }
-                self.fill(io)?;
-                continue;
-            }
-
-            let mut frame: Vec<u8> = self.pending.drain(..hdr.frame_size).collect();
-            self.append_dependent_substreams(io, &mut frame)?;
-            let mut packet = Packet::from_slice(&frame);
-            packet.pts = self.next_pts;
-            packet.dts = self.next_pts;
-            // A frame set lasts as long as its first (independent) frame;
-            // dependent substreams cover the same time span.
-            packet.duration = i64::from(hdr.samples());
-            packet.stream_index = 0;
-            self.next_pts += i64::from(hdr.samples());
-            return Ok(packet);
+        let mut frame = match self.in_progress.take() {
+            Some(frame) => frame,
+            None => self.read_primary_frame(io)?,
+        };
+        if let Err(err) = self.append_dependent_substreams(io, &mut frame.data) {
+            self.in_progress = Some(frame);
+            return Err(err);
         }
+        let mut packet = Packet::from_slice(&frame.data);
+        packet.pts = self.next_pts;
+        packet.dts = self.next_pts;
+        // A frame set lasts as long as its first (independent) frame;
+        // dependent substreams cover the same time span.
+        packet.duration = frame.samples;
+        packet.stream_index = 0;
+        self.next_pts += frame.samples;
+        Ok(packet)
     }
 
     fn seek(
@@ -262,6 +283,7 @@ impl Demuxer for Ac3Demuxer {
             io.seek(timestamp.max(0) as u64)?;
             self.pending.clear();
             self.eof = false;
+            self.in_progress = None;
             return Ok(());
         }
         Err(Error::PatchwelcomeNotImplemented)
@@ -437,6 +459,53 @@ mod tests {
         }
     }
 
+    /// In-memory `IoContext` that can fail one read with `Error::Again` at a
+    /// chosen byte offset, like a non-blocking source with no data yet.
+    struct FlakyIo {
+        data: Vec<u8>,
+        pos: usize,
+        fail_pos: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl IoContext for FlakyIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if self.pos == self.fail_pos.load(std::sync::atomic::Ordering::SeqCst) {
+                self.fail_pos
+                    .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+                return Err(Error::Again);
+            }
+            let n = (self.data.len().saturating_sub(self.pos)).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            self.pos = match pos {
+                SeekFrom::Start(p) => p as usize,
+                SeekFrom::Current(_) | SeekFrom::End(_) => return Err(Error::InvalidData),
+            };
+            Ok(self.pos as u64)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+    }
+
     /// Encode bits MSB-first into bytes.
     fn bits_to_bytes(bits: &[bool]) -> Vec<u8> {
         let mut out = vec![0u8; bits.len().div_ceil(8)];
@@ -533,6 +602,56 @@ mod tests {
         assert_eq!(p2.duration, 1536);
 
         assert_eq!(dmx.read_packet(&mut io).err(), Some(Error::Eof));
+    }
+
+    #[test]
+    fn preserves_frame_set_when_lookahead_returns_again() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Fill one 32 KiB BufferedIo read with independent substreams so the
+        // frame set at the boundary needs a lookahead read for its dependent.
+        let mut data = Vec::new();
+        for i in 0..255u8 {
+            data.extend_from_slice(&synthetic_eac3_substream(i, 0, 0));
+        }
+        let primary = synthetic_eac3_substream(0xaa, 0, 0);
+        let dependent = synthetic_eac3_substream(0xbb, 1, 1);
+        let next = synthetic_eac3_substream(0xcc, 0, 0);
+        data.extend_from_slice(&primary);
+        data.extend_from_slice(&dependent);
+        data.extend_from_slice(&next);
+        assert_eq!(primary.len() * 256, 32 * 1024);
+
+        let fail_pos = Arc::new(AtomicUsize::new(usize::MAX));
+        let mut io = BufferedIo::new(Box::new(FlakyIo {
+            data,
+            pos: 0,
+            fail_pos: Arc::clone(&fail_pos),
+        }));
+        let mut dmx = Ac3Demuxer::new();
+        dmx.read_header(&mut io).unwrap();
+
+        for i in 0..255 {
+            let p = dmx.read_packet(&mut io).unwrap();
+            assert_eq!(p.pts, i64::from(i) * 1536);
+            assert_eq!(p.data.data().len(), 128);
+        }
+
+        // The primary frame ends exactly at the 32 KiB buffer boundary; its
+        // dependent substream needs another read, which returns Error::Again.
+        fail_pos.store(32 * 1024, Ordering::SeqCst);
+        assert_eq!(dmx.read_packet(&mut io).err(), Some(Error::Again));
+
+        // Retrying returns the preserved frame set, not the dependent alone.
+        let p = dmx.read_packet(&mut io).unwrap();
+        assert_eq!(p.data.data(), [primary, dependent].concat());
+        assert_eq!(p.pts, 255 * 1536);
+        assert_eq!(p.duration, 1536);
+
+        let p_next = dmx.read_packet(&mut io).unwrap();
+        assert_eq!(p_next.data.data(), next.as_slice());
+        assert_eq!(p_next.pts, 256 * 1536);
     }
 
     #[test]
