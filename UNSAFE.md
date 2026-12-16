@@ -7,6 +7,10 @@ Unsafe is deliberately confined to these modules:
 
 - `adapters/oxmpeg-rav1d/src/lib.rs`: calls rav1d's C-ABI API and copies decoded
   picture planes through raw pointers. Every block has a `SAFETY` comment.
+- `adapters/oxmpeg-vkvideo/src/lib.rs`: loads the Vulkan loader and creates
+  instances, physical devices, queues and devices through `ash` (the Vulkan API
+  is generated from `vk.xml`, so there is no hand-written FFI). The Vulkan code
+  is behind the `vulkan-video` feature; every block has a `SAFETY` comment.
 - `codecs/oxmpeg-codec-h264/src/`: FFmpeg-derived SIMD/FFI kernels
   (`asm_dispatch.rs`, `asm_ffi.rs`, `deblock.rs`, `idct.rs`, `mc.rs`, etc.)
   and tile-threading raw pointers (`thread_pool.rs`, `decoder.rs`).

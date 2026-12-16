@@ -49,6 +49,7 @@ members = [
     "adapters/oxmpeg-subtitle-oxideav",
     "adapters/oxmpeg-ass-oxideav",
     "adapters/oxmpeg-sub-image-oxideav",
+    "adapters/oxmpeg-vkvideo",
     "bins/oxmpeg-cli",
     "bins/oxmpeg-play",
     "tests/fate",

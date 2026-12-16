@@ -1,0 +1,30 @@
+[package]
+name = "oxmpeg-vkvideo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Vulkan video decode hardware acceleration adapter for oxmpeg"
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+tracing = { workspace = true }
+# The Vulkan bindings are generated from vk.xml by ash, so no system Vulkan
+# headers are needed to build. Only the "loaded" feature is enabled (never
+# "linked"): the Vulkan loader is resolved at runtime via libloading, which
+# keeps libvulkan out of the binary's DT_NEEDED entries and the crate
+# buildable on machines without a Vulkan driver.
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "debug", "std"] }
+
+[features]
+default = []
+# Enables the Vulkan video probe. Without it the crate exposes the capability
+# data types only and never touches the Vulkan loader.
+vulkan-video = []
+
+[lints]
+workspace = true
