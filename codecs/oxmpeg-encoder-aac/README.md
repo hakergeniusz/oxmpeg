@@ -36,7 +36,13 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
   (`set_pns_enabled`): FFmpeg defaults it on, but measured on the audiogen
   fixtures it helps mono at 128 kbit/s (stddev 2127.95 vs 2159.42) while
   badly hurting stereo at 128 kbit/s (4392.13 vs 3035.12), so it stays off
-  by default;
+  by default.  In a CPE a band is only substituted when its L/R content is
+  uncorrelated (|ρ| <= 0.5, `set_pns_stereo_corr`): the decoder synthesizes
+  independent noise per channel, so a coherent stereo image would be
+  replaced by two unrelated noises.  The twoloop coder has no imaging guard;
+  measured on the stereo audiogen at 128 kbit/s with PNS enabled, ungated
+  PNS raises the stddev from 2993 to 3507 while the gate keeps it at 2987
+  with PNS still selected;
 - intensity stereo from `aacenc_is.c` (`search_for_intensity_stereo`,
   `apply_intensity_stereo`), on by default like `-aac_is`, with the
   M/S/PNS mask interactions of the reference;

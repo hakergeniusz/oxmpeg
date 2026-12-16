@@ -274,6 +274,9 @@ pub struct AacEncoder {
     tns_enabled: bool,
     /// Whether perceptual noise substitution is searched (`-aac_pns`).
     pns_enabled: bool,
+    /// Stereo PNS correlation gate, or `None` to disable the gate
+    /// (see [`pns::stereo_pns_blocked`]).
+    pns_stereo_corr: Option<f32>,
     /// Shared PNS LCG state (`s->random_state`), persistent across frames.
     random_state: u32,
     /// Whether intensity stereo is searched (`-aac_is`).
@@ -344,6 +347,7 @@ impl AacEncoder {
             // the demuxer packet timeline.  tests/m5_pns.rs enables it with
             // set_pns_enabled.
             pns_enabled: false,
+            pns_stereo_corr: Some(crate::pns::PNS_STEREO_CORR_THRESHOLD),
             random_state: 0x1f2e_3d4c,
             is_enabled: true,
             clip_avoidance: true,
@@ -375,6 +379,11 @@ impl AacEncoder {
     /// `-aac_pns`.
     pub fn set_pns_enabled(&mut self, enabled: bool) {
         self.pns_enabled = enabled;
+    }
+
+    /// Set the stereo PNS correlation gate, or `None` to disable it.
+    pub fn set_pns_stereo_corr(&mut self, threshold: Option<f32>) {
+        self.pns_stereo_corr = threshold;
     }
 
     /// Enable or disable intensity stereo.  On by default, like FFmpeg's
@@ -755,10 +764,14 @@ impl AacEncoder {
                 is_masks[ei].fill(false);
                 let el = &mut self.elements[ei];
                 let pair_bands = [bands[el.input[0]], bands[el.input[el.nch.min(1)]]];
+                // Every attempt starts from the pristine spectrum: M/S
+                // rewrites the coefficients in place.  Candidacy uses this
+                // iteration's lambda; the psy bands are untouched by the
+                // quantizer.  Both channels are marked (and the stereo gate
+                // applied) before the quantizer, which reads `can_pns` for its
+                // noise-band estimates and zeroing pass.
                 for ch in 0..el.nch {
                     let ic = el.input[ch];
-                    // Every attempt starts from the pristine spectrum: M/S
-                    // rewrites the coefficients in place.
                     el.ch[ch].coeffs = pristine[ic];
                     // FFmpeg attenuates a near-clipping spectrum once, before
                     // the retry loop, and every retry restores the unattenuated
@@ -774,8 +787,6 @@ impl AacEncoder {
                         }
                     }
                     if self.pns_enabled {
-                        // Candidacy uses this iteration's lambda; the psy bands
-                        // are untouched by the quantizer.
                         crate::pns::mark_pns(
                             &mut el.ch[ch],
                             &bands[ic],
@@ -786,6 +797,24 @@ impl AacEncoder {
                     } else {
                         el.ch[ch].can_pns = [0; 128];
                     }
+                }
+                let mut pns_blocked = [false; 128];
+                if self.pns_enabled
+                    && el.nch == 2
+                    && el.common_window
+                    && let Some(threshold) = self.pns_stereo_corr
+                {
+                    pns_blocked = crate::pns::stereo_pns_blocked(&el.ch[0], &el.ch[1], threshold);
+                    for sce in &mut el.ch[..2] {
+                        for (idx, &blocked) in pns_blocked.iter().enumerate() {
+                            if blocked {
+                                sce.can_pns[idx] = 0;
+                            }
+                        }
+                    }
+                }
+                for ch in 0..el.nch {
+                    let ic = el.input[ch];
                     search_for_quantizers_twoloop(
                         &mut el.ch[ch],
                         &bands[ic],
@@ -807,6 +836,7 @@ impl AacEncoder {
                             self.sample_rate,
                             self.bandwidth,
                             &mut self.random_state,
+                            &pns_blocked,
                         );
                     }
                 }
