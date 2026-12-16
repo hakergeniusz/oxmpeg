@@ -522,6 +522,7 @@ impl MuxerFactory for GifMuxerFactory {
                 flags: oxmpeg_format::muxer::OutputFormatFlags::empty(),
                 audio_codec: CodecId::None,
                 video_codec: CodecId::Gif,
+                subtitle_codec: CodecId::None,
             };
         &DESC
     }
