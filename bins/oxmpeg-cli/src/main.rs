@@ -45,6 +45,7 @@ use oxmpeg_codec_mjpeg as _;
 use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
+use oxmpeg_codec_png as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
 use oxmpeg_codec_webp as _;
@@ -84,6 +85,7 @@ use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_mxf as _;
 use oxmpeg_format_ogg as _;
+use oxmpeg_format_png as _;
 use oxmpeg_format_rawvideo as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
@@ -3559,6 +3561,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::JpegXl
         | CodecId::Vc1
         | CodecId::Wmv3 => MediaType::Video,
+        CodecId::Png => MediaType::Video,
         CodecId::PcmS16le
         | CodecId::PcmS16be
         | CodecId::PcmU16le

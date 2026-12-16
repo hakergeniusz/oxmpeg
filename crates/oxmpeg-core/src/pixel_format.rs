@@ -105,6 +105,19 @@ pub enum PixelFormat {
     /// planar YUV 4:4:4, 27bpp, 9-bit per component, little-endian.
     /// Matches FFmpeg's `AV_PIX_FMT_YUV444P9LE`.
     Yuv444p9le = 66,
+    /// packed gray+alpha, 8-bit gray and 8-bit alpha (`YA8`/`GRAY8A`).
+    /// FFmpeg's discriminant (56) collides with repo-local `Yuv420p16be`, so
+    /// this uses a free repo-local discriminant (190+ range).
+    Ya8 = 190,
+    /// packed gray+alpha, 16-bit big-endian gray and alpha (`YA16BE`).
+    /// Repo-local discriminant; see `Ya8`.
+    Ya16be = 191,
+    /// packed gray+alpha, 16-bit little-endian gray and alpha (`YA16LE`).
+    Ya16le = 192,
+    /// packed RGBA, 16-bit big-endian per component (`RGBA64BE`).
+    Rgba64be = 193,
+    /// packed RGBA, 16-bit little-endian per component (`RGBA64LE`).
+    Rgba64le = 194,
 }
 
 impl PixelFormat {
@@ -163,6 +176,11 @@ impl PixelFormat {
             PixelFormat::Yuv420p9le => "yuv420p9le",
             PixelFormat::Yuv422p9le => "yuv422p9le",
             PixelFormat::Yuv444p9le => "yuv444p9le",
+            PixelFormat::Ya8 => "ya8",
+            PixelFormat::Ya16be => "ya16be",
+            PixelFormat::Ya16le => "ya16le",
+            PixelFormat::Rgba64be => "rgba64be",
+            PixelFormat::Rgba64le => "rgba64le",
         }
     }
 
@@ -222,6 +240,11 @@ impl PixelFormat {
             "yuv420p9le" => PixelFormat::Yuv420p9le,
             "yuv422p9le" => PixelFormat::Yuv422p9le,
             "yuv444p9le" => PixelFormat::Yuv444p9le,
+            "ya8" | "gray8a" => PixelFormat::Ya8,
+            "ya16be" => PixelFormat::Ya16be,
+            "ya16le" => PixelFormat::Ya16le,
+            "rgba64be" => PixelFormat::Rgba64be,
+            "rgba64le" => PixelFormat::Rgba64le,
             _ => return None,
         };
         Some(format)
