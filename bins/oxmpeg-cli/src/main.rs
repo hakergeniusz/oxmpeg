@@ -83,6 +83,7 @@ use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_mxf as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_png as _;
+use oxmpeg_format_rawvideo as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
 use oxmpeg_format_webp as _;
@@ -102,10 +103,9 @@ use vp9_native as _;
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
 use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
 use oxmpeg_codec::registry as codec_registry;
-use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
-use oxmpeg_core::frame::{Frame, FramePlane};
+use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
@@ -2074,13 +2074,15 @@ fn print_stats(enabled: bool, frames: u64, packets: u64, started: Instant, time_
 /// Encode a raw YUV 4:2:0 file (-f rawvideo, see the usage text) to an
 /// Annex B H.264 or HEVC stream.
 ///
-/// There is no rawvideo demuxer in the format registry, so frames are read
-/// straight from the input file and packets written straight to the output;
-/// the encoder itself comes from the registry, so -c:v / -b:v / -q:v / codec
-/// options behave as on the transcode path. Only yuv420p input is supported
-/// (both encoders' pixel format), and the output is always Annex B.
-fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
-    use std::io::{Read as _, Write as _};
+/// The input goes through the registered `rawvideo` demuxer
+/// (oxmpeg-format-rawvideo): pixel format, frame size and frame rate are
+/// demuxer options and every packet is exactly one frame. Packets are written
+/// straight to the output; the encoder itself comes from the registry, so
+/// -c:v / -b:v / -q:v / codec options behave as on the transcode path. Only
+/// yuv420p input is supported (both encoders' pixel format), and the output
+/// is always Annex B.
+fn cmd_encode_rawvideo(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
+    use std::io::Write as _;
 
     if opts.inputs.len() != 1 {
         return Err(Error::Other(
@@ -2160,22 +2162,43 @@ fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
     let mut encoder = enc_builder.open()?;
 
     let input_path = &opts.inputs[0];
-    let chroma_w = width.div_ceil(2) as usize;
-    let chroma_h = height.div_ceil(2) as usize;
-    let frame_size = width as usize * height as usize + 2 * chroma_w * chroma_h;
-    let file_len = std::fs::metadata(input_path)
-        .map_err(|e| Error::Other(format!("Cannot stat '{input_path}': {e}")))?
-        .len();
-    if file_len == 0 || !file_len.is_multiple_of(frame_size as u64) {
-        return Err(Error::Other(format!(
-            "input '{input_path}' size {file_len} is not a multiple of the {frame_size}-byte yuv420p frame"
-        )));
+    let frame_size =
+        oxmpeg_format_rawvideo::frame_size(pixel_format, width, height).ok_or_else(|| {
+            Error::Other(format!(
+                "rawvideo pixel format '{}' is not supported",
+                pixel_format.name()
+            ))
+        })?;
+    // Pipes (`-`, `pipe:0`) have no stat-able size: the demuxer reads until
+    // EOF and a trailing partial frame is rejected in the packet loop below.
+    let input_is_pipe = input_path.as_str() == "-" || input_path.starts_with("pipe:");
+    if !input_is_pipe {
+        let file_len = std::fs::metadata(input_path)
+            .map_err(|e| Error::Other(format!("Cannot stat '{input_path}': {e}")))?
+            .len();
+        if file_len == 0 || !file_len.is_multiple_of(frame_size as u64) {
+            return Err(Error::Other(format!(
+                "input '{input_path}' size {file_len} is not a multiple of the {frame_size}-byte {} frame",
+                pixel_format.name()
+            )));
+        }
     }
+    let layouts = oxmpeg_format_rawvideo::plane_layouts(pixel_format, width, height)
+        .ok_or_else(|| Error::Other("rawvideo plane layout".into()))?;
+    let video_size = format!("{width}x{height}");
+    let framerate = format!("{}/{}", fps.num, fps.den);
+    let demux_options = [
+        ("pixel_format", pixel_format.name()),
+        ("video_size", video_size.as_str()),
+        ("framerate", framerate.as_str()),
+    ];
     // Stream frame by frame: raw inputs can be much larger than memory.
-    let mut input = std::io::BufReader::new(
-        std::fs::File::open(input_path)
-            .map_err(|e| Error::Other(format!("Cannot open '{input_path}': {e}")))?,
-    );
+    let mut input = InputContext::open_with_format_and_interrupt(
+        input_path,
+        "rawvideo",
+        &demux_options,
+        interrupt.clone(),
+    )?;
 
     let mut output = std::fs::File::create(output_path)
         .map_err(|e| Error::Other(format!("Cannot create '{output_path}': {e}")))?;
@@ -2187,31 +2210,25 @@ fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
             .write_all(packet.data.data())
             .map_err(|e| Error::Other(format!("Cannot write '{output_path}': {e}")))
     };
-    let mut raw = vec![0u8; frame_size];
     while frames_out < frame_limit {
-        match input.read_exact(&mut raw) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(Error::Other(format!("Cannot read '{input_path}': {e}"))),
-        }
+        let packet = match input.read_packet() {
+            Ok(packet) => packet,
+            Err(Error::Eof) => break,
+            Err(e) => return Err(e),
+        };
         let mut frame = Frame::new_video(width, height, pixel_format);
         frame.pts = frames_out as i64;
         frame.duration = 1;
         frame.time_base = fps.invert();
-        let video = frame.video_mut().unwrap();
-        let y_size = width as usize * height as usize;
-        let c_size = chroma_w * chroma_h;
-        for (data, linesize) in [
-            (&raw[..y_size], width as usize),
-            (&raw[y_size..y_size + c_size], chroma_w),
-            (&raw[y_size + c_size..], chroma_w),
-        ] {
-            video.planes.push(FramePlane {
-                buffer: Buffer::from_slice(data),
-                offset: 0,
-                linesize,
-            });
-        }
+        frame.video_mut().unwrap().planes =
+            oxmpeg_format_rawvideo::frame_planes(packet.data.data(), &layouts).ok_or_else(
+                || {
+                    Error::Other(format!(
+                        "input '{input_path}' ends with a partial {} frame",
+                        pixel_format.name()
+                    ))
+                },
+            )?;
         encoder.send_frame(Some(&frame))?;
         while let Ok(packet) = encoder.receive_packet() {
             write_packet(&packet, &mut output)?;
@@ -2251,10 +2268,10 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         )));
     }
 
-    // Raw YUV input has no demuxer in the format registry; encode it
-    // directly (see cmd_encode_rawvideo).
+    // Raw YUV input is read through the registered rawvideo demuxer and
+    // encoded directly (see cmd_encode_rawvideo).
     if opts.input_format.as_deref() == Some("rawvideo") {
-        return cmd_encode_rawvideo(opts);
+        return cmd_encode_rawvideo(opts, interrupt);
     }
     if opts.input_video_size.is_some() || opts.input_pixel_format.is_some() {
         return Err(Error::Other(
