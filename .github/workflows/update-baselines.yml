@@ -112,7 +112,7 @@ jobs:
           cp /tmp/baseline-run.txt "$SNAPSHOT_DIR/run-log.txt"
 
       - name: Upload proposed snapshots
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: proposed-baselines-run-${{ github.run_number }}
           path: ${{ steps.gen.outputs.snapshot_dir }}
