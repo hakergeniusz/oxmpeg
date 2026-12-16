@@ -18,12 +18,20 @@ use oxmpeg_symphonia as _;
 const RATE: u32 = 48_000;
 const FRAME_SIZE: usize = 960;
 
+/// The oxmpeg layout whose channel order matches `channels` interleaved
+/// channels: native order for the standard surround layouts.
+fn channel_layout(channels: usize) -> ChannelLayout {
+    match channels {
+        1 => ChannelLayout::mono(),
+        2 => ChannelLayout::stereo(),
+        6 => ChannelLayout::surround_5_1(),
+        8 => ChannelLayout::surround_7_1(),
+        n => ChannelLayout::unspec(n as i32),
+    }
+}
+
 fn audio_frame(samples: &[f32], channels: usize) -> Frame {
-    let layout = if channels == 1 {
-        ChannelLayout::mono()
-    } else {
-        ChannelLayout::stereo()
-    };
+    let layout = channel_layout(channels);
     let mut frame = Frame::new_audio(
         (samples.len() / channels) as u32,
         SampleFormat::Flt,
@@ -57,11 +65,7 @@ fn encode(
 ) -> (Vec<u8>, Vec<oxmpeg_core::packet::Packet>) {
     let mut builder = EncoderBuilder::new(CodecId::Opus, MediaType::Audio);
     builder.sample_rate = RATE;
-    builder.channel_layout = if channels == 1 {
-        ChannelLayout::mono()
-    } else {
-        ChannelLayout::stereo()
-    };
+    builder.channel_layout = channel_layout(channels);
     builder.time_base = Rational::new(1, RATE as i32);
     builder.bit_rate = bitrate;
     for (key, value) in options {
@@ -95,11 +99,7 @@ fn decode(extradata: &[u8], channels: usize, packets: &[oxmpeg_core::packet::Pac
     let mut params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
     params.extradata = extradata.to_vec();
     params.sample_rate = RATE;
-    params.channel_layout = if channels == 1 {
-        ChannelLayout::mono()
-    } else {
-        ChannelLayout::stereo()
-    };
+    params.channel_layout = channel_layout(channels);
     let mut decoder = DecoderBuilder::new(params)
         .open()
         .expect("Opus decoder is registered");
@@ -209,6 +209,135 @@ fn stereo_roundtrip_keeps_both_channels() {
     assert!(
         r_wrong < 0.5,
         "right channel correlates with the left source ({r_wrong}); channels are mixed up"
+    );
+}
+
+fn correlate(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut ab = 0f64;
+    let mut aa = 0f64;
+    let mut bb = 0f64;
+    for i in 0..n {
+        ab += f64::from(a[i]) * f64::from(b[i]);
+        aa += f64::from(a[i]) * f64::from(a[i]);
+        bb += f64::from(b[i]) * f64::from(b[i]);
+    }
+    ab / (aa * bb).sqrt()
+}
+
+fn total_bytes(packets: &[oxmpeg_core::packet::Packet]) -> usize {
+    packets.iter().map(|p| p.size()).sum()
+}
+
+/// 5.1 is coded as a mapping-family-1 multistream: the OpusHead declares six
+/// channels and every channel keeps its own tone through the roundtrip. The
+/// decoder outputs FFmpeg order, so each decoded channel must correlate best
+/// with the source channel at the same index.
+#[test]
+fn five_one_multistream_roundtrip_keeps_channel_order() {
+    let n = RATE as usize;
+    // One distinct tone per native channel: FL FR FC LFE BL BR.
+    let freqs = [220.0f32, 330.0, 440.0, 55.0, 550.0, 660.0];
+    let amps = [0.30f32, 0.25, 0.20, 0.15, 0.10, 0.05];
+    let mut source = vec![0f32; n * 6];
+    for i in 0..n {
+        let t = i as f32 / RATE as f32;
+        for c in 0..6 {
+            source[i * 6 + c] = amps[c] * (std::f32::consts::TAU * freqs[c] * t).sin();
+        }
+    }
+
+    let (extradata, packets) = encode(&source, 6, 256_000, &[]);
+    assert_eq!(extradata[9], 6, "OpusHead declares 6 channels");
+    assert_eq!(extradata[18], 1, "mapping family 1");
+    assert_eq!(extradata[19], 4, "4 streams");
+    assert_eq!(extradata[20], 2, "2 coupled streams");
+    assert_eq!(&extradata[21..], &[0, 4, 1, 2, 3, 5]);
+
+    let decoded = decode(&extradata, 6, &packets);
+    assert_eq!(decoded.len(), 6 * (51 * FRAME_SIZE - 120));
+
+    for c in 0..6 {
+        let got: Vec<f32> = decoded.chunks_exact(6).map(|s| s[c]).collect();
+        for other in 0..6 {
+            let want: Vec<f32> = source.chunks_exact(6).map(|s| s[other]).collect();
+            let corr = correlate(&got, &want);
+            if c == other {
+                assert!(corr > 0.9, "channel {c} self correlation {corr}");
+            } else {
+                assert!(
+                    corr < 0.6,
+                    "decoded channel {c} correlates {corr} with source channel {other}"
+                );
+            }
+        }
+    }
+}
+
+/// Signal-to-noise ratio of a decode against its source, in dB.
+fn snr_db(source: &[f32], decoded: &[f32]) -> f64 {
+    let n = source.len().min(decoded.len());
+    let mut signal = 0f64;
+    let mut noise = 0f64;
+    for i in 0..n {
+        signal += f64::from(source[i]) * f64::from(source[i]);
+        let d = f64::from(source[i] - decoded[i]);
+        noise += d * d;
+    }
+    10.0 * (signal / noise).log10()
+}
+
+/// VBR and constrained VBR switch the rate control to variable packet sizes;
+/// both still decode through our decoder and are no worse than CBR in SNR.
+///
+/// rusty-opus 1.2.1 does not actually shrink the stream on these signals:
+/// measured VBR is slightly *larger* than CBR, but slightly better in quality
+/// (opus_compare). The assertion records the measured behaviour, not an
+/// expected size win.
+#[test]
+fn vbr_modes_change_rate_control() {
+    let source = sine(RATE as usize);
+    let (head_cbr, cbr) = encode(&source, 1, 64_000, &[("cbr", "1")]);
+    let (head_vbr, vbr) = encode(&source, 1, 64_000, &[("bitrate_mode", "vbr")]);
+    let (_, cvbr) = encode(&source, 1, 64_000, &[("bitrate_mode", "cvbr")]);
+    let sizes =
+        |p: &[oxmpeg_core::packet::Packet]| p.iter().map(|p| p.size()).collect::<Vec<usize>>();
+    let (cbr_sizes, vbr_sizes) = (sizes(&cbr), sizes(&vbr));
+    assert!(
+        cbr_sizes.windows(2).all(|w| w[0] == w[1]),
+        "CBR packet sizes are constant"
+    );
+    assert!(
+        vbr_sizes.iter().min() != vbr_sizes.iter().max(),
+        "VBR packet sizes vary"
+    );
+    assert_eq!(vbr_sizes, sizes(&cvbr), "cvbr is the same VBR path");
+
+    let snr_cbr = snr_db(&source, &decode(&head_cbr, 1, &cbr));
+    let snr_vbr = snr_db(&source, &decode(&head_vbr, 1, &vbr));
+    assert!(
+        snr_vbr > snr_cbr - 0.5,
+        "VBR SNR {snr_vbr} vs CBR {snr_cbr}"
+    );
+}
+
+/// DTX turns long silence into TOC-only packets, so the stream is much
+/// smaller than without it and still decodes.
+#[test]
+fn dtx_silence_emits_toc_only_packets() {
+    let silence = vec![0f32; RATE as usize];
+    let (_, plain) = encode(&silence, 1, 64_000, &[]);
+    let (head, dtx) = encode(&silence, 1, 64_000, &[("dtx", "1")]);
+    assert!(
+        dtx.iter().any(|p| p.size() == 1),
+        "DTX never emitted a 1-byte packet"
+    );
+    assert!(total_bytes(&dtx) < total_bytes(&plain) / 2);
+
+    let decoded = decode(&head, 1, &dtx);
+    assert!(
+        decoded.iter().all(|s| s.abs() < 0.05),
+        "DTX silence is not silent"
     );
 }
 

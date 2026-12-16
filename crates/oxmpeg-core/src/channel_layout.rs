@@ -215,6 +215,73 @@ impl ChannelLayout {
     }
 }
 
+/// `ff_vorbis_channel_layout_offsets` (FFmpeg `libavcodec/vorbis_data.c`): for
+/// each output channel in FFmpeg native order, its index in Vorbis order.
+/// Indexed by channel count - 1, for 1..=8 channels.
+///
+/// Vorbis (and Opus channel mapping family 1, RFC 7845 §5.1.1) numbers the
+/// channels of a multichannel stream in its own order; this table converts
+/// between it and the native order above. The Opus decoder adapter reorders
+/// its mapping table with it, and the Opus encoder adapter reorders its input.
+pub const VORBIS_CHANNEL_LAYOUT_OFFSETS: [&[u8]; 8] = [
+    &[0],
+    &[0, 1],
+    &[0, 2, 1],
+    &[0, 1, 2, 3],
+    &[0, 2, 1, 3, 4],
+    &[0, 2, 1, 5, 3, 4],
+    &[0, 2, 1, 6, 5, 3, 4],
+    &[0, 2, 1, 7, 5, 6, 3, 4],
+];
+
+/// FFmpeg's native channel layout for a Vorbis stream with `channels`
+/// channels, matching `ff_vorbis_ch_layouts` (vorbis_data.c). This is also
+/// the FFmpeg layout of an Opus mapping family 1 stream. `None` outside
+/// 1..=8 channels.
+pub fn vorbis_channel_layout(channels: usize) -> Option<ChannelLayout> {
+    use Channel::*;
+    let channels_vec: &[Channel] = match channels {
+        1 => &[FrontCenter],
+        2 => &[FrontLeft, FrontRight],
+        3 => &[FrontLeft, FrontRight, FrontCenter],
+        4 => &[FrontLeft, FrontRight, BackLeft, BackRight],
+        5 => &[FrontLeft, FrontRight, FrontCenter, BackLeft, BackRight],
+        6 => &[
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+        ],
+        7 => &[
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+            BackCenter,
+        ],
+        8 => &[
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+            SideLeft,
+            SideRight,
+        ],
+        _ => return None,
+    };
+    Some(ChannelLayout {
+        order: ChannelOrder::Native,
+        nb_channels: channels as i32,
+        channels: channels_vec.to_vec(),
+    })
+}
+
 impl fmt::Display for ChannelLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.channels.is_empty() {
