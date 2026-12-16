@@ -10,7 +10,11 @@ Release: **v0.3.0** (tag `v0.3.0` -> `099b389` peeled); workspace version
 0.3.0. Docs audit 2026-12-15 at `23af9fb` cross-checked release ancestry,
 crate inventory, branch ancestry (`git merge-base --is-ancestor` /
 `git cherry`) and `wc -l` counts; the suite counts below are the
-2026-12-12 measurements and were not re-run for this audit.
+2026-12-12 measurements and were not re-run for this audit. Rechecked
+2026-12-16 at `dde4aba` after rebasing onto current main: the H.264
+codec/format crates are unchanged since `23af9fb` (the `H264.md` line and
+test counts still hold), and the landed/branch-only split below was
+updated for the merges that landed after `23af9fb`.
 
 | Area | Measured result | Details / gaps |
 |---|---|---|
@@ -19,16 +23,18 @@ crate inventory, branch ancestry (`git merge-base --is-ancestor` /
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
 | JVT-AVC_V1 | 135/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 69/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
-| H.264 encoder (native) | I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock, rate control incl. two-pass, SATD ME, RD | `codecs/oxmpeg-encoder-h264` |
+| H.264 encoder (native) | I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock, rate control incl. two-pass, SATD ME, RD, PAFF I field pairs and P field references (`15b92b9`, `88c732c`; landed after the 2026-12-15 audit base) | `codecs/oxmpeg-encoder-h264` |
 | HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; the 5 remaining are 3 vectors the reference itself cannot decode plus 2 damaged-stream vectors with thread-dependent reference output; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
-| HEVC encoder (native) | Intra/P/B, deblock, SAO, rate control, weighted prediction, non-CTB sizes via conf_win cropping | `codecs/oxmpeg-encoder-hevc` |
+| HEVC encoder (native) | Intra/P/B, deblock, SAO, rate control, weighted prediction, non-CTB sizes via conf_win cropping, hierarchical B QP allocation and anchor prioritisation (`1cd3812`; landed after the 2026-12-15 audit base) | `codecs/oxmpeg-encoder-hevc` |
 | VP9 encoder (native) | Through M5 inter frames (M6 is branch-only, see below) | `codecs/oxmpeg-encoder-vp9` |
 | AAC encoder (native) | AAC-LC encoder | `codecs/oxmpeg-encoder-aac` |
 | Opus encoder (adapter) | Pure-Rust rusty-opus encoder | `adapters/oxmpeg-opus-enc` |
 | AV1 encoder (adapter) | rav1e | `adapters/oxmpeg-rav1e` |
 | VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
 | MJPEG decoder (native) | Baseline MJPEG/JPEG decoder and raw demuxer | `d09a6cc` in main; the MJPEG encoder and progressive (SOF2) decoding are branch-only, see below; `codecs/oxmpeg-codec-mjpeg` |
-| WebP decoder (native) | Still-image WebP decoder (VP8 + VP8L) | `bd7a96f` in main; the WebP encoder and animated WebP are branch-only, see below; `codecs/oxmpeg-codec-webp` |
+| WebP decoder (native) | Still-image WebP decoder (VP8 + VP8L) | `bd7a96f` in main; animated WebP is branch-only, see below; `codecs/oxmpeg-codec-webp` |
+| WebP encoder (native) | Lossless still-image encoder with VP8L transforms and colour cache, plus WebP muxer | `bfb84bd`, `59c5a13`, `60f6dc0` in main (PR #16, `dde4aba`); `codecs/oxmpeg-codec-webp`, `formats/oxmpeg-format-webp` |
+| Raw video format (native) | Registered `rawvideo` demuxer and muxer | `a0bed26` in main (PR #18); `formats/oxmpeg-format-rawvideo` |
 | AV1 FATE | **4/4** | `tests/fate/tests/fate_av1.rs` (main/v0.3.0); the 30-clip decode corpus pass is branch-only, see below |
 | Opus | SILK RFC vectors bit-exact with libopus; CELT/hybrid f32 136-161 dB SNR (the documented i16 figures, e.g. Bad Apple 105.8 dB, are the WAV quantization floor) | Resampler notes in [DIVERGENCES.md](DIVERGENCES.md) |
 
@@ -55,9 +61,28 @@ landed under the main SHAs).
   input protocols, and the feature-gated NVDEC probe/decoder adapter
   (`c9fa293`, explicit-only).
 
-## Branch-only work (not in main at `23af9fb`)
+## Landed in main since `23af9fb` (rechecked 2026-12-16 at `dde4aba`)
 
-Verified by `git merge-base --is-ancestor <tip> main` (all fail) and, where
+Verified at `dde4aba` by `git merge-base --is-ancestor` against main and by
+crate inventory; none of this is in v0.3.0.
+
+- H.264 encoder PAFF field-picture encoding: I field pairs (`15b92b9`) and
+  P field references (`88c732c`), merged in PR #12 (`f5ae5dc`).
+- HEVC encoder hierarchical B QP allocation and anchor prioritisation
+  (`1cd3812`), merged in PR #10 (`f224810`).
+- MP3 mux test reading non-seekable mux output without seeking
+  (`106df81`, test-code only), merged in PR #15 (`6c49772`).
+- WebP lossless still-image encoder (`bfb84bd`) with VP8L transforms and
+  colour cache (`59c5a13`) and the WebP muxer subtitle-codec descriptor
+  fix (`60f6dc0`), merged in PR #16 (`dde4aba`). The WebP encoder is
+  therefore no longer branch-only.
+- Registered rawvideo demuxer and muxer (`a0bed26`), merged in PR #18
+  (`48d193e`).
+
+## Branch-only work (not in main at `23af9fb`; cited tips rechecked at `dde4aba`)
+
+Verified by `git merge-base --is-ancestor <tip> main` (all cited tips below
+still fail at the 2026-12-16 recheck) and, where
 noted, `git cherry main <branch>` (`+` = no patch-equivalent in main); no
 such crates exist at `23af9fb` for the still-image formats.
 
@@ -65,9 +90,8 @@ such crates exist at `23af9fb` for the still-image formats.
   commits `d24b95f` + `d63e9bd`) - unmerged; the main/v0.3.0 claim is the
   4/4 FATE row above.
 - MJPEG encoder (`agent/mjpeg-enc` `d7221ca`), progressive (SOF2) JPEG
-  decoding (`agent/mjpeg-prog` `1c4c497`), WebP lossless encoder
-  (`agent/webp-enc` `bfb84bd`) and animated WebP (`agent/webp-anim`
-  `5f27fa2`).
+  decoding (`agent/mjpeg-prog` `1c4c497`) and animated WebP
+  (`agent/webp-anim` `5f27fa2`).
 - PNG (`agent/png-m1` `5fee768`), GIF (`agent/gif-m1` `3c461c3`), PNM/BMP
   (`agent/pnm-bmp` `c2e48d4`) and TGA/PCX (`agent/tga-pcx` `09b0433`):
   committed on those branches only.
