@@ -9,6 +9,11 @@ updates:
     groups:
       rust-deps:
         patterns: ["*"]
+        # symphonia 0.6 restructured its crates and module paths, so the
+        # grouped bump breaks adapters/oxmpeg-symphonia until that
+        # migration lands. Track it separately instead of blocking the
+        # other weekly updates.
+        exclude-patterns: ["symphonia"]
     open-pull-requests-limit: 5
     commit-message:
       prefix: "build(deps)"
