@@ -4,7 +4,7 @@ Contributions are welcome from both humans and AI agents.
 
 ## Before you start
 
-1. Read [CLAUDE.md](CLAUDE.md) for architecture, conventions, and technical requirements
+1. Read [AGENTS.md](AGENTS.md) for architecture, conventions, and technical requirements
 2. Read [DIVERGENCES.md](DIVERGENCES.md) for known behavioral differences vs FFmpeg
 3. Read the FFmpeg C source for whatever you're implementing (`./FFmpeg/` submodule)
 4. Build and run tests to confirm your environment works:
@@ -19,7 +19,7 @@ Contributions are welcome from both humans and AI agents.
 
 ## What we accept
 
-- New codec/format implementations following the patterns in CLAUDE.md
+- New codec/format implementations following the patterns in AGENTS.md
 - Bug fixes with test cases
 - FATE coverage improvements
 - Performance improvements with benchmarks
@@ -56,7 +56,7 @@ it will be closed without review.
 8. **No drive-by annotations.** Don't add type annotations, docstrings, or
    comments to code you didn't change.
 
-9. **No CLAUDE.md changes without maintainer approval.** `CLAUDE.md` is the
+9. **No AGENTS.md changes without maintainer approval.** `AGENTS.md` is the
    project's source of truth for architecture, conventions, and AI agent
    instructions. Changes require explicit sign-off from a maintainer.
 
@@ -104,7 +104,7 @@ Every PR must include these sections:
 - Use `wrapping_add`/`wrapping_mul`/`wrapping_neg` for arithmetic that must
   match C overflow behavior
 - 64-byte SIMD padding on all buffer allocations (`INPUT_BUFFER_PADDING_SIZE`)
-- If CLAUDE.md says to do it one way, do it that way
+- If AGENTS.md says to do it one way, do it that way
 - Run the full test suite before submitting
 
 ## Adding a new codec

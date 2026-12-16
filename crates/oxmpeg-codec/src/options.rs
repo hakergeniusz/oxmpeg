@@ -2,7 +2,7 @@
 ///
 /// Options are stored as string key-value pairs, parsed by each codec.
 /// Uses `Vec<(String, String)>` for deterministic ordering (required for
-/// FATE test parity — see CLAUDE.md).
+/// FATE test parity — see AGENTS.md).
 #[derive(Debug, Clone, Default)]
 pub struct CodecOptions {
     options: Vec<(String, String)>,

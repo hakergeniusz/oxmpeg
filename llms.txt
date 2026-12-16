@@ -7,14 +7,14 @@ against FFmpeg's FATE test suite. 18 crates, ~52K lines of Rust.
 
 ## Project structure
 
-- CLAUDE.md: Full project context, architecture, conventions, debugging (READ THIS FIRST)
+- AGENTS.md: Full project context, architecture, conventions, debugging (READ THIS FIRST)
 - H264.md: H.264 decoder internals, module map, conformance status
 - CONTRIBUTING.md: Contribution guidelines, what we accept/reject
 - DIVERGENCES.md: Known behavioral differences vs FFmpeg
 
 ## Key files for AI agents
 
-- CLAUDE.md — canonical rules, build commands, debugging procedures
+- AGENTS.md — canonical rules, build commands, debugging procedures
 - codecs/oxmpeg-codec-h264/src/ — H.264 decoder (30K lines, 25 modules)
 - codecs/oxmpeg-codec-vp9/src/ — VP9 decoder (keyframe-only, 12 modules)
 - scripts/suite_runner.py — unified conformance runner
