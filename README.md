@@ -26,6 +26,46 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 
 ## Performance
 
+### H.264 decode vs FFmpeg (SUSPECT - load-contaminated, 2026-12-15)
+
+**SUSPECT - NOT A PUBLISHABLE RESULT.** This 2026-12-15 run was
+load-contaminated: the run was gated at start (1-min loadavg < 3), but load
+rose during the measurement window, so the run script flagged the results as
+suspect. [Issue #43](https://github.com/hakergeniusz/oxmpeg/issues/43)
+records that this needs a clean re-run on an idle machine before README use.
+The table and figure below are kept only to document that flagged run; do not
+quote these ratios as a measurement.
+
+Provenance of the flagged run (for reproducibility, not as a result): hyperfine
+mean of 10 runs after 3 warmups on a 1080p25 H.264 clip (250 frames, 10 s),
+pinned to one CPU (`taskset -c 0`, `-threads 1` / `OXMPEG_THREADS=1`),
+discarding demux + decode + framecrc output to `/dev/null`, on a 12th Gen Intel
+Core i5-12400F. Stddevs are 10.6-15.7% of the means (Oxmpeg 13.4%, system
+FFmpeg 10.6%, DEBUG 15.7%). Multi-threaded throughput is not measured here.
+
+| Decoder (1 CPU) | Mean +/- stddev (SUSPECT) |
+|---|---|
+| Oxmpeg framecrc (pinned) | 2.711 +/- 0.363 s |
+| FFmpeg system optimized n9.1 | 0.821 +/- 0.087 s |
+| FFmpeg `ffmpeg_g` DEBUG no-opt/no-asm | 4.559 +/- 0.714 s |
+
+In this flagged run Oxmpeg took roughly 3.3x the wall time of system FFmpeg
+n9.1; that ratio is an artifact of the contaminated window and must not be
+quoted as a result. The `ffmpeg_g` DEBUG bar is
+`--disable-optimizations --enable-debug=3 --disable-asm`; it is not
+representative of optimized FFmpeg releases, and beating it does not mean
+beating released FFmpeg.
+
+<figure>
+<img src="decode-bench-2026-12-15.svg" alt="SUSPECT, load-contaminated 2026-12-15 bar chart (not a publishable result; needs a clean re-run per issue #43): Oxmpeg 2.711 +/- 0.363 s, FFmpeg system optimized n9.1 0.821 +/- 0.087 s, FFmpeg ffmpeg_g DEBUG no-opt/no-asm 4.559 +/- 0.714 s, single CPU, 1080p H.264 decode" width="720">
+<figcaption>SUSPECT / load-contaminated run (2026-12-15), not a publishable
+result. Needs a clean re-run on an idle machine before README use
+(<a href="https://github.com/hakergeniusz/oxmpeg/issues/43">issue #43</a>).
+Numbers shown only to document the flagged run.</figcaption>
+</figure>
+
+### Measured profile
+
 Current measured profile (single-threaded, pinned release binaries, 2026-12):
 
 | Vector | Content | Wall |
