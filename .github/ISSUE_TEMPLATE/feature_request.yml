@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a new capability or improvement
+labels: [type:feature]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: One or two sentences on the requested feature.
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Use case / motivation
+      description: What problem does this solve, and who hits it?
+    validations:
+      required: true
+  - type: textarea
+    id: proposed
+    attributes:
+      label: Proposed behavior
+      description: How should it behave when implemented?
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance checks
+      description: How will we know it is done (tests, framecrc comparisons vs FFmpeg, benchmarks)?
+  - type: textarea
+    id: related
+    attributes:
+      label: Related branches/PRs
+      description: Any related branch, PR, or prior work.

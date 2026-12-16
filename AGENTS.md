@@ -7,9 +7,10 @@ no c2rust, no FFI.** Pure Rust. Licensed under **LGPL-2.1-or-later** (same as FF
 Verification target: **bit-for-bit output parity** with FFmpeg's FATE test suite.
 See `H264.md` for decoder architecture, module map, and conformance status.
 
-This repo is a fork of `sharifhsn/wedeo` (`origin`). It stays on the 0.2.0 line;
-the upstream v3 merge was rejected because of 52 conflicts. Only verified main
-integration commits get pushed to `fork`; subagents do not push.
+This repo is `hakergeniusz/oxmpeg` (`origin`), a fork of `sharifhsn/wedeo`
+(`upstream`, read-only). It stays on the 0.2.0 line; the upstream v3 merge was
+rejected because of 52 conflicts. Integration happens only via pull requests
+to `main` - see Version control below.
 
 Measured state at HEAD `bfa97e3` (2026-11-28), from `STATUS.md`:
 
@@ -89,9 +90,10 @@ vectors in `/var/cache/zstd5/wedeo-ref/jvt-vectors`, debug FFmpeg at
    stale subagent report.
 2. `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
 3. Full workspace tests plus the relevant full suite (not just a triage subset).
-4. Confirm git state directly: `git log`, `git status`, `git ls-remote fork refs/heads/main`.
-5. Push only when local gates and CI are green. Revert patches with no measurable
-   gate improvement.
+4. Confirm git state directly: `git log`, `git status`, `git ls-remote origin refs/heads/main`.
+5. Push only your own task branch (never `main`) when local gates are green;
+   CI must be green on the PR before the parent/owner merges it. Revert patches
+   with no measurable gate improvement.
 
 ## Debugging H.264 Differences
 
@@ -161,8 +163,32 @@ vectors in `/var/cache/zstd5/wedeo-ref/jvt-vectors`, debug FFmpeg at
   `grit commit --staged` after intentional `grit add -- <paths>` staging.
 - For raw Git commands grit does not implement, such as `ls-remote` or
   `--no-pager`, call `/usr/bin/git` explicitly.
-- Push only verified integration commits; use `grit push fork main` and
-  confirm the remote ref afterwards.
+- All changes land by pull request to `main` on `origin`
+  (`hakergeniusz/oxmpeg`). Always pass `--repo hakergeniusz/oxmpeg` to `gh` -
+  default remote resolution has aimed at `upstream` (`sharifhsn/wedeo`) by
+  mistake before. The old finisher model (a designated agent cherry-picking
+  keeper commits directly onto `main`) is retired; remaining keeper branches
+  come in as PRs.
+- Agents push ONLY their own task branch (never `main`, never another agent's
+  branch) and open a PR against `main` (`gh pr create --repo
+  hakergeniusz/oxmpeg --base main --head <branch>`, body from
+  `.github/PULL_REQUEST_TEMPLATE.md`). Agents never merge their own PRs.
+- Direct pushes to `main` are denied by branch protection: a PR is required
+  (0 approvals - no review team exists, owner self-merge allowed), status
+  checks `Lint`, `Test`, `Deny`, `FATE Regression`, `JVT Regression`,
+  `Discover work-unit crates` must pass, and the branch must be up to date
+  with `main` (strict). `enforce_admins` is false, so the owner can bypass
+  protection in emergencies only.
+- Merging is owner/parent-only, after CI is green, with merge commits -
+  `gh pr merge --merge --delete-branch` (no squash, no rebase: merge commits
+  preserve branch commit SHAs and `Assisted-by:` trailers, and the
+  Conventional Commits history). Head branches are deleted on merge
+  (auto-delete on merge is off in repo settings, hence `--delete-branch`).
+- GitHub Issues are the tracking layer: agents file/update issues for
+  blockers and discoveries (labels `type:bug|feature|docs|ci|perf`,
+  `status:in-flight|blocked|needs-verification`,
+  `area:decoder|encoder|format|player|cli`, `priority:high|medium|low`) and
+  link `Closes #N` in the PR body where applicable. The parent triages.
 
 ## Reference
 
