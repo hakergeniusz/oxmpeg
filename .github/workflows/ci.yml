@@ -251,7 +251,7 @@ jobs:
 
       - name: Fetch FATE H.264 samples
         if: steps.fate-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 10
+        timeout-minutes: 30
         run: |
           mkdir -p fate-suite
           rsync -a rsync://fate-suite.ffmpeg.org/fate-suite/h264-conformance fate-suite/
