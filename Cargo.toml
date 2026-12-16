@@ -125,11 +125,11 @@ tracing = { version = "0.1", features = ["attributes"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 cc = "1"
 
-cpal = "0.17"
+cpal = "0.18"
 minifb = "0.28"
-pollster = "0.4"
-ringbuf = "0.5.2"
-wgpu = "29"
+pollster = "1.0"
+ringbuf = "0.6.0"
+wgpu = "31"
 winit = "0.30"
 oxmpeg-core = { path = "crates/oxmpeg-core", version = "0.3.0" }
 oxmpeg-codec = { path = "crates/oxmpeg-codec", version = "0.3.0" }
@@ -171,14 +171,14 @@ rusty_h264-encoder = { version = "0.17.4", default-features = false, features = 
 rusty_h264-common = { version = "0.17.4", default-features = false, features = ["std", "asm"] }
 
 # Pure-Rust HEVC decoder + encoder (MIT). The adapter uses oxideav-core types.
-oxideav-h265 = "0.0.18"
+oxideav-h265 = "0.0.20"
 oxideav-core = "0.1"
 
 # Pure-Rust AAC decoder + encoder (MIT).
-oxideav-aac = "0.1.7"
+oxideav-aac = "0.2.0"
 
 # Pure-Rust AC-3 / E-AC-3 decoder + encoder (MIT).
-oxideav-ac3 = "0.0.12"
+oxideav-ac3 = "0.0.13"
 
 # Pure-Rust ProRes decoder + encoder (MIT).
 oxideav-prores = "0.1.3"
@@ -187,19 +187,19 @@ oxideav-prores = "0.1.3"
 oxideav-mpeg4video = "0.1.11"
 
 # Pure-Rust FFV1 lossless decoder + encoder (MIT).
-oxideav-ffv1 = "0.0.11"
+oxideav-ffv1 = "0.0.12"
 
 # Pure-Rust text subtitle codecs (SubRip/WebVTT/etc.) (MIT).
 # `default-features = false` is declared here (not in members) so the
 # pinned Rust 1.85.0 toolchain of the cargo-deny CI job can parse the
 # workspace: members may not override default-features before Rust 1.87.
-oxideav-subtitle = { version = "0.1.5", default-features = false }
+oxideav-subtitle = { version = "0.2.0", default-features = false }
 
 # Pure-Rust ASS/SSA subtitle codec (MIT).
-oxideav-ass = { version = "0.0.11", default-features = false }
+oxideav-ass = { version = "0.0.12", default-features = false }
 
 # Pure-Rust bitmap subtitle codecs (PGS/DVB/VobSub) (MIT).
-oxideav-sub-image = { version = "0.0.9", default-features = false }
+oxideav-sub-image = { version = "0.0.10", default-features = false }
 
 # Pure-Rust Vorbis encoder, aoTuV b6.03 port (BSD-3-Clause).
 vorbis-enc = "0.1.1"
