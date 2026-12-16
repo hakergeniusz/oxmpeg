@@ -127,6 +127,30 @@ Every PR must include these sections:
 3. Register with `inventory::submit!`
 4. Add FATE tests
 
+## CI checks and known infrastructure flakes
+
+Branch protection on `main` requires these checks: `Lint`, `Test`, `Deny`,
+`FATE Regression`, `JVT Regression` and `Discover work-unit crates`, plus the
+per-crate `Check ...` shards. All of them must be present and green (or
+explicitly skipped by the in-job path scope) before a PR can merge.
+
+A few failures are known infrastructure causes and are handled by the merge
+agent as a documented allowlist, not by weakening the checks:
+
+- `Test` failing only at `fate_format_avi_mux` with `failed to run ffprobe:
+  NotFound` means the Test runner has no ffmpeg installed. The fix is to
+  install FFmpeg 9.1 in the Test job; the interop tests were written against
+  that version and fail with older distro packages.
+- `JVT Regression` failing in `Download JVT vectors` after a timeout, with
+  the conformance step reporting `outcome: skipped`, is a slow rsync mirror,
+  not a decoder regression. The download timeout is 30 minutes.
+- `Check oxmpeg-format-mp3-mux`, `Check oxmpeg-format-mxf` and
+  `Check oxmpeg-format-avi-demux` can fail from apt archive 403s or missing
+  ffmpeg on the runner. Rerun the shard before treating it as a code failure.
+
+Any other red check is real: reproduce it locally with the pinned binaries
+before asking for a merge.
+
 ## License
 
 By contributing, you agree that your contributions will be licensed under
