@@ -243,7 +243,7 @@ jobs:
           key: fate-regression
 
       - name: Cache FATE H.264 samples
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         id: fate-cache
         with:
           path: fate-suite/h264-conformance
@@ -348,7 +348,7 @@ jobs:
           key: jvt-regression
 
       - name: Cache JVT vectors
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: jvt-vectors
           key: jvt-vectors-${{ hashFiles('test_suites/h264/*.json') }}
