@@ -256,6 +256,36 @@ pub trait Demuxer: Send {
     fn supports_byte_seek(&self) -> bool {
         false
     }
+
+    /// Finish and free demuxer-private state (FFmpeg's `read_close`).
+    ///
+    /// FFmpeg calls `read_close` exactly once when an input is closed
+    /// (`avformat_close_input()`). [`InputContext`](crate::context::InputContext)
+    /// mirrors that: it calls this from
+    /// [`InputContext::close`](crate::context::InputContext::close) and, if
+    /// that did not run, from its `Drop`, before the I/O context is closed.
+    ///
+    /// Implementations release parser buffers, PID/section filters or
+    /// partially assembled packets. The call must be idempotent: a second
+    /// call on an already closed demuxer is a no-op. The default does
+    /// nothing, for demuxers whose private state is fully owned (and
+    /// released) by Rust's `Drop`.
+    fn read_close(&mut self, _io: &mut BufferedIo) -> Result<()> {
+        Ok(())
+    }
+
+    /// Set a demuxer-private option, mirroring FFmpeg's `av_opt_set()` on the
+    /// demuxer's private context (its AVOption table). The rawvideo demuxer,
+    /// for example, takes `pixel_format`, `video_size` and `framerate`
+    /// because a headerless stream carries none of them.
+    ///
+    /// Additive default: a no-op, so every existing demuxer compiles
+    /// unchanged. Demuxers that expose options override this and apply the
+    /// value before [`Demuxer::read_header`] runs.
+    fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
+        let _ = (key, value);
+        Ok(())
+    }
 }
 
 /// Descriptor for an input format.

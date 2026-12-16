@@ -20,6 +20,7 @@ mod coeff;
 mod encoder;
 mod forward;
 mod header;
+mod inter;
 mod residual;
 mod tile;
 

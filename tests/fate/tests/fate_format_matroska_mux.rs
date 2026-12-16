@@ -1,22 +1,29 @@
 //! Conformance tests for `oxmpeg-format-matroska-mux`.
 //!
 //! Covers factory registration, a byte-for-byte comparison with an
-//! `ffmpeg -f matroska` reference (single PCM audio frame), and structural
-//! checks of CodecID / DocType entries for the other supported codecs.
+//! `ffmpeg -f matroska` reference (single PCM audio frame), structural
+//! checks of CodecID / DocType entries for the other supported codecs, and
+//! subtitle track muxing (TrackType 0x11, CodecPrivate, BlockGroup durations)
+//! with a mux -> demux round trip and an ffprobe/ffmpeg cross-check.
 
 mod common;
 
 // Ensure both muxer registrations are linked into the test binary.
 use oxmpeg_format_matroska_mux as _;
+// Link the Matroska/WebM demuxer for the round-trip tests.
+use oxmpeg_format_webm as _;
+
+use std::process::Command;
 
 use common::TempDir;
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::Rational;
-use oxmpeg_format::context::OutputContext;
+use oxmpeg_format::context::{InputContext, OutputContext};
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
 
@@ -97,12 +104,16 @@ fn pcm_stream() -> Stream {
 
 fn media_stream(codec_id: CodecId, media_type: MediaType, extradata: &[u8]) -> Stream {
     let mut params = CodecParameters::new(codec_id, media_type);
-    if media_type == MediaType::Video {
-        params.width = 320;
-        params.height = 240;
-    } else {
-        params.sample_rate = 48000;
-        params.channel_layout = ChannelLayout::unspec(2);
+    match media_type {
+        MediaType::Video => {
+            params.width = 320;
+            params.height = 240;
+        }
+        MediaType::Audio => {
+            params.sample_rate = 48000;
+            params.channel_layout = ChannelLayout::unspec(2);
+        }
+        _ => {}
     }
     params.extradata = extradata.to_vec();
     let mut stream = Stream::new(0, params);
@@ -230,4 +241,240 @@ fn webm_uses_webm_doctype_without_crc() {
     assert!(bytes.windows(4).any(|w| w == b"webm"));
     // WebM mode disables CRC-32, as in FFmpeg's mkv_init().
     assert!(!bytes.windows(2).any(|w| w == [0xbf, 0x84]));
+}
+
+/// A minimal but realistic ASS header, as carried in Matroska CodecPrivate.
+const ASS_HEADER: &[u8] = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour\nStyle: Default,Arial,16,&Hffffff\n\n[Events]\nFormat: Layer, Start, End, Style, Text\n";
+
+fn subtitle_stream(codec_id: CodecId, extradata: &[u8]) -> Stream {
+    media_stream(codec_id, MediaType::Subtitle, extradata)
+}
+
+fn packet(stream_index: usize, pts: i64, duration: i64, data: &[u8]) -> Packet {
+    let mut packet = Packet::from_slice(data);
+    packet.stream_index = stream_index;
+    packet.pts = pts;
+    packet.dts = pts;
+    packet.duration = duration;
+    packet.flags = PacketFlags::KEY;
+    packet
+}
+
+/// A Matroska subtitle track entry carries TrackType 0x11 and the CodecID
+/// FFmpeg uses for the codec (`ff_mkv_codec_tags`).
+#[test]
+fn subtitle_track_entries_match_ffmpeg_codec_ids() {
+    let cases = [
+        (CodecId::SubSrt, "S_TEXT/UTF8"),
+        (CodecId::SubSsa, "S_TEXT/ASS"),
+        (CodecId::SubWebvtt, "D_WEBVTT/SUBTITLES"),
+        (CodecId::SubDvbSubtitle, "S_DVBSUB"),
+    ];
+    let tmp = TempDir::new("matroska_mux_subtitle_ids");
+    for (codec_id, expected) in cases {
+        let path = tmp.path(&format!("oxmpeg_fate_mkv_sub_{}.mkv", codec_id.name()));
+        let extradata = if codec_id == CodecId::SubSsa {
+            ASS_HEADER
+        } else {
+            &[]
+        };
+        let mut out =
+            OutputContext::create(&path, "matroska", &[subtitle_stream(codec_id, extradata)])
+                .unwrap();
+        out.write_packet(&packet(0, 0, 1000, b"subtitle text"))
+            .unwrap();
+        out.finish().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes
+                .windows(expected.len())
+                .any(|w| w == expected.as_bytes()),
+            "missing CodecID {expected} for {codec_id:?}"
+        );
+        // TrackType is 0x11 (subtitle): ID 0x83, size 0x81, value 0x11.
+        assert!(
+            bytes.windows(3).any(|w| w == [0x83, 0x81, 0x11]),
+            "missing subtitle TrackType for {codec_id:?}"
+        );
+        if codec_id == CodecId::SubSsa {
+            assert!(
+                bytes.windows(2).any(|w| w == [0x63, 0xa2]),
+                "ASS header must be written as CodecPrivate"
+            );
+            assert!(
+                bytes.windows(ASS_HEADER.len()).any(|w| w == ASS_HEADER),
+                "CodecPrivate must carry the ASS header verbatim"
+            );
+        }
+    }
+}
+
+/// Mux video + SRT + ASS + WebVTT tracks, then demux them back with the
+/// WebM/Matroska demuxer: stream parameters, extradata, payloads, timestamps
+/// and the BlockGroup durations must survive.
+#[test]
+fn subtitle_tracks_roundtrip_through_demuxer() {
+    let tmp = TempDir::new("matroska_mux_subtitle_roundtrip");
+    let path = tmp.path("oxmpeg_fate_mkv_sub_roundtrip.mkv");
+    let webvtt_header = b"WEBVTT\n\n";
+    let streams = [
+        media_stream(CodecId::Vp9, MediaType::Video, &[]),
+        subtitle_stream(CodecId::SubSrt, &[]),
+        subtitle_stream(CodecId::SubSsa, ASS_HEADER),
+        subtitle_stream(CodecId::SubWebvtt, webvtt_header),
+    ];
+    let mut out = OutputContext::create(&path, "matroska", &streams).unwrap();
+    out.write_packet(&packet(0, 0, 40, b"video-0")).unwrap();
+    out.write_packet(&packet(1, 0, 1000, b"Hello, world!"))
+        .unwrap();
+    out.write_packet(&packet(0, 40, 40, b"video-1")).unwrap();
+    out.write_packet(&packet(
+        2,
+        500,
+        1500,
+        b"Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,Hi there",
+    ))
+    .unwrap();
+    out.write_packet(&packet(1, 1000, 1000, b"Second cue"))
+        .unwrap();
+    // WebVTT is forced into a BlockGroup even without a duration.
+    out.write_packet(&packet(
+        3,
+        2000,
+        0,
+        b"00:00:02.000 --> 00:00:03.000\nThird cue",
+    ))
+    .unwrap();
+    out.finish().unwrap();
+
+    let mut input = InputContext::open(&path).unwrap();
+    assert_eq!(input.nb_streams(), 4);
+    let params: Vec<_> = input
+        .streams
+        .iter()
+        .map(|s| s.codec_params.clone())
+        .collect();
+    assert_eq!(params[0].media_type, MediaType::Video);
+    assert_eq!(params[1].media_type, MediaType::Subtitle);
+    assert_eq!(params[1].codec_id, CodecId::SubSrt);
+    assert_eq!(params[2].codec_id, CodecId::SubSsa);
+    assert_eq!(params[2].extradata, ASS_HEADER);
+    assert_eq!(params[3].codec_id, CodecId::SubWebvtt);
+    assert_eq!(params[3].extradata, webvtt_header);
+
+    let mut packets = Vec::new();
+    loop {
+        match input.read_packet() {
+            Ok(p) => packets.push(p),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("read_packet: {e:?}"),
+        }
+    }
+
+    let srt: Vec<_> = packets.iter().filter(|p| p.stream_index == 1).collect();
+    assert_eq!(srt.len(), 2);
+    assert_eq!(srt[0].data.data(), b"Hello, world!");
+    assert_eq!((srt[0].pts, srt[0].duration), (0, 1000));
+    assert_eq!(srt[1].data.data(), b"Second cue");
+    assert_eq!((srt[1].pts, srt[1].duration), (1000, 1000));
+
+    let ass: Vec<_> = packets.iter().filter(|p| p.stream_index == 2).collect();
+    assert_eq!(ass.len(), 1);
+    assert_eq!(
+        ass[0].data.data(),
+        b"Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,Hi there"
+    );
+    assert_eq!((ass[0].pts, ass[0].duration), (500, 1500));
+
+    let vtt: Vec<_> = packets.iter().filter(|p| p.stream_index == 3).collect();
+    assert_eq!(vtt.len(), 1);
+    assert_eq!(
+        vtt[0].data.data(),
+        b"00:00:02.000 --> 00:00:03.000\nThird cue"
+    );
+    assert_eq!((vtt[0].pts, vtt[0].duration), (2000, 0));
+}
+
+/// Cross-check the muxer output with FFmpeg: ffprobe must list the subtitle
+/// stream as subrip, and ffmpeg must extract the cues back to SRT.
+#[test]
+fn subtitle_mux_validated_by_ffprobe_and_ffmpeg() {
+    let have_ffprobe = Command::new("ffprobe")
+        .args(["-version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let have_ffmpeg = Command::new("ffmpeg")
+        .args(["-version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !have_ffprobe || !have_ffmpeg {
+        eprintln!("SKIP: ffprobe/ffmpeg not available");
+        return;
+    }
+
+    let tmp = TempDir::new("matroska_mux_subtitle_ffmpeg");
+    let path = tmp.path("oxmpeg_fate_mkv_sub_ffmpeg.mkv");
+    let streams = [
+        media_stream(CodecId::Vp9, MediaType::Video, &[]),
+        subtitle_stream(CodecId::SubSrt, &[]),
+    ];
+    let mut out = OutputContext::create(&path, "matroska", &streams).unwrap();
+    out.write_packet(&packet(0, 0, 500, b"video-0")).unwrap();
+    out.write_packet(&packet(1, 0, 1000, b"Hello, world!"))
+        .unwrap();
+    out.write_packet(&packet(0, 500, 500, b"video-1")).unwrap();
+    out.write_packet(&packet(1, 1000, 1000, b"Second cue"))
+        .unwrap();
+    out.finish().unwrap();
+
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name",
+            "-of",
+            "csv=p=0",
+            &path,
+        ])
+        .output()
+        .expect("run ffprobe");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let streams_out = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        streams_out
+            .lines()
+            .any(|l| l == "video,vp9" || l == "vp9,video" || l.contains("vp9")),
+        "ffprobe should list the video stream: {streams_out}"
+    );
+    assert!(
+        streams_out.lines().any(|l| l.contains("subrip")),
+        "ffprobe should list the SubRip subtitle stream: {streams_out}"
+    );
+
+    let extract = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-i", &path, "-map", "0:s:0", "-f", "srt", "-",
+        ])
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        extract.status.success(),
+        "ffmpeg subtitle extraction failed: {}",
+        String::from_utf8_lossy(&extract.stderr)
+    );
+    let srt = String::from_utf8_lossy(&extract.stdout);
+    assert!(srt.contains("Hello, world!"), "missing first cue: {srt}");
+    assert!(srt.contains("Second cue"), "missing second cue: {srt}");
+    assert!(
+        srt.contains("00:00:01,000 --> 00:00:02,000"),
+        "missing second cue timing: {srt}"
+    );
 }

@@ -40,11 +40,13 @@ use oxmpeg_codec_hevc_cabac as _;
 use oxmpeg_codec_hevc_dsp as _;
 use oxmpeg_codec_hevc_ps as _;
 use oxmpeg_codec_hevc_refs as _;
+use oxmpeg_codec_mjpeg as _;
 use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
+use oxmpeg_codec_webp as _;
 use oxmpeg_encoder_aac as _;
 use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
@@ -58,9 +60,12 @@ use oxmpeg_filter_hflip as _;
 use oxmpeg_filter_pad as _;
 use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
+use oxmpeg_format_ac3 as _;
 use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
+use oxmpeg_format_aiff as _;
 use oxmpeg_format_avi_demux as _;
+use oxmpeg_format_flac as _;
 use oxmpeg_format_flv_demux as _;
 use oxmpeg_format_flv_mux as _;
 use oxmpeg_format_h264 as _;
@@ -68,13 +73,18 @@ use oxmpeg_format_hevc as _;
 use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
+use oxmpeg_format_mjpeg_demux as _;
+use oxmpeg_format_mp3_demux as _;
 use oxmpeg_format_mp3_mux as _;
 use oxmpeg_format_mp4 as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
+use oxmpeg_format_mxf as _;
 use oxmpeg_format_ogg as _;
+use oxmpeg_format_rawvideo as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
+use oxmpeg_format_webp as _;
 use oxmpeg_h264_rusty as _;
 use oxmpeg_h265_oxideav as _;
 use oxmpeg_mpeg4_oxideav as _;
@@ -91,10 +101,9 @@ use vp9_native as _;
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
 use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
 use oxmpeg_codec::registry as codec_registry;
-use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
-use oxmpeg_core::frame::{Frame, FramePlane};
+use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
@@ -103,7 +112,7 @@ use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph, find_filter_by_name};
 use oxmpeg_format::context::{InputContext, OutputContext};
-use oxmpeg_format::demuxer::{Chapter, ProbeData, Stream};
+use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::Interrupt;
 use oxmpeg_format::registry as format_registry;
 
@@ -1566,6 +1575,7 @@ fn print_usage() {
         "usage: oxmpeg-cli [global_options] [input_options] -i input_file [output_options] output_file"
     );
     println!("       oxmpeg-cli -i input_file                    (probe input)");
+    println!("       (use - or pipe:0 for stdin, - or pipe:1 for stdout)");
     println!("       oxmpeg-cli -codecs | -formats | -decoders | -encoders");
     println!();
     println!("Global options:");
@@ -1631,18 +1641,6 @@ fn print_usage() {
 // Probe (ffprobe equivalent)
 // ---------------------------------------------------------------------------
 
-fn probe_format_name(path: &str) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; 4096];
-    let n = io::Read::read(&mut file, &mut buf).ok()?;
-    buf.truncate(n);
-    let data = ProbeData {
-        filename: path,
-        buf: &buf,
-    };
-    format_registry::probe(&data).map(|f| f.descriptor().name.to_string())
-}
-
 fn format_duration(us: i64) -> String {
     let secs = us as f64 / 1_000_000.0;
     let h = (secs / 3600.0) as u32;
@@ -1656,7 +1654,7 @@ fn cmd_probe(path: &str, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     // Complete streams whose parameters the container header does not carry
     // (FFmpeg's avformat_find_stream_info()).
     ctx.find_stream_info()?;
-    let format_name = probe_format_name(path).unwrap_or_else(|| "unknown".to_string());
+    let format_name = ctx.format_name();
 
     eprintln!("Input #0, {format_name}, from '{path}':");
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -2074,13 +2072,15 @@ fn print_stats(enabled: bool, frames: u64, packets: u64, started: Instant, time_
 /// Encode a raw YUV 4:2:0 file (-f rawvideo, see the usage text) to an
 /// Annex B H.264 or HEVC stream.
 ///
-/// There is no rawvideo demuxer in the format registry, so frames are read
-/// straight from the input file and packets written straight to the output;
-/// the encoder itself comes from the registry, so -c:v / -b:v / -q:v / codec
-/// options behave as on the transcode path. Only yuv420p input is supported
-/// (both encoders' pixel format), and the output is always Annex B.
-fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
-    use std::io::{Read as _, Write as _};
+/// The input goes through the registered `rawvideo` demuxer
+/// (oxmpeg-format-rawvideo): pixel format, frame size and frame rate are
+/// demuxer options and every packet is exactly one frame. Packets are written
+/// straight to the output; the encoder itself comes from the registry, so
+/// -c:v / -b:v / -q:v / codec options behave as on the transcode path. Only
+/// yuv420p input is supported (both encoders' pixel format), and the output
+/// is always Annex B.
+fn cmd_encode_rawvideo(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
+    use std::io::Write as _;
 
     if opts.inputs.len() != 1 {
         return Err(Error::Other(
@@ -2160,22 +2160,43 @@ fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
     let mut encoder = enc_builder.open()?;
 
     let input_path = &opts.inputs[0];
-    let chroma_w = width.div_ceil(2) as usize;
-    let chroma_h = height.div_ceil(2) as usize;
-    let frame_size = width as usize * height as usize + 2 * chroma_w * chroma_h;
-    let file_len = std::fs::metadata(input_path)
-        .map_err(|e| Error::Other(format!("Cannot stat '{input_path}': {e}")))?
-        .len();
-    if file_len == 0 || !file_len.is_multiple_of(frame_size as u64) {
-        return Err(Error::Other(format!(
-            "input '{input_path}' size {file_len} is not a multiple of the {frame_size}-byte yuv420p frame"
-        )));
+    let frame_size =
+        oxmpeg_format_rawvideo::frame_size(pixel_format, width, height).ok_or_else(|| {
+            Error::Other(format!(
+                "rawvideo pixel format '{}' is not supported",
+                pixel_format.name()
+            ))
+        })?;
+    // Pipes (`-`, `pipe:0`) have no stat-able size: the demuxer reads until
+    // EOF and a trailing partial frame is rejected in the packet loop below.
+    let input_is_pipe = input_path.as_str() == "-" || input_path.starts_with("pipe:");
+    if !input_is_pipe {
+        let file_len = std::fs::metadata(input_path)
+            .map_err(|e| Error::Other(format!("Cannot stat '{input_path}': {e}")))?
+            .len();
+        if file_len == 0 || !file_len.is_multiple_of(frame_size as u64) {
+            return Err(Error::Other(format!(
+                "input '{input_path}' size {file_len} is not a multiple of the {frame_size}-byte {} frame",
+                pixel_format.name()
+            )));
+        }
     }
+    let layouts = oxmpeg_format_rawvideo::plane_layouts(pixel_format, width, height)
+        .ok_or_else(|| Error::Other("rawvideo plane layout".into()))?;
+    let video_size = format!("{width}x{height}");
+    let framerate = format!("{}/{}", fps.num, fps.den);
+    let demux_options = [
+        ("pixel_format", pixel_format.name()),
+        ("video_size", video_size.as_str()),
+        ("framerate", framerate.as_str()),
+    ];
     // Stream frame by frame: raw inputs can be much larger than memory.
-    let mut input = std::io::BufReader::new(
-        std::fs::File::open(input_path)
-            .map_err(|e| Error::Other(format!("Cannot open '{input_path}': {e}")))?,
-    );
+    let mut input = InputContext::open_with_format_and_interrupt(
+        input_path,
+        "rawvideo",
+        &demux_options,
+        interrupt.clone(),
+    )?;
 
     let mut output = std::fs::File::create(output_path)
         .map_err(|e| Error::Other(format!("Cannot create '{output_path}': {e}")))?;
@@ -2187,31 +2208,25 @@ fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
             .write_all(packet.data.data())
             .map_err(|e| Error::Other(format!("Cannot write '{output_path}': {e}")))
     };
-    let mut raw = vec![0u8; frame_size];
     while frames_out < frame_limit {
-        match input.read_exact(&mut raw) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(Error::Other(format!("Cannot read '{input_path}': {e}"))),
-        }
+        let packet = match input.read_packet() {
+            Ok(packet) => packet,
+            Err(Error::Eof) => break,
+            Err(e) => return Err(e),
+        };
         let mut frame = Frame::new_video(width, height, pixel_format);
         frame.pts = frames_out as i64;
         frame.duration = 1;
         frame.time_base = fps.invert();
-        let video = frame.video_mut().unwrap();
-        let y_size = width as usize * height as usize;
-        let c_size = chroma_w * chroma_h;
-        for (data, linesize) in [
-            (&raw[..y_size], width as usize),
-            (&raw[y_size..y_size + c_size], chroma_w),
-            (&raw[y_size + c_size..], chroma_w),
-        ] {
-            video.planes.push(FramePlane {
-                buffer: Buffer::from_slice(data),
-                offset: 0,
-                linesize,
-            });
-        }
+        frame.video_mut().unwrap().planes =
+            oxmpeg_format_rawvideo::frame_planes(packet.data.data(), &layouts).ok_or_else(
+                || {
+                    Error::Other(format!(
+                        "input '{input_path}' ends with a partial {} frame",
+                        pixel_format.name()
+                    ))
+                },
+            )?;
         encoder.send_frame(Some(&frame))?;
         while let Ok(packet) = encoder.receive_packet() {
             write_packet(&packet, &mut output)?;
@@ -2237,8 +2252,10 @@ fn cmd_encode_rawvideo(opts: &CliOptions) -> oxmpeg_core::Result<()> {
 fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     let output_path = opts.output.as_deref().unwrap();
 
-    // Check overwrite
-    if !opts.overwrite && Path::new(output_path).exists() {
+    // Check overwrite. Pipes are not files and are never refused
+    // (fftools/ffmpeg_mux_init.c skips the check for "-").
+    let output_is_pipe = output_path == "-" || output_path.starts_with("pipe:");
+    if !output_is_pipe && !opts.overwrite && Path::new(output_path).exists() {
         return Err(Error::Other(format!(
             "File '{output_path}' already exists.{}",
             if opts.no_overwrite {
@@ -2249,10 +2266,10 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         )));
     }
 
-    // Raw YUV input has no demuxer in the format registry; encode it
-    // directly (see cmd_encode_rawvideo).
+    // Raw YUV input is read through the registered rawvideo demuxer and
+    // encoded directly (see cmd_encode_rawvideo).
     if opts.input_format.as_deref() == Some("rawvideo") {
-        return cmd_encode_rawvideo(opts);
+        return cmd_encode_rawvideo(opts, interrupt);
     }
     if opts.input_video_size.is_some() || opts.input_pixel_format.is_some() {
         return Err(Error::Other(
@@ -2418,27 +2435,18 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     let mut output =
         OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
 
-    // FFmpeg copies chapters from the first input file that has them
-    // (ffmpeg_mux_init.c copy_chapters()) before avformat_write_header():
-    // header-based muxers such as Ogg write them into the comment header.
-    let chapters: &[Chapter] = inputs
-        .iter()
-        .find(|i| !i.chapters.is_empty())
-        .map(|i| i.chapters.as_slice())
-        .unwrap_or(&[]);
-    let mut output =
-        OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
-
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;
     for pipeline in &mut pipelines {
+        let input_path = opts.inputs[pipeline.file].clone();
         total_video_frames += run_pipeline(
             opts,
             &mut inputs[pipeline.file],
             pipeline,
             &mut output,
             interrupt,
-        )?;
+        )
+        .map_err(|e| e.with_context_if_failure(format!("while processing '{input_path}'")))?;
     }
 
     output.finish()?;
@@ -2727,6 +2735,13 @@ fn build_pipeline(
                 enc_builder.bit_rate = br;
             }
 
+            // Apply codec-private options (as the video branch does): this is
+            // how `-application audio`, `-frame_size`, `-cbr` and friends
+            // reach the audio encoder.
+            for (key, value) in &opts.codec_options {
+                enc_builder.options.set(key, value);
+            }
+
             let enc = enc_builder.open()?;
             let encoder_extradata = enc.extradata();
             audio_encoder = Some(enc);
@@ -2791,6 +2806,17 @@ fn rate_time_base(rate: u32) -> Rational {
     Rational::new(1, i32::try_from(rate).unwrap_or(i32::MAX))
 }
 
+/// Annotate a decoder failure with the codec and stream it came from.
+///
+/// Control-flow signals (`Again` while a decoder needs more input) pass
+/// through untouched so the drain loops can keep matching on them.
+fn decoder_error(err: Error, codec: Option<&'static str>, stream_index: usize) -> Error {
+    err.with_context_if_failure(format!(
+        "decoder '{}' failed on stream #{stream_index}",
+        codec.unwrap_or("unknown")
+    ))
+}
+
 /// Demux -> decode -> (filter) -> encode -> mux for one selected input,
 /// draining filters, decoders and encoders at EOF. Returns the video frame
 /// count for the final `Output:` summary.
@@ -2808,6 +2834,16 @@ fn run_pipeline(
     let video_out_stream_idx = pipeline.video_out_stream.unwrap_or(0);
     let audio_out_stream_idx = pipeline.audio_out_stream.unwrap_or(0);
     let window = time_window(opts, input, video_stream_idx, audio_stream_idx);
+    // Codec names for error context; captured before the decoders are
+    // borrowed mutably by the loop below.
+    let video_decoder_name = pipeline
+        .video_decoder
+        .as_ref()
+        .map(|decoder| decoder.descriptor().name);
+    let audio_decoder_name = pipeline
+        .audio_decoder
+        .as_ref()
+        .map(|decoder| decoder.descriptor().name);
     let mut video_frames_out = 0u64;
     let mut packets_out = 0u64;
     let mut last_time_us = 0i64;
@@ -2868,7 +2904,8 @@ fn run_pipeline(
             } else if let (Some(dec), Some(enc)) =
                 (&mut pipeline.video_decoder, &mut pipeline.video_encoder)
             {
-                dec.send_packet(Some(&packet))?;
+                dec.send_packet(Some(&packet))
+                    .map_err(|e| decoder_error(e, video_decoder_name, stream_idx))?;
                 video_pending += 1;
                 if video_pending >= DECODE_BATCH {
                     video_pending = 0;
@@ -2894,7 +2931,9 @@ fn run_pipeline(
                                 }
                             }
                             Err(Error::Again) => break,
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                return Err(decoder_error(e, video_decoder_name, stream_idx));
+                            }
                         }
                     }
                 }
@@ -2919,7 +2958,8 @@ fn run_pipeline(
             } else if let (Some(dec), Some(enc)) =
                 (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder)
             {
-                dec.send_packet(Some(&packet))?;
+                dec.send_packet(Some(&packet))
+                    .map_err(|e| decoder_error(e, audio_decoder_name, stream_idx))?;
                 loop {
                     match dec.receive_frame() {
                         Ok(frame) => {
@@ -2931,7 +2971,9 @@ fn run_pipeline(
                             }
                         }
                         Err(Error::Again) => break,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            return Err(decoder_error(e, audio_decoder_name, stream_idx));
+                        }
                     }
                 }
             }
@@ -2962,7 +3004,9 @@ fn run_pipeline(
         }
     }
     if let (Some(dec), Some(enc)) = (&mut pipeline.video_decoder, &mut pipeline.video_encoder) {
-        dec.send_packet(None)?;
+        let stream_index = video_stream_idx.unwrap_or(0);
+        dec.send_packet(None)
+            .map_err(|e| decoder_error(e, video_decoder_name, stream_index))?;
         loop {
             match dec.receive_frame() {
                 Ok(frame) => {
@@ -2980,7 +3024,9 @@ fn run_pipeline(
                     }
                 }
                 Err(Error::Eof | Error::Again) => break,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return Err(decoder_error(e, video_decoder_name, stream_index));
+                }
             }
         }
         enc.send_frame(None)?;
@@ -2998,7 +3044,9 @@ fn run_pipeline(
         }
     }
     if let (Some(dec), Some(enc)) = (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder) {
-        dec.send_packet(None)?;
+        let stream_index = audio_stream_idx.unwrap_or(0);
+        dec.send_packet(None)
+            .map_err(|e| decoder_error(e, audio_decoder_name, stream_index))?;
         loop {
             match dec.receive_frame() {
                 Ok(frame) => {
@@ -3010,7 +3058,9 @@ fn run_pipeline(
                     }
                 }
                 Err(Error::Eof | Error::Again) => break,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return Err(decoder_error(e, audio_decoder_name, stream_index));
+                }
             }
         }
         enc.send_frame(None)?;
@@ -3237,10 +3287,14 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Theora
         | CodecId::Vp8
         | CodecId::Vp9
+        | CodecId::Webp
         | CodecId::Hevc
         | CodecId::Av1
         | CodecId::Ffv1
-        | CodecId::Prores => MediaType::Video,
+        | CodecId::Prores
+        | CodecId::JpegXl
+        | CodecId::Vc1
+        | CodecId::Wmv3 => MediaType::Video,
         CodecId::PcmS16le
         | CodecId::PcmS16be
         | CodecId::PcmU16le
@@ -3331,6 +3385,7 @@ mod media_type_tests {
             (CodecId::Theora, MediaType::Video),
             (CodecId::Vp8, MediaType::Video),
             (CodecId::Vp9, MediaType::Video),
+            (CodecId::Webp, MediaType::Video),
             (CodecId::Hevc, MediaType::Video),
             (CodecId::Av1, MediaType::Video),
             (CodecId::Ffv1, MediaType::Video),

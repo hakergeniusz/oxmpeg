@@ -30,6 +30,8 @@ oxmpeg-symphonia = { workspace = true }
 cpal = { workspace = true }
 pollster = { workspace = true }
 ringbuf = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
 
@@ -46,9 +48,11 @@ oxmpeg-format-ivf-mux = { workspace = true }
 oxmpeg-format-flv-demux = { workspace = true }
 oxmpeg-format-flv-mux = { workspace = true }
 oxmpeg-format-avi-demux = { workspace = true }
+oxmpeg-format-mjpeg-demux = { workspace = true }
 oxmpeg-format-mpegts-demux = { workspace = true }
 oxmpeg-format-mpegts-mux = { workspace = true }
 oxmpeg-format-matroska-mux = { workspace = true }
+oxmpeg-format-webm = { workspace = true }
 oxmpeg-format-ogg = { workspace = true }
 oxmpeg-bsf-h264-mp4toannexb = { workspace = true }
 oxmpeg-bsf-hevc-mp4toannexb = { workspace = true }
@@ -56,6 +60,7 @@ oxmpeg-bsf-aac-adtstoasc = { workspace = true }
 oxmpeg-codec-flac-native = { workspace = true }
 oxmpeg-codec-mpegvideo = { workspace = true }
 oxmpeg-codec-mpeg12 = { workspace = true }
+oxmpeg-codec-mjpeg = { workspace = true }
 oxmpeg-codec-vp8 = { workspace = true }
 oxmpeg-codec-hevc-ps = { workspace = true }
 oxmpeg-codec-hevc-cabac = { workspace = true }

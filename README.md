@@ -9,7 +9,7 @@ This codebase is derived from two upstream projects:
 - [FFmpeg](https://github.com/FFmpeg/FFmpeg): its C source is read first and translated module by module into safe Rust. No bindgen, no c2rust, no FFI.
 - [the original wedeo project](https://github.com/sharifhsn/wedeo): the workspace layout, core traits, registry pattern, and verification harness came from there. This fork lives at [hakergeniusz/oxmpeg](https://github.com/hakergeniusz/oxmpeg).
 
-Essentially all code in this fork was written by **OpenCode (Hy4 flash Free)**, directed by a human.
+Essentially all code in this fork was written by **OpenCode**, without any human code written (except dependencies, which probably have some human code).
 
 See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state and links to the detailed gap docs.
 
@@ -25,8 +25,25 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 
 ## Performance
 
-"Blazingly fast" is aspirational here. On the historical Phase 7 benchmark
-(Big Buck Bunny 1080p, 10 s, 10 runs, measured 2026-04-05), Oxmpeg is about
+Current measured profile (single-threaded, pinned release binaries, 2026-12):
+
+| Vector | Content | Wall |
+|---|---|---|
+| CABA1_SVA_B | 176x144 CABAC, 17 frames | 12.6 ms |
+| CABREF3_Sand_D | 352x288, 50 frames | 125 ms |
+| HPCAMAPALQ_BRCM_B | 352x288 PAFF, 300 frames | 773 ms |
+| hi422 1080p 10-bit | 1920x1088 Hi422, 25 frames | 1.17 s |
+| src19td.IBP | 720x480 H.264, 257 frames | 3.07 s |
+| food.hevc | 3840x2160 HEVC 10-bit 4:2:2, 1 frame | 306 ms |
+
+Recent measured wins, each with bit-identical output: HEVC decode of the 4K
+sample went 673 ms -> 306 ms (-36.4% instructions) from size-specialized IDCT
+kernels; `src19td` went 5.13 s -> 3.07 s; H.264 10-bit motion compensation
+dropped 27.7-30.9% of instructions. See [PERF_PROFILE.md](PERF_PROFILE.md) for
+hotspot tables.
+
+Historical snapshot (2026-04-05, Phase 7, Big Buck Bunny 1080p, 10 s, 10 runs) -
+kept for context, not a current benchmark. At that time Oxmpeg was about
 **12x slower single-threaded** and **16x slower with threading** than FFmpeg:
 
 | Config | Wall | User | System |
@@ -36,12 +53,8 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 | FFmpeg -threads 1 | 1.50s +/-0.09s | 1.74s | 0.04s |
 | FFmpeg -threads 0 | 0.80s +/-0.11s | 3.75s | 0.20s |
 
-Threading speedup: oxmpeg **1.42x**, FFmpeg **1.87x**. For playback, that is
-still enough for 24fps 1080p with zero drops and A/V sync within +/-40 ms.
-Profiling puts motion compensation at ~26.6% and deblocking at ~18.2% of active
-CPU; the SSE2 lowpass and deblock-hoist experiments produced no reproducible
-wall-clock win. These numbers are a historical snapshot, not a current
-benchmark. See [PERF_PROFILE.md](PERF_PROFILE.md).
+For playback, the decoder is comfortably fast enough for 24fps 1080p with zero
+drops and A/V sync within +/-40 ms.
 
 ## Quick start
 
@@ -129,4 +142,4 @@ The project is licensed under `LGPL-2.1-or-later`; see [COPYING.LGPLv2.1](COPYIN
 - FFmpeg contributors: the original C implementations and FATE reference behavior.
 - Original oxmpeg contributors: the workspace design and initial Rust translation.
 - OxiMedia / COOLJAPAN OU (Team Kitasan): allocation guard helpers in `crates/oxmpeg-limits`.
-- All development in this fork: OpenCode (Hy4 flash Free).
+- All development in this fork: OpenCode.

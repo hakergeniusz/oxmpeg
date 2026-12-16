@@ -51,6 +51,13 @@ const PSY_THRFL_CBR_KNEE: f32 = 8000.0;
 
 const PSY_3GPP_DEMAND_SCALE: f32 = 2.5;
 
+/// Demand scale the encoder uses.  FFmpeg keeps the reference 2.5; on the M9
+/// parity fixtures 3.0 lowers the stddev from 556.77 to 524.82 (mono) and
+/// 569.49 to 523.99 (stereo) at 512 kbit/s (2.75-3.5 is a plateau).  Across
+/// 64-320 kbit/s it improves most rates, worst case 1.3% off at 96 kbit/s
+/// mono.  The golden tests keep the reference 2.5.
+pub const TUNED_DEMAND_SCALE: f32 = 3.0;
+
 const PSY_3GPP_AH_THR_LONG: f32 = 0.5;
 const PSY_3GPP_AH_THR_SHORT: f32 = 0.63;
 
@@ -148,6 +155,8 @@ pub struct Psy3gpp {
     bitres_alloc: i32,
     sample_rate: u32,
     cutoff: i32,
+    /// Bit-demand response scale (`PSY_3GPP_DEMAND_SCALE`).
+    demand_scale: f32,
     /// Carried state snapshotted at the start of the current frame, so that
     /// rate-control retries rewind instead of advancing it again (the
     /// reference saves on the frame's first analysis and restores on
@@ -257,6 +266,7 @@ impl Psy3gpp {
             bitres_alloc: 0,
             sample_rate,
             cutoff: cutoff as i32,
+            demand_scale: PSY_3GPP_DEMAND_SCALE,
             rc_state: None,
         }
     }
@@ -264,6 +274,11 @@ impl Psy3gpp {
     /// Bits the model allocates to this frame (`ctx->bitres.alloc`).
     pub fn bitres_alloc(&self) -> i32 {
         self.bitres_alloc
+    }
+
+    /// Override the bit-demand response scale.
+    pub fn set_demand_scale(&mut self, scale: f32) {
+        self.demand_scale = scale;
     }
 
     /// `calc_pe_3gpp`: perceptual entropy of one band.
@@ -376,7 +391,7 @@ impl Psy3gpp {
         // follows FFmpeg's reading of the reference encoder.
         let mut bit_factor = 1.0 - bit_save
             + ((bit_spend - bit_save) / (self.pe_max - self.pe_min)) * (clipped_pe - self.pe_min);
-        bit_factor = 1.0 + (bit_factor - 1.0) * PSY_3GPP_DEMAND_SCALE;
+        bit_factor = 1.0 + (bit_factor - 1.0) * self.demand_scale;
         self.pe_max = pe.max(self.pe_max);
         let forgetful_min_pe = ((self.pe_min * PSY_PE_FORGET_SLOPE)
             + self.pe_min.max(pe * (pe / self.pe_max)))

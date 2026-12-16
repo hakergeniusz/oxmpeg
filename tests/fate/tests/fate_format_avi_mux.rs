@@ -1,0 +1,374 @@
+//! Conformance tests for `oxmpeg-format-avi-mux`.
+//!
+//! Covers registration, a real A/V mux that `ffprobe` and `ffmpeg` accept, a
+//! packet-level comparison against FFmpeg's demuxer, a byte-identical
+//! mux/demux/mux round trip, and remuxing an existing FATE AVI sample.
+
+mod common;
+
+// Link the muxer and demuxer inventory registrations into this test binary.
+use oxmpeg_format_avi_demux as _;
+use oxmpeg_format_avi_mux as _;
+
+use std::path::Path;
+use std::process::Command;
+
+use adler2::Adler32;
+use common::TempDir;
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
+use oxmpeg_core::pixel_format::PixelFormat;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_format::context::{InputContext, OutputContext};
+use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::registry::{find_muxer_by_name, guess_muxer_by_extension, muxers};
+
+/// FFmpeg's `av_adler32_update(0, ...)`: s1 = s2 = 0, not RFC 1950's s1 = 1.
+fn adler32(data: &[u8]) -> u32 {
+    let mut hasher = Adler32::from_checksum(0);
+    hasher.write_slice(data);
+    hasher.checksum()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Pkt {
+    stream: usize,
+    size: usize,
+    crc: u32,
+}
+
+fn oxmpeg_packets(path: &Path) -> Vec<Pkt> {
+    let mut input = InputContext::open(path.to_str().unwrap())
+        .unwrap_or_else(|e| panic!("opening {}: {e}", path.display()));
+    let mut packets = Vec::new();
+    loop {
+        match input.read_packet() {
+            Ok(p) => packets.push(Pkt {
+                stream: p.stream_index,
+                size: p.data.size(),
+                crc: adler32(p.data.data()),
+            }),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("reading {}: {e}", path.display()),
+        }
+    }
+    packets
+}
+
+fn ffmpeg_packets(path: &Path) -> Vec<Pkt> {
+    let output = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-bitexact",
+            "-i",
+            path.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-f",
+            "framecrc",
+            "-",
+        ])
+        .output()
+        .expect("failed to run ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| {
+            let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+            Pkt {
+                stream: fields[0].parse().unwrap(),
+                size: fields[4].parse().unwrap(),
+                crc: u32::from_str_radix(fields[5].trim_start_matches("0x"), 16).unwrap(),
+            }
+        })
+        .collect()
+}
+
+fn rawvideo_stream() -> Stream {
+    let mut params = CodecParameters::new(CodecId::Rawvideo, MediaType::Video);
+    params.width = 16;
+    params.height = 16;
+    params.pixel_format = PixelFormat::Rgb24;
+    params.bits_per_coded_sample = 24;
+    let mut stream = Stream::new(0, params);
+    stream.time_base = Rational::new(1, 25);
+    stream
+}
+
+fn pcm_stream() -> Stream {
+    let mut params = CodecParameters::new(CodecId::PcmS16le, MediaType::Audio);
+    params.sample_rate = 48000;
+    params.channel_layout = ChannelLayout::unspec(2);
+    params.block_align = 4;
+    params.bit_rate = 48000 * 4 * 8;
+    params.bits_per_coded_sample = 16;
+    params.codec_tag = 1;
+    let mut stream = Stream::new(1, params);
+    stream.time_base = Rational::new(1, 48000);
+    stream
+}
+
+fn mpeg4_stream() -> Stream {
+    let mut params = CodecParameters::new(CodecId::Mpeg4, MediaType::Video);
+    params.width = 32;
+    params.height = 24;
+    params.codec_tag = u32::from_le_bytes(*b"FMP4");
+    params.bits_per_coded_sample = 24;
+    let mut stream = Stream::new(0, params);
+    stream.time_base = Rational::new(1, 25);
+    stream
+}
+
+fn packet(stream_index: usize, payload: &[u8], dts: i64) -> Packet {
+    let mut packet = Packet::from_slice(payload);
+    packet.stream_index = stream_index;
+    packet.dts = dts;
+    packet.pts = dts;
+    packet.duration = 1;
+    packet
+}
+
+/// Five raw RGB frames and five PCM packets, interleaved video-first.
+fn av_packets() -> Vec<Packet> {
+    let mut packets = Vec::new();
+    for i in 0..5u8 {
+        let frame: Vec<u8> = (0..16 * 16 * 3)
+            .map(|j| (j as u8).wrapping_add(i))
+            .collect();
+        packets.push(packet(0, &frame, i64::from(i)));
+        let audio: Vec<u8> = (0..1024 * 4u32)
+            .map(|j| (j.wrapping_mul(37) & 0xff) as u8)
+            .collect();
+        packets.push(packet(1, &audio, i64::from(i) * 1024));
+    }
+    packets
+}
+
+fn demux_all(path: &Path) -> (Vec<Stream>, Vec<Packet>) {
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+    let streams = input.streams.clone();
+    let mut packets = Vec::new();
+    loop {
+        match input.read_packet() {
+            Ok(p) => packets.push(p),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("reading {}: {e}", path.display()),
+        }
+    }
+    (streams, packets)
+}
+
+/// Concatenated packet payloads per stream, used to compare demux results
+/// independently of packet boundaries.
+fn concat_by_stream(packets: &[Packet]) -> Vec<Vec<u8>> {
+    let nb_streams = packets
+        .iter()
+        .map(|p| p.stream_index + 1)
+        .max()
+        .unwrap_or(0);
+    let mut out = vec![Vec::new(); nb_streams];
+    for packet in packets {
+        out[packet.stream_index].extend_from_slice(packet.data.data());
+    }
+    out
+}
+
+fn write_avi(path: &str, streams: &[Stream], packets: &[Packet]) {
+    let mut out = OutputContext::create(path, "avi", streams).unwrap();
+    for packet in packets {
+        out.write_packet(packet).unwrap();
+    }
+    out.finish().unwrap();
+}
+
+#[test]
+fn muxer_is_registered() {
+    let factory = find_muxer_by_name("avi").expect("avi muxer not registered");
+    let desc = factory.descriptor();
+    assert_eq!(desc.name, "avi");
+    assert_eq!(desc.long_name, "AVI (Audio Video Interleaved)");
+    assert_eq!(desc.extensions, "avi");
+    assert_eq!(desc.mime_types, "video/x-msvideo");
+    assert!(factory.create().is_ok());
+    assert_eq!(
+        guess_muxer_by_extension("avi").map(|f| f.descriptor().name),
+        Some("avi")
+    );
+    assert!(muxers().any(|f| f.descriptor().name == "avi"));
+}
+
+#[test]
+fn av_mux_is_read_by_our_demuxer_and_ffmpeg() {
+    let tmp = TempDir::new("avi_mux_av");
+    let path = tmp.path("oxmpeg_fate_avi_mux_av.avi");
+    let streams = [rawvideo_stream(), pcm_stream()];
+    let packets = av_packets();
+    write_avi(&path, &streams, &packets);
+
+    // Our demuxer returns the packets we wrote, interleaved.
+    let (demuxed_streams, demuxed) = demux_all(Path::new(&path));
+    assert_eq!(demuxed_streams.len(), 2);
+    assert_eq!(demuxed.len(), packets.len());
+    for (written, read) in packets.iter().zip(&demuxed) {
+        assert_eq!(read.stream_index, written.stream_index);
+        assert_eq!(read.data.data(), written.data.data());
+    }
+
+    // ffprobe sees both streams with the right parameters.
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,sample_rate,channels",
+            "-of",
+            "default=noprint_wrappers=1",
+            &path,
+        ])
+        .output()
+        .expect("failed to run ffprobe");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let text = String::from_utf8_lossy(&probe.stdout);
+    for expected in [
+        "codec_name=rawvideo",
+        "codec_name=pcm_s16le",
+        "width=16",
+        "height=16",
+        "sample_rate=48000",
+        "channels=2",
+    ] {
+        assert!(
+            text.contains(expected),
+            "ffprobe output missing {expected}:\n{text}"
+        );
+    }
+
+    // ffprobe reports the duration derived from avih dwTotalFrames: five
+    // 25 fps frames are 0.2 s.
+    let duration_probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            &path,
+        ])
+        .output()
+        .expect("failed to run ffprobe");
+    let duration: f64 = String::from_utf8_lossy(&duration_probe.stdout)
+        .trim()
+        .parse()
+        .expect("ffprobe duration");
+    assert!(
+        (duration - 0.2).abs() < 0.01,
+        "unexpected AVI duration {duration}"
+    );
+
+    // FFmpeg's demuxer extracts the same packets; it may reorder packets
+    // across streams (it interleaves by DTS), so compare each stream's
+    // sequence in order.
+    let mut ours = oxmpeg_packets(Path::new(&path));
+    let mut theirs = ffmpeg_packets(Path::new(&path));
+    ours.sort_by_key(|p| p.stream);
+    theirs.sort_by_key(|p| p.stream);
+    assert_eq!(
+        ours, theirs,
+        "same packets per stream (FFmpeg may reorder across streams)"
+    );
+}
+
+#[test]
+fn remux_roundtrip_preserves_streams() {
+    let tmp = TempDir::new("avi_mux_remux");
+    let path = tmp.path("oxmpeg_fate_avi_mux_first.avi");
+    let streams = [mpeg4_stream(), pcm_stream()];
+    let packets: Vec<Packet> = (0..4)
+        .flat_map(|i: u8| {
+            let video = vec![i, i + 1, i + 2, i + 3];
+            let audio: Vec<u8> = (0..512).map(|j| (j as u8).wrapping_mul(i + 1)).collect();
+            [
+                packet(0, &video, i64::from(i)),
+                packet(1, &audio, i64::from(i) * 128),
+            ]
+        })
+        .collect();
+    write_avi(&path, &streams, &packets);
+
+    let (streams2, demuxed) = demux_all(Path::new(&path));
+    assert_eq!(streams2.len(), streams.len());
+    for (a, b) in streams.iter().zip(&streams2) {
+        assert_eq!(a.codec_params.codec_id, b.codec_params.codec_id);
+        assert_eq!(a.codec_params.media_type, b.codec_params.media_type);
+    }
+    let path2 = tmp.path("oxmpeg_fate_avi_mux_second.avi");
+    write_avi(&path2, &streams2, &demuxed);
+
+    let (_, packets2) = demux_all(Path::new(&path2));
+    assert_eq!(concat_by_stream(&demuxed), concat_by_stream(&packets2));
+
+    // The muxer is deterministic: the second pass reproduces the first file's
+    // header byte for byte. The idx1 differs only because the demuxer (like
+    // FFmpeg's) marks every audio packet as a keyframe.
+    let first = std::fs::read(&path).unwrap();
+    let second = std::fs::read(&path2).unwrap();
+    let movi_offset = |bytes: &[u8]| bytes.windows(4).position(|w| w == b"movi").unwrap();
+    assert_eq!(
+        &first[..movi_offset(&first)],
+        &second[..movi_offset(&second)],
+        "headers must be identical across a mux/demux/mux cycle"
+    );
+}
+
+#[test]
+fn remux_fate_sample_roundtrips() {
+    let Some(sample) = fate_sample("h264/ref_10.avi") else {
+        eprintln!("FATE sample h264/ref_10.avi not available, skipping");
+        return;
+    };
+    let tmp = TempDir::new("avi_mux_fate_sample");
+    let path = tmp.path("oxmpeg_fate_avi_mux_sample.avi");
+    let (streams, packets) = demux_all(&sample);
+    write_avi(&path, &streams, &packets);
+
+    let (streams2, packets2) = demux_all(Path::new(&path));
+    assert_eq!(streams.len(), streams2.len());
+    for (a, b) in streams.iter().zip(&streams2) {
+        assert_eq!(a.codec_params.codec_id, b.codec_params.codec_id);
+        assert_eq!(a.codec_params.media_type, b.codec_params.media_type);
+    }
+    // Packet boundaries may legitimately change: the remux recomputes strh
+    // dwSampleSize from strf block_align, which can differ from the original
+    // stream's value. The payload per stream must be preserved exactly.
+    assert_eq!(concat_by_stream(&packets), concat_by_stream(&packets2));
+    // FFmpeg agrees the remuxed file is readable.
+    assert!(
+        Command::new("ffprobe")
+            .args(["-v", "error", &path])
+            .status()
+            .expect("failed to run ffprobe")
+            .success()
+    );
+}
+
+fn fate_sample(relative: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::var("FATE_SUITE").unwrap_or_else(|_| "fate-suite".to_string());
+    let path = std::path::PathBuf::from(dir).join(relative);
+    path.exists().then_some(path)
+}

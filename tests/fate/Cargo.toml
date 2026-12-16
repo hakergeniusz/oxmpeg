@@ -28,10 +28,15 @@ oxmpeg-codec-vp9 = { workspace = true }
 oxmpeg-format-ivf = { workspace = true }
 oxmpeg-format-webm = { workspace = true }
 oxmpeg-format-wav = { workspace = true }
+oxmpeg-format-aiff = { workspace = true }
 oxmpeg-format-h264 = { workspace = true }
 oxmpeg-format-mp4 = { workspace = true }
 oxmpeg-format-mp3-mux = { workspace = true }
+oxmpeg-format-ac3 = { workspace = true }
+oxmpeg-format-mp3-demux = { workspace = true }
+oxmpeg-format-subtitle-mux = { workspace = true }
 oxmpeg-symphonia = { workspace = true }
+oxmpeg-vorbis-enc = { workspace = true }
 oxmpeg-rav1d = { workspace = true }
 oxmpeg-rav1e = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -52,24 +57,43 @@ oxmpeg-format-ivf-mux = { workspace = true }
 oxmpeg-format-flv-demux = { workspace = true }
 oxmpeg-format-flv-mux = { workspace = true }
 oxmpeg-format-avi-demux = { workspace = true }
+oxmpeg-format-avi-mux = { workspace = true }
 oxmpeg-format-mpegts-demux = { workspace = true }
 oxmpeg-format-mpegts-mux = { workspace = true }
 oxmpeg-format-matroska-mux = { workspace = true }
 oxmpeg-format-ogg = { workspace = true }
+oxmpeg-format-flac = { workspace = true }
 oxmpeg-bsf-h264-mp4toannexb = { workspace = true }
 oxmpeg-bsf-hevc-mp4toannexb = { workspace = true }
 oxmpeg-bsf-aac-adtstoasc = { workspace = true }
 oxmpeg-codec-flac-native = { workspace = true }
 oxmpeg-codec-mpegvideo = { workspace = true }
 oxmpeg-codec-mpeg12 = { workspace = true }
+oxmpeg-codec-mjpeg = { workspace = true }
 oxmpeg-codec-vp8 = { workspace = true }
+oxmpeg-codec-webp = { workspace = true }
+oxmpeg-format-webp = { workspace = true }
 oxmpeg-codec-hevc-ps = { workspace = true }
 oxmpeg-codec-hevc-cabac = { workspace = true }
 oxmpeg-codec-hevc-dsp = { workspace = true }
 oxmpeg-codec-hevc-refs = { workspace = true }
 oxmpeg-codec-hevc = { workspace = true }
+oxmpeg-codec-aac = { workspace = true }
+oxmpeg-encoder-aac = { workspace = true }
+oxmpeg-prores-oxideav = { workspace = true }
+oxmpeg-subtitle-oxideav = { workspace = true }
+oxmpeg-ass-oxideav = { workspace = true }
 
 oxmpeg-format-hevc = { workspace = true }
+oxmpeg-format-adts = { workspace = true }
+oxmpeg-ac3-oxideav = { workspace = true }
+oxmpeg-aac-oxideav = { workspace = true }
+oxmpeg-mpeg4-oxideav = { workspace = true }
+oxmpeg-ffv1-oxideav = { workspace = true }
+oxmpeg-h265-oxideav = { workspace = true }
+oxmpeg-sub-image-oxideav = { workspace = true }
+oxmpeg-format-mjpeg-demux = { workspace = true }
+oxmpeg-format-rawvideo = { workspace = true }
 
 [lints]
 workspace = true

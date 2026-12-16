@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 pub mod context;
 pub mod demuxer;
+pub mod http;
 pub mod id3v2;
 pub mod io;
 pub mod muxer;
+pub mod pipe;
 pub mod protocol;
 pub mod registry;
+pub mod tcp;

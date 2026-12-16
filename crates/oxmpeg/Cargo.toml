@@ -16,12 +16,14 @@ h264 = ["dep:oxmpeg-codec-h264"]
 aac = ["dep:oxmpeg-codec-aac"]
 pcm = ["dep:oxmpeg-codec-pcm"]
 wav = ["dep:oxmpeg-format-wav"]
+aiff = ["dep:oxmpeg-format-aiff"]
 h264-format = ["dep:oxmpeg-format-h264"]
 mp4 = ["dep:oxmpeg-format-mp4"]
 symphonia = ["dep:oxmpeg-symphonia"]
 rav1e = ["dep:oxmpeg-rav1e"]
+mjpeg = ["dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux"]
 
-full = ["dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-aac", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc"]
+full = ["dep:oxmpeg-format-aiff", "dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-avi-mux", "dep:oxmpeg-format-mxf", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-aac", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-webp", "dep:oxmpeg-format-webp", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc", "dep:oxmpeg-format-rawvideo"]
 
 [dependencies]
 # Framework crates (always present)
@@ -38,6 +40,7 @@ oxmpeg-codec-h264 = { workspace = true, optional = true }
 oxmpeg-codec-aac = { workspace = true, optional = true }
 oxmpeg-codec-pcm = { workspace = true, optional = true }
 oxmpeg-format-wav = { workspace = true, optional = true }
+oxmpeg-format-aiff = { workspace = true, optional = true }
 oxmpeg-format-h264 = { workspace = true, optional = true }
 oxmpeg-format-mp4 = { workspace = true, optional = true }
 oxmpeg-symphonia = { workspace = true, optional = true }
@@ -59,6 +62,8 @@ oxmpeg-format-ivf-mux = { workspace = true, optional = true }
 oxmpeg-format-flv-demux = { workspace = true, optional = true }
 oxmpeg-format-flv-mux = { workspace = true, optional = true }
 oxmpeg-format-avi-demux = { workspace = true, optional = true }
+oxmpeg-format-avi-mux = { workspace = true, optional = true }
+oxmpeg-format-mxf = { workspace = true, optional = true }
 oxmpeg-format-mpegts-demux = { workspace = true, optional = true }
 oxmpeg-format-mpegts-mux = { workspace = true, optional = true }
 oxmpeg-format-matroska-mux = { workspace = true, optional = true }
@@ -69,7 +74,10 @@ oxmpeg-bsf-aac-adtstoasc = { workspace = true, optional = true }
 oxmpeg-codec-flac-native = { workspace = true, optional = true }
 oxmpeg-codec-mpegvideo = { workspace = true, optional = true }
 oxmpeg-codec-mpeg12 = { workspace = true, optional = true }
+oxmpeg-codec-mjpeg = { workspace = true, optional = true }
 oxmpeg-codec-vp8 = { workspace = true, optional = true }
+oxmpeg-codec-webp = { workspace = true, optional = true }
+oxmpeg-format-webp = { workspace = true, optional = true }
 oxmpeg-codec-hevc-ps = { workspace = true, optional = true }
 oxmpeg-codec-hevc-cabac = { workspace = true, optional = true }
 oxmpeg-codec-hevc-dsp = { workspace = true, optional = true }
@@ -77,6 +85,8 @@ oxmpeg-codec-hevc-refs = { workspace = true, optional = true }
 oxmpeg-codec-hevc = { workspace = true, optional = true }
 
 oxmpeg-format-hevc = { workspace = true, optional = true }
+oxmpeg-format-mjpeg-demux = { workspace = true, optional = true }
+oxmpeg-format-rawvideo = { workspace = true, optional = true }
 
 [lints]
 workspace = true

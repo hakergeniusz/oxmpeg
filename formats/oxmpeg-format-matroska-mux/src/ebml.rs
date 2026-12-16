@@ -235,6 +235,7 @@ pub const ID_CUE_TRACK_POSITION: u32 = 0xB7;
 pub const ID_CUE_TRACK: u32 = 0xF7;
 pub const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
 pub const ID_CUE_RELATIVE_POSITION: u32 = 0xF0;
+pub const ID_CUE_DURATION: u32 = 0xB2;
 pub const ID_TAGS: u32 = 0x1254C367;
 pub const ID_TAG: u32 = 0x7373;
 pub const ID_SIMPLE_TAG: u32 = 0x67C8;

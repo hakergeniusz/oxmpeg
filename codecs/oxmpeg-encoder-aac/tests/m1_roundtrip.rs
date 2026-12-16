@@ -323,6 +323,20 @@ fn ffprobe_check(path: &Path, input_samples: usize) {
     );
 }
 
+/// The MP4 edit list trims the tail: the last packet carries the padding
+/// beyond the real input. There is no priming delay to trim (decoded frame k
+/// already reconstructs source frame k).
+#[test]
+fn m1_packets_carry_padding_trim_without_priming() {
+    let input = read_wav_mono(&fixture_path());
+    let packets = encode(&input);
+    assert!(packets.iter().all(|p| p.trim_start == 0));
+    let (last, head) = packets.split_last().unwrap();
+    assert!(head.iter().all(|p| p.trim_end == 0));
+    let media: u64 = packets.iter().map(|p| p.duration as u64).sum();
+    assert_eq!(u64::from(last.trim_end), media - input.len() as u64);
+}
+
 #[test]
 fn m1_encodes_a_decodable_aac_lc_stream() {
     let input = read_wav_mono(&fixture_path());
