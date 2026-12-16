@@ -9,6 +9,8 @@
 
 pub mod container;
 pub mod decoder;
+pub mod encoder;
 pub mod vp8l;
 
 pub use decoder::WebpDecoder;
+pub use encoder::{WebpEncoder, encode_lossless, wrap_webp_lossless};
