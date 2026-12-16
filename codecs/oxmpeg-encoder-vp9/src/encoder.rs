@@ -12,7 +12,11 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat;
 
+use oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS;
+use oxmpeg_codec_vp9::header::default_prob_context;
+use oxmpeg_codec_vp9::prob::{CoefProbArray, adapt_probs};
 use oxmpeg_codec_vp9::refs::MvRefPair;
+use oxmpeg_codec_vp9::types::{CompPredMode, ProbContext};
 
 use crate::header::{
     write_compressed_header, write_compressed_header_inter, write_uncompressed_header,
@@ -52,6 +56,23 @@ pub struct Vp9Encoder {
     /// Whether frames after the first may be coded as inter P-frames. Off
     /// forces every frame to be an intra keyframe (the M4 behaviour).
     inter: bool,
+    /// Whether probability adaptation is enabled (`refresh_frame_context`).
+    adapt: bool,
+    /// Long-term GOLDEN reference (slot 1), refreshed every
+    /// `golden_interval` frames.
+    golden: Option<ReconFrame>,
+    /// Frames between GOLDEN refreshes; 0 disables GOLDEN referencing.
+    golden_interval: usize,
+    /// Frames coded since the GOLDEN reference was last refreshed.
+    frames_since_golden: usize,
+    /// Saved probability context for frame_context_idx 0, the context the
+    /// decoder carries from frame to frame.
+    prob_ctx: ProbContext,
+    /// Saved coefficient probability context.
+    coef_ctx: CoefProbArray,
+    /// Whether the previous frame was a keyframe (selects the adaptation
+    /// update factor, FFmpeg vp9prob.c:48).
+    last_was_keyframe: bool,
     pending: VecDeque<Frame>,
     draining: bool,
     /// Filtered reconstruction of the last coded frame (the LAST reference).
@@ -87,6 +108,12 @@ impl Vp9Encoder {
             .unwrap_or(100)
             .clamp(0, 10000) as u32;
         let inter = builder.options.get_i64("inter").unwrap_or(1) != 0;
+        let adapt = builder.options.get_i64("adapt").unwrap_or(1) != 0;
+        let golden_interval = builder
+            .options
+            .get_i64("golden_interval")
+            .unwrap_or(8)
+            .clamp(0, 1000) as usize;
         Ok(Self {
             width: builder.width,
             height: builder.height,
@@ -94,6 +121,13 @@ impl Vp9Encoder {
             tx_select,
             tx_lambda_pct,
             inter,
+            adapt,
+            golden: None,
+            golden_interval,
+            frames_since_golden: 0,
+            prob_ctx: default_prob_context(),
+            coef_ctx: DEFAULT_COEF_PROBS,
+            last_was_keyframe: false,
             pending: VecDeque::new(),
             draining: false,
             reference: None,
@@ -171,7 +205,29 @@ impl Vp9Encoder {
         } else {
             None
         };
-        let (mut data, tile, is_key) = match &reference {
+        let is_key = reference.is_none();
+        // A keyframe resets every saved probability context to the defaults
+        // (FFmpeg vp9.c:891-902).
+        if is_key {
+            self.prob_ctx = default_prob_context();
+            self.coef_ctx = DEFAULT_COEF_PROBS;
+        }
+        // Reference slots used by this frame: LAST is slot 0, GOLDEN slot 1
+        // (ALTREF is never used and points at LAST). After coding this frame
+        // the golden reference is refreshed every `golden_interval` frames,
+        // so the refresh flag is decided up front.
+        let golden_available = !is_key && self.golden.is_some();
+        let ref_idx = [0u8, if golden_available { 1 } else { 0 }, 0];
+        let refresh_golden = !is_key
+            && self.golden_interval > 0
+            && self.frames_since_golden + 1 >= self.golden_interval;
+        let refresh_flags = if refresh_golden { 0x03u8 } else { 0x01 };
+        let golden = if golden_available {
+            self.golden.as_ref()
+        } else {
+            None
+        };
+        let (mut data, tile) = match &reference {
             None => {
                 let compressed = write_compressed_header(self.tx_select);
                 let tile = write_tile(
@@ -182,6 +238,8 @@ impl Vp9Encoder {
                     self.tx_select,
                     self.tx_lambda_pct,
                     None,
+                    &self.prob_ctx,
+                    &self.coef_ctx,
                 );
                 let mut data = write_uncompressed_header(
                     width,
@@ -189,14 +247,16 @@ impl Vp9Encoder {
                     compressed.len() as u16,
                     self.qp,
                     tile.filter_level,
+                    self.adapt,
                 );
                 data.extend_from_slice(&compressed);
                 data.extend_from_slice(&tile.data);
-                (data, tile, true)
+                (data, tile)
             }
             Some(reference) => {
                 let inter = InterFrame {
                     reference,
+                    golden,
                     prev_mv_grid: self.prev_mv_grid.as_deref(),
                     prev_cols_4x4: self.prev_cols_4x4,
                 };
@@ -209,6 +269,8 @@ impl Vp9Encoder {
                     self.tx_select,
                     self.tx_lambda_pct,
                     Some(&inter),
+                    &self.prob_ctx,
+                    &self.coef_ctx,
                 );
                 let mut data = write_uncompressed_header_inter(
                     width,
@@ -217,12 +279,41 @@ impl Vp9Encoder {
                     self.qp,
                     tile.filter_level,
                     HIGH_PRECISION_MV,
+                    self.adapt,
+                    refresh_flags,
+                    ref_idx,
                 );
                 data.extend_from_slice(&compressed);
                 data.extend_from_slice(&tile.data);
-                (data, tile, false)
+                (data, tile)
             }
         };
+        // Adapt the saved context from this frame's symbol counts, exactly as
+        // the decoder will (FFmpeg vp9.c:1833 / vp9prob.c). The header sent no
+        // probability updates, so the saved context is the frame's context.
+        if self.adapt {
+            adapt_probs(
+                &mut self.prob_ctx,
+                &mut self.coef_ctx,
+                &tile.counts,
+                is_key,
+                self.last_was_keyframe,
+                HIGH_PRECISION_MV,
+                false, // interpolation filter is fixed, not switchable
+                self.tx_select,
+                CompPredMode::SingleRef,
+            );
+        }
+        self.last_was_keyframe = is_key;
+        // Keep the GOLDEN reference in sync with the reference slots: a
+        // keyframe refreshes every slot, and inter frames refresh it every
+        // `golden_interval` frames.
+        if is_key || refresh_golden {
+            self.golden = Some(tile.recon.clone());
+            self.frames_since_golden = 0;
+        } else {
+            self.frames_since_golden += 1;
+        }
         // A frame whose last byte is in 0xc0..=0xff is read as a VP9
         // superframe marker plus index by decoders (libvpx, FFmpeg), which
         // then reject the frame. One zero padding byte keeps it out of the
@@ -336,40 +427,10 @@ mod tests {
         frame
     }
 
-    /// Encode two frames and check that the P-frame's closed-loop
-    /// reconstruction equals the decoder's output for the bitstream.
-    fn check_inter_closed_loop(width: u32, height: u32, qp: u8) {
-        let mut builder = EncoderBuilder::new(CodecId::Vp9, MediaType::Video);
-        builder.width = width;
-        builder.height = height;
-        builder.pixel_format = PixelFormat::Yuv420p;
-        builder.options.set("qp", qp.to_string());
-        let mut enc = Vp9Encoder::new(&builder).unwrap();
-
-        let frames = [
-            shifted_frame(width, height, 0),
-            shifted_frame(width, height, 2),
-        ];
-        let mut packets = Vec::new();
-        for frame in &frames {
-            enc.send_frame(Some(frame)).unwrap();
-            packets.push(enc.receive_packet().unwrap());
-        }
-        assert_eq!(packets[0].flags & PacketFlags::KEY, PacketFlags::KEY);
-        assert_eq!(packets[1].flags & PacketFlags::KEY, PacketFlags::empty());
-
-        let params = CodecParameters::new(CodecId::Vp9, MediaType::Video);
-        let mut dec = Vp9Decoder::new(params).unwrap();
-        let mut decoded = Vec::new();
-        for packet in &packets {
-            dec.send_packet(Some(packet)).unwrap();
-            dec.send_packet(None).unwrap();
-            decoded.push(dec.receive_frame().unwrap());
-        }
-
-        // The encoder's reference after the P frame is its closed-loop recon.
-        let recon = enc.reference.as_ref().expect("reference after two frames");
-        let video = decoded[1].video().unwrap();
+    /// Compare the decoder's output frame against the encoder's closed-loop
+    /// reconstruction, plane by plane.
+    fn assert_recon_matches(decoded: &Frame, recon: &ReconFrame, width: u32, height: u32) {
+        let video = decoded.video().unwrap();
         let uv_w = (width as usize).div_ceil(2);
         let uv_h = (height as usize).div_ceil(2);
         for (index, pw, ph) in [
@@ -396,14 +457,65 @@ mod tests {
         }
     }
 
+    /// Encode a frame chain and check every frame's closed-loop
+    /// reconstruction against the decoder's output for the emitted bitstream.
+    /// With adaptation enabled, one diverged probability count desynchronises
+    /// the arithmetic decoder on the next frame, so this doubles as the
+    /// adaptation test.
+    fn check_stream_closed_loop(width: u32, height: u32, qp: u8, frames: usize, adapt: bool) {
+        let mut builder = EncoderBuilder::new(CodecId::Vp9, MediaType::Video);
+        builder.width = width;
+        builder.height = height;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("qp", qp.to_string());
+        builder.options.set("adapt", u8::from(adapt).to_string());
+        let mut enc = Vp9Encoder::new(&builder).unwrap();
+
+        let params = CodecParameters::new(CodecId::Vp9, MediaType::Video);
+        let mut dec = Vp9Decoder::new(params).unwrap();
+
+        for index in 0..frames {
+            let frame = shifted_frame(width, height, index % 7);
+            enc.send_frame(Some(&frame)).unwrap();
+            let packet = enc.receive_packet().unwrap();
+            let expected_key = if index == 0 {
+                PacketFlags::KEY
+            } else {
+                PacketFlags::empty()
+            };
+            assert_eq!(
+                packet.flags & PacketFlags::KEY,
+                expected_key,
+                "frame {index}"
+            );
+
+            dec.send_packet(Some(&packet)).unwrap();
+            dec.send_packet(None).unwrap();
+            let decoded = dec.receive_frame().unwrap();
+            let recon = enc.reference.as_ref().expect("reference after each frame");
+            assert_recon_matches(&decoded, recon, width, height);
+        }
+    }
+
     #[test]
     fn inter_frame_closed_loop_matches_decoder() {
-        check_inter_closed_loop(320, 240, 60);
+        check_stream_closed_loop(320, 240, 60, 2, false);
     }
 
     /// Odd dimensions exercise the frame-edge partition and clipping rules.
     #[test]
     fn inter_frame_closed_loop_odd_size() {
-        check_inter_closed_loop(65, 65, 90);
+        check_stream_closed_loop(65, 65, 90, 2, false);
+    }
+
+    /// Adaptation on: the saved probability context evolves frame to frame.
+    #[test]
+    fn inter_frame_chain_with_adaptation_matches_decoder() {
+        check_stream_closed_loop(320, 240, 60, 6, true);
+    }
+
+    #[test]
+    fn inter_frame_chain_odd_size_with_adaptation_matches_decoder() {
+        check_stream_closed_loop(65, 65, 90, 4, true);
     }
 }

@@ -13,6 +13,7 @@ use oxmpeg_codec_vp9::data::{
     DEFAULT_SCAN_4X4_NB, DEFAULT_SCAN_8X8, DEFAULT_SCAN_8X8_NB, PARETO8, ROW_SCAN_4X4,
     ROW_SCAN_4X4_NB, ROW_SCAN_8X8, ROW_SCAN_8X8_NB,
 };
+use oxmpeg_codec_vp9::prob::CountContext;
 use oxmpeg_codec_vp9::types::TxSize;
 
 use crate::bool_encoder::BoolEncoder;
@@ -159,6 +160,10 @@ fn write_magnitude(be: &mut BoolEncoder, val: i32, tp: &[u8; 11]) {
 /// `q` is the quantised block in raster order, `p` the
 /// `[band][ctx][3]` probability table for this transform size, plane and
 /// intra/inter class, `nnz` the neighbour context for the first coefficient.
+// Port of FFmpeg's decode_coeffs_b_generic call shape (block, probs, scan,
+// neighbour table, band counts, count sink): the argument list mirrors the
+// decoder's, so bundling it in a struct would obscure the correspondence.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_coeffs_block(
     be: &mut BoolEncoder,
     q: &[i32],
@@ -167,6 +172,8 @@ pub(crate) fn write_coeffs_block(
     scan: &[i16],
     nb: &[[i16; 2]],
     band_counts: &[i16; 6],
+    mut counts: Option<&mut CountContext>,
+    ci: [usize; 3],
 ) -> usize {
     // End of block: one past the last non-zero coefficient in scan order.
     let eob = scan
@@ -189,6 +196,9 @@ pub(crate) fn write_coeffs_block(
             let tp = expand_coef_prob(&p[band][nnz]);
             let more = i < eob;
             be.put(more, tp[0]);
+            if let Some(c) = counts.as_deref_mut() {
+                c.eob[ci[0]][ci[1]][ci[2]][band][nnz][usize::from(more)] += 1;
+            }
             if !more {
                 break;
             }
@@ -198,6 +208,9 @@ pub(crate) fn write_coeffs_block(
         let tp = expand_coef_prob(&p[band][nnz]);
         if val == 0 {
             be.put(false, tp[1]);
+            if let Some(c) = counts.as_deref_mut() {
+                c.coef[ci[0]][ci[1]][ci[2]][band][nnz][0] += 1;
+            }
             cache[rc] = 0;
             band_left -= 1;
             if band_left == 0 {
@@ -213,6 +226,9 @@ pub(crate) fn write_coeffs_block(
             read_eob = false;
         } else {
             be.put(true, tp[1]);
+            if let Some(c) = counts.as_deref_mut() {
+                c.coef[ci[0]][ci[1]][ci[2]][band][nnz][if val.abs() == 1 { 1 } else { 2 }] += 1;
+            }
             write_magnitude(be, val.abs(), &tp);
             band_left -= 1;
             if band_left == 0 {
@@ -260,6 +276,8 @@ mod tests {
                 &DEFAULT_SCAN_4X4,
                 &DEFAULT_SCAN_4X4_NB,
                 &band_counts(TxSize::Tx4x4),
+                None,
+                [0, 0, 0],
             );
             let data = be.finish();
             let mut bd = BoolDecoder::new(&data).expect("stream");
@@ -294,6 +312,8 @@ mod tests {
             &DEFAULT_SCAN_8X8,
             &DEFAULT_SCAN_8X8_NB,
             &band_counts(TxSize::Tx8x8),
+            None,
+            [0, 0, 0],
         );
         let data = be.finish();
         let mut bd = BoolDecoder::new(&data).expect("stream");
