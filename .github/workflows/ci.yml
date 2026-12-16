@@ -95,6 +95,25 @@ jobs:
             sleep $((attempt * 10))
           done
           exit 1
+      # The fate interop tests compare against FFmpeg 9.1's muxer and decoder
+      # behaviour (edit lists, MPEG-TS program probing, Vorbis and HEVC
+      # rounding). Ubuntu 26.04 only packages FFmpeg 8.0.1, so install a
+      # static 9.1 build and put it before apt's binaries on PATH.
+      - name: Install FFmpeg 9.1 for interop tests
+        run: |
+          set -euo pipefail
+          url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-15-12-47/ffmpeg-n9.1-36-g6a99270c64-linux64-gpl-9.1.tar.xz"
+          tarball="$RUNNER_TEMP/ffmpeg-9.1.tar.xz"
+          curl -fsSL --retry 3 --retry-delay 5 "$url" -o "$tarball"
+          echo "17e5b60099628f77abf8960c383f68614004693212834ecea03da6f20309af6a  $tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          tar -xJf "$tarball" --strip-components=1 -C "$RUNNER_TEMP/ffmpeg"
+          version=$("$RUNNER_TEMP/ffmpeg/bin/ffmpeg" -version | sed -n '1p')
+          case "$version" in
+            "ffmpeg version n9.1"*) ;;
+            *) echo "unexpected FFmpeg version: $version" >&2; exit 1 ;;
+          esac
+          echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
@@ -232,7 +251,7 @@ jobs:
 
       - name: Fetch FATE H.264 samples
         if: steps.fate-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 10
+        timeout-minutes: 30
         run: |
           mkdir -p fate-suite
           rsync -a rsync://fate-suite.ffmpeg.org/fate-suite/h264-conformance fate-suite/
@@ -338,9 +357,11 @@ jobs:
         run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
 
       # No continue-on-error: a failed download used to leave the regression
-      # gate green with every vector skipped.
+      # gate green with every vector skipped. The rsync mirror is often slow
+      # from GitHub runners; 10 minutes was too short for a cold cache and
+      # made this required check flake on every PR.
       - name: Download JVT vectors
-        timeout-minutes: 10
+        timeout-minutes: 30
         run: python3 scripts/fetch_jvt.py --jobs 8
 
       # Regression check: compare against committed baselines.
