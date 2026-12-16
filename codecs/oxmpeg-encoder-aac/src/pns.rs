@@ -31,6 +31,64 @@ pub fn lcg_random(previous_val: u32) -> u32 {
     previous_val.wrapping_mul(1664525).wrapping_add(1013904223)
 }
 
+/// Correlation magnitude above which a stereo band counts as coherent: its
+/// L/R content carries one shared image, and substituting independent
+/// per-channel noise would destroy it. The reference NMR coder has an
+/// imaging-safe PNS guard (keep noise only where both channels are noise-like);
+/// the twoloop coder has none, which is why PNS badly regresses correlated
+/// stereo. Uncorrelated noise bands sit near 0, coherent content near 1.
+pub const PNS_STEREO_CORR_THRESHOLD: f32 = 0.5;
+
+/// Bands of a CPE whose L/R content is too coherent for PNS.
+///
+/// The decoder synthesizes each channel's noise from a shared LCG, so the two
+/// channels get independent random vectors. That is the right model for
+/// uncorrelated stereo noise and the wrong one for a coherent image (a
+/// centered tone or identical channels), where it doubles the channel error.
+/// Both channels of a band are blocked together: coding noise in one channel
+/// while the other keeps the coherent signal is no better.
+///
+/// The returned mask is indexed like `band_type` (`w*16 + g`) and is false
+/// outside the current window groups and scalefactor bands.
+pub fn stereo_pns_blocked(
+    sce0: &SingleChannelElement,
+    sce1: &SingleChannelElement,
+    threshold: f32,
+) -> [bool; 128] {
+    let mut blocked = [false; 128];
+    let mut w = 0;
+    while w < sce0.num_windows {
+        let gl = sce0.group_len[w] as usize;
+        let mut start = 0usize;
+        for g in 0..sce0.num_swb {
+            let idx = w * 16 + g;
+            let size = sce0.swb_sizes[g] as usize;
+            if size > 0 {
+                let mut dot = 0.0f64;
+                let mut el = 0.0f64;
+                let mut er = 0.0f64;
+                for w2 in 0..gl {
+                    let off = start + (w + w2) * 128;
+                    let l = &sce0.coeffs[off..off + size];
+                    let r = &sce1.coeffs[off..off + size];
+                    for (&lv, &rv) in l.iter().zip(r) {
+                        let lv = f64::from(lv);
+                        let rv = f64::from(rv);
+                        dot += lv * rv;
+                        el += lv * lv;
+                        er += rv * rv;
+                    }
+                }
+                let denom = (el * er).sqrt();
+                blocked[idx] = denom > 0.0 && (dot / denom).abs() as f32 > threshold;
+            }
+            start += size;
+        }
+        w += gl;
+    }
+    blocked
+}
+
 /// `mark_pns` (`aaccoder.c`): fill `can_pns` and `pns_ener` for one channel
 /// from the psychoacoustic bands and the current lambda.
 pub fn mark_pns(
@@ -110,6 +168,7 @@ pub fn search_for_pns(
     sample_rate: u32,
     bandwidth: u32,
     random_state: &mut u32,
+    blocked: &[bool; 128],
 ) {
     let wlen = 1024 / sce.num_windows;
     let freq_mult = sample_rate as f32 * 0.5 / wlen as f32;
@@ -134,6 +193,15 @@ pub fn search_for_pns(
             let freq = (start - wstart) as f32 * freq_mult;
             let freq_boost = (0.88 * freq / NOISE_LOW_LIMIT).max(1.0);
             if freq < NOISE_LOW_LIMIT || (start - wstart) >= cutoff {
+                if sce.zeroes[idx] == 0 {
+                    prev_sf = sce.sf_idx[idx];
+                }
+                continue;
+            }
+            // Coherent stereo bands: independent per-channel noise would
+            // destroy the shared image.  Keep the scalefactor chain state
+            // exactly as for any other skipped band.
+            if blocked[idx] {
                 if sce.zeroes[idx] == 0 {
                     prev_sf = sce.sf_idx[idx];
                 }
@@ -253,6 +321,48 @@ pub fn search_for_pns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_gate_blocks_coherent_bands_only() {
+        let mut a = SingleChannelElement::default();
+        let mut b = SingleChannelElement::default();
+        // Identical ramp in both channels: every band is fully coherent.
+        for g in 0..a.num_swb {
+            let (start, end) = (a.swb_offset[g] as usize, a.swb_offset[g + 1] as usize);
+            for i in start..end {
+                let v = i as f32 * 0.5 - 3.0;
+                a.coeffs[i] = v;
+                b.coeffs[i] = v;
+            }
+        }
+        let blocked = stereo_pns_blocked(&a, &b, PNS_STEREO_CORR_THRESHOLD);
+        assert!(
+            (0..a.num_swb).all(|g| blocked[g]),
+            "coherent band not blocked"
+        );
+
+        // Independent LCG noise: no band of 32 bins or more may be blocked by
+        // chance (sample correlation of independent vectors scales as
+        // 1/sqrt(size), so the 0.5 gate is ~2.8 sigma at 32 bins; at 16 bins
+        // it is only 2 sigma and occasional false blocks are expected).
+        let mut state_a = 1u32;
+        let mut state_b = 0x9e37_79b9u32;
+        for g in 0..a.num_swb {
+            let (start, end) = (a.swb_offset[g] as usize, a.swb_offset[g + 1] as usize);
+            for i in start..end {
+                state_a = lcg_random(state_a);
+                state_b = lcg_random(state_b);
+                a.coeffs[i] = state_a as i32 as f32;
+                b.coeffs[i] = state_b as i32 as f32;
+            }
+        }
+        let blocked = stereo_pns_blocked(&a, &b, PNS_STEREO_CORR_THRESHOLD);
+        for g in 0..a.num_swb {
+            if a.swb_sizes[g] >= 32 {
+                assert!(!blocked[g], "independent band {g} was blocked");
+            }
+        }
+    }
 
     #[test]
     fn lcg_matches_the_decoders_pns_sequence() {
