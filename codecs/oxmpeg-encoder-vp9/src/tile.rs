@@ -16,13 +16,13 @@
 use oxmpeg_codec_vp9::block::BlockInfo;
 use oxmpeg_codec_vp9::context::{AboveContext, LeftContext};
 use oxmpeg_codec_vp9::data::{
-    BWH_TAB, DEFAULT_COEF_PROBS, INTER_MODE_CTX_LUT, INTER_MODE_CTX_OFF, INTER_MODE_TREE,
-    INTRA_TXFM_TYPE, INTRAMODE_TREE, KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS,
-    SIZE_GROUP,
+    BWH_TAB, INTER_MODE_CTX_LUT, INTER_MODE_CTX_OFF, INTER_MODE_TREE, INTRA_TXFM_TYPE,
+    INTRAMODE_TREE, KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS, SIZE_GROUP,
 };
-use oxmpeg_codec_vp9::header::{FrameHeader, default_prob_context};
+use oxmpeg_codec_vp9::header::FrameHeader;
 use oxmpeg_codec_vp9::loopfilter::loop_filter_frame;
 use oxmpeg_codec_vp9::mvs::{MvSearchCtx, find_ref_mvs};
+use oxmpeg_codec_vp9::prob::{CoefProbArray, CountContext};
 use oxmpeg_codec_vp9::quant::get_ac_quant;
 use oxmpeg_codec_vp9::recon::{FrameBuffer, Plane};
 use oxmpeg_codec_vp9::refs::MvRefPair;
@@ -58,12 +58,16 @@ pub(crate) struct TileResult {
     pub mv_grid: Vec<MvRefPair>,
     /// Loop filter level written in the frame header.
     pub filter_level: u8,
+    /// Symbol counts of this frame, fed to probability adaptation.
+    pub counts: CountContext,
 }
 
 /// Reference state for coding an inter frame.
 pub(crate) struct InterFrame<'a> {
     /// Filtered reconstruction of the previous frame (LAST reference).
     pub reference: &'a ReconFrame,
+    /// Long-term past reconstruction (GOLDEN reference), when available.
+    pub golden: Option<&'a ReconFrame>,
     /// Previous frame's MV grid, used for temporal MV prediction.
     pub prev_mv_grid: Option<&'a [MvRefPair]>,
     /// Previous frame's column count in 4x4 units.
@@ -74,6 +78,7 @@ pub(crate) struct InterFrame<'a> {
 #[derive(Clone, Copy)]
 struct InterCtx<'a> {
     reference: &'a ReconFrame,
+    golden: Option<&'a ReconFrame>,
     prev_mv_grid: Option<&'a [MvRefPair]>,
     prev_cols_4x4: usize,
 }
@@ -107,6 +112,8 @@ struct TileState<'a> {
     mv_grid: Vec<MvRefPair>,
     /// Inter-frame reference state; `None` on keyframes.
     inter: Option<InterCtx<'a>>,
+    /// Symbol counts of the final (committed) syntax, for adaptation.
+    counts: CountContext,
 }
 
 /// Immutable frame parameters shared by every block.
@@ -117,8 +124,10 @@ struct FrameParams<'a> {
     rows_4x4: usize,
     /// Whether this frame is an intra keyframe.
     is_keyframe: bool,
-    /// Frame-level probabilities (defaults: the encoder never updates them).
+    /// Frame-level probabilities (the saved context for this frame).
     prob: ProbContext,
+    /// Coefficient probabilities (the saved context for this frame).
+    coef: CoefProbArray,
     /// Reference sign bias for display order; all false for a single forward
     /// reference.
     sign_bias: [bool; 3],
@@ -211,14 +220,23 @@ fn write_tx_size(
     c: usize,
     max_tx: u8,
     tx: TxSize,
+    counts: Option<&mut CountContext>,
 ) {
     let t = tx as u8;
     match max_tx {
-        1 => be.put(t == 1, tx8p[c]),
+        1 => {
+            be.put(t == 1, tx8p[c]);
+            if let Some(cn) = counts {
+                cn.tx8p[c][t as usize] += 1;
+            }
+        }
         2 => {
             be.put(t != 0, tx16p[c][0]);
             if t != 0 {
                 be.put(t == 2, tx16p[c][1]);
+            }
+            if let Some(cn) = counts {
+                cn.tx16p[c][t as usize] += 1;
             }
         }
         3 => {
@@ -229,6 +247,9 @@ fn write_tx_size(
                     be.put(t == 3, tx32p[c][2]);
                 }
             }
+            if let Some(cn) = counts {
+                cn.tx32p[c][t as usize] += 1;
+            }
         }
         _ => {}
     }
@@ -238,6 +259,9 @@ fn write_tx_size(
 ///
 /// `inter` selects the frame type: `None` writes an intra keyframe, `Some`
 /// writes an inter frame that predicts from the previous reconstruction.
+// Port of the decoder's tile entry (geometry, source, options, reference
+// state, probability contexts): bundling them would obscure the mapping.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_tile(
     width: u32,
     height: u32,
@@ -246,6 +270,8 @@ pub(crate) fn write_tile(
     tx_select: bool,
     tx_lambda_pct: u32,
     inter: Option<&InterFrame<'_>>,
+    prob: &ProbContext,
+    coef: &CoefProbArray,
 ) -> TileResult {
     // Same geometry as `TileDecodeContext::new` in the decoder.
     let cols_4x4 = width.div_ceil(8) as usize * 2;
@@ -256,7 +282,7 @@ pub(crate) fn write_tile(
 
     let mut above = AboveContext::new(cols_4x4, sb_cols);
     above.reset(is_keyframe);
-    let probs = default_prob_context();
+    let probs = prob.clone();
     let mut st = TileState {
         // `BoolEncoder::new` writes the priming bit, which is the tile marker.
         be: BoolEncoder::new(),
@@ -266,9 +292,11 @@ pub(crate) fn write_tile(
         mv_grid: vec![MvRefPair::default(); rows_4x4 * cols_4x4],
         inter: inter.map(|i| InterCtx {
             reference: i.reference,
+            golden: i.golden,
             prev_mv_grid: i.prev_mv_grid,
             prev_cols_4x4: i.prev_cols_4x4,
         }),
+        counts: CountContext::default(),
     };
     let fp = FrameParams {
         src: *src,
@@ -276,9 +304,8 @@ pub(crate) fn write_tile(
         cols_4x4,
         rows_4x4,
         is_keyframe,
-        // The frame header declines every probability update, so the tile
-        // uses the default (unadapted) context for both frame types.
         prob: probs.clone(),
+        coef: *coef,
         sign_bias: [false; 3],
         high_precision_mv: true,
         filter: 1,
@@ -320,6 +347,7 @@ pub(crate) fn write_tile(
         recon: st.recon,
         mv_grid: st.mv_grid,
         filter_level,
+        counts: st.counts,
     }
 }
 
@@ -454,17 +482,36 @@ fn write_partition_blocks(
     bl: usize,
     bp: BlockPartition,
     cheap: bool,
+    record: bool,
     mut blocks: Option<&mut Vec<BlockRec>>,
 ) -> Cost {
     let hbs = 8 >> bl;
     let bs = bs_from_bl_bp(bl, bp as usize);
-    let mut cost = write_block(st, fp, row, col, bs, cheap, blocks.as_deref_mut());
+    let mut cost = write_block(st, fp, row, col, bs, cheap, record, blocks.as_deref_mut());
     // At a row/column overhang the decoder codes only the half block that
     // still intersects the frame.
     if bp == BlockPartition::H && row + hbs < fp.rows_4x4 {
-        cost = cost.merge(write_block(st, fp, row + hbs, col, bs, cheap, blocks));
+        cost = cost.merge(write_block(
+            st,
+            fp,
+            row + hbs,
+            col,
+            bs,
+            cheap,
+            record,
+            blocks,
+        ));
     } else if bp == BlockPartition::V && col + hbs < fp.cols_4x4 {
-        cost = cost.merge(write_block(st, fp, row, col + hbs, bs, cheap, blocks));
+        cost = cost.merge(write_block(
+            st,
+            fp,
+            row,
+            col + hbs,
+            bs,
+            cheap,
+            record,
+            blocks,
+        ));
     }
     cost
 }
@@ -490,7 +537,7 @@ fn plan_sb(
     if bl == 3 {
         // 8x8 is the leaf level: always a full partition tree, always NONE.
         st.be.put(false, p[0]);
-        let cost = write_block(st, fp, row, col, bs_from_bl_bp(bl, 0), true, None);
+        let cost = write_block(st, fp, row, col, bs_from_bl_bp(bl, 0), true, false, None);
         return (Plan::Blocks(BlockPartition::None), cost);
     }
 
@@ -549,7 +596,7 @@ fn plan_sb(
             }
             (Plan::Split(plans), total)
         } else {
-            let cost = write_partition_blocks(&mut trial, fp, row, col, bl, bp, true, None);
+            let cost = write_partition_blocks(&mut trial, fp, row, col, bl, bp, true, false, None);
             (Plan::Blocks(bp), cost)
         };
         // Charge the partition tree symbols to this candidate: the child
@@ -579,13 +626,24 @@ fn emit_sb(
     blocks: &mut Vec<BlockRec>,
 ) -> Cost {
     let hbs = 8 >> bl;
-    let (_, p) = partition_p(st, fp, row, col, bl);
+    let (c, p) = partition_p(st, fp, row, col, bl);
     let cols = fp.cols_4x4;
     let rows = fp.rows_4x4;
 
     if bl == 3 {
         st.be.put(false, p[0]);
-        return write_block(st, fp, row, col, bs_from_bl_bp(bl, 0), false, Some(blocks));
+        // The decoder records the 8x8 leaf's NONE partition.
+        st.counts.partition[0][bl][c][0] += 1;
+        return write_block(
+            st,
+            fp,
+            row,
+            col,
+            bs_from_bl_bp(bl, 0),
+            false,
+            true,
+            Some(blocks),
+        );
     }
 
     match plan {
@@ -597,7 +655,10 @@ fn emit_sb(
             } else {
                 st.be.put(false, p[2]);
             }
-            write_partition_blocks(st, fp, row, col, bl, *bp, false, Some(blocks))
+            // At an overhang the decoder still records the partition type it
+            // derived from the single bit (H or V).
+            st.counts.partition[0][bl][c][*bp as usize] += 1;
+            write_partition_blocks(st, fp, row, col, bl, *bp, false, true, Some(blocks))
         }
         Plan::Split(children) => {
             if col + hbs < cols && row + hbs < rows {
@@ -607,6 +668,9 @@ fn emit_sb(
             } else if row + hbs < rows {
                 st.be.put(true, p[2]);
             }
+            // Corner nodes write no partition bit, but the decoder records
+            // the forced split all the same.
+            st.counts.partition[0][bl][c][BlockPartition::Split as usize] += 1;
             // Corner nodes write no partition bit at all.
             let coords: Vec<(usize, usize)> = if col + hbs < cols && row + hbs < rows {
                 vec![
@@ -727,6 +791,7 @@ fn write_coef_luma(
     above: &mut AboveContext,
     left: &mut LeftContext,
     coefs: &[Vec<i32>],
+    coef: &CoefProbArray,
     mode: IntraMode,
     is_inter: bool,
     col: usize,
@@ -734,9 +799,11 @@ fn write_coef_luma(
     end_x: usize,
     end_y: usize,
     tx_size: TxSize,
+    mut counts: Option<&mut CountContext>,
 ) {
     let tx_step = 1usize << (tx_size as usize);
-    let p = &DEFAULT_COEF_PROBS[tx_size as usize][0][usize::from(is_inter)];
+    let p = &coef[tx_size as usize][0][usize::from(is_inter)];
+    let ci = [tx_size as usize, 0, usize::from(is_inter)];
     // Inter blocks always use the DCT_DCT scan.
     let tx_type = if is_inter {
         0
@@ -766,7 +833,17 @@ fn write_coef_luma(
             for (bj, x_off) in (0..end_x).step_by(tx_step).enumerate() {
                 let idx = bi * blocks_per_row + bj;
                 let nnz = ctx.nnz(x_off, y_off);
-                let eob = write_coeffs_block(be, &coefs[idx], p, nnz, scan, nb, &bc);
+                let eob = write_coeffs_block(
+                    be,
+                    &coefs[idx],
+                    p,
+                    nnz,
+                    scan,
+                    nb,
+                    &bc,
+                    counts.as_deref_mut(),
+                    ci,
+                );
                 ctx.update(x_off, y_off, eob > 0);
             }
         }
@@ -785,15 +862,18 @@ fn write_coef_chroma(
     left: &mut LeftContext,
     plane: usize,
     coefs: &[Vec<i32>],
+    coef: &CoefProbArray,
     is_inter: bool,
     col: usize,
     row: usize,
     end_x: usize,
     end_y: usize,
     uv_tx: TxSize,
+    mut counts: Option<&mut CountContext>,
 ) {
     let tx_step = 1usize << (uv_tx as usize);
-    let p = &DEFAULT_COEF_PROBS[uv_tx as usize][1][usize::from(is_inter)];
+    let p = &coef[uv_tx as usize][1][usize::from(is_inter)];
+    let ci = [uv_tx as usize, 1, usize::from(is_inter)];
     let (scan, nb) = scan_y(uv_tx, 0 /* DCT_DCT */);
     let bc = band_counts(uv_tx);
 
@@ -817,7 +897,17 @@ fn write_coef_chroma(
             for (bj, x_off) in (0..end_x).step_by(tx_step).enumerate() {
                 let idx = bi * blocks_per_row + bj;
                 let nnz = ctx.nnz(x_off, y_off);
-                let eob = write_coeffs_block(be, &coefs[idx], p, nnz, scan, nb, &bc);
+                let eob = write_coeffs_block(
+                    be,
+                    &coefs[idx],
+                    p,
+                    nnz,
+                    scan,
+                    nb,
+                    &bc,
+                    counts.as_deref_mut(),
+                    ci,
+                );
                 ctx.update(x_off, y_off, eob > 0);
             }
         }
@@ -843,8 +933,16 @@ struct CodedBlock {
 /// Intra or inter coding of one block.
 #[derive(Clone, Copy)]
 enum CodedKind {
-    Intra { y: IntraMode, uv: IntraMode },
-    Inter { mode: u8, mv: [i16; 2] },
+    Intra {
+        y: IntraMode,
+        uv: IntraMode,
+    },
+    /// Inter block: reference index (0 = LAST, 1 = GOLDEN), inter mode and MV.
+    Inter {
+        ref_idx: u8,
+        mode: u8,
+        mv: [i16; 2],
+    },
 }
 
 /// Inter mode values as they appear in `INTER_MODE_TREE` (vp9shared.h).
@@ -862,6 +960,9 @@ const NEWMV: u8 = 13;
 /// competes with the inter candidates (ZEROMV, NEARESTMV and, in the full
 /// search, NEWMV with a searched MV). Returns the block's distortion and
 /// coded bits.
+// Mirrors the decoder's block path (state, frame params, position, size,
+// search flags, output records).
+#[allow(clippy::too_many_arguments)]
 fn write_block(
     st: &mut TileState<'_>,
     fp: &FrameParams<'_>,
@@ -869,6 +970,7 @@ fn write_block(
     col: usize,
     bs: BlockSize,
     cheap: bool,
+    record: bool,
     blocks: Option<&mut Vec<BlockRec>>,
 ) -> Cost {
     let bits_before = st.be.output_bits();
@@ -931,7 +1033,7 @@ fn write_block(
             skip: coded.coefs.is_empty(),
             is_inter: matches!(coded.kind, CodedKind::Inter { .. }),
             ref_frame: match coded.kind {
-                CodedKind::Inter { .. } => 0,
+                CodedKind::Inter { ref_idx, .. } => ref_idx as i8,
                 CodedKind::Intra { .. } => -1,
             },
             inter_mode: match coded.kind {
@@ -956,6 +1058,7 @@ fn write_block(
         bs,
         end_x,
         end_y,
+        if record { Some(&mut st.counts) } else { None },
     );
     commit_block_contexts(
         &mut st.above,
@@ -1069,63 +1172,71 @@ fn rd_search_inter_frame(
             );
 
     if let Some(inter) = st.inter {
-        let pmv = predicted_mv(
-            fp,
-            Some(inter),
-            &st.mv_grid,
-            &st.above,
-            &st.left,
-            row,
-            col,
-            bs,
-        );
-        let mut candidates: Vec<(u8, [i16; 2])> = vec![(ZEROMV, [0, 0]), (NEARESTMV, pmv)];
-        if !cheap {
-            let searched = adjust_mv_for_hp(
-                search_mv(inter.reference, &fp.src, row, col, bs, pmv),
-                pmv,
-                fp.high_precision_mv,
-            );
-            if searched != pmv && searched != [0, 0] {
-                candidates.push((NEWMV, searched));
-            }
+        // LAST always, GOLDEN when a long-term reference is available.
+        let mut refs: Vec<(u8, &ReconFrame)> = vec![(0, inter.reference)];
+        if let Some(golden) = inter.golden {
+            refs.push((1, golden));
         }
-        for (mode, mv) in candidates {
-            restore_all(&mut st.recon);
-            let (coefs, sse) = process_block_inter(
-                &mut st.recon,
-                &fp.src,
-                inter.reference,
-                row,
-                col,
-                bs,
-                mv,
-                fp.qp,
-                TxSize::Tx4x4,
-                fp.filter,
-            );
-            let kind = CodedKind::Inter { mode, mv };
-            let bits = syntax_bits(
-                st,
+        for (ref_idx, reference) in refs {
+            let pmv = predicted_mv(
                 fp,
-                kind,
-                &coefs,
-                TxSize::Tx4x4,
+                Some(inter),
+                &st.mv_grid,
+                &st.above,
+                &st.left,
                 row,
                 col,
                 bs,
-                end_x,
-                end_y,
+                ref_idx,
             );
-            let rd = sse as f64 + lambda * bits;
-            if rd < best_rd {
-                best_rd = rd;
-                best = CodedBlock {
+            let mut candidates: Vec<(u8, [i16; 2])> = vec![(ZEROMV, [0, 0]), (NEARESTMV, pmv)];
+            if !cheap {
+                let searched = adjust_mv_for_hp(
+                    search_mv(reference, &fp.src, row, col, bs, pmv),
+                    pmv,
+                    fp.high_precision_mv,
+                );
+                if searched != pmv && searched != [0, 0] {
+                    candidates.push((NEWMV, searched));
+                }
+            }
+            for (mode, mv) in candidates {
+                restore_all(&mut st.recon);
+                let (coefs, sse) = process_block_inter(
+                    &mut st.recon,
+                    &fp.src,
+                    reference,
+                    row,
+                    col,
+                    bs,
+                    mv,
+                    fp.qp,
+                    TxSize::Tx4x4,
+                    fp.filter,
+                );
+                let kind = CodedKind::Inter { ref_idx, mode, mv };
+                let bits = syntax_bits(
+                    st,
+                    fp,
                     kind,
-                    coefs,
-                    sse,
-                    tx_size: TxSize::Tx4x4,
-                };
+                    &coefs,
+                    TxSize::Tx4x4,
+                    row,
+                    col,
+                    bs,
+                    end_x,
+                    end_y,
+                );
+                let rd = sse as f64 + lambda * bits;
+                if rd < best_rd {
+                    best_rd = rd;
+                    best = CodedBlock {
+                        kind,
+                        coefs,
+                        sse,
+                        tx_size: TxSize::Tx4x4,
+                    };
+                }
             }
         }
     }
@@ -1150,12 +1261,17 @@ fn rd_search_inter_frame(
             best.coefs = coefs;
             best.sse = sse;
         }
-        CodedKind::Inter { mv, .. } => {
+        CodedKind::Inter { ref_idx, mv, .. } => {
             let inter = st.inter.expect("inter candidate on an inter frame");
+            let reference = if ref_idx == 1 {
+                inter.golden.expect("golden reference on a golden block")
+            } else {
+                inter.reference
+            };
             let (coefs, sse) = process_block_inter(
                 &mut st.recon,
                 &fp.src,
-                inter.reference,
+                reference,
                 row,
                 col,
                 bs,
@@ -1185,6 +1301,7 @@ fn predicted_mv(
     row: usize,
     col: usize,
     bs: BlockSize,
+    ref_idx: u8,
 ) -> [i16; 2] {
     let Some(inter) = inter else {
         return [0, 0];
@@ -1216,7 +1333,7 @@ fn predicted_mv(
         &above.mv,
         &left.mv,
         &mut pmv,
-        0,  // ref_idx: LAST
+        ref_idx as i8,
         0,  // z
         0,  // idx: nearest
         -1, // sb: block level
@@ -1372,6 +1489,7 @@ fn syntax_bits(
         bs,
         end_x,
         end_y,
+        None,
     );
     be.output_bits() - before
 }
@@ -1382,6 +1500,9 @@ fn syntax_bits(
 /// not applied here (see `commit_block_contexts`), so the same function
 /// scores candidates on scratch copies and writes the winner for real.
 #[allow(clippy::too_many_arguments)]
+// `counts` is reborrowed (`as_deref_mut`) for every plane of the block: it is
+// used again after each call, so it must not be moved.
+#[allow(clippy::needless_option_as_deref)]
 fn write_block_bits(
     be: &mut BoolEncoder,
     above: &mut AboveContext,
@@ -1397,6 +1518,7 @@ fn write_block_bits(
     bs: BlockSize,
     end_x: usize,
     end_y: usize,
+    mut counts: Option<&mut CountContext>,
 ) {
     let row7 = (row >> 1) & 7;
     let skip = coefs.is_empty();
@@ -1407,6 +1529,9 @@ fn write_block_bits(
         + usize::from(above.skip.get(col).copied().unwrap_or(0)))
     .min(2);
     be.put(skip, fp.skip_probs[skip_c]);
+    if let Some(cn) = counts.as_deref_mut() {
+        cn.skip[skip_c][usize::from(skip)] += 1;
+    }
 
     // --- intra/inter flag (inter frames only) ---
     if !fp.is_keyframe {
@@ -1425,6 +1550,9 @@ fn write_block_bits(
             0
         };
         be.put(!is_intra, fp.prob.intra[c.min(3)]);
+        if let Some(cn) = counts.as_deref_mut() {
+            cn.intra[c.min(3)][usize::from(!is_intra)] += 1;
+        }
     }
 
     // --- transform size ---
@@ -1434,7 +1562,16 @@ fn write_block_bits(
         // residuals.
         if max_tx > 0 && (is_intra || !skip) {
             let c = tx_size_ctx(above, left, row, col, max_tx);
-            write_tx_size(be, fp.tx8p, fp.tx16p, fp.tx32p, c, max_tx, tx_size);
+            write_tx_size(
+                be,
+                fp.tx8p,
+                fp.tx16p,
+                fp.tx32p,
+                c,
+                max_tx,
+                tx_size,
+                counts.as_deref_mut(),
+            );
         }
     }
 
@@ -1452,18 +1589,45 @@ fn write_block_bits(
                 write_intra_mode(be, y, &fp.prob.y_mode[sz]);
                 let last_y = (y as usize).min(9);
                 write_intra_mode(be, uv, &fp.prob.uv_mode[last_y]);
+                if let Some(cn) = counts.as_deref_mut() {
+                    cn.y_mode[sz][y as usize] += 1;
+                    cn.uv_mode[last_y][uv as usize] += 1;
+                }
             }
         }
-        CodedKind::Inter { mode, mv } => {
+        CodedKind::Inter { ref_idx, mode, mv } => {
             let c0 = single_ref_ctx_0(above, left, col, row7, row > 0, col > 0, 0);
-            be.put(false, fp.prob.single_ref[c0][0]); // LAST
+            let is_last = ref_idx == 0;
+            // First bit: 0 = LAST, 1 = GOLDEN or ALTREF.
+            be.put(!is_last, fp.prob.single_ref[c0][0]);
+            if let Some(cn) = counts.as_deref_mut() {
+                cn.single_ref[c0][0][usize::from(!is_last)] += 1;
+            }
+            if !is_last {
+                // Second bit: 0 = GOLDEN, 1 = ALTREF (only GOLDEN is used).
+                let c2 = single_ref_ctx_1(above, left, col, row7, row > 0, col > 0, 0);
+                be.put(false, fp.prob.single_ref[c2][1]);
+                if let Some(cn) = counts.as_deref_mut() {
+                    cn.single_ref[c2][1][0] += 1;
+                }
+            }
             let c = inter_mode_ctx(above, left, row7, col, bs);
             for (node, bit) in tree_path(&INTER_MODE_TREE, mode as i8) {
                 be.put(bit, fp.prob.mv_mode[c][node]);
             }
+            if let Some(cn) = counts.as_deref_mut() {
+                cn.mv_mode[c][(mode - 10) as usize] += 1;
+            }
             if mode == NEWMV {
-                let pmv = predicted_mv(fp, inter, grid, above, left, row, col, bs);
-                write_mv(be, mv, pmv, &fp.prob, fp.high_precision_mv);
+                let pmv = predicted_mv(fp, inter, grid, above, left, row, col, bs, ref_idx);
+                write_mv(
+                    be,
+                    mv,
+                    pmv,
+                    &fp.prob,
+                    fp.high_precision_mv,
+                    counts.as_deref_mut(),
+                );
             }
         }
     }
@@ -1478,7 +1642,19 @@ fn write_block_bits(
             CodedKind::Inter { .. } => IntraMode::DcPred,
         };
         write_coef_luma(
-            be, above, left, &coefs.y, y_mode, is_inter, col, row, end_x, end_y, tx_size,
+            be,
+            above,
+            left,
+            &coefs.y,
+            &fp.coef,
+            y_mode,
+            is_inter,
+            col,
+            row,
+            end_x,
+            end_y,
+            tx_size,
+            counts.as_deref_mut(),
         );
         let uv_tx = uv_tx_size(bs, tx_size, true, true);
         write_coef_chroma(
@@ -1487,12 +1663,14 @@ fn write_block_bits(
             left,
             1,
             &coefs.u,
+            &fp.coef,
             is_inter,
             col,
             row,
             end_x >> 1,
             end_y >> 1,
             uv_tx,
+            counts.as_deref_mut(),
         );
         write_coef_chroma(
             be,
@@ -1500,12 +1678,14 @@ fn write_block_bits(
             left,
             2,
             &coefs.v,
+            &fp.coef,
             is_inter,
             col,
             row,
             end_x >> 1,
             end_y >> 1,
             uv_tx,
+            counts.as_deref_mut(),
         );
     }
 }
@@ -1579,6 +1759,10 @@ fn commit_block_contexts(
 
     // Inter-frame context: 1 entry per 4x4 for intra/comp/ref, 1 per 8x8 for
     // the mode context.
+    let ref_idx = match block.kind {
+        CodedKind::Inter { ref_idx, .. } => ref_idx,
+        CodedKind::Intra { .. } => 0,
+    };
     for i in 0..w4 {
         let c = col + i;
         if c < above.intra.len() {
@@ -1588,7 +1772,7 @@ fn commit_block_contexts(
             above.comp[c] = 0;
         }
         if is_inter && c < above.ref_frame.len() {
-            above.ref_frame[c] = 0; // LAST
+            above.ref_frame[c] = ref_idx;
         }
     }
     let bw = BWH_TAB[1][bs as usize][0] as usize;
@@ -1605,7 +1789,7 @@ fn commit_block_contexts(
             left.intra[r] = u8::from(!is_inter);
             left.comp[r] = 0;
             if is_inter {
-                left.ref_frame[r] = 0; // LAST
+                left.ref_frame[r] = ref_idx;
             }
             left.y_mode[r] = mode_ctx_val;
         }
@@ -1629,9 +1813,9 @@ fn update_mv_ctx(
     row7: usize,
 ) {
     let is_intra = matches!(block.kind, CodedKind::Intra { .. });
-    let mv = match block.kind {
-        CodedKind::Inter { mv, .. } => mv,
-        CodedKind::Intra { .. } => [0, 0],
+    let (mv, ref_idx) = match block.kind {
+        CodedKind::Inter { mv, ref_idx, .. } => (mv, ref_idx),
+        CodedKind::Intra { .. } => ([0, 0], 0),
     };
     let w4 = BWH_TAB[1][bs as usize][0] as usize;
     let h4 = BWH_TAB[1][bs as usize][1] as usize;
@@ -1667,7 +1851,7 @@ fn update_mv_ctx(
                 } else {
                     MvRefPair {
                         mv: [mv, [0, 0]],
-                        ref_frame: [0, -1],
+                        ref_frame: [ref_idx as i8, -1],
                     }
                 };
             }
@@ -1728,6 +1912,99 @@ fn single_ref_ctx_0(
             1 + usize::from(fcr == 0 || left.ref_frame[row7] == 0)
         } else {
             4 * usize::from(left.ref_frame[row7] == 0)
+        }
+    } else {
+        2
+    }
+}
+
+/// Single-reference context for the second reference bit (GOLDEN vs
+/// ALTREF), mirroring FFmpeg vp9block.c:500-573. `fcr` is `fix_comp_ref`
+/// (0 when compound prediction is not allowed, as in these bitstreams).
+fn single_ref_ctx_1(
+    above: &AboveContext,
+    left: &LeftContext,
+    col: usize,
+    row7: usize,
+    have_a: bool,
+    have_l: bool,
+    fcr: u8,
+) -> usize {
+    if have_a {
+        if have_l {
+            let ai = above.intra.get(col).copied().unwrap_or(1) != 0;
+            let li = left.intra[row7] != 0;
+            if li {
+                if ai {
+                    return 2;
+                }
+                let ac = above.comp.get(col).copied().unwrap_or(0) != 0;
+                if ac {
+                    return 1 + 2
+                        * (fcr == 1 || above.ref_frame.get(col).copied().unwrap_or(0) == 1)
+                            as usize;
+                }
+                let ar = above.ref_frame.get(col).copied().unwrap_or(0);
+                return if ar == 0 { 3 } else { 4 * (ar == 1) as usize };
+            } else if ai {
+                let lc = left.comp[row7] != 0;
+                if lc {
+                    return 1 + 2 * (fcr == 1 || left.ref_frame[row7] == 1) as usize;
+                }
+                let lr = left.ref_frame[row7];
+                return if lr == 0 { 3 } else { 4 * (lr == 1) as usize };
+            }
+            let ac = above.comp.get(col).copied().unwrap_or(0) != 0;
+            let lc = left.comp[row7] != 0;
+            let lr = left.ref_frame[row7];
+            let ar = above.ref_frame.get(col).copied().unwrap_or(0);
+            if ac {
+                if lc {
+                    if lr == ar {
+                        3 * (fcr == 1 || lr == 1) as usize
+                    } else {
+                        2
+                    }
+                } else if lr == 0 {
+                    1 + 2 * (fcr == 1 || ar == 1) as usize
+                } else {
+                    3 * (lr == 1) as usize + (fcr == 1 || ar == 1) as usize
+                }
+            } else if lc {
+                if ar == 0 {
+                    1 + 2 * (fcr == 1 || lr == 1) as usize
+                } else {
+                    3 * (ar == 1) as usize + (fcr == 1 || lr == 1) as usize
+                }
+            } else if ar == 0 {
+                if lr == 0 { 3 } else { 4 * (lr == 1) as usize }
+            } else if lr == 0 {
+                4 * (ar == 1) as usize
+            } else {
+                2 * (lr == 1) as usize + 2 * (ar == 1) as usize
+            }
+        } else {
+            let ai = above.intra.get(col).copied().unwrap_or(1) != 0;
+            let ac = above.comp.get(col).copied().unwrap_or(0) != 0;
+            let ar = above.ref_frame.get(col).copied().unwrap_or(0);
+            if ai || (!ac && ar == 0) {
+                2
+            } else if ac {
+                3 * (fcr == 1 || ar == 1) as usize
+            } else {
+                4 * (ar == 1) as usize
+            }
+        }
+    } else if have_l {
+        let li = left.intra[row7] != 0;
+        let lc = left.comp[row7] != 0;
+        let lr = left.ref_frame[row7];
+        if li || (!lc && lr == 0) {
+            2
+        } else if lc {
+            3 * (fcr == 1 || lr == 1) as usize
+        } else {
+            4 * (lr == 1) as usize
         }
     } else {
         2
@@ -1911,6 +2188,7 @@ mod tests {
     use super::*;
     use oxmpeg_codec::decoder::{CodecParameters, Decoder};
     use oxmpeg_codec_vp9::decoder::Vp9Decoder;
+    use oxmpeg_codec_vp9::header::default_prob_context;
     use oxmpeg_core::codec_id::CodecId;
     use oxmpeg_core::media_type::MediaType;
     use oxmpeg_core::packet::Packet;
@@ -1961,6 +2239,7 @@ mod tests {
             compressed.len() as u16,
             qp,
             filter_level,
+            false,
         );
         data.extend_from_slice(&compressed);
         data.extend_from_slice(tile);
@@ -1984,7 +2263,17 @@ mod tests {
             let (y, u, v) = gradient(width, height);
             let src = source(&y, &u, &v, width, height);
             let qp = 60u8;
-            let tile = write_tile(width as u32, height as u32, qp, &src, true, 100, None);
+            let tile = write_tile(
+                width as u32,
+                height as u32,
+                qp,
+                &src,
+                true,
+                100,
+                None,
+                &default_prob_context(),
+                &oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS,
+            );
             let frame = decode_frame(
                 width as u32,
                 height as u32,
