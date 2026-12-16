@@ -6,9 +6,8 @@
 //!
 //! ## Supported pixel formats
 //!
-//! AV1 Profile 0 (8-bit 420) and Profile 0 (10-bit 420) are fully supported.
-//! 8-bit 422/444/monochrome are also handled. 10-bit 422/444 and 12-bit content
-//! (Profile 2) require `PixelFormat` variants that oxmpeg doesn't have yet.
+//! Every 8/10/12-bit AV1 layout maps onto an existing oxmpeg `PixelFormat`:
+//! 4:2:0/4:2:2/4:4:4 at 8, 10 and 12 bits, plus 8/10/12-bit monochrome.
 
 use std::collections::VecDeque;
 use std::ffi::c_int;
@@ -57,11 +56,17 @@ fn map_pixel_format(layout: Dav1dPixelLayout, bpc: c_int) -> Result<PixelFormat>
     match (layout, bpc) {
         (DAV1D_PIXEL_LAYOUT_I420, 8) => Ok(PixelFormat::Yuv420p),
         (DAV1D_PIXEL_LAYOUT_I420, 10) => Ok(PixelFormat::Yuv420p10le),
+        (DAV1D_PIXEL_LAYOUT_I420, 12) => Ok(PixelFormat::Yuv420p12le),
         (DAV1D_PIXEL_LAYOUT_I422, 8) => Ok(PixelFormat::Yuv422p),
+        (DAV1D_PIXEL_LAYOUT_I422, 10) => Ok(PixelFormat::Yuv422p10le),
+        (DAV1D_PIXEL_LAYOUT_I422, 12) => Ok(PixelFormat::Yuv422p12le),
         (DAV1D_PIXEL_LAYOUT_I444, 8) => Ok(PixelFormat::Yuv444p),
+        (DAV1D_PIXEL_LAYOUT_I444, 10) => Ok(PixelFormat::Yuv444p10le),
+        (DAV1D_PIXEL_LAYOUT_I444, 12) => Ok(PixelFormat::Yuv444p12le),
         (DAV1D_PIXEL_LAYOUT_I400, 8) => Ok(PixelFormat::Gray8),
-        // 10-bit 422/444 and all 12-bit layouts need PixelFormat variants
-        // that oxmpeg doesn't have yet (AV1 Profile 2 / Professional).
+        (DAV1D_PIXEL_LAYOUT_I400, 10) => Ok(PixelFormat::Gray10le),
+        (DAV1D_PIXEL_LAYOUT_I400, 12) => Ok(PixelFormat::Gray12le),
+        // AV1 only defines 8/10/12-bit depths; anything else is malformed.
         _ => {
             tracing::warn!("unsupported rav1d pixel format: layout={layout:?} bpc={bpc}");
             Err(Error::PatchwelcomeNotImplemented)
@@ -70,10 +75,14 @@ fn map_pixel_format(layout: Dav1dPixelLayout, bpc: c_int) -> Result<PixelFormat>
 }
 
 /// Chroma dimensions for a given layout.
+///
+/// Subsampled planes round up, matching `AV_CEIL_RSHIFT` (dav1d allocates
+/// `(w + 1) >> 1` chroma samples for odd luma dimensions, e.g. a 1x1 4:2:0
+/// picture still has one chroma sample).
 fn chroma_dims(layout: Dav1dPixelLayout, w: usize, h: usize) -> (usize, usize) {
     match layout {
-        DAV1D_PIXEL_LAYOUT_I420 => (w / 2, h / 2),
-        DAV1D_PIXEL_LAYOUT_I422 => (w / 2, h),
+        DAV1D_PIXEL_LAYOUT_I420 => (w.div_ceil(2), h.div_ceil(2)),
+        DAV1D_PIXEL_LAYOUT_I422 => (w.div_ceil(2), h),
         DAV1D_PIXEL_LAYOUT_I444 => (w, h),
         _ => (0, 0), // I400 monochrome
     }
