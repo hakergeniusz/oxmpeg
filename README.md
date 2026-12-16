@@ -25,6 +25,37 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 
 ## Performance
 
+### H.264 decode vs FFmpeg (preliminary, 2026-12-15)
+
+Preliminary single-CPU result, not publishable precision: hyperfine mean of
+10 runs after 3 warmups on a 1080p25 H.264 clip (250 frames, 10 s), pinned
+to one CPU (`taskset -c 0`, `-threads 1` / `OXMPEG_THREADS=1`), discarding
+demux + decode + framecrc output to `/dev/null`, on a 12th Gen Intel
+Core i5-12400F.
+
+| Decoder (1 CPU) | Mean +/- stddev |
+|---|---|
+| Oxmpeg framecrc (pinned) | 2.711 +/- 0.363 s |
+| FFmpeg system optimized n9.1 | 0.821 +/- 0.087 s |
+| FFmpeg `ffmpeg_g` DEBUG no-opt/no-asm | 4.559 +/- 0.714 s |
+
+That is roughly 3.3x the wall time of system FFmpeg n9.1 in this gated-start
+run. The `ffmpeg_g` DEBUG bar is
+`--disable-optimizations --enable-debug=3 --disable-asm`; it is not
+representative of optimized FFmpeg releases, and beating it does not mean
+beating released FFmpeg.
+
+Caveat: the run was gated at start (1-min loadavg < 3), but load rose during
+the window, so the run script flagged the results as suspect and due for a
+re-run on a machine that stays quiet for the whole window. Stddevs are
+10.6-15.7% of the means (Oxmpeg 13.4%, system FFmpeg 10.6%, DEBUG 15.7%).
+Treat the ratios above as preliminary until that quiet re-run exists.
+Multi-threaded throughput is not measured here.
+
+<img src="decode-bench-2026-12-15.svg" alt="Preliminary bar chart: Oxmpeg 2.711 +/- 0.363 s, FFmpeg system optimized n9.1 0.821 +/- 0.087 s, FFmpeg ffmpeg_g DEBUG no-opt/no-asm 4.559 +/- 0.714 s, single CPU, 1080p H.264 decode" width="720">
+
+### Measured profile
+
 Current measured profile (single-threaded, pinned release binaries, 2026-12):
 
 | Vector | Content | Wall |
@@ -39,8 +70,9 @@ Current measured profile (single-threaded, pinned release binaries, 2026-12):
 Recent measured wins, each with bit-identical output: HEVC decode of the 4K
 sample went 673 ms -> 306 ms (-36.4% instructions) from size-specialized IDCT
 kernels; `src19td` went 5.13 s -> 3.07 s; H.264 10-bit motion compensation
-dropped 27.7-30.9% of instructions. See [PERF_PROFILE.md](PERF_PROFILE.md) for
-hotspot tables.
+dropped 27.7-30.9% of instructions; HEVC intra prediction (`8d8e610`) dropped
+17.4% of instructions on the `food.hevc` 4K sample. See
+[PERF_PROFILE.md](PERF_PROFILE.md) for hotspot tables.
 
 Historical snapshot (2026-04-05, Phase 7, Big Buck Bunny 1080p, 10 s, 10 runs) -
 kept for context, not a current benchmark. At that time Oxmpeg was about
