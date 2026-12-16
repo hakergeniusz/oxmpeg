@@ -1,4 +1,7 @@
-//! Bitrate-based rate control for the H.264 encoder.
+//! Rate control for the H.264 encoder: bitrate targeting, constant quality
+//! ("CRF") and an optional VBV constraint.
+//!
+//! # Bitrate mode (`bitrate` / `target_bitrate`)
 //!
 //! VBV-lite model with per-picture-type allocation: a picture's share of
 //! the frame budget is `PICTURE_WEIGHT` times the average picture of the
@@ -34,7 +37,44 @@
 //! writes each picture's record (type, QP, bits, complexity, POC,
 //! `frame_num`) to the log file, and pass 2 is a fresh encode that reads the
 //! file and installs the same [`TwoPassPlan`], so neither pass holds the
-//! sequence in memory.
+//! sequence in memory. Pass 1 is a pure analysis pass: it rejects `crf`
+//! (pass 2 anchors on the header QP and reads raw sizes) and ignores the VBV
+//! constraint, whose QP raises would distort the measurements and whose
+//! bucket belongs to the emitted pass 2 output.
+//!
+//! # Constant-quality mode (`crf`)
+//!
+//! `crf` (0..=51) is this encoder's own quality target on the QP scale - the
+//! QP an average-complexity picture is coded at - and is *not* x264's rate
+//! factor; no bit-exactness with x264 is claimed. Each picture's
+//! spatial complexity `C` (the mean absolute luma gradient, see
+//! [`luma_complexity`]) shifts the QP against a running average `C_ref`:
+//!
+//! ```text
+//! qp = clamp(crf - QCOMP * 6 * log2(C / C_ref), crf - 6, crf + 6)
+//! ```
+//!
+//! with `C_ref` an exponential moving average (alpha 1/4) of `log2(C)`,
+//! seeded by the first picture, and QCOMP = 0.6. A picture twice as complex
+//! as the running average is coded 3.6 QP finer, half as complex 3.6 QP
+//! coarser; the final clamp to 0..=51 also applies. Because the reference
+//! tracks the stream, the average QP stays near `crf`, so quality tracks the
+//! target without a bitrate target. The B-picture `b_qp_offset` still
+//! applies on top, and `crf` wins over `bitrate` when both are set. PAFF
+//! field coding bypasses this controller, so the encoder rejects `crf`
+//! together with `interlaced=paff` instead of silently ignoring it.
+//!
+//! # VBV (`maxrate` / `bufsize`)
+//!
+//! An optional leaky-bucket constraint, independent of the mode: the bucket
+//! starts full at `bufsize` bits, refills at `maxrate` bits/s (one frame's
+//! worth per coded picture) and drains by each picture's size. Below half
+//! full, the picture QP is raised by `3 * log2(half_full / fullness)` QP,
+//! capped at 9, to keep the bucket from underflowing. With only a `bufsize`
+//! the refill rate is `maxrate`, else `bitrate`, else one bucket per second;
+//! with only a `maxrate` the bucket holds one second. The constraint is
+//! best effort, not a hard cap, and it is not applied to PAFF field coding
+//! (rejected) or to analysis pictures (parked, since they are discarded).
 
 use oxmpeg_codec::encoder::EncoderBuilder;
 use oxmpeg_core::error::{Error, Result};
@@ -64,6 +104,15 @@ pub const TWO_PASS_MIN_SCALE: f64 = 0.25;
 pub const TWO_PASS_MAX_SCALE: f64 = 4.0;
 /// Floor of a two-pass picture target, in bits, to keep `log2(c / t)` finite.
 pub const TWO_PASS_MIN_TARGET: f64 = 100.0;
+/// Complexity compensation exponent of the CRF mode: QP moves by
+/// `-QCOMP * 6` per octave of complexity relative to the running average.
+pub const QCOMP: f64 = 0.6;
+/// Largest QP offset the CRF complexity term may apply in either direction.
+pub const CRF_MAX_QP_OFFSET: f64 = 6.0;
+/// Gain of the VBV protective term, in QP per octave of buffer deficit.
+pub const VBV_GAIN: f64 = 3.0;
+/// Largest QP raise the VBV protective term may apply.
+pub const VBV_MAX_QP_OFFSET: f64 = 9.0;
 
 /// Which picture type one coded picture is, for the bit allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -739,6 +788,169 @@ impl RateControl {
     }
 }
 
+/// Spatial complexity of a luma plane: the mean absolute gradient
+/// (`|p(x,y) - p(x-1,y)| + |p(x,y) - p(x,y-1)|`) over the visible
+/// `width` x `height` area of a `stride`-wide buffer. 1.0 (the neutral value
+/// for a log-domain measure) when the area is empty or the buffer too small.
+pub fn luma_complexity(luma: &[u8], stride: usize, width: usize, height: usize) -> f64 {
+    if width == 0 || height == 0 || width > stride || luma.len() < stride * height {
+        return 1.0;
+    }
+    let mut sum: u64 = 0;
+    for y in 0..height {
+        let row = &luma[y * stride..y * stride + width];
+        sum += row
+            .windows(2)
+            .map(|w| u64::from(w[0].abs_diff(w[1])))
+            .sum::<u64>();
+        if y > 0 {
+            let prev = &luma[(y - 1) * stride..(y - 1) * stride + width];
+            sum += row
+                .iter()
+                .zip(prev)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum::<u64>();
+        }
+    }
+    sum as f64 / (width * height) as f64
+}
+
+/// Constant-quality ("CRF") controller; see the module docs for the model.
+#[derive(Debug, Clone)]
+pub struct CrfControl {
+    /// Quality target on the QP scale the adaptation moves around.
+    base_qp: f64,
+    /// Running average of `log2(complexity)`, seeded by the first picture.
+    log2_ref: Option<f64>,
+    /// QP handed out for the last picture, before the B-picture offset.
+    last_qp: u8,
+}
+
+impl CrfControl {
+    /// Controller targeting `base_qp` for an average-complexity picture.
+    pub fn new(base_qp: u8) -> Self {
+        Self {
+            base_qp: f64::from(base_qp),
+            log2_ref: None,
+            last_qp: base_qp,
+        }
+    }
+
+    /// QP for a picture of the given spatial complexity: the target shifted
+    /// against the running average complexity, clamped to the target +-6 and
+    /// to 0..=51. Updates the running average with this picture.
+    pub fn qp_for_picture(&mut self, complexity: f64) -> u8 {
+        let log2_c = complexity.max(1.0).log2();
+        let reference = *self.log2_ref.get_or_insert(log2_c);
+        let offset =
+            (-QCOMP * 6.0 * (log2_c - reference)).clamp(-CRF_MAX_QP_OFFSET, CRF_MAX_QP_OFFSET);
+        self.log2_ref = Some(EMA_ALPHA * log2_c + (1.0 - EMA_ALPHA) * reference);
+        self.last_qp = (self.base_qp + offset).round().clamp(0.0, 51.0) as u8;
+        self.last_qp
+    }
+
+    /// Forget the running complexity reference, so the next session starts
+    /// exactly like a freshly built controller.
+    pub fn reset(&mut self) {
+        self.log2_ref = None;
+        self.last_qp = self.base_qp.round().clamp(0.0, 51.0) as u8;
+    }
+}
+
+/// VBV parameters resolved from the builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VbvConfig {
+    /// Maximum bits per second the bucket refills at.
+    pub maxrate_bps: u64,
+    /// Bucket size in bits.
+    pub bufsize_bits: u64,
+}
+
+/// Resolve the optional VBV constraint from `vbv_maxrate` / `maxrate` and
+/// `vbv_bufsize` / `bufsize`. With only a buffer size the refill rate is the
+/// target bitrate when one is set, else one bucket per second; with only a
+/// maximum rate the bucket holds one second.
+pub fn resolve_vbv(
+    builder: &EncoderBuilder,
+    bitrate_bps: Option<u64>,
+) -> Result<Option<VbvConfig>> {
+    let get = |keys: &[&str]| -> Result<Option<u64>> {
+        for key in keys {
+            if let Some(raw) = builder.options.get(key) {
+                let value: i64 = raw.parse().map_err(|_| Error::InvalidArgument)?;
+                if value <= 0 {
+                    return Err(Error::InvalidArgument);
+                }
+                return Ok(Some(value as u64));
+            }
+        }
+        Ok(None)
+    };
+    let maxrate = get(&["vbv_maxrate", "maxrate"])?;
+    let bufsize = get(&["vbv_bufsize", "bufsize"])?;
+    Ok(match (maxrate, bufsize) {
+        (None, None) => None,
+        (Some(maxrate), None) => Some(VbvConfig {
+            maxrate_bps: maxrate,
+            bufsize_bits: maxrate,
+        }),
+        (None, Some(bufsize)) => Some(VbvConfig {
+            maxrate_bps: bitrate_bps.unwrap_or(bufsize),
+            bufsize_bits: bufsize,
+        }),
+        (Some(maxrate), Some(bufsize)) => Some(VbvConfig {
+            maxrate_bps: maxrate,
+            bufsize_bits: bufsize,
+        }),
+    })
+}
+
+/// Leaky-bucket VBV state; see the module docs.
+#[derive(Debug, Clone)]
+pub struct Vbv {
+    maxrate_bps: f64,
+    bufsize_bits: f64,
+    /// Bits in the bucket after the last recorded picture.
+    fullness: f64,
+}
+
+impl Vbv {
+    /// A full bucket of `config.bufsize_bits`.
+    pub fn new(config: VbvConfig) -> Self {
+        Self {
+            maxrate_bps: config.maxrate_bps as f64,
+            bufsize_bits: config.bufsize_bits as f64,
+            fullness: config.bufsize_bits as f64,
+        }
+    }
+
+    /// Drain one coded picture of `bits` bits and refill the bucket for its
+    /// time slot at `fps`.
+    pub fn record(&mut self, bits: u64, fps: f64) {
+        let inflow = self.maxrate_bps / fps;
+        self.fullness = (self.fullness + inflow - bits as f64).clamp(0.0, self.bufsize_bits);
+    }
+
+    /// QP raise protecting the bucket: zero at or above half full, growing
+    /// as it empties, capped at [`VBV_MAX_QP_OFFSET`].
+    pub fn qp_offset(&self) -> i32 {
+        let setpoint = self.bufsize_bits / 2.0;
+        (VBV_GAIN * (setpoint / self.fullness.max(1.0)).log2()).clamp(0.0, VBV_MAX_QP_OFFSET) as i32
+    }
+
+    /// Refill the bucket to its configured size, discarding the spending
+    /// recorded by a previous session.
+    pub fn reset(&mut self) {
+        self.fullness = self.bufsize_bits;
+    }
+
+    /// Bits in the bucket after the last recorded picture (for tests).
+    #[cfg(test)]
+    pub(crate) fn fullness(&self) -> f64 {
+        self.fullness
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,6 +1277,193 @@ mod tests {
         assert!(parse_fps("0").is_err());
         assert!(parse_fps("1/0").is_err());
         assert!(parse_fps("abc").is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // CRF (constant quality)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn crf_first_picture_uses_the_target() {
+        let mut crf = CrfControl::new(26);
+        assert_eq!(crf.qp_for_picture(12.0), 26);
+        assert_eq!(crf.base_qp as u8, 26);
+    }
+
+    #[test]
+    fn crf_qp_is_monotonic_in_the_target() {
+        // Same complexity sequence, three targets: every picture of a
+        // higher-crf run is coded at a higher (or equal) QP.
+        let complexities = [20.0, 80.0, 5.0, 40.0, 10.0, 10.0];
+        let run = |crf: u8| {
+            let mut c = CrfControl::new(crf);
+            complexities.map(|x| c.qp_for_picture(x)).to_vec()
+        };
+        let low = run(18);
+        let mid = run(26);
+        let high = run(34);
+        for i in 0..complexities.len() {
+            assert!(
+                low[i] <= mid[i] && mid[i] <= high[i],
+                "picture {i}: {low:?} {mid:?} {high:?}"
+            );
+            assert_eq!(
+                high[i] - low[i],
+                16,
+                "picture {i}: targets 16 apart must stay 16 apart"
+            );
+        }
+    }
+
+    #[test]
+    fn crf_spends_more_on_complex_pictures_and_less_on_simple_ones() {
+        let mut crf = CrfControl::new(26);
+        crf.qp_for_picture(10.0); // seeds the running average at 10
+        // Twice the running average: -0.6*6*log2(2) = -3.6 QP.
+        assert_eq!(crf.qp_for_picture(20.0), 22);
+        // Half: +3.6 QP (30.5 rounds either way).
+        assert!((30..=31).contains(&crf.qp_for_picture(5.0)));
+        // Extreme ratios clamp at +-6.
+        assert_eq!(crf.qp_for_picture(10_000.0), 20);
+        assert_eq!(crf.qp_for_picture(0.0), 32);
+    }
+
+    #[test]
+    fn crf_clamps_to_the_h264_qp_range() {
+        let mut low = CrfControl::new(2);
+        low.qp_for_picture(10.0);
+        assert_eq!(low.qp_for_picture(10_000.0), 0);
+        let mut high = CrfControl::new(50);
+        high.qp_for_picture(10.0);
+        assert_eq!(high.qp_for_picture(0.0), 51);
+    }
+
+    #[test]
+    fn crf_steady_content_stays_at_the_target() {
+        // A constant-complexity stream keeps QP at the target: the running
+        // average absorbs any one-off deviation.
+        let mut crf = CrfControl::new(30);
+        for _ in 0..50 {
+            assert_eq!(crf.qp_for_picture(25.0), 30);
+        }
+        assert_eq!(crf.last_qp, 30);
+    }
+
+    #[test]
+    fn crf_reset_restarts_the_complexity_reference() {
+        let mut crf = CrfControl::new(26);
+        crf.qp_for_picture(10.0);
+        crf.qp_for_picture(10_000.0);
+        assert!(crf.log2_ref.is_some());
+        crf.reset();
+        assert_eq!(crf.log2_ref, None);
+        assert_eq!(crf.last_qp, 26);
+        // The first picture after a reset seeds the reference again instead
+        // of being adapted against the previous session's average.
+        assert_eq!(crf.qp_for_picture(500.0), 26);
+    }
+
+    #[test]
+    fn luma_complexity_measures_gradient_energy() {
+        // Flat plane: no gradient at all.
+        assert_eq!(luma_complexity(&[7u8; 64], 8, 8, 8), 0.0);
+        // One vertical step per row: every row contributes one 255 edge.
+        let step: Vec<u8> = (0..8)
+            .flat_map(|_| [0u8, 0, 0, 0, 255, 255, 255, 255])
+            .collect();
+        let expected = 255.0 * 8.0 / 64.0;
+        let got = luma_complexity(&step, 8, 8, 8);
+        assert!((got - expected).abs() < 1e-9, "{got} vs {expected}");
+        // Degenerate inputs are neutral.
+        assert_eq!(luma_complexity(&[], 0, 0, 0), 1.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // VBV
+    // -----------------------------------------------------------------------
+
+    fn vbv_config(maxrate: u64, bufsize: u64) -> VbvConfig {
+        VbvConfig {
+            maxrate_bps: maxrate,
+            bufsize_bits: bufsize,
+        }
+    }
+
+    #[test]
+    fn vbv_bucket_drains_and_refills() {
+        // 100 kbit/s at 25 fps: 4000 bits inflow per picture, bucket 4000.
+        let mut vbv = Vbv::new(vbv_config(100_000, 4_000));
+        vbv.record(4_000, 25.0);
+        assert_eq!(vbv.fullness, 4_000.0);
+        // A huge picture drains the bucket to empty instead of negative.
+        vbv.record(1_000_000, 25.0);
+        assert_eq!(vbv.fullness, 0.0);
+        // It refills one frame at a time.
+        vbv.record(0, 25.0);
+        assert_eq!(vbv.fullness, 4_000.0);
+    }
+
+    #[test]
+    fn vbv_reset_refills_the_bucket() {
+        let mut vbv = Vbv::new(vbv_config(100_000, 8_000));
+        vbv.record(1_000_000, 25.0);
+        assert_eq!(vbv.fullness, 0.0);
+        assert_eq!(vbv.qp_offset(), 9);
+        vbv.reset();
+        assert_eq!(vbv.fullness, 8_000.0);
+        assert_eq!(vbv.qp_offset(), 0);
+    }
+
+    #[test]
+    fn vbv_raises_qp_only_below_the_setpoint() {
+        // Bucket 8000 bits, half full = 4000, 4000 bits refill per frame.
+        let mut vbv = Vbv::new(vbv_config(100_000, 8_000));
+        assert_eq!(vbv.qp_offset(), 0); // full
+        vbv.record(8_000, 25.0); // exactly half full: at the setpoint
+        assert_eq!(vbv.fullness, 4_000.0);
+        assert_eq!(vbv.qp_offset(), 0);
+        vbv.record(6_000, 25.0); // quarter full: 3*log2(2) = 3 QP
+        assert_eq!(vbv.qp_offset(), 3);
+        vbv.record(1_000_000, 25.0); // empty: capped at 9 QP
+        assert_eq!(vbv.qp_offset(), 9);
+    }
+
+    #[test]
+    fn vbv_resolution_from_options() {
+        let mut b = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        assert_eq!(resolve_vbv(&b, None).unwrap(), None);
+        // maxrate alone: the bucket holds one second.
+        b.options.set("maxrate", "300000");
+        assert_eq!(
+            resolve_vbv(&b, None).unwrap(),
+            Some(vbv_config(300_000, 300_000))
+        );
+        // bufsize alone: refill at the target bitrate when there is one.
+        b.options = Default::default();
+        b.options.set("bufsize", "600000");
+        assert_eq!(
+            resolve_vbv(&b, Some(200_000)).unwrap(),
+            Some(vbv_config(200_000, 600_000))
+        );
+        // ... or one bucket per second without one.
+        assert_eq!(
+            resolve_vbv(&b, None).unwrap(),
+            Some(vbv_config(600_000, 600_000))
+        );
+        // Both, with the vbv-prefixed spellings.
+        b.options = Default::default();
+        b.options.set("vbv_maxrate", "150000");
+        b.options.set("vbv_bufsize", "450000");
+        assert_eq!(
+            resolve_vbv(&b, None).unwrap(),
+            Some(vbv_config(150_000, 450_000))
+        );
+        // Non-positive or unparsable values are rejected.
+        b.options = Default::default();
+        b.options.set("maxrate", "0");
+        assert!(resolve_vbv(&b, None).is_err());
+        b.options.set("maxrate", "abc");
+        assert!(resolve_vbv(&b, None).is_err());
     }
 
     #[test]
