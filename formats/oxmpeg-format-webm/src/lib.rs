@@ -25,6 +25,8 @@ use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
+use std::collections::VecDeque;
+
 use oxmpeg_format::demuxer::{
     Chapter, Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX,
     ProbeData, SeekFlags, Stream,
@@ -115,6 +117,13 @@ const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
 const CUES: u32 = 0x1C53_BB6B;
 const TAGS: u32 = 0x1254_C367;
 const ATTACHMENTS: u32 = 0x1941_A469;
+
+// Cues (the seek index written by most muxers)
+const CUE_POINT: u32 = 0xBB;
+const CUE_TIME: u32 = 0xB3;
+const CUE_TRACK_POSITIONS: u32 = 0xB7;
+const CUE_TRACK: u32 = 0xF7;
+const CUE_CLUSTER_POSITION: u32 = 0xF1;
 
 // Matroska track types
 const TRACK_TYPE_VIDEO: u8 = 1;
@@ -470,11 +479,52 @@ struct WebmDemuxer {
     cluster_end: Option<u64>,
     /// Byte position of the end of the segment (None if unknown size).
     segment_end: Option<u64>,
+    /// Absolute byte position of the segment data (after the Segment
+    /// element header). SeekHead and Cues positions are relative to it.
+    segment_data_start: u64,
+    /// Time base shared by every output stream (set by read_header); seek
+    /// timestamps arrive in these units.
+    stream_time_base: Rational,
     /// (element ID, position relative to segment data start) pairs from the
     /// SeekHead, used to find Chapters written after the clusters.
     seek_entries: Vec<(u32, u64)>,
     /// Chapters parsed from the Chapters element.
     chapters: Vec<Chapter>,
+    /// Cluster seek index, built lazily on the first seek: (timestamp in
+    /// timecode units, absolute byte position of the Cluster element),
+    /// sorted by timestamp. Comes from the Cues element when present,
+    /// otherwise from scanning the Cluster elements.
+    cluster_index: Vec<ClusterIndexEntry>,
+    /// Whether `cluster_index` has been built.
+    index_built: bool,
+    /// After a seek: drop every packet with pts below this timestamp (in
+    /// timecode units) until the next seek. Set by `seek`, cleared by
+    /// `read_header`.
+    skip_before: Option<i64>,
+    /// Packets held back after a seek until the alignment keyframe (see
+    /// `seek_keyframe_stream`) has been seen, then flushed in file order.
+    pending_packets: VecDeque<Packet>,
+    /// While aligning after a seek: the stream index of the reference
+    /// video track. Non-keyframe packets of this stream at/after the seek
+    /// target are dropped and packets of other streams are held in
+    /// `pending_packets` until the first keyframe at/after the target
+    /// arrives; delivery then starts at that keyframe for every stream, so
+    /// the decoder starts from a complete GOP and audio stays aligned
+    /// with video. Cleared when the keyframe is delivered, at EOF, or when
+    /// the hold buffer grows past `MAX_HELD_SEEK_PACKETS`.
+    seek_keyframe_stream: Option<usize>,
+}
+
+/// Cap on packets held while aligning to the first post-seek keyframe;
+/// past it the alignment is abandoned and held packets are delivered.
+const MAX_HELD_SEEK_PACKETS: usize = 1024;
+
+/// One cluster-index entry: a timestamp in timecode units and the absolute
+/// byte position of its Cluster element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClusterIndexEntry {
+    timestamp: i64,
+    pos: u64,
 }
 
 impl WebmDemuxer {
@@ -486,8 +536,15 @@ impl WebmDemuxer {
             in_cluster: false,
             cluster_end: None,
             segment_end: None,
+            segment_data_start: 0,
+            stream_time_base: Rational::new(1, 1000),
             seek_entries: Vec::new(),
             chapters: Vec::new(),
+            cluster_index: Vec::new(),
+            index_built: false,
+            skip_before: None,
+            pending_packets: VecDeque::new(),
+            seek_keyframe_stream: None,
         }
     }
 
@@ -1098,6 +1155,384 @@ impl WebmDemuxer {
             false
         }
     }
+
+    /// Convert a seek timestamp (in stream time-base units) to Matroska
+    /// timecode units, the domain of packet pts and cluster timestamps:
+    /// `tc = ts * tb * 1e9 / timecode_scale_ns`, rounded to nearest like
+    /// FFmpeg's `av_rescale_q`. With the usual scale of 1_000_000 the stream
+    /// time base is the reduced form of the same ratio, so this is exact.
+    fn timestamp_to_timecode(&self, ts: i64) -> i64 {
+        let tb = self.stream_time_base;
+        if tb.num <= 0 || tb.den <= 0 || self.timecode_scale_ns == 0 {
+            return ts;
+        }
+        let num = i128::from(ts) * i128::from(tb.num) * 1_000_000_000;
+        let den = i128::from(tb.den) * i128::from(self.timecode_scale_ns);
+        let quotient = num / den;
+        let remainder = num % den;
+        let adjust = if remainder.abs() * 2 >= den {
+            num.signum()
+        } else {
+            0
+        };
+        (quotient + adjust).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+
+    /// Whether a packet with this pts falls before the post-seek skip target.
+    fn before_seek_target(&self, pts: i64) -> bool {
+        matches!(self.skip_before, Some(target) if pts < target)
+    }
+
+    /// Post-seek packet gate. Packets before the seek target are dropped.
+    /// While aligning to the first reference-video keyframe at/after the
+    /// target, non-keyframe video packets are dropped and other streams'
+    /// packets are held; when the keyframe arrives, held packets at/after
+    /// its pts are queued ahead of it (file order) and alignment ends, so
+    /// delivery starts at a complete GOP for every stream. Returns the
+    /// next packet to deliver, if any.
+    fn handle_seek_packet(&mut self, pkt: Packet) -> Option<Packet> {
+        if self.before_seek_target(pkt.pts) {
+            return None;
+        }
+        let Some(video_stream) = self.seek_keyframe_stream else {
+            return Some(pkt);
+        };
+        if pkt.stream_index == video_stream {
+            if pkt.flags.contains(PacketFlags::KEY) {
+                let keyframe_pts = pkt.pts;
+                self.seek_keyframe_stream = None;
+                let mut aligned: VecDeque<Packet> = self
+                    .pending_packets
+                    .drain(..)
+                    .filter(|held| held.pts >= keyframe_pts)
+                    .collect();
+                aligned.push_back(pkt);
+                self.pending_packets = aligned;
+                return self.pending_packets.pop_front();
+            }
+            // Non-keyframe video before the alignment keyframe: its
+            // references were dropped with the pre-target packets.
+            return None;
+        }
+        if self.pending_packets.len() >= MAX_HELD_SEEK_PACKETS {
+            // Pathological gap to the next keyframe: stop holding and
+            // deliver what was queued, in order.
+            warn!("seek keyframe alignment abandoned after held packet cap");
+            self.seek_keyframe_stream = None;
+        } else {
+            self.pending_packets.push_back(pkt);
+            return None;
+        }
+        self.pending_packets.push_back(pkt);
+        self.pending_packets.pop_front()
+    }
+
+    /// Pop a held packet at EOF, abandoning keyframe alignment: the
+    /// alignment keyframe never arrived, but the held packets are at/after
+    /// the seek target and still belong to the caller.
+    fn take_pending_at_eof(&mut self) -> Option<Packet> {
+        let pkt = self.pending_packets.pop_front()?;
+        self.seek_keyframe_stream = None;
+        Some(pkt)
+    }
+
+    /// Parse a Cues element at the current position (`size` may be unknown,
+    /// in which case parsing stops at EOF). Returns (CueTime, absolute
+    /// Cluster position) entries, one per CueTrackPositions child.
+    fn parse_cues_element(
+        io: &mut BufferedIo,
+        size: u64,
+        segment_data_start: u64,
+    ) -> Result<Vec<ClusterIndexEntry>> {
+        let end = if size == SIZE_UNKNOWN {
+            u64::MAX
+        } else {
+            io.tell()? + size
+        };
+        let mut entries = Vec::new();
+        while io.tell()? < end {
+            let child_id = match read_element_id(io) {
+                Ok(id) => id,
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            };
+            let child_size = read_vint_size(io)?;
+            if child_id == CUE_POINT {
+                if child_size == SIZE_UNKNOWN {
+                    return Err(Error::InvalidData);
+                }
+                Self::parse_cue_point(io, child_size, segment_data_start, &mut entries)?;
+            } else {
+                skip_element(io, child_size)?;
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Parse one CuePoint, appending an entry per CueTrackPositions child.
+    fn parse_cue_point(
+        io: &mut BufferedIo,
+        size: u64,
+        segment_data_start: u64,
+        entries: &mut Vec<ClusterIndexEntry>,
+    ) -> Result<()> {
+        let end = io.tell()? + size;
+        let mut cue_time: Option<i64> = None;
+        let mut positions: Vec<u64> = Vec::new();
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                CUE_TIME => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    cue_time = Some(read_uint(io, child_size)? as i64);
+                }
+                CUE_TRACK_POSITIONS => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    let pos_end = io.tell()? + child_size;
+                    while io.tell()? < pos_end {
+                        let grandchild_id = read_element_id(io)?;
+                        let grandchild_size = read_vint_size(io)?;
+                        match grandchild_id {
+                            CUE_CLUSTER_POSITION => {
+                                if grandchild_size == SIZE_UNKNOWN {
+                                    return Err(Error::InvalidData);
+                                }
+                                positions
+                                    .push(segment_data_start + read_uint(io, grandchild_size)?);
+                            }
+                            // CueRelativePosition, CueDuration and
+                            // CueBlockNumber do not move the seek target:
+                            // the whole Cluster is entered and packets
+                            // before the target are dropped.
+                            CUE_TRACK => skip_element(io, grandchild_size)?,
+                            _ => skip_element(io, grandchild_size)?,
+                        }
+                    }
+                }
+                _ => skip_element(io, child_size)?,
+            }
+        }
+        if let Some(time) = cue_time {
+            entries.extend(positions.into_iter().map(|pos| ClusterIndexEntry {
+                timestamp: time,
+                pos,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Try to read the Cues element at the current position. Returns the
+    /// index entries, or None when the element there is not Cues or parses
+    /// to nothing usable.
+    fn cues_from_seek_head(&self, io: &mut BufferedIo) -> Option<Vec<ClusterIndexEntry>> {
+        let id = read_element_id(io).ok()?;
+        if id != CUES {
+            return None;
+        }
+        let size = read_vint_size(io).ok()?;
+        let entries = Self::parse_cues_element(io, size, self.segment_data_start).ok()?;
+        if entries.is_empty() {
+            None
+        } else {
+            Some(entries)
+        }
+    }
+
+    /// Build the cluster index on first use (like FFmpeg's deferred
+    /// `matroska_parse_cues`): prefer the Cues element reachable through the
+    /// SeekHead, otherwise scan the segment's Cluster elements directly.
+    fn build_cluster_index(&mut self, io: &mut BufferedIo) -> Result<()> {
+        if self.index_built {
+            return Ok(());
+        }
+        if !io.is_seekable() {
+            warn!("cannot build seek index on a non-seekable source");
+            return Err(Error::InvalidData);
+        }
+
+        let mut entries: Vec<ClusterIndexEntry> = Vec::new();
+        if let Some(&(_, position)) = self.seek_entries.iter().find(|(id, _)| *id == CUES) {
+            let cues_pos = self.segment_data_start + position;
+            if io.seek(cues_pos).is_ok()
+                && let Some(cues_entries) = self.cues_from_seek_head(io)
+            {
+                entries = cues_entries;
+                debug!(
+                    index_entries = entries.len(),
+                    source = "cues",
+                    "cluster index built"
+                );
+            }
+        }
+        if entries.is_empty() {
+            entries = self.scan_clusters(io)?;
+            debug!(
+                index_entries = entries.len(),
+                source = "scan",
+                "cluster index built"
+            );
+        }
+        if entries.is_empty() {
+            warn!("no clusters found; cannot seek");
+            return Err(Error::InvalidData);
+        }
+        entries.sort_by_key(|e| (e.timestamp, e.pos));
+        self.cluster_index = entries;
+        self.index_built = true;
+        Ok(())
+    }
+
+    /// Scan segment-level elements from the segment start, recording each
+    /// Cluster's Timestamp and file position. A Cues element met along the
+    /// way replaces the scanned entries (cue timestamps name the block the
+    /// cue points at, which is the more precise seek target). Unknown-size
+    /// clusters are walked child by child until the next level-1 element.
+    fn scan_clusters(&self, io: &mut BufferedIo) -> Result<Vec<ClusterIndexEntry>> {
+        let mut entries = Vec::new();
+        io.seek(self.segment_data_start)?;
+        loop {
+            let elem_pos = io.tell()?;
+            if self.past_segment_end(elem_pos) {
+                break;
+            }
+            let elem_id = match read_element_id(io) {
+                Ok(id) => id,
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            };
+            let elem_size = match read_vint_size(io) {
+                Ok(size) => size,
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            };
+            match elem_id {
+                CLUSTER => {
+                    let data_start = io.tell()?;
+                    let cluster_end = if elem_size != SIZE_UNKNOWN {
+                        Some(data_start + elem_size)
+                    } else {
+                        None
+                    };
+                    let mut timestamp: Option<i64> = None;
+                    // Set when the walk reaches EOF / a segment boundary,
+                    // so the entry collected so far is still recorded
+                    // before the scan stops.
+                    let mut finished = false;
+                    match cluster_end {
+                        Some(end) => {
+                            // The Timestamp element precedes the blocks;
+                            // stop the search at the first block.
+                            while io.tell()? < end {
+                                let child_id = read_element_id(io)?;
+                                let child_size = read_vint_size(io)?;
+                                if child_id == CLUSTER_TIMECODE {
+                                    if child_size == SIZE_UNKNOWN {
+                                        return Err(Error::InvalidData);
+                                    }
+                                    timestamp = Some(read_uint(io, child_size)? as i64);
+                                    break;
+                                }
+                                if child_id == SIMPLE_BLOCK
+                                    || child_id == BLOCK_GROUP
+                                    || child_size == SIZE_UNKNOWN
+                                {
+                                    break;
+                                }
+                                skip_element(io, child_size)?;
+                            }
+                            io.seek(end)?;
+                        }
+                        None => {
+                            // Unknown-size cluster: walk its children until
+                            // the next level-1 element (rewound for `outer`)
+                            // or the end of the segment/file.
+                            loop {
+                                let child_pos = io.tell()?;
+                                if self.past_segment_end(child_pos) {
+                                    finished = true;
+                                    break;
+                                }
+                                let child_id = match read_element_id(io) {
+                                    Ok(id) => id,
+                                    Err(Error::Eof) => {
+                                        finished = true;
+                                        break;
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                if is_segment_level_element(child_id) {
+                                    io.seek(child_pos)?;
+                                    break;
+                                }
+                                let child_size = read_vint_size(io)?;
+                                if child_id == CLUSTER_TIMECODE && timestamp.is_none() {
+                                    if child_size == SIZE_UNKNOWN {
+                                        return Err(Error::InvalidData);
+                                    }
+                                    timestamp = Some(read_uint(io, child_size)? as i64);
+                                } else if child_size == SIZE_UNKNOWN {
+                                    finished = true;
+                                    break;
+                                } else {
+                                    skip_element(io, child_size)?;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(timestamp) = timestamp {
+                        entries.push(ClusterIndexEntry {
+                            timestamp,
+                            pos: elem_pos,
+                        });
+                    }
+                    if finished {
+                        break;
+                    }
+                }
+                CUES => {
+                    let data_start = io.tell()?;
+                    match Self::parse_cues_element(io, elem_size, self.segment_data_start) {
+                        Ok(cue_entries) if !cue_entries.is_empty() => {
+                            return Ok(cue_entries);
+                        }
+                        // Unusable Cues: skip past them and keep the
+                        // entries scanned so far.
+                        _ => {
+                            if elem_size == SIZE_UNKNOWN {
+                                break;
+                            }
+                            io.seek(data_start + elem_size)?;
+                        }
+                    }
+                }
+                _ => {
+                    if elem_size == SIZE_UNKNOWN {
+                        break;
+                    }
+                    match skip_element(io, elem_size) {
+                        Ok(()) => {}
+                        Err(Error::Eof) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        Ok(entries)
+    }
+}
+
+/// Whether `id` is a segment-level (level-1) element, i.e. a direct child
+/// of the Segment. Encountering one ends an unknown-size Cluster.
+fn is_segment_level_element(id: u32) -> bool {
+    matches!(
+        id,
+        CLUSTER | SEEK_HEAD | INFO | TRACKS | CHAPTERS | CUES | TAGS | ATTACHMENTS
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,6 +1551,14 @@ impl Demuxer for WebmDemuxer {
         }
         let seg_size = read_vint_size(io)?;
         let seg_data_start = io.tell()?;
+        self.segment_data_start = seg_data_start;
+        // A fresh header invalidates any index or post-seek skip left over
+        // from a previous use of this demuxer instance.
+        self.cluster_index.clear();
+        self.index_built = false;
+        self.skip_before = None;
+        self.pending_packets.clear();
+        self.seek_keyframe_stream = None;
         if seg_size != SIZE_UNKNOWN {
             self.segment_end = Some(seg_data_start + seg_size);
         }
@@ -1294,6 +1737,12 @@ impl Demuxer for WebmDemuxer {
             streams.push(stream);
         }
 
+        // Every stream shares this time base; `seek` converts timestamps
+        // from it back to timecode units.
+        if let Some(first) = streams.first() {
+            self.stream_time_base = first.time_base;
+        }
+
         debug!(
             num_tracks = streams.len(),
             timecode_scale_ns = self.timecode_scale_ns,
@@ -1312,6 +1761,12 @@ impl Demuxer for WebmDemuxer {
 
     fn read_packet(&mut self, io: &mut BufferedIo) -> Result<Packet> {
         loop {
+            // Flush packets queued by seek alignment once it has ended.
+            if self.seek_keyframe_stream.is_none()
+                && let Some(pkt) = self.pending_packets.pop_front()
+            {
+                return Ok(pkt);
+            }
             let pos = io.tell()?;
 
             // Check if we've left the current cluster.
@@ -1321,13 +1776,21 @@ impl Demuxer for WebmDemuxer {
 
             // Check if we've left the segment entirely.
             if self.past_segment_end(pos) {
+                if let Some(pkt) = self.take_pending_at_eof() {
+                    return Ok(pkt);
+                }
                 return Err(Error::Eof);
             }
 
             // Read the next EBML element.
             let elem_id = match read_element_id(io) {
                 Ok(id) => id,
-                Err(Error::Eof) => return Err(Error::Eof),
+                Err(Error::Eof) => {
+                    if let Some(pkt) = self.take_pending_at_eof() {
+                        return Ok(pkt);
+                    }
+                    return Err(Error::Eof);
+                }
                 Err(e) => return Err(e),
             };
             let elem_size = read_vint_size(io)?;
@@ -1360,7 +1823,9 @@ impl Demuxer for WebmDemuxer {
                         return Err(Error::InvalidData);
                     }
 
-                    if let Some(pkt) = self.emit_block(&data, pos, None, 0)? {
+                    if let Some(pkt) = self.emit_block(&data, pos, None, 0)?
+                        && let Some(pkt) = self.handle_seek_packet(pkt)
+                    {
                         return Ok(pkt);
                     }
                     continue;
@@ -1415,6 +1880,7 @@ impl Demuxer for WebmDemuxer {
                     if let Some(block) = block
                         && let Some(pkt) =
                             self.emit_block(&block, pos, block_duration, discard_padding_ns)?
+                        && let Some(pkt) = self.handle_seek_packet(pkt)
                     {
                         return Ok(pkt);
                     }
@@ -1462,12 +1928,74 @@ impl Demuxer for WebmDemuxer {
 
     fn seek(
         &mut self,
-        _io: &mut BufferedIo,
-        _stream_index: usize,
-        _timestamp: i64,
-        _flags: SeekFlags,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        timestamp: i64,
+        flags: SeekFlags,
     ) -> Result<()> {
-        Err(Error::PatchwelcomeNotImplemented)
+        // Byte seeking is not supported (`supports_byte_seek` stays false,
+        // so well-behaved callers never ask); BACKWARD/ANY/FRAME do not
+        // change the outcome here because packets before the target are
+        // dropped either way. A stream_index of usize::MAX is the
+        // `avformat_seek_file` "default stream" convention and is treated
+        // like any other index: every stream shares the time base and the
+        // drop target, so the choice of stream cannot change the landing.
+        if flags.contains(SeekFlags::BYTE) {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        if stream_index != usize::MAX && self.tracks.iter().all(|t| t.stream_index != stream_index)
+        {
+            return Err(Error::StreamNotFound);
+        }
+        if !io.is_seekable() {
+            return Err(Error::InvalidData);
+        }
+
+        self.build_cluster_index(io)?;
+        let target = self.timestamp_to_timecode(timestamp);
+
+        // Nearest index entry at or before the target; a target before the
+        // first entry starts at the first cluster, one past the end at the
+        // last (read_packet then drops everything and reports EOF).
+        let idx = self
+            .cluster_index
+            .partition_point(|e| e.timestamp <= target);
+        let entry = self.cluster_index[idx.saturating_sub(1)];
+
+        // Reset the packet-reader state: the next read_packet re-enters the
+        // Cluster at its element start and re-reads its Timestamp, AV1
+        // tracks re-emit their sequence header with the first frame after
+        // the seek, and every packet before the target is dropped. This
+        // mirrors FFmpeg's matroska_read_seek + skip_to_timecode, with the
+        // drop applied to all streams so audio and video stay aligned.
+        // Delivery additionally holds at the first reference-video keyframe
+        // at/after the target (see `handle_seek_packet`): starting the
+        // decoder mid-GOP makes it emit one B-frame pair out of order, and
+        // starting audio at the target while video waits for its keyframe
+        // would split the streams by up to a GOP.
+        self.in_cluster = false;
+        self.cluster_end = None;
+        self.cluster_timecode = 0;
+        for track in &mut self.tracks {
+            track.av1_config_sent = false;
+        }
+        self.skip_before = Some(target);
+        self.pending_packets.clear();
+        self.seek_keyframe_stream = self
+            .tracks
+            .iter()
+            .find(|t| t.track_type == TRACK_TYPE_VIDEO)
+            .map(|t| t.stream_index);
+        io.seek(entry.pos)?;
+        debug!(
+            stream_index,
+            timestamp,
+            target_timecode = target,
+            cluster_pos = entry.pos,
+            cluster_timestamp = entry.timestamp,
+            "seek"
+        );
+        Ok(())
     }
 }
 
@@ -1832,5 +2360,478 @@ mod tests {
         // Negative padding trims the start.
         assert_eq!(ns_to_samples(-11_875_000, 48_000), -570);
         assert_eq!(ns_to_samples(0, 48_000), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Seek tests
+    // -----------------------------------------------------------------------
+
+    fn block_payload(track: u64, delta: i16, keyframe: bool, payload: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x80 | track as u8];
+        data.extend_from_slice(&delta.to_be_bytes());
+        data.push(if keyframe { 0x80 } else { 0x00 });
+        data.extend_from_slice(payload);
+        data
+    }
+
+    fn simple_block(track: u64, delta: i16, keyframe: bool, payload: &[u8]) -> Vec<u8> {
+        element(&[0xA3], &block_payload(track, delta, keyframe, payload))
+    }
+
+    fn block_group(track: u64, delta: i16, payload: &[u8]) -> Vec<u8> {
+        let mut group = element(&[0xA1], &block_payload(track, delta, false, payload));
+        group.extend_from_slice(&uint_element(&[0x9B], 33));
+        element(&[0xA0], &group)
+    }
+
+    fn cluster(tc: u64, blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut payload = uint_element(&[0xE7], tc);
+        for block in blocks {
+            payload.extend_from_slice(block);
+        }
+        element(&[0x1F, 0x43, 0xB6, 0x75], &payload)
+    }
+
+    /// Cluster with an unknown size (0xFF VINT), as live/streaming muxers
+    /// write: the scan must walk its children to find the next cluster.
+    fn cluster_unknown_size(tc: u64, blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0x1F, 0x43, 0xB6, 0x75, 0xFF];
+        out.extend_from_slice(&uint_element(&[0xE7], tc));
+        for block in blocks {
+            out.extend_from_slice(block);
+        }
+        out
+    }
+
+    fn seek_head_for_cues(position: u64) -> Vec<u8> {
+        // The SeekPosition is written as a fixed 8-byte uint so rebuilding
+        // the SeekHead with the real position keeps its length unchanged.
+        let mut seek = element(&[0x53, 0xAB], &[0x1C, 0x53, 0xBB, 0x6B]);
+        seek.extend_from_slice(&element(&[0x53, 0xAC], &position.to_be_bytes()));
+        element(&[0x11, 0x4D, 0x9B, 0x74], &element(&[0x4D, 0xBB], &seek))
+    }
+
+    fn cues_element(points: &[(u64, u64)]) -> Vec<u8> {
+        // points: (CueTime, CueClusterPosition relative to segment start)
+        let mut payload = Vec::new();
+        for (time, rel_pos) in points {
+            let mut point = uint_element(&[0xB3], *time);
+            let mut track_pos = uint_element(&[0xF7], 1);
+            track_pos.extend_from_slice(&uint_element(&[0xF1], *rel_pos));
+            point.extend_from_slice(&element(&[0xB7], &track_pos));
+            payload.extend_from_slice(&element(&[0xBB], &point));
+        }
+        element(&[0x1C, 0x53, 0xBB, 0x6B], &payload)
+    }
+
+    /// Assemble a synthetic Matroska file: EBML header, unknown-size
+    /// Segment, [SeekHead], Info (given TimecodeScale), Tracks (VP8 video
+    /// track 1, AAC audio track 2), the given clusters and optional Cues
+    /// (one point per cluster with the given CueTimes).
+    fn seek_file(
+        scale_ns: u64,
+        clusters: &[Vec<u8>],
+        cue_times: Option<&[u64]>,
+        seekhead_cues: bool,
+    ) -> Vec<u8> {
+        let ebml = element(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &element(&[0x42, 0x82], b"matroska"),
+        );
+        let segment_header = [0x18, 0x53, 0x80, 0x67, 0xFF];
+        let segment_data_start = ebml.len() + segment_header.len();
+
+        let info = element(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &uint_element(&[0x2A, 0xD7, 0xB1], scale_ns),
+        );
+        let mut tracks_payload = video_entry(1, "V_VP8", &[], 320, 240);
+        tracks_payload.extend_from_slice(&audio_entry(2, "A_AAC", &[0x12, 0x10], 48_000.0, 2, 0));
+        let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &tracks_payload);
+
+        let seek_head = if seekhead_cues {
+            seek_head_for_cues(0)
+        } else {
+            Vec::new()
+        };
+        let clusters_start = segment_data_start + seek_head.len() + info.len() + tracks.len();
+        let mut rel_positions = Vec::with_capacity(clusters.len());
+        let mut offset = clusters_start;
+        for cluster_blob in clusters {
+            rel_positions.push((offset - segment_data_start) as u64);
+            offset += cluster_blob.len();
+        }
+
+        let cues = cue_times.map(|times| {
+            let points: Vec<(u64, u64)> = times
+                .iter()
+                .zip(&rel_positions)
+                .map(|(&time, &pos)| (time, pos))
+                .collect();
+            cues_element(&points)
+        });
+
+        let seek_head = if seekhead_cues {
+            let rewritten = seek_head_for_cues((offset - segment_data_start) as u64);
+            assert_eq!(rewritten.len(), seek_head.len());
+            rewritten
+        } else {
+            seek_head
+        };
+
+        let mut out = ebml;
+        out.extend_from_slice(&segment_header);
+        out.extend_from_slice(&seek_head);
+        out.extend_from_slice(&info);
+        out.extend_from_slice(&tracks);
+        for cluster_blob in clusters {
+            out.extend_from_slice(cluster_blob);
+        }
+        if let Some(cues) = cues {
+            out.extend_from_slice(&cues);
+        }
+        out
+    }
+
+    /// Clusters at t=0/1000/2000/3000 (timecode units) with interleaved
+    /// video (track 1) and audio (track 2) blocks, one BlockGroup each in
+    /// the first and third cluster.
+    fn seek_test_clusters(unknown_size: bool) -> Vec<Vec<u8>> {
+        let make = |tc: u64, blocks: &[Vec<u8>]| {
+            if unknown_size {
+                cluster_unknown_size(tc, blocks)
+            } else {
+                cluster(tc, blocks)
+            }
+        };
+        vec![
+            make(
+                0,
+                &[
+                    simple_block(1, 0, true, b"v0000"),
+                    simple_block(2, 21, false, b"a0021"),
+                    simple_block(1, 40, false, b"v0040"),
+                    block_group(1, 80, b"v0080"),
+                ],
+            ),
+            make(
+                1000,
+                &[
+                    simple_block(1, 0, true, b"v1000"),
+                    simple_block(2, 10, false, b"a1010"),
+                    simple_block(1, 500, false, b"v1500"),
+                ],
+            ),
+            make(
+                2000,
+                &[
+                    simple_block(1, 0, true, b"v2000"),
+                    simple_block(2, 0, false, b"a2000"),
+                    block_group(1, 250, b"v2250"),
+                ],
+            ),
+            make(
+                3000,
+                &[
+                    simple_block(1, 0, true, b"v3000"),
+                    simple_block(2, 100, false, b"a3100"),
+                ],
+            ),
+        ]
+    }
+
+    fn open_seek_demuxer(bytes: Vec<u8>) -> (WebmDemuxer, BufferedIo) {
+        let mut demuxer = WebmDemuxer::new();
+        let mut io = BufferedIo::new(Box::new(CursorIo(Cursor::new(bytes))));
+        demuxer.read_header(&mut io).expect("parse header");
+        (demuxer, io)
+    }
+
+    /// (stream_index, pts, payload) for every remaining packet.
+    fn collect_packets(
+        demuxer: &mut WebmDemuxer,
+        io: &mut BufferedIo,
+    ) -> Vec<(usize, i64, Vec<u8>)> {
+        let mut packets = Vec::new();
+        loop {
+            match demuxer.read_packet(io) {
+                Ok(pkt) => packets.push((pkt.stream_index, pkt.pts, pkt.data.data().to_vec())),
+                Err(Error::Eof) => break,
+                Err(e) => panic!("read_packet failed: {e}"),
+            }
+        }
+        packets
+    }
+
+    fn payloads(packets: &[(usize, i64, Vec<u8>)]) -> Vec<Vec<u8>> {
+        packets.iter().map(|(_, _, data)| data.clone()).collect()
+    }
+
+    #[test]
+    fn seek_by_scan_drops_packets_before_target() {
+        let bytes = seek_file(1_000_000, &seek_test_clusters(false), None, false);
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        let baseline = collect_packets(&mut demuxer, &mut io);
+        assert_eq!(baseline.len(), 12);
+
+        // Forward seek into the middle of the second cluster (stream time
+        // base 1/1000, so timestamp 1500 == timecode 1500).
+        demuxer
+            .seek(&mut io, 0, 1500, SeekFlags::empty())
+            .expect("seek");
+        // The index came from the cluster scan: cluster timestamps.
+        assert_eq!(
+            demuxer
+                .cluster_index
+                .iter()
+                .map(|e| e.timestamp)
+                .collect::<Vec<_>>(),
+            vec![0, 1000, 2000, 3000]
+        );
+        // Delivery aligns to the first video keyframe at/after the target
+        // (v2000 at t=2000): the non-keyframe v1500 is dropped with its
+        // broken references, and every delivered packet is at/after both
+        // the target and that keyframe, in uninterrupted file order.
+        let after = collect_packets(&mut demuxer, &mut io);
+        assert!(after.iter().all(|&(_, pts, _)| pts >= 2000));
+        let expected: Vec<Vec<u8>> = baseline
+            .iter()
+            .filter(|&&(_, pts, _)| pts >= 2000)
+            .map(|(_, _, data)| data.clone())
+            .collect();
+        assert_eq!(payloads(&after), expected);
+        assert_eq!(after[0].2, b"v2000".to_vec());
+
+        // Backward seek: delivery re-aligns to the first keyframe at/after
+        // the new target (v1000 at t=1000); the BlockGroup at t=80 falls
+        // before it and is dropped again.
+        demuxer
+            .seek(&mut io, 0, 50, SeekFlags::empty())
+            .expect("seek back");
+        let after = collect_packets(&mut demuxer, &mut io);
+        assert!(after.iter().all(|&(_, pts, _)| pts >= 1000));
+        assert_eq!(after[0].2, b"v1000".to_vec());
+
+        // Seeking by the audio stream drops the same packets.
+        demuxer
+            .seek(&mut io, 1, 3100, SeekFlags::empty())
+            .expect("seek by audio stream");
+        let after = collect_packets(&mut demuxer, &mut io);
+        assert_eq!(payloads(&after), vec![b"a3100".to_vec()]);
+    }
+
+    #[test]
+    fn seek_holds_other_streams_until_the_alignment_keyframe() {
+        // The audio block at t=2500 sits in the file before the video
+        // keyframe at t=2000. Seeking to 1200 must hold it (not deliver it
+        // ahead of the keyframe it aligns with) and deliver it first once
+        // the keyframe lands, because 2500 >= 2000.
+        let clusters = vec![
+            cluster(
+                0,
+                &[
+                    simple_block(1, 0, true, b"v0000"),
+                    simple_block(2, 0, false, b"a0000"),
+                ],
+            ),
+            cluster(
+                1000,
+                &[
+                    simple_block(2, 1500, false, b"a2500"),
+                    simple_block(1, 1000, true, b"v2000"),
+                ],
+            ),
+        ];
+        let bytes = seek_file(1_000_000, &clusters, None, false);
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        demuxer
+            .seek(&mut io, 0, 1200, SeekFlags::empty())
+            .expect("seek");
+        let after = collect_packets(&mut demuxer, &mut io);
+        assert_eq!(payloads(&after), vec![b"a2500".to_vec(), b"v2000".to_vec()]);
+    }
+
+    #[test]
+    fn seek_uses_cues_from_seekhead() {
+        // CueTimes are offset from the cluster timestamps on purpose: the
+        // index timestamps prove the Cues path was taken, not the scan.
+        let cue_times = [100, 1100, 2100, 3100];
+        let bytes = seek_file(
+            1_000_000,
+            &seek_test_clusters(false),
+            Some(&cue_times),
+            true,
+        );
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        let baseline = {
+            let (mut d, mut i) = open_seek_demuxer(seek_file(
+                1_000_000,
+                &seek_test_clusters(false),
+                None,
+                false,
+            ));
+            collect_packets(&mut d, &mut i)
+        };
+
+        demuxer
+            .seek(&mut io, 0, 2500, SeekFlags::empty())
+            .expect("seek");
+        assert_eq!(
+            demuxer
+                .cluster_index
+                .iter()
+                .map(|e| e.timestamp)
+                .collect::<Vec<_>>(),
+            cue_times
+                .iter()
+                .map(|&t| i64::try_from(t).unwrap())
+                .collect::<Vec<_>>()
+        );
+        let after = collect_packets(&mut demuxer, &mut io);
+        assert!(after.iter().all(|&(_, pts, _)| pts >= 2500));
+        let expected: Vec<Vec<u8>> = baseline
+            .iter()
+            .filter(|&&(_, pts, _)| pts >= 2500)
+            .map(|(_, _, data)| data.clone())
+            .collect();
+        assert_eq!(payloads(&after), expected);
+        assert_eq!(after[0].2, b"v3000".to_vec());
+    }
+
+    #[test]
+    fn seek_scan_finds_cues_at_end_of_segment() {
+        // No SeekHead: the scan walks the clusters, meets the Cues element
+        // at the end and adopts its entries.
+        let cue_times = [100, 1100, 2100, 3100];
+        let bytes = seek_file(
+            1_000_000,
+            &seek_test_clusters(false),
+            Some(&cue_times),
+            false,
+        );
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        demuxer
+            .seek(&mut io, 0, 2500, SeekFlags::empty())
+            .expect("seek");
+        assert_eq!(
+            demuxer
+                .cluster_index
+                .iter()
+                .map(|e| e.timestamp)
+                .collect::<Vec<_>>(),
+            cue_times
+                .iter()
+                .map(|&t| i64::try_from(t).unwrap())
+                .collect::<Vec<_>>()
+        );
+        let after = collect_packets(&mut demuxer, &mut io);
+        assert!(after.iter().all(|&(_, pts, _)| pts >= 2500));
+        assert_eq!(after[0].2, b"v3000".to_vec());
+    }
+
+    #[test]
+    fn seek_scan_handles_unknown_size_clusters() {
+        let bytes = seek_file(1_000_000, &seek_test_clusters(true), None, false);
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        demuxer
+            .seek(&mut io, 0, 1500, SeekFlags::empty())
+            .expect("seek");
+        assert_eq!(
+            demuxer
+                .cluster_index
+                .iter()
+                .map(|e| e.timestamp)
+                .collect::<Vec<_>>(),
+            vec![0, 1000, 2000, 3000]
+        );
+        let after = collect_packets(&mut demuxer, &mut io);
+        assert!(after.iter().all(|&(_, pts, _)| pts >= 2000));
+        assert_eq!(after[0].2, b"v2000".to_vec());
+        assert_eq!(after.len(), 5);
+    }
+
+    #[test]
+    fn seek_converts_timestamp_from_stream_time_base() {
+        // TimecodeScale 500_000 ns/unit gives a 1/2000 stream time base, so
+        // timestamp 3000 (in stream units) is 1.5 s == timecode 3000, while
+        // timestamp 1500 is 0.75 s == timecode 1500.
+        let bytes = seek_file(500_000, &seek_test_clusters(false), None, false);
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        assert_eq!(demuxer.stream_time_base, Rational::new(1, 2000));
+        demuxer
+            .seek(&mut io, 0, 1500, SeekFlags::empty())
+            .expect("seek");
+        let after = collect_packets(&mut demuxer, &mut io);
+        assert!(after.iter().all(|&(_, pts, _)| pts >= 1500));
+        assert_eq!(after[0].2, b"v2000".to_vec());
+    }
+
+    #[test]
+    fn seek_to_start_and_past_end() {
+        let bytes = seek_file(1_000_000, &seek_test_clusters(false), None, false);
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+
+        demuxer
+            .seek(&mut io, 0, 0, SeekFlags::empty())
+            .expect("seek to start");
+        assert_eq!(collect_packets(&mut demuxer, &mut io).len(), 12);
+
+        demuxer
+            .seek(&mut io, 0, 999_999, SeekFlags::empty())
+            .expect("seek past end");
+        assert!(collect_packets(&mut demuxer, &mut io).is_empty());
+
+        // And back to the start again: the index is reused, not rebuilt.
+        demuxer
+            .seek(&mut io, 0, 0, SeekFlags::empty())
+            .expect("seek to start again");
+        assert_eq!(collect_packets(&mut demuxer, &mut io).len(), 12);
+    }
+
+    #[test]
+    fn seek_rejects_byte_flag_and_unknown_stream() {
+        let bytes = seek_file(1_000_000, &seek_test_clusters(false), None, false);
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        assert_eq!(
+            demuxer.seek(&mut io, 0, 100, SeekFlags::BYTE),
+            Err(Error::PatchwelcomeNotImplemented)
+        );
+        assert_eq!(
+            demuxer.seek(&mut io, 99, 100, SeekFlags::empty()),
+            Err(Error::StreamNotFound)
+        );
+    }
+
+    #[test]
+    fn seek_without_seekable_io_fails() {
+        struct NonSeekableIo(CursorIo);
+        impl IoContext for NonSeekableIo {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                self.0.read(buf)
+            }
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.0.write(buf)
+            }
+            fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+                self.0.seek(pos)
+            }
+            fn tell(&mut self) -> Result<u64> {
+                self.0.tell()
+            }
+            fn size(&mut self) -> Result<u64> {
+                self.0.size()
+            }
+            fn is_seekable(&self) -> bool {
+                false
+            }
+        }
+        let bytes = seek_file(1_000_000, &seek_test_clusters(false), None, false);
+        let mut demuxer = WebmDemuxer::new();
+        let mut io = BufferedIo::new(Box::new(NonSeekableIo(CursorIo(Cursor::new(bytes)))));
+        demuxer.read_header(&mut io).expect("parse header");
+        assert_eq!(
+            demuxer.seek(&mut io, 0, 100, SeekFlags::empty()),
+            Err(Error::InvalidData)
+        );
     }
 }
