@@ -68,13 +68,12 @@ jobs:
         with:
           submodules: false
       # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
-      # boot without the Ubuntu archive in apt's sources, so nasm,
-      # libasound2-dev and ffmpeg cannot be located. Re-add the archive when the
-      # packages are unknown, then retry update/install. ffmpeg provides
-      # ffprobe, which fate interop tests shell out to.
+      # boot without the Ubuntu archive in apt's sources, so nasm and
+      # libasound2-dev cannot be located. Re-add the archive when the packages
+      # are unknown, then retry update/install.
       - name: Install native dependencies
         run: |
-          packages="nasm libasound2-dev ffmpeg"
+          packages="nasm libasound2-dev"
           sudo apt-get update || true
           missing=0
           for pkg in $packages; do
@@ -96,6 +95,25 @@ jobs:
             sleep $((attempt * 10))
           done
           exit 1
+      # The fate interop tests compare against FFmpeg 9.1's muxer and decoder
+      # behaviour (edit lists, MPEG-TS program probing, Vorbis and HEVC
+      # rounding). Ubuntu 26.04 only packages FFmpeg 8.0.1, so install a
+      # static 9.1 build and put it before apt's binaries on PATH.
+      - name: Install FFmpeg 9.1 for interop tests
+        run: |
+          set -euo pipefail
+          url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-15-12-47/ffmpeg-n9.1-36-g6a99270c64-linux64-gpl-9.1.tar.xz"
+          tarball="$RUNNER_TEMP/ffmpeg-9.1.tar.xz"
+          curl -fsSL --retry 3 --retry-delay 5 "$url" -o "$tarball"
+          echo "17e5b60099628f77abf8960c383f68614004693212834ecea03da6f20309af6a  $tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          tar -xJf "$tarball" --strip-components=1 -C "$RUNNER_TEMP/ffmpeg"
+          version=$("$RUNNER_TEMP/ffmpeg/bin/ffmpeg" -version | sed -n '1p')
+          case "$version" in
+            "ffmpeg version n9.1"*) ;;
+            *) echo "unexpected FFmpeg version: $version" >&2; exit 1 ;;
+          esac
+          echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
