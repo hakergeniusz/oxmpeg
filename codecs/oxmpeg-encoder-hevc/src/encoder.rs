@@ -1134,8 +1134,54 @@ impl<'a> SliceCoder<'a> {
                 if ri as u32 >= self.sh.nb_refs[list] {
                     break;
                 }
-                let mv =
+                let mut mv =
                     inter::motion_estimate(src_luma, stride, reference, &merge_mvs[list], block);
+                // Weighted trials re-run the fractional refinement under
+                // the weight table: the search above minimises unweighted
+                // SSD, whose optimum shifts when the coded prediction is
+                // scaled and offset. Only the quarter-pel neighbourhood is
+                // re-scored; the explicit RD evaluation below still has
+                // the final word on mode and reference choice.
+                if let Some(table) = &self.sh.pred_weight_table {
+                    let weighted_ssd = |mv: Mv| -> Option<u64> {
+                        let mut field = MvField {
+                            pred_flag: if list == L0 {
+                                PredFlag::L0
+                            } else {
+                                PredFlag::L1
+                            },
+                            ..Default::default()
+                        };
+                        field.ref_idx[list] = ri as i8;
+                        field.mv[list] = mv;
+                        let refs = self.field_refs(field);
+                        inter::mc_predict_field(refs, field, block, Some(table))
+                            .map(|pred| intra::sse(src_luma, stride, &pred.luma, size))
+                    };
+                    if let Some(mut best) = weighted_ssd(mv) {
+                        for (dx, dy) in [
+                            (1i16, 0i16),
+                            (-1, 0),
+                            (0, 1),
+                            (0, -1),
+                            (1, 1),
+                            (1, -1),
+                            (-1, 1),
+                            (-1, -1),
+                        ] {
+                            let cand = Mv {
+                                x: mv.x.wrapping_add(dx),
+                                y: mv.y.wrapping_add(dy),
+                            };
+                            if let Some(ssd) = weighted_ssd(cand)
+                                && ssd < best
+                            {
+                                best = ssd;
+                                mv = cand;
+                            }
+                        }
+                    }
+                }
                 // The analysis pass also fits the weighted-prediction model
                 // on this reference's actual MC prediction, whatever mode the
                 // CTB ends up choosing: a fade can make intra win everywhere
@@ -3414,39 +3460,102 @@ impl HevcEncoder {
         } else {
             None
         };
-        let sao_plan = if self.params.sao {
-            probe.as_ref().map(|(p, _)| p.decide_sao())
-        } else {
-            None
+        let probe_stats = probe.as_ref().map(|(p, _)| p.weight_stats);
+
+        // One RD cost for every candidate, in the units the CTB decisions
+        // use (SSE + lambda^2 * rate): the slice-data bits of the encode
+        // that would actually be emitted, plus the header differential of
+        // a weighted slice (table bits and the wider ue(pps_id): ue(0) is
+        // one bit, ue(1) is three).
+        let lambda2 = rd_lambda2(self.qp);
+        let rd_cost = |data_len: usize, sse: u64, table: Option<&PredWeightTable>| -> f64 {
+            let header = match table {
+                Some(t) => table_bits(t, nb_refs, b_slice) + 2.0,
+                None => 0.0,
+            };
+            sse as f64 + lambda2 * (data_len as f64 * 8.0 + header)
         };
+
+        // Turn a no-SAO encode into the candidate that would be emitted:
+        // with SAO on, derive the plan from this candidate's own deblocked
+        // reconstruction and re-encode with it, so the comparison uses
+        // post-SAO distortion and the real SAO syntax bits instead of the
+        // pre-SAO reconstruction (the weighted trial used to inherit the
+        // unweighted probe's SAO plan).
+        macro_rules! finalize_candidate {
+            ($coder:expr, $data:expr, $table:expr) => {{
+                let table: Option<PredWeightTable> = $table;
+                let coder = $coder;
+                if self.params.sao {
+                    let plan = coder.decide_sao();
+                    let mut sh_f = sh.clone();
+                    sh_f.pred_weight_table = table.clone();
+                    let mut writer =
+                        SliceCoder::new(make_setup(Some(plan), &sh_f, false), ctb_count);
+                    let data = writer.encode_picture();
+                    let cost = rd_cost(data.len(), writer.picture_sse(), table.as_ref());
+                    (cost, data, writer.pic, writer.mvf)
+                } else {
+                    let cost = rd_cost($data.len(), coder.picture_sse(), table.as_ref());
+                    (cost, $data, coder.pic, coder.mvf)
+                }
+            }};
+        }
+
+        // The unweighted candidate exactly as it would be emitted.
+        let (base_cost, base_data, base_pic, base_mvf) = match probe {
+            Some((probe_coder, probe_data)) => finalize_candidate!(probe_coder, probe_data, None),
+            None => {
+                let mut coder = SliceCoder::new(make_setup(None, &sh, false), ctb_count);
+                let data = coder.encode_picture();
+                finalize_candidate!(coder, data, None)
+            }
+        };
+
         // Weighted prediction: estimate the weights from the analysis pass,
         // then keep them only when a real encode with them beats the
-        // unweighted one in rate-distortion cost.
-        let mut weighted_trial = None;
-        // 0 selects the plain PPS, 1 the weighted one.
-        let mut pps_id = 0u32;
+        // unweighted candidate as emitted. One re-estimation iteration:
+        // the first weighted encode also collects statistics under the
+        // first table's coding decisions (its raw MC samples are still
+        // what the least-squares fit regresses), and the refitted table
+        // competes as a second candidate on the same cost.
+        let mut weighted_best = None;
         if weighted {
-            let (probe_coder, probe_data) = probe.as_ref().expect("analysis pass ran");
-            let lambda2 = rd_lambda2(self.qp);
-            let table = estimate_weight_table(&probe_coder.weight_stats, nb_refs, b_slice, lambda2);
+            let stats = probe_stats.expect("analysis pass ran");
+            let table = estimate_weight_table(&stats, nb_refs, b_slice, lambda2);
             if !weight_table_is_identity(&table) {
                 let mut sh_w = sh.clone();
                 sh_w.pred_weight_table = Some(table.clone());
-                let mut trial = SliceCoder::new(make_setup(None, &sh_w, false), ctb_count);
+                let mut trial = SliceCoder::new(make_setup(None, &sh_w, true), ctb_count);
                 let data = trial.encode_picture();
-                let cost = |bits: usize, sse: u64| bits as f64 + lambda2 * sse as f64;
-                let probe_cost = cost(probe_data.len() * 8, probe_coder.picture_sse());
-                // The weighted table also costs its header bits and the
-                // wider parameter set id.
-                let trial_cost = cost(data.len() * 8, trial.picture_sse())
-                    + lambda2 * (table_bits(&table, nb_refs, b_slice) + 2.0);
-                if trial_cost < probe_cost {
-                    sh.pred_weight_table = Some(table);
-                    pps_id = 1;
-                    weighted_trial = Some((data, trial.pic, trial.mvf));
+                let stats2 = trial.weight_stats;
+                let (cost, data, pic, mvf) = finalize_candidate!(trial, data, Some(table.clone()));
+                weighted_best = Some((cost, table.clone(), data, pic, mvf));
+                let table2 = estimate_weight_table(&stats2, nb_refs, b_slice, lambda2);
+                if !weight_table_is_identity(&table2) && table2 != table {
+                    let mut sh_w2 = sh.clone();
+                    sh_w2.pred_weight_table = Some(table2.clone());
+                    let mut trial2 = SliceCoder::new(make_setup(None, &sh_w2, false), ctb_count);
+                    let data2 = trial2.encode_picture();
+                    let (cost2, data2, pic2, mvf2) =
+                        finalize_candidate!(trial2, data2, Some(table2.clone()));
+                    if weighted_best.as_ref().is_none_or(|best| cost2 < best.0) {
+                        weighted_best = Some((cost2, table2, data2, pic2, mvf2));
+                    }
                 }
             }
         }
+
+        // 0 selects the plain PPS, 1 the weighted one.
+        let mut pps_id = 0u32;
+        let (slice_data, recon, mvf) = match weighted_best {
+            Some((cost, table, data, pic, mvf)) if cost < base_cost => {
+                sh.pred_weight_table = Some(table);
+                pps_id = 1;
+                (data, pic, mvf)
+            }
+            _ => (base_data, base_pic, base_mvf),
+        };
 
         // Slice segment header, with the weight table the analysis pass chose.
         let mut bw = BitWriter::with_capacity(32);
@@ -3517,23 +3626,8 @@ impl HevcEncoder {
         bw.put_se(self.qp - 26); // slice_qp_delta
         bw.byte_alignment();
 
-        let (slice_data, recon, mvf) = if self.params.sao {
-            let mut writer = SliceCoder::new(make_setup(sao_plan, &sh, false), ctb_count);
-            let data = writer.encode_picture();
-            (data, writer.pic, writer.mvf)
-        } else if let Some((data, pic, mvf)) = weighted_trial {
-            // The estimated weights won the RD comparison: this encode used
-            // the weighted motion compensation.
-            (data, pic, mvf)
-        } else if let Some((probe, data)) = probe {
-            // No SAO and no weights changed the prediction: the analysis
-            // pass is the final coding of the picture.
-            (data, probe.pic, probe.mvf)
-        } else {
-            let mut writer = SliceCoder::new(make_setup(None, &sh, false), ctb_count);
-            let data = writer.encode_picture();
-            (data, writer.pic, writer.mvf)
-        };
+        // slice_data/recon/mvf came from the winning candidate above: the
+        // encode that was compared is the encode that is emitted.
         self.refs = refs;
         self.use_weighted_pps = pps_id == 1;
         self.finish_picture(recon, poc, slice_type, mvf, rpl);
