@@ -35,6 +35,7 @@ oxmpeg-format-mp3-mux = { workspace = true }
 oxmpeg-format-ac3 = { workspace = true }
 oxmpeg-format-mp3-demux = { workspace = true }
 oxmpeg-format-subtitle-mux = { workspace = true }
+oxmpeg-format-subtitle-demux = { workspace = true }
 oxmpeg-symphonia = { workspace = true }
 oxmpeg-vorbis-enc = { workspace = true }
 oxmpeg-rav1d = { workspace = true }

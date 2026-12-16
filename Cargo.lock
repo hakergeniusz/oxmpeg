@@ -2515,6 +2515,8 @@ dependencies = [
  "oxmpeg-format-mxf",
  "oxmpeg-format-ogg",
  "oxmpeg-format-rawvideo",
+ "oxmpeg-format-subtitle-demux",
+ "oxmpeg-format-subtitle-mux",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
@@ -2840,6 +2842,7 @@ dependencies = [
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
  "oxmpeg-format-rawvideo",
+ "oxmpeg-format-subtitle-demux",
  "oxmpeg-format-subtitle-mux",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
@@ -3241,6 +3244,17 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+]
+
+[[package]]
+name = "oxmpeg-format-subtitle-demux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
 ]
 
 [[package]]

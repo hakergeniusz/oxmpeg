@@ -95,7 +95,8 @@ fn stream_specific_codec_aliases() {
     ]);
     assert!(opts.copy_video);
     assert_eq!(opts.audio_codec.as_deref(), Some("pcm_s16le"));
-    assert_eq!(opts.subtitle_codec.as_deref(), Some("copy"));
+    assert!(opts.copy_subtitle);
+    assert_eq!(opts.subtitle_codec, None);
 }
 
 #[test]
@@ -189,6 +190,14 @@ fn map_specs_supported_and_rejected() {
         parse_map_spec("0:a:1"),
         Ok(MapTarget::Audio { file: 0, index: 1 })
     );
+    assert_eq!(
+        parse_map_spec("0:s"),
+        Ok(MapTarget::Subtitle { file: 0, index: 0 })
+    );
+    assert_eq!(
+        parse_map_spec("0:s:2"),
+        Ok(MapTarget::Subtitle { file: 0, index: 2 })
+    );
 
     // Multi-input: any file index is accepted now.
     assert_eq!(parse_map_spec("1"), Ok(MapTarget::All { file: 1 }));
@@ -209,7 +218,7 @@ fn map_specs_supported_and_rejected() {
     );
 
     for bad in [
-        "-0:v", "0:s", "0:v:x", "0:v:1:2", "abc", "0:t:0", "[]", "[a b]", "[v", "1.5",
+        "-0:v", "0:v:x", "0:v:1:2", "abc", "0:t:0", "[]", "[a b]", "[v", "1.5",
     ] {
         let e = parse_map_spec(bad).unwrap_err();
         assert!(!e.is_empty(), "empty error for {bad}");

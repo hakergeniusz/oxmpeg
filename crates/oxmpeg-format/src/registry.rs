@@ -24,9 +24,24 @@ pub trait MuxerFactory: Send + Sync {
 
 inventory::collect!(&'static dyn MuxerFactory);
 
+/// FFmpeg's `av_match_ext()`: does `filename` end in one of the
+/// comma-separated `extensions`?
+fn match_extension(filename: &str, extensions: &str) -> bool {
+    let Some(dot) = filename.rfind('.') else {
+        return false;
+    };
+    let ext = &filename[dot + 1..];
+    !ext.is_empty()
+        && extensions
+            .split(',')
+            .any(|candidate| candidate.trim().eq_ignore_ascii_case(ext))
+}
+
 /// Probe a data source and find the best-matching demuxer.
 /// When multiple demuxers return the same probe score, the one with the
 /// highest priority wins (native implementations over wrappers).
+/// Like `av_probe_input_format3()`, a filename extension only acts as a
+/// fallback when no content probe recognizes the data.
 pub fn probe(data: &ProbeData<'_>) -> Option<&'static dyn DemuxerFactory> {
     let mut best: Option<(&'static dyn DemuxerFactory, i32, i32)> = None;
 
@@ -44,7 +59,16 @@ pub fn probe(data: &ProbeData<'_>) -> Option<&'static dyn DemuxerFactory> {
         }
     }
 
-    best.map(|(f, _, _)| f)
+    if let Some((best, _, _)) = best {
+        return Some(best);
+    }
+
+    // No content match: FFmpeg still gives a demuxer whose extension matches
+    // the filename a fallback score (FFMAX(score, 1) for demuxers with a
+    // read_probe), so the demuxer can decide whether the file is usable.
+    inventory::iter::<&'static dyn DemuxerFactory>()
+        .copied()
+        .find(|factory| match_extension(data.filename, factory.descriptor().extensions))
 }
 
 /// Find a demuxer factory by name.
@@ -82,4 +106,19 @@ pub fn guess_muxer_by_extension(ext: &str) -> Option<&'static dyn MuxerFactory> 
                 .any(|e| e.trim() == ext_lower)
         })
         .copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_extension;
+
+    #[test]
+    fn extension_matching_is_case_insensitive_and_comma_separated() {
+        assert!(match_extension("in.SRT", "srt"));
+        assert!(match_extension("/tmp/a.b/in.vtt", "vtt,webvtt"));
+        assert!(match_extension("in.ssa", "ass,ssa"));
+        assert!(!match_extension("in.srt", "ass"));
+        assert!(!match_extension("no_extension", "srt"));
+        assert!(!match_extension("in.", "srt"));
+    }
 }

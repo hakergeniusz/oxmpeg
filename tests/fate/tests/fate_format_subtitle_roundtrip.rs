@@ -14,12 +14,18 @@
 //! - MP4 subtitle tracks beyond mov_text/tx3g (no wvtt/stpp mapping in
 //!   the Oxmpeg MP4 muxer or demuxer; see fate_format_mp4_mux for the
 //!   mov_text gate).
-//! - .srt/.vtt/.ass text-file demuxers/muxers.
-//! - CLI subtitle stream mapping (the unmerged agent/subtitle-cli
-//!   branch adds it for Matroska/WebM only).
+//! - .srt/.vtt/.ass text-file demuxers/muxers and CLI subtitle stream
+//!   mapping are covered by fate_format_subtitle_demux.rs and the CLI
+//!   subtitle tests instead.
 //! - Subtitle encoders emit file-format packets (SRT/WebVTT timing
-//!   lines, ASS Dialogue lines) rather than Matroska packet formats,
-//!   so encoder -> Matroska composition is not asserted here.
+//!   lines, ASS Dialogue lines) rather than Matroska packet formats.
+//!   The oxmpeg CLI reshapes them before muxing (see
+//!   normalize_subtitle_payload in bins/oxmpeg-cli/src/main.rs), but
+//!   this codec-level test does not.
+//!
+//! The .srt/.vtt/.ass text-file demuxers and the CLI subtitle mapping
+//! are covered by fate_format_subtitle_demux.rs and the CLI subtitle
+//! tests instead.
 
 mod common;
 
