@@ -1,5 +1,7 @@
 version: 2
 updates:
+  # Rust workspace dependencies. Group all updates into one PR per week so
+  # the required CI gates are not re-run once per crate.
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -7,12 +9,18 @@ updates:
     groups:
       rust-deps:
         patterns: ["*"]
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "build(deps)"
 
+  # GitHub Actions pin updates (actions/checkout, dtolnay, Swatinem, ...).
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      actions-deps:
+        patterns: ["*"]
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "ci(deps)"
