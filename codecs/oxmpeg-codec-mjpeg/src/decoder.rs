@@ -81,7 +81,9 @@ fn pixel_format_for(
     components: &[Component],
     cs_itu601: bool,
 ) -> Option<(PixelFormat, ColorRange)> {
-    if components.is_empty() || components.len() > 3 {
+    // Only grayscale and 3-component YUV are supported; reject any other
+    // count before indexing the chroma components below.
+    if components.len() != 1 && components.len() != 3 {
         return None;
     }
     if components.len() == 1 {
@@ -145,8 +147,12 @@ fn parse_sof(payload: &[u8], cs_itu601: bool, progressive: bool) -> PResult<SofI
     if payload.len() - 6 != 3 * nb_components {
         return invalid();
     }
-    // Reject absurd geometries before allocating plane buffers.
-    if width.checked_mul(height).is_none_or(|px| px > (1 << 28)) {
+    // Reject absurd geometries before allocating plane buffers: the shared
+    // oxmpeg-limits dimension ceiling, plus the pixel-count cap this
+    // decoder has always enforced.
+    if oxmpeg_limits::check_dimensions(width, height).is_err()
+        || width.checked_mul(height).is_none_or(|px| px > (1 << 28))
+    {
         return invalid();
     }
     let mut components = [None; 4];
@@ -200,9 +206,11 @@ pub fn probe_frame_params(data: &[u8]) -> Option<(u32, u32, PixelFormat)> {
     let mut cs_itu601 = false;
     let mut pos = 0usize;
     while pos + 1 < data.len() {
-        // Find the next marker.
+        // Find the next marker, skipping 0xFF fill bytes and 0x00
+        // stuffing exactly like `extract_frame` does.
         let mut i = pos;
-        while i + 1 < data.len() && !(data[i] == 0xFF && data[i + 1] != 0x00) {
+        while i + 1 < data.len() && !(data[i] == 0xFF && data[i + 1] != 0x00 && data[i + 1] != 0xFF)
+        {
             i += 1;
         }
         if i + 1 >= data.len() {
@@ -267,6 +275,23 @@ fn default_huffman_tables() -> ([Option<HuffTable>; 4], [Option<HuffTable>; 4]) 
     )
     .ok();
     ([dc0, dc1, None, None], [ac0, ac1, None, None])
+}
+
+/// Cap on one picture's working set: padded component planes plus the
+/// progressive coefficient and last-nonzero storage. The shared
+/// oxmpeg-limits ceiling is 4 GiB for a single decoded buffer, and the
+/// progressive working set costs roughly 9 bytes per pixel at its worst,
+/// so a quarter of that ceiling still admits large stills while keeping a
+/// crafted header from committing gigabytes before a scan is decoded.
+const MAX_PICTURE_WORKING_BYTES: u64 = oxmpeg_limits::MAX_ALLOC_BYTES / 4;
+
+/// Charge `bytes` against the picture working-memory budget.
+fn charge_picture_budget(budget: &mut u64, bytes: u64) -> PResult<()> {
+    *budget = budget.checked_add(bytes).ok_or(PErr::Invalid)?;
+    if *budget > MAX_PICTURE_WORKING_BYTES {
+        return invalid();
+    }
+    Ok(())
 }
 
 pub struct MjpegDecoder {
@@ -353,8 +378,12 @@ impl MjpegDecoder {
         self.reset_picture();
         let mb_width = sof.width.div_ceil(sof.h_max * 8);
         let mb_height = sof.height.div_ceil(sof.v_max * 8);
-        let mut planes = Vec::new();
-        let mut strides = Vec::new();
+        // Header geometry is untrusted: size everything with checked
+        // arithmetic, charge it against the working-memory budget, and
+        // only then allocate. A picture that does not fit is a decode
+        // error, not an allocation.
+        let mut budget: u64 = 0;
+        let mut geometry = Vec::new();
         for comp in sof.components.iter().filter_map(|c| *c) {
             // Padded block grid: covers both interleaved MCU geometry and
             // non-interleaved scan geometry, whichever is larger.
@@ -363,27 +392,48 @@ impl MjpegDecoder {
             let blocks_h = (mb_height * comp.v)
                 .max(comp_sample_dim(sof.height, comp.v, sof.v_max).div_ceil(8));
             let stride = blocks_w.checked_mul(8).ok_or(PErr::Invalid)?;
-            let len = stride.checked_mul(blocks_h * 8).ok_or(PErr::Invalid)?;
-            planes.push(vec![0u8; len]);
-            strides.push(stride);
+            let len = stride
+                .checked_mul(blocks_h.checked_mul(8).ok_or(PErr::Invalid)?)
+                .ok_or(PErr::Invalid)?;
+            charge_picture_budget(&mut budget, len as u64)?;
+            geometry.push((stride, blocks_h, len));
         }
+        let mut coeff_counts = Vec::new();
         if sof.progressive {
             // FFmpeg allocates the interleaved block grid (bw * h_count
             // by bh * v_count) with block_stride = bw * h_count; the
             // plane allocation above uses the same padded grid, so
             // stride / 8 is the block row length here too.
-            let mut coeff_blocks = Vec::with_capacity(strides.len());
-            let mut last_nnz = Vec::with_capacity(strides.len());
-            for (idx, stride) in strides.iter().enumerate() {
+            for &(stride, blocks_h, _) in &geometry {
                 let blocks_w = stride / 8;
-                let blocks_h = if *stride > 0 {
-                    planes[idx].len() / (stride * 8)
-                } else {
-                    0
-                };
-                let count = blocks_w * blocks_h;
-                coeff_blocks.push(vec![[0i16; 64]; count]);
-                last_nnz.push(vec![0u8; count]);
+                let count = blocks_w.checked_mul(blocks_h).ok_or(PErr::Invalid)?;
+                // 128 coefficient bytes plus one last_nnz byte per block.
+                let bytes = (count as u64).checked_mul(129).ok_or(PErr::Invalid)?;
+                charge_picture_budget(&mut budget, bytes)?;
+                coeff_counts.push(count);
+            }
+        }
+        let mut planes = Vec::with_capacity(geometry.len());
+        let mut strides = Vec::with_capacity(geometry.len());
+        for &(stride, _, len) in &geometry {
+            let mut plane = Vec::new();
+            plane.try_reserve_exact(len).map_err(|_| PErr::Invalid)?;
+            plane.resize(len, 0);
+            planes.push(plane);
+            strides.push(stride);
+        }
+        if sof.progressive {
+            let mut coeff_blocks = Vec::with_capacity(coeff_counts.len());
+            let mut last_nnz = Vec::with_capacity(coeff_counts.len());
+            for &count in &coeff_counts {
+                let mut blocks: Vec<[i16; 64]> = Vec::new();
+                blocks.try_reserve_exact(count).map_err(|_| PErr::Invalid)?;
+                blocks.resize(count, [0i16; 64]);
+                let mut nnz = Vec::new();
+                nnz.try_reserve_exact(count).map_err(|_| PErr::Invalid)?;
+                nnz.resize(count, 0);
+                coeff_blocks.push(blocks);
+                last_nnz.push(nnz);
             }
             self.coeff_blocks = coeff_blocks;
             self.last_nnz = last_nnz;
@@ -746,10 +796,6 @@ impl MjpegDecoder {
         }
     }
 
-    /// FFmpeg decode_dc_progressive: clear the block, decode the DC
-    /// difference, and add diff * (quant[0] << Al) to the predictor.
-    /// The stored coefficient and predictor wrap like FFmpeg's int16_t
-    /// block slot and int predictor.
     fn decode_dc_progressive_block(
         dc_table: &HuffTable,
         quant: &[u16; 64],
@@ -772,9 +818,7 @@ impl MjpegDecoder {
         Ok(())
     }
 
-    /// FFmpeg decode_block_progressive: first AC scan over Ss..=Se at
-    /// point transform Al, with EOBRUN run-length state shared across
-    /// blocks of the scan.
+    /// decode block and dequantize - progressive JPEG version
     fn decode_block_progressive(
         &self,
         reader: &mut EntropyReader<'_>,
@@ -834,11 +878,7 @@ impl MjpegDecoder {
         Ok(())
     }
 
-    /// FFmpeg decode_block_refinement: successive-approximation AC
-    /// refinement scan over Ss..=Se. Existing nonzero coefficients
-    /// receive one refinement bit each (appended on the far side of
-    /// their magnitude); a coded symbol either starts a new
-    /// coefficient (sign bit follows) or an EOB run.
+    /// decode block and dequantize - progressive JPEG refinement pass
     fn decode_block_refinement(
         &self,
         reader: &mut EntropyReader<'_>,
@@ -1303,6 +1343,12 @@ impl MjpegDecoder {
                     }
                 }
                 Err(PErr::Incomplete) => {
+                    // The buffered prefix starts at this picture's own SOI.
+                    // Drop the partial picture so replaying that SOI is not
+                    // mistaken for a successor's start marker: the next
+                    // packet re-decodes the picture from scratch instead of
+                    // publishing a partial frame.
+                    self.reset_picture();
                     self.pending = data;
                     return Ok(());
                 }
@@ -1312,6 +1358,8 @@ impl MjpegDecoder {
                     // (e.g. framecrc) continues with the next packet.
                     if truncated {
                         self.pending = data;
+                    } else {
+                        self.reset_picture();
                     }
                     return Err(e);
                 }

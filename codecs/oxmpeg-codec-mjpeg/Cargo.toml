@@ -12,6 +12,7 @@ description = "MJPEG/JPEG baseline sequential DCT Huffman decoder for oxmpeg"
 [dependencies]
 oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
+oxmpeg-limits = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
 

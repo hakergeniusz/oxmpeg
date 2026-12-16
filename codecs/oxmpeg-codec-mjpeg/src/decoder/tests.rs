@@ -485,3 +485,284 @@ fn progressive_sof2_dc_scan_decodes() {
     assert_eq!(video.format, PixelFormat::Gray8);
     assert_eq!(plane_bytes(&frame, 0), vec![128u8; 64]);
 }
+
+// ---------------------------------------------------------------------------
+// Progressive robustness regressions (CodeRabbit review of PR #24)
+// ---------------------------------------------------------------------------
+
+fn prog_gray() -> Vec<u8> {
+    std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/assets/prog_gray.jpg"
+    ))
+    .unwrap()
+}
+
+fn new_decoder() -> MjpegDecoder {
+    let params = CodecParameters::new(CodecId::Mjpeg, MediaType::Video);
+    MjpegDecoder::new(&params).unwrap()
+}
+
+/// Marker offsets in a JPEG stream, walking segments and skipping
+/// entropy data (stuffed bytes and restart markers).
+fn marker_offsets(jpeg: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 1 < jpeg.len() {
+        assert_eq!(jpeg[pos], 0xFF, "marker expected at {pos}");
+        let code = jpeg[pos + 1];
+        out.push(pos);
+        pos += 2;
+        match code {
+            0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7 | 0x00 => {}
+            _ => {
+                let len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+                pos += len;
+                if code == 0xDA {
+                    // Entropy data runs to the next non-stuffed,
+                    // non-restart marker.
+                    while pos + 1 < jpeg.len() {
+                        if jpeg[pos] == 0xFF
+                            && jpeg[pos + 1] != 0x00
+                            && !(0xD0..=0xD7).contains(&jpeg[pos + 1])
+                        {
+                            break;
+                        }
+                        pos += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sos_offsets(jpeg: &[u8]) -> Vec<usize> {
+    marker_offsets(jpeg)
+        .into_iter()
+        .filter(|&p| jpeg[p + 1] == 0xDA)
+        .collect()
+}
+
+/// Minimal SOI + SOF + EOI header, enough to exercise SOF parsing and
+/// picture allocation without encoding any scan data.
+fn header_only(marker: u8, width: u16, height: u16, comps: &[TestComp]) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8];
+    let mut sof = vec![8u8];
+    sof.extend_from_slice(&height.to_be_bytes());
+    sof.extend_from_slice(&width.to_be_bytes());
+    sof.push(comps.len() as u8);
+    for c in comps {
+        sof.push(c.id);
+        sof.push((c.h << 4) | c.v);
+        sof.push(c.quant);
+    }
+    segment(&mut out, marker, &sof);
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+fn gray_comp() -> TestComp {
+    TestComp {
+        id: 1,
+        h: 1,
+        v: 1,
+        quant: 0,
+        dc: 0,
+        ac: 0,
+    }
+}
+
+#[test]
+fn two_component_sof_is_rejected_without_panic() {
+    // A 2-component layout used to index components[2] in
+    // pixel_format_for and panic. Only 1 and 3 components are valid.
+    let comps = [
+        gray_comp(),
+        TestComp {
+            id: 2,
+            h: 1,
+            v: 1,
+            quant: 0,
+            dc: 0,
+            ac: 0,
+        },
+    ];
+    for marker in [0xC0u8, 0xC2] {
+        let mut jpeg = make_jpeg(16, 16, &comps, &[16], 0, &|_, _, _| 0);
+        let pos = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        jpeg[pos + 1] = marker;
+        assert_eq!(probe_frame_params(&jpeg), None);
+        let mut decoder = new_decoder();
+        assert!(
+            decoder
+                .send_packet(Some(&Packet::from_slice(&jpeg)))
+                .is_err()
+        );
+        assert!(decoder.receive_frame().is_err());
+    }
+}
+
+#[test]
+fn probe_skips_marker_fill_bytes() {
+    // JPEG permits extra 0xFF fill bytes before a marker. The probe must
+    // skip them like extract_frame does instead of reading FF FF as a
+    // marker code.
+    let jpeg = make_jpeg(8, 8, &[gray_comp()], &[16], 0, &|_, _, _| 0);
+    let pos = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    let mut filled = jpeg.clone();
+    filled.insert(pos, 0xFF); // FF FF C0
+    assert_eq!(
+        probe_frame_params(&filled),
+        Some((8, 8, PixelFormat::Gray8))
+    );
+    let frame = decode_one(&filled);
+    assert_eq!(plane_bytes(&frame, 0), vec![128u8; 64]);
+}
+
+#[test]
+fn huge_dimensions_are_rejected_before_allocation() {
+    // 65535x65535 exceeds the shared oxmpeg-limits dimension ceiling and
+    // is rejected at SOF parsing, before any plane buffer exists.
+    let header = header_only(0xC2, u16::MAX, u16::MAX, &[gray_comp()]);
+    assert_eq!(probe_frame_params(&header), None);
+    let mut decoder = new_decoder();
+    assert!(
+        decoder
+            .send_packet(Some(&Packet::from_slice(&header)))
+            .is_err()
+    );
+    assert!(decoder.receive_frame().is_err());
+}
+
+#[test]
+fn progressive_working_memory_budget_rejects_oversized_picture() {
+    // 16384x16384 4:4:4 SOF2 passes the dimension ceiling, but its planes
+    // plus coefficient blocks exceed the picture working-memory budget,
+    // so allocation is refused before anything is committed.
+    let comps = [
+        gray_comp(),
+        TestComp {
+            id: 2,
+            h: 1,
+            v: 1,
+            quant: 0,
+            dc: 0,
+            ac: 0,
+        },
+        TestComp {
+            id: 3,
+            h: 1,
+            v: 1,
+            quant: 0,
+            dc: 0,
+            ac: 0,
+        },
+    ];
+    let header = header_only(0xC2, 16_384, 16_384, &comps);
+    let mut decoder = new_decoder();
+    assert!(
+        decoder
+            .send_packet(Some(&Packet::from_slice(&header)))
+            .is_err()
+    );
+    assert!(decoder.receive_frame().is_err());
+}
+
+#[test]
+fn fragmented_soi_replay_publishes_one_complete_frame() {
+    // Splitting prog_gray after its first DC scan used to let the replayed
+    // SOI finalize the partial picture: the second send returned a
+    // DC-only frame and left the complete one pending.
+    let jpeg = prog_gray();
+    let markers = marker_offsets(&jpeg);
+    let first_sos = markers.iter().position(|&p| jpeg[p + 1] == 0xDA).unwrap();
+    let split = markers[first_sos + 1];
+    assert!(split < jpeg.len());
+    let complete = decode_one(&jpeg);
+    let mut decoder = new_decoder();
+    decoder
+        .send_packet(Some(&Packet::from_slice(&jpeg[..split])))
+        .unwrap();
+    // A fragment ending after a completed scan must not publish a frame.
+    assert!(decoder.receive_frame().is_err());
+    decoder
+        .send_packet(Some(&Packet::from_slice(&jpeg[split..])))
+        .unwrap();
+    let frame = decoder.receive_frame().unwrap();
+    assert_eq!(plane_bytes(&frame, 0), plane_bytes(&complete, 0));
+    assert!(decoder.receive_frame().is_err());
+}
+
+#[test]
+fn fragmented_feeding_publishes_one_complete_frame() {
+    // Feed the stream in fixed-size chunks, splitting scans at arbitrary
+    // byte positions: the decoder must replay the buffered prefix without
+    // ever publishing a partial picture, and end with exactly one frame.
+    let jpeg = prog_gray();
+    let complete = decode_one(&jpeg);
+    for chunk in [1usize, 7, 64] {
+        let mut decoder = new_decoder();
+        let mut frames = Vec::new();
+        for part in jpeg.chunks(chunk) {
+            decoder
+                .send_packet(Some(&Packet::from_slice(part)))
+                .unwrap();
+            while let Ok(frame) = decoder.receive_frame() {
+                frames.push(frame);
+            }
+        }
+        assert_eq!(frames.len(), 1, "chunk size {chunk}");
+        assert_eq!(plane_bytes(&frames[0], 0), plane_bytes(&complete, 0));
+    }
+}
+
+#[test]
+fn fatal_scan_error_discards_rejected_picture() {
+    // A successful DC scan followed by a fatal AC-scan error used to leave
+    // the rejected picture eligible for publication under the next
+    // packet's timestamps.
+    let jpeg = prog_gray();
+    let ac_sos = sos_offsets(&jpeg)
+        .into_iter()
+        .find(|&p| jpeg[p + 4 + 3] > 0)
+        .unwrap();
+    let mut corrupt = jpeg.clone();
+    corrupt[ac_sos + 4 + 4] = 200; // Se > 63: invalid spectral range
+    let mut decoder = new_decoder();
+    assert!(
+        decoder
+            .send_packet(Some(&Packet::from_slice(&corrupt)))
+            .is_err()
+    );
+    assert!(decoder.receive_frame().is_err());
+    let complete = decode_one(&jpeg);
+    let mut pkt = Packet::from_slice(&jpeg);
+    pkt.pts = 7;
+    decoder.send_packet(Some(&pkt)).unwrap();
+    let frame = decoder.receive_frame().unwrap();
+    assert_eq!(frame.pts, 7);
+    assert_eq!(plane_bytes(&frame, 0), plane_bytes(&complete, 0));
+    assert!(decoder.receive_frame().is_err());
+}
+
+#[test]
+fn progressive_truncations_and_mutations_do_not_panic() {
+    let jpeg = prog_gray();
+    for len in 0..=jpeg.len() {
+        let mut decoder = new_decoder();
+        let _ = decoder.send_packet(Some(&Packet::from_slice(&jpeg[..len])));
+        let _ = decoder.send_packet(None);
+        while decoder.receive_frame().is_ok() {}
+    }
+    for i in 0..jpeg.len() {
+        for xor in [0x01u8, 0x80, 0xFF] {
+            let mut mutated = jpeg.clone();
+            mutated[i] ^= xor;
+            let mut decoder = new_decoder();
+            let _ = decoder.send_packet(Some(&Packet::from_slice(&mutated)));
+            let _ = decoder.send_packet(None);
+            while decoder.receive_frame().is_ok() {}
+        }
+    }
+}
