@@ -294,10 +294,16 @@ mod tests {
     use oxmpeg_format::id3v2;
     use oxmpeg_format::io::IoContext;
     use std::io::SeekFrom;
+    use std::sync::{Arc, Mutex};
 
     /// In-memory `IoContext` so the tests do not touch the filesystem.
+    ///
+    /// The bytes live behind a shared handle so a test can inspect the
+    /// output even when the `IoContext` reported itself non-seekable:
+    /// rewinding through `BufferedIo::seek` is (correctly) refused for
+    /// such a source, exactly as it would be on a real pipe.
     struct VecIo {
-        data: Vec<u8>,
+        data: Arc<Mutex<Vec<u8>>>,
         pos: u64,
         seekable: bool,
     }
@@ -305,7 +311,7 @@ mod tests {
     impl VecIo {
         fn new(seekable: bool) -> Self {
             Self {
-                data: Vec::new(),
+                data: Arc::new(Mutex::new(Vec::new())),
                 pos: 0,
                 seekable,
             }
@@ -314,8 +320,9 @@ mod tests {
 
     impl IoContext for VecIo {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-            let start = (self.pos as usize).min(self.data.len());
-            let available = &self.data[start..];
+            let data = self.data.lock().unwrap();
+            let start = (self.pos as usize).min(data.len());
+            let available = &data[start..];
             let n = available.len().min(buf.len());
             buf[..n].copy_from_slice(&available[..n]);
             self.pos += n as u64;
@@ -323,17 +330,18 @@ mod tests {
         }
 
         fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let mut data = self.data.lock().unwrap();
             let start = self.pos as usize;
-            if self.data.len() < start + buf.len() {
-                self.data.resize(start + buf.len(), 0);
+            if data.len() < start + buf.len() {
+                data.resize(start + buf.len(), 0);
             }
-            self.data[start..start + buf.len()].copy_from_slice(buf);
+            data[start..start + buf.len()].copy_from_slice(buf);
             self.pos += buf.len() as u64;
             Ok(buf.len())
         }
 
         fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
-            let end = self.data.len() as i64;
+            let end = self.data.lock().unwrap().len() as i64;
             let next = match pos {
                 SeekFrom::Start(offset) => offset as i64,
                 SeekFrom::Current(offset) => self.pos as i64 + offset,
@@ -348,7 +356,7 @@ mod tests {
         }
 
         fn size(&mut self) -> Result<u64> {
-            Ok(self.data.len() as u64)
+            Ok(self.data.lock().unwrap().len() as u64)
         }
 
         fn is_seekable(&self) -> bool {
@@ -385,14 +393,19 @@ mod tests {
         packets: &[Packet],
         seekable: bool,
     ) -> Vec<u8> {
-        let mut io = BufferedIo::new(Box::new(VecIo::new(seekable)));
+        let vec_io = VecIo::new(seekable);
+        // Keep a handle on the same storage: on a non-seekable source the
+        // bytes cannot be read back by seeking (a real pipe has no rewind),
+        // so inspect the in-memory buffer directly instead.
+        let storage = Arc::clone(&vec_io.data);
+        let mut io = BufferedIo::new(Box::new(vec_io));
         muxer.write_header(&mut io, &[stream]).unwrap();
         for packet in packets {
             muxer.write_packet(&mut io, packet).unwrap();
         }
         muxer.write_trailer(&mut io).unwrap();
-        io.seek(0).unwrap();
-        read_all(&mut io)
+        io.flush().unwrap();
+        storage.lock().unwrap().clone()
     }
 
     fn mux_to_vec(muxer: &mut Mp3Muxer, packets: &[&[u8]]) -> Vec<u8> {
