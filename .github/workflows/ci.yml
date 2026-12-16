@@ -357,9 +357,11 @@ jobs:
         run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
 
       # No continue-on-error: a failed download used to leave the regression
-      # gate green with every vector skipped.
+      # gate green with every vector skipped. The rsync mirror is often slow
+      # from GitHub runners; 10 minutes was too short for a cold cache and
+      # made this required check flake on every PR.
       - name: Download JVT vectors
-        timeout-minutes: 10
+        timeout-minutes: 30
         run: python3 scripts/fetch_jvt.py --jobs 8
 
       # Regression check: compare against committed baselines.
