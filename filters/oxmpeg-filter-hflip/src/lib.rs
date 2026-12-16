@@ -115,6 +115,10 @@ fn format_info(format: PixelFormat) -> FormatInfo {
         PixelFormat::Gray9le | PixelFormat::Gray10le | PixelFormat::Gray12le => {
             FormatInfo::new([2, 0, 0, 0], 0, 0)
         }
+        // Packed gray+alpha (steps 2 and 4) and packed 64-bit RGBA (step 8).
+        PixelFormat::Ya8 => FormatInfo::new([2, 0, 0, 0], 0, 0),
+        PixelFormat::Ya16be | PixelFormat::Ya16le => FormatInfo::new([4, 0, 0, 0], 0, 0),
+        PixelFormat::Rgba64be | PixelFormat::Rgba64le => FormatInfo::new([8, 0, 0, 0], 0, 0),
         // Planar 9-bit 4:2:0/4:2:2/4:4:4 (HEVC), stored in 16 bits.
         PixelFormat::Yuv420p9le => FormatInfo::new([2, 2, 2, 0], 1, 1),
         PixelFormat::Yuv422p9le => FormatInfo::new([2, 2, 2, 0], 1, 0),
