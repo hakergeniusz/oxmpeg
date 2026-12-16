@@ -2645,6 +2645,7 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+ "oxmpeg-limits",
  "tracing",
 ]
 

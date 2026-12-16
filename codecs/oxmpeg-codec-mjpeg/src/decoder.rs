@@ -48,6 +48,7 @@ struct SofInfo {
     v_max: usize,
     pixel_format: PixelFormat,
     color_range: ColorRange,
+    progressive: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +61,17 @@ struct ScanComponent {
     quant_index: usize,
 }
 
+/// Spectral selection and successive-approximation parameters from the
+/// SOS tail (Ss, Se, Ah, Al). Meaningful only for progressive (SOF2)
+/// frames; sequential scans carry the defaults 0, 63, 0, 0.
+#[derive(Clone, Copy)]
+struct SosProg {
+    ss: usize,
+    se: usize,
+    ah: usize,
+    al: usize,
+}
+
 /// Map component sampling factors to a pixel format the way FFmpeg's
 /// `ff_mjpeg_decode_sof` does for the common cases. FFmpeg keeps chroma
 /// planes subsampled (no upsampling) for these factors; only exotic
@@ -69,7 +81,9 @@ fn pixel_format_for(
     components: &[Component],
     cs_itu601: bool,
 ) -> Option<(PixelFormat, ColorRange)> {
-    if components.is_empty() || components.len() > 3 {
+    // Only grayscale and 3-component YUV are supported; reject any other
+    // count before indexing the chroma components below.
+    if components.len() != 1 && components.len() != 3 {
         return None;
     }
     if components.len() == 1 {
@@ -114,7 +128,7 @@ fn pixel_format_for(
     }
 }
 
-fn parse_sof(payload: &[u8], cs_itu601: bool) -> PResult<SofInfo> {
+fn parse_sof(payload: &[u8], cs_itu601: bool, progressive: bool) -> PResult<SofInfo> {
     // Payload after the 2-byte length field: bits, height, width, count.
     if payload.len() < 6 {
         return invalid();
@@ -133,8 +147,12 @@ fn parse_sof(payload: &[u8], cs_itu601: bool) -> PResult<SofInfo> {
     if payload.len() - 6 != 3 * nb_components {
         return invalid();
     }
-    // Reject absurd geometries before allocating plane buffers.
-    if width.checked_mul(height).is_none_or(|px| px > (1 << 28)) {
+    // Reject absurd geometries before allocating plane buffers: the shared
+    // oxmpeg-limits dimension ceiling, plus the pixel-count cap this
+    // decoder has always enforced.
+    if oxmpeg_limits::check_dimensions(width, height).is_err()
+        || width.checked_mul(height).is_none_or(|px| px > (1 << 28))
+    {
         return invalid();
     }
     let mut components = [None; 4];
@@ -177,6 +195,7 @@ fn parse_sof(payload: &[u8], cs_itu601: bool) -> PResult<SofInfo> {
         v_max,
         pixel_format,
         color_range,
+        progressive,
     })
 }
 
@@ -187,9 +206,11 @@ pub fn probe_frame_params(data: &[u8]) -> Option<(u32, u32, PixelFormat)> {
     let mut cs_itu601 = false;
     let mut pos = 0usize;
     while pos + 1 < data.len() {
-        // Find the next marker.
+        // Find the next marker, skipping 0xFF fill bytes and 0x00
+        // stuffing exactly like `extract_frame` does.
         let mut i = pos;
-        while i + 1 < data.len() && !(data[i] == 0xFF && data[i + 1] != 0x00) {
+        while i + 1 < data.len() && !(data[i] == 0xFF && data[i + 1] != 0x00 && data[i + 1] != 0xFF)
+        {
             i += 1;
         }
         if i + 1 >= data.len() {
@@ -213,8 +234,8 @@ pub fn probe_frame_params(data: &[u8]) -> Option<(u32, u32, PixelFormat)> {
         if code == 0xFE && com_is_itu601(payload) {
             cs_itu601 = true;
         }
-        if code == 0xC0 || code == 0xC1 {
-            let sof = parse_sof(payload, cs_itu601).ok()?;
+        if code == 0xC0 || code == 0xC1 || code == 0xC2 {
+            let sof = parse_sof(payload, cs_itu601, code == 0xC2).ok()?;
             return Some((sof.width as u32, sof.height as u32, sof.pixel_format));
         }
         pos += seglen;
@@ -256,6 +277,23 @@ fn default_huffman_tables() -> ([Option<HuffTable>; 4], [Option<HuffTable>; 4]) 
     ([dc0, dc1, None, None], [ac0, ac1, None, None])
 }
 
+/// Cap on one picture's working set: padded component planes plus the
+/// progressive coefficient and last-nonzero storage. The shared
+/// oxmpeg-limits ceiling is 4 GiB for a single decoded buffer, and the
+/// progressive working set costs roughly 9 bytes per pixel at its worst,
+/// so a quarter of that ceiling still admits large stills while keeping a
+/// crafted header from committing gigabytes before a scan is decoded.
+const MAX_PICTURE_WORKING_BYTES: u64 = oxmpeg_limits::MAX_ALLOC_BYTES / 4;
+
+/// Charge `bytes` against the picture working-memory budget.
+fn charge_picture_budget(budget: &mut u64, bytes: u64) -> PResult<()> {
+    *budget = budget.checked_add(bytes).ok_or(PErr::Invalid)?;
+    if *budget > MAX_PICTURE_WORKING_BYTES {
+        return invalid();
+    }
+    Ok(())
+}
+
 pub struct MjpegDecoder {
     descriptor: CodecDescriptor,
     time_base: Rational,
@@ -271,6 +309,12 @@ pub struct MjpegDecoder {
     planes: Vec<Vec<u8>>,
     plane_strides: Vec<usize>,
     got_scan: bool,
+    // Progressive (SOF2) coefficient blocks awaiting the final IDCT at
+    // EOI: per component, row-major over the padded block grid (plane
+    // stride / 8 blocks per row), plus each block's highest nonzero
+    // zigzag index (FFmpeg's last_nnz).
+    coeff_blocks: Vec<Vec<[i16; 64]>>,
+    last_nnz: Vec<Vec<u8>>,
     // Input not yet consumed into a finished frame. Packets are whole
     // frames in AVI/raw containers, but fragmentation across packets is
     // handled by reparsing from the buffered start.
@@ -310,6 +354,8 @@ impl MjpegDecoder {
             planes: Vec::new(),
             plane_strides: Vec::new(),
             got_scan: false,
+            coeff_blocks: Vec::new(),
+            last_nnz: Vec::new(),
             pending: Vec::new(),
             frames: VecDeque::new(),
             draining: false,
@@ -324,14 +370,20 @@ impl MjpegDecoder {
         self.planes.clear();
         self.plane_strides.clear();
         self.got_scan = false;
+        self.coeff_blocks.clear();
+        self.last_nnz.clear();
     }
 
     fn alloc_picture(&mut self, sof: SofInfo) -> PResult<()> {
         self.reset_picture();
         let mb_width = sof.width.div_ceil(sof.h_max * 8);
         let mb_height = sof.height.div_ceil(sof.v_max * 8);
-        let mut planes = Vec::new();
-        let mut strides = Vec::new();
+        // Header geometry is untrusted: size everything with checked
+        // arithmetic, charge it against the working-memory budget, and
+        // only then allocate. A picture that does not fit is a decode
+        // error, not an allocation.
+        let mut budget: u64 = 0;
+        let mut geometry = Vec::new();
         for comp in sof.components.iter().filter_map(|c| *c) {
             // Padded block grid: covers both interleaved MCU geometry and
             // non-interleaved scan geometry, whichever is larger.
@@ -340,9 +392,51 @@ impl MjpegDecoder {
             let blocks_h = (mb_height * comp.v)
                 .max(comp_sample_dim(sof.height, comp.v, sof.v_max).div_ceil(8));
             let stride = blocks_w.checked_mul(8).ok_or(PErr::Invalid)?;
-            let len = stride.checked_mul(blocks_h * 8).ok_or(PErr::Invalid)?;
-            planes.push(vec![0u8; len]);
+            let len = stride
+                .checked_mul(blocks_h.checked_mul(8).ok_or(PErr::Invalid)?)
+                .ok_or(PErr::Invalid)?;
+            charge_picture_budget(&mut budget, len as u64)?;
+            geometry.push((stride, blocks_h, len));
+        }
+        let mut coeff_counts = Vec::new();
+        if sof.progressive {
+            // FFmpeg allocates the interleaved block grid (bw * h_count
+            // by bh * v_count) with block_stride = bw * h_count; the
+            // plane allocation above uses the same padded grid, so
+            // stride / 8 is the block row length here too.
+            for &(stride, blocks_h, _) in &geometry {
+                let blocks_w = stride / 8;
+                let count = blocks_w.checked_mul(blocks_h).ok_or(PErr::Invalid)?;
+                // 128 coefficient bytes plus one last_nnz byte per block.
+                let bytes = (count as u64).checked_mul(129).ok_or(PErr::Invalid)?;
+                charge_picture_budget(&mut budget, bytes)?;
+                coeff_counts.push(count);
+            }
+        }
+        let mut planes = Vec::with_capacity(geometry.len());
+        let mut strides = Vec::with_capacity(geometry.len());
+        for &(stride, _, len) in &geometry {
+            let mut plane = Vec::new();
+            plane.try_reserve_exact(len).map_err(|_| PErr::Invalid)?;
+            plane.resize(len, 0);
+            planes.push(plane);
             strides.push(stride);
+        }
+        if sof.progressive {
+            let mut coeff_blocks = Vec::with_capacity(coeff_counts.len());
+            let mut last_nnz = Vec::with_capacity(coeff_counts.len());
+            for &count in &coeff_counts {
+                let mut blocks: Vec<[i16; 64]> = Vec::new();
+                blocks.try_reserve_exact(count).map_err(|_| PErr::Invalid)?;
+                blocks.resize(count, [0i16; 64]);
+                let mut nnz = Vec::new();
+                nnz.try_reserve_exact(count).map_err(|_| PErr::Invalid)?;
+                nnz.resize(count, 0);
+                coeff_blocks.push(blocks);
+                last_nnz.push(nnz);
+            }
+            self.coeff_blocks = coeff_blocks;
+            self.last_nnz = last_nnz;
         }
         self.planes = planes;
         self.plane_strides = strides;
@@ -350,8 +444,38 @@ impl MjpegDecoder {
         Ok(())
     }
 
+    /// Final IDCT pass for progressive pictures, mirroring FFmpeg's
+    /// mjpeg_idct_scan_progressive_ac: each component's blocks are
+    /// transformed from the non-interleaved block grid (the storage
+    /// row length is still the padded plane block stride).
+    fn idct_progressive_picture(&mut self) {
+        let Some(sof) = self.sof else { return };
+        for (idx, comp) in sof.components.iter().filter_map(|c| *c).enumerate() {
+            let blocks_w = comp_sample_dim(sof.width, comp.h, sof.h_max).div_ceil(8);
+            let blocks_h = comp_sample_dim(sof.height, comp.v, sof.v_max).div_ceil(8);
+            let stride = self.plane_strides[idx];
+            let block_stride = stride / 8;
+            for block_y in 0..blocks_h {
+                for block_x in 0..blocks_w {
+                    let block_idx = block_y * block_stride + block_x;
+                    let Some(block) = self.coeff_blocks[idx].get(block_idx).copied() else {
+                        continue;
+                    };
+                    let offset = block_y * 8 * stride + block_x * 8;
+                    let plane = &mut self.planes[idx];
+                    if offset + 7 * stride + 8 <= plane.len() {
+                        crate::idct::idct_put(&block, &mut plane[offset..], stride);
+                    }
+                }
+            }
+        }
+    }
+
     fn finish_frame(&mut self) {
         let Some(sof) = self.sof else { return };
+        if sof.progressive {
+            self.idct_progressive_picture();
+        }
         let mut plane_frames = Vec::new();
         for (idx, comp) in sof.components.iter().filter_map(|c| *c).enumerate() {
             let w = comp_sample_dim(sof.width, comp.h, sof.h_max);
@@ -459,7 +583,7 @@ impl MjpegDecoder {
         Ok(())
     }
 
-    fn decode_sos_header(&self, payload: &[u8]) -> PResult<Vec<ScanComponent>> {
+    fn decode_sos_header(&self, payload: &[u8]) -> PResult<(Vec<ScanComponent>, SosProg)> {
         let sof = self.sof.ok_or(PErr::Invalid)?;
         if self.adobe_transform == 0 && sof.nb_components == 3 {
             // Adobe transform 0 marks RGB data, which FFmpeg outputs as
@@ -506,7 +630,16 @@ impl MjpegDecoder {
                 quant_index: comp.quant_index,
             });
         }
-        Ok(scans)
+        let ah_al = payload[3 + 2 * nb];
+        Ok((
+            scans,
+            SosProg {
+                ss: payload[1 + 2 * nb] as usize,
+                se: payload[2 + 2 * nb] as usize,
+                ah: (ah_al >> 4) as usize,
+                al: (ah_al & 0x0F) as usize,
+            },
+        ))
     }
 
     fn decode_block(
@@ -663,6 +796,375 @@ impl MjpegDecoder {
         }
     }
 
+    fn decode_dc_progressive_block(
+        dc_table: &HuffTable,
+        quant: &[u16; 64],
+        reader: &mut EntropyReader<'_>,
+        al: usize,
+        last_dc: &mut i32,
+        block: &mut [i16; 64],
+    ) -> PResult<()> {
+        *block = [0; 64];
+        let size = dc_table.decode(reader)? as u32;
+        if size > 16 {
+            return invalid();
+        }
+        let diff = reader.get_xbits(size)?;
+        let val = diff
+            .wrapping_mul((quant[0] as i32).wrapping_shl(al as u32))
+            .wrapping_add(*last_dc);
+        *last_dc = val;
+        block[0] = val as i16;
+        Ok(())
+    }
+
+    /// decode block and dequantize - progressive JPEG version
+    fn decode_block_progressive(
+        &self,
+        reader: &mut EntropyReader<'_>,
+        scan: &ScanComponent,
+        block: &mut [i16; 64],
+        last_nnz: &mut u8,
+        prog: SosProg,
+        eobrun: &mut i32,
+    ) -> PResult<()> {
+        if *eobrun > 0 {
+            *eobrun -= 1;
+            return Ok(());
+        }
+        let ac_table = self.ac_tables[scan.ac_index]
+            .as_ref()
+            .ok_or(PErr::Invalid)?;
+        let quant = &self.quant_matrixes[scan.quant_index];
+        let se = prog.se;
+        let al = prog.al as u32;
+        let mut i = prog.ss;
+        loop {
+            let code = ac_table.decode(reader)?;
+            let run = (code >> 4) as usize;
+            let size = (code & 0x0F) as u32;
+            if size != 0 {
+                i += run;
+                let level = reader.get_xbits(size)?;
+                if i >= se {
+                    if i == se {
+                        let j = tables::ZIGZAG_DIRECT[se] as usize;
+                        block[j] = level.wrapping_mul((quant[se] as i32).wrapping_shl(al)) as i16;
+                        break;
+                    }
+                    return invalid();
+                }
+                let j = tables::ZIGZAG_DIRECT[i] as usize;
+                block[j] = level.wrapping_mul((quant[i] as i32).wrapping_shl(al)) as i16;
+            } else if run == 15 {
+                // ZRL: skip 16 zero coefficients.
+                i += 15;
+                if i >= se {
+                    return invalid();
+                }
+            } else {
+                let mut val: i32 = 1 << run;
+                if run > 0 {
+                    val += reader.get_bits(run as u32)? as i32;
+                }
+                *eobrun = val - 1;
+                break;
+            }
+            i += 1;
+        }
+        if i > *last_nnz as usize {
+            *last_nnz = i as u8;
+        }
+        Ok(())
+    }
+
+    /// decode block and dequantize - progressive JPEG refinement pass
+    fn decode_block_refinement(
+        &self,
+        reader: &mut EntropyReader<'_>,
+        scan: &ScanComponent,
+        block: &mut [i16; 64],
+        last_nnz: &mut u8,
+        prog: SosProg,
+        eobrun: &mut i32,
+    ) -> PResult<()> {
+        let ac_table = self.ac_tables[scan.ac_index]
+            .as_ref()
+            .ok_or(PErr::Invalid)?;
+        let quant = &self.quant_matrixes[scan.quant_index];
+        let se = prog.se;
+        let al = prog.al as u32;
+        let last = se.min(*last_nnz as usize);
+        let mut i = prog.ss;
+        macro_rules! refine_bit {
+            ($j:expr, $i:expr) => {{
+                let sign = (block[$j] as i32) >> 15;
+                let bit = reader.get_bits(1)? as i32;
+                let delta = bit
+                    .wrapping_mul(((quant[$i] as i32) ^ sign).wrapping_sub(sign))
+                    .wrapping_shl(al);
+                block[$j] = (block[$j] as i32).wrapping_add(delta) as i16;
+            }};
+        }
+        macro_rules! zero_run {
+            ($run:ident) => {{
+                loop {
+                    if i > last {
+                        i += $run as usize;
+                        if i > se {
+                            return invalid();
+                        }
+                        break;
+                    }
+                    let j = tables::ZIGZAG_DIRECT[i] as usize;
+                    if block[j] != 0 {
+                        refine_bit!(j, i);
+                    } else {
+                        let r = $run;
+                        $run -= 1;
+                        if r == 0 {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+            }};
+        }
+        if *eobrun > 0 {
+            *eobrun -= 1;
+        } else {
+            loop {
+                let code = ac_table.decode(reader)?;
+                if code & 0x0F != 0 {
+                    let mut run = (code >> 4) as i32;
+                    let mut val = reader.get_bits(1)? as i32;
+                    zero_run!(run);
+                    let j = tables::ZIGZAG_DIRECT[i] as usize;
+                    val -= 1;
+                    let q = (quant[i] as i32).wrapping_shl(al);
+                    block[j] = (q ^ val).wrapping_sub(val) as i16;
+                    if i == se {
+                        if i > *last_nnz as usize {
+                            *last_nnz = i as u8;
+                        }
+                        return Ok(());
+                    }
+                } else {
+                    let code_run = (code >> 4) as i32;
+                    if code_run == 15 {
+                        let mut run = code_run;
+                        zero_run!(run);
+                    } else {
+                        let mut run_length: i32 = 1 << code_run;
+                        if code_run > 0 {
+                            run_length += reader.get_bits(code_run as u32)? as i32;
+                        }
+                        *eobrun = run_length - 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if i > *last_nnz as usize {
+                *last_nnz = i as u8;
+            }
+        }
+        while i <= last {
+            let j = tables::ZIGZAG_DIRECT[i] as usize;
+            if block[j] != 0 {
+                refine_bit!(j, i);
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Progressive DC scan (Ss == 0): FFmpeg's mjpeg_decode_scan DC
+    /// paths. Ah == 0 decodes a fresh DC difference per block; Ah > 0
+    /// appends one refinement bit to the stored DC coefficient.
+    /// Traversal, restart handling and predictors mirror the
+    /// sequential scan, but coefficients are accumulated in place
+    /// instead of being IDCT'd immediately.
+    fn decode_scan_progressive_dc(
+        &mut self,
+        reader: &mut EntropyReader<'_>,
+        scans: &[ScanComponent],
+        ah: usize,
+        al: usize,
+        truncated: bool,
+    ) -> PResult<()> {
+        let sof = self.sof.ok_or(PErr::Invalid)?;
+        let mut last_dc = [1024i32; 4];
+        let mut coeff_blocks = std::mem::take(&mut self.coeff_blocks);
+        let strides = self.plane_strides.clone();
+        let result = (|| {
+            if scans.len() > 1 {
+                let mb_width = sof.width.div_ceil(sof.h_max * 8);
+                let mb_height = sof.height.div_ceil(sof.v_max * 8);
+                let mut mcu_index: u32 = 0;
+                for mb_y in 0..mb_height {
+                    for mb_x in 0..mb_width {
+                        if self.restart_interval > 0
+                            && mcu_index > 0
+                            && mcu_index.is_multiple_of(self.restart_interval)
+                        {
+                            reader.consume_restart_marker()?;
+                            last_dc = [1024; 4];
+                        }
+                        for (si, scan) in scans.iter().enumerate() {
+                            let block_stride = strides[scan.comp_index] / 8;
+                            for by in 0..scan.v {
+                                for bx in 0..scan.h {
+                                    let block_idx =
+                                        (mb_y * scan.v + by) * block_stride + mb_x * scan.h + bx;
+                                    let Some(block) =
+                                        coeff_blocks[scan.comp_index].get_mut(block_idx)
+                                    else {
+                                        return invalid();
+                                    };
+                                    if ah > 0 {
+                                        let bit = reader.get_bits(1)? as i32;
+                                        let quant0 =
+                                            self.quant_matrixes[scan.quant_index][0] as i32;
+                                        let delta =
+                                            bit.wrapping_mul(quant0).wrapping_shl(al as u32);
+                                        block[0] = (block[0] as i32).wrapping_add(delta) as i16;
+                                    } else {
+                                        let dc_table = self.dc_tables[scan.dc_index]
+                                            .as_ref()
+                                            .ok_or(PErr::Invalid)?;
+                                        let quant = &self.quant_matrixes[scan.quant_index];
+                                        Self::decode_dc_progressive_block(
+                                            dc_table,
+                                            quant,
+                                            reader,
+                                            al,
+                                            &mut last_dc[si],
+                                            block,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        mcu_index += 1;
+                    }
+                }
+            } else if let Some(scan) = scans.first() {
+                let comp_w = comp_sample_dim(sof.width, scan.h, sof.h_max);
+                let comp_h = comp_sample_dim(sof.height, scan.v, sof.v_max);
+                let blocks_w = comp_w.div_ceil(8);
+                let blocks_h = comp_h.div_ceil(8);
+                let block_stride = strides[scan.comp_index] / 8;
+                let mut block_index: u32 = 0;
+                for block_y in 0..blocks_h {
+                    for block_x in 0..blocks_w {
+                        if self.restart_interval > 0
+                            && block_index > 0
+                            && block_index.is_multiple_of(self.restart_interval)
+                        {
+                            reader.consume_restart_marker()?;
+                            last_dc = [1024; 4];
+                        }
+                        let block_idx = block_y * block_stride + block_x;
+                        let Some(block) = coeff_blocks[scan.comp_index].get_mut(block_idx) else {
+                            return invalid();
+                        };
+                        if ah > 0 {
+                            let bit = reader.get_bits(1)? as i32;
+                            let quant0 = self.quant_matrixes[scan.quant_index][0] as i32;
+                            let delta = bit.wrapping_mul(quant0).wrapping_shl(al as u32);
+                            block[0] = (block[0] as i32).wrapping_add(delta) as i16;
+                        } else {
+                            let dc_table = self.dc_tables[scan.dc_index]
+                                .as_ref()
+                                .ok_or(PErr::Invalid)?;
+                            let quant = &self.quant_matrixes[scan.quant_index];
+                            Self::decode_dc_progressive_block(
+                                dc_table,
+                                quant,
+                                reader,
+                                al,
+                                &mut last_dc[0],
+                                block,
+                            )?;
+                        }
+                        block_index += 1;
+                    }
+                }
+            }
+            Ok::<(), PErr>(())
+        })();
+        self.coeff_blocks = coeff_blocks;
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if truncated && matches!(e, PErr::Incomplete | PErr::Invalid) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Progressive AC scan (Ss >= 1): FFmpeg's
+    /// mjpeg_decode_scan_progressive_ac. Single-component scans over
+    /// the non-interleaved block grid; restart markers reset EOBRUN.
+    fn decode_scan_progressive_ac(
+        &mut self,
+        reader: &mut EntropyReader<'_>,
+        scan: &ScanComponent,
+        prog: SosProg,
+        truncated: bool,
+    ) -> PResult<()> {
+        let sof = self.sof.ok_or(PErr::Invalid)?;
+        let comp_w = comp_sample_dim(sof.width, scan.h, sof.h_max);
+        let comp_h = comp_sample_dim(sof.height, scan.v, sof.v_max);
+        let blocks_w = comp_w.div_ceil(8);
+        let blocks_h = comp_h.div_ceil(8);
+        let block_stride = self.plane_strides[scan.comp_index] / 8;
+        let mut coeff_blocks = std::mem::take(&mut self.coeff_blocks);
+        let mut last_nnz = std::mem::take(&mut self.last_nnz);
+        let mut eobrun: i32 = 0;
+        let mut block_index: u32 = 0;
+        let result = (|| {
+            for block_y in 0..blocks_h {
+                for block_x in 0..blocks_w {
+                    if self.restart_interval > 0
+                        && block_index > 0
+                        && block_index.is_multiple_of(self.restart_interval)
+                    {
+                        reader.consume_restart_marker()?;
+                        eobrun = 0;
+                    }
+                    let block_idx = block_y * block_stride + block_x;
+                    let (Some(block), Some(last)) = (
+                        coeff_blocks[scan.comp_index].get_mut(block_idx),
+                        last_nnz[scan.comp_index].get_mut(block_idx),
+                    ) else {
+                        return invalid();
+                    };
+                    if prog.ah > 0 {
+                        self.decode_block_refinement(reader, scan, block, last, prog, &mut eobrun)?;
+                    } else {
+                        self.decode_block_progressive(
+                            reader,
+                            scan,
+                            block,
+                            last,
+                            prog,
+                            &mut eobrun,
+                        )?;
+                    }
+                    block_index += 1;
+                }
+            }
+            Ok::<(), PErr>(())
+        })();
+        self.coeff_blocks = coeff_blocks;
+        self.last_nnz = last_nnz;
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if truncated && matches!(e, PErr::Incomplete | PErr::Invalid) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Parse one frame from the front of `data`. On success returns the
     /// number of bytes consumed (everything up to and including EOI).
     /// `Incomplete` means more packets are needed to complete the frame.
@@ -738,12 +1240,12 @@ impl MjpegDecoder {
                     let payload = &data[pos + 2..pos + seglen];
                     match code {
                         0xC0 | 0xC1 => {
-                            let sof = parse_sof(payload, self.cs_itu601)?;
+                            let sof = parse_sof(payload, self.cs_itu601, false)?;
                             self.alloc_picture(sof)?;
                         }
                         0xC2 => {
-                            warn!("mjpeg: progressive JPEG (SOF2) is not supported yet");
-                            return invalid();
+                            let sof = parse_sof(payload, self.cs_itu601, true)?;
+                            self.alloc_picture(sof)?;
                         }
                         0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF | 0xF7 => {
                             warn!("mjpeg: unsupported coding type marker {code:#04x}");
@@ -763,9 +1265,31 @@ impl MjpegDecoder {
                             return invalid();
                         }
                         0xDA => {
-                            let scans = self.decode_sos_header(payload)?;
+                            let (scans, prog) = self.decode_sos_header(payload)?;
                             let mut reader = EntropyReader::new(data, pos + seglen);
-                            self.decode_scan(&mut reader, &scans, truncated)?;
+                            if self.sof.ok_or(PErr::Invalid)?.progressive && prog.ss > 0 {
+                                // FFmpeg mjpeg_decode_scan_progressive_ac.
+                                if prog.se < prog.ss || prog.se > 63 {
+                                    return invalid();
+                                }
+                                let scan = scans.first().copied().ok_or(PErr::Invalid)?;
+                                self.decode_scan_progressive_ac(
+                                    &mut reader,
+                                    &scan,
+                                    prog,
+                                    truncated,
+                                )?;
+                            } else if self.sof.ok_or(PErr::Invalid)?.progressive {
+                                self.decode_scan_progressive_dc(
+                                    &mut reader,
+                                    &scans,
+                                    prog.ah,
+                                    prog.al,
+                                    truncated,
+                                )?;
+                            } else {
+                                self.decode_scan(&mut reader, &scans, truncated)?;
+                            }
                             self.got_scan = true;
                             pos = reader.pos();
                             if truncated && pos >= data.len() {
@@ -819,6 +1343,12 @@ impl MjpegDecoder {
                     }
                 }
                 Err(PErr::Incomplete) => {
+                    // The buffered prefix starts at this picture's own SOI.
+                    // Drop the partial picture so replaying that SOI is not
+                    // mistaken for a successor's start marker: the next
+                    // packet re-decodes the picture from scratch instead of
+                    // publishing a partial frame.
+                    self.reset_picture();
                     self.pending = data;
                     return Ok(());
                 }
@@ -828,6 +1358,8 @@ impl MjpegDecoder {
                     // (e.g. framecrc) continues with the next packet.
                     if truncated {
                         self.pending = data;
+                    } else {
+                        self.reset_picture();
                     }
                     return Err(e);
                 }

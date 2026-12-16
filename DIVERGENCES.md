@@ -376,23 +376,26 @@ end time when `Chapter::end` is `NOPTS_VALUE`.
 **Impact**: Only affects remuxing chapter carriers that store no end time;
 chapters with a real end time are written identically.
 
-## MJPEG/JPEG decoder (M1 scope)
+## MJPEG/JPEG decoder (M1 scope, progressive added)
 
 ### Unsupported coding types
 
 **FFmpeg**: Decodes progressive (SOF2), lossless (SOF3), JPEG-LS (SOF55),
 arithmetic-coded, 9-16-bit sample, and 4-component (CMYK/YUVA) JPEGs.
 
-**Oxmpeg**: The M1 decoder (`oxmpeg-codec-mjpeg`) handles 8-bit SOF0/SOF1
-sequential Huffman only (grayscale and 3-component YUV 4:4:4/4:2:2/4:2:0/
-4:1:1/4:4:0/4:1:0, interleaved and non-interleaved scans, DRI/RSTn restart
-markers) and rejects the other coding types with an error. Streams using
-them are dropped by callers that treat decode errors as non-fatal (the
-framecrc tool does this, matching FFmpeg's own CLI policy).
+**Oxmpeg**: The decoder (`oxmpeg-codec-mjpeg`) handles 8-bit SOF0/SOF1
+sequential Huffman and SOF2 progressive Huffman (multiple scans with
+spectral selection and successive approximation, DRI/RSTn restart
+markers), grayscale and 3-component YUV 4:4:4/4:2:2/4:2:0/4:1:1/4:4:0/
+4:1:0 by generic power-of-two sampling checks, and rejects the other
+coding types with an error. Streams using them are dropped by callers
+that treat decode errors as non-fatal (the framecrc tool does this,
+matching FFmpeg's own CLI policy).
 
-**Impact**: Progressive JPEG stills and JPEG-LS images do not decode yet.
-Sequential streams are bit-exact against FFmpeg (simple IDCT): no pixel
-differences were measured on the validation set (see the M1 report).
+**Impact**: JPEG-LS, lossless and arithmetic-coded images do not decode
+yet. Sequential and progressive streams are bit-exact against FFmpeg
+(simple IDCT): no pixel differences were measured on the validation
+sets (see the M1 and progressive reports).
 
 ### Exotic sampling factors and RGB component IDs
 
