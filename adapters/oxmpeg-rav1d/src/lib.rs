@@ -299,10 +299,6 @@ unsafe impl Send for Rav1dDecoderWrapper {}
 struct Rav1dDecoderWrapper {
     ctx: Option<Dav1dContext>,
     pending_packets: VecDeque<Packet>,
-    /// Packet timestamps retained for pictures that rav1d returns with the
-    /// sentinel timestamp. rav1d does not always propagate `Dav1dData.m`
-    /// through to `Dav1dPicture.m`, so this is the authoritative fallback.
-    timestamps: VecDeque<(i64, i64)>,
     pending_frames: VecDeque<Frame>,
     drained: bool,
     codec_descriptor: CodecDescriptor,
@@ -356,7 +352,6 @@ impl Rav1dDecoderWrapper {
         let mut wrapper = Self {
             ctx: Some(ctx),
             pending_packets: VecDeque::new(),
-            timestamps: VecDeque::new(),
             pending_frames: VecDeque::new(),
             drained: false,
             codec_descriptor: CodecDescriptor {
@@ -480,13 +475,11 @@ impl Rav1dDecoderWrapper {
             drop(guard);
 
             match frame_result {
-                Ok(mut frame) => {
-                    if frame.pts == i64::MIN
-                        && let Some((pts, duration)) = self.timestamps.pop_front()
-                    {
-                        frame.pts = pts;
-                        frame.duration = duration;
-                    }
+                Ok(frame) => {
+                    // rav1d propagates Dav1dData.m (timestamp/duration) to
+                    // Dav1dPicture.m for every output picture, including
+                    // reordered B-frames and frames drained at EOS, so no
+                    // fallback bookkeeping is needed.
                     self.pending_frames.push_back(frame);
                 }
                 Err(e) => {
@@ -501,7 +494,6 @@ impl Decoder for Rav1dDecoderWrapper {
     fn send_packet(&mut self, packet: Option<&Packet>) -> Result<()> {
         match packet {
             Some(pkt) => {
-                self.timestamps.push_back((pkt.pts, pkt.duration));
                 self.pending_packets.push_back(pkt.clone());
                 Ok(())
             }
