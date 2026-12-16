@@ -160,7 +160,7 @@ impl CodecId {
             "h263" => Self::H263,
             "rv10" => Self::Rv10,
             "rv20" => Self::Rv20,
-            "mjpeg" => Self::Mjpeg,
+            "mjpeg" | "jpeg" => Self::Mjpeg,
             "mpeg4" => Self::Mpeg4,
             "rawvideo" => Self::Rawvideo,
             "h264" | "libx264" | "libx264rgb" => Self::H264,

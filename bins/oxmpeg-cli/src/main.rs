@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 // Ensure inventory registrations are linked in.
+use mjpeg_native as _;
 use oxmpeg_aac_oxideav as _;
 use oxmpeg_ac3_oxideav as _;
 use oxmpeg_ass_oxideav as _;
