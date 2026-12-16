@@ -1,0 +1,53 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+
+# Oxmpeg is a pure-Rust FFmpeg rewrite with bit-exact parity as the goal.
+# Keep reviews focused on the Rust diffs and CI workflows; do not spend
+# review effort on the vendored C reference tree or generated baselines.
+language: en-US
+
+reviews:
+  profile: chill
+  poem: false
+  path_filters:
+    # FFmpeg/ is a git submodule holding the upstream C reference (read
+    # it for parity, never review it as our code).
+    - "!FFmpeg/**"
+    # Generated FATE/JVT snapshot baselines, updated by automation.
+    - "!test_suites/baselines/**"
+    # Generated dependency lockfile at the workspace root.
+    - "!Cargo.lock"
+  path_instructions:
+    - path: "**/*.md"
+      instructions: |
+        Docs-only changes: only flag factual inconsistencies with the
+        code, broken references, or inaccurate commands. Do not nitpick
+        prose style or wording.
+    - path: ".github/workflows/**"
+      instructions: |
+        Check that actions and dependencies are pinned, permissions are
+        least-privilege, and required status-check job names are not
+        renamed without updating branch protection.
+    - path: "**/*.rs"
+      instructions: |
+        This codebase reproduces FFmpeg C behaviour for bit-exact parity,
+        including deliberate wrapping arithmetic. Flag panics, unwrap or
+        expect outside tests, and unsafe blocks without a SAFETY comment.
+        Do not suggest idiomatic rewrites that would change output bits.
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  # Stay opted in (the default) but scope learnings to this repository,
+  # and treat AGENTS.md as the coding-guideline source for reviews.
+  opt_out: false
+  learnings:
+    scope: "local"
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
