@@ -26,13 +26,17 @@ Native pure-Rust AAC-LC encoder, ported from FFmpeg's LGPL AAC encoder
   LPC search on the weighted spectrum with predicted- and measured-gain
   gates, the encoder-side filter applied to the coefficients before
   quantization, and the bitstream description (filter count, length,
-  order, direction, coefficient compression) from `encode_tns_info`;
+  order, direction, coefficient compression) from `encode_tns_info`.  Off
+  by default (`set_tns_enabled`): measured at 128/192/512 kbit/s it moves
+  stddev by at most 0.5% and is slightly worse on mono at 128 kbit/s
+  (2168.96 vs 2159.42); FFmpeg's `-aac_tns` defaults to 1;
 - Perceptual Noise Substitution (PNS) from `aaccoder.c`
   (`mark_pns`/`search_for_pns`), with the twoloop PNS branches, the noise
   preamble of `encode_scale_factors` and the shared LCG.  Opt-in
-  (`set_pns_enabled`): FFmpeg defaults it on, but the pinned M1 ffprobe
-  duration check reads the ADTS bitrate estimate, which a smaller first
-  frame skews;
+  (`set_pns_enabled`): FFmpeg defaults it on, but measured on the audiogen
+  fixtures it helps mono at 128 kbit/s (stddev 2127.95 vs 2159.42) while
+  badly hurting stereo at 128 kbit/s (4392.13 vs 3035.12), so it stays off
+  by default;
 - intensity stereo from `aacenc_is.c` (`search_for_intensity_stereo`,
   `apply_intensity_stereo`), on by default like `-aac_is`, with the
   M/S/PNS mask interactions of the reference;

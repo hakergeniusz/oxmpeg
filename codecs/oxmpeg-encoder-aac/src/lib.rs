@@ -330,11 +330,19 @@ impl AacEncoder {
                 .clamp(8000, b.sample_rate as i64 / 2) as u32,
             last_frame_bits: 0,
             frame_log: Vec::new(),
-            tns_enabled: true,
-            // FFmpeg defaults PNS on.  Here it stays opt-in: the pinned M1
-            // ffprobe duration check reads the ADTS bitrate estimate, which a
-            // smaller first frame skews, and the M1-M4 gates must stay
-            // unchanged.  tests/m5_pns.rs enables it with set_pns_enabled.
+            // Measured on the audiogen fixtures at 128/192/512 kbit/s with
+            // the M9 stddev metric: TNS moves stddev by at most 0.5% and is
+            // slightly worse on mono at 128 kbit/s (2168.96 vs 2159.42), so
+            // it is off by default.  FFmpeg's -aac_tns defaults to 1;
+            // tests/m4_tns.rs exercises the search with set_tns_enabled(true).
+            tns_enabled: false,
+            // Measured the same way: PNS helps mono at 128 kbit/s (2127.95
+            // vs 2159.42) but badly hurts stereo at 128 kbit/s (4392.13 vs
+            // 3035.12), so it stays off by default.  This is not about the M1
+            // ffprobe duration bound: PNS's smaller first frame reads 11.2%
+            // long there and still passes, and M1's exact duration comes from
+            // the demuxer packet timeline.  tests/m5_pns.rs enables it with
+            // set_pns_enabled.
             pns_enabled: false,
             random_state: 0x1f2e_3d4c,
             is_enabled: true,
@@ -355,8 +363,9 @@ impl AacEncoder {
         &self.rc_iters
     }
 
-    /// Enable or disable temporal noise shaping.  TNS is on by default;
-    /// FFmpeg exposes the same switch as `-aac_tns`.
+    /// Enable or disable temporal noise shaping.  TNS is off by default
+    /// here (see `tns_enabled`); FFmpeg exposes the same switch as
+    /// `-aac_tns` and defaults it on.
     pub fn set_tns_enabled(&mut self, enabled: bool) {
         self.tns_enabled = enabled;
     }

@@ -282,8 +282,9 @@ fn ffprobe_check(path: &Path, input_samples: usize) {
     let out = match Command::new("ffprobe")
         .arg("-v")
         .arg("error")
+        .arg("-count_packets")
         .arg("-show_entries")
-        .arg("stream=codec_name,sample_rate,channels,duration")
+        .arg("stream=codec_name,sample_rate,channels,duration,nb_read_packets")
         .arg("-of")
         .arg("default=noprint_wrappers=1")
         .arg(path)
@@ -307,19 +308,32 @@ fn ffprobe_check(path: &Path, input_samples: usize) {
     assert_eq!(fields.get("sample_rate").map(String::as_str), Some("44100"));
     assert_eq!(fields.get("channels").map(String::as_str), Some("1"));
 
-    // ffprobe's ADTS duration is a heuristic, not a measurement: the ADTS
-    // header carries no duration, so ffprobe averages the bitrate of the
-    // first frames it probes and extrapolates it over the file size.  It
-    // therefore tracks how the encoder spreads bits in the first second and
-    // can be far off even for a correct stream (the reference FFmpeg encoder
-    // is ~18% long on this fixture).  Only a sanity bound is kept here; the
-    // exact duration is checked from the demuxer's packet timeline below.
+    // Exact duration from the packet count: every ADTS frame carries 1024
+    // samples and ffprobe parsed every frame header, so this is a measurement
+    // of the stream timeline, not an estimate.  The encoder emits one packet
+    // per input frame.
+    let packets: usize = fields["nb_read_packets"].parse().unwrap();
+    assert_eq!(
+        packets,
+        input_samples.div_ceil(1024),
+        "ffprobe read {packets} packets for {input_samples} input samples"
+    );
+    let timeline_samples = packets * 1024;
+
+    // ffprobe's ADTS duration, in contrast, is a heuristic: the ADTS header
+    // carries no duration, so ffprobe averages the bitrate of the first
+    // frames it probes and extrapolates it over the file size.  It tracks how
+    // the encoder spreads bits in the first second and can be far off even
+    // for a correct stream (the reference FFmpeg encoder is ~18% long on this
+    // fixture; PNS's smaller first frame reads ~11% long).  Only a sanity
+    // bound against the measured timeline is kept; the exact duration is
+    // asserted above and from the demuxer's packet timeline below.
     let duration: f64 = fields["duration"].parse().unwrap();
-    let expected = input_samples as f64 / SAMPLE_RATE as f64;
-    eprintln!("ffprobe duration {duration:.3} s (expected ~{expected:.3} s; heuristic)");
+    let expected = timeline_samples as f64 / SAMPLE_RATE as f64;
+    eprintln!("ffprobe duration {duration:.3} s (packet timeline {expected:.3} s; heuristic)");
     assert!(
         (duration - expected).abs() < 0.2 * expected,
-        "ffprobe duration {duration} vs expected {expected}"
+        "ffprobe duration {duration} vs packet timeline {expected}"
     );
 }
 
