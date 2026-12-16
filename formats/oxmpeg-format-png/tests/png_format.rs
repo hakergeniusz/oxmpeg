@@ -87,3 +87,33 @@ fn muxer_rejects_non_png_codec_stream() {
     let stream = Stream::new(0, params);
     assert!(muxer.write_header(&mut io, &[stream]).is_err());
 }
+
+#[test]
+fn muxer_rejects_extra_streams() {
+    let factory = find_muxer_by_name("png").unwrap();
+    let mut muxer = factory.create().unwrap();
+    let mut io = BufferedIo::new(Box::new(
+        FileIo::create(temp_png("multi.png").to_str().unwrap()).unwrap(),
+    ));
+    let png = Stream::new(0, CodecParameters::new(CodecId::Png, MediaType::Video));
+    let audio = Stream::new(1, CodecParameters::new(CodecId::PcmS16le, MediaType::Audio));
+    assert!(muxer.write_header(&mut io, &[png, audio]).is_err());
+}
+
+#[test]
+fn muxer_rejects_foreign_packet_and_empty_output() {
+    let factory = find_muxer_by_name("png").unwrap();
+    let mut io = BufferedIo::new(Box::new(
+        FileIo::create(temp_png("foreign.png").to_str().unwrap()).unwrap(),
+    ));
+    // Finalizing without an image must not report success.
+    let mut empty = factory.create().unwrap();
+    assert!(empty.write_trailer(&mut io).is_err());
+
+    let mut muxer = factory.create().unwrap();
+    let png = Stream::new(0, CodecParameters::new(CodecId::Png, MediaType::Video));
+    muxer.write_header(&mut io, &[png]).unwrap();
+    let mut packet = Packet::from_slice(FIXTURE_3X2_RGB8);
+    packet.stream_index = 1;
+    assert!(muxer.write_packet(&mut io, &packet).is_err());
+}

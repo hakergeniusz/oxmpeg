@@ -200,6 +200,11 @@ const SUPPORTED_FORMATS: &[PixelFormat] = &[
     PixelFormat::Yuv444p10be,
     PixelFormat::Yuv420p10le,
     PixelFormat::Yuv420p10be,
+    PixelFormat::Ya8,
+    PixelFormat::Ya16be,
+    PixelFormat::Ya16le,
+    PixelFormat::Rgba64be,
+    PixelFormat::Rgba64le,
 ];
 
 // ---------------------------------------------------------------------------

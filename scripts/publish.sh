@@ -33,6 +33,8 @@ CRATES=(
     oxmpeg-format-h264
     oxmpeg-format-mp4
     oxmpeg-symphonia
+    oxmpeg-codec-png
+    oxmpeg-format-png
     oxmpeg
 )
 

@@ -194,6 +194,11 @@ const SUPPORTED_FORMATS: &[PixelFormat] = &[
     PixelFormat::Yuv422p10be,
     PixelFormat::Yuv444p10le,
     PixelFormat::Yuv444p10be,
+    PixelFormat::Ya8,
+    PixelFormat::Ya16be,
+    PixelFormat::Ya16le,
+    PixelFormat::Rgba64be,
+    PixelFormat::Rgba64le,
 ];
 
 /// `AV_CEIL_RSHIFT(a, b)`: ceil(a / 2^b) for non-negative a and small b.

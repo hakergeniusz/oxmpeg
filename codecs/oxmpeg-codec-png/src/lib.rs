@@ -430,6 +430,10 @@ fn pass_len(total: u32, start: u32, step: u32) -> u32 {
     }
 }
 
+/// Budget for one decoded still image: both the inflated row stream and the
+/// output frame are bounded by this before any allocation happens.
+const MAX_IMAGE_BYTES: u64 = 1 << 30;
+
 /// Decode a complete PNG file into a frame. See the crate docs for the
 /// format mapping and coverage.
 pub fn decode_png(data: &[u8]) -> Result<Frame> {
@@ -479,7 +483,6 @@ pub fn decode_png(data: &[u8]) -> Result<Frame> {
     let out_len = out_row
         .checked_mul(h)
         .ok_or_else(|| invalid("image too large"))?;
-    let mut pixels = vec![0u8; out_len];
 
     // Expected inflated size, computed pass by pass. The take() cap keeps
     // a hostile IDAT from expanding without bound before the check.
@@ -498,9 +501,20 @@ pub fn decode_png(data: &[u8]) -> Result<Frame> {
         let row_bytes = (pw * bits_per_pixel as usize).div_ceil(8);
         expected += ph as u64 * (1 + row_bytes as u64);
     }
-    if expected > (1u64 << 31) {
+    if expected > MAX_IMAGE_BYTES {
         return Err(invalid("image too large"));
     }
+    // IHDR dimensions are attacker-controlled and checked multiplication
+    // only rules out overflow: budget the decoded frame and allocate it
+    // fallibly so a hostile header errors instead of aborting the process.
+    if out_len as u64 > MAX_IMAGE_BYTES {
+        return Err(invalid("image too large"));
+    }
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(out_len)
+        .map_err(|_| invalid("image too large"))?;
+    pixels.resize(out_len, 0);
     let mut raw: Vec<u8> = Vec::new();
     let read_result = ZlibDecoder::new(&parsed.idat[..])
         .take(expected + 1)
@@ -708,8 +722,12 @@ fn write_pixel(
             };
             let a = if color_type == COLOR_GRAY_ALPHA {
                 samples[1] as u8
+            } else if native_alpha == 0 {
+                0
             } else {
-                native_alpha as u8
+                // Sub-byte gray tRNS compares at native depth; the dilated
+                // alpha for nonmatching pixels must still be fully opaque.
+                255
             };
             pixels[row_start + 2 * x] = g;
             pixels[row_start + 2 * x + 1] = a;
@@ -1028,7 +1046,11 @@ pub fn encode_png(frame: &Frame, compression_level: u32, filter: FilterChoice) -
         let pal_plane = video.planes.get(1).ok_or_else(|| {
             Error::InvalidArgument.with_context("png: pal8 frame without palette plane")
         })?;
-        let pal_data = pal_plane.buffer.data();
+        let pal_data = pal_plane
+            .buffer
+            .data()
+            .get(pal_plane.offset..)
+            .ok_or_else(|| invalid("palette plane offset out of range"))?;
         if pal_data.len() < 256 * 4 {
             return Err(invalid("palette plane too small"));
         }

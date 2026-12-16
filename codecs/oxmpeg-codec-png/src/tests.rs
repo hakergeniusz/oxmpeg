@@ -190,6 +190,17 @@ fn decode_trns_gray_and_rgb_expand_alpha() {
 }
 
 #[test]
+fn decode_trns_subbyte_gray_writes_opaque_alpha() {
+    // gray 2-bit 4x1, tRNS value 1: samples 0,1,2,3 -> alpha 255,0,255,255
+    // (the 2-bit samples dilate to 0x00,0x55,0xaa,0xff; a nonmatching sample
+    // must still get fully opaque alpha, not the raw 2-bit maximum).
+    let png = make_png(4, 1, 2, COLOR_GRAY, 0, &[], &[0, 1], &[0, 0b00_01_10_11]);
+    let f = decode_png(&png).unwrap();
+    assert_eq!(f.video().unwrap().format, PixelFormat::Ya8);
+    assert_eq!(plane0(&f), &[0x00, 255, 0x55, 0, 0xaa, 255, 0xff, 255]);
+}
+
+#[test]
 fn decode_all_filter_types() {
     // 3x3 rgb8 image; encode each row with a different forced filter via
     // the encoder, then confirm the decoder inverts all of them.

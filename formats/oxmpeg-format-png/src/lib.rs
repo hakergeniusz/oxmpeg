@@ -102,7 +102,7 @@ fn sniff_header(data: &[u8]) -> Result<(u32, u32, PixelFormat)> {
                 };
                 dims = Some((g32(0), g32(4), chunk[8], chunk[9]));
             }
-            b"tRNS" => has_trns = true,
+            b"tRNS" => has_trns = len > 0,
             b"IDAT" | b"IEND" => break,
             _ => {}
         }
@@ -240,6 +240,10 @@ impl Muxer for PngMuxer {
         if streams.is_empty() {
             return Err(Error::StreamNotFound);
         }
+        if streams.len() != 1 {
+            return Err(Error::InvalidArgument
+                .with_context("png: muxer writes a single image stream; got extra streams"));
+        }
         if streams[0].codec_params.codec_id != CodecId::Png {
             return Err(Error::InvalidArgument
                 .with_context("png: muxer requires the png codec (re-encode, no stream copy)"));
@@ -249,6 +253,10 @@ impl Muxer for PngMuxer {
     }
 
     fn write_packet(&mut self, io: &mut BufferedIo, packet: &Packet) -> Result<()> {
+        if packet.stream_index != 0 {
+            return Err(Error::InvalidArgument
+                .with_context("png: muxer writes a single image stream; packet is not stream 0"));
+        }
         if self.written {
             return Err(Error::InvalidArgument
                 .with_context("png: muxer writes a single image; got a second packet"));
@@ -259,6 +267,9 @@ impl Muxer for PngMuxer {
     }
 
     fn write_trailer(&mut self, io: &mut BufferedIo) -> Result<()> {
+        if !self.written {
+            return Err(Error::InvalidArgument.with_context("png: muxer wrote no image packet"));
+        }
         io.flush()
     }
 }

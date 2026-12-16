@@ -410,3 +410,14 @@ FFmpeg.
 with 2x1 chroma) are rejected instead of upscaled. 4:1:1 and 4:4:0 use the
 repository's `yuv411p`/`yuv440p` formats (there is no `yuvj411p`/`yuvj440p`
 variant in `PixelFormat`); the JPEG color range is still reported.DIV_EOF_9
+## PNG Decoder
+
+**FFmpeg**: `pngdec.c` reads `gAMA`, `iCCP` and `cICP` and maps them onto the
+frame's color metadata fields when present.
+
+**Oxmpeg**: The PNG decoder records `gAMA` in the stream metadata but ignores
+`iCCP`/`cICP` chunks and does not derive the frame transfer characteristic
+from `gAMA`. Only color metadata is affected; decoded samples are unchanged.
+
+**Impact**: Frames from color-managed PNGs may be treated as unspecified-tagged
+by later conversion stages. Pixel data is bit-exact against FFmpeg.

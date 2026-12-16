@@ -101,6 +101,11 @@ fn pixel_format_from_raw(value: i32) -> Option<PixelFormat> {
         Rgb48le,
         Yuv420p10le,
         Yuv420p10be,
+        Ya8,
+        Ya16be,
+        Ya16le,
+        Rgba64be,
+        Rgba64le,
     );
     None
 }
