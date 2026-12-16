@@ -1,0 +1,17 @@
+[package]
+name = "oxmpeg-format-mp2-mux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Raw MP2 (MPEG audio layer II) muxer (FFmpeg libavformat/rawenc.c)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-format = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

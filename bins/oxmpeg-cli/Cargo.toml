@@ -21,6 +21,7 @@ oxmpeg-format = { workspace = true }
 oxmpeg-codec-pcm = { workspace = true }
 oxmpeg-codec-aac = { workspace = true }
 oxmpeg-encoder-aac = { workspace = true }
+oxmpeg-encoder-mp2 = { workspace = true }
 oxmpeg-codec-h264 = { workspace = true }
 oxmpeg-encoder-h264 = { workspace = true }
 oxmpeg-encoder-hevc = { workspace = true }
@@ -33,6 +34,7 @@ oxmpeg-format-adts = { workspace = true }
 oxmpeg-format-adts-mux = { workspace = true }
 oxmpeg-format-ac3 = { workspace = true }
 oxmpeg-format-mp3-mux = { workspace = true }
+oxmpeg-format-mp2-mux = { workspace = true }
 oxmpeg-format-mp3-demux = { workspace = true }
 oxmpeg-format-mp4 = { workspace = true }
 oxmpeg-symphonia = { workspace = true }

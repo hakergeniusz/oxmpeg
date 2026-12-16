@@ -2480,6 +2480,7 @@ dependencies = [
  "oxmpeg-encoder-aac",
  "oxmpeg-encoder-h264",
  "oxmpeg-encoder-hevc",
+ "oxmpeg-encoder-mp2",
  "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
@@ -2507,6 +2508,7 @@ dependencies = [
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
  "oxmpeg-format-mjpeg-demux",
+ "oxmpeg-format-mp2-mux",
  "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
@@ -2762,6 +2764,22 @@ dependencies = [
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
  "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-encoder-mp2"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-pcm",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-mp2-mux",
+ "oxmpeg-format-mp3-mux",
+ "oxmpeg-format-wav",
+ "oxmpeg-symphonia",
  "tracing",
 ]
 
@@ -3151,6 +3169,15 @@ dependencies = [
  "oxmpeg-core",
  "oxmpeg-format",
  "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-mp2-mux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-format",
 ]
 
 [[package]]

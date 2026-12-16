@@ -1,0 +1,26 @@
+[package]
+name = "oxmpeg-encoder-mp2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native pure-Rust MP2 (MPEG audio layer II) encoder (FFmpeg libavcodec/mpegaudioenc.c)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-symphonia = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-format-mp3-mux = { workspace = true }
+oxmpeg-format-mp2-mux = { workspace = true }
+oxmpeg-codec-pcm = { workspace = true }
+oxmpeg-format-wav = { workspace = true }
+
+[lints]
+workspace = true
