@@ -93,6 +93,7 @@ oxmpeg-ffv1-oxideav = { workspace = true }
 oxmpeg-h265-oxideav = { workspace = true }
 oxmpeg-sub-image-oxideav = { workspace = true }
 oxmpeg-format-mjpeg-demux = { workspace = true }
+oxmpeg-format-rawvideo = { workspace = true }
 
 [lints]
 workspace = true
