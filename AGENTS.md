@@ -51,6 +51,13 @@ Without `TMPDIR`, the run hits `Disk quota exceeded` and reports a false 197/283
 Without `CARGO_TARGET_DIR`, `oxmpeg-framecrc` is missing and the runner fails with
 `FileNotFoundError`.
 
+Keep `TMPDIR` on local disk. Network mounts are fine for the build cache or a
+target dir, but a stalled mount ("Host is down" during a reboot) hangs a build for
+minutes when temp files live there: the CIFS mount
+`/mnt/remote-cache/rust-build-cache/wedeo` and the sshfs mount
+`/mnt/bad-computer/rust-build-cache/wedeo` are cache locations only, never
+`TMPDIR`.
+
 Cargo keeps a fast local live target at `/var/cache/zstd5/wedeo-target`. Its
 compressed archive lives on the sshfs mount at
 `/mnt/bad-computer/rust-build-cache/wedeo/` using zstd level 5, files >= 1 MiB
@@ -77,6 +84,10 @@ vectors in `/var/cache/zstd5/wedeo-ref/jvt-vectors`, debug FFmpeg at
 - Never write YUV dumps, trace logs or other large artifacts under `/tmp`.
   `/tmp` is a 7.8 GB tmpfs; past agents filled it with multi-gigabyte dumps.
   Put all such files under `/var/cache/zstd5/<task>/` instead.
+- `TMPDIR` is `/var/cache/zstd5/tmp` (local btrfs). Never point it at the CIFS
+  build cache `/mnt/remote-cache/rust-build-cache/wedeo/tmp`: a stalled mount
+  hangs builds for minutes. That remote path is opt-in only (`OXMPEG_TMP_DIR`)
+  when local disk is truly tight.
 - `scripts/agent_env.sh` sets `TMPDIR` and snapshots to persistent paths under
   `/var/cache/zstd5/`; source it before spawning work. Subagent prompts must
   repeat this requirement because each subagent starts with a fresh context.
