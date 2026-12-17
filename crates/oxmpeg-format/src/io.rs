@@ -77,24 +77,28 @@ pub trait IoContext: Send + Sync {
 /// File-based I/O context.
 pub struct FileIo {
     file: std::fs::File,
+    /// Whether the handle actually supports seeking, probed at open time.
+    seekable: bool,
 }
 
 impl FileIo {
     pub fn open(path: &str) -> Result<Self> {
-        let file = std::fs::File::open(path)
+        let mut file = std::fs::File::open(path)
             .map_err(|e| Error::from(e).with_context(format!("failed to open '{path}'")))?;
-        Ok(Self { file })
+        let seekable = file.stream_position().is_ok();
+        Ok(Self { file, seekable })
     }
 
     pub fn create(path: &str) -> Result<Self> {
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(path)
             .map_err(|e| Error::from(e).with_context(format!("failed to create '{path}'")))?;
-        Ok(Self { file })
+        let seekable = file.stream_position().is_ok();
+        Ok(Self { file, seekable })
     }
 }
 
@@ -121,7 +125,7 @@ impl IoContext for FileIo {
     }
 
     fn is_seekable(&self) -> bool {
-        true
+        self.seekable
     }
 }
 
@@ -783,5 +787,32 @@ mod tests {
             matches!(err.root_cause(), Error::Io(_)),
             "cause should be the I/O error: {err:?}"
         );
+    }
+
+    /// Seekability is a property of the handle, not of the fact that the path
+    /// went through `FileIo`: a regular file seeks, a FIFO does not.
+    #[test]
+    fn file_io_reports_real_seekability() {
+        let dir = std::env::temp_dir().join(format!("oxmpeg-fileio-seek-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let regular = dir.join("regular.bin");
+        let io = FileIo::create(regular.to_str().unwrap()).unwrap();
+        assert!(io.is_seekable(), "a regular file is seekable");
+        drop(io);
+
+        #[cfg(unix)]
+        {
+            // Named pipes answer ESPIPE to lseek; std has no mkfifo.
+            let fifo = dir.join("pipe.fifo");
+            if let Ok(status) = std::process::Command::new("mkfifo").arg(&fifo).status()
+                && status.success()
+            {
+                let io = FileIo::create(fifo.to_str().unwrap()).unwrap();
+                assert!(!io.is_seekable(), "a FIFO cannot seek");
+            }
+            // Filesystems without FIFO support simply skip the check.
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
