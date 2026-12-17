@@ -24,7 +24,7 @@ png = ["dep:oxmpeg-codec-png", "dep:oxmpeg-format-png"]
 rav1e = ["dep:oxmpeg-rav1e"]
 mjpeg = ["dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux"]
 
-full = ["dep:oxmpeg-format-aiff", "dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-avi-mux", "dep:oxmpeg-format-mxf", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-aac", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-webp", "dep:oxmpeg-format-webp", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc", "dep:oxmpeg-format-rawvideo", "png"]
+full = ["dep:oxmpeg-format-aiff", "dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-avi-mux", "dep:oxmpeg-format-mxf", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-aac", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-webp", "dep:oxmpeg-format-webp", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc", "dep:oxmpeg-format-rawvideo", "png", "dep:oxmpeg-codec-gif", "dep:oxmpeg-format-gif"]
 
 [dependencies]
 # Framework crates (always present)
@@ -84,6 +84,8 @@ oxmpeg-codec-hevc-cabac = { workspace = true, optional = true }
 oxmpeg-codec-hevc-dsp = { workspace = true, optional = true }
 oxmpeg-codec-hevc-refs = { workspace = true, optional = true }
 oxmpeg-codec-hevc = { workspace = true, optional = true }
+oxmpeg-codec-gif = { workspace = true, optional = true }
+oxmpeg-format-gif = { workspace = true, optional = true }
 
 oxmpeg-format-hevc = { workspace = true, optional = true }
 oxmpeg-format-mjpeg-demux = { workspace = true, optional = true }
