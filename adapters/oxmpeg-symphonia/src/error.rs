@@ -19,5 +19,6 @@ pub fn from_symphonia(e: symphonia::core::errors::Error) -> Error {
         symphonia::core::errors::Error::ResetRequired => {
             Error::Other("symphonia: reset required".into())
         }
+        other => Error::Other(format!("symphonia error: {other}")),
     }
 }

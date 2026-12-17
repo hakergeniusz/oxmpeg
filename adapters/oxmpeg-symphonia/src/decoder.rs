@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
 
-use symphonia::core::codecs::DecoderOptions as SymphoniaDecoderOptions;
-use symphonia::core::formats::Packet as SymphoniaPacket;
+use symphonia::core::codecs::audio::{
+    AudioCodecParameters, AudioDecoder, AudioDecoderOptions as SymphoniaDecoderOptions,
+};
+use symphonia::core::packet::Packet as SymphoniaPacket;
+use symphonia::core::units::{Duration as SymphoniaDuration, Timestamp as SymphoniaTimestamp};
 
 use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
@@ -20,7 +23,7 @@ use crate::sample_format::audio_buffer_to_frame;
 
 /// Convert FFmpeg-style Xiph-laced Vorbis extradata (count byte, lacing
 /// lengths for the first two headers, then all three headers concatenated)
-/// into the raw `ident || setup` byte stream symphonia 0.5's Vorbis decoder
+/// into the raw `ident || setup` byte stream symphonia's Vorbis decoder
 /// expects as `extra_data` (it reads the ident header first and requires the
 /// setup header to follow immediately; the comment header is skipped).
 ///
@@ -143,7 +146,7 @@ pub(crate) fn trim_frame(mut frame: Frame, trim_start: usize, trim_end: usize) -
 /// Symphonia decoder wrapper — implements oxmpeg's Decoder trait using
 /// a symphonia decoder underneath.
 struct SymphoniaDecoderWrapper {
-    inner: Box<dyn symphonia::core::codecs::Decoder>,
+    inner: Box<dyn AudioDecoder>,
     pending_packets: VecDeque<Packet>,
     drained: bool,
     sample_rate: u32,
@@ -157,8 +160,8 @@ impl SymphoniaDecoderWrapper {
     fn new(params: CodecParameters, track_id: u32) -> Result<Self> {
         let symphonia_codec = oxmpeg_to_symphonia(params.codec_id);
 
-        // Build a symphonia CodecParameters
-        let mut sp = symphonia::core::codecs::CodecParameters::new();
+        // Build a symphonia AudioCodecParameters
+        let mut sp = AudioCodecParameters::new();
         sp.for_codec(symphonia_codec)
             .with_sample_rate(params.sample_rate);
 
@@ -192,10 +195,17 @@ impl SymphoniaDecoderWrapper {
             sp.with_max_frames_per_packet(1 << 16);
         }
 
+        // Keep symphonia's gapless handling enabled: the 0.5 decoders (Vorbis,
+        // MP3) trimmed packets internally and the first packet was silenced,
+        // and this adapter additionally applies the packet trim fields in
+        // receive_frame. Gapless=false would make the Vorbis decoder emit an
+        // extra first block that 0.5 never produced.
         let opts = SymphoniaDecoderOptions::default();
 
         let registry = symphonia::default::get_codecs();
-        let inner = registry.make(&sp, &opts).map_err(from_symphonia)?;
+        let inner = registry
+            .make_audio_decoder(&sp, &opts)
+            .map_err(from_symphonia)?;
 
         Ok(Self {
             inner,
@@ -234,11 +244,11 @@ impl Decoder for SymphoniaDecoderWrapper {
         if let Some(pkt) = self.pending_packets.pop_front() {
             // Convert oxmpeg Packet to symphonia Packet
             let data = pkt.data.data().to_vec();
-            let sym_pkt = SymphoniaPacket::new_from_boxed_slice(
+            let sym_pkt = SymphoniaPacket::new(
                 self.track_id,
-                pkt.pts as u64,
-                pkt.duration as u64,
-                data.into_boxed_slice(),
+                SymphoniaTimestamp::new(pkt.pts),
+                SymphoniaDuration::new(pkt.duration as u64),
+                data,
             );
 
             let decoded = self.inner.decode(&sym_pkt).map_err(from_symphonia)?;
@@ -247,9 +257,11 @@ impl Decoder for SymphoniaDecoderWrapper {
             // Some codecs (AAC) determine channels from the bitstream, not
             // from container metadata.
             let spec = decoded.spec();
-            if self.channel_layout.nb_channels == 0 && spec.channels.count() > 0 {
-                self.channel_layout =
-                    crate::channel_layout::channels_to_layout(spec.channels, spec.channels.count());
+            if self.channel_layout.nb_channels == 0 && spec.channels().count() > 0 {
+                self.channel_layout = crate::channel_layout::channels_to_layout(
+                    spec.channels(),
+                    spec.channels().count(),
+                );
             }
 
             let mut frame = audio_buffer_to_frame(
