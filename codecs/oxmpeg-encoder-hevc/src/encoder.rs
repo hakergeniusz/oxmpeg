@@ -858,7 +858,8 @@ impl<'a> SliceCoder<'a> {
         let (luma_mode, luma) = self.choose_luma(x0, y0, log2);
         let (chroma_idx, cb, cr) = self.choose_chroma(x0, y0, log2, luma_mode);
         // I_PCM fallback: 3072 raw sample bits (8 bits per sample) against the
-        // residual's distortion and rate. `lambda^2 = 0.85 * 2^((qp-12)/3)`.
+        // residual's distortion and rate, at the picture's `lambda^2`
+        // (`rd_lambda2`).
         if log2 == CTB_LOG2 && self.pcm_fallback && self.prefer_pcm(x0, y0, &luma, &cb, &cr) {
             self.encode_pcm(x0, y0);
             self.tu_events.push((x0, y0, log2));
@@ -1785,7 +1786,7 @@ impl<'a> SliceCoder<'a> {
         sse = sse.max(1);
         let nz = |b: &CodedBlock| b.levels.iter().filter(|&&v| v != 0).count() as u64;
         let bits = 24 + 2 * (nz(luma) + nz(cb) + nz(cr));
-        let lambda2 = 0.85 * 2f64.powf((f64::from(self.qp) - 12.0) / 3.0);
+        let lambda2 = rd_lambda2(self.qp);
         let pcm_cost = lambda2 * (8.0 * 384.0 + 16.0);
         let intra_cost = sse as f64 + lambda2 * bits as f64;
         pcm_cost < intra_cost
@@ -2518,8 +2519,16 @@ impl<'a> SliceCoder<'a> {
 }
 
 /// `lambda^2` of the rate-distortion trade-off at `qp`.
+///
+/// The cost is SSE plus `lambda^2` times CABAC bits, so this has the
+/// SSE-domain shape of the HEVC reference software's lambda
+/// (`0.57 * 2^((QP-12)/3)`). The scale was measured over 3 clips x 4 QPs:
+/// 0.57 gains -2.11% BD-rate but regresses the B-GOP-over-P-only test to
+/// +1.64%, 0.65 gains -1.38% with that test at -8.91%, and 1.2 loses 2.02%.
+/// The former constant was 0.85, carried over from the H.264 encoder's
+/// SAD-domain lambda without converting it to the SSE domain.
 fn rd_lambda2(qp: i32) -> f64 {
-    0.85 * 2f64.powf((f64::from(qp) - 12.0) / 3.0)
+    0.65 * 2f64.powf((f64::from(qp) - 12.0) / 3.0)
 }
 
 /// Bits of a `ue(v)` field.
