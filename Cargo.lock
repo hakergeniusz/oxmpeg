@@ -2587,6 +2587,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-dvbsub"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-codec-flac-native"
 version = "0.3.0"
 dependencies = [
