@@ -161,3 +161,129 @@ fn vp8_fate_sintel_framecrc_parity() {
         assert_eq!(crc, exp_crc, "frame {i}: checksum differs");
     }
 }
+
+/// Encode -> decode cross-check for the VP8 encoder.
+///
+/// The VP8 encoder is milestone work that is not present in every build:
+/// when no VP8 encoder is registered this test skips cleanly instead of
+/// failing. Once one is linked (the same crate as the decoder), a
+/// deterministic 64x64 gradient is encoded, the bitstream is decoded with
+/// the native VP8 decoder, and the luma PSNR against the source must stay
+/// above a conservative floor.
+#[test]
+fn vp8_encode_decode_crosscheck() {
+    use oxmpeg_codec::encoder::EncoderBuilder;
+    use oxmpeg_core::buffer::Buffer;
+    use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
+    use oxmpeg_core::rational::Rational;
+
+    if registry::find_encoder(CodecId::Vp8).is_none() {
+        eprintln!("SKIP: no VP8 encoder registered in this build");
+        return;
+    }
+
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 64;
+    let w = WIDTH as usize;
+    let h = HEIGHT as usize;
+    let cw = w / 2;
+    let ch = h / 2;
+
+    // Deterministic luma gradient with a neutral chroma plane.
+    let mut y = vec![0u8; w * h];
+    for row in 0..h {
+        for col in 0..w {
+            y[row * w + col] = ((col * 4 + row * 2) % 220 + 16) as u8;
+        }
+    }
+    let u = vec![128u8; cw * ch];
+    let v = vec![128u8; cw * ch];
+
+    let mut frame = Frame::new_video(WIDTH, HEIGHT, PixelFormat::Yuv420p);
+    frame.pts = 0;
+    frame.duration = 1;
+    if let FrameData::Video(video) = &mut frame.data {
+        video.planes = vec![
+            FramePlane {
+                buffer: Buffer::from_slice(&y),
+                offset: 0,
+                linesize: w,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&u),
+                offset: 0,
+                linesize: cw,
+            },
+            FramePlane {
+                buffer: Buffer::from_slice(&v),
+                offset: 0,
+                linesize: cw,
+            },
+        ];
+    }
+
+    let mut builder = EncoderBuilder::new(CodecId::Vp8, MediaType::Video);
+    builder.width = WIDTH;
+    builder.height = HEIGHT;
+    builder.pixel_format = PixelFormat::Yuv420p;
+    builder.time_base = Rational::new(1, 30);
+    let mut encoder = builder.open().expect("open VP8 encoder");
+    encoder.send_frame(Some(&frame)).expect("send VP8 frame");
+    encoder.send_frame(None).expect("flush VP8 encoder");
+
+    let mut packets = Vec::new();
+    loop {
+        match encoder.receive_packet() {
+            Ok(pkt) => packets.push(pkt),
+            Err(Error::Eof) | Err(Error::Again) => break,
+            Err(e) => panic!("receive_packet: {e:?}"),
+        }
+    }
+    assert!(!packets.is_empty(), "VP8 encoder produced no packets");
+
+    let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
+    let mut decoder = registry::find_decoder(CodecId::Vp8)
+        .expect("VP8 decoder not registered")
+        .create(params)
+        .expect("create VP8 decoder");
+    let mut frames = Vec::new();
+    for pkt in &packets {
+        decoder.send_packet(Some(pkt)).expect("send VP8 packet");
+        while let Ok(f) = decoder.receive_frame() {
+            frames.push(f);
+        }
+    }
+    decoder.send_packet(None).expect("flush VP8 decoder");
+    while let Ok(f) = decoder.receive_frame() {
+        frames.push(f);
+    }
+    assert_eq!(
+        frames.len(),
+        1,
+        "encode/decode produced a different frame count"
+    );
+
+    let video = frames[0].video().expect("decoded VP8 frame");
+    assert_eq!((video.width, video.height), (WIDTH, HEIGHT));
+    let plane = &video.planes[0];
+    let decoded = &plane.buffer.data()[plane.offset..plane.offset + w * h];
+
+    let mse: f64 = y
+        .iter()
+        .zip(decoded)
+        .map(|(a, b)| {
+            let d = f64::from(*a) - f64::from(*b);
+            d * d
+        })
+        .sum::<f64>()
+        / (w * h) as f64;
+    assert!(
+        mse > 0.0,
+        "decoded luma is byte-identical to a lossy source"
+    );
+    let psnr = 10.0 * (255.0f64 * 255.0 / mse).log10();
+    assert!(
+        psnr >= 25.0,
+        "VP8 encode/decode luma PSNR {psnr:.1} dB below the 25 dB floor"
+    );
+}

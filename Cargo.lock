@@ -2906,6 +2906,7 @@ dependencies = [
  "oxmpeg-format-webp",
  "oxmpeg-h265-oxideav",
  "oxmpeg-mpeg4-oxideav",
+ "oxmpeg-nvcodec",
  "oxmpeg-prores-oxideav",
  "oxmpeg-rav1d",
  "oxmpeg-rav1e",
