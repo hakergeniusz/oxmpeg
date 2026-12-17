@@ -528,21 +528,6 @@ impl FlacEncoder {
             return Err(Error::InvalidArgument);
         }
         let n = audio.nb_samples as usize;
-        if n == 0 {
-            return Ok(());
-        }
-        if self.base_pts.is_none() && frame.pts != NOPTS_VALUE {
-            let base = if frame.time_base.num > 0
-                && frame.time_base.den > 0
-                && frame.time_base != self.time_base
-            {
-                rescale_q(frame.pts, frame.time_base, self.time_base)
-            } else {
-                frame.pts
-            };
-            self.base_pts = Some(base);
-            self.base_sample_index = self.sample_count;
-        }
         let (bytes_per_sample, planar) = match audio.format {
             SampleFormat::S16 => (2usize, false),
             SampleFormat::S16p => (2, true),
@@ -555,36 +540,88 @@ impl FlacEncoder {
         if (bytes_per_sample == 2) != (self.bps == 16) {
             return Err(Error::PatchwelcomeNotImplemented);
         }
+
+        let expected_planes = if planar { self.channels } else { 1 };
+        if audio.planes.len() != expected_planes {
+            return Err(Error::InvalidData);
+        }
+        let required_bytes = if planar {
+            n.checked_mul(bytes_per_sample).ok_or(Error::InvalidData)?
+        } else {
+            n.checked_mul(self.channels)
+                .and_then(|samples| samples.checked_mul(bytes_per_sample))
+                .ok_or(Error::InvalidData)?
+        };
+        for plane in &audio.planes {
+            let end = plane
+                .offset
+                .checked_add(required_bytes)
+                .ok_or(Error::InvalidData)?;
+            if end > plane.buffer.data().len() {
+                return Err(Error::InvalidData);
+            }
+        }
+        if n == 0 {
+            return Ok(());
+        }
+
+        // Decode the complete frame before changing encoder state, so a
+        // rejected frame cannot leave a partial sample or MD5 update.
+        let mut values = vec![vec![0i64; n]; self.channels];
         if planar {
-            // Sample-major loop over the planar planes keeps the
-            // MD5 in interleaved sample order.
-            for i in 0..n {
-                for ch in 0..self.channels {
-                    let plane = audio.planes.get(ch).ok_or(Error::InvalidData)?;
-                    let raw = Self::read_sample(
-                        plane.buffer.data(),
-                        plane.offset + i * bytes_per_sample,
-                        bytes_per_sample,
-                    )?;
-                    let value = self.to_bps_value(raw);
-                    self.feed_md5(value as i32);
-                    self.buffered[ch].push(value);
+            for (ch, plane) in audio.planes.iter().enumerate() {
+                for i in 0..n {
+                    let offset = plane
+                        .offset
+                        .checked_add(i.checked_mul(bytes_per_sample).ok_or(Error::InvalidData)?)
+                        .ok_or(Error::InvalidData)?;
+                    let raw = Self::read_sample(plane.buffer.data(), offset, bytes_per_sample)?;
+                    values[ch][i] = self.to_bps_value(raw);
                 }
             }
         } else {
-            let plane = audio.planes.first().ok_or(Error::InvalidData)?;
+            let plane = &audio.planes[0];
             let data = plane.buffer.data();
             for i in 0..n {
                 for ch in 0..self.channels {
-                    let raw = Self::read_sample(
-                        data,
-                        plane.offset + (i * self.channels + ch) * bytes_per_sample,
-                        bytes_per_sample,
-                    )?;
-                    let value = self.to_bps_value(raw);
-                    self.feed_md5(value as i32);
-                    self.buffered[ch].push(value);
+                    let sample_index = i
+                        .checked_mul(self.channels)
+                        .and_then(|index| index.checked_add(ch))
+                        .ok_or(Error::InvalidData)?;
+                    let offset = plane
+                        .offset
+                        .checked_add(
+                            sample_index
+                                .checked_mul(bytes_per_sample)
+                                .ok_or(Error::InvalidData)?,
+                        )
+                        .ok_or(Error::InvalidData)?;
+                    let raw = Self::read_sample(data, offset, bytes_per_sample)?;
+                    values[ch][i] = self.to_bps_value(raw);
                 }
+            }
+        }
+
+        if self.base_pts.is_none() && frame.pts != NOPTS_VALUE {
+            let base = if frame.time_base.num > 0
+                && frame.time_base.den > 0
+                && frame.time_base != self.time_base
+            {
+                rescale_q(frame.pts, frame.time_base, self.time_base)
+            } else {
+                frame.pts
+            };
+            self.base_pts = Some(base);
+            self.base_sample_index = self.sample_count;
+        }
+
+        // Sample-major order keeps the MD5 interleaved even for planar
+        // input.
+        for i in 0..n {
+            for ch in 0..self.channels {
+                let value = values[ch][i];
+                self.feed_md5(value as i32);
+                self.buffered[ch].push(value);
             }
         }
         self.sample_count += n as u64;
@@ -592,7 +629,8 @@ impl FlacEncoder {
     }
 
     fn packet_pts(&self) -> i64 {
-        let offset = self.samples_encoded.saturating_sub(self.base_sample_index) as i64;
+        let offset = i128::from(self.samples_encoded) - i128::from(self.base_sample_index);
+        let offset = i64::try_from(offset).unwrap_or(if offset < 0 { i64::MIN } else { i64::MAX });
         let converted = rescale_q(
             offset,
             Rational::new(1, self.sample_rate.max(1) as i32),
@@ -880,6 +918,33 @@ inventory::submit!(&FlacEncoderFactory as &dyn EncoderFactory);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxmpeg_core::frame::{FrameData, FramePlane};
+
+    fn audio_frame(
+        nb_samples: u32,
+        format: SampleFormat,
+        sample_rate: u32,
+        channels: usize,
+        planes: Vec<Vec<u8>>,
+    ) -> Frame {
+        let mut frame = Frame::new_audio(
+            nb_samples,
+            format,
+            sample_rate,
+            oxmpeg_core::channel_layout::ChannelLayout::unspec(channels as i32),
+        );
+        if let FrameData::Audio(ref mut audio) = frame.data {
+            audio.planes = planes
+                .into_iter()
+                .map(|data| FramePlane {
+                    linesize: data.len(),
+                    buffer: Buffer::from_slice(&data),
+                    offset: 0,
+                })
+                .collect();
+        }
+        frame
+    }
 
     #[test]
     fn blocksize_selection_matches_ffmpeg() {
@@ -967,6 +1032,73 @@ mod tests {
         let mut bad = CodecOptions::new();
         bad.set("frame_size", "8");
         assert!(Options::from_options(&bad).is_err());
+    }
+
+    #[test]
+    fn level_zero_flushes_17_sample_tail() {
+        let mut builder = EncoderBuilder::new(CodecId::Flac, MediaType::Audio);
+        builder.sample_rate = 44100;
+        builder.sample_format = SampleFormat::S32;
+        builder.channel_layout = oxmpeg_core::channel_layout::ChannelLayout::unspec(1);
+        builder.time_base = Rational::new(1, 44100);
+        builder = builder.option("compression_level", "0");
+        let mut enc = FlacEncoder::new(&builder).unwrap();
+
+        let mut bytes = Vec::with_capacity(17 * 4);
+        for sample in 0..17i32 {
+            bytes.extend_from_slice(&sample.to_ne_bytes());
+        }
+        let frame = audio_frame(17, SampleFormat::S32, 44100, 1, vec![bytes]);
+        enc.send_frame(Some(&frame)).unwrap();
+        enc.send_frame(None).unwrap();
+
+        let packet = enc.receive_packet().unwrap();
+        assert!(!packet.data.data().is_empty());
+    }
+
+    #[test]
+    fn rejected_frame_leaves_encoder_state_unchanged() {
+        let mut builder = EncoderBuilder::new(CodecId::Flac, MediaType::Audio);
+        builder.sample_rate = 44100;
+        builder.sample_format = SampleFormat::S16;
+        builder.channel_layout = oxmpeg_core::channel_layout::ChannelLayout::unspec(2);
+        builder.time_base = Rational::new(1, 44100);
+        let mut enc = FlacEncoder::new(&builder).unwrap();
+
+        let mut rejected = audio_frame(2, SampleFormat::S16, 44100, 2, vec![vec![1, 0, 2, 0]]);
+        rejected.pts = 100;
+        rejected.time_base = Rational::new(1, 44100);
+        assert!(enc.send_frame(Some(&rejected)).is_err());
+        assert!(enc.buffered.iter().all(|channel| channel.is_empty()));
+        assert_eq!(enc.sample_count, 0);
+        assert!(enc.base_pts.is_none());
+
+        let valid_bytes = vec![3u8, 0, 4, 0];
+        let valid = audio_frame(1, SampleFormat::S16, 44100, 2, vec![valid_bytes.clone()]);
+        enc.send_frame(Some(&valid)).unwrap();
+        enc.send_frame(None).unwrap();
+        assert_eq!(enc.final_md5, Some(md5(&valid_bytes)));
+    }
+
+    #[test]
+    fn packet_pts_preserves_samples_before_first_known_pts() {
+        let mut builder = EncoderBuilder::new(CodecId::Flac, MediaType::Audio);
+        builder.sample_rate = 10;
+        builder.sample_format = SampleFormat::S16;
+        builder.channel_layout = oxmpeg_core::channel_layout::ChannelLayout::unspec(1);
+        builder.time_base = Rational::new(1, 10);
+        builder = builder.option("frame_size", "16");
+        let mut enc = FlacEncoder::new(&builder).unwrap();
+
+        let first = audio_frame(8, SampleFormat::S16, 10, 1, vec![vec![0; 16]]);
+        enc.send_frame(Some(&first)).unwrap();
+        let mut second = audio_frame(8, SampleFormat::S16, 10, 1, vec![vec![1; 16]]);
+        second.pts = 100;
+        second.time_base = Rational::new(1, 10);
+        enc.send_frame(Some(&second)).unwrap();
+
+        let packet = enc.receive_packet().unwrap();
+        assert_eq!(packet.pts, 92);
     }
 
     #[test]

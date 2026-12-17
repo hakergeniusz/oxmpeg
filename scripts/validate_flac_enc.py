@@ -143,6 +143,8 @@ def main():
         rc, _o, err = run(["flac", "-5", "--no-padding", "-f", "--endian", "little", "--sign", "signed",
                            "--bps", str(bps), "--channels", str(ch), "--sample-rate", str(sr),
                            "-o", ref_path, raw_path])
+        if rc != 0:
+            problems.append(f"flac -5 rc={rc}: {err.strip()[:200]}")
         ref_size = os.path.getsize(ref_path) if rc == 0 else -1
         ratio = len(data) / ref_size if ref_size > 0 else float("nan")
         status = "OK" if not problems else "FAIL: " + "; ".join(problems)

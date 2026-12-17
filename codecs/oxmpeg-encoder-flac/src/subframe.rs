@@ -204,6 +204,15 @@ fn rice_partition_bits(residuals: &[i32], k: u32) -> u64 {
         .sum()
 }
 
+/// RFC 9639 9.2.7: the block size must divide evenly into partitions,
+/// and each partition must be larger than the predictor order.
+fn valid_partition_order(blocksize: usize, pred_order: usize, porder: u32) -> bool {
+    let Some(partitions) = 1usize.checked_shl(porder) else {
+        return false;
+    };
+    blocksize.is_multiple_of(partitions) && blocksize / partitions > pred_order
+}
+
 /// Choose the Rice plan for `residual` (warm-up entries before
 /// `pred_order` are not coded). Returns the plan and its bit count
 /// excluding the 2-bit method and 4-bit partition-order fields.
@@ -214,17 +223,20 @@ fn choose_rice(
     method: u32,
     pmin: u32,
     pmax: u32,
-) -> (RicePlan, u64) {
+) -> Option<(RicePlan, u64)> {
     let param_bits = method + 4;
     let escape_value = (1u32 << param_bits) - 1;
     let kmax_limit = escape_value - 1;
+    let mut orders: Vec<u32> = (pmin..=pmax)
+        .filter(|&porder| valid_partition_order(blocksize, pred_order, porder))
+        .collect();
+    if orders.is_empty() && valid_partition_order(blocksize, pred_order, 0) {
+        orders.push(0);
+    }
     let mut best: Option<(RicePlan, u64)> = None;
-    for porder in pmin..=pmax {
+    for porder in orders {
         let partitions = 1usize << porder;
         let psize = blocksize / partitions;
-        if psize == 0 || psize * partitions != blocksize || psize < pred_order.max(1) {
-            continue;
-        }
         let mut params = Vec::with_capacity(partitions);
         let mut total: u64 = 0;
         for part in 0..partitions {
@@ -248,7 +260,7 @@ fn choose_rice(
             // Escape partition: literal width covering every value.
             let width = slice.iter().map(|&r| signed_width(r)).max().unwrap_or(0);
             let escape_bits = param_bits as u64 + 5 + width as u64 * slice.len() as u64;
-            if escape_bits < best_bits {
+            if width <= 31 && escape_bits < best_bits {
                 params.push(PartitionParam::Escape(width));
                 total += escape_bits;
             } else {
@@ -265,9 +277,7 @@ fn choose_rice(
             best = Some((plan, total));
         }
     }
-    // porder 0 always satisfies the constraints when pred_order <
-    // blocksize, which every caller guarantees.
-    best.expect("at least partition order 0 is valid")
+    best
 }
 
 fn coding_method(obits: u32) -> u32 {
@@ -296,14 +306,16 @@ fn consider(
     blocksize: usize,
 ) {
     let method = coding_method(obits);
-    let (rice, rice_bits) = choose_rice(
+    let Some((rice, rice_bits)) = choose_rice(
         &residual,
         order,
         blocksize,
         method,
         opts.min_partition,
         opts.max_partition,
-    );
+    ) else {
+        return;
+    };
     let mut bits = header_bits(wasted) + order as u64 * obits as u64 + 2 + 4 + rice_bits;
     if type_code >= SUBFRAME_LPC {
         bits += 4 + 5 + order as u64 * coeff_precision as u64;
@@ -649,12 +661,60 @@ mod tests {
             })
             .collect();
         assert!(residual.iter().all(|&r| r.abs() > 1_000_000));
-        let (plan, _) = choose_rice(&residual, 0, 128, 0, 0, 0);
+        let (plan, _) = choose_rice(&residual, 0, 128, 0, 0, 0).expect("Rice plan");
         assert!(
             matches!(plan.params[0], PartitionParam::Escape(_)),
             "{:?}",
             plan.params
         );
+    }
+
+    #[test]
+    fn escape_partition_width_fits_five_bits() {
+        let samples: Vec<i64> = [vec![0i64; 8], vec![i32::MAX as i64; 8]].concat();
+        let opts = SubframeOptions {
+            lpc_type: LpcType::None,
+            min_order: 0,
+            max_order: 0,
+            min_partition: 1,
+            max_partition: 1,
+            coeff_precision: 15,
+        };
+        let planned = plan(&samples, 32, 0, &opts, false);
+        let rice = planned.rice.as_ref().expect("Rice plan");
+        assert!(
+            rice.params
+                .iter()
+                .all(|param| !matches!(param, PartitionParam::Escape(width) if *width > 31)),
+            "{:?}",
+            rice.params
+        );
+        assert!(
+            matches!(rice.params[1], PartitionParam::Rice(_)),
+            "{:?}",
+            rice.params
+        );
+    }
+
+    #[test]
+    fn partition_fallback_uses_rfc_compatible_order() {
+        for (blocksize, pred_order) in [(17usize, 2usize), (16, 4)] {
+            let samples: Vec<i64> = (0..blocksize).map(|i| (i * i) as i64).collect();
+            let opts = SubframeOptions {
+                lpc_type: LpcType::Fixed,
+                min_order: pred_order,
+                max_order: pred_order,
+                min_partition: 2,
+                max_partition: 2,
+                coeff_precision: 15,
+            };
+            let planned = plan(&samples, 16, 0, &opts, false);
+            let rice = planned.rice.as_ref().expect("Rice plan");
+            let partitions = 1usize << rice.porder;
+            assert_eq!(blocksize % partitions, 0);
+            assert!(blocksize / partitions > pred_order);
+            assert_eq!(rice.porder, 0);
+        }
     }
 
     #[test]

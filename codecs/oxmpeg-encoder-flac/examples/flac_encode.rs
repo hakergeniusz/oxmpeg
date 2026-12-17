@@ -32,7 +32,18 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I, S>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let argv: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string())
+        .collect();
     let mut input = None;
     let mut output = None;
     let mut sample_rate = None;
@@ -53,8 +64,18 @@ fn parse_args() -> Result<Args, String> {
                 channels = Some(value.parse().map_err(|_| "bad --channels".to_string())?)
             }
             "--bps" => bps = Some(value.parse().map_err(|_| "bad --bps".to_string())?),
-            "--level" => extra.push(("compression_level".to_string(), value.clone())),
-            "--frame-size" => extra.push(("frame_size".to_string(), value.clone())),
+            "--level" => {
+                let level = value
+                    .parse::<i64>()
+                    .map_err(|_| "bad --level".to_string())?;
+                extra.push(("compression_level".to_string(), level.to_string()));
+            }
+            "--frame-size" => {
+                let frame_size = value
+                    .parse::<i64>()
+                    .map_err(|_| "bad --frame-size".to_string())?;
+                extra.push(("frame_size".to_string(), frame_size.to_string()));
+            }
             other => return Err(format!("unknown option {other}")),
         }
         i += 2;
@@ -199,4 +220,34 @@ fn run() -> Result<(), String> {
     }
     std::fs::write(&args.output, &out).map_err(|e| format!("write {}: {e}", args.output))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_flags_reject_nonnumeric_values() {
+        for (flag, value) in [("--level", "abc"), ("--frame-size", "abc")] {
+            let args = [
+                "--input",
+                "input.raw",
+                "--output",
+                "output.flac",
+                "--sr",
+                "44100",
+                "--channels",
+                "1",
+                "--bps",
+                "16",
+                flag,
+                value,
+            ];
+            let error = match parse_args_from(args) {
+                Ok(_) => panic!("{flag} accepted a nonnumeric value"),
+                Err(error) => error,
+            };
+            assert!(error.contains(flag), "{error}");
+        }
+    }
 }
