@@ -25,7 +25,8 @@ transform functions, so its reference equals what a decoder builds.
   deltas.
 - Input: `Yuv420p` (`PixelFormat::Yuv420p`), any size up to 16383x16383
   (macroblock padding replicates the last row/column).
-- Output: a raw VP8 keyframe (e.g. for the IVF muxer).
+- Output: a raw VP8 keyframe (e.g. for the IVF muxer), consumed by the WebP
+  encoder to build lossy `VP8 ` chunks.
 
 ## Not supported yet
 
@@ -33,8 +34,8 @@ transform functions, so its reference equals what a decoder builds.
   4x4 intra modes.
 - Loop filter, segmentation, probability adaptation / custom token tables,
   multiple coefficient partitions, multi-frame headers.
-- Lossy WebP muxing (the WebP encoder still rejects `-lossless 0`; wiring it
-  to this crate is a later step).
+- Alpha in lossy WebP (`ALPH` chunk): the WebP encoder rejects non-opaque input
+  in lossy mode.
 
 ## Verification
 

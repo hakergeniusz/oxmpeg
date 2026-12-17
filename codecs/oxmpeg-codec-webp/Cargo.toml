@@ -12,6 +12,7 @@ publish = false
 oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
 oxmpeg-codec-vp8 = { workspace = true }
+oxmpeg-encoder-vp8 = { workspace = true }
 oxmpeg-limits = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
