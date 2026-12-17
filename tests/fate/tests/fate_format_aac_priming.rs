@@ -134,6 +134,7 @@ fn aac_mp4_muxed_by_oxmpeg_decodes_to_input_length() {
 
     // FFmpeg reads the same edit list.
     if let Some(ffmpeg) = find_program("ffmpeg") {
+        common::require_interop_ffmpeg(&ffmpeg);
         assert_eq!(
             ffmpeg_decoded_samples(&ffmpeg, Path::new(&path)),
             u64::from(RATE),
@@ -141,6 +142,7 @@ fn aac_mp4_muxed_by_oxmpeg_decodes_to_input_length() {
         );
     }
     if let Some(ffprobe) = find_program("ffprobe") {
+        common::require_interop_ffmpeg(&ffprobe);
         let out = Command::new(ffprobe)
             .args([
                 "-v",
@@ -213,6 +215,7 @@ fn aac_mp4_priming_is_trimmed() {
         eprintln!("ffmpeg not found; skipping aac_mp4_priming_is_trimmed");
         return;
     };
+    common::require_interop_ffmpeg(&ffmpeg);
     let tmp = TempDir::new("aac_priming");
     let path = tmp.path("aac.mp4");
     generate(&ffmpeg, &path);

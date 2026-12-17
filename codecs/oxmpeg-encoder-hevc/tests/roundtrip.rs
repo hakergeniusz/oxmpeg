@@ -315,13 +315,48 @@ fn lossy_intra_quality_tracks_qp() {
     }
 }
 
+/// Oldest FFmpeg release the cross-decoder comparisons are calibrated
+/// against: the CI Test job installs n9.1 (`.github/workflows/ci.yml`).
+const MIN_INTEROP_FFMPEG: (u32, u32) = (9, 1);
+
+/// `(major, minor)` from the `ffmpeg version <x>` line, when recognizable.
+///
+/// Handles `n9.1-36-g...` (static builds), `n8.0.1-3ubuntu2` (distro
+/// packages) and the `7:8.0.1` epoch prefix; git snapshots and forks that do
+/// not use a numeric release are reported as unknown.
+fn parse_ffmpeg_version(stdout: &[u8]) -> Option<(u32, u32)> {
+    let text = String::from_utf8_lossy(stdout);
+    let token = text.split_whitespace().nth(2)?;
+    let token = token.rsplit(':').next()?;
+    let token = token.strip_prefix('n').unwrap_or(token);
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor))
+}
+
 /// The pinned FFmpeg binary, when available (`OXMPEG_FFMPEG` overrides).
 fn ffmpeg_bin() -> Option<String> {
     use std::process::Command;
     let bin = std::env::var("OXMPEG_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
-    if Command::new(&bin).arg("-version").output().is_err() {
+    let Ok(output) = Command::new(&bin).arg("-version").output() else {
         eprintln!("ffmpeg not found, skipping cross-decoder check");
         return None;
+    };
+    if let Some(version) = parse_ffmpeg_version(&output.stdout) {
+        // The decoder comparisons encode FFmpeg 9.1's reconstruction. With
+        // an older FFmpeg they fail as "decoders differ", which looks like
+        // an Oxmpeg decoder bug but is FFmpeg version drift (issue #40).
+        assert!(
+            version >= MIN_INTEROP_FFMPEG,
+            "{bin} is FFmpeg {}.{}, but these comparisons are calibrated \
+             against FFmpeg {}.{} (the CI Test job installs n9.1, see issue \
+             #40). Install a matching FFmpeg or put one first on PATH.",
+            version.0,
+            version.1,
+            MIN_INTEROP_FFMPEG.0,
+            MIN_INTEROP_FFMPEG.1,
+        );
     }
     Some(bin)
 }
