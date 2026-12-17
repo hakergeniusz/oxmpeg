@@ -61,7 +61,8 @@ pub struct Vp9Encoder {
     /// Long-term GOLDEN reference (slot 1), refreshed every
     /// `golden_interval` frames.
     golden: Option<ReconFrame>,
-    /// Frames between GOLDEN refreshes; 0 disables GOLDEN referencing.
+    /// Frames between GOLDEN refreshes; 0 disables GOLDEN entirely (it is
+    /// never searched, signalled or refreshed).
     golden_interval: usize,
     /// Frames coded since the GOLDEN reference was last refreshed.
     frames_since_golden: usize,
@@ -213,14 +214,15 @@ impl Vp9Encoder {
             self.coef_ctx = DEFAULT_COEF_PROBS;
         }
         // Reference slots used by this frame: LAST is slot 0, GOLDEN slot 1
-        // (ALTREF is never used and points at LAST). After coding this frame
-        // the golden reference is refreshed every `golden_interval` frames,
-        // so the refresh flag is decided up front.
-        let golden_available = !is_key && self.golden.is_some();
+        // (ALTREF is never used and points at LAST). `golden_interval = 0`
+        // disables GOLDEN entirely: the slot is neither searched nor
+        // refreshed. Otherwise the golden reference is refreshed every
+        // `golden_interval` frames, so the refresh flag is decided up front.
+        let golden_enabled = self.golden_interval > 0;
+        let golden_available = golden_enabled && !is_key && self.golden.is_some();
         let ref_idx = [0u8, if golden_available { 1 } else { 0 }, 0];
-        let refresh_golden = !is_key
-            && self.golden_interval > 0
-            && self.frames_since_golden + 1 >= self.golden_interval;
+        let refresh_golden =
+            !is_key && golden_enabled && self.frames_since_golden + 1 >= self.golden_interval;
         let refresh_flags = if refresh_golden { 0x03u8 } else { 0x01 };
         let golden = if golden_available {
             self.golden.as_ref()
@@ -307,11 +309,16 @@ impl Vp9Encoder {
         self.last_was_keyframe = is_key;
         // Keep the GOLDEN reference in sync with the reference slots: a
         // keyframe refreshes every slot, and inter frames refresh it every
-        // `golden_interval` frames.
+        // `golden_interval` frames. With `golden_interval = 0` GOLDEN is
+        // disabled, so the slot stays unpopulated and the counter frozen.
         if is_key || refresh_golden {
-            self.golden = Some(tile.recon.clone());
+            self.golden = if golden_enabled {
+                Some(tile.recon.clone())
+            } else {
+                None
+            };
             self.frames_since_golden = 0;
-        } else {
+        } else if golden_enabled {
             self.frames_since_golden += 1;
         }
         // A frame whose last byte is in 0xc0..=0xff is read as a VP9
@@ -517,5 +524,23 @@ mod tests {
     #[test]
     fn inter_frame_chain_odd_size_with_adaptation_matches_decoder() {
         check_stream_closed_loop(65, 65, 90, 4, true);
+    }
+
+    /// `golden_interval = 0` disables GOLDEN: the slot is never populated,
+    /// not even by the keyframe that refreshes every reference slot.
+    #[test]
+    fn golden_interval_zero_leaves_golden_empty() {
+        let mut builder = EncoderBuilder::new(CodecId::Vp9, MediaType::Video);
+        builder.width = 64;
+        builder.height = 64;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("golden_interval", "0");
+        let mut enc = Vp9Encoder::new(&builder).unwrap();
+        for index in 0..3 {
+            let frame = shifted_frame(64, 64, index % 7);
+            enc.send_frame(Some(&frame)).unwrap();
+            enc.receive_packet().unwrap();
+            assert!(enc.golden.is_none(), "GOLDEN populated after frame {index}");
+        }
     }
 }
