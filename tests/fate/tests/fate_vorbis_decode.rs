@@ -325,6 +325,8 @@ fn vorbis_decoder_is_symphonia_adapter() {
 
 #[test]
 fn vorbis_decode_adapter_parity() {
+    // The measured SNR/max-delta floors below were taken with FFmpeg 9.1.
+    common::require_interop_ffmpeg("ffmpeg");
     let dir = TempDir::new("vorbis-decode");
     let mut checked = 0usize;
     for case in CASES {

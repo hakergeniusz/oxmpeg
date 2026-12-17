@@ -436,6 +436,9 @@ struct ProbedProgram {
 /// ffprobe is not installed; if it runs, its output must be understood, so a
 /// broken cross-check fails the test instead of silently skipping it.
 fn ffprobe_programs(path: &str) -> Option<Vec<ProbedProgram>> {
+    if !common::require_interop_ffmpeg("ffprobe") {
+        return None;
+    }
     let output = match Command::new("ffprobe")
         .args(["-v", "quiet", "-show_programs", "-of", "compact"])
         .arg(path)

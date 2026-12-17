@@ -1,7 +1,62 @@
 //! Helpers shared by the FATE format test binaries.
 
+// Every FATE test binary compiles this module but only uses a subset of the
+// helpers, so unused ones here are expected and not a code smell.
+#![allow(dead_code)]
+
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Oldest FFmpeg release the FFmpeg interop assertions are calibrated
+/// against: the CI Test job installs n9.1 (`.github/workflows/ci.yml`).
+const MIN_INTEROP_FFMPEG: (u32, u32) = (9, 1);
+
+/// Check that `bin` is an FFmpeg CLI new enough for the interop assertions.
+///
+/// Returns `false` when the binary cannot be run at all, so callers keep
+/// skipping like before. Panics when it runs but reports an FFmpeg older than
+/// [`MIN_INTEROP_FFMPEG`]: the assertions encode FFmpeg 9.1's behaviour, and
+/// older releases fail them in misleading ways (issue #40) - 8.0.1 writes no
+/// padding edit list and ignores the one Oxmpeg writes (45056 instead of 44100
+/// decoded samples for one second of AAC), omits elementary streams from
+/// `ffprobe -show_programs`, its native Vorbis encoder decodes at ~12 dB SNR
+/// instead of ~138, and its HEVC decoder reconstructs some pictures
+/// differently.
+pub fn require_interop_ffmpeg(bin: &str) -> bool {
+    let Ok(output) = Command::new(bin).arg("-version").output() else {
+        return false;
+    };
+    if let Some(version) = parse_ffmpeg_version(&output.stdout) {
+        assert!(
+            version >= MIN_INTEROP_FFMPEG,
+            "{bin} is FFmpeg {}.{}, but these interop assertions are calibrated \
+             against FFmpeg {}.{} (the CI Test job installs n9.1, see issue \
+             #40). Install a matching FFmpeg or put one first on PATH.",
+            version.0,
+            version.1,
+            MIN_INTEROP_FFMPEG.0,
+            MIN_INTEROP_FFMPEG.1,
+        );
+    }
+    true
+}
+
+/// `(major, minor)` from the `ffmpeg version <x>` line, when recognizable.
+///
+/// Handles `n9.1-36-g...` (static builds), `n8.0.1-3ubuntu2` (distro
+/// packages) and the `7:8.0.1` epoch prefix; git snapshots and forks that do
+/// not use a numeric release are reported as unknown.
+fn parse_ffmpeg_version(stdout: &[u8]) -> Option<(u32, u32)> {
+    let text = String::from_utf8_lossy(stdout);
+    let token = text.split_whitespace().nth(2)?;
+    let token = token.rsplit(':').next()?;
+    let token = token.strip_prefix('n').unwrap_or(token);
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor))
+}
 
 /// A unique temporary directory owned by a single test, removed on drop.
 ///
