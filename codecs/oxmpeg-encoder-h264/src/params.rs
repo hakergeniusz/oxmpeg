@@ -1,34 +1,39 @@
 //! Sequence and picture parameter set syntax writers (H.264 7.3.2.1, 7.3.2.2).
 //!
-//! The encoder emits one SPS and one PPS for the whole session: Baseline
-//! (or High with `transform_8x8_mode`) with CAVLC, or Main profile with CABAC,
+//! The encoder emits one SPS and one PPS for the whole session: Baseline,
+//! Main (CABAC, B slices or interlaced coding) or High (`transform_8x8_mode`),
 //! 4:2:0 8-bit, one slice group, no weighted prediction and deblocking filter
 //! control present in the slice header.
 
 use crate::bitwriter::BitWriter;
 
-/// Level limit table from H.264 Table A-1: `(level_idc, MaxFS)`, in
-/// increasing order of `MaxFS`. Level 1b shares the limits of level 1.1.
-const LEVEL_MAX_FS: [(u8, u64); 19] = [
-    (10, 99),
-    (11, 396),
-    (12, 396),
-    (13, 396),
-    (20, 396),
-    (21, 792),
-    (22, 1_620),
-    (30, 1_620),
-    (31, 3_600),
-    (32, 5_120),
-    (40, 8_192),
-    (41, 8_192),
-    (42, 8_704),
-    (50, 22_080),
-    (51, 36_864),
-    (52, 36_864),
-    (60, 139_264),
-    (61, 139_264),
-    (62, 139_264),
+/// Level limit table from H.264 Table A-1: `(level_idc, MaxFS, field_coding)`,
+/// in increasing order of `MaxFS`. Level 1b shares the limits of level 1.1.
+///
+/// `field_coding` is the `frame_mbs_only_flag` column of Table A-4 (Main, High,
+/// High 10, High 4:2:2 and High 4:4:4 profiles): levels 1, 1b, 1.1, 1.2, 1.3 and
+/// 2, and levels 4.2 and above, require `frame_mbs_only_flag = 1`, so field
+/// pictures (PAFF) and MBAFF pairs are only allowed at levels 2.1 to 4.1.
+const LEVEL_MAX_FS: [(u8, u64, bool); 19] = [
+    (10, 99, false),
+    (11, 396, false),
+    (12, 396, false),
+    (13, 396, false),
+    (20, 396, false),
+    (21, 792, true),
+    (22, 1_620, true),
+    (30, 1_620, true),
+    (31, 3_600, true),
+    (32, 5_120, true),
+    (40, 8_192, true),
+    (41, 8_192, true),
+    (42, 8_704, false),
+    (50, 22_080, false),
+    (51, 36_864, false),
+    (52, 36_864, false),
+    (60, 139_264, false),
+    (61, 139_264, false),
+    (62, 139_264, false),
 ];
 
 /// Geometry and parameter-set state shared by all pictures of a session.
@@ -65,22 +70,34 @@ pub struct EncoderParams {
     /// instead of MBAFF frame pictures (`mb_adaptive_frame_field_flag = 1`).
     /// Only meaningful together with `interlaced`.
     pub paff: bool,
+    /// B pictures between anchors. B slices are not allowed in the Baseline
+    /// profile (H.264 A.2.1), so they raise the signalled profile to Main and
+    /// contribute to the VUI reorder depth.
+    pub bframes: u32,
 }
 
 impl EncoderParams {
     /// The lowest level whose frame-size limits fit this picture (H.264
     /// A.3.1), or level 6.2 for pictures larger than any level allows.
-    fn level_idc(mb_width: u32, mb_height: u32) -> u8 {
+    ///
+    /// Interlaced streams additionally obey Table A-4: field coding is only
+    /// allowed at levels 2.1 to 4.1. A picture too large for level 4.1 keeps
+    /// level 4.1, the highest level that still permits `frame_mbs_only_flag`
+    /// equal to 0.
+    fn level_idc(mb_width: u32, mb_height: u32, interlaced: bool) -> u8 {
         let width = u64::from(mb_width);
         let height = u64::from(mb_height);
         LEVEL_MAX_FS
             .iter()
-            .find(|&&(_, max_fs)| {
+            .find(|&&(_, max_fs, field_coding)| {
                 width * height <= max_fs
                     && width * width <= 8 * max_fs
                     && height * height <= 8 * max_fs
+                    && (field_coding || !interlaced)
             })
-            .map_or(62, |&(level_idc, _)| level_idc)
+            .map_or(if interlaced { 41 } else { 62 }, |&(level_idc, _, _)| {
+                level_idc
+            })
     }
 
     /// Validate the picture size and derive macroblock counts and cropping.
@@ -131,13 +148,14 @@ impl EncoderParams {
             mb_width,
             mb_height,
             crop,
-            level_idc: Self::level_idc(mb_width, mb_height),
+            level_idc: Self::level_idc(mb_width, mb_height, interlaced),
             high_profile: false,
             cabac: false,
             num_ref_frames: 1,
             weighted_bipred_idc: 0,
             interlaced,
             paff: false,
+            bframes: 0,
         })
     }
 
@@ -151,22 +169,82 @@ impl EncoderParams {
         Ok(params)
     }
 
+    /// `profile_idc` of the SPS: High when the 8x8 transform is enabled,
+    /// otherwise Main when the stream uses a feature the Baseline profile
+    /// forbids (CABAC, B slices or interlaced coding, H.264 A.2.1), and
+    /// Baseline when it does not.
+    pub fn profile_idc(&self) -> u8 {
+        if self.high_profile {
+            100
+        } else if self.cabac || self.interlaced || self.bframes > 0 {
+            77
+        } else {
+            66
+        }
+    }
+
+    /// The `constraint_set0..5_flag` byte shared by the SPS and the avcC
+    /// `profile_compatibility` field. Baseline claims Baseline and Main
+    /// conformance, Main claims Main (this encoder uses no Baseline-only tool
+    /// such as slice groups), High claims neither. Reserved bits stay 0.
+    pub fn constraint_set_flags(&self) -> u8 {
+        match self.profile_idc() {
+            66 => 0b1100_0000,
+            77 => 0b0100_0000,
+            _ => 0,
+        }
+    }
+
+    /// Whether the SPS carries VUI parameters. Interlaced and reordered
+    /// streams signal an explicit bitstream restriction: without it decoders
+    /// infer a reorder depth from the level's MaxDpbMbs, which for field
+    /// pictures (twice as many pictures per frame) needlessly delays output
+    /// and over-allocates the DPB.
+    fn vui_parameters_present(&self) -> bool {
+        self.interlaced || self.bframes > 0
+    }
+
+    /// `max_dec_frame_buffering`: DPB capacity in frame buffers. A
+    /// complementary field pair shares one frame buffer (H.264 E.2.1), so the
+    /// value is one buffer per reference frame, widened for the reorder window.
+    fn max_dec_frame_buffering(&self) -> u32 {
+        self.num_ref_frames.max(self.bframes + 1)
+    }
+
+    /// `vui_parameters()` (H.264 E.1.1) restricted to the bitstream
+    /// restriction.
+    fn write_vui(&self, bw: &mut BitWriter) {
+        bw.put_bit(false); // aspect_ratio_info_present_flag
+        bw.put_bit(false); // overscan_info_present_flag
+        bw.put_bit(false); // video_signal_type_present_flag
+        if self.interlaced {
+            // Chroma sample location is per field in 4:2:0 interlaced
+            // pictures (H.264 Figure E-1): left-sited for both fields.
+            bw.put_bit(true); // chroma_loc_info_present_flag
+            bw.put_ue(0); // chroma_sample_loc_type_top_field
+            bw.put_ue(0); // chroma_sample_loc_type_bottom_field
+        } else {
+            bw.put_bit(false); // chroma_loc_info_present_flag
+        }
+        bw.put_bit(false); // timing_info_present_flag
+        bw.put_bit(false); // nal_hrd_parameters_present_flag
+        bw.put_bit(false); // vcl_hrd_parameters_present_flag
+        bw.put_bit(false); // pic_struct_present_flag: no picture timing SEI
+        bw.put_bit(true); // bitstream_restriction_flag
+        bw.put_bit(true); // motion_vectors_over_pic_boundaries_flag
+        bw.put_ue(0); // max_bytes_per_pic_denom
+        bw.put_ue(0); // max_bits_per_mb_denom
+        bw.put_ue(16); // log2_max_mv_length_horizontal
+        bw.put_ue(16); // log2_max_mv_length_vertical
+        bw.put_ue(self.bframes); // num_reorder_frames
+        bw.put_ue(self.max_dec_frame_buffering()); // max_dec_frame_buffering
+    }
+
     /// The SPS RBSP (without the NAL header), `seq_parameter_set_rbsp()`.
     pub fn sps_rbsp(&self) -> Vec<u8> {
         let mut bw = BitWriter::with_capacity(16);
-        // The High profile supersedes Main when both flags are set.
-        bw.put_bits(
-            if self.high_profile {
-                100
-            } else if self.cabac {
-                77
-            } else {
-                66
-            },
-            8,
-        );
-        // constraint_set0..5_flag = 0, reserved_zero_2bits = 0
-        bw.put_bits(0, 8);
+        bw.put_bits(u32::from(self.profile_idc()), 8);
+        bw.put_bits(u32::from(self.constraint_set_flags()), 8);
         bw.put_bits(u32::from(self.level_idc), 8);
         bw.put_ue(0); // seq_parameter_set_id
         if self.high_profile {
@@ -206,7 +284,10 @@ impl EncoderParams {
             }
             None => bw.put_bit(false), // frame_cropping_flag
         }
-        bw.put_bit(false); // vui_parameters_present_flag
+        bw.put_bit(self.vui_parameters_present()); // vui_parameters_present_flag
+        if self.vui_parameters_present() {
+            self.write_vui(&mut bw);
+        }
         bw.rbsp_trailing_bits();
         bw.into_bytes()
     }
@@ -296,6 +377,77 @@ mod tests {
         assert_eq!(sps.mb_height, 30);
         assert_eq!(sps.width(), 720);
         assert_eq!(sps.height(), 480);
+    }
+
+    #[test]
+    fn paff_sps_signals_main_profile_and_field_level() {
+        // 64x48 fits level 1 by frame size, but Table A-4 requires
+        // frame_mbs_only_flag = 1 there, so field coding needs level 2.1.
+        let params = EncoderParams::new_paff(64, 48).unwrap();
+        assert_eq!(params.level_idc, 21);
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert_eq!(sps.profile_idc, 77); // Main: Baseline forbids fields (A.2.1)
+        assert!(!sps.constraint_set0_flag);
+        assert!(sps.constraint_set1_flag); // Main compatibility
+        assert_eq!(sps.level_idc, 21);
+        assert!(sps.vui_parameters_present);
+        assert_eq!(sps.num_reorder_frames, 0); // no B pictures in PAFF
+        assert_eq!(
+            sps.max_dec_frame_buffering, params.num_ref_frames as i32,
+            "a complementary field pair shares one frame buffer"
+        );
+    }
+
+    #[test]
+    fn paff_sps_keeps_high_profile_when_requested() {
+        let mut params = EncoderParams::new_paff(720, 480).unwrap();
+        params.high_profile = true;
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert_eq!(sps.profile_idc, 100); // High supersedes Main
+        assert!(!sps.constraint_set0_flag);
+        assert!(!sps.constraint_set1_flag);
+        assert_eq!(sps.num_reorder_frames, 0);
+    }
+
+    #[test]
+    fn interlaced_levels_obey_table_a4() {
+        // 720x480 is 1350 MBs: level 2.2 is the first field-capable level
+        // that fits (2.1 allows only 792).
+        let paff = EncoderParams::new_paff(720, 480).unwrap();
+        assert_eq!(paff.level_idc, 22);
+        // 320x240 pads to 320 MBs: level 1.1 fits but forbids fields.
+        let paff = EncoderParams::new_paff(320, 240).unwrap();
+        assert_eq!(paff.level_idc, 21);
+        // 4K needs level 5.1 by size, but every level above 4.1 requires
+        // frame_mbs_only_flag = 1: field coding tops out at 4.1.
+        let paff = EncoderParams::new_paff(3840, 2160).unwrap();
+        assert_eq!(paff.level_idc, 41);
+        let progressive = EncoderParams::new(3840, 2160).unwrap();
+        assert_eq!(progressive.level_idc, 51);
+    }
+
+    #[test]
+    fn b_frames_signal_main_profile_and_vui() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.bframes = 3;
+        params.num_ref_frames = 2;
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert_eq!(sps.profile_idc, 77); // B slices are not in Baseline
+        assert!(sps.constraint_set1_flag);
+        assert!(sps.vui_parameters_present);
+        assert_eq!(sps.num_reorder_frames, 3);
+        assert_eq!(sps.max_dec_frame_buffering, 4);
+    }
+
+    #[test]
+    fn baseline_sps_signals_baseline_compatibility() {
+        let params = EncoderParams::new(64, 48).unwrap();
+        let sps = parse_sps(&params.sps_rbsp()).unwrap();
+        assert_eq!(sps.profile_idc, 66);
+        assert!(sps.constraint_set0_flag);
+        assert!(sps.constraint_set1_flag); // Baseline uses no Main-forbidden tool
+        assert!(!sps.vui_parameters_present);
+        assert_eq!(params.constraint_set_flags(), 0b1100_0000);
     }
 
     #[test]

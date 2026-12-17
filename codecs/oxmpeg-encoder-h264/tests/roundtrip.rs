@@ -358,6 +358,18 @@ fn extradata_is_avcc() {
     assert!(pps_len > 0);
 }
 
+#[test]
+fn paff_extradata_signals_main_profile() {
+    // PAFF cannot claim Baseline (frame_mbs_only_flag = 0, H.264 A.2.1):
+    // the avcC profile byte is Main with constraint_set1_flag, and level 2.1
+    // is the lowest level Table A-4 allows for field coding.
+    let enc = H264Encoder::new(&builder_with(64, 48, &[("interlaced", "paff")])).unwrap();
+    let ed = enc.extradata().unwrap();
+    assert_eq!(ed[1], 77);
+    assert_eq!(ed[2], 0b0100_0000);
+    assert_eq!(ed[3], 21);
+}
+
 // ---------------------------------------------------------------------------
 // I_16x16 (lossy)
 // ---------------------------------------------------------------------------

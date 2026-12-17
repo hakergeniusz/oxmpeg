@@ -141,6 +141,9 @@ pub struct Sps {
     /// Number of frames that need reordering (from VUI bitstream_restriction).
     /// -1 means not signalled (infer from profile/level).
     pub num_reorder_frames: i32,
+    /// Required DPB size in frame buffers (from VUI bitstream_restriction).
+    /// -1 means not signalled (infer from level).
+    pub max_dec_frame_buffering: i32,
 
     // VUI video signal type
     pub video_signal_type_present: bool,
@@ -201,6 +204,7 @@ impl Default for Sps {
             fixed_frame_rate: false,
             sar: Rational::new(0, 1),
             num_reorder_frames: -1,
+            max_dec_frame_buffering: -1,
             video_signal_type_present: false,
             video_format: 5, // "Unspecified" per H.264 spec
             video_full_range_flag: false,
@@ -519,8 +523,9 @@ fn parse_vui(br: &mut BitReadBE<'_>, sps: &mut Sps) -> Result<()> {
         let _log2_max_mv_length_horizontal = get_ue_golomb(br)?;
         let _log2_max_mv_length_vertical = get_ue_golomb(br)?;
         let num_reorder_frames = get_ue_golomb(br)?;
-        let _max_dec_frame_buffering = get_ue_golomb(br)?;
+        let max_dec_frame_buffering = get_ue_golomb(br)?;
         sps.num_reorder_frames = num_reorder_frames.min(16) as i32;
+        sps.max_dec_frame_buffering = max_dec_frame_buffering.min(16) as i32;
     }
 
     Ok(())
