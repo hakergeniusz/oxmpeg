@@ -653,6 +653,89 @@ mod tests {
     }
 
     #[test]
+    fn file_io_receives_the_final_xing_frame() {
+        // Regression: the Xing placeholder is reserved in the preamble and
+        // patched in the trailer by seeking back. On a real file the patched
+        // bytes must actually land on disk, not just in the write buffer.
+        let frames: Vec<Vec<u8>> = (0..100).map(|_| mpeg_frame(9, 0)).collect();
+        let packets: Vec<Packet> = frames.iter().map(|f| Packet::from_slice(f)).collect();
+        // In-memory reference: the VecIo tests already cover this path.
+        let expected = mux_with(&mut Mp3Muxer::new(), stereo_stream(44100), &packets, true);
+
+        let dir = Scratch::new("fileio");
+        let path = dir.path("out.mp3");
+        let stream = stereo_stream(44100);
+        let mut output =
+            oxmpeg_format::context::OutputContext::create(&path, "mp3", &[stream]).unwrap();
+        for packet in &packets {
+            output.write_packet(packet).unwrap();
+        }
+        output.finish().unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(
+            data, expected,
+            "FileIo output must match the in-memory output"
+        );
+        let view = xing_view(&data);
+        assert_eq!(
+            be32(&data, view.tag_off + 8),
+            100,
+            "Xing frame count must be the final value, not the zero placeholder"
+        );
+        assert_eq!(
+            be32(&data, view.tag_off + 12),
+            (417 + 100 * 417) as u32,
+            "Xing byte size must be the final value"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_output_receives_the_final_xing_frame() {
+        // A FIFO is a real file path that cannot seek. FileIo must say so,
+        // otherwise the muxer reserves the Xing placeholder and then fails to
+        // rewrite it; with truthful seekability it buffers the audio and
+        // writes the final frame before it, like any other pipe.
+        let dir = Scratch::new("fifo");
+        let path = dir.path("out.fifo");
+        // No std API creates FIFOs; skip on filesystems without support.
+        let Ok(status) = std::process::Command::new("mkfifo").arg(&path).status() else {
+            return;
+        };
+        if !status.success() {
+            return;
+        }
+
+        let packets: Vec<Packet> = (0..3)
+            .map(|_| Packet::from_slice(&mpeg_frame(9, 0)))
+            .collect();
+        let expected = mux_with(&mut Mp3Muxer::new(), stereo_stream(44100), &packets, true);
+
+        // Opened read+write so neither end blocks; the bytes stay in the pipe.
+        let file_io = oxmpeg_format::io::FileIo::create(&path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let mut muxer = Mp3Muxer::new();
+        muxer
+            .write_header(&mut io, &[stereo_stream(44100)])
+            .unwrap();
+        for packet in &packets {
+            muxer.write_packet(&mut io, packet).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+
+        let mut data = vec![0u8; expected.len()];
+        io.read_exact(&mut data).unwrap();
+        assert_eq!(
+            data, expected,
+            "FIFO output must match the in-memory output"
+        );
+        let view = xing_view(&data);
+        assert_eq!(be32(&data, view.tag_off + 8), 3, "Xing frame count");
+        assert_eq!(be32(&data, view.tag_off + 12), (417 + 3 * 417) as u32);
+    }
+
+    #[test]
     fn empty_stream_still_gets_a_xing_frame() {
         let data = mux_to_vec(&mut Mp3Muxer::new(), &[]);
         let view = xing_view(&data);
