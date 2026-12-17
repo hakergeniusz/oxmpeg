@@ -15,9 +15,9 @@ use tracing::debug;
 
 use crate::ffi::cuda::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-    CUcontext, CUdevice, CuCtxCreate, CuCtxDestroy, CuCtxPopCurrent, CuCtxPushCurrent, CuDeviceGet,
-    CuDeviceGetAttribute, CuDeviceGetCount, CuDeviceGetName, CuDriverGetVersion, CuGetErrorName,
-    CuInit,
+    CUcontext, CUdevice, CuCtxCreate, CuCtxDestroy, CuCtxPopCurrent, CuCtxPushCurrent,
+    CuCtxSynchronize, CuDeviceGet, CuDeviceGetAttribute, CuDeviceGetCount, CuDeviceGetName,
+    CuDriverGetVersion, CuGetErrorName, CuInit, CuMemcpy2D,
 };
 use crate::ffi::cuvid::{
     CUVIDDECODECAPS, CudaVideoChromaFormat, CuvidCreateDecoder, CuvidCreateVideoParser,
@@ -41,6 +41,8 @@ pub(crate) struct CudaApi {
     pub(crate) cu_ctx_push_current: Option<CuCtxPushCurrent>,
     pub(crate) cu_ctx_pop_current: Option<CuCtxPopCurrent>,
     pub(crate) cu_get_error_name: Option<CuGetErrorName>,
+    pub(crate) cu_ctx_synchronize: CuCtxSynchronize,
+    pub(crate) cu_memcpy2d: CuMemcpy2D,
 }
 
 /// Resolved NVDEC entry points.
@@ -105,6 +107,8 @@ fn load_libraries() -> Option<NvLibraries> {
         let cu_device_get: CuDeviceGet = *libcuda.get(b"cuDeviceGet\0").ok()?;
         let cu_ctx_create: CuCtxCreate = *libcuda.get(b"cuCtxCreate_v2\0").ok()?;
         let cu_ctx_destroy: CuCtxDestroy = *libcuda.get(b"cuCtxDestroy_v2\0").ok()?;
+        let cu_ctx_synchronize: CuCtxSynchronize = *libcuda.get(b"cuCtxSynchronize\0").ok()?;
+        let cu_memcpy2d: CuMemcpy2D = *libcuda.get(b"cuMemcpy2D_v2\0").ok()?;
 
         let cuvid_get_decoder_caps: CuvidGetDecoderCaps =
             *libnvcuvid.get(b"cuvidGetDecoderCaps\0").ok()?;
@@ -170,6 +174,8 @@ fn load_libraries() -> Option<NvLibraries> {
                 cu_ctx_push_current,
                 cu_ctx_pop_current,
                 cu_get_error_name,
+                cu_ctx_synchronize,
+                cu_memcpy2d,
             },
             cuvid: CuvidApi {
                 cuvid_get_decoder_caps,
