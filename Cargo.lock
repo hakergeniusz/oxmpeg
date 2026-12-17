@@ -2335,6 +2335,7 @@ dependencies = [
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-vorbis",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-webp",
  "oxmpeg-core",
@@ -2726,6 +2727,18 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-vorbis"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-ogg",
+ "tracing",
 ]
 
 [[package]]
