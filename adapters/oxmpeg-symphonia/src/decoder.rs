@@ -15,7 +15,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{Frame, FrameData};
 use oxmpeg_core::media_type::MediaType;
-use oxmpeg_core::packet::Packet;
+use oxmpeg_core::packet::{Packet, PacketSideDataType};
 
 use crate::codec_map::oxmpeg_to_symphonia;
 use crate::error::from_symphonia;
@@ -98,6 +98,30 @@ fn is_pcm_or_adpcm(id: CodecId) -> bool {
     )
 }
 
+/// Effective gapless trim for a packet: the explicit `trim_start`/`trim_end`
+/// fields when set, otherwise the FFmpeg-compatible `SkipSamples` side data
+/// (four-byte little-endian start and end counts) that demuxers such as Ogg
+/// emit without filling the convenience fields.
+pub(crate) fn packet_trim(pkt: &Packet) -> (u32, u32) {
+    let mut trim_start = pkt.trim_start;
+    let mut trim_end = pkt.trim_end;
+    if (trim_start == 0 || trim_end == 0)
+        && let Some(side) = pkt
+            .side_data
+            .iter()
+            .find(|side| side.data_type == PacketSideDataType::SkipSamples && side.data.len() >= 8)
+    {
+        if trim_start == 0 {
+            trim_start =
+                u32::from_le_bytes([side.data[0], side.data[1], side.data[2], side.data[3]]);
+        }
+        if trim_end == 0 {
+            trim_end = u32::from_le_bytes([side.data[4], side.data[5], side.data[6], side.data[7]]);
+        }
+    }
+    (trim_start, trim_end)
+}
+
 /// Trim samples from the start and/or end of an audio frame for gapless playback.
 ///
 /// This removes encoder delay (trim_start) and padding (trim_end) samples from
@@ -109,6 +133,13 @@ pub(crate) fn trim_frame(mut frame: Frame, trim_start: usize, trim_end: usize) -
         let total_samples = audio.nb_samples as usize;
 
         let new_start = trim_start.min(total_samples);
+        // FFmpeg's discard_samples() only applies discard_padding when it does
+        // not exceed the frame's original sample count.
+        let trim_end = if trim_end > total_samples {
+            0
+        } else {
+            trim_end
+        };
         let new_end = total_samples.saturating_sub(trim_end).max(new_start);
         let new_nb_samples = new_end - new_start;
 
@@ -241,7 +272,15 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
-        if let Some(pkt) = self.pending_packets.pop_front() {
+        loop {
+            let Some(pkt) = self.pending_packets.pop_front() else {
+                return if self.drained {
+                    Err(Error::Eof)
+                } else {
+                    Err(Error::Again)
+                };
+            };
+
             // Convert oxmpeg Packet to symphonia Packet
             let data = pkt.data.data().to_vec();
             let sym_pkt = SymphoniaPacket::new(
@@ -271,16 +310,20 @@ impl Decoder for SymphoniaDecoderWrapper {
                 pkt.pts,
             )?;
 
-            // Apply gapless trim if the packet carries trim information
-            if pkt.trim_start > 0 || pkt.trim_end > 0 {
-                frame = trim_frame(frame, pkt.trim_start as usize, pkt.trim_end as usize)?;
+            // Apply gapless trim if the packet carries trim information.
+            // The native Ogg demuxer exposes the EOS granulepos trimming as
+            // SkipSamples side data, so read both sources.
+            let (trim_start, trim_end) = packet_trim(&pkt);
+            if trim_start > 0 || trim_end > 0 {
+                frame = trim_frame(frame, trim_start as usize, trim_end as usize)?;
+                // FFmpeg's discard_samples() drops a frame whose samples were
+                // all trimmed; keep draining instead of returning an empty one.
+                if frame.audio().is_some_and(|audio| audio.nb_samples == 0) {
+                    continue;
+                }
             }
 
-            Ok(frame)
-        } else if self.drained {
-            Err(Error::Eof)
-        } else {
-            Err(Error::Again)
+            return Ok(frame);
         }
     }
 
@@ -543,3 +586,57 @@ register_symphonia_decoder_pri!(
     CodecProperties::LOSSLESS,
     100
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_core::packet::PacketSideData;
+
+    #[test]
+    fn packet_trim_reads_skip_samples_side_data() {
+        let mut pkt = Packet::new();
+        let data = [11u32.to_le_bytes(), 52u32.to_le_bytes()]
+            .iter()
+            .flatten()
+            .copied()
+            .chain([0, 0])
+            .collect();
+        pkt.side_data.push(PacketSideData {
+            data_type: PacketSideDataType::SkipSamples,
+            data,
+        });
+        assert_eq!(packet_trim(&pkt), (11, 52));
+    }
+
+    #[test]
+    fn packet_trim_prefers_explicit_fields() {
+        let mut pkt = Packet::new();
+        pkt.trim_start = 3;
+        pkt.trim_end = 7;
+        let data = [11u32.to_le_bytes(), 52u32.to_le_bytes()]
+            .iter()
+            .flatten()
+            .copied()
+            .chain([0, 0])
+            .collect();
+        pkt.side_data.push(PacketSideData {
+            data_type: PacketSideDataType::SkipSamples,
+            data,
+        });
+        assert_eq!(packet_trim(&pkt), (3, 7));
+    }
+
+    #[test]
+    fn packet_trim_ignores_short_or_unrelated_side_data() {
+        let mut pkt = Packet::new();
+        pkt.side_data.push(PacketSideData {
+            data_type: PacketSideDataType::SkipSamples,
+            data: vec![1, 2, 3],
+        });
+        pkt.side_data.push(PacketSideData {
+            data_type: PacketSideDataType::NewExtradata,
+            data: [11u32.to_le_bytes(), 52u32.to_le_bytes()].concat(),
+        });
+        assert_eq!(packet_trim(&pkt), (0, 0));
+    }
+}
