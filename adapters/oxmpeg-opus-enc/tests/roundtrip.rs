@@ -212,6 +212,50 @@ fn stereo_roundtrip_keeps_both_channels() {
     );
 }
 
+/// Below libopus's stereo threshold the stream is coded mono while the
+/// OpusHead still declares two channels: the decoder duplicates the mono
+/// channel to both outputs, so the sample count is unchanged and both channels
+/// carry the (L+R)/2 mix.
+#[test]
+fn low_bitrate_stereo_roundtrip_decodes_mono_packets() {
+    let left = sine(RATE as usize);
+    let right: Vec<f32> = (0..RATE as usize)
+        .map(|i| 0.5 * (std::f32::consts::TAU * 880.0 * i as f32 / RATE as f32).sin())
+        .collect();
+    let source: Vec<f32> = left
+        .iter()
+        .zip(&right)
+        .flat_map(|(&l, &r)| [l, r])
+        .collect();
+
+    let (extradata, packets) = encode(&source, 2, 12_000, &[]);
+    assert_eq!(extradata[9], 2, "OpusHead keeps the API channels");
+    for pkt in &packets {
+        assert_eq!((pkt.data.data()[0] >> 2) & 1, 0, "TOC mono bit at 12 kbps");
+    }
+
+    let decoded = decode(&extradata, 2, &packets);
+    assert_eq!(decoded.len(), 2 * (packets.len() * FRAME_SIZE - 120));
+    let l: Vec<f32> = decoded.chunks_exact(2).map(|s| s[0]).collect();
+    let r: Vec<f32> = decoded.chunks_exact(2).map(|s| s[1]).collect();
+    let diff: Vec<f32> = l.iter().zip(&r).map(|(a, b)| a - b).collect();
+    assert!(
+        rms(&diff) < 1e-6,
+        "mono packets must decode to duplicated channels, diff RMS {}",
+        rms(&diff)
+    );
+
+    let mid: Vec<f32> = source
+        .chunks_exact(2)
+        .map(|s| 0.5 * (s[0] + s[1]))
+        .collect();
+    let corr = correlate(&l, &mid);
+    assert!(
+        corr > 0.9,
+        "decoded mono is not the (L+R)/2 mix: correlation {corr}"
+    );
+}
+
 fn correlate(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     let mut ab = 0f64;
