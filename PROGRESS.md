@@ -1,8 +1,9 @@
 # Oxmpeg Progress
 
-## Current Status (2026-12-12)
+## Current Status (2026-12-17)
 
-Latest verified measurements (2026-12-12). See [STATUS.md](STATUS.md)
+Suite counts are the 2026-12-12 measurements; the capability list was
+rechecked 2026-12-17 at `5965e755` (PR #75). See [STATUS.md](STATUS.md)
 for the authoritative compact table and the evidence links.
 
 - H.264, four suites: **281/283** vectors BITEXACT
@@ -30,18 +31,36 @@ for the authoritative compact table and the evidence links.
 - VP9: **226/226** vectors BITEXACT (0 FAIL, 0 zero-frame, 0 errors). Wave 10's
   cat6 fix lifted 220/226 to 222/226, wave 14's 4:2:2 sub-8x8 chroma MV fix to
   225/226, and wave 15's scaled MC plus bicubic output scaler to 226/226.
+- VP9 encoder M6: probability adaptation and GOLDEN reference landed (PR #55);
+  measured BD-rate -4.80% (adaptation) and -1.17% (GOLDEN g4) on ba1_176.
+- PNG codec/format: decoder/encoder landed (PR #27); 17/17 decode and 17/17 CLI
+  roundtrip bit-exact vs ffmpeg framemd5.
+- Opus encoder: mapping-family-1 multistream (3-8 ch) and CBR/VBR/CVBR, FEC,
+  DTX options (PR #54); capability work, no quality parity claimed
+  (re-measure pending).
+- Subtitle CLI: `-map 0:s` stream mapping and SRT/WebVTT/ASS transcode or copy
+  into Matroska/WebM (PR #57).
+- E-AC-3 dependent substreams are merged into the AC-3 packet (PR #58).
+- HEVC inter MC and SAO CTB filtering perf (PR #17): -46.9% MC, -16.5% SAO
+  instructions on 8 samples, ~-55% cumulative; the 222/227 sweep is unchanged.
+- AAC stereo PNS gated on inter-channel coherence (PR #14): audiogen CMP
+  stddev 3507.24 ungated -> 2986.81 gated (2993.46 with PNS off).
+- Symphonia adapter ported to the 0.6 crate split (PR #69): landed, the
+  decoder/demuxer counts below are re-measure pending.
 - AV1 FATE: **4/4** tests pass (`tests/fate/tests/fate_av1.rs`)
 - Opus: SILK RFC vectors bit-exact vs libopus; CELT/hybrid f32 136-161 dB SNR
   (the documented i16 figures, e.g. Bad Apple 105.8 dB, are the WAV
   quantization floor)
 - WAV/PCM pipeline: byte-identical to FFmpeg 8.0.1 across all FATE suite samples
-- Audio via symphonia: 28 decoders, 10 demuxers, SNR-verified lossy codecs
+- Audio via symphonia: 28 decoders, 10 demuxers (counts predate the 0.6
+  port; re-measure pending), SNR-verified lossy codecs
 - **Video player:** GPU-accelerated via wgpu+winit, 24fps 0-drop 1080p playback,
-  ffplay-style A/V sync (measured on v0.1.1; the workspace is now v0.2.0)
+  ffplay-style A/V sync (measured on v0.1.1; the workspace is now v0.3.0)
 
 Workspace gates pass: `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`, and 1477 workspace tests.
-CI is green on `bfa97e3`. Running suites requires both `TMPDIR=/var/cache/zstd5/tmp`
+`cargo clippy --workspace --all-targets -- -D warnings`, and the workspace test
+suite (the 1477 count predates the latest merges and was not re-run for this
+refresh). CI is green on PR #75. Running suites requires both `TMPDIR=/var/cache/zstd5/tmp`
 and `CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/target-live`; see `AGENTS.md`.
 
 ## VP9 Decoder (historical snapshot, 2026-04-05)
@@ -112,7 +131,8 @@ Single-threaded gap: oxmpeg is **12x slower** than FFmpeg (scalar Rust vs C+NEON
   needed both scaled MC and an FFmpeg-compatible `SWS_BICUBIC` output scaler in
   framecrc and the CLI, implemented at `73059c2`. See `VP9_GAPS.md`.
 - **VP9 probability adaptation** - done: `adapt_probs` runs between frames (`decoder.rs:519`); VP9 is 226/226 bit-exact.
-- **Player seek** - removed (was buggy), needs reimplementation with ffplay's serial mechanism.
+- **Player seek** - implemented: Matroska/WebM seeking landed in PR #21
+  (`2d5d7f8`), and the player seek paths are `bd39f62`/`4aabdf5` (v0.3.0).
 - **Speed** - MC and deblock dominate; the SSE2 lowpass and deblock hoist experiments
   showed no reproducible wall-clock win. See `PERF_PROFILE.md`.
 - **Infrastructure** - interruptible I/O, error context, chapter/program metadata,

@@ -11,10 +11,11 @@ Release: **v0.3.0** (tag `v0.3.0` -> `099b389` peeled); workspace version
 crate inventory, branch ancestry (`git merge-base --is-ancestor` /
 `git cherry`) and `wc -l` counts; the suite counts below are the
 2026-12-12 measurements and were not re-run for this audit. Rechecked
-2026-12-16 at `dde4aba` after rebasing onto current main: the H.264
-codec/format crates are unchanged since `23af9fb` (the `H264.md` line and
-test counts still hold), and the landed/branch-only split below was
-updated for the merges that landed after `23af9fb`.
+2026-12-17 at `5965e755` (PR #75): the suite counts are still the
+2026-12-12 measurements, while the landed/branch-only split and the
+capability rows were updated for PRs merged since the previous refresh.
+Only measurements quoted in a PR body were copied in; landings without one
+are marked "re-measure pending".
 
 | Area | Measured result | Details / gaps |
 |---|---|---|
@@ -23,20 +24,23 @@ updated for the merges that landed after `23af9fb`.
 | FATE CABAC | 27/27 | [H264.md](H264.md) |
 | JVT-AVC_V1 | 135/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 69/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
-| H.264 encoder (native) | I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock, rate control incl. two-pass, SATD ME, RD, PAFF I field pairs and P field references (`15b92b9`, `88c732c`; landed after the 2026-12-15 audit base) | `codecs/oxmpeg-encoder-h264` |
-| HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; the 5 remaining are 3 vectors the reference itself cannot decode plus 2 damaged-stream vectors with thread-dependent reference output; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
+| H.264 encoder (native) | I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock, rate control incl. two-pass, SATD ME, RD, PAFF I field pairs and P field references (`15b92b9`, `88c732c`), CRF/VBV rate control (`6d22ba9`, PR #26), Main-profile and field-aware VUI signalling for PAFF (`84f277a`, PR #71) | `codecs/oxmpeg-encoder-h264` |
+| HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; the 5 remaining are 3 vectors the reference itself cannot decode plus 2 damaged-stream vectors with thread-dependent reference output. Inter MC and SAO CTB filtering perf landed (PR #17): -46.9% MC and -16.5% SAO instructions on 8 samples, 389.7G -> 175.02G cumulative (~-55%), sweep unchanged at 222/227; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
 | HEVC encoder (native) | Intra/P/B, deblock, SAO, rate control, weighted prediction, non-CTB sizes via conf_win cropping, hierarchical B QP allocation and anchor prioritisation (`1cd3812`; landed after the 2026-12-15 audit base) | `codecs/oxmpeg-encoder-hevc` |
-| VP9 encoder (native) | Through M5 inter frames (M6 is branch-only, see below) | `codecs/oxmpeg-encoder-vp9` |
-| AAC encoder (native) | AAC-LC encoder | `codecs/oxmpeg-encoder-aac` |
-| Opus encoder (adapter) | Pure-Rust rusty-opus encoder | `adapters/oxmpeg-opus-enc` |
+| VP9 encoder (native) | Through M6 probability adaptation and golden reference (PR #55); measured BD-rate -4.80% (adaptation) and -1.17% (GOLDEN g4) on ba1_176 | `codecs/oxmpeg-encoder-vp9` |
+| AAC encoder (native) | AAC-LC encoder; stereo PNS gated on inter-channel coherence (PR #14, audiogen CMP stddev 3507.24 ungated -> 2986.81 gated, 2993.46 PNS off) | `codecs/oxmpeg-encoder-aac` |
+| Opus encoder (adapter) | Pure-Rust rusty-opus encoder; mapping-family-1 multistream (3-8 ch) and CBR/VBR/CVBR, FEC, DTX options (PR #54) | `adapters/oxmpeg-opus-enc` |
 | AV1 encoder (adapter) | rav1e | `adapters/oxmpeg-rav1e` |
 | VP9 | **226/226** | All vectors bit-exact; 0 FAIL, 0 zero-frame, 0 error; [VP9_GAPS.md](VP9_GAPS.md), [VP9_NNZ_GAPS.md](VP9_NNZ_GAPS.md) |
-| MJPEG decoder (native) | Baseline MJPEG/JPEG decoder and raw demuxer | `d09a6cc` in main; the MJPEG encoder and progressive (SOF2) decoding are branch-only, see below; `codecs/oxmpeg-codec-mjpeg` |
-| WebP decoder (native) | Still-image WebP decoder (VP8 + VP8L) | `bd7a96f` in main; animated WebP is branch-only, see below; `codecs/oxmpeg-codec-webp` |
+| MJPEG codec (native) | Baseline and progressive (SOF2) MJPEG/JPEG decoder, raw demuxer, and MJPEG encoder with optimal Huffman tables | `d09a6cc`, `d7221ca`, `82284ce` in main; `codecs/oxmpeg-codec-mjpeg`, `codecs/oxmpeg-encoder-mjpeg` |
+| WebP decoder (native) | Still-image and animated WebP decoder (VP8 + VP8L) | `bd7a96f`, `9bb4ec8` in main (animated WebP in PR #50); `codecs/oxmpeg-codec-webp` |
 | WebP encoder (native) | Lossless still-image encoder with VP8L transforms and colour cache, plus WebP muxer | `bfb84bd`, `59c5a13`, `60f6dc0` in main (PR #16, `dde4aba`); `codecs/oxmpeg-codec-webp`, `formats/oxmpeg-format-webp` |
 | Raw video format (native) | Registered `rawvideo` demuxer and muxer | `a0bed26` in main (PR #18); `formats/oxmpeg-format-rawvideo` |
+| PNG codec/format (native) | Decoder for every colour type, spec bit depth and Adam7; encoder with per-row filter heuristic | 17/17 decode and 17/17 CLI roundtrip bit-exact vs ffmpeg framemd5 (PR #27, `eadcaa3`); `codecs/oxmpeg-codec-png`, `formats/oxmpeg-format-png` |
+| MP4 mov_text subtitles | `mov_text`/`tx3g` subtitle mux and demux | Library-level (PR #11, `e3cf461`): SRT roundtrip byte-identical, FFmpeg mov_text demux exact text/timestamps; ASS positioning and karaoke styling are not represented |
 | AV1 FATE | **4/4** | `tests/fate/tests/fate_av1.rs` (main/v0.3.0); the 30-clip decode corpus pass is branch-only, see below |
 | Opus | SILK RFC vectors bit-exact with libopus; CELT/hybrid f32 136-161 dB SNR (the documented i16 figures, e.g. Bad Apple 105.8 dB, are the WAV quantization floor) | Resampler notes in [DIVERGENCES.md](DIVERGENCES.md) |
+| Symphonia audio adapter | 28 decoders, 10 demuxers (counts predate the 0.6 port; re-measure pending) | Ported to the symphonia 0.6 crate split (PR #69, `6dc8767`); `adapters/oxmpeg-symphonia` |
 
 ## Landed in main since `ebf6447` (not in v0.3.0)
 
@@ -61,10 +65,11 @@ landed under the main SHAs).
   input protocols, and the feature-gated NVDEC probe/decoder adapter
   (`c9fa293`, explicit-only).
 
-## Landed in main since `23af9fb` (rechecked 2026-12-16 at `dde4aba`)
+## Landed in main since `23af9fb` (rechecked 2026-12-17 at `5965e755`)
 
-Verified at `dde4aba` by `git merge-base --is-ancestor` against main and by
-crate inventory; none of this is in v0.3.0.
+Verified at `5965e755` by `git merge-base --is-ancestor` against main and by
+crate inventory; none of this is in v0.3.0. Rows marked "re-measure
+pending" have no measured number quoted in their PR body.
 
 - H.264 encoder PAFF field-picture encoding: I field pairs (`15b92b9`) and
   P field references (`88c732c`), merged in PR #12 (`f5ae5dc`).
@@ -78,32 +83,54 @@ crate inventory; none of this is in v0.3.0.
   therefore no longer branch-only.
 - Registered rawvideo demuxer and muxer (`a0bed26`), merged in PR #18
   (`48d193e`).
+- PNG decoder/encoder and format (`eadcaa3`), merged in PR #27; measured
+  17/17 decode and 17/17 CLI roundtrip bit-exact vs ffmpeg framemd5.
+- MP4 `mov_text`/`tx3g` subtitle mux and demux (`e3cf461`), merged in PR #11;
+  SRT roundtrip byte-identical and FFmpeg mov_text demux exact in text and
+  timestamps.
+- Opus encoder multistream (mapping family 1, 3-8 ch) and CBR/VBR/CVBR/FEC/DTX
+  options (`81d9ccd`), merged in PR #54; capability work, no QP/bitrate parity
+  claimed (re-measure pending).
+- VP9 encoder M6 probability adaptation and GOLDEN reference (`04e2272`),
+  merged in PR #55; measured BD-rate -4.80% (adaptation) and -1.17%
+  (GOLDEN g4) on ba1_176, decoder identity across Oxmpeg/FFmpeg n9.1/vpxdec.
+- Subtitle CLI stream mapping and transcoding (`d3071f6`), merged in PR #57:
+  `-map 0:s[:N]`, SRT/WebVTT/ASS decode and re-encode or `-c:s copy`, muxed
+  into Matroska/WebM.
+- E-AC-3 dependent-substream merge in the AC-3 parser (`a095734`), merged in
+  PR #58; the AC-3 muxer side (`82a8023`) was already in main.
+- HEVC inter motion-compensation and SAO CTB filtering perf (`ca839f2`,
+  `b2182af`), merged in PR #17; instructions on 8 samples: MC -46.9%, SAO
+  -16.5%, cumulative 389.7G -> 175.02G (~-55%), HEVC sweep unchanged at 222/227.
+- AAC stereo PNS coherence gate (`b89de50`), merged in PR #14; audiogen
+  CMP stddev 3507.24 ungated -> 2986.81 gated (2993.46 with PNS off).
+- Symphonia 0.6 crate-split port (`6dc8767`), merged in PR #69; landed,
+  re-measure pending for the adapter decoder/demuxer counts.
+- Animated WebP decoder and demuxer (`9bb4ec8`, PR #50; re-measure pending).
+- H.264 encoder CRF/VBV rate control (`6d22ba9`, PR #26) and PAFF
+  profile/field-aware VUI signalling (`84f277a`, PR #71); re-measure pending.
 
-## Branch-only work (not in main at `23af9fb`; cited tips rechecked at `dde4aba`)
+## Branch-only work (not in main; cited tips rechecked 2026-12-17 at `5965e755`)
 
 Verified by `git merge-base --is-ancestor <tip> main` (all cited tips below
-still fail at the 2026-12-16 recheck) and, where
-noted, `git cherry main <branch>` (`+` = no patch-equivalent in main); no
-such crates exist at `23af9fb` for the still-image formats.
+still fail at the 2026-12-17 recheck) and, where
+noted, `git cherry main <branch>` (`+` = no patch-equivalent in main).
 
 - AV1 decode 30-clip corpus pass: `agent/av1-dec-corpus` (tip `d63e9bd`,
   commits `d24b95f` + `d63e9bd`) - unmerged; the main/v0.3.0 claim is the
   4/4 FATE row above.
-- MJPEG encoder (`agent/mjpeg-enc` `d7221ca`), progressive (SOF2) JPEG
-  decoding (`agent/mjpeg-prog` `1c4c497`) and animated WebP
-  (`agent/webp-anim` `5f27fa2`).
-- PNG (`agent/png-m1` `5fee768`), GIF (`agent/gif-m1` `3c461c3`), PNM/BMP
-  (`agent/pnm-bmp` `c2e48d4`) and TGA/PCX (`agent/tga-pcx` `09b0433`):
-  committed on those branches only.
-- FLAC encoder M1 (`agent/flac-enc` `6bb2e26`); FLAC demux/mux is in main
+- GIF (`agent/gif-m1` `3c461c3`), PNM/BMP (`agent/pnm-bmp` `c2e48d4`) and
+  TGA/PCX (`agent/tga-pcx` `09b0433`): committed on those branches only.
+- VP8 encoder M1, keyframe-only (`agent/issue37-vp8enc` `9010c40`).
+- FLAC encoder M1 (`agent/flac-enc` `d2c5014`); FLAC demux/mux is in main
   (above), encoding is not.
-- Fragmented MP4 output (`agent/mp4-frag` `a06d3f5`) and the SVT-AV1
+- Fragmented MP4 output (`agent/mp4frag-rebase` `40ee3ac`) and the SVT-AV1
   encoder adapter (`agent/svt-m1` `d5ff229`, behind an `svtav1` feature).
-- VP9 encoder M6 probability adaptation/golden reference
-  (`agent/vp9-m6-final` tip `8cfe1a9`; its M5 predecessors are in main).
-- HEVC inter motion-compensation perf (`agent/hevc-inter-perf` tip
-  `ca839f2`; the intra half landed, above) and the text subtitle
-  demuxers/CLI pipeline (`agent/sub-demux` `ec472d9`).
+- Dedicated PGS bitmap-subtitle work (`agent/issue34-pgs` `510a03d`); PGS
+  decode through the oxideav sub-image adapter is in main/v0.3.0, and the
+  Matroska PGS mapping is `3f1a1c1`.
+- Text subtitle demuxers/source pipeline (`agent/sub-demux` `ec472d9`); the
+  CLI mapping/transcoding half landed in PR #57 (above).
 
 ## Current caveats
 
@@ -112,8 +139,9 @@ such crates exist at `23af9fb` for the still-image formats.
   player seek `bd39f62`/`4aabdf5`, all ancestors of `099b389`/`ebf6447`).
   Older docs saying subtitles or seeking are not implemented are stale.
   The raw SRT/WebVTT/ASS muxers landed in main after v0.3.0 as a library
-  (`f62b9c6`); the CLI does not link that crate yet, and text subtitle
-  demuxing is branch-only (see above).
+  (`f62b9c6`), and the CLI now maps and transcodes subtitle streams
+  (`-map 0:s`, SRT/WebVTT/ASS, Matroska/WebM; `d3071f6`, PR #57). Text
+  subtitle demuxing from the source pipeline is still branch-only (above).
 - JVT MD5 harness audited at `f5e17a2`: ITU golden YUV is byte-identical to
   FFmpeg `rawvideo` output for the sampled vectors, and Wedeo's `--raw-yuv`
   packing matches frame count, geometry, plane order and framecrc CRCs. The
