@@ -442,6 +442,17 @@ pub struct CUVIDSOURCEDATAPACKET {
     pub timestamp: CUvideotimestamp,
 }
 
+impl CUVIDSOURCEDATAPACKET {
+    /// `CUVID_PKT_ENDOFSTREAM`: this is the last packet of the stream.
+    pub const FLAG_ENDOFSTREAM: c_ulong = 0x01;
+    /// `CUVID_PKT_TIMESTAMP`: `timestamp` is valid.
+    pub const FLAG_TIMESTAMP: c_ulong = 0x02;
+    /// `CUVID_PKT_DISCONTINUITY`: signal a discontinuity.
+    pub const FLAG_DISCONTINUITY: c_ulong = 0x04;
+    /// `CUVID_PKT_ENDOFPICTURE`: the packet contains exactly one frame or field.
+    pub const FLAG_ENDOFPICTURE: c_ulong = 0x08;
+}
+
 /// `cuvidGetDecoderCaps`.
 pub type CuvidGetDecoderCaps = unsafe extern "C" fn(caps: *mut CUVIDDECODECAPS) -> CUresult;
 /// `cuvidCreateDecoder`.

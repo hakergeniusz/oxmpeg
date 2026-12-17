@@ -1,4 +1,6 @@
 #![allow(unsafe_code)] // FFI type definitions mirroring the ffnvcodec C headers
+#![allow(non_snake_case)] // field names mirror the C headers verbatim
+#![allow(non_camel_case_types)] // type names mirror the C headers verbatim
 //! Minimal CUDA driver API surface needed by the NVDEC adapter.
 //!
 //! Hand-written from `ffnvcodec/dynlink_cuda.h` (MIT). The proprietary
@@ -40,6 +42,63 @@ pub type CUarray = *mut c_void;
 /// Opaque `CUvideoctxlock` handle.
 pub type CUvideoctxlock = *mut c_void;
 
+/// `CUmemorytype` from `dynlink_cuda.h`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CUmemorytype(pub c_int);
+
+impl CUmemorytype {
+    pub const HOST: Self = Self(0x01);
+    pub const DEVICE: Self = Self(0x02);
+    pub const ARRAY: Self = Self(0x03);
+    pub const UNIFIED: Self = Self(0x04);
+}
+
+/// `CUDA_MEMCPY2D` from `dynlink_cuda.h`, used by `cuMemcpy2D_v2`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CUDA_MEMCPY2D {
+    pub srcXInBytes: usize,
+    pub srcY: usize,
+    pub srcMemoryType: CUmemorytype,
+    pub srcHost: *const c_void,
+    pub srcDevice: CUdeviceptr,
+    pub srcArray: CUarray,
+    pub srcPitch: usize,
+    pub dstXInBytes: usize,
+    pub dstY: usize,
+    pub dstMemoryType: CUmemorytype,
+    pub dstHost: *mut c_void,
+    pub dstDevice: CUdeviceptr,
+    pub dstArray: CUarray,
+    pub dstPitch: usize,
+    pub WidthInBytes: usize,
+    pub Height: usize,
+}
+
+impl Default for CUDA_MEMCPY2D {
+    fn default() -> Self {
+        Self {
+            srcXInBytes: 0,
+            srcY: 0,
+            srcMemoryType: CUmemorytype::HOST,
+            srcHost: core::ptr::null(),
+            srcDevice: 0,
+            srcArray: core::ptr::null_mut(),
+            srcPitch: 0,
+            dstXInBytes: 0,
+            dstY: 0,
+            dstMemoryType: CUmemorytype::HOST,
+            dstHost: core::ptr::null_mut(),
+            dstDevice: 0,
+            dstArray: core::ptr::null_mut(),
+            dstPitch: 0,
+            WidthInBytes: 0,
+            Height: 0,
+        }
+    }
+}
+
 // Values of `CUdevice_attribute` used by the probe.
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
@@ -72,6 +131,10 @@ pub type CuCtxPopCurrent = unsafe extern "C" fn(ctx: *mut CUcontext) -> CUresult
 /// `cuGetErrorName`.
 pub type CuGetErrorName =
     unsafe extern "C" fn(error: CUresult, name: *mut *const c_char) -> CUresult;
+/// `cuCtxSynchronize`.
+pub type CuCtxSynchronize = unsafe extern "C" fn() -> CUresult;
+/// `cuMemcpy2D_v2`.
+pub type CuMemcpy2D = unsafe extern "C" fn(copy: *const CUDA_MEMCPY2D) -> CUresult;
 
 #[cfg(test)]
 mod layout {
@@ -100,5 +163,31 @@ mod layout {
     fn device_attribute_values() {
         assert_eq!(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, 75);
         assert_eq!(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, 76);
+    }
+
+    #[test]
+    fn memcpy2d_layout() {
+        // Values from sizeof/offsetof against dynlink_cuda.h on x86_64 Linux.
+        assert_eq!(size_of::<CUDA_MEMCPY2D>(), 128);
+        assert_eq!(align_of::<CUDA_MEMCPY2D>(), 8);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, srcXInBytes), 0);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, srcY), 8);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, srcMemoryType), 16);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, srcHost), 24);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, srcDevice), 32);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, srcArray), 40);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, srcPitch), 48);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, dstXInBytes), 56);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, dstY), 64);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, dstMemoryType), 72);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, dstHost), 80);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, dstDevice), 88);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, dstArray), 96);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, dstPitch), 104);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, WidthInBytes), 112);
+        assert_eq!(core::mem::offset_of!(CUDA_MEMCPY2D, Height), 120);
+        assert_eq!(CUmemorytype::HOST.0, 1);
+        assert_eq!(CUmemorytype::DEVICE.0, 2);
+        assert_eq!(CUmemorytype::ARRAY.0, 3);
     }
 }

@@ -11,11 +11,18 @@
 //! * With default features the crate only provides the hand-written FFI
 //!   layout definitions in [`ffi`] (checked against the C headers by unit
 //!   tests) and registers nothing.
-//! * The `nvdec` feature enables the runtime loader, [`probe`] and the
-//!   decoder factory.
+//! * The `nvdec` feature enables the runtime loader, [`probe`], the H.264
+//!   decode session (parser, decoder, frame download) and the decoder
+//!   factory.
+//!
+//! M1 decodes 8-bit 4:2:0 H.264 to `yuv420p` frames. Other formats are
+//! rejected with a "not yet implemented" error rather than silently decoded
+//! by the software path.
 
 pub mod ffi;
 
+#[cfg(feature = "nvdec")]
+mod decode;
 #[cfg(feature = "nvdec")]
 mod loader;
 
@@ -167,10 +174,12 @@ mod registration {
     use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
     use oxmpeg_codec::registry::DecoderFactory;
     use oxmpeg_core::codec_id::CodecId;
-    use oxmpeg_core::error::{Error, Result};
+    use oxmpeg_core::error::Result;
     use oxmpeg_core::frame::Frame;
     use oxmpeg_core::media_type::MediaType;
     use oxmpeg_core::packet::Packet;
+
+    use crate::decode::NvDecSession;
 
     static CODEC_DESCRIPTOR: CodecDescriptor = CodecDescriptor {
         id: CodecId::H264,
@@ -194,8 +203,10 @@ mod registration {
 
     /// NVDEC-backed decoder factory.
     ///
-    /// M0 registers a stub; the actual NVDEC session and frame mapping land
-    /// in M1.
+    /// M1 opens a real NVDEC session for H.264 and downloads decoded frames
+    /// to host YUV planes. Creation fails (rather than silently falling back)
+    /// when no NVIDIA GPU or driver is available; the registry then keeps the
+    /// software decoder for callers that did not ask for `h264_nvdec`.
     pub struct NvDecDecoderFactory;
 
     impl DecoderFactory for NvDecDecoderFactory {
@@ -203,27 +214,31 @@ mod registration {
             &DECODER_DESCRIPTOR
         }
 
-        fn create(&self, _params: CodecParameters) -> Result<Box<dyn Decoder>> {
+        fn create(&self, params: CodecParameters) -> Result<Box<dyn Decoder>> {
             Ok(Box::new(NvDecDecoder {
                 codec_descriptor: &CODEC_DESCRIPTOR,
+                session: NvDecSession::new(&params)?,
             }))
         }
     }
 
     struct NvDecDecoder {
         codec_descriptor: &'static CodecDescriptor,
+        session: NvDecSession,
     }
 
     impl Decoder for NvDecDecoder {
-        fn send_packet(&mut self, _packet: Option<&Packet>) -> Result<()> {
-            Err(Error::PatchwelcomeNotImplemented)
+        fn send_packet(&mut self, packet: Option<&Packet>) -> Result<()> {
+            self.session.send_packet(packet)
         }
 
         fn receive_frame(&mut self) -> Result<Frame> {
-            Err(Error::PatchwelcomeNotImplemented)
+            self.session.receive_frame()
         }
 
-        fn flush(&mut self) {}
+        fn flush(&mut self) {
+            self.session.flush();
+        }
 
         fn descriptor(&self) -> &CodecDescriptor {
             self.codec_descriptor
