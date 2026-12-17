@@ -1017,3 +1017,19 @@ Verified on main with a fresh release binary: `vp91-2-04-yuv422.webm` is
 Verified on main with a fresh release binary and all gates green: the 226-vector
 sweep is **226/226 MATCH, 0 FAIL, 0 ZERO-FRAME, 0 ERROR**. VP9 is now bit-exact
 on the entire tested corpus.
+
+## VP9 encoder M6: probability adaptation and GOLDEN reference (PR #55)
+
+Merged as `22f0544` (commit `04e2272`, 2026-12-16). The encoder collects
+per-frame symbol counts in the committed tile pass and adapts the saved
+probability context exactly as the decoder does (`refresh_frame_context`),
+for key and inter frames alike. A GOLDEN reference is kept in slot 1 and
+searched alongside LAST in the inter RD; the closed-loop tests cover
+multi-frame chains with adaptation, and a `decode_ivf` example runs the
+three-decoder identity matrix.
+
+`golden_interval` semantics (`codecs/oxmpeg-encoder-vp9/src/encoder.rs`):
+the number of frames between GOLDEN refreshes, default 8, clamped to
+0..=1000; 0 disables GOLDEN referencing. GOLDEN lives in reference slot 1
+and is refreshed every `golden_interval` frames (and on a keyframe), so
+inter frames can predict from a longer-term reference than LAST.
