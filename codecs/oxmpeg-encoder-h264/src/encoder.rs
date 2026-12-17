@@ -1,7 +1,8 @@
 //! H.264/AVC encoder: single-slice IDR I pictures followed by P pictures
 //! that predict from the decoded picture buffer (`refs` references, default
 //! one) and, with the `bframes` option, B pictures between them, with CAVLC
-//! (Baseline or High profile) or CABAC (Main profile) entropy coding.
+//! (Baseline, or Main when the stream needs CABAC, B slices or interlaced
+//! coding) or CABAC (Main) entropy coding, and High when `i8x8` is enabled.
 //!
 //! The first picture is an IDR I picture; later pictures are P pictures
 //! unless the `gop` option asks for periodic IDRs. P macroblocks are coded as
@@ -502,6 +503,7 @@ impl H264Encoder {
         let mut params = params;
         params.high_profile = i8x8;
         params.cabac = cabac;
+        params.bframes = bframes;
         // The DPB holds every reference the stream may keep: the configured
         // count, and at least the two anchors a B picture predicts from.
         let ref_capacity = refs_max.max(if bframes > 0 { 2 } else { 1 });
@@ -2046,14 +2048,8 @@ impl Encoder for H264Encoder {
         let pps_nal = nal_to_raw(3, NAL_TYPE_PPS, &self.pps_rbsp);
         let mut out = Vec::with_capacity(11 + sps_nal.len() + pps_nal.len());
         out.push(1); // configurationVersion
-        out.push(if self.params.high_profile {
-            100
-        } else if self.cabac {
-            77
-        } else {
-            66
-        });
-        out.push(0); // profile_compatibility
+        out.push(self.params.profile_idc()); // AVCProfileIndication
+        out.push(self.params.constraint_set_flags()); // profile_compatibility
         out.push(self.params.level_idc); // AVCLevelIndication
         out.push(0xFF); // reserved (6) | lengthSizeMinusOne = 3
         out.push(0xE1); // reserved (3) | numOfSequenceParameterSets = 1
