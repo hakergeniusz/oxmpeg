@@ -2491,6 +2491,7 @@ dependencies = [
  "oxmpeg-encoder-hevc",
  "oxmpeg-encoder-mjpeg",
  "oxmpeg-encoder-mp2",
+ "oxmpeg-encoder-mp3",
  "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
@@ -2832,6 +2833,23 @@ dependencies = [
  "oxmpeg-core",
  "oxmpeg-format",
  "oxmpeg-format-mp2-mux",
+ "oxmpeg-format-mp3-mux",
+ "oxmpeg-format-wav",
+ "oxmpeg-symphonia",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-encoder-mp3"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-pcm",
+ "oxmpeg-core",
+ "oxmpeg-encoder-mp2",
+ "oxmpeg-format",
+ "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-wav",
  "oxmpeg-symphonia",
