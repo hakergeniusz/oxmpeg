@@ -503,14 +503,20 @@ impl Mp4Muxer {
 }
 
 /// Copy `len` bytes from position `start` to `start + shift`, working backwards
-/// in chunks to avoid overwriting unread data.
+/// in chunks so the destination never overwrites data that has not been read
+/// yet.
+///
+/// Mirrors FFmpeg's `ff_format_shift_data()` (libavformat/mux_utils.c): the
+/// source is read with `avio_read()` semantics, so a short read simply ends
+/// the copy instead of failing. A source shorter than `len` therefore moves
+/// what is actually there; `read_exact` would abort the whole trailer with
+/// `Eof` even though every existing byte could have been relocated.
 fn shift_data_forward(io: &mut BufferedIo, start: u64, len: u64, shift: u64) -> Result<()> {
     if len == 0 || shift == 0 {
         return Ok(());
     }
 
     const CHUNK_SIZE: u64 = 8 * 1024 * 1024; // 8 MiB
-    let mut buf = vec![0u8; CHUNK_SIZE as usize];
     let mut remaining = len;
 
     while remaining > 0 {
@@ -518,12 +524,19 @@ fn shift_data_forward(io: &mut BufferedIo, start: u64, len: u64, shift: u64) -> 
         let read_pos = start + remaining - chunk;
 
         io.seek(read_pos)?;
-        io.read_exact(&mut buf[..chunk as usize])?;
+        let data = io.read_up_to(chunk as usize)?;
+        if data.is_empty() {
+            break;
+        }
 
         io.seek(read_pos + shift)?;
-        io.write_bytes(&buf[..chunk as usize])?;
+        io.write_bytes(&data)?;
         io.flush()?;
 
+        if (data.len() as u64) < chunk {
+            // End of the source data: nothing left to relocate.
+            break;
+        }
         remaining -= chunk;
     }
 
@@ -1951,6 +1964,71 @@ mod tests {
                 &mdat_payload[offset..offset + payload.len()],
                 payload.as_slice(),
                 "packet data corrupted after faststart relocation"
+            );
+            offset += payload.len();
+        }
+        assert_eq!(offset, mdat_payload.len());
+    }
+
+    /// Faststart relocation of an mdat larger than the 8 MiB move chunk:
+    /// the backwards copy runs more than once and every byte must survive.
+    #[test]
+    fn test_faststart_multichunk_mdat_data_integrity() {
+        let tmp_path = "/tmp/oxmpeg_test_faststart_multichunk.mp4";
+
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions { faststart: true });
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+
+        muxer.write_header(&mut io, &[stream]).unwrap();
+
+        // 5 MiB + 4 MiB: more than one 8 MiB shift chunk in total.
+        let payload_sizes = [5 * 1024 * 1024usize, 4 * 1024 * 1024];
+        let expected_payloads: Vec<Vec<u8>> = payload_sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &size)| vec![(i as u8).wrapping_mul(0x5D).wrapping_add(1); size])
+            .collect();
+        for (i, payload) in expected_payloads.iter().enumerate() {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(payload);
+            pkt.stream_index = 0;
+            pkt.pts = i as i64;
+            pkt.dts = i as i64;
+            pkt.duration = 1;
+            if i == 0 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).expect("read file");
+        std::fs::remove_file(tmp_path).ok();
+
+        let boxes = parse_top_level_boxes(&data);
+        let box_types: Vec<&str> = boxes.iter().map(|(t, _, _)| t.as_str()).collect();
+        assert_eq!(box_types, vec!["ftyp", "moov", "mdat"]);
+
+        let (ref mdat_type, mdat_start, mdat_size) = boxes[2];
+        assert_eq!(mdat_type, "mdat");
+        let mdat_payload = &data[mdat_start + 16..mdat_start + mdat_size];
+
+        let mut offset = 0;
+        for payload in &expected_payloads {
+            assert_eq!(
+                &mdat_payload[offset..offset + payload.len()],
+                payload.as_slice(),
+                "packet data corrupted after multi-chunk faststart relocation"
             );
             offset += payload.len();
         }
