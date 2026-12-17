@@ -12,6 +12,11 @@
 //! declares (pre-skip) is the codec lookahead in 48 kHz samples: 120 for
 //! CELT-only (restricted low delay), 312 for SILK/hybrid modes.
 //!
+//! Below libopus's rate-dependent stereo threshold the single-stream encoder
+//! codes mono even for stereo input (opus_encoder.c `stream_channels`): the
+//! OpusHead still declares two channels and the decoder duplicates. The
+//! adapter mirrors that decision so low-bitrate stereo matches libopus.
+//!
 //! Options: `application` (voip, audio, lowdelay), `frame_size`, `bitrate`,
 //! `complexity`, `cbr`/`vbr`/`bitrate_mode` (cbr, vbr, cvbr), `dtx`, `fec`
 //! and `packet_loss`. The rate-control and robustness options apply to the
@@ -110,6 +115,83 @@ fn pre_skip_for(application: Application) -> u16 {
         Application::RestrictedLowDelay => 120,
         _ => 312,
     }
+}
+
+/// Equivalent 20 ms rate for mode/channel/bandwidth decisions
+/// (opus_encoder.c `compute_equiv_rate`), with the mode still unknown as at
+/// the stereo decision point. `vbr` is libopus's `use_vbr`, i.e. `!use_cbr`.
+fn compute_equiv_rate(
+    bitrate: i32,
+    channels: usize,
+    frame_rate: i32,
+    vbr: bool,
+    complexity: i32,
+    loss: i32,
+) -> i32 {
+    let mut equiv = bitrate;
+    // Overhead from smaller frames.
+    if frame_rate > 50 {
+        equiv -= (40 * channels as i32 + 20) * (frame_rate - 50);
+    }
+    // CBR is about an 8% penalty for both SILK and CELT.
+    if !vbr {
+        equiv -= equiv / 12;
+    }
+    // Complexity makes about a 10% difference (from 0 to 10) in general.
+    equiv = equiv * (90 + complexity) / 100;
+    // Mode not known yet: half the SILK loss term.
+    if loss > 0 {
+        equiv -= equiv * loss / (12 * loss + 20);
+    }
+    equiv
+}
+
+/// Voice probability passed to the channel decision when no signal analysis
+/// is available to the adapter (opus_encoder.c `voice_est`).
+fn voice_estimate(application: Application) -> i32 {
+    match application {
+        Application::Voip => 115,
+        // C's else branch covers AUDIO and RESTRICTED_LOWDELAY when the
+        // analysis has not produced a voice ratio.
+        Application::Audio | Application::RestrictedLowDelay => 48,
+    }
+}
+
+/// Rate-dependent stereo->mono decision (opus_encoder.c `stream_channels`).
+///
+/// libopus codes a mono stream below an equivalent-rate threshold even when
+/// the API stream is stereo; the TOC then says mono while the OpusHead still
+/// declares two channels, and the decoder duplicates the channel. `prev` is
+/// the previous `stream_channels` (the hysteresis term; the API channel count
+/// on the first frame). Returns the number of coded channels.
+// One argument per libopus input; grouping them would hide the C mapping.
+#[allow(clippy::too_many_arguments)]
+fn coded_channels(
+    channels: usize,
+    bitrate: i32,
+    sample_rate: u32,
+    frame_size: usize,
+    use_cbr: bool,
+    complexity: i32,
+    loss: i32,
+    application: Application,
+    prev: usize,
+) -> usize {
+    if channels != 2 {
+        return channels;
+    }
+    let frame_rate = (sample_rate / frame_size as u32) as i32;
+    let equiv_rate = compute_equiv_rate(bitrate, channels, frame_rate, !use_cbr, complexity, loss);
+    let voice_est = voice_estimate(application);
+    // stereo_music_threshold / stereo_voice_threshold, interpolated by the
+    // voice probability, with 1 kbps of hysteresis around the last choice.
+    let mut threshold = 17_000 + ((voice_est * voice_est * (19_000 - 17_000)) >> 14);
+    if prev == 2 {
+        threshold -= 1_000;
+    } else {
+        threshold += 1_000;
+    }
+    if equiv_rate > threshold { 2 } else { 1 }
 }
 
 /// RFC 7845 §5.1 OpusHead identification header: magic, version, channels,
@@ -256,6 +338,10 @@ struct RustyOpusEncoder {
     pending: VecDeque<WPacket>,
     /// Channels in the input frames (multistream: total, not per stream).
     channels: usize,
+    /// Channels the single-stream encoder codes. Below the libopus
+    /// stereo threshold this is 1 even for stereo input: the packets are
+    /// mono and the two-channel decoder duplicates the channel.
+    enc_channels: usize,
     sample_rate: u32,
     /// Samples per channel in one packet.
     frame_size: usize,
@@ -306,13 +392,36 @@ impl RustyOpusEncoder {
         };
         let bitrate = i32::try_from(bitrate).map_err(|_| Error::InvalidArgument)?;
 
+        let use_cbr = bitrate_mode(&b.options)?.unwrap_or(true);
+        let complexity = b
+            .options
+            .get_i64("complexity")
+            .map_or(9, |v| v.clamp(0, 10) as i32);
+        let packet_loss = b
+            .options
+            .get_i64("packet_loss")
+            .map_or(0, |v| v.clamp(0, 100) as i32);
+        // libopus codes mono below its stereo threshold even for stereo input;
+        // the OpusHead keeps the input channel count (see coded_channels).
+        let enc_channels = coded_channels(
+            channels,
+            bitrate,
+            sample_rate,
+            frame_size,
+            use_cbr,
+            complexity,
+            packet_loss,
+            application,
+            channels,
+        );
+
         // Up to two channels is one Opus stream (mapping family 0); more is
         // the multistream wrapper in Vorbis order (family 1).
         let (inner, ms_layout) = if channels <= 2 {
-            let mut inner =
-                OpusEncoder::new(sample_rate as i32, channels, application).map_err(to_w_error)?;
+            let mut inner = OpusEncoder::new(sample_rate as i32, enc_channels, application)
+                .map_err(to_w_error)?;
             inner.bitrate_bps = bitrate;
-            inner.use_cbr = bitrate_mode(&b.options)?.unwrap_or(true);
+            inner.use_cbr = use_cbr;
             if let Some(dtx) = b.options.get_bool("dtx") {
                 inner.use_dtx = dtx;
             }
@@ -350,6 +459,7 @@ impl RustyOpusEncoder {
             inner,
             pending: VecDeque::new(),
             channels,
+            enc_channels,
             sample_rate,
             frame_size,
             pre_skip,
@@ -392,7 +502,7 @@ impl RustyOpusEncoder {
 
     /// Encode every complete frame buffered in `input`.
     fn encode_ready(&mut self) -> Result<()> {
-        let frame_samples = self.frame_size * self.channels;
+        let frame_samples = self.frame_size * self.enc_channels;
         while self.input.len() >= frame_samples {
             let data = encode_frame(
                 &mut self.inner,
@@ -435,6 +545,15 @@ impl WEncoder for RustyOpusEncoder {
                 }
                 let layout = frame.audio().map(|a| &a.channel_layout);
                 let mut samples = interleaved_f32(frame, self.channels)?;
+                if self.enc_channels == 1 && self.channels == 2 {
+                    // libopus downmixes stereo to mono at the CELT input stage
+                    // (celt_encoder.c compute_mdcts, `(L+R)/2`) when it codes a
+                    // mono stream; averaging here is the same by linearity.
+                    samples = samples
+                        .chunks_exact(2)
+                        .map(|p| 0.5 * (p[0] + p[1]))
+                        .collect();
+                }
                 if matches!(self.inner, InnerEncoder::Multistream(_)) {
                     // Mapping family 1 codes channels in Vorbis order; the
                     // frame is in the native order.
@@ -453,7 +572,7 @@ impl WEncoder for RustyOpusEncoder {
                     // in. Pad with silence up to the next frame boundary past
                     // `fed + pre_skip` (libopus pads at end of stream too) so
                     // the tail of the input is not lost.
-                    let fed = self.samples_in as usize + self.input.len() / self.channels;
+                    let fed = self.samples_in as usize + self.input.len() / self.enc_channels;
                     let target =
                         (fed + self.pre_skip as usize).div_ceil(self.frame_size) * self.frame_size;
                     self.input
@@ -780,5 +899,98 @@ mod tests {
         }
         enc.send_frame(Some(&frame)).unwrap();
         assert!(enc.receive_packet().is_ok());
+    }
+
+    /// The rate-dependent stereo->mono decision matches libopus: at a very
+    /// low bitrate the stream is coded mono while the OpusHead still declares
+    /// the two API channels (the decoder duplicates the channel).
+    #[test]
+    fn low_bitrate_stereo_is_coded_mono() {
+        let mut b = builder();
+        b.channel_layout = ChannelLayout::stereo();
+        b.bit_rate = 6_000;
+        let mut enc = RustyOpusEncoder::new(&b).unwrap();
+        assert_eq!(enc.enc_channels, 1);
+        assert_eq!(
+            enc.extradata().unwrap()[9],
+            2,
+            "OpusHead keeps the API channels"
+        );
+        let mono = sine(960);
+        let stereo: Vec<f32> = mono.iter().flat_map(|&s| [s, -s]).collect();
+        enc.send_frame(Some(&audio_frame(&stereo, 2))).unwrap();
+        let pkt = enc.receive_packet().unwrap();
+        assert_eq!((pkt.data.data()[0] >> 2) & 1, 0, "TOC mono bit");
+    }
+
+    /// A standard stereo bitrate keeps coding both channels.
+    #[test]
+    fn standard_bitrate_stereo_is_coded_stereo() {
+        let mut b = builder();
+        b.channel_layout = ChannelLayout::stereo();
+        b.bit_rate = 128_000;
+        let mut enc = RustyOpusEncoder::new(&b).unwrap();
+        assert_eq!(enc.enc_channels, 2);
+        let mono = sine(960);
+        let stereo: Vec<f32> = mono.iter().flat_map(|&s| [s, -s]).collect();
+        enc.send_frame(Some(&audio_frame(&stereo, 2))).unwrap();
+        let pkt = enc.receive_packet().unwrap();
+        assert_eq!((pkt.data.data()[0] >> 2) & 1, 1, "TOC stereo bit");
+    }
+
+    /// Mono coding averages the two input channels, as libopus's CELT input
+    /// stage does; stereo coding keeps them interleaved unchanged.
+    #[test]
+    fn mono_coding_downmixes_input() {
+        let mut b = builder();
+        b.channel_layout = ChannelLayout::stereo();
+        b.bit_rate = 6_000;
+        let mut enc = RustyOpusEncoder::new(&b).unwrap();
+        enc.send_frame(Some(&audio_frame(&[1.0, 3.0], 2))).unwrap();
+        assert_eq!(enc.input, vec![2.0]);
+
+        b.bit_rate = 128_000;
+        let mut enc = RustyOpusEncoder::new(&b).unwrap();
+        enc.send_frame(Some(&audio_frame(&[1.0, 3.0], 2))).unwrap();
+        assert_eq!(enc.input, vec![1.0, 3.0]);
+    }
+
+    /// Threshold table: mono below the libopus stereo threshold and stereo at
+    /// the standard bitrates; mono input is never upmixed.
+    #[test]
+    fn coded_channels_thresholds() {
+        let ch = |br: i32| {
+            coded_channels(
+                2,
+                br,
+                48_000,
+                960,
+                true,
+                9,
+                0,
+                Application::RestrictedLowDelay,
+                2,
+            )
+        };
+        assert_eq!(ch(4_000), 1);
+        assert_eq!(ch(6_000), 1);
+        assert_eq!(ch(16_000), 1);
+        assert_eq!(ch(20_000), 2);
+        assert_eq!(ch(64_000), 2);
+        assert_eq!(ch(128_000), 2);
+        assert_eq!(
+            coded_channels(
+                1,
+                6_000,
+                48_000,
+                960,
+                true,
+                9,
+                0,
+                Application::RestrictedLowDelay,
+                1
+            ),
+            1
+        );
     }
 }
