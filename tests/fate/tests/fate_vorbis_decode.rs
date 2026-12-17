@@ -21,11 +21,9 @@
 //! FATE-sample coverage remains in `fate_symphonia.rs`; these generated
 //! cases cover mono/stereo at several bitrates.
 //!
-//! Known divergence: FFmpeg trims decoded output to the end granulepos,
-//! the adapter does not, so Oxmpeg output can carry a short excess tail
-//! (measured 52 frames for libvorbis-encoded files, 820 for
-//! native-encoded). SNR/max-delta below are computed over the shared
-//! prefix.
+//! Both Oxmpeg and FFmpeg trim decoded output to the end granulepos, so the
+//! decoded sample count and every sample match the reference. SNR/max-delta
+//! below are computed over the full output.
 
 mod common;
 
@@ -39,8 +37,6 @@ use oxmpeg_symphonia as _;
 use common::TempDir;
 
 const SAMPLE_RATE: u32 = 44_100;
-/// Upper bound on the untrimmed tail described in `vorbis_decode_adapter_parity`.
-const MAX_EXCESS_FRAMES: usize = 2048;
 const DURATION_S: f64 = 3.0;
 
 /// One generated encode case and its measured parity floors.
@@ -363,31 +359,19 @@ fn vorbis_decode_adapter_parity() {
             eprintln!("SKIP case {}: ffmpeg decode unavailable", case.name);
             continue;
         };
-        // FFmpeg trims the final packet to the end granulepos; the
-        // adapter emits the whole last decoded packet, so Oxmpeg may
-        // carry a bounded tail of excess frames with no counterpart in
-        // the reference. Measured excess on the generated cases:
-        // 52 frames (libvorbis) and 820 frames (native encoder). The
-        // shared prefix must match at the floors below, Oxmpeg must not
-        // be short, and the excess must stay within one maximum-size
-        // Vorbis block (2048 samples at 44.1 kHz).
-        let excess_frames = (ox.len() / case.channels as usize)
-            .saturating_sub(reference.len() / case.channels as usize);
-        assert!(
-            ox.len() >= reference.len(),
-            "{}: oxmpeg shorter than ffmpeg (oxmpeg={} ffmpeg={} samples)",
+        // Both FFmpeg and the adapter trim the final packet to the end
+        // granulepos, so the decoded sample counts must match exactly.
+        assert_eq!(
+            ox.len(),
+            reference.len(),
+            "{}: decoded sample count differs (oxmpeg={} ffmpeg={} samples)",
             case.name,
             ox.len(),
             reference.len()
         );
-        assert!(
-            excess_frames <= MAX_EXCESS_FRAMES,
-            "{}: excess tail {excess_frames} frames above bound {MAX_EXCESS_FRAMES}",
-            case.name
-        );
         let (snr, max_delta) = snr_and_max(&reference, &ox);
         eprintln!(
-            "{}: SNR={snr:.2} dB max_delta={max_delta:.3e} samples={} excess_frames={excess_frames}",
+            "{}: SNR={snr:.2} dB max_delta={max_delta:.3e} samples={}",
             case.name,
             reference.len()
         );

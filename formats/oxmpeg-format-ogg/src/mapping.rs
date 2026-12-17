@@ -125,6 +125,10 @@ pub struct VorbisPrivate {
     pub parser: Option<VorbisParser>,
     pub ts_offset: i64,
     pub last_page_granule: i64,
+    /// Decoded samples seen so far on the EOS page (FFmpeg's
+    /// `oggvorbis_private.eos_page_duration`). Used to trim the last packet to
+    /// the final granulepos.
+    pub eos_page_duration: i64,
     pub bos_page_pos: i64,
     /// Initial timestamp seed used when the demuxer emits no timestamp at all
     /// (e.g. a first data page with granule 0). FFmpeg's probing scan leaves a
@@ -462,6 +466,7 @@ impl OggStream {
                 parser: None,
                 ts_offset: 0,
                 last_page_granule: 0,
+                eos_page_duration: 0,
                 bos_page_pos: -1,
                 seed_pts: None,
             });
@@ -728,30 +733,26 @@ impl OggStream {
             }
         }
 
-        // EOS end-trimming.
+        // EOS end-trimming (FFmpeg's vorbis_packet()).
         if self.flags & 4 != 0 {
-            let last_page_granule = self
-                .private
-                .as_vorbis()
-                .map(|p| p.last_page_granule)
-                .unwrap_or(0);
             if self.page_start
                 && let Some(p) = self.private.as_vorbis_mut()
             {
-                p.last_page_granule = 0;
+                p.eos_page_duration = 0;
             }
             if self.segp != self.nsegs {
                 if let Some(p) = self.private.as_vorbis_mut() {
-                    p.last_page_granule += self.pduration;
+                    p.eos_page_duration += self.pduration;
                 }
             } else {
                 let skip = self
                     .private
                     .as_vorbis()
-                    .map(|p| p.last_page_granule)
-                    .unwrap_or(0)
-                    + self.pduration
-                    - (self.granule as i64 - last_page_granule);
+                    .map(|p| {
+                        p.eos_page_duration + self.pduration
+                            - (self.granule as i64 - p.last_page_granule)
+                    })
+                    .unwrap_or(0);
                 if skip > 0 {
                     self.end_trimming = skip as u32;
                 }
