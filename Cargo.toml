@@ -166,6 +166,7 @@ oxmpeg-opus-enc = { path = "adapters/oxmpeg-opus-enc", version = "0.3.0" }
 oxmpeg-subtitle-oxideav = { path = "adapters/oxmpeg-subtitle-oxideav", version = "0.3.0" }
 oxmpeg-ass-oxideav = { path = "adapters/oxmpeg-ass-oxideav", version = "0.3.0" }
 oxmpeg-sub-image-oxideav = { path = "adapters/oxmpeg-sub-image-oxideav", version = "0.3.0" }
+oxmpeg-nvcodec = { path = "adapters/oxmpeg-nvcodec", version = "0.3.0" }
 
 # Pure-Rust H.264 encoder (BSD-2-Clause). `default-features = false` avoids
 # the global allocator and the unsafe accel crate; `std` keeps diagnostics.
