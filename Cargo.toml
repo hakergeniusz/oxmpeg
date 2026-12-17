@@ -97,6 +97,7 @@ members = [
     "codecs/oxmpeg-codec-vc1",
     "codecs/oxmpeg-codec-png",
     "formats/oxmpeg-format-png",
+    "codecs/oxmpeg-codec-dvdsub",
 ]
 resolver = "3"
 
@@ -252,6 +253,7 @@ oxmpeg-codec-hevc-dsp = { path = "codecs/oxmpeg-codec-hevc-dsp", version = "0.3.
 oxmpeg-codec-hevc-refs = { path = "codecs/oxmpeg-codec-hevc-refs", version = "0.3.0" }
 oxmpeg-codec-hevc = { path = "codecs/oxmpeg-codec-hevc", version = "0.3.0" }
 oxmpeg-codec-png = { path = "codecs/oxmpeg-codec-png", version = "0.3.0" }
+oxmpeg-codec-dvdsub = { path = "codecs/oxmpeg-codec-dvdsub", version = "0.3.0" }
 oxmpeg-format-png = { path = "formats/oxmpeg-format-png", version = "0.3.0" }
 oxmpeg-limits = { path = "crates/oxmpeg-limits", version = "0.3.0" }
 oxmpeg-format-hevc = { path = "formats/oxmpeg-format-hevc", version = "0.3.0" }
