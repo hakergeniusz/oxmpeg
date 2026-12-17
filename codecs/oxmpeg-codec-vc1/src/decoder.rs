@@ -24,6 +24,7 @@ use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
+use oxmpeg_core::timestamp::NOPTS_VALUE;
 
 use std::collections::VecDeque;
 
@@ -56,6 +57,13 @@ pub struct Vc1Decoder {
     packets_parsed: u64,
     /// Pictures skipped as clean-unsupported (P/B/field/x8/fasttx).
     unsupported_pictures: u64,
+    /// Time base from codec parameters, copied into queued frames.
+    time_base: oxmpeg_core::rational::Rational,
+    /// Timing of the packet currently being decoded; copied onto each
+    /// frame that packet produces (FFmpeg's `pkt_dts` contract).
+    cur_pts: i64,
+    cur_dts: i64,
+    cur_duration: i64,
 }
 
 impl Vc1Decoder {
@@ -63,6 +71,10 @@ impl Vc1Decoder {
         let mut d = Self {
             params_width: params.width,
             params_height: params.height,
+            time_base: params.time_base,
+            cur_pts: NOPTS_VALUE,
+            cur_dts: NOPTS_VALUE,
+            cur_duration: 0,
             ..Self::default()
         };
         if !params.extradata.is_empty() {
@@ -162,11 +174,21 @@ impl Vc1Decoder {
             Some(s) => s,
             None => return false,
         };
+        // Range-mapped pictures (entry-point range_mapy_flag /
+        // range_mapuv_flag) are clean-unsupported like the other range
+        // reduction paths; see VC1_M0.md. FFmpeg's software decoder
+        // ignores the flags, but this decoder does not implement the
+        // mapping, so decoding would produce wrong pixels.
+        let range_mapped = self
+            .entry
+            .as_ref()
+            .is_some_and(|e| e.range_mapy_flag || e.range_mapuv_flag);
         let supported = matches!(fh.picture_type, PictureType::I | PictureType::Bi)
             && !fh.field_mode
             && fh.fcm == FrameCodingMode::Progressive
             && !fh.p_frame_skipped
             && !fh.x8_type
+            && !range_mapped
             && !(ctx.profile != Profile::Advanced && !seq.res_fasttx)
             && fh.c_ac_table_index.is_some()
             && fh.y_ac_table_index.is_some()
@@ -190,7 +212,15 @@ impl Vc1Decoder {
             return Ok(());
         }
         let seq = self.seq.clone().ok_or(Error::InvalidData)?;
-        let frame = crate::intra::decode_intra_frame(br, fh, ctx, &seq, self.entry.as_ref(), w, h)?;
+        let mut frame =
+            crate::intra::decode_intra_frame(br, fh, ctx, &seq, self.entry.as_ref(), w, h)?;
+        // Carry the triggering packet's timing onto the frame; skipped
+        // P/B pictures queue nothing, so no association is lost.
+        frame.pts = self.cur_pts;
+        frame.pkt_dts = self.cur_dts;
+        frame.best_effort_timestamp = self.cur_pts;
+        frame.duration = self.cur_duration;
+        frame.time_base = self.time_base;
         self.frames.push_back(frame);
         Ok(())
     }
@@ -229,8 +259,16 @@ impl Vc1Decoder {
                         // header at pic_header_flag slices (vc1dec.c).
                         // Skip cleanly instead of decoding the FRAME
                         // segment as if it held the whole picture.
-                        let sliced = segs.get(seg_idx + 1).is_some_and(|s| s.code == CODE_SLICE);
-                        if sliced {
+                        // CODE_FIELD segments carry the second field of
+                        // an interlaced picture; parsing it as a
+                        // progressive frame header misreads the field
+                        // bits (vc1dec.c parses it with second_field=1).
+                        // Field pictures stay clean-unsupported like the
+                        // first field; the header above is still parsed
+                        // so header errors are unchanged.
+                        let skip_decode = seg.code == CODE_FIELD
+                            || segs.get(seg_idx + 1).is_some_and(|s| s.code == CODE_SLICE);
+                        if skip_decode {
                             self.unsupported_pictures += 1;
                         } else {
                             self.decode_intra(&mut br, &fh, &ctx, w, h)?;
@@ -258,7 +296,12 @@ impl Decoder for Vc1Decoder {
     fn send_packet(&mut self, packet: Option<&Packet>) -> Result<()> {
         match packet {
             None => Ok(()),
-            Some(p) => self.parse_packet(p.data.data()),
+            Some(p) => {
+                self.cur_pts = p.pts;
+                self.cur_dts = p.dts;
+                self.cur_duration = p.duration;
+                self.parse_packet(p.data.data())
+            }
         }
     }
 
