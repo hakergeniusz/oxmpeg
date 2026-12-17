@@ -116,6 +116,13 @@
 //!   are not references and are output in display order by `pic_order_cnt`.
 //! - `b_qp_offset` (-12..=12, default 2): QP added to B pictures, which do not
 //!   propagate their error, so they can be coded coarser than their anchors.
+//!   Measured on 40-frame 352x288 FATE clips at QP 26: at offset 0 B
+//!   pictures match the P anchors (37.3 vs 37.4 dB luma PSNR), the default 2
+//!   costs 1.7-1.8 dB on B pictures and saves 17-18% of the bytes, and at
+//!   matched bytes B pictures stay 1.3-2.0 dB above the same encoder with
+//!   `bframes=0`. x264 at `--qp` also codes B 1-2 QP above P. A larger offset
+//!   keeps improving average PSNR at matched bytes (~0.25 dB at 4) but widens
+//!   the B-picture gap.
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
 //!   partitions (P_8x8) when that wins the rate-distortion comparison.
 //! - `p16x8` (default on): allow P macroblocks to split into two 16x8 or two
