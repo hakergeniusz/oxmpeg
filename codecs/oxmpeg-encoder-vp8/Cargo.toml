@@ -1,0 +1,25 @@
+[package]
+name = "oxmpeg-encoder-vp8"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native pure-Rust VP8 encoder"
+repository.workspace = true
+publish = false
+
+[lib]
+name = "vp8_native"
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-codec-vp8 = { workspace = true }
+inventory = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-format = { workspace = true }
+oxmpeg-format-ivf-mux = { workspace = true }
+
+[lints]
+workspace = true
