@@ -1,7 +1,9 @@
+use symphonia::core::codecs::CodecParameters as SymphoniaCodecParameters;
+use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, Track};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
+use symphonia::core::units::Timestamp as SymphoniaTimestamp;
 
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::codec_id::CodecId;
@@ -67,40 +69,48 @@ impl SymphoniaDemuxerWrapper {
 
 /// Convert a symphonia Track to a oxmpeg Stream.
 fn track_to_stream(track: &Track, index: usize) -> Stream {
-    let codec_id = symphonia_to_oxmpeg(track.codec_params.codec);
+    let audio_params = match &track.codec_params {
+        Some(SymphoniaCodecParameters::Audio(params)) => Some(params),
+        _ => None,
+    };
+    let codec_id = audio_params
+        .map(|p| symphonia_to_oxmpeg(p.codec))
+        .unwrap_or(CodecId::None);
     let mut params = CodecParameters::new(codec_id, MediaType::Audio);
 
-    if let Some(sr) = track.codec_params.sample_rate {
-        params.sample_rate = sr;
-    }
-
-    if let Some(channels) = track.codec_params.channels {
-        let count = channels.count();
-        params.channel_layout = channels_to_layout(channels, count);
-    } else {
-        // Container didn't provide channel info. Try codec-specific extradata.
-        let ch_count = guess_channels_from_extradata(codec_id, &track.codec_params.extra_data);
-        if ch_count > 0 {
-            params.channel_layout = match ch_count {
-                1 => oxmpeg_core::channel_layout::ChannelLayout::mono(),
-                2 => oxmpeg_core::channel_layout::ChannelLayout::stereo(),
-                6 => oxmpeg_core::channel_layout::ChannelLayout::surround_5_1(),
-                8 => oxmpeg_core::channel_layout::ChannelLayout::surround_7_1(),
-                n => oxmpeg_core::channel_layout::ChannelLayout::unspec(n as i32),
-            };
+    if let Some(ap) = audio_params {
+        if let Some(sr) = ap.sample_rate {
+            params.sample_rate = sr;
         }
-    }
 
-    if let Some(bps) = track.codec_params.bits_per_coded_sample {
-        params.bits_per_coded_sample = bps;
-    }
+        if let Some(channels) = ap.channels.as_ref() {
+            let count = channels.count();
+            params.channel_layout = channels_to_layout(channels, count);
+        } else {
+            // Container didn't provide channel info. Try codec-specific extradata.
+            let ch_count = guess_channels_from_extradata(codec_id, &ap.extra_data);
+            if ch_count > 0 {
+                params.channel_layout = match ch_count {
+                    1 => oxmpeg_core::channel_layout::ChannelLayout::mono(),
+                    2 => oxmpeg_core::channel_layout::ChannelLayout::stereo(),
+                    6 => oxmpeg_core::channel_layout::ChannelLayout::surround_5_1(),
+                    8 => oxmpeg_core::channel_layout::ChannelLayout::surround_7_1(),
+                    n => oxmpeg_core::channel_layout::ChannelLayout::unspec(n as i32),
+                };
+            }
+        }
 
-    if let Some(bps) = track.codec_params.bits_per_sample {
-        params.bits_per_raw_sample = bps;
-    }
+        if let Some(bps) = ap.bits_per_coded_sample {
+            params.bits_per_coded_sample = bps;
+        }
 
-    if let Some(extra) = &track.codec_params.extra_data {
-        params.extradata = extra.to_vec();
+        if let Some(bps) = ap.bits_per_sample {
+            params.bits_per_raw_sample = bps;
+        }
+
+        if let Some(extra) = &ap.extra_data {
+            params.extradata = extra.to_vec();
+        }
     }
 
     // Determine sample format from codec and bits
@@ -109,13 +119,13 @@ fn track_to_stream(track: &Track, index: usize) -> Stream {
     let mut stream = Stream::new(index, params);
 
     // Use symphonia's time base if available
-    if let Some(tb) = track.codec_params.time_base {
-        stream.time_base = Rational::new(tb.numer as i32, tb.denom as i32);
-    } else if let Some(sr) = track.codec_params.sample_rate {
+    if let Some(tb) = track.time_base {
+        stream.time_base = Rational::new(tb.numer.get() as i32, tb.denom.get() as i32);
+    } else if let Some(sr) = audio_params.and_then(|p| p.sample_rate) {
         stream.time_base = Rational::new(1, sr as i32);
     }
 
-    if let Some(n_frames) = track.codec_params.n_frames {
+    if let Some(n_frames) = track.num_frames {
         stream.nb_frames = n_frames as i64;
         stream.duration = n_frames as i64;
     }
@@ -244,18 +254,13 @@ impl Demuxer for SymphoniaDemuxerWrapper {
         let source = OxmpegMediaSource::new(io_ctx);
         let mss = MediaSourceStream::new(Box::new(source), Default::default());
 
-        let fmt_opts = FormatOptions {
-            enable_gapless: true,
-            ..Default::default()
-        };
+        let fmt_opts = FormatOptions::default();
         let meta_opts = MetadataOptions::default();
         let hint = Hint::new();
 
-        let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &fmt_opts, &meta_opts)
+        let mut reader = symphonia::default::get_probe()
+            .probe(&hint, mss, fmt_opts, meta_opts)
             .map_err(from_symphonia)?;
-
-        let mut reader = probed.format;
 
         // Convert tracks to streams
         let streams: Vec<Stream> = reader
@@ -294,18 +299,18 @@ impl Demuxer for SymphoniaDemuxerWrapper {
         let reader = self.reader.as_mut().ok_or(Error::Bug)?;
 
         match reader.next_packet() {
-            Ok(sym_pkt) => {
-                let data = sym_pkt.buf().to_vec();
+            Ok(Some(sym_pkt)) => {
+                let data = sym_pkt.data.to_vec();
                 let mut pkt = Packet::from_slice(&data);
-                pkt.stream_index = sym_pkt.track_id() as usize;
-                pkt.pts = sym_pkt.ts() as i64;
-                pkt.dts = sym_pkt.ts() as i64;
-                pkt.duration = sym_pkt.dur() as i64;
+                pkt.stream_index = sym_pkt.track_id as usize;
+                pkt.pts = sym_pkt.pts.get();
+                pkt.dts = sym_pkt.dts.get();
+                pkt.duration = sym_pkt.dur.get() as i64;
                 pkt.flags = PacketFlags::KEY;
 
                 // Copy gapless trim info from symphonia (handles MP3, OGG natively)
-                pkt.trim_start = sym_pkt.trim_start();
-                pkt.trim_end = sym_pkt.trim_end();
+                pkt.trim_start = sym_pkt.trim_start.get() as u32;
+                pkt.trim_end = sym_pkt.trim_end.get() as u32;
 
                 // Apply AAC priming from iTunSMPB across successive packets.
                 // The encoder delay (e.g. 2112 samples) may span multiple AAC
@@ -320,6 +325,7 @@ impl Demuxer for SymphoniaDemuxerWrapper {
 
                 Ok(pkt)
             }
+            Ok(None) => Err(Error::Eof),
             Err(symphonia::core::errors::Error::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
@@ -338,8 +344,8 @@ impl Demuxer for SymphoniaDemuxerWrapper {
     ) -> Result<()> {
         let reader = self.reader.as_mut().ok_or(Error::Bug)?;
 
-        let seek_to = symphonia::core::formats::SeekTo::TimeStamp {
-            ts: timestamp as u64,
+        let seek_to = symphonia::core::formats::SeekTo::Timestamp {
+            ts: SymphoniaTimestamp::new(timestamp),
             track_id: 0,
         };
 

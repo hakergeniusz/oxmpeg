@@ -15,7 +15,7 @@ oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
 inventory = { workspace = true }
-symphonia = { version = "0.5.5", default-features = false, features = [
+symphonia = { version = "0.6.1", default-features = false, features = [
     "aac",
     "alac",
     "flac",
@@ -31,6 +31,7 @@ symphonia = { version = "0.5.5", default-features = false, features = [
     "aiff",
     "caf",
     "adpcm",
+    "all-meta",
     "opt-simd",
 ] }
 rusty-opus = "1.2.1"
