@@ -1,4 +1,4 @@
-//! VC-1 / WMV3 decoder: M1 headers plus the M2 intra pixel slice.
+//! VC-1 / WMV3 decoder: headers, intra pictures and P pictures.
 //!
 //! `send_packet()` parses sequence headers, entry points and frame
 //! headers from Annex-B style start codes (Advanced profile / `vc1`
@@ -11,7 +11,9 @@
 //! non-fasttx simple-IDCT path, in-loop deblocking (`loop_filter`)
 //! and range mapping - is clean-unsupported: no frame is queued and
 //! no pixels are fabricated, so `receive_frame()` returns
-//! `Error::Again` for those pictures. This mirrors FFmpeg's
+//! `Error::Again` for those pictures. P pictures decode through
+//! `inter::decode_p_frame` with the previous picture as reference.
+//! This mirrors FFmpeg's
 //! `vc1_decode_frame()` split in `vc1dec.c` / `vc1.c`, where header
 //! parsing precedes MB decoding (`vc1_decode_i_blocks{,_adv}`).
 
@@ -34,6 +36,7 @@ use crate::headers::{
     parse_entry_point, parse_extradata, parse_frame_header_adv, parse_frame_header_simple_main,
     parse_sequence_header, parse_wmv3_extradata,
 };
+use crate::inter::{IntensityState, RefFrame, decode_p_frame, ref_from_frame};
 use crate::startcode::{
     CODE_ENTRYPOINT, CODE_FIELD, CODE_FRAME, CODE_SEQHDR, split_markers, unescape_buffer,
 };
@@ -54,6 +57,12 @@ pub struct Vc1Decoder {
     packets_parsed: u64,
     /// Pictures skipped as clean-unsupported (P/B/field/x8/fasttx/loop).
     unsupported_pictures: u64,
+    /// Last decoded reference picture (I/P), for P motion compensation.
+    last_ref: Option<RefFrame>,
+    /// Intensity-compensation LUT chain (`vc1.c` last/next/curr).
+    ic: IntensityState,
+    /// Persistent RND flag for Simple/Main (Advanced reads it per picture).
+    simple_rnd: bool,
 }
 
 impl Vc1Decoder {
@@ -187,7 +196,109 @@ impl Vc1Decoder {
         }
         let seq = self.seq.clone().ok_or(Error::InvalidData)?;
         let frame = crate::intra::decode_intra_frame(br, fh, ctx, &seq, self.entry.as_ref(), w, h)?;
+        self.store_intra_reference(&frame, w, h)?;
         self.frames.push_back(frame);
+        Ok(())
+    }
+
+    /// Rotate the intensity-compensation LUTs for an I/P picture
+    /// (`rotate_luts` in `vc1.c`; B pictures leave the chain alone) and
+    /// update the persistent Simple/Main RND flag.
+    fn update_ic_and_rnd(&mut self, fh: &mut FrameHeader, advanced: bool) {
+        if matches!(fh.picture_type, PictureType::I | PictureType::P) {
+            self.ic.rotate_for_reference_picture();
+        }
+        if !advanced {
+            match fh.picture_type {
+                PictureType::I | PictureType::Bi => self.simple_rnd = true,
+                PictureType::P => self.simple_rnd = !self.simple_rnd,
+                _ => {}
+            }
+            fh.rnd = Some(self.simple_rnd);
+        }
+    }
+
+    fn edge_pos(&self, w: u32, h: u32) -> (usize, usize) {
+        let mb_w = (w as usize).div_ceil(16);
+        let mb_h = (h as usize).div_ceil(16);
+        let advanced = self
+            .seq
+            .as_ref()
+            .map(|s| s.profile == Profile::Advanced)
+            .unwrap_or(false);
+        if advanced {
+            (w as usize, h as usize)
+        } else {
+            (mb_w * 16, mb_h * 16)
+        }
+    }
+
+    fn store_intra_reference(&mut self, frame: &Frame, w: u32, h: u32) -> Result<()> {
+        let mb_w = (w as usize).div_ceil(16);
+        let mb_h = (h as usize).div_ceil(16);
+        let (he, ve) = self.edge_pos(w, h);
+        self.last_ref = Some(ref_from_frame(frame, mb_w, mb_h, he, ve)?);
+        Ok(())
+    }
+
+    /// Whether this P picture takes the progressive inter path.
+    fn p_supported(&mut self, fh: &FrameHeader, ctx: &FrameContext) -> bool {
+        let seq = match &self.seq {
+            Some(s) => s,
+            None => return false,
+        };
+        let supported = fh.picture_type == PictureType::P
+            && !fh.field_mode
+            && fh.fcm == FrameCodingMode::Progressive
+            && !fh.x8_type
+            && !ctx.loop_filter
+            && !(ctx.profile != Profile::Advanced && !seq.res_fasttx)
+            && fh.mv_mode.is_some()
+            && fh.mv_table_index.is_some()
+            && fh.cbptab.is_some()
+            && fh.mbskip_plane.is_some()
+            && fh.c_ac_table_index.is_some()
+            && fh.dc_table_index.is_some()
+            && fh.tt_index.is_some()
+            && fh.k_x.is_some()
+            && fh.range_x.is_some();
+        if !supported {
+            self.unsupported_pictures += 1;
+        }
+        supported
+    }
+
+    fn decode_p(
+        &mut self,
+        br: &mut BitReader<'_>,
+        fh: &FrameHeader,
+        ctx: &FrameContext,
+        w: u32,
+        h: u32,
+    ) -> Result<()> {
+        if fh.p_frame_skipped {
+            if let Some(r) = &self.last_ref {
+                self.frames.push_back(crate::inter::tight_from_ref(r, w, h));
+            }
+            return Ok(());
+        }
+        if !self.p_supported(fh, ctx) {
+            return Ok(());
+        }
+        let seq = self.seq.clone().ok_or(Error::InvalidData)?;
+        let mb_w = (w as usize).div_ceil(16);
+        let mb_h = (h as usize).div_ceil(16);
+        let reference = match &self.last_ref {
+            Some(r) if r.mb_w == mb_w && r.mb_h == mb_h => r,
+            _ => {
+                self.unsupported_pictures += 1;
+                return Ok(());
+            }
+        };
+        let rnd = fh.rnd.unwrap_or(false);
+        let out = decode_p_frame(br, fh, ctx, &seq, reference, w, h, rnd, &mut self.ic)?;
+        self.last_ref = Some(out.padded);
+        self.frames.push_back(out.frame);
         Ok(())
     }
 
@@ -217,8 +328,16 @@ impl Vc1Decoder {
                             0,
                             FrameCodingMode::Progressive,
                         )?;
+                        let mut fh = fh;
+                        self.update_ic_and_rnd(&mut fh, ctx.profile == Profile::Advanced);
                         self.last_frame_header = Some(fh.clone());
-                        self.decode_intra(&mut br, &fh, &ctx, w, h)?;
+                        match fh.picture_type {
+                            PictureType::I | PictureType::Bi => {
+                                self.decode_intra(&mut br, &fh, &ctx, w, h)?
+                            }
+                            PictureType::P => self.decode_p(&mut br, &fh, &ctx, w, h)?,
+                            _ => self.unsupported_pictures += 1,
+                        }
                     }
                     _ => {}
                 }
@@ -230,9 +349,14 @@ impl Vc1Decoder {
             // interlaced form is not handled (see VC1_M0.md).
             let (ctx, w, h) = self.frame_context()?;
             let mut br = BitReader::new(data);
-            let fh = parse_frame_header_simple_main(&mut br, &ctx)?;
+            let mut fh = parse_frame_header_simple_main(&mut br, &ctx)?;
+            self.update_ic_and_rnd(&mut fh, ctx.profile == Profile::Advanced);
             self.last_frame_header = Some(fh.clone());
-            self.decode_intra(&mut br, &fh, &ctx, w, h)?;
+            match fh.picture_type {
+                PictureType::I | PictureType::Bi => self.decode_intra(&mut br, &fh, &ctx, w, h)?,
+                PictureType::P => self.decode_p(&mut br, &fh, &ctx, w, h)?,
+                _ => self.unsupported_pictures += 1,
+            }
             Ok(())
         }
     }
@@ -265,7 +389,7 @@ impl Decoder for Vc1Decoder {
             id: CodecId::Vc1,
             media_type: MediaType::Video,
             name: "vc1",
-            long_name: "SMPTE VC-1 video (M2 intra; P/B/interlaced unsupported)",
+            long_name: "SMPTE VC-1 video (intra + P; B/interlaced unsupported)",
             properties: CodecProperties::LOSSY,
             profiles: &[],
         };

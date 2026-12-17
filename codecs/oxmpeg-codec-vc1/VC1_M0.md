@@ -135,9 +135,20 @@ predictors); check overlaps before duplicating.
   filter); SA10143 (IlaceField) and ilaced_twomv (IlaceFrame) are
   gated likewise. Truncated/mutated first frames error cleanly,
   never panic (unit test).
-- M3: P-frames - MV VLC (`vc1_mc.c`, `ff_vc1_mv_pmode_table`), 1MV/4MV,
-  intensity compensation LUTs, B-frames (bfraction scaling, direct mode),
-  field pictures (`ilaced_twomv`). Gate: SA/SMM framecrc suites.
+- M3 (this branch): P-frames for progressive pictures - P frame-header
+  syntax (MV mode tables, MIXED_MV/SKIP bitplanes, `mv_table_index`,
+  `cbptab`, VOP DQuant, transform-type flags, AC/DC syntax), the
+  1MV/4MV MB layer (`vc1_decode_p_mb`, `vc1_decode_p_block`,
+  `vc1_decode_intra_block`, `ff_vc1_pred_mv`), motion compensation
+  (`ff_vc1_mc_1mv`, `ff_vc1_mc_4mv_luma`, `ff_vc1_mc_4mv_chroma`,
+  edge emulation, half-pel + VC-1 bicubic quarter-pel, bilinear chroma),
+  intensity-compensation LUT chain, range reduction, P overlap filtering
+  and 8x8/8x4/4x8/4x4 residual transforms. Measured
+  (`tests/p_validate.rs`, `VC1_SAMPLES_DIR`):
+  SA00050 Advanced 320x240 all 30 frames (I + 29 P) framecrc-exact
+  (Adler-32 match per frame); SMM0005 Main 720x480 I + 12 P
+  framecrc-exact (B pictures still skipped). B pictures, field/interlaced
+  P and slices remain for a later milestone.
 - M4: interlaced frame/field modes (`ILACE_FRAME`), transform-type
   selection (TT_8x8/8x4/4x8/4x4, `tt_index`), loop filter
   (`vc1_loopfilter.c`), deblock. Gate: SA10143 + ilaced_twomv.
@@ -161,16 +172,32 @@ vs Oxmpeg framecrc (repo `scripts/framecrc_compare.py`), plus
 - Over-reads return `Error::InvalidData` instead of FFmpeg's padded
   zero bits past buffer end.
 
-## 7. M2 scope limits (clean-unsupported, no frame produced)
+## 7. Scope limits (clean-unsupported, no frame produced)
 
-- P/B pictures, interlaced frame/field modes, intrax8 (`x8_type`),
-  Simple/Main without RES_FASTTX (simple-IDCT path), range mapping,
-  slices, and any picture with entry/sequence `loop_filter=1`:
-  `receive_frame()` returns `Error::Again` and
-  `unsupported_pictures()` counts them. No pixels are fabricated.
-  (FFmpeg's entry-point debug line mislabels the loop_filter value
-  as "Postproc"; the sequence-header line prints the pre-entry
-  default 0 for Advanced - the entry-point value is authoritative.)
-- M3: P/B frames (MV VLC, MC, intensity compensation, direct mode).
-  M4 remainder: loop filter, interlaced/field paths, transform-type
-  selection (TT_8x8/8x4/4x8/4x4).
+- Still unsupported: B pictures, interlaced frame/field pictures,
+  slices, intrax8 (`x8_type`), Simple/Main without RES_FASTTX
+  (simple-IDCT path), range mapping, and any picture with
+  entry/sequence `loop_filter=1`. `receive_frame()` returns
+  `Error::Again` for those and `unsupported_pictures()` counts them.
+  No pixels are fabricated. (FFmpeg's entry-point debug line mislabels
+  the loop_filter value as "Postproc"; the sequence-header line prints
+  the pre-entry default 0 for Advanced - the entry-point value is
+  authoritative.)
+- M3 remainder: B pictures (bfraction scaling, direct mode), field
+  pictures (`ilaced_twomv`). M4 remainder: loop filter,
+  interlaced/field paths.
+
+## 8. P-picture implementation notes (M3)
+
+- New modules: `inter.rs` (P MB layer, intra blocks in P, P overlap,
+  frame assembly, reference management), `mc.rs` (edge emulation +
+  1MV/4MV luma/chroma motion compensation), `intertables.rs`
+  (generated VLC/scan tables: MVDATA, CBPCY, TTMB, TTBLK, SUBBLKPAT,
+  MV-mode tables, 4x4/8x4/4x8 scans).
+- Reference pictures are kept padded to MB size; the output frame stays
+  tight. For I references the padding is edge-replicated from the tight
+  output (exact for the MB-aligned FATE samples).
+- Validation harnesses: `tests/m2_validate.rs` (I first frames),
+  `tests/p_validate.rs` (SA00050 all frames, SMM0005 P frames),
+  `tests/dsp_vectors.rs` (216 DSP vectors cross-checked against
+  FFmpeg's C VC1DSP/HpelDSP/H264Chroma/IDCT output).
