@@ -62,6 +62,7 @@ use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
+use oxmpeg_h265_oxideav as _;
 use oxmpeg_rav1d as _;
 use oxmpeg_symphonia as _;
 
@@ -3130,6 +3131,27 @@ fn map_channels(samples: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hevc_decoder_selection_prefers_complete_oxideav_decoder() {
+        use oxmpeg_codec::registry::{find_decoder, find_decoder_by_name};
+        use oxmpeg_core::codec_id::CodecId;
+
+        // Issue #44: oxmpeg-play links both HEVC decoders, so the winner must be
+        // decided by explicit registration priority, never by link order.
+        let native = find_decoder_by_name("hevc").expect("native HEVC decoder linked");
+        let oxideav =
+            find_decoder_by_name("hevc_oxideav").expect("complete oxideav HEVC decoder linked");
+        assert!(
+            oxideav.descriptor().priority > native.descriptor().priority,
+            "hevc_oxideav ({}) must outrank native hevc ({})",
+            oxideav.descriptor().priority,
+            native.descriptor().priority,
+        );
+
+        let selected = find_decoder(CodecId::Hevc).expect("HEVC decoder registered");
+        assert_eq!(selected.descriptor().name, "hevc_oxideav");
+    }
 
     #[test]
     fn byte_seek_target_uses_bitrate_and_clamps() {

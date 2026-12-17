@@ -3493,6 +3493,7 @@ dependencies = [
  "oxmpeg-format-ogg",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
+ "oxmpeg-h265-oxideav",
  "oxmpeg-rav1d",
  "oxmpeg-resample",
  "oxmpeg-scale",

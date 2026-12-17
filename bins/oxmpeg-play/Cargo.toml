@@ -67,6 +67,9 @@ oxmpeg-codec-hevc-cabac = { workspace = true }
 oxmpeg-codec-hevc-dsp = { workspace = true }
 oxmpeg-codec-hevc-refs = { workspace = true }
 oxmpeg-codec-hevc = { workspace = true }
+# Complete HEVC decoder (oxideav-h265); registered at priority 110 so it
+# wins over the partial native decoder (priority 100).
+oxmpeg-h265-oxideav = { workspace = true }
 
 oxmpeg-format-hevc = { workspace = true }
 
