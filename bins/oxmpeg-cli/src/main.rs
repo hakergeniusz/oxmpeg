@@ -55,6 +55,7 @@ use oxmpeg_encoder_flac as _;
 use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
 use oxmpeg_encoder_mp2 as _;
+use oxmpeg_encoder_mp3 as _;
 use oxmpeg_ffv1_oxideav as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
