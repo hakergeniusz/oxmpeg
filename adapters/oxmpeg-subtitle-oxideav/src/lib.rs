@@ -161,6 +161,19 @@ impl TextKind {
         }
     }
 
+    /// Cue body without the timing line for formats where the surrounding
+    /// muxer writes it, mirroring FFmpeg's text encoders (`srtenc.c` emits
+    /// only the body; the muxer adds the index and timing line).
+    ///
+    /// Returns `None` when the upstream body renderer is not public and the
+    /// upstream encoder's self-contained cue has to be used instead.
+    fn body_payload(self, cue: &OCue) -> Option<Vec<u8>> {
+        match self {
+            Self::Srt => Some(oxideav_subtitle::srt::render_segments(&cue.segments).into_bytes()),
+            Self::WebVtt => None,
+        }
+    }
+
     #[cfg(test)]
     fn w_codec_id(self) -> CodecId {
         match self {
@@ -526,6 +539,15 @@ impl WEncoder for OxideavTextSubtitleEncoder {
         match frame {
             Some(frame) => {
                 let cue = frame_to_cue(frame, self.kind)?;
+                if let Some(payload) = self.kind.body_payload(&cue) {
+                    let mut pkt = WPacket::from_slice(&payload);
+                    pkt.pts = cue.start_us;
+                    pkt.dts = cue.start_us;
+                    pkt.duration = cue.end_us.saturating_sub(cue.start_us).max(0);
+                    pkt.flags.insert(WPacketFlags::KEY);
+                    self.pending.push_back(pkt);
+                    return Ok(());
+                }
                 let of = OFrame::Subtitle(cue);
                 self.inner.send_frame(&of).map_err(to_w_error)?;
                 self.drain()
@@ -642,7 +664,10 @@ mod tests {
         let packet = enc.receive_packet().unwrap();
         let text = String::from_utf8_lossy(packet.data.data()).into_owned();
         assert!(text.contains("Hello oxmpeg"), "encoded SRT: {text}");
-        assert!(text.contains("00:00:01,000"), "encoded SRT: {text}");
+        // The muxer owns the timing line; the packet carries the cue body
+        // with the timing in pts/duration.
+        assert_eq!(packet.pts, 1_000_000);
+        assert_eq!(packet.duration, 1_500_000);
     }
 
     #[test]

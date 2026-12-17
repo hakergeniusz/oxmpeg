@@ -11,6 +11,7 @@ members = [
     "formats/oxmpeg-format-hevc",
     "formats/oxmpeg-format-rawvideo",
     "codecs/oxmpeg-codec-pcm",
+    "codecs/oxmpeg-codec-movtext",
     "codecs/oxmpeg-encoder-h264",
     "codecs/oxmpeg-encoder-aac",
     "codecs/oxmpeg-encoder-mp2",
@@ -28,6 +29,7 @@ members = [
     "formats/oxmpeg-format-mp2-mux",
     "formats/oxmpeg-format-mp3-demux",
     "formats/oxmpeg-format-subtitle-mux",
+    "formats/oxmpeg-format-subtitle-demux",
     "formats/oxmpeg-format-mp4",
     "formats/oxmpeg-format-mxf",
     "codecs/oxmpeg-codec-vp9",
@@ -140,6 +142,7 @@ oxmpeg-filter = { path = "crates/oxmpeg-filter", version = "0.3.0" }
 oxmpeg-resample = { path = "crates/oxmpeg-resample", version = "0.3.0" }
 oxmpeg-scale = { path = "crates/oxmpeg-scale", version = "0.3.0" }
 oxmpeg-codec-pcm = { path = "codecs/oxmpeg-codec-pcm", version = "0.3.0" }
+oxmpeg-codec-movtext = { path = "codecs/oxmpeg-codec-movtext", version = "0.3.0" }
 oxmpeg-format-wav = { path = "formats/oxmpeg-format-wav", version = "0.3.0" }
 oxmpeg-format-flac = { path = "formats/oxmpeg-format-flac", version = "0.3.0" }
 oxmpeg-format-aiff = { path = "formats/oxmpeg-format-aiff", version = "0.3.0" }
@@ -260,6 +263,7 @@ oxmpeg-format-ac3 = { path = "formats/oxmpeg-format-ac3", version = "0.3.0" }
 oxmpeg-format-mp3-mux = { path = "formats/oxmpeg-format-mp3-mux", version = "0.3.0" }
 oxmpeg-format-mp2-mux = { path = "formats/oxmpeg-format-mp2-mux", version = "0.3.0" }
 oxmpeg-format-subtitle-mux = { path = "formats/oxmpeg-format-subtitle-mux", version = "0.3.0" }
+oxmpeg-format-subtitle-demux = { path = "formats/oxmpeg-format-subtitle-demux", version = "0.3.0" }
 oxmpeg-format-mp3-demux = { path = "formats/oxmpeg-format-mp3-demux", version = "0.3.0" }
 oxmpeg-encoder-aac = { path = "codecs/oxmpeg-encoder-aac", version = "0.3.0" }
 oxmpeg-encoder-mp2 = { path = "codecs/oxmpeg-encoder-mp2", version = "0.3.0" }
