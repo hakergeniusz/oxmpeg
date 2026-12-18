@@ -412,4 +412,23 @@ FFmpeg.
 **Impact**: Cameras writing non-standard sampling grids (e.g. 2x2 luma
 with 2x1 chroma) are rejected instead of upscaled. 4:1:1 and 4:4:0 use the
 repository's `yuv411p`/`yuv440p` formats (there is no `yuvj411p`/`yuvj440p`
-variant in `PixelFormat`); the JPEG color range is still reported.DIV_EOF_9
+variant in `PixelFormat`); the JPEG color range is still reported.
+
+## MXF
+
+### Seeking fallbacks
+
+**FFmpeg**: `mxf_read_seek()` falls back to a rudimentary byte seek based on
+`AVFormatContext.bit_rate` when the file has no IndexTable, and can resume a
+partially read clip-wrapped KLV from any partition it scanned.
+
+**Oxmpeg**: The IndexTable path is ported, but the byte-seek fallback returns
+`PatchwelcomeNotImplemented` because the demuxer has no bit-rate estimate.
+Clip-wrapped continuation only works for the first essence partition seen
+during the forward header scan.
+
+**Impact**: Seeking works for index-bearing files (the common case) within
+the first essence partition; index-less files fail to seek instead of
+seeking approximately.
+
+DIV_EOF_9

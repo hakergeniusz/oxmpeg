@@ -5,8 +5,9 @@
 // and index table segments in the footer partition), stream construction
 // from MaterialPackage -> SourceClip -> SourcePackage -> Descriptor, and
 // frame-wrapped essence packets plus clip-wrapped PCM audio splitting.
-// Encrypted essence, seeking, MCA channel labels and colour metadata are
-// not implemented yet; unknown essence types surface as CodecId::None.
+// Index-table seeking (mxf_read_seek) is implemented. Encrypted essence,
+// MCA channel labels and colour metadata are not implemented yet; unknown
+// essence types surface as CodecId::None.
 
 mod tables;
 #[cfg(test)]
