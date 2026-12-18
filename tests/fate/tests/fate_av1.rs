@@ -15,6 +15,7 @@ use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderBuilder};
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::{ColorRange, ColorSpace, FrameFlags, PictureType};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 
@@ -86,6 +87,10 @@ struct DecodedFrame {
     pts: i64,
     size: usize,
     crc: u32,
+    color_range: ColorRange,
+    color_space: ColorSpace,
+    picture_type: PictureType,
+    key: bool,
 }
 
 fn decode_ivf(path: &Path) -> Vec<DecodedFrame> {
@@ -168,6 +173,10 @@ fn drain_one(decoder: &mut dyn Decoder) -> Option<DecodedFrame> {
                 pts: frame.pts,
                 size: raw.len(),
                 crc,
+                color_range: video.color_range,
+                color_space: video.color_space,
+                picture_type: video.picture_type,
+                key: frame.flags.contains(FrameFlags::KEY),
             })
         }
         Err(Error::Again) | Err(Error::Eof) => None,
@@ -388,4 +397,53 @@ fn av1_pts_ordering() {
             window[1].pts
         );
     }
+}
+
+/// Color metadata from the AV1 sequence header must reach the `Frame`,
+/// matching FFmpeg's av1dec `set_context_with_sequence`.
+#[test]
+fn av1_color_metadata() {
+    let ivf_path = test_dir().join("test_color_metadata.ivf");
+
+    let result = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=176x144:rate=25:duration=0.2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "8",
+            "-crf",
+            "35",
+            "-color_range",
+            "pc",
+            "-colorspace",
+            "bt470bg",
+            "-color_primaries",
+            "bt470bg",
+            "-color_trc",
+            "smpte170m",
+            ivf_path.to_str().unwrap(),
+        ])
+        .output();
+
+    if !matches!(result, Ok(output) if output.status.success()) {
+        eprintln!("SKIP: ffmpeg with libsvtav1 not available");
+        return;
+    }
+
+    let decoded = decode_ivf(&ivf_path);
+    assert!(!decoded.is_empty(), "decoder produced no frames");
+    assert_eq!(decoded[0].color_range, ColorRange::Jpeg);
+    assert_eq!(decoded[0].color_space, ColorSpace::Bt470bg);
+    assert!(
+        decoded[0].key,
+        "first frame of a KEY frame stream must be flagged KEY"
+    );
+    assert_eq!(decoded[0].picture_type, PictureType::I);
 }
