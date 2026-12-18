@@ -161,11 +161,36 @@ fn build_avi(frames: &[&[u8]], audio: Option<&[u8]>, info_tags: &[([u8; 4], &[u8
     avi
 }
 
-fn tmp_path(name: &str) -> String {
-    std::env::temp_dir()
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
+/// A unique temporary directory owned by a single test, removed on drop.
+///
+/// Tests run concurrently and `TMPDIR` may be a shared mount used by several
+/// agents at once, so each test gets its own directory instead of writing
+/// fixed file names straight into `std::env::temp_dir()`.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(test_name: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "oxmpeg-avi-unit-{test_name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        Self(dir)
+    }
+
+    /// Path of `name` inside the directory.
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
@@ -210,7 +235,8 @@ fn probe_detects_avi_headers() {
 #[test]
 fn parses_synthetic_video_avi() {
     let data = build_avi(&[b"frame-one", b"two", b"three!"], None, &[]);
-    let path = tmp_path("oxmpeg_avi_unit_video.avi");
+    let dir = TempDir::new("video");
+    let path = dir.path("clip.avi");
     std::fs::write(&path, &data).unwrap();
 
     let mut input = InputContext::open(&path).unwrap();
@@ -250,7 +276,8 @@ fn parses_synthetic_video_avi() {
 fn parses_synthetic_audio_video_avi() {
     let samples = [0u8, 1, 2, 3, 4, 5, 6, 7];
     let data = build_avi(&[b"v1", b"v2"], Some(&samples), &[]);
-    let path = tmp_path("oxmpeg_avi_unit_av.avi");
+    let dir = TempDir::new("audio-video");
+    let path = dir.path("clip.avi");
     std::fs::write(&path, &data).unwrap();
 
     let mut input = InputContext::open(&path).unwrap();
@@ -293,7 +320,8 @@ fn parses_info_metadata() {
         (*b"ISFT", b"oxmpeg-unit-test\0"),
     ];
     let data = build_avi(&[b"frame"], None, &info);
-    let path = tmp_path("oxmpeg_avi_unit_info.avi");
+    let dir = TempDir::new("info");
+    let path = dir.path("clip.avi");
     std::fs::write(&path, &data).unwrap();
 
     let input = InputContext::open(&path).unwrap();
@@ -304,7 +332,8 @@ fn parses_info_metadata() {
 #[test]
 fn rejects_invalid_riff_header() {
     let data = b"RIFF\x00\x00\x00\x00WAVEfmt ";
-    let path = tmp_path("oxmpeg_avi_unit_invalid.avi");
+    let dir = TempDir::new("invalid");
+    let path = dir.path("clip.avi");
     std::fs::write(&path, data).unwrap();
     assert!(InputContext::open(&path).is_err());
 }
