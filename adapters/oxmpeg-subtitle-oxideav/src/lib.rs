@@ -98,6 +98,24 @@ fn format_srt_timestamp(us: i64) -> String {
     )
 }
 
+/// Remove the standalone-file timing line from an oxideav WebVTT cue.
+///
+/// FFmpeg's WebVTT codec encoder emits cue text only; timing stays in the
+/// packet timestamps so a container muxer can apply its own timing rules.
+/// oxideav emits a complete file cue instead, so remove that file-only line
+/// at the codec boundary.
+fn webvtt_cue_body(data: &[u8]) -> Vec<u8> {
+    let Some(newline) = data.iter().position(|&byte| byte == b'\n') else {
+        return data.to_vec();
+    };
+    let timing = &data[..newline];
+    let starts_with_timestamp = data.first().is_some_and(|byte| byte.is_ascii_digit());
+    if !starts_with_timestamp || !timing.windows(3).any(|window| window == b"-->") {
+        return data.to_vec();
+    }
+    data[newline + 1..].to_vec()
+}
+
 fn format_vtt_timestamp(us: i64) -> String {
     let us = us.max(0);
     format!(
@@ -504,7 +522,13 @@ impl OxideavTextSubtitleEncoder {
         loop {
             match self.inner.receive_packet() {
                 Ok(pkt) => {
-                    let mut out = WPacket::from_slice(&pkt.data);
+                    let mut out = match self.kind {
+                        TextKind::Srt => WPacket::from_slice(&pkt.data),
+                        TextKind::WebVtt => {
+                            let payload = webvtt_cue_body(&pkt.data);
+                            WPacket::from_slice(&payload)
+                        }
+                    };
                     out.pts = pkt.pts.unwrap_or(NOPTS);
                     out.dts = pkt.dts.unwrap_or(NOPTS);
                     out.duration = pkt.duration.unwrap_or(0);
@@ -658,6 +682,24 @@ mod tests {
         let mut enc = OxideavTextSubtitleEncoder::new(&builder, TextKind::Srt).unwrap();
         let pkt = enc.encode(&sub).unwrap();
         assert!(String::from_utf8_lossy(pkt.data.data()).contains("Hello oxmpeg"));
+    }
+
+    #[test]
+    fn webvtt_encoder_emits_cue_text_only() {
+        let builder = EncoderBuilder::new(CodecId::SubWebvtt, MediaType::Subtitle);
+        let mut encoder =
+            OxideavTextSubtitleEncoder::new(&builder, TextKind::WebVtt).expect("WebVTT encoder");
+        let subtitle = WSubtitle {
+            start_display_time: 0,
+            end_display_time: 1500,
+            pts: 1_000_000,
+            rects: vec![SubtitleRect::Text("Hello oxmpeg".to_string())],
+        };
+
+        let packet = encoder.encode(&subtitle).expect("encode WebVTT subtitle");
+        assert_eq!(packet.data.data(), b"Hello oxmpeg");
+        assert_eq!(packet.pts, 1_000_000);
+        assert_eq!(packet.duration, 1_500_000);
     }
 
     #[test]

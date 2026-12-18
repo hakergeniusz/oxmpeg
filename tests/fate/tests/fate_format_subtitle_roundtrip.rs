@@ -17,9 +17,6 @@
 //! - .srt/.vtt/.ass text-file demuxers/muxers.
 //! - CLI subtitle stream mapping (the unmerged agent/subtitle-cli
 //!   branch adds it for Matroska/WebM only).
-//! - Subtitle encoders emit file-format packets (SRT/WebVTT timing
-//!   lines, ASS Dialogue lines) rather than Matroska packet formats,
-//!   so encoder -> Matroska composition is not asserted here.
 
 mod common;
 
@@ -34,10 +31,14 @@ use std::process::Command;
 
 use common::TempDir;
 use oxmpeg_codec::decoder::{CodecParameters, DecoderBuilder};
+use oxmpeg_codec::encoder::EncoderBuilder;
+use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
+use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::context::{InputContext, OutputContext};
 use oxmpeg_format::demuxer::Stream;
@@ -89,12 +90,20 @@ fn cues_for(codec_id: CodecId) -> Vec<Cue> {
     }
 }
 
-fn subtitle_stream(codec_id: CodecId, extradata: &[u8]) -> Stream {
+fn subtitle_stream_with_time_base(
+    codec_id: CodecId,
+    extradata: &[u8],
+    time_base: Rational,
+) -> Stream {
     let mut params = CodecParameters::new(codec_id, MediaType::Subtitle);
     params.extradata = extradata.to_vec();
     let mut stream = Stream::new(0, params);
-    stream.time_base = Rational::new(1, 1000);
+    stream.time_base = time_base;
     stream
+}
+
+fn subtitle_stream(codec_id: CodecId, extradata: &[u8]) -> Stream {
+    subtitle_stream_with_time_base(codec_id, extradata, Rational::new(1, 1000))
 }
 
 fn packet(pts_ms: i64, duration_ms: i64, data: &[u8]) -> Packet {
@@ -107,8 +116,67 @@ fn packet(pts_ms: i64, duration_ms: i64, data: &[u8]) -> Packet {
     packet
 }
 
-/// The Matroska packet payload FFmpeg produces for one cue.
-fn matroska_payload(codec_id: CodecId, cue: &Cue, index: usize) -> Vec<u8> {
+/// Carrier frame consumed by the registered subtitle encoder adapter.
+fn subtitle_frame(cue: &Cue) -> Frame {
+    let mut frame = Frame::new_video(0, 0, PixelFormat::None);
+    frame.pts = cue.pts_ms * 1000;
+    frame.duration = cue.duration_ms * 1000;
+    frame.time_base = Rational::new(1, 1_000_000);
+    let FrameData::Video(video) = &mut frame.data else {
+        unreachable!("carrier frame is video")
+    };
+    video.planes = vec![FramePlane {
+        buffer: Buffer::from_slice(cue.text.as_bytes()),
+        offset: 0,
+        linesize: cue.text.len(),
+    }];
+    frame
+}
+
+/// Encode cues with the registered WebVTT encoder.
+fn encode_webvtt_cues(cues: &[Cue]) -> Vec<Packet> {
+    let mut builder = EncoderBuilder::new(CodecId::SubWebvtt, MediaType::Subtitle);
+    builder.time_base = Rational::new(1, 1_000_000);
+    let mut encoder = builder.open().expect("open WebVTT encoder");
+    let mut packets = Vec::new();
+    for cue in cues {
+        encoder
+            .send_frame(Some(&subtitle_frame(cue)))
+            .expect("encode WebVTT cue");
+        packets.push(encoder.receive_packet().expect("receive WebVTT packet"));
+    }
+    encoder.send_frame(None).expect("flush WebVTT encoder");
+    packets
+}
+
+/// Mux already-encoded packets into Matroska.
+fn mux_packets_mkv(path: &str, codec_id: CodecId, time_base: Rational, packets: &[Packet]) {
+    let stream = subtitle_stream_with_time_base(codec_id, &[], time_base);
+    let mut out =
+        OutputContext::create(path, "matroska", &[stream]).expect("create Matroska output");
+    for packet in packets {
+        out.write_packet(packet).expect("write encoded packet");
+    }
+    out.finish().expect("finish Matroska output");
+}
+
+/// Payload accepted by the Matroska muxer for one cue. WebVTT packets
+/// carry cue text only, matching FFmpeg's WebVTT codec encoder; the Matroska
+/// muxer owns the id/settings/text block framing.
+fn muxer_input_payload(codec_id: CodecId, cue: &Cue, index: usize) -> Vec<u8> {
+    match codec_id {
+        CodecId::SubSrt | CodecId::SubWebvtt => cue.text.as_bytes().to_vec(),
+        CodecId::SubSsa => {
+            let text = cue.text.replace('\n', "\\N");
+            format!("{index},0,Default,,0,0,0,,{text}").into_bytes()
+        }
+        _ => unreachable!("subtitle cases only"),
+    }
+}
+
+/// Raw payload stored in a Matroska block. FFmpeg's Matroska demuxer
+/// represents D_WEBVTT/SUBTITLES as an id line, a settings line, and text.
+fn stored_matroska_payload(codec_id: CodecId, cue: &Cue, index: usize) -> Vec<u8> {
     match codec_id {
         CodecId::SubSrt => cue.text.as_bytes().to_vec(),
         CodecId::SubWebvtt => format!("\n\n{}", cue.text).into_bytes(),
@@ -129,7 +197,7 @@ fn mux_subtitle_mkv(path: &str, codec_id: CodecId, cues: &[Cue]) {
     let mut out = OutputContext::create(path, "matroska", &[subtitle_stream(codec_id, extradata)])
         .expect("create matroska output");
     for (i, cue) in cues.iter().enumerate() {
-        let payload = matroska_payload(codec_id, cue, i);
+        let payload = muxer_input_payload(codec_id, cue, i);
         out.write_packet(&packet(cue.pts_ms, cue.duration_ms, &payload))
             .expect("write subtitle packet");
     }
@@ -235,7 +303,7 @@ fn subtitle_matroska_mux_demux_decode_roundtrip() {
             assert_eq!(pkt.duration, cue.duration_ms, "packet duration {i}");
             assert_eq!(
                 pkt.data.data(),
-                matroska_payload(codec_id, cue, i).as_slice(),
+                stored_matroska_payload(codec_id, cue, i).as_slice(),
                 "packet payload {i}"
             );
         }
@@ -425,6 +493,95 @@ fn subtitle_matroska_ffmpeg_interop() {
         let decoded = decode_cues(codec_id, time_base, &packets);
         assert_cue_texts(&decoded, &cues, codec_id);
     }
+}
+
+/// The WebVTT codec encoder owns cue text, while the Matroska muxer
+/// owns the D_WEBVTT/SUBTITLES id/settings/text block structure. This test
+/// covers that composition in both directions against system FFmpeg.
+#[test]
+fn subtitle_encoder_matroska_ffmpeg_composition() {
+    if !ffmpeg_available() {
+        eprintln!("SKIP: ffmpeg not available");
+        return;
+    }
+    let tmp = TempDir::new("subtitle_encoder_matroska_composition");
+    let cues = &CUES[..2];
+
+    // Encoder output -> Matroska mux -> FFmpeg extract.
+    let encoded = encode_webvtt_cues(cues);
+    for (packet, cue) in encoded.iter().zip(cues.iter()) {
+        assert_eq!(
+            packet.data.data(),
+            cue.text.as_bytes(),
+            "WebVTT codec encoder must emit cue text without a file timing line"
+        );
+        assert_eq!(packet.pts, cue.pts_ms * 1000);
+        assert_eq!(packet.duration, cue.duration_ms * 1000);
+    }
+
+    let encoded_mkv = tmp.path("encoder_to_matroska.mkv");
+    mux_packets_mkv(
+        &encoded_mkv,
+        CodecId::SubWebvtt,
+        Rational::new(1, 1_000_000),
+        &encoded,
+    );
+
+    let (_, _, stored) = demux_packets(&encoded_mkv);
+    assert_eq!(stored.len(), cues.len());
+    for (packet, cue) in stored.iter().zip(cues.iter()) {
+        assert_eq!(
+            packet.data.data(),
+            stored_matroska_payload(CodecId::SubWebvtt, cue, 0).as_slice(),
+            "stored D_WEBVTT/SUBTITLES payload"
+        );
+    }
+
+    let srt = ffmpeg_extract_srt(&encoded_mkv).expect("ffmpeg available");
+    assert_extracted_srt(&srt, cues);
+
+    // FFmpeg mux -> Matroska demux -> decoder. A cue identifier and
+    // settings exercise FFmpeg's full id/settings/text block structure.
+    let fixture = tmp.path("ffmpeg_input.vtt");
+    std::fs::write(
+        &fixture,
+        "WEBVTT\n\ncue-1\n00:00:01.000 --> 00:00:03.500 align:start\nHello Oxmpeg\nsecond line\n",
+    )
+    .expect("write WebVTT fixture");
+    let ffmpeg_mkv = tmp.path("ffmpeg_to_matroska.mkv");
+    let mux = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&fixture)
+        .args(["-c:s", "copy"])
+        .arg(&ffmpeg_mkv)
+        .output()
+        .expect("run ffmpeg mux");
+    assert!(
+        mux.status.success(),
+        "ffmpeg mux failed: {}",
+        String::from_utf8_lossy(&mux.stderr)
+    );
+
+    let (params, time_base, packets) = demux_packets(&ffmpeg_mkv);
+    assert_eq!(params.codec_id, CodecId::SubWebvtt);
+    assert_eq!(packets.len(), 1);
+    let payload = std::str::from_utf8(packets[0].data.data()).expect("UTF-8 WebVTT payload");
+    let mut lines = payload.lines();
+    assert_eq!(lines.next(), Some("cue-1"), "WebVTT identifier line");
+    assert_eq!(lines.next(), Some("align:start"), "WebVTT settings line");
+    assert_eq!(
+        lines.collect::<Vec<_>>().join("\n"),
+        "Hello Oxmpeg\nsecond line",
+        "WebVTT text body"
+    );
+
+    let expected = [Cue {
+        pts_ms: 1000,
+        duration_ms: 2500,
+        text: "Hello Oxmpeg\nsecond line",
+    }];
+    let decoded = decode_cues(CodecId::SubWebvtt, time_base, &packets);
+    assert_cue_texts(&decoded, &expected, CodecId::SubWebvtt);
 }
 
 /// MP4 subtitles: the muxer accepts a SubSrt stream, converts packets to

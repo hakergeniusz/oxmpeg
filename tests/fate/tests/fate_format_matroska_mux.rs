@@ -338,14 +338,9 @@ fn subtitle_tracks_roundtrip_through_demuxer() {
     .unwrap();
     out.write_packet(&packet(1, 1000, 1000, b"Second cue"))
         .unwrap();
-    // WebVTT is forced into a BlockGroup even without a duration.
-    out.write_packet(&packet(
-        3,
-        2000,
-        0,
-        b"00:00:02.000 --> 00:00:03.000\nThird cue",
-    ))
-    .unwrap();
+    // WebVTT is forced into a BlockGroup even without a duration. The
+    // codec payload is cue text; the muxer adds the id/settings lines.
+    out.write_packet(&packet(3, 2000, 0, b"Third cue")).unwrap();
     out.finish().unwrap();
 
     let mut input = InputContext::open(&path).unwrap();
@@ -389,10 +384,7 @@ fn subtitle_tracks_roundtrip_through_demuxer() {
 
     let vtt: Vec<_> = packets.iter().filter(|p| p.stream_index == 3).collect();
     assert_eq!(vtt.len(), 1);
-    assert_eq!(
-        vtt[0].data.data(),
-        b"00:00:02.000 --> 00:00:03.000\nThird cue"
-    );
+    assert_eq!(vtt[0].data.data(), b"\n\nThird cue");
     assert_eq!((vtt[0].pts, vtt[0].duration), (2000, 0));
 }
 
