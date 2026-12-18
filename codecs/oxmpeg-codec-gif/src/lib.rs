@@ -538,8 +538,15 @@ impl GifDecoder {
         let is_keyframe = data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a");
         let mut r = Reader::new(data);
         if is_keyframe {
+            // FFmpeg `gif_decode_frame` clears `keyframe_ok` (and the
+            // previous disposal) BEFORE parsing a replacement header,
+            // so a failed parse leaves nothing decodable behind: the
+            // next headerless packet is rejected instead of being
+            // composited onto the old canvas with the rejected
+            // header's dimensions.
+            self.keyframe_ok = false;
+            self.gce_prev_disposal = DISPOSAL_NONE;
             self.read_header(&mut r)?;
-            self.keyframe_ok = true;
             self.next_pts = 0;
         } else if !self.keyframe_ok {
             return Err(Error::InvalidData.with_context("GIF frame without keyframe header"));
@@ -573,6 +580,13 @@ impl GifDecoder {
                     };
                     let frame =
                         self.read_image(&mut r, is_keyframe && produced == 0, pts, duration)?;
+                    if is_keyframe && produced == 0 {
+                        // FFmpeg sets `keyframe_ok` only after the
+                        // keyframe packet's image decoded
+                        // (`s->keyframe_ok |= !!s->keyframe`), so a
+                        // corrupt image keeps continuations rejected.
+                        self.keyframe_ok = true;
+                    }
                     self.next_pts = pts + duration;
                     self.pending.push_back(frame);
                     produced += 1;
