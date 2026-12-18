@@ -2322,6 +2322,7 @@ dependencies = [
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
+ "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
@@ -2467,6 +2468,7 @@ dependencies = [
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
+ "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
@@ -2565,6 +2567,16 @@ dependencies = [
  "oxmpeg-core",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "oxmpeg-codec-dvdsub"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
 ]
 
 [[package]]
