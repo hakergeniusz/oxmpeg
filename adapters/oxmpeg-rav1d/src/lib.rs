@@ -595,7 +595,8 @@ impl Drop for Rav1dDecoderWrapper {
 
 // --- Factory registration ---
 
-struct Rav1dAv1DecoderFactory;
+/// AV1 decoder factory backed by rav1d.
+pub struct Rav1dAv1DecoderFactory;
 
 impl DecoderFactory for Rav1dAv1DecoderFactory {
     fn descriptor(&self) -> &DecoderDescriptor {
