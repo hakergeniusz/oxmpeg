@@ -8,6 +8,7 @@ use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
 
 mod demux;
+mod w64;
 
 #[cfg(test)]
 mod mux_tests;
@@ -60,9 +61,8 @@ struct WavFmt {
 }
 
 impl WavFmt {
-    fn write_chunk(&self, io: &mut BufferedIo) -> Result<()> {
-        io.write_bytes(b"fmt ")?;
-        io.write_u32le(16)?; // fmt chunk size (PCM = 16 bytes)
+    /// The 16-byte WAVEFORMATEX payload shared by RIFF and Wave64.
+    fn write_payload(&self, io: &mut BufferedIo) -> Result<()> {
         io.write_u16le(self.format_tag)?;
         io.write_u16le(self.channels)?;
         io.write_u32le(self.sample_rate)?;
@@ -70,6 +70,12 @@ impl WavFmt {
         io.write_u16le(self.block_align)?;
         io.write_u16le(self.bits_per_sample)?;
         Ok(())
+    }
+
+    fn write_chunk(&self, io: &mut BufferedIo) -> Result<()> {
+        io.write_bytes(b"fmt ")?;
+        io.write_u32le(16)?; // fmt chunk size (PCM = 16 bytes)
+        self.write_payload(io)
     }
 }
 

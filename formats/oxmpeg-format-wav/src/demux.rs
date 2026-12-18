@@ -38,20 +38,21 @@ const FMT_PARSE_BYTES: u64 = 64;
 
 // Sony Wave64 GUIDs (libavformat/w64.c). A Wave64 file is a RIFF-like
 // structure whose chunk ids are 16-byte GUIDs and whose sizes are 64-bit
-// and include the 24-byte chunk header (GUID + size).
-const W64_GUID_RIFF: [u8; 16] = [
+// and include the 24-byte chunk header (GUID + size). Shared with the
+// Wave64 muxer in `w64.rs`.
+pub(crate) const W64_GUID_RIFF: [u8; 16] = [
     b'r', b'i', b'f', b'f', 0x2E, 0x91, 0xCF, 0x11, 0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00,
 ];
-const W64_GUID_WAVE: [u8; 16] = [
+pub(crate) const W64_GUID_WAVE: [u8; 16] = [
     b'w', b'a', b'v', b'e', 0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
 ];
-const W64_GUID_FMT: [u8; 16] = [
+pub(crate) const W64_GUID_FMT: [u8; 16] = [
     b'f', b'm', b't', b' ', 0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
 ];
-const W64_GUID_FACT: [u8; 16] = [
+pub(crate) const W64_GUID_FACT: [u8; 16] = [
     b'f', b'a', b'c', b't', 0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
 ];
-const W64_GUID_DATA: [u8; 16] = [
+pub(crate) const W64_GUID_DATA: [u8; 16] = [
     b'd', b'a', b't', b'a', 0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
 ];
 
