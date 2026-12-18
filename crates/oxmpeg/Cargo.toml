@@ -236,6 +236,8 @@ full = [
     "dep:oxmpeg-codec-gif",
     "dep:oxmpeg-format-gif",
     "concat",
+    "dep:oxmpeg-codec-wavpack",
+    "dep:oxmpeg-format-wv",
 ]
 hls = ["dep:oxmpeg-format-hls"]
 

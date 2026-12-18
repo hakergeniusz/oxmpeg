@@ -224,6 +224,8 @@ use oxmpeg_bsf_vp9_superframe as _;
 use oxmpeg_bsf_vp9_superframe_split as _;
 
 // Formats (demuxers and muxers).
+#[cfg(feature = "wavpack")]
+use oxmpeg_codec_wavpack as _;
 #[cfg(feature = "ac3")]
 use oxmpeg_format_ac3 as _;
 #[cfg(feature = "adts")]
@@ -322,6 +324,8 @@ use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
 
 // Hardware adapters.
+#[cfg(feature = "wavpack")]
+use oxmpeg_format_wv as _;
 #[cfg(feature = "nvcodec")]
 use oxmpeg_nvcodec as _;
 #[cfg(feature = "vkvideo")]
