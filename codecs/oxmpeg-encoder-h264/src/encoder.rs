@@ -31,7 +31,9 @@ use oxmpeg_core::pixel_format::PixelFormat;
 
 use crate::bitwriter::BitWriter;
 use crate::cabac_syntax::CabacSlice;
-use crate::mb::{ColocatedPic, IntraModes, MbCoder, PairFieldMode, PcmMode, pair_is_field};
+use crate::mb::{
+    ColocatedPic, IntraModes, MbCoder, PWeights, PairFieldMode, PcmMode, pair_is_field,
+};
 use crate::nal::{
     NAL_TYPE_IDR, NAL_TYPE_NON_IDR, NAL_TYPE_PPS, NAL_TYPE_SPS, nal_to_annexb, nal_to_raw,
 };
@@ -44,6 +46,14 @@ use crate::rate_control::{
 
 /// Default quantization parameter.
 const DEFAULT_QP: u8 = 26;
+
+/// `luma_log2_weight_denom` used by the explicit P weighted-prediction table:
+/// 5 fractional bits is x264's default and keeps the weight in int8 range.
+const LUMA_WEIGHT_DENOM: u32 = 5;
+
+/// `chroma_log2_weight_denom` used by the explicit P weighted-prediction
+/// table.
+const CHROMA_WEIGHT_DENOM: u32 = 5;
 
 /// QP the PPS `pic_init_qp_minus26 = 0` makes the slice QP base.
 const SLICE_QP_BASE: i32 = 26;
@@ -181,6 +191,9 @@ pub struct H264Encoder {
     /// Whether B pictures use implicit weighted bi-prediction
     /// (`weighted_bipred_idc = 2`).
     b_weight: bool,
+    /// Whether P pictures signal and use explicit weighted prediction
+    /// (`weighted_pred_flag = 1` with a per-slice `pred_weight_table`).
+    p_weight: bool,
     /// Whether the in-loop deblocking filter runs (and is signalled).
     deblock: bool,
     /// Intra modes offered to the rate-distortion decision.
@@ -296,6 +309,7 @@ impl H264Encoder {
         let b16mix = builder.options.get_bool("b16mix").unwrap_or(true);
         let b8dir = builder.options.get_bool("b8dir").unwrap_or(true);
         let b_weight = builder.options.get_bool("b_weight").unwrap_or(false);
+        let p_weight = builder.options.get_bool("p_weight").unwrap_or(false);
         let direct_spatial = match builder.options.get("direct") {
             Some("temporal") => false,
             Some("spatial") | None => true,
@@ -368,6 +382,11 @@ impl H264Encoder {
             // Implicit bi-prediction weights of field-coded pairs derive from
             // per-field picture order counts; the encoder computes frame
             // weights only.
+            return Err(Error::InvalidArgument);
+        }
+        if p_weight && (mbaff || paff) {
+            // Explicit P weights are estimated on frame pictures; field
+            // pictures and field-coded pairs are not supported yet.
             return Err(Error::InvalidArgument);
         }
 
@@ -511,6 +530,7 @@ impl H264Encoder {
         // Implicit weighted bi-prediction derives its weights from the POC
         // distances, so the PPS only has to signal the mode.
         params.weighted_bipred_idc = if b_weight && bframes > 0 { 2 } else { 0 };
+        params.weighted_pred_flag = p_weight;
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
         Ok(Self {
@@ -546,6 +566,7 @@ impl H264Encoder {
             b16mix,
             b8dir,
             b_weight,
+            p_weight,
             direct_spatial,
             deblock,
             intra: IntraModes { i4x4, i8x8 },
@@ -664,7 +685,14 @@ impl H264Encoder {
     /// Slice header for a non-IDR P slice: `num_refs` active list-0 references
     /// and no list modification (the default order is the DPB order, most
     /// recent first) (H.264 7.3.3).
-    fn slice_header_p(&self, bw: &mut BitWriter, filter: bool, poc_lsb: u32, num_refs: usize) {
+    fn slice_header_p(
+        &self,
+        bw: &mut BitWriter,
+        filter: bool,
+        poc_lsb: u32,
+        num_refs: usize,
+        weights: Option<&PWeights>,
+    ) {
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(0); // slice_type: P, and all slices of the picture have this type
         bw.put_ue(0); // pic_parameter_set_id
@@ -678,6 +706,43 @@ impl H264Encoder {
             bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default (1)
         }
         bw.put_bit(false); // ref_pic_list_modification_flag_l0
+        if self.p_weight {
+            // pred_weight_table() (H.264 7.3.3.2). Entries equal to the
+            // default (1 << denom, 0) are signalled with their flag clear;
+            // a slice coded without weights signals only defaults.
+            let (luma_denom, chroma_denom) = weights
+                .map_or((LUMA_WEIGHT_DENOM, CHROMA_WEIGHT_DENOM), |w| {
+                    (w.luma_log2_denom, w.chroma_log2_denom)
+                });
+            bw.put_ue(luma_denom);
+            bw.put_ue(chroma_denom);
+            let luma_default = 1i32 << luma_denom;
+            let chroma_default = 1i32 << chroma_denom;
+            for r in 0..num_refs {
+                let (lw, lo) = weights
+                    .and_then(|w| w.luma.get(r))
+                    .copied()
+                    .unwrap_or((luma_default, 0));
+                let luma_flag = lw != luma_default || lo != 0;
+                bw.put_bit(luma_flag);
+                if luma_flag {
+                    bw.put_se(lw);
+                    bw.put_se(lo);
+                }
+                let chroma = weights
+                    .and_then(|w| w.chroma.get(r))
+                    .copied()
+                    .unwrap_or([(chroma_default, 0); 2]);
+                let chroma_flag = chroma.iter().any(|&(w, o)| w != chroma_default || o != 0);
+                bw.put_bit(chroma_flag);
+                if chroma_flag {
+                    for (w, o) in chroma {
+                        bw.put_se(w);
+                        bw.put_se(o);
+                    }
+                }
+            }
+        }
         // dec_ref_pic_marking(), IdrPicFlag = 0: sliding window
         bw.put_bit(false); // adaptive_ref_pic_marking_mode_flag
         if self.cabac {
@@ -986,6 +1051,11 @@ impl H264Encoder {
         )
     }
 
+    /// One P picture with the per-frame choice between explicit weighted
+    /// prediction and plain prediction: both are coded and the lower
+    /// rate-distortion cost `bits + ssd / lambda^2` wins. The weight estimate
+    /// is a frame-level fit and can be wrong under motion, so it is never
+    /// trusted without this measurement.
     #[allow(clippy::too_many_arguments)]
     fn p_slice_pass_inner(
         &self,
@@ -1009,10 +1079,91 @@ impl H264Encoder {
         u8,
         u32,
     ) {
+        let recon_start = picture.recon.clone();
+        let weights = if self.p_weight {
+            Some(self.estimate_p_weights(&picture.source, refs, num_refs))
+        } else {
+            None
+        };
+        let weighted = matches!(&weights, Some(w) if !w.is_identity());
+        let first = self.p_slice_pass_once(
+            picture,
+            allow_p8x8,
+            sub_p8x8,
+            allow_p16x8,
+            filter,
+            poc_lsb,
+            refs,
+            pocs,
+            num_refs,
+            paff_list,
+            order,
+            weights.as_ref(),
+        );
+        if !weighted {
+            return first;
+        }
+        let first_recon = picture.recon.clone();
+        let first_ssd = self.visible_ssd(&picture.source, &first_recon);
+        picture.recon = recon_start;
+        let plain = self.p_slice_pass_once(
+            picture,
+            allow_p8x8,
+            sub_p8x8,
+            allow_p16x8,
+            filter,
+            poc_lsb,
+            refs,
+            pocs,
+            num_refs,
+            paff_list,
+            order,
+            None,
+        );
+        let plain_ssd = self.visible_ssd(&picture.source, &picture.recon);
+        let lambda = 0.85 * 2f64.powf((f64::from(self.qp) - 12.0) / 6.0);
+        let lambda2 = lambda * lambda;
+        let weighted_cost = first.0.len() as f64 * 8.0 + first_ssd as f64 / lambda2;
+        let plain_cost = plain.0.len() as f64 * 8.0 + plain_ssd as f64 / lambda2;
+        if plain_cost < weighted_cost {
+            return plain;
+        }
+        picture.recon = first_recon;
+        first
+    }
+
+    /// One coding pass over a P picture with an explicit weight table
+    /// (`None` signals default weights), returning the slice RBSP, whether
+    /// P_8x8 was used and the per-MB deblock info.
+    #[allow(clippy::too_many_arguments)]
+    fn p_slice_pass_once(
+        &self,
+        picture: &mut Picture,
+        allow_p8x8: bool,
+        sub_p8x8: bool,
+        allow_p16x8: bool,
+        filter: bool,
+        poc_lsb: u32,
+        refs: &[&PaddedPlanes],
+        pocs: &[i32],
+        num_refs: usize,
+        paff_list: Option<&[(usize, u8)]>,
+        order: &[(usize, usize)],
+        weights: Option<&PWeights>,
+    ) -> (
+        Vec<u8>,
+        bool,
+        bool,
+        Vec<MbDeblockInfo>,
+        ColocatedPic,
+        u8,
+        u32,
+    ) {
+        let p_weights = weights.cloned();
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_p(&mut bw, filter, poc_lsb, num_refs);
+        self.slice_header_p(&mut bw, filter, poc_lsb, num_refs, p_weights.as_ref());
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
@@ -1030,6 +1181,9 @@ impl H264Encoder {
             self.b8dir,
         );
         coder.set_ref_count(num_refs);
+        if let Some(weights) = &p_weights {
+            coder.set_p_weights(weights.clone());
+        }
         if self.mbaff {
             coder.set_mbaff(true);
             coder.set_pair_field_mode(self.field_mode);
@@ -1109,6 +1263,58 @@ impl H264Encoder {
             coder.max_ref_l0(),
             coder.field_inter_mbs(),
         )
+    }
+
+    /// Weighted-prediction table for one P picture: per list-0 reference and
+    /// plane, the least-squares `(weight, offset)` mapping the reference onto
+    /// the source. A plane keeps the default weights when they code it no
+    /// better.
+    fn estimate_p_weights(
+        &self,
+        source: &PaddedPlanes,
+        refs: &[&PaddedPlanes],
+        num_refs: usize,
+    ) -> PWeights {
+        let luma_stride = self.params.mb_width as usize * 16;
+        let chroma_stride = self.params.mb_width as usize * 8;
+        let width = self.params.width as usize;
+        let height = self.params.height as usize;
+        let chroma_width = width.div_ceil(2);
+        let chroma_height = height.div_ceil(2);
+        let mut weights = PWeights {
+            luma_log2_denom: LUMA_WEIGHT_DENOM,
+            chroma_log2_denom: CHROMA_WEIGHT_DENOM,
+            luma: Vec::with_capacity(num_refs),
+            chroma: Vec::with_capacity(num_refs),
+        };
+        for reference in refs.iter().take(num_refs) {
+            weights.luma.push(estimate_weight(
+                &source.luma,
+                &reference.luma,
+                luma_stride,
+                width,
+                height,
+                LUMA_WEIGHT_DENOM,
+            ));
+            let cb = estimate_weight(
+                &source.cb,
+                &reference.cb,
+                chroma_stride,
+                chroma_width,
+                chroma_height,
+                CHROMA_WEIGHT_DENOM,
+            );
+            let cr = estimate_weight(
+                &source.cr,
+                &reference.cr,
+                chroma_stride,
+                chroma_width,
+                chroma_height,
+                CHROMA_WEIGHT_DENOM,
+            );
+            weights.chroma.push([cb, cr]);
+        }
+        weights
     }
 
     /// One B picture: every macroblock is B_Skip, B_Direct_16x16, B_L0_16x16
@@ -2086,6 +2292,73 @@ impl EncoderFactory for H264EncoderFactory {
 }
 
 inventory::submit!(&H264EncoderFactory as &dyn EncoderFactory);
+
+/// Least-squares `(weight, offset)` mapping one `reference` plane onto
+/// `source`, quantized with `denom` fractional bits. Returns the default
+/// `(1 << denom, 0)` when the weighted prediction does not lower the SSD.
+fn estimate_weight(
+    source: &[u8],
+    reference: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    denom: u32,
+) -> (i32, i32) {
+    if width == 0 || height == 0 {
+        return (1i32 << denom, 0);
+    }
+    let n = (width * height) as f64;
+    let (mut sum_r, mut sum_s, mut sum_rr, mut sum_rs) = (0f64, 0f64, 0f64, 0f64);
+    for y in 0..height {
+        let r_row = &reference[y * stride..y * stride + width];
+        let s_row = &source[y * stride..y * stride + width];
+        for (&r, &s) in r_row.iter().zip(s_row) {
+            let (r, s) = (f64::from(r), f64::from(s));
+            sum_r += r;
+            sum_s += s;
+            sum_rr += r * r;
+            sum_rs += r * s;
+        }
+    }
+    let mean_r = sum_r / n;
+    let mean_s = sum_s / n;
+    let var_r = (sum_rr / n - mean_r * mean_r).max(0.0);
+    let cov = sum_rs / n - mean_r * mean_s;
+    let (w, o) = if var_r > 1.0 {
+        let w = cov / var_r;
+        (w, mean_s - w * mean_r)
+    } else {
+        // A flat reference carries no scale information: fall back to an
+        // offset-only correction.
+        (1.0, mean_s - mean_r)
+    };
+    let scale = f64::from(1i32 << denom);
+    let w = (w * scale).round().clamp(-128.0, 127.0) as i32;
+    let o = o.round().clamp(-128.0, 127.0) as i32;
+
+    // Signal the estimate only when it clearly beats the default on this
+    // plane. Motion compensation moves content, so a small aligned gain does
+    // not survive it; fades, where the reference really is a scaled copy,
+    // reduce the SSD by much more.
+    const MIN_GAIN_PCT: u64 = 10;
+    let round = 1i32 << (denom - 1);
+    let (mut ssd_w, mut ssd_d) = (0u64, 0u64);
+    for y in 0..height {
+        let r_row = &reference[y * stride..y * stride + width];
+        let s_row = &source[y * stride..y * stride + width];
+        for (&r, &s) in r_row.iter().zip(s_row) {
+            let (r, s) = (i32::from(r), i32::from(s));
+            let p = ((r * w + (o << denom) + round) >> denom).clamp(0, 255);
+            ssd_w += u64::try_from((s - p) * (s - p)).unwrap_or(0);
+            ssd_d += u64::try_from((s - r) * (s - r)).unwrap_or(0);
+        }
+    }
+    if ssd_w * 100 < ssd_d * (100 - MIN_GAIN_PCT) {
+        (w, o)
+    } else {
+        (1i32 << denom, 0)
+    }
+}
 
 #[cfg(test)]
 mod tests {
