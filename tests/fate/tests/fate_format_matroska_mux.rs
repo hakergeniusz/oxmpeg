@@ -339,11 +339,13 @@ fn subtitle_tracks_roundtrip_through_demuxer() {
     out.write_packet(&packet(1, 1000, 1000, b"Second cue"))
         .unwrap();
     // WebVTT is forced into a BlockGroup even without a duration.
+    // D_WEBVTT blocks are `<id>\n<settings>\n<text>`; empty id and
+    // settings lines here, as FFmpeg's muxer writes them.
     out.write_packet(&packet(
         3,
         2000,
         0,
-        b"00:00:02.000 --> 00:00:03.000\nThird cue",
+        b"\n\n00:00:02.000 --> 00:00:03.000\nThird cue",
     ))
     .unwrap();
     out.finish().unwrap();
@@ -393,6 +395,7 @@ fn subtitle_tracks_roundtrip_through_demuxer() {
         vtt[0].data.data(),
         b"00:00:02.000 --> 00:00:03.000\nThird cue"
     );
+    assert!(vtt[0].side_data.is_empty());
     assert_eq!((vtt[0].pts, vtt[0].duration), (2000, 0));
 }
 
