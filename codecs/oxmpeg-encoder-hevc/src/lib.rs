@@ -40,10 +40,18 @@
 //!
 //! - `qp` (0..=51, default 26): picture quantization parameter. With a
 //!   target bitrate (below) this is the base QP rate control adjusts around.
-//! - `bframes` (0..=2, default 0): B pictures between two anchors. Nonzero
+//! - `bframes` (0..=3, default 0): B pictures between two anchors. Nonzero
 //!   turns on IBBP coding with a B pyramid, two active reference entries per
 //!   list, temporal MVP and display reordering; 0 keeps the low-delay P
-//!   chain.
+//!   chain. Measured BD-rate against `bframes=0` (luma PSNR, QP 26/30/34,
+//!   every stream dual-decoded): -26 to -28 % on low-motion real content at
+//!   `bframes=2`, -35 % (-44 % at 3) on a perfectly translating clip, but
+//!   +4 to +6 % on fully moving clips whose per-frame change (MAD1) is
+//!   5.9-15.5. Zeroing `b_level_qp` and `anchor_qp` turns those losses into
+//!   +10 to +13 %, so they are structural - at `bframes=2` the anchors span
+//!   three input pictures - and not a QP offset artefact; moving regions of
+//!   a mixed clip gain less than half of what static regions gain. Keep it
+//!   opt-in: no content threshold separates the winners from the losers.
 //! - `bitrate` / `target_bitrate` (bits/s; `EncoderBuilder::bit_rate` wins
 //!   when set): enable bitrate-based rate control (see `rate_control`): each
 //!   picture's QP moves by `clamp(3*log2(ema_bits/target_bits), -6, 6)`
