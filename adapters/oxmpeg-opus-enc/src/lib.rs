@@ -18,10 +18,10 @@
 //! adapter mirrors that decision so low-bitrate stereo matches libopus.
 //!
 //! Options: `application` (voip, audio, lowdelay), `frame_size`, `bitrate`,
-//! `complexity`, `cbr`/`vbr`/`bitrate_mode` (cbr, vbr, cvbr), `dtx`, `fec`
-//! and `packet_loss`. The rate-control and robustness options apply to the
-//! mono/stereo encoder only; the multistream wrapper exposes just the total
-//! bitrate.
+//! `complexity`, `cbr`/`vbr`/`bitrate_mode` (cbr, vbr, cvbr; default
+//! constrained VBR as in libopus), `dtx`, `fec` and `packet_loss`. The
+//! rate-control and robustness options apply to the mono/stereo encoder only;
+//! the multistream wrapper exposes just the total bitrate.
 
 use std::collections::VecDeque;
 
@@ -66,12 +66,11 @@ fn parse_application(opts: &CodecOptions) -> Result<Application> {
 }
 
 /// CBR/VBR selection: an explicit `cbr` option wins, then `bitrate_mode`,
-/// then `vbr`.
+/// then `vbr`. Without any of them the encoder uses constrained VBR, matching
+/// libopus's defaults (`use_vbr = 1`, `vbr_constraint = 1`).
 ///
-/// rusty-opus's CELT rate control is always constrained VBR (libopus's
-/// `OPUS_SET_VBR_CONSTRAINT` default), so `vbr` and `cvbr` select the same
-/// path; unconstrained VBR is not exposed by the crate. The mono/stereo
-/// default stays CBR, as in M0/M1.
+/// rusty-opus's CELT rate control is always constrained VBR, so `vbr` and
+/// `cvbr` select the same path; unconstrained VBR is not exposed by the crate.
 fn bitrate_mode(opts: &CodecOptions) -> Result<Option<bool>> {
     if let Some(cbr) = opts.get_bool("cbr") {
         return Ok(Some(cbr));
@@ -392,7 +391,7 @@ impl RustyOpusEncoder {
         };
         let bitrate = i32::try_from(bitrate).map_err(|_| Error::InvalidArgument)?;
 
-        let use_cbr = bitrate_mode(&b.options)?.unwrap_or(true);
+        let use_cbr = bitrate_mode(&b.options)?.unwrap_or(false);
         let complexity = b
             .options
             .get_i64("complexity")
@@ -825,25 +824,51 @@ mod tests {
     }
 
     /// The bitrate-mode options pick CBR or VBR; `vbr` and `cvbr` are the
-    /// same path in rusty-opus (CELT is always constrained VBR).
+    /// same path in rusty-opus (CELT is always constrained VBR). The default
+    /// is VBR, as in libopus.
     #[test]
     fn bitrate_mode_options() {
         let use_cbr = |b: &EncoderBuilder| match RustyOpusEncoder::new(b).unwrap().inner {
             InnerEncoder::Single(enc) => enc.use_cbr,
             InnerEncoder::Multistream(_) => unreachable!(),
         };
-        assert!(use_cbr(&builder()));
+        assert!(!use_cbr(&builder()));
         assert!(use_cbr(&builder().option("cbr", "1")));
         assert!(!use_cbr(&builder().option("cbr", "0")));
         assert!(use_cbr(&builder().option("bitrate_mode", "cbr")));
         assert!(!use_cbr(&builder().option("bitrate_mode", "vbr")));
         assert!(!use_cbr(&builder().option("bitrate_mode", "cvbr")));
         assert!(!use_cbr(&builder().option("vbr", "1")));
+        assert!(use_cbr(&builder().option("vbr", "0")));
         // An explicit `cbr` wins over `bitrate_mode`.
         assert!(use_cbr(
             &builder().option("cbr", "1").option("bitrate_mode", "vbr")
         ));
         assert!(RustyOpusEncoder::new(&builder().option("bitrate_mode", "nope")).is_err());
+    }
+
+    /// The default VBR mode produces variable packet sizes, while an explicit
+    /// `cbr=1` keeps them constant (and unchanged by the default switch).
+    #[test]
+    fn default_vbr_varies_packet_sizes_and_explicit_cbr_does_not() {
+        let sizes = |opts: &[(&str, &str)]| {
+            let b = opts.iter().fold(builder(), |b, (k, v)| b.option(k, v));
+            let mut enc = RustyOpusEncoder::new(&b).unwrap();
+            encode_all(&mut enc, &sine(48_000))
+                .iter()
+                .map(|p| p.size())
+                .collect::<Vec<usize>>()
+        };
+        let vbr = sizes(&[]);
+        let cbr = sizes(&[("cbr", "1")]);
+        assert!(
+            vbr.iter().min() != vbr.iter().max(),
+            "default VBR packet sizes should vary"
+        );
+        assert!(
+            cbr.windows(2).all(|w| w[0] == w[1]),
+            "explicit CBR packet sizes should stay constant"
+        );
     }
 
     /// DTX and FEC are wired to the single-stream encoder fields; the
