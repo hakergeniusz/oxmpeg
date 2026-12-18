@@ -29,6 +29,7 @@ pub enum CodecId {
     Prores = 147,   // AV_CODEC_ID_PRORES
     JpegXl = 255,   // AV_CODEC_ID_JPEGXL
     Png = 61,       // AV_CODEC_ID_PNG (FFmpeg codec_id.h positional enum)
+    Apng = 207,     // AV_CODEC_ID_APNG (verified against system libavcodec)
 
     // Audio codecs — start at 0x10000 per FFmpeg
     PcmS16le = 0x10000,
@@ -107,6 +108,7 @@ impl CodecId {
             CodecId::Prores => "prores",
             CodecId::JpegXl => "jpegxl",
             CodecId::Png => "png",
+            CodecId::Apng => "apng",
             CodecId::PcmS16le => "pcm_s16le",
             CodecId::PcmS16be => "pcm_s16be",
             CodecId::PcmU16le => "pcm_u16le",
@@ -181,6 +183,7 @@ impl CodecId {
             "prores" => Self::Prores,
             "jpegxl" | "libjxl" | "jxl" => Self::JpegXl,
             "png" => Self::Png,
+            "apng" => Self::Apng,
             "pcm_s16le" => Self::PcmS16le,
             "pcm_s16be" => Self::PcmS16be,
             "pcm_u16le" => Self::PcmU16le,
@@ -260,6 +263,7 @@ mod tests {
             CodecId::Prores,
             CodecId::JpegXl,
             CodecId::Png,
+            CodecId::Apng,
             CodecId::PcmS16le,
             CodecId::PcmS16be,
             CodecId::PcmU16le,
@@ -347,6 +351,15 @@ mod tests {
         assert_eq!(CodecId::JpegXl.name(), "jpegxl");
         assert_eq!(CodecId::from_name("libjxl"), Some(CodecId::JpegXl));
         assert_eq!(CodecId::from_name("jxl"), Some(CodecId::JpegXl));
+    }
+
+    #[test]
+    fn apng_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_APNG = 207 (libavcodec/codec_id.h, between SMVJPEG and
+        // DAALA), verified by compiling against the system header.
+        assert_eq!(CodecId::Apng as u32, 207);
+        assert_eq!(CodecId::Apng.name(), "apng");
+        assert_eq!(CodecId::from_name("apng"), Some(CodecId::Apng));
     }
 
     #[test]
