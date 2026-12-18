@@ -61,11 +61,31 @@ pub fn audio_frame(samples: &[i16], channels: usize, rate: u32) -> Frame {
 
 /// Encode the whole signal; returns the packets in order.
 pub fn encode(input: &[i16], channels: usize, rate: u32, bitrate: i64) -> Vec<Packet> {
+    encode_opts(
+        input,
+        channels,
+        rate,
+        bitrate,
+        oxmpeg_encoder_mp2::MpaOptions::default(),
+    )
+}
+
+/// Encode the whole signal with explicit encoder options.
+pub fn encode_opts(
+    input: &[i16],
+    channels: usize,
+    rate: u32,
+    bitrate: i64,
+    options: oxmpeg_encoder_mp2::MpaOptions,
+) -> Vec<Packet> {
     let mut b = EncoderBuilder::new(CodecId::Mp2, MediaType::Audio);
     b.sample_rate = rate;
     b.sample_format = SampleFormat::S16;
     b.channel_layout = ChannelLayout::unspec(channels as i32);
     b.bit_rate = bitrate;
+    b.options.set("psy", u8::from(options.psy).to_string());
+    b.options
+        .set("joint_stereo", u8::from(options.joint_stereo).to_string());
     let mut enc = Mp2Encoder::new(&b).expect("open encoder");
 
     // Feed in uneven chunks to exercise the internal buffering.
@@ -173,7 +193,11 @@ pub struct Scratch(std::path::PathBuf);
 
 impl Scratch {
     pub fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("oxmpeg-mp2-{name}-{}", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("oxmpeg-mp2-{name}-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
