@@ -83,6 +83,7 @@ pub fn decode_frame_header<'a>(
     data: &'a [u8],
     prev_probs: &Probabilities,
     prev_lf_delta: &LfDelta,
+    prev_segmentation: &Segmentation,
     width: u32,
     height: u32,
 ) -> Result<ParsedHeader<'a>> {
@@ -113,7 +114,7 @@ pub fn decode_frame_header<'a>(
     let mut height = height;
     let mut colorspace = false;
     let mut fullrange = false;
-    let mut segmentation = Segmentation::default();
+    let mut segmentation = *prev_segmentation;
     // FFmpeg keeps lf_delta in VP8Context across frames; when `update` is not
     // set the previous frame's deltas remain in effect.
     let mut lf_delta = *prev_lf_delta;
@@ -425,6 +426,7 @@ mod tests {
                 &[0u8; 2],
                 &initial_probabilities(),
                 &LfDelta::default(),
+                &Segmentation::default(),
                 0,
                 0
             )
