@@ -87,6 +87,8 @@ use oxmpeg_format_mxf as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_png as _;
 use oxmpeg_format_rawvideo as _;
+use oxmpeg_format_subtitle_demux as _;
+use oxmpeg_format_subtitle_mux as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
 use oxmpeg_format_webp as _;
