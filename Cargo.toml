@@ -29,6 +29,8 @@ members = [
     "formats/oxmpeg-format-wav",
     "formats/oxmpeg-format-aiff",
     "formats/oxmpeg-format-caf",
+    "formats/oxmpeg-format-au",
+    "formats/oxmpeg-format-voc",
     "formats/oxmpeg-format-h264",
     "formats/oxmpeg-format-adts",
     "formats/oxmpeg-format-adts-mux",
@@ -161,6 +163,8 @@ oxmpeg-format-wav = { path = "formats/oxmpeg-format-wav", version = "0.3.0" }
 oxmpeg-format-flac = { path = "formats/oxmpeg-format-flac", version = "0.3.0" }
 oxmpeg-format-aiff = { path = "formats/oxmpeg-format-aiff", version = "0.3.0" }
 oxmpeg-format-caf = { path = "formats/oxmpeg-format-caf", version = "0.3.0" }
+oxmpeg-format-au = { path = "formats/oxmpeg-format-au", version = "0.3.0" }
+oxmpeg-format-voc = { path = "formats/oxmpeg-format-voc", version = "0.3.0" }
 oxmpeg-codec-h264 = { path = "codecs/oxmpeg-codec-h264", version = "0.3.0" }
 oxmpeg-encoder-h264 = { path = "codecs/oxmpeg-encoder-h264", version = "0.3.0" }
 oxmpeg-encoder-hevc = { path = "codecs/oxmpeg-encoder-hevc", version = "0.3.0" }

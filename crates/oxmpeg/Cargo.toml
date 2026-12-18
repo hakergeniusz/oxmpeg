@@ -18,6 +18,8 @@ pcm = ["dep:oxmpeg-codec-pcm"]
 wav = ["dep:oxmpeg-format-wav"]
 aiff = ["dep:oxmpeg-format-aiff"]
 caf = ["dep:oxmpeg-format-caf"]
+au = ["dep:oxmpeg-format-au"]
+voc = ["dep:oxmpeg-format-voc"]
 h264-format = ["dep:oxmpeg-format-h264"]
 mp4 = ["dep:oxmpeg-format-mp4"]
 symphonia = ["dep:oxmpeg-symphonia"]
@@ -27,7 +29,7 @@ dvdsub = ["dep:oxmpeg-codec-dvdsub"]
 rav1e = ["dep:oxmpeg-rav1e"]
 mjpeg = ["dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux"]
 
-full = ["dep:oxmpeg-codec-dvdsub", "dep:oxmpeg-format-aiff", "dep:oxmpeg-format-caf", "dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-avi-mux", "dep:oxmpeg-format-mxf", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-vorbis", "dep:oxmpeg-codec-aac", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-webp", "dep:oxmpeg-format-webp", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc", "dep:oxmpeg-format-rawvideo", "png", "dep:oxmpeg-codec-gif", "dep:oxmpeg-format-gif"]
+full = ["dep:oxmpeg-codec-dvdsub", "dep:oxmpeg-format-aiff", "dep:oxmpeg-format-caf", "dep:oxmpeg-format-au", "dep:oxmpeg-format-voc", "dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-avi-mux", "dep:oxmpeg-format-mxf", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-vorbis", "dep:oxmpeg-codec-aac", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-webp", "dep:oxmpeg-format-webp", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc", "dep:oxmpeg-format-rawvideo", "png", "dep:oxmpeg-codec-gif", "dep:oxmpeg-format-gif"]
 
 [dependencies]
 # Framework crates (always present)
@@ -46,6 +48,8 @@ oxmpeg-codec-pcm = { workspace = true, optional = true }
 oxmpeg-format-wav = { workspace = true, optional = true }
 oxmpeg-format-aiff = { workspace = true, optional = true }
 oxmpeg-format-caf = { workspace = true, optional = true }
+oxmpeg-format-au = { workspace = true, optional = true }
+oxmpeg-format-voc = { workspace = true, optional = true }
 oxmpeg-format-h264 = { workspace = true, optional = true }
 oxmpeg-format-mp4 = { workspace = true, optional = true }
 oxmpeg-symphonia = { workspace = true, optional = true }

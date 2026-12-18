@@ -2350,6 +2350,7 @@ dependencies = [
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
  "oxmpeg-format-aiff",
+ "oxmpeg-format-au",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-avi-mux",
  "oxmpeg-format-caf",
@@ -2368,6 +2369,7 @@ dependencies = [
  "oxmpeg-format-ogg",
  "oxmpeg-format-png",
  "oxmpeg-format-rawvideo",
+ "oxmpeg-format-voc",
  "oxmpeg-format-wav",
  "oxmpeg-format-webp",
  "oxmpeg-rav1e",
@@ -2514,6 +2516,7 @@ dependencies = [
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-aiff",
+ "oxmpeg-format-au",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-caf",
  "oxmpeg-format-flac",
@@ -2539,6 +2542,7 @@ dependencies = [
  "oxmpeg-format-subtitle-demux",
  "oxmpeg-format-subtitle-mux",
  "oxmpeg-format-sup-demux",
+ "oxmpeg-format-voc",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
@@ -3200,6 +3204,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-au"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-avi-demux"
 version = "0.3.0"
 dependencies = [
@@ -3490,6 +3505,17 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+]
+
+[[package]]
+name = "oxmpeg-format-voc"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
 ]
 
 [[package]]
