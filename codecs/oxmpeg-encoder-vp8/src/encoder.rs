@@ -695,6 +695,8 @@ impl Vp8Encoder {
             16,
             mv,
             true,
+            // The encoder only emits profile 0.
+            0,
         );
 
         let residual = self.transform_mb(mb_x, mb_y, src_y, src_u, src_v, qmat, recon);
