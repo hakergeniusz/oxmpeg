@@ -21,22 +21,27 @@
 //! Several candidate configurations are encoded in full and the
 //! smallest bitstream wins, so a transform is only used when it
 //! actually pays for its sub-image and signalling overhead on the
-//! image at hand. Lossy WebP would need a VP8 *encoder*;
-//! oxmpeg-codec-vp8 is a decoder and oxmpeg-encoder-vp9 writes VP9, so
-//! lossy encoding is out of scope here and `-lossless 0` is rejected.
+//! image at hand. Lossy WebP is a `VP8 ` RIFF chunk holding a VP8
+//! keyframe: the frame is converted to YUV 4:2:0 and coded by
+//! oxmpeg-encoder-vp8. Alpha in lossy mode needs an `ALPH` chunk, which
+//! is not implemented yet, so non-opaque input is rejected there while
+//! lossless keeps carrying alpha.
 //! LGPL-2.1-or-later, same as FFmpeg.
 
 use std::collections::{HashMap, VecDeque};
 
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
 use oxmpeg_codec::encoder::{Encoder, EncoderBuilder, EncoderDescriptor};
+use oxmpeg_codec::options::CodecOptions;
 use oxmpeg_codec::registry::EncoderFactory;
+use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::frame::Frame;
+use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat;
+use vp8_native::Vp8Encoder;
 
 use crate::vp8l::LZ77_DISTANCE_OFFSETS;
 
@@ -52,6 +57,9 @@ const MAX_DISTANCE: u32 = (1 << 20) - 120;
 /// Colour-cache hash multiplier, verbatim from the decoder
 /// (`CACHE_INDEX_MULTIPLIER` in vp8l.rs / FFmpeg's webp.c).
 const CACHE_INDEX_MULTIPLIER: u32 = 0x1E35_A7BD;
+/// VP8 quantiser index used when lossy mode is selected without an
+/// explicit `qp` or `quality` option.
+const DEFAULT_VP8_QP: u8 = 32;
 
 fn cache_index(colour: u32, bits: u32) -> usize {
     (CACHE_INDEX_MULTIPLIER.wrapping_mul(colour) >> (32 - bits)) as usize
@@ -1469,39 +1477,242 @@ fn frame_to_argb(frame: &Frame) -> Result<(Vec<u8>, u32, u32)> {
     Ok((argb, width, height))
 }
 
-/// Native lossless WebP still-image encoder.
+/// BT.601 limited-range RGB to YUV, the fixed-point matrix the WebP
+/// decoder's animation helpers use (`argb_to_yuva` in anim.rs).
+fn rgb_to_yuv(r: i32, g: i32, b: i32) -> (u8, u8, u8) {
+    let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+    (
+        y.clamp(0, 255) as u8,
+        u.clamp(0, 255) as u8,
+        v.clamp(0, 255) as u8,
+    )
+}
+
+/// Convert packed ARGB pixels (A, R, G, B) to a YUV 4:2:0 frame for the
+/// VP8 encoder. Chroma is the average of each 2x2 RGB block (edge
+/// pixels repeated for odd sizes). VP8 has no alpha channel, so anything
+/// but fully opaque input is refused: carrying alpha would need an
+/// `ALPH` chunk.
+fn argb_to_yuv420p(argb: &[u8], width: u32, height: u32) -> Result<Frame> {
+    if width == 0 || height == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let (w, h) = (width as usize, height as usize);
+    let expected = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(Error::InvalidArgument)?;
+    if argb.len() != expected {
+        return Err(
+            Error::InvalidArgument.with_context("webp: ARGB buffer size does not match dimensions")
+        );
+    }
+    if argb.chunks_exact(4).any(|px| px[0] != 255) {
+        return Err(Error::InvalidArgument.with_context(
+            "webp: lossy encoding does not support alpha yet (ALPH chunk not implemented); use lossless",
+        ));
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let mut y_plane = vec![0u8; w * h];
+    let mut u_plane = vec![0u8; cw * ch];
+    let mut v_plane = vec![0u8; cw * ch];
+    for yy in 0..h {
+        for xx in 0..w {
+            let at = (yy * w + xx) * 4;
+            let (y, _, _) = rgb_to_yuv(
+                i32::from(argb[at + 1]),
+                i32::from(argb[at + 2]),
+                i32::from(argb[at + 3]),
+            );
+            y_plane[yy * w + xx] = y;
+        }
+    }
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let x = (cx * 2 + dx).min(w - 1);
+                    let y = (cy * 2 + dy).min(h - 1);
+                    let at = (y * w + x) * 4;
+                    r += u32::from(argb[at + 1]);
+                    g += u32::from(argb[at + 2]);
+                    b += u32::from(argb[at + 3]);
+                    n += 1;
+                }
+            }
+            let (_, u, v) = rgb_to_yuv((r / n) as i32, (g / n) as i32, (b / n) as i32);
+            u_plane[cy * cw + cx] = u;
+            v_plane[cy * cw + cx] = v;
+        }
+    }
+    let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+    if let FrameData::Video(video) = &mut frame.data {
+        for (data, linesize) in [(y_plane, w), (u_plane, cw), (v_plane, cw)] {
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize,
+            });
+        }
+    }
+    Ok(frame)
+}
+
+/// Convert any supported input frame to YUV 4:2:0, passing YUV 4:2:0
+/// through unchanged.
+fn frame_to_yuv420p(frame: &Frame) -> Result<Frame> {
+    let video = frame.video().ok_or(Error::InvalidArgument)?;
+    if video.format == PixelFormat::Yuv420p {
+        return Ok(frame.clone());
+    }
+    let (argb, width, height) = frame_to_argb(frame)?;
+    let mut out = argb_to_yuv420p(&argb, width, height)?;
+    out.pts = frame.pts;
+    out.pkt_dts = frame.pkt_dts;
+    out.best_effort_timestamp = frame.best_effort_timestamp;
+    out.duration = frame.duration;
+    out.time_base = frame.time_base;
+    Ok(out)
+}
+
+/// Wrap a VP8 keyframe payload in a `VP8 ` RIFF chunk (fourcc, size,
+/// payload, even-size pad). The WebP muxer copies framed chunks through
+/// unchanged.
+fn wrap_vp8_chunk(payload: &[u8]) -> Vec<u8> {
+    let mut chunk = Vec::with_capacity(payload.len() + 9);
+    chunk.extend_from_slice(b"VP8 ");
+    chunk.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    chunk.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        chunk.push(0);
+    }
+    chunk
+}
+
+/// Parse a boolean codec option, rejecting values the FFmpeg parser
+/// would not accept.
+fn option_bool(options: &CodecOptions, key: &str) -> Result<Option<bool>> {
+    match options.get(key) {
+        None => Ok(None),
+        Some(raw) => match raw.trim() {
+            "1" | "true" | "yes" => Ok(Some(true)),
+            "0" | "false" | "no" => Ok(Some(false)),
+            _ => Err(Error::InvalidArgument.with_context(format!(
+                "webp: invalid {key} value '{raw}' (expected 0 or 1)"
+            ))),
+        },
+    }
+}
+
+/// Resolve the requested quality (0..=100) from `quality`, then the
+/// FFmpeg-style qscale keys. `None` means no quality was requested.
+fn quality_option(options: &CodecOptions) -> Result<Option<u8>> {
+    let raw = match options.get("quality") {
+        Some(raw) => raw,
+        None => match options.get("q:v").or_else(|| options.get("qscale")) {
+            Some(raw) => raw,
+            None => return Ok(None),
+        },
+    };
+    let value: f64 = raw.trim().parse().map_err(|_| {
+        Error::InvalidArgument.with_context(format!("webp: invalid quality '{raw}'"))
+    })?;
+    if !(0.0..=100.0).contains(&value) {
+        return Err(Error::InvalidArgument
+            .with_context(format!("webp: quality {value} is outside 0..=100")));
+    }
+    Ok(Some(value.round() as u8))
+}
+
+/// VP8 quantiser from an explicit `qp` option, or the default.
+fn resolve_qp(options: &CodecOptions) -> Result<u8> {
+    let Some(raw) = options.get("qp") else {
+        return Ok(DEFAULT_VP8_QP);
+    };
+    let qp: i64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| Error::InvalidArgument.with_context(format!("webp: invalid qp '{raw}'")))?;
+    u8::try_from(qp).ok().filter(|&q| q <= 127).ok_or_else(|| {
+        Error::InvalidArgument.with_context(format!("webp: qp {qp} is outside 0..=127"))
+    })
+}
+
+/// Resolve the coding mode and VP8 quantiser from builder options.
+///
+/// Lossless stays the default. An explicit `lossless` option wins;
+/// otherwise a quality below 100 selects lossy (100 maps to lossless,
+/// as WebP's lossless mode is the only way to hit the top of the scale).
+/// Quality is mapped linearly onto the VP8 quantiser: 99 -> 1, 0 -> 127.
+fn resolve_mode(options: &CodecOptions) -> Result<(bool, u8)> {
+    if let Some(lossless) = option_bool(options, "lossless")? {
+        return if lossless {
+            Ok((false, DEFAULT_VP8_QP))
+        } else {
+            Ok((true, resolve_qp(options)?))
+        };
+    }
+    if let Some(quality) = quality_option(options)? {
+        if quality >= 100 {
+            return Ok((false, DEFAULT_VP8_QP));
+        }
+        let qp = ((100 - u32::from(quality)) * 127 / 100) as u8;
+        return Ok((true, qp));
+    }
+    // A bare qp/crf still asks for the lossy quantiser it names.
+    if options.get("qp").is_some() || options.get("crf").is_some() {
+        return Ok((true, resolve_qp(options)?));
+    }
+    Ok((false, DEFAULT_VP8_QP))
+}
+
+/// Native WebP still-image encoder (lossless VP8L and lossy VP8).
 pub struct WebpEncoder {
     width: u32,
     height: u32,
     pending: VecDeque<Frame>,
     draining: bool,
+    /// Lossy mode: the VP8 encoder doing the actual coding, `None` for
+    /// the default lossless path.
+    vp8: Option<Vp8Encoder>,
 }
 
 impl WebpEncoder {
     pub fn new(builder: &EncoderBuilder) -> Result<Self> {
-        if builder.pixel_format != PixelFormat::None
-            && !SUPPORTED_PIXEL_FORMATS.contains(&builder.pixel_format)
-        {
+        let (lossy, qp) = resolve_mode(&builder.options)?;
+        let format_ok = builder.pixel_format == PixelFormat::None
+            || SUPPORTED_PIXEL_FORMATS.contains(&builder.pixel_format)
+            || (lossy && builder.pixel_format == PixelFormat::Yuv420p);
+        if !format_ok {
             return Err(Error::InvalidArgument);
         }
-        if let Some(lossless) = builder.options.get_bool("lossless")
-            && !lossless
-        {
-            return Err(Error::InvalidArgument.with_context(
-                "webp: lossy encoding needs a VP8 encoder, which does not exist in-tree",
-            ));
-        }
+        let vp8 = if lossy {
+            let mut vp8_builder = EncoderBuilder::new(CodecId::Vp8, MediaType::Video);
+            vp8_builder.width = builder.width;
+            vp8_builder.height = builder.height;
+            vp8_builder.pixel_format = PixelFormat::Yuv420p;
+            vp8_builder.options.set("qp", qp.to_string());
+            Some(Vp8Encoder::new(&vp8_builder)?)
+        } else {
+            None
+        };
         Ok(Self {
             width: builder.width,
             height: builder.height,
             pending: VecDeque::new(),
             draining: false,
+            vp8,
         })
     }
 
     fn check_frame(&self, frame: &Frame) -> Result<()> {
         let video = frame.video().ok_or(Error::InvalidArgument)?;
-        bytes_per_pixel(video.format)?;
+        if !(self.vp8.is_some() && video.format == PixelFormat::Yuv420p) {
+            bytes_per_pixel(video.format)?;
+        }
         if video.width == 0 || video.height == 0 {
             return Err(Error::InvalidArgument);
         }
@@ -1514,7 +1725,13 @@ impl WebpEncoder {
         Ok(())
     }
 
-    fn encode_frame(&self, frame: &Frame) -> Result<Vec<u8>> {
+    fn encode_frame(&mut self, frame: &Frame) -> Result<Vec<u8>> {
+        if let Some(vp8) = self.vp8.as_mut() {
+            let yuv = frame_to_yuv420p(frame)?;
+            vp8.send_frame(Some(&yuv))?;
+            let packet = vp8.receive_packet()?;
+            return Ok(wrap_vp8_chunk(packet.data.data()));
+        }
         let (argb, width, height) = frame_to_argb(frame)?;
         encode_lossless(&argb, width, height)
     }
@@ -1565,10 +1782,12 @@ impl EncoderFactory for WebpEncoderFactory {
         static DESC: EncoderDescriptor = EncoderDescriptor {
             codec_id: CodecId::Webp,
             name: "webp",
-            long_name: "WebP image encoder (lossless VP8L, native)",
+            long_name: "WebP image encoder (lossless VP8L and lossy VP8, native)",
             media_type: MediaType::Video,
             capabilities: CodecCapabilities::empty(),
-            properties: CodecProperties::INTRA_ONLY.union(CodecProperties::LOSSLESS),
+            properties: CodecProperties::INTRA_ONLY
+                .union(CodecProperties::LOSSY)
+                .union(CodecProperties::LOSSLESS),
             supported_sample_formats: &[],
             supported_pixel_formats: SUPPORTED_PIXEL_FORMATS,
             priority: 100,
@@ -1943,6 +2162,221 @@ mod tests {
         assert_eq!(
             crate::vp8l::decode_lossless(&colour_best).unwrap().argb,
             corr
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Lossy (VP8) path
+    // ------------------------------------------------------------------
+
+    use oxmpeg_codec::decoder::{CodecParameters, Decoder as _};
+    use oxmpeg_codec_vp8::decoder::Vp8Decoder;
+
+    /// A smooth ARGB gradient with a uniform alpha value.
+    fn gradient_frame(w: u32, h: u32, alpha: u8) -> Frame {
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&[
+                    alpha,
+                    (x * 255 / (w.max(1) - 1).max(1)) as u8,
+                    (y * 255 / (h.max(1) - 1).max(1)) as u8,
+                    ((x + y) * 127 / (w + h).max(1)) as u8,
+                ]);
+            }
+        }
+        let mut frame = Frame::new_video(w, h, PixelFormat::Argb);
+        if let FrameData::Video(video) = &mut frame.data {
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize: w as usize * 4,
+            });
+        }
+        frame
+    }
+
+    /// Encode one frame with the given codec options and return the packet.
+    fn encode_webp(frame: &Frame, opts: &[(&str, &str)]) -> Result<Vec<u8>> {
+        let mut builder = EncoderBuilder::new(CodecId::Webp, MediaType::Video);
+        builder.pixel_format = frame.video().unwrap().format;
+        for (key, value) in opts {
+            builder.options.set(*key, *value);
+        }
+        let mut enc = WebpEncoder::new(&builder)?;
+        enc.send_frame(Some(frame))?;
+        enc.send_frame(None)?;
+        Ok(enc.receive_packet()?.data.data().to_vec())
+    }
+
+    /// Wrap already-framed inner chunks in a RIFF/WEBP file.
+    fn wrap_test_webp(inner: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(inner.len() + 12);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((inner.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(inner);
+        out
+    }
+
+    fn plane_sample(frame: &Frame, index: usize, x: usize, y: usize) -> u8 {
+        let video = frame.video().unwrap();
+        let plane = &video.planes[index];
+        plane.buffer.data()[plane.offset + y * plane.linesize + x]
+    }
+
+    fn decode_vp8(payload: &[u8]) -> Frame {
+        let mut dec =
+            Vp8Decoder::new(CodecParameters::new(CodecId::Vp8, MediaType::Video)).unwrap();
+        let mut packet = Packet::from_slice(payload);
+        packet.pts = 0;
+        dec.send_packet(Some(&packet)).unwrap();
+        dec.send_packet(None).unwrap();
+        dec.receive_frame().unwrap()
+    }
+
+    fn decode_webp_file(file: &[u8]) -> Frame {
+        let mut dec =
+            crate::decoder::WebpDecoder::new(CodecParameters::new(CodecId::Webp, MediaType::Video))
+                .unwrap();
+        let mut packet = Packet::from_slice(file);
+        packet.pts = 0;
+        dec.send_packet(Some(&packet)).unwrap();
+        dec.send_packet(None).unwrap();
+        dec.receive_frame().unwrap()
+    }
+
+    /// Split a framed `VP8 ` chunk into its keyframe payload.
+    fn vp8_payload(chunk: &[u8]) -> &[u8] {
+        assert_eq!(&chunk[0..4], b"VP8 ", "expected a VP8 chunk");
+        let size = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as usize;
+        assert_eq!(chunk.len(), 8 + size + (size & 1), "chunk size and pad");
+        &chunk[8..8 + size]
+    }
+
+    #[test]
+    fn lossy_webp_decodes_bit_exactly_through_webp_and_vp8() {
+        let frame = gradient_frame(64, 48, 255);
+        let chunk = encode_webp(&frame, &[("lossless", "0")]).unwrap();
+        let payload = vp8_payload(&chunk);
+        assert_eq!(payload[0] & 1, 0, "WebP VP8 chunks must be keyframes");
+
+        let file = wrap_test_webp(&chunk);
+        let parsed = crate::container::parse(&file).unwrap();
+        assert_eq!(parsed.vp8, Some(payload));
+        assert!(parsed.vp8l.is_none());
+
+        let webp_frame = decode_webp_file(&file);
+        let vp8_frame = decode_vp8(payload);
+        assert_eq!(webp_frame.video().unwrap().format, PixelFormat::Yuv420p);
+        assert_eq!(vp8_frame.video().unwrap().format, PixelFormat::Yuv420p);
+        assert_eq!(
+            (
+                webp_frame.video().unwrap().width,
+                webp_frame.video().unwrap().height
+            ),
+            (64, 48)
+        );
+        let (w, h) = (64usize, 48usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        for (index, pw, ph) in [(0usize, w, h), (1, cw, ch), (2, cw, ch)] {
+            for y in 0..ph {
+                for x in 0..pw {
+                    assert_eq!(
+                        plane_sample(&webp_frame, index, x, y),
+                        plane_sample(&vp8_frame, index, x, y),
+                        "plane {index} differs at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lossy_accepts_yuv420p_input_directly() {
+        let argb = gradient_frame(33, 17, 255);
+        let yuv = frame_to_yuv420p(&argb).unwrap();
+        let chunk = encode_webp(&yuv, &[("lossless", "0")]).unwrap();
+        let payload = vp8_payload(&chunk);
+        let decoded = decode_vp8(payload);
+        assert_eq!(
+            (
+                decoded.video().unwrap().width,
+                decoded.video().unwrap().height
+            ),
+            (33, 17)
+        );
+    }
+
+    #[test]
+    fn option_precedence_selects_lossless_or_lossy() {
+        let frame = gradient_frame(32, 24, 255);
+        // Default and quality 100 stay lossless: raw VP8L payload.
+        for opts in [
+            &[][..],
+            &[("quality", "100")][..],
+            &[("lossless", "1"), ("quality", "10")][..],
+        ] {
+            let packet = encode_webp(&frame, opts).unwrap();
+            assert_eq!(packet[0], 0x2f, "expected a VP8L payload for {opts:?}");
+        }
+        // An explicit lossy request, a low quality or a bare qp pick VP8.
+        for opts in [
+            &[("lossless", "0")][..],
+            &[("quality", "80")][..],
+            &[("q:v", "75")][..],
+            &[("qp", "20")][..],
+        ] {
+            let packet = encode_webp(&frame, opts).unwrap();
+            assert_eq!(&packet[0..4], b"VP8 ", "expected a VP8 chunk for {opts:?}");
+        }
+    }
+
+    #[test]
+    fn lower_quality_is_smaller() {
+        let frame = gradient_frame(64, 48, 255);
+        let best = encode_webp(&frame, &[("quality", "99")]).unwrap();
+        let worst = encode_webp(&frame, &[("quality", "0")]).unwrap();
+        assert!(
+            worst.len() < best.len(),
+            "quality 0 ({} bytes) should be smaller than quality 99 ({} bytes)",
+            worst.len(),
+            best.len()
+        );
+    }
+
+    #[test]
+    fn lossy_rejects_alpha_and_bad_options() {
+        let err = encode_webp(&gradient_frame(16, 16, 128), &[("lossless", "0")]).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("ALPH"),
+            "alpha error should name the ALPH chunk: {msg}"
+        );
+
+        let frame = gradient_frame(16, 16, 255);
+        for opts in [
+            &[("lossless", "maybe")][..],
+            &[("quality", "101")][..],
+            &[("qp", "128")][..],
+        ] {
+            assert!(
+                encode_webp(&frame, opts).is_err(),
+                "{opts:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn default_lossless_packet_is_unchanged() {
+        let frame = gradient_frame(40, 30, 255);
+        let packet = encode_webp(&frame, &[]).unwrap();
+        let (argb, width, height) = frame_to_argb(&frame).unwrap();
+        assert_eq!(packet, encode_lossless(&argb, width, height).unwrap());
+        let file = wrap_webp_lossless(&packet);
+        assert_eq!(
+            crate::container::parse(&file).unwrap().vp8l,
+            Some(&packet[..])
         );
     }
 }
