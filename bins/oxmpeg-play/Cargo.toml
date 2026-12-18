@@ -27,6 +27,9 @@ oxmpeg-format-h264 = { workspace = true }
 oxmpeg-format-mp4 = { workspace = true }
 oxmpeg-rav1d = { workspace = true }
 oxmpeg-symphonia = { workspace = true }
+oxmpeg-subtitle-oxideav = { workspace = true }
+oxmpeg-ass-oxideav = { workspace = true }
+oxmpeg-sub-image-oxideav = { workspace = true }
 cpal = { workspace = true }
 pollster = { workspace = true }
 ringbuf = { workspace = true }

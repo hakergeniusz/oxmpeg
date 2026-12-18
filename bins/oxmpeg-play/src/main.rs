@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod seek;
+mod subtitle;
 
 use std::collections::VecDeque;
 use std::env;
@@ -24,6 +25,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 // Ensure inventory registrations are linked in.
+use oxmpeg_ass_oxideav as _;
 use oxmpeg_bsf_aac_adtstoasc as _;
 use oxmpeg_bsf_h264_mp4toannexb as _;
 use oxmpeg_bsf_hevc_mp4toannexb as _;
@@ -64,6 +66,8 @@ use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
 use oxmpeg_h265_oxideav as _;
 use oxmpeg_rav1d as _;
+use oxmpeg_sub_image_oxideav as _;
+use oxmpeg_subtitle_oxideav as _;
 use oxmpeg_symphonia as _;
 
 use oxmpeg_codec::decoder::DecoderBuilder;
@@ -76,6 +80,7 @@ use oxmpeg_core::{MediaType, Packet};
 use oxmpeg_format::context::InputContext;
 use oxmpeg_format::demuxer::SeekFlags;
 use oxmpeg_resample::{Quality, Resampler};
+use subtitle::SubtitleCue;
 
 // ---------------------------------------------------------------------------
 // WGSL shader: full-screen triangle + YUV420p → RGB with color space support
@@ -240,6 +245,17 @@ enum SeekTarget {
     Byte(u64),
 }
 
+/// Subtitle stream selection from the command line (`--sid`, `--no-sub`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubSelect {
+    /// Disable subtitle decoding.
+    Off,
+    /// First subtitle stream, if the input has one.
+    Auto,
+    /// 0-based ordinal among the input's subtitle streams.
+    Index(usize),
+}
+
 /// Commands sent from the main thread to the read thread.
 enum Command {
     Quit,
@@ -254,8 +270,10 @@ struct ReadThreadArgs {
     ctx: InputContext,
     video_idx: Option<usize>,
     audio_idx: Option<usize>,
+    subtitle_idx: Option<usize>,
     video_pkt_tx: Option<mpsc::Sender<PacketMsg>>,
     audio_pkt_tx: Option<mpsc::Sender<PacketMsg>>,
+    subtitle_pkt_tx: Option<mpsc::Sender<PacketMsg>>,
     event_tx: mpsc::Sender<DecodeEvent>,
     cmd_rx: mpsc::Receiver<Command>,
     /// Shared atomic counters for self-throttle (matching ffplay's
@@ -286,6 +304,14 @@ struct AudioDecodeArgs {
     device_sample_rate: u32,
     device_channels: usize,
     pkt_count: Arc<AtomicU64>,
+    serial: Arc<AtomicU64>,
+}
+
+/// Arguments for the subtitle decode thread.
+struct SubtitleDecodeArgs {
+    decoder: Box<dyn oxmpeg_codec::decoder::Decoder>,
+    pkt_rx: mpsc::Receiver<PacketMsg>,
+    cue_tx: mpsc::Sender<SubtitleCue>,
     serial: Arc<AtomicU64>,
 }
 
@@ -363,6 +389,7 @@ struct App {
     // Channels (to/from decode thread)
     video_rx: mpsc::Receiver<VideoFrame>,
     audio_rx: mpsc::Receiver<AudioData>,
+    subtitle_rx: mpsc::Receiver<SubtitleCue>,
     event_rx: mpsc::Receiver<DecodeEvent>,
     cmd_tx: mpsc::Sender<Command>,
     /// Serial a consumer should accept; data from older seeks is discarded.
@@ -383,6 +410,8 @@ struct App {
     // Playback state
     pending_video: VecDeque<VideoFrame>,
     pending_audio: Vec<f32>,
+    /// Decoded subtitle cues, sorted by start time.
+    cues: Vec<SubtitleCue>,
     frame_count: u64,
     eof: bool,
     audio_playing: bool,
@@ -461,6 +490,8 @@ fn main() {
     let mut scale: Option<usize> = None;
     let mut file = None;
     let mut seek_test = false;
+    let mut sub_test = false;
+    let mut sub_select = SubSelect::Auto;
     let mut seek_cases: Vec<SeekCase> = Vec::new();
     let mut seek_tolerance = 2.0f64;
     let mut av_bound = 0.5f64;
@@ -477,6 +508,16 @@ fn main() {
                 scale = Some(if s == 0 { 1 } else { s });
             }
             "--seek-test" => seek_test = true,
+            "--sub-test" => sub_test = true,
+            "--no-sub" => sub_select = SubSelect::Off,
+            "--sid" => {
+                i += 1;
+                let n = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--sid requires a subtitle stream number");
+                    std::process::exit(1);
+                });
+                sub_select = SubSelect::Index(n);
+            }
             "--seek-at" | "--paused-seek-at" => {
                 let paused = args[i] == "--paused-seek-at";
                 i += 1;
@@ -538,13 +579,16 @@ fn main() {
 
     let file = file.unwrap_or_else(|| {
         eprintln!(
-            "Usage: oxmpeg-play <input-file> [--scale N]\n\
+            "Usage: oxmpeg-play <input-file> [--scale N] [--sid N | --no-sub]\n\
              \n\
              Scripted seek test (headless, no window or audio device):\n\
              oxmpeg-play <input-file> --seek-test [--seek-at SECONDS]...\n\
              \x20   [--paused-seek-at SECONDS]... [--seek-chapter INDEX]...\n\
              \x20   [--seek-byte OFFSET]... [--seek-tolerance SECONDS]\n\
-             \x20   [--av-bound SECONDS]"
+             \x20   [--av-bound SECONDS]\n\
+             \n\
+             Subtitle smoke test (headless, no window or audio device):\n\
+             oxmpeg-play <input-file> --sub-test [--sid N]"
         );
         std::process::exit(1);
     });
@@ -553,8 +597,10 @@ fn main() {
 
     let result = if seek_test {
         run_seek_test(&file, &seek_cases, seek_tolerance, av_bound)
+    } else if sub_test {
+        run_sub_test(&file, sub_select)
     } else {
-        run(&file, scale)
+        run(&file, scale, sub_select)
     };
     if let Err(e) = result {
         eprintln!("Error: {e}");
@@ -580,8 +626,10 @@ fn init_tracing() {
 struct StreamSetup {
     video_idx: Option<usize>,
     audio_idx: Option<usize>,
+    subtitle_idx: Option<usize>,
     video_decoder: Option<Box<dyn oxmpeg_codec::decoder::Decoder>>,
     audio_decoder: Option<Box<dyn oxmpeg_codec::decoder::Decoder>>,
+    subtitle_decoder: Option<Box<dyn oxmpeg_codec::decoder::Decoder>>,
     vid_width: u32,
     vid_height: u32,
     vid_time_base: Rational,
@@ -591,8 +639,8 @@ struct StreamSetup {
     byte_seek_size: Option<u64>,
 }
 
-/// Open an input file and prepare the video/audio decoders.
-fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
+/// Open an input file and prepare the video/audio/subtitle decoders.
+fn open_input(path: &str, sub: SubSelect) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
     let mut ctx = InputContext::open(path)?;
     // Complete streams whose parameters the container header does not carry
     // (avformat_find_stream_info() in ffplay's read_thread()).
@@ -629,6 +677,25 @@ fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
             )
         });
 
+    // Subtitle streams are optional: the first one is picked by default, or
+    // the 0-based ordinal given with --sid among all subtitle streams.
+    let subtitle_streams: Vec<_> = ctx
+        .streams
+        .iter()
+        .filter(|s| s.codec_params.media_type == MediaType::Subtitle)
+        .collect();
+    let subtitle_info = match sub {
+        SubSelect::Off => None,
+        SubSelect::Auto => subtitle_streams.first().copied(),
+        SubSelect::Index(n) => Some(subtitle_streams.get(n).copied().ok_or_else(|| {
+            Error::Other(format!(
+                "subtitle stream {n} not found (input has {} subtitle streams)",
+                subtitle_streams.len()
+            ))
+        })?),
+    }
+    .map(|s| (s.index, s.time_base, s.codec_params.clone()));
+
     if video_info.is_none() && audio_info.is_none() {
         return Err(Error::StreamNotFound);
     }
@@ -642,11 +709,29 @@ fn open_input(path: &str) -> oxmpeg_core::Result<(InputContext, StreamSetup)> {
         .map(|a| DecoderBuilder::new(a.3.clone()).open())
         .transpose()?;
 
+    // A subtitle codec the player cannot decode is a warning, not a fatal
+    // error: playback still works without subtitles.
+    let (subtitle_idx, subtitle_decoder) = match subtitle_info {
+        Some((idx, time_base, mut params)) => {
+            params.time_base = time_base;
+            match DecoderBuilder::new(params).open() {
+                Ok(decoder) => (Some(idx), Some(decoder)),
+                Err(e) => {
+                    eprintln!("Warning: subtitle decoder unavailable: {e}");
+                    (None, None)
+                }
+            }
+        }
+        None => (None, None),
+    };
+
     let setup = StreamSetup {
         video_idx: video_info.as_ref().map(|v| v.0),
         audio_idx: audio_info.as_ref().map(|a| a.0),
+        subtitle_idx,
         video_decoder,
         audio_decoder,
+        subtitle_decoder,
         vid_width: video_info.as_ref().map(|v| v.1).unwrap_or(640),
         vid_height: video_info.as_ref().map(|v| v.2).unwrap_or(480),
         vid_time_base: video_info
@@ -671,8 +756,8 @@ fn chapter_starts(ctx: &InputContext) -> Vec<f64> {
         .collect()
 }
 
-fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
-    let (ctx, setup) = open_input(path)?;
+fn run(path: &str, initial_scale: Option<usize>, sub: SubSelect) -> oxmpeg_core::Result<()> {
+    let (ctx, setup) = open_input(path, sub)?;
     let has_audio = setup.audio_idx.is_some();
     let vid_width = setup.vid_width;
     let vid_height = setup.vid_height;
@@ -848,6 +933,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
         init_win_size: (init_win_w, init_win_h),
         video_rx: pipeline.video_rx,
         audio_rx: pipeline.audio_rx,
+        subtitle_rx: pipeline.subtitle_rx,
         event_rx: pipeline.event_rx,
         cmd_tx: pipeline.cmd_tx,
         serial_gate: SerialGate::new(Arc::clone(&pipeline.serial)),
@@ -861,6 +947,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
         gpu: None,
         pending_video: VecDeque::new(),
         pending_audio: Vec::new(),
+        cues: Vec::new(),
         frame_count: 0,
         eof: false,
         audio_playing: false,
@@ -896,6 +983,7 @@ fn run(path: &str, initial_scale: Option<usize>) -> oxmpeg_core::Result<()> {
 struct Pipeline {
     video_rx: mpsc::Receiver<VideoFrame>,
     audio_rx: mpsc::Receiver<AudioData>,
+    subtitle_rx: mpsc::Receiver<SubtitleCue>,
     event_rx: mpsc::Receiver<DecodeEvent>,
     cmd_tx: mpsc::Sender<Command>,
     serial: Arc<AtomicU64>,
@@ -917,8 +1005,10 @@ fn spawn_pipeline(
     let StreamSetup {
         video_idx,
         audio_idx,
+        subtitle_idx,
         video_decoder,
         audio_decoder,
+        subtitle_decoder,
         vid_time_base,
         audio_time_base,
         src_sample_rate,
@@ -928,6 +1018,7 @@ fn spawn_pipeline(
     // Output channels (decode threads → display thread).
     let (video_tx, video_rx) = mpsc::sync_channel::<VideoFrame>(8);
     let (audio_tx, audio_rx) = mpsc::sync_channel::<AudioData>(16);
+    let (subtitle_tx, subtitle_rx) = mpsc::channel::<SubtitleCue>();
     let (event_tx, event_rx) = mpsc::channel::<DecodeEvent>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
 
@@ -943,6 +1034,12 @@ fn spawn_pipeline(
         (None, None)
     };
     let (audio_pkt_tx, audio_pkt_rx) = if audio_decoder.is_some() {
+        let (tx, rx) = mpsc::channel::<PacketMsg>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let (subtitle_pkt_tx, subtitle_pkt_rx) = if subtitle_decoder.is_some() {
         let (tx, rx) = mpsc::channel::<PacketMsg>();
         (Some(tx), Some(rx))
     } else {
@@ -988,6 +1085,21 @@ fn spawn_pipeline(
         });
     }
 
+    // Spawn subtitle decode thread.
+    if let (Some(dec), Some(pkt_rx)) = (subtitle_decoder, subtitle_pkt_rx) {
+        let serial = Arc::clone(&serial);
+        thread::spawn(move || {
+            subtitle_decode_thread(SubtitleDecodeArgs {
+                decoder: dec,
+                pkt_rx,
+                cue_tx: subtitle_tx,
+                serial,
+            });
+        });
+    } else {
+        drop(subtitle_tx);
+    }
+
     // Spawn read thread.
     let read_serial = Arc::clone(&serial);
     let _read_handle = thread::spawn(move || {
@@ -995,8 +1107,10 @@ fn spawn_pipeline(
             ctx,
             video_idx,
             audio_idx,
+            subtitle_idx,
             video_pkt_tx,
             audio_pkt_tx,
+            subtitle_pkt_tx,
             event_tx,
             cmd_rx,
             video_pkt_count,
@@ -1008,6 +1122,7 @@ fn spawn_pipeline(
     Pipeline {
         video_rx,
         audio_rx,
+        subtitle_rx,
         event_rx,
         cmd_tx,
         serial,
@@ -1108,7 +1223,7 @@ fn run_seek_test(
     tolerance: f64,
     av_bound: f64,
 ) -> oxmpeg_core::Result<()> {
-    let (ctx, setup) = open_input(path)?;
+    let (ctx, setup) = open_input(path, SubSelect::Off)?;
     let has_audio = setup.audio_idx.is_some();
     let chapters = chapter_starts(&ctx);
     if chapters.len() > 1 {
@@ -1388,6 +1503,79 @@ fn run_seek_test(
     Ok(())
 }
 
+/// Headless smoke test of the subtitle path: runs the real read/decode
+/// threads, draws cues onto decoded frames inside their PTS window, and
+/// reports what came through. No window and no audio device.
+fn run_sub_test(path: &str, sub: SubSelect) -> oxmpeg_core::Result<()> {
+    let (ctx, setup) = open_input(path, sub)?;
+    if setup.subtitle_idx.is_none() {
+        return Err(Error::Other(
+            "sub-test: input has no decodable subtitle stream".into(),
+        ));
+    }
+    let sample_rate = if setup.src_sample_rate > 0 {
+        setup.src_sample_rate
+    } else {
+        48000
+    };
+    let serial = Arc::new(AtomicU64::new(0));
+    let pipeline = spawn_pipeline(ctx, setup, sample_rate, 2, serial);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut cues: Vec<SubtitleCue> = Vec::new();
+    let mut frames = 0usize;
+    let mut frames_with_cues = 0usize;
+    let mut eof = false;
+    let mut last_data = Instant::now();
+
+    loop {
+        if Instant::now() > deadline {
+            return Err(Error::Other("sub-test timed out".into()));
+        }
+        let mut got_data = false;
+        while let Ok(cue) = pipeline.subtitle_rx.try_recv() {
+            cues.push(cue);
+            got_data = true;
+        }
+        loop {
+            match pipeline.video_rx.try_recv() {
+                Ok(mut frame) => {
+                    frames += 1;
+                    if subtitle::overlay_subtitles(&mut frame, &cues).is_some() {
+                        frames_with_cues += 1;
+                    }
+                    got_data = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        while let Ok(evt) = pipeline.event_rx.try_recv() {
+            if matches!(evt, DecodeEvent::Eof) {
+                eof = true;
+            }
+        }
+        if got_data {
+            last_data = Instant::now();
+        }
+        // Give the decode threads a moment to flush after EOF, then stop.
+        if eof && last_data.elapsed() > Duration::from_secs(1) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = pipeline.cmd_tx.send(Command::Quit);
+
+    eprintln!(
+        "sub-test: cues={} frames={frames} frames_with_subtitles={frames_with_cues}",
+        cues.len()
+    );
+    if cues.is_empty() {
+        return Err(Error::Other("sub-test: no subtitle cues decoded".into()));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // App helpers
 // ---------------------------------------------------------------------------
@@ -1409,6 +1597,22 @@ impl App {
                     eprintln!("seek to {target} failed: {error}");
                 }
             }
+        }
+
+        // Subtitle cues decoded for the current epoch. Cues are rare, so a
+        // plain Vec sorted on insert is enough.
+        let mut added_cue = false;
+        while let Ok(cue) = self.subtitle_rx.try_recv() {
+            if self.serial_gate.accepts(cue.serial) {
+                self.cues.push(cue);
+                added_cue = true;
+            }
+        }
+        if added_cue {
+            self.cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+            // Drop cues that ended well before the displayed position.
+            let horizon = self.last_video_pts - 1.0;
+            self.cues.retain(|c| c.end >= horizon);
         }
 
         if self.pause.is_paused() {
@@ -1615,6 +1819,7 @@ impl App {
         // queues are ours to drop (ffplay's frame_queue_flush).
         self.pending_video.clear();
         self.pending_audio.clear();
+        self.cues.clear();
         self.eof = false;
         self.frame_timer = None;
         self.first_audio_pts = None;
@@ -1761,8 +1966,11 @@ impl App {
                 }
 
                 // Display this frame (ffplay line 1734: frame_queue_next).
-                if let Some(frame) = self.pending_video.pop_front() {
+                if let Some(mut frame) = self.pending_video.pop_front() {
                     self.last_video_pts = frame.pts_sec;
+                    // Draw the subtitle cues covering this frame's PTS into
+                    // the YUV planes before the GPU upload.
+                    subtitle::overlay_subtitles(&mut frame, &self.cues);
                     let gpu = self.gpu.as_mut().unwrap();
                     if frame.width != gpu.tex_width || frame.height != gpu.tex_height {
                         gpu.recreate_textures(frame.width, frame.height);
@@ -2477,8 +2685,10 @@ fn read_thread_fn(args: ReadThreadArgs) {
         mut ctx,
         video_idx,
         audio_idx,
+        subtitle_idx,
         video_pkt_tx,
         audio_pkt_tx,
+        subtitle_pkt_tx,
         event_tx,
         cmd_rx,
         video_pkt_count,
@@ -2562,6 +2772,16 @@ fn read_thread_fn(args: ReadThreadArgs) {
                     {
                         break;
                     }
+                } else if Some(idx) == subtitle_idx
+                    && let Some(ref tx) = subtitle_pkt_tx
+                    && tx
+                        .send(PacketMsg::Packet {
+                            packet,
+                            serial: packet_serial,
+                        })
+                        .is_err()
+                {
+                    break;
                 }
             }
             Err(Error::Eof) => {
@@ -2915,6 +3135,107 @@ fn drain_audio_frames(
             Err(_) => break,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Subtitle decode thread — decodes subtitle packets into timed text cues.
+// ---------------------------------------------------------------------------
+
+/// Display time for a cue whose packet carries no duration.
+const DEFAULT_CUE_SECONDS: f64 = 3.0;
+
+fn subtitle_decode_thread(args: SubtitleDecodeArgs) {
+    let SubtitleDecodeArgs {
+        mut decoder,
+        pkt_rx,
+        cue_tx,
+        serial,
+    } = args;
+
+    let mut pkt_serial: Option<u64> = None;
+    loop {
+        match pkt_rx.recv() {
+            Ok(PacketMsg::Packet {
+                packet,
+                serial: packet_serial,
+            }) => {
+                if pkt_serial != Some(packet_serial) {
+                    decoder.flush();
+                    pkt_serial = Some(packet_serial);
+                }
+                if packet_serial != serial.load(Ordering::Acquire) {
+                    continue;
+                }
+                if decoder.send_packet(Some(&packet)).is_ok() {
+                    drain_subtitle_frames(&mut *decoder, &cue_tx, packet_serial, &serial);
+                }
+            }
+            Err(mpsc::RecvError) => {
+                let _ = decoder.send_packet(None);
+                drain_subtitle_frames(&mut *decoder, &cue_tx, pkt_serial.unwrap_or(0), &serial);
+                break;
+            }
+        }
+    }
+}
+
+/// Drain all subtitle frames from a decoder and forward them as cues.
+fn drain_subtitle_frames(
+    decoder: &mut dyn oxmpeg_codec::decoder::Decoder,
+    cue_tx: &mpsc::Sender<SubtitleCue>,
+    frame_serial: u64,
+    serial: &AtomicU64,
+) {
+    loop {
+        match decoder.receive_frame() {
+            Ok(frame) => {
+                if frame_serial != serial.load(Ordering::Acquire) {
+                    continue;
+                }
+                let Some(text) = subtitle_text(&frame) else {
+                    continue;
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let start = pts_to_sec(frame.pts, frame.time_base);
+                let duration = if frame.duration > 0 {
+                    pts_to_sec(frame.duration, frame.time_base)
+                } else {
+                    0.0
+                };
+                let end = if duration > 0.0 {
+                    start + duration
+                } else {
+                    start + DEFAULT_CUE_SECONDS
+                };
+                if cue_tx
+                    .send(SubtitleCue {
+                        start,
+                        end,
+                        text,
+                        serial: frame_serial,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(Error::Again | Error::Eof) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Text payload of a subtitle frame: the adapter carriers put UTF-8 text in
+/// plane 0, with `linesize` as its length.
+fn subtitle_text(frame: &Frame) -> Option<String> {
+    let video = frame.video()?;
+    let plane = video.planes.first()?;
+    let bytes = plane.buffer.data();
+    let start = plane.offset.min(bytes.len());
+    let end = start.saturating_add(plane.linesize).min(bytes.len());
+    Some(String::from_utf8_lossy(&bytes[start..end]).into_owned())
 }
 
 // ---------------------------------------------------------------------------
