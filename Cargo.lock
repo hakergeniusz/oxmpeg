@@ -3431,6 +3431,7 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "oxmpeg-format-subtitle-mux",
  "tracing",
 ]
 

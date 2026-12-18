@@ -1993,6 +1993,62 @@ fn decode_subtitle_texts(path: &std::path::Path) -> Vec<String> {
     texts
 }
 
+/// SRT input: the new text demuxer must register in the CLI so `-map 0:s`
+/// selects its subtitle stream, and the SRT muxer must write it back out.
+#[test]
+fn srt_input_subtitle_mapping_end_to_end() {
+    use oxmpeg_core::codec_id::CodecId;
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-srt-in-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.srt");
+    std::fs::write(
+        &input,
+        "1\n00:00:01,000 --> 00:00:03,000\nHello\n\n\
+         2\n00:00:04,500 --> 00:00:06,000\nSecond line\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str], output: &std::path::Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .args(args)
+            .arg("-y")
+            .arg(output)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // SRT -> SRT through the demuxer and muxer.
+    let output = dir.join("out.srt");
+    run(
+        &["-i", input.to_str().unwrap(), "-map", "0:s", "-c:s", "copy"],
+        &output,
+    );
+    let packets = read_subtitle_packets(&output);
+    assert_eq!(packets.len(), 2);
+    assert!(packets.iter().all(|(id, _)| *id == CodecId::SubSrt));
+    assert_eq!(packets[0].1, b"Hello");
+    assert_eq!(packets[1].1, b"Second line");
+
+    // The same mapping remuxes into Matroska.
+    let mkv = dir.join("out.mkv");
+    run(
+        &["-i", input.to_str().unwrap(), "-map", "0:s", "-c:s", "copy"],
+        &mkv,
+    );
+    let packets = read_subtitle_packets(&mkv);
+    assert_eq!(packets.len(), 2);
+    assert_eq!(packets[0].1, b"Hello");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Extract the first subtitle stream of `path` with FFmpeg as SRT and return
 /// its cue text lines, or None when ffmpeg is missing or fails.
 fn ffmpeg_subtitle_texts(path: &std::path::Path) -> Option<Vec<String>> {
