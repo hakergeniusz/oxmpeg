@@ -2844,13 +2844,30 @@ pub fn mc_chroma_u16(
     let ph = pic_height as i32;
 
     // Bilinear reads at most one pixel past the block in each direction.
-    if is_interior(ref_x, ref_y_pos, block_w, block_h, pw, ph, 1)
-        && mc_chroma_u16_interior(
+    if is_interior(ref_x, ref_y_pos, block_w, block_h, pw, ph, 1) {
+        if block_w == 2 {
+            mc_chroma_u16_w2(
+                dst,
+                dst_stride,
+                ref_uv,
+                ref_stride,
+                ref_x as usize,
+                ref_y_pos as usize,
+                a,
+                b,
+                c,
+                d,
+                block_h,
+                max_pixel,
+            );
+            return;
+        }
+        if mc_chroma_u16_interior(
             dst, dst_stride, ref_uv, ref_stride, ref_x, ref_y_pos, a, b, c, d, block_w, block_h,
             max_pixel,
-        )
-    {
-        return;
+        ) {
+            return;
+        }
     }
 
     for j in 0..block_h {
@@ -2871,6 +2888,94 @@ pub fn mc_chroma_u16(
                 a * get16(ref_uv, ref_stride, px, py, pw, ph)
             };
             dst[j * dst_stride + i] = clip16((v + 32) >> 6, max_pixel);
+        }
+    }
+}
+
+/// Two-wide interior chroma bilinear kernel.
+///
+/// The high-depth inter path always predicts 2-sample-wide chroma blocks, so
+/// the generic `fill_w` closure pays per-sample address arithmetic and spills
+/// weights to the stack. This unrolled form keeps the weights in registers and
+/// reuses the overlapping source samples between the two outputs.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)] // Bilinear filter needs 4 weights + src/dst/stride/size params
+fn mc_chroma_u16_w2(
+    dst: &mut [u16],
+    dst_stride: usize,
+    src: &[u16],
+    src_stride: usize,
+    sx: usize,
+    sy: usize,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+    block_h: usize,
+    max_pixel: i32,
+) {
+    if d != 0 {
+        for j in 0..block_h {
+            let off = (sy + j) * src_stride + sx;
+            let out = j * dst_stride;
+            // SAFETY: is_interior(tap_margin=1) keeps off..=off+src_stride+2
+            // inside the reference plane.
+            unsafe {
+                let t0 = *src.get_unchecked(off) as i32;
+                let t1 = *src.get_unchecked(off + 1) as i32;
+                let t2 = *src.get_unchecked(off + 2) as i32;
+                let u0 = *src.get_unchecked(off + src_stride) as i32;
+                let u1 = *src.get_unchecked(off + src_stride + 1) as i32;
+                let u2 = *src.get_unchecked(off + src_stride + 2) as i32;
+                *dst.get_unchecked_mut(out) =
+                    clip16((a * t0 + b * t1 + c * u0 + d * u1 + 32) >> 6, max_pixel);
+                *dst.get_unchecked_mut(out + 1) =
+                    clip16((a * t1 + b * t2 + c * u1 + d * u2 + 32) >> 6, max_pixel);
+            }
+        }
+    } else if b + c != 0 {
+        let e = b + c;
+        if c != 0 {
+            for j in 0..block_h {
+                let off = (sy + j) * src_stride + sx;
+                let out = j * dst_stride;
+                // SAFETY: as above, with the second tap one row down.
+                unsafe {
+                    let t0 = *src.get_unchecked(off) as i32;
+                    let t1 = *src.get_unchecked(off + 1) as i32;
+                    let u0 = *src.get_unchecked(off + src_stride) as i32;
+                    let u1 = *src.get_unchecked(off + src_stride + 1) as i32;
+                    *dst.get_unchecked_mut(out) = clip16((a * t0 + e * u0 + 32) >> 6, max_pixel);
+                    *dst.get_unchecked_mut(out + 1) =
+                        clip16((a * t1 + e * u1 + 32) >> 6, max_pixel);
+                }
+            }
+        } else {
+            for j in 0..block_h {
+                let off = (sy + j) * src_stride + sx;
+                let out = j * dst_stride;
+                // SAFETY: as above, with the second tap one column right.
+                unsafe {
+                    let t0 = *src.get_unchecked(off) as i32;
+                    let t1 = *src.get_unchecked(off + 1) as i32;
+                    let t2 = *src.get_unchecked(off + 2) as i32;
+                    *dst.get_unchecked_mut(out) = clip16((a * t0 + e * t1 + 32) >> 6, max_pixel);
+                    *dst.get_unchecked_mut(out + 1) =
+                        clip16((a * t1 + e * t2 + 32) >> 6, max_pixel);
+                }
+            }
+        }
+    } else {
+        // a == 64 here, so (64*sample + 32) >> 6 == sample.
+        for j in 0..block_h {
+            let off = (sy + j) * src_stride + sx;
+            let out = j * dst_stride;
+            // SAFETY: is_interior guarantees both samples are in bounds.
+            unsafe {
+                *dst.get_unchecked_mut(out) = clip16(*src.get_unchecked(off) as i32, max_pixel);
+                *dst.get_unchecked_mut(out + 1) =
+                    clip16(*src.get_unchecked(off + 1) as i32, max_pixel);
+            }
         }
     }
 }

@@ -2320,6 +2320,7 @@ dependencies = [
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
+ "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
@@ -2465,6 +2466,7 @@ dependencies = [
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
+ "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
@@ -2473,6 +2475,7 @@ dependencies = [
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
  "oxmpeg-codec-mjpeg",
+ "oxmpeg-codec-movtext",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
@@ -2523,6 +2526,8 @@ dependencies = [
  "oxmpeg-format-ogg",
  "oxmpeg-format-png",
  "oxmpeg-format-rawvideo",
+ "oxmpeg-format-subtitle-demux",
+ "oxmpeg-format-subtitle-mux",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
@@ -2560,6 +2565,16 @@ dependencies = [
  "oxmpeg-core",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "oxmpeg-codec-dvdsub"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
 ]
 
 [[package]]
@@ -2656,6 +2671,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-movtext"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
 name = "oxmpeg-codec-mpeg12"
 version = "0.3.0"
 dependencies = [
@@ -2731,6 +2755,7 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-codec-vp8",
  "oxmpeg-core",
+ "oxmpeg-encoder-vp8",
  "oxmpeg-limits",
  "tracing",
 ]
@@ -2904,6 +2929,7 @@ dependencies = [
  "oxmpeg-format-webp",
  "oxmpeg-h265-oxideav",
  "oxmpeg-mpeg4-oxideav",
+ "oxmpeg-nvcodec",
  "oxmpeg-prores-oxideav",
  "oxmpeg-rav1d",
  "oxmpeg-rav1e",
@@ -3319,6 +3345,17 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+]
+
+[[package]]
+name = "oxmpeg-format-subtitle-demux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
 ]
 
 [[package]]

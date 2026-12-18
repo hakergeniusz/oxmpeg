@@ -75,10 +75,17 @@ pub trait IoContext: Send + Sync {
 }
 
 /// File-based I/O context.
+///
+/// The position is tracked here instead of asking the file descriptor, so
+/// `tell()` works on non-seekable files such as a pipe: `lseek()` fails with
+/// ESPIPE there, exactly like FFmpeg's `AVIOContext` which keeps `pos` in
+/// memory.
 pub struct FileIo {
     file: std::fs::File,
     /// Whether the handle actually supports seeking, probed at open time.
     seekable: bool,
+    /// Position of the next byte read or written.
+    pos: u64,
 }
 
 impl FileIo {
@@ -86,7 +93,11 @@ impl FileIo {
         let mut file = std::fs::File::open(path)
             .map_err(|e| Error::from(e).with_context(format!("failed to open '{path}'")))?;
         let seekable = file.stream_position().is_ok();
-        Ok(Self { file, seekable })
+        Ok(Self {
+            file,
+            seekable,
+            pos: 0,
+        })
     }
 
     pub fn create(path: &str) -> Result<Self> {
@@ -98,25 +109,34 @@ impl FileIo {
             .open(path)
             .map_err(|e| Error::from(e).with_context(format!("failed to create '{path}'")))?;
         let seekable = file.stream_position().is_ok();
-        Ok(Self { file, seekable })
+        Ok(Self {
+            file,
+            seekable,
+            pos: 0,
+        })
     }
 }
 
 impl IoContext for FileIo {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        Ok(self.file.read(buf)?)
+        let n = self.file.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
     }
 
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        Ok(self.file.write(buf)?)
+        let n = self.file.write(buf)?;
+        self.pos += n as u64;
+        Ok(n)
     }
 
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
-        Ok(self.file.seek(pos)?)
+        self.pos = self.file.seek(pos)?;
+        Ok(self.pos)
     }
 
     fn tell(&mut self) -> Result<u64> {
-        Ok(self.file.stream_position()?)
+        Ok(self.pos)
     }
 
     fn size(&mut self) -> Result<u64> {

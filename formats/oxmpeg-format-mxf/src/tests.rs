@@ -576,8 +576,12 @@ fn build_mxf(cfg: &Cfg) -> Vec<u8> {
 }
 
 fn tmp_path(name: &str) -> String {
+    // Test processes run in parallel and share one TMPDIR (nextest runs each
+    // test in its own process, and several checkouts can run on one machine).
+    // A fixed file name lets one process truncate a file another process is
+    // still reading, so scope the names to this process.
     std::env::temp_dir()
-        .join(name)
+        .join(format!("oxmpeg-mxf-{}-{name}", std::process::id()))
         .to_string_lossy()
         .into_owned()
 }

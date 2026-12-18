@@ -137,10 +137,6 @@ explicitly skipped by the in-job path scope) before a PR can merge.
 A few failures are known infrastructure causes and are handled by the merge
 agent as a documented allowlist, not by weakening the checks:
 
-- `Test` failing only at `fate_format_avi_mux` with `failed to run ffprobe:
-  NotFound` means the Test runner has no ffmpeg installed. The fix is to
-  install FFmpeg 9.1 in the Test job; the interop tests were written against
-  that version and fail with older distro packages.
 - `JVT Regression` failing in `Download JVT vectors` after a timeout, with
   the conformance step reporting `outcome: skipped`, is a slow rsync mirror,
   not a decoder regression. The download timeout is 30 minutes.

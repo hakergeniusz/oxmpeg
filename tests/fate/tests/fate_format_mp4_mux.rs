@@ -296,7 +296,10 @@ fn faststart_places_moov_before_mdat() {
     let tmp = TempDir::new("mp4_mux_faststart");
     let path = tmp.path("oxmpeg_fate_mp4_mux_faststart.mp4");
     let stream = video_stream(CodecId::H264, &avcc());
-    let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions { faststart: true });
+    let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+        faststart: true,
+        ..Default::default()
+    });
     let io = FileIo::create(&path).unwrap();
     let mut io = BufferedIo::new(Box::new(io));
     muxer.write_header(&mut io, &[stream]).unwrap();
@@ -741,6 +744,282 @@ fn subtitle_ffmpeg_interop_roundtrip() {
     assert!(status.success(), "ffmpeg MP4->SRT failed");
     let extracted = std::fs::read_to_string(&out_srt).unwrap();
     assert_eq!(extracted, expected_srt, "SRT roundtrip mismatch");
+}
+
+/// Non-seekable writer standing in for a pipe: it collects everything in
+/// memory and refuses seeks. The pipe protocol is not part of this tree yet.
+#[derive(Clone, Default)]
+struct PipeSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl PipeSink {
+    fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl oxmpeg_format::io::IoContext for PipeSink {
+    fn read(&mut self, _buf: &mut [u8]) -> oxmpeg_core::error::Result<usize> {
+        Ok(0)
+    }
+    fn write(&mut self, buf: &[u8]) -> oxmpeg_core::error::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn seek(&mut self, _pos: std::io::SeekFrom) -> oxmpeg_core::error::Result<u64> {
+        Err(oxmpeg_core::error::Error::Other("not seekable".into()))
+    }
+    fn tell(&mut self) -> oxmpeg_core::error::Result<u64> {
+        Ok(self.0.lock().unwrap().len() as u64)
+    }
+    fn size(&mut self) -> oxmpeg_core::error::Result<u64> {
+        Ok(self.0.lock().unwrap().len() as u64)
+    }
+    fn is_seekable(&self) -> bool {
+        false
+    }
+}
+
+/// Fragment a short H.264 stream into a non-seekable sink and read it back
+/// with the demuxer: ftyp+moov(mvex), then one moof+mdat per keyframe.
+#[test]
+fn fragmented_mux_to_pipe_roundtrip() {
+    use oxmpeg_format_mp4::muxer::FragmentOptions;
+
+    let tmp = TempDir::new("mp4_frag_pipe");
+    let path = tmp.path("oxmpeg_fate_mp4_frag_pipe.mp4");
+
+    let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+        fragment: Some(FragmentOptions {
+            frag_keyframe: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let sink = PipeSink::default();
+    let mut io = BufferedIo::new(Box::new(sink.clone()));
+    muxer
+        .write_header(&mut io, &[video_stream(CodecId::H264, &avcc())])
+        .unwrap();
+
+    let payloads: Vec<Vec<u8>> = (0..5).map(|i| vec![0x70 + i as u8; 90 + i * 11]).collect();
+    for (i, payload) in payloads.iter().enumerate() {
+        let mut pkt = Packet::from_slice(payload);
+        pkt.stream_index = 0;
+        pkt.pts = i as i64;
+        pkt.dts = i as i64;
+        pkt.duration = 1;
+        // Keyframes at 0 and 3 cut fragments of 3 and 2 samples.
+        if i == 0 || i == 3 {
+            pkt.flags = PacketFlags::KEY;
+        }
+        muxer.write_packet(&mut io, &pkt).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    drop(io);
+
+    let data = sink.bytes();
+    let top = parse_boxes(&data);
+    let types: Vec<[u8; 4]> = top.iter().map(|(t, _, _)| *t).collect();
+    assert_eq!(
+        types,
+        vec![*b"ftyp", *b"moov", *b"moof", *b"mdat", *b"moof", *b"mdat"],
+        "fragmented layout must be ftyp, moov, then moof+mdat pairs"
+    );
+    for name in [
+        b"mvex", b"trex", b"mfhd", b"traf", b"tfhd", b"tfdt", b"trun",
+    ] {
+        assert!(
+            has_box(&data, name),
+            "missing box {}",
+            String::from_utf8_lossy(name)
+        );
+    }
+
+    // Our demuxer reads the fragments back.
+    std::fs::write(&path, &data).unwrap();
+    let mut demuxer = oxmpeg_format_mp4::demuxer::Mp4Demuxer::new();
+    let io = FileIo::open(&path).unwrap();
+    let mut io = BufferedIo::new(Box::new(io));
+    let header = demuxer.read_header(&mut io).unwrap();
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::H264);
+    assert!(
+        header.duration > 0,
+        "duration must be derived from fragments"
+    );
+
+    let mut got = Vec::new();
+    while let Ok(pkt) = demuxer.read_packet(&mut io) {
+        got.push((pkt.dts, pkt.pts, pkt.data.data().to_vec()));
+    }
+    assert_eq!(got.len(), payloads.len());
+    for (i, (dts, pts, payload)) in got.iter().enumerate() {
+        assert_eq!(*dts, i as i64);
+        assert_eq!(*pts, i as i64);
+        assert_eq!(payload, &payloads[i]);
+    }
+}
+
+/// Generate a real H.264 MP4 with ffmpeg, mux it through oxmpeg as fragmented
+/// MP4 into a non-seekable sink, then check ffprobe reads it and ffmpeg decodes
+/// the same number of frames. Also demuxes ffmpeg's own fragmented output and
+/// compares it with the plain one. Skipped when ffmpeg is unavailable.
+#[test]
+fn fragmented_mux_ffmpeg_roundtrip() {
+    use oxmpeg_format_mp4::muxer::FragmentOptions;
+
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        eprintln!("ffmpeg not found; skipping fragmented_mux_ffmpeg_roundtrip");
+        return;
+    };
+    let Some(ffprobe) = find_program("ffprobe") else {
+        eprintln!("ffprobe not found; skipping fragmented_mux_ffmpeg_roundtrip");
+        return;
+    };
+
+    let tmp = TempDir::new("mp4_frag_ffmpeg");
+    let ref_path = tmp.path("ref.mp4");
+    let frag_path = tmp.path("frag.mp4");
+    let ffmpeg_frag_path = tmp.path("ffmpeg_frag.mp4");
+
+    let generate = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=10",
+            "-frames:v",
+            "10",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-bitexact",
+            "-x264-params",
+            "keyint=5:min-keyint=5:scenecut=0",
+            "-f",
+            "mp4",
+            &ref_path,
+        ])
+        .status()
+        .expect("run ffmpeg");
+    assert!(
+        generate.success(),
+        "ffmpeg failed to generate the reference"
+    );
+
+    // Demux the reference with oxmpeg and mux it fragmented to a pipe sink.
+    let mut input = InputContext::open(&ref_path).expect("open reference");
+    let streams = input.streams.clone();
+    let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+        fragment: Some(FragmentOptions {
+            frag_keyframe: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let sink = PipeSink::default();
+    let mut io = BufferedIo::new(Box::new(sink.clone()));
+    muxer.write_header(&mut io, &streams).unwrap();
+    while let Ok(pkt) = input.read_packet() {
+        muxer.write_packet(&mut io, &pkt).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    drop(io);
+    std::fs::write(&frag_path, sink.bytes()).unwrap();
+
+    // ffprobe sees the stream and the container duration.
+    let probe = std::process::Command::new(&ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+            &frag_path,
+        ])
+        .output()
+        .expect("run ffprobe");
+    let stdout = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    assert!(stdout.contains("\"codec_type\": \"video\""));
+    assert!(stdout.contains("\"width\": 64"));
+    assert!(stdout.contains("\"duration\""));
+
+    // Decode both files: same frame count.
+    let decoded = |path: &str| -> usize {
+        let output = std::process::Command::new(&ffmpeg)
+            .args(["-v", "info", "-i", path, "-map", "0:v:0", "-f", "null", "-"])
+            .output()
+            .expect("run ffmpeg decode");
+        assert!(
+            output.status.success(),
+            "ffmpeg decode failed for {path}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("frame=")?;
+                rest.split_whitespace().next()?.parse::<usize>().ok()
+            })
+            .next_back()
+            .unwrap_or(0)
+    };
+    let ref_frames = decoded(&ref_path);
+    let frag_frames = decoded(&frag_path);
+    assert!(
+        ref_frames >= 10,
+        "reference decode produced {ref_frames} frames"
+    );
+    assert_eq!(
+        frag_frames, ref_frames,
+        "fragmented file decoded differently"
+    );
+
+    // ffmpeg's own fragmented output (empty_moov + default_base_moof) must
+    // demux to the same packets as the plain file.
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            &ref_path,
+            "-c",
+            "copy",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            &ffmpeg_frag_path,
+        ])
+        .status()
+        .expect("run ffmpeg fragmenting");
+    assert!(status.success(), "ffmpeg failed to write a fragmented file");
+
+    let read_packets = |path: &str| -> Vec<(i64, i64, usize)> {
+        let mut input = InputContext::open(path).expect("open for demux");
+        let mut out = Vec::new();
+        while let Ok(pkt) = input.read_packet() {
+            out.push((pkt.pts, pkt.dts, pkt.data.size()));
+        }
+        out
+    };
+    let plain_packets = read_packets(&ref_path);
+    let ffmpeg_frag_packets = read_packets(&ffmpeg_frag_path);
+    assert_eq!(
+        ffmpeg_frag_packets, plain_packets,
+        "demuxing ffmpeg's fragmented output must match the plain file"
+    );
 }
 
 fn find_program(name: &str) -> Option<String> {

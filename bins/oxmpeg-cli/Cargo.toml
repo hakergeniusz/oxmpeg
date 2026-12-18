@@ -52,6 +52,9 @@ oxmpeg-opus-enc = { workspace = true }
 oxmpeg-subtitle-oxideav = { workspace = true }
 oxmpeg-ass-oxideav = { workspace = true }
 oxmpeg-sub-image-oxideav = { workspace = true }
+oxmpeg-codec-movtext = { workspace = true }
+oxmpeg-format-subtitle-mux = { workspace = true }
+oxmpeg-format-subtitle-demux = { workspace = true }
 oxmpeg-codec-vp9 = { workspace = true }
 oxmpeg-format-ivf = { workspace = true }
 oxmpeg-format-webm = { workspace = true }
@@ -98,6 +101,7 @@ oxmpeg-codec-hevc = { workspace = true }
 oxmpeg-format-hevc = { workspace = true }
 oxmpeg-codec-png = { workspace = true }
 oxmpeg-format-png = { workspace = true }
+oxmpeg-codec-dvdsub = { workspace = true }
 oxmpeg-format-rawvideo = { workspace = true }
 
 [lints]

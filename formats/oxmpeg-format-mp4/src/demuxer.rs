@@ -15,7 +15,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
-use oxmpeg_core::rational::Rational;
+use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::{
@@ -197,6 +197,8 @@ struct TrackParseState {
     ctts: Vec<(u32, i32)>,
     /// Edit list entries from `edts/elst`, if present.
     elst: Vec<boxes::ElstEntry>,
+    /// Samples collected from `moof` fragments, appended after the moov ones.
+    frag_samples: Vec<SampleEntry>,
 }
 
 impl TrackParseState {
@@ -218,11 +220,29 @@ impl TrackParseState {
             sync_samples: Vec::new(),
             ctts: Vec::new(),
             elst: Vec::new(),
+            frag_samples: Vec::new(),
         }
     }
 
     fn is_video(&self) -> bool {
         &self.handler_type == b"vide"
+    }
+
+    /// DTS of the end of the moov-provided sample table (0 when empty).
+    /// Fragments with no `tfdt` continue the decode time from this point.
+    fn initial_samples_end_dts(&self) -> i64 {
+        self.stts
+            .iter()
+            .map(|&(count, delta)| count as i64 * delta as i64)
+            .sum()
+    }
+
+    /// Number of samples in the moov-provided sample table.
+    fn initial_sample_count(&self) -> u64 {
+        self.stts
+            .iter()
+            .map(|&(count, _delta)| u64::from(count))
+            .sum()
     }
 
     fn is_audio(&self) -> bool {
@@ -276,6 +296,8 @@ impl Demuxer for Mp4Demuxer {
         let mut movie_duration = 0u64;
         let mut track_states: Vec<TrackParseState> = Vec::new();
         let mut chapters: Vec<Chapter> = Vec::new();
+        let mut fragmented = false;
+        let mut trex: Vec<TrexEntry> = Vec::new();
 
         // Scan top-level boxes until we find moov
         let mut pos: u64 = 0;
@@ -304,6 +326,8 @@ impl Demuxer for Mp4Demuxer {
                     &mut movie_duration,
                     &mut track_states,
                     &mut chapters,
+                    &mut fragmented,
+                    &mut trex,
                 )?;
                 break;
             }
@@ -323,6 +347,11 @@ impl Demuxer for Mp4Demuxer {
             .iter()
             .flat_map(|t| t.tref_chap.iter().copied())
             .collect();
+        // Fragmented files keep empty sample tables in moov; every sample is
+        // described by the moof/trun boxes that follow (or precede) it.
+        if fragmented {
+            scan_fragments(io, file_size, &trex, &mut track_states)?;
+        }
 
         // Build streams and sample indices from parsed tracks
         let mut streams = Vec::new();
@@ -360,8 +389,18 @@ impl Demuxer for Mp4Demuxer {
                 &tps.sync_samples,
                 &tps.ctts,
             );
+            samples.extend_from_slice(&tps.frag_samples);
 
             let nb_frames = samples.len() as i64;
+            // Fragmented tracks have no mdhd duration; the samples carry it.
+            let track_duration = if fragmented {
+                samples
+                    .last()
+                    .map(|s| s.dts + s.duration as i64)
+                    .unwrap_or(0)
+            } else {
+                tps.duration as i64
+            };
 
             if tps.is_video() {
                 let codec_id = match &stsd.fourcc {
@@ -384,7 +423,7 @@ impl Demuxer for Mp4Demuxer {
 
                 let mut stream = Stream::new(stream_index, params);
                 stream.time_base = Rational::new(1, tps.timescale as i32);
-                stream.duration = tps.duration as i64;
+                stream.duration = track_duration;
                 stream.nb_frames = nb_frames;
                 streams.push(stream);
             } else if tps.is_audio() {
@@ -422,9 +461,7 @@ impl Demuxer for Mp4Demuxer {
                 let mut stream = Stream::new(stream_index, params);
                 stream.time_base = Rational::new(1, tps.timescale as i32);
                 stream.duration = edit_list_total(&tps.elst, movie_timescale, tps.timescale)
-                    .map_or(tps.duration as i64, |total| {
-                        (tps.duration as i64).min(total)
-                    });
+                    .map_or(track_duration, |total| track_duration.min(total));
                 stream.nb_frames = nb_frames;
                 streams.push(stream);
             } else {
@@ -467,8 +504,16 @@ impl Demuxer for Mp4Demuxer {
         // reference may point to a track that appears later in the file.
         read_qt_chapters(io, &track_states, &mut chapters)?;
 
-        // Compute file-level duration in AV_TIME_BASE (1_000_000)
-        let duration = if movie_timescale > 0 && movie_duration > 0 {
+        // Compute file-level duration in AV_TIME_BASE (1_000_000). The mvhd
+        // duration of a fragmented file is zero (FFmpeg says so explicitly in
+        // mov_read_trex), so fall back to the longest track.
+        let duration = if fragmented {
+            streams
+                .iter()
+                .map(|s| rescale_q(s.duration, s.time_base, Rational::new(1, 1_000_000)) as i64)
+                .max()
+                .unwrap_or(0)
+        } else if movie_timescale > 0 && movie_duration > 0 {
             (movie_duration as i64 * 1_000_000) / movie_timescale as i64
         } else {
             0
@@ -607,6 +652,7 @@ impl Demuxer for Mp4Demuxer {
 // moov box recursive parser
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn parse_moov(
     io: &mut BufferedIo,
     end_pos: u64,
@@ -614,6 +660,8 @@ fn parse_moov(
     movie_duration: &mut u64,
     tracks: &mut Vec<TrackParseState>,
     chapters: &mut Vec<Chapter>,
+    fragmented: &mut bool,
+    trex: &mut Vec<TrexEntry>,
 ) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
@@ -634,10 +682,61 @@ fn parse_moov(
             b"udta" => {
                 parse_udta(io, box_end, chapters)?;
             }
+            b"mvex" => {
+                // Presence of mvex marks a fragmented file.
+                *fragmented = true;
+                parse_mvex(io, box_end, trex)?;
+            }
             _ => {}
         }
 
         // Ensure we're at the box end
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Per-track defaults from a `trex` box (FFmpeg's `MOVTrackExt`).
+struct TrexEntry {
+    track_id: u32,
+    stsd_id: u32,
+    duration: u32,
+    size: u32,
+    flags: u32,
+}
+
+impl TrexEntry {
+    fn for_track(trex: &[TrexEntry], track_id: u32) -> Option<&TrexEntry> {
+        trex.iter().find(|t| t.track_id == track_id)
+    }
+}
+
+/// Parse a `mvex` box, collecting the `trex` defaults used by `tfhd`.
+fn parse_mvex(io: &mut BufferedIo, end_pos: u64, trex: &mut Vec<TrexEntry>) -> Result<()> {
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
+
+        if &header.box_type == b"trex" {
+            // Full-box header (4) plus the five mandatory u32 fields.
+            ensure_box_budget(io, box_end, 4 + 20)?;
+            let _ = boxes::read_full_box_header(io)?;
+            trex.push(TrexEntry {
+                track_id: io.read_u32be()?,
+                stsd_id: io.read_u32be()?,
+                duration: io.read_u32be()?,
+                size: io.read_u32be()?,
+                flags: io.read_u32be()?,
+            });
+        }
+
         let current = io.tell()?;
         if current < box_end {
             io.skip(box_end - current)?;
@@ -849,6 +948,382 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Fragmented MP4 (moof)
+// ---------------------------------------------------------------------------
+
+// tfhd flags (ISO 14496-12 8.8.7.1).
+const TFHD_BASE_DATA_OFFSET: u32 = 0x000001;
+const TFHD_STSD_ID: u32 = 0x000002;
+const TFHD_DEFAULT_DURATION: u32 = 0x000008;
+const TFHD_DEFAULT_SIZE: u32 = 0x000010;
+const TFHD_DEFAULT_FLAGS: u32 = 0x000020;
+const TFHD_DEFAULT_BASE_IS_MOOF: u32 = 0x020000;
+
+// trun flags (ISO 14496-12 8.8.8.1).
+const TRUN_DATA_OFFSET: u32 = 0x000001;
+const TRUN_FIRST_SAMPLE_FLAGS: u32 = 0x000004;
+const TRUN_SAMPLE_DURATION: u32 = 0x000100;
+const TRUN_SAMPLE_SIZE: u32 = 0x000200;
+const TRUN_SAMPLE_FLAGS: u32 = 0x000400;
+const TRUN_SAMPLE_CTS: u32 = 0x000800;
+
+// Sample flags (MOV_FRAG_SAMPLE_FLAG_* in isom.h).
+const FRAG_SAMPLE_FLAG_IS_NON_SYNC: u32 = 0x0001_0000;
+const FRAG_SAMPLE_FLAG_DEPENDS_YES: u32 = 0x0100_0000;
+
+/// Return `InvalidData` if the remaining box budget is smaller than `need`.
+fn ensure_box_budget(io: &mut BufferedIo, end_pos: u64, need: u64) -> Result<()> {
+    if io.tell()? + need > end_pos {
+        return Err(Error::InvalidData);
+    }
+    Ok(())
+}
+
+/// Walk the top-level boxes and collect every sample described by a
+/// `moof`/`traf`/`trun`. Mirrors the fragment handling of `mov_read_moof()`
+/// and `mov_read_trun()` in FFmpeg's mov.c.
+fn scan_fragments(
+    io: &mut BufferedIo,
+    file_size: u64,
+    trex: &[TrexEntry],
+    tracks: &mut [TrackParseState],
+) -> Result<()> {
+    let mut pos: u64 = 0;
+    while pos + 8 <= file_size {
+        io.seek(pos)?;
+        let header = match boxes::read_box_header(io) {
+            Ok(header) => header,
+            Err(Error::Eof) => break,
+            Err(e) => return Err(e),
+        };
+        let box_end = if header.size == 0 {
+            file_size
+        } else {
+            pos + header.size
+        };
+        if &header.box_type == b"moof" {
+            parse_moof(io, box_end, pos, trex, tracks, file_size)?;
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+    Ok(())
+}
+
+/// Parse one `moof` box. `moof_offset` is the absolute position of its first
+/// byte (FFmpeg's `MOVFragment.moof_offset`).
+fn parse_moof(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    moof_offset: u64,
+    trex: &[TrexEntry],
+    tracks: &mut [TrackParseState],
+    file_size: u64,
+) -> Result<()> {
+    // `implicit_offset` is where the next trun payload is expected when tfhd
+    // carries neither base_data_offset nor default-base-is-moof; it advances
+    // past every trun and resets at each moof (MOVFragment.implicit_offset).
+    let mut implicit_offset = moof_offset;
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
+        if &header.box_type == b"traf" {
+            implicit_offset = parse_traf(
+                io,
+                box_end,
+                moof_offset,
+                implicit_offset,
+                trex,
+                tracks,
+                file_size,
+            )?;
+        }
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fields of the `traf` currently being parsed (FFmpeg's `MOVFragment`).
+struct FragTraf {
+    track_id: u32,
+    base_data_offset: u64,
+    stsd_id: u32,
+    duration: u32,
+    size: u32,
+    flags: u32,
+    tfdt: Option<u64>,
+}
+
+/// Parse one `traf`, feeding its `trun` samples to the matching track.
+/// Returns the updated implicit data offset.
+fn parse_traf(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    moof_offset: u64,
+    mut implicit_offset: u64,
+    trex: &[TrexEntry],
+    tracks: &mut [TrackParseState],
+    file_size: u64,
+) -> Result<u64> {
+    let mut traf = FragTraf {
+        track_id: 0,
+        base_data_offset: implicit_offset,
+        stsd_id: 1,
+        duration: 0,
+        size: 0,
+        flags: 0,
+        tfdt: None,
+    };
+    // DTS continuation between several truns of the same traf.
+    let mut next_dts: Option<i64> = None;
+
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
+
+        match &header.box_type {
+            b"tfhd" => {
+                // Validate the box-local budget before reading mandatory or
+                // signaled optional fields, so a lying size cannot consume
+                // the following box's bytes without an error.
+                ensure_box_budget(io, box_end, 4)?;
+                let (_version, flags) = boxes::read_full_box_header(io)?;
+                ensure_box_budget(io, box_end, 4)?;
+                traf.track_id = io.read_u32be()?;
+                let defaults = TrexEntry::for_track(trex, traf.track_id);
+                traf.base_data_offset = if flags & TFHD_BASE_DATA_OFFSET != 0 {
+                    ensure_box_budget(io, box_end, 8)?;
+                    io.read_u64be()?
+                } else if flags & TFHD_DEFAULT_BASE_IS_MOOF != 0 {
+                    moof_offset
+                } else {
+                    implicit_offset
+                };
+                traf.stsd_id = if flags & TFHD_STSD_ID != 0 {
+                    ensure_box_budget(io, box_end, 4)?;
+                    io.read_u32be()?
+                } else {
+                    defaults.map_or(1, |t| t.stsd_id)
+                };
+                traf.duration = if flags & TFHD_DEFAULT_DURATION != 0 {
+                    ensure_box_budget(io, box_end, 4)?;
+                    io.read_u32be()?
+                } else {
+                    defaults.map_or(0, |t| t.duration)
+                };
+                traf.size = if flags & TFHD_DEFAULT_SIZE != 0 {
+                    ensure_box_budget(io, box_end, 4)?;
+                    io.read_u32be()?
+                } else {
+                    defaults.map_or(0, |t| t.size)
+                };
+                traf.flags = if flags & TFHD_DEFAULT_FLAGS != 0 {
+                    ensure_box_budget(io, box_end, 4)?;
+                    io.read_u32be()?
+                } else {
+                    defaults.map_or(0, |t| t.flags)
+                };
+                // A new tfhd restarts the trun run base: an offset-less run
+                // starts at the tfhd base, not at the previous run's end.
+                implicit_offset = traf.base_data_offset;
+                // A new tfhd restarts the trun DTS continuation.
+                next_dts = None;
+            }
+            b"tfdt" => {
+                ensure_box_budget(io, box_end, 4)?;
+                let (version, _flags) = boxes::read_full_box_header(io)?;
+                traf.tfdt = Some(if version == 1 {
+                    ensure_box_budget(io, box_end, 8)?;
+                    io.read_u64be()?
+                } else {
+                    ensure_box_budget(io, box_end, 4)?;
+                    io.read_u32be()? as u64
+                });
+            }
+            b"trun" => {
+                if let Some(track) = tracks.iter_mut().find(|t| t.track_id == traf.track_id) {
+                    // An offset-less run continues at the end of the previous
+                    // run in this traf; the caller threads the updated implicit
+                    // base out through `implicit_offset`.
+                    implicit_offset = parse_trun(
+                        io,
+                        box_end,
+                        &traf,
+                        &mut next_dts,
+                        track,
+                        implicit_offset,
+                        file_size,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(implicit_offset)
+}
+
+/// Parse one `trun` and append its samples to `track`. Returns the offset just
+/// past the last sample (the next implicit base data offset).
+///
+/// `run_base` is the base offset for a run without a data offset: the tfhd
+/// base for the first run in the traf, or the end of the previous run. A run
+/// with an explicit data offset is always addressed relative to the tfhd base.
+fn parse_trun(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    traf: &FragTraf,
+    next_dts: &mut Option<i64>,
+    track: &mut TrackParseState,
+    run_base: u64,
+    file_size: u64,
+) -> Result<u64> {
+    // Version 1 marks composition offsets as signed; reading them as u32 and
+    // casting to i32 yields the right value for both versions.
+    ensure_box_budget(io, end_pos, 4 + 4)?;
+    let (_version, flags) = boxes::read_full_box_header(io)?;
+    let entry_count = io.read_u32be()?;
+    // The data offset is signed (ISO 14496-12 8.8.8.1); FFmpeg reads it into a
+    // signed int, and a backward offset must stay a backward offset.
+    let data_offset = if flags & TRUN_DATA_OFFSET != 0 {
+        ensure_box_budget(io, end_pos, 4)?;
+        io.read_u32be()? as i32
+    } else {
+        0
+    };
+    let first_sample_flags = if flags & TRUN_FIRST_SAMPLE_FLAGS != 0 {
+        ensure_box_budget(io, end_pos, 4)?;
+        io.read_u32be()?
+    } else {
+        traf.flags
+    };
+
+    // Reject zero-size samples unless the trun carries explicit sizes, like
+    // mov_read_trun() does before allocating.
+    if entry_count > 0 && traf.size == 0 && flags & TRUN_SAMPLE_SIZE == 0 {
+        return Err(Error::InvalidData);
+    }
+
+    let entry_size: u64 = 4 * u64::from((flags & TRUN_SAMPLE_DURATION != 0) as u8)
+        + 4 * u64::from((flags & TRUN_SAMPLE_SIZE != 0) as u8)
+        + 4 * u64::from((flags & TRUN_SAMPLE_FLAGS != 0) as u8)
+        + 4 * u64::from((flags & TRUN_SAMPLE_CTS != 0) as u8);
+
+    // Bound the entry count the way mov_read_trun() does: the sample index
+    // cannot hold more entries than the input can hold (file size minus the
+    // samples already indexed), and with per-entry fields the trun box must
+    // also contain the declared table. A run with only defaults (entry_size
+    // == 0) is bounded by the cumulative index budget and by its referenced
+    // media range below.
+    let existing = track
+        .initial_sample_count()
+        .saturating_add(track.frag_samples.len() as u64);
+    let mut max_entries = file_size.saturating_sub(existing);
+    if let Some(entries_in_box) = end_pos.saturating_sub(io.tell()?).checked_div(entry_size) {
+        max_entries = max_entries.min(entries_in_box);
+    }
+    if u64::from(entry_count) > max_entries {
+        return Err(Error::InvalidData);
+    }
+
+    let mut offset = if flags & TRUN_DATA_OFFSET != 0 {
+        traf.base_data_offset
+            .checked_add_signed(i64::from(data_offset))
+            .ok_or(Error::InvalidData)?
+    } else {
+        run_base
+    };
+    if entry_size == 0 && entry_count > 0 {
+        let referenced = u64::from(entry_count).saturating_mul(u64::from(traf.size));
+        let end = offset.checked_add(referenced).ok_or(Error::InvalidData)?;
+        if end > file_size {
+            return Err(Error::InvalidData);
+        }
+    }
+    // DTS: continue after the previous trun, else use tfdt, else the end of
+    // the previous fragment, else the end of the initial sample table.
+    let mut dts = next_dts
+        .take()
+        .or_else(|| traf.tfdt.map(|t| t as i64))
+        .unwrap_or_else(|| {
+            track.frag_samples.last().map_or_else(
+                || {
+                    let init_end = track.initial_samples_end_dts();
+                    if init_end > 0 { init_end } else { 0 }
+                },
+                |s| s.dts + s.duration as i64,
+            )
+        });
+
+    for i in 0..entry_count {
+        // The budget check above guarantees the declared table fits; keep the
+        // per-entry guard so a lying entry_count can never accept a short
+        // prefix silently.
+        if io.tell()?.saturating_add(entry_size) > end_pos {
+            return Err(Error::InvalidData);
+        }
+        let duration = if flags & TRUN_SAMPLE_DURATION != 0 {
+            io.read_u32be()?
+        } else {
+            traf.duration
+        };
+        let size = if flags & TRUN_SAMPLE_SIZE != 0 {
+            io.read_u32be()?
+        } else {
+            traf.size
+        };
+        let sample_flags = if flags & TRUN_SAMPLE_FLAGS != 0 {
+            io.read_u32be()?
+        } else if i == 0 {
+            first_sample_flags
+        } else {
+            traf.flags
+        };
+        let cts_offset = if flags & TRUN_SAMPLE_CTS != 0 {
+            io.read_u32be()? as i32
+        } else {
+            0
+        };
+
+        track.frag_samples.push(SampleEntry {
+            offset,
+            size,
+            dts,
+            cts_offset,
+            duration,
+            is_keyframe: sample_flags
+                & (FRAG_SAMPLE_FLAG_IS_NON_SYNC | FRAG_SAMPLE_FLAG_DEPENDS_YES)
+                == 0,
+            stsd_index: traf.stsd_id,
+            trim_start: 0,
+            trim_end: 0,
+        });
+        dts += duration as i64;
+        offset += size as u64;
+    }
+
+    *next_dts = Some(dts);
+    Ok(offset)
 }
 
 // ---------------------------------------------------------------------------
@@ -1548,8 +2023,10 @@ mod tests {
         params.extradata = test_avcc();
         let stream = Stream::new(0, params);
 
-        let mut muxer =
-            crate::muxer::Mp4Muxer::with_options(crate::muxer::Mp4MuxerOptions { faststart: true });
+        let mut muxer = crate::muxer::Mp4Muxer::with_options(crate::muxer::Mp4MuxerOptions {
+            faststart: true,
+            ..Default::default()
+        });
         let file_io = FileIo::create(path).expect("create file");
         let mut io = BufferedIo::new(Box::new(file_io));
         muxer.write_header(&mut io, &[stream]).unwrap();

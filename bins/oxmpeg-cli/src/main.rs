@@ -42,6 +42,7 @@ use oxmpeg_codec_hevc_dsp as _;
 use oxmpeg_codec_hevc_ps as _;
 use oxmpeg_codec_hevc_refs as _;
 use oxmpeg_codec_mjpeg as _;
+use oxmpeg_codec_movtext as _;
 use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
@@ -87,6 +88,8 @@ use oxmpeg_format_mxf as _;
 use oxmpeg_format_ogg as _;
 use oxmpeg_format_png as _;
 use oxmpeg_format_rawvideo as _;
+use oxmpeg_format_subtitle_demux as _;
+use oxmpeg_format_subtitle_mux as _;
 use oxmpeg_format_wav as _;
 use oxmpeg_format_webm as _;
 use oxmpeg_format_webp as _;
@@ -1649,7 +1652,7 @@ fn print_usage() {
     println!("  -shortest              finish when the shortest selected stream ends");
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");
     println!("  -metadata key=value    set output metadata");
-    println!("  -movflags +flag        container flags (parsed; muxer options not exposed yet)");
+    println!("  -movflags +flag        container flags (e.g. +faststart, +frag_keyframe)");
     println!();
     println!("Codec-private options of the form -key value are passed to the encoder.");
     println!();
@@ -2414,10 +2417,10 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         complex_plan = Some(plan);
     }
 
-    // Matroska and WebM are the muxers that can carry subtitle tracks;
-    // default mappings only pick subtitles for them (FFmpeg's
-    // map_auto_subtitle() requires a muxer subtitle encoder).
-    let mux_subtitles = matches!(format_name.as_str(), "matroska" | "webm");
+    // Subtitles are auto-mapped only when the muxer can carry them: FFmpeg's
+    // map_auto_subtitle() checks the output format's subtitle codec.
+    let mux_subtitles = format_registry::find_muxer_by_name(&format_name)
+        .is_some_and(|factory| factory.descriptor().subtitle_codec != CodecId::None);
     let selections = if let Some(plan) = &complex_plan {
         vec![InputSelection {
             file: plan.source_file,
@@ -2468,13 +2471,6 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
             "-af cannot be used with stream copy (-c:a copy)".into(),
         ));
     }
-    if !opts.movflags.is_empty() {
-        eprintln!(
-            "Warning: -movflags {:?} is parsed but muxer options are not exposed by the framework yet",
-            opts.movflags
-        );
-    }
-
     // Build the muxer stream list and the per-input pipelines.
     let mut output_streams: Vec<Stream> = Vec::new();
     let mut pipelines: Vec<SelectionPipeline> = Vec::with_capacity(selections.len());
@@ -2498,8 +2494,20 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         .find(|i| !i.chapters.is_empty())
         .map(|i| i.chapters.as_slice())
         .unwrap_or(&[]);
-    let mut output =
-        OutputContext::create_with_chapters(output_path, &format_name, &output_streams, chapters)?;
+    // Muxer options (-movflags ...) are applied before the header is written,
+    // like FFmpeg's av_dict_set() on the output context.
+    let muxer_options: Vec<(String, String)> = if opts.movflags.is_empty() {
+        Vec::new()
+    } else {
+        vec![("movflags".to_string(), opts.movflags.join("+"))]
+    };
+    let mut output = OutputContext::create_with_options_and_chapters(
+        output_path,
+        &format_name,
+        &output_streams,
+        &muxer_options,
+        chapters,
+    )?;
 
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;
@@ -2885,9 +2893,14 @@ fn build_pipeline(
             }
 
             // Subtitle timestamps are microseconds (AV_TIME_BASE), like
-            // FFmpeg's AVSubtitle pts and the adapters' carrier frames.
+            // FFmpeg's AVSubtitle pts and the adapters' carrier frames. The
+            // packet loop rescales them from the stream time base before
+            // decoding, so the decoder's parameters carry that same base:
+            // leaving the demuxer's time base here would rescale twice.
             let subtitle_time_base = Rational::new(1, 1_000_000);
-            let dec = DecoderBuilder::new(in_params.clone()).open().map_err(|e| {
+            let mut dec_params = in_params.clone();
+            dec_params.time_base = subtitle_time_base;
+            let dec = DecoderBuilder::new(dec_params).open().map_err(|e| {
                 Error::Other(format!(
                     "Cannot decode subtitle stream #{idx} ({}): {e}; use -c:s copy to remux it",
                     in_params.codec_id.name()

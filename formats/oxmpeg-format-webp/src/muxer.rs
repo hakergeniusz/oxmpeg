@@ -143,6 +143,16 @@ mod tests {
     }
 
     #[test]
+    fn inner_bytes_passes_framed_vp8_through() {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(b"VP8 ");
+        chunk.extend_from_slice(&3u32.to_le_bytes());
+        chunk.extend_from_slice(&[1, 2, 3]);
+        chunk.push(0);
+        assert_eq!(inner_bytes(&chunk).unwrap(), chunk);
+    }
+
+    #[test]
     fn inner_bytes_strips_riff_and_vp8x() {
         let mut file = Vec::new();
         file.extend_from_slice(b"RIFF");

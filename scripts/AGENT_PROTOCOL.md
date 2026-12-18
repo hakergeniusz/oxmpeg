@@ -30,11 +30,11 @@ Conformance assets in `/var/cache/zstd5/wedeo-ref/` are read-only.
 
 Large temp artifacts (raw YUV decodes, hundreds of MB per vector) do not follow
 `TMPDIR`: `scripts/oxmpeg_utils.py` (`large_temp_dir()`) resolves
-`$OXMPEG_TMP_DIR` first, then the shared scratch
-`/mnt/remote-cache/rust-build-cache/wedeo/tmp`, then `TMPDIR`, then the system
-temp dir. Keep multi-hundred-MB dumps off the nearly-full local nvme; export
-`OXMPEG_TMP_DIR` explicitly if the shared scratch is not usable on your box.
-Temp files are removed after each vector.
+`$OXMPEG_TMP_DIR` first, then the shared scratch `/var/cache/zstd5/tmp`, then
+`TMPDIR`, then the system temp dir. The shared scratch is local btrfs: the CIFS
+build cache (`/mnt/remote-cache/rust-build-cache/wedeo/tmp`) is not used for temp
+because a stalled mount hangs a run for minutes; point `OXMPEG_TMP_DIR` there
+explicitly only if local disk is tight. Temp files are removed after each vector.
 
 ## Implementation contract
 

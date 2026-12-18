@@ -300,6 +300,7 @@ mod tests {
     use oxmpeg_format::id3v2;
     use oxmpeg_format::io::IoContext;
     use std::io::SeekFrom;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// In-memory `IoContext` so the tests do not touch the filesystem.
@@ -724,8 +725,23 @@ mod tests {
         }
         muxer.write_trailer(&mut io).unwrap();
 
-        let mut data = vec![0u8; expected.len()];
-        io.read_exact(&mut data).unwrap();
+        // The only open handle is this test's own O_RDWR one, so the FIFO
+        // never reports EOF. A plain read_exact would block the whole shard
+        // forever if the muxer wrote even one byte less than expected; read on
+        // a worker and bound the wait so a short write fails with a message
+        // instead of hanging CI.
+        let length = expected.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut data = vec![0u8; length];
+            let result = io.read_exact(&mut data);
+            let _ = tx.send((result, data));
+        });
+        let (result, data) = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("reading the FIFO timed out: the muxer wrote fewer bytes than expected");
+        result.unwrap();
+        reader.join().unwrap();
         assert_eq!(
             data, expected,
             "FIFO output must match the in-memory output"
@@ -865,14 +881,34 @@ mod tests {
     // --- Reference demuxer (ffmpeg/ffprobe) validation -----------------------
 
     /// A unique scratch directory under `TMPDIR`, removed on drop.
+    ///
+    /// The name cannot rely on the process id alone: PIDs repeat over time and
+    /// across container namespaces, and `create_dir_all` would silently reuse
+    /// a stale directory left by a crashed run. Create exclusively and retry
+    /// with the next sequence number, so each test owns exactly the directory
+    /// it created (and its `Drop` never deletes another process's files).
     struct Scratch(std::path::PathBuf);
+
+    static SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("oxmpeg-mp3-xing-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            let base = std::env::temp_dir();
+            std::fs::create_dir_all(&base).unwrap();
+            loop {
+                let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = base.join(format!(
+                    "oxmpeg-mp3-xing-{name}-{}-{seq}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        panic!("cannot create scratch directory {}: {err}", dir.display())
+                    }
+                }
+            }
         }
 
         fn path(&self, name: &str) -> String {
@@ -975,6 +1011,17 @@ mod tests {
         else {
             return;
         };
+        // The source is encoded with libmp3lame. A runner whose FFmpeg has no
+        // such encoder (distro builds can differ) must skip, not fail.
+        let Ok(encoders) = std::process::Command::new(&ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+        else {
+            return;
+        };
+        if !String::from_utf8_lossy(&encoders.stdout).contains("libmp3lame") {
+            return;
+        }
         let dir = Scratch::new("ffprobe");
         let src = dir.path("source.mp3");
         let status = std::process::Command::new(&ffmpeg)
@@ -1034,6 +1081,19 @@ mod tests {
         let source_duration = ffprobe_duration(&ffprobe, &src);
         let muxed_duration = ffprobe_duration(&ffprobe, &out);
         let frame_duration = 1152.0 / 44100.0;
+        // The Xing header carries the frame count, so the reference demuxer
+        // reports exactly frames * frame_duration for the muxed file (measured
+        // with FFmpeg 8.0.1 and 9.1). Assert that directly: it is the property
+        // this muxer owns, independent of encoder delay heuristics in the
+        // source's own LAME header.
+        assert!(
+            (muxed_duration - frames.len() as f64 * frame_duration).abs() <= frame_duration / 2.0,
+            "muxed duration {muxed_duration:.4}s does not match {} frames ({:.4}s)",
+            frames.len(),
+            frames.len() as f64 * frame_duration
+        );
+        // The source and the remux must stay within two frames of each other:
+        // we copy every audio frame and only drop/rebuild the metadata frame.
         assert!(
             (source_duration - muxed_duration).abs() <= 2.0 * frame_duration,
             "duration drifted: source {source_duration:.4}s, muxed {muxed_duration:.4}s"
