@@ -81,6 +81,23 @@ Flat profile, so these are self times with no caller attribution.
 is libc memory routines. `complete_in_flight` includes the `fdc_to_frame`
 output copy.)
 
+## 2-wide hi-depth chroma kernel (2026-12-18, at `bfea668a`)
+
+The high-depth inter path always predicts 2-sample-wide chroma blocks, so the
+generic interior kernel paid per-sample address arithmetic and spilled the four
+bilinear weights. `mc_chroma_u16_w2` unrolls that width: it keeps the weights in
+registers, reuses the overlapping source samples between the two outputs, and
+specializes the `d != 0`, 2-tap and pure-copy weight cases.
+
+| Metric (hi422_10bit_1080p, 1 thread) | Before | After | Delta |
+|---|---:|---:|---:|
+| Instructions (median of 3) | 13,236,588,497 | 12,905,792,635 | -330,795,862 (-2.50%) |
+| `mc::mc_chroma_u16` self time | 9.70% | 7.94% | about -20% in-function |
+
+Output is bit-identical (`framecrc` md5 `c627d09ba15a076ec2c76272884550d5`
+before and after, also identical on `Hi422FR10_SONY_B` and
+`Hi422FR13_SONY_B`), and the h264 crate's 351 tests pass.
+
 ## Comparison with the 2026-11-27 profile
 
 Same vector (`src19td.IBP.264`) and same single-thread setting, but a shared
