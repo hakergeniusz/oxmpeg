@@ -51,6 +51,7 @@ use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
 use oxmpeg_codec_webp as _;
 use oxmpeg_encoder_aac as _;
+use oxmpeg_encoder_flac as _;
 use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
 use oxmpeg_encoder_mp2 as _;
