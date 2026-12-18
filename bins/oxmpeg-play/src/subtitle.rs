@@ -1,9 +1,10 @@
-//! Text subtitle rendering for the player.
+//! Subtitle rendering for the player.
 //!
-//! Subtitles are decoded into [`SubtitleCue`]s and drawn directly into the
-//! decoded YUV frame before it is uploaded to the GPU. There is no font crate
-//! in the workspace, so the text uses a built-in 5x7 bitmap font scaled to the
-//! frame height; the glyphs are solid luma on a dark box.
+//! Text subtitles are drawn with a built-in 5x7 bitmap font scaled to the
+//! frame height; bitmap subtitles (PGS, DVB, VobSub) arrive from their
+//! decoders as straight-alpha RGBA canvases and are converted to the frame's
+//! YUV (same matrix and range the display shader inverts) and alpha-blended
+//! onto the decoded frame before it is uploaded to the GPU.
 
 use crate::VideoFrame;
 
@@ -12,14 +13,96 @@ use crate::VideoFrame;
 pub struct SubtitleCue {
     pub start: f64,
     pub end: f64,
-    pub text: String,
+    pub content: CueContent,
     /// Playback serial the cue was decoded under (see `seek`).
     pub serial: u64,
 }
 
-/// Bounding box of the rendered text, in luma pixels.
+/// What a cue draws.
+#[derive(Debug, Clone)]
+pub enum CueContent {
+    /// Text, laid out with the built-in bitmap font.
+    Text(String),
+    /// A decoded bitmap subtitle (PGS/DVB/VobSub) as an RGBA overlay.
+    Bitmap(BitmapOverlay),
+    /// A bitmap display set with nothing visible (a PGS erase, or a fully
+    /// transparent canvas). It ends earlier bitmap cues but draws nothing.
+    ClearBitmap,
+}
+
+/// A decoded bitmap subtitle, cropped to its painted area.
+///
+/// The decoders compose objects onto a canvas: for PGS and DVB that canvas is
+/// the video-sized display; the VobSub decoder reports only the subpicture
+/// bounding box, so its on-screen origin is not known here and the player
+/// places small canvases bottom-centered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmapOverlay {
+    /// Straight-alpha RGBA pixels, `width * height * 4` bytes, row-major.
+    pub rgba: Vec<u8>,
+    /// Cropped width in pixels.
+    pub width: u32,
+    /// Cropped height in pixels.
+    pub height: u32,
+    /// Top-left of the painted area inside the decoder canvas.
+    pub canvas_x: u32,
+    /// Top-left of the painted area inside the decoder canvas.
+    pub canvas_y: u32,
+    /// Width of the full decoder canvas (usually the video width).
+    pub canvas_width: u32,
+    /// Height of the full decoder canvas (usually the video height).
+    pub canvas_height: u32,
+}
+
+impl BitmapOverlay {
+    /// Crop a full-canvas RGBA buffer to its non-transparent bounding box.
+    ///
+    /// Returns `None` when the canvas is empty or fully transparent (the
+    /// caller treats that as an erase).
+    pub fn from_canvas(rgba: &[u8], width: u32, height: u32) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let stride = width as usize * 4;
+        if rgba.len() < stride * height as usize {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        for y in 0..height as usize {
+            let row = &rgba[y * stride..(y + 1) * stride];
+            for x in 0..width as usize {
+                if row[x * 4 + 3] != 0 {
+                    x0 = x0.min(x as u32);
+                    y0 = y0.min(y as u32);
+                    x1 = x1.max(x as u32);
+                    y1 = y1.max(y as u32);
+                }
+            }
+        }
+        if x0 == u32::MAX {
+            return None;
+        }
+        let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+        let mut cropped = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for y in y0..=y1 {
+            let start = y as usize * stride + x0 as usize * 4;
+            cropped.extend_from_slice(&rgba[start..start + w as usize * 4]);
+        }
+        Some(Self {
+            rgba: cropped,
+            width: w,
+            height: h,
+            canvas_x: x0,
+            canvas_y: y0,
+            canvas_width: width,
+            canvas_height: height,
+        })
+    }
+}
+
+/// Rectangle drawn by an overlay, in luma pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextBox {
+pub struct OverlayRect {
     // The geometry is consumed by the overlay unit tests; playback only
     // cares whether anything was drawn.
     #[allow(dead_code)]
@@ -32,29 +115,88 @@ pub struct TextBox {
     pub height: u32,
 }
 
-/// Draw every cue active at `frame.pts_sec` over the frame, returning the text
-/// box when something was drawn.
-pub fn overlay_subtitles(frame: &mut VideoFrame, cues: &[SubtitleCue]) -> Option<TextBox> {
+impl OverlayRect {
+    /// Smallest rectangle covering both inputs.
+    fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = (self.x + self.width).max(other.x + other.width);
+        let bottom = (self.y + self.height).max(other.y + other.height);
+        Self {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        }
+    }
+}
+
+/// Add a cue to a list kept sorted by start time, applying bitmap replacement
+/// semantics: a new bitmap display set (or an explicit clear) ends every
+/// older bitmap cue still running at its start, because bitmap subtitles
+/// replace the whole canvas rather than stacking. A clear is not stored.
+pub fn insert_cue(cues: &mut Vec<SubtitleCue>, cue: SubtitleCue) {
+    if matches!(cue.content, CueContent::Bitmap(_) | CueContent::ClearBitmap) {
+        for old in cues.iter_mut() {
+            if matches!(old.content, CueContent::Bitmap(_))
+                && old.start <= cue.start
+                && old.end > cue.start
+            {
+                old.end = cue.start;
+            }
+        }
+    }
+    if matches!(cue.content, CueContent::ClearBitmap) {
+        return;
+    }
+    cues.push(cue);
+    cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+}
+
+/// Draw every cue active at `frame.pts_sec` over the frame, returning the
+/// rectangle drawn (the union when several overlays applied).
+pub fn overlay_subtitles(frame: &mut VideoFrame, cues: &[SubtitleCue]) -> Option<OverlayRect> {
+    let mut drawn: Option<OverlayRect> = None;
+
     let text = active_text(cues, frame.pts_sec);
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    if lines.is_empty() {
-        return None;
+    if !lines.is_empty()
+        && let Some(rect) = draw_lines(frame, &lines)
+    {
+        drawn = Some(rect);
     }
-    draw_lines(frame, &lines)
+
+    for cue in cues {
+        if frame.pts_sec < cue.start || frame.pts_sec >= cue.end {
+            continue;
+        }
+        if let CueContent::Bitmap(bitmap) = &cue.content
+            && let Some(rect) = blit_bitmap(frame, bitmap)
+        {
+            drawn = Some(match drawn {
+                Some(prev) => prev.union(rect),
+                None => rect,
+            });
+        }
+    }
+    drawn
 }
 
-/// Concatenate the text of all cues covering `pts` (end exclusive).
+/// Concatenate the text of all text cues covering `pts` (end exclusive).
 fn active_text(cues: &[SubtitleCue], pts: f64) -> String {
     let mut out = String::new();
     for cue in cues {
         if pts < cue.start || pts >= cue.end {
             continue;
         }
-        let text = clean_cue_text(&cue.text);
+        let CueContent::Text(raw) = &cue.content else {
+            continue;
+        };
+        let text = clean_cue_text(raw);
         let text = text.trim();
         if text.is_empty() {
             continue;
@@ -116,7 +258,7 @@ fn clean_cue_text(raw: &str) -> String {
 }
 
 /// Lay out and draw the lines, bottom-centered.
-fn draw_lines(frame: &mut VideoFrame, lines: &[&str]) -> Option<TextBox> {
+fn draw_lines(frame: &mut VideoFrame, lines: &[&str]) -> Option<OverlayRect> {
     let width = frame.width;
     let height = frame.height;
     if width == 0 || height == 0 {
@@ -171,7 +313,7 @@ fn draw_lines(frame: &mut VideoFrame, lines: &[&str]) -> Option<TextBox> {
         y = y.saturating_add(line_h);
     }
 
-    Some(TextBox {
+    Some(OverlayRect {
         x: box_x,
         y: box_y,
         width: box_w,
@@ -240,6 +382,133 @@ fn draw_glyph(frame: &mut VideoFrame, ch: char, x: u32, y: u32, scale: u32, luma
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Bitmap subtitle blit
+// ---------------------------------------------------------------------------
+
+/// Map the decoder canvas onto the video frame.
+///
+/// A canvas that fits the frame is drawn 1:1, bottom-centered (the usual
+/// subtitle placement, and the only sensible guess for VobSub whose origin is
+/// not carried by the frame). A canvas at least as large as the frame is a
+/// full-screen display and is scaled to fit, preserving aspect.
+fn canvas_placement(bitmap: &BitmapOverlay, frame_w: u32, frame_h: u32) -> (f64, f64, f64) {
+    let (cw, ch) = (bitmap.canvas_width as f64, bitmap.canvas_height as f64);
+    let (fw, fh) = (frame_w as f64, frame_h as f64);
+    if cw <= fw && ch <= fh {
+        (1.0, (fw - cw) / 2.0, fh - ch)
+    } else {
+        let scale = (fw / cw).min(fh / ch);
+        (scale, (fw - cw * scale) / 2.0, fh - ch * scale)
+    }
+}
+
+/// Alpha-blend one RGBA bitmap onto the frame's YUV planes.
+fn blit_bitmap(frame: &mut VideoFrame, bitmap: &BitmapOverlay) -> Option<OverlayRect> {
+    let (fw, fh) = (frame.width, frame.height);
+    if fw == 0 || fh == 0 || bitmap.width == 0 || bitmap.height == 0 {
+        return None;
+    }
+    let (scale, ox, oy) = canvas_placement(bitmap, fw, fh);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let map = |origin: f64, v: u32, limit: u32| -> u32 {
+        (origin + v as f64 * scale).round().clamp(0.0, limit as f64) as u32
+    };
+    let x0 = map(ox, bitmap.canvas_x, fw);
+    let x1 = map(ox, bitmap.canvas_x + bitmap.width, fw);
+    let y0 = map(oy, bitmap.canvas_y, fh);
+    let y1 = map(oy, bitmap.canvas_y + bitmap.height, fh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    let chroma_w = fw / 2;
+    let full_range = frame.full_range != 0;
+    let color_matrix = frame.color_matrix;
+    let mut painted = false;
+    for dy in y0..y1 {
+        for dx in x0..x1 {
+            // Nearest source pixel for this destination pixel.
+            let cx = ((dx as f64 + 0.5 - ox) / scale).floor() as i64;
+            let cy = ((dy as f64 + 0.5 - oy) / scale).floor() as i64;
+            let sx = cx - bitmap.canvas_x as i64;
+            let sy = cy - bitmap.canvas_y as i64;
+            if sx < 0 || sy < 0 || sx >= bitmap.width as i64 || sy >= bitmap.height as i64 {
+                continue;
+            }
+            let at = (sy as usize * bitmap.width as usize + sx as usize) * 4;
+            let pixel = &bitmap.rgba[at..at + 4];
+            let alpha = pixel[3];
+            if alpha == 0 {
+                continue;
+            }
+            let (y, u, v) = rgb_to_yuv(pixel[0], pixel[1], pixel[2], color_matrix, full_range);
+            blend_pixel(&mut frame.y_data, (dy * fw + dx) as usize, y, alpha);
+            if chroma_w > 0 {
+                let cidx = ((dy / 2) * chroma_w + dx / 2) as usize;
+                blend_pixel(&mut frame.u_data, cidx, u, alpha);
+                blend_pixel(&mut frame.v_data, cidx, v, alpha);
+            }
+            painted = true;
+        }
+    }
+    painted.then_some(OverlayRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
+/// Convert an RGB pixel to the frame's YUV, inverting the display shader's
+/// matrix and range so a bitmap subtitle shows its true colors.
+fn rgb_to_yuv(r: u8, g: u8, b: u8, color_matrix: u32, full_range: bool) -> (f32, f32, f32) {
+    // Normalized RGB: the matrix coefficients below assume 0..1 inputs.
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let (y, cb, cr) = if color_matrix == 1 {
+        // BT.709, matching the shader's HD branch.
+        (
+            0.2126 * r + 0.7152 * g + 0.0722 * b,
+            -0.114_572 * r - 0.385_428 * g + 0.5 * b,
+            0.5 * r - 0.454_153 * g - 0.045_847 * b,
+        )
+    } else {
+        // BT.601, the shader's default.
+        (
+            0.299 * r + 0.587 * g + 0.114 * b,
+            -0.168_736 * r - 0.331_264 * g + 0.5 * b,
+            0.5 * r - 0.418_688 * g - 0.081_312 * b,
+        )
+    };
+    let (scale, offset) = if full_range {
+        (255.0, 128.0)
+    } else {
+        (224.0, 128.0)
+    };
+    let luma = if full_range {
+        255.0 * y
+    } else {
+        16.0 + 219.0 * y
+    };
+    (
+        luma.clamp(0.0, 255.0),
+        (offset + scale * cb).clamp(0.0, 255.0),
+        (offset + scale * cr).clamp(0.0, 255.0),
+    )
+}
+
+/// Alpha-blend one plane sample: `value` at coverage `alpha` over the old one.
+fn blend_pixel(plane: &mut [u8], index: usize, value: f32, alpha: u8) {
+    let Some(dst) = plane.get_mut(index) else {
+        return;
+    };
+    let a = alpha as f32 / 255.0;
+    let blended = value * a + *dst as f32 * (1.0 - a);
+    *dst = blended.round().clamp(0.0, 255.0) as u8;
 }
 
 /// 5x7 bitmap glyph, one byte per row, bit 4 is the leftmost column.
@@ -431,9 +700,39 @@ mod tests {
         SubtitleCue {
             start,
             end,
-            text: text.to_string(),
+            content: CueContent::Text(text.to_string()),
             serial: 0,
         }
+    }
+
+    /// Solid `w x h` RGBA block with the given color and alpha.
+    fn block(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        rgba.iter()
+            .copied()
+            .cycle()
+            .take((w * h * 4) as usize)
+            .collect()
+    }
+
+    /// A canvas-sized RGBA buffer holding an opaque red `bw x bh` block at
+    /// `(bx, by)`.
+    fn canvas_with_block(
+        cw: u32,
+        ch: u32,
+        bx: u32,
+        by: u32,
+        bw: u32,
+        bh: u32,
+        rgba: [u8; 4],
+    ) -> Vec<u8> {
+        let mut canvas = vec![0u8; (cw * ch * 4) as usize];
+        for y in by..by + bh {
+            for x in bx..bx + bw {
+                let at = ((y * cw + x) * 4) as usize;
+                canvas[at..at + 4].copy_from_slice(&rgba);
+            }
+        }
+        canvas
     }
 
     #[test]
@@ -523,5 +822,215 @@ mod tests {
         frame.pts_sec = 1.0;
         assert!(overlay_subtitles(&mut frame, &[cue(0.5, 1.5, "   ")]).is_none());
         assert!(overlay_subtitles(&mut frame, &[]).is_none());
+    }
+
+    // -- bitmap overlay -----------------------------------------------------
+
+    fn bitmap_cue(start: f64, end: f64, bitmap: BitmapOverlay) -> SubtitleCue {
+        SubtitleCue {
+            start,
+            end,
+            content: CueContent::Bitmap(bitmap),
+            serial: 0,
+        }
+    }
+
+    #[test]
+    fn fully_transparent_canvas_crops_to_nothing() {
+        let canvas = block(8, 4, [255, 0, 0, 0]);
+        assert!(BitmapOverlay::from_canvas(&canvas, 8, 4).is_none());
+        assert!(BitmapOverlay::from_canvas(&[], 0, 0).is_none());
+    }
+
+    #[test]
+    fn canvas_crop_keeps_only_the_painted_area() {
+        // Opaque 2x1 green block at (3, 1) on a 6x3 canvas.
+        let canvas = canvas_with_block(6, 3, 3, 1, 2, 1, [0, 255, 0, 255]);
+        let bmp = BitmapOverlay::from_canvas(&canvas, 6, 3).expect("painted");
+        assert_eq!((bmp.width, bmp.height), (2, 1));
+        assert_eq!((bmp.canvas_x, bmp.canvas_y), (3, 1));
+        assert_eq!((bmp.canvas_width, bmp.canvas_height), (6, 3));
+        assert_eq!(bmp.rgba.len(), 2 * 4);
+    }
+
+    #[test]
+    fn bitmap_blit_changes_pixels_only_inside_the_subtitle_rect() {
+        // Canvas equals the frame, opaque red block at (10, 20), 8x4.
+        let canvas = canvas_with_block(64, 48, 10, 20, 8, 4, [255, 0, 0, 255]);
+        let bmp = BitmapOverlay::from_canvas(&canvas, 64, 48).expect("painted");
+        let mut frame = test_frame(64, 48);
+        frame.pts_sec = 1.0;
+        let rect = overlay_subtitles(&mut frame, &[bitmap_cue(0.5, 1.5, bmp)]).expect("drawn");
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (10, 20, 8, 4));
+
+        for y in 0..48 {
+            for x in 0..64 {
+                let inside = (10..18).contains(&x) && (20..24).contains(&y);
+                let luma = frame.y_data[(y * 64 + x) as usize];
+                if inside {
+                    // Red, BT.601 limited: Y = 16 + 219 * 0.299 ~= 82.
+                    assert!((80..=83).contains(&luma), "red luma at ({x},{y}): {luma}");
+                } else {
+                    assert_eq!(luma, 128, "luma changed outside the rect at ({x},{y})");
+                    assert_eq!(frame.u_data[((y / 2) * 32 + x / 2) as usize], 200);
+                }
+            }
+        }
+        // Chroma inside: Cb ~= 90, Cr ~= 240 (BT.601 limited, red).
+        let cidx = ((21 / 2) * 32 + 11 / 2) as usize;
+        assert!(
+            (89..=91).contains(&frame.u_data[cidx]),
+            "cb {}",
+            frame.u_data[cidx]
+        );
+        assert!(
+            (239..=241).contains(&frame.v_data[cidx]),
+            "cr {}",
+            frame.v_data[cidx]
+        );
+    }
+
+    #[test]
+    fn alpha_zero_leaves_the_frame_untouched() {
+        // Opaque block first so the crop exists, then zero its alpha: the
+        // canvas is fully transparent and must not produce an overlay.
+        let canvas = block(8, 4, [255, 0, 0, 0]);
+        assert!(BitmapOverlay::from_canvas(&canvas, 8, 4).is_none());
+
+        // Even if a bitmap with zero alpha reached the blit, nothing changes.
+        let bmp = BitmapOverlay {
+            rgba: block(8, 4, [255, 0, 0, 0]),
+            width: 8,
+            height: 4,
+            canvas_x: 10,
+            canvas_y: 10,
+            canvas_width: 64,
+            canvas_height: 48,
+        };
+        let mut frame = test_frame(64, 48);
+        frame.pts_sec = 1.0;
+        assert!(overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).is_none());
+        assert!(frame.y_data.iter().all(|&p| p == 128));
+        assert!(frame.u_data.iter().all(|&p| p == 200));
+        assert!(frame.v_data.iter().all(|&p| p == 200));
+    }
+
+    #[test]
+    fn alpha_255_replaces_the_destination_pixel() {
+        // Fully opaque white over the frame's grey: the result must be the
+        // converted white, not a mix with the old value.
+        let canvas = canvas_with_block(16, 8, 2, 2, 4, 4, [255, 255, 255, 255]);
+        let bmp = BitmapOverlay::from_canvas(&canvas, 16, 8).expect("painted");
+        let mut frame = test_frame(16, 8);
+        frame.pts_sec = 1.0;
+        overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).expect("drawn");
+        // Limited-range white: Y = 235, chroma neutral.
+        assert_eq!(frame.y_data[(3 * 16 + 3) as usize], 235);
+        assert_eq!(frame.u_data[8 + 1], 128);
+        assert_eq!(frame.v_data[8 + 1], 128);
+        // Outside the rect the grey frame is untouched.
+        assert_eq!(frame.y_data[0], 128);
+    }
+
+    #[test]
+    fn partial_alpha_blends_towards_the_subtitle_color() {
+        let half = BitmapOverlay {
+            rgba: block(2, 2, [255, 255, 255, 128]),
+            width: 2,
+            height: 2,
+            canvas_x: 0,
+            canvas_y: 0,
+            canvas_width: 16,
+            canvas_height: 8,
+        };
+        let mut frame = test_frame(16, 8);
+        frame.pts_sec = 1.0;
+        overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, half)]).expect("drawn");
+        let y = frame.y_data[0];
+        // Halfway from 128 to 235.
+        assert!((180..=183).contains(&y), "blended luma {y}");
+    }
+
+    #[test]
+    fn full_screen_canvas_is_scaled_to_the_frame() {
+        // 32x24 canvas drawn onto a 16x12 frame: scale 0.5.
+        let canvas = canvas_with_block(32, 24, 8, 8, 4, 4, [255, 0, 0, 255]);
+        let bmp = BitmapOverlay::from_canvas(&canvas, 32, 24).expect("painted");
+        let mut frame = test_frame(16, 12);
+        frame.pts_sec = 1.0;
+        let rect = overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).expect("drawn");
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (4, 4, 2, 2));
+    }
+
+    #[test]
+    fn small_canvas_is_placed_bottom_centered() {
+        // 4x2 canvas on a 64x48 frame: centered horizontally, at the bottom.
+        let canvas = canvas_with_block(4, 2, 1, 0, 2, 1, [255, 0, 0, 255]);
+        let bmp = BitmapOverlay::from_canvas(&canvas, 4, 2).expect("painted");
+        let mut frame = test_frame(64, 48);
+        frame.pts_sec = 1.0;
+        let rect = overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).expect("drawn");
+        assert_eq!((rect.x, rect.y), (30 + 1, 46));
+        // Red, BT.601 limited: Y = 16 + 219 * 0.299 = 81.5, rounded.
+        assert!((81..=82).contains(&frame.y_data[(46 * 64 + 31) as usize]));
+    }
+
+    #[test]
+    fn full_range_and_bt709_use_the_frame_parameters() {
+        // Pure red in full-range BT.709: Y = 0.2126 * 255 ~= 54,
+        // Cb = 128 + 255 * -0.114572 ~= 99, Cr = 128 + 255 * 0.5 ~= 255.
+        let (y, u, v) = rgb_to_yuv(255, 0, 0, 1, true);
+        assert!((53..=55).contains(&(y.round() as u32)), "y {y}");
+        assert!((98..=100).contains(&(u.round() as u32)), "u {u}");
+        assert!(v > 254.0, "v {v}");
+        // Limited-range BT.601 red: Y ~= 82, Cb ~= 90, Cr ~= 240.
+        let (y, u, v) = rgb_to_yuv(255, 0, 0, 0, false);
+        assert!((81..=83).contains(&(y.round() as u32)), "y {y}");
+        assert!((89..=91).contains(&(u.round() as u32)), "u {u}");
+        assert!((239..=241).contains(&(v.round() as u32)), "v {v}");
+    }
+
+    #[test]
+    fn a_new_bitmap_ends_the_previous_one() {
+        let first = BitmapOverlay::from_canvas(
+            &canvas_with_block(8, 4, 0, 0, 2, 2, [255, 0, 0, 255]),
+            8,
+            4,
+        )
+        .unwrap();
+        let second = BitmapOverlay::from_canvas(
+            &canvas_with_block(8, 4, 4, 0, 2, 2, [0, 255, 0, 255]),
+            8,
+            4,
+        )
+        .unwrap();
+        let mut cues = Vec::new();
+        insert_cue(&mut cues, bitmap_cue(1.0, 4.0, first));
+        insert_cue(&mut cues, bitmap_cue(2.0, 5.0, second));
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].end, 2.0, "older bitmap cue is truncated");
+    }
+
+    #[test]
+    fn a_clear_ends_the_previous_bitmap_without_being_stored() {
+        let bmp = BitmapOverlay::from_canvas(
+            &canvas_with_block(8, 4, 0, 0, 2, 2, [255, 0, 0, 255]),
+            8,
+            4,
+        )
+        .unwrap();
+        let mut cues = Vec::new();
+        insert_cue(&mut cues, bitmap_cue(1.0, 4.0, bmp));
+        insert_cue(
+            &mut cues,
+            SubtitleCue {
+                start: 2.0,
+                end: 2.0,
+                content: CueContent::ClearBitmap,
+                serial: 0,
+            },
+        );
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].end, 2.0);
     }
 }
