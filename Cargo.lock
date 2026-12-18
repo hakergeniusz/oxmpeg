@@ -2475,6 +2475,7 @@ dependencies = [
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-codec-hevc-refs",
  "oxmpeg-codec-mjpeg",
+ "oxmpeg-codec-movtext",
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
@@ -2525,6 +2526,8 @@ dependencies = [
  "oxmpeg-format-ogg",
  "oxmpeg-format-png",
  "oxmpeg-format-rawvideo",
+ "oxmpeg-format-subtitle-demux",
+ "oxmpeg-format-subtitle-mux",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
@@ -2655,6 +2658,15 @@ dependencies = [
  "oxmpeg-core",
  "oxmpeg-limits",
  "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-movtext"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
 ]
 
 [[package]]
@@ -3321,6 +3333,17 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+]
+
+[[package]]
+name = "oxmpeg-format-subtitle-demux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
 ]
 
 [[package]]

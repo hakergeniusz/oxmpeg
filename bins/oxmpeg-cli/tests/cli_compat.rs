@@ -2066,7 +2066,9 @@ fn subtitle_stream_mapping_and_transcoding_end_to_end() {
         assert_eq!(cues, vec!["Hello oxmpeg", "Second cue"]);
     }
 
-    // -c:s srt: decode to cues and re-encode; timings survive.
+    // -c:s srt: decode to cues and re-encode; the encoder writes the cue body
+    // (the muxer owns the index and timing line) and timings survive in the
+    // packet timestamps.
     let encoded = dir.join("encoded.mkv");
     run(
         &[
@@ -2082,13 +2084,9 @@ fn subtitle_stream_mapping_and_transcoding_end_to_end() {
     let packets = read_subtitle_packets(&encoded);
     assert_eq!(packets.len(), 2);
     let first = String::from_utf8_lossy(&packets[0].1).into_owned();
-    assert!(first.contains("00:00:01,000 --> 00:00:03,000"), "{first:?}");
-    assert!(first.contains("Hello oxmpeg"), "{first:?}");
+    assert_eq!(first, "Hello oxmpeg");
     let second = String::from_utf8_lossy(&packets[1].1).into_owned();
-    assert!(
-        second.contains("00:00:04,000 --> 00:00:05,500"),
-        "{second:?}"
-    );
+    assert_eq!(second, "Second cue");
     let texts = decode_subtitle_texts(&encoded);
     assert_eq!(texts, vec!["Hello oxmpeg", "Second cue"], "{texts:?}");
 
@@ -2131,6 +2129,165 @@ fn subtitle_stream_mapping_and_transcoding_end_to_end() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Parse the timing line of an SRT event, returning (start_ms, end_ms).
+fn parse_srt_timing(line: &str) -> Option<(i64, i64)> {
+    let (left, right) = line.split_once("-->")?;
+    let end = right.split_whitespace().next()?;
+    Some((parse_srt_timestamp(left.trim())?, parse_srt_timestamp(end)?))
+}
+
+fn parse_srt_timestamp(text: &str) -> Option<i64> {
+    let normalized = text.replace(',', ".");
+    let mut parts = normalized.split(':');
+    let hours: i64 = parts.next()?.trim().parse().ok()?;
+    let minutes: i64 = parts.next()?.trim().parse().ok()?;
+    let seconds: f64 = parts.next()?.trim().parse().ok()?;
+    Some((hours * 60 + minutes) * 60 * 1000 + (seconds * 1000.0).round() as i64)
+}
+
+/// (start_ms, end_ms, body) of every SRT event, tags stripped.
+fn parse_srt_events(text: &str) -> Vec<(i64, i64, String)> {
+    fn strip_tags(line: &str) -> String {
+        let mut out = String::new();
+        let mut in_tag = false;
+        for c in line.chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' if in_tag => in_tag = false,
+                _ if !in_tag => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    let mut events = Vec::new();
+    let mut current: Option<(i64, i64, Vec<String>)> = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            if let Some((start, end, body)) = current.take() {
+                events.push((start, end, body.join("\n")));
+            }
+            continue;
+        }
+        if let Some((start, end)) = parse_srt_timing(line) {
+            if let Some((prev_start, prev_end, body)) = current.take() {
+                events.push((prev_start, prev_end, body.join("\n")));
+            }
+            current = Some((start, end, Vec::new()));
+        } else if let Some((_, _, body)) = current.as_mut() {
+            body.push(strip_tags(line));
+        }
+    }
+    if let Some((start, end, body)) = current {
+        events.push((start, end, body.join("\n")));
+    }
+    events
+}
+
+/// Whether the system FFmpeg is installed.
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Extract the first subtitle stream of `path` as SRT text with FFmpeg.
+fn ffmpeg_extract_srt(path: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:s:0", "-f", "srt", "-"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// SRT -> MP4 mov_text -> SRT through the CLI binary, checked against the
+/// FFmpeg reference extraction in both directions.
+#[test]
+fn mov_text_subtitle_transcode_end_to_end() {
+    use oxmpeg_core::codec_id::CodecId;
+    use std::process::Command;
+
+    const SRT: &str = "1\n00:00:01,000 --> 00:00:02,500\nHello oxmpeg\n\n\
+                       2\n00:00:05,250 --> 00:00:07,000\nSecond cue\n\n\
+                       3\n00:00:10,004 --> 00:00:12,006\nTwo lines\nsecond line\n";
+    let expected = vec![
+        (1_000, 2_500, "Hello oxmpeg".to_string()),
+        (5_250, 7_000, "Second cue".to_string()),
+        (10_004, 12_006, "Two lines\nsecond line".to_string()),
+    ];
+
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-movtext-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.srt");
+    std::fs::write(&input, SRT).unwrap();
+
+    let run = |args: &[&str], output: &std::path::Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .args(args)
+            .arg(output)
+            .arg("-y")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // SRT -> MP4 mov_text.
+    let mp4 = dir.join("movtext.mp4");
+    run(&["-i", input.to_str().unwrap(), "-c:s", "mov_text"], &mp4);
+    let data = std::fs::read(&mp4).unwrap();
+    assert!(
+        data.windows(4).any(|w| w == b"tx3g"),
+        "tx3g sample entry missing from the MP4"
+    );
+    let packets = read_subtitle_packets(&mp4);
+    assert!(!packets.is_empty());
+    assert!(packets.iter().all(|(id, _)| *id == CodecId::SubMovText));
+
+    // MP4 mov_text -> SRT.
+    let back = dir.join("back.srt");
+    run(&["-i", mp4.to_str().unwrap(), "-c:s", "srt"], &back);
+    let events = parse_srt_events(&std::fs::read_to_string(&back).unwrap());
+    assert_eq!(events, expected, "SRT -> mov_text -> SRT");
+
+    // FFmpeg reads the same cues out of the MP4 we wrote.
+    if let Some(reference) = ffmpeg_extract_srt(&mp4) {
+        assert_eq!(parse_srt_events(&reference), expected, "FFmpeg reference");
+    }
+
+    // And FFmpeg's own mov_text MP4 decodes to the same cues.
+    if ffmpeg_available() {
+        let ff_mp4 = dir.join("ffmpeg.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i", input.to_str().unwrap()])
+            .args(["-c:s", "mov_text"])
+            .arg(&ff_mp4)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg could not write mov_text");
+        let from_ffmpeg = dir.join("from_ffmpeg.srt");
+        run(
+            &["-i", ff_mp4.to_str().unwrap(), "-c:s", "srt"],
+            &from_ffmpeg,
+        );
+        let events = parse_srt_events(&std::fs::read_to_string(&from_ffmpeg).unwrap());
+        assert_eq!(events, expected, "FFmpeg mov_text -> SRT");
+    }
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
