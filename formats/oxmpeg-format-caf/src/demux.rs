@@ -1,0 +1,717 @@
+// Native CAF (Apple Core Audio Format) demuxer for oxmpeg.
+//
+// C reference:
+//   libavformat/cafdec.c  (probe, read_header, read_desc_chunk, read_pakt_chunk,
+//                          read_info_chunk, read_packet, read_seek)
+//   libavformat/isom.h    (ff_mov_get_lpcm_codec_id)
+//   libavformat/mov_chan.c (ff_mov_read_chan)
+//
+// Scope: the CAF container is parsed in full (desc/data/pakt/chan/info/kuki and
+// unknown chunks are skipped), packets are framed exactly like FFmpeg, and the
+// `lpcm` essence maps to the matching oxmpeg PCM codec. Variable-size packets
+// (which need a packet table plus index entries) are rejected; constant-size
+// packets, the case every LPCM file uses, are supported.
+
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
+use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::rational::Rational;
+use oxmpeg_core::sample_format::SampleFormat;
+use oxmpeg_format::demuxer::{
+    Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
+    SeekFlags, Stream,
+};
+use oxmpeg_format::io::{BufferedIo, read_tag};
+use oxmpeg_format::registry::DemuxerFactory;
+use tracing::debug;
+
+/// Maximum packet size, `CAF_MAX_PKT_SIZE` in cafdec.c.
+const CAF_MAX_PKT_SIZE: usize = 4096;
+
+/// Upper bound for a chunk payload we materialize in memory while parsing.
+const MAX_CHUNK_PARSE: u64 = 1 << 20;
+
+/// Parsed packet table (`pakt`) values, mirroring the fields read in
+/// `read_pakt_chunk()`.
+#[derive(Debug, Clone, Copy)]
+struct Pakt {
+    num_packets: i64,
+    valid_frames: i64,
+    priming: u32,
+    remainder: u32,
+}
+
+/// CAF demuxer state, mirroring `CafContext` plus the stream bookkeeping.
+pub struct CafDemuxer {
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    num_packets: i64,
+    packet_cnt: i64,
+    frame_cnt: i64,
+    data_start: u64,
+    /// Raw data size in bytes, or -1 when the data chunk size is unknown.
+    data_size: i64,
+    remainder: u32,
+    pakt: Option<Pakt>,
+    header_read: bool,
+}
+
+impl CafDemuxer {
+    pub fn new() -> Self {
+        Self {
+            bytes_per_packet: 0,
+            frames_per_packet: 0,
+            num_packets: 0,
+            packet_cnt: 0,
+            frame_cnt: 0,
+            data_start: 0,
+            data_size: 0,
+            remainder: 0,
+            pakt: None,
+            header_read: false,
+        }
+    }
+
+    /// `read_desc_chunk()`: parse the 32-byte audio description payload.
+    fn read_desc_chunk(&mut self, io: &mut BufferedIo) -> Result<CodecParameters> {
+        let rate_bits = io.read_u64be()?;
+        let rate = f64::from_bits(rate_bits);
+        // av_clipd(av_int2double(...), 0, INT_MAX)
+        let sample_rate = if rate.is_nan() {
+            0
+        } else {
+            rate.clamp(0.0, i32::MAX as f64) as u32
+        };
+        let codec_tag = io.read_u32le()?;
+        let tag_bytes = codec_tag.to_le_bytes();
+        let flags = io.read_u32be()?;
+        self.bytes_per_packet = io.read_u32be()?;
+        self.frames_per_packet = io.read_u32be()?;
+        let channels = io.read_u32be()?;
+        let bits_per_channel = io.read_u32be()?;
+
+        // The C code reads these into signed ints and rejects negative values.
+        if self.bytes_per_packet > i32::MAX as u32
+            || self.frames_per_packet > i32::MAX as u32
+            || channels > i32::MAX as u32
+        {
+            return Err(Error::InvalidData);
+        }
+        if sample_rate == 0 || channels == 0 {
+            return Err(Error::InvalidData);
+        }
+
+        let codec_id = if &tag_bytes == b"lpcm" {
+            lpcm_codec_id(bits_per_channel, flags)
+        } else {
+            match &tag_bytes {
+                b"alaw" => CodecId::PcmAlaw,
+                b"ulaw" => CodecId::PcmMulaw,
+                _ => CodecId::None,
+            }
+        };
+
+        let mut params = CodecParameters::new(codec_id, MediaType::Audio);
+        params.sample_rate = sample_rate;
+        params.codec_tag = codec_tag;
+        params.block_align = self.bytes_per_packet;
+        params.bits_per_coded_sample = bits_per_channel;
+        params.channel_layout = default_channel_layout(channels);
+        params.sample_format = codec_id_to_sample_format(codec_id);
+
+        // Constant-size packets give a bit rate without a packet table.
+        if self.frames_per_packet > 0 && self.bytes_per_packet > 0 {
+            let bit_rate = u128::from(sample_rate) * u128::from(self.bytes_per_packet) * 8
+                / u128::from(self.frames_per_packet);
+            params.bit_rate = bit_rate.min(i64::MAX as u128) as i64;
+        }
+
+        debug!(
+            sample_rate,
+            ?codec_id,
+            codec_tag,
+            flags,
+            bytes_per_packet = self.bytes_per_packet,
+            frames_per_packet = self.frames_per_packet,
+            channels,
+            bits_per_channel,
+            "CAF desc chunk"
+        );
+        Ok(params)
+    }
+
+    /// `read_pakt_chunk()`: packet table values used for duration/priming.
+    fn read_pakt_chunk(&mut self, io: &mut BufferedIo) -> Result<()> {
+        let num_packets = io.read_u64be()?;
+        let valid_frames = io.read_u64be()?;
+        let priming = io.read_u32be()?;
+        let remainder = io.read_u32be()?;
+
+        // Both are SInt32 in the file format; reject values the C code's
+        // unsigned-to-signed truncation would make negative.
+        if num_packets > i64::MAX as u64
+            || valid_frames > i64::MAX as u64
+            || priming > i32::MAX as u32
+            || remainder > i32::MAX as u32
+            || valid_frames > i64::MAX as u64 - u64::from(priming) - u64::from(remainder)
+        {
+            return Err(Error::InvalidData);
+        }
+
+        self.pakt = Some(Pakt {
+            num_packets: num_packets as i64,
+            valid_frames: valid_frames as i64,
+            priming,
+            remainder,
+        });
+        self.remainder = remainder;
+        self.frame_cnt = -(i64::from(priming));
+        Ok(())
+    }
+}
+
+impl Default for CafDemuxer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `ff_get_pcm_code_id()` as called by `ff_mov_get_lpcm_codec_id()` for CAF.
+///
+/// CAF linear PCM flags: bit 0 = float, bit 1 = little-endian. The C caller
+/// passes `(flags ^ 0x2) | 0x4`, which flips the endianness bit (CAF marks
+/// little-endian, MOV marks big-endian) and forces the signed-integer flag.
+fn lpcm_codec_id(bits: u32, flags: u32) -> CodecId {
+    if bits == 0 || bits > 64 {
+        return CodecId::None;
+    }
+    let float = flags & 1 != 0;
+    let big_endian = (flags ^ 0x2) & 0x2 != 0;
+
+    if float {
+        match (bits, big_endian) {
+            (32, false) => CodecId::PcmF32le,
+            (32, true) => CodecId::PcmF32be,
+            (64, false) => CodecId::PcmF64le,
+            (64, true) => CodecId::PcmF64be,
+            _ => CodecId::None,
+        }
+    } else {
+        // The C code rounds the bit depth up to whole bytes and indexes the
+        // signed branch (sflags has bit 2 set).
+        match ((bits + 7) >> 3, big_endian) {
+            (1, _) => CodecId::PcmS8,
+            (2, false) => CodecId::PcmS16le,
+            (2, true) => CodecId::PcmS16be,
+            (3, false) => CodecId::PcmS24le,
+            (3, true) => CodecId::PcmS24be,
+            (4, false) => CodecId::PcmS32le,
+            (4, true) => CodecId::PcmS32be,
+            // 64-bit integer PCM has no CodecId in oxmpeg yet.
+            _ => CodecId::None,
+        }
+    }
+}
+
+fn codec_id_to_sample_format(codec_id: CodecId) -> SampleFormat {
+    match codec_id {
+        CodecId::PcmS8 | CodecId::PcmU8 => SampleFormat::U8,
+        CodecId::PcmS16le | CodecId::PcmS16be => SampleFormat::S16,
+        CodecId::PcmS24le | CodecId::PcmS24be | CodecId::PcmS32le | CodecId::PcmS32be => {
+            SampleFormat::S32
+        }
+        CodecId::PcmF32le | CodecId::PcmF32be => SampleFormat::Flt,
+        CodecId::PcmF64le | CodecId::PcmF64be => SampleFormat::Dbl,
+        // A-law / mu-law are decoded to signed 16-bit PCM.
+        CodecId::PcmAlaw | CodecId::PcmMulaw => SampleFormat::S16,
+        _ => SampleFormat::None,
+    }
+}
+
+/// Fallback layout when there is no usable `chan` chunk.
+fn default_channel_layout(channels: u32) -> ChannelLayout {
+    match channels {
+        1 => ChannelLayout::mono(),
+        2 => ChannelLayout::stereo(),
+        6 => ChannelLayout::surround_5_1(),
+        8 => ChannelLayout::surround_7_1(),
+        n => ChannelLayout::unspec(n as i32),
+    }
+}
+
+/// `ff_mov_read_chan()` for the subset CAF files use: an explicit bitmap, or
+/// one of the common layout tags. Returns `None` when the chunk carries no
+/// information we can map.
+fn read_chan_chunk(io: &mut BufferedIo, size: u64, channels: i32) -> Result<Option<ChannelLayout>> {
+    if size < 12 {
+        return Err(Error::InvalidData);
+    }
+    let layout_tag = io.read_u32be()?;
+    let bitmap = io.read_u32be()?;
+    let num_descr = io.read_u32be()?;
+    if size < 12 + u64::from(num_descr) * 20 {
+        return Ok(None);
+    }
+
+    const USE_BITMAP: u32 = 1 << 16;
+    let layout = if layout_tag == USE_BITMAP {
+        let count = bitmap.count_ones() as i32;
+        if count == channels || channels == 0 {
+            Some(ChannelLayout::from_wav_channel_mask(bitmap))
+        } else {
+            None
+        }
+    } else {
+        match layout_tag >> 16 {
+            100 => Some(ChannelLayout::mono()),
+            101 => Some(ChannelLayout::stereo()),
+            121 => Some(ChannelLayout::surround_5_1()),
+            128 => Some(ChannelLayout::surround_7_1()),
+            _ => None,
+        }
+    };
+
+    // Skip the rest of the chunk (channel descriptions, if any).
+    let consumed = 12;
+    if size > consumed {
+        io.skip(size - consumed)?;
+    }
+    Ok(layout)
+}
+
+/// `read_info_chunk()`: a count followed by NUL-terminated key/value pairs.
+fn read_info_chunk(io: &mut BufferedIo, size: u64, metadata: &mut Metadata) -> Result<()> {
+    let nb_entries = io.read_u32be()?;
+    if 3 * u64::from(nb_entries) > size {
+        return Ok(());
+    }
+    for _ in 0..nb_entries {
+        let key = read_c_string(io)?;
+        let value = read_c_string(io)?;
+        if key.is_empty() {
+            continue;
+        }
+        metadata.set(key, value);
+    }
+    Ok(())
+}
+
+/// Read a NUL-terminated string, keeping at most 1024 bytes like the C
+/// `avio_get_str()` buffers.
+fn read_c_string(io: &mut BufferedIo) -> Result<String> {
+    let mut bytes = Vec::new();
+    loop {
+        match io.read_u8() {
+            Ok(0) => break,
+            Ok(b) => {
+                if bytes.len() < 1024 {
+                    bytes.push(b);
+                }
+            }
+            Err(Error::Eof) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+impl Demuxer for CafDemuxer {
+    fn read_header(&mut self, io: &mut BufferedIo) -> Result<DemuxerHeader> {
+        if read_tag(io)? != *b"caff" {
+            return Err(Error::InvalidData);
+        }
+        let _version = io.read_u16be()?;
+        let _file_flags = io.read_u16be()?;
+
+        if read_tag(io)? != *b"desc" {
+            return Err(Error::InvalidData);
+        }
+        if io.read_u64be()? != 32 {
+            return Err(Error::InvalidData);
+        }
+        let mut params = self.read_desc_chunk(io)?;
+        let mut metadata = Metadata::new();
+        let mut chan_layout: Option<ChannelLayout> = None;
+        let mut found_data = false;
+
+        loop {
+            // Stop at the data chunk when seeking is unsupported or its size
+            // is unknown: the payload is streamed from here on.
+            if found_data && (self.data_size < 0 || !io.is_seekable()) {
+                break;
+            }
+
+            let tag = match read_tag(io) {
+                Ok(tag) => tag,
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            };
+            let size = match io.read_u64be() {
+                Ok(size) => size,
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            };
+            let pos = io.tell()?;
+            if pos.checked_add(size).is_none() {
+                return Err(Error::InvalidData);
+            }
+
+            match &tag {
+                b"data" => {
+                    let _edit_count = io.read_u32be()?;
+                    self.data_start = io.tell()?;
+                    self.data_size = if size > i64::MAX as u64 {
+                        -1
+                    } else {
+                        size as i64 - 4
+                    };
+                    if self.data_size > 0 && io.is_seekable() {
+                        io.skip(self.data_size as u64)?;
+                    }
+                    found_data = true;
+                }
+                b"chan" => {
+                    if let Some(layout) =
+                        read_chan_chunk(io, size, params.channel_layout.nb_channels)?
+                    {
+                        chan_layout = Some(layout);
+                    }
+                }
+                b"kuki" => {
+                    let len = size.min(MAX_CHUNK_PARSE) as usize;
+                    if len > 0 {
+                        params.extradata = io.read_bytes(len)?;
+                    }
+                }
+                b"pakt" => {
+                    if size < 24 {
+                        return Err(Error::InvalidData);
+                    }
+                    self.read_pakt_chunk(io)?;
+                }
+                b"info" => {
+                    read_info_chunk(io, size, &mut metadata)?;
+                }
+                // `free` and unknown chunks are skipped below, like FFmpeg.
+                _ => {}
+            }
+
+            // Skip the rest of the chunk, without skipping data on pipes.
+            if size > 0 && (&tag != b"data" || io.is_seekable()) {
+                if io.is_seekable() {
+                    io.seek(pos + size)?;
+                } else {
+                    let consumed = io.tell()? - pos;
+                    if consumed < size {
+                        io.skip(size - consumed)?;
+                    }
+                }
+            }
+        }
+
+        if !found_data {
+            return Err(Error::InvalidData);
+        }
+
+        if let Some(layout) = chan_layout
+            && layout.nb_channels == params.channel_layout.nb_channels
+        {
+            params.channel_layout = layout;
+        }
+
+        let mut nb_frames = 0i64;
+        if let Some(pakt) = self.pakt {
+            nb_frames = pakt.valid_frames + i64::from(pakt.priming) + i64::from(pakt.remainder);
+        }
+        let duration = if self.bytes_per_packet > 0 && self.frames_per_packet > 0 {
+            if self.data_size > 0 {
+                nb_frames = (self.data_size as u64 / u64::from(self.bytes_per_packet)) as i64
+                    * i64::from(self.frames_per_packet);
+            }
+            if let Some(pakt) = self.pakt {
+                // read_pakt_chunk() may run before the data chunk is known,
+                // so a zero packet count is completed from the data size.
+                let mut num_packets = pakt.num_packets;
+                if num_packets == 0 {
+                    if self.data_size > 0 {
+                        num_packets = self.data_size / i64::from(self.bytes_per_packet);
+                    } else {
+                        num_packets = nb_frames / i64::from(self.frames_per_packet)
+                            + i64::from(nb_frames % i64::from(self.frames_per_packet) != 0);
+                    }
+                }
+                let duration = i64::from(self.frames_per_packet) * num_packets
+                    - i64::from(pakt.priming)
+                    - i64::from(pakt.remainder);
+                if duration < 0 {
+                    return Err(Error::InvalidData);
+                }
+                self.num_packets = num_packets;
+                duration
+            } else {
+                self.num_packets = nb_frames / i64::from(self.frames_per_packet);
+                nb_frames
+            }
+        } else {
+            // Variable packet sizes need the packet table and its index
+            // entries; not implemented here.
+            return Err(Error::InvalidData);
+        };
+
+        // Position the stream at the start of the data payload.
+        if self.data_size >= 0 {
+            io.seek(self.data_start)?;
+        }
+
+        self.header_read = true;
+
+        let mut stream = Stream::new(0, params);
+        stream.time_base = Rational::new(1, stream.codec_params.sample_rate as i32);
+        stream.duration = duration;
+        stream.nb_frames = nb_frames;
+
+        debug!(
+            data_start = self.data_start,
+            data_size = self.data_size,
+            block_align = stream.codec_params.block_align,
+            duration,
+            nb_frames,
+            sample_rate = stream.codec_params.sample_rate,
+            "CAF header"
+        );
+
+        Ok(DemuxerHeader {
+            streams: vec![stream],
+            metadata,
+            duration,
+            start_time: 0,
+            chapters: Vec::new(),
+            programs: Vec::new(),
+        })
+    }
+
+    fn read_packet(&mut self, io: &mut BufferedIo) -> Result<Packet> {
+        if !self.header_read {
+            return Err(Error::InvalidData);
+        }
+
+        let pos = io.tell()?;
+        let mut left = CAF_MAX_PKT_SIZE as i64;
+        if self.data_size > 0 {
+            // Exact signed difference: a position past the data end is an
+            // error, not EOF (cafdec.c computes this in int64_t).
+            let end = i128::from(self.data_start) + i128::from(self.data_size);
+            let left_exact = end - i128::from(pos);
+            if left_exact == 0 {
+                return Err(Error::Eof);
+            }
+            if left_exact < 0 {
+                return Err(Error::InvalidData);
+            }
+            left = left_exact.min(i128::from(i64::MAX)) as i64;
+        }
+
+        let mut pkt_frames = i64::from(self.frames_per_packet);
+        let mut pkt_size = i64::from(self.bytes_per_packet);
+
+        if pkt_size > 0 && pkt_frames == 1 {
+            // Frame a whole number of samples into one packet.
+            pkt_size = (CAF_MAX_PKT_SIZE as i64 / pkt_size) * pkt_size;
+            pkt_size = pkt_size.min(left);
+            pkt_frames = pkt_size / i64::from(self.bytes_per_packet);
+        } else if pkt_frames > 1 {
+            if let Some(pakt) = self.pakt
+                && self.packet_cnt + 1 == self.num_packets
+            {
+                pkt_frames -= i64::from(pakt.remainder);
+            }
+        } else {
+            return Err(Error::InvalidData);
+        }
+
+        if pkt_size <= 0 || pkt_frames <= 0 || pkt_size > left {
+            return Err(Error::InvalidData);
+        }
+
+        let data = io.read_up_to(pkt_size as usize)?;
+        if data.is_empty() {
+            return Err(Error::Eof);
+        }
+
+        let mut pkt = Packet::new();
+        pkt.data = oxmpeg_core::buffer::Buffer::from_slice(&data);
+        pkt.duration = pkt_frames;
+        pkt.pts = self.frame_cnt;
+        pkt.dts = self.frame_cnt;
+        pkt.stream_index = 0;
+        pkt.flags = PacketFlags::KEY;
+        pkt.pos = pos as i64;
+
+        self.packet_cnt += 1;
+        self.frame_cnt += pkt_frames;
+        Ok(pkt)
+    }
+
+    fn seek(
+        &mut self,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        timestamp: i64,
+        _flags: SeekFlags,
+    ) -> Result<()> {
+        if !self.header_read || stream_index != 0 {
+            return Err(Error::InvalidArgument);
+        }
+        let timestamp = timestamp.max(0);
+
+        if self.frames_per_packet == 0 || self.bytes_per_packet == 0 {
+            return Err(Error::InvalidArgument);
+        }
+
+        // read_seek(): byte position from the frame position.
+        let mut pos =
+            i64::from(self.bytes_per_packet) * (timestamp / i64::from(self.frames_per_packet));
+        if self.data_size > 0 {
+            pos = pos.min(self.data_size);
+        }
+        let packet_cnt = pos / i64::from(self.bytes_per_packet);
+        let frame_cnt = i64::from(self.frames_per_packet) * packet_cnt
+            - self.pakt.map(|p| i64::from(p.priming)).unwrap_or(0);
+
+        io.seek(self.data_start.saturating_add(pos as u64))?;
+        self.packet_cnt = packet_cnt;
+        self.frame_cnt = frame_cnt;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Factory / registration
+// ---------------------------------------------------------------------------
+
+pub(crate) struct CafDemuxerFactory;
+
+impl DemuxerFactory for CafDemuxerFactory {
+    fn descriptor(&self) -> &InputFormatDescriptor {
+        static DESC: InputFormatDescriptor = InputFormatDescriptor {
+            name: "caf",
+            long_name: "Apple CAF (Core Audio Format)",
+            extensions: "caf",
+            mime_types: "audio/x-caf",
+            flags: InputFormatFlags::empty(),
+            priority: 100,
+        };
+        &DESC
+    }
+
+    fn probe(&self, data: &ProbeData<'_>) -> i32 {
+        // probe() from cafdec.c.
+        let buf = data.buf;
+        if buf.len() < 20 {
+            return 0;
+        }
+        if &buf[0..4] != b"caff" {
+            return 0;
+        }
+        if u16::from_be_bytes([buf[4], buf[5]]) != 1 {
+            return 0;
+        }
+        if &buf[8..12] != b"desc" {
+            return 0;
+        }
+        if u64::from_be_bytes(buf[12..20].try_into().expect("20-byte buffer")) != 32 {
+            return 0;
+        }
+        PROBE_SCORE_MAX
+    }
+
+    fn create(&self) -> Result<Box<dyn Demuxer>> {
+        Ok(Box::new(CafDemuxer::new()))
+    }
+}
+
+inventory::submit!(&CafDemuxerFactory as &dyn DemuxerFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lpcm_mapping_matches_ffmpeg() {
+        // Flags as written by the CAF muxer: 2 = LE integer, 3 = LE float,
+        // 0 = BE integer, 1 = BE float.
+        assert_eq!(lpcm_codec_id(16, 2), CodecId::PcmS16le);
+        assert_eq!(lpcm_codec_id(32, 2), CodecId::PcmS32le);
+        assert_eq!(lpcm_codec_id(32, 3), CodecId::PcmF32le);
+        assert_eq!(lpcm_codec_id(16, 0), CodecId::PcmS16be);
+        assert_eq!(lpcm_codec_id(32, 1), CodecId::PcmF32be);
+        assert_eq!(lpcm_codec_id(24, 0), CodecId::PcmS24be);
+        assert_eq!(lpcm_codec_id(8, 2), CodecId::PcmS8);
+        assert_eq!(lpcm_codec_id(64, 3), CodecId::PcmF64le);
+        // 64-bit integer PCM is not represented in CodecId yet.
+        assert_eq!(lpcm_codec_id(64, 2), CodecId::None);
+        assert_eq!(lpcm_codec_id(0, 2), CodecId::None);
+    }
+
+    #[test]
+    fn probe_matches_ffmpeg() {
+        let factory = CafDemuxerFactory;
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"caff");
+        buf[4..6].copy_from_slice(&1u16.to_be_bytes());
+        buf[8..12].copy_from_slice(b"desc");
+        buf[12..20].copy_from_slice(&32u64.to_be_bytes());
+        let probe = ProbeData {
+            filename: "test.caf",
+            buf: &buf,
+        };
+        assert_eq!(factory.probe(&probe), PROBE_SCORE_MAX);
+
+        // Wrong version, wrong chunk, wrong size and short buffers all fail.
+        let mut bad = buf.clone();
+        bad[5] = 2;
+        assert_eq!(
+            factory.probe(&ProbeData {
+                filename: "x",
+                buf: &bad
+            }),
+            0
+        );
+        let mut bad = buf.clone();
+        bad[8..12].copy_from_slice(b"free");
+        assert_eq!(
+            factory.probe(&ProbeData {
+                filename: "x",
+                buf: &bad
+            }),
+            0
+        );
+        let mut bad = buf.clone();
+        bad[12..20].copy_from_slice(&31u64.to_be_bytes());
+        assert_eq!(
+            factory.probe(&ProbeData {
+                filename: "x",
+                buf: &bad
+            }),
+            0
+        );
+        assert_eq!(
+            factory.probe(&ProbeData {
+                filename: "x",
+                buf: &buf[..19]
+            }),
+            0
+        );
+        assert_eq!(
+            factory.probe(&ProbeData {
+                filename: "x",
+                buf: b"RIFF...."
+            }),
+            0
+        );
+    }
+}
