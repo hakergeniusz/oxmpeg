@@ -241,11 +241,13 @@ fn mp4_chapters_mux_demux_roundtrip() {
     let input = InputContext::open(&path).unwrap();
     assert_eq!(input.chapters.len(), expected.len());
     for (got, want) in input.chapters.iter().zip(&expected) {
-        // chpl uses a 1/10_000_000 time base and stores no end time.
+        // chpl alone carries only starts; the QuickTime chapter text track
+        // (also written by the muxer) carries the full span, and its values
+        // win in the merged list, in the movie timescale.
         assert_eq!(got.id, want.id, "chapter id");
-        assert_eq!(got.time_base, Rational::new(1, 10_000_000));
-        assert_eq!(got.start, want.start * 10_000, "chapter start");
-        assert_eq!(got.end, NOPTS_VALUE, "chpl has no end time");
+        assert_eq!(got.time_base, Rational::new(1, 1000));
+        assert_eq!(got.start, want.start, "chapter start");
+        assert_eq!(got.end, want.end, "chapter end");
         assert_eq!(got.title(), want.title(), "chapter title");
     }
 }
@@ -268,12 +270,12 @@ fn mp4_chapters_match_ffprobe() {
     let probed = ffprobe_chapters(&ffprobe, &path);
     assert_eq!(probed.len(), expected.len());
     for (got, want) in probed.iter().zip(&expected) {
-        assert_eq!(got.time_base, "1/10000000");
-        assert_eq!(got.start, want.start * 10_000);
+        // ffprobe reports the QuickTime chapter track's movie-timescale
+        // values, which carry start and end.
+        assert_eq!(got.time_base, "1/1000");
+        assert_eq!(got.start, want.start);
+        assert_eq!(got.end, want.end);
         assert_eq!(got.title, want.title().unwrap());
-        // End times are not compared: chpl stores none, and FFmpeg only
-        // derives them later in avformat_find_stream_info()
-        // (compute_chapters_end), after read_header returns.
     }
 }
 
