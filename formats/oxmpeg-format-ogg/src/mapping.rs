@@ -1645,7 +1645,7 @@ pub(crate) fn opus_duration(src: &[u8]) -> Result<i64> {
 /// Extract the block size (hence the duration in samples) from a FLAC frame
 /// header.  Equivalent to `ff_flac_decode_frame_header()`'s blocksize parsing
 /// in `libavcodec/flac.c`.
-fn flac_frame_duration(p: &[u8]) -> i64 {
+pub(crate) fn flac_frame_duration(p: &[u8]) -> i64 {
     const BLOCKSIZE: [i64; 16] = [
         0, 192, 576, 1152, 2304, 4608, 0, 0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
     ];

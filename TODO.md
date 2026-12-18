@@ -42,7 +42,7 @@
 ### Video muxers
 - [x] **MP4/MOV muxer** — `formats/oxmpeg-format-mp4/src/muxer.rs` (H.264/HEVC/AAC, hvcC + length-prefixed samples, verified against FFmpeg).
 - [x] **MKV/WebM muxer** — `formats/oxmpeg-format-matroska-mux/`; full MKV transcode works in oxmpeg alone.
-- [x] **Ogg muxer** — `formats/oxmpeg-format-ogg/src/muxer.rs` (Vorbis/Opus, FFmpeg-style granules and page duration). Remaining: Theora/FLAC/Ogm mappings.
+- [x] **Ogg muxer** — `formats/oxmpeg-format-ogg/src/muxer.rs` (Vorbis/Opus/FLAC, FFmpeg-style granules and page duration; FLAC uses the RFC 5334 mapping with a VORBIS_COMMENT block). Remaining: Theora/Ogm mappings.
 
 ## Player performance
 

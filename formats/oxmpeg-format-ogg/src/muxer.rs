@@ -1,4 +1,4 @@
-//! Ogg muxer for Vorbis and Opus audio.
+//! Ogg muxer for Vorbis, Opus and FLAC audio.
 //!
 //! Mirrors FFmpeg's `libavformat/oggenc.c`: each logical bitstream gets its
 //! own serial number and page sequence, headers are written first (the first
@@ -16,11 +16,16 @@
 //! Pages flush when full, when the remaining space is smaller than the next
 //! packet, or once the page spans the default `page_duration` of 1 second.
 //!
-//! The muxer deliberately does not write Theora or FLAC streams: Oxmpeg has no
+//! FLAC is wrapped with the RFC 5334 mapping: the first header packet carries
+//! the FLAC mapping magic, the mapping versions, the header count, the fLaC
+//! marker and the STREAMINFO block; the second carries a VORBIS_COMMENT block.
+//!
+//! The muxer deliberately does not write Theora streams: Oxmpeg has no
 //! encoder emitting their Xiph extradata in the packet API yet.
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::{Chapter, Stream};
@@ -29,7 +34,7 @@ use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
 use tracing::{debug, trace, warn};
 
-use crate::mapping::opus_duration;
+use crate::mapping::{flac_frame_duration, opus_duration};
 use crate::page::{MAX_SEGMENTS, PageBuilder, lacing_values};
 use crate::vorbis_parser::{VorbisParser, split_xiph_headers};
 
@@ -38,6 +43,7 @@ use crate::vorbis_parser::{VorbisParser, split_xiph_headers};
 pub(crate) enum OggAudioCodec {
     Vorbis,
     Opus,
+    Flac,
 }
 
 /// Per-stream muxer state. Mirrors FFmpeg's `OGGStreamContext`.
@@ -105,6 +111,13 @@ impl StreamState {
             }
             OggAudioCodec::Opus => {
                 let d = opus_duration(data).unwrap_or(0);
+                if d > 0 {
+                    return d;
+                }
+            }
+            OggAudioCodec::Flac => {
+                // FLAC frames carry their block size in the frame header.
+                let d = flac_frame_duration(data);
                 if d > 0 {
                     return d;
                 }
@@ -335,6 +348,11 @@ impl Muxer for OggMuxer {
                         Rational::new(1, 48_000),
                     );
                     (OggAudioCodec::Opus, headers, 48_000, None, pre_skip)
+                }
+                CodecId::Flac => {
+                    let (headers, rate) =
+                        flac_headers(&params.extradata, &stream.metadata, &self.chapters)?;
+                    (OggAudioCodec::Flac, headers, rate, None, 0)
                 }
                 _ => {
                     warn!(codec_id = ?params.codec_id, "unsupported codec for Ogg muxing");
@@ -619,6 +637,111 @@ pub(crate) fn opus_headers(
         };
 
     Ok(vec![head, comments])
+}
+
+/// Build the Ogg FLAC header packets (RFC 5334 mapping).
+///
+/// `extradata` is the 34-byte STREAMINFO the FLAC demuxer exposes, optionally
+/// wrapped in a `fLaC` metadata chain (the raw FLAC muxer accepts both). The
+/// first packet is the mapping header: magic, mapping versions, the number of
+/// following header packets, the `fLaC` marker and the STREAMINFO block. The
+/// second is a VORBIS_COMMENT block carrying the stream tags and chapters.
+/// Returns the packets and the granule rate (the STREAMINFO sample rate).
+pub(crate) fn flac_headers(
+    extradata: &[u8],
+    metadata: &Metadata,
+    chapters: &[Chapter],
+) -> Result<(Vec<Vec<u8>>, u32)> {
+    let mut streaminfo: Option<&[u8]> = None;
+    let mut comment: Option<&[u8]> = None;
+    // Where the FLAC metadata chain starts: after `fLaC` in native FLAC
+    // extradata, or after the mapping preamble in an Ogg FLAC header.
+    let chain_at = if extradata.starts_with(b"\x7fFLAC") {
+        if extradata.get(5) != Some(&1) || extradata.get(9..13) != Some(b"fLaC") {
+            return Err(Error::InvalidData);
+        }
+        Some(13usize)
+    } else if extradata.starts_with(b"fLaC") {
+        Some(4usize)
+    } else {
+        None
+    };
+    if let Some(mut pos) = chain_at {
+        loop {
+            // A chain copied without its last block (e.g. only the
+            // STREAMINFO of a mapping header) ends at the extradata end.
+            if pos == extradata.len() {
+                break;
+            }
+            let header = extradata.get(pos..pos + 4).ok_or(Error::InvalidData)?;
+            let last = header[0] & 0x80 != 0;
+            let kind = header[0] & 0x7f;
+            let len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+            let body = extradata
+                .get(pos + 4..pos + 4 + len)
+                .ok_or(Error::InvalidData)?;
+            match kind {
+                0 => streaminfo = Some(body),
+                4 => comment = Some(body),
+                _ => {}
+            }
+            pos += 4 + len;
+            if last {
+                break;
+            }
+        }
+    } else if extradata.len() >= 34 {
+        streaminfo = Some(&extradata[..34]);
+    }
+    let streaminfo = streaminfo.ok_or(Error::InvalidData)?;
+    if streaminfo.len() != 34 {
+        return Err(Error::InvalidData);
+    }
+    let samplerate = ((u32::from(streaminfo[10])) << 12)
+        | ((u32::from(streaminfo[11])) << 4)
+        | (u32::from(streaminfo[12]) >> 4);
+    if samplerate == 0 {
+        return Err(Error::InvalidData);
+    }
+
+    // Reuse the extradata Vorbis comment when there is one; otherwise
+    // synthesize it from the stream tags.
+    let payload = match comment {
+        Some(comment) => comment.to_vec(),
+        None => {
+            let vendor = b"oxmpeg";
+            let entries: Vec<String> = metadata
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            let mut p = Vec::new();
+            p.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+            p.extend_from_slice(vendor);
+            p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for entry in &entries {
+                p.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+                p.extend_from_slice(entry.as_bytes());
+            }
+            p
+        }
+    };
+    let payload = with_chapter_comments(&payload, 0, chapters)?;
+
+    let mut head = Vec::with_capacity(51);
+    head.extend_from_slice(b"\x7fFLAC");
+    head.push(1); // mapping major version
+    head.push(0); // mapping minor version
+    head.extend_from_slice(&1u16.to_be_bytes()); // one header packet follows
+    head.extend_from_slice(b"fLaC");
+    head.extend_from_slice(&[0x00, 0x00, 0x00, 34]); // STREAMINFO, not last
+    head.extend_from_slice(streaminfo);
+
+    let mut tags = Vec::with_capacity(4 + payload.len());
+    tags.push(0x84); // last metadata block, VORBIS_COMMENT
+    tags.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    tags.extend_from_slice(&payload);
+
+    Ok((vec![head, tags], samplerate))
 }
 
 /// Muxer factory registration, following the other format crates.
