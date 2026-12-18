@@ -270,6 +270,85 @@ fn truncated_and_mutated_inputs_do_not_panic() {
 }
 
 #[test]
+fn failed_replacement_header_rejects_continuation() {
+    // A replacement header that fails mid-parse (dimensions already
+    // read, global palette truncated) must leave the decoder unable
+    // to continue: FFmpeg clears `keyframe_ok` before parsing
+    // (gif_decode_frame), so the next headerless image is rejected
+    // instead of being composited onto the old canvas with the
+    // rejected header's dimensions (CodeRabbit #4936863387).
+    let mut b = GifBuilder::header(1, 1, &[(255, 0, 0), (0, 0, 255)], 0);
+    b.image(0, 0, 1, 1, &[], false, &[0], 2);
+    let params = CodecParameters::new(CodecId::Gif, MediaType::Video);
+    let mut dec = GifDecoder::new(&params);
+    dec.send_packet(Some(&Packet::from_slice(&b.finish())))
+        .unwrap();
+    assert!(dec.receive_frame().is_ok());
+
+    let mut bad = Vec::new();
+    bad.extend_from_slice(b"GIF89a");
+    bad.extend_from_slice(&2u16.to_le_bytes());
+    bad.extend_from_slice(&1u16.to_le_bytes());
+    bad.push(0x80 | 7); // global palette, 256 entries (768 bytes)
+    bad.push(0);
+    bad.push(0);
+    bad.extend_from_slice(&[1, 2, 3]); // 3 of 768 palette bytes
+    assert!(dec.send_packet(Some(&Packet::from_slice(&bad))).is_err());
+
+    // Headerless image with a local palette: rejected, and the stale
+    // 1x1 canvas must not surface as a 2x1 frame.
+    let mut cont = Vec::new();
+    cont.push(0x2c);
+    cont.extend_from_slice(&0u16.to_le_bytes());
+    cont.extend_from_slice(&0u16.to_le_bytes());
+    cont.extend_from_slice(&2u16.to_le_bytes());
+    cont.extend_from_slice(&1u16.to_le_bytes());
+    cont.push(0x80); // local palette, 2 entries
+    cont.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+    cont.extend_from_slice(&encode_gif_lzw(&[0, 1], 2));
+    assert!(dec.send_packet(Some(&Packet::from_slice(&cont))).is_err());
+    assert!(dec.receive_frame().is_err());
+}
+
+#[test]
+fn valid_replacement_header_installs_new_canvas() {
+    let params = CodecParameters::new(CodecId::Gif, MediaType::Video);
+    let mut dec = GifDecoder::new(&params);
+    let mut b1 = GifBuilder::header(1, 1, &[(255, 0, 0), (0, 0, 255)], 0);
+    b1.image(0, 0, 1, 1, &[], false, &[0], 2);
+    dec.send_packet(Some(&Packet::from_slice(&b1.finish())))
+        .unwrap();
+
+    // A valid 2x1 replacement header must still be accepted.
+    let mut b2 = GifBuilder::header(2, 1, &[(255, 0, 0), (0, 255, 0)], 0);
+    b2.image(0, 0, 2, 1, &[], false, &[0, 1], 2);
+    dec.send_packet(Some(&Packet::from_slice(&b2.finish())))
+        .unwrap();
+
+    // Subsequent headerless images are admitted again.
+    let mut cont = Vec::new();
+    cont.push(0x2c);
+    cont.extend_from_slice(&0u16.to_le_bytes());
+    cont.extend_from_slice(&0u16.to_le_bytes());
+    cont.extend_from_slice(&2u16.to_le_bytes());
+    cont.extend_from_slice(&1u16.to_le_bytes());
+    cont.push(0x80); // local palette, 2 entries
+    cont.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+    cont.extend_from_slice(&encode_gif_lzw(&[1, 0], 2));
+    dec.send_packet(Some(&Packet::from_slice(&cont))).unwrap();
+
+    dec.send_packet(None).unwrap();
+    let mut frames = Vec::new();
+    while let Ok(f) = dec.receive_frame() {
+        frames.push(f);
+    }
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[2].video().unwrap().width, 2);
+    // LZW indices [1, 0]: local palette entry 1 = RGB(40, 50, 60) as BGRA.
+    assert_eq!(px(&frames[2], 0, 0), [60, 50, 40, 0xff]);
+}
+
+#[test]
 fn huge_dimensions_are_rejected_without_allocation() {
     let mut b = GifBuilder::header(0xffff, 0xffff, &[(0, 0, 0), (255, 255, 255)], 0);
     b.image(0, 0, 1, 1, &[], false, &[0], 2);

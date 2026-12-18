@@ -264,3 +264,126 @@ fn muxer_factory_registered() {
     let f = oxmpeg_format::registry::find_muxer_by_name("gif").expect("gif muxer");
     assert_eq!(f.descriptor().video_codec, CodecId::Gif);
 }
+
+// --- Muxer integration (drives `mux::GifMuxer` end to end) ---
+
+use super::mux::GifMuxer;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_format::muxer::Muxer;
+
+/// 1x1 still split into the two packets the demuxer emits: the
+/// first carries the 13-byte header (no global palette) + GCE
+/// (placeholder delay 5) + image, the second GCE + image. The image
+/// payload is opaque to the muxer, which never parses LZW.
+fn mux_test_packets() -> (Vec<u8>, Vec<u8>) {
+    let img = || {
+        let mut v = Vec::new();
+        v.push(0x2c);
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.push(0); // no local palette
+        v.extend_from_slice(&[0x02, 0x04, 0x00]);
+        v
+    };
+    let mut first = Vec::new();
+    first.extend_from_slice(b"GIF89a");
+    first.extend_from_slice(&1u16.to_le_bytes());
+    first.extend_from_slice(&1u16.to_le_bytes());
+    first.push(0x00); // no global palette
+    first.push(0);
+    first.push(0);
+    first.extend_from_slice(&[0x21, 0xf9, 4, 0, 5, 0, 0, 0]);
+    first.extend(img());
+    let mut next = vec![0x21, 0xf9, 4, 0, 5, 0, 0, 0];
+    next.extend(img());
+    (first, next)
+}
+
+fn mux_to_vec(tb: Rational, pkts: &[Packet]) -> Result<Vec<u8>> {
+    let mem = MemIo::default();
+    let mut io = BufferedIo::new(Box::new(mem.clone()));
+    let mut mux = GifMuxer::new();
+    let mut stream = Stream::new(0, CodecParameters::new(CodecId::Gif, MediaType::Video));
+    stream.time_base = tb;
+    mux.write_header(&mut io, &[stream])?;
+    for p in pkts {
+        mux.write_packet(&mut io, p)?;
+    }
+    mux.write_trailer(&mut io)?;
+    io.flush()?;
+    Ok(mem.data.lock().unwrap().clone())
+}
+
+#[test]
+fn muxer_rewrites_delay_from_next_pts() {
+    let (first_data, next_data) = mux_test_packets();
+    // pts 0 and 10 cs with no explicit durations: the first frame's
+    // placeholder delay (5) must be rewritten from the pts
+    // difference (10), and the final frame reuses the last computed
+    // delay (FFmpeg gif_get_delay: pts difference wins, packet
+    // duration is the fallback, GIFContext.duration is sticky).
+    let mut p1 = Packet::from_slice(&first_data);
+    p1.pts = 0;
+    let mut p2 = Packet::from_slice(&next_data);
+    p2.pts = 10;
+    let out = mux_to_vec(Rational::new(1, 100), &[p1, p2]).unwrap();
+    // Layout: header(13) + NETSCAPE(19) + GCE(8) + img(13)
+    //         + GCE(8) + img(13) + trailer(1).
+    assert_eq!(out.len(), 13 + 19 + 8 + 13 + 8 + 13 + 1);
+    assert_eq!(&out[13 + 19 + 4..13 + 19 + 6], &[10, 0]);
+    assert_eq!(&out[13 + 19 + 8 + 13 + 4..13 + 19 + 8 + 13 + 6], &[10, 0]);
+    assert_eq!(*out.last().unwrap(), 0x3b);
+}
+
+#[test]
+fn muxer_converts_stream_time_base_to_centiseconds() {
+    let (first_data, next_data) = mux_test_packets();
+    // Stream tb 1/1000 (CodeRabbit #4936863463): pts difference 100
+    // and duration 100 mean 100 ms, i.e. delay 10 centiseconds -
+    // not 100.
+    let mut p1 = Packet::from_slice(&first_data);
+    p1.pts = 0;
+    p1.duration = 0;
+    let mut p2 = Packet::from_slice(&next_data);
+    p2.pts = 100;
+    p2.duration = 100;
+    let out = mux_to_vec(Rational::new(1, 1000), &[p1, p2]).unwrap();
+    assert_eq!(&out[13 + 19 + 4..13 + 19 + 6], &[10, 0]);
+    // Final frame: duration 100 in 1/1000 converts to 10 cs.
+    assert_eq!(&out[13 + 19 + 8 + 13 + 4..13 + 19 + 8 + 13 + 6], &[10, 0]);
+}
+
+#[test]
+fn muxer_survives_truncated_gce_packet() {
+    let (first_data, _) = mux_test_packets();
+    // The demuxer retains the GCE prefix when the body hits EOF and
+    // emits it with a positive default duration (CodeRabbit
+    // #4936863404): the muxer must pass it through instead of
+    // panicking on the missing delay bytes.
+    let mut p1 = Packet::from_slice(&first_data);
+    p1.pts = 0;
+    let mut p2 = Packet::from_slice(&[0x21, 0xf9, 0x04]);
+    p2.pts = 10;
+    let out = mux_to_vec(Rational::new(1, 100), &[p1, p2]).unwrap();
+    assert_eq!(*out.last().unwrap(), 0x3b);
+}
+
+#[test]
+fn muxer_rejects_first_packet_truncated_after_app_extension() {
+    // 13-byte header (no global palette) + `21 FF` + EOF: the
+    // 19-byte application-extension advance must not push `off`
+    // past the packet (CodeRabbit #4936863424). FFmpeg rejects this
+    // with EINVAL (`pkt->size <= off`).
+    let mut pkt_data = Vec::new();
+    pkt_data.extend_from_slice(b"GIF89a");
+    pkt_data.extend_from_slice(&1u16.to_le_bytes());
+    pkt_data.extend_from_slice(&1u16.to_le_bytes());
+    pkt_data.push(0x00);
+    pkt_data.push(0);
+    pkt_data.push(0);
+    pkt_data.extend_from_slice(&[0x21, 0xff]);
+    let p1 = Packet::from_slice(&pkt_data);
+    assert!(mux_to_vec(Rational::new(1, 100), &[p1]).is_err());
+}

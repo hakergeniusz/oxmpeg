@@ -12,12 +12,27 @@
 //! differs from the global one.
 //!
 //! Deliberate M1 simplifications versus FFmpeg's encoder: no
-//! translucent/opaque cropping or offsetting, no transparency
-//! differencing against the previous frame, and no palette
-//! shrinking/remapping. All frames are written full-size with
-//! disposal method 1 (leave in place); transparent pixels keep
-//! their usual "do not draw" meaning, so the decoded result is
-//! identical, only less compact.
+//! transparency differencing against the previous frame and no
+//! palette shrinking/remapping. Opaque frames are written full-size
+//! with disposal method 1 (leave in place): skipping FFmpeg's
+//! `gif_crop_opaque` only costs bytes, because the skipped border
+//! pixels equal the previous frame's canvas and disposal 1 never
+//! clears. Translucent frames (a transparent palette entry that is
+//! actually used) select disposal method 2 (restore to background)
+//! and are cropped to the non-transparent bounding box exactly like
+//! FFmpeg's `gif_crop_translucent` (offsetting is on by default):
+//! with background disposal the decoder clears the previous frame's
+//! rectangle before drawing the next image, so the disposal value
+//! and rectangle change decoded pixels, not just the compressed
+//! size.
+//!
+//! Packet timestamps: pts/duration are emitted in the time base
+//! configured on the `EncoderBuilder` (`time_base`), rescaled from
+//! the frame's own base, so a downstream muxer can convert them via
+//! the stream time base like any other oxmpeg encoder. With the
+//! builder default (1/1) or an unset base the centisecond values
+//! are passed through unchanged, matching the GIF file format's
+//! 1/100 delay units.
 
 use std::collections::VecDeque;
 
@@ -39,6 +54,10 @@ use crate::lzw::encode_gif_lzw;
 /// FFmpeg encoder's default background/transparency placeholder
 /// index when the palette has no transparent entry.
 const DEFAULT_TRANSPARENCY_INDEX: u8 = 0x1f;
+
+/// GCE disposal methods (`GCE_DISPOSAL_*` in FFmpeg `gif.h`).
+const GCE_DISPOSAL_INPLACE: u8 = 1;
+const GCE_DISPOSAL_BACKGROUND: u8 = 2;
 
 /// Index of the palette entry with the smallest alpha below 128,
 /// or -1 (FFmpeg `get_palette_transparency_index`).
@@ -106,6 +125,14 @@ pub struct GifEncoder {
     drained: bool,
     first_frame: bool,
     global_palette: Option<[u32; 256]>,
+    /// Time base packet pts/duration are emitted in: the builder's
+    /// `time_base`, or centiseconds (1/100, the GIF delay unit) for
+    /// the 1/1 builder default and invalid bases.
+    out_time_base: Rational,
+    /// Next synthetic pts (centiseconds) for frames fed without
+    /// timestamps: the running sum of the GCE delays, so the muxer's
+    /// pts-difference rewrite reproduces the intended delays.
+    next_pts_cs: i64,
 }
 
 impl GifEncoder {
@@ -121,6 +148,12 @@ impl GifEncoder {
             .options
             .get("global_palette")
             .is_none_or(|v| v != "0");
+        let tb = builder.time_base;
+        let out_time_base = if tb.num > 0 && tb.den > 0 && (tb.num != 1 || tb.den != 1) {
+            tb
+        } else {
+            Rational::new(1, 100)
+        };
         Ok(Self {
             width: builder.width,
             height: builder.height,
@@ -129,6 +162,8 @@ impl GifEncoder {
             drained: false,
             first_frame: true,
             global_palette: None,
+            out_time_base,
+            next_pts_cs: 0,
         })
     }
 
@@ -176,6 +211,53 @@ impl GifEncoder {
         }
 
         let trans = palette_transparency_index(&palette);
+        // FFmpeg `is_image_translucent`: the frame is translucent
+        // when the transparent index is set and actually used by at
+        // least one pixel.
+        let translucent = trans >= 0 && indices.iter().any(|&i| i as i32 == trans);
+        // Crop rectangle, mirroring `gif_crop_translucent` (the
+        // `offsetting` gifflag is on by default): trim border rows
+        // and columns that are entirely transparent. Row checks scan
+        // the full width; column checks scan the already-cropped row
+        // range, exactly as the C does.
+        let mut x_start = 0usize;
+        let mut y_start = 0usize;
+        let mut img_w = width as usize;
+        let mut img_h = height as usize;
+        if translucent {
+            let stride = width as usize;
+            let t = trans;
+            let mut x_end = img_w - 1;
+            let mut y_end = img_h - 1;
+            while y_start < y_end {
+                if (0..img_w).any(|x| indices[y_start * stride + x] as i32 != t) {
+                    break;
+                }
+                y_start += 1;
+            }
+            while y_end > y_start {
+                if (0..img_w).any(|x| indices[y_end * stride + x] as i32 != t) {
+                    break;
+                }
+                y_end -= 1;
+            }
+            img_h = y_end + 1 - y_start;
+            // The C scans rows `y_start..y_end`, excluding the last
+            // row of the cropped rectangle (gif_crop_translucent).
+            while x_start < x_end {
+                if (y_start..y_end).any(|y| indices[y * stride + x_start] as i32 != t) {
+                    break;
+                }
+                x_start += 1;
+            }
+            while x_end > x_start {
+                if (y_start..y_end).any(|y| indices[y * stride + x_end] as i32 != t) {
+                    break;
+                }
+                x_end -= 1;
+            }
+            img_w = x_end + 1 - x_start;
+        }
         let write_global = self.first_frame && self.use_global_palette;
         let palette_changed = match self.global_palette {
             None => true,
@@ -217,9 +299,16 @@ impl GifEncoder {
                 }
             }
         }
-        // Graphic Control Extension: disposal 1 (leave in place).
+        // Graphic Control Extension: background disposal for
+        // translucent images, leave in place otherwise (FFmpeg
+        // `gif_image_write_image`).
+        let disposal = if translucent {
+            GCE_DISPOSAL_BACKGROUND
+        } else {
+            GCE_DISPOSAL_INPLACE
+        };
         out.extend_from_slice(&[0x21, 0xf9, 4]);
-        out.push((1 << 2) | u8::from(trans >= 0));
+        out.push((disposal << 2) | u8::from(trans >= 0));
         out.extend_from_slice(&delay.to_le_bytes());
         out.push(if trans >= 0 {
             trans as u8
@@ -227,12 +316,12 @@ impl GifEncoder {
             DEFAULT_TRANSPARENCY_INDEX
         });
         out.push(0);
-        // Image descriptor.
+        // Image descriptor at the cropped rectangle.
         out.push(0x2c);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(width as u16).to_le_bytes());
-        out.extend_from_slice(&(height as u16).to_le_bytes());
+        out.extend_from_slice(&(x_start as u16).to_le_bytes());
+        out.extend_from_slice(&(y_start as u16).to_le_bytes());
+        out.extend_from_slice(&(img_w as u16).to_le_bytes());
+        out.extend_from_slice(&(img_h as u16).to_le_bytes());
         if write_local {
             out.push(0x80 | 7); // local table, 256 entries
             for &v in &palette {
@@ -241,14 +330,35 @@ impl GifEncoder {
         } else {
             out.push(0);
         }
-        out.extend_from_slice(&encode_gif_lzw(&indices, 8));
+        // LZW input is the cropped sub-image (full frames pass
+        // through unchanged when x_start/y_start are 0).
+        let mut sub = Vec::with_capacity(img_w * img_h);
+        for y in y_start..y_start + img_h {
+            let base = y * width as usize + x_start;
+            sub.extend_from_slice(&indices[base..base + img_w]);
+        }
+        out.extend_from_slice(&encode_gif_lzw(&sub, 8));
 
         trace!(width, height, delay, "encoded GIF frame");
         self.first_frame = false;
         let mut pkt = Packet::from_slice(&out);
-        pkt.pts = frame_pts_cs(frame);
+        // Packet timestamps follow the builder's time base; the
+        // centisecond GCE delay stays inside the bitstream. With the
+        // 1/1 default base the centisecond values pass through
+        // unchanged (see `out_time_base`). Frames without timestamps
+        // get the running GCE-delay sum so consecutive packets keep
+        // monotonically increasing pts (FFmpeg's muxer rewrites the
+        // delays from pts differences).
+        let cs = Rational::new(1, 100);
+        let pts_cs = if frame.pts == oxmpeg_core::timestamp::NOPTS_VALUE {
+            self.next_pts_cs
+        } else {
+            frame_pts_cs(frame)
+        };
+        self.next_pts_cs = pts_cs + delay as i64;
+        pkt.pts = rescale_q(pts_cs, cs, self.out_time_base);
         pkt.dts = pkt.pts;
-        pkt.duration = delay as i64;
+        pkt.duration = rescale_q(delay as i64, cs, self.out_time_base);
         if pkt.pts == oxmpeg_core::timestamp::NOPTS_VALUE {
             pkt.pts = 0;
             pkt.dts = 0;
@@ -289,6 +399,7 @@ impl Encoder for GifEncoder {
         self.drained = false;
         self.first_frame = true;
         self.global_palette = None;
+        self.next_pts_cs = 0;
     }
 }
 
@@ -383,5 +494,119 @@ mod encode_tests {
         let mut b = EncoderBuilder::new(CodecId::Gif, MediaType::Video);
         b.pixel_format = PixelFormat::Bgra;
         assert!(GifEncoder::new(&b).is_err());
+    }
+
+    fn gce_flags(pkt: &Packet, has_header: bool) -> u8 {
+        // GCE flags byte: first packet = 13 header bytes + 768 global
+        // palette entries, later packets start at the GCE itself.
+        let off = if has_header { 13 + 768 } else { 0 };
+        pkt.data.data()[off + 3]
+    }
+
+    #[test]
+    fn translucent_frames_select_background_disposal() {
+        // Three 1x1 frames: red, transparency, transparency. FFmpeg's
+        // encoder picks background disposal for the translucent
+        // frames, so the decoder clears the second frame before the
+        // third is drawn (CodeRabbit #4936863367).
+        let mut palette = [0u32; 256];
+        palette[0] = 0xffff_0000; // opaque red
+        palette[1] = 0x0000_ff00; // fully transparent entry
+        let mut b = EncoderBuilder::new(CodecId::Gif, MediaType::Video);
+        b.width = 1;
+        b.height = 1;
+        b.pixel_format = PixelFormat::Pal8;
+        let mut enc = GifEncoder::new(&b).unwrap();
+        enc.send_frame(Some(&pal8_frame(1, 1, &[0], palette)))
+            .unwrap();
+        let p1 = enc.receive_packet().unwrap();
+        enc.send_frame(Some(&pal8_frame(1, 1, &[1], palette)))
+            .unwrap();
+        let p2 = enc.receive_packet().unwrap();
+        enc.send_frame(Some(&pal8_frame(1, 1, &[1], palette)))
+            .unwrap();
+        let p3 = enc.receive_packet().unwrap();
+        // Opaque frame: disposal 1 + transparency flag (the palette
+        // has a transparent entry). Translucent frames: disposal 2.
+        assert_eq!(gce_flags(&p1, true), 0x04 | 1);
+        assert_eq!(gce_flags(&p2, false), 0x08 | 1);
+        assert_eq!(gce_flags(&p3, false), 0x08 | 1);
+
+        // Decoding the three packets must clear the canvas before
+        // the third frame: it shows the transparent background, not
+        // the first frame's red.
+        let mut dec = crate::GifDecoder::new(&CodecParameters::new(CodecId::Gif, MediaType::Video));
+        use oxmpeg_codec::decoder::Decoder as _;
+        dec.send_packet(Some(&p1)).unwrap();
+        let f1 = dec.receive_frame().unwrap();
+        dec.send_packet(Some(&p2)).unwrap();
+        let f2 = dec.receive_frame().unwrap();
+        dec.send_packet(Some(&p3)).unwrap();
+        let f3 = dec.receive_frame().unwrap();
+        let px = |f: &Frame| f.video().unwrap().planes[0].buffer.data()[0..4].to_vec();
+        assert_eq!(px(&f1), [0, 0, 255, 255]); // red
+        assert_eq!(px(&f2), [0, 0, 255, 255]); // red retained (disposal applies before the next draw)
+        assert_eq!(px(&f3), [255, 255, 255, 0]); // cleared to transparent
+    }
+
+    #[test]
+    fn translucent_image_is_cropped_to_content() {
+        // 2x2 with only (1,0) drawn: the fully transparent left
+        // column and bottom row are trimmed like FFmpeg's
+        // gif_crop_translucent, and the image descriptor moves to
+        // (1,0) 1x1.
+        let mut palette = [0u32; 256];
+        palette[0] = 0xffff_0000;
+        palette[1] = 0x0000_ff00;
+        let frame = pal8_frame(2, 2, &[1, 0, 1, 1], palette);
+        let pkt = encode_one(&frame);
+        let d = pkt.data.data();
+        assert_eq!(gce_flags(&pkt, true), 0x08 | 1);
+        let desc = &d[13 + 768 + 8..];
+        assert_eq!(&desc[..10], &[0x2c, 1, 0, 0, 0, 1, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn packet_timestamps_follow_builder_time_base() {
+        // With builder time base 1/1000, centisecond pts/duration are
+        // rescaled (30 cs -> 300, 10 cs -> 100).
+        let mut palette = [0u32; 256];
+        palette[0] = 0xffff_0000;
+        let mut frame = pal8_frame(1, 1, &[0], palette);
+        frame.pts = 30; // centiseconds; frame time_base is 1/100
+        let mut b = EncoderBuilder::new(CodecId::Gif, MediaType::Video);
+        b.width = 1;
+        b.height = 1;
+        b.pixel_format = PixelFormat::Pal8;
+        b.time_base = Q::new(1, 1000);
+        let mut enc = GifEncoder::new(&b).unwrap();
+        enc.send_frame(Some(&frame)).unwrap();
+        let pkt = enc.receive_packet().unwrap();
+        assert_eq!(pkt.pts, 300);
+        assert_eq!(pkt.duration, 100);
+    }
+
+    #[test]
+    fn frames_without_pts_get_synthetic_running_pts() {
+        // Frame pts defaults to NOPTS: packets must still carry
+        // increasing pts (the GCE-delay sum) so the muxer's
+        // pts-difference rewrite reproduces the delays.
+        let mut palette = [0u32; 256];
+        palette[0] = 0xffff_0000;
+        let mut b = EncoderBuilder::new(CodecId::Gif, MediaType::Video);
+        b.width = 1;
+        b.height = 1;
+        b.pixel_format = PixelFormat::Pal8;
+        let mut enc = GifEncoder::new(&b).unwrap();
+        enc.send_frame(Some(&pal8_frame(1, 1, &[0], palette)))
+            .unwrap();
+        let p1 = enc.receive_packet().unwrap();
+        enc.send_frame(Some(&pal8_frame(1, 1, &[0], palette)))
+            .unwrap();
+        let p2 = enc.receive_packet().unwrap();
+        assert_eq!(p1.pts, 0);
+        assert_eq!(p1.duration, 10); // pal8_frame duration 10 cs
+        assert_eq!(p2.pts, 10);
+        assert_eq!(p2.duration, 10);
     }
 }
