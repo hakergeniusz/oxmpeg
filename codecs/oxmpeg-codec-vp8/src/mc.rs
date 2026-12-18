@@ -266,6 +266,7 @@ pub fn mc_part(
     block_h: usize,
     mv: Mv,
     epel: bool,
+    profile: u8,
 ) {
     // Luma: MV has quarter-pixel precision (mx = (mv.x*2)&7).
     let mx = ((mv.x as i32 * 2) & 7) as usize;
@@ -287,11 +288,16 @@ pub fn mc_part(
         epel,
     );
 
-    // Chroma: MV has 1/8-pixel precision (mx = mv.x & 7).
+    // Chroma: MV has 1/8-pixel precision (mx = mv.x & 7). Profile 3 masks
+    // the chroma MV to integer pel (FFmpeg vp8_mc_part:
+    // `if (s->profile == 3) { uvmv.x &= ~7; uvmv.y &= ~7; }`).
     let mut uvmv = mv;
+    if profile == 3 {
+        uvmv.x &= !7;
+        uvmv.y &= !7;
+    }
     let cmx = (uvmv.x as i32 & 7) as usize;
     let cmy = (uvmv.y as i32 & 7) as usize;
-    let _ = &mut uvmv;
     let cx_off = x_off >> 1;
     let cy_off = y_off >> 1;
     let cbx = bx_off >> 1;
@@ -304,8 +310,8 @@ pub fn mc_part(
         ref_stride_uv,
         pw >> 1,
         ph >> 1,
-        (cx_off + cbx) as i32 + (mv.x as i32 >> 3),
-        (cy_off + cby) as i32 + (mv.y as i32 >> 3),
+        (cx_off + cbx) as i32 + (uvmv.x as i32 >> 3),
+        (cy_off + cby) as i32 + (uvmv.y as i32 >> 3),
         block_w >> 1,
         block_h >> 1,
         cmx,
@@ -320,8 +326,8 @@ pub fn mc_part(
         ref_stride_uv,
         pw >> 1,
         ph >> 1,
-        (cx_off + cbx) as i32 + (mv.x as i32 >> 3),
-        (cy_off + cby) as i32 + (mv.y as i32 >> 3),
+        (cx_off + cbx) as i32 + (uvmv.x as i32 >> 3),
+        (cy_off + cby) as i32 + (uvmv.y as i32 >> 3),
         block_w >> 1,
         block_h >> 1,
         cmx,
