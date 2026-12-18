@@ -5,10 +5,12 @@
 //! code size grows from `codesize + 1` to 12 bits as the dictionary
 //! fills, and a clear code resets the dictionary.
 //!
-//! The encoder is intentionally trivial (literal codes only, widening
-//! the code size exactly as the decoder does): it always produces a
-//! valid stream that the decoder above - and any conforming GIF
-//! decoder - accepts, at the cost of output size.
+//! Encoder ported from FFmpeg `libavcodec/lzwenc.c` (`FF_LZW_GIF`
+//! mode): a hash-table dictionary emits the longest matching code per
+//! step, widens the code size one code later than the decoder consumes
+//! it (the GIF-mode `+ 1` in `addCode`), and emits a clear code when
+//! the table is nearly full. For a minimum code size of 8 the output
+//! is byte-identical to FFmpeg's `ff_lzw_encode`.
 
 /// Maximum LZW code size in bits (`LZW_MAXBITS` in FFmpeg).
 const LZW_MAXBITS: u32 = 12;
@@ -268,51 +270,178 @@ pub fn decode_gif_lzw(data: &[u8], expected: usize) -> Option<(Vec<u8>, usize)> 
     Some((out, consumed))
 }
 
-/// Encode indices as a GIF LZW stream (minimum code size byte +
-/// sub-blocks), literal codes only.
-///
-/// A clear code is emitted before the first code and whenever the
-/// dictionary would need to grow beyond the initial code size, so
-/// the code size stays constant at `min_code_size + 1` bits. This is
-/// less compact than a full dictionary encoder (FFmpeg's
-/// `ff_lzw_encode`) but always valid; it is what the GIF encoder in
-/// this crate uses.
-pub fn encode_gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
-    let codesize = (min_code_size as u32).max(2);
-    let clear_code = 1u32 << codesize;
-    let end_code = clear_code + 1;
-    let mut out: Vec<u8> = Vec::new();
-    out.push(codesize as u8);
+/// Hash table size (`LZW_HASH_SIZE` in FFmpeg `lzwenc.c`).
+const LZW_HASH_SIZE: usize = 16411;
+/// Hash shift (`LZW_HASH_SHIFT` in FFmpeg `lzwenc.c`).
+const LZW_HASH_SHIFT: u32 = 6;
+/// Hash entry for a base (single-character) code (`LZW_PREFIX_EMPTY`).
+const LZW_PREFIX_EMPTY: i32 = -1;
+/// Unused hash slot (`LZW_PREFIX_FREE`).
+const LZW_PREFIX_FREE: i32 = -2;
 
-    let mut writer = BitWriter::default();
-    // Mirror the decoder's dictionary accounting exactly (see
-    // `LzwGifDecoder::decode`): `slot` starts at `clear_code + 2`,
-    // the first literal after a clear code adds no entry, every
-    // later literal adds one, and when `slot` reaches `top_slot`
-    // the code size grows by one bit (up to 12). Literal codes are
-    // always below `clear_code`, hence always below `slot`, so the
-    // decoder's KwKwK / invalid-code paths never trigger.
-    let mut cursize = codesize + 1;
-    let mut top_slot = 1u32 << cursize;
-    let mut slot = clear_code + 2;
-    let mut have_prev = false;
-    writer.write(clear_code, cursize, &mut out);
-    for &idx in indices {
-        debug_assert!(
-            (idx as u32) < clear_code,
-            "index exceeds LZW minimum code size"
-        );
-        writer.write(idx as u32, cursize, &mut out);
-        if have_prev && slot < top_slot {
-            slot += 1;
-        }
-        have_prev = true;
-        if slot >= top_slot && cursize < LZW_MAXBITS {
-            top_slot <<= 1;
-            cursize += 1;
+/// One entry of the encoder hash table (FFmpeg `Code`).
+#[derive(Clone, Copy, Default)]
+struct LzwHashEntry {
+    hash_prefix: i32,
+    code: u32,
+    suffix: u8,
+}
+
+/// Hash of a prefix code and the next character (FFmpeg `hash`).
+fn lzw_hash(head: i32, add: u8) -> usize {
+    let mut h = head.max(0) as usize ^ ((add as usize) << LZW_HASH_SHIFT);
+    if h >= LZW_HASH_SIZE {
+        h -= LZW_HASH_SIZE;
+    }
+    h
+}
+
+/// Probe step for open addressing (FFmpeg `hashOffset`).
+fn lzw_hash_offset(head: usize) -> usize {
+    if head != 0 { LZW_HASH_SIZE - head } else { 1 }
+}
+
+/// Next probe position (FFmpeg `hashNext`).
+fn lzw_hash_next(head: usize, offset: usize) -> usize {
+    if head >= offset {
+        head - offset
+    } else {
+        head + LZW_HASH_SIZE - offset
+    }
+}
+
+/// Dictionary LZW encoder state (FFmpeg `LZWEncodeState`, GIF mode).
+struct LzwEncoder {
+    codesize: u32,
+    clear_code: u32,
+    end_code: u32,
+    tab: Vec<LzwHashEntry>,
+    /// Number of codes in the dictionary, base entries included.
+    tabsize: u32,
+    /// Current code width in bits.
+    bits: u32,
+    /// One past the largest code (`1 << LZW_MAXBITS`).
+    maxcode: u32,
+    /// Last matched code, `LZW_PREFIX_EMPTY` before the first one.
+    last_code: i32,
+}
+
+impl LzwEncoder {
+    fn new(codesize: u32) -> Self {
+        let clear_code = 1u32 << codesize;
+        Self {
+            codesize,
+            clear_code,
+            end_code: clear_code + 1,
+            tab: vec![LzwHashEntry::default(); LZW_HASH_SIZE],
+            tabsize: clear_code + 2,
+            bits: codesize + 1,
+            maxcode: 1u32 << LZW_MAXBITS,
+            last_code: LZW_PREFIX_EMPTY,
         }
     }
-    writer.write(end_code, cursize, &mut out);
+
+    /// FFmpeg `clearTable`: emit the clear code, reset the hash table to
+    /// the base entries and restart the dictionary.
+    fn clear_table(&mut self, writer: &mut BitWriter, out: &mut Vec<u8>) {
+        writer.write(self.clear_code, self.bits, out);
+        self.bits = self.codesize + 1;
+        for entry in &mut self.tab {
+            entry.hash_prefix = LZW_PREFIX_FREE;
+        }
+        for i in 0..self.clear_code {
+            let h = lzw_hash(0, i as u8);
+            self.tab[h] = LzwHashEntry {
+                hash_prefix: LZW_PREFIX_EMPTY,
+                code: i,
+                suffix: i as u8,
+            };
+        }
+        self.tabsize = self.clear_code + 2;
+    }
+
+    /// FFmpeg `findCode`: hash slot of `(hash_prefix, c)`, either the
+    /// matching entry or the free slot where it would be inserted.
+    fn find_code(&self, c: u8, hash_prefix: i32) -> usize {
+        let mut h = lzw_hash(hash_prefix, c);
+        let offset = lzw_hash_offset(h);
+        while self.tab[h].hash_prefix != LZW_PREFIX_FREE {
+            if self.tab[h].suffix == c && self.tab[h].hash_prefix == hash_prefix {
+                return h;
+            }
+            h = lzw_hash_next(h, offset);
+        }
+        h
+    }
+
+    /// FFmpeg `addCode`: insert a new dictionary code and widen the code
+    /// size. GIF mode widens one code later than the decoder consumes it
+    /// (`+ (mode == FF_LZW_GIF)`).
+    fn add_code(&mut self, c: u8, hash_prefix: i32, hash_code: usize) {
+        self.tab[hash_code] = LzwHashEntry {
+            hash_prefix,
+            code: self.tabsize,
+            suffix: c,
+        };
+        self.tabsize += 1;
+        // FFmpeg: `tabsize >= (1 << bits) + (mode == FF_LZW_GIF)`.
+        if self.tabsize > 1 << self.bits {
+            self.bits += 1;
+        }
+    }
+
+    /// FFmpeg `ff_lzw_encode` for one run of input bytes.
+    fn encode(&mut self, data: &[u8], writer: &mut BitWriter, out: &mut Vec<u8>) {
+        if self.last_code == LZW_PREFIX_EMPTY {
+            self.clear_table(writer, out);
+        }
+        for &c in data {
+            let mut code = self.find_code(c, self.last_code);
+            if self.tab[code].hash_prefix == LZW_PREFIX_FREE {
+                writer.write(self.last_code as u32, self.bits, out);
+                self.add_code(c, self.last_code, code);
+                code = lzw_hash(0, c);
+            }
+            self.last_code = self.tab[code].code as i32;
+            if self.tabsize >= self.maxcode - 1 {
+                self.clear_table(writer, out);
+            }
+        }
+    }
+
+    /// FFmpeg `ff_lzw_encode_flush`: emit the pending code, the end code
+    /// and the GIF padding bit.
+    fn flush(&mut self, writer: &mut BitWriter, out: &mut Vec<u8>) {
+        if self.last_code != LZW_PREFIX_EMPTY {
+            writer.write(self.last_code as u32, self.bits, out);
+        }
+        writer.write(self.end_code, self.bits, out);
+        writer.write(0, 1, out);
+        self.last_code = LZW_PREFIX_EMPTY;
+    }
+}
+
+/// Encode indices as a GIF LZW stream (minimum code size byte +
+/// sub-blocks).
+///
+/// Port of FFmpeg's `ff_lzw_encode` dictionary compressor in GIF mode;
+/// the minimum code size is clamped to at least 2 bits. For a minimum
+/// code size of 8 the output is byte-identical to FFmpeg's GIF encoder
+/// LZW payload.
+pub fn encode_gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+    let codesize = (min_code_size as u32).max(2);
+    debug_assert!(codesize < LZW_MAXBITS, "LZW minimum code size out of range");
+    let clear_code = 1u32 << codesize;
+    debug_assert!(
+        indices.iter().all(|&i| (i as u32) < clear_code),
+        "index exceeds LZW minimum code size"
+    );
+    let mut out: Vec<u8> = Vec::new();
+    out.push(codesize as u8);
+    let mut writer = BitWriter::default();
+    let mut enc = LzwEncoder::new(codesize);
+    enc.encode(indices, &mut writer, &mut out);
+    enc.flush(&mut writer, &mut out);
     writer.finish(&mut out);
     out
 }
@@ -360,8 +489,47 @@ impl BitWriter {
 mod tests {
     use super::*;
 
+    /// The literal-only encoder this crate shipped before the
+    /// dictionary port, kept as the size baseline.
+    fn literal_encode(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+        let codesize = (min_code_size as u32).max(2);
+        let clear_code = 1u32 << codesize;
+        let end_code = clear_code + 1;
+        let mut out = vec![codesize as u8];
+        let mut writer = BitWriter::default();
+        let mut cursize = codesize + 1;
+        let mut top_slot = 1u32 << cursize;
+        let mut slot = clear_code + 2;
+        let mut have_prev = false;
+        writer.write(clear_code, cursize, &mut out);
+        for &idx in indices {
+            writer.write(idx as u32, cursize, &mut out);
+            if have_prev && slot < top_slot {
+                slot += 1;
+            }
+            have_prev = true;
+            if slot >= top_slot && cursize < LZW_MAXBITS {
+                top_slot <<= 1;
+                cursize += 1;
+            }
+        }
+        writer.write(end_code, cursize, &mut out);
+        writer.finish(&mut out);
+        out
+    }
+
+    fn pseudo_random(len: usize) -> Vec<u8> {
+        let mut seed = 0x2545_f491u32;
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
     #[test]
-    fn literal_round_trip() {
+    fn dictionary_round_trip() {
         let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
         let encoded = encode_gif_lzw(&data, 8);
         let (decoded, consumed) = decode_gif_lzw(&encoded, data.len()).unwrap();
@@ -370,12 +538,73 @@ mod tests {
     }
 
     #[test]
-    fn literal_round_trip_small_codesize() {
+    fn dictionary_round_trip_small_codesize() {
         let data: Vec<u8> = vec![0, 1, 1, 0, 1, 0, 0, 0, 1, 1, 1, 0];
         let encoded = encode_gif_lzw(&data, 2);
         let (decoded, consumed) = decode_gif_lzw(&encoded, data.len()).unwrap();
         assert_eq!(decoded, data);
         assert_eq!(consumed, encoded.len());
+    }
+
+    #[test]
+    fn dictionary_compresses_better_than_literal_codes() {
+        // 64x64 diagonal gradient with 8 values.
+        let data: Vec<u8> = (0..64u32 * 64)
+            .map(|i| ((i / 64 + i % 64) % 8) as u8)
+            .collect();
+        let before = literal_encode(&data, 8);
+        let after = encode_gif_lzw(&data, 8);
+        assert!(
+            after.len() * 4 < before.len(),
+            "expected a >=4x gain, literal={} dictionary={}",
+            before.len(),
+            after.len()
+        );
+        let (decoded, _) = decode_gif_lzw(&after, data.len()).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn dictionary_overflow_clear_round_trips() {
+        // Far more than 4096 dictionary entries: the encoder emits
+        // clear codes when the table fills and the decoder must
+        // resynchronize after each one.
+        let data = pseudo_random(200_000);
+        let encoded = encode_gif_lzw(&data, 8);
+        let (decoded, _) = decode_gif_lzw(&encoded, data.len()).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn dictionary_overflow_clear_round_trips_small_codesize() {
+        let data: Vec<u8> = pseudo_random(100_000).into_iter().map(|b| b % 4).collect();
+        let encoded = encode_gif_lzw(&data, 2);
+        let (decoded, _) = decode_gif_lzw(&encoded, data.len()).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn matches_ffmpeg_reference_stream() {
+        // 8x8 gradient, index (x*3 + y*5) % 8, encoded by FFmpeg's GIF
+        // encoder (`libavcodec/lzwenc.c`, FF_LZW_GIF): minimum code
+        // size 8, one 40-byte data sub-block, terminator.
+        let data: Vec<u8> = (0..64u32)
+            .map(|i| (((i % 8) * 3 + (i / 8) * 5) % 8) as u8)
+            .collect();
+        let expected = [
+            0x08, 0x28, 0x00, 0x01, 0x0c, 0x30, 0x10, 0x80, 0xc0, 0x01, 0x01, 0x05, 0x0a, 0x08,
+            0x24, 0x68, 0x50, 0x00, 0xc2, 0x85, 0x05, 0x0f, 0x1c, 0x54, 0x38, 0xb0, 0x60, 0x43,
+            0x8a, 0x04, 0x23, 0x3e, 0x1c, 0xc8, 0x70, 0xa2, 0xc0, 0x8a, 0x17, 0x01, 0x04, 0x04,
+            0x00,
+        ];
+        assert_eq!(encode_gif_lzw(&data, 8), expected);
+    }
+
+    #[test]
+    fn empty_input_is_a_valid_stream() {
+        let encoded = encode_gif_lzw(&[], 8);
+        let (decoded, _) = decode_gif_lzw(&encoded, 0).unwrap();
+        assert!(decoded.is_empty());
     }
 
     #[test]
