@@ -101,6 +101,8 @@ use oxmpeg_format_wav as _;
 // depends on a git-only crate. Add oxmpeg-rav1d directly to use AV1 decoding.
 #[cfg(feature = "mjpeg")]
 use oxmpeg_codec_mjpeg as _;
+#[cfg(feature = "hls")]
+use oxmpeg_format_hls as _;
 #[cfg(feature = "mjpeg")]
 use oxmpeg_format_mjpeg_demux as _;
 #[cfg(feature = "full")]
