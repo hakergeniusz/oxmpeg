@@ -422,6 +422,17 @@ impl EntropyDecoder {
         decode_hybrid_varlen_uint(br, &mut self.state, &self.bundle, context)
     }
 
+    /// Decode one symbol from an explicit distribution cluster, bypassing
+    /// the context->cluster map. libjxl's AC decoder pads its context map
+    /// with zeroes past the coded contexts, so out-of-range contexts read
+    /// cluster 0; the VarDCT AC decoder uses this for that case.
+    pub fn read_symbol_cluster(&mut self, br: &mut BitReader<'_>, cluster: u32) -> Result<u32> {
+        if cluster as usize >= self.bundle.dists.len() {
+            return Err(JxlError::InvalidData("entropy cluster out of range"));
+        }
+        decode_hybrid_varlen_clustered(br, &mut self.state, &self.bundle, cluster)
+    }
+
     /// Bundle read from the stream, for tests and diagnostics.
     pub fn bundle(&self) -> &DistributionBundle {
         &self.bundle
@@ -452,6 +463,22 @@ impl EntropyDecoder {
     /// diagnostics and tests.
     pub fn ans_state(&self) -> i64 {
         self.state.state
+    }
+
+    /// True when the bundle uses prefix codes instead of ANS.
+    pub fn uses_prefix_code(&self) -> bool {
+        self.bundle.use_prefix_code
+    }
+
+    /// libjxl's CheckANSFinalState: prefix-code bundles pass trivially;
+    /// ANS bundles must end in the signature state (ANS_SIGNATURE = 0x13
+    /// shifted into the top half), which the encoder flushes as a checksum
+    /// over the whole symbol stream.
+    pub fn check_ans_final_state(&self) -> bool {
+        if self.bundle.use_prefix_code {
+            return true;
+        }
+        self.state.state == (0x13i64 << 16)
     }
 }
 
@@ -661,6 +688,30 @@ fn decode_hybrid_varlen_uint(
     if u32::from(cluster) >= bundle.num_clusters {
         return Err(JxlError::InvalidData("entropy cluster out of range"));
     }
+    decode_hybrid_varlen_clustered(br, state, bundle, u32::from(cluster))
+}
+
+/// Decode a hybrid integer from an explicit cluster (see
+/// `EntropyDecoder::read_symbol_cluster`).
+fn decode_hybrid_varlen_clustered(
+    br: &mut BitReader<'_>,
+    state: &mut EntropyState,
+    bundle: &DistributionBundle,
+    cluster: u32,
+) -> Result<u32> {
+    if state.num_to_copy > 0 {
+        let window = state
+            .window
+            .as_mut()
+            .ok_or(JxlError::InvalidData("LZ77 copy without window"))?;
+        let value = window[(state.copy_pos as usize) & 0xFFFFF];
+        state.copy_pos = state.copy_pos.wrapping_add(1);
+        state.num_to_copy -= 1;
+        window[(state.num_decoded as usize) & 0xFFFFF] = value;
+        state.num_decoded = state.num_decoded.wrapping_add(1);
+        return Ok(value);
+    }
+
     let dist = &bundle.dists[cluster as usize];
     let mut token = if bundle.use_prefix_code {
         read_prefix_symbol(br, dist)?
@@ -687,7 +738,7 @@ fn decode_hybrid_varlen_uint(
         let mut distance = lz77_distance(code, state.distance_multiplier);
         distance = distance.min(state.num_decoded).min(1 << 20);
         state.copy_pos = state.num_decoded - distance;
-        return decode_hybrid_varlen_uint(br, state, bundle, context);
+        return decode_hybrid_varlen_clustered(br, state, bundle, cluster);
     }
 
     let value = dist.config.read_value(br, token)?;

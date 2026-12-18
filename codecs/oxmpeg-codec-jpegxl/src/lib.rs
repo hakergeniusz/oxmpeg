@@ -29,6 +29,16 @@
 //! `JxlError::Unsupported`. No Decoder is registered with the oxmpeg
 //! registry yet. See SPEC.md next to this crate's manifest for the full
 //! milestone plan.
+//!
+//! M3 (first slice) adds VarDCT section decoding
+//! (`vardct::decode_vardct_sections`): DC-global scalar fields
+//! (DC quant, quantizer, block-context map, CfL DC factors), DC-group
+//! quantized DC coefficients and AC metadata (strategies, quantizer
+//! field, sharpness), AC-global quantization encodings / coefficient
+//! orders / histogram bundles, and quantized AC coefficients, with
+//! ANS final-state verification throughout. Pixel rendering (dequant
+//! matrices, inverse DCT, filters, colour conversion) is not included
+//! yet, so `decode_input` still reports VarDCT as unsupported.
 
 #![forbid(unsafe_code)]
 
@@ -39,6 +49,7 @@ pub mod error;
 pub mod frame;
 pub mod header;
 pub mod modular;
+pub mod vardct;
 pub mod vlc;
 
 #[cfg(test)]
@@ -47,12 +58,19 @@ pub(crate) mod fixtures;
 pub use container::{BoxInfo, CollectedCodestream, collect_codestream, is_jpegxl};
 pub use entropy::{HybridUintConf, IccInfo};
 pub use error::{JxlError, Result};
-pub use frame::{Crop, FrameEncoding, FrameHeader, FrameHeaderPrefix, FrameType, Toc};
+pub use frame::{
+    Crop, FrameEncoding, FrameHeader, FrameHeaderPrefix, FrameType, LoopFilterInfo, Toc,
+};
 pub use header::{
     AnimationInfo, ColorSpace, ExtraChannelInfo, ExtraChannelType, ImageMetadata, Primaries,
     TransferCharacteristic, WhitePoint, parse_codestream_header,
 };
 pub use modular::{DecodedImage, decode_input};
+pub use vardct::{
+    AcCoeffBlock, AcGlobalInfo, AcMetadataInfo, AcPassInfo, BlockCtxMapInfo, ColorCorrelationInfo,
+    DcGlobalInfo, DcGroupInfo, DcImage, DcQuantInfo, QuantEncodingInfo, QuantizerInfo, SectionUse,
+    VarDctSections, decode_vardct_sections,
+};
 
 use bitstream::BitReader;
 
@@ -66,7 +84,7 @@ pub enum InputKind {
 }
 
 /// Result of parsing a complete JPEG XL input (bare or container).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedFile {
     /// Bare codestream or ISOBMFF container.
     pub kind: InputKind,

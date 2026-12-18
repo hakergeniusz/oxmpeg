@@ -319,16 +319,16 @@ const WP_PROPERTY: usize = NUM_NONREF_PROPERTIES - 1;
 const EXTRA_PROPS_PER_CHANNEL: usize = 4;
 
 #[derive(Debug, Clone)]
-struct Channel {
-    w: usize,
-    h: usize,
-    hshift: i32,
-    vshift: i32,
-    data: Vec<i32>,
+pub(crate) struct Channel {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) hshift: i32,
+    pub(crate) vshift: i32,
+    pub(crate) data: Vec<i32>,
 }
 
 impl Channel {
-    fn new(w: usize, h: usize, hshift: i32, vshift: i32) -> Self {
+    pub(crate) fn new(w: usize, h: usize, hshift: i32, vshift: i32) -> Self {
         Self {
             w,
             h,
@@ -349,14 +349,14 @@ impl Channel {
 }
 
 #[derive(Debug, Clone)]
-struct ModImage {
-    channels: Vec<Channel>,
-    nb_meta: usize,
-    bitdepth: u32,
+pub(crate) struct ModImage {
+    pub(crate) channels: Vec<Channel>,
+    pub(crate) nb_meta: usize,
+    pub(crate) bitdepth: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SqueezeParams {
+pub(crate) struct SqueezeParams {
     horizontal: bool,
     in_place: bool,
     begin_c: u32,
@@ -364,7 +364,7 @@ struct SqueezeParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Transform {
+pub(crate) enum Transform {
     Rct {
         begin_c: u32,
         rct_type: u32,
@@ -583,7 +583,11 @@ fn meta_squeeze_one(image: &mut ModImage, p: &SqueezeParams) -> Result<()> {
     Ok(())
 }
 
-fn undo_transforms(image: &mut ModImage, transforms: &[Transform], wp: &WpHeader) -> Result<()> {
+pub(crate) fn undo_transforms(
+    image: &mut ModImage,
+    transforms: &[Transform],
+    wp: &WpHeader,
+) -> Result<()> {
     for t in transforms.iter().rev() {
         t.inverse(image, wp)?;
     }
@@ -1114,10 +1118,10 @@ fn inv_squeeze(image: &mut ModImage, parameters: &[SqueezeParams]) -> Result<()>
 // ---------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
-struct GroupHeader {
-    use_global_tree: bool,
-    wp: WpHeader,
-    transforms: Vec<Transform>,
+pub(crate) struct GroupHeader {
+    pub(crate) use_global_tree: bool,
+    pub(crate) wp: WpHeader,
+    pub(crate) transforms: Vec<Transform>,
 }
 
 fn read_transform(br: &mut BitReader<'_>) -> Result<Transform> {
@@ -1190,7 +1194,7 @@ fn read_group_header(br: &mut BitReader<'_>) -> Result<GroupHeader> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct TreeNode {
+pub(crate) struct TreeNode {
     property: i32,
     splitval: i32,
     lchild: u32,
@@ -1207,7 +1211,7 @@ const CTX_OFFSET: u32 = 3;
 const CTX_MUL_LOG: u32 = 4;
 const CTX_MUL_BITS: u32 = 5;
 
-fn decode_tree(br: &mut BitReader<'_>, tree_size_limit: usize) -> Result<Vec<TreeNode>> {
+pub(crate) fn decode_tree(br: &mut BitReader<'_>, tree_size_limit: usize) -> Result<Vec<TreeNode>> {
     let mut dec = EntropyDecoder::init(br, 6)?;
     let mut tree: Vec<TreeNode> = Vec::new();
     let mut leaf_id: u32 = 0;
@@ -1427,7 +1431,12 @@ fn decode_channel(
 /// One modular stream decode (group header, transforms meta-apply,
 /// tree/histograms, channel data), mirroring libjxl's ModularDecode.
 /// Transforms are meta-applied but not undone; the caller decides.
-fn modular_decode(
+///
+/// Returns libjxl's ANS final-state verdict for the stream just decoded
+/// (`Some(true)` passes, `Some(false)` fails), or `None` when no channel
+/// data was decoded (empty image or every channel beyond `max_chan_size`),
+/// mirroring the places libjxl only checks streams it actually read.
+pub(crate) fn modular_decode(
     br: &mut BitReader<'_>,
     image: &mut ModImage,
     header: &mut GroupHeader,
@@ -1435,9 +1444,9 @@ fn modular_decode(
     max_chan_size: usize,
     global_tree: Option<&[TreeNode]>,
     global_code: Option<&EntropyDecoder>,
-) -> Result<()> {
+) -> Result<Option<bool>> {
     if image.channels.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     *header = read_group_header(br)?;
     for t in header.transforms.iter_mut() {
@@ -1457,7 +1466,7 @@ fn modular_decode(
         num_chans += 1;
     }
     if num_chans == 0 {
-        return Ok(());
+        return Ok(None);
     }
     mlog(format!(
         "modular_decode group={group_id} use_global={} transforms={} channels={} meta={} dist_mult={distance_multiplier}",
@@ -1535,7 +1544,7 @@ fn modular_decode(
         decoder.ans_state(),
         br.bit_pos()
     ));
-    Ok(())
+    Ok(Some(decoder.check_ans_final_state()))
 }
 
 // ---------------------------------------------------------------------
@@ -1644,7 +1653,7 @@ fn decode_group(
     };
     let req_sizes: Vec<(usize, usize)> = gi.channels.iter().map(|c| (c.w, c.h)).collect();
     let mut header = GroupHeader::default();
-    modular_decode(
+    let _ = modular_decode(
         br,
         &mut gi,
         &mut header,
@@ -1896,7 +1905,7 @@ pub fn decode_input(input: &[u8]) -> Result<DecodedImage> {
                 gcode.as_ref().map(|c| c.bundle().num_clusters)
             ));
             let mut header = GroupHeader::default();
-            modular_decode(
+            let _ = modular_decode(
                 br,
                 full,
                 &mut header,

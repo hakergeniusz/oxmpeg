@@ -65,8 +65,88 @@ pub struct Crop {
     pub full_frame: bool,
 }
 
+/// Restoration / EPF loop-filter bundle (libjxl LoopFilter fields). Values
+/// are the defaults from libjxl's field encodings when a field is not present
+/// in the stream; f32 fields make this struct PartialEq-only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoopFilterInfo {
+    /// True when the loop-filter bundle used its all-default form.
+    pub all_default: bool,
+    /// Gaborish convolution enabled.
+    pub gab: bool,
+    /// Gaborish weights were explicitly coded.
+    pub gab_custom: bool,
+    /// [x_weight1, x_weight2, y_weight1, y_weight2, b_weight1, b_weight2].
+    pub gab_weights: [f32; 6],
+    /// EPF stage count (2 in the all-default form).
+    pub epf_iters: u32,
+    /// EPF sharpness LUT was explicitly coded (VarDCT only).
+    pub epf_sharp_custom: bool,
+    /// Sharpness LUT entries (8).
+    pub epf_sharp_lut: [f32; 8],
+    /// EPF weight parameters were explicitly coded.
+    pub epf_weight_custom: bool,
+    /// Per-channel scales [X, Y, B] plus pass1/pass2 zero-flush thresholds.
+    pub epf_channel_scale: [f32; 3],
+    pub epf_pass1_zeroflush: f32,
+    pub epf_pass2_zeroflush: f32,
+    /// EPF sigma parameters were explicitly coded.
+    pub epf_sigma_custom: bool,
+    /// Sigma quantizer multiplier (VarDCT only).
+    pub epf_quant_mul: f32,
+    pub epf_pass0_sigma_scale: f32,
+    pub epf_pass2_sigma_scale: f32,
+    pub epf_border_sad_mul: f32,
+    /// Sigma scale for modular frames (modular only).
+    pub epf_sigma_for_modular: f32,
+}
+
+impl Default for LoopFilterInfo {
+    fn default() -> Self {
+        // Defaults are the ones libjxl stamps into LoopFilter::VisitFields
+        // (gab on, epf 2 stages, weights and thresholds as coded there).
+        Self {
+            all_default: true,
+            gab: true,
+            gab_custom: false,
+            // libjxl defaults, 1.1 * {0.104699568, 0.055680538}, rounded to
+            // their f32 values per channel.
+            gab_weights: [
+                0.115169525,
+                0.061248593,
+                0.115169525,
+                0.061248593,
+                0.115169525,
+                0.061248593,
+            ],
+            epf_iters: 2,
+            epf_sharp_custom: false,
+            epf_sharp_lut: [
+                0.0,
+                1.0 / 7.0,
+                2.0 / 7.0,
+                3.0 / 7.0,
+                4.0 / 7.0,
+                5.0 / 7.0,
+                6.0 / 7.0,
+                1.0,
+            ],
+            epf_weight_custom: false,
+            epf_channel_scale: [40.0, 5.0, 3.5],
+            epf_pass1_zeroflush: 0.45,
+            epf_pass2_zeroflush: 0.6,
+            epf_sigma_custom: false,
+            epf_quant_mul: 0.46,
+            epf_pass0_sigma_scale: 0.9,
+            epf_pass2_sigma_scale: 6.5,
+            epf_border_sad_mul: 2.0 / 3.0,
+            epf_sigma_for_modular: 1.0,
+        }
+    }
+}
+
 /// Frame header fields parsed up to (but not including) the TOC.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FrameHeaderPrefix {
     /// True when the frame header is the all-default form.
     pub all_default: bool,
@@ -113,6 +193,15 @@ pub struct FrameHeaderPrefix {
     /// (downsampling factor, last pass) pairs from the passes bundle;
     /// empty for a single pass.
     pub pass_downsampling: Vec<(u32, u32)>,
+    /// VarDCT XYB quantizer-matrix scales (3 bits each, defaults 3 and 2);
+    /// both 2 when the frame is not VarDCT-XYB (libjxl's no-op default).
+    pub x_qm_scale: u32,
+    pub b_qm_scale: u32,
+    /// YCbCr chroma-subsampling channel modes (2 bits per channel, JPEG
+    /// channel order); all zero when the frame is not YCbCr.
+    pub ycbcr_chroma_modes: [u32; 3],
+    /// Restoration filter / EPF parameters.
+    pub loop_filter: LoopFilterInfo,
 }
 
 fn unpack_signed(x: u32) -> i64 {
@@ -155,6 +244,10 @@ pub(crate) fn parse_frame_header_prefix(
     let mut extra_channel_upsampling: Vec<u32> = Vec::new();
     let mut pass_shifts: Vec<u32> = Vec::new();
     let mut pass_downsampling: Vec<(u32, u32)> = Vec::new();
+    let mut x_qm_scale: u32 = 2;
+    let mut b_qm_scale: u32 = 2;
+    let mut ycbcr_chroma_modes: [u32; 3] = [0; 3];
+    let mut loop_filter = LoopFilterInfo::default();
 
     if !all_default {
         frame_type = FrameType::from_raw(br.get_bits(2)?);
@@ -173,7 +266,10 @@ pub(crate) fn parse_frame_header_prefix(
         };
         if !use_lf_frame {
             if do_y_cb_cr {
-                br.skip_bits(6)?; // jpeg upsampling
+                // YCbCr chroma subsampling: three 2-bit channel modes.
+                for mode in ycbcr_chroma_modes.iter_mut() {
+                    *mode = br.get_bits(2)?;
+                }
             }
             upsampling = jxl_u32(br, [1, 2, 4, 8], [0, 0, 0, 0])?;
             for _ in 0..meta.num_extra_channels() {
@@ -185,7 +281,8 @@ pub(crate) fn parse_frame_header_prefix(
         if matches!(encoding, FrameEncoding::Modular) {
             group_size_shift = br.get_bits(2)?;
         } else if meta.xyb_encoded {
-            br.skip_bits(6)?; // xqm and bqm scales
+            x_qm_scale = br.get_bits(3)?;
+            b_qm_scale = br.get_bits(3)?;
         }
 
         let mut have_crop = false;
@@ -289,31 +386,59 @@ pub(crate) fn parse_frame_header_prefix(
     }
 
     if !all_default {
-        let restd = br.get_bits1()? != 0;
-        let mut gab = true;
-        if !restd {
-            gab = br.get_bits1()? != 0;
-        }
-        if gab && !restd && br.get_bits1()? != 0 {
-            br.skip_bits(16 * 6)?; // custom gab
-        }
-        if !restd {
-            let epf = br.get_bits(2)?;
-            if epf != 0 {
-                if matches!(encoding, FrameEncoding::VarDct) && br.get_bits1()? != 0 {
-                    br.skip_bits(16 * 8)?; // custom epf sharpness
+        // LoopFilter bundle: first bit is its all-default flag (FFmpeg's
+        // `restd`); when set, every field keeps the libjxl default above.
+        let lf_all_default = br.get_bits1()? != 0;
+        loop_filter.all_default = lf_all_default;
+        if !lf_all_default {
+            loop_filter.gab = br.get_bits1()? != 0;
+            if loop_filter.gab && br.get_bits1()? != 0 {
+                loop_filter.gab_custom = true;
+                for w in loop_filter.gab_weights.iter_mut() {
+                    *w = br.get_f16()?;
                 }
-                if br.get_bits1()? != 0 {
-                    br.skip_bits(3 * 16 + 32)?; // custom epf weight
-                }
-                if br.get_bits1()? != 0 {
-                    if matches!(encoding, FrameEncoding::VarDct) {
-                        br.skip_bits(16)?;
+                // libjxl rejects weight pairs whose unnormalized kernel
+                // would vanish: |1 + 4*(w1+w2)| near zero, per channel.
+                for pair in 0..3 {
+                    let s =
+                        loop_filter.gab_weights[2 * pair] + loop_filter.gab_weights[2 * pair + 1];
+                    if (1.0f32 + 4.0 * s).abs() < 1e-8 {
+                        return Err(JxlError::InvalidData(
+                            "gaborish weights lead to near-zero kernel",
+                        ));
                     }
-                    br.skip_bits(16 * 3)?; // custom epf sigma
+                }
+            }
+            loop_filter.epf_iters = br.get_bits(2)?;
+            if loop_filter.epf_iters != 0 {
+                if matches!(encoding, FrameEncoding::VarDct) && br.get_bits1()? != 0 {
+                    loop_filter.epf_sharp_custom = true;
+                    for v in loop_filter.epf_sharp_lut.iter_mut() {
+                        *v = br.get_f16()?;
+                    }
+                }
+                if br.get_bits1()? != 0 {
+                    loop_filter.epf_weight_custom = true;
+                    for v in loop_filter.epf_channel_scale.iter_mut() {
+                        *v = br.get_f16()?;
+                    }
+                    loop_filter.epf_pass1_zeroflush = br.get_f16()?;
+                    loop_filter.epf_pass2_zeroflush = br.get_f16()?;
+                }
+                if br.get_bits1()? != 0 {
+                    loop_filter.epf_sigma_custom = true;
+                    if matches!(encoding, FrameEncoding::VarDct) {
+                        loop_filter.epf_quant_mul = br.get_f16()?;
+                    }
+                    loop_filter.epf_pass0_sigma_scale = br.get_f16()?;
+                    loop_filter.epf_pass2_sigma_scale = br.get_f16()?;
+                    loop_filter.epf_border_sad_mul = br.get_f16()?;
                 }
                 if matches!(encoding, FrameEncoding::Modular) {
-                    br.skip_bits(16)?;
+                    loop_filter.epf_sigma_for_modular = br.get_f16()?;
+                    if loop_filter.epf_sigma_for_modular < 1e-8 {
+                        return Err(JxlError::InvalidData("EPF sigma for modular is too small"));
+                    }
                 }
             }
             skip_extensions(br, false)?;
@@ -343,6 +468,10 @@ pub(crate) fn parse_frame_header_prefix(
         extra_channel_upsampling,
         pass_shifts,
         pass_downsampling,
+        x_qm_scale,
+        b_qm_scale,
+        ycbcr_chroma_modes,
+        loop_filter,
     })
 }
 
@@ -361,8 +490,34 @@ pub struct Toc {
     pub body_length: u64,
 }
 
+impl Toc {
+    /// Logical section index for each file-order TOC entry (identity when
+    /// not permuted). This is the Lehmer decoding libjxl applies to the
+    /// stored permutation codes (zero-filled past the coded length), as
+    /// already used by the modular decoder.
+    pub fn logical_indices(&self) -> Result<Vec<usize>> {
+        let n = self.entries.len();
+        let mut logical_of_file: Vec<usize> = (0..n).collect();
+        if self.permuted {
+            let mut available: Vec<u32> = (0..n as u32).collect();
+            let mut perm = vec![0u32; n];
+            for (i, slot) in perm.iter_mut().enumerate() {
+                let code = self.permutation.get(i).copied().unwrap_or(0) as usize;
+                if code >= available.len() {
+                    return Err(JxlError::InvalidData("invalid TOC permutation"));
+                }
+                *slot = available.remove(code);
+            }
+            for (i, &p) in perm.iter().enumerate() {
+                logical_of_file[p as usize] = i;
+            }
+        }
+        Ok(logical_of_file)
+    }
+}
+
 /// A complete frame header: prefix fields plus the TOC.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FrameHeader {
     /// Fields parsed up to the permuted-TOC bit.
     pub prefix: FrameHeaderPrefix,
@@ -371,6 +526,11 @@ pub struct FrameHeader {
     /// Total frame length in bits, from the first bit of the frame header
     /// through the end of the body (FFmpeg frame.total_length).
     pub total_length: u64,
+    /// Absolute bit position of the first bit of this frame header.
+    pub start_bit: u64,
+    /// Absolute bit position of the first body (section) byte, i.e. the
+    /// byte-aligned position right after the TOC size entries.
+    pub body_start_bit: u64,
 }
 
 /// Parse a full frame header starting at the reader's current position:
@@ -444,5 +604,7 @@ pub(crate) fn parse_frame_header(
             body_length,
         },
         total_length: body_length + (br.bit_pos() - start),
+        start_bit: start,
+        body_start_bit: br.bit_pos(),
     })
 }
