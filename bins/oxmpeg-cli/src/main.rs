@@ -3614,6 +3614,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Vorbis
         | CodecId::Flac
         | CodecId::Alac
+        | CodecId::Tta
         | CodecId::WavPack
         | CodecId::Opus => MediaType::Audio,
         CodecId::SubDvdSubtitle
@@ -3712,6 +3713,7 @@ mod media_type_tests {
             (CodecId::Vorbis, MediaType::Audio),
             (CodecId::Flac, MediaType::Audio),
             (CodecId::Alac, MediaType::Audio),
+            (CodecId::Tta, MediaType::Audio),
             (CodecId::WavPack, MediaType::Audio),
             (CodecId::Opus, MediaType::Audio),
             // Subtitles.

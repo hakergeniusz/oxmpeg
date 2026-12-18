@@ -66,6 +66,7 @@ pub enum CodecId {
     Vorbis = 0x15005,
     Flac = 0x1500C,
     Alac = 0x15010,
+    Tta = 0x15016, // AV_CODEC_ID_TTA
     WavPack = 0x15019,
     Opus = 0x1503C,
 
@@ -141,6 +142,7 @@ impl CodecId {
             CodecId::Vorbis => "vorbis",
             CodecId::Flac => "flac",
             CodecId::Alac => "alac",
+            CodecId::Tta => "tta",
             CodecId::WavPack => "wavpack",
             CodecId::Opus => "opus",
             CodecId::SubDvdSubtitle => "dvd_subtitle",
@@ -217,6 +219,7 @@ impl CodecId {
             "vorbis" | "libvorbis" => Self::Vorbis,
             "flac" => Self::Flac,
             "alac" => Self::Alac,
+            "tta" => Self::Tta,
             "wavpack" => Self::WavPack,
             "opus" | "libopus" => Self::Opus,
             "dvd_subtitle" => Self::SubDvdSubtitle,
@@ -298,6 +301,7 @@ mod tests {
             CodecId::Vorbis,
             CodecId::Flac,
             CodecId::Alac,
+            CodecId::Tta,
             CodecId::WavPack,
             CodecId::Opus,
             CodecId::SubDvdSubtitle,
