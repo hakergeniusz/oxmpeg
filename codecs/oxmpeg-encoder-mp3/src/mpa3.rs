@@ -40,11 +40,15 @@ const MAIN_DATA_SAFETY_BITS: usize = 64;
 const MAX_QUANT: f64 = 8190.0;
 
 /// Normalization from the analysis MDCT output to the decoder's
-/// dequantization domain.  The unnormalized MDCT/IMDCT pair reconstructs `N`
-/// (=18) copies of the subband samples, and the analysis filterbank's
-/// fixed-point output is about 2^20 at full scale; dividing by both keeps
-/// `global_gain` in the range real MP3 encoders use (roughly 130-180).
-const MDCT_GAIN: f64 = 8388608.0; // 2^23
+/// dequantization domain.
+///
+/// The analysis MDCT/decoder IMDCT pair reconstructs `N/2` (=9) copies of the
+/// subband samples; `2^20` is the analysis filterbank's fixed-point scale at
+/// full scale.  `9 * 2^20` makes a full-scale sine round-trip at unity
+/// amplitude through the reference decoder (measured: amplitude 1.0002 at
+/// this value) and keeps `global_gain` in the range real MP3 encoders use
+/// (roughly 130-180).
+const MDCT_GAIN: f64 = 9437184.0; // 9 * 2^20
 
 /// Per-unit scalefactor decisions, fixed for all global-gain candidates.
 #[derive(Clone, Copy)]
@@ -143,7 +147,9 @@ impl Mpa3Encoder {
         let mut sfb_of_line = [0u8; GRANULE_SIZE];
         let mut line = 0usize;
         for (band, &w) in widths.iter().enumerate() {
-            let b = band.min(SFB_LONG - 1) as u8;
+            // The last band has no transmitted scalefactor: the reference
+            // decoder always uses 0 for it.
+            let b = band.min(SFB_LONG) as u8;
             for _ in 0..w {
                 sfb_of_line[line] = b;
                 line += 1;
@@ -222,8 +228,17 @@ impl Mpa3Encoder {
             for ch in 0..self.channels {
                 for band in 0..SBLIMIT {
                     let mut cur = [0f64; MDCT_SIZE];
+                    // The decoder's hybrid synthesis inverts every other time
+                    // sample in every other sub-band (frequency inversion,
+                    // mpegaudiodec_template.c selects the sign-flipped MDCT
+                    // window for odd sub-bands); pre-invert so the inversion
+                    // cancels.
+                    let inv = band & 1;
                     for (k, c) in cur.iter_mut().enumerate() {
                         *c = slots[ch][gr * 18 + k][band] as f64;
+                        if inv == 1 && k & 1 == 1 {
+                            *c = -*c;
+                        }
                     }
                     let base = band * 18;
                     let mut tmp = [0f64; MDCT_SIZE];
@@ -231,6 +246,15 @@ impl Mpa3Encoder {
                     lines[gr][ch][base..base + 18].copy_from_slice(&tmp);
                     self.prev_sb[ch][band] = cur;
                 }
+            }
+        }
+
+        // The reference decoder applies the long-block antialiasing
+        // butterfly to the dequantized lines before the IMDCT, so undo it
+        // here: the lines we quantize must be its input.
+        for gr in 0..2 {
+            for ch in 0..self.channels {
+                antialias_inverse(&mut lines[gr][ch]);
             }
         }
 
@@ -322,6 +346,7 @@ impl Mpa3Encoder {
         if max_abs <= f64::MIN_POSITIVE {
             return self.encode_unit(
                 &pow43,
+                lines,
                 210,
                 &SfPlan {
                     sf: [0; SFB_LONG],
@@ -334,16 +359,16 @@ impl Mpa3Encoder {
 
         // Band gains: the global gain at which a band's maximum hits the
         // largest representable value.
-        let mut band_max = [0f64; SFB_LONG];
+        let mut band_max = [0f64; SFB_LONG + 1];
         for (i, &p) in pow43.iter().enumerate() {
             let b = self.sfb_of_line[i] as usize;
             if p > band_max[b] {
                 band_max[b] = p;
             }
         }
-        let mut band_gain = [f64::NEG_INFINITY; SFB_LONG];
+        let mut band_gain = [f64::NEG_INFINITY; SFB_LONG + 1];
         let mut g_ref = f64::NEG_INFINITY;
-        for b in 0..SFB_LONG {
+        for b in 0..=SFB_LONG {
             if band_max[b] > 0.0 {
                 band_gain[b] = 210.0 + (16.0 / 3.0) * (band_max[b] / MAX_QUANT).log2();
                 g_ref = g_ref.max(band_gain[b]);
@@ -382,11 +407,11 @@ impl Mpa3Encoder {
         // starting from the finest useful one: below it every band already
         // saturates the largest table and only costs bits.
         let base = (g_ref).ceil().clamp(0.0, 255.0) as i32;
-        let base_plan = self.encode_unit(&pow43, base as u8, &sfp);
+        let base_plan = self.encode_unit(&pow43, lines, base as u8, &sfp);
         if base_plan.bits.bit_count() <= budget {
             return base_plan;
         }
-        let hi_plan = self.encode_unit(&pow43, 255, &sfp);
+        let hi_plan = self.encode_unit(&pow43, lines, 255, &sfp);
         if hi_plan.bits.bit_count() > budget {
             return UnitPlan::empty();
         }
@@ -395,7 +420,7 @@ impl Mpa3Encoder {
         let mut best = hi_plan;
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let plan = self.encode_unit(&pow43, mid as u8, &sfp);
+            let plan = self.encode_unit(&pow43, lines, mid as u8, &sfp);
             if plan.bits.bit_count() <= budget {
                 hi = mid;
                 best = plan;
@@ -407,24 +432,34 @@ impl Mpa3Encoder {
     }
 
     /// Quantize and Huffman-code one unit at a fixed global gain.
-    fn encode_unit(&self, pow43: &[f64; GRANULE_SIZE], gg: u8, sfp: &SfPlan) -> UnitPlan {
+    fn encode_unit(
+        &self,
+        pow43: &[f64; GRANULE_SIZE],
+        lines: &[f64; GRANULE_SIZE],
+        gg: u8,
+        sfp: &SfPlan,
+    ) -> UnitPlan {
         // Per-band multiplier: global gain combined with the band's
         // scalefactor (`scalefac_scale` 0 attenuates 2 gain units per step).
         let base = 2f64.powf(0.75 * (210.0 - gg as f64) / 4.0);
-        let mut band_scale = [0f64; SFB_LONG];
-        for (b, s) in band_scale.iter_mut().enumerate() {
-            *s = base * 2f64.powf(0.75 * 2.0 * sfp.sf[b] as f64 / 4.0);
+        let mut band_scale = [0f64; SFB_LONG + 1];
+        for b in 0..SFB_LONG {
+            band_scale[b] = base * 2f64.powf(0.75 * 2.0 * sfp.sf[b] as f64 / 4.0);
         }
+        // The last band carries no scalefactor.
+        band_scale[SFB_LONG] = base;
         let mut q = [0i32; GRANULE_SIZE];
         for (i, (qi, &p)) in q.iter_mut().zip(pow43.iter()).enumerate() {
             let s = band_scale[self.sfb_of_line[i] as usize];
-            *qi = (p * s).round().min(MAX_QUANT) as i32;
+            let m = (p * s).round().min(MAX_QUANT) as i32;
+            // Carry the spectral line's sign into the quantized value.
+            *qi = if lines[i] < 0.0 { -m } else { m };
         }
 
         // Big values: every pair up to the last coefficient above 1.  Kept
         // even so the count1 quads start on a 4-line boundary: the reference
         // decoder stops reading quads past line 572.
-        let big_values = match q.iter().rposition(|&v| v > 1) {
+        let big_values = match q.iter().rposition(|v| v.unsigned_abs() > 1) {
             Some(i) => (i / 2 + 2) & !1,
             None => 0,
         };
@@ -437,13 +472,15 @@ impl Mpa3Encoder {
                 continue;
             }
             let max = HuffTables::max_value(t);
-            if q[..2 * big_values].iter().any(|&v| v as u32 > max) {
+            if q[..2 * big_values].iter().any(|v| v.unsigned_abs() > max) {
                 continue;
             }
             let mut cost = 0u32;
             let mut ok = true;
             for p in 0..big_values {
-                let c = self.huff.pair_cost(t, q[2 * p] as u32, q[2 * p + 1] as u32);
+                let c =
+                    self.huff
+                        .pair_cost(t, q[2 * p].unsigned_abs(), q[2 * p + 1].unsigned_abs());
                 if c == u32::MAX {
                     ok = false;
                     break;
@@ -510,6 +547,35 @@ impl Mpa3Encoder {
             table_select: table as u8,
             count1table: count1table as u8,
             bits: bw,
+        }
+    }
+}
+
+/// Antialiasing butterfly coefficients of the reference float decoder
+/// (`csa_table`: cosine and sine of the eight rotations).
+const ANTIALIAS_CSA: [[f32; 2]; 8] = [
+    [0.8574929, -0.5144958],
+    [0.881742, -0.471732],
+    [0.94962865, -0.31337747],
+    [0.9833146, -0.1819132],
+    [0.9955178, -0.09457419],
+    [0.9991606, -0.040965583],
+    [0.9998992, -0.014198569],
+    [0.99999315, -0.0036999746],
+];
+
+/// Undo the reference decoder's long-block antialiasing: for every band
+/// boundary, apply the transpose of its eight 2x2 rotations.
+fn antialias_inverse(lines: &mut [f64; GRANULE_SIZE]) {
+    for boundary in 0..SBLIMIT - 1 {
+        let lo = boundary * 18;
+        let hi = lo + 18;
+        for (j, &[cs, ca]) in ANTIALIAS_CSA.iter().enumerate() {
+            let (cs, ca) = (cs as f64, ca as f64);
+            let t0 = lines[lo + 17 - j];
+            let t1 = lines[hi + j];
+            lines[lo + 17 - j] = t0 * cs + t1 * ca;
+            lines[hi + j] = -t0 * ca + t1 * cs;
         }
     }
 }

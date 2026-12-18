@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    FRAME, Scratch, concat, decode_ffmpeg, decode_oxmpeg, encode, fixture, parse_header,
-    split_frames,
+    FRAME, Scratch, best_snr, concat, decode_ffmpeg, decode_oxmpeg, encode, fixture,
+    interleaved_to_channels, parse_header, split_frames,
 };
 
 // Link the decoder registrations used through `InputContext`.
@@ -87,6 +87,37 @@ fn mono_and_48k_decode() {
         let dec = decode_oxmpeg(&path);
         assert_eq!(dec.len(), channels);
         assert_eq!(dec[0].len(), 4 * FRAME);
+    }
+}
+
+/// The hybrid filterbank, quantization and the reference decoder must invert
+/// each other: a 440 Hz sine round-trips well above the SNR floor.  Before the
+/// spectral normalization was fixed this measured about -3 dB.
+#[test]
+fn sine_roundtrip_snr() {
+    for (channels, rate) in [(1usize, 44_100u32), (2, 44_100), (1, 48_000)] {
+        let frames = 8usize;
+        let input = fixture(channels, frames * FRAME, rate, 0, 7);
+        let packets = encode(&input, channels, rate, 128_000);
+        let dir = Scratch::new("snr");
+        let path = dir.path("sine.mp3");
+        std::fs::write(&path, concat(&packets)).unwrap();
+
+        let src = interleaved_to_channels(&input, channels);
+        let dec = decode_oxmpeg(&path);
+        let (delay, snr) = best_snr(&src, &dec, 4000);
+        assert!(
+            snr > 30.0,
+            "{channels}ch {rate} Hz: oxmpeg SNR {snr:.1} dB at delay {delay}"
+        );
+
+        if let Some(ff) = decode_ffmpeg(&path, channels) {
+            let (delay, snr) = best_snr(&src, &ff, 4000);
+            assert!(
+                snr > 30.0,
+                "{channels}ch {rate} Hz: ffmpeg SNR {snr:.1} dB at delay {delay}"
+            );
+        }
     }
 }
 
