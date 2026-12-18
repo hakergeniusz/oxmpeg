@@ -1030,3 +1030,45 @@ Full 227-vector sweep with the shared script unchanged: 221/227, same 5
 reference errors and the same `tile_row_order_damaged.hevc` failure as before,
 so no regression. Adding `-noautorotate -an` for dv84.mov to the sweep
 reference command counts it as a pass: 222/227.
+
+## 2026-12-17: inter MC and SAO CTB perf (PR #17)
+
+Merged as `af5d78c` (commits `ca839f2`, `b2182af`). `put_luma`/`put_chroma`
+hoist picture bounds out of the per-sample path and use interior fast paths
+that index rows through slices, keeping the clamped slow path only for
+blocks whose filter footprint crosses the picture edge. `sao_ctb` stops
+materialising a full-picture filtered buffer for SAO edge CTBs (36-63 GB of
+calloc traffic per 1080p sample) and copies rows through slices instead of
+per-sample helpers. Measured with `perf stat` instructions, single-threaded
+pinned binary, 8 inter-heavy samples (4 x265 1080p sequences + 4 FATE inter
+vectors): motion compensation 389.7G -> 207.1G (-46.9%), SAO 209.71G ->
+175.02G (-16.5%), combined 389.7G -> 175.02G. Framecrc stayed byte-identical
+on all samples; the full HEVC sweep stayed at 222/227 with the same 5
+reference-limited vectors.
+
+## 2026-12-17: SAO-aware weighted prediction (PR #52)
+
+Merged as `6255714` (commit `5d41e48`). Weighted candidates are compared at
+the encode that would be emitted: each candidate derives its own SAO plan
+from its deblocked reconstruction, and the RD trial uses post-SAO SSE plus
+`lambda^2 * (slice bits + table bits)`, in the same units as the CTB
+decisions. The first weighted encode re-collects weight statistics under
+weighted coding decisions and the refitted table competes as a second
+candidate; weighted trials also re-run quarter-pel MV refinement under the
+weight table. Measured BD-rate vs `a483755` (QP 26/30/34, `bframes=2`):
+fadein -9.83%, fadeout -25.40%, motion -0.98%; all streams bit-identical
+under FFmpeg and `oxmpeg-framecrc`. `weighted_pred` stays opt-in (default
+off).
+
+## B-pyramid opt-in state (issue #2, open)
+
+The B pyramid is opt-in: `bframes` (0..=2, default 0) turns on IBBP with a
+pyramid, two active reference entries per list, temporal MVP and display
+reordering; 0 keeps the low-delay P chain. Hierarchical B QP allocation
+landed in PR #10 (`b_level_qp` default `2,4`, `anchor_qp` default -1) and is
+likewise only active with B pictures. Issue #2 keeps the default off:
+measured BD-rate pyramid vs flat is -3.92% (seq176), -4.49% (cut) and
++19.52% on moving96 (96-frame moving clip), and no gated decision rule is
+validated yet (the MAD1 5-20 gap region is unmeasured). Commit `1e129d6`
+added a BD-rate gate (B GOP at most +1% over P-only) on a moving clip in
+the HEVC encoder roundtrip tests.
