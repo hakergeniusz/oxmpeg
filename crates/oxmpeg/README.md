@@ -46,6 +46,16 @@ fn main() -> oxmpeg::Result<()> {
 See the [repository](https://github.com/sharifhsn/wedeo) for full status
 and architecture details.
 
+## Feature flags
+
+`oxmpeg` re-exports the workspace behind per-crate feature flags. The default
+set covers common playback (`h264`, `pcm`, `wav`, `h264-format`, `mp4`,
+`symphonia`, `png`); `full` enables every implementation the facade can link.
+The complete list is documented in the crate docs (`src/lib.rs`).
+
+AV1 decoding via rav1d is not part of the facade because it depends on a
+git-only crate; depend on `oxmpeg-rav1d` directly to use it.
+
 ## License
 
 LGPL-2.1-or-later

@@ -12,23 +12,197 @@ readme = "README.md"
 
 [features]
 default = ["h264", "pcm", "wav", "h264-format", "mp4", "symphonia", "png"]
+
+# Codecs and encoders.
 h264 = ["dep:oxmpeg-codec-h264"]
+h264-encoder = ["dep:oxmpeg-encoder-h264"]
+h264-rusty = ["dep:oxmpeg-h264-rusty"]
 aac = ["dep:oxmpeg-codec-aac"]
+aac-encoder = ["dep:oxmpeg-encoder-aac"]
+aac-oxideav = ["dep:oxmpeg-aac-oxideav"]
 pcm = ["dep:oxmpeg-codec-pcm"]
+mp2-encoder = ["dep:oxmpeg-encoder-mp2"]
+hevc = [
+    "dep:oxmpeg-codec-hevc-ps",
+    "dep:oxmpeg-codec-hevc-cabac",
+    "dep:oxmpeg-codec-hevc-dsp",
+    "dep:oxmpeg-codec-hevc-refs",
+    "dep:oxmpeg-codec-hevc",
+]
+hevc-encoder = ["dep:oxmpeg-encoder-hevc"]
+h265-oxideav = ["dep:oxmpeg-h265-oxideav"]
+vp8 = ["dep:oxmpeg-codec-vp8"]
+vp8-encoder = ["dep:oxmpeg-encoder-vp8"]
+vp9 = ["dep:oxmpeg-codec-vp9"]
+vp9-encoder = ["dep:oxmpeg-encoder-vp9"]
+mjpeg = ["dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux"]
+mjpeg-encoder = ["dep:oxmpeg-encoder-mjpeg"]
+webp = ["dep:oxmpeg-codec-webp", "dep:oxmpeg-format-webp"]
+png = ["dep:oxmpeg-codec-png", "dep:oxmpeg-format-png"]
+jpegxl = ["dep:oxmpeg-codec-jpegxl"]
+vc1 = ["dep:oxmpeg-codec-vc1"]
+mpegvideo = ["dep:oxmpeg-codec-mpegvideo"]
+mpeg12 = ["dep:oxmpeg-codec-mpeg12"]
+flac-native = ["dep:oxmpeg-codec-flac-native"]
+dvdsub = ["dep:oxmpeg-codec-dvdsub"]
+movtext = ["dep:oxmpeg-codec-movtext"]
+ac3-oxideav = ["dep:oxmpeg-ac3-oxideav"]
+prores-oxideav = ["dep:oxmpeg-prores-oxideav"]
+mpeg4-oxideav = ["dep:oxmpeg-mpeg4-oxideav"]
+ffv1-oxideav = ["dep:oxmpeg-ffv1-oxideav"]
+vorbis-enc = ["dep:oxmpeg-vorbis-enc"]
+opus-enc = ["dep:oxmpeg-opus-enc"]
+subtitle-oxideav = ["dep:oxmpeg-subtitle-oxideav"]
+ass-oxideav = ["dep:oxmpeg-ass-oxideav"]
+sub-image-oxideav = ["dep:oxmpeg-sub-image-oxideav"]
+
+# Framework adapters.
+symphonia = ["dep:oxmpeg-symphonia"]
+rav1e = ["dep:oxmpeg-rav1e"]
+
+# Bitstream filters.
+bsf-h264-mp4toannexb = ["dep:oxmpeg-bsf-h264-mp4toannexb"]
+bsf-hevc-mp4toannexb = ["dep:oxmpeg-bsf-hevc-mp4toannexb"]
+bsf-aac-adtstoasc = ["dep:oxmpeg-bsf-aac-adtstoasc"]
+bsf-vp9-superframe = ["dep:oxmpeg-bsf-vp9-superframe"]
+bsf-vp9-superframe-split = ["dep:oxmpeg-bsf-vp9-superframe-split"]
+
+# Formats (demuxers and muxers).
 wav = ["dep:oxmpeg-format-wav"]
 aiff = ["dep:oxmpeg-format-aiff"]
+flac = ["dep:oxmpeg-format-flac"]
 h264-format = ["dep:oxmpeg-format-h264"]
+hevc-format = ["dep:oxmpeg-format-hevc"]
 mp4 = ["dep:oxmpeg-format-mp4"]
-symphonia = ["dep:oxmpeg-symphonia"]
-png = ["dep:oxmpeg-codec-png", "dep:oxmpeg-format-png"]
-dvdsub = ["dep:oxmpeg-codec-dvdsub"]
-rav1e = ["dep:oxmpeg-rav1e"]
-mjpeg = ["dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux"]
+mxf = ["dep:oxmpeg-format-mxf"]
+ivf = ["dep:oxmpeg-format-ivf"]
+ivf-mux = ["dep:oxmpeg-format-ivf-mux"]
+webm = ["dep:oxmpeg-format-webm"]
+ogg = ["dep:oxmpeg-format-ogg"]
+adts = ["dep:oxmpeg-format-adts"]
+adts-mux = ["dep:oxmpeg-format-adts-mux"]
+ac3 = ["dep:oxmpeg-format-ac3"]
+mp3-mux = ["dep:oxmpeg-format-mp3-mux"]
+mp2-mux = ["dep:oxmpeg-format-mp2-mux"]
+mp3-demux = ["dep:oxmpeg-format-mp3-demux"]
+subtitle-mux = ["dep:oxmpeg-format-subtitle-mux"]
+subtitle-demux = ["dep:oxmpeg-format-subtitle-demux"]
+flv-demux = ["dep:oxmpeg-format-flv-demux"]
+flv-mux = ["dep:oxmpeg-format-flv-mux"]
+avi-demux = ["dep:oxmpeg-format-avi-demux"]
+avi-mux = ["dep:oxmpeg-format-avi-mux"]
+mpegts-demux = ["dep:oxmpeg-format-mpegts-demux"]
+mpegts-mux = ["dep:oxmpeg-format-mpegts-mux"]
+matroska-mux = ["dep:oxmpeg-format-matroska-mux"]
+rawvideo = ["dep:oxmpeg-format-rawvideo"]
 
-full = ["dep:oxmpeg-codec-dvdsub", "dep:oxmpeg-format-aiff", "dep:oxmpeg-format-hevc", "dep:oxmpeg-filter-graph", "dep:oxmpeg-filter-copy", "dep:oxmpeg-filter-format", "dep:oxmpeg-filter-crop", "dep:oxmpeg-filter-hflip", "dep:oxmpeg-filter-vflip", "dep:oxmpeg-filter-pad", "dep:oxmpeg-filter-transpose", "dep:oxmpeg-filter-fps", "dep:oxmpeg-format-ivf-mux", "dep:oxmpeg-format-flv-demux", "dep:oxmpeg-format-flv-mux", "dep:oxmpeg-format-avi-demux", "dep:oxmpeg-format-avi-mux", "dep:oxmpeg-format-mxf", "dep:oxmpeg-format-mpegts-demux", "dep:oxmpeg-format-mpegts-mux", "dep:oxmpeg-format-matroska-mux", "dep:oxmpeg-format-ogg", "dep:oxmpeg-bsf-h264-mp4toannexb", "dep:oxmpeg-bsf-hevc-mp4toannexb", "dep:oxmpeg-bsf-aac-adtstoasc", "dep:oxmpeg-codec-flac-native", "dep:oxmpeg-codec-aac", "dep:oxmpeg-codec-mpegvideo", "dep:oxmpeg-codec-mpeg12", "dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux", "dep:oxmpeg-codec-vp8", "dep:oxmpeg-codec-webp", "dep:oxmpeg-format-webp", "dep:oxmpeg-codec-hevc-ps", "dep:oxmpeg-codec-hevc-cabac", "dep:oxmpeg-codec-hevc-dsp", "dep:oxmpeg-codec-hevc-refs", "dep:oxmpeg-codec-hevc", "dep:oxmpeg-format-rawvideo", "png"]
+# Filters.
+filter-graph = ["dep:oxmpeg-filter-graph"]
+filter-copy = ["dep:oxmpeg-filter-copy"]
+filter-format = ["dep:oxmpeg-filter-format"]
+filter-crop = ["dep:oxmpeg-filter-crop"]
+filter-hflip = ["dep:oxmpeg-filter-hflip"]
+filter-vflip = ["dep:oxmpeg-filter-vflip"]
+filter-pad = ["dep:oxmpeg-filter-pad"]
+filter-transpose = ["dep:oxmpeg-filter-transpose"]
+filter-fps = ["dep:oxmpeg-filter-fps"]
+filter-scale = ["dep:oxmpeg-filter-scale"]
+
+# Hardware adapters. The adapter's own hardware backend (`nvdec`,
+# `vulkan-video`) stays opt-in; these features only link the capability data
+# types and the runtime-probing factories.
+nvcodec = ["dep:oxmpeg-nvcodec"]
+vkvideo = ["dep:oxmpeg-vkvideo"]
+
+# Every optional implementation the facade can link. `rav1d` is absent on
+# purpose: it depends on a git-only crate and cannot be published to
+# crates.io. Depend on `oxmpeg-rav1d` directly to use AV1 decoding.
+full = [
+    "h264",
+    "h264-encoder",
+    "h264-rusty",
+    "aac",
+    "aac-encoder",
+    "aac-oxideav",
+    "pcm",
+    "mp2-encoder",
+    "hevc",
+    "hevc-encoder",
+    "h265-oxideav",
+    "vp8",
+    "vp8-encoder",
+    "vp9",
+    "vp9-encoder",
+    "mjpeg",
+    "mjpeg-encoder",
+    "webp",
+    "png",
+    "jpegxl",
+    "vc1",
+    "mpegvideo",
+    "mpeg12",
+    "flac-native",
+    "dvdsub",
+    "movtext",
+    "ac3-oxideav",
+    "prores-oxideav",
+    "mpeg4-oxideav",
+    "ffv1-oxideav",
+    "vorbis-enc",
+    "opus-enc",
+    "subtitle-oxideav",
+    "ass-oxideav",
+    "sub-image-oxideav",
+    "symphonia",
+    "rav1e",
+    "bsf-h264-mp4toannexb",
+    "bsf-hevc-mp4toannexb",
+    "bsf-aac-adtstoasc",
+    "bsf-vp9-superframe",
+    "bsf-vp9-superframe-split",
+    "wav",
+    "aiff",
+    "flac",
+    "h264-format",
+    "hevc-format",
+    "mp4",
+    "mxf",
+    "ivf",
+    "ivf-mux",
+    "webm",
+    "ogg",
+    "adts",
+    "adts-mux",
+    "ac3",
+    "mp3-mux",
+    "mp2-mux",
+    "mp3-demux",
+    "subtitle-mux",
+    "subtitle-demux",
+    "flv-demux",
+    "flv-mux",
+    "avi-demux",
+    "avi-mux",
+    "mpegts-demux",
+    "mpegts-mux",
+    "matroska-mux",
+    "rawvideo",
+    "filter-graph",
+    "filter-copy",
+    "filter-format",
+    "filter-crop",
+    "filter-hflip",
+    "filter-vflip",
+    "filter-pad",
+    "filter-transpose",
+    "filter-fps",
+    "filter-scale",
+    "nvcodec",
+    "vkvideo",
+]
 
 [dependencies]
-# Framework crates (always present)
+# Framework crates (always present).
 oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
@@ -36,21 +210,96 @@ oxmpeg-filter = { workspace = true }
 oxmpeg-resample = { workspace = true }
 oxmpeg-scale = { workspace = true }
 
-# Implementation crates — linked for inventory registration at link time.
+# Implementation crates - linked for inventory registration at link time.
 # Each is optional so users can slim the binary by disabling unused formats.
+# Every optional dependency has exactly one feature in the list above.
 oxmpeg-codec-h264 = { workspace = true, optional = true }
+oxmpeg-encoder-h264 = { workspace = true, optional = true }
+oxmpeg-h264-rusty = { workspace = true, optional = true }
 oxmpeg-codec-aac = { workspace = true, optional = true }
+oxmpeg-encoder-aac = { workspace = true, optional = true }
+oxmpeg-aac-oxideav = { workspace = true, optional = true }
 oxmpeg-codec-pcm = { workspace = true, optional = true }
-oxmpeg-format-wav = { workspace = true, optional = true }
-oxmpeg-format-aiff = { workspace = true, optional = true }
-oxmpeg-format-h264 = { workspace = true, optional = true }
-oxmpeg-format-mp4 = { workspace = true, optional = true }
+oxmpeg-encoder-mp2 = { workspace = true, optional = true }
+oxmpeg-codec-hevc-ps = { workspace = true, optional = true }
+oxmpeg-codec-hevc-cabac = { workspace = true, optional = true }
+oxmpeg-codec-hevc-dsp = { workspace = true, optional = true }
+oxmpeg-codec-hevc-refs = { workspace = true, optional = true }
+oxmpeg-codec-hevc = { workspace = true, optional = true }
+oxmpeg-encoder-hevc = { workspace = true, optional = true }
+oxmpeg-h265-oxideav = { workspace = true, optional = true }
+oxmpeg-codec-vp8 = { workspace = true, optional = true }
+oxmpeg-encoder-vp8 = { workspace = true, optional = true }
+oxmpeg-codec-vp9 = { workspace = true, optional = true }
+oxmpeg-encoder-vp9 = { workspace = true, optional = true }
+oxmpeg-codec-mjpeg = { workspace = true, optional = true }
+oxmpeg-encoder-mjpeg = { workspace = true, optional = true }
+oxmpeg-codec-webp = { workspace = true, optional = true }
+oxmpeg-codec-png = { workspace = true, optional = true }
+oxmpeg-codec-jpegxl = { workspace = true, optional = true }
+oxmpeg-codec-vc1 = { workspace = true, optional = true }
+oxmpeg-codec-mpegvideo = { workspace = true, optional = true }
+oxmpeg-codec-mpeg12 = { workspace = true, optional = true }
+oxmpeg-codec-flac-native = { workspace = true, optional = true }
+oxmpeg-codec-dvdsub = { workspace = true, optional = true }
+oxmpeg-codec-movtext = { workspace = true, optional = true }
+oxmpeg-ac3-oxideav = { workspace = true, optional = true }
+oxmpeg-prores-oxideav = { workspace = true, optional = true }
+oxmpeg-mpeg4-oxideav = { workspace = true, optional = true }
+oxmpeg-ffv1-oxideav = { workspace = true, optional = true }
+oxmpeg-vorbis-enc = { workspace = true, optional = true }
+oxmpeg-opus-enc = { workspace = true, optional = true }
+oxmpeg-subtitle-oxideav = { workspace = true, optional = true }
+oxmpeg-ass-oxideav = { workspace = true, optional = true }
+oxmpeg-sub-image-oxideav = { workspace = true, optional = true }
+
+# Framework adapters.
 oxmpeg-symphonia = { workspace = true, optional = true }
 oxmpeg-rav1e = { workspace = true, optional = true }
 # Note: oxmpeg-rav1d (AV1 via rav1d) is not included here because it depends
 # on a git-only crate and cannot be published to crates.io. To use AV1
 # decoding, depend on oxmpeg-rav1d directly from the git repository.
 
+# Bitstream filters.
+oxmpeg-bsf-h264-mp4toannexb = { workspace = true, optional = true }
+oxmpeg-bsf-hevc-mp4toannexb = { workspace = true, optional = true }
+oxmpeg-bsf-aac-adtstoasc = { workspace = true, optional = true }
+oxmpeg-bsf-vp9-superframe = { workspace = true, optional = true }
+oxmpeg-bsf-vp9-superframe-split = { workspace = true, optional = true }
+
+# Formats (demuxers and muxers).
+oxmpeg-format-wav = { workspace = true, optional = true }
+oxmpeg-format-aiff = { workspace = true, optional = true }
+oxmpeg-format-flac = { workspace = true, optional = true }
+oxmpeg-format-h264 = { workspace = true, optional = true }
+oxmpeg-format-hevc = { workspace = true, optional = true }
+oxmpeg-format-mp4 = { workspace = true, optional = true }
+oxmpeg-format-mxf = { workspace = true, optional = true }
+oxmpeg-format-ivf = { workspace = true, optional = true }
+oxmpeg-format-ivf-mux = { workspace = true, optional = true }
+oxmpeg-format-webm = { workspace = true, optional = true }
+oxmpeg-format-ogg = { workspace = true, optional = true }
+oxmpeg-format-adts = { workspace = true, optional = true }
+oxmpeg-format-adts-mux = { workspace = true, optional = true }
+oxmpeg-format-ac3 = { workspace = true, optional = true }
+oxmpeg-format-mp3-mux = { workspace = true, optional = true }
+oxmpeg-format-mp2-mux = { workspace = true, optional = true }
+oxmpeg-format-mp3-demux = { workspace = true, optional = true }
+oxmpeg-format-subtitle-mux = { workspace = true, optional = true }
+oxmpeg-format-subtitle-demux = { workspace = true, optional = true }
+oxmpeg-format-flv-demux = { workspace = true, optional = true }
+oxmpeg-format-flv-mux = { workspace = true, optional = true }
+oxmpeg-format-avi-demux = { workspace = true, optional = true }
+oxmpeg-format-avi-mux = { workspace = true, optional = true }
+oxmpeg-format-mpegts-demux = { workspace = true, optional = true }
+oxmpeg-format-mpegts-mux = { workspace = true, optional = true }
+oxmpeg-format-matroska-mux = { workspace = true, optional = true }
+oxmpeg-format-rawvideo = { workspace = true, optional = true }
+oxmpeg-format-mjpeg-demux = { workspace = true, optional = true }
+oxmpeg-format-webp = { workspace = true, optional = true }
+oxmpeg-format-png = { workspace = true, optional = true }
+
+# Filters.
 oxmpeg-filter-graph = { workspace = true, optional = true }
 oxmpeg-filter-copy = { workspace = true, optional = true }
 oxmpeg-filter-format = { workspace = true, optional = true }
@@ -60,38 +309,11 @@ oxmpeg-filter-vflip = { workspace = true, optional = true }
 oxmpeg-filter-pad = { workspace = true, optional = true }
 oxmpeg-filter-transpose = { workspace = true, optional = true }
 oxmpeg-filter-fps = { workspace = true, optional = true }
-oxmpeg-format-ivf-mux = { workspace = true, optional = true }
-oxmpeg-format-flv-demux = { workspace = true, optional = true }
-oxmpeg-format-flv-mux = { workspace = true, optional = true }
-oxmpeg-format-avi-demux = { workspace = true, optional = true }
-oxmpeg-format-avi-mux = { workspace = true, optional = true }
-oxmpeg-format-mxf = { workspace = true, optional = true }
-oxmpeg-format-mpegts-demux = { workspace = true, optional = true }
-oxmpeg-format-mpegts-mux = { workspace = true, optional = true }
-oxmpeg-format-matroska-mux = { workspace = true, optional = true }
-oxmpeg-format-ogg = { workspace = true, optional = true }
-oxmpeg-bsf-h264-mp4toannexb = { workspace = true, optional = true }
-oxmpeg-bsf-hevc-mp4toannexb = { workspace = true, optional = true }
-oxmpeg-bsf-aac-adtstoasc = { workspace = true, optional = true }
-oxmpeg-codec-flac-native = { workspace = true, optional = true }
-oxmpeg-codec-mpegvideo = { workspace = true, optional = true }
-oxmpeg-codec-mpeg12 = { workspace = true, optional = true }
-oxmpeg-codec-mjpeg = { workspace = true, optional = true }
-oxmpeg-codec-vp8 = { workspace = true, optional = true }
-oxmpeg-codec-webp = { workspace = true, optional = true }
-oxmpeg-format-webp = { workspace = true, optional = true }
-oxmpeg-codec-hevc-ps = { workspace = true, optional = true }
-oxmpeg-codec-hevc-cabac = { workspace = true, optional = true }
-oxmpeg-codec-hevc-dsp = { workspace = true, optional = true }
-oxmpeg-codec-hevc-refs = { workspace = true, optional = true }
-oxmpeg-codec-hevc = { workspace = true, optional = true }
+oxmpeg-filter-scale = { workspace = true, optional = true }
 
-oxmpeg-format-hevc = { workspace = true, optional = true }
-oxmpeg-format-mjpeg-demux = { workspace = true, optional = true }
-oxmpeg-codec-png = { workspace = true, optional = true }
-oxmpeg-format-png = { workspace = true, optional = true }
-oxmpeg-codec-dvdsub = { workspace = true, optional = true }
-oxmpeg-format-rawvideo = { workspace = true, optional = true }
+# Hardware adapters.
+oxmpeg-nvcodec = { workspace = true, optional = true }
+oxmpeg-vkvideo = { workspace = true, optional = true }
 
 [lints]
 workspace = true
