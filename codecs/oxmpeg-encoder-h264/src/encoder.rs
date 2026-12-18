@@ -183,6 +183,18 @@ pub struct H264Encoder {
     b_weight: bool,
     /// Whether the in-loop deblocking filter runs (and is signalled).
     deblock: bool,
+    /// `slice_alpha_c0_offset_div2` in div2 units (-6..=6): negative
+    /// lightens the filter, positive strengthens it (H.264 7.4.3).
+    deblock_alpha: i32,
+    /// `slice_beta_offset_div2` in div2 units (-6..=6).
+    deblock_beta: i32,
+    /// Pick the offsets of the next picture by measuring the deblocked
+    /// distortion of the one just coded (progressive frame pictures).
+    deblock_auto: bool,
+    /// Configured offsets, restored when a two-pass analysis resets the coder
+    /// so the second pass starts from the same state as a stats-file pass.
+    deblock_alpha_init: i32,
+    deblock_beta_init: i32,
     /// Intra modes offered to the rate-distortion decision.
     intra: IntraModes,
     /// Whether the High profile PPS `transform_8x8_mode_flag` is signalled.
@@ -302,6 +314,28 @@ impl H264Encoder {
             Some(_) => return Err(Error::InvalidArgument),
         };
         let deblock = builder.options.get_bool("deblock").unwrap_or(true);
+        // Slice-level filter offsets: the normative strength knob of the
+        // deblocking filter (H.264 7.4.3, range -6..=6 in div2 units).
+        let deblock_alpha = match builder.options.get_i64("deblock_alpha") {
+            Some(v) if (-6..=6).contains(&v) => v as i32,
+            Some(_) => return Err(Error::InvalidArgument),
+            None => 0,
+        };
+        let deblock_beta = match builder.options.get_i64("deblock_beta") {
+            Some(v) if (-6..=6).contains(&v) => v as i32,
+            Some(_) => return Err(Error::InvalidArgument),
+            None => 0,
+        };
+        // Adaptive offsets are the default; an explicit alpha/beta pair
+        // keeps the manual offsets unless `deblock_auto` says otherwise.
+        // PAFF codes one field at a time and keeps the fixed offsets.
+        let manual_offsets = builder.options.get("deblock_alpha").is_some()
+            || builder.options.get("deblock_beta").is_some();
+        let deblock_auto = builder
+            .options
+            .get_bool("deblock_auto")
+            .unwrap_or(!manual_offsets)
+            && !paff;
         let gop = match builder.options.get_i64("gop") {
             Some(gop) if gop >= 0 => u32::try_from(gop).map_err(|_| Error::InvalidArgument)?,
             Some(_) => return Err(Error::InvalidArgument),
@@ -548,6 +582,11 @@ impl H264Encoder {
             b_weight,
             direct_spatial,
             deblock,
+            deblock_alpha,
+            deblock_beta,
+            deblock_auto,
+            deblock_alpha_init: deblock_alpha,
+            deblock_beta_init: deblock_beta,
             intra: IntraModes { i4x4, i8x8 },
             transform_8x8_mode: i8x8,
             mbaff,
@@ -634,8 +673,8 @@ impl H264Encoder {
             bw.put_ue(1); // disable_deblocking_filter_idc: filter disabled
         } else {
             bw.put_ue(0); // disable_deblocking_filter_idc: filter enabled
-            bw.put_se(0); // slice_alpha_c0_offset_div2
-            bw.put_se(0); // slice_beta_offset_div2
+            bw.put_se(self.deblock_alpha); // slice_alpha_c0_offset_div2
+            bw.put_se(self.deblock_beta); // slice_beta_offset_div2
         }
     }
 
@@ -904,6 +943,50 @@ impl H264Encoder {
         }
         let mut filtered = recon.clone();
         self.deblock_picture(&mut filtered, mb_info);
+        self.visible_ssd(source, &filtered)
+    }
+
+    /// Offsets for the next picture: the div2 pair that minimizes the
+    /// deblocked squared error of the picture just reconstructed.
+    ///
+    /// Every candidate is a full filter pass over the coded macroblocks, so
+    /// the boundary strengths (intra, coefficients, motion) of the actual
+    /// encoded picture drive the choice; the search covers the useful part
+    /// of the -6..=6 syntax range.
+    fn pick_deblock_offsets(
+        &self,
+        source: &PaddedPlanes,
+        recon: &PaddedPlanes,
+        mb_info: &[MbDeblockInfo],
+    ) -> (i32, i32) {
+        let mut best = (self.deblock_alpha, self.deblock_beta);
+        let mut best_ssd = self.deblocked_ssd_with(source, recon, mb_info, best.0, best.1);
+        for alpha in -2..=2 {
+            for beta in 0..=4 {
+                if (alpha, beta) == best {
+                    continue;
+                }
+                let ssd = self.deblocked_ssd_with(source, recon, mb_info, alpha, beta);
+                if ssd < best_ssd {
+                    best_ssd = ssd;
+                    best = (alpha, beta);
+                }
+            }
+        }
+        best
+    }
+
+    /// `deblocked_ssd` with explicit div2 offsets.
+    fn deblocked_ssd_with(
+        &self,
+        source: &PaddedPlanes,
+        recon: &PaddedPlanes,
+        mb_info: &[MbDeblockInfo],
+        alpha: i32,
+        beta: i32,
+    ) -> u64 {
+        let mut filtered = recon.clone();
+        self.deblock_picture_with(&mut filtered, mb_info, alpha, beta);
         self.visible_ssd(source, &filtered)
     }
 
@@ -1245,6 +1328,18 @@ impl H264Encoder {
     /// slice header signals: filter enabled, zero alpha/beta offsets, no
     /// chroma QP offset, 8-bit.
     fn deblock_picture(&self, recon: &mut PaddedPlanes, mb_info: &[MbDeblockInfo]) {
+        self.deblock_picture_with(recon, mb_info, self.deblock_alpha, self.deblock_beta);
+    }
+
+    /// `deblock_picture` with explicit div2 offsets, for evaluating
+    /// candidate strengths without changing the slice state.
+    fn deblock_picture_with(
+        &self,
+        recon: &mut PaddedPlanes,
+        mb_info: &[MbDeblockInfo],
+        alpha: i32,
+        beta: i32,
+    ) {
         let mb_width = self.params.mb_width;
         let mb_height = self.params.mb_height;
         let mut pic = PictureBuffer {
@@ -1259,7 +1354,11 @@ impl H264Encoder {
             mb_height,
             ..PictureBuffer::empty()
         };
-        let slice_params = [SliceDeblockParams::default()];
+        let slice_params = [SliceDeblockParams {
+            alpha_c0_offset: alpha * 2,
+            beta_offset: beta * 2,
+            ..SliceDeblockParams::default()
+        }];
         let slice_table = vec![0u16; mb_info.len()];
         if self.mbaff {
             // MBAFF filters column-first in pair rows, exactly like the
@@ -1335,7 +1434,11 @@ impl H264Encoder {
             mb_height,
             ..PictureBuffer::empty()
         };
-        let slice_params = [SliceDeblockParams::default()];
+        let slice_params = [SliceDeblockParams {
+            alpha_c0_offset: self.deblock_alpha * 2,
+            beta_offset: self.deblock_beta * 2,
+            ..SliceDeblockParams::default()
+        }];
         let slice_table = vec![0u16; mb_info.len()];
         for r in 0..mb_height / 2 {
             deblock::deblock_row(
@@ -1487,6 +1590,10 @@ impl H264Encoder {
         self.b_queue.clear();
         self.next_anchor = 0;
         self.idr_display_base = 0;
+        // The adaptive deblocking offsets are coder state: a second pass must
+        // start from the configured pair, exactly like a stats-file pass.
+        self.deblock_alpha = self.deblock_alpha_init;
+        self.deblock_beta = self.deblock_beta_init;
     }
 
     /// Runs the analysis pass over the buffered input at a fixed QP with no
@@ -1647,7 +1754,20 @@ impl H264Encoder {
         // picture's own intra prediction already ran on the unfiltered
         // samples, matching the decoder's one-row-delayed filtering.
         if filter {
+            // Adaptive offsets are measured on the unfiltered
+            // reconstruction and apply to the next picture, whose slice
+            // header has not been written yet; this picture keeps the
+            // offsets its own header signalled.
+            let next = if self.deblock_auto {
+                Some(self.pick_deblock_offsets(&picture.source, &picture.recon, &mb_info))
+            } else {
+                None
+            };
             self.deblock_picture(&mut picture.recon, &mb_info);
+            if let Some((alpha, beta)) = next {
+                self.deblock_alpha = alpha;
+                self.deblock_beta = beta;
+            }
         }
         #[cfg(test)]
         self.coded_recons.push((display, picture.recon.clone()));
@@ -2139,10 +2259,12 @@ mod tests {
         interlaced: Option<&str>,
         cabac: bool,
     ) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
-        encode_and_decode_at(deblock, i8x8, interlaced, cabac, 48, 32)
+        encode_and_decode_at(deblock, i8x8, interlaced, cabac, 48, 32, &[])
     }
 
-    /// encode_and_decode at an explicit picture size.
+    /// encode_and_decode at an explicit picture size, with extra encoder
+    /// options applied last.
+    #[allow(clippy::too_many_arguments)] // test helper mirroring the encoder knobs
     fn encode_and_decode_at(
         deblock: bool,
         i8x8: bool,
@@ -2150,6 +2272,7 @@ mod tests {
         cabac: bool,
         width: u32,
         height: u32,
+        extra: &[(&str, &str)],
     ) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32) {
         let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
         builder.width = width;
@@ -2167,6 +2290,9 @@ mod tests {
         }
         if cabac {
             builder.options.set("entropy", "cabac");
+        }
+        for (key, value) in extra {
+            builder.options.set(*key, *value);
         }
         let mut enc = H264Encoder::new(&builder).unwrap();
         let mut dec =
@@ -2282,6 +2408,41 @@ mod tests {
         }
     }
 
+    /// Slice deblocking offsets are signalled in the slice header and must
+    /// drive the encoder's in-loop filter with exactly the same values: the
+    /// decoder reconstructs the encoder's reference for every div2 pair,
+    /// including negative offsets.
+    #[test]
+    fn deblock_offsets_match_decoder_reconstruction() {
+        for (alpha, beta) in [(0i32, 0i32), (3, 4), (-3, -2), (6, 6), (-6, 0)] {
+            let alpha = alpha.to_string();
+            let beta = beta.to_string();
+            let (decoded, references, width, height) = encode_and_decode_at(
+                true,
+                false,
+                None,
+                false,
+                48,
+                32,
+                &[("deblock_alpha", &alpha), ("deblock_beta", &beta)],
+            );
+            for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+                assert_reference_matches(frame, reference, t, width, height);
+            }
+        }
+    }
+
+    /// The adaptive offsets are measured after each picture and signalled on
+    /// the next one; the reference must still match the decoder exactly.
+    #[test]
+    fn deblock_auto_reference_matches_decoder_reconstruction() {
+        let (decoded, references, width, height) =
+            encode_and_decode_at(true, false, None, false, 48, 32, &[("deblock_auto", "1")]);
+        for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+            assert_reference_matches(frame, reference, t, width, height);
+        }
+    }
+
     /// Same invariant with the High profile 8x8 transform enabled: the
     /// encoder's reference must stay equal to the decoder's reconstruction,
     /// including the 8x8-transform deblocking edges.
@@ -2393,7 +2554,7 @@ mod tests {
         for deblock in [true, false] {
             for i8x8 in [false, true] {
                 let (decoded, references, width, height) =
-                    encode_and_decode_at(deblock, i8x8, Some("paff"), false, 64, 64);
+                    encode_and_decode_at(deblock, i8x8, Some("paff"), false, 64, 64, &[]);
                 assert_eq!(decoded.len(), references.len());
                 for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                     assert_reference_matches_parity(frame, reference, t, width, height);
