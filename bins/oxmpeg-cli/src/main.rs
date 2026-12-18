@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::time::Instant;
@@ -114,6 +114,7 @@ use oxmpeg_vorbis_enc as _;
 use vp9_native as _;
 
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
+use oxmpeg_codec::descriptor::CodecProperties;
 use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
 use oxmpeg_codec::registry as codec_registry;
 use oxmpeg_core::codec_id::CodecId;
@@ -1725,6 +1726,9 @@ fn print_usage() {
     println!(
         "  -f <format>            force format: before -i the input demuxer (rawvideo), after it the output container"
     );
+    println!(
+        "  -f image2              write bitmap subtitle frames as PNG files into the output directory"
+    );
     println!("  -b:v, -vb <bitrate>    video bitrate (e.g. 2M, 500k)");
     println!("  -b:a, -ab <bitrate>    audio bitrate");
     println!("  -q:v, -crf <value>     video quality (passed to the encoder)");
@@ -2521,10 +2525,18 @@ fn cmd_encode_rawvideo(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core:
 fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     let output_path = opts.output.as_deref().unwrap();
 
-    // Check overwrite. Pipes are not files and are never refused
-    // (fftools/ffmpeg_mux_init.c skips the check for "-").
+    // Image-sequence output: a directory target (an existing directory or a
+    // path ending in '/') or an explicit `-f image2`. Bitmap subtitle
+    // decoders (PGS, DVB, DVD/VobSub) return RGBA video frames, so the CLI
+    // writes them as PNG files instead of muxing them into a container.
+    let image_dir = image_output_dir(opts, output_path);
+
+    // Check overwrite. Pipes and image directories are not single output
+    // files and are never refused (fftools/ffmpeg_mux_init.c skips the check
+    // for "-").
     let output_is_pipe = output_path == "-" || output_path.starts_with("pipe:");
-    if !output_is_pipe && !opts.overwrite && Path::new(output_path).exists() {
+    if image_dir.is_none() && !output_is_pipe && !opts.overwrite && Path::new(output_path).exists()
+    {
         return Err(Error::Other(format!(
             "File '{output_path}' already exists.{}",
             if opts.no_overwrite {
@@ -2564,6 +2576,10 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         if let Some(seek_us) = opts.input_seek_us.get(file).copied().flatten() {
             input_seeks[file] = Some(seek_input(input, seek_us, opts));
         }
+    }
+
+    if let Some(dir) = image_dir {
+        return cmd_subtitle_images(opts, &mut inputs, &dir, interrupt, &input_seeks);
     }
 
     // Determine output format
@@ -2741,6 +2757,268 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         eprintln!("  Video: {total_video_frames} frames");
     }
 
+    Ok(())
+}
+
+/// Image-sequence output target for this run, if any.
+///
+/// A directory path (an existing directory, or a path ending in '/') selects
+/// image output implicitly; `-f image2` forces it. Bitmap subtitle frames are
+/// written as PNG files into that directory.
+fn image_output_dir(opts: &CliOptions, output_path: &str) -> Option<PathBuf> {
+    if output_path == "-" || output_path.starts_with("pipe:") {
+        return None;
+    }
+    if opts.format.as_deref() == Some("image2")
+        || output_path.ends_with('/')
+        || Path::new(output_path).is_dir()
+    {
+        Some(PathBuf::from(output_path))
+    } else {
+        None
+    }
+}
+
+/// Decode the selected bitmap subtitle streams and write every frame as a
+/// PNG image inside `output_dir` (`out_%04d.png`), with a `timestamps.csv`
+/// sidecar carrying each frame's PTS and duration in microseconds.
+///
+/// This is the bitmap counterpart of the container subtitle path: PGS, DVB
+/// and DVD subtitle decoders emit RGBA video frames rather than text cues, so
+/// there is nothing for a subtitle muxer to carry - the natural output is an
+/// image sequence (FFmpeg's image2 equivalent for subtitle bitmaps).
+fn cmd_subtitle_images(
+    opts: &CliOptions,
+    inputs: &mut [InputContext],
+    output_dir: &Path,
+    interrupt: &Interrupt,
+    seeks: &[Option<InputSeek>],
+) -> oxmpeg_core::Result<()> {
+    if opts.copy_subtitle {
+        return Err(Error::Other(
+            "image output decodes subtitles; -c:s copy is not supported".into(),
+        ));
+    }
+    if let Some(ref name) = opts.subtitle_codec
+        && CodecId::from_name(name) != Some(CodecId::Png)
+    {
+        return Err(Error::Other(format!(
+            "image output writes PNG frames; unsupported subtitle codec '{name}'"
+        )));
+    }
+    if opts.subtitle_disabled {
+        return Err(Error::Other("subtitle output is disabled with -sn".into()));
+    }
+
+    // With -map the normal selector enforces the specifier; without it,
+    // default to the first subtitle stream of every input (video and audio
+    // have no meaning for an image sequence of subtitle bitmaps).
+    let selections = if opts.maps.is_empty() {
+        inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(file, input)| {
+                let subtitle = input
+                    .streams
+                    .iter()
+                    .find(|s| s.codec_params.media_type == MediaType::Subtitle)
+                    .map(|s| s.index);
+                subtitle.map(|subtitle| InputSelection {
+                    file,
+                    video: None,
+                    audio: None,
+                    subtitle: Some(subtitle),
+                })
+            })
+            .collect::<Vec<_>>()
+    } else {
+        select_streams(opts, inputs, true)?
+    };
+    if selections.is_empty() {
+        return Err(Error::Other(
+            "No subtitle stream selected for image output".into(),
+        ));
+    }
+
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| Error::Other(format!("Cannot create '{}': {e}", output_dir.display())))?;
+
+    let frame_limit = opts.frames_video.unwrap_or(u64::MAX);
+    let mut frame_index = 0u64;
+    let mut timestamps = String::from("file,pts_us,duration_us\n");
+
+    for sel in &selections {
+        if sel.video.is_some() || sel.audio.is_some() {
+            return Err(Error::Other(
+                "image output supports bitmap subtitle streams only (-map 0:s)".into(),
+            ));
+        }
+        let Some(idx) = sel.subtitle else { continue };
+        let input = &mut inputs[sel.file];
+        let (params, stream_tb) = {
+            let stream = &input.streams[idx];
+            (stream.codec_params.clone(), stream.time_base)
+        };
+        let window = time_window(
+            opts,
+            input,
+            None,
+            None,
+            Some(idx),
+            seeks.get(sel.file).copied().flatten(),
+            opts.input_duration_us.get(sel.file).copied().flatten(),
+        );
+
+        let mut decoder = DecoderBuilder::new(params.clone()).open().map_err(|e| {
+            Error::Other(format!(
+                "Cannot decode subtitle stream #{idx} ({}): {e}",
+                params.codec_id.name()
+            ))
+        })?;
+        if !decoder
+            .descriptor()
+            .properties
+            .contains(CodecProperties::BITMAP_SUB)
+        {
+            return Err(Error::Other(format!(
+                "Subtitle stream #{idx} ({}) is text, not bitmap; image output needs a bitmap subtitle decoder (PGS/DVB/DVD)",
+                params.codec_id.name()
+            )));
+        }
+
+        loop {
+            if interrupt.is_cancelled() {
+                return Err(Error::Interrupted);
+            }
+            let packet = match input.read_packet() {
+                Ok(packet) => packet,
+                Err(Error::Eof) => break,
+                Err(e) => return Err(e),
+            };
+            if packet.stream_index != idx {
+                continue;
+            }
+            if frame_index >= frame_limit {
+                break;
+            }
+            // -ss / -t: skip packets outside the requested window, like the
+            // container path in run_pipeline().
+            if let Some(ref w) = window
+                && let Some(us) = packet_time_us(&packet, &input.streams[idx])
+            {
+                if us < w.start_us {
+                    continue;
+                }
+                if let Some(end) = w.end_us
+                    && us >= end
+                {
+                    break;
+                }
+            }
+            // Subtitle decoders work in AV_TIME_BASE units (see
+            // rescale_subtitle_packet).
+            let pkt = rescale_subtitle_packet(&packet, stream_tb);
+            decoder.send_packet(Some(&pkt))?;
+            loop {
+                match decoder.receive_frame() {
+                    Ok(frame) => {
+                        if frame_index >= frame_limit {
+                            break;
+                        }
+                        write_bitmap_png(&frame, output_dir, frame_index + 1, &mut timestamps)?;
+                        frame_index += 1;
+                    }
+                    Err(Error::Again | Error::Eof) => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        decoder.send_packet(None)?;
+        loop {
+            match decoder.receive_frame() {
+                Ok(frame) => {
+                    if frame_index >= frame_limit {
+                        break;
+                    }
+                    write_bitmap_png(&frame, output_dir, frame_index + 1, &mut timestamps)?;
+                    frame_index += 1;
+                }
+                Err(Error::Again | Error::Eof) => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    if frame_index == 0 {
+        return Err(Error::Other(
+            "No bitmap subtitle frames were decoded".into(),
+        ));
+    }
+    let sidecar = output_dir.join("timestamps.csv");
+    std::fs::write(&sidecar, timestamps)
+        .map_err(|e| Error::Other(format!("Cannot write '{}': {e}", sidecar.display())))?;
+
+    eprintln!("Output: {}", output_dir.display());
+    eprintln!("  Bitmap subtitle frames: {frame_index}");
+    Ok(())
+}
+
+/// Encode one decoded bitmap subtitle frame as a PNG file
+/// (`out_%04d.png`) and append its PTS/duration to the CSV sidecar.
+fn write_bitmap_png(
+    frame: &Frame,
+    output_dir: &Path,
+    index: u64,
+    timestamps: &mut String,
+) -> oxmpeg_core::Result<()> {
+    let video = frame
+        .video()
+        .ok_or_else(|| Error::Other("bitmap subtitle decoder returned a non-image frame".into()))?;
+    let name = format!("out_{index:04}.png");
+    let path = output_dir.join(&name);
+
+    let mut builder = EncoderBuilder::new(CodecId::Png, MediaType::Video);
+    builder.width = video.width;
+    builder.height = video.height;
+    builder.pixel_format = video.format;
+    builder.time_base = if frame.time_base.num != 0 && frame.time_base.den != 0 {
+        frame.time_base
+    } else {
+        Rational::new(1, 1_000_000)
+    };
+    let mut encoder = builder.open()?;
+    encoder.send_frame(Some(frame))?;
+
+    let mut wrote = false;
+    loop {
+        match encoder.receive_packet() {
+            Ok(packet) => {
+                std::fs::write(&path, packet.data.data())
+                    .map_err(|e| Error::Other(format!("Cannot write '{}': {e}", path.display())))?;
+                wrote = true;
+            }
+            Err(Error::Again | Error::Eof) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if !wrote {
+        return Err(Error::Other(format!(
+            "PNG encoder produced no packet for frame {index}"
+        )));
+    }
+
+    let pts = if frame.pts == NOPTS_VALUE {
+        String::new()
+    } else {
+        frame.pts.to_string()
+    };
+    let duration = if frame.duration <= 0 {
+        String::new()
+    } else {
+        frame.duration.to_string()
+    };
+    timestamps.push_str(&format!("{name},{pts},{duration}\n"));
     Ok(())
 }
 
