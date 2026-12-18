@@ -81,6 +81,7 @@ use oxmpeg_format_flv_mux as _;
 use oxmpeg_format_gif as _;
 use oxmpeg_format_h264 as _;
 use oxmpeg_format_hevc as _;
+use oxmpeg_format_hls as _;
 use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
@@ -3277,13 +3278,13 @@ fn cmd_subtitle_images(
         };
         let window = time_window(
             opts,
+            sel.file,
             input,
             None,
             None,
             Some(idx),
             seeks.get(sel.file).copied().flatten(),
-            opts.input_duration_us.get(sel.file).copied().flatten(),
-        );
+        )?;
 
         let mut decoder = DecoderBuilder::new(params.clone()).open().map_err(|e| {
             Error::Other(format!(

@@ -230,6 +230,8 @@ use oxmpeg_format_gif as _;
 use oxmpeg_format_h264 as _;
 #[cfg(feature = "hevc-format")]
 use oxmpeg_format_hevc as _;
+#[cfg(feature = "hls")]
+use oxmpeg_format_hls as _;
 #[cfg(feature = "ivf")]
 use oxmpeg_format_ivf as _;
 #[cfg(feature = "ivf-mux")]

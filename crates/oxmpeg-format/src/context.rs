@@ -434,7 +434,8 @@ impl OutputContext {
         metadata: &[(String, String)],
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
-        let muxer = factory.create()?;
+        let mut muxer = factory.create()?;
+        muxer.set_output_url(path)?;
         let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, options, metadata, &[], &[])
     }
@@ -452,7 +453,8 @@ impl OutputContext {
         chapters: &[Chapter],
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
-        let muxer = factory.create()?;
+        let mut muxer = factory.create()?;
+        muxer.set_output_url(path)?;
         let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, options, &[], chapters, &[])
     }
@@ -491,7 +493,8 @@ impl OutputContext {
         chapters: &[Chapter],
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
-        let muxer = factory.create()?;
+        let mut muxer = factory.create()?;
+        muxer.set_output_url(path)?;
         let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], chapters, &[])
     }
@@ -508,7 +511,8 @@ impl OutputContext {
         programs: &[Program],
     ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
-        let muxer = factory.create()?;
+        let mut muxer = factory.create()?;
+        muxer.set_output_url(path)?;
         let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
         Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], &[], programs)
     }

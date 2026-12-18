@@ -92,6 +92,12 @@ kind = "format"
 ffmpeg_ref = "libavformat/mpegtsenc.c"
 
 [[crate]]
+name = "oxmpeg-format-hls"
+path = "formats/oxmpeg-format-hls"
+kind = "format"
+ffmpeg_ref = "libavformat/hlsenc.c"
+
+[[crate]]
 name = "oxmpeg-format-matroska-mux"
 path = "formats/oxmpeg-format-matroska-mux"
 kind = "format"

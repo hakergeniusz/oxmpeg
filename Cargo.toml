@@ -82,6 +82,7 @@ members = [
     "formats/oxmpeg-format-avi-mux",
     "formats/oxmpeg-format-mpegts-demux",
     "formats/oxmpeg-format-mpegts-mux",
+    "formats/oxmpeg-format-hls",
     "formats/oxmpeg-format-matroska-mux",
     "formats/oxmpeg-format-ogg",
     "formats/oxmpeg-format-flac",
@@ -258,6 +259,7 @@ oxmpeg-format-avi-mux = { path = "formats/oxmpeg-format-avi-mux", version = "0.4
 oxmpeg-format-mjpeg-demux = { path = "formats/oxmpeg-format-mjpeg-demux", version = "0.4.0" }
 oxmpeg-format-mpegts-demux = { path = "formats/oxmpeg-format-mpegts-demux", version = "0.4.0" }
 oxmpeg-format-mpegts-mux = { path = "formats/oxmpeg-format-mpegts-mux", version = "0.4.0" }
+oxmpeg-format-hls = { path = "formats/oxmpeg-format-hls", version = "0.4.0" }
 oxmpeg-format-matroska-mux = { path = "formats/oxmpeg-format-matroska-mux", version = "0.4.0" }
 oxmpeg-format-ogg = { path = "formats/oxmpeg-format-ogg", version = "0.4.0" }
 oxmpeg-bsf-h264-mp4toannexb = { path = "codecs/oxmpeg-bsf-h264-mp4toannexb", version = "0.4.0" }

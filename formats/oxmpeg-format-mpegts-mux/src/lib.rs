@@ -1197,6 +1197,15 @@ impl MuxerFactory for MpegTsMuxerFactory {
 
 inventory::submit!(&MpegTsMuxerFactory as &dyn MuxerFactory);
 
+/// Create a default MPEG-TS muxer.
+///
+/// Container muxers chain MPEG-TS output through this (the HLS muxer writes
+/// one MPEG-TS muxer per segment), mirroring FFmpeg's nested
+/// `AVFormatContext` in `hlsenc.c`.
+pub fn create_muxer() -> Box<dyn Muxer> {
+    Box::new(MpegTsMuxer::new())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::SeekFrom;
