@@ -3500,6 +3500,7 @@ name = "oxmpeg-play"
 version = "0.3.0"
 dependencies = [
  "cpal",
+ "oxmpeg-ass-oxideav",
  "oxmpeg-bsf-aac-adtstoasc",
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
@@ -3545,6 +3546,8 @@ dependencies = [
  "oxmpeg-rav1d",
  "oxmpeg-resample",
  "oxmpeg-scale",
+ "oxmpeg-sub-image-oxideav",
+ "oxmpeg-subtitle-oxideav",
  "oxmpeg-symphonia",
  "pollster",
  "ringbuf",
