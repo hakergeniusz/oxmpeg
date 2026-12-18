@@ -66,8 +66,9 @@ PROGRESSIVE_CAVLC_FILES = [
     "CI1_FT_B.264", "CI_MW_D.264",
     # Long sequence (1)
     "LS_SVA_D.264",
-    # FMO excluded: FM1_BT_B.h264 produces 50 garbage frames from oxmpeg but 0
-    # from FFmpeg (FMO unimplemented in both). FM1_FT_E.264 also excluded.
+    # FMO excluded: FFmpeg rejects FMO (0 frames out), so a framecrc
+    # comparison can never match; both FM1_BT_B.h264 and FM1_FT_E.264 are FMO
+    # streams that Oxmpeg decodes to their ITU golden MD5s in the JVT suite.
 ]
 
 # 27 progressive CABAC conformance files (frame_mbs_only=1)
