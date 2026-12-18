@@ -111,12 +111,12 @@ impl HuffTables {
             n += if x >= 15 { linbits } else { 0 };
             n += if y >= 15 { linbits } else { 0 };
             n += 2;
-        } else {
-            // Single value (or zero): the reference decoder always reads one
-            // sign bit in this branch, even for the zero pair.
+        } else if x.max(y) > 0 {
+            // Single value: escape bits and one sign.
             n += if x.max(y) >= 15 { linbits } else { 0 };
             n += 1;
         }
+        // The zero pair carries no sign bit: the decoder returns before it.
         n
     }
 
@@ -135,12 +135,11 @@ impl HuffTables {
                 bw.put_bits(linbits, y - 15);
             }
             bw.put_bits(1, sy as u32);
-        } else {
+        } else if x.max(y) > 0 {
             let (m, s) = if x > 0 { (x, sx) } else { (y, sy) };
             if m >= 15 && linbits > 0 {
                 bw.put_bits(linbits, m - 15);
             }
-            // The decoder reads this bit unconditionally in this branch.
             bw.put_bits(1, s as u32);
         }
     }
@@ -266,6 +265,10 @@ mod tests {
             code = (code << 1) | br.get(1);
             if let Some(&(h, l)) = raw.get(&(len, code)) {
                 let yy = (h << 1) | (((h != 0 && l != 0) as u32) << 4) | l;
+                if yy == 0 {
+                    // The reference decoder returns before reading a sign bit.
+                    return (0, 0);
+                }
                 if yy & 16 != 0 {
                     let mut x = yy >> 5;
                     let mut y = yy & 0xf;
