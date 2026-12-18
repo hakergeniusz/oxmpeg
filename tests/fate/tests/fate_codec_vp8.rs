@@ -412,3 +412,59 @@ fn vp8_upscale_hints_do_not_change_decoded_frames() {
         }
     }
 }
+
+/// Regression guard for two inter-frame bugs fixed together in the
+/// conformance vectors:
+///   * segmentation feature data (base quantiser, filter level, absolute
+///     flag) must persist across interframes that do not signal an update -
+///     vp80-00-comprehensive-010 and -013 decoded with the wrong quantiser
+///     from the first inter frame on;
+///   * profile-3 streams mask the chroma motion vector to integer pel -
+///     vp80-00-comprehensive-005 had chroma-only differences.
+///
+/// Expected Adler-32 values come from
+/// `ffmpeg -bitexact -i <sample> -f framecrc -`.
+#[test]
+fn vp8_fate_conformance_framecrc_parity() {
+    // (sample, [(frame index, adler32, frame size)])
+    let cases: &[(&str, &[(usize, &str, usize)])] = &[
+        (
+            "vp8-test-vectors-r1/vp80-00-comprehensive-005.ivf",
+            &[(1, "0x561729d7", 38016)],
+        ),
+        (
+            "vp8-test-vectors-r1/vp80-00-comprehensive-010.ivf",
+            &[(24, "0x2f29dd86", 115200)],
+        ),
+        (
+            "vp8-test-vectors-r1/vp80-00-comprehensive-013.ivf",
+            &[(1, "0xaf197bd3", 38016)],
+        ),
+    ];
+
+    let mut checked = 0;
+    for (name, expected) in cases {
+        let Some(sample) = oxmpeg_fate::fate_sample(name) else {
+            eprintln!("{name} not present; skipping");
+            continue;
+        };
+        checked += 1;
+        let lines = oxmpeg_fate::run_oxmpeg_framecrc(&sample).expect("oxmpeg-framecrc failed");
+        let frames: Vec<(String, usize)> = lines
+            .iter()
+            .filter(|l| l.starts_with("0,"))
+            .map(|l| {
+                let fields: Vec<&str> = l.split(',').map(str::trim).collect();
+                (fields[5].to_string(), fields[4].parse().unwrap())
+            })
+            .collect();
+        for &(idx, exp_crc, exp_size) in expected.iter() {
+            let (crc, size) = frames
+                .get(idx)
+                .unwrap_or_else(|| panic!("{name}: frame {idx} missing"));
+            assert_eq!(*size, exp_size, "{name} frame {idx}: size differs");
+            assert_eq!(crc, exp_crc, "{name} frame {idx}: checksum differs");
+        }
+    }
+    oxmpeg_fate::skip_if_no_samples!(checked, "VP8");
+}
