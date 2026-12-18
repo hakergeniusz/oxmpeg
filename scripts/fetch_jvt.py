@@ -24,6 +24,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -67,6 +68,12 @@ def display_path(path: Path) -> str:
         return str(path)
 
 
+def download(url: str, dest: Path, timeout: int = 120) -> None:
+    """Fetch url into dest with a socket timeout (urlretrieve has none)."""
+    with urllib.request.urlopen(url, timeout=timeout) as resp, open(dest, "wb") as out:
+        shutil.copyfileobj(resp, out)
+
+
 def target_path(suite_name: str, input_file: str, dest_dir: Path) -> Path:
     """Compute the local path for a vector's input file."""
     # input_file may be nested (e.g. "subdir/file.264") — flatten to just filename
@@ -94,13 +101,26 @@ def fetch_one(suite_name: str, vector: dict, dry_run: bool, dest_dir: Path,
         tmp_path = Path(tmp.name)
 
     try:
-        urllib.request.urlretrieve(source_url, tmp_path)
-
-        # Verify MD5 if provided
-        if expected_md5:
-            actual_md5 = hashlib.md5(tmp_path.read_bytes()).hexdigest()
-            if actual_md5 != expected_md5:
-                return f"  FAIL  {name} (md5 mismatch: expected {expected_md5}, got {actual_md5})"
+        # The ITU mirror intermittently resets connections or serves a
+        # truncated archive; retry with backoff and re-verify the checksum on
+        # every attempt instead of failing the whole run.
+        last_error = ""
+        for attempt in range(1, 4):
+            try:
+                download(source_url, tmp_path)
+                if expected_md5:
+                    actual_md5 = hashlib.md5(tmp_path.read_bytes()).hexdigest()
+                    if actual_md5 != expected_md5:
+                        raise ValueError(
+                            f"md5 mismatch: expected {expected_md5}, got {actual_md5}"
+                        )
+                break
+            except Exception as e:
+                last_error = str(e)
+                if attempt < 3:
+                    time.sleep(attempt * 5)
+        else:
+            return f"  FAIL  {name} ({last_error})"
 
         # Extract the target file from the zip
         dest.parent.mkdir(parents=True, exist_ok=True)

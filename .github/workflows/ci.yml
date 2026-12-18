@@ -43,8 +43,13 @@ jobs:
           deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
           EOF
           fi
-          for attempt in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y $packages; then
+          # A single broken third-party source (e.g. packages.microsoft.com
+          # returning 403) makes apt-get update exit non-zero even when the
+          # Ubuntu archive is fine, so an update failure must not skip the
+          # install. Retry both, with apt's own acquire retries enabled.
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=3 update || true
+            if sudo apt-get install -y $packages; then
               exit 0
             fi
             echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
@@ -87,8 +92,13 @@ jobs:
           deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
           EOF
           fi
-          for attempt in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y $packages; then
+          # A single broken third-party source (e.g. packages.microsoft.com
+          # returning 403) makes apt-get update exit non-zero even when the
+          # Ubuntu archive is fine, so an update failure must not skip the
+          # install. Retry both, with apt's own acquire retries enabled.
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=3 update || true
+            if sudo apt-get install -y $packages; then
               exit 0
             fi
             echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
@@ -183,8 +193,13 @@ jobs:
           deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
           EOF
           fi
-          for attempt in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y $packages; then
+          # A single broken third-party source (e.g. packages.microsoft.com
+          # returning 403) makes apt-get update exit non-zero even when the
+          # Ubuntu archive is fine, so an update failure must not skip the
+          # install. Retry both, with apt's own acquire retries enabled.
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=3 update || true
+            if sudo apt-get install -y $packages; then
               exit 0
             fi
             echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
@@ -229,8 +244,13 @@ jobs:
           deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
           EOF
           fi
-          for attempt in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y $packages; then
+          # A single broken third-party source (e.g. packages.microsoft.com
+          # returning 403) makes apt-get update exit non-zero even when the
+          # Ubuntu archive is fine, so an update failure must not skip the
+          # install. Retry both, with apt's own acquire retries enabled.
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=3 update || true
+            if sudo apt-get install -y $packages; then
               exit 0
             fi
             echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
@@ -298,14 +318,16 @@ jobs:
   deny:
     name: Deny
     runs-on: ubuntu-latest
-    env:
-      # The cargo-deny-action image only ships Rust 1.85.0. RUSTUP_TOOLCHAIN
-      # outranks rust-toolchain.toml (channel = stable), avoiding a needless
-      # stable download inside the container.
-      RUSTUP_TOOLCHAIN: "1.85.0"
     steps:
       - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      # cargo-deny-action runs in a Docker container pulled from Docker Hub at
+      # job time, which kept failing with "429 Too Many Requests" from
+      # auth.docker.io. taiki-e/install-action downloads the pinned cargo-deny
+      # release binary (checksum-verified) from GitHub instead, so this job no
+      # longer touches Docker Hub at all.
+      - uses: taiki-e/install-action@cargo-deny
+      - name: cargo deny
+        run: cargo deny check
 
   jvt-regression:
     name: JVT Regression
@@ -334,8 +356,13 @@ jobs:
           deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
           EOF
           fi
-          for attempt in 1 2 3; do
-            if sudo apt-get update && sudo apt-get install -y $packages; then
+          # A single broken third-party source (e.g. packages.microsoft.com
+          # returning 403) makes apt-get update exit non-zero even when the
+          # Ubuntu archive is fine, so an update failure must not skip the
+          # install. Retry both, with apt's own acquire retries enabled.
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=3 update || true
+            if sudo apt-get install -y $packages; then
               exit 0
             fi
             echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
@@ -351,18 +378,32 @@ jobs:
         uses: actions/cache@v6
         with:
           path: jvt-vectors
-          key: jvt-vectors-${{ hashFiles('test_suites/h264/*.json') }}
+          # Version tag first so a partial cache written by an older fetch
+          # scheme is never trusted; restore-keys still lets a cache from a
+          # different manifest hash warm the download.
+          key: jvt-vectors-v2-${{ hashFiles('test_suites/h264/*.json') }}
+          restore-keys: |
+            jvt-vectors-v2-
 
       - name: Build oxmpeg-framecrc
         run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
 
       # No continue-on-error: a failed download used to leave the regression
-      # gate green with every vector skipped. The rsync mirror is often slow
-      # from GitHub runners; 10 minutes was too short for a cold cache and
-      # made this required check flake on every PR.
+      # gate green with every vector skipped. The ITU mirror is often slow and
+      # intermittently resets connections from GitHub runners, so retry the
+      # whole fetch: fetch_jvt.py skips vectors that already extracted, so a
+      # retry only re-downloads what is still missing.
       - name: Download JVT vectors
         timeout-minutes: 30
-        run: python3 scripts/fetch_jvt.py --jobs 8
+        run: |
+          for attempt in 1 2 3; do
+            if python3 scripts/fetch_jvt.py --jobs 8; then
+              exit 0
+            fi
+            echo "JVT download attempt ${attempt} failed; retrying in $((attempt * 15))s" >&2
+            sleep $((attempt * 15))
+          done
+          exit 1
 
       # Regression check: compare against committed baselines.
       - name: Check for regressions
