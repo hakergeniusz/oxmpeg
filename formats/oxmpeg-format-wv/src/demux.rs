@@ -656,4 +656,27 @@ mod tests {
         let mut io = buffered(vec![0u8; 1000]);
         assert_eq!(find_ape_tag_start(&mut io).unwrap(), None);
     }
+
+    #[test]
+    fn byte_seek_restarts_at_a_block_boundary() {
+        // Two one-block frames with 100 samples each, payload filled with a
+        // marker byte so packets can be compared.
+        let mut data = Vec::new();
+        for marker in [0xAAu8, 0xBB] {
+            let h = header_bytes(32, 0x410, 100, WV_FLAG_INITIAL_BLOCK | WV_FLAG_FINAL_BLOCK);
+            data.extend_from_slice(&h);
+            data.extend_from_slice(&[marker; 8]);
+        }
+        let mut io = buffered(data);
+        let mut dmx = WvDemuxer::new();
+        dmx.read_header(&mut io).unwrap();
+        let first = dmx.read_packet(&mut io).unwrap();
+        assert_eq!(first.data.data()[32], 0xAA);
+        let second = dmx.read_packet(&mut io).unwrap();
+        assert_eq!(second.data.data()[32], 0xBB);
+
+        dmx.seek(&mut io, 0, 0, SeekFlags::BYTE).unwrap();
+        let again = dmx.read_packet(&mut io).unwrap();
+        assert_eq!(again.data.data(), first.data.data());
+    }
 }
