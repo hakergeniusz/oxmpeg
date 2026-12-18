@@ -8,9 +8,9 @@
 //! resulting masking threshold is mapped back onto the 32 polyphase subbands
 //! and compared with each subband's signal power to produce its SMR.
 //!
-//! The model works in mean-square units relative to a full-scale sine (0 dB =
-//! full scale).  A 96 dB SPL assumption converts the ATH into the same units.
-//! Everything is f32 and deterministic.
+//! The model works in mean-square units normalized to 16-bit full scale (a
+//! full-scale sine measures -3 dB).  A 96 dB SPL assumption converts the ATH
+//! into the same units.  Everything is f32 and deterministic.
 
 use crate::filterbank::SBLIMIT;
 
