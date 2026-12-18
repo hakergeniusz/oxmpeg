@@ -91,6 +91,8 @@ members = [
     "codecs/oxmpeg-bsf-vp9-superframe",
     "codecs/oxmpeg-bsf-vp9-superframe-split",
     "codecs/oxmpeg-codec-flac-native",
+    "codecs/oxmpeg-codec-wavpack",
+    "formats/oxmpeg-format-wv",
     "codecs/oxmpeg-codec-vorbis",
     "codecs/oxmpeg-codec-tta",
     "codecs/oxmpeg-codec-aac",
@@ -268,6 +270,8 @@ oxmpeg-bsf-vp9-superframe = { path = "codecs/oxmpeg-bsf-vp9-superframe", version
 oxmpeg-bsf-vp9-superframe-split = { path = "codecs/oxmpeg-bsf-vp9-superframe-split", version = "0.4.0" }
 oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.4.0" }
 oxmpeg-codec-vorbis = { path = "codecs/oxmpeg-codec-vorbis", version = "0.4.0" }
+oxmpeg-codec-wavpack = { path = "codecs/oxmpeg-codec-wavpack", version = "0.4.0" }
+oxmpeg-format-wv = { path = "formats/oxmpeg-format-wv", version = "0.4.0" }
 oxmpeg-codec-aac = { path = "codecs/oxmpeg-codec-aac", version = "0.4.0" }
 oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.4.0" }
 oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.4.0" }
