@@ -87,6 +87,8 @@ use oxmpeg_codec_h264 as _;
 use oxmpeg_codec_pcm as _;
 #[cfg(feature = "png")]
 use oxmpeg_codec_png as _;
+#[cfg(feature = "wavpack")]
+use oxmpeg_codec_wavpack as _;
 #[cfg(feature = "aiff")]
 use oxmpeg_format_aiff as _;
 #[cfg(feature = "h264-format")]
@@ -97,6 +99,8 @@ use oxmpeg_format_mp4 as _;
 use oxmpeg_format_png as _;
 #[cfg(feature = "wav")]
 use oxmpeg_format_wav as _;
+#[cfg(feature = "wavpack")]
+use oxmpeg_format_wv as _;
 // Note: oxmpeg-rav1d (AV1) is not available through this facade because it
 // depends on a git-only crate. Add oxmpeg-rav1d directly to use AV1 decoding.
 #[cfg(feature = "mjpeg")]
