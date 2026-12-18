@@ -181,3 +181,15 @@ path = "codecs/oxmpeg-codec-hevc"
 kind = "codec"
 ffmpeg_ref = "libavcodec/hevc/hevcdec.c"
 
+
+[[crate]]
+name = "oxmpeg-codec-wavpack"
+path = "codecs/oxmpeg-codec-wavpack"
+kind = "codec"
+ffmpeg_ref = "libavcodec/wavpack.c"
+
+[[crate]]
+name = "oxmpeg-format-wv"
+path = "formats/oxmpeg-format-wv"
+kind = "format"
+ffmpeg_ref = "libavformat/wvdec.c"

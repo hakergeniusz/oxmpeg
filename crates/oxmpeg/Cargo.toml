@@ -71,6 +71,7 @@ bsf-vp9-superframe-split = ["dep:oxmpeg-bsf-vp9-superframe-split"]
 # Formats (demuxers and muxers).
 wav = ["dep:oxmpeg-format-wav"]
 tta = ["dep:oxmpeg-codec-tta", "dep:oxmpeg-format-tta"]
+wavpack = ["dep:oxmpeg-format-wv", "dep:oxmpeg-codec-wavpack"]
 aiff = ["dep:oxmpeg-format-aiff"]
 caf = ["dep:oxmpeg-format-caf"]
 flac = ["dep:oxmpeg-format-flac"]
@@ -165,6 +166,7 @@ full = [
     "bsf-vp9-superframe",
     "bsf-vp9-superframe-split",
     "wav",
+    "wavpack",
     "aiff",
     "flac",
     "h264-format",
@@ -231,6 +233,8 @@ oxmpeg-codec-pcm = { workspace = true, optional = true }
 oxmpeg-format-wav = { workspace = true, optional = true }
 oxmpeg-format-tta = { workspace = true, optional = true }
 oxmpeg-codec-tta = { workspace = true, optional = true }
+oxmpeg-format-wv = { workspace = true, optional = true }
+oxmpeg-codec-wavpack = { workspace = true, optional = true }
 oxmpeg-format-aiff = { workspace = true, optional = true }
 oxmpeg-format-caf = { workspace = true, optional = true }
 oxmpeg-format-h264 = { workspace = true, optional = true }

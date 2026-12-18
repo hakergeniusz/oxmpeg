@@ -30,6 +30,7 @@ oxmpeg-encoder-hevc = { workspace = true }
 oxmpeg-encoder-vp9 = { workspace = true }
 oxmpeg-encoder-mjpeg = { workspace = true }
 oxmpeg-format-wav = { workspace = true }
+oxmpeg-format-wv = { workspace = true }
 oxmpeg-format-aiff = { workspace = true }
 oxmpeg-format-caf = { workspace = true }
 oxmpeg-format-h264 = { workspace = true }
@@ -94,6 +95,7 @@ oxmpeg-bsf-hevc-mp4toannexb = { workspace = true }
 oxmpeg-bsf-aac-adtstoasc = { workspace = true }
 oxmpeg-bsf-extract-extradata = { workspace = true }
 oxmpeg-codec-flac-native = { workspace = true }
+oxmpeg-codec-wavpack = { workspace = true }
 oxmpeg-codec-mpegvideo = { workspace = true }
 oxmpeg-codec-mpeg12 = { workspace = true }
 oxmpeg-codec-mjpeg = { workspace = true }

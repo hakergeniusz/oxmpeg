@@ -162,10 +162,14 @@ use oxmpeg_codec_png as _;
 use oxmpeg_codec_vc1 as _;
 #[cfg(feature = "vp9")]
 use oxmpeg_codec_vp9 as _;
+#[cfg(feature = "wavpack")]
+use oxmpeg_codec_wavpack as _;
 #[cfg(feature = "webp")]
 use oxmpeg_codec_webp as _;
 #[cfg(feature = "ffv1-oxideav")]
 use oxmpeg_ffv1_oxideav as _;
+#[cfg(feature = "wavpack")]
+use oxmpeg_format_wv as _;
 #[cfg(feature = "mpeg4-oxideav")]
 use oxmpeg_mpeg4_oxideav as _;
 #[cfg(feature = "opus-enc")]

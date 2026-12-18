@@ -23,6 +23,7 @@ oxmpeg-resample = { workspace = true }
 oxmpeg-codec-pcm = { workspace = true }
 oxmpeg-codec-h264 = { workspace = true }
 oxmpeg-format-wav = { workspace = true }
+oxmpeg-format-wv = { workspace = true }
 oxmpeg-format-h264 = { workspace = true }
 oxmpeg-format-mp4 = { workspace = true }
 oxmpeg-rav1d = { workspace = true }
@@ -61,6 +62,7 @@ oxmpeg-bsf-h264-mp4toannexb = { workspace = true }
 oxmpeg-bsf-hevc-mp4toannexb = { workspace = true }
 oxmpeg-bsf-aac-adtstoasc = { workspace = true }
 oxmpeg-codec-flac-native = { workspace = true }
+oxmpeg-codec-wavpack = { workspace = true }
 oxmpeg-codec-mpegvideo = { workspace = true }
 oxmpeg-codec-mpeg12 = { workspace = true }
 oxmpeg-codec-mjpeg = { workspace = true }
