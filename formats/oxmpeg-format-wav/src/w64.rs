@@ -26,8 +26,6 @@ const W64_CHUNK_HEADER: u64 = 24;
 /// Wave64 muxer state, mirroring FFmpeg's `WAVMuxContext` fields used by the
 /// W64 writer.
 pub(crate) struct W64Muxer {
-    /// Accumulated data chunk payload.
-    data_size: u64,
     /// Start of the data chunk (its GUID).
     data_start: u64,
     /// Start of the `fact` chunk, when one was written.
@@ -47,7 +45,6 @@ pub(crate) struct W64Muxer {
 impl W64Muxer {
     pub(crate) fn new() -> Self {
         Self {
-            data_size: 0,
             data_start: 0,
             fact_start: None,
             codec_tag: 0,
@@ -114,7 +111,6 @@ impl Muxer for W64Muxer {
         self.min_pts = i64::MAX;
         self.max_pts = i64::MIN;
         self.last_duration = 0;
-        self.data_size = 0;
 
         io.write_bytes(&W64_GUID_RIFF)?;
         io.write_u64le(u64::MAX)?; // RIFF size, patched by the trailer
@@ -143,7 +139,6 @@ impl Muxer for W64Muxer {
     fn write_packet(&mut self, io: &mut BufferedIo, packet: &Packet) -> Result<()> {
         let data = packet.data.data();
         io.write_bytes(data)?;
-        self.data_size += data.len() as u64;
         // wav_write_packet(): remember the timestamp span for the fact chunk.
         if packet.pts != NOPTS_VALUE {
             self.max_pts = self.max_pts.max(packet.pts);
