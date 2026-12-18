@@ -142,6 +142,32 @@ pub struct TheoraPrivate {
     pub gpmask: u64,
     pub version: u32,
     pub packets: [Option<Vec<u8>>; 3],
+    /// Type of the last packet seen by the Theora mapping: a later link's
+    /// headers are validated against it (`theora_check_packet_order`).
+    pub last_packet: TheoraPacketType,
+}
+
+/// Packet classification of the Theora mapping (`enum TheoraPacketType`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TheoraPacketType {
+    #[default]
+    Data,
+    Id,
+    Comment,
+    Setup,
+    Reserved,
+}
+
+impl TheoraPacketType {
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Id,
+            2 => Self::Comment,
+            3 => Self::Setup,
+            4 => Self::Reserved,
+            _ => Self::Data,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -922,6 +948,7 @@ impl OggStream {
                 gpmask: 0,
                 version: 0,
                 packets: [None, None, None],
+                last_packet: TheoraPacketType::Data,
             });
         }
 
@@ -1018,13 +1045,20 @@ impl OggStream {
             }
         };
         // 0 = DATA, 1 = ID, 2 = COMMENT, 3 = SETUP, 4 = RESERVED
-        if (1..=3).contains(&type_) {
+        if (1..=3).contains(&type_) && self.private.as_theora().is_some() {
             let slot = (type_ - 1) as usize;
+            // A later link's headers are attached as extradata to the first
+            // data packet that follows, and that packet keeps its timestamp:
+            // ogg_read_packet() would otherwise clear it after a replacement.
+            self.replace = false;
+            if self.theora_check_packet_order(type_).is_err() && type_ != 1 {
+                return Ok(1);
+            }
             let pkt = self.packet().to_vec();
             self.private.as_theora_mut().ok_or(Error::Bug)?.packets[slot] = Some(pkt);
-            if type_ == 2 && self.psize > 7 {
-                // Metadata for the chained stream.
-            }
+            // For a comment header FFmpeg updates the AVStream metadata; the
+            // stream description is already published by read_header(), so
+            // there is no later consumer for it here.
             let complete = self.private.as_theora().is_some_and(|p| {
                 p.packets[0].is_some() && p.packets[1].is_some() && p.packets[2].is_some()
             });
@@ -1035,6 +1069,7 @@ impl OggStream {
             }
             return Ok(1);
         }
+        let _ = self.theora_check_packet_order(type_);
 
         if (self.lastpts == 0 || self.lastpts == NOPTS) && self.flags & 4 == 0 {
             let mut duration = 1i64;
@@ -1058,6 +1093,44 @@ impl OggStream {
         }
         self.pduration = 1;
         Ok(0)
+    }
+
+    /// `theora_check_packet_order()`: validate the header sequence of a later
+    /// link and discard an incomplete or misordered set instead of packing it.
+    fn theora_check_packet_order(&mut self, type_: u8) -> Result<()> {
+        let Some(thp) = self.private.as_theora_mut() else {
+            return Ok(());
+        };
+        let last = thp.last_packet;
+        let error = match type_ {
+            0 if matches!(last, TheoraPacketType::Id | TheoraPacketType::Comment) => {
+                Some("data packet before the setup header")
+            }
+            1 if matches!(last, TheoraPacketType::Id | TheoraPacketType::Comment) => {
+                Some("identification header before the setup header")
+            }
+            2 if last != TheoraPacketType::Id => {
+                Some("comment header without identification header")
+            }
+            3 if last != TheoraPacketType::Comment => Some("setup header without comment header"),
+            _ => None,
+        };
+        if let Some(error) = error {
+            debug!(error, "Invalid chained stream headers, discarding them");
+        }
+        if error.is_some() || type_ == 1 {
+            thp.packets = [None, None, None];
+        }
+        thp.last_packet = if error.is_some() && type_ != 1 {
+            TheoraPacketType::Data
+        } else {
+            TheoraPacketType::from_code(type_)
+        };
+        if error.is_some() {
+            Err(Error::InvalidData)
+        } else {
+            Ok(())
+        }
     }
 
     // -----------------------------------------------------------------------
