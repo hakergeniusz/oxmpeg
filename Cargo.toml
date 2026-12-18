@@ -187,6 +187,7 @@ oxmpeg-subtitle-oxideav = { path = "adapters/oxmpeg-subtitle-oxideav", version =
 oxmpeg-ass-oxideav = { path = "adapters/oxmpeg-ass-oxideav", version = "0.3.0" }
 oxmpeg-sub-image-oxideav = { path = "adapters/oxmpeg-sub-image-oxideav", version = "0.3.0" }
 oxmpeg-nvcodec = { path = "adapters/oxmpeg-nvcodec", version = "0.3.0" }
+oxmpeg-vkvideo = { path = "adapters/oxmpeg-vkvideo", version = "0.3.0" }
 
 # Pure-Rust H.264 encoder (BSD-2-Clause). `default-features = false` avoids
 # the global allocator and the unsafe accel crate; `std` keeps diagnostics.
@@ -272,6 +273,8 @@ oxmpeg-codec-hevc-dsp = { path = "codecs/oxmpeg-codec-hevc-dsp", version = "0.3.
 oxmpeg-codec-hevc-refs = { path = "codecs/oxmpeg-codec-hevc-refs", version = "0.3.0" }
 oxmpeg-codec-hevc = { path = "codecs/oxmpeg-codec-hevc", version = "0.3.0" }
 oxmpeg-codec-png = { path = "codecs/oxmpeg-codec-png", version = "0.3.0" }
+oxmpeg-codec-jpegxl = { path = "codecs/oxmpeg-codec-jpegxl", version = "0.3.0" }
+oxmpeg-codec-vc1 = { path = "codecs/oxmpeg-codec-vc1", version = "0.3.0" }
 oxmpeg-codec-dvdsub = { path = "codecs/oxmpeg-codec-dvdsub", version = "0.3.0" }
 oxmpeg-format-png = { path = "formats/oxmpeg-format-png", version = "0.3.0" }
 oxmpeg-codec-pgs = { path = "codecs/oxmpeg-codec-pgs", version = "0.3.0" }
