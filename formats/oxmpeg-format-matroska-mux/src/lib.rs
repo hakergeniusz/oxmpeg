@@ -16,6 +16,11 @@
 //!   Cues               (keyframe index, seekable output only)
 //! ```
 //!
+//! WebVTT subtitle packets carry cue text only. For
+//! D_WEBVTT/SUBTITLES, the muxer owns FFmpeg's id/settings/text block
+//! framing: the optional identifier and settings come from packet side
+//! data, and the cue text comes from the packet payload.
+//!
 //! Level-one masters carry a CRC-32 element in Matroska mode, exactly like
 //! FFmpeg's `write_crc32` option (which defaults to true for Matroska and is
 //! forced off for WebM). The EBML primitives and the CRC live in [`ebml`].
@@ -26,7 +31,7 @@ use ebml::*;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
-use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideDataType};
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::BufferedIo;
@@ -150,6 +155,33 @@ fn bits_depth(codec_id: CodecId) -> Option<u32> {
         CodecId::PcmF64le | CodecId::PcmF64be => 64,
         _ => return None,
     })
+}
+
+/// Build FFmpeg's D_WEBVTT/SUBTITLES id/settings/text payload.
+///
+/// This mirrors `webm_reformat_vtt()` in FFmpeg's matroskaenc.c: the
+/// identifier and settings are optional packet side data, while the packet
+/// payload is cue text.
+fn webvtt_block_payload(packet: &Packet) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(packet.data.size() + 2);
+    if let Some(id) = packet
+        .side_data
+        .iter()
+        .find(|side_data| side_data.data_type == PacketSideDataType::WebvttIdentifier)
+    {
+        payload.extend_from_slice(&id.data);
+    }
+    payload.push(b'\n');
+    if let Some(settings) = packet
+        .side_data
+        .iter()
+        .find(|side_data| side_data.data_type == PacketSideDataType::WebvttSettings)
+    {
+        payload.extend_from_slice(&settings.data);
+    }
+    payload.push(b'\n');
+    payload.extend_from_slice(packet.data.data());
+    payload
 }
 
 /// Per-track state, mirroring FFmpeg's `mkv_track`.
@@ -646,16 +678,19 @@ impl MatroskaMuxer {
     ) -> u64 {
         let track = &self.tracks[track_index];
         let relative_pos = self.cluster.len() as u64;
-        let data = packet.data.data();
+        // The WebM spec requires WebVTT blocks to be BlockGroups even
+        // without a duration, so mkv_write_packet_internal() forces them.
+        let is_webvtt = track.codec_id_string == "D_WEBVTT/SUBTITLES";
+        let webvtt_payload = is_webvtt.then(|| webvtt_block_payload(packet));
+        let data = webvtt_payload
+            .as_deref()
+            .unwrap_or_else(|| packet.data.data());
 
         let mut block = Vec::new();
         put_num(&mut block, track.number, 1);
         // Blocks carry a signed 16-bit offset from the Cluster timecode.
         block.extend_from_slice(&((ts - self.cluster_pts) as i16).to_be_bytes());
 
-        // The WebM spec requires WebVTT blocks to be BlockGroups even
-        // without a duration, so mkv_write_packet_internal() forces them.
-        let is_webvtt = track.codec_id_string == "D_WEBVTT/SUBTITLES";
         if (duration > 0 && track.media_type == MediaType::Subtitle) || is_webvtt {
             // A Block inside a BlockGroup has no keyframe flag, only the
             // lacing bits, so the flags byte is zero.
@@ -1030,6 +1065,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use oxmpeg_codec::decoder::CodecParameters;
+    use oxmpeg_core::packet::PacketSideData;
     use oxmpeg_format::io::IoContext;
 
     use super::*;
@@ -1256,6 +1292,28 @@ mod tests {
             .position(|w| w == marker)
             .unwrap();
         assert_eq!(&bytes[pos + marker.len()..pos + marker.len() + 4], &payload);
+    }
+
+    #[test]
+    fn webvtt_payload_uses_ffmpeg_id_settings_text_layout() {
+        let mut packet = Packet::from_slice(b"Hello\nworld");
+        packet.side_data = vec![
+            PacketSideData {
+                data_type: PacketSideDataType::WebvttIdentifier,
+                data: b"cue-1".to_vec(),
+            },
+            PacketSideData {
+                data_type: PacketSideDataType::WebvttSettings,
+                data: b"align:start".to_vec(),
+            },
+        ];
+        assert_eq!(
+            webvtt_block_payload(&packet),
+            b"cue-1\nalign:start\nHello\nworld"
+        );
+
+        let plain = Packet::from_slice(b"Hello\nworld");
+        assert_eq!(webvtt_block_payload(&plain), b"\n\nHello\nworld");
     }
 
     /// Subtitle packets with a duration are BlockGroups: a Block with a
