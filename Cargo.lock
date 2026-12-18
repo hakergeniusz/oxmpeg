@@ -2818,6 +2818,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-encoder-av1"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-rav1d",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-encoder-flac"
 version = "0.3.0"
 dependencies = [
