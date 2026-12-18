@@ -8,9 +8,9 @@
 //! packet assembly across pages, stream identification, codec header parsing
 //! (Vorbis, Opus, Theora, FLAC, Ogm) and granule-to-timestamp conversion.
 //!
-//! The muxer writes Vorbis and Opus streams: Xiph headers from extradata,
-//! BOS/EOS page flags, per-stream serials and sequence numbers, sample-based
-//! granule positions and validated page CRCs.
+//! The muxer writes Vorbis, Opus and FLAC streams: Xiph (or the RFC 5334 FLAC
+//! mapping) headers from extradata, BOS/EOS page flags, per-stream serials and
+//! sequence numbers, sample-based granule positions and validated page CRCs.
 
 pub mod crc;
 mod demuxer;
