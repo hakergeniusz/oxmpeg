@@ -3127,6 +3127,7 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
+ "oxmpeg-codec-png",
  "oxmpeg-codec-pgs",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
@@ -3166,6 +3167,7 @@ dependencies = [
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
+ "oxmpeg-format-png",
  "oxmpeg-format-rawvideo",
  "oxmpeg-format-subtitle-mux",
  "oxmpeg-format-sup-demux",
@@ -3605,6 +3607,7 @@ version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
+ "oxmpeg-codec-png",
  "oxmpeg-core",
  "oxmpeg-format",
  "tracing",

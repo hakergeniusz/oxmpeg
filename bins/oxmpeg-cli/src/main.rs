@@ -3827,7 +3827,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::JpegXl
         | CodecId::Vc1
         | CodecId::Wmv3 => MediaType::Video,
-        CodecId::Png => MediaType::Video,
+        CodecId::Png | CodecId::Apng => MediaType::Video,
         CodecId::PcmS16le
         | CodecId::PcmS16be
         | CodecId::PcmU16le
