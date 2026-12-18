@@ -32,10 +32,10 @@ flags `-reinit_filter 0 -noautorotate -an`. Earlier current values were
 The 5 remaining are reference limitations, not Oxmpeg bugs: the two damaged
 streams `tile_row_order_damaged.hevc` and `two_first_slice.mp4` have
 thread-dependent reference output (no deterministic oracle;
-`two_first_slice.mp4` is also truncated; Oxmpeg 34 frames vs reference 34
-frames, with 4 frames differing), and three vectors the reference itself
-cannot decode (`hdr10plus-padded-1f.mp4`, `EXT_A_ericsson_3.bit`,
-`TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
+`two_first_slice.mp4` is also truncated; see the 2026-12-17 section "Thread
+dependence of the two damaged streams, measured"), and three vectors the
+reference itself cannot decode (`hdr10plus-padded-1f.mp4`,
+`EXT_A_ericsson_3.bit`, `TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
 
 Baseline at `f6d844c` was 3/227 bit-exact vectors: one real match,
 `cbf_cr_cb_TUDepth_4_circle.h265`, and two trivial 384-byte constant
@@ -48,6 +48,77 @@ original three retained).
 
 `oxmpeg-framecrc` links only the native decoder (priority 100), not the
 `oxideav` adapter, so HEVC parity numbers describe the native port.
+
+## Thread dependence of the two damaged streams, measured (2026-12-17)
+
+Vectors `hevc/tile_row_order_damaged.hevc` (6 frames, 256x192) and
+`hevc/two_first_slice.mp4` (1920x1080, truncated, 34 reference frames).
+Reference: `/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g`, `ffmpeg version
+N-129241-g05c674c913`, md5 `8516db0d2b432b06355e973504db64d9`. Command, the
+same one the sweep uses:
+
+    $REF -bitexact -v error -reinit_filter 0 -noautorotate [-threads N] \
+        -i <vector> -an -f framecrc -
+
+The table is the md5 of the per-frame CRC field sequence (what the sweep
+compares):
+
+| threads | tile_row_order_damaged | two_first_slice |
+|---------|------------------------|-----------------|
+| 1       | 2078161230a6c05a7e9091607b36fbbb | 0a3c8596ddb5c1f5040efa0982e8644d |
+| 2       | 8629af84afba50fddedf7dc458a5f14f | c16f8e8bce0971f753fb1147626f9cdb |
+| 3       | ebadd9218c8021128ca22a2e3b3a9fe1 | 39042d5b63db98448711453d273bac52 |
+| 4       | 430f98102b7559727a8eb0a9ac675c7f | 0645caf23d94497e93fa70f9d5ed1290 |
+| 8       | b18f504574abbb20429db15f15700681 | efdcd7c879ccfb353480d1aee701c266 |
+| 12      | b18f504574abbb20429db15f15700681 | be3387b7b0cd36369f9b89767587c1cd |
+| default | b18f504574abbb20429db15f15700681 | efdcd7c879ccfb353480d1aee701c266 |
+
+Five distinct reference outputs for the tile vector over 1/2/3/4/8 threads
+and six for `two_first_slice.mp4`. The reference is not even run-to-run
+stable: `two_first_slice.mp4` at `-threads 2` (the FATE setting) gave two
+different sequences in 10 runs (7x `c16f8e...`, 3x `39042d...`), and at the
+default thread count one run of 10 differed
+(`190b600b38e3381e4c804e58c0447ab0`). A default-thread run of the tile vector
+earlier in the same session gave `2a04b1d70bb7997afed572d58934cc2f`, which no
+explicit `-threads` value reproduced later.
+
+Mechanism: frame threading, not the tile/WPP entropy path. With
+`-thread_type slice` (WPP threads) every count reproduces the `-threads 1`
+output exactly for both vectors; only `-thread_type frame` changes it. The
+decoded pictures are also reassigned to different output positions: at
+`-threads 4` the tile vector outputs `0xa2ec2f8a` at frame 3 and
+`0xce9f703b` at frame 4, positions those pictures occupy at frames 4 and 2
+with 1-3 threads. This matches the code: with frame threads a dependent
+picture consumes reference rows through `ff_progress_frame_await`
+(`hevc/hevcdec.c:2066`, `hevc/refs.c:492`) before the reference picture is
+finished, so a damaged picture's incomplete content is read differently
+depending on how many frames are in flight.
+
+Oxmpeg side: the HEVC decoder has no threading at all (no thread primitives
+in `codecs/oxmpeg-codec-hevc`; `OXMPEG_THREADS` is read only by the H.264
+decoder, `codecs/oxmpeg-codec-h264/src/decoder.rs:99`), so `OXMPEG_THREADS=1`
+is a no-op for HEVC. Ten runs with the default environment and ten with
+`OXMPEG_THREADS=1` each produced one value. Measured with the native decoder
+(`OXMPEG_DECODER=hevc`, needed because the `oxideav` adapter registers at
+priority 110 at this HEAD):
+
+- `tile_row_order_damaged.hevc`: `2078161230a6c05a7e9091607b36fbbb`, equal to
+  the reference `-threads 1` output on all 6 frames.
+- `two_first_slice.mp4`: `4d1dd9d94f8d1d1ccddd867705a35931`, 35 frames.
+  Frames 0-29 are identical to the reference `-threads 1` output; frames
+  30-33 (the truncated tail) differ from every reference thread setting and
+  one extra frame is output.
+
+FATE's own reference for `two_first_slice.mp4` (`tests/fate/hevc.mak:301`)
+is generated with `threads=2` and `-t 00:02.00`, i.e. only the first 30
+frames, which are thread-independent.
+
+Verdict: reference limitation (ceiling), not an Oxmpeg race. There is no
+deterministic reference oracle for the damaged frames. Oxmpeg matches the
+single-threaded reference wherever that reference is deterministic (tile:
+6/6 frames; `two_first_slice.mp4`: 30/30 frames in the FATE window). A
+`-threads 1` reference run would restore a deterministic oracle for the
+sweep.
 
 ## Next measured targets
 
