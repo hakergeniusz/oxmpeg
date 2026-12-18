@@ -1,0 +1,22 @@
+[package]
+name = "oxmpeg-codec-tta"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native pure-Rust TTA (True Audio) decoder (FFmpeg libavcodec/tta.c)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-format = { workspace = true }
+oxmpeg-format-tta = { workspace = true }
+
+[lints]
+workspace = true

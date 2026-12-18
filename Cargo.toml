@@ -21,6 +21,7 @@ members = [
     "codecs/oxmpeg-encoder-mjpeg",
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
+    "formats/oxmpeg-format-tta",
     "formats/oxmpeg-format-aiff",
     "formats/oxmpeg-format-h264",
     "formats/oxmpeg-format-adts",
@@ -82,6 +83,7 @@ members = [
     "codecs/oxmpeg-bsf-vp9-superframe",
     "codecs/oxmpeg-bsf-vp9-superframe-split",
     "codecs/oxmpeg-codec-flac-native",
+    "codecs/oxmpeg-codec-tta",
     "codecs/oxmpeg-codec-aac",
     "codecs/oxmpeg-codec-mpegvideo",
     "codecs/oxmpeg-codec-mpeg12",
@@ -146,6 +148,7 @@ oxmpeg-scale = { path = "crates/oxmpeg-scale", version = "0.3.0" }
 oxmpeg-codec-pcm = { path = "codecs/oxmpeg-codec-pcm", version = "0.3.0" }
 oxmpeg-codec-movtext = { path = "codecs/oxmpeg-codec-movtext", version = "0.3.0" }
 oxmpeg-format-wav = { path = "formats/oxmpeg-format-wav", version = "0.3.0" }
+oxmpeg-format-tta = { path = "formats/oxmpeg-format-tta", version = "0.3.0" }
 oxmpeg-format-flac = { path = "formats/oxmpeg-format-flac", version = "0.3.0" }
 oxmpeg-format-aiff = { path = "formats/oxmpeg-format-aiff", version = "0.3.0" }
 oxmpeg-codec-h264 = { path = "codecs/oxmpeg-codec-h264", version = "0.3.0" }
@@ -244,6 +247,7 @@ oxmpeg-bsf-aac-adtstoasc = { path = "codecs/oxmpeg-bsf-aac-adtstoasc", version =
 oxmpeg-bsf-vp9-superframe = { path = "codecs/oxmpeg-bsf-vp9-superframe", version = "0.3.0" }
 oxmpeg-bsf-vp9-superframe-split = { path = "codecs/oxmpeg-bsf-vp9-superframe-split", version = "0.3.0" }
 oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.3.0" }
+oxmpeg-codec-tta = { path = "codecs/oxmpeg-codec-tta", version = "0.3.0" }
 oxmpeg-codec-aac = { path = "codecs/oxmpeg-codec-aac", version = "0.3.0" }
 oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.3.0" }
 oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.3.0" }
