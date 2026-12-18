@@ -1166,17 +1166,19 @@ mod tests {
     /// frame, including the reference chain between them.
     #[test]
     fn inter_frames_closed_loop() {
-        let (w, h) = (64u32, 48u32);
-        let mut enc = encoder(w, h, 32);
-        let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
-        let mut dec = Vp8Decoder::new(params).unwrap();
-        for t in 0..5 {
-            let frame = motion_frame(w, h, t);
-            let (data, recon) = enc.encode_frame(&frame).unwrap();
-            if t > 0 {
-                assert_eq!(data[0] & 1, 1, "frame {t} must be an interframe");
+        for qp in [0u8, 32, 127] {
+            let (w, h) = (64u32, 48u32);
+            let mut enc = encoder(w, h, qp);
+            let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
+            let mut dec = Vp8Decoder::new(params).unwrap();
+            for t in 0..5 {
+                let frame = motion_frame(w, h, t);
+                let (data, recon) = enc.encode_frame(&frame).unwrap();
+                if t > 0 {
+                    assert_eq!(data[0] & 1, 1, "qp{qp} frame {t} must be an interframe");
+                }
+                assert_matches_decoder(&mut dec, &data, &recon, &format!("qp{qp} frame {t}"));
             }
-            assert_matches_decoder(&mut dec, &data, &recon, &format!("frame {t}"));
         }
     }
 
