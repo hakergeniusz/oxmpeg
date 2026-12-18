@@ -17,6 +17,7 @@ members = [
     "codecs/oxmpeg-encoder-hevc",
     "codecs/oxmpeg-encoder-vp9",
     "codecs/oxmpeg-encoder-vp8",
+    "codecs/oxmpeg-encoder-av1",
     "codecs/oxmpeg-encoder-mjpeg",
     "codecs/oxmpeg-codec-h264",
     "formats/oxmpeg-format-wav",
@@ -149,6 +150,7 @@ oxmpeg-encoder-h264 = { path = "codecs/oxmpeg-encoder-h264", version = "0.3.0" }
 oxmpeg-encoder-hevc = { path = "codecs/oxmpeg-encoder-hevc", version = "0.3.0" }
 oxmpeg-encoder-vp9 = { path = "codecs/oxmpeg-encoder-vp9", version = "0.3.0" }
 oxmpeg-encoder-vp8 = { path = "codecs/oxmpeg-encoder-vp8", version = "0.3.0" }
+oxmpeg-encoder-av1 = { path = "codecs/oxmpeg-encoder-av1", version = "0.3.0" }
 oxmpeg-encoder-mjpeg = { path = "codecs/oxmpeg-encoder-mjpeg", version = "0.3.0" }
 oxmpeg-format-h264 = { path = "formats/oxmpeg-format-h264", version = "0.3.0" }
 oxmpeg-format-mp4 = { path = "formats/oxmpeg-format-mp4", version = "0.3.0" }
