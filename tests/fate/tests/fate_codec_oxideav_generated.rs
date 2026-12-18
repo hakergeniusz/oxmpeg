@@ -505,6 +505,7 @@ fn gate_mpeg4_generated() {
     );
     let peak = sample_peak(packed[0].format);
     let mut worst_psnr = f64::INFINITY;
+    let mut worst_max_diff = 0u32;
     for (i, video) in packed.iter().enumerate() {
         let reference_frame = &reference[i * frame_size..(i + 1) * frame_size];
         for (plane, reference_plane) in video
@@ -512,17 +513,19 @@ fn gate_mpeg4_generated() {
             .iter()
             .zip(split_reference(reference_frame, video))
         {
-            let (_, psnr) = plane_stats(plane, reference_plane, video.bytes_per_sample, peak);
+            let (max_diff, psnr) =
+                plane_stats(plane, reference_plane, video.bytes_per_sample, peak);
             worst_psnr = worst_psnr.min(psnr);
+            worst_max_diff = worst_max_diff.max(max_diff);
         }
     }
     eprintln!(
-        "MPEG-4: frames={} pix_fmt={pix_fmt} worst_plane_psnr={worst_psnr:.2} dB",
+        "MPEG-4: frames={} pix_fmt={pix_fmt} worst_plane_psnr={worst_psnr:.2} dB worst_max_diff={worst_max_diff}",
         packed.len()
     );
-    assert!(
-        worst_psnr >= 50.0,
-        "MPEG-4 worst plane PSNR {worst_psnr:.2} dB is below the 50 dB gate"
+    assert_eq!(
+        worst_max_diff, 0,
+        "MPEG-4 worst plane max sample delta {worst_max_diff} (expected bit-exact against ffmpeg)"
     );
 }
 
