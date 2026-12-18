@@ -462,12 +462,14 @@ def pin_run_binaries(
 
 # ── Large Temp Artifacts ─────────────────────────────────────────────────────
 #
-# Raw YUV decodes are hundreds of MB per vector and have filled the local nvme
-# (/var/cache/zstd5) when TMPDIR pointed there. Large temp artifacts therefore
+# Raw YUV decodes are hundreds of MB per vector. Large temp artifacts therefore
 # resolve their own directory: an explicit OXMPEG_TMP_DIR wins, then the shared
-# agent scratch on the remote build cache, then TMPDIR, then the system temp.
+# local scratch, then TMPDIR, then the system temp. The shared scratch stays on
+# local btrfs: the CIFS build cache (/mnt/remote-cache) can stall with "Host is
+# down" and hang a decode for minutes, so network paths are opt-in only via
+# OXMPEG_TMP_DIR.
 
-SHARED_TMP_DIR = Path("/mnt/remote-cache/rust-build-cache/wedeo/tmp")
+SHARED_TMP_DIR = Path("/var/cache/zstd5/tmp")
 
 
 def large_temp_dir() -> Path:
@@ -475,7 +477,7 @@ def large_temp_dir() -> Path:
 
     Resolution order:
       1. $OXMPEG_TMP_DIR - explicit override
-      2. SHARED_TMP_DIR  - shared agent scratch on the remote build cache, if present
+      2. SHARED_TMP_DIR  - shared local scratch (/var/cache/zstd5/tmp), if present
       3. $TMPDIR
       4. the system temp dir
     """
