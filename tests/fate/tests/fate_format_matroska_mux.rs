@@ -384,7 +384,8 @@ fn subtitle_tracks_roundtrip_through_demuxer() {
 
     let vtt: Vec<_> = packets.iter().filter(|p| p.stream_index == 3).collect();
     assert_eq!(vtt.len(), 1);
-    assert_eq!(vtt[0].data.data(), b"\n\nThird cue");
+    assert_eq!(vtt[0].data.data(), b"Third cue");
+    assert!(vtt[0].side_data.is_empty());
     assert_eq!((vtt[0].pts, vtt[0].duration), (2000, 0));
 }
 
