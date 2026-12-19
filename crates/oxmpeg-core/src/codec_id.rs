@@ -14,6 +14,8 @@ pub enum CodecId {
     Rv20 = 6,
     Mjpeg = 7,
     Mpeg4 = 12,
+    Wmv1 = 17, // AV_CODEC_ID_WMV1
+    Wmv2 = 18, // AV_CODEC_ID_WMV2
     Rawvideo = 13,
     H264 = 27,
     Theora = 30,    // AV_CODEC_ID_THEORA
@@ -61,6 +63,8 @@ pub enum CodecId {
     Mp2 = 0x15000,
     Mp3 = 0x15001,
     Aac = 0x15002,
+    Wmav1 = 0x15007, // AV_CODEC_ID_WMAV1
+    Wmav2 = 0x15008, // AV_CODEC_ID_WMAV2
     Ac3 = 0x15003,
     Eac3 = 0x15028,
     Vorbis = 0x15005,
@@ -94,6 +98,8 @@ impl CodecId {
             CodecId::Rv20 => "rv20",
             CodecId::Mjpeg => "mjpeg",
             CodecId::Mpeg4 => "mpeg4",
+            CodecId::Wmv1 => "wmv1",
+            CodecId::Wmv2 => "wmv2",
             CodecId::Rawvideo => "rawvideo",
             CodecId::H264 => "h264",
             CodecId::Theora => "theora",
@@ -136,6 +142,8 @@ impl CodecId {
             CodecId::Mp2 => "mp2",
             CodecId::Mp3 => "mp3",
             CodecId::Aac => "aac",
+            CodecId::Wmav1 => "wmav1",
+            CodecId::Wmav2 => "wmav2",
             CodecId::Ac3 => "ac3",
             CodecId::Eac3 => "eac3",
             CodecId::Vorbis => "vorbis",
@@ -170,6 +178,8 @@ impl CodecId {
             "rv20" => Self::Rv20,
             "mjpeg" | "jpeg" => Self::Mjpeg,
             "mpeg4" => Self::Mpeg4,
+            "wmv1" => Self::Wmv1,
+            "wmv2" => Self::Wmv2,
             "rawvideo" => Self::Rawvideo,
             "h264" | "libx264" | "libx264rgb" => Self::H264,
             "theora" => Self::Theora,
@@ -212,6 +222,8 @@ impl CodecId {
             "mp2" => Self::Mp2,
             "mp3" | "libmp3lame" => Self::Mp3,
             "aac" | "libfdk_aac" => Self::Aac,
+            "wmav1" => Self::Wmav1,
+            "wmav2" => Self::Wmav2,
             "ac3" => Self::Ac3,
             "eac3" => Self::Eac3,
             "vorbis" | "libvorbis" => Self::Vorbis,
@@ -251,6 +263,8 @@ mod tests {
             CodecId::Rv20,
             CodecId::Mjpeg,
             CodecId::Mpeg4,
+            CodecId::Wmv1,
+            CodecId::Wmv2,
             CodecId::Rawvideo,
             CodecId::H264,
             CodecId::Theora,
@@ -293,6 +307,8 @@ mod tests {
             CodecId::Mp2,
             CodecId::Mp3,
             CodecId::Aac,
+            CodecId::Wmav1,
+            CodecId::Wmav2,
             CodecId::Ac3,
             CodecId::Eac3,
             CodecId::Vorbis,
@@ -319,6 +335,17 @@ mod tests {
                 id.name()
             );
         }
+    }
+
+    #[test]
+    fn wmv_wma_match_ffmpeg_avcodec_id() {
+        // Values from libavcodec/codec_id.h (FFmpeg 6.1 source tree):
+        // AV_CODEC_ID_WMV1/WMV2 follow AV_CODEC_ID_MSMPEG4V3 in the video
+        // block; AV_CODEC_ID_WMAV1/WMAV2 follow AV_CODEC_ID_MP3.
+        assert_eq!(CodecId::Wmv1 as u32, 17);
+        assert_eq!(CodecId::Wmv2 as u32, 18);
+        assert_eq!(CodecId::Wmav1 as u32, 0x15007);
+        assert_eq!(CodecId::Wmav2 as u32, 0x15008);
     }
 
     #[test]

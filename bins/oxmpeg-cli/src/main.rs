@@ -72,6 +72,7 @@ use oxmpeg_format_ac3 as _;
 use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
 use oxmpeg_format_aiff as _;
+use oxmpeg_format_asf_demux as _;
 use oxmpeg_format_avi_demux as _;
 use oxmpeg_format_caf as _;
 use oxmpeg_format_flac as _;
@@ -3581,7 +3582,9 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Prores
         | CodecId::JpegXl
         | CodecId::Vc1
-        | CodecId::Wmv3 => MediaType::Video,
+        | CodecId::Wmv3
+        | CodecId::Wmv1
+        | CodecId::Wmv2 => MediaType::Video,
         CodecId::Png => MediaType::Video,
         CodecId::PcmS16le
         | CodecId::PcmS16be
@@ -3609,6 +3612,8 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Mp2
         | CodecId::Mp3
         | CodecId::Aac
+        | CodecId::Wmav1
+        | CodecId::Wmav2
         | CodecId::Ac3
         | CodecId::Eac3
         | CodecId::Vorbis
