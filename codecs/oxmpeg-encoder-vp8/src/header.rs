@@ -189,7 +189,7 @@ mod tests {
     use super::*;
     use oxmpeg_codec_vp8::data::{MV_DEFAULT_PROB, PRED8X8C_PROB_INTER, PRED16X16_PROB_INTER};
     use oxmpeg_codec_vp8::header::{decode_frame_header, initial_probabilities};
-    use oxmpeg_codec_vp8::types::{FRAME_NONE, LfDelta};
+    use oxmpeg_codec_vp8::types::{FRAME_NONE, LfDelta, Segmentation};
 
     #[test]
     fn header_parses_with_the_decoder() {
@@ -198,9 +198,15 @@ mod tests {
             write_header(&mut c, qp, 0);
             let header = c.finish();
             let frame = assemble_frame(320, 192, &header, &[0u8; 8]);
-            let parsed =
-                decode_frame_header(&frame, &initial_probabilities(), &LfDelta::default(), 0, 0)
-                    .expect("header parses");
+            let parsed = decode_frame_header(
+                &frame,
+                &initial_probabilities(),
+                &LfDelta::default(),
+                &Segmentation::default(),
+                0,
+                0,
+            )
+            .expect("header parses");
             assert!(parsed.info.keyframe);
             assert_eq!(parsed.info.width, 320);
             assert_eq!(parsed.info.height, 192);
@@ -237,6 +243,7 @@ mod tests {
                     &frame,
                     &initial_probabilities(),
                     &LfDelta::default(),
+                    &Segmentation::default(),
                     320,
                     192,
                 )
