@@ -49,6 +49,7 @@ use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_pgs as _;
 use oxmpeg_codec_png as _;
+use oxmpeg_codec_speex as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
 use oxmpeg_codec_webp as _;
@@ -3277,13 +3278,13 @@ fn cmd_subtitle_images(
         };
         let window = time_window(
             opts,
+            sel.file,
             input,
             None,
             None,
             Some(idx),
             seeks.get(sel.file).copied().flatten(),
-            opts.input_duration_us.get(sel.file).copied().flatten(),
-        );
+        )?;
 
         let mut decoder = DecoderBuilder::new(params.clone()).open().map_err(|e| {
             Error::Other(format!(
@@ -4593,7 +4594,8 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Alac
         | CodecId::Tta
         | CodecId::WavPack
-        | CodecId::Opus => MediaType::Audio,
+        | CodecId::Opus
+        | CodecId::Speex => MediaType::Audio,
         CodecId::SubDvdSubtitle
         | CodecId::SubDvbSubtitle
         | CodecId::SubText
