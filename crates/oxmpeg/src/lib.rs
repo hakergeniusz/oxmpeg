@@ -220,6 +220,8 @@ use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
 #[cfg(feature = "aiff")]
 use oxmpeg_format_aiff as _;
+#[cfg(feature = "asf-demux")]
+use oxmpeg_format_asf_demux as _;
 #[cfg(feature = "avi-demux")]
 use oxmpeg_format_avi_demux as _;
 #[cfg(feature = "avi-mux")]
