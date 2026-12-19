@@ -44,13 +44,17 @@ Workspace gates pass: `cargo fmt --all -- --check`,
 
 ```sh
 export TMPDIR=/var/cache/zstd5/tmp
-export CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/target-live
+export CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/agents-targets/<worktree>
 ```
 
 Without `TMPDIR`, the run hits `Disk quota exceeded` and reports a false 197/283.
 Without `CARGO_TARGET_DIR`, `oxmpeg-framecrc` is missing and the runner fails with
-`FileNotFoundError`. `scripts/agent_env.sh` exports both; set `OXMPEG_TARGET_DIR`
-to override the target dir for an exception.
+`FileNotFoundError`. `scripts/agent_env.sh` exports both: `TMPDIR` stays local,
+and the target dir is one remote-cache subdir per worktree
+(`agents-targets/<sanitized worktree basename>`; the primary checkout keeps
+`target-live`). Cargo fingerprints by mtime, so a shared dir lets a rebuild
+reuse another worktree's stale rlibs. Set `OXMPEG_TARGET_DIR` (or a pre-set
+`CARGO_TARGET_DIR`) to override the target dir for an exception.
 
 Keep `TMPDIR` on local disk. Network mounts are fine for the build target and
 cache, but a stalled mount ("Host is down" during a reboot) hangs a build for
@@ -59,20 +63,23 @@ minutes when temp files live there: the CIFS mount
 `/mnt/bad-computer/rust-build-cache/wedeo` are build/cache locations only, never
 `TMPDIR`.
 
-Cargo builds into the shared live target
-`/mnt/remote-cache/rust-build-cache/wedeo/target-live` (CIFS; exported by
-`scripts/agent_env.sh`, override with `OXMPEG_TARGET_DIR`). Its compressed
-archive lives on the sshfs mount at `/mnt/bad-computer/rust-build-cache/wedeo/`
+Cargo builds into a per-worktree target dir under
+`/mnt/remote-cache/rust-build-cache/wedeo/agents-targets/<worktree>` (CIFS;
+exported by `scripts/agent_env.sh`, which keeps `target-live` for the primary
+checkout; override with `OXMPEG_TARGET_DIR`). The compressed archive of
+`target-live` lives on the sshfs mount at `/mnt/bad-computer/rust-build-cache/wedeo/`
 using zstd level 5, files >= 1 MiB compressed individually and smaller files
 grouped into ~1 MiB tar chunks.
 Run `scripts/cache-pack.sh` after a build session (never while cargo is active),
 `scripts/cache-restore.sh` to hydrate the live target, and `scripts/cache-gc.sh`
-after a conformance milestone. All three use nice/ionice internally.
+after a conformance milestone. All three use nice/ionice internally and default
+to `target-live` (`scripts/cache.py`); set `OXMPEG_TARGET_DIR` to pack or restore
+a per-worktree dir instead.
 
 Full H.264 suite (the gate for any H.264 change):
 
 ```sh
-env TMPDIR=/var/cache/zstd5/tmp CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/target-live \
+env TMPDIR=/var/cache/zstd5/tmp CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/agents-targets/<worktree> \
   JVT_VECTORS=/var/cache/zstd5/wedeo-ref/jvt-vectors \
   FATE_SUITE=/var/cache/zstd5/wedeo-ref/fate-suite \
   python3 scripts/suite_runner.py --suite all
@@ -91,10 +98,11 @@ vectors in `/var/cache/zstd5/wedeo-ref/jvt-vectors`, debug FFmpeg at
   build cache `/mnt/remote-cache/rust-build-cache/wedeo/tmp`: a stalled mount
   hangs builds for minutes. That remote path is opt-in only (`OXMPEG_TMP_DIR`)
   when local disk is truly tight.
-- Build target dirs go to the shared remote cache
-  (`/mnt/remote-cache/rust-build-cache/wedeo/target-live`, exported by
-  `scripts/agent_env.sh`; `OXMPEG_TARGET_DIR` overrides). `TMPDIR` stays local:
-  target dirs may live on the network, temp files never do.
+- Build target dirs go to the remote cache, one per worktree
+  (`/mnt/remote-cache/rust-build-cache/wedeo/agents-targets/<worktree>`, or
+  `target-live` for the primary checkout; exported by `scripts/agent_env.sh`,
+  `OXMPEG_TARGET_DIR` overrides). `TMPDIR` stays local: target dirs may live on
+  the network, temp files never do.
 - `scripts/agent_env.sh` sets `TMPDIR` and snapshots to persistent paths under
   `/var/cache/zstd5/`; source it before spawning work. Subagent prompts must
   repeat this requirement because each subagent starts with a fresh context.
