@@ -15,5 +15,8 @@ oxmpeg-codec = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+oxmpeg-format-flv-mux = { workspace = true }
+
 [lints]
 workspace = true

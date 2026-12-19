@@ -23,10 +23,11 @@
 //! the two, `read_header` performs one forward pass over the (seekable) file:
 //! it discovers streams, extracts extradata and metadata, and buffers the
 //! resulting packets.  `read_packet` then drains that buffer in file order.
+//! Because the packets are buffered, `seek` repositions a cursor over them
+//! (using the onMetaData `keyframes` index when the file has one) instead of
+//! re-reading the file.
 
 mod amf;
-
-use std::collections::VecDeque;
 
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
@@ -157,6 +158,15 @@ struct StreamBinding {
     stream_index: usize,
 }
 
+/// One entry of the `keyframes` AMF index: the tag position and its timestamp
+/// in the stream time base (milliseconds), as stored by FFmpeg in
+/// `AVIndexEntry`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyframeEntry {
+    pos: u64,
+    time_ms: i64,
+}
+
 /// State accumulated while scanning the file in `read_header`.
 struct ScanContext {
     streams: Vec<Stream>,
@@ -169,6 +179,9 @@ struct ScanContext {
     /// Extradata queued by a later sequence header, attached to the next packet
     /// of that stream (FFmpeg's `flv->new_extradata`).
     queued_extradata: Vec<Option<Vec<u8>>>,
+    /// Keyframe index from the `keyframes` object of onMetaData (FFmpeg's
+    /// `keyframe_filepositions` / `keyframe_times`).
+    keyframes: Vec<KeyframeEntry>,
 }
 
 impl ScanContext {
@@ -182,6 +195,7 @@ impl ScanContext {
             video_bit_rate: 0,
             audio_bit_rate: 0,
             queued_extradata: Vec::new(),
+            keyframes: Vec::new(),
         }
     }
 
@@ -300,7 +314,87 @@ fn has_cts(codec_id: CodecId) -> bool {
 // AMF metadata handling (flvdec.c: flv_read_metabody / amf_parse_object)
 // ---------------------------------------------------------------------------
 
-fn parse_metadata(data: &[u8], ctx: &mut ScanContext) {
+/// Parse a `filepositions`/`times` AMF array: every element must be a number.
+fn number_array(value: &amf::AmfValue) -> Option<Vec<f64>> {
+    let amf::AmfValue::Array(items) = value else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|v| match v {
+            amf::AmfValue::Number(n) => Some(*n),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `parse_keyframes_index()` from flvdec.c: read the `keyframes` object of
+/// onMetaData. `max_pos` is the end of the metadata tag; FFmpeg rejects an
+/// index whose first entry points back into the metadata.
+fn parse_keyframes_index(value: &amf::AmfValue, ctx: &mut ScanContext, max_pos: u64) {
+    if !ctx.keyframes.is_empty() {
+        return; // keyframes have been parsed
+    }
+    let Some(entries) = value.as_entries() else {
+        return;
+    };
+
+    let mut times = None;
+    let mut filepositions = None;
+    for (key, value) in entries {
+        match key.as_str() {
+            "times" if times.is_none() => times = number_array(value),
+            "filepositions" if filepositions.is_none() => filepositions = number_array(value),
+            // Unexpected metatag inside keyframes: FFmpeg stops reading here.
+            _ => break,
+        }
+    }
+
+    let (Some(times), Some(filepositions)) = (times, filepositions) else {
+        warn!("Invalid keyframes object, skipping.");
+        return;
+    };
+    if times.len() != filepositions.len() || filepositions.len() <= 1 {
+        warn!("Invalid keyframes object, skipping.");
+        return;
+    }
+
+    let mut index: Vec<KeyframeEntry> = Vec::with_capacity(times.len());
+    for (&t, &p) in times.iter().zip(&filepositions) {
+        let time_ms = t * 1000.0;
+        if !time_ms.is_finite()
+            || !p.is_finite()
+            || p < 0.0
+            || p > u64::MAX as f64
+            || time_ms < i64::MIN as f64
+            || time_ms > i64::MAX as f64
+        {
+            warn!("Invalid keyframes object, skipping.");
+            return;
+        }
+        let entry = KeyframeEntry {
+            pos: p as u64,
+            time_ms: time_ms as i64,
+        };
+        if entry.pos < max_pos {
+            warn!("Invalid keyframes object, skipping.");
+            return;
+        }
+        // Seeking binary-searches this list, so require it to be ordered.
+        if let Some(last) = index.last()
+            && (entry.pos < last.pos || entry.time_ms < last.time_ms)
+        {
+            warn!("Invalid keyframes object, skipping.");
+            return;
+        }
+        index.push(entry);
+    }
+
+    debug!(entries = index.len(), "FLV keyframe index parsed");
+    ctx.keyframes = index;
+}
+
+fn parse_metadata(data: &[u8], ctx: &mut ScanContext, tag_end: u64) {
     let mut r = amf::AmfReader::new(data);
     let name = match r.read_value() {
         Ok(v) => v,
@@ -347,6 +441,7 @@ fn parse_metadata(data: &[u8], ctx: &mut ScanContext) {
             // exporting as generic metadata (flvdec.c:818-831).
             "filesize" | "width" | "height" | "framerate" | "videocodecid" | "audiosamplerate"
             | "audiosamplesize" | "stereo" | "audiocodecid" | "datastream" => {}
+            "keyframes" => parse_keyframes_index(value, ctx, tag_end),
             _ => {
                 let text = match value {
                     amf::AmfValue::Bool(b) => {
@@ -609,7 +704,7 @@ fn process_tag_data(ctx: &mut ScanContext, hdr: &TagHeader, data: &[u8]) -> Resu
 
         FLV_TAG_TYPE_META => {
             if hdr.data_size > 18 {
-                parse_metadata(data, ctx);
+                parse_metadata(data, ctx, hdr.pos + 11 + hdr.data_size as u64);
             }
         }
 
@@ -665,14 +760,46 @@ fn push_packet(
 // ---------------------------------------------------------------------------
 
 struct FlvDemuxer {
-    packets: VecDeque<Packet>,
+    /// Every packet found by the header scan, in file order. Seeking moves
+    /// `cursor` instead of re-reading the file (the scan already buffered it).
+    packets: Vec<Packet>,
+    cursor: usize,
+    nb_streams: usize,
+    /// Keyframe index from onMetaData, belonging to `keyframe_stream`
+    /// (FFmpeg attaches it to the first video stream, flvdec.c:create_stream).
+    keyframes: Vec<KeyframeEntry>,
+    keyframe_stream: Option<usize>,
 }
 
 impl FlvDemuxer {
     fn new() -> Self {
         Self {
-            packets: VecDeque::new(),
+            packets: Vec::new(),
+            cursor: 0,
+            nb_streams: 0,
+            keyframes: Vec::new(),
+            keyframe_stream: None,
         }
+    }
+
+    /// Timestamp of the keyframe the AMF index selects for `ts`, using the
+    /// same search rules as `ff_index_search_timestamp()`: the last entry at
+    /// or before the target with AVSEEK_FLAG_BACKWARD, otherwise the first
+    /// entry at or after it (clamped to the ends of the index).
+    fn keyframe_time(&self, ts: i64, flags: SeekFlags) -> Option<i64> {
+        if self.keyframes.is_empty() {
+            return None;
+        }
+        let idx = if flags.contains(SeekFlags::BACKWARD) {
+            self.keyframes
+                .partition_point(|e| e.time_ms <= ts)
+                .saturating_sub(1)
+        } else {
+            self.keyframes
+                .partition_point(|e| e.time_ms < ts)
+                .min(self.keyframes.len() - 1)
+        };
+        Some(self.keyframes[idx].time_ms)
     }
 }
 
@@ -737,7 +864,15 @@ impl Demuxer for FlvDemuxer {
             "FLV scan complete"
         );
 
-        self.packets.extend(ctx.packets);
+        self.nb_streams = ctx.streams.len();
+        self.keyframe_stream = ctx
+            .streams
+            .iter()
+            .find(|s| s.codec_params.media_type == MediaType::Video)
+            .map(|s| s.index);
+        self.keyframes = std::mem::take(&mut ctx.keyframes);
+        self.packets = std::mem::take(&mut ctx.packets);
+        self.cursor = 0;
         // FFmpeg stores these in `si->missing_streams`; we only surface them in
         // the trace so the header flags are still validated/consumed.
         debug!(
@@ -757,17 +892,84 @@ impl Demuxer for FlvDemuxer {
     }
 
     fn read_packet(&mut self, _io: &mut BufferedIo) -> Result<Packet> {
-        self.packets.pop_front().ok_or(Error::Eof)
+        let packet = self.packets.get(self.cursor).cloned().ok_or(Error::Eof)?;
+        self.cursor += 1;
+        Ok(packet)
     }
 
+    /// Reposition the packet cursor. The header scan already buffered every
+    /// packet, so this is a search over that list rather than a file seek.
+    ///
+    /// - `SeekFlags::BYTE`: `timestamp` is an absolute file offset; the cursor
+    ///   moves to the first packet at or after it.
+    /// - Otherwise `timestamp` is in the stream time base (1/1000 s for FLV).
+    ///   When the stream owns the AMF keyframe index, the index entry is
+    ///   selected with `ff_index_search_timestamp()` rules (BACKWARD: last
+    ///   entry at or before the target, else first entry at or after it) and
+    ///   the cursor resumes at that keyframe. Without an index, a BACKWARD
+    ///   seek anchors on the last key packet of the stream at or before the
+    ///   target; a forward seek stops at the first packet at or after it.
     fn seek(
         &mut self,
         _io: &mut BufferedIo,
-        _stream_index: usize,
-        _timestamp: i64,
-        _flags: SeekFlags,
+        stream_index: usize,
+        timestamp: i64,
+        flags: SeekFlags,
     ) -> Result<()> {
-        Err(Error::PatchwelcomeNotImplemented)
+        if stream_index >= self.nb_streams {
+            return Err(Error::StreamNotFound);
+        }
+
+        if flags.contains(SeekFlags::BYTE) {
+            let target = timestamp.max(0) as u64;
+            self.cursor = self
+                .packets
+                .iter()
+                .position(|p| p.pos >= 0 && p.pos as u64 >= target)
+                .unwrap_or(self.packets.len());
+            return Ok(());
+        }
+
+        let keyframe = if self.keyframe_stream == Some(stream_index) {
+            self.keyframe_time(timestamp, flags)
+        } else {
+            None
+        };
+
+        self.cursor = if let Some(time) = keyframe {
+            self.packets
+                .iter()
+                .position(|p| p.dts >= time)
+                .unwrap_or(self.packets.len())
+        } else if flags.contains(SeekFlags::BACKWARD) {
+            let anchor = self
+                .packets
+                .iter()
+                .rposition(|p| {
+                    p.stream_index == stream_index
+                        && p.dts <= timestamp
+                        && p.flags.contains(PacketFlags::KEY)
+                })
+                .map(|i| self.packets[i].dts);
+            match anchor {
+                Some(dts) => self
+                    .packets
+                    .iter()
+                    .position(|p| p.dts >= dts)
+                    .unwrap_or(self.packets.len()),
+                None => 0,
+            }
+        } else {
+            self.packets
+                .iter()
+                .position(|p| p.dts >= timestamp)
+                .unwrap_or(self.packets.len())
+        };
+        Ok(())
+    }
+
+    fn supports_byte_seek(&self) -> bool {
+        true
     }
 }
 
@@ -1025,5 +1227,179 @@ mod tests {
         assert_eq!(packets[0].stream_index, 0);
         assert_eq!(packets[1].stream_index, 1);
         assert!(!packets[1].flags.contains(PacketFlags::KEY));
+    }
+
+    // -----------------------------------------------------------------
+    // Seeking (AMF keyframe index)
+    // -----------------------------------------------------------------
+
+    fn amf_str(out: &mut Vec<u8>, s: &str) {
+        out.push(0x02);
+        out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn amf_key(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn amf_num(out: &mut Vec<u8>, v: f64) {
+        out.push(0x00);
+        out.extend_from_slice(&v.to_bits().to_be_bytes());
+    }
+
+    fn amf_arr(out: &mut Vec<u8>, values: &[f64]) {
+        out.push(0x0a);
+        out.extend_from_slice(&(values.len() as u32).to_be_bytes());
+        for v in values {
+            amf_num(out, *v);
+        }
+    }
+
+    /// onMetaData with duration and, when `times` is non-empty, a `keyframes`
+    /// object carrying the two AMF arrays.
+    fn meta_payload(duration: f64, positions: &[f64], times: &[f64]) -> Vec<u8> {
+        let mut m = Vec::new();
+        amf_str(&mut m, "onMetaData");
+        m.push(0x08); // mixed array
+        m.extend_from_slice(&0u32.to_be_bytes());
+        amf_key(&mut m, "duration");
+        amf_num(&mut m, duration);
+        if !times.is_empty() {
+            amf_key(&mut m, "keyframes");
+            m.push(0x03); // object
+            amf_key(&mut m, "filepositions");
+            amf_arr(&mut m, positions);
+            amf_key(&mut m, "times");
+            amf_arr(&mut m, times);
+            amf_key(&mut m, "");
+            m.push(0x09);
+        }
+        amf_key(&mut m, "");
+        m.push(0x09);
+        m
+    }
+
+    fn avc_tag(ts: u32, key: bool, nal: &[u8]) -> Vec<u8> {
+        let mut d = vec![if key { 0x17 } else { 0x27 }, 1];
+        d.extend_from_slice(&[0, 0, 0]); // composition time
+        d.extend_from_slice(nal);
+        tag(FLV_TAG_TYPE_VIDEO, ts, &d)
+    }
+
+    /// Interleaved FLV with keyframes at 0 ms and 1000 ms. Returns the bytes
+    /// plus the file positions of both keyframe tags. `positions`/`times`
+    /// override the index arrays when given.
+    fn indexed_flv(index: Option<(&[f64], &[f64])>) -> (Vec<u8>, u64, u64) {
+        let key1 = avc_tag(0, true, &[0x65, 0x01]);
+        let inter1 = avc_tag(500, false, &[0x41, 0x02]);
+        let key2 = avc_tag(1000, true, &[0x65, 0x03]);
+        let inter2 = avc_tag(1500, false, &[0x41, 0x04]);
+
+        // The metadata tag length does not depend on the numeric values, so a
+        // placeholder build gives the file positions before the real build.
+        let placeholder = meta_payload(2.0, &[0.0, 0.0], &[0.0, 1.0]);
+        let k1 = 13 + 15 + placeholder.len() as u64;
+        let k2 = k1 + key1.len() as u64 + inter1.len() as u64;
+        let meta = match index {
+            Some((positions, times)) => meta_payload(2.0, positions, times),
+            None => meta_payload(2.0, &[], &[]),
+        };
+        let bytes = make_flv(&[tag(FLV_TAG_TYPE_META, 0, &meta), key1, inter1, key2, inter2]);
+        (bytes, k1, k2)
+    }
+
+    /// Write `bytes` to a temp file and open a demuxer on it, leaving the file
+    /// in place so the caller can seek.
+    fn open_for_seek(bytes: &[u8], name: &str) -> (FlvDemuxer, BufferedIo, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "oxmpeg_flv_seek_unit_{}_{}.flv",
+            std::process::id(),
+            name
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let mut io = BufferedIo::new(Box::new(FileIo::open(path.to_str().unwrap()).unwrap()));
+        let mut demuxer = FlvDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+        (demuxer, io, path)
+    }
+
+    #[test]
+    fn seek_uses_amf_keyframe_index() {
+        let placeholder = meta_payload(2.0, &[0.0, 0.0], &[0.0, 1.0]);
+        let k1 = 13 + 15 + placeholder.len() as u64;
+        let k2 = k1
+            + avc_tag(0, true, &[0x65, 0x01]).len() as u64
+            + avc_tag(500, false, &[0x41, 0x02]).len() as u64;
+        let (bytes, got_k1, got_k2) = indexed_flv(Some((&[k1 as f64, k2 as f64], &[0.0, 1.0])));
+        assert_eq!((got_k1, got_k2), (k1, k2));
+
+        let (mut d, mut io, path) = open_for_seek(&bytes, "index");
+        assert_eq!(d.keyframes.len(), 2);
+
+        // Backward 900 ms: last keyframe at or before is 0 ms.
+        d.seek(&mut io, 0, 900, SeekFlags::BACKWARD).unwrap();
+        assert_eq!(d.read_packet(&mut io).unwrap().dts, 0);
+
+        // Backward 1100 ms: keyframe 1000 ms.
+        d.seek(&mut io, 0, 1100, SeekFlags::BACKWARD).unwrap();
+        assert_eq!(d.read_packet(&mut io).unwrap().dts, 1000);
+
+        // Forward 400 ms: first keyframe at or after is 1000 ms.
+        d.seek(&mut io, 0, 400, SeekFlags::empty()).unwrap();
+        assert_eq!(d.read_packet(&mut io).unwrap().dts, 1000);
+
+        // Byte seek to the second keyframe tag.
+        d.seek(&mut io, 0, k2 as i64, SeekFlags::BYTE).unwrap();
+        let p = d.read_packet(&mut io).unwrap();
+        assert_eq!((p.dts, p.pos as u64), (1000, k2));
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn seek_without_index_falls_back_to_packets() {
+        let (bytes, _, _) = indexed_flv(None);
+        let (mut d, mut io, path) = open_for_seek(&bytes, "noindex");
+        assert!(d.keyframes.is_empty());
+
+        // Backward: anchor on the last key packet of the stream at or before.
+        d.seek(&mut io, 0, 900, SeekFlags::BACKWARD).unwrap();
+        assert_eq!(d.read_packet(&mut io).unwrap().dts, 0);
+
+        // Forward: first packet at or after the target.
+        d.seek(&mut io, 0, 900, SeekFlags::empty()).unwrap();
+        assert_eq!(d.read_packet(&mut io).unwrap().dts, 1000);
+
+        // Past the end: the cursor is exhausted.
+        d.seek(&mut io, 0, 10_000, SeekFlags::empty()).unwrap();
+        assert!(matches!(d.read_packet(&mut io), Err(Error::Eof)));
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn invalid_keyframe_index_is_ignored() {
+        // Array lengths differ: FFmpeg drops the whole index.
+        let placeholder = meta_payload(2.0, &[0.0, 0.0], &[0.0, 1.0]);
+        let k1 = 13 + 15 + placeholder.len() as u64;
+        let (bytes, _, _) = indexed_flv(Some((&[k1 as f64, k1 as f64 + 40.0], &[0.0])));
+        let (mut d, mut io, path) = open_for_seek(&bytes, "invalid");
+        assert!(d.keyframes.is_empty());
+        d.seek(&mut io, 0, 400, SeekFlags::empty()).unwrap();
+        assert_eq!(d.read_packet(&mut io).unwrap().dts, 500);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn seek_rejects_unknown_stream() {
+        let (bytes, _, _) = indexed_flv(None);
+        let (mut d, mut io, path) = open_for_seek(&bytes, "stream");
+        assert_eq!(
+            d.seek(&mut io, 7, 0, SeekFlags::empty()),
+            Err(Error::StreamNotFound)
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }
