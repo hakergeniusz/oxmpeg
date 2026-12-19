@@ -159,8 +159,12 @@ fn golden_interval_nonzero_uses_golden() {
     assert_eq!(refresh & 0x02, 0, "first inter frame keeps GOLDEN");
 }
 
-/// Default configuration bitstream pin: the GOLDEN gating fix must leave the
-/// default (`golden_interval = 8`) output bit-identical.
+/// Default configuration bitstream pins.
+///
+/// The default RD lambda is the libvpx qindex model, which intentionally
+/// changes the default output compared to the legacy `0.85 * ac_quant(qp)^2`
+/// weight, so the default pin tracks the new stream. `rd_lambda = 0` selects
+/// the legacy weight and must stay byte-identical to the pre-change pin.
 #[test]
 fn default_config_bitstream_unchanged() {
     let frames = [
@@ -172,9 +176,18 @@ fn default_config_bitstream_unchanged() {
     let stream: Vec<u8> = packets.concat();
     assert_eq!(
         adler32(&stream),
-        0x390a_ec46,
+        0xdeff_b4b1,
         "default-config bitstream changed (adler32 {:#010x}, {} bytes)",
         adler32(&stream),
         stream.len()
+    );
+
+    let legacy: Vec<u8> = encode_frames(&frames, &[("rd_lambda", "0")]).concat();
+    assert_eq!(
+        adler32(&legacy),
+        0x390a_ec46,
+        "legacy (rd_lambda=0) bitstream changed (adler32 {:#010x}, {} bytes)",
+        adler32(&legacy),
+        legacy.len()
     );
 }

@@ -249,13 +249,41 @@ pub fn rescale_rnd(a: i64, b: i64, c: i64, rnd: Rounding, pass_minmax: bool) -> 
         return ad * b + a2;
     }
 
-    // 128-bit arithmetic path
-    let product = a as u128 * b as u128 + r as u128;
-    let result = product / c as u128;
-    if result > i64::MAX as u128 {
+    // 128-bit path, ported verbatim from FFmpeg (libavutil/mathematics.c,
+    // av_rescale_rnd, the `#if 1` branch): the 64x64 product is assembled from
+    // 32-bit halves and divided by `c` with a restoring-division loop. The loop
+    // assumes the quotient fits in 64 bits; when it does not, the arithmetic
+    // wraps exactly like the C code, and the `t1 > INT64_MAX` guard maps the
+    // common wrapped results to INT64_MIN. Porting the loop (instead of using
+    // u128) keeps this bit-identical to FFmpeg in those overflow corner cases.
+    let mut a0 = a as u64 & 0xFFFF_FFFF;
+    let a1_hi = a as u64 >> 32;
+    let b0 = b as u64 & 0xFFFF_FFFF;
+    let b1 = b as u64 >> 32;
+    let mut t1 = a0.wrapping_mul(b1).wrapping_add(a1_hi.wrapping_mul(b0));
+    let t1a = t1 << 32;
+
+    a0 = a0.wrapping_mul(b0).wrapping_add(t1a);
+    let mut a1 = a1_hi
+        .wrapping_mul(b1)
+        .wrapping_add(t1 >> 32)
+        .wrapping_add(u64::from(a0 < t1a));
+    a0 = a0.wrapping_add(r as u64);
+    a1 = a1.wrapping_add(u64::from(a0 < r as u64));
+
+    let c = c as u64;
+    for i in (0..64).rev() {
+        a1 = a1.wrapping_add(a1).wrapping_add((a0 >> i) & 1);
+        t1 = t1.wrapping_add(t1);
+        if c <= a1 {
+            a1 -= c;
+            t1 = t1.wrapping_add(1);
+        }
+    }
+    if t1 > i64::MAX as u64 {
         return i64::MIN;
     }
-    result as i64
+    t1 as i64
 }
 
 /// Rescale a 64-bit integer with rounding to nearest.
@@ -276,6 +304,36 @@ pub fn rescale_q_rnd(a: i64, bq: Rational, cq: Rational, rnd: Rounding, pass_min
 /// Matches FFmpeg's `av_rescale_q`.
 pub fn rescale_q(a: i64, bq: Rational, cq: Rational) -> i64 {
     rescale_q_rnd(a, bq, cq, Rounding::NearInf, false)
+}
+
+/// Compare two timestamps expressed in different time bases.
+/// Matches FFmpeg's `av_compare_ts`.
+///
+/// Only when every operand is small does FFmpeg compare the cross-multiplied
+/// values exactly; otherwise it rescales both sides with [`Rounding::Down`],
+/// so timestamps that differ by less than one unit of the coarser time base
+/// compare equal.
+pub fn compare_ts(ts_a: i64, tb_a: Rational, ts_b: i64, tb_b: Rational) -> Ordering {
+    let a = tb_a.num as i64 * tb_b.den as i64;
+    let b = tb_b.num as i64 * tb_a.den as i64;
+    // FFABS64U(v) = v <= 0 ? -(uint64_t)v : (uint64_t)v
+    fn abs64u(v: i64) -> u64 {
+        if v <= 0 {
+            v.wrapping_neg() as u64
+        } else {
+            v as u64
+        }
+    }
+    if (abs64u(ts_a) | a as u64 | abs64u(ts_b) | b as u64) <= i32::MAX as u64 {
+        return (ts_a * a).cmp(&(ts_b * b));
+    }
+    if rescale_rnd(ts_a, a, b, Rounding::Down, false) < ts_b {
+        return Ordering::Less;
+    }
+    if rescale_rnd(ts_b, b, a, Rounding::Down, false) < ts_a {
+        return Ordering::Greater;
+    }
+    Ordering::Equal
 }
 
 impl Neg for Rational {

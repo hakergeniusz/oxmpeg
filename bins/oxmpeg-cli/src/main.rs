@@ -35,6 +35,7 @@ use oxmpeg_bsf_h264_mp4toannexb as _;
 use oxmpeg_bsf_hevc_mp4toannexb as _;
 use oxmpeg_codec_aac as _;
 use oxmpeg_codec_flac_native as _;
+use oxmpeg_codec_gif as _;
 use oxmpeg_codec_h264 as _;
 use oxmpeg_codec_hevc as _;
 use oxmpeg_codec_hevc_cabac as _;
@@ -55,6 +56,7 @@ use oxmpeg_encoder_flac as _;
 use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
 use oxmpeg_encoder_mp2 as _;
+use oxmpeg_encoder_mp3 as _;
 use oxmpeg_ffv1_oxideav as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
@@ -73,6 +75,7 @@ use oxmpeg_format_avi_demux as _;
 use oxmpeg_format_flac as _;
 use oxmpeg_format_flv_demux as _;
 use oxmpeg_format_flv_mux as _;
+use oxmpeg_format_gif as _;
 use oxmpeg_format_h264 as _;
 use oxmpeg_format_hevc as _;
 use oxmpeg_format_ivf as _;
@@ -3568,6 +3571,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Vp9
         | CodecId::Webp
         | CodecId::WebpAnim
+        | CodecId::Gif
         | CodecId::Hevc
         | CodecId::Av1
         | CodecId::Ffv1
@@ -3617,7 +3621,8 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::SubMovText
         | CodecId::SubPgs
         | CodecId::SubSrt
-        | CodecId::SubWebvtt => MediaType::Subtitle,
+        | CodecId::SubWebvtt
+        | CodecId::SubTtml => MediaType::Subtitle,
     }
 }
 
@@ -3716,6 +3721,7 @@ mod media_type_tests {
             (CodecId::SubPgs, MediaType::Subtitle),
             (CodecId::SubSrt, MediaType::Subtitle),
             (CodecId::SubWebvtt, MediaType::Subtitle),
+            (CodecId::SubTtml, MediaType::Subtitle),
         ];
         for (id, expected) in cases {
             assert_eq!(
@@ -3741,6 +3747,7 @@ mod media_type_tests {
             CodecId::SubPgs,
             CodecId::SubSrt,
             CodecId::SubWebvtt,
+            CodecId::SubTtml,
         ];
         for id in subtitle {
             assert_eq!(media_type_for_codec(id), MediaType::Subtitle, "{id:?}");

@@ -1,0 +1,25 @@
+[package]
+name = "oxmpeg-format-gif"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+description = "Native pure-Rust GIF demuxer and muxer (FFmpeg libavformat/gifdec.c, gif.c)"
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-limits = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+oxmpeg-codec-gif = { workspace = true }
+
+[lints]
+workspace = true

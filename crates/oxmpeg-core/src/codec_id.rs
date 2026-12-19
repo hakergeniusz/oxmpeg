@@ -29,6 +29,7 @@ pub enum CodecId {
     Prores = 147,   // AV_CODEC_ID_PRORES
     JpegXl = 255,   // AV_CODEC_ID_JPEGXL
     Png = 61,       // AV_CODEC_ID_PNG (FFmpeg codec_id.h positional enum)
+    Gif = 97,       // AV_CODEC_ID_GIF
 
     // Audio codecs — start at 0x10000 per FFmpeg
     PcmS16le = 0x10000,
@@ -78,6 +79,7 @@ pub enum CodecId {
     SubPgs = 0x17006, // AV_CODEC_ID_HDMV_PGS_SUBTITLE
     SubSrt = 0x17008,
     SubWebvtt = 0x17012,
+    SubTtml = 0x17018, // AV_CODEC_ID_TTML
 }
 
 impl CodecId {
@@ -107,6 +109,7 @@ impl CodecId {
             CodecId::Prores => "prores",
             CodecId::JpegXl => "jpegxl",
             CodecId::Png => "png",
+            CodecId::Gif => "gif",
             CodecId::PcmS16le => "pcm_s16le",
             CodecId::PcmS16be => "pcm_s16be",
             CodecId::PcmU16le => "pcm_u16le",
@@ -149,6 +152,7 @@ impl CodecId {
             CodecId::SubPgs => "hdmv_pgs_subtitle",
             CodecId::SubSrt => "srt",
             CodecId::SubWebvtt => "webvtt",
+            CodecId::SubTtml => "ttml",
         }
     }
 
@@ -181,6 +185,7 @@ impl CodecId {
             "prores" => Self::Prores,
             "jpegxl" | "libjxl" | "jxl" => Self::JpegXl,
             "png" => Self::Png,
+            "gif" => Self::Gif,
             "pcm_s16le" => Self::PcmS16le,
             "pcm_s16be" => Self::PcmS16be,
             "pcm_u16le" => Self::PcmU16le,
@@ -223,6 +228,7 @@ impl CodecId {
             "hdmv_pgs_subtitle" | "pgs" => Self::SubPgs,
             "srt" | "subrip" => Self::SubSrt,
             "webvtt" => Self::SubWebvtt,
+            "ttml" => Self::SubTtml,
             _ => return None,
         };
         Some(id)
@@ -260,6 +266,7 @@ mod tests {
             CodecId::Prores,
             CodecId::JpegXl,
             CodecId::Png,
+            CodecId::Gif,
             CodecId::PcmS16le,
             CodecId::PcmS16be,
             CodecId::PcmU16le,
@@ -302,6 +309,7 @@ mod tests {
             CodecId::SubPgs,
             CodecId::SubSrt,
             CodecId::SubWebvtt,
+            CodecId::SubTtml,
         ];
         for id in all {
             assert_eq!(
@@ -336,6 +344,15 @@ mod tests {
         // that starts at AV_CODEC_ID_FIRST_SUBTITLE = 0x17000.
         assert_eq!(CodecId::SubPgs as u32, 0x17006);
         assert_eq!(CodecId::SubPgs.name(), "hdmv_pgs_subtitle");
+    }
+
+    #[test]
+    fn ttml_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_TTML sits after HDMV_TEXT_SUBTITLE in the subtitle
+        // block that starts at AV_CODEC_ID_FIRST_SUBTITLE = 0x17000.
+        assert_eq!(CodecId::SubTtml as u32, 0x17018);
+        assert_eq!(CodecId::SubTtml.name(), "ttml");
+        assert_eq!(CodecId::from_name("ttml"), Some(CodecId::SubTtml));
     }
 
     #[test]

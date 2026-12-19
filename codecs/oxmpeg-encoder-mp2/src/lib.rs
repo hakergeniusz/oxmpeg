@@ -16,7 +16,7 @@
 //! reference), reported through the packet timestamps.
 
 mod bitwriter;
-mod filterbank;
+pub mod filterbank;
 mod mpa;
 mod tables;
 

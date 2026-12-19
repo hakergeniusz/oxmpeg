@@ -45,6 +45,17 @@ fn to_oxideav_pixel(pf: WPixel) -> OPixel {
         WPixel::Yuv422p => OPixel::Yuv422P,
         WPixel::Yuv444p => OPixel::Yuv444P,
         WPixel::Gray8 => OPixel::Gray8,
+        WPixel::Yuv420p10le => OPixel::Yuv420P10Le,
+        WPixel::Yuv422p10le => OPixel::Yuv422P10Le,
+        WPixel::Yuv444p10le => OPixel::Yuv444P10Le,
+        WPixel::Yuv420p12le => OPixel::Yuv420P12Le,
+        WPixel::Yuv422p12le => OPixel::Yuv422P12Le,
+        WPixel::Yuv444p12le => OPixel::Yuv444P12Le,
+        WPixel::Yuv420p16le => OPixel::Yuv420P16Le,
+        WPixel::Gray10le => OPixel::Gray10Le,
+        WPixel::Gray12le => OPixel::Gray12Le,
+        WPixel::Gray16le => OPixel::Gray16Le,
+        WPixel::Yuva420p => OPixel::Yuva420P,
         _ => OPixel::Yuv420P,
     }
 }
@@ -55,6 +66,17 @@ fn to_oxmpeg_pixel(pf: OPixel) -> WPixel {
         OPixel::Yuv422P => WPixel::Yuv422p,
         OPixel::Yuv444P => WPixel::Yuv444p,
         OPixel::Gray8 => WPixel::Gray8,
+        OPixel::Yuv420P10Le => WPixel::Yuv420p10le,
+        OPixel::Yuv422P10Le => WPixel::Yuv422p10le,
+        OPixel::Yuv444P10Le => WPixel::Yuv444p10le,
+        OPixel::Yuv420P12Le => WPixel::Yuv420p12le,
+        OPixel::Yuv422P12Le => WPixel::Yuv422p12le,
+        OPixel::Yuv444P12Le => WPixel::Yuv444p12le,
+        OPixel::Yuv420P16Le => WPixel::Yuv420p16le,
+        OPixel::Gray10Le => WPixel::Gray10le,
+        OPixel::Gray12Le => WPixel::Gray12le,
+        OPixel::Gray16Le => WPixel::Gray16le,
+        OPixel::Yuva420P => WPixel::Yuva420p,
         _ => WPixel::Yuv420p,
     }
 }
@@ -387,3 +409,35 @@ impl EncoderFactory for OxideavFfv1EncoderFactory {
 }
 
 inventory::submit!(&OxideavFfv1EncoderFactory as &dyn EncoderFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// FFV1 is lossless at any declared bit depth; the adapter's pixel
+    /// format table must not collapse deeper formats onto yuv420p.
+    #[test]
+    fn pixel_format_mapping_preserves_bit_depth() {
+        let pairs = [
+            (WPixel::Yuv420p, OPixel::Yuv420P),
+            (WPixel::Yuv422p, OPixel::Yuv422P),
+            (WPixel::Yuv444p, OPixel::Yuv444P),
+            (WPixel::Gray8, OPixel::Gray8),
+            (WPixel::Yuv420p10le, OPixel::Yuv420P10Le),
+            (WPixel::Yuv422p10le, OPixel::Yuv422P10Le),
+            (WPixel::Yuv444p10le, OPixel::Yuv444P10Le),
+            (WPixel::Yuv420p12le, OPixel::Yuv420P12Le),
+            (WPixel::Yuv422p12le, OPixel::Yuv422P12Le),
+            (WPixel::Yuv444p12le, OPixel::Yuv444P12Le),
+            (WPixel::Yuv420p16le, OPixel::Yuv420P16Le),
+            (WPixel::Gray10le, OPixel::Gray10Le),
+            (WPixel::Gray12le, OPixel::Gray12Le),
+            (WPixel::Gray16le, OPixel::Gray16Le),
+            (WPixel::Yuva420p, OPixel::Yuva420P),
+        ];
+        for (w, o) in pairs {
+            assert_eq!(to_oxideav_pixel(w), o, "oxmpeg -> oxideav for {w:?}");
+            assert_eq!(to_oxmpeg_pixel(o), w, "oxideav -> oxmpeg for {o:?}");
+        }
+    }
+}

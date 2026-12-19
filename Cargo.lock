@@ -2324,6 +2324,7 @@ dependencies = [
  "oxmpeg-codec-aac",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
+ "oxmpeg-codec-gif",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
  "oxmpeg-codec-hevc-cabac",
@@ -2355,6 +2356,7 @@ dependencies = [
  "oxmpeg-format-avi-mux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
+ "oxmpeg-format-gif",
  "oxmpeg-format-h264",
  "oxmpeg-format-hevc",
  "oxmpeg-format-ivf-mux",
@@ -2471,6 +2473,7 @@ dependencies = [
  "oxmpeg-codec-aac",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
+ "oxmpeg-codec-gif",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
  "oxmpeg-codec-hevc-cabac",
@@ -2493,6 +2496,7 @@ dependencies = [
  "oxmpeg-encoder-hevc",
  "oxmpeg-encoder-mjpeg",
  "oxmpeg-encoder-mp2",
+ "oxmpeg-encoder-mp3",
  "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
@@ -2514,6 +2518,7 @@ dependencies = [
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
+ "oxmpeg-format-gif",
  "oxmpeg-format-h264",
  "oxmpeg-format-hevc",
  "oxmpeg-format-ivf",
@@ -2592,6 +2597,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-gif"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-limits",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-codec-h264"
 version = "0.3.0"
 dependencies = [
@@ -2661,6 +2677,7 @@ name = "oxmpeg-codec-jpegxl"
 version = "0.3.0"
 dependencies = [
  "oxmpeg-core",
+ "tracing",
 ]
 
 [[package]]
@@ -2864,6 +2881,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-encoder-mp3"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-pcm",
+ "oxmpeg-core",
+ "oxmpeg-encoder-mp2",
+ "oxmpeg-format",
+ "oxmpeg-format-mp3-demux",
+ "oxmpeg-format-mp3-mux",
+ "oxmpeg-format-wav",
+ "oxmpeg-symphonia",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-encoder-vp8"
 version = "0.3.0"
 dependencies = [
@@ -2917,6 +2951,7 @@ dependencies = [
  "oxmpeg-codec-webp",
  "oxmpeg-core",
  "oxmpeg-encoder-aac",
+ "oxmpeg-encoder-vp8",
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
@@ -3193,6 +3228,19 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-gif"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-gif",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-limits",
  "tracing",
 ]
 
