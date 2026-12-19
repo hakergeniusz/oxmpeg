@@ -434,3 +434,38 @@ FFmpeg.
 with 2x1 chroma) are rejected instead of upscaled. 4:1:1 and 4:4:0 use the
 repository's `yuv411p`/`yuv440p` formats (there is no `yuvj411p`/`yuvj440p`
 variant in `PixelFormat`); the JPEG color range is still reported.DIV_EOF_9
+## ASF (WMV/WMA) demuxer
+
+### Stream aspect ratio
+
+**FFmpeg**: Applies `AspectRatioX`/`AspectRatioY` metadata and payload
+extension `0x54` to `AVStream.sample_aspect_ratio`.
+
+**Oxmpeg**: `Stream` has no sample-aspect-ratio field, so the values are
+parsed (to keep the object cursor in sync) and dropped. Pixel dimensions
+are unaffected.
+
+### Language codes
+
+**FFmpeg**: Converts the RFC 1766 primary language tag to ISO 639-2/B with
+`ff_convert_lang_to()` (e.g. `en` -> `eng`).
+
+**Oxmpeg**: Stores the raw two-letter primary tag (`en`) in the stream
+metadata.
+
+### Attached pictures and ID3 tags in metadata
+
+**FFmpeg**: `WM/Picture` byte arrays become attached-picture streams and
+`ID3` byte arrays are parsed as ID3v2 tags (`ff_asf_handle_byte_array()`).
+
+**Oxmpeg**: Byte-array metadata values are skipped; only text and numeric
+tags are kept.
+
+### Missing pts
+
+**FFmpeg**: The ASF demuxer returns packets with only a dts for most
+streams; `compute_pkt_fields()` in avformat fills in `pts = dts` afterwards.
+
+**Oxmpeg**: There is no post-processing layer, so the demuxer itself fills
+a missing pts from the dts before returning the packet. The packets a
+caller sees are the same.
