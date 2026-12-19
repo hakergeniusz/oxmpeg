@@ -6256,12 +6256,6 @@ impl MbCoder {
         self.p_weights = Some(weights);
     }
 
-    /// Weight selector for P partitions that always predict from list-0
-    /// reference 0: `Some(0)` when the picture carries a weight table.
-    fn p_weight_ref0(&self) -> Option<u8> {
-        self.p_weights.as_ref().map(|_| 0)
-    }
-
     /// Sets the slice's direct prediction mode and the POCs temporal direct
     /// scales with.
     pub fn set_direct(&mut self, spatial: bool, pocs: [i32; 3]) {
