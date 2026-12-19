@@ -100,9 +100,13 @@ use oxmpeg_format_wav as _;
 // Note: oxmpeg-rav1d (AV1) is not available through this facade because it
 // depends on a git-only crate. Add oxmpeg-rav1d directly to use AV1 decoding.
 #[cfg(feature = "mjpeg")]
+use mjpeg_native as _;
+#[cfg(feature = "mjpeg")]
 use oxmpeg_codec_mjpeg as _;
 #[cfg(feature = "mjpeg")]
 use oxmpeg_format_mjpeg_demux as _;
+#[cfg(feature = "mjpeg")]
+use oxmpeg_format_mjpeg_mux as _;
 #[cfg(feature = "full")]
 use oxmpeg_format_rawvideo as _;
 #[cfg(feature = "symphonia")]

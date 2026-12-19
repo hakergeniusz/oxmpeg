@@ -2338,6 +2338,7 @@ dependencies = [
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-webp",
  "oxmpeg-core",
+ "oxmpeg-encoder-mjpeg",
  "oxmpeg-filter",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
@@ -2359,6 +2360,7 @@ dependencies = [
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
  "oxmpeg-format-mjpeg-demux",
+ "oxmpeg-format-mjpeg-mux",
  "oxmpeg-format-mp4",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
@@ -2518,6 +2520,7 @@ dependencies = [
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
  "oxmpeg-format-mjpeg-demux",
+ "oxmpeg-format-mjpeg-mux",
  "oxmpeg-format-mp2-mux",
  "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
@@ -3237,6 +3240,18 @@ dependencies = [
  "oxmpeg-core",
  "oxmpeg-format",
  "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-mjpeg-mux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-mjpeg",
+ "oxmpeg-core",
+ "oxmpeg-encoder-mjpeg",
+ "oxmpeg-format",
 ]
 
 [[package]]

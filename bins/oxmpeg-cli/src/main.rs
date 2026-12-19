@@ -78,6 +78,7 @@ use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
 use oxmpeg_format_mjpeg_demux as _;
+use oxmpeg_format_mjpeg_mux as _;
 use oxmpeg_format_mp2_mux as _;
 use oxmpeg_format_mp3_demux as _;
 use oxmpeg_format_mp3_mux as _;
@@ -2624,7 +2625,13 @@ fn build_pipeline(
             // encoder reconfiguration, so the sink always states it.
             let input_size = (in_params.width, in_params.height);
             let out_video_size = opts.output_video_size.unwrap_or(input_size);
-            let needs_graph = !video_filter_specs.is_empty() || out_video_size != input_size;
+            // FFmpeg negotiates the encoder's formats into the filter graph
+            // sink, so a format the encoder cannot take (e.g. RGB from a PNG
+            // decoder feeding the JPEG encoder) is converted even when the
+            // user asked for no filters at all.
+            let needs_graph = !video_filter_specs.is_empty()
+                || out_video_size != input_size
+                || (!supported.is_empty() && !supported.contains(&in_params.pixel_format));
             let out_pixel_format = if !needs_graph {
                 in_params.pixel_format
             } else {
