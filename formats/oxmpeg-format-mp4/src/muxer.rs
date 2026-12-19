@@ -18,6 +18,7 @@ use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::Muxer;
 
 use crate::atoms::{self, FragSample};
+use crate::timecode;
 
 /// Per-track state accumulated during muxing.
 pub struct TrackState {
@@ -110,6 +111,24 @@ pub struct TrackState {
     /// in FFmpeg's movenc.c), written from the container chapters. It has no
     /// backing stream; its samples are the chapter titles.
     pub chapter_track: bool,
+
+    /// Synthetic QuickTime timecode track (`tmcd`), written when a video
+    /// stream carries `timecode` metadata. Like the chapter track it has no
+    /// backing stream; its single sample is the starting frame number.
+    pub tmcd: Option<TmcdTrackInfo>,
+}
+
+/// Sample-entry fields of a synthetic QuickTime timecode track.
+#[derive(Debug, Clone, Copy)]
+pub struct TmcdTrackInfo {
+    /// Timecode flags (`MOV_TIMECODE_FLAG_*` in movenc.c): 1 = drop frame.
+    pub flags: u32,
+    /// Frame duration in the track timescale.
+    pub frame_duration: u32,
+    /// Rounded frames per second, stored as one byte in the sample entry.
+    pub nb_frames: u8,
+    /// Track index of the video track this timecode describes.
+    pub source_track_index: usize,
 }
 
 /// One written fragment as seen by the segment index (`MOVFragmentInfo` in
@@ -212,6 +231,57 @@ impl TrackState {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: true,
+            tmcd: None,
+        }
+    }
+
+    /// Synthetic QuickTime timecode track (`tmcd`). It carries one sample,
+    /// the starting frame number, whose duration spans the source track.
+    fn tmcd_track(timescale: u32, info: TmcdTrackInfo) -> Self {
+        Self {
+            // Never matches a packet's stream index.
+            stream_index: usize::MAX,
+            codec_id: CodecId::None,
+            media_type: MediaType::Data,
+            timescale,
+            width: 0,
+            height: 0,
+            color_range: ColorRange::Unspecified,
+            color_space: ColorSpace::Unspecified,
+            color_primaries: ColorPrimaries::Unspecified,
+            color_trc: ColorTransferCharacteristic::Unspecified,
+            sample_rate: 0,
+            channels: 0,
+            bits_per_sample: 0,
+            bit_rate: 0,
+            extradata: Vec::new(),
+            language: None,
+            title: None,
+            sample_count: 0,
+            sample_sizes: Vec::new(),
+            sample_durations: Vec::new(),
+            chunk_offsets: Vec::new(),
+            sync_samples: Vec::new(),
+            cts_offsets: Vec::new(),
+            has_cts: false,
+            sample_disposable: Vec::new(),
+            duration_ts: 0,
+            edit_trim_start: 0,
+            edit_trim_end: 0,
+            tx3g_config: None,
+            tx3g_fonts: Vec::new(),
+            tx3g_default_font_id: 1,
+            tx3g_default_flags: 0,
+            tx3g_default_fontsize: 0x12,
+            tx3g_default_color: 0xFFFF_FFFF,
+            tx3g_bg_color: 0,
+            ass_styles: Vec::new(),
+            subtitle_last_is_end: false,
+            frag_samples: Vec::new(),
+            frag_infos: Vec::new(),
+            start_dts: None,
+            chapter_track: false,
+            tmcd: Some(info),
         }
     }
 }
@@ -356,6 +426,10 @@ pub struct Mp4Muxer {
     /// Container-level metadata (`-metadata key=value` without a stream
     /// specifier), written into moov/udta/meta/ilst.
     metadata: Metadata,
+    /// Timecodes found on video streams at header time, with the track they
+    /// belong to. The tmcd tracks themselves are created in the trailer, once
+    /// each stream's average frame rate is measurable from its samples.
+    pending_timecodes: Vec<(usize, String)>,
     /// Fragmented output options (`None` = regular two-pass MP4).
     fragment: Option<FragmentOptions>,
     /// Sequence number of the next `moof` (mfhd).
@@ -393,6 +467,7 @@ impl Mp4Muxer {
             compact_sample_sizes: false,
             chapters: Vec::new(),
             metadata: Metadata::new(),
+            pending_timecodes: Vec::new(),
             fragment: None,
             // mfhd sequence numbers are 1-based (ISO 14496-12 8.8.5.1);
             // FFmpeg's first fragment is numbered 1 too.
@@ -414,6 +489,7 @@ impl Mp4Muxer {
             compact_sample_sizes: options.compact_sample_sizes,
             chapters: Vec::new(),
             metadata: Metadata::new(),
+            pending_timecodes: Vec::new(),
             fragment: options.fragment,
             frag_sequence: 1,
             pending_frag_bytes: 0,
@@ -484,6 +560,91 @@ impl Mp4Muxer {
             track.duration_ts = (end - first_start).max(0) as u64;
             track.sync_samples.push(track.sample_count);
             track.cts_offsets.push(0);
+        }
+        Ok(())
+    }
+
+    /// Capture the timecode metadata of each video stream (FFmpeg's
+    /// `mov_write_header()`: the global metadata wins over the stream's own).
+    fn collect_timecodes(&mut self, streams: &[Stream]) {
+        for stream in streams {
+            if stream.codec_params.media_type != MediaType::Video {
+                continue;
+            }
+            let Some(value) = self
+                .metadata
+                .get("timecode")
+                .or_else(|| stream.metadata.get("timecode"))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if let Some(idx) = self.find_track(stream.index) {
+                self.pending_timecodes.push((idx, value));
+            }
+        }
+    }
+
+    /// Create the `tmcd` tracks and write their single sample, mirroring
+    /// `mov_create_timecode_track()`: the sample entry carries the frame rate,
+    /// the sample is the starting frame number, and its duration spans the
+    /// source video track.
+    fn write_timecode_tracks(&mut self, io: &mut BufferedIo) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending_timecodes);
+        for (source_idx, value) in pending {
+            let Some(rate) = measured_frame_rate(&self.tracks[source_idx]) else {
+                continue;
+            };
+            let Some(tc) = timecode::parse(&value, rate) else {
+                continue;
+            };
+            // mov_write_tmcd_tag() stores the frame count in one byte.
+            if tc.fps > 255 {
+                continue;
+            }
+            // mov_create_timecode_track(): drop-frame tracks count
+            // hundredths, NTSC rates keep the exact numerator.
+            let timescale = if tc.drop {
+                (tc.fps * 1000) as u32
+            } else if rate.den == 1001 {
+                rate.num as u32
+            } else {
+                tc.fps as u32
+            };
+            if timescale == 0 {
+                continue;
+            }
+            let frame_duration =
+                rescale_nearest(u64::from(timescale), rate.den as u64, rate.num as u64) as u32;
+            let info = TmcdTrackInfo {
+                flags: if tc.drop {
+                    timecode::TIMECODE_FLAG_DROPFRAME
+                } else {
+                    0
+                },
+                frame_duration,
+                nb_frames: tc.fps as u8,
+                source_track_index: source_idx,
+            };
+
+            let mut track = TrackState::tmcd_track(timescale, info);
+            let source = &self.tracks[source_idx];
+            let duration = rescale_nearest(
+                source.duration_ts,
+                u64::from(timescale),
+                u64::from(source.timescale.max(1)),
+            ) as u32;
+
+            let offset = io.tell()?;
+            io.write_bytes(&(tc.start as u32).to_be_bytes())?;
+            track.sample_count = 1;
+            track.sample_sizes.push(4);
+            track.chunk_offsets.push(offset);
+            track.sample_durations.push(duration);
+            track.duration_ts = u64::from(duration);
+            track.sync_samples.push(1);
+            track.cts_offsets.push(0);
+            self.tracks.push(track);
         }
         Ok(())
     }
@@ -563,7 +724,15 @@ impl Muxer for Mp4Muxer {
                 frag_infos: Vec::new(),
                 start_dts: None,
                 chapter_track: false,
+                tmcd: None,
             });
+        }
+
+        // One tmcd track per video stream carrying a timecode (FFmpeg's
+        // mov_write_header()). Fragmented output writes its moov up front and
+        // keeps track metadata out, like the chapter track.
+        if self.fragment.is_none() {
+            self.collect_timecodes(streams);
         }
 
         // Validate extradata requirements
@@ -758,6 +927,9 @@ impl Muxer for Mp4Muxer {
         if let Some(idx) = self.tracks.iter().position(|t| t.chapter_track) {
             self.write_chapter_samples(io, idx)?;
         }
+        // Timecode tracks need the video samples written first: their frame
+        // rate comes from the average sample duration, not from the header.
+        self.write_timecode_tracks(io)?;
         io.flush()?;
 
         let mdat_end = io.tell()?;
@@ -1249,6 +1421,40 @@ fn shift_data_forward(io: &mut BufferedIo, start: u64, len: u64, shift: u64) -> 
     }
 
     Ok(())
+}
+
+/// Average frame rate of a muxed video track, from its sample count and
+/// accumulated duration. This stands in for FFmpeg's `st->avg_frame_rate`,
+/// which the workspace's `CodecParameters` does not carry.
+fn measured_frame_rate(track: &TrackState) -> Option<Rational> {
+    if track.sample_count == 0 || track.duration_ts == 0 || track.timescale == 0 {
+        return None;
+    }
+    let mut num = u64::from(track.sample_count) * u64::from(track.timescale);
+    let mut den = track.duration_ts;
+    let g = gcd(num, den);
+    num /= g;
+    den /= g;
+    if num == 0 || num > i32::MAX as u64 || den > i32::MAX as u64 {
+        return None;
+    }
+    Some(Rational::new(num as i32, den as i32))
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.max(1)
+}
+
+/// Rescale `value * mul / div` rounding to nearest, like `av_rescale()`'s
+/// default rounding.
+fn rescale_nearest(value: u64, mul: u64, div: u64) -> u64 {
+    if div == 0 {
+        return 0;
+    }
+    ((u128::from(value) * u128::from(mul) + u128::from(div) / 2) / u128::from(div)) as u64
 }
 
 /// Check if a codec is supported by the MP4 muxer.
@@ -4287,6 +4493,7 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: false,
+            tmcd: None,
         };
 
         let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new(), false);
@@ -5612,5 +5819,143 @@ mod tests {
         std::fs::remove_file(tmp_path).ok();
         let digest = Md5::digest(&data);
         assert_eq!(format!("{digest:x}"), "1fce9e67351a5e6ed53dcab2f73bad61");
+    }
+
+    /// Mux 10 frames of H.264 at 25 fps with the given timecode metadata (if
+    /// any) and return the output file bytes.
+    fn mux_video_with_timecode(tmp_path: &str, timecode: Option<&str>) -> Vec<u8> {
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 64;
+        params.height = 64;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let mut stream = Stream::new(0, params);
+        if let Some(timecode) = timecode {
+            stream.metadata.set("timecode", timecode);
+        }
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for i in 0..10 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0u8; 20]);
+            pkt.stream_index = 0;
+            pkt.pts = i;
+            pkt.dts = i;
+            pkt.duration = 1;
+            pkt.flags = PacketFlags::KEY;
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+        std::fs::read(tmp_path).unwrap()
+    }
+
+    /// A `timecode` metadata value becomes a QuickTime tmcd track, ffprobe
+    /// reports it, and the demuxer turns it back into the same timecode.
+    #[test]
+    fn test_timecode_track_roundtrip() {
+        let tmp_path = "/tmp/oxmpeg_test_mp4_tmcd.mp4";
+        let data = mux_video_with_timecode(tmp_path, Some("01:02:03:04"));
+
+        assert!(
+            data.windows(4).any(|w| w == b"tmcd"),
+            "tmcd sample entry written"
+        );
+        assert!(
+            data.windows(4).any(|w| w == b"tref"),
+            "tmcd track reference written"
+        );
+
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_tag_string",
+                "-of",
+                "csv=p=0",
+                tmp_path,
+            ])
+            .output()
+            .expect("run ffprobe");
+        assert!(
+            probe.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let tags = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            tags.lines().any(|line| line.trim() == "tmcd"),
+            "ffprobe should report the tmcd track, got: {tags}"
+        );
+
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(
+            header.streams[0].metadata.get("timecode"),
+            Some("01:02:03:04")
+        );
+
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// Drop-frame timecodes keep their `;` separator through the roundtrip.
+    #[test]
+    fn test_timecode_dropframe_roundtrip() {
+        let tmp_path = "/tmp/oxmpeg_test_mp4_tmcd_df.mp4";
+
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 64;
+        params.height = 64;
+        params.time_base = Rational::new(1, 30000);
+        params.extradata = test_avcc();
+        let mut stream = Stream::new(0, params);
+        stream.metadata.set("timecode", "01:02:03;04");
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        // 60 samples of 1001 ticks: exactly 30000/1001 fps.
+        for i in 0..60 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0u8; 20]);
+            pkt.stream_index = 0;
+            pkt.pts = i;
+            pkt.dts = i;
+            pkt.duration = 1001;
+            pkt.flags = PacketFlags::KEY;
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(
+            header.streams[0].metadata.get("timecode"),
+            Some("01:02:03;04")
+        );
+
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// Without timecode metadata the muxer adds no tmcd track, keeping the
+    /// default output byte layout unchanged.
+    #[test]
+    fn test_no_timecode_track_without_metadata() {
+        let tmp_path = "/tmp/oxmpeg_test_mp4_no_tmcd.mp4";
+        let data = mux_video_with_timecode(tmp_path, None);
+        assert!(!data.windows(4).any(|w| w == b"tmcd"));
+        assert!(!data.windows(4).any(|w| w == b"tref"));
+        std::fs::remove_file(tmp_path).ok();
     }
 }

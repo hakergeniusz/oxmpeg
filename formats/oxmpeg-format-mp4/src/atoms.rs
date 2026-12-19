@@ -15,7 +15,7 @@ use oxmpeg_format::demuxer::Chapter;
 use crate::boxes::{SDTP_DEPENDENCY_NO, SDTP_DEPENDENCY_UNKNOWN, SDTP_DEPENDENCY_YES};
 use crate::hvcc;
 use crate::metadata as tags;
-use crate::muxer::{FragInfo, TrackState};
+use crate::muxer::{FragInfo, TmcdTrackInfo, TrackState};
 
 // ---------------------------------------------------------------------------
 // Core box primitives
@@ -218,6 +218,16 @@ fn write_moov_inner(
         } else {
             track_movie_duration(track, movie_timescale)
         };
+        // The video track a tmcd track describes references it through
+        // `tref/tmcd`.
+        let tmcd_track_id = tracks
+            .iter()
+            .position(|t| {
+                t.tmcd
+                    .as_ref()
+                    .is_some_and(|info| info.source_track_index == i)
+            })
+            .map(|j| j as u32 + 1);
         let trak = write_trak(
             track,
             track_id,
@@ -226,6 +236,7 @@ fn write_moov_inner(
             chapter_track_id,
             fragmented,
             compact_sample_sizes,
+            tmcd_track_id,
         );
         moov_content.extend_from_slice(&trak);
     }
@@ -456,6 +467,10 @@ fn write_mvhd(timescale: u32, duration: u64, next_track_id: u32) -> Vec<u8> {
 // Track boxes
 // ---------------------------------------------------------------------------
 
+// Mirrors FFmpeg's mov_write_trak (movenc.c) parameter set: the cross-track
+// ids and format flags are independent inputs from the caller, so bundling
+// them would obscure the correspondence with the C source.
+#[allow(clippy::too_many_arguments)]
 fn write_trak(
     track: &TrackState,
     track_id: u32,
@@ -464,26 +479,28 @@ fn write_trak(
     chapter_track_id: Option<u32>,
     fragmented: bool,
     compact_sample_sizes: bool,
+    tmcd_track_id: Option<u32>,
 ) -> Vec<u8> {
     let mut content = Vec::new();
     content.extend_from_slice(&write_tkhd(track, track_id, duration_movie));
-    // FFmpeg writes edts between tkhd and mdia. The chapter text track gets
-    // a full-span no-op edit list like any other track in movenc. A
-    // fragmented moov is written before the first fragment, so its edit list
-    // is only emitted when it says something (priming or start delay).
+    // FFmpeg writes edts between tkhd and mdia. The chapter text track and
+    // the timecode track get a full-span no-op edit list like any other
+    // track in movenc. A fragmented moov is written before the first
+    // fragment, so its edit list is only emitted when it says something
+    // (priming or start delay).
     let needs_edts = if fragmented {
         track.fragmented_edit_needed()
     } else {
-        track.has_edit_list() || track.chapter_track
+        track.has_edit_list() || track.chapter_track || track.tmcd.is_some()
     };
     if needs_edts {
         content.extend_from_slice(&write_edts(track, movie_timescale, fragmented));
     }
-    // `tref` follows edts: regular tracks point at the chapter track.
-    if let Some(chapter_id) = chapter_track_id
-        && !track.chapter_track
-    {
-        content.extend_from_slice(&write_tref_chap(chapter_id));
+    // `tref` follows edts: regular tracks may point at the chapter and
+    // timecode tracks, which themselves carry no reference.
+    let chapter_ref = chapter_track_id.filter(|_| !track.chapter_track && track.tmcd.is_none());
+    if chapter_ref.is_some() || tmcd_track_id.is_some() {
+        content.extend_from_slice(&write_tref(chapter_ref, tmcd_track_id));
     }
     content.extend_from_slice(&write_mdia(
         track,
@@ -501,11 +518,17 @@ fn write_trak(
     mp4_box(b"trak", &content)
 }
 
-/// Build a `tref` box with a `chap` reference to `track_id` (the chapter
-/// track that provides the chapters for this track).
-fn write_tref_chap(track_id: u32) -> Vec<u8> {
-    let chap = mp4_box(b"chap", &track_id.to_be_bytes());
-    mp4_box(b"tref", &chap)
+/// Build a `tref` box referencing the chapter track (`chap`) and/or the
+/// timecode track (`tmcd`) that provide auxiliary data for this track.
+fn write_tref(chapter_track_id: Option<u32>, tmcd_track_id: Option<u32>) -> Vec<u8> {
+    let mut content = Vec::new();
+    if let Some(id) = chapter_track_id {
+        content.extend_from_slice(&mp4_box(b"chap", &id.to_be_bytes()));
+    }
+    if let Some(id) = tmcd_track_id {
+        content.extend_from_slice(&mp4_box(b"tmcd", &id.to_be_bytes()));
+    }
+    mp4_box(b"tref", &content)
 }
 
 /// One `elst` entry: segment duration (movie timescale), media time (track
@@ -631,8 +654,10 @@ fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8>
     let height_fp = track.height << 16;
     c.extend_from_slice(&width_fp.to_be_bytes());
     c.extend_from_slice(&height_fp.to_be_bytes());
-    // flags = 0x03 (track_enabled | track_in_movie)
-    full_box(b"tkhd", version, 0x03, &c)
+    // flags = track_enabled | track_in_movie. The timecode track is not
+    // enabled, matching movenc's tkhd for tmcd tracks.
+    let flags = if track.tmcd.is_some() { 0x02 } else { 0x03 };
+    full_box(b"tkhd", version, flags, &c)
 }
 
 // ---------------------------------------------------------------------------
@@ -697,9 +722,11 @@ fn mov_language_code(language: &str) -> Option<u16> {
 }
 
 fn write_hdlr(track: &TrackState) -> Vec<u8> {
-    // The QuickTime chapter track is a `text` track, but movenc still labels
-    // it SubtitleHandler.
-    let (handler_type, name) = if track.chapter_track {
+    // `mov_write_hdlr_tag()`: the timecode track has its own handler, while
+    // the QuickTime chapter track is a `text` track labelled SubtitleHandler.
+    let (handler_type, name) = if track.tmcd.is_some() {
+        (b"tmcd", b"TimeCodeHandler\0" as &[u8])
+    } else if track.chapter_track {
         (b"text", b"SubtitleHandler\0" as &[u8])
     } else {
         match track.media_type {
@@ -725,7 +752,11 @@ fn write_hdlr(track: &TrackState) -> Vec<u8> {
 
 fn write_minf(track: &TrackState, compact_sample_sizes: bool) -> Vec<u8> {
     let mut content = Vec::new();
-    if track.chapter_track {
+    if track.tmcd.is_some() {
+        // MP4 mode writes a null media header for timecode tracks; the
+        // gmhd/tcmi form is QuickTime-only (mov_write_minf_tag()).
+        content.extend_from_slice(&write_nmhd());
+    } else if track.chapter_track {
         content.extend_from_slice(&write_chapter_gmhd());
     } else {
         match track.media_type {
@@ -883,7 +914,9 @@ fn write_stbl(track: &TrackState, compact_sample_sizes: bool) -> Vec<u8> {
 }
 
 fn write_stsd(track: &TrackState) -> Vec<u8> {
-    let entry = if track.chapter_track {
+    let entry = if let Some(info) = &track.tmcd {
+        write_tmcd_entry(track, info)
+    } else if track.chapter_track {
         write_chapter_text_entry(track)
     } else {
         match track.codec_id {
@@ -904,6 +937,23 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
     c.extend_from_slice(&1u32.to_be_bytes()); // entry_count
     c.extend_from_slice(&entry);
     full_box(b"stsd", 0, 0, &c)
+}
+
+/// `tmcd` sample entry of a timecode track (`mov_write_tmcd_tag()` in
+/// movenc.c): data-reference index, timecode flags, the track timescale, the
+/// frame duration and the frame count.
+fn write_tmcd_entry(track: &TrackState, info: &TmcdTrackInfo) -> Vec<u8> {
+    let mut c = Vec::with_capacity(28);
+    c.extend_from_slice(&[0u8; 6]); // reserved
+    c.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    c.extend_from_slice(&0u32.to_be_bytes()); // flags
+    c.extend_from_slice(&info.flags.to_be_bytes()); // flags (timecode)
+    c.extend_from_slice(&track.timescale.to_be_bytes()); // timescale
+    c.extend_from_slice(&info.frame_duration.to_be_bytes()); // frame duration
+    c.push(info.nb_frames); // number of frames
+    c.push(0); // reserved
+    c.extend_from_slice(&0u16.to_be_bytes()); // no source reference name
+    mp4_box(b"tmcd", &c)
 }
 
 /// stts — decoding time-to-sample (run-length encoded durations).
@@ -1968,6 +2018,7 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: false,
+            tmcd: None,
         };
 
         let edts = write_edts(&track, 48_000, false);
@@ -2071,6 +2122,7 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: Some(0),
             chapter_track: false,
+            tmcd: None,
         };
 
         // Encoder priming, no start delay: one open-ended edit at media time
@@ -2171,6 +2223,7 @@ mod tests {
             frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: true,
+            tmcd: None,
         }
     }
 
