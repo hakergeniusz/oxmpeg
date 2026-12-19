@@ -46,6 +46,15 @@ const MAX_PACKET_SIZE: usize = 204800;
 const HEADER_SCAN_PACKETS: u64 = 20000;
 /// `PROBE_PACKET_MAX_BUF` in FFmpeg `mpegts.c`.
 const PROBE_PACKET_MAX_BUF: usize = 8192;
+/// The 33-bit 90 kHz PCR base wraps every 2^33 ticks (about 26.5 hours).
+const PCR_MODULUS: i64 = 1 << 33;
+/// Packets read while looking for a PCR anchor.
+const PCR_SCAN_PACKETS: u64 = 8192;
+/// Largest backward window probed for the PCR near EOF.
+const PCR_BACKWARD_MAX_WINDOW: u64 = 8 << 20;
+/// Seconds of data scanned before the PCR estimate to absorb the mux delay
+/// between PCR and PTS.
+const PCR_SEEK_MARGIN: f64 = 3.0;
 
 /// `MpegTSContext` in FFmpeg `mpegts.c`, reduced to the state required by
 /// the synchronous `Demuxer` trait.
@@ -65,6 +74,9 @@ struct MpegTsDemuxer {
     sections: HashMap<u16, SectionFilter>,
     pending_packets: VecDeque<Packet>,
     last_cc: [i8; constants::NB_PID_MAX],
+    /// PCR PID advertised by the PMT (`0x1fff` means none). `-1` accepts a
+    /// PCR on any PID, like FFmpeg's `pcr_pid == -1` filter rule.
+    pcr_pid: i32,
     header_read: bool,
     last_pos: u64,
 }
@@ -82,6 +94,7 @@ impl MpegTsDemuxer {
             sections: HashMap::new(),
             pending_packets: VecDeque::new(),
             last_cc: [-1; constants::NB_PID_MAX],
+            pcr_pid: -1,
             header_read: false,
             last_pos: 0,
         }
@@ -288,6 +301,10 @@ impl MpegTsDemuxer {
         if let Some(program) = self.programs.iter_mut().find(|pr| pr.id == u32::from(h.id)) {
             program.pcr_pid = pcr_pid;
         }
+        // 0x1fff means "no PCR in this program"; keep the previous PID then.
+        if pcr_pid != constants::NULL_PID {
+            self.pcr_pid = i32::from(pcr_pid);
+        }
         if p + 2 > end {
             return;
         }
@@ -448,6 +465,290 @@ impl MpegTsDemuxer {
             pes.flush();
         }
     }
+
+    /// Whether `packet` carries the PCR of the program clock selected by the
+    /// PMT. With no PMT-declared PCR PID, any PCR is accepted, like FFmpeg's
+    /// `pcr_pid == -1` filter rule.
+    fn is_pcr_pid(&self, packet: &[u8]) -> bool {
+        if self.pcr_pid < 0 {
+            return true;
+        }
+        let pid = ((u16::from(packet[1]) & 0x1f) << 8) | u16::from(packet[2]);
+        i32::from(pid) == self.pcr_pid
+    }
+
+    /// Scan TS packets forward from `pos` for the first PCR on the PCR PID.
+    /// Returns the packet's byte position and the 90 kHz PCR base.
+    fn find_pcr_forward(
+        &self,
+        io: &mut BufferedIo,
+        pos: u64,
+        end: u64,
+        max_packets: u64,
+    ) -> Result<Option<(u64, i64)>> {
+        io.seek(pos)?;
+        for _ in 0..max_packets {
+            let Some((packet, packet_pos)) = self.read_ts_packet(io)? else {
+                return Ok(None);
+            };
+            if packet_pos >= end {
+                return Ok(None);
+            }
+            if self.is_pcr_pid(&packet)
+                && let Some(pcr) = parse_pcr(&packet)
+            {
+                return Ok(Some((packet_pos, pcr)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Scan backward from EOF in doubling windows for the last PCR.
+    fn find_pcr_backward(&self, io: &mut BufferedIo, size: u64) -> Result<Option<(u64, i64)>> {
+        let mut window = 1u64 << 17;
+        loop {
+            let start = size.saturating_sub(window);
+            io.seek(start)?;
+            let mut last = None;
+            while let Some((packet, packet_pos)) = self.read_ts_packet(io)? {
+                if packet_pos >= size {
+                    break;
+                }
+                if self.is_pcr_pid(&packet)
+                    && let Some(pcr) = parse_pcr(&packet)
+                {
+                    last = Some((packet_pos, pcr));
+                }
+            }
+            if last.is_some() || start == 0 || window >= PCR_BACKWARD_MAX_WINDOW {
+                return Ok(last);
+            }
+            window *= 2;
+        }
+    }
+
+    /// Estimate the byte position of `target` (90 kHz) from the PCR-to-byte
+    /// ratio between the first and the last PCR of the stream, refining the
+    /// position by interpolation. This is the fast jump behind FFmpeg's
+    /// `mpegts_get_pcr()` timestamp probe used by `ff_seek_frame_binary()`,
+    /// without its binary search: the caller scans PES headers from here.
+    fn pcr_estimate(&self, io: &mut BufferedIo, target: i64) -> Result<PcrEstimate> {
+        let none = PcrEstimate {
+            pos: 0,
+            bytes_per_tick: 0.0,
+        };
+        let size = io.size().unwrap_or(0);
+        if size == 0 {
+            return Ok(none);
+        }
+        let raw = self.raw_packet_size as u64;
+        let Some((pos_lo, pcr_lo)) = self.find_pcr_forward(io, 0, size, PCR_SCAN_PACKETS)? else {
+            return Ok(none);
+        };
+        // Before the first PCR there is nothing to interpolate against.
+        if target <= pcr_lo {
+            return Ok(none);
+        }
+        let Some((pos_hi, pcr_hi_raw)) = self.find_pcr_backward(io, size)? else {
+            return Ok(PcrEstimate {
+                pos: pos_lo,
+                bytes_per_tick: 0.0,
+            });
+        };
+        if pos_hi <= pos_lo {
+            return Ok(PcrEstimate {
+                pos: pos_lo,
+                bytes_per_tick: 0.0,
+            });
+        }
+        let mut lo = (pos_lo, pcr_lo);
+        let mut hi = (pos_hi, unwrap_pcr(pcr_hi_raw, pcr_lo));
+        if hi.1 <= lo.1 {
+            return Ok(PcrEstimate {
+                pos: lo.0,
+                bytes_per_tick: 0.0,
+            });
+        }
+        // Past the last PCR: anchor on it, the PES scan will run to EOF.
+        if target >= hi.1 {
+            return Ok(PcrEstimate {
+                pos: hi.0,
+                bytes_per_tick: (hi.0 - lo.0) as f64 / (hi.1 - lo.1) as f64,
+            });
+        }
+        for _ in 0..8 {
+            if hi.0 <= lo.0 + raw || hi.1 <= lo.1 {
+                break;
+            }
+            let want = (target - lo.1) as i128;
+            let span_pos = (hi.0 - lo.0) as i128;
+            let span_pcr = (hi.1 - lo.1) as i128;
+            let mut pos = (lo.0 as i128 + want * span_pos / span_pcr) as u64;
+            pos = pos.clamp(lo.0 + raw, hi.0);
+            pos -= pos % raw;
+            if pos <= lo.0 {
+                pos = lo.0 + raw;
+            }
+            let Some((probe_pos, probe_raw)) =
+                self.find_pcr_forward(io, pos, hi.0, PCR_SCAN_PACKETS)?
+            else {
+                break;
+            };
+            // Unwrap against the middle of the bracket so a PCR wrap between
+            // lo and hi maps onto one monotonic epoch.
+            let probe = unwrap_pcr(probe_raw, lo.1 + (hi.1 - lo.1) / 2);
+            trace!(
+                probe_pos,
+                probe,
+                lo_pos = lo.0,
+                lo_pcr = lo.1,
+                hi_pos = hi.0,
+                hi_pcr = hi.1,
+                "PCR seek probe"
+            );
+            if probe <= target {
+                if probe <= lo.1 {
+                    break;
+                }
+                lo = (probe_pos, probe);
+            } else {
+                if probe >= hi.1 {
+                    break;
+                }
+                hi = (probe_pos, probe);
+            }
+            if hi.0 - lo.0 <= raw * 256 {
+                break;
+            }
+        }
+        Ok(PcrEstimate {
+            pos: lo.0,
+            bytes_per_tick: if hi.1 > lo.1 {
+                (hi.0 - lo.0) as f64 / (hi.1 - lo.1) as f64
+            } else {
+                0.0
+            },
+        })
+    }
+
+    /// Scan the PES packets of `stream_index` from `start` and pick a landing
+    /// position for `target` (90 kHz): the last PES start at or before the
+    /// target when it is within a second, otherwise the first one at or after.
+    fn scan_for_pes(
+        &self,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        target: i64,
+        start: u64,
+    ) -> Result<Option<(u64, i64)>> {
+        let pid = self.stream_to_pid[stream_index];
+        io.seek(start)?;
+        let mut scanner = PesContext::new(Some(stream_index));
+        let mut before: Option<(u64, i64)> = None;
+        while let Some((packet, packet_pos)) = self.read_ts_packet(io)? {
+            let packet_pid = ((u16::from(packet[1]) & 0x1f) << 8) | u16::from(packet[2]);
+            if packet_pid != pid {
+                continue;
+            }
+            let afc = (packet[3] >> 4) & 3;
+            if afc & 1 == 0 {
+                continue;
+            }
+            let mut p = 4usize;
+            if afc & 2 != 0 {
+                p += packet.get(4).copied().unwrap_or(0) as usize + 1;
+            }
+            if p >= TS_PACKET_SIZE {
+                continue;
+            }
+            let is_start = packet[1] & 0x40 != 0;
+            for pkt in scanner.push_data(
+                &packet[p..TS_PACKET_SIZE],
+                is_start,
+                packet_pos as i64,
+                MAX_PACKET_SIZE,
+            ) {
+                if pkt.pts == oxmpeg_core::timestamp::NOPTS_VALUE {
+                    continue;
+                }
+                let pos = pkt.pos.max(0) as u64;
+                if pkt.pts >= target {
+                    // Overshooting by more than a second means the PES just
+                    // before the target is the safer landing (PCR trails PTS
+                    // by the mux delay, so the estimate can start late).
+                    if let Some((before_pos, before_pts)) = before
+                        && pkt.pts - target > 90000
+                        && target - before_pts <= 90000
+                    {
+                        return Ok(Some((before_pos, before_pts)));
+                    }
+                    return Ok(Some((pos, pkt.pts)));
+                }
+                before = Some((pos, pkt.pts));
+            }
+        }
+        Ok(before)
+    }
+
+    /// Reset parser state after an arbitrary seek, mirroring FFmpeg's
+    /// `handle_packets()` seek detection: PES buffers are flushed, continuity
+    /// counters restart, and PSI filters forget their last section version so
+    /// repeated tables are processed again.
+    fn reset_after_seek(&mut self, io: &mut BufferedIo) -> Result<()> {
+        self.flush_pes();
+        self.pending_packets.clear();
+        self.last_cc = [-1; constants::NB_PID_MAX];
+        for filter in self.sections.values_mut() {
+            filter.reset();
+        }
+        self.last_pos = io.tell()?;
+        Ok(())
+    }
+}
+
+/// Byte-position estimate for a timestamp seek, derived from the PCR clock.
+struct PcrEstimate {
+    /// Byte position of a PCR at or before the target timestamp.
+    pos: u64,
+    /// Measured bytes per 90 kHz tick around the target (0 when unknown).
+    bytes_per_tick: f64,
+}
+
+/// `parse_pcr()` in FFmpeg `mpegts.c`: the 33-bit 90 kHz PCR base carried by
+/// the adaptation field, or `None` when the packet has no PCR.
+fn parse_pcr(packet: &[u8]) -> Option<i64> {
+    let afc = (packet[3] >> 4) & 3;
+    if afc & 2 == 0 {
+        return None;
+    }
+    let af_len = *packet.get(4)? as usize;
+    if af_len < 7 {
+        return None;
+    }
+    let flags = *packet.get(5)?;
+    if flags & 0x10 == 0 {
+        return None;
+    }
+    Some(
+        (i64::from(packet[6]) << 25)
+            | (i64::from(packet[7]) << 17)
+            | (i64::from(packet[8]) << 9)
+            | (i64::from(packet[9]) << 1)
+            | (i64::from(packet[10]) >> 7),
+    )
+}
+
+/// Map a 33-bit PCR onto the epoch nearest `reference`, so one PCR wrap
+/// between two probe points still yields monotonic values.
+fn unwrap_pcr(pcr: i64, reference: i64) -> i64 {
+    let mut v = pcr;
+    while v < reference - PCR_MODULUS / 2 {
+        v += PCR_MODULUS;
+    }
+    while v > reference + PCR_MODULUS / 2 {
+        v -= PCR_MODULUS;
+    }
+    v
 }
 
 /// `getstr8()` in FFmpeg `mpegts.c`: read one length-prefixed DVB string.
@@ -570,7 +871,9 @@ impl Demuxer for MpegTsDemuxer {
         };
         let probe = io.read_bytes(probe_len)?;
         self.raw_packet_size = detect_packet_size(&probe);
-        io.seek(pos)?;
+        // FFmpeg's seek_back(): on a pipe the seek fails and the scan just
+        // continues from the probe end.
+        seek_back(io, pos);
 
         trace!(raw_packet_size = self.raw_packet_size, "TS packet size");
 
@@ -665,56 +968,57 @@ impl Demuxer for MpegTsDemuxer {
         if !self.header_read {
             return Err(Error::InvalidData);
         }
+        // A seek rewinds the byte stream, which a pipe cannot do.
+        if !io.is_seekable() {
+            return Err(Error::InvalidData);
+        }
         if flags.contains(SeekFlags::BYTE) {
             let raw = self.raw_packet_size as u64;
             let pos = (timestamp as u64) - (timestamp as u64) % raw;
             seek_back(io, pos);
-            self.flush_pes();
-            self.last_pos = io.tell()?;
-            return Ok(());
+            return self.reset_after_seek(io);
         }
 
         if self.stream_to_pid.get(stream_index).is_none() {
             return Err(Error::StreamNotFound);
         }
-        seek_back(io, 0);
-        self.flush_pes();
-        let mut scanner = PesContext::new(Some(stream_index));
-        let mut target_pos = None;
-        while let Some((packet, packet_pos)) = self.read_ts_packet(io)? {
-            let afc = (packet[3] >> 4) & 3;
-            if afc & 1 == 0 {
-                continue;
-            }
-            let mut p = 4usize;
-            if afc & 2 != 0 {
-                p += packet.get(4).copied().unwrap_or(0) as usize + 1;
-            }
-            if p >= TS_PACKET_SIZE {
-                continue;
-            }
-            let is_start = packet[1] & 0x40 != 0;
-            let pes_pos = packet_pos as i64 - self.raw_packet_size as i64;
-            for pkt in scanner.push_data(
-                &packet[p..TS_PACKET_SIZE],
-                is_start,
-                pes_pos,
-                MAX_PACKET_SIZE,
-            ) {
-                if pkt.pts != oxmpeg_core::timestamp::NOPTS_VALUE && pkt.pts >= timestamp {
-                    target_pos = Some(pkt.pos.max(0) as u64);
+
+        // Jump most of the way with the PCR-to-byte ratio, then scan PES
+        // headers for the exact packet. PCR trails PTS by the mux delay, so
+        // start scanning a few seconds of bytes before the PCR estimate.
+        let estimate = self.pcr_estimate(io, timestamp)?;
+        let margin = (PCR_SEEK_MARGIN * 90000.0 * estimate.bytes_per_tick) as u64;
+        let mut scan_start = estimate.pos.saturating_sub(margin);
+        let mut landing = None;
+        for attempt in 0..3 {
+            match self.scan_for_pes(io, stream_index, timestamp, scan_start)? {
+                Some((_, pts))
+                    if pts - timestamp > 2 * 90000
+                        && scan_start > 0
+                        && estimate.bytes_per_tick > 0.0
+                        && attempt < 2 =>
+                {
+                    // The PCR-to-PTS offset was larger than the margin: back
+                    // off by the overshoot (plus a second) and rescan.
+                    let back = ((pts - timestamp + 90000) as f64 * estimate.bytes_per_tick) as u64;
+                    scan_start = scan_start.saturating_sub(back);
+                }
+                Some((pos, _)) => {
+                    landing = Some(pos);
                     break;
                 }
-            }
-            if target_pos.is_some() {
-                break;
+                None => break,
             }
         }
-        self.flush_pes();
-        let pos = target_pos.unwrap_or(0);
+        let pos = landing.unwrap_or(scan_start);
+        trace!(
+            pos,
+            scan_start,
+            pcr_estimate = estimate.pos,
+            "PES seek landing"
+        );
         seek_back(io, pos);
-        self.last_pos = io.tell()?;
-        Ok(())
+        self.reset_after_seek(io)
     }
 
     /// MPEG-TS can seek by byte offset: the transport stream is a sequence of
@@ -1158,6 +1462,139 @@ mod tests {
         let pkt = demuxer.read_packet(&mut io).unwrap();
         assert_eq!(pkt.stream_index, 0);
         assert_eq!(pkt.pts, 90000);
+    }
+
+    /// One TS packet with an adaptation field carrying a PCR plus a PES
+    /// payload.
+    fn ts_packet_with_pcr(pid: u16, pcr: i64, cc: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= TS_PACKET_SIZE - 12);
+        let mut pkt = vec![0xffu8; TS_PACKET_SIZE];
+        pkt[0] = SYNC_BYTE;
+        pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1f); // PUSI
+        pkt[2] = pid as u8;
+        pkt[3] = 0x30 | (cc & 0x0f); // adaptation + payload
+        pkt[4] = 7; // adaptation_field_length: flags + 6 PCR bytes
+        pkt[5] = 0x10; // PCR_flag
+        pkt[6] = (pcr >> 25) as u8;
+        pkt[7] = (pcr >> 17) as u8;
+        pkt[8] = (pcr >> 9) as u8;
+        pkt[9] = (pcr >> 1) as u8;
+        pkt[10] = (((pcr & 1) as u8) << 7) | 0x7e;
+        pkt[11] = 0x00;
+        pkt[12..12 + payload.len()].copy_from_slice(payload);
+        pkt
+    }
+
+    /// A PAT/PMT plus `frames` video packets, each carrying a PCR and a PES
+    /// frame whose PTS advances by 9000 (0.1 s at 90 kHz). The PCR trails the
+    /// PTS by 3600 ticks, like a mux delay.
+    fn pcr_stream(frames: i64, first_pts: i64) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(0x1000, &pmt(&[(0x02, 0x100)])));
+        for i in 0..frames {
+            let pts = first_pts + i * 9000;
+            let pcr = (pts - 3600).rem_euclid(PCR_MODULUS);
+            let payload = [(i % 256) as u8; 8];
+            data.extend_from_slice(&ts_packet_with_pcr(
+                0x100,
+                pcr,
+                (i % 16) as u8,
+                &pes(0xe0, pts, &payload),
+            ));
+        }
+        data
+    }
+
+    #[test]
+    fn pcr_guided_seek_lands_on_target_pes() {
+        let mut io = mem_io(pcr_stream(400, 90000));
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+        assert_eq!(demuxer.pcr_pid, 0x100);
+
+        // Frame 200 has PTS 90000 + 200 * 9000 = 1_890_000.
+        demuxer
+            .seek(&mut io, 0, 1_890_000, SeekFlags::empty())
+            .unwrap();
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.pts, 1_890_000);
+        assert_eq!(pkt.data.data(), &[200u8; 8][..]);
+
+        // Reading continues from the landing point without a gap.
+        let next = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(next.pts, 1_890_000 + 9000);
+
+        // A target between two frames lands on the first frame after it.
+        demuxer
+            .seek(&mut io, 0, 1_890_001, SeekFlags::empty())
+            .unwrap();
+        let pkt = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(pkt.pts, 1_899_000);
+    }
+
+    #[test]
+    fn unwraps_pcr_across_one_wrap() {
+        // A PCR just after the wrap maps back onto the reference's epoch.
+        assert_eq!(unwrap_pcr(1000, PCR_MODULUS - 1000), PCR_MODULUS + 1000);
+        assert_eq!(unwrap_pcr(PCR_MODULUS - 1000, 1000), -1000);
+        // Within one epoch the value is unchanged.
+        assert_eq!(unwrap_pcr(5000, 4000), 5000);
+    }
+
+    /// In-memory non-seekable input (a pipe): reads advance, seeks fail.
+    struct PipeIo {
+        data: Vec<u8>,
+        pos: u64,
+    }
+
+    impl oxmpeg_format::io::IoContext for PipeIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let remaining = self.data.len().saturating_sub(self.pos as usize);
+            let n = remaining.min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos as usize..self.pos as usize + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+        fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+            Err(Error::Other("pipe is not writable".into()))
+        }
+        fn seek(&mut self, _pos: SeekFrom) -> Result<u64> {
+            Err(Error::Other("pipe is not seekable".into()))
+        }
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos)
+        }
+        fn size(&mut self) -> Result<u64> {
+            Ok(0)
+        }
+        fn is_seekable(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn seek_rejects_non_seekable_input() {
+        // Enough data for the 8 KiB probe read; the header scan then runs
+        // forward from the probe end and still finds the repeated PAT/PMT.
+        let mut data = Vec::new();
+        while data.len() < PROBE_PACKET_MAX_BUF * 2 {
+            data.extend_from_slice(&synthetic_stream());
+        }
+        let mut io = BufferedIo::new(Box::new(PipeIo { data, pos: 0 }));
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap();
+
+        assert_eq!(
+            demuxer
+                .seek(&mut io, 0, 90000, SeekFlags::empty())
+                .unwrap_err(),
+            Error::InvalidData
+        );
+        assert_eq!(
+            demuxer.seek(&mut io, 0, 0, SeekFlags::BYTE).unwrap_err(),
+            Error::InvalidData
+        );
     }
 
     #[test]
