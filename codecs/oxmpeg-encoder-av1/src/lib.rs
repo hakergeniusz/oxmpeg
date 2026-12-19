@@ -17,6 +17,11 @@
 
 mod bit_writer;
 mod cdf;
+mod cdf_coef;
+mod coef;
+#[cfg(test)]
+mod coef_ref;
+mod dct;
 mod encoder;
 mod obu;
 mod symbol;

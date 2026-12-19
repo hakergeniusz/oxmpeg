@@ -102,6 +102,13 @@ impl SymbolEncoder {
         self.store(fl, fh, (cdf.len() - s) as u16);
     }
 
+    /// Code one equiprobable bit, the exact inverse of dav1d's
+    /// `dav1d_msac_decode_bool_equi`.
+    pub(crate) fn bool_equi(&mut self, bit: usize) {
+        debug_assert!(bit < 2);
+        self.symbol(bit, &[16384, 0]);
+    }
+
     /// Code symbol `s` and adapt `cdf` exactly like the decoder will.
     // Exercised by the round-trip tests; used by tile coding once residuals
     // (and therefore adaptive CDFs) land.

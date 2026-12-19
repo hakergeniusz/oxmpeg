@@ -123,6 +123,38 @@ pub(crate) fn frame_header(width: u32, height: u32) -> Vec<u8> {
     w.into_bytes()
 }
 
+/// Frame header payload for a shown KEY_FRAME carrying a residual.
+///
+/// Unlike the lossless M1 form, a non-zero `base_q_idx` makes the decoder read
+/// the delta-Q flag, the loop filter parameters (all zero here), the transform
+/// mode selector (set to `TX_MODE_SELECT` so the tile can pick a 16x16 luma
+/// transform) and the reduced transform set flag.
+pub(crate) fn frame_header_residual(width: u32, height: u32, base_q_idx: u8) -> Vec<u8> {
+    debug_assert!(width > 0 && height > 0 && base_q_idx > 0);
+    let mut w = BitWriter::new();
+    w.f(1, 1); // disable_cdf_update = 1
+    w.f(1, 0); // allow_screen_content_tools = 0
+    w.f(1, 0); // render_and_frame_size_different = 0
+    w.f(1, 1); // uniform_tile_spacing_flag = 1
+    w.f(8, base_q_idx as u32);
+    w.f(1, 0); // delta_q_y_dc: delta_coded = 0
+    w.f(1, 0); // delta_q_u_dc: delta_coded = 0
+    w.f(1, 0); // delta_q_u_ac: delta_coded = 0
+    w.f(1, 0); // using_qmatrix = 0
+    w.f(1, 0); // segmentation_enabled = 0
+    w.f(1, 0); // delta_q_present = 0
+    w.f(6, 0); // loop_filter_level[0] = 0
+    w.f(6, 0); // loop_filter_level[1] = 0
+    // Chroma loop filter levels are only coded when the luma levels are
+    // non-zero.
+    w.f(3, 0); // loop_filter_sharpness = 0
+    w.f(1, 0); // loop_filter_delta_enabled = 0
+    w.f(1, 1); // tx_mode_select = 1 -> TX_MODE_SELECT
+    w.f(1, 0); // reduced_tx_set = 0
+    w.byte_align();
+    w.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +256,32 @@ mod tests {
         assert_eq!(r.f(1), 0); // delta_q_u_ac.delta_coded
         assert_eq!(r.f(1), 0); // using_qmatrix
         assert_eq!(r.f(1), 0); // segmentation_enabled
+        assert_eq!(r.f(1), 0); // reduced_tx_set
+    }
+
+    #[test]
+    fn residual_frame_header_fields() {
+        let payload = frame_header_residual(64, 64, 20);
+        let mut r = BitReader {
+            data: &payload,
+            pos: 0,
+        };
+        assert_eq!(r.f(1), 1); // disable_cdf_update
+        assert_eq!(r.f(1), 0); // allow_screen_content_tools
+        assert_eq!(r.f(1), 0); // render_and_frame_size_different
+        assert_eq!(r.f(1), 1); // uniform_tile_spacing_flag
+        assert_eq!(r.f(8), 20); // base_q_idx
+        assert_eq!(r.f(1), 0); // delta_q_y_dc.delta_coded
+        assert_eq!(r.f(1), 0); // delta_q_u_dc.delta_coded
+        assert_eq!(r.f(1), 0); // delta_q_u_ac.delta_coded
+        assert_eq!(r.f(1), 0); // using_qmatrix
+        assert_eq!(r.f(1), 0); // segmentation_enabled
+        assert_eq!(r.f(1), 0); // delta_q_present
+        assert_eq!(r.f(6), 0); // loop_filter_level[0]
+        assert_eq!(r.f(6), 0); // loop_filter_level[1]
+        assert_eq!(r.f(3), 0); // loop_filter_sharpness
+        assert_eq!(r.f(1), 0); // loop_filter_delta_enabled
+        assert_eq!(r.f(1), 1); // tx_mode_select
         assert_eq!(r.f(1), 0); // reduced_tx_set
     }
 }
