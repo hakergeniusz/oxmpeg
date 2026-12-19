@@ -500,3 +500,129 @@ fn id3_chapters_mux_demux_roundtrip() {
         assert_eq!(got.title(), want.title(), "chapter title");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Matroska tags (read back into the metadata dictionaries)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn matroska_tags_and_chapters_mux_demux_roundtrip() {
+    let tmp = TempDir::new("mkv_tags_roundtrip");
+    let path = tmp.path("tags.mkv");
+
+    let mut params = CodecParameters::new(CodecId::Vp9, MediaType::Video);
+    params.width = 64;
+    params.height = 64;
+    let mut stream = Stream::new(0, params);
+    stream.time_base = Rational::new(1, 1000);
+
+    let mut out = OutputContext::create(&path, "matroska", &[stream]).unwrap();
+    let expected = vec![chapter(1, 0, 400, "Intro"), chapter(2, 400, 800, "Outro")];
+    out.set_chapters(&expected).unwrap();
+    let mut packet = Packet::from_slice(b"frame");
+    packet.pts = 0;
+    packet.duration = 200;
+    packet.flags = PacketFlags::KEY;
+    out.write_packet(&packet).unwrap();
+    out.finish().unwrap();
+
+    let input = InputContext::open(&path).unwrap();
+    // The muxer writes a per-track DURATION SimpleTag; the demuxer matches
+    // it through TrackUID and exposes it as stream metadata.
+    assert_eq!(
+        input.streams[0].metadata.get("DURATION"),
+        Some("00:00:00.200000000")
+    );
+    assert_eq!(input.chapters.len(), expected.len());
+    for (got, want) in input.chapters.iter().zip(&expected) {
+        assert_eq!(got.id, want.id, "chapter id");
+        assert_eq!(got.time_base, Rational::new(1, 1_000_000_000));
+        assert_eq!(got.start, want.start * 1_000_000, "chapter start");
+        assert_eq!(got.end, want.end * 1_000_000, "chapter end");
+        assert_eq!(got.title(), want.title(), "chapter title");
+    }
+
+    if let Some(ffprobe) = find_program("ffprobe") {
+        let probed = ffprobe_chapters(&ffprobe, &path);
+        assert_eq!(probed.len(), expected.len());
+        for (got, want) in probed.iter().zip(&expected) {
+            assert_eq!(got.time_base, "1/1000000000");
+            assert_eq!(got.start, want.start * 1_000_000);
+            assert_eq!(got.end, want.end * 1_000_000);
+            assert_eq!(got.title, want.title().unwrap());
+        }
+    }
+}
+
+#[test]
+fn matroska_tags_and_chapters_demux_ffmpeg_output() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        return;
+    };
+    let tmp = TempDir::new("mkv_tags_ffmpeg");
+    let meta_path = tmp.path("meta.txt");
+    std::fs::write(
+        &meta_path,
+        ";FFMETADATA1\n\
+         artist=Some Artist\n\
+         comment=Verbatim comment\n\
+         [CHAPTER]\n\
+         TIMEBASE=1/1000\n\
+         START=0\n\
+         END=400\n\
+         title=Intro\n\
+         [CHAPTER]\n\
+         TIMEBASE=1/1000\n\
+         START=400\n\
+         END=800\n\
+         title=Outro\n",
+    )
+    .unwrap();
+    let path = tmp.path("ffmpeg_tags.mkv");
+    // FFmpeg writes the Tags in the header and the Chapters in the trailer,
+    // so this also exercises the SeekHead lookup.
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.025:sample_rate=8000",
+            "-i",
+            &meta_path,
+            "-map",
+            "0:a",
+            "-map_metadata",
+            "1",
+            "-map_chapters",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            &path,
+        ])
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to mux tags and chapters");
+
+    let input = InputContext::open(&path).unwrap();
+    // Metadata keys are compared case-insensitively: FFmpeg's writer keeps
+    // the case of the ffmetadata keys ("artist", "comment").
+    assert_eq!(input.metadata.get("artist"), Some("Some Artist"));
+    assert_eq!(input.metadata.get("comment"), Some("Verbatim comment"));
+    assert!(
+        input.streams[0].metadata.get("DURATION").is_some(),
+        "per-track DURATION tag should reach the stream metadata"
+    );
+    assert_eq!(input.chapters.len(), 2);
+    assert_eq!(input.chapters[0].start, 0);
+    assert_eq!(input.chapters[0].end, 400_000_000);
+    assert_eq!(input.chapters[0].title(), Some("Intro"));
+    assert_eq!(input.chapters[1].start, 400_000_000);
+    assert_eq!(input.chapters[1].end, 800_000_000);
+    assert_eq!(input.chapters[1].title(), Some("Outro"));
+
+    assert_chapters_match_ffprobe(&ffprobe, &path);
+}
