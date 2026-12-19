@@ -2324,6 +2324,7 @@ dependencies = [
  "oxmpeg-codec-aac",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
+ "oxmpeg-codec-gif",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
  "oxmpeg-codec-hevc-cabac",
@@ -2355,6 +2356,7 @@ dependencies = [
  "oxmpeg-format-avi-mux",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
+ "oxmpeg-format-gif",
  "oxmpeg-format-h264",
  "oxmpeg-format-hevc",
  "oxmpeg-format-ivf-mux",
@@ -2471,6 +2473,7 @@ dependencies = [
  "oxmpeg-codec-aac",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
+ "oxmpeg-codec-gif",
  "oxmpeg-codec-h264",
  "oxmpeg-codec-hevc",
  "oxmpeg-codec-hevc-cabac",
@@ -2514,6 +2517,7 @@ dependencies = [
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
+ "oxmpeg-format-gif",
  "oxmpeg-format-h264",
  "oxmpeg-format-hevc",
  "oxmpeg-format-ivf",
@@ -2588,6 +2592,17 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-gif"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-limits",
  "tracing",
 ]
 
@@ -3193,6 +3208,19 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-gif"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-gif",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-limits",
  "tracing",
 ]
 
