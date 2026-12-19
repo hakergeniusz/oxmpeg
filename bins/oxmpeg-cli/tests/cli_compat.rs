@@ -689,6 +689,8 @@ fn quality_preset_threads_metadata_and_movflags_are_parsed() {
         "title=demo",
         "-movflags",
         "+faststart",
+        "-flvflags",
+        "+add_keyframe_index",
         "out.mp4",
     ]);
     let has = |key: &str, value: &str| {
@@ -705,6 +707,7 @@ fn quality_preset_threads_metadata_and_movflags_are_parsed() {
         vec![("title".to_string(), "demo".to_string())]
     );
     assert_eq!(opts.movflags, vec!["faststart"]);
+    assert_eq!(opts.flvflags, vec!["add_keyframe_index"]);
     assert_eq!(
         opts.codec_options.iter().filter(|(k, _)| k == "qp").count(),
         2

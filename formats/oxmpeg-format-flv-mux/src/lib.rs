@@ -42,7 +42,7 @@ use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
-use tracing::{error, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 // --- flv.h constants -------------------------------------------------------
 
@@ -81,8 +81,10 @@ const AUDIO_PACKET_TYPE_CODEDFRAMES: u8 = 1;
 const AMF_DATA_TYPE_NUMBER: u8 = 0x00;
 const AMF_DATA_TYPE_BOOL: u8 = 0x01;
 const AMF_DATA_TYPE_STRING: u8 = 0x02;
+const AMF_DATA_TYPE_OBJECT: u8 = 0x03;
 const AMF_DATA_TYPE_MIXEDARRAY: u8 = 0x08;
 const AMF_END_OF_OBJECT: u8 = 0x09;
+const AMF_DATA_TYPE_ARRAY: u8 = 0x0a;
 
 // 1 << 24: FFmpeg rejects packets whose tag would be this large.
 const MAX_TAG_DATA_SIZE: usize = 1 << 24;
@@ -139,6 +141,26 @@ fn put_amf_bool(out: &mut Vec<u8>, b: bool) {
     wb8(out, u8::from(b));
 }
 
+/// `put_amf_string()` on the output stream, used when the keyframe index is
+/// written into the already-emitted metadata tag in `write_trailer`.
+fn io_put_amf_string(io: &mut BufferedIo, s: &str) -> Result<()> {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize);
+    io.write_u16be(len as u16)?;
+    io.write_bytes(&bytes[..len])
+}
+
+/// `put_amf_dword_array()`: AMF array marker plus the element count.
+fn io_put_amf_dword_array(io: &mut BufferedIo, count: u32) -> Result<()> {
+    io.write_u8(AMF_DATA_TYPE_ARRAY)?;
+    io.write_u32be(count)
+}
+
+fn io_put_amf_double(io: &mut BufferedIo, d: f64) -> Result<()> {
+    io.write_u8(AMF_DATA_TYPE_NUMBER)?;
+    io_put_f64(io, d)
+}
+
 /// Write one complete FLV tag, including the trailing "previous tag size".
 fn write_tag(io: &mut BufferedIo, tag_type: u8, data: &[u8], ts: i64) -> Result<()> {
     write_tag_ex(io, tag_type, data, ts, 0)
@@ -159,6 +181,43 @@ fn write_tag_ex(
     io.write_bytes(&[0, 0, stream_id])?;
     io.write_bytes(data)?;
     io.write_u32be((data.len() + 11) as u32)
+}
+
+/// `ff_format_shift_data()` from libavformat/mux_utils.c: move everything from
+/// `start` to the end of the file forward by `shift` bytes, so the keyframe
+/// index can be inserted into the already-written metadata tag.
+fn shift_data_forward(io: &mut BufferedIo, start: u64, shift: u64) -> Result<()> {
+    if shift == 0 {
+        return Ok(());
+    }
+    io.flush()?;
+    let end = io.tell()?;
+    if end <= start {
+        return Ok(());
+    }
+
+    // Copy backwards so a chunk is never overwritten before it is read. The
+    // chunk is at most `shift` bytes, which keeps destination and source
+    // disjoint, and at most 8 MiB to bound memory.
+    let mut remaining = end - start;
+    while remaining > 0 {
+        let chunk = remaining.min(shift).min(8 * 1024 * 1024) as usize;
+        let read_pos = start + remaining - chunk as u64;
+        io.seek(read_pos)?;
+        let data = io.read_up_to(chunk)?;
+        if data.is_empty() {
+            break;
+        }
+        io.seek(read_pos + shift)?;
+        io.write_bytes(&data)?;
+        io.flush()?;
+        if data.len() < chunk {
+            // Short read: the source ends here, nothing left to relocate.
+            break;
+        }
+        remaining -= chunk as u64;
+    }
+    Ok(())
 }
 
 // --- codec helpers ---------------------------------------------------------
@@ -547,6 +606,44 @@ impl StreamCfg {
 
 // --- muxer state -----------------------------------------------------------
 
+/// One entry of the `keyframes` AMF index (FFmpeg's `FLVFileposition`): the
+/// position of a keyframe tag and its timestamp in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KeyframeEntry {
+    position: u64,
+    timestamp: f64,
+}
+
+/// Offsets of the doubles inside the script-data tag that are patched in
+/// `write_trailer` when the keyframe index is enabled (flvenc.c's
+/// `*_offset` fields of `FLVContext`).
+#[derive(Clone, Copy, Debug)]
+struct IndexOffsets {
+    datasize: u64,
+    videosize: u64,
+    audiosize: u64,
+    lasttimestamp: u64,
+    lastkeyframetimestamp: u64,
+    lastkeyframelocation: u64,
+    /// Start of the filepositions/times arrays (after the `keyframes` key and
+    /// its object marker).
+    keyframes_info: u64,
+}
+
+impl IndexOffsets {
+    fn offset_by(self, base: u64) -> Self {
+        Self {
+            datasize: base + self.datasize,
+            videosize: base + self.videosize,
+            audiosize: base + self.audiosize,
+            lasttimestamp: base + self.lasttimestamp,
+            lastkeyframetimestamp: base + self.lastkeyframetimestamp,
+            lastkeyframelocation: base + self.lastkeyframelocation,
+            keyframes_info: base + self.keyframes_info,
+        }
+    }
+}
+
 /// FLV muxer state. Mirrors FFmpeg's `FLVContext` for the fields that are
 /// reachable through the Oxmpeg `Muxer` interface.
 struct FlvMuxer {
@@ -562,6 +659,31 @@ struct FlvMuxer {
     duration_ms: i64,
     delay: Option<i64>,
     reserved: u8,
+    /// `flvflags` `add_keyframe_index` was requested.
+    add_keyframe_index: bool,
+    /// The index is written only when the output can be shifted/patched.
+    keyframe_index_active: bool,
+    /// Keyframes collected while writing, in file order.
+    keyframe_entries: Vec<KeyframeEntry>,
+    /// Absolute positions of the patched index fields, when active.
+    index_offsets: Option<IndexOffsets>,
+    /// Position of the script-data tag's 24-bit data size.
+    metadata_size_pos: u64,
+    /// Script-data data size as first written.
+    metadata_totalsize: u32,
+    /// Position of the script-data tag's trailing PreviousTagSize.
+    metadata_totalsize_pos: u64,
+    /// Position of the first media tag (flv->datastart_offset).
+    datastart_offset: u64,
+    // Values accumulated by write_packet and patched into onMetaData.
+    videosize: f64,
+    audiosize: f64,
+    datasize: f64,
+    lasttimestamp: f64,
+    lastkeyframetimestamp: f64,
+    lastkeyframelocation: f64,
+    /// No layout option may be changed once the header is on the wire.
+    header_written: bool,
 }
 
 impl FlvMuxer {
@@ -578,6 +700,21 @@ impl FlvMuxer {
             duration_ms: 0,
             delay: None,
             reserved: 0,
+            add_keyframe_index: false,
+            keyframe_index_active: false,
+            keyframe_entries: Vec::new(),
+            index_offsets: None,
+            metadata_size_pos: 0,
+            metadata_totalsize: 0,
+            metadata_totalsize_pos: 0,
+            datastart_offset: 0,
+            videosize: 0.0,
+            audiosize: 0.0,
+            datasize: 0.0,
+            lasttimestamp: 0.0,
+            lastkeyframetimestamp: 0.0,
+            lastkeyframelocation: 0.0,
+            header_written: false,
         }
     }
 
@@ -586,8 +723,9 @@ impl FlvMuxer {
     }
 
     /// Build the script-data tag body. Returns the body plus the offsets of
-    /// the `duration` and `filesize` doubles inside it.
-    fn build_metadata(&self) -> (Vec<u8>, usize, usize) {
+    /// the `duration` and `filesize` doubles inside it, and (when the keyframe
+    /// index is active) the offsets of the fields patched by the trailer.
+    fn build_metadata(&self) -> (Vec<u8>, usize, usize, Option<IndexOffsets>) {
         let mut out = Vec::new();
 
         // First event name as a string: "onMetaData".
@@ -653,12 +791,66 @@ impl FlvMuxer {
         put_amf_string(&mut out, "filesize");
         let filesize_pos = put_amf_double(&mut out, 0.0); // patched by write_trailer
 
+        let mut index_offsets = None;
+        if self.keyframe_index_active {
+            // flvenc.c: the keyframe-index metadata. The `keyframes` object is
+            // left open (only its marker is written); its filepositions/times
+            // arrays and end marker are inserted by write_trailer.
+            put_amf_string(&mut out, "hasVideo");
+            put_amf_bool(&mut out, self.video_index.is_some());
+
+            put_amf_string(&mut out, "hasKeyframes");
+            put_amf_bool(&mut out, true);
+
+            put_amf_string(&mut out, "hasAudio");
+            put_amf_bool(&mut out, self.audio_index.is_some());
+
+            put_amf_string(&mut out, "hasMetadata");
+            put_amf_bool(&mut out, true);
+
+            put_amf_string(&mut out, "canSeekToEnd");
+            put_amf_bool(&mut out, true);
+
+            put_amf_string(&mut out, "datasize");
+            let datasize = put_amf_double(&mut out, 0.0);
+
+            put_amf_string(&mut out, "videosize");
+            let videosize = put_amf_double(&mut out, 0.0);
+
+            put_amf_string(&mut out, "audiosize");
+            let audiosize = put_amf_double(&mut out, 0.0);
+
+            put_amf_string(&mut out, "lasttimestamp");
+            let lasttimestamp = put_amf_double(&mut out, 0.0);
+
+            put_amf_string(&mut out, "lastkeyframetimestamp");
+            let lastkeyframetimestamp = put_amf_double(&mut out, 0.0);
+
+            put_amf_string(&mut out, "lastkeyframelocation");
+            let lastkeyframelocation = put_amf_double(&mut out, 0.0);
+
+            put_amf_string(&mut out, "keyframes");
+            wb8(&mut out, AMF_DATA_TYPE_OBJECT);
+            let keyframes_info = out.len();
+            count = count.wrapping_add(12);
+
+            index_offsets = Some(IndexOffsets {
+                datasize: datasize as u64,
+                videosize: videosize as u64,
+                audiosize: audiosize as u64,
+                lasttimestamp: lasttimestamp as u64,
+                lastkeyframetimestamp: lastkeyframetimestamp as u64,
+                lastkeyframelocation: lastkeyframelocation as u64,
+                keyframes_info: keyframes_info as u64,
+            });
+        }
+
         put_amf_string(&mut out, "");
         wb8(&mut out, AMF_END_OF_OBJECT);
 
         let count_bytes = count.to_be_bytes();
         out[count_pos..count_pos + 4].copy_from_slice(&count_bytes);
-        (out, duration_pos, filesize_pos)
+        (out, duration_pos, filesize_pos, index_offsets)
     }
 
     /// `put_eos_tag()` from flvenc.c.
@@ -669,6 +861,59 @@ impl FlvMuxer {
         wb24(&mut data, 0); // always 0 for AVC EOS
         write_tag(io, FLV_TAG_TYPE_VIDEO, &data, cfg.last_ts)
     }
+
+    /// Write the AMF keyframe index into the already-emitted onMetaData tag.
+    ///
+    /// Follows flvenc.c `flv_write_trailer()` and `shift_data()`: the reserved
+    /// fields are patched first, then the media data is shifted forward to
+    /// make room for the filepositions/times arrays. Returns the shifted
+    /// position of the old end of file.
+    fn write_keyframe_index(&mut self, io: &mut BufferedIo, cur_pos: u64) -> Result<u64> {
+        let Some(offsets) = self.index_offsets else {
+            return Ok(cur_pos);
+        };
+
+        // Patch the accumulated values, in FFmpeg's order. Like flvenc.c,
+        // lastkeyframelocation is patched *without* the index size: it is
+        // only known after shift_data() has computed it.
+        for (offset, value) in [
+            (offsets.videosize, self.videosize),
+            (offsets.audiosize, self.audiosize),
+            (offsets.lasttimestamp, self.lasttimestamp),
+            (offsets.lastkeyframetimestamp, self.lastkeyframetimestamp),
+            (offsets.lastkeyframelocation, self.lastkeyframelocation),
+        ] {
+            io.seek(offset)?;
+            io_put_f64(io, value)?;
+        }
+        io.seek(cur_pos)?;
+
+        // shift_data(): (2+13) + (2+5) + two arrays of 5 + 9 per entry + 3.
+        let index_size = 18 * self.keyframe_entries.len() as u64 + 35;
+
+        shift_data_forward(io, offsets.keyframes_info, index_size)?;
+
+        io.seek(self.metadata_size_pos)?;
+        io_wb24(io, self.metadata_totalsize + index_size as u32)?;
+        io.seek(self.metadata_totalsize_pos + index_size)?;
+        io.write_u32be(self.metadata_totalsize + 11 + index_size as u32)?;
+
+        io.seek(offsets.keyframes_info)?;
+        io_put_amf_string(io, "filepositions")?;
+        io_put_amf_dword_array(io, self.keyframe_entries.len() as u32)?;
+        for entry in &self.keyframe_entries {
+            io_put_amf_double(io, (entry.position + index_size) as f64)?;
+        }
+        io_put_amf_string(io, "times")?;
+        io_put_amf_dword_array(io, self.keyframe_entries.len() as u32)?;
+        for entry in &self.keyframe_entries {
+            io_put_amf_double(io, entry.timestamp)?;
+        }
+        io_put_amf_string(io, "")?;
+        io.write_u8(AMF_END_OF_OBJECT)?;
+
+        Ok(cur_pos + index_size)
+    }
 }
 
 impl Muxer for FlvMuxer {
@@ -677,12 +922,26 @@ impl Muxer for FlvMuxer {
             return Err(Error::StreamNotFound);
         }
 
+        // The keyframe index is inserted by shifting the media data in the
+        // trailer, which needs a seekable output. FFmpeg assumes one; degrade
+        // to a plain FLV instead of writing an index that cannot be patched.
+        self.keyframe_index_active = self.add_keyframe_index && io.is_seekable();
+        if self.add_keyframe_index && !io.is_seekable() {
+            warn!("non-seekable output: FLV keyframe index disabled");
+        }
+
         let mut video_ctr = 0usize;
         let mut audio_ctr = 0usize;
         for stream in streams {
             let par = &stream.codec_params;
             match par.media_type {
                 MediaType::Video => {
+                    // flvenc.c flv_init(): the keyframe index has room for the
+                    // positions of a single video stream only.
+                    if self.add_keyframe_index && video_ctr > 0 {
+                        error!("at most one video stream is supported in FLV with keyframe index");
+                        return Err(Error::InvalidArgument);
+                    }
                     let cfg = StreamCfg::from_stream(stream, video_ctr)?;
                     if self.video_index.is_none() {
                         self.video_index = Some(self.streams.len());
@@ -753,9 +1012,15 @@ impl Muxer for FlvMuxer {
         }
 
         // Script-data tag. Build it in memory so no seeking is needed here.
-        let (metadata, duration_pos, filesize_pos) = self.build_metadata();
+        let (metadata, duration_pos, filesize_pos, index_offsets) = self.build_metadata();
         self.duration_offset = Some(pos + 11 + duration_pos as u64);
         self.filesize_offset = Some(pos + 11 + filesize_pos as u64);
+        self.index_offsets = index_offsets.map(|o| o.offset_by(pos + 11));
+        if self.keyframe_index_active {
+            self.metadata_size_pos = pos + 1;
+            self.metadata_totalsize = metadata.len() as u32;
+            self.metadata_totalsize_pos = pos + 11 + metadata.len() as u64;
+        }
         write_tag(io, FLV_TAG_TYPE_META, &metadata, 0)?;
 
         // Sequence headers (AVC/AAC/...).
@@ -771,11 +1036,17 @@ impl Muxer for FlvMuxer {
             }
         }
 
+        self.datastart_offset = io.tell()?;
+        self.header_written = true;
+
         trace!(streams = streams.len(), flags, "FLV header written");
         Ok(())
     }
 
     fn write_packet(&mut self, io: &mut BufferedIo, packet: &Packet) -> Result<()> {
+        // flvenc.c FLVContext accounting for the keyframe index measures the
+        // bytes written by this call from cur_offset.
+        let cur_offset = io.tell()?;
         let cfg_index = self
             .cfg_index(packet.stream_index)
             .ok_or(Error::StreamNotFound)?;
@@ -920,6 +1191,9 @@ impl Muxer for FlvMuxer {
             error!(size = tag_data.len(), "Too large FLV packet");
             return Err(Error::InvalidArgument);
         }
+        // The index entry points at the tag header, like FFmpeg's cur_offset
+        // (which is taken at the top of flv_write_packet).
+        let tag_offset = io.tell()?;
         write_tag_ex(io, tag_type, &tag_data, ts, self.reserved)?;
 
         // flv->duration = FFMAX(flv->duration, pkt->pts + flv->delay + pkt->duration)
@@ -944,6 +1218,28 @@ impl Muxer for FlvMuxer {
             }
         }
 
+        // flvenc.c: collect keyframe positions and per-kind sizes for the AMF
+        // index written by the trailer.
+        if self.keyframe_index_active {
+            let written = io.tell()?.wrapping_sub(cur_offset) as f64;
+            match cfg.media_type {
+                MediaType::Video => {
+                    self.videosize += written;
+                    self.lasttimestamp = packet.dts as f64 / 1000.0;
+                    if packet.flags.contains(PacketFlags::KEY) {
+                        self.lastkeyframetimestamp = self.lasttimestamp;
+                        self.lastkeyframelocation = tag_offset as f64;
+                        self.keyframe_entries.push(KeyframeEntry {
+                            position: tag_offset,
+                            timestamp: self.lasttimestamp,
+                        });
+                    }
+                }
+                MediaType::Audio => self.audiosize += written,
+                _ => {}
+            }
+        }
+
         trace!(
             stream_index = packet.stream_index,
             ts,
@@ -954,6 +1250,15 @@ impl Muxer for FlvMuxer {
     }
 
     fn write_trailer(&mut self, io: &mut BufferedIo) -> Result<()> {
+        let mut cur_pos = io.tell()?;
+
+        // flvenc.c writes the keyframe index (and shifts the media data) before
+        // the end-of-sequence tag.
+        if self.keyframe_index_active && io.is_seekable() {
+            cur_pos = self.write_keyframe_index(io, cur_pos)?;
+            io.seek(cur_pos)?;
+        }
+
         // Add the AVC end-of-sequence tag for H.264/MPEG-4 video streams.
         for i in 0..self.streams.len() {
             let isvideo = self.streams[i].media_type == MediaType::Video;
@@ -966,6 +1271,13 @@ impl Muxer for FlvMuxer {
 
         let end = io.tell()?;
         if io.is_seekable() {
+            if self.keyframe_index_active
+                && let Some(offsets) = self.index_offsets
+            {
+                self.datasize = end.wrapping_sub(self.datastart_offset) as f64;
+                io.seek(offsets.datasize)?;
+                io_put_f64(io, self.datasize)?;
+            }
             if let Some(offset) = self.duration_offset {
                 io.seek(offset)?;
                 io_put_f64(io, self.duration_ms as f64 / 1000.0)?;
@@ -979,6 +1291,26 @@ impl Muxer for FlvMuxer {
             warn!("non-seekable output: FLV duration/filesize not patched");
         }
         io.flush()?;
+        Ok(())
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
+        if self.header_written && key == "flvflags" {
+            return Err(Error::Other(
+                "flvflags cannot be set after the FLV header is written".into(),
+            ));
+        }
+        if key == "flvflags" {
+            for flag in value.split(['+', ',', ' ']).filter(|f| !f.is_empty()) {
+                match flag {
+                    "add_keyframe_index" => self.add_keyframe_index = true,
+                    // The other FFmpeg flvflags (aac_seq_header_detect,
+                    // no_sequence_end, no_metadata, no_duration_filesize) are
+                    // not implemented by this muxer.
+                    _ => debug!(flag, "ignoring unsupported flvflags value"),
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1437,5 +1769,538 @@ mod tests {
         assert_eq!(d.audio_codec, CodecId::Mp3);
         assert!(d.flags.contains(OutputFormatFlags::GLOBALHEADER));
         assert!(factory.create().is_ok());
+    }
+
+    // --- keyframe index (`flvflags add_keyframe_index`) --------------------
+
+    /// One packet for [`write_packets`]: (stream index, pts, dts, duration,
+    /// payload, flags).
+    type TestPacket<'a> = (usize, i64, i64, i64, &'a [u8], PacketFlags);
+
+    /// Like [`write_all`], with per-packet stream indices, muxer options and
+    /// a controllable output seekability.
+    fn write_packets(
+        streams: &[Stream],
+        packets: &[TestPacket<'_>],
+        seekable: bool,
+        options: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let (io, shared) = MemoryIo::new(seekable);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = FlvMuxer::new();
+        for (key, value) in options {
+            muxer.set_option(key, value).unwrap();
+        }
+        muxer.write_header(&mut io, streams).unwrap();
+        for (stream_index, pts, dts, duration, payload, flags) in packets {
+            let mut p = Packet::from_slice(payload);
+            p.pts = *pts;
+            p.dts = *dts;
+            p.duration = *duration;
+            p.flags = *flags;
+            p.stream_index = *stream_index;
+            muxer.write_packet(&mut io, &p).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        shared.lock().unwrap().clone()
+    }
+
+    /// A tag found by [`walk_tags`].
+    struct Tag<'a> {
+        tag_type: u8,
+        size: usize,
+        ts: i64,
+        pos: usize,
+        data: &'a [u8],
+    }
+
+    impl Tag<'_> {
+        fn total(&self) -> usize {
+            15 + self.size
+        }
+    }
+
+    /// Walk the FLV tag chain from the header to EOF.
+    fn walk_tags(bytes: &[u8]) -> Vec<Tag<'_>> {
+        assert_eq!(&bytes[..3], b"FLV");
+        let mut tags = Vec::new();
+        let mut pos = 13usize;
+        while pos < bytes.len() {
+            let tag_type = bytes[pos] & 0x1f;
+            let size = be24(&bytes[pos + 1..]) as usize;
+            let ts = be24(&bytes[pos + 4..]) as i64 | ((bytes[pos + 7] as i64 & 0x7f) << 24);
+            let prev =
+                u32::from_be_bytes(bytes[pos + 11 + size..pos + 15 + size].try_into().unwrap());
+            assert_eq!(prev as usize, size + 11);
+            tags.push(Tag {
+                tag_type,
+                size,
+                ts,
+                pos,
+                data: &bytes[pos + 11..pos + 11 + size],
+            });
+            pos += 15 + size;
+        }
+        assert_eq!(pos, bytes.len());
+        tags
+    }
+
+    /// Minimal AMF0 value tree, for reading onMetaData back.
+    #[derive(Debug, PartialEq)]
+    enum Amf {
+        Number(f64),
+        Bool(bool),
+        String(String),
+        Object(Vec<(String, Amf)>),
+        Array(Vec<Amf>),
+    }
+
+    fn parse_amf(data: &[u8], pos: &mut usize) -> Amf {
+        let ty = data[*pos];
+        *pos += 1;
+        match ty {
+            AMF_DATA_TYPE_NUMBER => {
+                let v = f64_at(&data[*pos..]);
+                *pos += 8;
+                Amf::Number(v)
+            }
+            AMF_DATA_TYPE_BOOL => {
+                let v = data[*pos] != 0;
+                *pos += 1;
+                Amf::Bool(v)
+            }
+            AMF_DATA_TYPE_STRING => {
+                let len = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
+                *pos += 2;
+                let s = String::from_utf8(data[*pos..*pos + len].to_vec()).unwrap();
+                *pos += len;
+                Amf::String(s)
+            }
+            AMF_DATA_TYPE_OBJECT | AMF_DATA_TYPE_MIXEDARRAY => {
+                if ty == AMF_DATA_TYPE_MIXEDARRAY {
+                    *pos += 4; // element count
+                }
+                let mut entries = Vec::new();
+                loop {
+                    let len = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as usize;
+                    *pos += 2;
+                    if len == 0 {
+                        assert_eq!(data[*pos], AMF_END_OF_OBJECT);
+                        *pos += 1;
+                        break;
+                    }
+                    let key = String::from_utf8(data[*pos..*pos + len].to_vec()).unwrap();
+                    *pos += len;
+                    entries.push((key, parse_amf(data, pos)));
+                }
+                Amf::Object(entries)
+            }
+            AMF_DATA_TYPE_ARRAY => {
+                let count = u32::from_be_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
+                *pos += 4;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(parse_amf(data, pos));
+                }
+                Amf::Array(items)
+            }
+            _ => panic!("unhandled AMF type {ty:#x}"),
+        }
+    }
+
+    fn metadata_entries(bytes: &[u8]) -> Vec<(String, Amf)> {
+        let tags = walk_tags(bytes);
+        let meta = tags
+            .iter()
+            .find(|t| t.tag_type == FLV_TAG_TYPE_META)
+            .unwrap();
+        let mut pos = 0;
+        assert_eq!(
+            parse_amf(meta.data, &mut pos),
+            Amf::String("onMetaData".into())
+        );
+        match parse_amf(meta.data, &mut pos) {
+            Amf::Object(entries) => entries,
+            other => panic!("expected metadata object, got {other:?}"),
+        }
+    }
+
+    fn amf_field<'a>(entries: &'a [(String, Amf)], key: &str) -> &'a Amf {
+        &entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .1
+    }
+
+    fn amf_number(entries: &[(String, Amf)], key: &str) -> f64 {
+        match amf_field(entries, key) {
+            Amf::Number(n) => *n,
+            other => panic!("{key} is not a number: {other:?}"),
+        }
+    }
+
+    fn amf_array(entries: &[(String, Amf)], key: &str) -> Vec<f64> {
+        match amf_field(entries, key) {
+            Amf::Array(items) => items
+                .iter()
+                .map(|v| match v {
+                    Amf::Number(n) => *n,
+                    other => panic!("{key} element is not a number: {other:?}"),
+                })
+                .collect(),
+            other => panic!("{key} is not an array: {other:?}"),
+        }
+    }
+
+    fn h264_stream() -> Stream {
+        let mut stream = video_stream(CodecId::H264, 64, 48, Rational::new(1, 5), 2);
+        stream.codec_params.extradata = vec![
+            0x01, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x42, 0x00, 0x00, 0x03,
+        ];
+        stream
+    }
+
+    /// dts/timestamp of every video media tag (not sequence header/EOS).
+    fn video_media_tags<'a>(tags: &'a [Tag<'a>]) -> Vec<&'a Tag<'a>> {
+        tags.iter()
+            .filter(|t| t.tag_type == FLV_TAG_TYPE_VIDEO && t.data.get(1) == Some(&1))
+            .collect()
+    }
+
+    #[test]
+    fn keyframe_index_metadata_matches_written_tags() {
+        let stream = h264_stream();
+        let packets = [
+            (
+                0,
+                0,
+                0,
+                200,
+                &b"\x00\x00\x00\x02\x65\xaa"[..],
+                PacketFlags::KEY,
+            ),
+            (
+                0,
+                200,
+                200,
+                200,
+                &b"\x00\x00\x00\x02\x41\xbb"[..],
+                PacketFlags::empty(),
+            ),
+            (
+                0,
+                400,
+                400,
+                200,
+                &b"\x00\x00\x00\x02\x65\xcc"[..],
+                PacketFlags::KEY,
+            ),
+            (
+                0,
+                600,
+                600,
+                200,
+                &b"\x00\x00\x00\x02\x41\xdd"[..],
+                PacketFlags::empty(),
+            ),
+            (
+                0,
+                800,
+                800,
+                200,
+                &b"\x00\x00\x00\x02\x65\xee"[..],
+                PacketFlags::KEY,
+            ),
+        ];
+        let bytes = write_packets(
+            &[stream],
+            &packets,
+            true,
+            &[("flvflags", "add_keyframe_index")],
+        );
+
+        let tags = walk_tags(&bytes);
+        let entries = metadata_entries(&bytes);
+
+        assert_eq!(amf_field(&entries, "hasVideo"), &Amf::Bool(true));
+        assert_eq!(amf_field(&entries, "hasKeyframes"), &Amf::Bool(true));
+        assert_eq!(amf_field(&entries, "hasAudio"), &Amf::Bool(false));
+        assert_eq!(amf_field(&entries, "hasMetadata"), &Amf::Bool(true));
+        assert_eq!(amf_field(&entries, "canSeekToEnd"), &Amf::Bool(true));
+
+        // Three keyframes, pointing at the key video tags.
+        let media = video_media_tags(&tags);
+        let key_positions: Vec<f64> = media
+            .iter()
+            .filter(|t| t.data[0] & 0xf0 == FLV_FRAME_KEY)
+            .map(|t| t.pos as f64)
+            .collect();
+        assert_eq!(key_positions.len(), 3);
+        let keyframes = match amf_field(&entries, "keyframes") {
+            Amf::Object(entries) => entries,
+            other => panic!("keyframes is not an object: {other:?}"),
+        };
+        assert_eq!(amf_array(keyframes, "filepositions"), key_positions);
+        // The times are the tag timestamps (ms) in seconds.
+        let key_times: Vec<f64> = media
+            .iter()
+            .filter(|t| t.data[0] & 0xf0 == FLV_FRAME_KEY)
+            .map(|t| t.ts as f64 / 1000.0)
+            .collect();
+        assert_eq!(key_times, vec![0.0, 0.4, 0.8]);
+        assert_eq!(amf_array(keyframes, "times"), key_times);
+
+        let index_size = 18.0 * 3.0 + 35.0;
+        assert_eq!(amf_number(&entries, "lasttimestamp"), 0.8);
+        assert_eq!(amf_number(&entries, "lastkeyframetimestamp"), 0.8);
+        // flvenc.c patches lastkeyframelocation before shift_data() computes
+        // the index size, so it holds the unshifted position.
+        assert_eq!(
+            amf_number(&entries, "lastkeyframelocation"),
+            key_positions[2] - index_size
+        );
+
+        let videosize: usize = media.iter().map(|t| t.total()).sum();
+        assert_eq!(amf_number(&entries, "videosize"), videosize as f64);
+        assert_eq!(amf_number(&entries, "audiosize"), 0.0);
+        // datastart is the first media tag, unshifted; datasize covers
+        // everything after it, index included.
+        let datastart = key_positions[0] - index_size;
+        assert_eq!(
+            amf_number(&entries, "datasize"),
+            bytes.len() as f64 - datastart
+        );
+        assert_eq!(amf_number(&entries, "filesize"), bytes.len() as f64);
+
+        // The duration covers the last packet's pts + duration (1.0 s).
+        assert_eq!(amf_number(&entries, "duration"), 1.0);
+    }
+
+    #[test]
+    fn keyframe_index_counts_audio_and_video_sizes() {
+        let video = h264_stream();
+        let mut audio = audio_stream(CodecId::Aac, 44100, 2, 32000, &[0x12, 0x10]);
+        audio.index = 1;
+        let packets = [
+            (
+                0,
+                0,
+                0,
+                200,
+                &b"\x00\x00\x00\x02\x65\xaa"[..],
+                PacketFlags::KEY,
+            ),
+            (1, 0, 0, 23, &b"\x01\x02"[..], PacketFlags::KEY),
+            (
+                0,
+                200,
+                200,
+                200,
+                &b"\x00\x00\x00\x02\x41\xbb"[..],
+                PacketFlags::empty(),
+            ),
+            (1, 23, 23, 23, &b"\x03\x04"[..], PacketFlags::KEY),
+            (
+                0,
+                400,
+                400,
+                200,
+                &b"\x00\x00\x00\x02\x65\xcc"[..],
+                PacketFlags::KEY,
+            ),
+            // A later audio packet must not move lasttimestamp: flvenc.c
+            // updates it for video packets only.
+            (1, 500, 500, 23, &b"\x05\x06"[..], PacketFlags::KEY),
+        ];
+        let bytes = write_packets(
+            &[video, audio],
+            &packets,
+            true,
+            &[("flvflags", "add_keyframe_index")],
+        );
+        let tags = walk_tags(&bytes);
+        let entries = metadata_entries(&bytes);
+
+        assert_eq!(amf_field(&entries, "hasVideo"), &Amf::Bool(true));
+        assert_eq!(amf_field(&entries, "hasAudio"), &Amf::Bool(true));
+
+        let keyframes = match amf_field(&entries, "keyframes") {
+            Amf::Object(entries) => entries,
+            other => panic!("keyframes is not an object: {other:?}"),
+        };
+        let media = video_media_tags(&tags);
+        let key_positions: Vec<f64> = media
+            .iter()
+            .filter(|t| t.data[0] & 0xf0 == FLV_FRAME_KEY)
+            .map(|t| t.pos as f64)
+            .collect();
+        assert_eq!(key_positions.len(), 2);
+        assert_eq!(amf_array(keyframes, "filepositions"), key_positions);
+        assert_eq!(amf_array(keyframes, "times"), vec![0.0, 0.4]);
+
+        let videosize: usize = media.iter().map(|t| t.total()).sum();
+        let audiosize: usize = tags
+            .iter()
+            .filter(|t| t.tag_type == FLV_TAG_TYPE_AUDIO && t.data.get(1) == Some(&1))
+            .map(|t| t.total())
+            .sum();
+        assert!(audiosize > 0);
+        assert_eq!(amf_number(&entries, "videosize"), videosize as f64);
+        assert_eq!(amf_number(&entries, "audiosize"), audiosize as f64);
+        assert_eq!(amf_number(&entries, "lasttimestamp"), 0.4);
+    }
+
+    #[test]
+    fn keyframe_index_only_shifts_media_data() {
+        let stream = h264_stream();
+        let packets = [
+            (
+                0,
+                0,
+                0,
+                200,
+                &b"\x00\x00\x00\x02\x65\xaa"[..],
+                PacketFlags::KEY,
+            ),
+            (
+                0,
+                200,
+                200,
+                200,
+                &b"\x00\x00\x00\x02\x41\xbb"[..],
+                PacketFlags::empty(),
+            ),
+            (
+                0,
+                400,
+                400,
+                200,
+                &b"\x00\x00\x00\x02\x65\xcc"[..],
+                PacketFlags::KEY,
+            ),
+        ];
+        let plain = write_packets(&[stream.clone()], &packets, true, &[]);
+        let indexed = write_packets(
+            &[stream],
+            &packets,
+            true,
+            &[("flvflags", "add_keyframe_index")],
+        );
+
+        let plain_tags = walk_tags(&plain);
+        let indexed_tags = walk_tags(&indexed);
+        let plain_start = video_media_tags(&plain_tags)[0].pos;
+        let indexed_start = video_media_tags(&indexed_tags)[0].pos;
+        // The script-data tag grows by the index fields plus the inserted
+        // arrays, and everything after it moves by exactly that much.
+        let metadata_growth = indexed_tags[0].size as i64 - plain_tags[0].size as i64;
+        assert!(metadata_growth > 18 * 2 + 35);
+        assert_eq!(
+            indexed_start as i64,
+            plain_start as i64 + metadata_growth,
+            "media data must move only because the metadata tag grew"
+        );
+        assert_eq!(&indexed[indexed_start..], &plain[plain_start..]);
+    }
+
+    #[test]
+    fn default_output_is_byte_identical_to_pre_index_muxer() {
+        let stream = h264_stream();
+        let packets = [
+            (
+                0,
+                0,
+                0,
+                200,
+                &b"\x00\x00\x00\x02\x65\xaa"[..],
+                PacketFlags::KEY,
+            ),
+            (
+                0,
+                200,
+                200,
+                200,
+                &b"\x00\x00\x00\x02\x41\xbb"[..],
+                PacketFlags::empty(),
+            ),
+            (
+                0,
+                400,
+                400,
+                200,
+                &b"\x00\x00\x00\x02\x65\xcc"[..],
+                PacketFlags::KEY,
+            ),
+        ];
+        let bytes = write_packets(&[stream.clone()], &packets, true, &[]);
+        let golden = "464c56010100000009000000001200009f0000000000000002000a6f6e4d65746144617461080000000700086475726174696f6e003fe3333333333333000577696474680040500000000000000006686569676874004048000000000000000d766964656f646174617261746500000000000000000000096672616d6572617465004014000000000000000c766964656f636f646563696400401c000000000000000866696c6573697a65004073e00000000000000009000000aa090000120000000000000017000000000142c00affe1000267420000030000001d0900000b0000000000000017010000000000000265aa000000160900000b0000c80000000027010000000000000241bb000000160900000b0001900000000017010000000000000265cc000000160900000500019000000000170200000000000010";
+        let expected: Vec<u8> = (0..golden.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&golden[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(bytes, expected, "default FLV output changed");
+        // Setting an empty/unknown flvflags value is the same as not setting it.
+        let same = write_packets(
+            &[stream],
+            &packets,
+            true,
+            &[("flvflags", ""), ("flvflags", "no_metadata")],
+        );
+        assert_eq!(same, expected);
+    }
+
+    #[test]
+    fn non_seekable_output_disables_keyframe_index() {
+        let stream = h264_stream();
+        let packets = [(
+            0,
+            0,
+            0,
+            200,
+            &b"\x00\x00\x00\x02\x65\xaa"[..],
+            PacketFlags::KEY,
+        )];
+        let plain = write_packets(&[stream.clone()], &packets, false, &[]);
+        let flagged = write_packets(
+            &[stream],
+            &packets,
+            false,
+            &[("flvflags", "add_keyframe_index")],
+        );
+        assert_eq!(flagged, plain);
+    }
+
+    #[test]
+    fn keyframe_index_rejects_multiple_video_streams() {
+        let (io, _) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = FlvMuxer::new();
+        muxer.set_option("flvflags", "add_keyframe_index").unwrap();
+        let a = h264_stream();
+        let mut b = h264_stream();
+        b.index = 1;
+        assert_eq!(
+            muxer.write_header(&mut io, &[a, b]),
+            Err(Error::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn flvflags_option_parsing() {
+        let mut muxer = FlvMuxer::new();
+        assert!(!muxer.add_keyframe_index);
+        muxer.set_option("flvflags", "+add_keyframe_index").unwrap();
+        assert!(muxer.add_keyframe_index);
+        // Unknown flags (implemented or not) are ignored, like movflags.
+        muxer.set_option("flvflags", "no_metadata").unwrap();
+        assert!(muxer.add_keyframe_index);
+        muxer.set_option("unrelated", "1").unwrap();
+
+        let (io, _) = MemoryIo::new(true);
+        let mut io = BufferedIo::new(Box::new(io));
+        muxer.write_header(&mut io, &[h264_stream()]).unwrap();
+        assert!(muxer.set_option("flvflags", "add_keyframe_index").is_err());
     }
 }

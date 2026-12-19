@@ -3193,6 +3193,7 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "oxmpeg-format-flv-demux",
  "tracing",
 ]
 

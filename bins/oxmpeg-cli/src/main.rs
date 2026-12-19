@@ -263,6 +263,7 @@ pub struct CliOptions {
     pub maps: Vec<MapTarget>,
     pub metadata: Vec<(String, String)>,
     pub movflags: Vec<String>,
+    pub flvflags: Vec<String>,
     /// Every recognized option with the scope in which it was parsed.
     pub scoped_options: Vec<ScopedOption>,
     /// Set instead of exiting from the parser so tests can inspect errors.
@@ -314,6 +315,7 @@ impl CliOptions {
             maps: Vec::new(),
             metadata: Vec::new(),
             movflags: Vec::new(),
+            flvflags: Vec::new(),
             scoped_options: Vec::new(),
             parse_error: None,
         }
@@ -665,6 +667,16 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                 let value = take_value!(arg);
                 opts.record(scope_at(args, i, input_index), arg, &value);
                 opts.movflags.extend(
+                    value
+                        .split('+')
+                        .filter(|flag| !flag.is_empty())
+                        .map(str::to_string),
+                );
+            }
+            "-flvflags" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                opts.flvflags.extend(
                     value
                         .split('+')
                         .filter(|flag| !flag.is_empty())
@@ -1654,6 +1666,7 @@ fn print_usage() {
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");
     println!("  -metadata key=value    set output metadata");
     println!("  -movflags +flag        container flags (e.g. +faststart, +frag_keyframe)");
+    println!("  -flvflags +flag        FLV muxer flags (e.g. +add_keyframe_index)");
     println!();
     println!("Codec-private options of the form -key value are passed to the encoder.");
     println!();
@@ -2495,13 +2508,15 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         .find(|i| !i.chapters.is_empty())
         .map(|i| i.chapters.as_slice())
         .unwrap_or(&[]);
-    // Muxer options (-movflags ...) are applied before the header is written,
-    // like FFmpeg's av_dict_set() on the output context.
-    let muxer_options: Vec<(String, String)> = if opts.movflags.is_empty() {
-        Vec::new()
-    } else {
-        vec![("movflags".to_string(), opts.movflags.join("+"))]
-    };
+    // Muxer options (-movflags, -flvflags ...) are applied before the header
+    // is written, like FFmpeg's av_dict_set() on the output context.
+    let mut muxer_options: Vec<(String, String)> = Vec::new();
+    if !opts.movflags.is_empty() {
+        muxer_options.push(("movflags".to_string(), opts.movflags.join("+")));
+    }
+    if !opts.flvflags.is_empty() {
+        muxer_options.push(("flvflags".to_string(), opts.flvflags.join("+")));
+    }
     let mut output = OutputContext::create_with_options_and_chapters(
         output_path,
         &format_name,
