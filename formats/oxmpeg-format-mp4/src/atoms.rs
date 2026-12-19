@@ -114,7 +114,7 @@ fn rescale_duration_up(duration_ts: u64, media_timescale: u32, movie_timescale: 
 /// Track duration in movie timescale. An edited track counts only the
 /// presentation duration (FFmpeg's `calc_pts_duration()`), otherwise the
 /// plain media duration is used.
-fn track_movie_duration(track: &TrackState, movie_timescale: u32) -> u64 {
+pub(crate) fn track_movie_duration(track: &TrackState, movie_timescale: u32) -> u64 {
     if track.timescale == 0 || track.sample_count == 0 {
         return 0;
     }
@@ -162,12 +162,25 @@ fn write_moov_inner(
     let next_track_id = tracks.len() as u32 + 1;
     let mvhd = write_mvhd(movie_timescale, movie_duration, next_track_id);
 
+    // Every regular track references the chapter track through `tref/chap`
+    // (FFmpeg's mov_write_track_aux() -> mov_add_tref_id()).
+    let chapter_track_id = tracks
+        .iter()
+        .position(|t| t.chapter_track)
+        .map(|i| i as u32 + 1);
+
     let mut moov_content = Vec::new();
     moov_content.extend_from_slice(&mvhd);
     for (i, track) in tracks.iter().enumerate() {
         let track_id = i as u32 + 1;
         let track_duration_movie = track_movie_duration(track, movie_timescale);
-        let trak = write_trak(track, track_id, track_duration_movie, movie_timescale);
+        let trak = write_trak(
+            track,
+            track_id,
+            track_duration_movie,
+            movie_timescale,
+            chapter_track_id,
+        );
         moov_content.extend_from_slice(&trak);
     }
 
@@ -263,15 +276,30 @@ fn write_trak(
     track_id: u32,
     duration_movie: u64,
     movie_timescale: u32,
+    chapter_track_id: Option<u32>,
 ) -> Vec<u8> {
     let mut content = Vec::new();
     content.extend_from_slice(&write_tkhd(track, track_id, duration_movie));
-    // FFmpeg writes edts between tkhd and mdia.
-    if track.has_edit_list() {
+    // FFmpeg writes edts between tkhd and mdia. The chapter text track gets
+    // a full-span no-op edit list like any other track in movenc.
+    if track.has_edit_list() || track.chapter_track {
         content.extend_from_slice(&write_edts(track, movie_timescale));
+    }
+    // `tref` follows edts: regular tracks point at the chapter track.
+    if let Some(chapter_id) = chapter_track_id
+        && !track.chapter_track
+    {
+        content.extend_from_slice(&write_tref_chap(chapter_id));
     }
     content.extend_from_slice(&write_mdia(track, movie_timescale));
     mp4_box(b"trak", &content)
+}
+
+/// Build a `tref` box with a `chap` reference to `track_id` (the chapter
+/// track that provides the chapters for this track).
+fn write_tref_chap(track_id: u32) -> Vec<u8> {
+    let chap = mp4_box(b"chap", &track_id.to_be_bytes());
+    mp4_box(b"tref", &chap)
 }
 
 /// Build an `edts` box with a single `elst` entry that trims the codec priming
@@ -385,13 +413,19 @@ fn write_mdhd(track: &TrackState) -> Vec<u8> {
 }
 
 fn write_hdlr(track: &TrackState) -> Vec<u8> {
-    let (handler_type, name) = match track.media_type {
-        MediaType::Video => (b"vide", b"VideoHandler\0" as &[u8]),
-        MediaType::Audio => (b"soun", b"SoundHandler\0" as &[u8]),
-        // FFmpeg's movenc writes `sbtl`/`SubtitleHandler` for tx3g tracks
-        // (`mov_write_hdlr_tag()` in movenc.c).
-        MediaType::Subtitle => (b"sbtl", b"SubtitleHandler\0" as &[u8]),
-        _ => (b"data", b"DataHandler\0" as &[u8]),
+    // The QuickTime chapter track is a `text` track, but movenc still labels
+    // it SubtitleHandler.
+    let (handler_type, name) = if track.chapter_track {
+        (b"text", b"SubtitleHandler\0" as &[u8])
+    } else {
+        match track.media_type {
+            MediaType::Video => (b"vide", b"VideoHandler\0" as &[u8]),
+            MediaType::Audio => (b"soun", b"SoundHandler\0" as &[u8]),
+            // FFmpeg's movenc writes `sbtl`/`SubtitleHandler` for tx3g tracks
+            // (`mov_write_hdlr_tag()` in movenc.c).
+            MediaType::Subtitle => (b"sbtl", b"SubtitleHandler\0" as &[u8]),
+            _ => (b"data", b"DataHandler\0" as &[u8]),
+        }
     };
     let mut c = Vec::with_capacity(24 + name.len());
     c.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
@@ -407,15 +441,53 @@ fn write_hdlr(track: &TrackState) -> Vec<u8> {
 
 fn write_minf(track: &TrackState) -> Vec<u8> {
     let mut content = Vec::new();
-    match track.media_type {
-        MediaType::Video => content.extend_from_slice(&write_vmhd()),
-        MediaType::Audio => content.extend_from_slice(&write_smhd()),
-        MediaType::Subtitle => content.extend_from_slice(&write_nmhd()),
-        _ => {}
+    if track.chapter_track {
+        content.extend_from_slice(&write_chapter_gmhd());
+    } else {
+        match track.media_type {
+            MediaType::Video => content.extend_from_slice(&write_vmhd()),
+            MediaType::Audio => content.extend_from_slice(&write_smhd()),
+            MediaType::Subtitle => content.extend_from_slice(&write_nmhd()),
+            _ => {}
+        }
     }
     content.extend_from_slice(&write_dinf());
     content.extend_from_slice(&write_stbl(track));
     mp4_box(b"minf", &content)
+}
+
+/// Text media info box inside the chapter track's `gmhd`, verbatim from
+/// FFmpeg's `mov_write_gmhd_tag()` output.
+const CHAPTER_TEXT_MEDIA_INFO: [u8; 44] = [
+    0x00, 0x00, 0x00, 0x2c, 0x74, 0x65, 0x78, 0x74, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+];
+
+/// `text` sample entry of the chapter track, matching the stub header in
+/// FFmpeg's `mov_create_chapter_track()` (font table included).
+const CHAPTER_TEXT_SAMPLE_ENTRY: [u8; 79] = [
+    0x00, 0x00, 0x00, 0x4f, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x0d, 0x66, 0x74, 0x61, 0x62, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x14, 0x62,
+    0x74, 0x72, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9a, 0x00, 0x00, 0x00, 0x9a,
+];
+
+/// `gmhd` of a QuickTime chapter text track (`mov_write_gmhd_tag()` in
+/// movenc.c): generic media info plus text media info.
+fn write_chapter_gmhd() -> Vec<u8> {
+    let mut gmin = Vec::with_capacity(16);
+    gmin.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    gmin.extend_from_slice(&0x0040u16.to_be_bytes()); // graphics mode
+    gmin.extend_from_slice(&[0x80, 0x00, 0x80, 0x00, 0x80, 0x00]); // opcolor
+    gmin.extend_from_slice(&0u16.to_be_bytes()); // balance
+    gmin.extend_from_slice(&0u16.to_be_bytes()); // reserved
+
+    let mut content = mp4_box(b"gmin", &gmin);
+    // Text media info box, verbatim from FFmpeg's chapter track output.
+    content.extend_from_slice(&CHAPTER_TEXT_MEDIA_INFO);
+    mp4_box(b"gmhd", &content)
 }
 
 fn write_vmhd() -> Vec<u8> {
@@ -473,18 +545,22 @@ fn write_stbl(track: &TrackState) -> Vec<u8> {
 }
 
 fn write_stsd(track: &TrackState) -> Vec<u8> {
-    let entry = match track.codec_id {
-        CodecId::H264 => write_avc1_entry(track),
-        CodecId::Hevc => write_hvc1_entry(track),
-        CodecId::Av1 => write_av01_entry(track),
-        CodecId::Prores => write_prores_entry(track),
-        CodecId::Aac => write_mp4a_entry(track),
-        CodecId::SubMovText
-        | CodecId::SubSrt
-        | CodecId::SubWebvtt
-        | CodecId::SubSsa
-        | CodecId::SubText => write_tx3g_entry(track),
-        _ => write_generic_audio_entry(track),
+    let entry = if track.chapter_track {
+        CHAPTER_TEXT_SAMPLE_ENTRY.to_vec()
+    } else {
+        match track.codec_id {
+            CodecId::H264 => write_avc1_entry(track),
+            CodecId::Hevc => write_hvc1_entry(track),
+            CodecId::Av1 => write_av01_entry(track),
+            CodecId::Prores => write_prores_entry(track),
+            CodecId::Aac => write_mp4a_entry(track),
+            CodecId::SubMovText
+            | CodecId::SubSrt
+            | CodecId::SubWebvtt
+            | CodecId::SubSsa
+            | CodecId::SubText => write_tx3g_entry(track),
+            _ => write_generic_audio_entry(track),
+        }
     };
     let mut c = Vec::with_capacity(4 + entry.len());
     c.extend_from_slice(&1u32.to_be_bytes()); // entry_count
@@ -1254,6 +1330,7 @@ mod tests {
             subtitle_last_is_end: false,
             frag_samples: Vec::new(),
             start_dts: None,
+            chapter_track: false,
         };
 
         let edts = write_edts(&track, 48_000);

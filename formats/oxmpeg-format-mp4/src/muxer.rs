@@ -7,6 +7,8 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::rational::{Rational, rescale_q};
+use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::Muxer;
@@ -80,6 +82,11 @@ pub struct TrackState {
     pub frag_samples: Vec<FragSample>,
     /// DTS of the first sample of the track; the `tfdt` base.
     pub start_dts: Option<i64>,
+
+    /// Synthetic QuickTime chapter text track (`mov_create_chapter_track()`
+    /// in FFmpeg's movenc.c), written from the container chapters. It has no
+    /// backing stream; its samples are the chapter titles.
+    pub chapter_track: bool,
 }
 
 /// One ASS `[V4+ Styles]` row, reduced to what timed-text styling needs.
@@ -107,6 +114,48 @@ impl TrackState {
     /// Whether the track needs an edit list for priming/padding trims.
     pub fn has_edit_list(&self) -> bool {
         self.edit_trim_start > 0 || self.edit_trim_end > 0
+    }
+
+    /// Synthetic QuickTime chapter text track (`mov_create_chapter_track()`
+    /// in FFmpeg's movenc.c). The samples are written in the trailer, after
+    /// every media sample, so the track starts empty.
+    fn chapter_track(timescale: u32) -> Self {
+        Self {
+            // Never matches a packet's stream index.
+            stream_index: usize::MAX,
+            codec_id: CodecId::SubText,
+            media_type: MediaType::Subtitle,
+            timescale,
+            width: 0,
+            height: 0,
+            sample_rate: 0,
+            channels: 0,
+            bits_per_sample: 0,
+            bit_rate: 0,
+            extradata: Vec::new(),
+            sample_count: 0,
+            sample_sizes: Vec::new(),
+            sample_durations: Vec::new(),
+            chunk_offsets: Vec::new(),
+            sync_samples: Vec::new(),
+            cts_offsets: Vec::new(),
+            has_cts: false,
+            duration_ts: 0,
+            edit_trim_start: 0,
+            edit_trim_end: 0,
+            tx3g_config: None,
+            tx3g_fonts: Vec::new(),
+            tx3g_default_font_id: 1,
+            tx3g_default_flags: 0,
+            tx3g_default_fontsize: 0x12,
+            tx3g_default_color: 0xFFFF_FFFF,
+            tx3g_bg_color: 0,
+            ass_styles: Vec::new(),
+            subtitle_last_is_end: false,
+            frag_samples: Vec::new(),
+            start_dts: None,
+            chapter_track: true,
+        }
     }
 }
 
@@ -205,6 +254,61 @@ impl Mp4Muxer {
             .iter()
             .position(|t| t.stream_index == stream_index)
     }
+
+    /// Write the QuickTime chapter title samples into mdat and fill the
+    /// synthetic track's sample table. Mirrors `mov_create_chapter_track()`:
+    /// each sample is a 16-bit title length, the title bytes and an `encd`
+    /// box declaring UTF-8, with the chapter span as its duration.
+    fn write_chapter_samples(&mut self, io: &mut BufferedIo, track_idx: usize) -> Result<()> {
+        let movie_timescale = self.movie_timescale;
+        let target = Rational::new(1, movie_timescale as i32);
+        let movie_duration = self
+            .tracks
+            .iter()
+            .filter(|t| !t.chapter_track)
+            .map(|t| atoms::track_movie_duration(t, movie_timescale))
+            .max()
+            .unwrap_or(0);
+        let chapters = self.chapters.clone();
+        let starts: Vec<i64> = chapters
+            .iter()
+            .map(|c| rescale_q(c.start, c.time_base, target))
+            .collect();
+
+        for (i, chapter) in chapters.iter().enumerate() {
+            let start = starts[i];
+            // An open-ended chapter runs to the next one, or to the end of the
+            // media for the last one (compute_chapters_end in demux.c).
+            let end = if chapter.end != NOPTS_VALUE {
+                rescale_q(chapter.end, chapter.time_base, target)
+            } else if let Some(&next) = starts.get(i + 1) {
+                next
+            } else {
+                movie_duration as i64
+            };
+            let duration = (end - start).max(0) as u32;
+
+            let title = chapter.title().unwrap_or("");
+            let title = &title.as_bytes()[..title.len().min(u16::MAX as usize)];
+            let mut sample = Vec::with_capacity(2 + title.len() + 12);
+            sample.extend_from_slice(&(title.len() as u16).to_be_bytes());
+            sample.extend_from_slice(title);
+            sample.extend_from_slice(&[0, 0, 0, 12, b'e', b'n', b'c', b'd', 0, 0, 1, 0]);
+
+            let offset = io.tell()?;
+            io.write_bytes(&sample)?;
+
+            let track = &mut self.tracks[track_idx];
+            track.sample_count += 1;
+            track.sample_sizes.push(sample.len() as u32);
+            track.chunk_offsets.push(offset);
+            track.sample_durations.push(duration);
+            track.duration_ts += duration as u64;
+            track.sync_samples.push(track.sample_count);
+            track.cts_offsets.push(0);
+        }
+        Ok(())
+    }
 }
 
 impl Muxer for Mp4Muxer {
@@ -272,6 +376,7 @@ impl Muxer for Mp4Muxer {
                 subtitle_last_is_end: false,
                 frag_samples: Vec::new(),
                 start_dts: None,
+                chapter_track: false,
             });
         }
 
@@ -424,10 +529,24 @@ impl Muxer for Mp4Muxer {
         // The end sample has duration 0 (its stts delta is 0).
         for i in 0..self.tracks.len() {
             if self.tracks[i].media_type == MediaType::Subtitle
+                && !self.tracks[i].chapter_track
                 && !self.tracks[i].subtitle_last_is_end
             {
                 self.write_subtitle_sample(io, i, &[0, 0], 0)?;
             }
+        }
+        // QuickTime chapter track: reserved here rather than in the header so
+        // chapters set after write_header still get a track (FFmpeg adds it in
+        // mov_write_trailer in that case too). Fragmented output returned
+        // above and keeps the Nero `chpl` box only.
+        if !self.chapters.is_empty() && !self.tracks.iter().any(|t| t.chapter_track) {
+            self.tracks
+                .push(TrackState::chapter_track(self.movie_timescale));
+        }
+        // Chapter samples go into mdat like any other track, but only here,
+        // once the media duration is known for open-ended chapters.
+        if let Some(idx) = self.tracks.iter().position(|t| t.chapter_track) {
+            self.write_chapter_samples(io, idx)?;
         }
         io.flush()?;
 
@@ -2159,6 +2278,7 @@ mod tests {
             subtitle_last_is_end: false,
             frag_samples: Vec::new(),
             start_dts: None,
+            chapter_track: false,
         };
 
         let moov = atoms::write_moov(&[track], 1000, &[]);
@@ -2648,9 +2768,14 @@ mod tests {
         let file_io = FileIo::open(tmp_path).unwrap();
         let mut io = BufferedIo::new(Box::new(file_io));
         let header = demuxer.read_header(&mut io).unwrap();
+        // The QuickTime chapter track carries start and end; its values win
+        // over the Nero chpl list (movie timescale, like FFmpeg).
         assert_eq!(header.chapters.len(), 2);
+        assert_eq!(header.chapters[0].time_base, Rational::new(1, 1000));
         assert_eq!(header.chapters[0].start, 0);
-        assert_eq!(header.chapters[1].start, 5_000_000);
+        assert_eq!(header.chapters[0].end, 500);
+        assert_eq!(header.chapters[1].start, 500);
+        assert_eq!(header.chapters[1].end, 1_000);
         assert_eq!(header.chapters[1].title(), Some("Outro"));
 
         std::fs::remove_file(tmp_path).ok();
