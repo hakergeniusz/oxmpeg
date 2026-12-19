@@ -5,8 +5,9 @@
 // and index table segments in the footer partition), stream construction
 // from MaterialPackage -> SourceClip -> SourcePackage -> Descriptor, and
 // frame-wrapped essence packets plus clip-wrapped PCM audio splitting.
-// Encrypted essence, seeking, MCA channel labels and colour metadata are
-// not implemented yet; unknown essence types surface as CodecId::None.
+// Index-table seeking (mxf_read_seek) is implemented. Encrypted essence,
+// MCA channel labels and colour metadata are not implemented yet; unknown
+// essence types surface as CodecId::None.
 
 mod tables;
 #[cfg(test)]
@@ -384,6 +385,10 @@ struct Partition {
     body_sid: u32,
     #[allow(dead_code)]
     index_sid: u32,
+    body_offset: u64,
+    essence_offset: u64,
+    essence_length: u64,
+    first_essence: Option<Klv>,
 }
 
 #[derive(Debug, Clone)]
@@ -399,16 +404,24 @@ struct IndexSegment {
     body_sid: u32,
     index_sid: u32,
     edit_unit_byte_count: u32,
+    index_edit_rate: Rational,
     index_start_position: u64,
     index_duration: u64,
     entries: Vec<IndexEntry>,
+    /// Absolute essence offset of the segment's first edit unit, filled in by
+    /// `compute_index_offsets` (mxf_compute_index_tables()).
+    offset: u64,
 }
 
 #[derive(Debug, Clone)]
 struct IndexPtes {
     ptses: Vec<i64>,
+    /// Temporal offset of each decode-order entry, as int8_t in FFmpeg.
+    offsets: Vec<i8>,
     first_dts: i64,
     key_flags: Vec<bool>,
+    /// Keyframe flags in presentation order (FFmpeg's fake_index[].flags).
+    display_key_flags: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,6 +540,10 @@ struct TrackState {
     ptses: Option<IndexPtes>,
     edit_units_per_packet: i64,
     bytes_per_unit: i64,
+    /// SourceClip/descriptor duration in edit units (MXFTrack::original_duration).
+    original_duration: i64,
+    /// Stream time base, used by mxf_compute_sample_count().
+    stream_time_base: Rational,
 }
 
 struct BuiltStreams {
@@ -678,7 +695,7 @@ impl MxfDemuxer {
         let _header_byte_count = io.read_u64be()?;
         let _index_byte_count = io.read_u64be()?;
         let index_sid = io.read_u32be()?;
-        let _body_offset = io.read_u64be()?;
+        let body_offset = io.read_u64be()?;
         let body_sid = io.read_u32be()?;
         let mut op = [0u8; 16];
         io.read_exact(&mut op)?;
@@ -717,6 +734,10 @@ impl MxfDemuxer {
                 typ,
                 body_sid,
                 index_sid,
+                body_offset,
+                essence_offset: 0,
+                essence_length: 0,
+                first_essence: None,
             });
             self.current_partition = Some(self.partitions.len() - 1);
         } else if let Some(pos) = self
@@ -909,9 +930,11 @@ impl MxfDemuxer {
                 body_sid: set.u32be(0x3f07).unwrap_or(0),
                 index_sid: set.u32be(0x3f06).unwrap_or(0),
                 edit_unit_byte_count: set.u32be(0x3f05).unwrap_or(0),
+                index_edit_rate: set.rational(0x3f0b).unwrap_or(Rational::new(0, 1)),
                 index_start_position: set.u64be(0x3f0c).unwrap_or(0),
                 index_duration: set.u64be(0x3f0d).unwrap_or(0),
                 entries,
+                offset: 0,
             });
         }
         segments.sort_by(|a, b| {
@@ -962,6 +985,7 @@ impl MxfDemuxer {
         }
         let mut ptses = vec![NOPTS_VALUE; total];
         let mut key_flags = vec![false; total];
+        let mut offsets = vec![0i8; total];
         let mut max_temporal: i32 = -128;
         let mut x: usize = 0;
         for s in &segs {
@@ -982,6 +1006,7 @@ impl MxfDemuxer {
                 key_flags[x] = entry.flags & 0x30 == 0;
                 let index = x as i64 + i64::from(offset);
                 if index >= 0 && (index as usize) < total {
+                    offsets[x] = offset as i8;
                     ptses[index as usize] = x as i64;
                 }
                 if offset > max_temporal {
@@ -991,11 +1016,398 @@ impl MxfDemuxer {
                 j += delta;
             }
         }
+        let mut display_key_flags = vec![false; total];
+        for (x, &p) in ptses.iter().enumerate() {
+            if p != NOPTS_VALUE
+                && let Ok(p) = usize::try_from(p)
+                && p < total
+            {
+                display_key_flags[p] = key_flags[x];
+            }
+        }
         Some(IndexPtes {
             ptses,
+            offsets,
             first_dts: i64::from(-max_temporal),
             key_flags,
+            display_key_flags,
         })
+    }
+
+    /// mxf_compute_index_tables(): fixes zero IndexDurations and invalid
+    /// IndexEditRates, then assigns each segment its absolute essence offset.
+    fn compute_index_offsets(&mut self) {
+        let track_info: Vec<(u32, Rational, i64)> = self
+            .tracks
+            .iter()
+            .map(|t| (t.index_sid, t.edit_rate, t.original_duration))
+            .collect();
+        let mut start = 0usize;
+        while start < self.segments.len() {
+            let index_sid = self.segments[start].index_sid;
+            let mut end = start + 1;
+            while end < self.segments.len() && self.segments[end].index_sid == index_sid {
+                end += 1;
+            }
+            let track = track_info.iter().find(|(sid, _, _)| *sid == index_sid);
+            let mut offset_temp: u64 = 0;
+            for k in start..end {
+                let seg = &mut self.segments[k];
+                if (seg.index_edit_rate.num <= 0 || seg.index_edit_rate.den <= 0)
+                    && let Some((_, edit_rate, _)) = track
+                {
+                    seg.index_edit_rate = *edit_rate;
+                }
+                seg.offset = offset_temp;
+                let segment_bytes =
+                    u64::from(seg.edit_unit_byte_count).saturating_mul(seg.index_duration);
+                offset_temp = offset_temp.saturating_add(segment_bytes);
+                if seg.index_duration == 0 {
+                    // Assume the first stream's duration is reasonable.
+                    if let Some((_, _, original_duration)) = track {
+                        seg.index_duration = (*original_duration).max(0) as u64;
+                    }
+                    break;
+                }
+            }
+            start = end;
+        }
+    }
+
+    /// mxf_compute_essence_containers(): figures out the essence offset and
+    /// length of each partition. Only partitions seen during the forward
+    /// header scan are known here, so partitions after the first essence KLV
+    /// keep zero lengths (accepted by mxf_absolute_bodysid_offset()).
+    fn compute_essence_containers(&mut self) {
+        for x in 0..self.partitions.len() {
+            let body_sid = self.partitions[x].body_sid;
+            if body_sid == 0 {
+                continue;
+            }
+            let wrapping = if self.op_atom {
+                Wrapping::Clip
+            } else {
+                self.tracks
+                    .iter()
+                    .find(|t| t.body_sid == body_sid && t.wrapping != Wrapping::Unknown)
+                    .map(|t| t.wrapping)
+                    .unwrap_or(Wrapping::Unknown)
+            };
+            let Some(klv) = self.partitions[x].first_essence.clone() else {
+                continue;
+            };
+            if wrapping == Wrapping::Clip {
+                self.partitions[x].essence_offset = klv.value_pos;
+                self.partitions[x].essence_length = klv.length;
+            } else {
+                self.partitions[x].essence_offset = klv.offset;
+                if x < self.partitions.len() - 1 {
+                    let next = self.partitions[x + 1].pack_ofs.saturating_sub(self.run_in);
+                    self.partitions[x].essence_length =
+                        next.saturating_sub(self.partitions[x].essence_offset);
+                }
+            }
+        }
+    }
+
+    /// mxf_absolute_bodysid_offset(): absolute file offset of an essence
+    /// container offset within a BodySID.
+    fn absolute_bodysid_offset(
+        &self,
+        body_sid: u32,
+        offset: u64,
+        partition_out: &mut Option<usize>,
+    ) -> Result<u64> {
+        let n = self.partitions.len() as i64;
+        let mut a: i64 = -1;
+        let mut b: i64 = n;
+        while b - a > 1 {
+            let m0 = (a + b) >> 1;
+            let mut m = m0;
+            while m < b && self.partitions[m as usize].body_sid != body_sid {
+                m += 1;
+            }
+            if m < b && self.partitions[m as usize].body_offset <= offset {
+                a = m;
+            } else {
+                b = m0;
+            }
+        }
+        if a >= 0 {
+            let p = &self.partitions[a as usize];
+            if p.first_essence.is_some()
+                && (p.essence_length == 0 || p.essence_length > offset - p.body_offset)
+            {
+                *partition_out = Some(a as usize);
+                return Ok(p.essence_offset + (offset - p.body_offset));
+            }
+        }
+        Err(Error::InvalidData)
+    }
+
+    /// mxf_edit_unit_absolute_offset(): EditUnit -> absolute file offset.
+    fn edit_unit_absolute_offset(
+        &self,
+        index_sid: u32,
+        edit_unit: i64,
+        edit_rate: Rational,
+        edit_unit_out: &mut i64,
+        offset_out: &mut i64,
+        partition_out: &mut Option<usize>,
+    ) -> Result<()> {
+        let segs: Vec<&IndexSegment> = self
+            .segments
+            .iter()
+            .filter(|s| s.index_sid == index_sid)
+            .collect();
+        if segs.is_empty() {
+            return Err(Error::InvalidData);
+        }
+        let first = segs[0];
+        let last = segs[segs.len() - 1];
+        let mut edit_unit = rescale_q(edit_unit, first.index_edit_rate, edit_rate);
+        let index_end = last
+            .index_start_position
+            .saturating_add(last.index_duration)
+            .min(i64::MAX as u64) as i64;
+        edit_unit = edit_unit
+            .min(index_end)
+            .max(first.index_start_position.min(i64::MAX as u64) as i64);
+        if edit_unit < 0 {
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        let index_duration = index_end - first.index_start_position as i64;
+        let mut i: i64 = 0;
+        if index_duration > 0 && edit_unit <= i64::MAX / segs.len() as i64 {
+            i = (segs.len() as i64 * edit_unit / index_duration).clamp(0, segs.len() as i64 - 1);
+        }
+        let mut dir: i64 = 0;
+        while i >= 0 && i < segs.len() as i64 {
+            let s = segs[i as usize];
+            let start = s.index_start_position.min(i64::MAX as u64) as i64;
+            let duration = s.index_duration.min(i64::MAX as u64) as i64;
+            if start <= edit_unit && edit_unit < start.saturating_add(duration) {
+                let mut index = edit_unit - start;
+                let mut offset_temp: i64 = s.offset.min(i64::MAX as u64) as i64;
+                if s.edit_unit_byte_count != 0 {
+                    offset_temp = offset_temp
+                        .checked_add(i64::from(s.edit_unit_byte_count).saturating_mul(index))
+                        .ok_or(Error::InvalidData)?;
+                } else {
+                    if s.entries.len() as i64 == 2 * duration + 1 {
+                        index *= 2; // Avid index
+                    }
+                    if index < 0 || index >= s.entries.len() as i64 {
+                        return Err(Error::InvalidData);
+                    }
+                    offset_temp =
+                        s.entries[index as usize].stream_offset.min(i64::MAX as u64) as i64;
+                }
+                *edit_unit_out = rescale_q(edit_unit, edit_rate, s.index_edit_rate);
+                if offset_temp < 0 {
+                    return Err(Error::InvalidData);
+                }
+                *offset_out =
+                    self.absolute_bodysid_offset(s.body_sid, offset_temp as u64, partition_out)?
+                        as i64;
+                return Ok(());
+            } else if dir == 0 {
+                dir = if edit_unit < start { -1 } else { 1 };
+            }
+            i += dir;
+        }
+        debug!(index_sid, edit_unit, "failed to map EditUnit to an offset");
+        Err(Error::InvalidData)
+    }
+
+    /// mxf_get_next_track_edit_unit(): smallest edit unit whose absolute
+    /// offset is >= current_offset.
+    fn get_next_track_edit_unit(&self, track_index: usize, current_offset: i64) -> Result<i64> {
+        let track = &self.tracks[track_index];
+        if track.index_sid == 0 || track.original_duration <= 0 {
+            return Err(Error::InvalidData);
+        }
+        let mut a: i64 = -1;
+        let mut b: i64 = track.original_duration;
+        while b - 1 > a {
+            let m = (((a as u64).wrapping_add(b as u64)) >> 1) as i64;
+            let mut eu = 0i64;
+            let mut off = 0i64;
+            let mut part = None;
+            self.edit_unit_absolute_offset(
+                track.index_sid,
+                m,
+                track.edit_rate,
+                &mut eu,
+                &mut off,
+                &mut part,
+            )?;
+            if off < current_offset {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+        Ok(b)
+    }
+
+    /// mxf_compute_sample_count(): edit unit -> sample count for a stream.
+    fn compute_sample_count(&self, track_index: usize, edit_unit: i64) -> i64 {
+        let track = &self.tracks[track_index];
+        if track.media_type != MediaType::Audio {
+            return edit_unit;
+        }
+        rescale_q(edit_unit, track.stream_time_base.invert(), track.edit_rate)
+    }
+
+    /// ff_index_search_timestamp() over the fake index built from IndexPTSes.
+    fn index_search_timestamp(pt: &IndexPtes, wanted: i64, flags: SeekFlags) -> Result<usize> {
+        let nb = pt.ptses.len() as i64;
+        let mut a: i64 = -1;
+        let mut b: i64 = nb;
+        while b - a > 1 {
+            let m = (a + b) >> 1;
+            if m >= wanted {
+                b = m;
+            } else {
+                a = m;
+            }
+        }
+        let backward = flags.contains(SeekFlags::BACKWARD);
+        let mut m = if backward { a } else { b };
+        if !flags.contains(SeekFlags::ANY) {
+            while m >= 0
+                && m < nb
+                && !pt
+                    .display_key_flags
+                    .get(m as usize)
+                    .copied()
+                    .unwrap_or(false)
+            {
+                m += if backward { -1 } else { 1 };
+            }
+        }
+        if m < 0 || m >= nb {
+            return Err(Error::InvalidData);
+        }
+        Ok(m as usize)
+    }
+
+    /// Index-table driven seek, ported from mxf_read_seek().
+    fn seek_with_index(
+        &mut self,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        mut sample_time: i64,
+        flags: SeekFlags,
+    ) -> Result<()> {
+        if stream_index >= self.tracks.len() || !io.is_seekable() {
+            return Err(Error::InvalidData);
+        }
+        let mut st = stream_index;
+        if self.tracks[st].media_type == MediaType::Audio {
+            sample_time = rescale_q(
+                sample_time,
+                self.tracks[st].stream_time_base,
+                self.tracks[st].edit_rate.invert(),
+            );
+        }
+        if self.segments.is_empty() {
+            // FFmpeg falls back to a rudimentary byte seek based on
+            // AVFormatContext.bit_rate, which this demuxer does not know.
+            return Err(Error::PatchwelcomeNotImplemented);
+        }
+        let first_index_sid = self.segments[0].index_sid;
+        if self.tracks[st].index_sid != first_index_sid {
+            let mut remapped = None;
+            for i in 0..self.tracks.len() {
+                if self.tracks[i].index_sid == first_index_sid {
+                    sample_time = rescale_q(
+                        sample_time,
+                        self.tracks[i].edit_rate,
+                        self.tracks[st].edit_rate,
+                    );
+                    remapped = Some(i);
+                    break;
+                }
+            }
+            match remapped {
+                Some(i) => st = i,
+                None => return Err(Error::InvalidData),
+            }
+        }
+        sample_time = sample_time.max(0);
+        let pt = self.tracks[st].ptses.clone();
+        if let Some(pt) = &pt {
+            if !flags.contains(SeekFlags::ANY)
+                && flags.contains(SeekFlags::BACKWARD)
+                && pt.ptses.first().copied().unwrap_or(NOPTS_VALUE) != NOPTS_VALUE
+            {
+                let pts0 = pt.ptses[0];
+                if sample_time < pts0
+                    && pt
+                        .display_key_flags
+                        .get(pts0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    sample_time = pts0;
+                }
+            }
+            sample_time = Self::index_search_timestamp(pt, sample_time, flags)? as i64;
+            if let Some(&o) = pt.offsets.get(sample_time as usize) {
+                sample_time += i64::from(o);
+            }
+        } else {
+            // No IndexEntryArray (one or more CBR segments): don't seek past
+            // the end.
+            sample_time = sample_time.min(self.tracks[st].original_duration - 1);
+        }
+
+        let mut edit_unit = 0i64;
+        let mut seekpos = 0i64;
+        let mut partition = None;
+        self.edit_unit_absolute_offset(
+            first_index_sid,
+            sample_time,
+            self.tracks[st].edit_rate,
+            &mut edit_unit,
+            &mut seekpos,
+            &mut partition,
+        )?;
+        sample_time = edit_unit;
+
+        for i in 0..self.tracks.len() {
+            if !self.tracks[i].active {
+                continue;
+            }
+            let track_edit_unit = if i == st {
+                sample_time
+            } else {
+                self.get_next_track_edit_unit(i, seekpos)
+                    .unwrap_or(sample_time)
+            };
+            self.tracks[i].counter = self.compute_sample_count(i, track_edit_unit);
+        }
+
+        self.current_klv_remaining = 0;
+        self.current_klv_stream = None;
+        if self.tracks[st].wrapping == Wrapping::Clip
+            && let Some(pi) = partition
+            && let Some(klv) = self.partitions[pi].first_essence.clone()
+        {
+            let next = klv.next as i64;
+            if seekpos < next - klv.length as i64 || seekpos >= next {
+                return Err(Error::InvalidData);
+            }
+            if let Some(si) = self.stream_index_for_klv(&klv) {
+                self.current_klv_remaining = klv.next - seekpos as u64;
+                self.current_klv_stream = Some(si);
+            }
+        }
+        io.seek(seekpos as u64)?;
+        trace!(seekpos, sample_time, "MXF index seek");
+        Ok(())
     }
 
     fn resolve_timecode(&self, track: &RawSet, seq: &RawSet, metadata: &mut Metadata) {
@@ -1254,6 +1666,8 @@ impl MxfDemuxer {
                     ptses: None,
                     edit_units_per_packet: 1,
                     bytes_per_unit: 0,
+                    original_duration: -1,
+                    stream_time_base: edit_rate.invert(),
                 });
                 continue;
             }
@@ -1506,6 +1920,8 @@ impl MxfDemuxer {
                 ptses: None,
                 edit_units_per_packet,
                 bytes_per_unit,
+                original_duration: duration_edit.unwrap_or(-1),
+                stream_time_base: stream_tb,
             });
         }
 
@@ -1683,6 +2099,11 @@ impl Demuxer for MxfDemuxer {
                 if self.current_partition.is_none() {
                     return Err(Error::InvalidData);
                 }
+                if let Some(pi) = self.current_partition
+                    && self.partitions[pi].first_essence.is_none()
+                {
+                    self.partitions[pi].first_essence = Some(klv.clone());
+                }
                 if essence_offset == 0 {
                     essence_offset = klv.offset;
                     self.essence_offset = klv.offset;
@@ -1725,6 +2146,8 @@ impl Demuxer for MxfDemuxer {
             }
         }
         self.tracks = tracks;
+        self.compute_index_offsets();
+        self.compute_essence_containers();
         self.header_read = true;
         io.seek(self.essence_offset)?;
         trace!(
@@ -1813,12 +2236,15 @@ impl Demuxer for MxfDemuxer {
 
     fn seek(
         &mut self,
-        _io: &mut BufferedIo,
-        _stream_index: usize,
-        _timestamp: i64,
-        _flags: SeekFlags,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        timestamp: i64,
+        flags: SeekFlags,
     ) -> Result<()> {
-        Err(Error::PatchwelcomeNotImplemented)
+        if !self.header_read {
+            return Err(Error::InvalidData);
+        }
+        self.seek_with_index(io, stream_index, timestamp, flags)
     }
 }
 
