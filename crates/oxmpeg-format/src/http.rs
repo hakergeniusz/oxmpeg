@@ -1,18 +1,23 @@
-//! HTTP/1.1 read-only protocol for `http://` URLs.
+//! HTTP/1.1 and HTTPS read-only protocol for `http://` and `https://` URLs.
 //!
-//! Ported from FFmpeg's `libavformat/http.c` for the subset oxmpeg needs:
-//! a plain GET request, byte-range seeking by reconnecting with a new
-//! `Range` header, chunked transfer decoding, bounded reconnects after a
-//! dropped or truncated response, and cooperative cancellation through
+//! Ported from FFmpeg's `libavformat/http.c` and `libavformat/tls.c` for the
+//! subset oxmpeg needs: a plain GET request, byte-range seeking by reconnecting
+//! with a new `Range` header, chunked transfer decoding, bounded reconnects
+//! after a dropped or truncated response, and cooperative cancellation through
 //! [`Interrupt`].
 //!
-//! HTTPS is deliberately not handled here: the workspace dependency tree has
-//! no TLS crate, so `https://` URLs are rejected by [`crate::protocol::open_url`]
-//! with an explicit error instead of silently failing. Wiring in a TLS backend
-//! (for example rustls) is the only missing piece for HTTPS.
+//! HTTPS runs the same HTTP framing over a rustls client. Certificate chain
+//! and hostname verification are ON by default (FFmpeg's `tls_verify`,
+//! default 1). Verification can be turned off only explicitly, mirroring
+//! FFmpeg's `tls_verify=0`, through [`HttpOptions::insecure`]; a custom CA
+//! bundle replaces the system trust store through [`HttpOptions::ca_file`]
+//! (FFmpeg's `ca_file`/`cafile`). Redirects from `https://` down to `http://`
+//! are refused so a redirect cannot silently drop TLS.
 
 use std::io::{BufReader, Read, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxmpeg_core::error::{Error, Result};
@@ -38,6 +43,9 @@ const MAX_RECONNECTS: u32 = 4;
 /// Base delay before a reconnect; doubled per consecutive failure. Kept short
 /// because a reconnect is a resume, not a fresh start.
 const RECONNECT_DELAY: Duration = Duration::from_millis(20);
+/// Overall budget for one TLS handshake. Socket polls are short so an
+/// [`Interrupt`] is observed promptly; this bounds a peer that never finishes.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Return [`Error::Interrupted`] if the caller cancelled the transfer.
 fn check_interrupt(interrupt: &Option<Interrupt>) -> Result<()> {
@@ -74,9 +82,76 @@ fn is_transient(error: &Error) -> bool {
     }
 }
 
-/// A parsed `http://` URL.
+/// URL scheme of an HTTP resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    /// Port used when the URL does not spell one out.
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+
+    /// Scheme name as it appears in a URL.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+}
+
+/// Options for opening an HTTP(S) URL, mirroring FFmpeg's `http`/`tls`
+/// options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpOptions {
+    /// Verify the peer certificate chain and hostname (FFmpeg's
+    /// `tls_verify`/`verify`, default 1).
+    pub tls_verify: bool,
+    /// PEM CA bundle to trust instead of the system store (FFmpeg's
+    /// `ca_file`/`cafile`). Ignored when `tls_verify` is false.
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Default for HttpOptions {
+    fn default() -> Self {
+        Self {
+            tls_verify: true,
+            ca_file: None,
+        }
+    }
+}
+
+impl HttpOptions {
+    /// Disable certificate verification (FFmpeg's `tls_verify=0`).
+    ///
+    /// Only for self-signed servers; the connection is then vulnerable to
+    /// anyone who can intercept it.
+    pub fn insecure() -> Self {
+        Self {
+            tls_verify: false,
+            ..Self::default()
+        }
+    }
+
+    /// Trust `ca_file` instead of the system trust store (FFmpeg's
+    /// `ca_file`).
+    pub fn with_ca_file(mut self, ca_file: impl Into<PathBuf>) -> Self {
+        self.ca_file = Some(ca_file.into());
+        self
+    }
+}
+
+/// A parsed `http://` or `https://` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpUrl {
+    pub scheme: Scheme,
     pub host: String,
     pub port: u16,
     /// Path plus query string, always starting with `/`.
@@ -86,15 +161,21 @@ pub struct HttpUrl {
 }
 
 impl HttpUrl {
-    /// Parse an absolute `http://` URL.
+    /// Parse an absolute `http://` or `https://` URL.
     pub fn parse(url: &str) -> Result<Self> {
-        if !url
+        let (scheme, rest) = if url
             .get(..7)
             .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
         {
+            (Scheme::Http, &url[7..])
+        } else if url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            (Scheme::Https, &url[8..])
+        } else {
             return Err(Error::ProtocolNotFound);
-        }
-        let rest = &url[7..];
+        };
 
         let (authority, mut path) = match rest.find(['/', '?', '#']) {
             Some(i) => (&rest[..i], rest[i..].to_string()),
@@ -123,7 +204,7 @@ impl HttpUrl {
             let end = bracketed.find(']').ok_or(Error::InvalidArgument)?;
             let host = &bracketed[..end];
             let port = match &bracketed[end + 1..] {
-                "" => 80,
+                "" => scheme.default_port(),
                 p => p
                     .strip_prefix(':')
                     .and_then(|p| p.parse::<u16>().ok())
@@ -135,16 +216,23 @@ impl HttpUrl {
                 let port = port.parse::<u16>().map_err(|_| Error::InvalidArgument)?;
                 (host.to_string(), port)
             } else {
-                (authority.to_string(), 80)
+                (authority.to_string(), scheme.default_port())
             }
         } else {
-            (authority.to_string(), 80)
+            (authority.to_string(), scheme.default_port())
         };
         if host.is_empty() {
             return Err(Error::InvalidArgument);
         }
+        // A Host header is built from these bytes; refuse controls and
+        // whitespace so a crafted URL cannot split the request (FFmpeg checks
+        // the hostname for CR/LF in http.c).
+        if host.bytes().any(|b| b <= b' ' || b == 0x7f) {
+            return Err(Error::InvalidArgument);
+        }
 
         Ok(Self {
+            scheme,
             host,
             port,
             path: escape_path(&path),
@@ -197,10 +285,177 @@ struct ResponseHead {
     location: Option<String>,
 }
 
+/// One HTTP connection: plain TCP, or TLS layered over TCP.
+enum HttpStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+impl std::fmt::Debug for HttpStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(stream) => f.debug_tuple("Plain").field(stream).finish(),
+            Self::Tls(_) => f.write_str("Tls(..)"),
+        }
+    }
+}
+
+/// rustls crypto provider used for every HTTPS connection.
+///
+/// rustls 0.23.48 deprecated ring's provider because ring has no
+/// post-quantum key exchange; aws-lc-rs would need a cmake-driven C build for
+/// a forward-looking property, so ring stays until that changes.
+#[expect(deprecated)]
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Build the TLS client configuration for `options`.
+///
+/// Verification is the default: roots come from `ca_file` when set and from
+/// the platform store otherwise. Disabling it is the only path that installs
+/// the accept-anything verifier.
+fn tls_client_config(options: &HttpOptions) -> Result<Arc<rustls::ClientConfig>> {
+    let provider = crypto_provider();
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Other(format!("TLS configuration failed: {e}")))?;
+    let config = if options.tls_verify {
+        builder
+            .with_root_certificates(load_roots(options.ca_file.as_deref())?)
+            .with_no_client_auth()
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate { provider }))
+            .with_no_client_auth()
+    };
+    Ok(Arc::new(config))
+}
+
+/// Load trust anchors from `ca_file`, or the platform store when it is unset.
+fn load_roots(ca_file: Option<&Path>) -> Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    match ca_file {
+        Some(path) => {
+            let data = std::fs::read(path).map_err(|e| {
+                Error::from(e).with_context(format!("failed to read CA file '{}'", path.display()))
+            })?;
+            let mut reader = std::io::BufReader::new(&data[..]);
+            let mut count = 0usize;
+            for cert in rustls_pemfile::certs(&mut reader) {
+                let cert = cert.map_err(|e| {
+                    Error::Other(format!("invalid CA file '{}': {e}", path.display()))
+                })?;
+                roots.add(cert).map_err(|e| {
+                    Error::Other(format!(
+                        "invalid CA certificate in '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+                count += 1;
+            }
+            if count == 0 {
+                return Err(Error::Other(format!(
+                    "no CA certificates found in '{}'",
+                    path.display()
+                )));
+            }
+        }
+        None => {
+            let native = rustls_native_certs::load_native_certs();
+            for cert in native.certs {
+                let _ = roots.add(cert);
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// Certificate verifier used only when the caller explicitly disables
+/// verification (FFmpeg's `tls_verify=0`). It still checks the handshake
+/// signature so the connection is bound to the presented key.
+#[derive(Debug)]
+struct AcceptAnyCertificate {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// An open HTTP response body.
 #[derive(Debug)]
 struct HttpConn {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<HttpStream>,
     /// Remaining body bytes for identity transfer; `None` = until EOF.
     remaining: Option<u64>,
     /// Absolute resource position one past the last byte this response
@@ -221,6 +476,8 @@ struct HttpConn {
 #[derive(Debug)]
 pub struct HttpIo {
     url: HttpUrl,
+    /// TLS and trust options, fixed for the lifetime of the connection.
+    options: HttpOptions,
     conn: Option<HttpConn>,
     /// Logical position in the resource.
     pos: u64,
@@ -234,11 +491,17 @@ pub struct HttpIo {
 }
 
 impl HttpIo {
-    /// Connect to `url` and send the first GET request.
+    /// Connect to `url` with default options (TLS verification on).
     pub fn open(url: &str) -> Result<Self> {
+        Self::open_with_options(url, HttpOptions::default())
+    }
+
+    /// Connect to `url`, honoring `options`.
+    pub fn open_with_options(url: &str, options: HttpOptions) -> Result<Self> {
         let url = HttpUrl::parse(url)?;
         let mut io = Self {
             url,
+            options,
             conn: None,
             pos: 0,
             size: None,
@@ -351,8 +614,9 @@ impl HttpIo {
         }
     }
 
-    /// Resolve, connect and send one GET, returning the response head.
-    fn send_request(&self, offset: u64) -> Result<(BufReader<TcpStream>, ResponseHead)> {
+    /// Resolve, connect, negotiate TLS when the URL is `https`, and send one
+    /// GET, returning the response head.
+    fn send_request(&self, offset: u64) -> Result<(BufReader<HttpStream>, ResponseHead)> {
         let addrs = (self.url.host.as_str(), self.url.port)
             .to_socket_addrs()
             .map_err(Error::from)?;
@@ -378,6 +642,11 @@ impl HttpIo {
         stream.set_read_timeout(Some(POLL_TIMEOUT))?;
         stream.set_write_timeout(Some(POLL_TIMEOUT))?;
 
+        let mut stream = match self.url.scheme {
+            Scheme::Http => HttpStream::Plain(stream),
+            Scheme::Https => HttpStream::Tls(Box::new(self.tls_handshake(stream)?)),
+        };
+
         let request = format!(
             "GET {} HTTP/1.1\r\n\
              Host: {}\r\n\
@@ -388,7 +657,6 @@ impl HttpIo {
              \r\n",
             self.url.path, self.url.authority
         );
-        let mut stream = stream;
         self.write_all(&mut stream, request.as_bytes())?;
 
         let mut reader = BufReader::new(stream);
@@ -396,8 +664,44 @@ impl HttpIo {
         Ok((reader, head))
     }
 
+    /// Wrap `tcp` in TLS for the URL host and complete the handshake.
+    ///
+    /// The host is both the SNI name and the name the certificate is checked
+    /// against (rustls omits SNI for IP literals per RFC 6066 but still checks
+    /// the certificate's IP address SAN). With verification disabled the
+    /// handshake only checks that the peer proves possession of its key.
+    fn tls_handshake(
+        &self,
+        tcp: TcpStream,
+    ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+        let config = tls_client_config(&self.options)?;
+        let server_name = rustls::pki_types::ServerName::try_from(self.url.host.clone())
+            .map_err(|_| Error::Other(format!("invalid TLS server name '{}'", self.url.host)))?;
+        let conn = rustls::ClientConnection::new(config, server_name)
+            .map_err(|e| Error::Other(format!("TLS setup failed: {e}")))?;
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        let deadline = Instant::now() + TLS_HANDSHAKE_TIMEOUT;
+        while stream.conn.is_handshaking() {
+            check_interrupt(&self.interrupt)?;
+            if Instant::now() >= deadline {
+                return Err(Error::Io(std::io::ErrorKind::TimedOut));
+            }
+            match stream.conn.complete_io(&mut stream.sock) {
+                Ok(_) => {}
+                Err(e) if is_poll_timeout(&e) => continue,
+                Err(e) => {
+                    return Err(Error::Other(format!(
+                        "TLS handshake with {} failed: {e}",
+                        self.url.host
+                    )));
+                }
+            }
+        }
+        Ok(stream)
+    }
+
     /// Write the whole request, observing timeouts and cancellation.
-    fn write_all(&self, stream: &mut TcpStream, mut data: &[u8]) -> Result<()> {
+    fn write_all(&self, stream: &mut HttpStream, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
             check_interrupt(&self.interrupt)?;
             match stream.write(data) {
@@ -519,7 +823,7 @@ impl HttpIo {
 
 /// Read from a socket, retrying poll timeouts until data, EOF or cancel.
 fn read_retry(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<HttpStream>,
     interrupt: &Option<Interrupt>,
     buf: &mut [u8],
 ) -> Result<usize> {
@@ -535,7 +839,7 @@ fn read_retry(
 
 /// Read a line of the chunked framing, retrying poll timeouts.
 fn read_line_retry(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<HttpStream>,
     interrupt: &Option<Interrupt>,
 ) -> Result<Vec<u8>> {
     let mut line = Vec::new();
@@ -564,7 +868,7 @@ fn read_line_retry(
 
 /// Follow one HTTP response, skipping interim 1xx replies.
 fn read_response_head(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<HttpStream>,
     interrupt: &Option<Interrupt>,
 ) -> Result<ResponseHead> {
     loop {
@@ -619,7 +923,7 @@ fn read_response_head(
 
 /// Read one CRLF-terminated header line, observing cancellation.
 fn read_header_line(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<HttpStream>,
     interrupt: &Option<Interrupt>,
 ) -> Result<String> {
     let mut line = Vec::new();
@@ -680,13 +984,31 @@ fn parse_content_range(value: &str, head: &mut ResponseHead) -> Result<()> {
 }
 
 /// Resolve a `Location` header against the URL it arrived from.
+///
+/// An absolute `http://` or `https://` location replaces the URL; a
+/// scheme-relative `//host/path` keeps the current scheme; anything else is a
+/// path relative to the current one. A redirect from `https://` down to plain
+/// `http://` is refused: following it would silently drop TLS for the rest of
+/// the transfer.
 fn resolve_location(base: &HttpUrl, location: &str) -> Result<HttpUrl> {
-    if location
+    let is_http = location
         .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-    {
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    let is_https = location
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if is_http || is_https {
+        if base.scheme == Scheme::Https && is_http {
+            return Err(Error::Other(
+                "refusing redirect from https:// to http://".into(),
+            ));
+        }
         return HttpUrl::parse(location);
     }
+    if let Some(rest) = location.strip_prefix("//") {
+        return HttpUrl::parse(&format!("{}://{rest}", base.scheme.as_str()));
+    }
+
     let (path, query) = match location.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (location, None),
@@ -706,7 +1028,7 @@ fn resolve_location(base: &HttpUrl, location: &str) -> Result<HttpUrl> {
         None => path,
     };
     let authority = &base.authority;
-    HttpUrl::parse(&format!("http://{authority}{path}"))
+    HttpUrl::parse(&format!("{}://{authority}{path}", base.scheme.as_str()))
 }
 
 impl IoContext for HttpIo {
@@ -849,6 +1171,14 @@ impl IoContext for HttpIo {
     }
 }
 
+/// Open an HTTP(S) URL read-only, with default TLS options.
+fn open_http(url: &str, flags: ProtocolFlags) -> Result<Box<dyn IoContext>> {
+    if flags.write {
+        return Err(Error::Other("HTTP protocol is read-only".into()));
+    }
+    Ok(Box::new(HttpIo::open(url)?))
+}
+
 /// Protocol handler for the `http` scheme.
 pub struct HttpProtocol;
 
@@ -858,14 +1188,26 @@ impl Protocol for HttpProtocol {
     }
 
     fn open(&self, url: &str, flags: ProtocolFlags) -> Result<Box<dyn IoContext>> {
-        if flags.write {
-            return Err(Error::Other("HTTP protocol is read-only".into()));
-        }
-        Ok(Box::new(HttpIo::open(url)?))
+        open_http(url, flags)
     }
 }
 
 inventory::submit!(&HttpProtocol as &dyn Protocol);
+
+/// Protocol handler for the `https` scheme (HTTP over TLS).
+pub struct HttpsProtocol;
+
+impl Protocol for HttpsProtocol {
+    fn name(&self) -> &'static str {
+        "https"
+    }
+
+    fn open(&self, url: &str, flags: ProtocolFlags) -> Result<Box<dyn IoContext>> {
+        open_http(url, flags)
+    }
+}
+
+inventory::submit!(&HttpsProtocol as &dyn Protocol);
 
 #[cfg(test)]
 mod tests {
@@ -938,8 +1280,138 @@ mod tests {
         }
     }
 
+    /// Self-signed certificate plus key for the HTTPS test server.
+    struct TestCertificate {
+        cert: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+        /// PEM encoding, for the `ca_file` tests.
+        pem: String,
+    }
+
+    /// Generate a self-signed certificate valid for `names`.
+    fn test_certificate(names: &[&str]) -> TestCertificate {
+        let params = rcgen::CertificateParams::new(
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        TestCertificate {
+            cert: cert.der().clone(),
+            key: rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            pem: cert.pem(),
+        }
+    }
+
+    /// Server config presenting `cert`.
+    fn tls_server_config(cert: &TestCertificate) -> Arc<rustls::ServerConfig> {
+        let config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.clone()], cert.key.clone_key())
+            .unwrap();
+        Arc::new(config)
+    }
+
+    /// Minimal HTTPS server used by the TLS tests.
+    struct TlsTestServer {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl TlsTestServer {
+        fn start(
+            config: Arc<rustls::ServerConfig>,
+            handler: impl Fn(
+                &ServerRequest,
+                &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+            ) + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let handler = Arc::new(handler);
+            let thread = thread::spawn(move || {
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((tcp, _)) => {
+                            tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                            tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                            let Ok(conn) = rustls::ServerConnection::new(Arc::clone(&config))
+                            else {
+                                continue;
+                            };
+                            let mut stream = rustls::StreamOwned::new(conn, tcp);
+                            if let Some(request) = read_request(&mut stream) {
+                                handler(&request, &mut stream);
+                            }
+                            stream.conn.send_close_notify();
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        /// URL for `path`; the certificate must cover `localhost`.
+        fn url(&self, path: &str) -> String {
+            format!("https://localhost:{}{path}", self.addr.port())
+        }
+    }
+
+    impl Drop for TlsTestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// PEM CA file that removes itself at the end of the test.
+    struct TempCaFile(PathBuf);
+
+    impl TempCaFile {
+        fn new(name: &str, pem: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "oxmpeg-https-test-{}-{name}.pem",
+                std::process::id()
+            ));
+            std::fs::write(&path, pem).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempCaFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     /// Read one CRLF-terminated line from the test connection.
-    fn read_http_line(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    fn read_http_line(stream: &mut impl Read) -> Option<Vec<u8>> {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         loop {
@@ -956,7 +1428,7 @@ mod tests {
         Some(line)
     }
 
-    fn read_request(stream: &mut TcpStream) -> Option<ServerRequest> {
+    fn read_request(stream: &mut impl Read) -> Option<ServerRequest> {
         let request_line = read_http_line(stream)?;
         let request_line = String::from_utf8_lossy(&request_line);
         let path = request_line.split_whitespace().nth(1)?.to_string();
@@ -977,7 +1449,7 @@ mod tests {
     }
 
     fn write_response(
-        stream: &mut TcpStream,
+        stream: &mut impl Write,
         status: &str,
         headers: &[(&str, String)],
         body: &[u8],
@@ -993,7 +1465,7 @@ mod tests {
     }
 
     /// Reply like a range-capable server.
-    fn serve_range(request: &ServerRequest, stream: &mut TcpStream, data: &[u8]) {
+    fn serve_range(request: &ServerRequest, stream: &mut impl Write, data: &[u8]) {
         let start = request.range.unwrap_or(0).min(data.len() as u64) as usize;
         let body = &data[start..];
         write_response(
@@ -1033,8 +1505,16 @@ mod tests {
         assert_eq!(url.host, "::1");
         assert_eq!(url.port, 9000);
 
-        assert!(HttpUrl::parse("https://example.com/x").is_err());
+        let url = HttpUrl::parse("https://example.com/x").unwrap();
+        assert_eq!(url.scheme, Scheme::Https);
+        assert_eq!(url.port, 443);
+        assert_eq!(url.path, "/x");
+
+        assert!(HttpUrl::parse("ftp://example.com/x").is_err());
         assert!(HttpUrl::parse("http:///x").is_err());
+        // A host with whitespace or controls would split the request line.
+        assert!(HttpUrl::parse("http://exa mple.com/x").is_err());
+        assert!(HttpUrl::parse("http://example.com\r\nX: y/x").is_err());
     }
 
     #[test]
@@ -1394,5 +1874,153 @@ mod tests {
         let mut buf = [0u8; 4];
         let n = io.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"6789");
+    }
+
+    /// Reply `body` to one HTTPS request.
+    fn serve_secret(
+        stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+        body: &[u8],
+    ) {
+        write_response(
+            stream,
+            "200 OK",
+            &[
+                ("Content-Length", body.len().to_string()),
+                ("Connection", "close".to_string()),
+            ],
+            body,
+        );
+    }
+
+    /// A self-signed certificate is rejected without an explicit opt-out:
+    /// verification is the default, not an option.
+    #[test]
+    fn https_rejects_untrusted_certificate_by_default() {
+        let cert = test_certificate(&["localhost"]);
+        let server = TlsTestServer::start(tls_server_config(&cert), |_req, stream| {
+            serve_secret(stream, b"secret");
+        });
+
+        let err = HttpIo::open(&server.url("/x")).unwrap_err();
+        assert!(
+            err.to_string().contains("TLS handshake"),
+            "expected a certificate failure, got: {err}"
+        );
+    }
+
+    /// The explicit `tls_verify=0` equivalent accepts the same certificate.
+    #[test]
+    fn https_insecure_option_accepts_self_signed_certificate() {
+        let cert = test_certificate(&["localhost"]);
+        let server = TlsTestServer::start(tls_server_config(&cert), |_req, stream| {
+            serve_secret(stream, b"secret");
+        });
+
+        let mut io = HttpIo::open_with_options(&server.url("/x"), HttpOptions::insecure()).unwrap();
+        assert_eq!(read_to_end(&mut io), b"secret");
+    }
+
+    /// `ca_file` replaces the system store, so the same self-signed
+    /// certificate is trusted when it is supplied explicitly.
+    #[test]
+    fn https_ca_file_trusts_self_signed_certificate() {
+        let cert = test_certificate(&["localhost"]);
+        let ca = TempCaFile::new("trusted", &cert.pem);
+        let server = TlsTestServer::start(tls_server_config(&cert), |_req, stream| {
+            serve_secret(stream, b"secret");
+        });
+
+        let options = HttpOptions::default().with_ca_file(ca.path());
+        let mut io = HttpIo::open_with_options(&server.url("/x"), options).unwrap();
+        assert_eq!(read_to_end(&mut io), b"secret");
+    }
+
+    /// Trusting the CA does not skip the hostname check: a certificate for
+    /// another name is still rejected.
+    #[test]
+    fn https_ca_file_still_enforces_hostname() {
+        let cert = test_certificate(&["wrong.example"]);
+        let ca = TempCaFile::new("mismatch", &cert.pem);
+        let server = TlsTestServer::start(tls_server_config(&cert), |_req, stream| {
+            serve_secret(stream, b"secret");
+        });
+
+        let options = HttpOptions::default().with_ca_file(ca.path());
+        let err = HttpIo::open_with_options(&server.url("/x"), options).unwrap_err();
+        assert!(
+            err.to_string().contains("TLS handshake"),
+            "expected a hostname failure, got: {err}"
+        );
+    }
+
+    /// An HTTPS response cannot redirect down to plain HTTP.
+    #[test]
+    fn https_redirect_to_http_is_refused() {
+        let cert = test_certificate(&["localhost"]);
+        let server = TlsTestServer::start(tls_server_config(&cert), |_req, stream| {
+            write_response(
+                stream,
+                "302 Found",
+                &[
+                    ("Location", "http://127.0.0.1:1/target".to_string()),
+                    ("Content-Length", "0".to_string()),
+                ],
+                b"",
+            );
+        });
+
+        let err =
+            HttpIo::open_with_options(&server.url("/x"), HttpOptions::insecure()).unwrap_err();
+        assert!(
+            matches!(&err, Error::Other(message) if message.contains("redirect from https:// to http://")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// SNI carries the DNS host name so virtual hosts can pick a certificate.
+    #[test]
+    fn https_sends_sni_for_dns_names() {
+        let cert = test_certificate(&["localhost"]);
+        let signing_key =
+            rustls::crypto::ring::sign::any_supported_type(&cert.key.clone_key()).unwrap();
+        let certified = Arc::new(rustls::sign::CertifiedKey::new(
+            vec![cert.cert.clone()],
+            signing_key,
+        ));
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let resolver = Arc::new(RecordingResolver {
+            key: certified,
+            seen: Arc::clone(&seen),
+        });
+        let config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+
+        let server = TlsTestServer::start(Arc::new(config), |_req, stream| {
+            serve_secret(stream, b"secret");
+        });
+        let mut io = HttpIo::open_with_options(&server.url("/x"), HttpOptions::insecure()).unwrap();
+        assert_eq!(read_to_end(&mut io), b"secret");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("localhost"));
+    }
+
+    /// Resolver that serves one key and records the SNI name of each
+    /// ClientHello.
+    #[derive(Debug)]
+    struct RecordingResolver {
+        key: Arc<rustls::sign::CertifiedKey>,
+        seen: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl rustls::server::ResolvesServerCert for RecordingResolver {
+        fn resolve(
+            &self,
+            hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            *self.seen.lock().unwrap() = hello.server_name().map(str::to_string);
+            Some(Arc::clone(&self.key))
+        }
     }
 }
