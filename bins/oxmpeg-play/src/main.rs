@@ -4,7 +4,7 @@ mod subtitle;
 
 use std::collections::VecDeque;
 use std::env;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -400,6 +400,7 @@ struct App {
     audio_pts_shared: Arc<AtomicU64>,
     audio_samples_written: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
     rb_prod: <HeapRb<f32> as Split>::Prod,
     audio_stream: Option<cpal::Stream>,
 
@@ -420,6 +421,7 @@ struct App {
     pause: PauseState,
     pause_start: Option<Instant>,
     current_volume: f32,
+    current_muted: bool,
     has_first_frame: bool,
     /// PTS of the last displayed video frame, used as the position for
     /// relative seeks when audio is not the master.
@@ -495,6 +497,9 @@ fn main() {
     let mut seek_cases: Vec<SeekCase> = Vec::new();
     let mut seek_tolerance = 2.0f64;
     let mut av_bound = 0.5f64;
+    let mut audio_device: Option<String> = None;
+    let mut volume_percent = 100.0f32;
+    let mut start_muted = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -566,6 +571,26 @@ fn main() {
                     std::process::exit(1);
                 });
             }
+            "--audio-device" => {
+                i += 1;
+                audio_device = Some(args.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--audio-device requires a device name or \"list\"");
+                    std::process::exit(1);
+                }));
+            }
+            "--volume" => {
+                i += 1;
+                let v: f32 = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--volume requires a number between 0 and 100");
+                    std::process::exit(1);
+                });
+                if !(0.0..=100.0).contains(&v) {
+                    eprintln!("--volume must be between 0 and 100 (got {v})");
+                    std::process::exit(1);
+                }
+                volume_percent = v;
+            }
+            "--mute" => start_muted = true,
             s if s.starts_with('-') => {
                 eprintln!("Unknown option: {s}");
                 std::process::exit(1);
@@ -577,9 +602,20 @@ fn main() {
         i += 1;
     }
 
+    // `--audio-device list` prints the available output devices and exits;
+    // no input file is needed.
+    if audio_device.as_deref() == Some("list") {
+        if let Err(e) = list_audio_devices() {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let file = file.unwrap_or_else(|| {
         eprintln!(
             "Usage: oxmpeg-play <input-file> [--scale N] [--sid N | --no-sub]\n\
+             \x20   [--audio-device NAME | --audio-device list] [--volume 0..100] [--mute]\n\
              \n\
              Scripted seek test (headless, no window or audio device):\n\
              oxmpeg-play <input-file> --seek-test [--seek-at SECONDS]...\n\
@@ -600,7 +636,14 @@ fn main() {
     } else if sub_test {
         run_sub_test(&file, sub_select)
     } else {
-        run(&file, scale, sub_select)
+        run(
+            &file,
+            scale,
+            sub_select,
+            audio_device.as_deref(),
+            volume_percent,
+            start_muted,
+        )
     };
     if let Err(e) = result {
         eprintln!("Error: {e}");
@@ -756,7 +799,14 @@ fn chapter_starts(ctx: &InputContext) -> Vec<f64> {
         .collect()
 }
 
-fn run(path: &str, initial_scale: Option<usize>, sub: SubSelect) -> oxmpeg_core::Result<()> {
+fn run(
+    path: &str,
+    initial_scale: Option<usize>,
+    sub: SubSelect,
+    audio_device: Option<&str>,
+    volume_percent: f32,
+    start_muted: bool,
+) -> oxmpeg_core::Result<()> {
     let (ctx, setup) = open_input(path, sub)?;
     let has_audio = setup.audio_idx.is_some();
     let vid_width = setup.vid_width;
@@ -768,13 +818,13 @@ fn run(path: &str, initial_scale: Option<usize>, sub: SubSelect) -> oxmpeg_core:
 
     // Audio output via cpal.
     let audio_clock = Arc::new(Mutex::new(AudioClock::new()));
-    let volume = Arc::new(AtomicU32::new(f32::to_bits(1.0)));
+    // Linear gain, 1.0 = 100%; --volume is a percentage of that.
+    let initial_gain = volume_percent_to_gain(volume_percent);
+    let volume = Arc::new(AtomicU32::new(f32::to_bits(initial_gain)));
+    let muted = Arc::new(AtomicBool::new(start_muted));
     let cpal_device = if has_audio {
         let host = cpal::default_host();
-        Some(
-            host.default_output_device()
-                .ok_or(Error::Other("no audio output device".into()))?,
-        )
+        Some(select_output_device(&host, audio_device)?)
     } else {
         None
     };
@@ -819,6 +869,7 @@ fn run(path: &str, initial_scale: Option<usize>, sub: SubSelect) -> oxmpeg_core:
 
         let clock = audio_clock.clone();
         let vol = volume.clone();
+        let mute = muted.clone();
         let pts_shared = audio_pts_shared.clone();
         let samples_written = audio_samples_written.clone();
         let samples_read = audio_samples_read.clone();
@@ -853,10 +904,9 @@ fn run(path: &str, initial_scale: Option<usize>, sub: SubSelect) -> oxmpeg_core:
                         return;
                     }
                     let gain = f32::from_bits(vol.load(Ordering::Relaxed));
+                    let is_muted = mute.load(Ordering::Relaxed);
                     let filled = audio_consumer.pop_slice(data);
-                    for sample in &mut data[..filled] {
-                        *sample *= gain;
-                    }
+                    apply_gain(&mut data[..filled], gain, is_muted);
                     for sample in &mut data[filled..] {
                         *sample = 0.0;
                     }
@@ -941,6 +991,7 @@ fn run(path: &str, initial_scale: Option<usize>, sub: SubSelect) -> oxmpeg_core:
         audio_pts_shared,
         audio_samples_written,
         volume,
+        muted,
         rb_prod,
         audio_stream,
         window: None,
@@ -954,7 +1005,8 @@ fn run(path: &str, initial_scale: Option<usize>, sub: SubSelect) -> oxmpeg_core:
         first_audio_pts: None,
         pause: PauseState::default(),
         pause_start: None,
-        current_volume: 1.0,
+        current_volume: initial_gain,
+        current_muted: start_muted,
         has_first_frame: false,
         last_video_pts: 0.0,
         chapters,
@@ -2136,6 +2188,11 @@ impl ApplicationHandler for App {
                         Key::Named(NamedKey::Space) => self.toggle_pause(),
                         // ffplay's `s`: show exactly one frame while paused.
                         Key::Character(ref c) if c == "s" => self.step_to_next_frame(),
+                        // ffplay's `m`: toggle mute.
+                        Key::Character(ref c) if c == "m" => {
+                            self.current_muted = !self.current_muted;
+                            self.muted.store(self.current_muted, Ordering::Relaxed);
+                        }
                         // ffplay's PageUp/PageDown: next/previous chapter (or
                         // 10 minutes when the input has no chapter list).
                         Key::Named(NamedKey::PageUp) => self.seek_chapter(1),
@@ -3490,6 +3547,103 @@ fn map_channels(samples: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f32> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Audio output: volume, mute and device selection
+// ---------------------------------------------------------------------------
+
+/// Largest linear gain reachable with the volume keys (200%).
+const MAX_GAIN: f32 = 2.0;
+
+/// Map a `--volume` percentage to a linear gain.
+///
+/// The CLI restricts the value to 0..=100, but the mapping clamps anyway so a
+/// bogus value can never produce a negative or absurd gain.
+fn volume_percent_to_gain(percent: f32) -> f32 {
+    (percent / 100.0).clamp(0.0, MAX_GAIN)
+}
+
+/// Apply the volume state to decoded samples in place.
+///
+/// `gain` is a linear multiplier (1.0 = unity), clamped to `0..=MAX_GAIN`.
+/// `muted` forces silence regardless of `gain`. Samples are clamped to the
+/// nominal f32 audio range so a gain above 1.0 clips instead of wrapping.
+fn apply_gain(samples: &mut [f32], gain: f32, muted: bool) {
+    let gain = if muted {
+        0.0
+    } else {
+        gain.clamp(0.0, MAX_GAIN)
+    };
+    for sample in samples {
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
+    }
+}
+
+/// Print every output device of the default host, marking the default one.
+fn list_audio_devices() -> oxmpeg_core::Result<()> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_output_device()
+        .and_then(|d| d.description().ok())
+        .map(|desc| desc.name().to_string());
+    let devices = host
+        .output_devices()
+        .map_err(|e| Error::Other(format!("audio devices: {e}")))?;
+    let mut found = false;
+    for device in devices {
+        if let Ok(desc) = device.description() {
+            found = true;
+            let name = desc.name();
+            let marker = if default_name.as_deref() == Some(name) {
+                " (default)"
+            } else {
+                ""
+            };
+            println!("{name}{marker}");
+        }
+    }
+    if !found {
+        println!("(no audio output devices)");
+    }
+    Ok(())
+}
+
+/// Resolve the output device: the default one, or the first whose name
+/// contains `want` case-insensitively.
+fn select_output_device(
+    host: &cpal::Host,
+    want: Option<&str>,
+) -> oxmpeg_core::Result<cpal::Device> {
+    let Some(want) = want else {
+        return host
+            .default_output_device()
+            .ok_or(Error::Other("no audio output device".into()));
+    };
+    let needle = want.to_lowercase();
+    let mut names = Vec::new();
+    let devices = host
+        .output_devices()
+        .map_err(|e| Error::Other(format!("audio devices: {e}")))?;
+    for device in devices {
+        let Ok(desc) = device.description() else {
+            continue;
+        };
+        let name = desc.name();
+        if name.to_lowercase().contains(&needle) {
+            eprintln!("Using audio device: {name}");
+            return Ok(device);
+        }
+        names.push(name.to_string());
+    }
+    Err(Error::Other(format!(
+        "no audio output device matching {want:?} (available: {})",
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3534,6 +3688,55 @@ mod tests {
             pos: 0,
         };
         assert_eq!(bs.target(1.0), 180_000);
+    }
+
+    #[test]
+    fn volume_percent_maps_to_gain_with_clamping() {
+        assert_eq!(volume_percent_to_gain(0.0), 0.0);
+        assert_eq!(volume_percent_to_gain(50.0), 0.5);
+        assert_eq!(volume_percent_to_gain(100.0), 1.0);
+        // Defensive clamp: never negative, never above the hotkey ceiling.
+        assert_eq!(volume_percent_to_gain(-10.0), 0.0);
+        assert_eq!(volume_percent_to_gain(250.0), MAX_GAIN);
+    }
+
+    #[test]
+    fn apply_gain_handles_boundaries_and_clamping() {
+        // 0% is silence.
+        let mut samples = [0.5, -0.5, 0.0];
+        apply_gain(&mut samples, 0.0, false);
+        assert_eq!(samples, [0.0, 0.0, 0.0]);
+
+        // 100% is unity.
+        let mut samples = [0.5, -0.5, 0.25];
+        apply_gain(&mut samples, 1.0, false);
+        assert_eq!(samples, [0.5, -0.5, 0.25]);
+
+        // Gain above the ceiling is clamped to MAX_GAIN and clips.
+        let mut samples = [0.75, -0.75];
+        apply_gain(&mut samples, 10.0, false);
+        assert_eq!(samples, [1.0, -1.0]);
+
+        // Negative gain clamps to silence.
+        let mut samples = [0.5];
+        apply_gain(&mut samples, -1.0, false);
+        assert_eq!(samples, [0.0]);
+
+        // Out-of-range samples are clipped even at unity.
+        let mut samples = [1.5, -1.5];
+        apply_gain(&mut samples, 1.0, false);
+        assert_eq!(samples, [1.0, -1.0]);
+    }
+
+    #[test]
+    fn mute_forces_silence_regardless_of_gain() {
+        let mut samples = [0.5, -0.5];
+        apply_gain(&mut samples, 1.0, true);
+        assert_eq!(samples, [0.0, 0.0]);
+
+        let mut samples = [0.5];
+        apply_gain(&mut samples, MAX_GAIN, true);
+        assert_eq!(samples, [0.0]);
     }
 
     #[test]
