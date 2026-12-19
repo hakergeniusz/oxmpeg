@@ -2352,6 +2352,7 @@ dependencies = [
  "oxmpeg-format",
  "oxmpeg-format-aiff",
  "oxmpeg-format-asf-demux",
+ "oxmpeg-format-asf-mux",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-avi-mux",
  "oxmpeg-format-flv-demux",
@@ -2512,6 +2513,7 @@ dependencies = [
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-aiff",
  "oxmpeg-format-asf-demux",
+ "oxmpeg-format-asf-mux",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
@@ -3150,6 +3152,19 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-asf-mux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-encoder-mjpeg",
+ "oxmpeg-format",
+ "oxmpeg-format-asf-demux",
  "tracing",
 ]
 

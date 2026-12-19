@@ -70,6 +70,7 @@ use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
 use oxmpeg_format_aiff as _;
 use oxmpeg_format_asf_demux as _;
+use oxmpeg_format_asf_mux as _;
 use oxmpeg_format_avi_demux as _;
 use oxmpeg_format_flac as _;
 use oxmpeg_format_flv_demux as _;
