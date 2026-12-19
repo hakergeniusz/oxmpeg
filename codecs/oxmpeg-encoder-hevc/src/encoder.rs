@@ -272,6 +272,65 @@ impl TuPlan {
     }
 }
 
+/// Rate-only CABAC shadow for RD cost estimates.
+///
+/// It starts from a coder's context models and arithmetic interval at a
+/// decision point and prices candidate syntax by running the real encoder
+/// functions into a scratch bit writer: every bin's cost comes from the
+/// actual context state through the arithmetic interval subdivision, not
+/// from a constant bits-per-symbol guess. The coder itself is never touched.
+struct RateProbe {
+    cabac: CabacEncoder,
+    ctx: [u8; HEVC_CONTEXTS],
+    bw: BitWriter,
+    /// `pending_cost()` of the engine the probe was created from, so
+    /// [`Self::bits`] reports only what the probe spent.
+    start_pending: f64,
+}
+
+impl RateProbe {
+    fn new(cabac: &CabacEncoder, ctx: [u8; HEVC_CONTEXTS]) -> Self {
+        Self {
+            cabac: cabac.clone(),
+            ctx,
+            bw: BitWriter::default(),
+            start_pending: cabac.pending_cost(),
+        }
+    }
+
+    fn bin(&mut self, idx: usize, bin: bool) {
+        self.cabac.encode_bin(&mut self.bw, &mut self.ctx[idx], bin);
+    }
+
+    /// CABAC cost of one block's residual syntax at the probe's current
+    /// context state. The context models adapt exactly as in the real write.
+    fn residual(&mut self, block: &CodedBlock, c_idx: usize, log2: u32, scan: ScanType) -> f64 {
+        let Some(info) = block.info else {
+            return 0.0;
+        };
+        let bw_before = self.bw.bits_written();
+        let pending_before = self.cabac.pending_cost();
+        coeff::encode_residual(
+            &mut self.bw,
+            &mut self.cabac,
+            &mut self.ctx,
+            &block.levels,
+            &ResidualParams {
+                c_idx,
+                log2_trafo_size: log2,
+                scan_idx: scan,
+            },
+            &info,
+        );
+        (self.bw.bits_written() - bw_before) as f64 + (self.cabac.pending_cost() - pending_before)
+    }
+
+    /// Fractional bits the probe has spent since it was created.
+    fn bits(&self) -> f64 {
+        self.bw.bits_written() as f64 + (self.cabac.pending_cost() - self.start_pending)
+    }
+}
+
 /// The chosen explicit AMVP coding of one CTB: direction, motion field,
 /// prediction and the per-list MVD/MVP flag the syntax codes.
 struct ExplicitChoice {
@@ -2237,12 +2296,13 @@ impl<'a> SliceCoder<'a> {
         // Intra NxN forces the luma split at the CU root, like the decoder's
         // intra_split (max_transform_hierarchy_depth_intra + 1).
         let force_split = matches!(pred, TuPred::IntraNxn { .. }) && log2 == 3;
+        let inter = matches!(pred, TuPred::Inter { .. });
         let saved = self.pic.clone();
         let mut leaf = None;
         let mut leaf_cost = f64::INFINITY;
         if !force_split {
             let l = self.try_tu_leaf(x0, y0, log2, pred);
-            leaf_cost = self.tu_cost(&l, depth, parent_cbf);
+            leaf_cost = self.tu_cost(&l, depth, parent_cbf, inter);
             if depth >= self.max_tu_depth || log2 <= self.sps.log2_min_tb_size {
                 return l;
             }
@@ -2315,7 +2375,7 @@ impl<'a> SliceCoder<'a> {
                 TuPred::Inter { .. } => 0,
             },
         };
-        if force_split || self.tu_cost(&split, depth, parent_cbf) < leaf_cost {
+        if force_split || self.tu_cost(&split, depth, parent_cbf, inter) < leaf_cost {
             return split;
         }
         let leaf = leaf.expect("a non-forced node planned a leaf");
@@ -2507,48 +2567,75 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
-    /// RD cost of a planned subtree: squared error plus `lambda^2` times a
-    /// bin-count estimate (split/CBF flags plus per-block coefficient cost).
-    fn tu_cost(&self, plan: &TuPlan, depth: u32, parent_cbf: (bool, bool)) -> f64 {
-        let lambda2 = self.lambda2();
-        let mut cost = plan.sse;
-        let mut bits = 0.0;
-        let chroma = plan.log2 > 2;
-        let can_split = depth < self.max_tu_depth
-            && plan.log2 > self.sps.log2_min_tb_size
-            && !plan.forced_split;
+    /// RD cost of a planned subtree: squared error plus `lambda^2` times the
+    /// exact CABAC cost of its syntax, priced through a [`RateProbe`] at the
+    /// current context state (split/CBF flags and every residual block).
+    fn tu_cost(&self, plan: &TuPlan, depth: u32, parent_cbf: (bool, bool), inter: bool) -> f64 {
+        let mut probe = RateProbe::new(&self.cabac, self.ctx);
+        self.tu_cost_rec(plan, depth, parent_cbf, inter, &mut probe);
+        plan.sse + self.lambda2() * probe.bits()
+    }
+
+    /// Walk one planned subtree in the exact syntax order of [`Self::write_tu`],
+    /// pricing every bin and residual block into `probe`.
+    fn tu_cost_rec(
+        &self,
+        plan: &TuPlan,
+        depth: u32,
+        parent_cbf: (bool, bool),
+        inter: bool,
+        probe: &mut RateProbe,
+    ) {
+        let log2 = plan.log2;
+        let chroma = log2 > 2;
+        let can_split =
+            depth < self.max_tu_depth && log2 > self.sps.log2_min_tb_size && !plan.forced_split;
         if can_split {
-            bits += 1.0; // split_transform_flag
+            probe.bin(
+                ctx::SPLIT_TRANSFORM_FLAG_OFFSET + 5 - log2 as usize,
+                plan.split,
+            );
         }
         if chroma {
             if depth == 0 || parent_cbf.0 {
-                bits += 1.5; // cbf_cb
+                probe.bin(ctx::CBF_CB_CR_OFFSET + depth as usize, plan.cbf_cb);
             }
             if depth == 0 || parent_cbf.1 {
-                bits += 1.5; // cbf_cr
+                probe.bin(ctx::CBF_CB_CR_OFFSET + depth as usize, plan.cbf_cr);
             }
         }
         if plan.split {
             for child in &plan.children {
-                cost += self.tu_cost(child, depth + 1, (plan.cbf_cb, plan.cbf_cr));
+                self.tu_cost_rec(child, depth + 1, (plan.cbf_cb, plan.cbf_cr), inter, probe);
             }
-            // Coefficient cost of chroma carried at an 8x8 split node.
-            for block in [&plan.cb, &plan.cr].into_iter().flatten() {
-                if block.info.is_some() {
-                    let nz = block.levels.iter().filter(|&&v| v != 0).count() as f64;
-                    bits += 6.0 + 2.0 * nz;
+            // Chroma carried at an 8x8 split node is coded at its last 4x4
+            // child, after the children's syntax.
+            if plan.log2 == 3 {
+                let scan_chroma = scan_for_mode(plan.chroma_mode, plan.log2 - 1);
+                for (c_idx, block) in [(1usize, &plan.cb), (2usize, &plan.cr)] {
+                    if let Some(b) = block {
+                        probe.residual(b, c_idx, plan.log2 - 1, scan_chroma);
+                    }
                 }
             }
-        } else {
-            bits += 1.5; // cbf_luma
-            for block in [&plan.luma, &plan.cb, &plan.cr].into_iter().flatten() {
-                if block.info.is_some() {
-                    let nz = block.levels.iter().filter(|&&v| v != 0).count() as f64;
-                    bits += 6.0 + 2.0 * nz;
+            return;
+        }
+        let scan_luma = scan_for_mode(plan.luma_mode, log2);
+        let scan_chroma = scan_for_mode(plan.chroma_mode, log2);
+        let cbf_luma = plan.luma.as_ref().is_some_and(|b| b.info.is_some());
+        if !inter || depth != 0 || plan.cbf_cb || plan.cbf_cr {
+            probe.bin(ctx::CBF_LUMA_OFFSET + usize::from(depth == 0), cbf_luma);
+        }
+        if let Some(block) = &plan.luma {
+            probe.residual(block, 0, log2, scan_luma);
+        }
+        if chroma {
+            for (c_idx, block) in [(1usize, &plan.cb), (2usize, &plan.cr)] {
+                if let Some(b) = block {
+                    probe.residual(b, c_idx, log2 - 1, scan_chroma);
                 }
             }
         }
-        cost + lambda2 * bits
     }
 
     /// `transform_tree()` (7.3.8.8) for one planned subtree of a CU.
@@ -4533,5 +4620,58 @@ mod tests {
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
         assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// The rate probe must price a residual block exactly like the real
+    /// CABAC writer spends bits on it, context adaptation included.
+    #[test]
+    fn rate_probe_matches_real_residual_coding() {
+        let qp = 32;
+        let mut ctx = [0u8; HEVC_CONTEXTS];
+        for (i, &init) in INIT_VALUES[0].iter().enumerate() {
+            ctx[i] = init_context(init, qp);
+        }
+        let mut levels = vec![0i32; 16 * 16];
+        for (pos, level) in [
+            (0usize, 3i32),
+            (5, -1),
+            (17, 2),
+            (90, 7),
+            (200, -4),
+            (255, 1),
+        ] {
+            levels[pos] = level;
+        }
+        let info = coeff::analyse(&levels, 4, ScanType::Diag).expect("non-zero block");
+        let cabac = CabacEncoder::new();
+        let start = cabac.pending_cost();
+        let mut probe = RateProbe::new(&cabac, ctx);
+        let block = CodedBlock {
+            levels: levels.clone(),
+            info: Some(info),
+            recon: Vec::new(),
+        };
+        let estimated = probe.residual(&block, 0, 4, ScanType::Diag);
+
+        let mut bw = BitWriter::default();
+        let mut real_cabac = cabac;
+        let mut real_ctx = ctx;
+        coeff::encode_residual(
+            &mut bw,
+            &mut real_cabac,
+            &mut real_ctx,
+            &levels,
+            &ResidualParams {
+                c_idx: 0,
+                log2_trafo_size: 4,
+                scan_idx: ScanType::Diag,
+            },
+            &info,
+        );
+        let real = bw.bits_written() as f64 + (real_cabac.pending_cost() - start);
+        assert!(
+            (estimated - real).abs() < 1e-9,
+            "probe estimated {estimated} bits, writer spent {real}"
+        );
     }
 }
