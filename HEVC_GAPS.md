@@ -46,8 +46,12 @@ Commit `9f0d242` then fixed the chroma TU width passed to neighbour
 availability, lifting parity to 8/227 (five IPCM vectors newly matching, the
 original three retained).
 
-`oxmpeg-framecrc` links only the native decoder (priority 100), not the
-`oxideav` adapter, so HEVC parity numbers describe the native port.
+`oxmpeg-framecrc` links both HEVC decoders: the native port registers as
+`hevc` at priority 100 and the `oxideav` adapter as `hevc_oxideav` at
+priority 110, so the adapter wins by default. The 222/227 numbers in this
+file are native (`OXMPEG_DECODER=hevc`): the recorded sweep logs pass
+`MVHEVCS_E/F` at 48 frames, which only the native decoder reproduces (the
+adapter emits 96). At `3492364c` a default sweep measures 190/227.
 
 ## Thread dependence of the two damaged streams, measured (2026-12-17)
 
@@ -119,6 +123,45 @@ single-threaded reference wherever that reference is deterministic (tile:
 6/6 frames; `two_first_slice.mp4`: 30/30 frames in the FATE window). A
 `-threads 1` reference run would restore a deterministic oracle for the
 sweep.
+
+## The three reference-undecodable vectors, characterized (2026-12-18)
+
+The three REFFAIL entries of the 222/227 sweep are vectors the reference
+FFmpeg (N-129241-g05c674c913, `/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g`)
+rejects before emitting any frame. The system FFmpeg (n9.1) rejects all three
+identically. Measured with a fresh build of this tree at `3492364c` and
+`OXMPEG_DECODER=hevc`; the native sweep reproduces 222/227 exactly.
+
+| vector | reference failure | Oxmpeg native | verdict |
+|---|---|---|---|
+| `hevc/hdr10plus-padded-1f.mp4` | prefix SEI: the HDR10+ `user_data_registered_itu_t_t35` payload is padded to 1024 bytes and `av_dynamic_hdr_plus_from_t35()` rejects any size above `AV_HDR_PLUS_MAX_PAYLOAD_SIZE` (907) | 1 frame, framecrc `0x4a0bddb6` | reference limitation; Oxmpeg output verified (see below) |
+| `hevc-conformance/EXT_A_ericsson_3.bit` | SPS parse: "Overread SPS by 8 bits" (`ps.c:1713`); the SPS sets `range_extension=1` and `multilayer_extension=1` and the multilayer extension syntax is longer than the 1 bit FFmpeg skips | SPS parse fails -> 0 frames, stream dimensions 0x0 | parameter-set extension ceiling in both implementations, not a regression |
+| `hevc-conformance/TSUNEQBD_A_MAIN10_Technicolor_2.bit` | SPS parse: "Luma bit depth (10) is different from chroma bit depth (9), this is unsupported." (`ps.c:1381`) | same SPS check (`sps.rs`, `bit_depth_chroma != bit_depth`) -> 0 frames | unsupported-feature ceiling; no reference output exists to compare against |
+
+Details:
+
+- `hdr10plus-padded-1f.mp4`: the prefix SEI is payload type 4, declared size
+  1024, of which only 41 bytes are non-zero; the rest is zero padding with
+  emulation-prevention bytes. `AV_HDR_PLUS_MAX_PAYLOAD_SIZE` is 907
+  (`libavutil/hdr_dynamic_metadata.h:360`) and `hdr_dynamic_metadata.c:69-70`
+  returns `AVERROR(EINVAL)` for a larger payload, which surfaces as "Error
+  parsing NAL unit #0" and aborts the decode before the IDR slice is touched.
+  With only the SEI NAL removed (picture NALs untouched) the reference decodes
+  the single 1920x1080 frame to framecrc `0x4a0bddb6`, identical to Oxmpeg on
+  the unmodified file.
+- `EXT_A_ericsson_3.bit`: gdb at the `sps->extension_present` read
+  (`ps.c:1544`) gives `gb->index=230`, `gb->size_in_bits=232`,
+  `vui_present=1`, `range_extension=1`, `multilayer_extension=1`,
+  `sps_3d_extension=0`, `scc_extension=0`, `chroma_format_idc=1`,
+  `bit_depth=8`, 416x240. At `ps.c:1713` `get_bits_left(gb)` is -8, so FFmpeg
+  returns `AVERROR_INVALIDDATA` and never stores SPS 0. Oxmpeg's SPS parser
+  follows the same syntax order and also rejects the RBSP (the demuxer probe
+  reports 0x0 dimensions).
+- `TSUNEQBD_A_MAIN10_Technicolor_2.bit`: luma 10 bit, chroma 9 bit. Both
+  FFmpeg and the native Oxmpeg decoder reject the SPS by design. The
+  `hevc_oxideav` adapter emits 8 frames, but no decoder on this machine
+  produces an oracle for unequal luma/chroma bit depth, so that output is
+  unverified and this vector stays a ceiling.
 
 ## Next measured targets
 
