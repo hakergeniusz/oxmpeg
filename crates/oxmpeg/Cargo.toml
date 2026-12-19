@@ -98,6 +98,7 @@ subtitle-demux = ["dep:oxmpeg-format-subtitle-demux"]
 flv-demux = ["dep:oxmpeg-format-flv-demux"]
 flv-mux = ["dep:oxmpeg-format-flv-mux"]
 asf-demux = ["dep:oxmpeg-format-asf-demux"]
+asf-mux = ["dep:oxmpeg-format-asf-mux"]
 avi-demux = ["dep:oxmpeg-format-avi-demux"]
 avi-mux = ["dep:oxmpeg-format-avi-mux"]
 mpegts-demux = ["dep:oxmpeg-format-mpegts-demux"]
@@ -195,6 +196,7 @@ full = [
     "flv-demux",
     "flv-mux",
     "asf-demux",
+    "asf-mux",
     "avi-demux",
     "avi-mux",
     "mpegts-demux",
@@ -323,6 +325,7 @@ oxmpeg-format-subtitle-demux = { workspace = true, optional = true }
 oxmpeg-format-flv-demux = { workspace = true, optional = true }
 oxmpeg-format-flv-mux = { workspace = true, optional = true }
 oxmpeg-format-asf-demux = { workspace = true, optional = true }
+oxmpeg-format-asf-mux = { workspace = true, optional = true }
 oxmpeg-format-avi-demux = { workspace = true, optional = true }
 oxmpeg-format-avi-mux = { workspace = true, optional = true }
 oxmpeg-format-mpegts-demux = { workspace = true, optional = true }
