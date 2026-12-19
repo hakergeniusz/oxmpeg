@@ -453,3 +453,27 @@ the first essence partition; index-less files fail to seek instead of
 seeking approximately.
 
 DIV_EOF_9
+## PGS bitmap subtitle decoder
+
+**FFmpeg**: `libavcodec/pgssubdec.c` emits an `AVSubtitle` with up to two
+paletted (`AV_PIX_FMT_PAL8`) rectangles per object, each carrying its own
+256-entry palette, x/y placement and `end_display_time = UINT32_MAX` (PGS
+has no explicit end time; the next display set replaces or clears it).
+
+**Oxmpeg**: `oxmpeg-codec-pgs` (`pgssub`, priority 100) follows the same
+segment state machine, palette mathematics and RLE quirks, but the
+`Decoder` trait returns video `Frame`s, so it composites the rectangles
+source-over onto a transparent RGBA canvas of the PCS dimensions. The
+placement is encoded in the composite; `Frame::duration` is 0 (unknown)
+because PGS carries no end timestamp. `oxmpeg-format-sup-demux` registers
+the `sup` demuxer from `libavformat/supdec.c` and emits one raw-segment
+packet per `.sup` record.
+
+**Safety divergences**: the decoder rejects truncated palette entries and
+malformed short PCS/WDS bodies that FFmpeg would read past the segment
+end into packet padding or the next segment; it caps canvas/object axes at
+8192 (FFmpeg only validates against the PCS dimensions and `max_pixels`).
+Whole `PG`-framed packets are also accepted directly as a superset of the
+raw-segment packet form. Segment errors are logged and ignored by default
+and propagate only with the `err_recognition` option's `AV_EF_EXPLODE`
+bit (8), matching FFmpeg's default `decode()` behavior.

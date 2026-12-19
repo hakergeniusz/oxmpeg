@@ -1,0 +1,18 @@
+[package]
+name = "oxmpeg-format-sup-demux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Raw HDMV PGS (.sup) demuxer for oxmpeg"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

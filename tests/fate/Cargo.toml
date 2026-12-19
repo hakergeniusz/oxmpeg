@@ -95,6 +95,8 @@ oxmpeg-h265-oxideav = { workspace = true }
 oxmpeg-sub-image-oxideav = { workspace = true }
 oxmpeg-nvcodec = { workspace = true, features = ["nvdec"] }
 oxmpeg-format-mjpeg-demux = { workspace = true }
+oxmpeg-codec-pgs = { workspace = true }
+oxmpeg-format-sup-demux = { workspace = true }
 oxmpeg-format-rawvideo = { workspace = true }
 
 [lints]
