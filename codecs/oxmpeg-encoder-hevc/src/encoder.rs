@@ -93,6 +93,18 @@ enum IntraPart {
     ForceNxN,
 }
 
+/// Intra mode decision policy (`intra_rd` option).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntraRd {
+    /// Shortlist the 35 luma modes by SAD, then refine the best few by
+    /// squared error. The historical decision.
+    SadRefine,
+    /// Full rate-distortion decision: every mode is transform-coded and
+    /// scored by SSE plus `lambda^2` times its estimated bits, including the
+    /// MPM-aware mode signalling.
+    Full,
+}
+
 /// Tightly packed 8-bit 4:2:0 planes of one picture.
 struct PackedPlanes {
     luma: Vec<u8>,
@@ -305,6 +317,8 @@ struct SliceSetup<'a> {
     sao: Option<SaoPlan>,
     /// Intra part-mode policy.
     intra_part: IntraPart,
+    /// Intra mode decision policy.
+    intra_rd: IntraRd,
     /// Gather weighted-prediction statistics (analysis pass only).
     collect_weights: bool,
 }
@@ -358,6 +372,8 @@ struct SliceCoder<'a> {
     sao: Option<SaoPlan>,
     /// Intra part-mode policy.
     intra_part: IntraPart,
+    /// Intra mode decision policy.
+    intra_rd: IntraRd,
     /// Gather weighted-prediction statistics (analysis pass only).
     collect_weights: bool,
     /// Running least-squares sums per list and reference.
@@ -410,6 +426,7 @@ impl<'a> SliceCoder<'a> {
             tu_events: Vec::new(),
             sao: setup.sao,
             intra_part: setup.intra_part,
+            intra_rd: setup.intra_rd,
             collect_weights: setup.collect_weights,
             weight_stats: WeightStats::default(),
         }
@@ -1868,9 +1885,120 @@ impl<'a> SliceCoder<'a> {
         }
     }
 
+    /// Pick the luma mode by the configured [`IntraRd`] policy.
+    fn choose_luma(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
+        match self.intra_rd {
+            IntraRd::SadRefine => self.choose_luma_sad(x0, y0, log2),
+            IntraRd::Full => self.choose_luma_rd(x0, y0, log2),
+        }
+    }
+
+    /// `rem_intra_luma_pred_mode` for a non-MPM mode: the mode value with
+    /// the three MPM modes removed from the alphabet (7.3.8.5).
+    fn rem_mode(mode: u8, cands: [u8; 3]) -> u32 {
+        let mut sorted = cands;
+        sorted.sort_unstable();
+        let less = sorted.iter().filter(|&&c| c < mode).count() as u32;
+        u32::from(mode) - less
+    }
+
+    /// Exact CABAC cost of one luma mode's signalling from the current
+    /// engine state: the prev flag, then the unary MPM index or the 5-bit
+    /// remainder.
+    fn luma_mode_cost(&self, mode: u8, cands: [u8; 3]) -> f64 {
+        let mut cabac = self.cabac.clone();
+        let mut contexts = self.ctx;
+        let mut bw = self.bw.clone();
+        let before = (bw.bits_written(), cabac.pending_cost());
+        let mpm = cands.iter().position(|&c| c == mode);
+        cabac.encode_bin(
+            &mut bw,
+            &mut contexts[ctx::PREV_INTRA_LUMA_PRED_FLAG_OFFSET],
+            mpm.is_some(),
+        );
+        match mpm {
+            Some(idx) => {
+                for i in 0..2 {
+                    let bin = idx > i;
+                    cabac.encode_bypass(&mut bw, bin);
+                    if !bin {
+                        break;
+                    }
+                }
+            }
+            None => cabac.encode_bypass_bits(&mut bw, Self::rem_mode(mode, cands), 5),
+        }
+        (bw.bits_written() - before.0) as f64 + (cabac.pending_cost() - before.1)
+    }
+
+    /// Exact CABAC cost of `intra_chroma_pred_mode` for one signalled index.
+    fn chroma_mode_cost(&self, idx: u8) -> f64 {
+        let mut cabac = self.cabac.clone();
+        let mut contexts = self.ctx;
+        let mut bw = self.bw.clone();
+        let before = (bw.bits_written(), cabac.pending_cost());
+        if idx == 4 {
+            cabac.encode_bin(
+                &mut bw,
+                &mut contexts[ctx::INTRA_CHROMA_PRED_MODE_OFFSET],
+                false,
+            );
+        } else {
+            cabac.encode_bin(
+                &mut bw,
+                &mut contexts[ctx::INTRA_CHROMA_PRED_MODE_OFFSET],
+                true,
+            );
+            cabac.encode_bypass_bits(&mut bw, u32::from(idx), 2);
+        }
+        (bw.bits_written() - before.0) as f64 + (cabac.pending_cost() - before.1)
+    }
+
+    /// Estimated bits of one coded block's residual syntax: its CBF flag plus
+    /// the coefficient model shared with [`Self::tu_cost`].
+    fn block_bits(block: &CodedBlock, cbf_bit: f64) -> f64 {
+        match block.info {
+            Some(_) => {
+                let nz = block.levels.iter().filter(|&&v| v != 0).count() as f64;
+                cbf_bit + 6.0 + 2.0 * nz
+            }
+            None => cbf_bit,
+        }
+    }
+
+    /// Full-RD luma mode decision: transform-code every mode and minimise
+    /// SSE + lambda^2 * estimated bits (residual plus MPM-aware signalling).
+    fn choose_luma_rd(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
+        let stride = self.params.width as usize;
+        let size = 1usize << log2;
+        let src = &self.planes.luma[y0 * stride + x0..];
+        let cands = intra::mpm_candidates(
+            &self.ipm,
+            self.min_pu_width,
+            self.sps.log2_min_pu_size,
+            x0,
+            y0,
+            y0 > 0,
+            x0 > 0,
+        );
+        let lambda2 = self.lambda2();
+        let mut best: Option<(f64, u8, CodedBlock)> = None;
+        for mode in 0..35u8 {
+            let block = self.code_luma_block(x0, y0, log2, mode);
+            let dist = intra::sse(src, stride, &block.recon, size) as f64;
+            let bits = self.luma_mode_cost(mode, cands) + Self::block_bits(&block, 1.5);
+            let cost = dist + lambda2 * bits;
+            if best.as_ref().is_none_or(|&(c, _, _)| cost < c) {
+                best = Some((cost, mode, block));
+            }
+        }
+        let (_, mode, block) = best.expect("35 modes evaluated");
+        (mode, block)
+    }
+
     /// Pick the luma mode among all 35 by SAD, then refine the best few by
     /// squared error after transform and quantisation.
-    fn choose_luma(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
+    fn choose_luma_sad(&self, x0: usize, y0: usize, log2: u32) -> (u8, CodedBlock) {
         let stride = self.params.width as usize;
         let size = 1usize << log2;
         let flags = self.na_flags(x0, y0);
@@ -1919,8 +2047,85 @@ impl<'a> SliceCoder<'a> {
         )
     }
 
-    /// Pick the signalled chroma mode index (0..4) by SAD over both planes.
+    /// Pick the signalled chroma mode index (0..4) by the configured policy.
     fn choose_chroma(
+        &self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        luma_mode: u8,
+    ) -> (u8, CodedBlock, CodedBlock) {
+        match self.intra_rd {
+            IntraRd::SadRefine => self.choose_chroma_sad(x0, y0, log2, luma_mode),
+            IntraRd::Full => self.choose_chroma_rd(x0, y0, log2, luma_mode),
+        }
+    }
+
+    /// Full-RD chroma mode decision over the five signalled indices.
+    fn choose_chroma_rd(
+        &self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        luma_mode: u8,
+    ) -> (u8, CodedBlock, CodedBlock) {
+        let stride = self.params.width as usize / 2;
+        let cx = x0 / 2;
+        let cy = y0 / 2;
+        let csize = (1usize << log2) >> 1;
+        let clog2 = log2 - 1;
+        let flags = self.na_flags(x0, y0);
+        let qp_c = chroma_qp(self.qp);
+        let lambda2 = self.lambda2();
+        let mut best: Option<(f64, u8, CodedBlock, CodedBlock)> = None;
+        for idx in 0..5u8 {
+            let mode = intra::chroma_mode_from_idx(luma_mode, idx);
+            let scan = scan_for_mode(mode, log2);
+            let pred_cb = intra::predict_tu(&self.pic, self.geo, flags, 1, x0, y0, log2, mode);
+            let pred_cr = intra::predict_tu(&self.pic, self.geo, flags, 2, x0, y0, log2, mode);
+            let cb = code_block(
+                &self.planes.cb[cy * stride + cx..],
+                stride,
+                &pred_cb,
+                clog2,
+                qp_c,
+                scan,
+                false,
+            );
+            let cr = code_block(
+                &self.planes.cr[cy * stride + cx..],
+                stride,
+                &pred_cr,
+                clog2,
+                qp_c,
+                scan,
+                false,
+            );
+            let dist = (intra::sse(
+                &self.planes.cb[cy * stride + cx..],
+                stride,
+                &cb.recon,
+                csize,
+            ) + intra::sse(
+                &self.planes.cr[cy * stride + cx..],
+                stride,
+                &cr.recon,
+                csize,
+            )) as f64;
+            let bits = self.chroma_mode_cost(idx)
+                + Self::block_bits(&cb, 1.5)
+                + Self::block_bits(&cr, 1.5);
+            let cost = dist + lambda2 * bits;
+            if best.as_ref().is_none_or(|&(c, _, _, _)| cost < c) {
+                best = Some((cost, idx, cb, cr));
+            }
+        }
+        let (_, idx, cb, cr) = best.expect("5 chroma modes evaluated");
+        (idx, cb, cr)
+    }
+
+    /// Pick the signalled chroma mode index (0..4) by SAD over both planes.
+    fn choose_chroma_sad(
         &self,
         x0: usize,
         y0: usize,
@@ -2000,10 +2205,7 @@ impl<'a> SliceCoder<'a> {
                 }
             }
         } else {
-            let mut sorted = cands;
-            sorted.sort_unstable();
-            let less = sorted.iter().filter(|&&c| c < mode).count() as u32;
-            self.encode_bypass_bits(u32::from(mode) - less, 5);
+            self.encode_bypass_bits(Self::rem_mode(mode, cands), 5);
         }
     }
 
@@ -2966,6 +3168,8 @@ pub struct HevcEncoder {
     pcm_fallback: bool,
     /// Intra part-mode policy.
     intra_part: IntraPart,
+    /// Intra mode decision policy.
+    intra_rd: IntraRd,
     /// POC (= display index) of the next picture to encode.
     next_poc: i32,
     /// Reconstructed anchor pictures, the DPB references of later slices.
@@ -3043,6 +3247,10 @@ impl HevcEncoder {
             Some("nxn") => IntraPart::ForceNxN,
             _ => IntraPart::Auto,
         };
+        let intra_rd = match builder.options.get("intra_rd") {
+            Some("full") => IntraRd::Full,
+            _ => IntraRd::SadRefine,
+        };
         // Rate control (see rate_control.rs): a target bitrate turns the
         // fixed `qp` into the base QP the controller adjusts around.
         let target_bitrate = resolve_bitrate(builder)?;
@@ -3110,6 +3318,7 @@ impl HevcEncoder {
             force_pcm,
             pcm_fallback,
             intra_part,
+            intra_rd,
             next_poc: 0,
             refs: Vec::new(),
             hold: VecDeque::new(),
@@ -3283,6 +3492,7 @@ impl HevcEncoder {
             rpl: [RefPicList::default(); 2],
             sao: sao_plan,
             intra_part: self.intra_part,
+            intra_rd: self.intra_rd,
             collect_weights: false,
         };
         let (slice_data, recon, mvf) = if self.params.sao {
@@ -3456,6 +3666,7 @@ impl HevcEncoder {
                 rpl,
                 sao: sao_plan,
                 intra_part: self.intra_part,
+                intra_rd: self.intra_rd,
                 collect_weights,
             };
 
@@ -3978,6 +4189,31 @@ mod tests {
             let dec = decode(&data);
             assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
         }
+    }
+
+    /// Full-RD intra mode decision must keep the prediction loop bit-exact.
+    #[test]
+    fn intra_rd_reconstruction_matches_decoder() {
+        for (w, h) in [(16u32, 16u32), (32, 16), (16, 32), (32, 32), (64, 48)] {
+            let f = frame(w, h, |x, y| ((x * 5 + y * 11) % 256) as u8);
+            let mut b = builder(w, h, 26);
+            b.options.set("intra_rd", "full");
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let data = encode_packet(&mut enc, &f);
+            let dec = decode(&data);
+            assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+        }
+    }
+
+    /// `rem_intra_luma_pred_mode` removes the MPM modes from the alphabet.
+    #[test]
+    fn rem_mode_skips_mpm_values() {
+        let cands = [5u8, 1, 26];
+        assert_eq!(SliceCoder::rem_mode(0, cands), 0);
+        assert_eq!(SliceCoder::rem_mode(1, cands), 1); // MPM itself: not coded this way
+        assert_eq!(SliceCoder::rem_mode(2, cands), 1);
+        assert_eq!(SliceCoder::rem_mode(7, cands), 5);
+        assert_eq!(SliceCoder::rem_mode(34, cands), 31);
     }
 
     /// The 8x8 -> 4x4 split carries chroma at the last 4x4 child; the

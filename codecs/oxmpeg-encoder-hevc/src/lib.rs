@@ -86,6 +86,11 @@
 //! - `pcm_fallback` (default on): let a CTB switch to I_PCM when it wins the
 //!   rate-distortion comparison.
 //! - `intra` (`pcm`): force every CTB to I_PCM (lossless output, all IDR).
+//! - `intra_rd` (`full`): full rate-distortion intra mode decision. Every
+//!   luma mode is transform-coded and scored by SSE plus lambda^2 times its
+//!   estimated bits (residual syntax plus MPM-aware mode signalling), and the
+//!   five chroma mode indices are compared the same way. The default
+//!   shortlists luma modes by SAD and refines the best few by SSE only.
 
 #![forbid(unsafe_code)]
 
