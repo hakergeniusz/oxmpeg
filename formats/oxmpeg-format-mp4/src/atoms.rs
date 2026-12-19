@@ -525,8 +525,9 @@ fn write_elst_entry(out: &mut Vec<u8>, version: u8, duration: u64, media_time: i
 /// from the start of the track (FFmpeg's `mov_write_edts_tag()`).
 ///
 /// The entry duration is the presentation duration in movie timescale (rounded
-/// up, like FFmpeg) and `media_time` is the number of priming samples to skip,
-/// in media timescale.
+/// up, like FFmpeg) and `media_time` is where presentation starts in media
+/// timescale: the priming samples to skip, or the negative composition lead of
+/// a B-frame stream.
 ///
 /// `fragmented` selects the fragmented form: the initial moov is written
 /// before the rest of the fragments, so the real edit's duration is 0 (open
@@ -540,7 +541,7 @@ pub fn write_edts(track: &TrackState, movie_timescale: u32, fragmented: bool) ->
         track.timescale,
         movie_timescale,
     );
-    let media_time = track.edit_trim_start as i64;
+    let media_time = track.edit_media_time() as i64;
     // FFmpeg sizes the version from the entry duration; media_time only fits
     // the 32-bit form for realistically small priming values.
     let version: u8 = if duration < i32::MAX as u64 { 0 } else { 1 };

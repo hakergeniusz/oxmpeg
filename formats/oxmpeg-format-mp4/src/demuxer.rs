@@ -75,6 +75,21 @@ struct SampleTables<'a> {
     sdtp: &'a [u8],
 }
 
+/// DTS shift implied by negative composition offsets.
+///
+/// FFmpeg's mov_read_ctts() calls mov_update_dts_shift() for every run except
+/// the last two; the largest negative offset moves the whole DTS timeline back
+/// so that DTS stays <= PTS.
+fn ctts_dts_shift(ctts: &[(u32, i32)]) -> i64 {
+    let mut shift = 0i64;
+    for (i, &(_, offset)) in ctts.iter().enumerate() {
+        if i + 2 < ctts.len() && offset < 0 {
+            shift = shift.max(-i64::from(offset));
+        }
+    }
+    shift
+}
+
 /// Build the flat sample index from the parsed sample table boxes.
 ///
 /// Combines stts (time-to-sample), stsc (sample-to-chunk), stsz (sample sizes),
@@ -120,16 +135,29 @@ fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
         }
     }
 
-    // Step 2: Expand ctts → composition time offsets
+    // Step 2: Expand ctts → composition time offsets. The DTS shift for
+    // negative offsets is added back into the offset, so PTS is unchanged:
+    // FFmpeg's mov_finalize_packet() computes pts = dts + dts_shift + ctts.
+    // Samples past the ctts runs get no offset and keep a PTS equal to their
+    // shifted DTS, exactly like FFmpeg.
+    let dts_shift = ctts_dts_shift(ctts);
     if !ctts.is_empty() {
         let mut sample_idx = 0;
         for &(count, offset) in ctts {
             for _ in 0..count {
                 if sample_idx < samples.len() {
-                    samples[sample_idx].cts_offset = offset;
+                    samples[sample_idx].cts_offset = offset.saturating_add(dts_shift as i32);
                     sample_idx += 1;
                 }
             }
+        }
+    }
+
+    // Step 2b: negative composition offsets mean DTS has to start before the
+    // first sample so that DTS stays <= PTS.
+    if dts_shift > 0 {
+        for sample in &mut samples {
+            sample.dts = sample.dts.saturating_sub(dts_shift);
         }
     }
 
@@ -525,6 +553,24 @@ impl Demuxer for Mp4Demuxer {
             apply_cslg_shift(&mut samples, tps.cslg.as_ref());
             samples.extend_from_slice(&tps.frag_samples);
 
+            // Edit list: trim encoder priming/padding from decoded audio
+            // samples (FFmpeg's mov_fix_index() skip_samples), then shift the
+            // timeline so the first sample kept by the edit starts at zero.
+            // Fragmented tracks take the fragment path below instead
+            // (mov_build_index with advanced_editlist disabled).
+            if !fragmented && matches!(&stsd.fourcc, b"mp4a" | b"opus" | b"Opus") {
+                apply_edit_list(
+                    &mut samples,
+                    &tps.elst,
+                    movie_timescale,
+                    tps.timescale,
+                    stsd.sample_rate,
+                );
+            }
+            if !fragmented {
+                shift_for_edit_list(&mut samples, &tps.elst, movie_timescale, tps.timescale);
+            }
+
             let nb_frames = samples.len() as i64;
             // Fragmented tracks have no mdhd duration; the samples carry it.
             let track_duration = if fragmented {
@@ -624,16 +670,6 @@ impl Demuxer for Mp4Demuxer {
                             priming -= take;
                         }
                     }
-                } else {
-                    // Edit list: trim encoder priming and padding from the
-                    // decoded samples (FFmpeg's mov_fix_index skip_samples).
-                    apply_edit_list(
-                        &mut samples,
-                        &tps.elst,
-                        movie_timescale,
-                        tps.timescale,
-                        stsd.sample_rate,
-                    );
                 }
 
                 let mut stream = Stream::new(stream_index, params);
@@ -2199,6 +2235,28 @@ fn apply_edit_list(
     }
 }
 
+/// Shift sample timestamps by the first edit's media time.
+///
+/// FFmpeg's mov_fix_index() rewrites the index timestamps so the first sample
+/// kept by the edit list starts at zero; samples trimmed from the start then
+/// get negative timestamps. That is what puts the first demuxed packet on the
+/// presentation timeline: -1024 for AAC priming, and a negative DTS with a
+/// non-negative PTS for B-frame video whose edit list removes the lead.
+fn shift_for_edit_list(
+    samples: &mut [SampleEntry],
+    elst: &[boxes::ElstEntry],
+    movie_timescale: u32,
+    timescale: u32,
+) {
+    let ranges = edit_list_ranges(elst, movie_timescale, timescale);
+    let Some(&(start, _)) = ranges.first() else {
+        return;
+    };
+    for sample in samples {
+        sample.dts = sample.dts.saturating_sub(start);
+    }
+}
+
 /// Chroma layout and precision hinted by a ProRes sample-entry fourcc.
 ///
 /// The frame header carries the authoritative profile, but the fourcc already
@@ -2490,6 +2548,35 @@ mod tests {
         assert_eq!(build(&[4, 2]), [false, false, false, true, false]);
     }
 
+    #[test]
+    fn test_sample_index_dts_shift_for_negative_ctts() {
+        // A ctts run of -1024 (not among the last two runs) moves DTS back by
+        // 1024 so DTS stays <= PTS, matching FFmpeg's mov_update_dts_shift().
+        let stts = [(4u32, 1024u32)];
+        let stsc = [(1u32, 4u32, 1u32)];
+        let sizes = [10u32, 20, 30, 40];
+        let chunks = [100u64];
+        let ctts = [(1u32, 0i32), (1, -1024), (1, 0), (1, 0)];
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &[],
+            ctts: &ctts,
+            sdtp: &[],
+        });
+        let dts: Vec<i64> = samples.iter().map(|s| s.dts).collect();
+        assert_eq!(dts, vec![-1024, 0, 1024, 2048]);
+        // Only DTS moves: PTS keeps its original values.
+        let pts: Vec<i64> = samples
+            .iter()
+            .map(|s| s.dts + s.cts_offset as i64)
+            .collect();
+        assert_eq!(pts, vec![0, 0, 2048, 3072]);
+    }
+
     fn sample(dts: i64, duration: u32) -> SampleEntry {
         SampleEntry {
             offset: 0,
@@ -2583,6 +2670,20 @@ mod tests {
         // Sample 5 spans [5120, 6144): 144 samples past the edit end.
         assert_eq!(samples[5].trim_start, 0);
         assert_eq!(samples[5].trim_end, 144);
+    }
+
+    #[test]
+    fn test_edit_list_shifts_timeline_to_presentation() {
+        // The edit starts at media time 1024: the first sample precedes it
+        // and moves to -1024, the first kept sample starts at zero.
+        let mut samples: Vec<SampleEntry> = (0..4).map(|i| sample(i * 1024, 1024)).collect();
+        let elst = [boxes::ElstEntry {
+            duration: 2048,
+            media_time: 1024,
+        }];
+        shift_for_edit_list(&mut samples, &elst, 48000, 48000);
+        let dts: Vec<i64> = samples.iter().map(|s| s.dts).collect();
+        assert_eq!(dts, vec![-1024, 0, 1024, 2048]);
     }
 
     #[test]
@@ -2989,10 +3090,30 @@ mod tests {
             assert_eq!(pkt.dts, i as i64 - 1, "dts mismatch at {i}");
         }
         // Verify PTS matches what we wrote
-        assert_eq!(read_pkts[0].pts, 1); // I: pts=1, dts=0
-        assert_eq!(read_pkts[1].pts, 0); // B: pts=0, dts=1
-        assert_eq!(read_pkts[2].pts, 3); // P: pts=3, dts=2
-        assert_eq!(read_pkts[3].pts, 2); // B: pts=2, dts=3
+        assert_eq!(read_pkts[0].pts, 1); // I: pts=1, dts=-1
+        assert_eq!(read_pkts[1].pts, 0); // B: pts=0, dts=0
+        assert_eq!(read_pkts[2].pts, 3); // P: pts=3, dts=1
+        assert_eq!(read_pkts[3].pts, 2); // B: pts=2, dts=2
+
+        // ffprobe on the same file must report the same timeline.
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_packets",
+                "-show_entries",
+                "packet=pts,dts",
+                "-of",
+                "csv=p=0",
+                path,
+            ])
+            .output();
+        if let Ok(result) = output {
+            assert!(result.status.success(), "ffprobe failed");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let first = stdout.lines().next().unwrap_or_default();
+            assert!(first.starts_with("1,-1"), "ffprobe first packet: {first}");
+        }
 
         std::fs::remove_file(path).ok();
     }
