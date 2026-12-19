@@ -15,6 +15,7 @@ members = [
     "codecs/oxmpeg-encoder-h264",
     "codecs/oxmpeg-encoder-aac",
     "codecs/oxmpeg-encoder-mp2",
+    "codecs/oxmpeg-encoder-mp3",
     "codecs/oxmpeg-encoder-hevc",
     "codecs/oxmpeg-encoder-vp9",
     "codecs/oxmpeg-encoder-vp8",
@@ -276,3 +277,4 @@ oxmpeg-format-mp3-demux = { path = "formats/oxmpeg-format-mp3-demux", version = 
 oxmpeg-encoder-aac = { path = "codecs/oxmpeg-encoder-aac", version = "0.3.0" }
 oxmpeg-encoder-mp2 = { path = "codecs/oxmpeg-encoder-mp2", version = "0.3.0" }
 oxmpeg-encoder-flac = { path = "codecs/oxmpeg-encoder-flac", version = "0.3.0" }
+oxmpeg-encoder-mp3 = { path = "codecs/oxmpeg-encoder-mp3", version = "0.3.0" }
