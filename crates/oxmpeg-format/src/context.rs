@@ -83,6 +83,22 @@ impl InputContext {
         Self::open_inner(path, None, &[], Some(interrupt))
     }
 
+    /// Open a file with demuxer-private options (no explicit format), e.g.
+    /// `subfps` for the MicroDVD demuxer.
+    pub fn open_with_options(path: &str, options: &[(&str, &str)]) -> Result<Self> {
+        Self::open_inner(path, None, options, None)
+    }
+
+    /// Like [`Self::open_with_options`], with an interrupt handle installed
+    /// before probing and header parsing.
+    pub fn open_with_options_and_interrupt(
+        path: &str,
+        options: &[(&str, &str)],
+        interrupt: Interrupt,
+    ) -> Result<Self> {
+        Self::open_inner(path, None, options, Some(interrupt))
+    }
+
     /// Open a file with an explicit demuxer name and private options,
     /// mirroring FFmpeg's `-f <format>` plus the demuxer's AVOptions
     /// (e.g. `pixel_format`, `video_size` and `framerate` for rawvideo).

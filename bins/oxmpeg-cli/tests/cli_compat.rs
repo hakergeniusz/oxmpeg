@@ -613,6 +613,16 @@ fn frame_rate_values_are_parsed() {
 }
 
 #[test]
+fn subfps_option_is_parsed() {
+    let opts = ok(&["-subfps", "25", "-i", "in.sub", "out.srt"]);
+    assert_eq!(opts.subfps.as_deref(), Some("25"));
+    assert_eq!(opts.inputs, vec!["in.sub"]);
+    assert!(err(&["-subfps", "abc", "-i", "in.sub", "out.srt"]).contains("-subfps"));
+    // Unset by default.
+    assert_eq!(ok(&["-i", "in.sub", "out.srt"]).subfps, None);
+}
+
+#[test]
 fn video_filter_chains_are_parsed_into_named_options() {
     assert_eq!(
         parse_filter_chain("hflip,vflip", true).unwrap(),
@@ -3095,4 +3105,71 @@ fn probe_default_output_prints_ini_sections() {
     assert!(text.starts_with("[STREAM]\n"), "{text}");
     assert!(text.contains("\n[FORMAT]\n"), "{text}");
     assert!(text.contains("\nformat_name=wav\n"), "{text}");
+}
+
+// End-to-end: MicroDVD and SCC text subtitle demuxers through the CLI binary.
+// ---------------------------------------------------------------------------
+
+/// Demux a `.sub` / `.scc` text subtitle file through the CLI binary and return
+/// the SRT it writes.
+#[test]
+fn converts_microdvd_and_scc_subtitles_to_srt() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-subdemux-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run = |input: &std::path::Path, output: &std::path::Path, extra: &[&str]| -> String {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"));
+        command.args(extra).arg("-i").arg(input);
+        command.arg("-y").arg(output);
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "CLI failed for {}: {}",
+            input.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(output).unwrap()
+    };
+
+    // MicroDVD with a frame rate header: 25 fps, frame n = n * 40 ms.
+    let sub = dir.join("in.sub");
+    std::fs::write(
+        &sub,
+        "{1}{1}25\n{25}{50}Hello|World\n{75}{100}Second line\n",
+    )
+    .unwrap();
+    let srt = run(&sub, &dir.join("from_sub.srt"), &[]);
+    assert!(srt.contains("00:00:01,000 --> 00:00:02,000"), "{srt}");
+    assert!(srt.contains("Hello\nWorld"), "{srt}");
+    assert!(srt.contains("00:00:03,000 --> 00:00:04,000"), "{srt}");
+    assert!(srt.contains("Second line"), "{srt}");
+
+    // Without a frame rate header, -subfps supplies the frame rate.
+    let no_fps = dir.join("nofps.sub");
+    std::fs::write(
+        &no_fps,
+        "{25}{50}Headerless\n{75}{100}Event\n{125}{150}Last\n",
+    )
+    .unwrap();
+    let srt = run(&no_fps, &dir.join("from_subfps.srt"), &["-subfps", "25"]);
+    assert!(srt.contains("00:00:01,000 --> 00:00:02,000"), "{srt}");
+    assert!(srt.contains("Headerless"), "{srt}");
+
+    // SCC: a pop-on caption "Hi" displayed at 1 s and erased at 3 s + 12
+    // frames (12 * 33 ms).
+    let scc = dir.join("in.scc");
+    std::fs::write(
+        &scc,
+        "Scenarist_SCC V1.0\r\n\r\n\
+00:00:01:00\t9420 9420 94ae 94ae 94d0 94d0 c8e9 942f\r\n\r\n\
+00:00:03:12\t942c 942c\r\n",
+    )
+    .unwrap();
+    let srt = run(&scc, &dir.join("from_scc.srt"), &[]);
+    assert!(srt.contains("00:00:01,000 --> 00:00:03,396"), "{srt}");
+    assert!(srt.contains("Hi"), "{srt}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
