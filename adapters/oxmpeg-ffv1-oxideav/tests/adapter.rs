@@ -97,3 +97,61 @@ fn lossless_round_trip() {
     }
     assert_eq!(frames, 2, "every frame decodes back");
 }
+
+/// A 10-bit frame must survive the adapter round trip as 10-bit, not be
+/// silently relabelled yuv420p (which truncates every sample to one byte).
+#[test]
+fn lossless_round_trip_10bit() {
+    let (w, h) = (64usize, 48usize);
+    let mut b = EncoderBuilder::new(CodecId::Ffv1, MediaType::Video);
+    b.width = w as u32;
+    b.height = h as u32;
+    b.pixel_format = PixelFormat::Yuv420p10le;
+    b.time_base = Rational::new(1, 25);
+    let mut enc = find_encoder(CodecId::Ffv1)
+        .unwrap()
+        .create(b)
+        .expect("encoder opens");
+
+    let mut frame = Frame::new_video(w as u32, h as u32, PixelFormat::Yuv420p10le);
+    let plane = |pw: usize, ph: usize, base: u16| FramePlane {
+        buffer: Buffer::from_slice(
+            &(0..pw * ph)
+                .flat_map(|i| ((i as u16).wrapping_mul(7).wrapping_add(base) & 0x3ff).to_le_bytes())
+                .collect::<Vec<_>>(),
+        ),
+        offset: 0,
+        linesize: pw * 2,
+    };
+    if let FrameData::Video(video) = &mut frame.data {
+        video.planes = vec![
+            plane(w, h, 0),
+            plane(w / 2, h / 2, 100),
+            plane(w / 2, h / 2, 300),
+        ];
+    }
+    enc.send_frame(Some(&frame)).expect("send_frame");
+    enc.send_frame(None).expect("flush");
+    let pkt = enc.receive_packet().expect("one packet");
+
+    let mut params = DecoderParams::new(CodecId::Ffv1, MediaType::Video);
+    params.width = w as u32;
+    params.height = h as u32;
+    params.pixel_format = PixelFormat::Yuv420p10le;
+    let mut dec = find_decoder(CodecId::Ffv1)
+        .unwrap()
+        .create(params)
+        .expect("decoder opens");
+    dec.send_packet(Some(&pkt)).expect("send_packet");
+    dec.send_packet(None).expect("drain decoder");
+    let out = dec.receive_frame().expect("one frame back");
+    let v = out.video().unwrap();
+    assert_eq!(v.format, PixelFormat::Yuv420p10le, "10-bit stays 10-bit");
+    assert_eq!(v.width, w as u32);
+    assert_eq!(v.height, h as u32);
+    assert!(
+        v.planes[0].linesize >= w * 2,
+        "16-bit samples keep 2 bytes, linesize {}",
+        v.planes[0].linesize
+    );
+}
