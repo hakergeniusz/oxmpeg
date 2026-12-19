@@ -77,6 +77,7 @@ members = [
     "filters/oxmpeg-filter-scale",
     "formats/oxmpeg-format-ivf-mux",
     "formats/oxmpeg-format-flv-demux",
+    "formats/oxmpeg-format-asf-demux",
     "formats/oxmpeg-format-flv-mux",
     "formats/oxmpeg-format-avi-demux",
     "formats/oxmpeg-format-avi-mux",
@@ -252,6 +253,7 @@ oxmpeg-filter-setpts = { path = "filters/oxmpeg-filter-setpts", version = "0.4.0
 oxmpeg-filter-scale = { path = "filters/oxmpeg-filter-scale", version = "0.4.0" }
 oxmpeg-format-ivf-mux = { path = "formats/oxmpeg-format-ivf-mux", version = "0.4.0" }
 oxmpeg-format-flv-demux = { path = "formats/oxmpeg-format-flv-demux", version = "0.4.0" }
+oxmpeg-format-asf-demux = { path = "formats/oxmpeg-format-asf-demux", version = "0.4.0" }
 oxmpeg-format-flv-mux = { path = "formats/oxmpeg-format-flv-mux", version = "0.4.0" }
 oxmpeg-format-avi-demux = { path = "formats/oxmpeg-format-avi-demux", version = "0.4.0" }
 oxmpeg-format-avi-mux = { path = "formats/oxmpeg-format-avi-mux", version = "0.4.0" }

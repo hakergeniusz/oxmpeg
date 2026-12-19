@@ -2516,6 +2516,7 @@ dependencies = [
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-aiff",
+ "oxmpeg-format-asf-demux",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-avi-mux",
  "oxmpeg-format-caf",
@@ -2711,6 +2712,7 @@ dependencies = [
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-aiff",
+ "oxmpeg-format-asf-demux",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-caf",
  "oxmpeg-format-flac",
@@ -3190,8 +3192,8 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
- "oxmpeg-codec-png",
  "oxmpeg-codec-pgs",
+ "oxmpeg-codec-png",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-webp",
@@ -3428,6 +3430,18 @@ dependencies = [
 name = "oxmpeg-format-aiff"
 version = "0.4.0"
 dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-asf-demux"
+version = "0.4.0"
+dependencies = [
+ "adler2",
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
@@ -3716,7 +3730,6 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
- "oxmpeg-format-subtitle-mux",
  "tracing",
 ]
 
