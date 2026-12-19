@@ -1,7 +1,8 @@
 # VC-1 / WMV3 decoder - M0 scoping and M1 plan
 
-Status: M1 headers implemented in `codecs/oxmpeg-codec-vc1` (this branch).
-No pixel decoding yet. Licence: LGPL-2.1-or-later (FFmpeg). Pure Rust.
+Status: M2 intra slice implemented in `codecs/oxmpeg-codec-vc1`
+(branch `agent/vc1-m2`, on M1 base `07630ce`).
+Licence: LGPL-2.1-or-later (FFmpeg). Pure Rust.
 
 ## 1. Inventory (2026-12-14, base ebf6447)
 
@@ -123,14 +124,41 @@ predictors); check overlaps before duplicating.
 - M2: bitplane decoding (`vc1.c:bitplane_decoding`), VLC tables
   (`vc1_vlc_data.h`), I-frame MB layer (`vc1_block.c` intra paths),
   intra prediction (`vc1_pred.c` intra), IDCT/dequant, overlap
-  smoothing. Gate: `fate-vc1_sa00040` first I-frames framecrc-exact
-  (SA00040 is all-intra-friendly: check frame types via M1 headers first).
+  smoothing. Done: progressive I/BI only (Advanced progressive;
+  Simple/Main with RES_FASTTX), queued frames via `receive_frame`.
+  Measured first-frame framecrc (env-gated harness
+  `tests/m2_validate.rs`, `VC1_SAMPLES_DIR`): SMM0005 Main 720x480
+  `0xfc2e6c0f` exact, SMM0015 Main 720x576 `0x68c84e70` exact,
+  SA00050 Advanced 320x240 (loop_filter=0, CONDOVER_SELECT)
+  `0xb8830eef` exact. SA00040/SA10091/SA20021 have entry
+  loop_filter=1 and are clean-unsupported (blocked on the M4 loop
+  filter); SA10143 (IlaceField) and ilaced_twomv (IlaceFrame) are
+  gated likewise. Truncated/mutated first frames error cleanly,
+  never panic (unit test).
+- Loop filter (on `agent/vc1-loop`, stacked on M2 `9bb741c`):
+  progressive in-loop deblocking ported from
+  `ff_vc1_i_loop_filter` + `vc1_filter_line` (`vc1_loopfilter.c` /
+  `vc1dsp.c`) into `dsp.rs`, applied to MB-padded put planes in
+  `intra.rs` (all V edges before all H edges, frame `pq` strength,
+  picture top/left edges skipped, chroma top/left edges at 8px).
+  The `loop_filter` gate is lifted for progressive pictures
+  (interlaced/field stays gated). Measured first frames
+  (`tests/m2_validate.rs` hard gates): SA00040 Advanced 176x144
+  `0xa6f15db5` exact; regressions SMM0005 `0xfc2e6c0f`, SMM0015
+  `0x68c84e70`, SA00050 `0xb8830eef` stay exact. SA10091/SA20021
+  (`0xae20b4fa`/`0x884bc093` in FFmpeg) remain undecoded: they are
+  sliced pictures (FRAME + SLICE segments, first slice
+  `mby_start=8` with `pic_header_flag=1`, so FFmpeg re-parses the
+  picture header mid-frame, `vc1dec.c` slice scan) - sliced-picture
+  decoding is the remaining blocker, not the loop filter. Sliced
+  AUs are clean-unsupported (no partial frame).
 - M3: P-frames - MV VLC (`vc1_mc.c`, `ff_vc1_mv_pmode_table`), 1MV/4MV,
   intensity compensation LUTs, B-frames (bfraction scaling, direct mode),
   field pictures (`ilaced_twomv`). Gate: SA/SMM framecrc suites.
 - M4: interlaced frame/field modes (`ILACE_FRAME`), transform-type
-  selection (TT_8x8/8x4/4x8/4x4, `tt_index`), loop filter
-  (`vc1_loopfilter.c`), deblock. Gate: SA10143 + ilaced_twomv.
+  selection (TT_8x8/8x4/4x8/4x4, `tt_index`). (Progressive loop
+  filter landed on `agent/vc1-loop`; interlaced loop-filter variants
+  remain.) Gate: SA10143 + ilaced_twomv.
 - M5: containers/parsing polish - ASF WMV3 (incl. DRM sample without
   cryptokey handling), ISOM `vc1-wmapro.ism` (`fate-vc1-ism`), vc1test
   demuxer in format layer, sprite/image codecs (`vc1image`/`wmv3image`)
@@ -150,3 +178,21 @@ vs Oxmpeg framecrc (repo `scripts/framecrc_compare.py`), plus
   (windows handled elsewhere/reports missing feature); M1 mirrors that.
 - Over-reads return `Error::InvalidData` instead of FFmpeg's padded
   zero bits past buffer end.
+
+## 7. M2 scope limits (clean-unsupported, no frame produced)
+
+- P/B pictures, interlaced frame/field modes, intrax8 (`x8_type`),
+  Simple/Main without RES_FASTTX (simple-IDCT path), range mapping
+  and sliced Advanced pictures (FRAME followed by SLICE segments):
+  `receive_frame()` returns `Error::Again` and
+  `unsupported_pictures()` counts them. No pixels are fabricated.
+  Progressive loop-filtered pictures ARE decoded (see above).
+  (FFmpeg's entry-point debug line mislabels the loop_filter value
+  as "Postproc"; the sequence-header line prints the pre-entry
+  default 0 for Advanced - the entry-point value is authoritative.)
+- M3: P/B frames (MV VLC, MC, intensity compensation, direct mode)
+  and sliced Advanced pictures (per-slice MB-row ranges, slice
+  `pic_header_flag` re-parse, per-slice first-row/avail/overlap and
+  loop-filter flush semantics).
+  M4 remainder: interlaced/field paths, transform-type
+  selection (TT_8x8/8x4/4x8/4x4).

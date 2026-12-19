@@ -136,7 +136,9 @@ fn sa00040_entry_point_and_frame_header() {
     assert!(!ep.panscanflag);
     // Entry dimensions: explicit or max_coded fallback must be coded size.
     assert!(ep.width == 176 || ep.width == seq.max_coded_width.unwrap_or(0));
-    let ctx = FrameContext::from_headers(&seq, Some(&ep));
+    let mut ctx = FrameContext::from_headers(&seq, Some(&ep));
+    ctx.mb_width = 11;
+    ctx.mb_height = 9;
     let mut fbr = BitReader::new(SA00040_FRAME0);
     let fh = parse_frame_header_adv(
         &mut fbr,
@@ -242,15 +244,85 @@ fn decoder_parses_advanced_packet_headers() {
     pkt_data.extend_from_slice(&[0x00, 0x00, 0x01, CODE_FRAME]);
     pkt_data.extend_from_slice(SA00040_FRAME0);
     let packet = oxmpeg_core::packet::Packet::from_slice(&pkt_data);
-    dec.send_packet(Some(&packet)).unwrap();
+    // The embedded FRAME0 is only a 32-byte header prefix of the real
+    // SA00040 frame. Its entry point sets loop_filter=1, which is now
+    // supported, so the decoder attempts pixel decoding and fails
+    // cleanly on the truncated data instead of the old M2 Again gate.
+    // Headers are still recorded before the MB layer runs.
+    let send = dec.send_packet(Some(&packet));
     assert_eq!(dec.sequence_header().unwrap().profile, Profile::Advanced);
     assert_eq!(
         dec.last_frame_header().unwrap().picture_type,
         PictureType::I
     );
-    // M1: no pixels yet.
+    assert!(matches!(send, Err(oxmpeg_core::error::Error::InvalidData)));
     assert!(matches!(
         dec.receive_frame(),
         Err(oxmpeg_core::error::Error::Again)
     ));
+}
+
+#[test]
+fn truncated_and_mutated_frames_never_panic() {
+    use oxmpeg_codec::decoder::{CodecParameters, Decoder};
+    use oxmpeg_core::codec_id::CodecId;
+    use oxmpeg_core::error::Error;
+    use oxmpeg_core::media_type::MediaType;
+
+    fn check(dec: &mut crate::Vc1Decoder, packet: &[u8]) {
+        let pkt = oxmpeg_core::packet::Packet::from_slice(packet);
+        // Clean InvalidData, or Ok with a frame / Again, are all
+        // acceptable; a panic or any other receive error is not.
+        if dec.send_packet(Some(&pkt)).is_ok() {
+            match dec.receive_frame() {
+                Ok(_) | Err(Error::Again) => {}
+                Err(e) => panic!("unexpected receive error: {e:?}"),
+            }
+        }
+    }
+
+    // Simple/Main (WMV3) path: every truncation of the embedded
+    // first-frame prefix, and single-byte mutations of it.
+    let mut params = CodecParameters::new(CodecId::Wmv3, MediaType::Video);
+    params.extradata = SMM0005_EXTRADATA.to_vec();
+    params.width = 720;
+    params.height = 480;
+    for len in 0..=SMM0005_FRAME0.len() {
+        let mut dec = crate::Vc1Decoder::new(&params).unwrap();
+        check(&mut dec, &SMM0005_FRAME0[..len]);
+    }
+    for i in 0..SMM0005_FRAME0.len() {
+        for mask in [0xFFu8, 0x01] {
+            let mut mutated = SMM0005_FRAME0.to_vec();
+            mutated[i] ^= mask;
+            let mut dec = crate::Vc1Decoder::new(&params).unwrap();
+            check(&mut dec, &mutated);
+        }
+    }
+
+    // Advanced path: SEQ + ENTRY + FRAME packet, truncations of the
+    // FRAME payload and single-byte mutations of it.
+    let params = CodecParameters::new(CodecId::Vc1, MediaType::Video);
+    let adv_prefix: &[u8] = &[0x00, 0x00, 0x01, CODE_SEQHDR];
+    let mut base = adv_prefix.to_vec();
+    base.extend_from_slice(SA00040_SEQHDR);
+    base.extend_from_slice(&[0x00, 0x00, 0x01, CODE_ENTRYPOINT]);
+    base.extend_from_slice(SA00040_ENTRY0);
+    base.extend_from_slice(&[0x00, 0x00, 0x01, CODE_FRAME]);
+    for len in 0..=SA00040_FRAME0.len() {
+        let mut pkt_data = base.clone();
+        pkt_data.extend_from_slice(&SA00040_FRAME0[..len]);
+        let mut dec = crate::Vc1Decoder::new(&params).unwrap();
+        check(&mut dec, &pkt_data);
+    }
+    for i in 0..SA00040_FRAME0.len() {
+        for mask in [0xFFu8, 0x01] {
+            let mut pkt_data = base.clone();
+            let mut frame = SA00040_FRAME0.to_vec();
+            frame[i] ^= mask;
+            pkt_data.extend_from_slice(&frame);
+            let mut dec = crate::Vc1Decoder::new(&params).unwrap();
+            check(&mut dec, &pkt_data);
+        }
+    }
 }
