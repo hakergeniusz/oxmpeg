@@ -7,7 +7,11 @@
 // frame-wrapped essence packets plus clip-wrapped PCM audio splitting.
 // Encrypted essence, seeking, MCA channel labels and colour metadata are
 // not implemented yet; unknown essence types surface as CodecId::None.
+// The minimal OP1a PCM muxer lives in muxer.rs.
 
+mod muxer;
+#[cfg(test)]
+mod muxer_tests;
 mod tables;
 #[cfg(test)]
 mod tests;
