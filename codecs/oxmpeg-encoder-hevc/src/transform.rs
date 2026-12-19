@@ -20,7 +20,7 @@
 //! `idct`/`idct_dc`), so the encoder's prediction loop sees exactly the
 //! samples the decoder will produce.
 
-use oxmpeg_codec_hevc_dsp::transform::{TRANSFORM, idct, idct_dc, transform_4x4_luma};
+use oxmpeg_codec_hevc_dsp::transform::{TRANSFORM, dequant, idct, idct_dc, transform_4x4_luma};
 
 /// `level_scale` from H.265 8.6.3 (the decoder's dequantisation table).
 pub const LEVEL_SCALE: [i32; 6] = [40, 45, 51, 57, 64, 72];
@@ -99,6 +99,48 @@ pub fn quantize(fdct: &[i64], log2_size: u32, qp: i32) -> Vec<i32> {
     let n = 1i64 << log2_size;
     let denom = 64 * n * i64::from(scale_for_qp(qp));
     fdct.iter().map(|&c| quantize_coeff(c, denom)).collect()
+}
+
+/// Quantise a residual block for transform skip (H.265 8.6.2 skips the
+/// forward transform, so the levels are quantised residual samples).
+///
+/// The decoder reconstructs a transform-skip block with the ordinary
+/// coefficient dequantisation `(level * 16 * scale + add) >> (bit_depth +
+/// log2 - 5)` followed by the transform-skip `dequant` shift
+/// (`>> 15 - bit_depth - log2`), which for 8-bit 4x4 is `level * scale / 64`.
+/// The level closest to residual sample `r` is therefore
+/// `round(r * 64 / scale)`.
+pub fn quantize_skip(residual: &[i32], qp: i32) -> Vec<i32> {
+    let scale = i64::from(scale_for_qp(qp)) as u64;
+    debug_assert!(scale > 0);
+    residual
+        .iter()
+        .map(|&r| {
+            let magnitude = (u64::from(r.unsigned_abs()) * 64 + scale / 2) / scale;
+            let level = magnitude.min(i16::MAX as u64) as i32;
+            if r < 0 { -level } else { level }
+        })
+        .collect()
+}
+
+/// Dequantise one transform-skip block exactly as `oxmpeg-codec-hevc`'s
+/// `decode_residual` does: coefficient dequantisation (flat scaling list),
+/// then the transform-skip `dequant` shift and no inverse transform.
+pub fn reconstruct_skip(levels: &[i32], log2_size: u32, qp: i32, bit_depth: u8) -> Vec<i16> {
+    let n = 1usize << log2_size;
+    let scale = 16 * i64::from(scale_for_qp(qp));
+    let shift = i32::from(bit_depth) + log2_size as i32 - 5;
+    let add = 1i64 << (shift - 1);
+    let mut coeffs = vec![0i16; n * n];
+    for (dst, &level) in coeffs.iter_mut().zip(levels.iter()) {
+        if level == 0 {
+            continue;
+        }
+        let v = (i64::from(level) * scale + add) >> shift;
+        *dst = v.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+    }
+    dequant(&mut coeffs, log2_size as u8, bit_depth).expect("validated block size");
+    coeffs
 }
 
 /// Dequantise and inverse-transform one block exactly as
@@ -187,6 +229,24 @@ mod tests {
             sse += e * e;
         }
         assert!(sse < 256 * 25, "SSE {sse} too large");
+    }
+
+    /// Transform-skip quantisation plus the decoder's double dequantisation
+    /// must reconstruct a flat residual to within the quantiser step.
+    #[test]
+    fn flat_residual_roundtrips_with_transform_skip() {
+        for qp in [8, 26, 40] {
+            let residual = [100i32; 256];
+            let levels = quantize_skip(&residual, qp);
+            let recon = reconstruct_skip(&levels, 4, qp, 8);
+            let step = f64::from(scale_for_qp(qp)) / 64.0;
+            for (i, &v) in recon.iter().enumerate() {
+                assert!(
+                    (f64::from(v) - 100.0).abs() <= step,
+                    "QP {qp} sample {i}: got {v}, want 100 (step {step})"
+                );
+            }
+        }
     }
 
     #[test]
