@@ -786,6 +786,26 @@ fn rawvideo_input_options_are_input_scoped() {
     assert!(msg.contains("video size"), "{msg}");
 }
 
+/// `-f` is per input file: each `-i` gets the `-f` that precedes it, and the
+/// last `-f` after every input is the output format.
+#[test]
+fn input_format_is_scoped_per_input() {
+    let opts = ok(&[
+        "-f", "wav", "-i", "a.bin", "-f", "mp3", "-i", "b.bin", "-f", "srt", "out.srt",
+    ]);
+    assert_eq!(opts.input_format_for(0), Some("wav"));
+    assert_eq!(opts.input_format_for(1), Some("mp3"));
+    assert_eq!(opts.input_format_for(2), None);
+    assert_eq!(opts.format.as_deref(), Some("srt"));
+    // The flat field keeps the last input-side value (rawvideo dispatch).
+    assert_eq!(opts.input_format.as_deref(), Some("mp3"));
+
+    // `-format` is the long alias and is scoped the same way.
+    let opts = ok(&["-format", "wav", "-i", "a.bin", "out.wav"]);
+    assert_eq!(opts.input_format_for(0), Some("wav"));
+    assert_eq!(opts.format, None);
+}
+
 /// End-to-end raw YUV -> H.264 through the CLI binary: `-f rawvideo`
 /// with `-s`/`-pix_fmt`/`-framerate` before `-i`, then `-c:v h264 -b:v`.
 #[test]
