@@ -306,15 +306,16 @@ fn write_tref_chap(track_id: u32) -> Vec<u8> {
 /// from the start of the track (FFmpeg's `mov_write_edts_tag()`).
 ///
 /// The entry duration is the presentation duration in movie timescale (rounded
-/// up, like FFmpeg) and `media_time` is the number of priming samples to skip,
-/// in media timescale.
+/// up, like FFmpeg) and `media_time` is where presentation starts in media
+/// timescale: the priming samples to skip, or the negative composition lead of
+/// a B-frame stream.
 pub fn write_edts(track: &TrackState, movie_timescale: u32) -> Vec<u8> {
     let duration = rescale_duration_up(
         track.presentation_duration_ts(),
         track.timescale,
         movie_timescale,
     );
-    let media_time = track.edit_trim_start as i64;
+    let media_time = track.edit_media_time() as i64;
     // FFmpeg sizes the version from the entry duration; media_time only fits
     // the 32-bit form for realistically small priming values.
     let version: u8 = if duration < i32::MAX as u64 { 0 } else { 1 };

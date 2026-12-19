@@ -80,7 +80,8 @@ pub struct TrackState {
     // Fragmented output (only used when fragmentation is enabled).
     /// Samples buffered for the fragment currently being built.
     pub frag_samples: Vec<FragSample>,
-    /// DTS of the first sample of the track; the `tfdt` base.
+    /// DTS of the first sample of the track: the `tfdt` base for fragmented
+    /// output, and the composition lead removed by the edit list otherwise.
     pub start_dts: Option<i64>,
 
     /// Synthetic QuickTime chapter text track (`mov_create_chapter_track()`
@@ -111,9 +112,24 @@ impl TrackState {
             .saturating_sub(self.edit_trim_end)
     }
 
-    /// Whether the track needs an edit list for priming/padding trims.
+    /// Media time where presentation starts, in track timescale units.
+    ///
+    /// This is the larger of the priming trim and the negative composition
+    /// lead (`-start_dts`): with B-frames the first packet usually has
+    /// `dts < pts`, so the sample table's DTS timeline starts before the
+    /// first presented sample (FFmpeg's `start_ct` in `mov_write_edts_tag`).
+    pub fn edit_media_time(&self) -> u64 {
+        let negative_lead = match self.start_dts {
+            Some(dts) if dts < 0 => dts.unsigned_abs(),
+            _ => 0,
+        };
+        self.edit_trim_start.max(negative_lead)
+    }
+
+    /// Whether the track needs an edit list for priming/padding trims or a
+    /// negative composition lead.
     pub fn has_edit_list(&self) -> bool {
-        self.edit_trim_start > 0 || self.edit_trim_end > 0
+        self.edit_media_time() > 0 || self.edit_trim_end > 0
     }
 
     /// Synthetic QuickTime chapter text track (`mov_create_chapter_track()`
@@ -472,6 +488,11 @@ impl Muxer for Mp4Muxer {
         track.sample_count += 1;
         track.sample_sizes.push(data.len() as u32);
         track.chunk_offsets.push(offset);
+        // First DTS drives the edit list that removes the negative
+        // composition lead of B-frame streams (FFmpeg's `start_ct`).
+        if packet.dts != i64::MIN {
+            track.start_dts.get_or_insert(packet.dts);
+        }
 
         // Duration: use packet.duration if available, otherwise default to 1
         let duration = if packet.duration > 0 {
@@ -2890,12 +2911,135 @@ mod tests {
         let header = demuxer.read_header(&mut io).unwrap();
         assert_eq!(header.streams[0].duration, 1920);
         let mut trims = Vec::new();
+        let mut timeline = Vec::new();
         while let Ok(pkt) = demuxer.read_packet(&mut io) {
             trims.push((pkt.trim_start, pkt.trim_end));
+            timeline.push((pkt.pts, pkt.dts));
         }
         assert_eq!(trims, vec![(1024, 0), (0, 0), (0, 128)]);
+        // The priming frame sits before the edit, so its PTS is negative:
+        // the first kept sample starts at zero (FFmpeg's demuxer does the
+        // same, see the ffprobe cross-check below).
+        assert_eq!(timeline, vec![(-1024, -1024), (0, 0), (1024, 1024)]);
 
+        // ffprobe on the same file must report the same timeline for the
+        // first packet (pts,dts in media timescale).
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_packets",
+                "-show_entries",
+                "packet=pts,dts",
+                "-of",
+                "csv=p=0",
+                tmp_path,
+            ])
+            .output();
         std::fs::remove_file(tmp_path).ok();
+        if let Ok(result) = output {
+            assert!(result.status.success(), "ffprobe failed");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let first = stdout.lines().next().unwrap_or_default();
+            // CSV also appends side data (skip_samples) after pts,dts.
+            assert!(
+                first.starts_with("-1024,-1024"),
+                "ffprobe first packet timeline: {first}"
+            );
+        }
+    }
+
+    /// A B-frame stream whose first DTS is negative gets an edit list that
+    /// removes the composition lead, and ffprobe/demux agree on the timeline.
+    #[test]
+    fn test_edit_list_written_for_negative_dts() {
+        let tmp_path = "/tmp/oxmpeg_test_mp4_negdts.mp4";
+
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 160;
+        params.height = 120;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+
+        // Decode order with B-frames: the first DTS is negative, so the
+        // first presented PTS is 0. ctts offsets are all positive here.
+        let pts_dts = [
+            (0i64, -2i64),
+            (3, -1),
+            (1, 0),
+            (2, 1),
+            (6, 2),
+            (4, 3),
+            (5, 4),
+        ];
+        for (i, (pts, dts)) in pts_dts.iter().enumerate() {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0x11u8; 40]);
+            pkt.stream_index = 0;
+            pkt.pts = *pts;
+            pkt.dts = *dts;
+            pkt.duration = 1;
+            if i == 0 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).expect("read file");
+        let (duration, media_time) = find_elst(&data).expect("elst written");
+        // 7 samples at 25 Hz = 280 movie units, presentation starts at
+        // media time 2 (the negative DTS lead).
+        assert_eq!(duration, 280);
+        assert_eq!(media_time, 2);
+
+        // Demuxing restores the original (negative) DTS and PTS.
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+        let mut out = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            out.push((pkt.pts, pkt.dts));
+        }
+        assert_eq!(out, pts_dts.to_vec());
+
+        // ffprobe must report a non-negative start time and the duration of
+        // the edited presentation.
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=start_time,duration",
+                "-of",
+                "default=noprint_wrappers=1",
+                tmp_path,
+            ])
+            .output();
+        std::fs::remove_file(tmp_path).ok();
+        if let Ok(result) = output {
+            assert!(result.status.success(), "ffprobe failed");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let field = |name: &str| {
+                stdout
+                    .lines()
+                    .find_map(|l| l.strip_prefix(&format!("{name}=")))
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            assert_eq!(field("start_time"), "0.000000");
+            assert_eq!(field("duration"), "0.280000");
+        }
     }
 
     /// A track without priming/padding gets no edit list.
