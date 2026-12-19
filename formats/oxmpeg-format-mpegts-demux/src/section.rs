@@ -36,6 +36,15 @@ impl SectionFilter {
         }
     }
 
+    /// Forget the last section version/CRC, so the next identical section is
+    /// processed again. FFmpeg does this after a seek (`last_ver = -1` in
+    /// `handle_packets()`), where the demuxer may have jumped past a PMT
+    /// update.
+    pub fn reset(&mut self) {
+        self.last_ver = None;
+        self.last_crc = 0;
+    }
+
     /// `skip_identical()` in FFmpeg `mpegts.c`.
     pub fn skip_identical(&mut self, version: u8, crc: u32) -> bool {
         if self.last_ver == Some(version) && self.last_crc == crc {
