@@ -18,9 +18,9 @@ use rav1d::Dav1dResult;
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
 use rav1d::include::dav1d::headers::{
-    DAV1D_FRAME_TYPE_INTER, DAV1D_FRAME_TYPE_INTRA, DAV1D_FRAME_TYPE_KEY, DAV1D_FRAME_TYPE_SWITCH,
-    DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422,
-    DAV1D_PIXEL_LAYOUT_I444, Dav1dPixelLayout,
+    DAV1D_CHR_COLOCATED, DAV1D_CHR_VERTICAL, DAV1D_FRAME_TYPE_INTER, DAV1D_FRAME_TYPE_INTRA,
+    DAV1D_FRAME_TYPE_KEY, DAV1D_FRAME_TYPE_SWITCH, DAV1D_PIXEL_LAYOUT_I400,
+    DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422, DAV1D_PIXEL_LAYOUT_I444, Dav1dPixelLayout,
 };
 use rav1d::include::dav1d::picture::Dav1dPicture;
 use rav1d::{
@@ -32,9 +32,14 @@ use oxmpeg_codec::decoder::{CodecParameters, Decoder, DecoderDescriptor};
 use oxmpeg_codec::descriptor::{CodecCapabilities, CodecDescriptor, CodecProperties};
 use oxmpeg_codec::registry::DecoderFactory;
 use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::chroma_location::ChromaLocation;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::color_primaries::ColorPrimaries;
+use oxmpeg_core::color_trc::ColorTransferCharacteristic;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::frame::{Frame, FrameData, FrameFlags, FramePlane, PictureType};
+use oxmpeg_core::frame::{
+    ColorRange, ColorSpace, Frame, FrameData, FrameFlags, FramePlane, PictureType,
+};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
@@ -85,6 +90,77 @@ fn chroma_dims(layout: Dav1dPixelLayout, w: usize, h: usize) -> (usize, usize) {
         DAV1D_PIXEL_LAYOUT_I422 => (w.div_ceil(2), h),
         DAV1D_PIXEL_LAYOUT_I444 => (w, h),
         _ => (0, 0), // I400 monochrome
+    }
+}
+
+/// Map a dav1d color primaries value (ITU-T H.273) to oxmpeg's enum.
+///
+/// Values without an oxmpeg variant fall back to `Unspecified`, matching
+/// FFmpeg's behaviour of only reporting metadata it can represent.
+fn map_color_primaries(v: u32) -> ColorPrimaries {
+    match v {
+        0 => ColorPrimaries::Reserved0,
+        1 => ColorPrimaries::Bt709,
+        2 => ColorPrimaries::Unspecified,
+        3 => ColorPrimaries::Reserved,
+        4 => ColorPrimaries::Bt470m,
+        5 => ColorPrimaries::Bt470bg,
+        6 => ColorPrimaries::Smpte170m,
+        7 => ColorPrimaries::Smpte240m,
+        8 => ColorPrimaries::Film,
+        9 => ColorPrimaries::Bt2020,
+        10 => ColorPrimaries::Smpte428,
+        11 => ColorPrimaries::Smpte431,
+        12 => ColorPrimaries::Smpte432,
+        22 => ColorPrimaries::Ebu3213,
+        _ => ColorPrimaries::Unspecified,
+    }
+}
+
+/// Map a dav1d transfer characteristics value (ITU-T H.273) to oxmpeg's enum.
+fn map_transfer_characteristics(v: u32) -> ColorTransferCharacteristic {
+    match v {
+        0 => ColorTransferCharacteristic::Reserved0,
+        1 => ColorTransferCharacteristic::Bt709,
+        2 => ColorTransferCharacteristic::Unspecified,
+        3 => ColorTransferCharacteristic::Reserved,
+        4 => ColorTransferCharacteristic::Gamma22,
+        5 => ColorTransferCharacteristic::Gamma28,
+        6 => ColorTransferCharacteristic::Smpte170m,
+        7 => ColorTransferCharacteristic::Smpte240m,
+        8 => ColorTransferCharacteristic::Linear,
+        9 => ColorTransferCharacteristic::Log,
+        10 => ColorTransferCharacteristic::LogSqrt,
+        11 => ColorTransferCharacteristic::Iec61966_2_4,
+        12 => ColorTransferCharacteristic::Bt1361Ecg,
+        13 => ColorTransferCharacteristic::Iec61966_2_1,
+        14 => ColorTransferCharacteristic::Bt2020_10,
+        15 => ColorTransferCharacteristic::Bt2020_12,
+        16 => ColorTransferCharacteristic::Smpte2084,
+        17 => ColorTransferCharacteristic::Smpte428,
+        18 => ColorTransferCharacteristic::AribStdB67,
+        _ => ColorTransferCharacteristic::Unspecified,
+    }
+}
+
+/// Map a dav1d matrix coefficients value (ITU-T H.273) to oxmpeg's enum.
+///
+/// oxmpeg's `ColorSpace` currently has no variants for 3 (reserved),
+/// 11 (SMPTE 2085), 12/13 (chroma-derived) or 14 (ICtCp), so those fall back
+/// to `Unspecified`.
+fn map_matrix_coefficients(v: u32) -> ColorSpace {
+    match v {
+        0 => ColorSpace::Rgb,
+        1 => ColorSpace::Bt709,
+        2 => ColorSpace::Unspecified,
+        4 => ColorSpace::Fcc,
+        5 => ColorSpace::Bt470bg,
+        6 => ColorSpace::Smpte170m,
+        7 => ColorSpace::Smpte240m,
+        8 => ColorSpace::Ycgco,
+        9 => ColorSpace::Bt2020Ncl,
+        10 => ColorSpace::Bt2020Cl,
+        _ => ColorSpace::Unspecified,
     }
 }
 
@@ -243,34 +319,62 @@ fn picture_to_frame(pic: &Dav1dPicture) -> Result<Frame> {
         vec![y_plane]
     };
 
-    // Determine picture type from frame header
-    let pict_type = if let Some(frame_hdr) = pic.frame_hdr {
+    // Determine picture type from frame header, matching FFmpeg's av1dec.c:
+    // KEY and INTRA_ONLY map to I, INTER to P, SWITCH to SP, and only a real
+    // KEY frame carries the KEY flag.
+    let frame_type = pic.frame_hdr.map(|frame_hdr| {
         // SAFETY: `frame_hdr` points into the Arc-owned `Dav1dFrameHeader`
         // held by `pic.frame_hdr_ref`. The caller's `PictureGuard` keeps that
         // reference alive, rav1d treats the header as immutable while the
         // picture exists, and the `frame_type` we read is a `Copy` value that
         // does not outlive this borrow.
-        let hdr = unsafe { frame_hdr.as_ref() };
-        if hdr.frame_type == DAV1D_FRAME_TYPE_KEY || hdr.frame_type == DAV1D_FRAME_TYPE_INTRA {
-            PictureType::I
-        } else if hdr.frame_type == DAV1D_FRAME_TYPE_INTER
-            || hdr.frame_type == DAV1D_FRAME_TYPE_SWITCH
-        {
-            PictureType::P
-        } else {
-            PictureType::None
-        }
-    } else {
-        PictureType::None
+        unsafe { frame_hdr.as_ref() }.frame_type
+    });
+
+    let pict_type = match frame_type {
+        Some(DAV1D_FRAME_TYPE_KEY) | Some(DAV1D_FRAME_TYPE_INTRA) => PictureType::I,
+        Some(DAV1D_FRAME_TYPE_SWITCH) => PictureType::Sp,
+        Some(DAV1D_FRAME_TYPE_INTER) => PictureType::P,
+        _ => PictureType::None,
     };
 
-    if pict_type == PictureType::I {
+    if frame_type == Some(DAV1D_FRAME_TYPE_KEY) {
         frame.flags |= FrameFlags::KEY;
     }
 
     if let FrameData::Video(ref mut video) = frame.data {
         video.planes = planes;
         video.picture_type = pict_type;
+
+        // Color metadata from the sequence header, following FFmpeg's
+        // av1dec.c `set_context_with_sequence`: range/primaries/matrix/transfer
+        // are only reported when the bitstream carries a color description,
+        // and chroma siting is mapped from the AV1 chroma_sample_position.
+        if let Some(seq_hdr) = pic.seq_hdr {
+            // SAFETY: `seq_hdr` points into the Arc-owned `Dav1dSequenceHeader`
+            // held by `pic.seq_hdr_ref`. The caller's `PictureGuard` keeps that
+            // reference alive for this call, rav1d treats the header as
+            // immutable while the picture exists, and every field we read is
+            // `Copy` and does not outlive this borrow.
+            let seq = unsafe { seq_hdr.as_ref() };
+            if seq.color_description_present != 0 {
+                video.color_range = if seq.color_range != 0 {
+                    ColorRange::Jpeg
+                } else {
+                    ColorRange::Mpeg
+                };
+                video.color_primaries = map_color_primaries(seq.pri);
+                video.color_space = map_matrix_coefficients(seq.mtrx);
+                video.color_trc = map_transfer_characteristics(seq.trc);
+            }
+            video.chroma_location = if seq.chr == DAV1D_CHR_VERTICAL {
+                ChromaLocation::Left
+            } else if seq.chr == DAV1D_CHR_COLOCATED {
+                ChromaLocation::TopLeft
+            } else {
+                ChromaLocation::Unspecified
+            };
+        }
     }
 
     Ok(frame)
