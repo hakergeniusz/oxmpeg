@@ -188,6 +188,87 @@ fn pcm_default_packet_size(
 }
 
 // ---------------------------------------------------------------------------
+// Sample count reconciliation (wav_read_header, RF64)
+// ---------------------------------------------------------------------------
+
+/// `av_get_bits_per_sample()` for the PCM codecs this demuxer maps.
+fn pcm_bits_per_sample(codec_id: CodecId) -> u32 {
+    match codec_id {
+        CodecId::PcmU8 | CodecId::PcmAlaw | CodecId::PcmMulaw => 8,
+        CodecId::PcmS16le | CodecId::PcmS16be => 16,
+        CodecId::PcmS24le | CodecId::PcmS24be => 24,
+        CodecId::PcmS32le | CodecId::PcmS32be | CodecId::PcmF32le | CodecId::PcmF32be => 32,
+        CodecId::PcmF64le | CodecId::PcmF64be => 64,
+        _ => 0,
+    }
+}
+
+/// Finalize the sample count for RF64/BW64, mirroring wav_read_header()
+/// (libavformat/wavdec.c lines 640-672).
+///
+/// The ds64 `sampleCount` field is not trustworthy: some muxers store the
+/// total across channels instead of per-channel frames, and FFmpeg ignores
+/// counts that disagree with the data size. For every PCM codec this
+/// demuxer maps, `av_get_exact_bits_per_sample()` is non-zero, so FFmpeg
+/// ends up deriving the count from the data size whenever the data fits in
+/// the file.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_rf64_sample_count(
+    codec_id: CodecId,
+    channels: u32,
+    bits_per_coded_sample: u32,
+    sample_rate: u32,
+    bit_rate: i64,
+    data_size: u64,
+    data_end: u64,
+    file_size: Option<u64>,
+    mut sample_count: i64,
+) -> i64 {
+    let bits = pcm_bits_per_sample(codec_id);
+
+    // If the count looks like total samples across channels, halve it:
+    // fabs(8 * data_size * channels * sample_rate / sample_count / bit_rate - 1) < 0.3
+    if bit_rate > 0
+        && data_size > 0
+        && sample_rate > 0
+        && sample_count > 0
+        && channels > 1
+        && sample_count % i64::from(channels) == 0
+    {
+        let ratio = 8.0 * data_size as f64 * f64::from(channels) * f64::from(sample_rate)
+            / sample_count as f64
+            / bit_rate as f64
+            - 1.0;
+        if ratio.abs() < 0.3 {
+            sample_count /= i64::from(channels);
+        }
+    }
+
+    // Ignore a count that implies more than one extra bit per sample.
+    if data_size > 0
+        && sample_count != 0
+        && channels != 0
+        && (data_size << 3) / sample_count as u64 / u64::from(channels)
+            > u64::from(bits_per_coded_sample) + 1
+    {
+        sample_count = 0;
+    }
+
+    // Codecs with an exact bits-per-sample (all PCM here) get the count
+    // recomputed from the data size, but only when the data fits the file.
+    if (sample_count == 0 || bits > 0)
+        && channels != 0
+        && data_size != 0
+        && bits > 0
+        && file_size.is_some_and(|size| data_end <= size)
+    {
+        sample_count = ((data_size << 3) / (u64::from(channels) * u64::from(bits))) as i64;
+    }
+
+    sample_count
+}
+
+// ---------------------------------------------------------------------------
 // Little/big endian field readers
 // ---------------------------------------------------------------------------
 
@@ -328,10 +409,16 @@ impl Demuxer for WavDemuxer {
         // Wave64 riff GUID.
         let tag = read_tag(io)?;
         let mut rf64 = false;
+        let mut bw64 = false;
         match &tag {
             b"RIFF" => self.big_endian = false,
             b"RIFX" => self.big_endian = true,
-            b"RF64" | b"BW64" => rf64 = true,
+            b"RF64" => rf64 = true,
+            b"BW64" => {
+                // BW64 is the EBU 3306 successor of RF64: same ds64 layout.
+                rf64 = true;
+                bw64 = true;
+            }
             b"riff" => {
                 // Sony Wave64: GUID chunk ids and 64-bit chunk sizes.
                 let mut guid = [0u8; 16];
@@ -450,7 +537,7 @@ impl Demuxer for WavDemuxer {
                     u64::from(size_u32 & 1),
                 )
             };
-            let next_tag_ofs = io
+            let mut next_tag_ofs = io
                 .tell()?
                 .saturating_add(payload_size)
                 .saturating_add(padding);
@@ -498,8 +585,12 @@ impl Demuxer for WavDemuxer {
             } else if kind == ChunkKind::Data {
                 let data_ofs = io.tell()?;
                 if rf64 {
-                    // ds64 holds the real data size.
+                    // ds64 holds the real data size; the data chunk's 32-bit
+                    // size is normally the 0xFFFFFFFF placeholder.
                     data_size = ds64_data_size;
+                    next_tag_ofs = data_ofs
+                        .saturating_add(data_size)
+                        .saturating_add(data_size & 1);
                 } else if self.w64 {
                     // Wave64 chunk sizes include the 24-byte header.
                     data_size = payload_size;
@@ -512,8 +603,15 @@ impl Demuxer for WavDemuxer {
                 self.data_offset = data_ofs;
                 self.data_end = data_ofs.saturating_add(data_size);
                 got_data = true;
-                // Stop here: some files carry junk chunks after data.
-                break;
+                // wav_read_header(): RF64 keeps scanning past 'data' (the
+                // real size is only known from ds64, and trailing chunks
+                // such as 'fact' or a late 'fmt ' still count); BW64 stops
+                // unless the 32-bit size field is set. Plain RIFF keeps the
+                // old behavior and stops here: some files carry junk chunks
+                // after data.
+                if !(rf64 && io.is_seekable() && (!bw64 || raw_size != 0)) {
+                    break;
+                }
             } else if kind == ChunkKind::Fact && sample_count == 0 {
                 if self.w64 {
                     if payload_size >= 8 {
@@ -547,6 +645,25 @@ impl Demuxer for WavDemuxer {
         }
         if self.block_align == 0 {
             return Err(Error::InvalidData);
+        }
+
+        // wav_read_header(): a data size beyond INT64_MAX>>3 is unusable and
+        // is dropped (data_end, used for packet framing, is already set).
+        if data_size > (i64::MAX as u64 >> 3) {
+            data_size = 0;
+        }
+        if rf64 {
+            sample_count = reconcile_rf64_sample_count(
+                codec_id,
+                channels,
+                bits_per_sample,
+                self.sample_rate,
+                self.bit_rate,
+                data_size,
+                self.data_end,
+                io.size().ok(),
+                sample_count,
+            );
         }
 
         // Position the stream at the start of the data payload.
@@ -586,7 +703,10 @@ impl Demuxer for WavDemuxer {
         stream.time_base = Rational::new(1, self.sample_rate as i32);
         if sample_count > 0 {
             stream.duration = sample_count;
-        } else if data_size > 0 {
+        } else if data_size > 0 && !rf64 {
+            // Plain WAV keeps the data-size estimate. For RF64, FFmpeg only
+            // sets the duration from a reconciled sample count; a truncated
+            // RF64 file has none and must not claim the ds64 size as duration.
             stream.duration = (data_size / u64::from(self.block_align)) as i64;
         }
 
@@ -850,27 +970,73 @@ mod tests {
         out
     }
 
-    /// Build an RF64 file: RIFF header replaced by RF64 + ds64 64-bit sizes.
+    /// Hand-built RF64/BW64 file for the demuxer tests (EBU tech 3306).
+    struct Rf64Fixture {
+        magic: [u8; 4],
+        pcm: Vec<u8>,
+        fmt: Vec<u8>,
+        /// ds64 data size; the PCM length when None.
+        ds64_data_size: Option<u64>,
+        sample_count: u64,
+        /// Extra ds64 table entries (4-byte chunk id + 64-bit size).
+        table: Vec<u8>,
+        /// The 32-bit size field of the data chunk.
+        data_size_field: u32,
+        fmt_after_data: bool,
+    }
+
+    impl Rf64Fixture {
+        fn new(pcm: &[u8], fmt: &[u8]) -> Self {
+            Self {
+                magic: *b"RF64",
+                pcm: pcm.to_vec(),
+                fmt: fmt.to_vec(),
+                ds64_data_size: None,
+                sample_count: 0,
+                table: Vec::new(),
+                data_size_field: u32::MAX,
+                fmt_after_data: false,
+            }
+        }
+
+        fn build(&self) -> Vec<u8> {
+            let ds64_data_size = self.ds64_data_size.unwrap_or(self.pcm.len() as u64);
+            let mut body = Vec::new();
+            if !self.fmt_after_data {
+                body.extend_from_slice(b"fmt ");
+                body.extend_from_slice(&(self.fmt.len() as u32).to_le_bytes());
+                body.extend_from_slice(&self.fmt);
+            }
+            body.extend_from_slice(b"data");
+            body.extend_from_slice(&self.data_size_field.to_le_bytes());
+            body.extend_from_slice(&self.pcm);
+            if self.fmt_after_data {
+                body.extend_from_slice(b"fmt ");
+                body.extend_from_slice(&(self.fmt.len() as u32).to_le_bytes());
+                body.extend_from_slice(&self.fmt);
+            }
+
+            let ds64_payload = 28 + self.table.len();
+            let riff_size = 4 + (8 + ds64_payload) as u64 + body.len() as u64;
+            let mut out = Vec::new();
+            out.extend_from_slice(&self.magic);
+            out.extend_from_slice(&u32::MAX.to_le_bytes());
+            out.extend_from_slice(b"WAVE");
+            out.extend_from_slice(b"ds64");
+            out.extend_from_slice(&(ds64_payload as u32).to_le_bytes());
+            out.extend_from_slice(&riff_size.to_le_bytes());
+            out.extend_from_slice(&ds64_data_size.to_le_bytes());
+            out.extend_from_slice(&self.sample_count.to_le_bytes());
+            out.extend_from_slice(&((self.table.len() / 12) as u32).to_le_bytes());
+            out.extend_from_slice(&self.table);
+            out.extend_from_slice(&body);
+            out
+        }
+    }
+
+    /// Build a standard RF64 file: RF64 header plus ds64 64-bit sizes.
     fn make_rf64(pcm: &[u8], fmt: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(b"RF64");
-        out.extend_from_slice(&u32::MAX.to_le_bytes());
-        out.extend_from_slice(b"WAVE");
-        out.extend_from_slice(b"ds64");
-        out.extend_from_slice(&28u32.to_le_bytes());
-        // riff size: WAVE tag + ds64 chunk + fmt chunk + data header + payload.
-        let riff_size = 4 + (8 + 28) + (8 + fmt.len() as u64) + 8 + pcm.len() as u64;
-        out.extend_from_slice(&riff_size.to_le_bytes());
-        out.extend_from_slice(&(pcm.len() as u64).to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes()); // sample count
-        out.extend_from_slice(&0u32.to_le_bytes()); // table entries
-        out.extend_from_slice(b"fmt ");
-        out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
-        out.extend_from_slice(fmt);
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&u32::MAX.to_le_bytes());
-        out.extend_from_slice(pcm);
-        out
+        Rf64Fixture::new(pcm, fmt).build()
     }
 
     fn assert_demuxed_pcm(bytes: &[u8], expected_pcm: &[u8]) {
@@ -895,6 +1061,62 @@ mod tests {
     fn rf64_demux_uses_ds64_sizes() {
         let pcm = test_pcm();
         assert_demuxed_pcm(&make_rf64(&pcm, &pcm_fmt(2, 48000, 16, 0)), &pcm);
+    }
+
+    #[test]
+    fn bw64_demux_uses_ds64_sizes() {
+        // BW64 is the EBU 3306 successor of RF64: same ds64 layout, new magic.
+        let pcm = test_pcm();
+        let mut fixture = Rf64Fixture::new(&pcm, &pcm_fmt(2, 48000, 16, 0));
+        fixture.magic = *b"BW64";
+        let (header, packets) = demux_bytes(&fixture.build());
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmS16le);
+        assert_eq!(header.streams[0].duration, 1024);
+        assert_eq!(collect_pcm(&packets), pcm);
+    }
+
+    #[test]
+    fn rf64_total_sample_count_is_normalized() {
+        // Some muxers store the total across channels in ds64 sampleCount;
+        // FFmpeg divides it by the channel count. 4096 bytes / 4 = 1024 frames.
+        let pcm = test_pcm();
+        let mut fixture = Rf64Fixture::new(&pcm, &pcm_fmt(2, 48000, 16, 0));
+        fixture.sample_count = 1024 * 2;
+        let (header, packets) = demux_bytes(&fixture.build());
+        assert_eq!(header.streams[0].duration, 1024);
+        assert_eq!(header.duration, 1024);
+        assert_eq!(collect_pcm(&packets), pcm);
+    }
+
+    #[test]
+    fn rf64_ds64_table_entries_are_skipped() {
+        let pcm = test_pcm();
+        let mut fixture = Rf64Fixture::new(&pcm, &pcm_fmt(2, 48000, 16, 0));
+        fixture.table.extend_from_slice(b"JUNK");
+        fixture.table.extend_from_slice(&0u64.to_le_bytes());
+        assert_demuxed_pcm(&fixture.build(), &pcm);
+    }
+
+    #[test]
+    fn rf64_fmt_after_data_is_accepted() {
+        // RF64 keeps scanning past 'data' (the real size comes from ds64),
+        // so a late fmt chunk still counts, like wav_read_header().
+        let pcm = test_pcm();
+        let mut fixture = Rf64Fixture::new(&pcm, &pcm_fmt(2, 48000, 16, 0));
+        fixture.fmt_after_data = true;
+        assert_demuxed_pcm(&fixture.build(), &pcm);
+    }
+
+    #[test]
+    fn rf64_ds64_data_size_overrides_data_field() {
+        // The data chunk's 32-bit size is ignored for RF64: ds64 wins.
+        let pcm = test_pcm();
+        let mut fixture = Rf64Fixture::new(&pcm, &pcm_fmt(2, 48000, 16, 0));
+        fixture.data_size_field = pcm.len() as u32;
+        fixture.ds64_data_size = Some((pcm.len() / 2) as u64);
+        let (header, packets) = demux_bytes(&fixture.build());
+        assert_eq!(header.streams[0].duration, 512);
+        assert_eq!(collect_pcm(&packets), pcm[..pcm.len() / 2]);
     }
 
     #[test]
