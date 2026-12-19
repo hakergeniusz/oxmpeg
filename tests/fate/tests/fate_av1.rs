@@ -264,6 +264,138 @@ fn test_dir() -> PathBuf {
     dir
 }
 
+/// Encode `frames` frames of `testsrc` at `width`x`height` with FFmpeg's
+/// libaom-av1 wrapper, passing `aom_params` through to `aom_codec_set_option`.
+fn generate_aom_ivf(path: &Path, width: u32, height: u32, frames: u32, aom_params: &str) -> bool {
+    let result = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!(
+                "testsrc=size={width}x{height}:rate=25:duration={}",
+                frames as f64 / 25.0
+            ),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libaom-av1",
+            "-cpu-used",
+            "8",
+            "-crf",
+            "30",
+            "-aom-params",
+            aom_params,
+            "-f",
+            "ivf",
+            path.to_str().unwrap(),
+        ])
+        .output();
+
+    matches!(result, Ok(output) if output.status.success())
+}
+
+/// Encode with the `aomenc` CLI. Needed for features the FFmpeg libaom
+/// wrapper cannot set on every libaom build (superres options are not exposed
+/// through `aom_codec_set_option` in libaom 3.15).
+fn generate_aomenc_ivf(
+    path: &Path,
+    width: u32,
+    height: u32,
+    frames: u32,
+    extra_args: &[&str],
+) -> bool {
+    let raw = path.with_extension("yuv");
+    let raw_ok = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!(
+                "testsrc=size={width}x{height}:rate=25:duration={}",
+                frames as f64 / 25.0
+            ),
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "rawvideo",
+            raw.to_str().unwrap(),
+        ])
+        .output();
+    if !matches!(raw_ok, Ok(output) if output.status.success()) {
+        return false;
+    }
+
+    let result = Command::new("aomenc")
+        .args([
+            "--codec=av1",
+            "--passes=1",
+            "--cpu-used=8",
+            "--end-usage=q",
+            "--cq-level=30",
+            "-w",
+            &width.to_string(),
+            "-h",
+            &height.to_string(),
+            "--fps=25/1",
+            "--limit",
+            &frames.to_string(),
+        ])
+        .args(extra_args)
+        .args(["-o", path.to_str().unwrap(), raw.to_str().unwrap()])
+        .output();
+
+    matches!(result, Ok(output) if output.status.success())
+}
+
+/// Run FFmpeg framecrc with extra input/decoder options before `-i`.
+fn run_ffmpeg_framecrc_with(path: &Path, extra: &[&str]) -> Option<Vec<String>> {
+    let output = Command::new("ffmpeg")
+        .args(["-bitexact"])
+        .args(extra)
+        .args(["-i", path.to_str().unwrap(), "-f", "framecrc", "-"])
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(
+        stdout
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter(|l| !l.is_empty())
+            .map(|l| l.to_string())
+            .collect(),
+    )
+}
+
+/// Compare decoded frames against FFmpeg framecrc lines; panics on mismatch.
+fn assert_bitexact(decoded: &[DecodedFrame], ffmpeg_lines: &[String], label: &str) {
+    assert_eq!(
+        decoded.len(),
+        ffmpeg_lines.len(),
+        "{label}: frame count mismatch: oxmpeg={}, ffmpeg={}",
+        decoded.len(),
+        ffmpeg_lines.len()
+    );
+    for (i, (oxmpeg_frame, ffmpeg_line)) in decoded.iter().zip(ffmpeg_lines.iter()).enumerate() {
+        let Some((ff_size, ff_crc)) = parse_framecrc_line(ffmpeg_line) else {
+            panic!("{label}: failed to parse ffmpeg framecrc line {i}: {ffmpeg_line}");
+        };
+        let oxmpeg_crc = format!("0x{:08x}", oxmpeg_frame.crc);
+        assert_eq!(
+            (oxmpeg_frame.size, oxmpeg_crc.as_str()),
+            (ff_size, ff_crc.as_str()),
+            "{label}: frame {i} differs from FFmpeg"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -446,4 +578,113 @@ fn av1_color_metadata() {
         "first frame of a KEY frame stream must be flagged KEY"
     );
     assert_eq!(decoded[0].picture_type, PictureType::I);
+}
+
+/// Super-resolution: rav1d upscales the narrower coded frame before handing
+/// it to the adapter, so the adapter must see the upscaled width.
+#[test]
+fn av1_superres_upscaled_output() {
+    let ivf_path = test_dir().join("test_superres.ivf");
+
+    if !generate_aomenc_ivf(
+        &ivf_path,
+        176,
+        144,
+        5,
+        &["--superres-mode=1", "--superres-denominator=12"],
+    ) {
+        eprintln!("SKIP: aomenc not available");
+        return;
+    }
+
+    let decoded = decode_ivf(&ivf_path);
+    assert!(!decoded.is_empty(), "decoder produced no frames");
+
+    // 176x144 YUV420p = 38016 bytes. With denominator 12 the coded width is
+    // 117, so a decoder that skipped superres would emit 117*144*3/2 = 25272.
+    for (i, frame) in decoded.iter().enumerate() {
+        assert_eq!(
+            frame.size, 38016,
+            "frame {i}: superres was not upscaled (size {})",
+            frame.size
+        );
+    }
+
+    if let Some(lines) = run_ffmpeg_framecrc_with(&ivf_path, &["-c:v", "libdav1d"]) {
+        assert_bitexact(&decoded, &lines, "superres");
+    } else {
+        eprintln!("SKIP: ffmpeg with libdav1d not available for cross-validation");
+    }
+}
+
+/// Film grain: the adapter enables `apply_grain`, so decoded output must match
+/// dav1d's grain-applied output, and differ from the grain-exported reference.
+#[test]
+fn av1_film_grain_applied() {
+    let ivf_path = test_dir().join("test_grain.ivf");
+
+    if !generate_aom_ivf(&ivf_path, 176, 144, 5, "film-grain-test=1") {
+        eprintln!("SKIP: ffmpeg with libaom-av1 not available");
+        return;
+    }
+
+    let decoded = decode_ivf(&ivf_path);
+    assert!(!decoded.is_empty(), "decoder produced no frames");
+
+    let Some(with_grain) = run_ffmpeg_framecrc_with(&ivf_path, &["-c:v", "libdav1d"]) else {
+        eprintln!("SKIP: ffmpeg with libdav1d not available for cross-validation");
+        return;
+    };
+    assert_bitexact(&decoded, &with_grain, "grain applied");
+
+    // Exporting grain as side data disables its application in libdav1d.
+    // The reference must then differ, proving the sample carries grain and
+    // the match above is against the grain-applied output.
+    if let Some(no_grain) = run_ffmpeg_framecrc_with(
+        &ivf_path,
+        &["-c:v", "libdav1d", "-export_side_data", "film_grain"],
+    ) {
+        assert_ne!(
+            with_grain, no_grain,
+            "film grain did not change the reference output"
+        );
+    }
+}
+
+/// Ordering: decode -> superres upscale -> film grain, matching FFmpeg's
+/// pipeline. The combined sample must still be bitexact against dav1d.
+#[test]
+fn av1_superres_then_film_grain_bitexact() {
+    let ivf_path = test_dir().join("test_superres_grain.ivf");
+
+    if !generate_aomenc_ivf(
+        &ivf_path,
+        176,
+        144,
+        5,
+        &[
+            "--superres-mode=1",
+            "--superres-denominator=12",
+            "--film-grain-test=1",
+        ],
+    ) {
+        eprintln!("SKIP: aomenc not available");
+        return;
+    }
+
+    let decoded = decode_ivf(&ivf_path);
+    assert!(!decoded.is_empty(), "decoder produced no frames");
+    for (i, frame) in decoded.iter().enumerate() {
+        assert_eq!(
+            frame.size, 38016,
+            "frame {i}: superres was not upscaled (size {})",
+            frame.size
+        );
+    }
+
+    if let Some(lines) = run_ffmpeg_framecrc_with(&ivf_path, &["-c:v", "libdav1d"]) {
+        assert_bitexact(&decoded, &lines, "superres+grain");
+    } else {
+        eprintln!("SKIP: ffmpeg with libdav1d not available for cross-validation");
+    }
 }

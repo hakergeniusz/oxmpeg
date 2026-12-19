@@ -8,6 +8,23 @@
 //!
 //! Every 8/10/12-bit AV1 layout maps onto an existing oxmpeg `PixelFormat`:
 //! 4:2:0/4:2:2/4:4:4 at 8, 10 and 12 bits, plus 8/10/12-bit monochrome.
+//!
+//! ## Super-resolution and film grain
+//!
+//! Both AV1 post-decode steps are performed inside rav1d before a picture
+//! reaches this adapter, in the spec's order (decode -> superres -> grain):
+//!
+//! - Super-resolution is applied by rav1d's decode pipeline, so
+//!   `Dav1dPicture::p.w` is already the upscaled width and the adapter copies
+//!   the upscaled picture. (FFmpeg's native AV1 decoder instead uses the coded
+//!   `frame_width_minus_1`, i.e. it does not upscale.)
+//! - Film grain is synthesized because `Dav1dSettings::apply_grain` is
+//!   enabled in [`Rav1dDecoderWrapper::new`], matching FFmpeg's libdav1d
+//!   wrapper default. FFmpeg's native AV1 decoder exports grain as frame side
+//!   data instead of applying it.
+//!
+//! The adapter itself does no scaling or grain processing, so it needs no
+//! extra buffers or steps for either feature.
 
 use std::collections::VecDeque;
 use std::ffi::c_int;
