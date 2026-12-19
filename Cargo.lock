@@ -2685,6 +2685,7 @@ dependencies = [
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
+ "oxmpeg-filter-fade",
  "oxmpeg-filter-format",
  "oxmpeg-filter-fps",
  "oxmpeg-filter-graph",
@@ -3189,6 +3190,7 @@ dependencies = [
  "oxmpeg-ffv1-oxideav",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
+ "oxmpeg-filter-fade",
  "oxmpeg-filter-format",
  "oxmpeg-filter-fps",
  "oxmpeg-filter-graph",
@@ -3269,6 +3271,15 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-crop"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-fade"
 version = "0.4.0"
 dependencies = [
  "inventory",
