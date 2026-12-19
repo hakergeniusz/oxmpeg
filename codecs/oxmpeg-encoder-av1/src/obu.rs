@@ -46,6 +46,15 @@ fn bit_length(value: u32) -> u32 {
     u32::BITS - value.leading_zeros()
 }
 
+/// dav1d's `tile_log2`: the smallest `k` with `size << k >= target`.
+fn tile_log2(size: u32, target: u32) -> u32 {
+    let mut k = 0;
+    while (size << k) < target {
+        k += 1;
+    }
+    k
+}
+
 /// Sequence header payload for a 8-bit 4:2:0 still picture.
 ///
 /// Profile 0, one operating point, no timing or decoder model information,
@@ -53,8 +62,10 @@ fn bit_length(value: u32) -> u32 {
 /// These choices are what make the M1 tile single-partition and DC-only; they
 /// are legal (not merely tolerated) for any frame.
 pub(crate) fn sequence_header(width: u32, height: u32) -> Vec<u8> {
-    let width_bits = bit_length(width - 1);
-    let height_bits = bit_length(height - 1);
+    // The field is `frame_width_bits_minus_1`, so at least one bit is used
+    // even for a one-pixel dimension (bit_length(0) == 0 otherwise).
+    let width_bits = bit_length(width - 1).max(1);
+    let height_bits = bit_length(height - 1).max(1);
     let mut w = BitWriter::new();
     w.f(3, 0); // seq_profile = 0 (8-bit 4:2:0)
     w.f(1, 1); // still_picture
@@ -94,9 +105,9 @@ pub(crate) fn sequence_header(width: u32, height: u32) -> Vec<u8> {
 /// Frame header payload for a shown KEY_FRAME (reduced still picture form).
 ///
 /// The frame is lossless (`base_q_idx = 0`), so loop filter, CDEF, restoration
-/// and the transform mode are all inferred rather than coded, and CDF
-/// adaptation is disabled so the tile's symbol probabilities stay at their
-/// defaults.
+/// and the transform mode are all inferred rather than coded. CDF adaptation
+/// is enabled: the tile writer keeps every adapted CDF in sync with the
+/// decoder, so probabilities evolve across the blocks of the tile.
 pub(crate) fn frame_header(width: u32, height: u32) -> Vec<u8> {
     // The dimensions only appear through the sequence header's maximums
     // because frame_size_override_flag is inferred 0 in the reduced form.
@@ -104,10 +115,34 @@ pub(crate) fn frame_header(width: u32, height: u32) -> Vec<u8> {
     let mut w = BitWriter::new();
     // show_existing_frame = 0, frame_type = KEY_FRAME, show_frame = 1,
     // showable_frame = 0 and error_resilient_mode = 1 are inferred.
-    w.f(1, 1); // disable_cdf_update = 1
+    w.f(1, 0); // disable_cdf_update = 0
     w.f(1, 0); // allow_screen_content_tools = 0 (force_integer_mv inferred 0)
     w.f(1, 0); // render_and_frame_size_different = 0
-    w.f(1, 1); // uniform_tile_spacing_flag = 1; one tile, so no further bits
+    w.f(1, 1); // uniform_tile_spacing_flag = 1
+    // tile_info(): one tile, but the syntax still writes one increment bit per
+    // possible tile-column/tile-row log2 increment, all zero. The dimensions
+    // are capped so that the minimum log2s stay zero (see
+    // `tile::dimensions_supported`), which also keeps context_update_tile_id
+    // and tile_size_bytes_minus_1 absent.
+    let mi_cols = width.div_ceil(4);
+    let mi_rows = height.div_ceil(4);
+    let sb_cols = mi_cols.div_ceil(16);
+    let sb_rows = mi_rows.div_ceil(16);
+    let max_tile_width_sb = 4096 >> 6;
+    let max_tile_area_sb = (4096 * 2304) >> (2 * 6);
+    let min_log2_cols = tile_log2(max_tile_width_sb, sb_cols);
+    let max_log2_cols = tile_log2(1, sb_cols.min(64));
+    let max_log2_rows = tile_log2(1, sb_rows.min(64));
+    let min_log2_tiles = tile_log2(max_tile_area_sb, sb_cols * sb_rows).max(min_log2_cols);
+    debug_assert_eq!(min_log2_cols, 0, "single tile needs no forced columns");
+    debug_assert_eq!(min_log2_tiles, 0, "single tile needs no forced rows");
+    for _ in min_log2_cols..max_log2_cols {
+        w.f(1, 0); // increment_tile_cols_log2 = 0
+    }
+    let min_log2_rows = min_log2_tiles.saturating_sub(min_log2_cols);
+    for _ in min_log2_rows..max_log2_rows {
+        w.f(1, 0); // increment_tile_rows_log2 = 0
+    }
     w.f(8, 0); // base_q_idx = 0 (lossless)
     w.f(1, 0); // delta_q_y_dc: delta_coded = 0
     w.f(1, 0); // delta_q_u_dc: delta_coded = 0
@@ -214,7 +249,7 @@ mod tests {
             data: &payload,
             pos: 0,
         };
-        assert_eq!(r.f(1), 1); // disable_cdf_update
+        assert_eq!(r.f(1), 0); // disable_cdf_update
         assert_eq!(r.f(1), 0); // allow_screen_content_tools
         assert_eq!(r.f(1), 0); // render_and_frame_size_different
         assert_eq!(r.f(1), 1); // uniform_tile_spacing_flag
@@ -225,5 +260,25 @@ mod tests {
         assert_eq!(r.f(1), 0); // using_qmatrix
         assert_eq!(r.f(1), 0); // segmentation_enabled
         assert_eq!(r.f(1), 0); // reduced_tx_set
+    }
+
+    /// A multi-superblock frame writes the (zero) tile log2 increment bits
+    /// that a single-superblock frame does not have.
+    #[test]
+    fn frame_header_tile_increments() {
+        // 128x96: 2x2 superblocks, so one possible column increment and one
+        // possible row increment.
+        let payload = frame_header(128, 96);
+        let mut r = BitReader {
+            data: &payload,
+            pos: 0,
+        };
+        assert_eq!(r.f(1), 0); // disable_cdf_update
+        assert_eq!(r.f(1), 0); // allow_screen_content_tools
+        assert_eq!(r.f(1), 0); // render_and_frame_size_different
+        assert_eq!(r.f(1), 1); // uniform_tile_spacing_flag
+        assert_eq!(r.f(1), 0); // increment_tile_cols_log2
+        assert_eq!(r.f(1), 0); // increment_tile_rows_log2
+        assert_eq!(r.f(8), 0); // base_q_idx
     }
 }
