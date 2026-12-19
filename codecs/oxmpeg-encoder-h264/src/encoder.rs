@@ -38,8 +38,8 @@ use crate::nal::{
 use crate::params::EncoderParams;
 use crate::picture::PaddedPlanes;
 use crate::rate_control::{
-    CrfControl, PassOneStat, PictureKind, RateControl, TWO_PASS_ALPHA, TwoPassConfig, TwoPassStats,
-    TwoPassUnit, Vbv, luma_complexity, resolve_bitrate, resolve_fps, resolve_vbv,
+    CrfControl, CrfMode, PassOneStat, PictureKind, RateControl, TWO_PASS_ALPHA, TwoPassConfig,
+    TwoPassStats, TwoPassUnit, Vbv, luma_complexity, resolve_bitrate, resolve_fps, resolve_vbv,
 };
 
 /// Default quantization parameter.
@@ -385,6 +385,28 @@ impl H264Encoder {
             }
             None => None,
         };
+        // Curve of the CRF target: the encoder's own QP-scale semantics by
+        // default, or x264's rate-factor mapping as an opt-in. The option is
+        // only meaningful together with `crf`, so reject it alone instead of
+        // silently ignoring it.
+        let crf_mode = match builder.options.get("crf_mode") {
+            Some(raw) => {
+                if crf.is_none() {
+                    return Err(Error::InvalidArgument
+                        .with_context("crf_mode requires crf; it selects the CRF curve"));
+                }
+                match raw.trim() {
+                    "qp" => CrfMode::QpScale,
+                    "x264" => CrfMode::X264RateFactor,
+                    _ => {
+                        return Err(
+                            Error::InvalidArgument.with_context("crf_mode must be qp or x264")
+                        );
+                    }
+                }
+            }
+            None => CrfMode::QpScale,
+        };
         let target_bitrate = resolve_bitrate(builder)?;
         let frame_rate = resolve_fps(builder)?;
         // The VBV constraint applies on top of any mode; it resolves its
@@ -498,7 +520,10 @@ impl H264Encoder {
             // complexity of B pictures.
             b_qp_offset = 0;
         }
-        let crf_control = crf.map(CrfControl::new);
+        let crf_control = crf.map(|qp| match crf_mode {
+            CrfMode::QpScale => CrfControl::new(qp),
+            CrfMode::X264RateFactor => CrfControl::new_x264(qp),
+        });
 
         let mut params = params;
         params.high_profile = i8x8;
