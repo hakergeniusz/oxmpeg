@@ -2494,6 +2494,7 @@ dependencies = [
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
  "oxmpeg-format-aiff",
+ "oxmpeg-format-asf-demux",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-avi-mux",
  "oxmpeg-format-caf",
@@ -2659,6 +2660,7 @@ dependencies = [
  "oxmpeg-format-adts",
  "oxmpeg-format-adts-mux",
  "oxmpeg-format-aiff",
+ "oxmpeg-format-asf-demux",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-caf",
  "oxmpeg-format-flac",
@@ -3353,6 +3355,18 @@ dependencies = [
 name = "oxmpeg-format-aiff"
 version = "0.4.0"
 dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-asf-demux"
+version = "0.3.0"
+dependencies = [
+ "adler2",
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
