@@ -128,6 +128,73 @@ pub fn decode_ac(br: &mut BitReader<'_>, codingset: usize) -> Result<i32> {
     Ok(sym)
 }
 
+fn mv_diff_tries() -> &'static [VlTrie] {
+    static TRIES: OnceLock<Vec<VlTrie>> = OnceLock::new();
+    TRIES.get_or_init(|| {
+        crate::intertables::MV_DIFF_TABLE
+            .iter()
+            .map(|t| VlTrie::new(t))
+            .collect()
+    })
+}
+fn cbpcy_p_tries() -> &'static [VlTrie] {
+    static TRIES: OnceLock<Vec<VlTrie>> = OnceLock::new();
+    TRIES.get_or_init(|| {
+        crate::intertables::CBPCY_P_TABLE
+            .iter()
+            .map(|t| VlTrie::new(t))
+            .collect()
+    })
+}
+fn ttmb_tries() -> &'static [VlTrie] {
+    static TRIES: OnceLock<Vec<VlTrie>> = OnceLock::new();
+    TRIES.get_or_init(|| {
+        crate::intertables::TTMB_TABLE
+            .iter()
+            .map(|t| VlTrie::new(t))
+            .collect()
+    })
+}
+fn ttblk_tries() -> &'static [VlTrie] {
+    static TRIES: OnceLock<Vec<VlTrie>> = OnceLock::new();
+    TRIES.get_or_init(|| {
+        crate::intertables::TTBLK_TABLE
+            .iter()
+            .map(|t| VlTrie::new(t))
+            .collect()
+    })
+}
+fn subblkpat_tries() -> &'static [VlTrie] {
+    static TRIES: OnceLock<Vec<VlTrie>> = OnceLock::new();
+    TRIES.get_or_init(|| {
+        crate::intertables::SUBBLKPAT_TABLE
+            .iter()
+            .map(|t| VlTrie::new(t))
+            .collect()
+    })
+}
+
+/// `ff_vc1_mv_diff_vlc[table]`: returns the raw symbol (0..=72).
+pub fn decode_mv_diff(br: &mut BitReader<'_>, table: usize) -> Result<i32> {
+    mv_diff_tries()[table.min(3)].decode(br)
+}
+/// `ff_vc1_cbpcy_p_vlc[table]`: 6-bit CBP/CY pattern.
+pub fn decode_cbpcy_p(br: &mut BitReader<'_>, table: usize) -> Result<i32> {
+    cbpcy_p_tries()[table.min(3)].decode(br)
+}
+/// `ff_vc1_ttmb_vlc[tt_index]`: transform-type MB symbol.
+pub fn decode_ttmb(br: &mut BitReader<'_>, tt_index: usize) -> Result<i32> {
+    ttmb_tries()[tt_index.min(2)].decode(br)
+}
+/// `ff_vc1_ttblk_vlc[tt_index]`.
+pub fn decode_ttblk(br: &mut BitReader<'_>, tt_index: usize) -> Result<i32> {
+    ttblk_tries()[tt_index.min(2)].decode(br)
+}
+/// `ff_vc1_subblkpat_vlc[tt_index]`.
+pub fn decode_subblkpat(br: &mut BitReader<'_>, tt_index: usize) -> Result<i32> {
+    subblkpat_tries()[tt_index.min(2)].decode(br)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
