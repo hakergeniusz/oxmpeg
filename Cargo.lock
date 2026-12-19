@@ -2482,6 +2482,7 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
+ "oxmpeg-codec-pgs",
  "oxmpeg-codec-png",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
@@ -2532,6 +2533,7 @@ dependencies = [
  "oxmpeg-format-rawvideo",
  "oxmpeg-format-subtitle-demux",
  "oxmpeg-format-subtitle-mux",
+ "oxmpeg-format-sup-demux",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
@@ -2708,6 +2710,16 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-codec-pgs"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
 ]
 
 [[package]]
@@ -2912,6 +2924,7 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
+ "oxmpeg-codec-pgs",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-webp",
@@ -2951,6 +2964,7 @@ dependencies = [
  "oxmpeg-format-ogg",
  "oxmpeg-format-rawvideo",
  "oxmpeg-format-subtitle-mux",
+ "oxmpeg-format-sup-demux",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
@@ -3394,6 +3408,16 @@ dependencies = [
  "oxmpeg-core",
  "oxmpeg-format",
  "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-sup-demux"
+version = "0.3.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
 ]
 
 [[package]]
