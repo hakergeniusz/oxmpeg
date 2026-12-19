@@ -937,8 +937,8 @@ pub(crate) fn init_nextband_map(sce: &SingleChannelElement) -> [u8; 128] {
         for g in 0..sce.num_swb {
             let idx = w * 16 + g;
             if sce.zeroes[idx] == 0 && sce.band_type[idx] < 12 {
+                nextband[prevband as usize] = idx as u8;
                 prevband = idx as u8;
-                nextband[prevband as usize] = prevband;
             }
         }
         w += sce.group_len[w] as usize;
