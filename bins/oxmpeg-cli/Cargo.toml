@@ -23,6 +23,7 @@ oxmpeg-codec-aac = { workspace = true }
 oxmpeg-encoder-aac = { workspace = true }
 oxmpeg-encoder-mp2 = { workspace = true }
 oxmpeg-encoder-flac = { workspace = true }
+oxmpeg-encoder-mp3 = { workspace = true }
 oxmpeg-codec-h264 = { workspace = true }
 oxmpeg-encoder-h264 = { workspace = true }
 oxmpeg-encoder-hevc = { workspace = true }
@@ -104,6 +105,8 @@ oxmpeg-codec-png = { workspace = true }
 oxmpeg-format-png = { workspace = true }
 oxmpeg-codec-dvdsub = { workspace = true }
 oxmpeg-format-rawvideo = { workspace = true }
+oxmpeg-codec-gif = { workspace = true }
+oxmpeg-format-gif = { workspace = true }
 
 [lints]
 workspace = true

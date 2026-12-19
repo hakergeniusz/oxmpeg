@@ -136,6 +136,12 @@ pub struct ResidualParams {
     pub c_idx: usize,
     pub log2_trafo_size: u32,
     pub scan_idx: ScanType,
+    /// PPS `transform_skip_enabled_flag`: code the transform_skip_flag bin.
+    pub transform_skip_enabled: bool,
+    /// PPS `log2_max_transform_skip_block_size`.
+    pub log2_max_transform_skip_block_size: u32,
+    /// The chosen `transform_skip_flag` value (ignored when disabled).
+    pub transform_skip: bool,
 }
 
 /// Prefix and suffix of one `last_significant_coeff_x/y` value.
@@ -244,6 +250,16 @@ pub fn encode_residual(
     let log2_size = params.log2_trafo_size;
     let size = 1usize << log2_size;
     let tables = scan_tables(log2_size, params.scan_idx);
+
+    // transform_skip_flag (H.265 7.3.8.11): one context-coded bin for blocks
+    // up to the PPS maximum size, before the last-position prefixes.
+    if params.transform_skip_enabled && log2_size <= params.log2_max_transform_skip_block_size {
+        cabac.encode_bin(
+            out,
+            &mut ctx[ctx::TRANSFORM_SKIP_FLAG_OFFSET + usize::from(c_idx != 0)],
+            params.transform_skip,
+        );
+    }
 
     // Levels in scan order (sign kept for the sign bins).
     let mut levels = vec![0i32; size * size];
@@ -534,6 +550,9 @@ mod tests {
                 c_idx,
                 log2_trafo_size: log2,
                 scan_idx: scan,
+                transform_skip_enabled: false,
+                log2_max_transform_skip_block_size: 0,
+                transform_skip: false,
             },
             &info,
         );
@@ -621,6 +640,47 @@ mod tests {
                 roundtrip_scan(&chroma4, 2, 2, qp, scan);
             }
         }
+    }
+
+    /// A block coded with transform_skip_flag = 1 must decode back to the
+    /// same levels, with the flag parsed from its own context.
+    #[test]
+    fn transform_skip_roundtrips_through_decoder() {
+        let coeffs: Vec<i32> = (0..16)
+            .map(|i| if i % 5 == 0 { 0 } else { (i * 13) % 37 - 18 })
+            .collect();
+        let info = analyse(&coeffs, 2, ScanType::Diag).unwrap();
+        let mut out = BitWriter::default();
+        let mut cabac = CabacEncoder::new();
+        let mut ctx = init_ctx(26);
+        encode_residual(
+            &mut out,
+            &mut cabac,
+            &mut ctx,
+            &coeffs,
+            &ResidualParams {
+                c_idx: 0,
+                log2_trafo_size: 2,
+                scan_idx: ScanType::Diag,
+                transform_skip_enabled: true,
+                log2_max_transform_skip_block_size: 2,
+                transform_skip: true,
+            },
+            &info,
+        );
+        cabac.encode_terminate(&mut out, true);
+        out.byte_align_zero();
+        let bytes = out.into_bytes();
+
+        let mut dec = Cabac::new(&bytes).unwrap();
+        dec.init_state(0, 26);
+        let mut decoded = vec![0i32; 16];
+        let mut params = dec_params(0, 2, ScanType::Diag);
+        params.transform_skip_enabled = true;
+        params.log2_max_transform_skip_block_size = 2;
+        let dinfo = decode_coefficients(&mut dec, &params, &mut decoded).unwrap();
+        assert_eq!(dinfo.transform_skip_flag, 1, "transform_skip_flag");
+        assert_eq!(decoded, coeffs);
     }
 
     #[test]

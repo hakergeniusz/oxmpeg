@@ -68,18 +68,26 @@
 //!   two-pass bits per picture, or per logical picture (a reference picture
 //!   plus its following B pictures) so the group shares one QP and
 //!   `b_qp_offset` differentiates the B pictures inside it.
-//! - `crf` (0..=51): constant-quality mode, this encoder's own semantics
-//!   (not x264's rate factor; no bit-exactness with x264 is claimed).
-//!   `crf` is the QP an average-complexity picture is coded at, and each
-//!   picture's spatial complexity (mean absolute luma gradient) shifts its
-//!   QP by `-0.6 * 6 * log2(C / C_ref)` against a running average `C_ref`,
-//!   clamped to `crf +- 6` and 0..=51. Twice the average complexity is
-//!   coded 3.6 QP finer, half 3.6 QP coarser, so bits follow content while
-//!   the average QP stays near `crf`. `crf` wins over `bitrate` when both
-//!   are set, and `qp` is ignored. QP 0 is the finest quantization the
-//!   transform supports but is not lossless; I_PCM (`intra=pcm`) is.
-//!   Rejected with `interlaced=paff` (PAFF field coding bypasses the
-//!   controller) and in stats-file pass 1 (the analysis runs at a fixed QP).
+//! - `crf` (0..=51): constant-quality mode. Each picture's spatial
+//!   complexity (mean absolute luma gradient) shifts its QP against a
+//!   running average `C_ref`. `crf` wins over `bitrate` when both are set,
+//!   and `qp` is ignored. QP 0 is the finest quantization the transform
+//!   supports but is not lossless; I_PCM (`intra=pcm`) is. Rejected with
+//!   `interlaced=paff` (PAFF field coding bypasses the controller) and in
+//!   stats-file pass 1 (the analysis runs at a fixed QP).
+//! - `crf_mode` (`qp` or `x264`, default `qp`, requires `crf`): curve of the
+//!   CRF target. `qp` is this encoder's own QP-scale semantics: `crf` is the
+//!   QP an average-complexity picture is coded at, and complexity shifts it
+//!   by `-0.6 * 6 * log2(C / C_ref)`, clamped to `crf +- 6` and 0..=51
+//!   (twice the average complexity is 3.6 QP finer). `x264` treats `crf` as
+//!   x264's rate factor instead: `qscale = 0.85 * 2^((qp - 12) / 6)`,
+//!   scaled by `(C / C_ref)^(1 - 0.6)` and mapped back to QP, i.e.
+//!   `crf + 2.4 * log2(C / C_ref)` clamped to 0..=51 - complex pictures get
+//!   a coarser QP (and more bits), the constant-ratefactor compromise
+//!   between constant quality and constant bitrate. The curve shape follows
+//!   x264; our complexity measure differs from x264's and MB-tree,
+//!   adaptive quantization and predictor feedback are not modelled, so no
+//!   bit-exactness with x264 is claimed.
 //! - `maxrate` / `vbv_maxrate` (bits/s) and `bufsize` / `vbv_bufsize`
 //!   (bits): optional leaky-bucket VBV constraint on top of any QP mode. The
 //!   bucket starts full, refills at `maxrate` per frame time and drains by
@@ -98,6 +106,11 @@
 //! - `i4x4` (default on): let the intra decision also try I_4x4.
 //! - `i8x8` (default off): let the intra decision also try I_8x8. This signals
 //!   the High profile SPS and the PPS `transform_8x8_mode_flag`.
+//! - `i8x8_rd` (default off): with `i8x8`, also offer the 8x8 transform to
+//!   inter macroblocks whose partitions are all 8x8 or larger, and choose the
+//!   transform size per macroblock by rate-distortion (`bits + ssd / lambda²`
+//!   for both sizes, mirroring the intra decision). CAVLC-coded slices only:
+//!   the CABAC inter 8x8 path is not enabled yet.
 //! - `pcm_fallback` (default on): allow a macroblock to switch to I_PCM when
 //!   it wins the rate-distortion comparison against other intra modes.
 //! - `gop` (default 0): distance between IDR pictures; 0 keeps a single IDR
@@ -123,6 +136,13 @@
 //!   `bframes=0`. x264 at `--qp` also codes B 1-2 QP above P. A larger offset
 //!   keeps improving average PSNR at matched bytes (~0.25 dB at 4) but widens
 //!   the B-picture gap.
+//! - `p_weight` (default off): signal PPS `weighted_pred_flag` and code an
+//!   explicit `pred_weight_table` for every P slice. Per-reference luma and
+//!   chroma weights are fitted from the source and the reference picture;
+//!   each P picture is then coded both with and without them and the lower
+//!   rate-distortion cost is kept, so a bad fit is never trusted. Big wins on
+//!   fades (BD-rate -37% P-only, -16% with B pictures measured on a synthetic
+//!   fade), neutral on ordinary content. Progressive streams only.
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
 //!   partitions (P_8x8) when that wins the rate-distortion comparison.
 //! - `p16x8` (default on): allow P macroblocks to split into two 16x8 or two

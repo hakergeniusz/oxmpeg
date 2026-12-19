@@ -1097,6 +1097,63 @@ fn p_slice_static_sequence_is_mostly_skip() {
     }
 }
 
+/// A clip that fades to black: each picture is a scaled copy of the next
+/// reference, which is exactly what weighted prediction models.
+fn fade_clip(width: u32, height: u32, frames: usize) -> Vec<Frame> {
+    let texture =
+        |u: i32, v: i32| (u.wrapping_mul(37) + v.wrapping_mul(91) + (u * v).rem_euclid(53)) as u8;
+    (0..frames)
+        .map(|t| {
+            // 256 at the first picture, down to ~0 at the last one.
+            let scale = (frames - t) as u32 * 256 / frames as u32;
+            let fade = |value: u8, center: u32| -> u8 {
+                let delta = i64::from(value) - i64::from(center);
+                (i64::from(center) + ((delta * i64::from(scale)) >> 8)).clamp(0, 255) as u8
+            };
+            yuv420_frame(
+                width,
+                height,
+                |x, y| fade(texture(x as i32 + 2, y as i32 + 1), 0),
+                |x, y| fade(texture(x as i32, y as i32), 128),
+                |x, y| fade(texture(x as i32 + 1, y as i32), 128),
+            )
+        })
+        .collect()
+}
+
+/// Explicit P weighted prediction (`p_weight`): on a fade the weighted stream
+/// is smaller, and both decoders reconstruct it bit-identically.
+#[test]
+fn p_weighted_prediction_decodes_identically_with_ffmpeg() {
+    let frames = fade_clip(64, 48, 9);
+    let plain = {
+        let mut enc = H264Encoder::new(&builder_with(64, 48, &[("qp", "26")])).unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    let weighted = {
+        let mut enc =
+            H264Encoder::new(&builder_with(64, 48, &[("qp", "26"), ("p_weight", "1")])).unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    assert_ne!(plain, weighted, "p_weight must change the stream on a fade");
+    assert!(
+        weighted.len() < plain.len(),
+        "weighted prediction must save bits on a fade: {} >= {}",
+        weighted.len(),
+        plain.len()
+    );
+    let decoded = decode(&weighted);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&weighted, 64, 48, frames.len(), "p-weight") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg);
+}
+
 /// Oxmpeg's decoder and FFmpeg must reconstruct every picture of a P-slice
 /// stream bit-identically (equal frames imply equal framecrc).
 #[test]
@@ -2463,4 +2520,97 @@ fn sweep_point(
         );
     }
     println!("{name},{mode},{value},{},{psnr_db:.4}", stream.len());
+}
+
+// ---------------------------------------------------------------------------
+// CRF (constant quality)
+// ---------------------------------------------------------------------------
+
+/// `crf_mode` selects the CRF curve: unknown values and a mode without a
+/// `crf` target are rejected, both documented curves are accepted.
+#[test]
+fn crf_mode_option_is_validated() {
+    assert!(
+        H264Encoder::new(&builder_with(
+            16,
+            16,
+            &[("crf", "26"), ("crf_mode", "magic")]
+        ))
+        .is_err()
+    );
+    assert!(H264Encoder::new(&builder_with(16, 16, &[("crf_mode", "x264")])).is_err());
+    for mode in ["qp", "x264"] {
+        assert!(
+            H264Encoder::new(&builder_with(16, 16, &[("crf", "26"), ("crf_mode", mode)])).is_ok(),
+            "{mode}"
+        );
+    }
+}
+
+/// A clip whose spatial detail changes every few frames, so the CRF
+/// complexity reference sees a range of picture complexities.
+fn varying_detail_clip(width: u32, height: u32, frames: usize) -> Vec<Frame> {
+    let detail_levels = [1i32, 2, 4, 8, 3, 6];
+    (0..frames as u32)
+        .map(|t| {
+            let detail = detail_levels[(t / 3) as usize % detail_levels.len()];
+            let shift = t as i32 * 2;
+            yuv420_frame(
+                width,
+                height,
+                move |x, y| {
+                    let u = (x as i32 - shift) * detail;
+                    let v = (y as i32 - t as i32) * detail;
+                    (u.wrapping_mul(17) ^ v.wrapping_mul(29) ^ (u * v).rem_euclid(53)) as u8
+                },
+                move |x, y| (128 + (x as i32 - y as i32) / 2 + t as i32).clamp(0, 255) as u8,
+                move |x, y| (200 - x as i32 / 3 - y as i32 / 5).clamp(0, 255) as u8,
+            )
+        })
+        .collect()
+}
+
+/// The opt-in x264 rate-factor curve changes the QP decisions and the stream,
+/// and the stream still decodes cleanly in both decoders.
+#[test]
+fn x264_crf_mode_roundtrips_and_matches_ffmpeg() {
+    let frames = varying_detail_clip(64, 48, 18);
+    let encode = |options: &[(&str, &str)]| {
+        let mut enc = H264Encoder::new(&builder_with(64, 48, options)).unwrap();
+        let mut qps = Vec::new();
+        let mut packets = Vec::new();
+        for frame in &frames {
+            enc.send_frame(Some(frame)).unwrap();
+            let packet = enc.receive_packet().unwrap();
+            qps.push(enc.current_qp());
+            packets.push(packet.data.data().to_vec());
+        }
+        enc.send_frame(None).unwrap();
+        (qps, packets.concat())
+    };
+    let (default_qps, default_stream) = encode(&[("crf", "26")]);
+    let (x264_qps, x264_stream) = encode(&[("crf", "26"), ("crf_mode", "x264")]);
+    assert_ne!(
+        framecrc_hash(&default_stream),
+        framecrc_hash(&x264_stream),
+        "the x264 curve must change the stream"
+    );
+    assert_ne!(
+        default_qps, x264_qps,
+        "the x264 curve must change the QP decisions"
+    );
+
+    let decoded = decode(&x264_stream);
+    assert_eq!(decoded.len(), frames.len());
+    for (i, frame) in decoded.iter().enumerate() {
+        assert!(psnr(&frames[i], frame) > 22.0, "frame {i}");
+    }
+    let Some(ffmpeg) = ffmpeg_decode_frames(&x264_stream, 64, 48, frames.len(), "x264-crf") else {
+        return;
+    };
+    let mut ours = Vec::new();
+    for frame in &decoded {
+        ours.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(ours, ffmpeg, "decoders differ on the x264-CRF stream");
 }

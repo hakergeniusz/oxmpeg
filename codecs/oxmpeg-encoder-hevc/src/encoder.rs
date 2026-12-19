@@ -202,6 +202,9 @@ fn pack_plane(
 struct CodedBlock {
     levels: Vec<i32>,
     info: Option<ResidualInfo>,
+    /// The block codes `transform_skip_flag = 1` (only possible when the PPS
+    /// enables transform skip and the block is small enough).
+    transform_skip: bool,
     /// Reconstructed samples (prediction plus inverse-transformed residual).
     recon: Vec<u16>,
 }
@@ -1380,6 +1383,7 @@ impl<'a> SliceCoder<'a> {
                         self.qp,
                         ScanType::Diag,
                         false,
+                        self.transform_skip_max_log2(),
                     );
                     let cb = code_block(
                         &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -1389,6 +1393,7 @@ impl<'a> SliceCoder<'a> {
                         qp_c,
                         ScanType::Diag,
                         false,
+                        self.transform_skip_max_log2(),
                     );
                     let cr = code_block(
                         &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -1398,6 +1403,7 @@ impl<'a> SliceCoder<'a> {
                         qp_c,
                         ScanType::Diag,
                         false,
+                        self.transform_skip_max_log2(),
                     );
                     let dist = intra::sse(
                         &self.planes.luma[y0 * stride + x0..],
@@ -1472,6 +1478,7 @@ impl<'a> SliceCoder<'a> {
             self.qp,
             ScanType::Diag,
             false,
+            self.transform_skip_max_log2(),
         );
         let cb = code_block(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -1481,6 +1488,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             ScanType::Diag,
             false,
+            self.transform_skip_max_log2(),
         );
         let cr = code_block(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -1490,6 +1498,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             ScanType::Diag,
             false,
+            self.transform_skip_max_log2(),
         );
         let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
         let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
@@ -1798,6 +1807,14 @@ impl<'a> SliceCoder<'a> {
         rd_lambda2(self.qp)
     }
 
+    /// Largest transform block (as `log2`) that codes the transform_skip_flag,
+    /// when the PPS enables transform skip.
+    fn transform_skip_max_log2(&self) -> Option<u32> {
+        self.pps
+            .transform_skip_enabled_flag
+            .then_some(self.pps.log2_max_transform_skip_block_size)
+    }
+
     /// Rate-distortion choice of I_PCM over transform-coded intra for one CTB.
     ///
     /// PCM costs 8 bits per sample and reconstructs exactly; the intra path
@@ -2064,6 +2081,7 @@ impl<'a> SliceCoder<'a> {
             self.qp,
             scan_for_mode(mode, log2),
             log2 == 2,
+            self.transform_skip_max_log2(),
         )
     }
 
@@ -2111,6 +2129,7 @@ impl<'a> SliceCoder<'a> {
                 qp_c,
                 scan,
                 false,
+                self.transform_skip_max_log2(),
             );
             let cr = code_block(
                 &self.planes.cr[cy * stride + cx..],
@@ -2120,6 +2139,7 @@ impl<'a> SliceCoder<'a> {
                 qp_c,
                 scan,
                 false,
+                self.transform_skip_max_log2(),
             );
             let dist = (intra::sse(
                 &self.planes.cb[cy * stride + cx..],
@@ -2183,6 +2203,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             scan_c,
             false,
+            self.transform_skip_max_log2(),
         );
         let pred_cr = intra::predict_tu(&self.pic, self.geo, flags, 2, x0, y0, log2, mode);
         let cr = code_block(
@@ -2193,6 +2214,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             scan_c,
             false,
+            self.transform_skip_max_log2(),
         );
         (best_idx, cb, cr)
     }
@@ -2381,6 +2403,7 @@ impl<'a> SliceCoder<'a> {
             self.qp,
             scan_luma,
             intra && log2 == 2,
+            self.transform_skip_max_log2(),
         );
         let (cb, cr, chroma_sse) = self.try_tu_chroma(x0, y0, log2, pred);
         let mut sse = intra::sse(
@@ -2467,6 +2490,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             scan_chroma,
             false,
+            self.transform_skip_max_log2(),
         );
         let cr = code_block(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -2476,6 +2500,7 @@ impl<'a> SliceCoder<'a> {
             qp_c,
             scan_chroma,
             false,
+            self.transform_skip_max_log2(),
         );
         let mut sse = intra::sse(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -2555,20 +2580,37 @@ impl<'a> SliceCoder<'a> {
             // Coefficient cost of chroma carried at an 8x8 split node.
             for block in [&plan.cb, &plan.cr].into_iter().flatten() {
                 if block.info.is_some() {
-                    let nz = block.levels.iter().filter(|&&v| v != 0).count() as f64;
-                    bits += 6.0 + 2.0 * nz;
+                    bits += self.residual_bits_estimate(block, plan.log2 - 1);
                 }
             }
         } else {
             bits += 1.5; // cbf_luma
-            for block in [&plan.luma, &plan.cb, &plan.cr].into_iter().flatten() {
+            if let Some(block) = &plan.luma
+                && block.info.is_some()
+            {
+                bits += self.residual_bits_estimate(block, plan.log2);
+            }
+            for block in [&plan.cb, &plan.cr].into_iter().flatten() {
                 if block.info.is_some() {
-                    let nz = block.levels.iter().filter(|&&v| v != 0).count() as f64;
-                    bits += 6.0 + 2.0 * nz;
+                    bits += self.residual_bits_estimate(block, plan.log2 - 1);
                 }
             }
         }
         cost + lambda2 * bits
+    }
+
+    /// Estimated rate of one coded block's residual syntax: a fixed prefix
+    /// plus two bins per nonzero level, and the transform_skip_flag bin when
+    /// the block is small enough to code it.
+    fn residual_bits_estimate(&self, block: &CodedBlock, log2: u32) -> f64 {
+        let mut bits = 6.0 + 2.0 * block.levels.iter().filter(|&&v| v != 0).count() as f64;
+        if self
+            .transform_skip_max_log2()
+            .is_some_and(|max| log2 <= max)
+        {
+            bits += 1.0;
+        }
+        bits
     }
 
     /// `transform_tree()` (7.3.8.8) for one planned subtree of a CU.
@@ -2613,6 +2655,7 @@ impl<'a> SliceCoder<'a> {
                             c_idx,
                             plan.log2 - 1,
                             scan_chroma,
+                            b.transform_skip,
                         );
                     }
                 }
@@ -2635,7 +2678,14 @@ impl<'a> SliceCoder<'a> {
         if let Some(block) = &plan.luma
             && let Some(info) = block.info
         {
-            self.encode_residual_block(&block.levels, &info, 0, log2, scan_luma);
+            self.encode_residual_block(
+                &block.levels,
+                &info,
+                0,
+                log2,
+                scan_luma,
+                block.transform_skip,
+            );
             // hls_transform_tree() marks every minimum TB of a luma TU with
             // a coded residual; deblocking reads this map for its bs=1 test.
             self.mark_cbf_luma(plan.x, plan.y, log2);
@@ -2645,7 +2695,14 @@ impl<'a> SliceCoder<'a> {
                 if let Some(b) = block
                     && let Some(info) = b.info
                 {
-                    self.encode_residual_block(&b.levels, &info, c_idx, log2 - 1, scan_chroma);
+                    self.encode_residual_block(
+                        &b.levels,
+                        &info,
+                        c_idx,
+                        log2 - 1,
+                        scan_chroma,
+                        b.transform_skip,
+                    );
                 }
             }
         }
@@ -2659,7 +2716,13 @@ impl<'a> SliceCoder<'a> {
         c_idx: usize,
         log2: u32,
         scan: ScanType,
+        transform_skip: bool,
     ) {
+        let (transform_skip_enabled, log2_max_transform_skip_block_size) =
+            match self.transform_skip_max_log2() {
+                Some(max) => (true, max),
+                None => (false, 0),
+            };
         coeff::encode_residual(
             &mut self.bw,
             &mut self.cabac,
@@ -2669,6 +2732,9 @@ impl<'a> SliceCoder<'a> {
                 c_idx,
                 log2_trafo_size: log2,
                 scan_idx: scan,
+                transform_skip_enabled,
+                log2_max_transform_skip_block_size,
+                transform_skip,
             },
             info,
         );
@@ -3122,8 +3188,26 @@ fn scan_for_mode(mode: u8, log2: u32) -> ScanType {
     }
 }
 
+/// Squared error between a residual and its reconstruction.
+fn residual_sse(residual: &[i32], recon: &[i16]) -> f64 {
+    residual
+        .iter()
+        .zip(recon)
+        .map(|(&r, &c)| {
+            let e = i64::from(r) - i64::from(c);
+            (e * e) as f64
+        })
+        .sum()
+}
+
 /// Transform-code one block: forward transform, quantisation, analysis and
 /// decoder-exact reconstruction.
+///
+/// `ts_max_log2` is the PPS transform-skip limit
+/// (`log2_max_transform_skip_block_size`) when `transform_skip_enabled_flag`
+/// is set. Blocks up to that size code the flag bin, so each is also tried
+/// without the transform and the lower-RD candidate wins.
+#[allow(clippy::too_many_arguments)] // geometry, QP, scan and transform-skip limit
 fn code_block(
     src: &[u8],
     stride: usize,
@@ -3132,17 +3216,18 @@ fn code_block(
     qp: i32,
     scan: ScanType,
     intra_luma_4x4: bool,
+    ts_max_log2: Option<u32>,
 ) -> CodedBlock {
     let size = 1usize << log2;
     let residual: Vec<i32> = (0..size * size)
         .map(|i| i32::from(src[(i / size) * stride + i % size]) - i32::from(pred[i]))
         .collect();
     let fdct = transform::forward(&residual, log2);
-    let levels = transform::quantize(&fdct, log2, qp);
-    let info = coeff::analyse(&levels, log2, scan);
-    let recon_residual = match info {
+    let dct_levels = transform::quantize(&fdct, log2, qp);
+    let dct_info = coeff::analyse(&dct_levels, log2, scan);
+    let dct_residual = match dct_info {
         Some(info) => transform::reconstruct(
-            &levels,
+            &dct_levels,
             log2,
             qp,
             8,
@@ -3152,6 +3237,29 @@ fn code_block(
         ),
         None => vec![0i16; size * size],
     };
+    let (mut levels, mut info, mut transform_skip, mut recon_residual) =
+        (dct_levels, dct_info, false, dct_residual);
+
+    if ts_max_log2.is_some_and(|max| log2 <= max) {
+        let lambda2 = rd_lambda2(qp);
+        let skip_levels = transform::quantize_skip(&residual, qp);
+        if let Some(skip_info) = coeff::analyse(&skip_levels, log2, scan) {
+            let skip_residual = transform::reconstruct_skip(&skip_levels, log2, qp, 8);
+            let nz_dct = levels.iter().filter(|&&v| v != 0).count() as f64;
+            let nz_skip = skip_levels.iter().filter(|&&v| v != 0).count() as f64;
+            // Both candidates code the flag bin (0 or 1), so it is left out
+            // of the comparison; the coefficient rate is approximated like
+            // the transform-tree cost does (2 bins per nonzero level).
+            let cost_dct = residual_sse(&residual, &recon_residual) + lambda2 * 2.0 * nz_dct;
+            let cost_skip = residual_sse(&residual, &skip_residual) + lambda2 * 2.0 * nz_skip;
+            if cost_skip < cost_dct {
+                levels = skip_levels;
+                info = Some(skip_info);
+                transform_skip = true;
+                recon_residual = skip_residual;
+            }
+        }
+    }
     let recon: Vec<u16> = pred
         .iter()
         .zip(recon_residual.iter())
@@ -3160,6 +3268,7 @@ fn code_block(
     CodedBlock {
         levels,
         info,
+        transform_skip,
         recon,
     }
 }
@@ -3295,6 +3404,9 @@ impl HevcEncoder {
         // Weighted prediction: the PPS enables it for P and B slices, and
         // each picture estimates its weights before coding.
         params.weighted_pred = builder.options.get_bool("weighted_pred").unwrap_or(false);
+        // Transform skip for 4x4 residual blocks: the PPS codes the flag and
+        // each block picks the lower-RD of transform and no transform.
+        params.transform_skip = builder.options.get_bool("transform_skip").unwrap_or(false);
         // Residual quadtree depth: 0 keeps one TU per CU, 1 splits 16x16 into
         // 8x8 TUs, 2 also splits 8x8 into 4x4 TUs (chroma carried to the last
         // 4x4 child, like the decoder's hls_transform_unit blk_idx == 3 path).

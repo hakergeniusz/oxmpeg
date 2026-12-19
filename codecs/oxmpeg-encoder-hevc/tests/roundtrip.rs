@@ -669,6 +669,38 @@ fn sao_improves_or_preserves_psnr() {
     }
 }
 
+/// Transform skip: with `tu_depth = 2` the encoder may code 4x4 luma and
+/// chroma residual blocks with `transform_skip_flag = 1`. Every stream must
+/// still reconstruct bit-identically in Oxmpeg's and FFmpeg's decoders.
+#[test]
+fn transform_skip_roundtrips_and_matches_ffmpeg() {
+    let frames = moving_clip(64, 48, 4);
+    for qp in [22i64, 32, 40] {
+        for ts in [false, true] {
+            let mut b = builder(64, 48);
+            b.options.set("qp", qp.to_string());
+            b.options.set("tu_depth", "2");
+            b.options.set("transform_skip", if ts { "1" } else { "0" });
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let packets = encode_frames(&mut enc, &frames);
+            let decoded = decode_packets(&packets);
+            assert_eq!(decoded.len(), frames.len());
+            let stream: Vec<u8> = packets.concat();
+            let mut oxmpeg = Vec::new();
+            for frame in &decoded {
+                oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+            }
+            let tag = format!("txskip-{qp}-{ts}");
+            if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
+                assert_eq!(
+                    oxmpeg, ffmpeg,
+                    "QP {qp} transform_skip={ts}: decoders differ"
+                );
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // B pictures
 // ---------------------------------------------------------------------------

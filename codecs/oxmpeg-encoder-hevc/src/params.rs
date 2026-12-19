@@ -89,6 +89,10 @@ pub struct EncoderParams {
     /// (carrying its `pred_weight_table`) only when the per-picture weights
     /// estimated by least squares beat the unweighted encode in RD cost.
     pub weighted_pred: bool,
+    /// `transform_skip_enabled_flag`: let 4x4 residual blocks code their
+    /// residual without the transform. When on, every coded 4x4 block codes
+    /// the flag bin, and the encoder picks the lower-RD of the two.
+    pub transform_skip: bool,
 }
 
 impl EncoderParams {
@@ -151,6 +155,7 @@ impl EncoderParams {
             tu_depth: 0,
             bframes: 0,
             weighted_pred: false,
+            transform_skip: false,
         })
     }
 
@@ -287,7 +292,10 @@ impl EncoderParams {
         bw.put_ue(0); // num_ref_idx_l1_default_active_minus1
         bw.put_se(0); // init_qp_minus26
         bw.put_bit(false); // constrained_intra_pred_flag
-        bw.put_bit(false); // transform_skip_enabled_flag
+        // transform_skip_enabled_flag. log2_max_transform_skip_block_size is
+        // a PPS range-extension field (H.265 7.3.2.3.2) that a Main-profile
+        // stream does not carry: both decoders infer the default 2 (4x4).
+        bw.put_bit(self.transform_skip);
         bw.put_bit(false); // cu_qp_delta_enabled_flag
         bw.put_se(0); // pps_cb_qp_offset
         bw.put_se(0); // pps_cr_qp_offset
@@ -368,6 +376,20 @@ mod tests {
         assert_eq!(pps.tc_offset, 0);
         assert_eq!(pps.log2_sao_offset_scale_luma, 0);
         assert_eq!(pps.log2_sao_offset_scale_chroma, 0);
+    }
+
+    #[test]
+    fn pps_transform_skip_roundtrips() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.transform_skip = true;
+        let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
+        let pps = parse_pps(&params.pps_rbsp(0, false), &sps).unwrap();
+        assert!(pps.transform_skip_enabled_flag);
+        assert_eq!(pps.log2_max_transform_skip_block_size, 2);
+
+        let plain = EncoderParams::new(64, 48).unwrap();
+        let pps = parse_pps(&plain.pps_rbsp(0, false), &sps).unwrap();
+        assert!(!pps.transform_skip_enabled_flag);
     }
 
     #[test]
