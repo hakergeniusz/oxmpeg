@@ -170,8 +170,10 @@ pub struct FragmentOptions {
     pub frag_keyframe: bool,
     /// Start a new fragment at every packet.
     pub frag_every_frame: bool,
-    /// Start a new fragment once the pending data reaches this many bytes
-    /// (0 = no size limit).
+    /// Start a new fragment once the pending data would exceed this many
+    /// bytes (0 = no size limit). A fragment may be exactly this large, like
+    /// FFmpeg's `frag_size`, which only cuts when the next packet would push
+    /// it over.
     pub frag_size: u32,
     /// Signal `default-base-is-moof` in tfhd instead of an absolute
     /// `base_data_offset` (`-movflags +default_base_moof`).
@@ -227,8 +229,9 @@ impl Mp4Muxer {
             faststart: false,
             chapters: Vec::new(),
             fragment: None,
-            // FFmpeg's mov->fragments is zero-initialized and written as-is.
-            frag_sequence: 0,
+            // mfhd sequence numbers are 1-based (ISO 14496-12 8.8.5.1);
+            // FFmpeg's first fragment is numbered 1 too.
+            frag_sequence: 1,
             pending_frag_bytes: 0,
             header_written: false,
         }
@@ -243,7 +246,7 @@ impl Mp4Muxer {
             faststart: options.faststart,
             chapters: Vec::new(),
             fragment: options.fragment,
-            frag_sequence: 0,
+            frag_sequence: 1,
             pending_frag_bytes: 0,
             header_written: false,
         }
@@ -741,7 +744,7 @@ impl Mp4Muxer {
         let cut = (frag_keyframe && is_video && track_pending && is_key)
             || options.frag_every_frame
             || (options.frag_size > 0
-                && self.pending_frag_bytes + data_len >= options.frag_size as u64);
+                && self.pending_frag_bytes + data_len > options.frag_size as u64);
         if cut {
             self.flush_fragment(io)?;
         }
@@ -1775,7 +1778,7 @@ mod tests {
     use oxmpeg_codec::decoder::CodecParameters;
     use oxmpeg_core::buffer::Buffer;
     use oxmpeg_core::rational::Rational;
-    use oxmpeg_format::demuxer::Demuxer;
+    use oxmpeg_format::demuxer::{Demuxer, DemuxerHeader};
     use oxmpeg_format::io::{BufferedIo, FileIo};
 
     /// Roundtrip test: create a minimal H.264 MP4, verify it has the expected
@@ -2055,6 +2058,774 @@ mod tests {
             );
             assert!(stdout.contains("\"codec_type\": \"video\""));
             assert!(stdout.contains("\"width\": 320"));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Fragmented output edge cases
+    // ------------------------------------------------------------------
+
+    fn test_h264_params() -> CodecParameters {
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        params
+    }
+
+    fn test_aac_params() -> CodecParameters {
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout.nb_channels = 2;
+        params.extradata = vec![0x12, 0x10]; // AAC-LC 44100 stereo
+        params
+    }
+
+    fn test_packet(
+        stream_index: usize,
+        dts: i64,
+        pts: i64,
+        duration: i64,
+        key: bool,
+        data: &[u8],
+    ) -> Packet {
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(data);
+        pkt.stream_index = stream_index;
+        pkt.pts = pts;
+        pkt.dts = dts;
+        pkt.duration = duration;
+        if key {
+            pkt.flags = PacketFlags::KEY;
+        }
+        pkt
+    }
+
+    /// Mux `packets` into a non-seekable sink with the given fragment options
+    /// and return the bytes a pipe would have received.
+    fn mux_fragmented(streams: &[Stream], options: FragmentOptions, packets: &[Packet]) -> Vec<u8> {
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+            fragment: Some(options),
+            ..Default::default()
+        });
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut io = BufferedIo::new(Box::new(SharedPipeWriter(sink.clone())));
+        muxer.write_header(&mut io, streams).unwrap();
+        for pkt in packets {
+            muxer.write_packet(&mut io, pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+        sink.lock().unwrap().clone()
+    }
+
+    /// Write `data` to a temp file and read it back with our own demuxer.
+    fn demux_bytes(data: &[u8], name: &str) -> (DemuxerHeader, Vec<Packet>) {
+        let path = std::env::temp_dir().join(format!("oxmpeg_frag_edge_{name}.mp4"));
+        std::fs::write(&path, data).expect("write fragmented mp4");
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        let mut packets = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            packets.push(pkt);
+        }
+        std::fs::remove_file(&path).ok();
+        (header, packets)
+    }
+
+    /// Read `data` back with ffprobe and return (stream_index, pts, dts, size)
+    /// per packet, or `None` when ffprobe is not installed. This is the
+    /// external check on our fragment tables: FFmpeg's own demuxer must see
+    /// the same samples and timestamps we muxed.
+    ///
+    /// (`ffprobe -show_fragments` does not exist in every ffprobe build, so
+    /// the fragment structure itself is checked by `fragmented_structure`;
+    /// ffprobe validates the resulting packet stream.)
+    fn ffprobe_packets(data: &[u8], name: &str) -> Option<Vec<(usize, i64, i64, usize)>> {
+        let path = std::env::temp_dir().join(format!("oxmpeg_frag_edge_probe_{name}.mp4"));
+        std::fs::write(&path, data).expect("write fragmented mp4");
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "packet=stream_index,pts,dts,size",
+                "-of",
+                "compact",
+                path.to_str().unwrap(),
+            ])
+            .output();
+        std::fs::remove_file(&path).ok();
+        let result = output.ok()?;
+        assert!(
+            result.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let mut packets = Vec::new();
+        for line in stdout.lines() {
+            let mut stream_index = 0usize;
+            let mut pts = 0i64;
+            let mut dts = 0i64;
+            let mut size = 0usize;
+            for field in line.split('|') {
+                if let Some(v) = field.strip_prefix("stream_index=") {
+                    stream_index = v.parse().unwrap();
+                } else if let Some(v) = field.strip_prefix("pts=") {
+                    pts = v.parse().unwrap();
+                } else if let Some(v) = field.strip_prefix("dts=") {
+                    dts = v.parse().unwrap();
+                } else if let Some(v) = field.strip_prefix("size=") {
+                    size = v.parse().unwrap();
+                }
+            }
+            packets.push((stream_index, pts, dts, size));
+        }
+        Some(packets)
+    }
+
+    /// Child boxes of the box at `start..start+size`: (fourcc, start, size).
+    fn child_boxes(data: &[u8], start: usize, size: usize) -> Vec<([u8; 4], usize, usize)> {
+        let mut out = Vec::new();
+        let mut offset = start + 8;
+        let end = start + size;
+        while offset + 8 <= end {
+            let size32 = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap());
+            let typ: [u8; 4] = data[offset + 4..offset + 8].try_into().unwrap();
+            let (box_size, header) = match size32 {
+                0 => (end - offset, 8),
+                1 => {
+                    if offset + 16 > end {
+                        break;
+                    }
+                    (
+                        u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap())
+                            as usize,
+                        16,
+                    )
+                }
+                n => (n as usize, 8),
+            };
+            if box_size < header || offset + box_size > end {
+                break;
+            }
+            out.push((typ, offset, box_size));
+            offset += box_size;
+        }
+        out
+    }
+
+    /// Decoded fields of one `traf`, with tfhd defaults resolved into the
+    /// per-sample tables the way a demuxer would.
+    #[derive(Debug, Default)]
+    struct TrafSummary {
+        track_id: u32,
+        base_data_offset: Option<u64>,
+        default_duration: u32,
+        default_size: u32,
+        default_flags: u32,
+        tfdt: Option<u64>,
+        data_offset: Option<i32>,
+        first_sample_flags: Option<u32>,
+        trun_version: Option<u8>,
+        sample_sizes: Vec<u32>,
+        sample_durations: Vec<u32>,
+        sample_flags: Vec<u32>,
+        cts: Vec<i32>,
+    }
+
+    fn summarize_traf(data: &[u8], start: usize, size: usize) -> TrafSummary {
+        let mut t = TrafSummary::default();
+        for (typ, cstart, _csize) in child_boxes(data, start, size) {
+            let body = cstart + 8;
+            match &typ {
+                b"tfhd" => {
+                    let flags =
+                        u32::from_be_bytes(data[body..body + 4].try_into().unwrap()) & 0x00FF_FFFF;
+                    t.track_id = u32::from_be_bytes(data[body + 4..body + 8].try_into().unwrap());
+                    let mut off = body + 8;
+                    if flags & 0x000001 != 0 {
+                        // base_data_offset
+                        t.base_data_offset =
+                            Some(u64::from_be_bytes(data[off..off + 8].try_into().unwrap()));
+                        off += 8;
+                    }
+                    if flags & 0x000008 != 0 {
+                        t.default_duration =
+                            u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+                        off += 4;
+                    }
+                    if flags & 0x000010 != 0 {
+                        t.default_size = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+                        off += 4;
+                    }
+                    if flags & 0x000020 != 0 {
+                        t.default_flags =
+                            u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+                    }
+                }
+                b"tfdt" => {
+                    let version = data[body];
+                    t.tfdt = Some(if version == 1 {
+                        u64::from_be_bytes(data[body + 4..body + 12].try_into().unwrap())
+                    } else {
+                        u32::from_be_bytes(data[body + 4..body + 8].try_into().unwrap()) as u64
+                    });
+                }
+                b"trun" => {
+                    let flags =
+                        u32::from_be_bytes(data[body..body + 4].try_into().unwrap()) & 0x00FF_FFFF;
+                    t.trun_version = Some(data[body]);
+                    let count = u32::from_be_bytes(data[body + 4..body + 8].try_into().unwrap());
+                    let mut off = body + 8;
+                    if flags & 0x000001 != 0 {
+                        t.data_offset =
+                            Some(i32::from_be_bytes(data[off..off + 4].try_into().unwrap()));
+                        off += 4;
+                    }
+                    if flags & 0x000004 != 0 {
+                        t.first_sample_flags =
+                            Some(u32::from_be_bytes(data[off..off + 4].try_into().unwrap()));
+                        off += 4;
+                    }
+                    for i in 0..count {
+                        let duration = if flags & 0x000100 != 0 {
+                            let v = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+                            off += 4;
+                            v
+                        } else {
+                            t.default_duration
+                        };
+                        let sample_size = if flags & 0x000200 != 0 {
+                            let v = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+                            off += 4;
+                            v
+                        } else {
+                            t.default_size
+                        };
+                        let sample_flags = if flags & 0x000400 != 0 {
+                            let v = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+                            off += 4;
+                            v
+                        } else if i == 0 {
+                            t.first_sample_flags.unwrap_or(t.default_flags)
+                        } else {
+                            t.default_flags
+                        };
+                        let cts = if flags & 0x000800 != 0 {
+                            let v = i32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+                            off += 4;
+                            v
+                        } else {
+                            0
+                        };
+                        t.sample_sizes.push(sample_size);
+                        t.sample_durations.push(duration);
+                        t.sample_flags.push(sample_flags);
+                        t.cts.push(cts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        t
+    }
+
+    /// Structural view of one `moof`+`mdat` pair.
+    #[derive(Debug)]
+    struct FragSummary {
+        moof_start: usize,
+        moof_size: usize,
+        sequence: u32,
+        mdat_size: usize,
+        trafs: Vec<TrafSummary>,
+    }
+
+    /// Walk the file and summarize every fragment, asserting the moof/mdat
+    /// pairing on the way.
+    fn fragmented_structure(data: &[u8]) -> Vec<FragSummary> {
+        let boxes = parse_top_level_boxes(data);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < boxes.len() {
+            let (name, start, size) = &boxes[i];
+            if name != "moof" {
+                i += 1;
+                continue;
+            }
+            assert!(
+                i + 1 < boxes.len() && boxes[i + 1].0 == "mdat",
+                "moof must be immediately followed by mdat"
+            );
+            let mut frag = FragSummary {
+                moof_start: *start,
+                moof_size: *size,
+                sequence: 0,
+                mdat_size: boxes[i + 1].2,
+                trafs: Vec::new(),
+            };
+            for (typ, cstart, csize) in child_boxes(data, *start, *size) {
+                match &typ {
+                    b"mfhd" => {
+                        frag.sequence =
+                            u32::from_be_bytes(data[cstart + 12..cstart + 16].try_into().unwrap());
+                    }
+                    b"traf" => frag.trafs.push(summarize_traf(data, cstart, csize)),
+                    _ => {}
+                }
+            }
+            out.push(frag);
+            i += 2;
+        }
+        out
+    }
+
+    /// Audio-only fragmented output with `frag_every_frame`: one moof+mdat per
+    /// packet, mfhd sequence numbers 1..=N, each mdat exactly one payload.
+    #[test]
+    fn test_fragmented_audio_only_every_frame() {
+        let stream = Stream::new(0, test_aac_params());
+        let payloads: Vec<Vec<u8>> = (0..5).map(|i| vec![0x10 + i as u8; 90 + i * 13]).collect();
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ts = i as i64 * 1024;
+                test_packet(0, ts, ts, 1024, true, p)
+            })
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_every_frame: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), payloads.len());
+        for (i, frag) in frags.iter().enumerate() {
+            assert_eq!(
+                frag.sequence,
+                i as u32 + 1,
+                "mfhd sequence starts at 1 and increments (ISO 14496-12 8.8.5.1)"
+            );
+            assert_eq!(frag.trafs.len(), 1);
+            let traf = &frag.trafs[0];
+            assert_eq!(traf.track_id, 1);
+            assert_eq!(traf.sample_sizes, vec![payloads[i].len() as u32]);
+            assert_eq!(traf.sample_durations, vec![1024]);
+            assert_eq!(traf.tfdt, Some(i as u64 * 1024));
+            assert_eq!(frag.mdat_size, 8 + payloads[i].len());
+        }
+
+        // Our demuxer reads every sample back with its timestamps.
+        let (header, out) = demux_bytes(&data, "audio_every_frame");
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(out.len(), payloads.len());
+        for (i, pkt) in out.iter().enumerate() {
+            assert_eq!(pkt.dts, i as i64 * 1024);
+            assert_eq!(pkt.pts, i as i64 * 1024);
+            assert_eq!(pkt.data.data(), payloads[i].as_slice());
+        }
+
+        // FFmpeg's demuxer must see the same packet stream.
+        if let Some(probed) = ffprobe_packets(&data, "audio_every_frame") {
+            assert_eq!(probed.len(), payloads.len());
+            for (i, (stream_index, pts, dts, size)) in probed.iter().enumerate() {
+                assert_eq!(*stream_index, 0);
+                assert_eq!(*dts, i as i64 * 1024);
+                assert_eq!(*pts, i as i64 * 1024);
+                assert_eq!(*size, payloads[i].len());
+            }
+        }
+    }
+
+    /// Audio-only `frag_size`: a fragment may be exactly `frag_size` bytes but
+    /// never more, so the cut happens only when the next packet would push it
+    /// over (FFmpeg's strict comparison). 7 x 100 bytes with a limit of 300
+    /// groups as [3, 3, 1].
+    #[test]
+    fn test_fragmented_audio_only_frag_size() {
+        let stream = Stream::new(0, test_aac_params());
+        let payloads: Vec<Vec<u8>> = (0..7).map(|_| vec![0x55; 100]).collect();
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ts = i as i64 * 1024;
+                test_packet(0, ts, ts, 1024, true, p)
+            })
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_size: 300,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let frags = fragmented_structure(&data);
+        let counts: Vec<usize> = frags
+            .iter()
+            .map(|f| f.trafs[0].sample_sizes.len())
+            .collect();
+        assert_eq!(
+            counts,
+            vec![3, 3, 1],
+            "fragments may reach frag_size exactly"
+        );
+        let mdat_sizes: Vec<usize> = frags.iter().map(|f| f.mdat_size).collect();
+        assert_eq!(mdat_sizes, vec![308, 308, 108]);
+        let sequences: Vec<u32> = frags.iter().map(|f| f.sequence).collect();
+        assert_eq!(sequences, vec![1, 2, 3]);
+        let tfdts: Vec<Option<u64>> = frags.iter().map(|f| f.trafs[0].tfdt).collect();
+        assert_eq!(tfdts, vec![Some(0), Some(3072), Some(6144)]);
+
+        // Roundtrip: all samples, in order, with their timestamps.
+        let (_, out) = demux_bytes(&data, "audio_frag_size");
+        assert_eq!(out.len(), payloads.len());
+        for (i, pkt) in out.iter().enumerate() {
+            assert_eq!(pkt.dts, i as i64 * 1024);
+            assert_eq!(pkt.pts, i as i64 * 1024);
+            assert_eq!(pkt.data.data(), payloads[i].as_slice());
+        }
+    }
+
+    /// A single sample larger than `frag_size` is never dropped: it becomes its
+    /// own oversized fragment and the next packet starts a new one.
+    #[test]
+    fn test_fragmented_frag_size_oversized_sample() {
+        let stream = Stream::new(0, test_aac_params());
+        let payloads = [vec![0xAA; 500], vec![0xBB; 50]];
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ts = i as i64 * 1024;
+                test_packet(0, ts, ts, 1024, true, p)
+            })
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_size: 100,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let frags = fragmented_structure(&data);
+        let counts: Vec<usize> = frags
+            .iter()
+            .map(|f| f.trafs[0].sample_sizes.len())
+            .collect();
+        assert_eq!(counts, vec![1, 1]);
+        let mdat_sizes: Vec<usize> = frags.iter().map(|f| f.mdat_size).collect();
+        assert_eq!(mdat_sizes, vec![508, 58]);
+
+        let (_, out) = demux_bytes(&data, "audio_oversized");
+        assert_eq!(out.len(), 2);
+        for (i, pkt) in out.iter().enumerate() {
+            assert_eq!(pkt.data.data(), payloads[i].as_slice());
+        }
+    }
+
+    /// Several video fragments: sequence numbers increment, each mdat holds
+    /// exactly its fragment payload, and each trun data offset points at the
+    /// mdat payload (base_data_offset is the moof start).
+    #[test]
+    fn test_fragmented_video_multi_fragment_sequence() {
+        let stream = Stream::new(0, test_h264_params());
+        let payloads: Vec<Vec<u8>> = (0..8).map(|i| vec![0x30 + i as u8; 60 + i * 9]).collect();
+        let keys = [0usize, 3, 6];
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| test_packet(0, i as i64, i as i64, 1, keys.contains(&i), p))
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), 3);
+        let expected_counts = [3usize, 3, 2];
+        let mut consumed = 0;
+        for (i, frag) in frags.iter().enumerate() {
+            assert_eq!(frag.sequence, i as u32 + 1);
+            assert_eq!(frag.trafs.len(), 1);
+            let traf = &frag.trafs[0];
+            assert_eq!(traf.track_id, 1);
+            let expected_sizes: Vec<u32> = payloads[consumed..consumed + expected_counts[i]]
+                .iter()
+                .map(|p| p.len() as u32)
+                .collect();
+            assert_eq!(traf.sample_sizes, expected_sizes);
+            let payload: usize = expected_sizes.iter().map(|&s| s as usize).sum();
+            assert_eq!(frag.mdat_size, 8 + payload);
+            // The trun offset is relative to the tfhd base, which is the moof
+            // start, and points just past the moof at the mdat payload.
+            assert_eq!(traf.base_data_offset, Some(frag.moof_start as u64));
+            assert_eq!(traf.data_offset, Some((frag.moof_size + 8) as i32));
+            // Every fragment starts on a sync sample.
+            assert_eq!(traf.sample_flags[0], 0x0200_0000, "fragment must start key");
+            consumed += expected_counts[i];
+        }
+        assert_eq!(consumed, payloads.len());
+
+        // Our demuxer: all samples, same order, same PTS/DTS and payloads.
+        let (header, out) = demux_bytes(&data, "video_multi");
+        assert_eq!(header.streams.len(), 1);
+        assert!(header.duration > 0);
+        assert_eq!(out.len(), payloads.len());
+        for (i, pkt) in out.iter().enumerate() {
+            assert_eq!(pkt.dts, i as i64);
+            assert_eq!(pkt.pts, i as i64);
+            assert_eq!(pkt.data.data(), payloads[i].as_slice());
+            assert_eq!(pkt.flags.contains(PacketFlags::KEY), keys.contains(&i));
+        }
+
+        // FFmpeg's demuxer sees the same sample stream.
+        if let Some(probed) = ffprobe_packets(&data, "video_multi") {
+            assert_eq!(probed.len(), payloads.len());
+            for (i, (_, pts, dts, size)) in probed.iter().enumerate() {
+                assert_eq!(*dts, i as i64);
+                assert_eq!(*pts, i as i64);
+                assert_eq!(*size, payloads[i].len());
+            }
+        }
+    }
+
+    /// Cuts happen at video keyframes only: a keyframe in the middle of a GOP
+    /// starts a fragment, and non-key packets never do, no matter their size.
+    #[test]
+    fn test_fragmented_keyframe_vs_mid_gop_boundary() {
+        let stream = Stream::new(0, test_h264_params());
+        // Keyframes at 0, 2 and 5: the cuts are at packets 2 and 5, not at a
+        // fixed interval.
+        let keys = [0usize, 2, 5];
+        let payloads: Vec<Vec<u8>> = (0..7)
+            .map(|i| {
+                // Non-key packets are larger than key ones, to prove size does
+                // not trigger a cut without frag_size.
+                let len = if keys.contains(&i) { 40 } else { 400 + i };
+                vec![0x60 + i as u8; len]
+            })
+            .collect();
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| test_packet(0, i as i64, i as i64, 1, keys.contains(&i), p))
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let frags = fragmented_structure(&data);
+        let counts: Vec<usize> = frags
+            .iter()
+            .map(|f| f.trafs[0].sample_sizes.len())
+            .collect();
+        assert_eq!(counts, vec![2, 3, 2]);
+        for frag in &frags {
+            assert_eq!(
+                frag.trafs[0].sample_flags[0], 0x0200_0000,
+                "every fragment starts with a sync sample"
+            );
+        }
+
+        // The demuxer agrees on which samples are keyframes.
+        let (_, out) = demux_bytes(&data, "video_keyframe_boundary");
+        assert_eq!(out.len(), payloads.len());
+        for (i, pkt) in out.iter().enumerate() {
+            assert_eq!(pkt.flags.contains(PacketFlags::KEY), keys.contains(&i));
+        }
+    }
+
+    /// PTS != DTS (B-frames): composition offsets land in the trun (version 1
+    /// for negative ones) and the demuxer restores them. Repeated for
+    /// `default_base_moof`, where tfhd carries no absolute base offset.
+    #[test]
+    fn test_fragmented_cts_and_default_base_moof_roundtrip() {
+        let cts = [0i32, 2, -1, 1, 0, -2, 3, -1];
+        let keys = [0usize, 4];
+        // DTS is the running sum of the durations (the trun stores durations,
+        // not explicit DTS), so the demuxed timeline must reproduce it.
+        let durations: Vec<i64> = (0..cts.len()).map(|i| (i % 2) as i64 + 1).collect();
+        let mut dts = Vec::new();
+        let mut ts = 0i64;
+        for &duration in &durations {
+            dts.push(ts);
+            ts += duration;
+        }
+        for default_base_moof in [false, true] {
+            let stream = Stream::new(0, test_h264_params());
+            let payloads: Vec<Vec<u8>> = (0..cts.len())
+                .map(|i| vec![0x70 + i as u8; 50 + i * 5])
+                .collect();
+            let packets: Vec<Packet> = payloads
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    test_packet(
+                        0,
+                        dts[i],
+                        dts[i] + cts[i] as i64,
+                        durations[i],
+                        keys.contains(&i),
+                        p,
+                    )
+                })
+                .collect();
+
+            let data = mux_fragmented(
+                &[stream],
+                FragmentOptions {
+                    frag_keyframe: true,
+                    default_base_moof,
+                    ..Default::default()
+                },
+                &packets,
+            );
+
+            let frags = fragmented_structure(&data);
+            assert_eq!(frags.len(), 2);
+            for (i, frag) in frags.iter().enumerate() {
+                let traf = &frag.trafs[0];
+                assert_eq!(traf.data_offset, Some((frag.moof_size + 8) as i32));
+                if default_base_moof {
+                    assert_eq!(traf.base_data_offset, None, "default-base-is-moof");
+                } else {
+                    assert_eq!(traf.base_data_offset, Some(frag.moof_start as u64));
+                }
+                if i == 0 {
+                    assert_eq!(traf.tfdt, Some(0));
+                }
+            }
+            // Negative composition offsets require trun version 1 and are
+            // stored as two's complement.
+            let traf = &frags[0].trafs[0];
+            assert_eq!(traf.trun_version, Some(1));
+            assert_eq!(traf.cts, cts[..4].to_vec());
+            assert_eq!(traf.sample_durations, vec![1, 2, 1, 2]);
+
+            // Roundtrip: DTS and PTS both survive.
+            let (_, out) = demux_bytes(
+                &data,
+                if default_base_moof {
+                    "video_cts_base_moof"
+                } else {
+                    "video_cts"
+                },
+            );
+            assert_eq!(out.len(), cts.len());
+            for (i, pkt) in out.iter().enumerate() {
+                assert_eq!(pkt.dts, dts[i]);
+                assert_eq!(pkt.pts, dts[i] + cts[i] as i64);
+                assert_eq!(pkt.data.data(), payloads[i].as_slice());
+            }
+        }
+    }
+
+    /// Two tracks in one fragment: every moof carries one traf per track, the
+    /// second trun data offset starts after the first track's payload, and the
+    /// shared mdat holds all samples of the fragment.
+    #[test]
+    fn test_fragmented_audio_video_shared_fragments() {
+        let video = Stream::new(0, test_h264_params());
+        let audio = Stream::new(1, test_aac_params());
+
+        let v_payloads: Vec<Vec<u8>> = (0..3).map(|i| vec![0x80 + i as u8; 70 + i * 11]).collect();
+        let a_payloads: Vec<Vec<u8>> = (0..6).map(|i| vec![0x90 + i as u8; 30 + i * 3]).collect();
+
+        // v0(key) a0 a1 v1 a2 a3 v4(key) a4 a5: the keyframe at v4 cuts a
+        // fragment holding v0,v1,a0..a3.
+        let packets = vec![
+            test_packet(0, 0, 0, 1, true, &v_payloads[0]),
+            test_packet(1, 0, 0, 1024, true, &a_payloads[0]),
+            test_packet(1, 1024, 1024, 1024, true, &a_payloads[1]),
+            test_packet(0, 1, 1, 1, false, &v_payloads[1]),
+            test_packet(1, 2048, 2048, 1024, true, &a_payloads[2]),
+            test_packet(1, 3072, 3072, 1024, true, &a_payloads[3]),
+            test_packet(0, 2, 2, 1, true, &v_payloads[2]),
+            test_packet(1, 4096, 4096, 1024, true, &a_payloads[4]),
+            test_packet(1, 5120, 5120, 1024, true, &a_payloads[5]),
+        ];
+
+        let data = mux_fragmented(
+            &[video, audio],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), 2);
+        // Fragment 1: 2 video + 4 audio samples; fragment 2: 1 + 2.
+        let expected = [(2usize, 4usize), (1, 2)];
+        for (i, frag) in frags.iter().enumerate() {
+            assert_eq!(frag.sequence, i as u32 + 1);
+            assert_eq!(frag.trafs.len(), 2);
+            assert_eq!(frag.trafs[0].track_id, 1);
+            assert_eq!(frag.trafs[1].track_id, 2);
+            assert_eq!(frag.trafs[0].sample_sizes.len(), expected[i].0);
+            assert_eq!(frag.trafs[1].sample_sizes.len(), expected[i].1);
+            let video_bytes: usize = frag.trafs[0].sample_sizes.iter().map(|&s| s as usize).sum();
+            let audio_bytes: usize = frag.trafs[1].sample_sizes.iter().map(|&s| s as usize).sum();
+            assert_eq!(frag.mdat_size, 8 + video_bytes + audio_bytes);
+            // Track payloads are laid out in track order in the shared mdat.
+            assert_eq!(frag.trafs[0].data_offset, Some((frag.moof_size + 8) as i32));
+            assert_eq!(
+                frag.trafs[1].data_offset,
+                Some((frag.moof_size + 8 + video_bytes) as i32)
+            );
+        }
+
+        // Roundtrip per stream: every sample in order with its timestamps.
+        let (header, out) = demux_bytes(&data, "av_shared");
+        assert_eq!(header.streams.len(), 2);
+        let mut video_out = Vec::new();
+        let mut audio_out = Vec::new();
+        for pkt in &out {
+            match pkt.stream_index {
+                0 => video_out.push(pkt),
+                1 => audio_out.push(pkt),
+                _ => panic!("unexpected stream {}", pkt.stream_index),
+            }
+        }
+        assert_eq!(video_out.len(), v_payloads.len());
+        for (i, pkt) in video_out.iter().enumerate() {
+            assert_eq!(pkt.dts, [0, 1, 2][i]);
+            assert_eq!(pkt.data.data(), v_payloads[i].as_slice());
+        }
+        assert_eq!(audio_out.len(), a_payloads.len());
+        for (i, pkt) in audio_out.iter().enumerate() {
+            assert_eq!(pkt.dts, i as i64 * 1024);
+            assert_eq!(pkt.data.data(), a_payloads[i].as_slice());
         }
     }
 
