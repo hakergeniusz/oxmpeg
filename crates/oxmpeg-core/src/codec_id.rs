@@ -67,6 +67,7 @@ pub enum CodecId {
     Flac = 0x1500C,
     Alac = 0x15010,
     WavPack = 0x15019,
+    Speex = 0x15023,
     Opus = 0x1503C,
 
     // Subtitle codecs — start at 0x17000
@@ -143,6 +144,7 @@ impl CodecId {
             CodecId::Alac => "alac",
             CodecId::WavPack => "wavpack",
             CodecId::Opus => "opus",
+            CodecId::Speex => "speex",
             CodecId::SubDvdSubtitle => "dvd_subtitle",
             CodecId::SubDvbSubtitle => "dvb_subtitle",
             CodecId::SubText => "text",
@@ -219,6 +221,7 @@ impl CodecId {
             "alac" => Self::Alac,
             "wavpack" => Self::WavPack,
             "opus" | "libopus" => Self::Opus,
+            "speex" | "libspeex" => Self::Speex,
             "dvd_subtitle" => Self::SubDvdSubtitle,
             "dvb_subtitle" => Self::SubDvbSubtitle,
             "text" => Self::SubText,
@@ -300,6 +303,7 @@ mod tests {
             CodecId::Alac,
             CodecId::WavPack,
             CodecId::Opus,
+            CodecId::Speex,
             CodecId::SubDvdSubtitle,
             CodecId::SubDvbSubtitle,
             CodecId::SubText,

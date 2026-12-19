@@ -2,11 +2,12 @@
 //! Ogg container demuxer and muxer for oxmpeg.
 //!
 //! FFmpeg reference: `libavformat/ogg/demuxer.c`, `libavformat/oggenc.c` and
-//! the codec mappings in `libavformat/ogg/mapping/{vorbis,opus,theora,flac,ogm}.c`.
+//! the codec mappings in `libavformat/ogg/mapping/{vorbis,opus,theora,flac,ogm,speex}.c`.
 //!
 //! Implements page parsing (capture pattern, CRC validation, segment tables),
 //! packet assembly across pages, stream identification, codec header parsing
-//! (Vorbis, Opus, Theora, FLAC, Ogm) and granule-to-timestamp conversion.
+//! (Vorbis, Opus, Theora, FLAC, Ogm, Speex) and granule-to-timestamp
+//! conversion.
 //!
 //! The muxer writes Vorbis, Opus and FLAC streams: Xiph (or the RFC 5334 FLAC
 //! mapping) headers from extradata, BOS/EOS page flags, per-stream serials and

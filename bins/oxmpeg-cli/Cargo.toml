@@ -88,6 +88,7 @@ oxmpeg-bsf-h264-mp4toannexb = { workspace = true }
 oxmpeg-bsf-hevc-mp4toannexb = { workspace = true }
 oxmpeg-bsf-aac-adtstoasc = { workspace = true }
 oxmpeg-codec-flac-native = { workspace = true }
+oxmpeg-codec-speex = { workspace = true }
 oxmpeg-codec-mpegvideo = { workspace = true }
 oxmpeg-codec-mpeg12 = { workspace = true }
 oxmpeg-codec-mjpeg = { workspace = true }

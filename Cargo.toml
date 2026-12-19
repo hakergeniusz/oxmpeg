@@ -105,6 +105,7 @@ members = [
     "codecs/oxmpeg-codec-dvdsub",
     "codecs/oxmpeg-codec-gif",
     "formats/oxmpeg-format-gif",
+    "codecs/oxmpeg-codec-speex",
 ]
 resolver = "3"
 
@@ -250,6 +251,7 @@ oxmpeg-bsf-vp9-superframe = { path = "codecs/oxmpeg-bsf-vp9-superframe", version
 oxmpeg-bsf-vp9-superframe-split = { path = "codecs/oxmpeg-bsf-vp9-superframe-split", version = "0.3.0" }
 oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.3.0" }
 oxmpeg-codec-vorbis = { path = "codecs/oxmpeg-codec-vorbis", version = "0.3.0" }
+oxmpeg-codec-speex = { path = "codecs/oxmpeg-codec-speex", version = "0.3.0" }
 oxmpeg-codec-aac = { path = "codecs/oxmpeg-codec-aac", version = "0.3.0" }
 oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.3.0" }
 oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.3.0" }
