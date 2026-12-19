@@ -9,7 +9,8 @@ import subprocess
 import sys
 import uuid
 
-LIVE = pathlib.Path(os.environ.get("WEDEO_LIVE_DIR", "/var/cache/zstd5/wedeo-target"))
+TARGET_DIR = os.environ.get("OXMPEG_TARGET_DIR", "/mnt/remote-cache/rust-build-cache/wedeo/target-live")
+LIVE = pathlib.Path(os.environ.get("WEDEO_LIVE_DIR", TARGET_DIR))
 CACHE = pathlib.Path(os.environ.get("WEDEO_CACHE_DIR", "/mnt/bad-computer/rust-build-cache/wedeo"))
 STAGING = pathlib.Path(os.environ.get("WEDEO_STAGING_DIR", "/var/cache/zstd5/wedeo-cache-staging"))
 MINI = 1024 * 1024
