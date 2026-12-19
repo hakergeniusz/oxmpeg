@@ -22,7 +22,7 @@ use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::{debug, warn};
 
-const WV_HEADER_SIZE: usize = 32;
+pub(crate) const WV_HEADER_SIZE: usize = 32;
 /// Specs say the maximum block size is 1 MB.
 const WV_BLOCK_LIMIT: u32 = 1_048_576;
 
