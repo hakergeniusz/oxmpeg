@@ -80,7 +80,7 @@ use oxmpeg_core::{MediaType, Packet};
 use oxmpeg_format::context::InputContext;
 use oxmpeg_format::demuxer::SeekFlags;
 use oxmpeg_resample::{Quality, Resampler};
-use subtitle::SubtitleCue;
+use subtitle::{BitmapOverlay, CueContent, SubtitleCue};
 
 // ---------------------------------------------------------------------------
 // WGSL shader: full-screen triangle + YUV420p → RGB with color space support
@@ -1523,6 +1523,7 @@ fn run_sub_test(path: &str, sub: SubSelect) -> oxmpeg_core::Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut cues: Vec<SubtitleCue> = Vec::new();
+    let mut bitmap_cues = 0usize;
     let mut frames = 0usize;
     let mut frames_with_cues = 0usize;
     let mut eof = false;
@@ -1534,7 +1535,10 @@ fn run_sub_test(path: &str, sub: SubSelect) -> oxmpeg_core::Result<()> {
         }
         let mut got_data = false;
         while let Ok(cue) = pipeline.subtitle_rx.try_recv() {
-            cues.push(cue);
+            if matches!(cue.content, CueContent::Bitmap(_)) {
+                bitmap_cues += 1;
+            }
+            subtitle::insert_cue(&mut cues, cue);
             got_data = true;
         }
         loop {
@@ -1567,8 +1571,9 @@ fn run_sub_test(path: &str, sub: SubSelect) -> oxmpeg_core::Result<()> {
     let _ = pipeline.cmd_tx.send(Command::Quit);
 
     eprintln!(
-        "sub-test: cues={} frames={frames} frames_with_subtitles={frames_with_cues}",
-        cues.len()
+        "sub-test: cues={} text={} bitmap={bitmap_cues} frames={frames} frames_with_subtitles={frames_with_cues}",
+        cues.len(),
+        cues.len().saturating_sub(bitmap_cues)
     );
     if cues.is_empty() {
         return Err(Error::Other("sub-test: no subtitle cues decoded".into()));
@@ -1604,12 +1609,11 @@ impl App {
         let mut added_cue = false;
         while let Ok(cue) = self.subtitle_rx.try_recv() {
             if self.serial_gate.accepts(cue.serial) {
-                self.cues.push(cue);
+                subtitle::insert_cue(&mut self.cues, cue);
                 added_cue = true;
             }
         }
         if added_cue {
-            self.cues.sort_by(|a, b| a.start.total_cmp(&b.start));
             // Drop cues that ended well before the displayed position.
             let horizon = self.last_video_pts - 1.0;
             self.cues.retain(|c| c.end >= horizon);
@@ -3192,12 +3196,23 @@ fn drain_subtitle_frames(
                 if frame_serial != serial.load(Ordering::Acquire) {
                     continue;
                 }
-                let Some(text) = subtitle_text(&frame) else {
-                    continue;
+                let content = if is_bitmap_frame(&frame) {
+                    // A fully transparent canvas is a valid erase: forward it
+                    // so an earlier bitmap cue stops showing.
+                    match bitmap_overlay(&frame) {
+                        Some(Some(bitmap)) => CueContent::Bitmap(bitmap),
+                        Some(None) => CueContent::ClearBitmap,
+                        None => continue,
+                    }
+                } else {
+                    let Some(text) = subtitle_text(&frame) else {
+                        continue;
+                    };
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    CueContent::Text(text)
                 };
-                if text.trim().is_empty() {
-                    continue;
-                }
                 let start = pts_to_sec(frame.pts, frame.time_base);
                 let duration = if frame.duration > 0 {
                     pts_to_sec(frame.duration, frame.time_base)
@@ -3213,7 +3228,7 @@ fn drain_subtitle_frames(
                     .send(SubtitleCue {
                         start,
                         end,
-                        text,
+                        content,
                         serial: frame_serial,
                     })
                     .is_err()
@@ -3225,6 +3240,32 @@ fn drain_subtitle_frames(
             Err(_) => break,
         }
     }
+}
+
+/// Whether a subtitle frame carries a bitmap (RGBA) rather than text.
+fn is_bitmap_frame(frame: &Frame) -> bool {
+    frame.video().is_some_and(|v| v.format == PixelFormat::Rgba)
+}
+
+/// RGBA canvas of a bitmap subtitle frame, cropped to its painted area.
+///
+/// `Some(None)` is a valid, fully transparent canvas (an erase); `None` means
+/// the frame is malformed.
+fn bitmap_overlay(frame: &Frame) -> Option<Option<BitmapOverlay>> {
+    let video = frame.video()?;
+    let plane = video.planes.first()?;
+    if plane.linesize == 0 || plane.linesize % 4 != 0 {
+        return None;
+    }
+    let width = (plane.linesize / 4) as u32;
+    let bytes = plane.buffer.data();
+    let start = plane.offset.min(bytes.len());
+    let data = &bytes[start..];
+    let height = (data.len() / plane.linesize) as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(BitmapOverlay::from_canvas(data, width, height))
 }
 
 /// Text payload of a subtitle frame: the adapter carriers put UTF-8 text in
@@ -3549,6 +3590,45 @@ mod tests {
             CompositeAlphaMode::Opaque
         );
         assert_eq!(choose_alpha_mode(&[]), CompositeAlphaMode::Auto);
+    }
+
+    #[test]
+    fn bitmap_subtitle_frames_are_detected_and_cropped() {
+        use oxmpeg_core::buffer::Buffer;
+        use oxmpeg_core::frame::FrameData;
+
+        let rgba_frame = |pixels: &[u8], width: u32, height: u32| {
+            let mut frame = Frame::new_video(width, height, PixelFormat::Rgba);
+            if let FrameData::Video(v) = &mut frame.data {
+                v.planes = vec![FramePlane {
+                    buffer: Buffer::from_slice(pixels),
+                    offset: 0,
+                    linesize: width as usize * 4,
+                }];
+            }
+            frame
+        };
+
+        // A 2x1 opaque block at (1, 0) on a 4x2 canvas.
+        let mut canvas = vec![0u8; 4 * 2 * 4];
+        for x in 1..3 {
+            canvas[x * 4..x * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        let frame = rgba_frame(&canvas, 4, 2);
+        assert!(is_bitmap_frame(&frame));
+        let overlay = bitmap_overlay(&frame)
+            .expect("well-formed frame")
+            .expect("painted canvas");
+        assert_eq!((overlay.width, overlay.height), (2, 1));
+        assert_eq!((overlay.canvas_x, overlay.canvas_y), (1, 0));
+
+        // A fully transparent canvas is a valid erase, not a malformed frame.
+        let frame = rgba_frame(&[0u8; 4 * 2 * 4], 4, 2);
+        assert_eq!(bitmap_overlay(&frame), Some(None));
+
+        // Text carriers are not bitmap frames.
+        let frame = Frame::new_video(0, 0, PixelFormat::None);
+        assert!(!is_bitmap_frame(&frame));
     }
 
     #[derive(Clone, Default)]
