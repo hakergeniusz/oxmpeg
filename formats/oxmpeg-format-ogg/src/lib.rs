@@ -23,6 +23,7 @@ mod page;
 mod tests;
 mod vorbis_parser;
 
+pub use demuxer::OggDemuxer;
 pub(crate) use vorbis_parser::BitReader;
 
 use oxmpeg_format::registry::{DemuxerFactory, MuxerFactory};

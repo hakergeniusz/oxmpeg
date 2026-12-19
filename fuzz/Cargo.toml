@@ -1,0 +1,48 @@
+[package]
+name = "oxmpeg-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.95"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+
+oxmpeg-core = { path = "../crates/oxmpeg-core" }
+oxmpeg-format = { path = "../crates/oxmpeg-format" }
+oxmpeg-format-webm = { path = "../formats/oxmpeg-format-webm" }
+oxmpeg-format-mp4 = { path = "../formats/oxmpeg-format-mp4" }
+oxmpeg-format-ogg = { path = "../formats/oxmpeg-format-ogg" }
+
+[[bin]]
+name = "demux_ebml"
+path = "fuzz_targets/demux_ebml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mp4"
+path = "fuzz_targets/demux_mp4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_ogg"
+path = "fuzz_targets/demux_ogg.rs"
+test = false
+doc = false
+bench = false
+
+# Keep the fuzz crate out of the oxmpeg workspace: it needs its own
+# libFuzzer/sanitizer build profile and its own lockfile.
+[workspace]
+
+# cargo-fuzz builds with this profile; keep symbols for useful crash reports.
+[profile.release]
+debug = 1

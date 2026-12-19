@@ -45,7 +45,8 @@ struct PacketResult {
     fpos: i64,
 }
 
-pub(crate) struct OggDemuxer {
+/// Ogg container demuxer.
+pub struct OggDemuxer {
     streams: Vec<OggStream>,
     curidx: isize,
     page_pos: i64,
@@ -72,8 +73,15 @@ pub(crate) struct OggDemuxer {
     pending_pictures: VecDeque<Packet>,
 }
 
+impl Default for OggDemuxer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OggDemuxer {
-    pub(crate) fn new() -> Self {
+    /// Create an empty demuxer; call `read_header` before reading packets.
+    pub fn new() -> Self {
         Self {
             streams: Vec::new(),
             curidx: -1,
