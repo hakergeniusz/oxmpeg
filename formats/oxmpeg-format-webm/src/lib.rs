@@ -60,6 +60,7 @@ const DURATION: u32 = 0x4489;
 const TRACKS: u32 = 0x1654_AE6B;
 const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_NUMBER: u32 = 0xD7;
+const TRACK_UID: u32 = 0x73C5;
 const TRACK_TYPE: u32 = 0x83;
 const CODEC_ID: u32 = 0x86;
 const CODEC_PRIVATE: u32 = 0x63A2;
@@ -113,9 +114,24 @@ const CHAP_COUNTRY: u32 = 0x437E;
 const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
 const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
 
+// Tags (matroska.h MATROSKA_ID_*)
+const TAGS: u32 = 0x1254_C367;
+const TAG: u32 = 0x7373;
+const SIMPLE_TAG: u32 = 0x67C8;
+const TAG_NAME: u32 = 0x45A3;
+const TAG_STRING: u32 = 0x4487;
+const TAG_LANGUAGE: u32 = 0x447A;
+const TAG_DEFAULT: u32 = 0x4484;
+const TAG_DEFAULT_BUG: u32 = 0x44B4;
+const TARGETS: u32 = 0x63C0;
+const TARGET_TYPE: u32 = 0x63CA;
+const TARGET_TYPE_VALUE: u32 = 0x68CA;
+const TAG_TRACK_UID: u32 = 0x63C5;
+const TAG_CHAPTER_UID: u32 = 0x63C4;
+const TAG_ATTACHMENT_UID: u32 = 0x63C6;
+
 // Other top-level elements to skip
 const CUES: u32 = 0x1C53_BB6B;
-const TAGS: u32 = 0x1254_C367;
 const ATTACHMENTS: u32 = 0x1941_A469;
 
 // Cues (the seek index written by most muxers)
@@ -411,6 +427,8 @@ fn refine_pcm_by_bitdepth(codec_id: CodecId, bit_depth: u32) -> CodecId {
 struct TrackInfo {
     /// Matroska track number (used in SimpleBlock headers).
     number: u64,
+    /// TrackUID, the key Tags use to target this track.
+    uid: u64,
     /// Track type (1 = video, 2 = audio, 0x11 = subtitle).
     track_type: u8,
     /// Mapped codec ID.
@@ -462,6 +480,81 @@ impl MatroskaChapter {
 }
 
 // ---------------------------------------------------------------------------
+// Tag info parsed from the Tags element
+// ---------------------------------------------------------------------------
+
+/// One `SimpleTag` entry, mirroring FFmpeg's `MatroskaTag`.
+#[derive(Debug, Clone)]
+struct MatroskaTag {
+    /// TagName (None when the element is absent).
+    name: Option<String>,
+    /// TagString (None when the element is absent).
+    string: Option<String>,
+    /// TagLanguage; Matroska's default is "und".
+    lang: String,
+    /// TagDefault (or the historical TagDefaultBogus ID).
+    default: bool,
+    /// Nested SimpleTag children.
+    sub: Vec<MatroskaTag>,
+}
+
+impl MatroskaTag {
+    fn new() -> Self {
+        Self {
+            name: None,
+            string: None,
+            lang: "und".to_string(),
+            default: false,
+            sub: Vec::new(),
+        }
+    }
+}
+
+/// The `Targets` element of a Tag, mirroring FFmpeg's `MatroskaTagTarget`.
+#[derive(Debug, Clone)]
+struct MatroskaTagTarget {
+    /// TargetType string, used as the metadata key prefix.
+    target_type: Option<String>,
+    /// TargetTypeValue (parsed but not used for metadata, as in FFmpeg).
+    type_value: u64,
+    /// TagTrackUID: apply the tags to this track's stream metadata.
+    track_uid: u64,
+    /// TagChapterUID: apply the tags to this chapter's metadata.
+    chapter_uid: u64,
+    /// TagAttachmentUID: apply the tags to this attachment's metadata.
+    attachment_uid: u64,
+}
+
+impl MatroskaTagTarget {
+    fn new() -> Self {
+        Self {
+            target_type: None,
+            // FFmpeg's matroska_tagtargets syntax defaults this to 50.
+            type_value: 50,
+            track_uid: 0,
+            chapter_uid: 0,
+            attachment_uid: 0,
+        }
+    }
+}
+
+/// One `Tag` element, mirroring FFmpeg's `MatroskaTags`.
+#[derive(Debug, Clone)]
+struct MatroskaTags {
+    target: MatroskaTagTarget,
+    tag: Vec<MatroskaTag>,
+}
+
+impl MatroskaTags {
+    fn new() -> Self {
+        Self {
+            target: MatroskaTagTarget::new(),
+            tag: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // WebM demuxer state
 // ---------------------------------------------------------------------------
 
@@ -486,10 +579,12 @@ struct WebmDemuxer {
     /// timestamps arrive in these units.
     stream_time_base: Rational,
     /// (element ID, position relative to segment data start) pairs from the
-    /// SeekHead, used to find Chapters written after the clusters.
+    /// SeekHead, used to find Chapters and Tags written after the clusters.
     seek_entries: Vec<(u32, u64)>,
     /// Chapters parsed from the Chapters element.
     chapters: Vec<Chapter>,
+    /// Tag groups parsed from the Tags element.
+    tags: Vec<MatroskaTags>,
     /// Cluster seek index, built lazily on the first seek: (timestamp in
     /// timecode units, absolute byte position of the Cluster element),
     /// sorted by timestamp. Comes from the Cues element when present,
@@ -540,6 +635,7 @@ impl WebmDemuxer {
             stream_time_base: Rational::new(1, 1000),
             seek_entries: Vec::new(),
             chapters: Vec::new(),
+            tags: Vec::new(),
             cluster_index: Vec::new(),
             index_built: false,
             skip_before: None,
@@ -819,6 +915,7 @@ impl WebmDemuxer {
         let end = io.tell()? + size;
 
         let mut track_number: u64 = 0;
+        let mut track_uid: u64 = 0;
         let mut track_type: u8 = 0;
         let mut codec_string = String::new();
         let mut codec_private: Vec<u8> = Vec::new();
@@ -836,6 +933,9 @@ impl WebmDemuxer {
             match child_id {
                 TRACK_NUMBER => {
                     track_number = read_uint(io, child_size)?;
+                }
+                TRACK_UID => {
+                    track_uid = read_uint(io, child_size)?;
                 }
                 TRACK_TYPE => {
                     track_type = read_uint(io, child_size)? as u8;
@@ -902,6 +1002,7 @@ impl WebmDemuxer {
 
         self.tracks.push(TrackInfo {
             number: track_number,
+            uid: track_uid,
             track_type,
             codec_id,
             width,
@@ -1094,6 +1195,148 @@ impl WebmDemuxer {
         }
 
         Ok(())
+    }
+
+    /// Parse the Tags master element and collect its Tag groups.
+    fn parse_tags(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                TAG => {
+                    let tag = self.parse_tag(io, child_size)?;
+                    self.tags.push(tag);
+                }
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse one Tag element: its Targets and its SimpleTag list.
+    fn parse_tag(&mut self, io: &mut BufferedIo, size: u64) -> Result<MatroskaTags> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+        let mut tags = MatroskaTags::new();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                SIMPLE_TAG => tags.tag.push(self.parse_simple_tag(io, child_size)?),
+                TARGETS => self.parse_tag_targets(io, child_size, &mut tags.target)?,
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(tags)
+    }
+
+    /// Parse the Targets element of a Tag.
+    fn parse_tag_targets(
+        &mut self,
+        io: &mut BufferedIo,
+        size: u64,
+        target: &mut MatroskaTagTarget,
+    ) -> Result<()> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                TARGET_TYPE => target.target_type = Some(read_string(io, child_size)?),
+                TARGET_TYPE_VALUE => target.type_value = read_uint(io, child_size)?,
+                TAG_TRACK_UID => target.track_uid = read_uint(io, child_size)?,
+                TAG_CHAPTER_UID => target.chapter_uid = read_uint(io, child_size)?,
+                TAG_ATTACHMENT_UID => target.attachment_uid = read_uint(io, child_size)?,
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse one SimpleTag, including its nested SimpleTag children.
+    fn parse_simple_tag(&mut self, io: &mut BufferedIo, size: u64) -> Result<MatroskaTag> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+        let mut tag = MatroskaTag::new();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                TAG_NAME => tag.name = Some(read_string(io, child_size)?),
+                TAG_STRING => tag.string = Some(read_string(io, child_size)?),
+                TAG_LANGUAGE => tag.lang = read_string(io, child_size)?,
+                TAG_DEFAULT | TAG_DEFAULT_BUG => tag.default = read_uint(io, child_size)? != 0,
+                SIMPLE_TAG => tag.sub.push(self.parse_simple_tag(io, child_size)?),
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        Ok(tag)
+    }
+
+    /// Apply the parsed Tag groups to container, stream and chapter metadata,
+    /// mirroring FFmpeg's `matroska_convert_tags()`.
+    fn convert_tags(
+        &mut self,
+        metadata: &mut Metadata,
+        streams: &mut [Stream],
+        chapters: &mut [Chapter],
+    ) {
+        for tags in &self.tags {
+            let target = &tags.target;
+            if target.attachment_uid != 0 {
+                // Attachments are not exposed as streams by this demuxer.
+                warn!(
+                    uid = target.attachment_uid,
+                    "tags refer to an attachment; ignoring"
+                );
+            } else if target.chapter_uid != 0 {
+                let uid = target.chapter_uid as i64;
+                match chapters.iter_mut().find(|chapter| chapter.id == uid) {
+                    Some(chapter) => convert_tag_list(&tags.tag, &mut chapter.metadata, None),
+                    None => warn!(uid, "tags refer to a non-existent chapter"),
+                }
+            } else if target.track_uid != 0 {
+                let uid = target.track_uid;
+                let stream_index = self
+                    .tracks
+                    .iter()
+                    .find(|track| track.uid == uid)
+                    .map(|track| track.stream_index);
+                match stream_index.and_then(|index| streams.get_mut(index)) {
+                    Some(stream) => convert_tag_list(&tags.tag, &mut stream.metadata, None),
+                    None => warn!(uid, "tags refer to a non-existent track"),
+                }
+            } else {
+                convert_tag_list(&tags.tag, metadata, target.target_type.as_deref());
+            }
+        }
+
+        mkv_metadata_conv(metadata);
+        for stream in streams {
+            mkv_metadata_conv(&mut stream.metadata);
+        }
+        for chapter in chapters {
+            mkv_metadata_conv(&mut chapter.metadata);
+        }
     }
 
     /// `avpriv_new_chapter()`: reject a chapter whose end precedes its start,
@@ -1526,6 +1769,77 @@ impl WebmDemuxer {
     }
 }
 
+/// Convert a SimpleTag list into metadata entries, mirroring FFmpeg's
+/// `matroska_convert_tag()`.
+///
+/// `prefix` is the TargetType (global tags) or the parent key (nested tags),
+/// joined to the tag name with `/`. A tag whose language is set and not
+/// "und" also produces a `<key>-<lang>` entry, and the plain key is written
+/// when the tag is marked default. A SimpleTag without TagString removes the
+/// key, exactly like `av_dict_set(dict, key, NULL, 0)`.
+fn convert_tag_list(tags: &[MatroskaTag], metadata: &mut Metadata, prefix: Option<&str>) {
+    for tag in tags {
+        let lang = if tag.lang.is_empty() || tag.lang == "und" {
+            None
+        } else {
+            Some(tag.lang.as_str())
+        };
+        let Some(name) = tag.name.as_deref() else {
+            warn!("skipping invalid tag with no TagName");
+            continue;
+        };
+        let key = match prefix {
+            Some(prefix) => format!("{prefix}/{name}"),
+            None => name.to_string(),
+        };
+        if tag.default || lang.is_none() {
+            set_or_remove(metadata, &key, tag.string.as_deref());
+            if !tag.sub.is_empty() {
+                convert_tag_list(&tag.sub, metadata, Some(&key));
+            }
+        }
+        if let Some(lang) = lang {
+            let key = format!("{key}-{lang}");
+            set_or_remove(metadata, &key, tag.string.as_deref());
+            if !tag.sub.is_empty() {
+                convert_tag_list(&tag.sub, metadata, Some(&key));
+            }
+        }
+    }
+}
+
+/// `av_dict_set(metadata, key, value, 0)`: a present value replaces the
+/// entry, a missing value removes it.
+fn set_or_remove(metadata: &mut Metadata, key: &str, value: Option<&str>) {
+    match value {
+        Some(value) => metadata.set(key, value),
+        None => {
+            metadata.remove(key);
+        }
+    }
+}
+
+/// Apply `ff_mkv_metadata_conv`: Matroska-native tag names to FFmpeg's
+/// generic metadata names. Only these two entries exist in FFmpeg.
+fn mkv_metadata_conv(metadata: &mut Metadata) {
+    let entries: Vec<(String, String)> = metadata
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    let mut converted = Metadata::new();
+    for (key, value) in entries {
+        let key = if key.eq_ignore_ascii_case("LEAD_PERFORMER") {
+            "performer".to_string()
+        } else if key.eq_ignore_ascii_case("PART_NUMBER") {
+            "track".to_string()
+        } else {
+            key
+        };
+        converted.set(key, value);
+    }
+    *metadata = converted;
+}
+
 /// Whether `id` is a segment-level (level-1) element, i.e. a direct child
 /// of the Segment. Encountering one ends an unknown-size Cluster.
 fn is_segment_level_element(id: u32) -> bool {
@@ -1608,7 +1922,13 @@ impl Demuxer for WebmDemuxer {
                     }
                     self.parse_chapters(io, child_size)?;
                 }
-                CUES | TAGS | ATTACHMENTS => {
+                TAGS => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    self.parse_tags(io, child_size)?;
+                }
+                CUES | ATTACHMENTS => {
                     trace!(
                         id = child_id,
                         size = child_size,
@@ -1643,19 +1963,31 @@ impl Demuxer for WebmDemuxer {
             return Err(Error::InvalidData);
         }
 
-        // Chapters are commonly written after the clusters. Follow the
-        // SeekHead entry for them (FFmpeg's matroska_execute_seekhead()) and
-        // then resume after the cluster header we just parsed.
-        if self.chapters.is_empty()
-            && io.is_seekable()
-            && let Some(&(_, position)) = self.seek_entries.iter().find(|(id, _)| *id == CHAPTERS)
-        {
+        // Chapters and Tags are commonly written after the clusters.
+        // Follow their SeekHead entries (FFmpeg's matroska_execute_seekhead())
+        // and then resume after the cluster header we just parsed.
+        if io.is_seekable() {
             let resume = io.tell()?;
-            io.seek(seg_data_start + position)?;
-            let id = read_element_id(io)?;
-            let size = read_vint_size(io)?;
-            if id == CHAPTERS && size != SIZE_UNKNOWN {
-                self.parse_chapters(io, size)?;
+            let entries = self.seek_entries.clone();
+            for (seek_id, position) in entries {
+                let wanted = match seek_id {
+                    CHAPTERS => self.chapters.is_empty(),
+                    TAGS => self.tags.is_empty(),
+                    _ => false,
+                };
+                if !wanted {
+                    continue;
+                }
+                io.seek(seg_data_start + position)?;
+                let id = read_element_id(io)?;
+                let size = read_vint_size(io)?;
+                if id == seek_id && size != SIZE_UNKNOWN {
+                    match id {
+                        CHAPTERS => self.parse_chapters(io, size)?,
+                        TAGS => self.parse_tags(io, size)?,
+                        _ => {}
+                    }
+                }
             }
             io.seek(resume)?;
         }
@@ -1743,6 +2075,12 @@ impl Demuxer for WebmDemuxer {
             self.stream_time_base = first.time_base;
         }
 
+        // Apply the Tags to the container, stream and chapter metadata, then
+        // hand the chapters over to the caller.
+        let mut metadata = Metadata::new();
+        let mut chapters = std::mem::take(&mut self.chapters);
+        self.convert_tags(&mut metadata, &mut streams, &mut chapters);
+
         debug!(
             num_tracks = streams.len(),
             timecode_scale_ns = self.timecode_scale_ns,
@@ -1751,10 +2089,10 @@ impl Demuxer for WebmDemuxer {
 
         Ok(DemuxerHeader {
             streams,
-            metadata: Metadata::new(),
+            metadata,
             duration: 0,
             start_time: 0,
-            chapters: std::mem::take(&mut self.chapters),
+            chapters,
             programs: Vec::new(),
         })
     }
@@ -2187,13 +2525,21 @@ mod tests {
         for entry in entries {
             tracks.extend_from_slice(entry);
         }
+        matroska_segment(&[element(&[0x16, 0x54, 0xAE, 0x6B], &tracks)])
+    }
+
+    /// Full Matroska file (EBML header, unknown-size Segment) around the
+    /// given segment-level children.
+    fn matroska_segment(children: &[Vec<u8>]) -> Vec<u8> {
         let mut out = element(
             &[0x1A, 0x45, 0xDF, 0xA3],
             &element(&[0x42, 0x82], b"matroska"),
         );
         // Segment with unknown size (0xFF VINT), as live muxers write.
         out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
-        out.extend_from_slice(&element(&[0x16, 0x54, 0xAE, 0x6B], &tracks));
+        for child in children {
+            out.extend_from_slice(child);
+        }
         out
     }
 
@@ -2201,6 +2547,186 @@ mod tests {
         let mut demuxer = WebmDemuxer::new();
         let mut io = BufferedIo::new(Box::new(CursorIo(Cursor::new(bytes))));
         demuxer.read_header(&mut io).expect("parse header")
+    }
+
+    // -----------------------------------------------------------------------
+    // Tags helpers
+    // -----------------------------------------------------------------------
+
+    fn simple_tag(name: &str, value: Option<&str>) -> Vec<u8> {
+        let mut body = element(&[0x45, 0xA3], name.as_bytes());
+        if let Some(value) = value {
+            body.extend_from_slice(&element(&[0x44, 0x87], value.as_bytes()));
+        }
+        element(&[0x67, 0xC8], &body)
+    }
+
+    fn simple_tag_lang(name: &str, value: &str, lang: &str, default: u64) -> Vec<u8> {
+        let mut body = element(&[0x45, 0xA3], name.as_bytes());
+        body.extend_from_slice(&element(&[0x44, 0x87], value.as_bytes()));
+        body.extend_from_slice(&element(&[0x44, 0x7A], lang.as_bytes()));
+        body.extend_from_slice(&uint_element(&[0x44, 0x84], default));
+        element(&[0x67, 0xC8], &body)
+    }
+
+    /// Targets element; `uid_id` is the raw EBML ID bytes of the UID field
+    /// (TagTrackUID, TagChapterUID, ...), or None for a container tag.
+    fn tag_targets(target_type: Option<&str>, uid_id: Option<&[u8]>, uid: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        if let Some(target_type) = target_type {
+            body.extend_from_slice(&element(&[0x63, 0xCA], target_type.as_bytes()));
+        }
+        if let Some(uid_id) = uid_id {
+            body.extend_from_slice(&uint_element(uid_id, uid));
+        }
+        element(&[0x63, 0xC0], &body)
+    }
+
+    fn tag(targets: &[u8], simple_tags: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = targets.to_vec();
+        for simple in simple_tags {
+            body.extend_from_slice(simple);
+        }
+        element(&[0x73, 0x73], &body)
+    }
+
+    fn tags_element(tags: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for tag in tags {
+            body.extend_from_slice(tag);
+        }
+        element(&[0x12, 0x54, 0xC3, 0x67], &body)
+    }
+
+    fn video_entry_with_uid(number: u64, uid: u64) -> Vec<u8> {
+        let mut entry = uint_element(&[0xD7], number);
+        entry.extend_from_slice(&uint_element(&[0x73, 0xC5], uid));
+        entry.extend_from_slice(&uint_element(&[0x83], 1));
+        entry.extend_from_slice(&element(&[0x86], b"V_VP9"));
+        let mut video = uint_element(&[0xB0], 64);
+        video.extend_from_slice(&uint_element(&[0xBA], 64));
+        entry.extend_from_slice(&element(&[0xE0], &video));
+        element(&[0xAE], &entry)
+    }
+
+    fn chapter_atom(uid: u64, start: u64, end: u64, title: &str) -> Vec<u8> {
+        let mut atom = uint_element(&[0x73, 0xC4], uid);
+        atom.extend_from_slice(&uint_element(&[0x91], start));
+        atom.extend_from_slice(&uint_element(&[0x92], end));
+        atom.extend_from_slice(&element(&[0x80], &element(&[0x85], title.as_bytes())));
+        element(&[0xB6], &atom)
+    }
+
+    fn chapters_element(atoms: &[Vec<u8>]) -> Vec<u8> {
+        let mut edition = Vec::new();
+        for atom in atoms {
+            edition.extend_from_slice(atom);
+        }
+        element(&[0x10, 0x43, 0xA7, 0x70], &element(&[0x45, 0xB9], &edition))
+    }
+
+    #[test]
+    fn tags_fill_container_track_and_chapter_metadata() {
+        let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &video_entry_with_uid(1, 42));
+        let tags = tags_element(&[
+            // Container-level tag.
+            tag(
+                &tag_targets(None, None, 0),
+                &[simple_tag("TITLE", Some("Global Title"))],
+            ),
+            // Track-targeted tag, matched through TrackUID.
+            tag(
+                &tag_targets(None, Some(&[0x63, 0xC5]), 42),
+                &[simple_tag("ARTIST", Some("Track Artist"))],
+            ),
+            // Native name mapped by ff_mkv_metadata_conv, with a nested
+            // SimpleTag that inherits the parent key as its prefix.
+            tag(
+                &tag_targets(None, None, 0),
+                &[{
+                    let mut parent = element(&[0x45, 0xA3], b"LEAD_PERFORMER");
+                    parent.extend_from_slice(&element(&[0x44, 0x87], b"Someone"));
+                    parent.extend_from_slice(&simple_tag("NOTE", Some("nested")));
+                    element(&[0x67, 0xC8], &parent)
+                }],
+            ),
+            // Non-default language: only the suffixed key is written.
+            tag(
+                &tag_targets(None, None, 0),
+                &[simple_tag_lang("COMMENT", "English note", "eng", 0)],
+            ),
+        ]);
+        let chapters = chapters_element(&[chapter_atom(7, 0, 1_000_000_000, "Intro")]);
+        // A second Tags element targeting the chapter.
+        let chapter_tags = tags_element(&[tag(
+            &tag_targets(None, Some(&[0x63, 0xC4]), 7),
+            &[simple_tag("DESCRIPTION", Some("Chapter description"))],
+        )]);
+
+        let header = read_header(matroska_segment(&[tracks, chapters, tags, chapter_tags]));
+
+        assert_eq!(header.metadata.get("TITLE"), Some("Global Title"));
+        assert_eq!(header.metadata.get("performer"), Some("Someone"));
+        assert_eq!(header.metadata.get("LEAD_PERFORMER"), None);
+        assert_eq!(header.metadata.get("LEAD_PERFORMER/NOTE"), Some("nested"));
+        assert_eq!(header.metadata.get("COMMENT"), None);
+        assert_eq!(header.metadata.get("COMMENT-eng"), Some("English note"));
+        assert_eq!(
+            header.streams[0].metadata.get("ARTIST"),
+            Some("Track Artist")
+        );
+        assert_eq!(header.chapters.len(), 1);
+        assert_eq!(header.chapters[0].title(), Some("Intro"));
+        assert_eq!(
+            header.chapters[0].metadata.get("DESCRIPTION"),
+            Some("Chapter description")
+        );
+    }
+
+    #[test]
+    fn tags_after_the_cluster_are_found_through_the_seek_head() {
+        let tracks = element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 64, 64),
+        );
+        let cluster = cluster(0, &[]);
+        let tags = tags_element(&[tag(
+            &tag_targets(None, None, 0),
+            &[simple_tag("TITLE", Some("Late"))],
+        )]);
+        // Fixed-width SeekPosition keeps the SeekHead length stable, so the
+        // real position can be patched in after sizing the other children.
+        let seek_head = |position: u64| {
+            let mut seek = element(&[0x53, 0xAB], &[0x12, 0x54, 0xC3, 0x67]);
+            seek.extend_from_slice(&element(&[0x53, 0xAC], &position.to_be_bytes()));
+            element(&[0x11, 0x4D, 0x9B, 0x74], &element(&[0x4D, 0xBB], &seek))
+        };
+        let position = seek_head(0).len() as u64 + tracks.len() as u64 + cluster.len() as u64;
+        let header = read_header(matroska_segment(&[
+            seek_head(position),
+            tracks,
+            cluster,
+            tags,
+        ]));
+        assert_eq!(header.metadata.get("TITLE"), Some("Late"));
+    }
+
+    #[test]
+    fn tag_without_string_removes_the_key() {
+        let tracks = element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 64, 64),
+        );
+        let tags = tags_element(&[tag(
+            &tag_targets(None, None, 0),
+            &[
+                simple_tag("TITLE", Some("first")),
+                // av_dict_set(dict, key, NULL, 0) deletes the entry.
+                simple_tag("TITLE", None),
+            ],
+        )]);
+        let header = read_header(matroska_segment(&[tracks, tags]));
+        assert_eq!(header.metadata.get("TITLE"), None);
     }
 
     #[test]
