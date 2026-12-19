@@ -78,6 +78,11 @@ pub struct EncoderParams {
     pub deblock_tc_div2: i32,
     /// Sample adaptive offset enabled in the SPS.
     pub sao: bool,
+    /// Scale of the RD lambda used only by the SAO decision. SAO is an
+    /// in-loop filter: the filtered picture is also the reference for later
+    /// pictures, so its distortion is worth more than the picture lambda
+    /// (calibrated for residual coding) says. 1.0 reproduces the old decision.
+    pub sao_lambda_scale: f64,
     /// `max_transform_hierarchy_depth_intra`/`_inter`: how many times a
     /// transform tree may split below the CU size (0 = one TU per CU).
     pub tu_depth: u32,
@@ -152,6 +157,7 @@ impl EncoderParams {
             deblock_beta_div2: 0,
             deblock_tc_div2: 0,
             sao: true,
+            sao_lambda_scale: 0.5,
             tu_depth: 0,
             bframes: 0,
             weighted_pred: false,
@@ -327,6 +333,13 @@ impl EncoderParams {
 mod tests {
     use super::*;
     use oxmpeg_codec_hevc_ps::{parse_pps, parse_sps, parse_vps};
+
+    /// The calibrated SAO lambda scale is the default; 1.0 restores the old
+    /// decision and is what the bit-exactness checks pin.
+    #[test]
+    fn sao_lambda_scale_defaults_to_half() {
+        assert_eq!(EncoderParams::new(320, 240).unwrap().sao_lambda_scale, 0.5);
+    }
 
     #[test]
     fn vps_roundtrips_through_decoder_parser() {

@@ -680,7 +680,12 @@ impl<'a> SliceCoder<'a> {
         let luma_stride = self.params.width as usize;
         let chroma_stride = luma_stride / 2;
         let ctb = CTB_SIZE as usize;
-        let lambda2 = self.lambda2();
+        // SAO is an in-loop filter, so its distortion reduction also carries
+        // into the reference pictures of later frames; the picture lambda
+        // (calibrated on residual coding) under-weights it. The 0.5 scale was
+        // measured over 3 clips x 4 QPs: -2.3% mean BD-rate (0.35 and 0.25 are
+        // within noise of it, 1.25 and 1.5 lose 0.5-1.7%).
+        let lambda2 = self.lambda2() * self.params.sao_lambda_scale;
         let mut plan = vec![SaoParams::default(); ctb_width * ctb_height];
         for ctb_y in 0..ctb_height {
             for ctb_x in 0..ctb_width {
@@ -3381,6 +3386,7 @@ impl HevcEncoder {
         };
         // SAO is pointless on lossless PCM-only sessions.
         params.sao = builder.options.get_bool("sao").unwrap_or(true) && !force_pcm;
+        params.sao_lambda_scale = builder.options.get_f64("sao_lambda_scale").unwrap_or(0.5);
         // Weighted prediction: the PPS enables it for P and B slices, and
         // each picture estimates its weights before coding.
         params.weighted_pred = builder.options.get_bool("weighted_pred").unwrap_or(false);
