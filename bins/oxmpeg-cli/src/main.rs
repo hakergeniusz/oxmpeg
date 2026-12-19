@@ -81,6 +81,7 @@ use oxmpeg_format_aiff as _;
 use oxmpeg_format_au as _;
 use oxmpeg_format_avi_demux as _;
 use oxmpeg_format_caf as _;
+use oxmpeg_format_dash as _;
 use oxmpeg_format_ffmetadata as _;
 use oxmpeg_format_flac as _;
 use oxmpeg_format_flv_demux as _;

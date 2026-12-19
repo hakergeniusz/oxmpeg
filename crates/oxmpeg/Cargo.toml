@@ -100,6 +100,7 @@ avi-demux = ["dep:oxmpeg-format-avi-demux"]
 avi-mux = ["dep:oxmpeg-format-avi-mux"]
 mpegts-demux = ["dep:oxmpeg-format-mpegts-demux"]
 mpegts-mux = ["dep:oxmpeg-format-mpegts-mux"]
+dash = ["dep:oxmpeg-format-dash"]
 matroska-mux = ["dep:oxmpeg-format-matroska-mux"]
 rawvideo = ["dep:oxmpeg-format-rawvideo"]
 
@@ -196,6 +197,7 @@ full = [
     "mpegts-demux",
     "mpegts-mux",
     "hls",
+    "dash",
     "matroska-mux",
     "rawvideo",
     "filter-graph",
@@ -323,6 +325,7 @@ oxmpeg-format-avi-mux = { workspace = true, optional = true }
 oxmpeg-format-mpegts-demux = { workspace = true, optional = true }
 oxmpeg-format-mpegts-mux = { workspace = true, optional = true }
 oxmpeg-format-hls = { workspace = true, optional = true }
+oxmpeg-format-dash = { workspace = true, optional = true }
 oxmpeg-format-matroska-mux = { workspace = true, optional = true }
 oxmpeg-format-rawvideo = { workspace = true, optional = true }
 oxmpeg-format-mjpeg-demux = { workspace = true, optional = true }
