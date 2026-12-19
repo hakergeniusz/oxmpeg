@@ -62,6 +62,7 @@ members = [
     "filters/oxmpeg-filter-copy",
     "filters/oxmpeg-filter-format",
     "filters/oxmpeg-filter-crop",
+    "filters/oxmpeg-filter-fade",
     "filters/oxmpeg-filter-hflip",
     "filters/oxmpeg-filter-vflip",
     "filters/oxmpeg-filter-pad",
@@ -227,6 +228,7 @@ oxmpeg-filter-graph = { path = "filters/oxmpeg-filter-graph", version = "0.3.0" 
 oxmpeg-filter-copy = { path = "filters/oxmpeg-filter-copy", version = "0.3.0" }
 oxmpeg-filter-format = { path = "filters/oxmpeg-filter-format", version = "0.3.0" }
 oxmpeg-filter-crop = { path = "filters/oxmpeg-filter-crop", version = "0.3.0" }
+oxmpeg-filter-fade = { path = "filters/oxmpeg-filter-fade", version = "0.3.0" }
 oxmpeg-filter-hflip = { path = "filters/oxmpeg-filter-hflip", version = "0.3.0" }
 oxmpeg-filter-vflip = { path = "filters/oxmpeg-filter-vflip", version = "0.3.0" }
 oxmpeg-filter-pad = { path = "filters/oxmpeg-filter-pad", version = "0.3.0" }

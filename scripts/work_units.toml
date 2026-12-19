@@ -26,6 +26,12 @@ kind = "filter"
 ffmpeg_ref = "libavfilter/vf_crop.c"
 
 [[crate]]
+name = "oxmpeg-filter-fade"
+path = "filters/oxmpeg-filter-fade"
+kind = "filter"
+ffmpeg_ref = "libavfilter/vf_fade.c"
+
+[[crate]]
 name = "oxmpeg-filter-hflip"
 path = "filters/oxmpeg-filter-hflip"
 kind = "filter"
