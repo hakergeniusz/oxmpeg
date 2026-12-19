@@ -2,7 +2,8 @@
 
 Status: implemented for progressive frame pictures with CAVLC entropy
 coding. Measured 2026-12-07 in worktree `/tmp/ai-agent/h264c/wt`
-(branch `agent/h264c`, parent `f88f3b8`).
+(branch `agent/h264c`, parent `f88f3b8`); re-verified 2026-12-18 at
+origin/main `3492364c` with a fresh build.
 
 ## What works
 
@@ -38,14 +39,36 @@ the JVT suite compares against; JM 19.0 was verified to reproduce them):
 
 | Vector | Groups / map | Oxmpeg MD5 | Reference |
 |---|---|---|---|
-| FM1_BT_B.h264 | 8 PPS, type 0 | f21ad956409cfa237099f7ac28390614 | ITU golden f21ad956... MATCH |
-| FM2_SVA_B.264 | 3, type 0 | bd0ed007d1cba3746073cb82974a1191 | JM 19.0 bd0ed007... (no ITU hash in manifest) |
+| FM1_BT_B.h264 | 8 PPS (7 FMO): map types 0-6, 2-8 groups | f21ad956409cfa237099f7ac28390614 | ITU golden f21ad956... MATCH |
+| FM2_SVA_B.264 | 3, type 1 (dispersed) | bd0ed007d1cba3746073cb82974a1191 | JM 19.0 bd0ed007... (no ITU hash in manifest) |
 | FM2_SVA_C.264 | 3, type 0 | 2ca2331ff02689d0cc036935a7f0d4bf | ITU golden 2ca2331f... MATCH |
 
-`FM1_FT_E.264` and `SVA_FM1_E.264` are not FMO streams
-(`num_slice_groups_minus1 == 0`); they already match their golden MD5s.
+`SVA_FM1_E.264` is not an FMO stream (`num_slice_groups_minus1 == 0`).
+`FM1_FT_E.264` is FMO - its PPS is re-sent with map types 1, 2 and 3 and
+2-4 groups - and matches its golden MD5 too.
 
-Suites at that measurement:
+Re-measured 2026-12-18 at origin/main `3492364c` with a fresh
+`oxmpeg-framecrc`: all four FMO vectors reproduce the table MD5s
+(FM2_SVA_B against a local JM 19.0 `ldecod` build, the other three
+against their ITU goldens), and FATE CAVLC is still 50/52 with only
+FM2_SVA_B/C failing (`framecrc: 0/17 match`).
+
+## Reference ceiling evidence (2026-12-18)
+
+FFmpeg cannot be the oracle for FMO:
+
+- `libavcodec/h264dec.h:53` has `#define FMO 0`.
+- `libavcodec/h264_ps.c:757-763`: any PPS with `slice_group_count > 1`
+  returns `AVERROR_PATCHWELCOME` after `avpriv_report_missing_feature(avctx,
+  "FMO")`.
+- Running the debug reference (`ffmpeg_g`, N-129241-g05c674c913) on
+  `FM2_SVA_B.264` and `FM2_SVA_C.264` prints an empty framecrc (0 frames).
+  Oxmpeg prints 17 frames for each, and the raw YUV MD5s are
+  `bd0ed007d1cba3746073cb82974a1191` and `2ca2331ff02689d0cc036935a7f0d4bf`,
+  identical to JM 19.0 `ldecod` output. The FATE comparison can therefore
+  never match; the ceiling is real and is a reference limitation.
+
+Suites at the 2026-12-07 measurement:
 
 | Suite | Before | After |
 |---|---|---|
@@ -54,8 +77,9 @@ Suites at that measurement:
 | FATE CABAC | 27/27 | 27/27 |
 | JVT-FR-EXT | 44/69 | 44/69 |
 
-Current totals at main `812594b` are 281/283: FATE CAVLC 50/52, FATE CABAC
-27/27, JVT-AVC_V1 135/135 and JVT-FR-EXT 69/69.
+Current totals are 281/283: FATE CAVLC 50/52 (re-measured 2026-12-18 at
+`3492364c`), FATE CABAC 27/27, JVT-AVC_V1 135/135 and JVT-FR-EXT 69/69
+(the last three are the 2026-12-12 numbers at `794441b`).
 
 The two remaining FATE CAVLC entries are FM2_SVA_B/FM2_SVA_C, a reference
 limitation: FFmpeg cannot decode FMO (it emits zero frames), so the framecrc
@@ -71,6 +95,12 @@ are verified against the ITU/JM hashes above instead. Do not change
 - Interlaced FMO (field pictures / MBAFF): the map derivation handles the
   layouts, but the MBAFF decode loop is not wired to FMO. Rejected the
   same way.
+
+A scan of every JVT/FATE conformance vector (2026-12-18) finds FMO in only
+six files - four unique streams, all Baseline progressive CAVLC:
+`FM1_BT_B` (map types 0-6), `FM1_FT_E` (types 1-3), `FM2_SVA_B` (type 1)
+and `FM2_SVA_C` (type 0), with the first two duplicated between the JVT
+and FATE directories. Neither unsupported combination has a test vector.
 
 ## History
 
