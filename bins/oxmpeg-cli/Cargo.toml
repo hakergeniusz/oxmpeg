@@ -60,6 +60,7 @@ oxmpeg-format-subtitle-demux = { workspace = true }
 oxmpeg-codec-vp9 = { workspace = true }
 oxmpeg-format-ivf = { workspace = true }
 oxmpeg-format-webm = { workspace = true }
+tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 signal-hook = "0.3"
 

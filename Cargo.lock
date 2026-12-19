@@ -2552,6 +2552,7 @@ dependencies = [
  "oxmpeg-symphonia",
  "oxmpeg-vorbis-enc",
  "signal-hook",
+ "tracing",
  "tracing-subscriber",
 ]
 
