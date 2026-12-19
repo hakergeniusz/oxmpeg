@@ -1751,6 +1751,68 @@ fn paff_framecrc_matches_ffmpeg() {
     }
 }
 
+/// A mostly static clip: a fixed textured background with a moving bright
+/// box. P pictures then contain fully skipped pairs next to coded ones, which
+/// is what exercises the carried `mb_field_decoding_flag`.
+fn static_clip_with_moving_box(width: u32, height: u32, frames: usize) -> Vec<Frame> {
+    let background = |x: u32, y: u32| (32 + ((x * 3 + y * 5) & 0x3f)) as u8;
+    (0..frames)
+        .map(|t| {
+            yuv420_frame(
+                width,
+                height,
+                |x, y| {
+                    // The box jumps one macroblock column per frame, so pairs
+                    // alternate between skipped and coded as it passes.
+                    let bx = (x as i32 - 16 * t as i32).rem_euclid(width as i32);
+                    if bx < 16 && y < 16 {
+                        220
+                    } else {
+                        background(x, y)
+                    }
+                },
+                background,
+                |_x, _y| 128u8,
+            )
+        })
+        .collect()
+}
+
+/// MBAFF: FFmpeg and the Oxmpeg decoder must produce identical framecrc for
+/// frame pairs and field pairs, in both entropies. Field pairs are where the
+/// carried `mb_field_decoding_flag` of fully skipped pairs matters: it feeds
+/// the skip-flag context of the following pairs, and a mismatch desynchronizes
+/// the CABAC decoder (FFmpeg reports "Reference N >= M").
+#[test]
+fn mbaff_framecrc_matches_ffmpeg() {
+    let Some(bin) = ffmpeg_bin() else { return };
+    for options in [
+        vec![("qp", "26"), ("interlaced", "mbaff")],
+        vec![("qp", "26"), ("interlaced", "mbaff"), ("entropy", "cabac")],
+        vec![("qp", "26"), ("interlaced", "mbaff-field")],
+        vec![
+            ("qp", "26"),
+            ("interlaced", "mbaff-field"),
+            ("entropy", "cabac"),
+        ],
+        vec![
+            ("qp", "26"),
+            ("interlaced", "mbaff-field"),
+            ("entropy", "cabac"),
+            ("deblock", "0"),
+        ],
+        vec![("qp", "26"), ("interlaced", "mbaff-mixed")],
+    ] {
+        let frames = static_clip_with_moving_box(64, 48, 6);
+        let mut enc = H264Encoder::new(&builder_with(64, 48, &options)).unwrap();
+        let stream = encode_frames(&mut enc, &frames).concat();
+        let ff_frames = ffmpeg_framecrc(&bin, &stream, "mbaff");
+        let ox_frames = oxmpeg_framecrc(&stream);
+        assert_eq!(ff_frames.len(), frames.len(), "{options:?}: frame count");
+        assert_eq!(ff_frames, ox_frames, "{options:?}: framecrc differs");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rate control
 // ---------------------------------------------------------------------------
