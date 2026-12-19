@@ -2,8 +2,10 @@
 //!
 //! A local `python3` server exposes a generated WAV file and the same file is
 //! opened through `InputContext` by URL. Demuxed packets and decoded PCM must
-//! match the local file byte for byte. The range-capable variant also proves
-//! that seeking reconnects with a `Range` request.
+//! match the local file byte for byte. Variants cover a range-capable server
+//! (seeking reconnects with a `Range` request), a plain server (seeking falls
+//! back to reading and discarding) and a flaky server whose first response is
+//! truncated (reading must resume instead of reporting EOF).
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -164,6 +166,81 @@ http.server.HTTPServer(("127.0.0.1", {port}), Handler).serve_forever()
     (ServerGuard(child), port)
 }
 
+/// Start a server that drops its first response halfway through the body and
+/// serves `Range` requests afterwards. Every request's Range header is
+/// appended to `log`, so the test can prove the read resumed instead of
+/// restarting.
+fn start_flaky_server(dir: &Path, log: &Path) -> (ServerGuard, u16) {
+    let port = free_port();
+    let marker = dir.join("first-request-served");
+    let script = dir.join("flaky_server.py");
+    std::fs::write(
+        &script,
+        format!(
+            r#"
+import http.server, os, re
+LOG = {log:?}
+ROOT = {root:?}
+MARKER = {marker:?}
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(LOG, "a") as f:
+            f.write(self.headers.get("Range", "-") + "\n")
+        path = os.path.join(ROOT, self.path.lstrip("/"))
+        if not os.path.isfile(path):
+            self.send_error(404)
+            return
+        data = open(path, "rb").read()
+        first = not os.path.exists(MARKER)
+        if first:
+            open(MARKER, "w").close()
+        match = re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))
+        start = int(match.group(1)) if match else 0
+        if first:
+            # Declare the full length, deliver half, then drop the connection.
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data[:len(data) // 2])
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        if start >= len(data):
+            self.send_response(416)
+            self.send_header("Content-Range", "bytes */%d" % len(data))
+            self.end_headers()
+            return
+        if match:
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
+        else:
+            self.send_response(200)
+        body = data[start:]
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", {port}), Handler).serve_forever()
+"#,
+            log = log.to_str().unwrap(),
+            root = dir.to_str().unwrap(),
+            marker = marker.to_str().unwrap(),
+            port = port,
+        ),
+    )
+    .unwrap();
+    let child = Command::new("python3")
+        .arg(&script)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to start flaky server");
+    wait_for_port(port);
+    (ServerGuard(child), port)
+}
+
 /// Demux every packet of the first stream, keeping stream index, timestamps
 /// and payload bytes.
 fn demux_all(path: &str) -> Vec<(usize, i64, i64, Vec<u8>)> {
@@ -299,5 +376,60 @@ fn http_range_seek_reconnects() {
             .lines()
             .any(|line| line.starts_with("bytes=") && line != "bytes=0-"),
         "no non-zero Range request in:\n{requests}"
+    );
+}
+
+#[test]
+fn http_seek_without_range_support_discards_prefix() {
+    if !python3_available() {
+        eprintln!("skipping: python3 is not available");
+        return;
+    }
+    let dir = scratch_dir("plain-seek");
+    let wav = generate_wav(&dir, "tone.wav");
+    // The stock http.server module ignores Range and always answers 200, so
+    // the seek has to fall back to reconnecting and reading the prefix.
+    let (_server, port) = start_plain_server(&dir);
+    let url = format!("http://127.0.0.1:{port}/tone.wav");
+
+    let mut local = InputContext::open(wav.to_str().unwrap()).unwrap();
+    let mut http = InputContext::open(&url).unwrap();
+
+    let timestamp = 8000;
+    local.seek(0, timestamp, SeekFlags::empty()).unwrap();
+    http.seek(0, timestamp, SeekFlags::empty()).unwrap();
+
+    let local_packet = local.read_packet().unwrap();
+    let http_packet = http.read_packet().unwrap();
+    assert_eq!(local_packet.pts, http_packet.pts);
+    assert_eq!(local_packet.data.data(), http_packet.data.data());
+}
+
+#[test]
+fn http_reconnects_after_dropped_connection() {
+    if !python3_available() {
+        eprintln!("skipping: python3 is not available");
+        return;
+    }
+    let dir = scratch_dir("flaky");
+    let wav = generate_wav(&dir, "tone.wav");
+    let log = dir.join("requests.log");
+    let _ = std::fs::write(&log, b"");
+    let (_server, port) = start_flaky_server(&dir, &log);
+    let url = format!("http://127.0.0.1:{port}/tone.wav");
+
+    // The first response is truncated; the read must resume with a Range
+    // request and still deliver the complete file.
+    let local_packets = demux_all(wav.to_str().unwrap());
+    let http_packets = demux_all(&url);
+    assert!(!local_packets.is_empty());
+    assert_eq!(local_packets, http_packets);
+
+    let requests = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        requests
+            .lines()
+            .any(|line| line.starts_with("bytes=") && line != "bytes=0-"),
+        "the dropped response was not resumed with a Range request:\n{requests}"
     );
 }

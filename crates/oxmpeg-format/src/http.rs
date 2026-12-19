@@ -2,8 +2,9 @@
 //!
 //! Ported from FFmpeg's `libavformat/http.c` for the subset oxmpeg needs:
 //! a plain GET request, byte-range seeking by reconnecting with a new
-//! `Range` header, chunked transfer decoding, and cooperative cancellation
-//! through [`Interrupt`].
+//! `Range` header, chunked transfer decoding, bounded reconnects after a
+//! dropped or truncated response, and cooperative cancellation through
+//! [`Interrupt`].
 //!
 //! HTTPS is deliberately not handled here: the workspace dependency tree has
 //! no TLS crate, so `https://` URLs are rejected by [`crate::protocol::open_url`]
@@ -12,7 +13,7 @@
 
 use std::io::{BufReader, Read, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oxmpeg_core::error::{Error, Result};
 
@@ -28,6 +29,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LINE: usize = 8192;
 /// Redirects followed before giving up (FFmpeg's `max_redirects` default is 8).
 const MAX_REDIRECTS: usize = 8;
+/// Consecutive reconnects after a dropped or truncated response before the
+/// read reports the error. Each attempt resumes with `Range` at the current
+/// position, so retried bytes are never duplicated. FFmpeg's
+/// `reconnect_max_retries` is unlimited by default but bounded by its delay
+/// budget; oxmpeg has no options surface, so the bound is a constant.
+const MAX_RECONNECTS: u32 = 4;
+/// Base delay before a reconnect; doubled per consecutive failure. Kept short
+/// because a reconnect is a resume, not a fresh start.
+const RECONNECT_DELAY: Duration = Duration::from_millis(20);
 
 /// Return [`Error::Interrupted`] if the caller cancelled the transfer.
 fn check_interrupt(interrupt: &Option<Interrupt>) -> Result<()> {
@@ -43,6 +53,25 @@ fn is_poll_timeout(error: &std::io::Error) -> bool {
         error.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
     )
+}
+
+/// Errors that a reconnect at the current position can recover from: a
+/// dropped connection or a body that ended before its declared length.
+fn is_transient(error: &Error) -> bool {
+    match error {
+        Error::Eof => true,
+        Error::Io(kind) => matches!(
+            kind,
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+        ),
+        _ => false,
+    }
 }
 
 /// A parsed `http://` URL.
@@ -174,6 +203,10 @@ struct HttpConn {
     reader: BufReader<TcpStream>,
     /// Remaining body bytes for identity transfer; `None` = until EOF.
     remaining: Option<u64>,
+    /// Absolute resource position one past the last byte this response
+    /// carries, when the head declared it (`Content-Range` end or
+    /// `Content-Length`). A body that ends earlier was truncated.
+    end: Option<u64>,
     chunked: bool,
     chunk_remaining: u64,
     /// The body has been fully consumed.
@@ -276,24 +309,31 @@ impl HttpIo {
                 self.size = Some(length);
             }
 
-            let remaining = if head.chunked {
-                None
-            } else if let Some(length) = head.content_length {
-                Some(length)
-            } else {
-                // A ranged reply may only declare its end; otherwise the body
-                // is close-delimited.
-                head.range_end.map(|end| end.saturating_sub(offset))
-            };
-
             let starts_at = if head.code == 206 {
                 head.range_start.unwrap_or(offset)
             } else {
                 0
             };
+            // `Content-Range` is authoritative for where the body ends;
+            // otherwise an identity body ends after `Content-Length` bytes.
+            // A chunked reply stays decodable without either.
+            let end = head.range_end.or_else(|| {
+                if head.chunked {
+                    None
+                } else {
+                    head.content_length
+                        .map(|length| starts_at.saturating_add(length))
+                }
+            });
+            let remaining = if head.chunked {
+                None
+            } else {
+                end.map(|end| end.saturating_sub(starts_at))
+            };
             self.conn = Some(HttpConn {
                 reader,
                 remaining,
+                end,
                 chunked: head.chunked,
                 chunk_remaining: 0,
                 eof: false,
@@ -463,6 +503,17 @@ impl HttpIo {
         } else {
             self.read_identity(buf)
         }
+    }
+
+    /// Sleep before reconnect attempt `attempt`, staying interruptible.
+    fn backoff(&self, attempt: u32) -> Result<()> {
+        let delay = RECONNECT_DELAY.saturating_mul(1 << attempt.saturating_sub(1).min(4));
+        let deadline = Instant::now() + delay;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            check_interrupt(&self.interrupt)?;
+            std::thread::sleep(left.min(Duration::from_millis(5)));
+        }
+        Ok(())
     }
 }
 
@@ -663,6 +714,9 @@ impl IoContext for HttpIo {
         if buf.is_empty() {
             return Ok(0);
         }
+        // Consecutive failed attempts without progress; reset by any read
+        // that returns data.
+        let mut attempts = 0u32;
         loop {
             check_interrupt(&self.interrupt)?;
             if self.at_eof {
@@ -673,19 +727,51 @@ impl IoContext for HttpIo {
                     self.at_eof = true;
                     return Ok(0);
                 }
-                self.connect_at(self.pos)?;
-                continue;
+                match self.connect_at(self.pos) {
+                    Ok(()) => continue,
+                    Err(Error::Interrupted) => return Err(Error::Interrupted),
+                    Err(e) if attempts < MAX_RECONNECTS && is_transient(&e) => {
+                        attempts += 1;
+                        self.backoff(attempts)?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            let n = self.read_body(buf)?;
-            if n == 0 {
-                self.conn = None;
-                // Treat a body that ends before the declared resource size as
-                // EOF instead of reconnecting forever; mirrors a clean close.
-                self.at_eof = true;
-                return Ok(0);
+            let end = self.conn.as_ref().and_then(|conn| conn.end);
+            match self.read_body(buf) {
+                Ok(0) => {
+                    self.conn = None;
+                    // A body that stops before its declared end is a dropped
+                    // connection, not EOF: resume with a Range request.
+                    let truncated = end.is_some_and(|end| self.pos < end)
+                        || self.size.is_some_and(|size| self.pos < size);
+                    if !truncated {
+                        self.at_eof = true;
+                        return Ok(0);
+                    }
+                    if attempts >= MAX_RECONNECTS {
+                        // Report truncation as an error, never as clean EOF:
+                        // the response promised bytes that never arrived.
+                        return Err(Error::Io(std::io::ErrorKind::UnexpectedEof));
+                    }
+                    attempts += 1;
+                    self.backoff(attempts)?;
+                }
+                Ok(n) => {
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                Err(Error::Interrupted) => return Err(Error::Interrupted),
+                Err(e) => {
+                    self.conn = None;
+                    if attempts >= MAX_RECONNECTS || !is_transient(&e) {
+                        return Err(e);
+                    }
+                    attempts += 1;
+                    self.backoff(attempts)?;
+                }
             }
-            self.pos += n as u64;
-            return Ok(n);
         }
     }
 
@@ -724,7 +810,9 @@ impl IoContext for HttpIo {
         if !self.ranges {
             // Without byte ranges a seek costs one reconnect from the start
             // plus a discard pass, exactly like reading the prefix again.
-            if target < self.pos || self.conn.is_none() {
+            // An exhausted body cannot be discarded from, so reopen it too.
+            let conn_exhausted = self.conn.as_ref().is_none_or(|conn| conn.eof);
+            if target < self.pos || conn_exhausted {
                 self.connect_at(0)?;
             }
             if self.at_eof {
@@ -784,7 +872,7 @@ mod tests {
     use std::io::SeekFrom;
     use std::net::{SocketAddr, TcpListener};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::{self, JoinHandle};
 
     use super::*;
@@ -1069,6 +1157,136 @@ mod tests {
         io.seek(10).unwrap();
         let bytes = io.read_bytes(32).unwrap();
         assert_eq!(bytes, data[10..42]);
+    }
+
+    /// Read one [`HttpIo`] to EOF and return everything it delivered.
+    fn read_to_end(io: &mut HttpIo) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            let n = io.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        out
+    }
+
+    #[test]
+    fn reconnects_after_truncated_body() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(8192).collect();
+        let served = data.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let server = TestServer::start(move |req, stream| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                // First reply declares the full length but closes after a
+                // prefix, like a dropped connection.
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            served.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                stream.write_all(&served[..1000]).unwrap();
+                stream.flush().unwrap();
+            } else {
+                serve_range(req, stream, &served);
+            }
+        });
+
+        let mut io = HttpIo::open(&server.url("/flaky")).unwrap();
+        assert_eq!(read_to_end(&mut io), data);
+        assert!(requests.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn reconnects_after_truncated_chunked_body() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(4000).collect();
+        let served = data.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let server = TestServer::start(move |req, stream| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                for chunk in served[..2000].chunks(500) {
+                    stream
+                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                        .unwrap();
+                    stream.write_all(chunk).unwrap();
+                    stream.write_all(b"\r\n").unwrap();
+                }
+                stream.flush().unwrap();
+                // Close without the terminating zero chunk.
+            } else {
+                serve_range(req, stream, &served);
+            }
+        });
+
+        let mut io = HttpIo::open(&server.url("/chunk-flaky")).unwrap();
+        assert_eq!(read_to_end(&mut io), data);
+        assert!(requests.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn exhausted_reconnects_report_truncation() {
+        // Every reply declares a body but delivers nothing from it.
+        let server = TestServer::start(|_req, stream| {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+        });
+        let mut io = HttpIo::open(&server.url("/empty")).unwrap();
+        let mut buf = [0u8; 64];
+        let err = loop {
+            match io.read(&mut buf) {
+                Ok(0) => panic!("truncated body reported as EOF"),
+                Ok(_) => continue,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, Error::Io(std::io::ErrorKind::UnexpectedEof));
+    }
+
+    #[test]
+    fn reconnects_when_range_reply_ends_early() {
+        // A server that caps every range reply: the client must resume at the
+        // end of each partial body instead of reporting EOF.
+        const CAP: usize = 700;
+        let data: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+        let served = data.clone();
+        let server = TestServer::start(move |req, stream| {
+            let start = (req.range.unwrap_or(0) as usize).min(served.len());
+            let end = (start + CAP).min(served.len());
+            let body = &served[start..end];
+            write_response(
+                stream,
+                "206 Partial Content",
+                &[
+                    ("Content-Length", body.len().to_string()),
+                    (
+                        "Content-Range",
+                        format!("bytes {}-{}/{}", start, end - 1, served.len()),
+                    ),
+                    ("Accept-Ranges", "bytes".to_string()),
+                    ("Connection", "close".to_string()),
+                ],
+                body,
+            );
+        });
+
+        let mut io = HttpIo::open(&server.url("/capped")).unwrap();
+        assert_eq!(io.size().unwrap(), 5000);
+        assert_eq!(read_to_end(&mut io), data);
     }
 
     #[test]
