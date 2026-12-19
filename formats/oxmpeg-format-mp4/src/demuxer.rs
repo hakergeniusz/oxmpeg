@@ -1581,13 +1581,16 @@ fn apply_edit_list(
     }
 }
 
-/// Chroma layout hinted by a ProRes sample-entry fourcc.
+/// Chroma layout and precision hinted by a ProRes sample-entry fourcc.
 ///
 /// The frame header carries the authoritative profile, but the fourcc already
-/// separates 4444/4444 XQ (4:4:4) from the 422 family (4:2:2).
+/// separates 4444/4444 XQ (4:4:4) from the 422 family (4:2:2). FFmpeg decodes
+/// the 4444 profiles at 12-bit precision (`decode_init` in proresdec.c sets
+/// `bits_per_raw_sample = 12` for `ap4h`/`ap4x`), while every 422 profile is
+/// 10-bit.
 fn prores_pixel_format(fourcc: &[u8; 4]) -> PixelFormat {
     match fourcc {
-        b"ap4h" | b"ap4x" => PixelFormat::Yuv444p10le,
+        b"ap4h" | b"ap4x" => PixelFormat::Yuv444p12le,
         _ => PixelFormat::Yuv422p10le,
     }
 }

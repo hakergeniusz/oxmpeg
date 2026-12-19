@@ -41,8 +41,10 @@ fn to_oxideav_pixel(pf: WPixel) -> OPixel {
     match pf {
         WPixel::Yuv422p => OPixel::Yuv422P,
         WPixel::Yuv422p10le => OPixel::Yuv422P10Le,
+        WPixel::Yuv422p12le => OPixel::Yuv422P12Le,
         WPixel::Yuv444p => OPixel::Yuv444P,
         WPixel::Yuv444p10le => OPixel::Yuv444P10Le,
+        WPixel::Yuv444p12le => OPixel::Yuv444P12Le,
         _ => OPixel::Yuv422P,
     }
 }
@@ -51,9 +53,29 @@ fn to_oxmpeg_pixel(pf: OPixel) -> WPixel {
     match pf {
         OPixel::Yuv422P => WPixel::Yuv422p,
         OPixel::Yuv422P10Le => WPixel::Yuv422p10le,
+        OPixel::Yuv422P12Le => WPixel::Yuv422p12le,
         OPixel::Yuv444P => WPixel::Yuv444p,
         OPixel::Yuv444P10Le => WPixel::Yuv444p10le,
+        OPixel::Yuv444P12Le => WPixel::Yuv444p12le,
         _ => WPixel::Yuv422p,
+    }
+}
+
+/// Pixel format to request from oxideav for this stream.
+///
+/// FFmpeg's ProRes decoder selects its output precision from the codec tag
+/// (`decode_init` in proresdec.c): 4444/4444 XQ decode at 12-bit and the 422
+/// profiles at 10-bit. Demuxers that carry a pixel format already state it;
+/// for those that only set the tag (MXF), apply the same fourcc decision
+/// instead of falling back to 8-bit 4:2:2.
+fn requested_pixel_format(p: &WParams) -> WPixel {
+    if p.pixel_format != WPixel::None {
+        return p.pixel_format;
+    }
+    match &p.codec_tag.to_le_bytes() {
+        b"ap4h" | b"ap4x" => WPixel::Yuv444p12le,
+        b"apch" | b"apcn" | b"apcs" | b"apco" => WPixel::Yuv422p10le,
+        _ => WPixel::None,
     }
 }
 
@@ -61,7 +83,7 @@ fn decoder_params(p: &WParams) -> OParams {
     let mut out = OParams::video(OCodecId::new("prores"));
     out.width = Some(p.width);
     out.height = Some(p.height);
-    out.pixel_format = Some(to_oxideav_pixel(p.pixel_format));
+    out.pixel_format = Some(to_oxideav_pixel(requested_pixel_format(p)));
     out
 }
 
@@ -129,7 +151,10 @@ impl OxideavProresDecoder {
     fn new(params: WParams) -> Result<Self> {
         let width = params.width;
         let height = params.height;
-        let pixel_format = params.pixel_format;
+        // The requested surface, resolved from the demuxer hint or the
+        // ProRes codec tag; it is also what the emitted frames report when
+        // oxideav does not echo a pixel format back.
+        let pixel_format = requested_pixel_format(&params);
         let p = decoder_params(&params);
         let inner = oxideav_prores::decoder::make_decoder(&p).map_err(to_w_error)?;
         Ok(Self {
@@ -431,3 +456,50 @@ impl EncoderFactory for OxideavProresEncoderFactory {
 }
 
 inventory::submit!(&OxideavProresEncoderFactory as &dyn EncoderFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(pf: WPixel, tag: &[u8; 4]) -> WParams {
+        let mut p = WParams::new(CodecId::Prores, MediaType::Video);
+        p.pixel_format = pf;
+        p.codec_tag = u32::from_le_bytes(*tag);
+        p
+    }
+
+    #[test]
+    fn prores_tag_selects_ffmpeg_precision() {
+        // FFmpeg's decode_init decodes 4444/4444 XQ at 12-bit and the 422
+        // family at 10-bit, keyed off the codec tag.
+        assert_eq!(
+            requested_pixel_format(&params(WPixel::None, b"ap4h")),
+            WPixel::Yuv444p12le
+        );
+        assert_eq!(
+            requested_pixel_format(&params(WPixel::None, b"ap4x")),
+            WPixel::Yuv444p12le
+        );
+        assert_eq!(
+            requested_pixel_format(&params(WPixel::None, b"apch")),
+            WPixel::Yuv422p10le
+        );
+        // A demuxer-provided hint wins over the tag.
+        assert_eq!(
+            requested_pixel_format(&params(WPixel::Yuv422p10le, b"ap4h")),
+            WPixel::Yuv422p10le
+        );
+        // Unknown tags keep the old default.
+        assert_eq!(
+            requested_pixel_format(&params(WPixel::None, b"ZZZZ")),
+            WPixel::None
+        );
+    }
+
+    #[test]
+    fn twelve_bit_pixel_formats_round_trip() {
+        for pf in [WPixel::Yuv422p12le, WPixel::Yuv444p12le] {
+            assert_eq!(to_oxmpeg_pixel(to_oxideav_pixel(pf)), pf);
+        }
+    }
+}
