@@ -1,4 +1,4 @@
-//! FATE-style integration tests for the native VP8 decoder.
+//! FATE-style integration tests for the native VP8 decoder and encoder.
 //!
 //! Verifies:
 //! 1. Decoder registration at priority 100 for `CodecId::Vp8`.
@@ -7,6 +7,8 @@
 //!    the suite is unavailable), checking frame count, dimensions and the
 //!    presence of three YUV420p planes with a keyframe flag on the first
 //!    decoded frame.
+//! 4. Encoder -> decoder cross-check: a deterministic gradient encodes to a
+//!    single keyframe packet whose decoded luma stays above a PSNR floor.
 
 use std::path::PathBuf;
 
@@ -18,9 +20,12 @@ use oxmpeg_core::frame::FrameFlags;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
 
-// Ensure the decoder registration is linked into this test binary.
+// Ensure the decoder and encoder registrations are linked into this test
+// binary.
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_format_ivf as _;
+// Package `oxmpeg-encoder-vp8`; its library is named `vp8_native`.
+use vp8_native as _;
 
 fn suite_dir() -> Option<PathBuf> {
     std::env::var("FATE_SUITE").ok().map(PathBuf::from)
@@ -164,9 +169,8 @@ fn vp8_fate_sintel_framecrc_parity() {
 
 /// Encode -> decode cross-check for the VP8 encoder.
 ///
-/// The VP8 encoder is milestone work that is not present in every build:
-/// when no VP8 encoder is registered this test skips cleanly instead of
-/// failing. Once one is linked (the same crate as the decoder), a
+/// The native VP8 encoder is part of the tree (`oxmpeg-encoder-vp8`), so a
+/// missing encoder registration is a hard failure instead of a skip. A
 /// deterministic 64x64 gradient is encoded, the bitstream is decoded with
 /// the native VP8 decoder, and the luma PSNR against the source must stay
 /// above a conservative floor.
@@ -177,10 +181,9 @@ fn vp8_encode_decode_crosscheck() {
     use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
     use oxmpeg_core::rational::Rational;
 
-    if registry::find_encoder(CodecId::Vp8).is_none() {
-        eprintln!("SKIP: no VP8 encoder registered in this build");
-        return;
-    }
+    let factory = registry::find_encoder(CodecId::Vp8).expect("VP8 encoder not registered");
+    assert_eq!(factory.descriptor().codec_id, CodecId::Vp8);
+    assert_eq!(factory.descriptor().media_type, MediaType::Video);
 
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 64;
@@ -239,7 +242,18 @@ fn vp8_encode_decode_crosscheck() {
             Err(e) => panic!("receive_packet: {e:?}"),
         }
     }
-    assert!(!packets.is_empty(), "VP8 encoder produced no packets");
+    assert_eq!(
+        packets.len(),
+        1,
+        "keyframe-only VP8 encoder should emit one packet for one frame"
+    );
+    let tagged = packets[0].data.data();
+    assert!(!tagged.is_empty(), "VP8 encoder produced an empty packet");
+    assert_eq!(
+        tagged[0] & 1,
+        0,
+        "first VP8 packet is not a keyframe (frame tag bit 0 set)"
+    );
 
     let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
     let mut decoder = registry::find_decoder(CodecId::Vp8)
@@ -282,6 +296,7 @@ fn vp8_encode_decode_crosscheck() {
         "decoded luma is byte-identical to a lossy source"
     );
     let psnr = 10.0 * (255.0f64 * 255.0 / mse).log10();
+    eprintln!("VP8 encode/decode: luma PSNR={psnr:.2} dB (floor 25 dB)");
     assert!(
         psnr >= 25.0,
         "VP8 encode/decode luma PSNR {psnr:.1} dB below the 25 dB floor"
