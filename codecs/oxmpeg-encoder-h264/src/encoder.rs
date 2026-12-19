@@ -212,6 +212,9 @@ pub struct H264Encoder {
     intra: IntraModes,
     /// Whether the High profile PPS `transform_8x8_mode_flag` is signalled.
     transform_8x8_mode: bool,
+    /// Whether inter macroblocks may use the 8x8 transform, chosen per
+    /// macroblock by rate-distortion (`i8x8_rd` option).
+    i8x8_rd: bool,
     /// Code the stream as MBAFF interlaced.
     mbaff: bool,
     /// Code the stream as PAFF: every field is its own picture.
@@ -311,6 +314,7 @@ impl H264Encoder {
         let restricted = matches!(builder.options.get("intra"), Some("i16x16"));
         let i4x4 = !restricted && builder.options.get_bool("i4x4").unwrap_or(true);
         let i8x8 = !restricted && builder.options.get_bool("i8x8").unwrap_or(false);
+        let i8x8_rd = builder.options.get_bool("i8x8_rd").unwrap_or(false);
         let pcm_fallback = builder.options.get_bool("pcm_fallback").unwrap_or(true);
         let p8x8 = builder.options.get_bool("p8x8").unwrap_or(true);
         let p8x8_sub = builder.options.get_bool("p8x8_sub").unwrap_or(true);
@@ -635,6 +639,7 @@ impl H264Encoder {
             deblock_beta_init: deblock_beta,
             intra: IntraModes { i4x4, i8x8 },
             transform_8x8_mode: i8x8,
+            i8x8_rd,
             mbaff,
             paff,
             current_field: None,
@@ -878,6 +883,7 @@ impl H264Encoder {
             self.p16x8,
             self.intra,
             self.transform_8x8_mode,
+            self.i8x8_rd,
             self.b8x8,
             self.b16x8,
             self.b_l1,
@@ -1282,6 +1288,7 @@ impl H264Encoder {
             allow_p16x8,
             self.intra,
             self.transform_8x8_mode,
+            self.i8x8_rd,
             self.b8x8,
             self.b16x8,
             self.b_l1,
@@ -1467,6 +1474,7 @@ impl H264Encoder {
             self.p16x8,
             self.intra,
             self.transform_8x8_mode,
+            self.i8x8_rd,
             self.b8x8,
             self.b16x8,
             self.b_l1,
@@ -2752,6 +2760,91 @@ mod tests {
             for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
                 assert_reference_matches(frame, reference, t, width, height);
             }
+        }
+    }
+
+    /// Encodes five pictures at QP 20 with `i8x8` and optional inter 8x8 RD
+    /// (`i8x8_rd`), returning the decoded frames, the encoder references and
+    /// the total packet bytes.
+    fn encode_and_decode_rd(
+        i8x8_rd: bool,
+        interlaced: Option<&str>,
+        cabac: bool,
+    ) -> (Vec<Frame>, Vec<PaddedPlanes>, u32, u32, usize) {
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = 48;
+        builder.height = 32;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("qp", "20");
+        builder.options.set("i8x8", "1");
+        if i8x8_rd {
+            builder.options.set("i8x8_rd", "1");
+        }
+        if let Some(mode) = interlaced {
+            builder.options.set("interlaced", mode);
+        }
+        if cabac {
+            builder.options.set("entropy", "cabac");
+        }
+        let mut enc = H264Encoder::new(&builder).unwrap();
+        let mut dec =
+            H264Decoder::new(CodecParameters::new(CodecId::H264, MediaType::Video)).unwrap();
+
+        let mut packets = Vec::new();
+        let mut references = Vec::new();
+        for t in 0..5u32 {
+            let frame = test_frame(48, 32, t);
+            let packet = enc.encode_frame(&frame).unwrap();
+            let mut pkt = Packet::from_slice(packet.data.data());
+            pkt.pts = i64::from(t);
+            packets.push(pkt);
+            references.push(enc.dpb.front().unwrap().planes.clone());
+        }
+
+        let mut decoded = Vec::new();
+        for pkt in &packets {
+            dec.send_packet(Some(pkt)).unwrap();
+            while let Ok(frame) = dec.receive_frame() {
+                decoded.push(frame);
+            }
+        }
+        dec.send_packet(None).unwrap();
+        while let Ok(frame) = dec.receive_frame() {
+            decoded.push(frame);
+        }
+        assert_eq!(decoded.len(), references.len());
+        let bytes: usize = packets.iter().map(|p| p.data.data().len()).sum();
+        (decoded, references, 48, 32, bytes)
+    }
+
+    /// Inter 8x8 transform-size RD (`i8x8_rd`, CAVLC): whichever transform
+    /// size the encoder writes must decode to its own reference
+    /// reconstruction.
+    #[test]
+    fn inter_8x8_rd_reference_matches_decoder_reconstruction() {
+        let (decoded, references, width, height, _) = encode_and_decode_rd(true, None, false);
+        for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+            assert_reference_matches(frame, reference, t, width, height);
+        }
+    }
+
+    /// The inter 8x8 decision must actually change the bitstream, otherwise
+    /// the RD comparison would be vacuous.
+    #[test]
+    fn inter_8x8_rd_changes_inter_streams() {
+        let (_, _, _, _, plain) = encode_and_decode_rd(false, None, false);
+        let (_, _, _, _, rd) = encode_and_decode_rd(true, None, false);
+        assert_ne!(plain, rd, "i8x8_rd did not change any inter decision");
+    }
+
+    /// Same invariant for field-coded MBAFF macroblocks, whose 8x8 residual
+    /// scan order differs from frame coding.
+    #[test]
+    fn inter_8x8_rd_mbaff_field_reference_matches_decoder_reconstruction() {
+        let (decoded, references, width, height, _) =
+            encode_and_decode_rd(true, Some("mbaff-field"), false);
+        for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+            assert_reference_matches(frame, reference, t, width, height);
         }
     }
 

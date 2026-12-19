@@ -886,6 +886,15 @@ struct InterResidualCoded {
     luma_cbp: u32,
     chroma: ChromaCoding,
 }
+
+/// Quantized inter residual of one macroblock coded with the 8x8 transform
+/// (`transform_size_8x8_flag = 1`): raster-order levels of the four 8x8 luma
+/// blocks plus the shared chroma coding.
+struct Inter8Coded {
+    levels: [[i32; 64]; 4],
+    luma_cbp: u32,
+    chroma: ChromaCoding,
+}
 /// Per-macroblock encoder state: quantization parameters, the dequantization
 /// table, the non-zero-count context used for CAVLC `coeff_token` selection
 /// and the motion-vector context used for P-slice prediction.
@@ -961,6 +970,10 @@ pub struct MbCoder {
     intra: IntraModes,
     /// Whether the PPS signals `transform_8x8_mode_flag` (High profile).
     transform_8x8_mode: bool,
+    /// Whether inter macroblocks may use the 8x8 transform, chosen per
+    /// macroblock by rate-distortion (`i8x8_rd` option; needs
+    /// `transform_8x8_mode` and a macroblock whose partitions are all 8x8).
+    i8x8_rd: bool,
     /// Whether each macroblock (raster order) was coded intra. The in-loop
     /// deblocking filter needs it for the boundary strength of MB edges.
     is_intra: Vec<bool>,
@@ -1059,6 +1072,7 @@ impl MbCoder {
         p16x8: bool,
         intra: IntraModes,
         transform_8x8_mode: bool,
+        i8x8_rd: bool,
         b8x8: bool,
         b16x8: bool,
         b_l1: bool,
@@ -1106,6 +1120,7 @@ impl MbCoder {
             used_p16x8: false,
             intra,
             transform_8x8_mode,
+            i8x8_rd,
             is_intra: vec![false; mb_width * mb_height],
             mb_kind: vec![MBK_INTRA; mb_width * mb_height],
             transform_8x8: vec![false; mb_width * mb_height],
@@ -4803,6 +4818,58 @@ impl MbCoder {
             chroma,
         }
     }
+
+    /// Codes the inter residual of a macroblock whose prediction is already
+    /// in `recon` with the 8x8 luma transform (`transform_size_8x8_flag = 1`),
+    /// returning the raster-order levels of the four 8x8 blocks. Chroma always
+    /// uses the 4x4 transform. Shared by the CAVLC and CABAC 8x8 writers.
+    fn code_inter_residual_8x8(
+        &mut self,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> Inter8Coded {
+        let x = mb_x * 16;
+        let luma = self.luma_view(mb_x, mb_y);
+
+        let mut levels = [[0i32; 64]; 4];
+        let mut luma_cbp = 0u32;
+        for i8x8 in 0..4 {
+            let bx8 = (i8x8 % 2) * 8;
+            let by8 = (i8x8 / 2) * 8;
+            let mut residual = [0i32; 64];
+            for j in 0..8 {
+                for i in 0..8 {
+                    let idx = luma.at(x + bx8 + i, by8 + j);
+                    residual[j * 8 + i] = i32::from(source.luma[idx]) - i32::from(recon.luma[idx]);
+                }
+            }
+            let block_levels = {
+                let quant = self.quant8();
+                quant.quantize(&residual)
+            };
+            if block_levels.iter().any(|&level| level != 0) {
+                luma_cbp |= 1 << i8x8;
+                let mut coeffs = [0i16; 64];
+                for (dst, &level) in coeffs.iter_mut().zip(block_levels.iter()) {
+                    *dst = level as i16;
+                }
+                dequant::dequant_8x8(&mut coeffs, &self.dequant8.coeffs[0][self.qp as usize]);
+                let offset = luma.at(x + bx8, by8);
+                idct::idct8x8_add(&mut recon.luma[offset..], luma.stride, &mut coeffs);
+            }
+            levels[i8x8] = block_levels;
+        }
+
+        // Chroma residual and reconstruction; the prediction is in recon.
+        let chroma = self.code_chroma(source, recon, mb_x, mb_y);
+        Inter8Coded {
+            levels,
+            luma_cbp,
+            chroma,
+        }
+    }
     /// Codes the luma and chroma residual of an inter macroblock whose
     /// prediction is already in `recon`, writes the coded block pattern and
     /// the QP delta, and returns the squared reconstruction error.
@@ -4821,7 +4888,68 @@ impl MbCoder {
         mb_y: usize,
         dct8x8_allowed: bool,
     ) -> u64 {
+        if self.i8x8_rd && self.transform_8x8_mode && dct8x8_allowed {
+            return self.write_inter_residual_rd(bw, source, recon, mb_x, mb_y);
+        }
         let coded = self.code_inter_residual(source, recon, mb_x, mb_y);
+        self.write_inter_residual_4x4(bw, source, recon, mb_x, mb_y, &coded, dct8x8_allowed)
+    }
+
+    /// Rate-distortion choice between the 4x4 and 8x8 luma transform of one
+    /// inter macroblock (`i8x8_rd`): each variant is coded and written into a
+    /// trial, the cheaper `bits + ssd / lambda^2` wins, and the winner is kept
+    /// (8x8) or re-coded after rolling the trial back (4x4). Precondition:
+    /// `i8x8_rd`, `transform_8x8_mode` and `dct8x8_allowed` all hold.
+    fn write_inter_residual_rd(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+    ) -> u64 {
+        let state = self.save_state(bw, recon, mb_x, mb_y);
+        let start = bw.bits_written();
+        let coded4 = self.code_inter_residual(source, recon, mb_x, mb_y);
+        let ssd4 = self.write_inter_residual_4x4(bw, source, recon, mb_x, mb_y, &coded4, true);
+        let bits4 = bw.bits_written() - start;
+        self.restore_state(bw, recon, mb_x, mb_y, state);
+
+        let state = self.save_state(bw, recon, mb_x, mb_y);
+        let start = bw.bits_written();
+        let coded8 = self.code_inter_residual_8x8(source, recon, mb_x, mb_y);
+        let ssd8 = self.write_inter_residual_8x8(bw, source, recon, mb_x, mb_y, &coded8);
+        let bits8 = bw.bits_written() - start;
+
+        let use8 =
+            bits8 as f64 + ssd8 as f64 / self.lambda2 < bits4 as f64 + ssd4 as f64 / self.lambda2;
+        if use8 {
+            // The 8x8 trial already wrote the chosen syntax and
+            // reconstruction; keeping it avoids coding the macroblock twice.
+            self.transform_8x8[mb_y * self.mb_width + mb_x] = true;
+            ssd8
+        } else {
+            self.restore_state(bw, recon, mb_x, mb_y, state);
+            let coded4 = self.code_inter_residual(source, recon, mb_x, mb_y);
+            self.write_inter_residual_4x4(bw, source, recon, mb_x, mb_y, &coded4, true)
+        }
+    }
+
+    /// Writes the CAVLC residual syntax of an inter macroblock coded with the
+    /// 4x4 transform (`transform_size_8x8_flag` absent or 0) and returns the
+    /// squared reconstruction error.
+    // Same natural grouping as the other residual writers: output, pictures, position.
+    #[allow(clippy::too_many_arguments)]
+    fn write_inter_residual_4x4(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        coded: &InterResidualCoded,
+        dct8x8_allowed: bool,
+    ) -> u64 {
         let luma_cbp = coded.luma_cbp;
         let chroma = &coded.chroma;
 
@@ -4850,6 +4978,65 @@ impl MbCoder {
             self.nnz_luma[(mb_y * 4 + by) * self.mb_width * 4 + mb_x * 4 + bx] = nz;
         }
 
+        self.write_chroma(bw, mb_x, mb_y, chroma);
+
+        self.mb_ssd(source, recon, mb_x, mb_y)
+    }
+
+    /// Writes the CAVLC residual syntax of an inter macroblock coded with the
+    /// 8x8 transform (`transform_size_8x8_flag = 1`): the luma residual runs
+    /// as four 8x8 blocks split into 4x4 sub-blocks with the 8x8 scan, each
+    /// sub-block summing its non-zero counts into the 8x8 group's first
+    /// raster position for the neighbour context.
+    fn write_inter_residual_8x8(
+        &mut self,
+        bw: &mut BitWriter,
+        source: &PaddedPlanes,
+        recon: &mut PaddedPlanes,
+        mb_x: usize,
+        mb_y: usize,
+        coded: &Inter8Coded,
+    ) -> u64 {
+        let luma_cbp = coded.luma_cbp;
+        let chroma = &coded.chroma;
+
+        let cbp = luma_cbp | (chroma.cbp << 4);
+        write_cbp_inter(bw, cbp);
+        if self.transform_8x8_mode && (cbp & 0x0F) != 0 {
+            bw.put_bit(true); // transform_size_8x8_flag
+        }
+        if cbp != 0 {
+            bw.put_se(i32::from(self.qp) - self.last_qp);
+            self.last_qp = i32::from(self.qp);
+        }
+
+        let mb_width = self.mb_width;
+        for i8x8 in 0..4 {
+            let mut group_nz = 0u8;
+            for i4x4 in 0..4 {
+                let scan_idx = i8x8 * 4 + i4x4;
+                let raster = SCAN_TO_RASTER[scan_idx];
+                let bx = raster % 4;
+                let by = raster / 4;
+                let position = (mb_y * 4 + by) * mb_width * 4 + mb_x * 4 + bx;
+                if luma_cbp & (1 << i8x8) != 0 {
+                    let nc = self.nc_luma(mb_x, mb_y, bx, by);
+                    let sub = &coeff_scan_8x8_cavlc(self.is_field(mb_x, mb_y))[i4x4];
+                    let mut block = [0i32; 16];
+                    for (k, coeff) in block.iter_mut().enumerate() {
+                        *coeff = coded.levels[i8x8][sub[k] as usize];
+                    }
+                    let nz = write_residual_block(bw, &block, 16, nc);
+                    self.nnz_luma[position] = nz;
+                    group_nz += nz;
+                } else {
+                    self.nnz_luma[position] = 0;
+                }
+            }
+            let first = SCAN_TO_RASTER[i8x8 * 4];
+            let first_position = (mb_y * 4 + first / 4) * mb_width * 4 + mb_x * 4 + first % 4;
+            self.nnz_luma[first_position] = group_nz.min(16);
+        }
         self.write_chroma(bw, mb_x, mb_y, chroma);
 
         self.mb_ssd(source, recon, mb_x, mb_y)
