@@ -6,16 +6,73 @@
 //! subtitle decoder as one packet, with the timing line's timestamps turned
 //! into the packet pts/duration (millisecond time base).
 //!
+//! MicroDVD (`libavformat/microdvddec.c`) and SCC (`libavformat/sccdec.c`)
+//! follow the same "parse the whole file in read_header, serve a queue"
+//! pattern. Both convert their payload to plain text inside the demuxer -
+//! MicroDVD frame text to lines, EIA-608 caption pairs to characters - so
+//! they can be exposed as SubRip text: oxmpeg has no MicroDVD or EIA-608
+//! decoder yet, and the existing text subtitle decoders can then consume
+//! the packets.
+//!
 //! Every demuxer registers itself through `inventory`. The oxmpeg CLI links
 //! this crate so `-i in.srt` opens a SubRip file, and the SRT decoder
 //! (`oxmpeg-subtitle-oxideav`) turns the packets into cue frames.
 
+mod cea608;
+mod microdvd;
+mod queue;
+mod scc;
 mod srt;
 
+pub use microdvd::MicroDvdDemuxer;
+pub use scc::SccDemuxer;
 pub use srt::SrtDemuxer;
 
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_format::io::BufferedIo;
+
+/// Read the whole input and decode it to UTF-8.
+///
+/// Mirrors `ff_text_init_avio()`: a UTF-16 LE/BE BOM switches the encoding,
+/// a UTF-8 BOM is stripped, everything else is treated as UTF-8. Invalid
+/// sequences (and unpaired UTF-16 surrogates) become U+FFFD.
+pub(crate) fn read_text_file(io: &mut BufferedIo) -> Result<String> {
+    let mut raw = Vec::new();
+    loop {
+        let chunk = io.read_up_to(64 * 1024)?;
+        if chunk.is_empty() {
+            break;
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(decode_text(&raw))
+}
+
+/// Decode a text buffer to UTF-8, handling the BOMs `FFTextReader` accepts.
+pub(crate) fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        decode_utf16(rest, false)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        decode_utf16(rest, true)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(rest).into_owned()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn decode_utf16(bytes: &[u8], big_endian: bool) -> String {
+    let units = bytes.chunks_exact(2).map(|pair| {
+        if big_endian {
+            u16::from_be_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_le_bytes([pair[0], pair[1]])
+        }
+    });
+    char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
 
 /// Read one text line, accepting LF, CRLF and lone CR terminators like
 /// FFmpeg's `ff_subtitles_read_line()`. Returns `None` at end of file.
@@ -149,5 +206,15 @@ mod tests {
         assert_eq!(read_line(&mut io).unwrap().as_deref(), Some("three"));
         assert_eq!(read_line(&mut io).unwrap().as_deref(), Some("four"));
         assert_eq!(read_line(&mut io).unwrap(), None);
+    }
+
+    #[test]
+    fn decodes_utf16_and_strips_boms() {
+        assert_eq!(decode_text(b"hello"), "hello");
+        assert_eq!(decode_text(b"\xEF\xBB\xBFhello"), "hello");
+        assert_eq!(decode_text(&[0xFF, 0xFE, b'h', 0, b'i', 0]), "hi");
+        assert_eq!(decode_text(&[0xFE, 0xFF, 0, b'h', 0, b'i']), "hi");
+        // Unpaired surrogate -> replacement character.
+        assert_eq!(decode_text(&[0xFF, 0xFE, 0x3D, 0xD8]), "\u{FFFD}");
     }
 }
