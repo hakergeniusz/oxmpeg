@@ -98,6 +98,7 @@ members = [
     "codecs/oxmpeg-codec-mpeg12",
     "codecs/oxmpeg-codec-mjpeg",
     "formats/oxmpeg-format-mjpeg-demux",
+    "formats/oxmpeg-format-mjpeg-mux",
     "codecs/oxmpeg-codec-vp8",
     "codecs/oxmpeg-codec-webp",
     "formats/oxmpeg-format-webp",
@@ -256,6 +257,7 @@ oxmpeg-format-flv-mux = { path = "formats/oxmpeg-format-flv-mux", version = "0.4
 oxmpeg-format-avi-demux = { path = "formats/oxmpeg-format-avi-demux", version = "0.4.0" }
 oxmpeg-format-avi-mux = { path = "formats/oxmpeg-format-avi-mux", version = "0.4.0" }
 oxmpeg-format-mjpeg-demux = { path = "formats/oxmpeg-format-mjpeg-demux", version = "0.4.0" }
+oxmpeg-format-mjpeg-mux = { path = "formats/oxmpeg-format-mjpeg-mux", version = "0.4.0" }
 oxmpeg-format-mpegts-demux = { path = "formats/oxmpeg-format-mpegts-demux", version = "0.4.0" }
 oxmpeg-format-mpegts-mux = { path = "formats/oxmpeg-format-mpegts-mux", version = "0.4.0" }
 oxmpeg-format-matroska-mux = { path = "formats/oxmpeg-format-matroska-mux", version = "0.4.0" }
