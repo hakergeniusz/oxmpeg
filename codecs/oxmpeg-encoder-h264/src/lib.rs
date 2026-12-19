@@ -131,6 +131,13 @@
 //!   `bframes=0`. x264 at `--qp` also codes B 1-2 QP above P. A larger offset
 //!   keeps improving average PSNR at matched bytes (~0.25 dB at 4) but widens
 //!   the B-picture gap.
+//! - `p_weight` (default off): signal PPS `weighted_pred_flag` and code an
+//!   explicit `pred_weight_table` for every P slice. Per-reference luma and
+//!   chroma weights are fitted from the source and the reference picture;
+//!   each P picture is then coded both with and without them and the lower
+//!   rate-distortion cost is kept, so a bad fit is never trusted. Big wins on
+//!   fades (BD-rate -37% P-only, -16% with B pictures measured on a synthetic
+//!   fade), neutral on ordinary content. Progressive streams only.
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
 //!   partitions (P_8x8) when that wins the rate-distortion comparison.
 //! - `p16x8` (default on): allow P macroblocks to split into two 16x8 or two

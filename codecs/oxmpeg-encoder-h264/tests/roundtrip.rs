@@ -1097,6 +1097,63 @@ fn p_slice_static_sequence_is_mostly_skip() {
     }
 }
 
+/// A clip that fades to black: each picture is a scaled copy of the next
+/// reference, which is exactly what weighted prediction models.
+fn fade_clip(width: u32, height: u32, frames: usize) -> Vec<Frame> {
+    let texture =
+        |u: i32, v: i32| (u.wrapping_mul(37) + v.wrapping_mul(91) + (u * v).rem_euclid(53)) as u8;
+    (0..frames)
+        .map(|t| {
+            // 256 at the first picture, down to ~0 at the last one.
+            let scale = (frames - t) as u32 * 256 / frames as u32;
+            let fade = |value: u8, center: u32| -> u8 {
+                let delta = i64::from(value) - i64::from(center);
+                (i64::from(center) + ((delta * i64::from(scale)) >> 8)).clamp(0, 255) as u8
+            };
+            yuv420_frame(
+                width,
+                height,
+                |x, y| fade(texture(x as i32 + 2, y as i32 + 1), 0),
+                |x, y| fade(texture(x as i32, y as i32), 128),
+                |x, y| fade(texture(x as i32 + 1, y as i32), 128),
+            )
+        })
+        .collect()
+}
+
+/// Explicit P weighted prediction (`p_weight`): on a fade the weighted stream
+/// is smaller, and both decoders reconstruct it bit-identically.
+#[test]
+fn p_weighted_prediction_decodes_identically_with_ffmpeg() {
+    let frames = fade_clip(64, 48, 9);
+    let plain = {
+        let mut enc = H264Encoder::new(&builder_with(64, 48, &[("qp", "26")])).unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    let weighted = {
+        let mut enc =
+            H264Encoder::new(&builder_with(64, 48, &[("qp", "26"), ("p_weight", "1")])).unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    assert_ne!(plain, weighted, "p_weight must change the stream on a fade");
+    assert!(
+        weighted.len() < plain.len(),
+        "weighted prediction must save bits on a fade: {} >= {}",
+        weighted.len(),
+        plain.len()
+    );
+    let decoded = decode(&weighted);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&weighted, 64, 48, frames.len(), "p-weight") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg);
+}
+
 /// Oxmpeg's decoder and FFmpeg must reconstruct every picture of a P-slice
 /// stream bit-identically (equal frames imply equal framecrc).
 #[test]
