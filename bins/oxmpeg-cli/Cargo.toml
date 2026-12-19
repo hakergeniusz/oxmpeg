@@ -104,6 +104,8 @@ oxmpeg-codec-png = { workspace = true }
 oxmpeg-format-png = { workspace = true }
 oxmpeg-codec-dvdsub = { workspace = true }
 oxmpeg-format-rawvideo = { workspace = true }
+oxmpeg-codec-gif = { workspace = true }
+oxmpeg-format-gif = { workspace = true }
 
 [lints]
 workspace = true
