@@ -712,6 +712,52 @@ fn quality_preset_threads_metadata_and_movflags_are_parsed() {
 }
 
 #[test]
+fn bitstream_filter_options_are_parsed() {
+    let opts = ok(&[
+        "-i",
+        "in.h264",
+        "-bsf:v",
+        "extract_extradata=remove=1",
+        "-bsf:a",
+        "aac_adtstoasc",
+        "out.ts",
+    ]);
+    assert_eq!(
+        opts.bsf_video.as_deref(),
+        Some("extract_extradata=remove=1")
+    );
+    assert_eq!(opts.bsf_audio.as_deref(), Some("aac_adtstoasc"));
+    assert_eq!(opts.bsf, None);
+
+    // A later occurrence replaces the earlier chain (av_dict_set semantics).
+    let opts = ok(&["-i", "in.h264", "-bsf:v", "a", "-bsf:v", "b", "out.ts"]);
+    assert_eq!(opts.bsf_video.as_deref(), Some("b"));
+
+    let opts = ok(&["-i", "in.h264", "-bsf", "extract_extradata", "out.ts"]);
+    assert_eq!(opts.bsf.as_deref(), Some("extract_extradata"));
+}
+
+#[test]
+fn bsf_chain_spec_is_parsed() {
+    let chain = cli::parse_bsf_chain("extract_extradata=remove=1:foo=bar,vp9_superframe").unwrap();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0].0, "extract_extradata");
+    assert_eq!(
+        chain[0].1,
+        vec![
+            ("remove".to_string(), "1".to_string()),
+            ("foo".to_string(), "bar".to_string())
+        ]
+    );
+    assert_eq!(chain[1], ("vp9_superframe".to_string(), Vec::new()));
+
+    assert!(cli::parse_bsf_chain("").is_err());
+    // An option without a value is not `key=value`.
+    assert!(cli::parse_bsf_chain("name=bad").is_err());
+    assert!(cli::parse_bsf_chain("=remove=1").is_err());
+}
+
+#[test]
 fn miscellaneous_flags_are_parsed() {
     let opts = ok(&[
         "-i",
@@ -873,6 +919,148 @@ fn rawvideo_to_h264_end_to_end() {
         decoded += 1;
     }
     assert_eq!(decoded, FRAMES);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Raw Annex B NAL payloads (start code excluded, emulation prevention bytes
+/// kept), matching what a bitstream filter sees as `H2645NAL.raw_data`.
+fn raw_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = data[pos..].windows(3).position(|w| w == [0, 0, 1]) {
+        let start = pos + rel + 3;
+        let end = data[start..]
+            .windows(3)
+            .position(|w| w == [0, 0, 1])
+            .map(|e| start + e)
+            .unwrap_or(data.len());
+        if start < end {
+            nals.push(&data[start..end]);
+        }
+        pos = end;
+    }
+    nals
+}
+
+/// End-to-end `-bsf:v extract_extradata=remove=1` through the CLI binary:
+/// encode raw YUV to Annex B H.264, remux to Matroska with the filter, and
+/// check that SPS/PPS disappear from the muxed packets while a control run
+/// without the filter keeps them.
+#[test]
+fn extract_extradata_bsf_removes_parameter_sets_end_to_end() {
+    use std::process::Command;
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const FRAMES: u32 = 4;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-bsf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.yuv");
+    let encoded = dir.join("encoded.h264");
+    let filtered = dir.join("filtered.mkv");
+    let control = dir.join("control.mkv");
+
+    let mut raw = Vec::new();
+    for t in 0..FRAMES {
+        for y in 0..H {
+            for x in 0..W {
+                raw.push((x * 3 + y * 5 + t * 7) as u8);
+            }
+        }
+        for _plane in 0..2 {
+            for y in 0..(H / 2) {
+                for x in 0..(W / 2) {
+                    raw.push((x * 2 + y + t * 5) as u8);
+                }
+            }
+        }
+    }
+    std::fs::write(&input, &raw).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_oxmpeg-cli");
+    let encode = Command::new(bin)
+        .args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            "32x32",
+            "-framerate",
+            "25",
+            "-i",
+        ])
+        .arg(&input)
+        .args(["-c:v", "h264", "-b:v", "40k", "-y"])
+        .arg(&encoded)
+        .output()
+        .unwrap();
+    assert!(
+        encode.status.success(),
+        "encode failed: {}",
+        String::from_utf8_lossy(&encode.stderr)
+    );
+
+    let encoded_data = std::fs::read(&encoded).unwrap();
+    let nals = raw_annex_b_nals(&encoded_data);
+    let sps = nals
+        .iter()
+        .find(|nal| nal[0] & 0x1f == 7)
+        .expect("encoded stream has an SPS");
+    let pps = nals
+        .iter()
+        .find(|nal| nal[0] & 0x1f == 8)
+        .expect("encoded stream has a PPS");
+    let sps_prefix = &sps[..sps.len().min(16)];
+    let pps_prefix = &pps[..pps.len().min(8)];
+    let vcl = nals
+        .iter()
+        .find(|nal| matches!(nal[0] & 0x1f, 1 | 5))
+        .expect("encoded stream has a slice");
+    let vcl_prefix = &vcl[..vcl.len().min(8)];
+
+    let remux = |bsf: &[&str], output: &std::path::Path| -> Vec<u8> {
+        let out = Command::new(bin)
+            .arg("-i")
+            .arg(&encoded)
+            .args(bsf)
+            .args(["-c", "copy", "-f", "matroska", "-y"])
+            .arg(output)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "remux failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read(output).unwrap()
+    };
+    let with_bsf = remux(&["-bsf:v", "extract_extradata=remove=1"], &filtered);
+    let without_bsf = remux(&[], &control);
+
+    let contains = |data: &[u8], needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
+    assert!(
+        contains(&without_bsf, sps_prefix),
+        "control run should keep the SPS"
+    );
+    assert!(
+        contains(&without_bsf, pps_prefix),
+        "control run should keep the PPS"
+    );
+    assert!(
+        !contains(&with_bsf, sps_prefix),
+        "extract_extradata=remove=1 should strip the SPS"
+    );
+    assert!(
+        !contains(&with_bsf, pps_prefix),
+        "extract_extradata=remove=1 should strip the PPS"
+    );
+    // Slice data survives: the muxed stream still carries the encoded slices.
+    assert!(
+        contains(&with_bsf, vcl_prefix),
+        "extract_extradata=remove=1 should keep slice data"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

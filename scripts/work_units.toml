@@ -122,6 +122,12 @@ kind = "bsf"
 ffmpeg_ref = "libavcodec/bsf/aac_adtstoasc.c"
 
 [[crate]]
+name = "oxmpeg-bsf-extract-extradata"
+path = "codecs/oxmpeg-bsf-extract-extradata"
+kind = "bsf"
+ffmpeg_ref = "libavcodec/bsf/extract_extradata.c"
+
+[[crate]]
 name = "oxmpeg-codec-flac-native"
 path = "codecs/oxmpeg-codec-flac-native"
 kind = "codec"

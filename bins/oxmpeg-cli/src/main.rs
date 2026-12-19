@@ -31,6 +31,7 @@ use oxmpeg_aac_oxideav as _;
 use oxmpeg_ac3_oxideav as _;
 use oxmpeg_ass_oxideav as _;
 use oxmpeg_bsf_aac_adtstoasc as _;
+use oxmpeg_bsf_extract_extradata as _;
 use oxmpeg_bsf_h264_mp4toannexb as _;
 use oxmpeg_bsf_hevc_mp4toannexb as _;
 use oxmpeg_codec_aac as _;
@@ -107,6 +108,7 @@ use oxmpeg_symphonia as _;
 use oxmpeg_vorbis_enc as _;
 use vp9_native as _;
 
+use oxmpeg_codec::bitstream_filter::create_initialized_bitstream_filter_with_options;
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
 use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
 use oxmpeg_codec::registry as codec_registry;
@@ -263,6 +265,14 @@ pub struct CliOptions {
     pub maps: Vec<MapTarget>,
     pub metadata: Vec<(String, String)>,
     pub movflags: Vec<String>,
+    /// `-bsf`: bitstream filter chain applied to every output stream.
+    pub bsf: Option<String>,
+    /// `-bsf:v`: bitstream filter chain for video streams.
+    pub bsf_video: Option<String>,
+    /// `-bsf:a`: bitstream filter chain for audio streams.
+    pub bsf_audio: Option<String>,
+    /// `-bsf:s`: bitstream filter chain for subtitle streams.
+    pub bsf_subtitle: Option<String>,
     /// Every recognized option with the scope in which it was parsed.
     pub scoped_options: Vec<ScopedOption>,
     /// Set instead of exiting from the parser so tests can inspect errors.
@@ -314,6 +324,10 @@ impl CliOptions {
             maps: Vec::new(),
             metadata: Vec::new(),
             movflags: Vec::new(),
+            bsf: None,
+            bsf_video: None,
+            bsf_audio: None,
+            bsf_subtitle: None,
             scoped_options: Vec::new(),
             parse_error: None,
         }
@@ -670,6 +684,18 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                         .filter(|flag| !flag.is_empty())
                         .map(str::to_string),
                 );
+            }
+            "-bsf" | "-bsf:v" | "-bsf:a" | "-bsf:s" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                // Like FFmpeg's av_dict_set() on the per-stream-specifier
+                // option, a later occurrence replaces the earlier chain.
+                match arg {
+                    "-bsf" => opts.bsf = Some(value),
+                    "-bsf:v" => opts.bsf_video = Some(value),
+                    "-bsf:a" => opts.bsf_audio = Some(value),
+                    _ => opts.bsf_subtitle = Some(value),
+                }
             }
 
             // Global flags: accepted before or after -i, like FFmpeg.
@@ -1654,6 +1680,9 @@ fn print_usage() {
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");
     println!("  -metadata key=value    set output metadata");
     println!("  -movflags +flag        container flags (e.g. +faststart, +frag_keyframe)");
+    println!(
+        "  -bsf:v <chain>         bitstream filters for video (e.g. extract_extradata=remove=1)"
+    );
     println!();
     println!("Codec-private options of the form -key value are passed to the encoder.");
     println!();
@@ -2319,6 +2348,67 @@ fn cmd_encode_rawvideo(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core:
     Ok(())
 }
 
+/// One filter of a parsed `-bsf` chain: the filter name plus its `key=value`
+/// options, e.g. `extract_extradata=remove=1`.
+pub type BsfSpec = (String, Vec<(String, String)>);
+
+/// Parse an FFmpeg bitstream-filter list (`av_bsf_list_parse_str` syntax):
+/// `filter1[=key=value[:key2=value2]],filter2,...`.
+pub fn parse_bsf_chain(spec: &str) -> oxmpeg_core::Result<Vec<BsfSpec>> {
+    let mut chain = Vec::new();
+    for part in spec.split(',') {
+        let (name, option_str) = match part.split_once('=') {
+            Some((name, options)) => (name, options),
+            None => (part, ""),
+        };
+        if name.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        let mut options = Vec::new();
+        if !option_str.is_empty() {
+            for pair in option_str.split(':') {
+                let (key, value) = pair.split_once('=').ok_or(Error::InvalidArgument)?;
+                if key.is_empty() {
+                    return Err(Error::InvalidArgument);
+                }
+                options.push((key.to_string(), value.to_string()));
+            }
+        }
+        chain.push((name.to_string(), options));
+    }
+    Ok(chain)
+}
+
+/// Instantiate the `-bsf*` chains for every output stream and attach them to
+/// the output context, like FFmpeg's `mux_init` BSF setup.
+fn attach_bitstream_filters(
+    output: &mut OutputContext,
+    opts: &CliOptions,
+    streams: &[Stream],
+) -> oxmpeg_core::Result<()> {
+    for stream in streams {
+        let spec = match stream.codec_params.media_type {
+            MediaType::Video => opts.bsf_video.as_deref().or(opts.bsf.as_deref()),
+            MediaType::Audio => opts.bsf_audio.as_deref().or(opts.bsf.as_deref()),
+            MediaType::Subtitle => opts.bsf_subtitle.as_deref().or(opts.bsf.as_deref()),
+            _ => opts.bsf.as_deref(),
+        };
+        let Some(spec) = spec else {
+            continue;
+        };
+        let mut filters = Vec::new();
+        for (name, options) in parse_bsf_chain(spec)? {
+            filters.push(create_initialized_bitstream_filter_with_options(
+                &name,
+                &stream.codec_params,
+                &options,
+            )?);
+        }
+        output.add_bitstream_filters(stream.index, filters);
+    }
+    Ok(())
+}
+
 fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     let output_path = opts.output.as_deref().unwrap();
 
@@ -2509,6 +2599,7 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         &muxer_options,
         chapters,
     )?;
+    attach_bitstream_filters(&mut output, opts, &output_streams)?;
 
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;

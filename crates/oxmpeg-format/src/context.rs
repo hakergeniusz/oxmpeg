@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use oxmpeg_codec::bitstream_filter::BitstreamFilter;
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_codec::stream_info::{find_stream_info_probe, probe_stream_info};
 use oxmpeg_core::codec_id::CodecId;
@@ -15,7 +16,7 @@ use crate::demuxer::{
     Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream, compute_chapters_end,
 };
 use crate::io::{BufferedIo, Interrupt};
-use crate::muxer::Muxer;
+use crate::muxer::{Muxer, apply_filters};
 use crate::protocol::{ProtocolFlags, open_url};
 use crate::registry;
 
@@ -408,6 +409,9 @@ impl Drop for InputContext {
 pub struct OutputContext {
     muxer: Box<dyn Muxer>,
     io: BufferedIo,
+    /// Per-stream bitstream-filter chains, indexed by muxer stream index.
+    /// Mirrors FFmpeg's `AVStream.internal->bsfc` list built from `-bsf`.
+    bitstream_filters: Vec<(usize, Vec<Box<dyn BitstreamFilter>>)>,
 }
 
 impl OutputContext {
@@ -517,7 +521,11 @@ impl OutputContext {
             muxer.set_programs(programs)?;
         }
         muxer.write_header(&mut io, streams)?;
-        Ok(Self { muxer, io })
+        Ok(Self {
+            muxer,
+            io,
+            bitstream_filters: Vec::new(),
+        })
     }
 
     /// Forward a single muxer option to the underlying muxer. Only effective
@@ -551,13 +559,46 @@ impl OutputContext {
         self.muxer.set_programs(programs)
     }
 
-    /// Write a single packet.
-    pub fn write_packet(&mut self, packet: &Packet) -> Result<()> {
-        self.muxer.write_packet(&mut self.io, packet)
+    /// Attach an initialized bitstream-filter chain to a muxer stream.
+    ///
+    /// Every packet written for `stream_index` is passed through the chain
+    /// before it reaches the muxer, mirroring FFmpeg's per-stream BSF list in
+    /// `mux.c`. Call it before the first [`Self::write_packet`].
+    pub fn add_bitstream_filters(
+        &mut self,
+        stream_index: usize,
+        filters: Vec<Box<dyn BitstreamFilter>>,
+    ) {
+        self.bitstream_filters.push((stream_index, filters));
     }
 
-    /// Finalize the output: write trailer and flush.
+    /// Write a single packet, applying the stream's bitstream filters first.
+    pub fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        if let Some((_, filters)) = self
+            .bitstream_filters
+            .iter_mut()
+            .find(|(index, _)| *index == packet.stream_index)
+        {
+            for filtered in apply_filters(filters, packet)? {
+                self.muxer.write_packet(&mut self.io, &filtered)?;
+            }
+            Ok(())
+        } else {
+            self.muxer.write_packet(&mut self.io, packet)
+        }
+    }
+
+    /// Finalize the output: flush bitstream filters, write the trailer and
+    /// flush the I/O.
     pub fn finish(mut self) -> Result<()> {
+        for (stream_index, filters) in &mut self.bitstream_filters {
+            for filter in filters.iter_mut() {
+                for mut packet in filter.flush()? {
+                    packet.stream_index = *stream_index;
+                    self.muxer.write_packet(&mut self.io, &packet)?;
+                }
+            }
+        }
         self.muxer.write_trailer(&mut self.io)?;
         self.io.flush()
     }
@@ -635,7 +676,11 @@ mod tests {
             Ok(())
         }
 
-        fn write_packet(&mut self, _io: &mut BufferedIo, _packet: &Packet) -> Result<()> {
+        fn write_packet(&mut self, _io: &mut BufferedIo, packet: &Packet) -> Result<()> {
+            self.calls.lock().unwrap().push(format!(
+                "packet:{}",
+                String::from_utf8_lossy(packet.data.data())
+            ));
             Ok(())
         }
 
@@ -722,7 +767,11 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let muxer = recording_muxer(&calls);
         let io = BufferedIo::new(Box::new(MemIo::default()));
-        let mut ctx = OutputContext { muxer, io };
+        let mut ctx = OutputContext {
+            muxer,
+            io,
+            bitstream_filters: Vec::new(),
+        };
 
         ctx.set_option("movflags", "+faststart").unwrap();
         ctx.set_metadata("author", "oxmpeg").unwrap();
@@ -730,6 +779,51 @@ mod tests {
         assert_eq!(
             *calls.lock().unwrap(),
             vec!["option:movflags=+faststart", "metadata:author=oxmpeg"]
+        );
+    }
+
+    /// Test filter that upper-cases the packet payload.
+    struct UppercaseFilter;
+
+    impl BitstreamFilter for UppercaseFilter {
+        fn filter(&mut self, packet: &Packet) -> Result<Vec<Packet>> {
+            let data: Vec<u8> = packet
+                .data
+                .data()
+                .iter()
+                .map(u8::to_ascii_uppercase)
+                .collect();
+            let mut out = packet.clone();
+            out.data = Buffer::from_slice(&data);
+            Ok(vec![out])
+        }
+
+        fn flush(&mut self) -> Result<Vec<Packet>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn write_packet_applies_attached_bitstream_filters() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let muxer = recording_muxer(&calls);
+        let io = BufferedIo::new(Box::new(MemIo::default()));
+        let mut ctx = OutputContext {
+            muxer,
+            io,
+            bitstream_filters: Vec::new(),
+        };
+        ctx.add_bitstream_filters(0, vec![Box::new(UppercaseFilter)]);
+
+        ctx.write_packet(&test_packet(b"abc", 0)).unwrap();
+        // Stream 1 has no chain: its packet reaches the muxer unchanged.
+        let mut second = test_packet(b"def", 1);
+        second.stream_index = 1;
+        ctx.write_packet(&second).unwrap();
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["packet:ABC".to_string(), "packet:def".to_string()]
         );
     }
 
