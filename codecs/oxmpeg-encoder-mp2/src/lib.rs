@@ -18,9 +18,10 @@
 mod bitwriter;
 mod filterbank;
 mod mpa;
+mod psy;
 mod tables;
 
-pub use mpa::{MPA_FRAME_SIZE, MpaEncoder};
+pub use mpa::{MPA_FRAME_SIZE, MpaEncoder, MpaOptions};
 
 use std::collections::VecDeque;
 
@@ -44,6 +45,7 @@ pub struct Mp2Encoder {
     sample_rate: u32,
     bit_rate: i64,
     channels: usize,
+    options: MpaOptions,
     /// Interleaved S16 samples not yet coded.
     input: Vec<i16>,
     draining: bool,
@@ -57,12 +59,17 @@ impl Mp2Encoder {
     /// Create an encoder from a builder.
     pub fn new(b: &EncoderBuilder) -> Result<Self> {
         let channels = b.channel_layout.nb_channels as usize;
-        let core = MpaEncoder::new(b.sample_rate, b.bit_rate, channels)?;
+        let options = MpaOptions {
+            psy: b.options.get_i64("psy").unwrap_or(0) != 0,
+            joint_stereo: b.options.get_i64("joint_stereo").unwrap_or(0) != 0,
+        };
+        let core = MpaEncoder::with_options(b.sample_rate, b.bit_rate, channels, options)?;
         Ok(Self {
             core,
             sample_rate: b.sample_rate,
             bit_rate: b.bit_rate,
             channels,
+            options,
             input: Vec::new(),
             draining: false,
             drained: false,
@@ -212,8 +219,9 @@ impl Encoder for Mp2Encoder {
 
     fn flush(&mut self) {
         self.input.clear();
-        self.core = MpaEncoder::new(self.sample_rate, self.bit_rate, self.channels)
-            .expect("parameters were validated at open");
+        self.core =
+            MpaEncoder::with_options(self.sample_rate, self.bit_rate, self.channels, self.options)
+                .expect("parameters were validated at open");
         self.draining = false;
         self.drained = false;
         self.pending.clear();
