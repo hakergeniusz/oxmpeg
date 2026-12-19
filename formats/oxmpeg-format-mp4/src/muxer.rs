@@ -6,6 +6,7 @@
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_core::timestamp::NOPTS_VALUE;
@@ -200,6 +201,8 @@ pub struct Mp4Muxer {
     faststart: bool,
     /// Chapters to write into moov/udta/chpl.
     chapters: Vec<Chapter>,
+    /// Container-level metadata to write into moov/udta/meta/ilst.
+    metadata: Metadata,
     /// Fragmented output options (`None` = regular two-pass MP4).
     fragment: Option<FragmentOptions>,
     /// Sequence number of the next `moof` (mfhd).
@@ -226,6 +229,7 @@ impl Mp4Muxer {
             movie_timescale: 1000,
             faststart: false,
             chapters: Vec::new(),
+            metadata: Metadata::new(),
             fragment: None,
             // FFmpeg's mov->fragments is zero-initialized and written as-is.
             frag_sequence: 0,
@@ -242,6 +246,7 @@ impl Mp4Muxer {
             movie_timescale: 1000,
             faststart: options.faststart,
             chapters: Vec::new(),
+            metadata: Metadata::new(),
             fragment: options.fragment,
             frag_sequence: 0,
             pending_frag_bytes: 0,
@@ -427,8 +432,12 @@ impl Muxer for Mp4Muxer {
             // Streaming layout: ftyp + moov (with mvex) now, moof+mdat per
             // fragment later. faststart does not apply (movenc.c ignores it
             // for fragmented output too).
-            let moov =
-                atoms::write_moov_fragmented(&self.tracks, self.movie_timescale, &self.chapters);
+            let moov = atoms::write_moov_fragmented(
+                &self.tracks,
+                self.movie_timescale,
+                &self.chapters,
+                &self.metadata,
+            );
             io.write_bytes(&moov)?;
             io.flush()?;
             self.header_written = true;
@@ -514,6 +523,11 @@ impl Muxer for Mp4Muxer {
         Ok(())
     }
 
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
+        self.metadata.set(key, value);
+        Ok(())
+    }
+
     fn write_trailer(&mut self, io: &mut BufferedIo) -> Result<()> {
         if self.fragment.is_some() {
             // Flush the last fragment; no mdat size or moov patching here.
@@ -573,7 +587,12 @@ impl Muxer for Mp4Muxer {
         } else {
             // Standard layout: moov at end
             io.seek(mdat_end)?;
-            let moov = atoms::write_moov(&self.tracks, self.movie_timescale, &self.chapters);
+            let moov = atoms::write_moov(
+                &self.tracks,
+                self.movie_timescale,
+                &self.chapters,
+                &self.metadata,
+            );
             io.write_bytes(&moov)?;
             io.flush()?;
         }
@@ -844,7 +863,12 @@ impl Mp4Muxer {
             .collect();
 
         // Iteration 1: trial build to get moov size
-        let trial_moov = atoms::write_moov(&self.tracks, self.movie_timescale, &self.chapters);
+        let trial_moov = atoms::write_moov(
+            &self.tracks,
+            self.movie_timescale,
+            &self.chapters,
+            &self.metadata,
+        );
         let mut moov_size = trial_moov.len() as u64;
 
         for max_iter in 0..2 {
@@ -853,7 +877,12 @@ impl Mp4Muxer {
                 track.chunk_offsets = orig.iter().map(|&o| o + moov_size).collect();
             }
 
-            let moov = atoms::write_moov(&self.tracks, self.movie_timescale, &self.chapters);
+            let moov = atoms::write_moov(
+                &self.tracks,
+                self.movie_timescale,
+                &self.chapters,
+                &self.metadata,
+            );
             let new_size = moov.len() as u64;
 
             if new_size == moov_size || max_iter == 1 {
@@ -2281,7 +2310,7 @@ mod tests {
             chapter_track: false,
         };
 
-        let moov = atoms::write_moov(&[track], 1000, &[]);
+        let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new());
 
         // Parse moov → mvhd, check it uses version 1
         let inner = parse_top_level_boxes(&moov[8..]); // skip moov header
@@ -3023,5 +3052,44 @@ mod tests {
         ));
 
         std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// Without metadata the muxed bytes must stay exactly what they were
+    /// before metadata support: the golden digest is the pre-change output.
+    #[test]
+    fn test_no_metadata_output_is_byte_identical() {
+        use md5::{Digest, Md5};
+
+        let tmp_path = "/tmp/oxmpeg_test_mp4_no_metadata.mp4";
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout.nb_channels = 2;
+        params.bits_per_coded_sample = 16;
+        params.extradata = vec![0x12, 0x10];
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for i in 0..3u8 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[i; 100]);
+            pkt.stream_index = 0;
+            pkt.pts = i as i64 * 1024;
+            pkt.dts = i as i64 * 1024;
+            pkt.duration = 1024;
+            if i == 0 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).expect("read file");
+        std::fs::remove_file(tmp_path).ok();
+        let digest = Md5::digest(&data);
+        assert_eq!(format!("{digest:x}"), "1fce9e67351a5e6ed53dcab2f73bad61");
     }
 }

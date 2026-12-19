@@ -5,10 +5,12 @@
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::Chapter;
 
 use crate::hvcc;
+use crate::metadata as tags;
 use crate::muxer::TrackState;
 
 // ---------------------------------------------------------------------------
@@ -129,9 +131,14 @@ pub(crate) fn track_movie_duration(track: &TrackState, movie_timescale: u32) -> 
     }
 }
 
-/// Build the complete moov box for all tracks (and chapters, if any).
-pub fn write_moov(tracks: &[TrackState], movie_timescale: u32, chapters: &[Chapter]) -> Vec<u8> {
-    write_moov_inner(tracks, movie_timescale, chapters, false)
+/// Build the complete moov box for all tracks (and chapters/metadata, if any).
+pub fn write_moov(
+    tracks: &[TrackState],
+    movie_timescale: u32,
+    chapters: &[Chapter],
+    metadata: &Metadata,
+) -> Vec<u8> {
+    write_moov_inner(tracks, movie_timescale, chapters, metadata, false)
 }
 
 /// Build the initial moov of a fragmented file: the regular moov plus an
@@ -142,14 +149,16 @@ pub fn write_moov_fragmented(
     tracks: &[TrackState],
     movie_timescale: u32,
     chapters: &[Chapter],
+    metadata: &Metadata,
 ) -> Vec<u8> {
-    write_moov_inner(tracks, movie_timescale, chapters, true)
+    write_moov_inner(tracks, movie_timescale, chapters, metadata, true)
 }
 
 fn write_moov_inner(
     tracks: &[TrackState],
     movie_timescale: u32,
     chapters: &[Chapter],
+    metadata: &Metadata,
     fragmented: bool,
 ) -> Vec<u8> {
     // Compute movie duration (max of all track durations, scaled to movie timescale)
@@ -190,16 +199,154 @@ fn write_moov_inner(
     }
 
     // FFmpeg writes udta after every trak (mov_write_udta_tag in movenc.c).
-    if !chapters.is_empty() {
-        moov_content.extend_from_slice(&write_udta(chapters));
+    let udta = write_udta(chapters, metadata);
+    if !udta.is_empty() {
+        moov_content.extend_from_slice(&udta);
     }
 
     mp4_box(b"moov", &moov_content)
 }
 
-/// Build a udta box holding the Nero chapter list.
-fn write_udta(chapters: &[Chapter]) -> Vec<u8> {
-    mp4_box(b"udta", &write_chpl(chapters))
+/// Build a udta box holding the iTunes metadata (`meta/ilst`) and/or the Nero
+/// chapter list (`chpl`), in movenc.c order. Returns an empty vector when
+/// there is nothing to write, so files without metadata stay byte-identical.
+fn write_udta(chapters: &[Chapter], metadata: &Metadata) -> Vec<u8> {
+    let mut content = Vec::new();
+    content.extend_from_slice(&write_meta(metadata));
+    if !chapters.is_empty() {
+        content.extend_from_slice(&write_chpl(chapters));
+    }
+    if content.is_empty() {
+        return Vec::new();
+    }
+    mp4_box(b"udta", &content)
+}
+
+/// Build the iTunes metadata box `meta` with its `hdlr` and `ilst` children
+/// (`mov_write_meta_tag()` + `mov_write_ilst_tag()` in movenc.c). Returns an
+/// empty vector when no tag maps to an atom.
+fn write_meta(metadata: &Metadata) -> Vec<u8> {
+    let mut ilst = Vec::new();
+
+    for &(atom, key) in tags::MUX_TEXT_TAGS {
+        if let Some(value) = metadata.get(key) {
+            ilst.extend_from_slice(&write_ilst_text(atom, value));
+        }
+    }
+    for &(atom, key) in tags::MUX_INT8_TAGS {
+        if let Some(value) = metadata.get(key) {
+            ilst.extend_from_slice(&write_ilst_int(atom, atoi(value), 1));
+        }
+    }
+    for &(atom, key) in tags::MUX_INT32_TAGS {
+        if let Some(value) = metadata.get(key) {
+            ilst.extend_from_slice(&write_ilst_int(atom, atoi(value), 4));
+        }
+    }
+    if let Some(value) = metadata.get("track") {
+        ilst.extend_from_slice(&write_ilst_trkn(b"trkn", value));
+    }
+    if let Some(value) = metadata.get("disc") {
+        ilst.extend_from_slice(&write_ilst_trkn(b"disk", value));
+    }
+
+    if ilst.is_empty() {
+        return Vec::new();
+    }
+
+    let mut content = Vec::with_capacity(4 + 33 + 8 + ilst.len());
+    content.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    content.extend_from_slice(&write_itunes_hdlr());
+    content.extend_from_slice(&mp4_box(b"ilst", &ilst));
+    mp4_box(b"meta", &content)
+}
+
+/// Handler box of the iTunes metadata list (`mov_write_itunes_hdlr_tag()`).
+fn write_itunes_hdlr() -> Vec<u8> {
+    let mut c = Vec::with_capacity(25);
+    c.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    c.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
+    c.extend_from_slice(b"mdir"); // handler_type
+    c.extend_from_slice(b"appl"); // manufacturer
+    c.extend_from_slice(&0u32.to_be_bytes());
+    c.extend_from_slice(&0u32.to_be_bytes());
+    c.push(0);
+    mp4_box(b"hdlr", &c)
+}
+
+/// One `ilst` text tag: outer atom, then a `data` box with a UTF-8 payload
+/// (`mov_write_string_data_tag()` with long_style = 1).
+fn write_ilst_text(atom: &[u8; 4], value: &str) -> Vec<u8> {
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let mut data = Vec::with_capacity(16 + value.len());
+    data.extend_from_slice(&((16 + value.len()) as u32).to_be_bytes()); // data box size
+    data.extend_from_slice(b"data");
+    data.extend_from_slice(&1u32.to_be_bytes()); // type = UTF-8
+    data.extend_from_slice(&0u32.to_be_bytes()); // locale
+    data.extend_from_slice(value.as_bytes());
+    mp4_box(atom, &data)
+}
+
+/// One `ilst` integer tag with a 1- or 4-byte big-endian payload
+/// (`mov_write_int8_metadata()`).
+fn write_ilst_int(atom: &[u8; 4], value: i64, len: usize) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(len);
+    if len == 4 {
+        payload.extend_from_slice(&(value as u32).to_be_bytes());
+    } else {
+        payload.push(value as u8);
+    }
+    let mut data = Vec::with_capacity(16 + payload.len());
+    data.extend_from_slice(&((16 + payload.len()) as u32).to_be_bytes());
+    data.extend_from_slice(b"data");
+    data.extend_from_slice(&21u32.to_be_bytes()); // type = BE signed integer
+    data.extend_from_slice(&0u32.to_be_bytes()); // locale
+    data.extend_from_slice(&payload);
+    mp4_box(atom, &data)
+}
+
+/// `trkn`/`disk` tag: current number and total as u16 at offsets 2 and 4 of
+/// an 8-byte payload (`mov_write_trkn_tag()`). Skipped when the number is 0.
+fn write_ilst_trkn(atom: &[u8; 4], value: &str) -> Vec<u8> {
+    let (current, total) = match value.split_once('/') {
+        Some((current, total)) => (atoi(current), atoi(total)),
+        None => (atoi(value), 0),
+    };
+    if current == 0 {
+        return Vec::new();
+    }
+    let mut data = Vec::with_capacity(24);
+    data.extend_from_slice(&24u32.to_be_bytes()); // data box size
+    data.extend_from_slice(b"data");
+    data.extend_from_slice(&0u32.to_be_bytes()); // type = binary
+    data.extend_from_slice(&0u32.to_be_bytes()); // locale
+    data.extend_from_slice(&0u16.to_be_bytes());
+    data.extend_from_slice(&(current as u16).to_be_bytes());
+    data.extend_from_slice(&(total as u16).to_be_bytes());
+    data.extend_from_slice(&0u16.to_be_bytes());
+    mp4_box(atom, &data)
+}
+
+/// C `atoi()`: optional sign and decimal digits after leading whitespace.
+fn atoi(text: &str) -> i64 {
+    let mut rest = text.trim_start();
+    let mut sign = 1i64;
+    if let Some(stripped) = rest.strip_prefix('-') {
+        sign = -1;
+        rest = stripped;
+    } else if let Some(stripped) = rest.strip_prefix('+') {
+        rest = stripped;
+    }
+    let mut value = 0i64;
+    for c in rest.chars() {
+        match c.to_digit(10) {
+            Some(d) => value = value.saturating_mul(10).saturating_add(d as i64),
+            None => break,
+        }
+    }
+    sign * value
 }
 
 /// Build the Nero chapter list box (`mov_write_chpl_tag()` in movenc.c).
@@ -1345,6 +1492,46 @@ mod tests {
             0x00, 0x01, 0x00, 0x00, // media rate 1.0
         ];
         assert_eq!(edts, expected);
+    }
+
+    /// Byte layout must match FFmpeg's mov_write_udta_tag(): udta > meta
+    /// (version/flags 0) > hdlr (mdir/appl) > ilst > ©nam > data (UTF-8).
+    #[test]
+    fn itunes_ilst_matches_ffmpeg_layout() {
+        let mut metadata = Metadata::new();
+        metadata.set("title", "T");
+        let udta = write_udta(&[], &metadata);
+
+        assert_eq!(udta.len(), 86);
+        assert_eq!(&udta[0..4], &86u32.to_be_bytes());
+        assert_eq!(&udta[4..8], b"udta");
+        assert_eq!(&udta[8..12], &78u32.to_be_bytes());
+        assert_eq!(&udta[12..16], b"meta");
+        assert_eq!(&udta[16..20], &[0u8; 4]); // version + flags
+        assert_eq!(&udta[20..24], &33u32.to_be_bytes());
+        assert_eq!(&udta[24..28], b"hdlr");
+        assert_eq!(&udta[36..40], b"mdir");
+        assert_eq!(&udta[40..44], b"appl");
+        assert_eq!(udta[52], 0);
+        assert_eq!(&udta[53..57], &33u32.to_be_bytes());
+        assert_eq!(&udta[57..61], b"ilst");
+        assert_eq!(&udta[61..65], &25u32.to_be_bytes());
+        assert_eq!(&udta[65..69], b"\xa9nam");
+        assert_eq!(&udta[69..73], &17u32.to_be_bytes());
+        assert_eq!(&udta[73..77], b"data");
+        assert_eq!(&udta[77..81], &1u32.to_be_bytes()); // type = UTF-8
+        assert_eq!(&udta[81..85], &0u32.to_be_bytes()); // locale
+        assert_eq!(udta[85], b'T');
+    }
+
+    /// No mappable metadata and no chapters must not add a udta box, so the
+    /// output stays byte-identical to the pre-metadata muxer.
+    #[test]
+    fn no_metadata_writes_no_udta() {
+        assert!(write_udta(&[], &Metadata::new()).is_empty());
+        let mut metadata = Metadata::new();
+        metadata.set("encoder", "x"); // demux-only key, not written back
+        assert!(write_udta(&[], &metadata).is_empty());
     }
 
     #[test]
