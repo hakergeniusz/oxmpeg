@@ -79,6 +79,7 @@ pub enum CodecId {
     SubPgs = 0x17006, // AV_CODEC_ID_HDMV_PGS_SUBTITLE
     SubSrt = 0x17008,
     SubWebvtt = 0x17012,
+    SubTtml = 0x17018, // AV_CODEC_ID_TTML
 }
 
 impl CodecId {
@@ -151,6 +152,7 @@ impl CodecId {
             CodecId::SubPgs => "hdmv_pgs_subtitle",
             CodecId::SubSrt => "srt",
             CodecId::SubWebvtt => "webvtt",
+            CodecId::SubTtml => "ttml",
         }
     }
 
@@ -226,6 +228,7 @@ impl CodecId {
             "hdmv_pgs_subtitle" | "pgs" => Self::SubPgs,
             "srt" | "subrip" => Self::SubSrt,
             "webvtt" => Self::SubWebvtt,
+            "ttml" => Self::SubTtml,
             _ => return None,
         };
         Some(id)
@@ -306,6 +309,7 @@ mod tests {
             CodecId::SubPgs,
             CodecId::SubSrt,
             CodecId::SubWebvtt,
+            CodecId::SubTtml,
         ];
         for id in all {
             assert_eq!(
@@ -340,6 +344,15 @@ mod tests {
         // that starts at AV_CODEC_ID_FIRST_SUBTITLE = 0x17000.
         assert_eq!(CodecId::SubPgs as u32, 0x17006);
         assert_eq!(CodecId::SubPgs.name(), "hdmv_pgs_subtitle");
+    }
+
+    #[test]
+    fn ttml_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_TTML sits after HDMV_TEXT_SUBTITLE in the subtitle
+        // block that starts at AV_CODEC_ID_FIRST_SUBTITLE = 0x17000.
+        assert_eq!(CodecId::SubTtml as u32, 0x17018);
+        assert_eq!(CodecId::SubTtml.name(), "ttml");
+        assert_eq!(CodecId::from_name("ttml"), Some(CodecId::SubTtml));
     }
 
     #[test]

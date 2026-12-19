@@ -6,13 +6,19 @@
 //! subtitle decoder as one packet, with the timing line's timestamps turned
 //! into the packet pts/duration (millisecond time base).
 //!
+//! The TTML demuxer parses the XML document (`<tt><body><div><p>`) per the
+//! W3C TTML specification, since FFmpeg ships only a TTML muxer. Each
+//! paragraph becomes one plain-text packet with its resolved timing.
+//!
 //! Every demuxer registers itself through `inventory`. The oxmpeg CLI links
 //! this crate so `-i in.srt` opens a SubRip file, and the SRT decoder
 //! (`oxmpeg-subtitle-oxideav`) turns the packets into cue frames.
 
 mod srt;
+mod ttml;
 
 pub use srt::SrtDemuxer;
+pub use ttml::TtmlDemuxer;
 
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_format::io::BufferedIo;
@@ -84,6 +90,55 @@ fn parse_timestamp(text: &str) -> Option<i64> {
     let seconds: i64 = parts.next()?.trim().parse().ok()?;
     let millis: i64 = parts.next().unwrap_or("0").trim().parse().ok()?;
     Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + millis)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::SeekFrom;
+
+    use oxmpeg_core::error::{Error, Result};
+    use oxmpeg_format::io::IoContext;
+
+    /// In-memory, read-only I/O context for demuxer tests.
+    pub struct MemoryIo {
+        pub data: Vec<u8>,
+        pub pos: usize,
+    }
+
+    impl IoContext for MemoryIo {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = (self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn write(&mut self, _buf: &[u8]) -> Result<usize> {
+            Err(Error::InvalidData)
+        }
+
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            let new_pos = match pos {
+                SeekFrom::Start(p) => p as i64,
+                SeekFrom::End(off) => self.data.len() as i64 + off,
+                SeekFrom::Current(off) => self.pos as i64 + off,
+            };
+            self.pos = new_pos.max(0) as usize;
+            Ok(self.pos as u64)
+        }
+
+        fn tell(&mut self) -> Result<u64> {
+            Ok(self.pos as u64)
+        }
+
+        fn size(&mut self) -> Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+    }
 }
 
 #[cfg(test)]
