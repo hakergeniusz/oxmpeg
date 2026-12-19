@@ -64,6 +64,52 @@ impl Picture {
             }
         }
     }
+
+    /// Save the samples a transform-tree trial can modify: the `size` square
+    /// luma region at `(x, y)` and its co-sited half-size chroma regions.
+    ///
+    /// Rollback only has to undo writes inside the TU's own footprint, so a
+    /// region snapshot replaces the full-picture clone that used to back every
+    /// trial.
+    pub fn save_region(&self, x: usize, y: usize, size: usize) -> RegionSnapshot {
+        let sizes = [size, size / 2, size / 2];
+        let planes = [0, 1, 2].map(|c| {
+            let s = sizes[c];
+            let stride = self.widths[c];
+            let (cx, cy) = (x >> usize::from(c > 0), y >> usize::from(c > 0));
+            let mut out = Vec::with_capacity(s * s);
+            for j in 0..s {
+                out.extend_from_slice(&self.planes[c][(cy + j) * stride + cx..][..s]);
+            }
+            out
+        });
+        RegionSnapshot { x, y, size, planes }
+    }
+
+    /// Put a [`Picture::save_region`] snapshot back.
+    pub fn restore_region(&mut self, snapshot: &RegionSnapshot) {
+        let sizes = [snapshot.size, snapshot.size / 2, snapshot.size / 2];
+        for c in 0..3 {
+            let s = sizes[c];
+            let stride = self.widths[c];
+            let (cx, cy) = (
+                snapshot.x >> usize::from(c > 0),
+                snapshot.y >> usize::from(c > 0),
+            );
+            for j in 0..s {
+                let src = &snapshot.planes[c][j * s..][..s];
+                self.planes[c][(cy + j) * stride + cx..][..s].copy_from_slice(src);
+            }
+        }
+    }
+}
+
+/// Saved samples of one square TU region, see [`Picture::save_region`].
+pub struct RegionSnapshot {
+    x: usize,
+    y: usize,
+    size: usize,
+    planes: [Vec<u16>; 3],
 }
 
 /// `MIN_TB_ADDR_ZS(x, y)` for signed TB coordinates (see

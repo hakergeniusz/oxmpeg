@@ -147,6 +147,49 @@ flat samples at 999 Hz. Top self time: `hevc_dsp::transform::idct` 25.70%,
 `hevc_dsp::intra::pred_planar` 2.95%, `adler32::Adler32::write_slice` 2.53%.
 The transform is the clear HEVC hotspot.
 
+## HEVC encoder: full-state clone removal (2026-12-19, at `7585cb7`)
+
+First HEVC **encoder** profile in this file. Input: `food_352x288_4f.yuv`
+(352x288 yuv420p, 4 frames = 1 I + 3 P, one frame decoded from FATE's
+`food.hevc` and repeated), default encoder options, `OXMPEG_THREADS=1`,
+release `oxmpeg-cli`, 12th Gen Intel i5-12400F. Method: flat
+`perf record -e cpu-clock -F 999` (call-graph recording is still refused on
+this machine), `perf stat` for hardware counters, `hyperfine --warmup 2
+--runs 10` for wall time.
+
+Baseline top self-time: **39.76% libc `memmove`** (`rep movsb` at
+`libc.so.6+0x176a87`), `transform::forward` 12.04%, `inter::put_luma` 5.12%,
+`transform::quantize`'s `Vec<i32>` collect 3.78%, `choose_luma` 2.35%,
+`pred_angular::<3>` 1.89%, `inter::motion_estimate` 1.85%.
+
+The memmove source was full parse-state copying for RD rollback: `plan_tu`
+cloned the whole `Picture` (twice per transform-tree node) and the coding-tree
+and minimum-CB decisions cloned the whole `SliceCoder` twice per alternative.
+The fix keeps the same decisions but copies only what a trial can modify:
+
+- `Picture::save_region`/`restore_region`: a TU trial only writes inside its
+  own square footprint, so `plan_tu` (and the NxN PU probe) snapshot that
+  region (luma plus co-sited half-size chroma) instead of the picture.
+- The whole-CU and 2Nx2N-vs-NxN comparisons park the loser state in the
+  existing `saved` buffer and switch with `std::mem::swap` (pointer moves)
+  instead of materialising a second full clone.
+
+| Metric (same clip) | Before | After | Delta |
+|---|---:|---:|---:|
+| Instructions (median of 3) | 20,784,087,019 | 20,692,489,760 | -0.44% |
+| Cycles (median of 3) | 8,886,751,203 | 4,995,786,836 | -43.8% |
+| Wall time (hyperfine mean) | 2.146 s | 1.180 s | -45.0% |
+| Peak RSS | 14.7 MiB | 19.2 MiB | +30.7% |
+
+Instructions barely move: `rep movsb` is one instruction that stalls on
+memory, so the win shows up in cycles, not in the retired-instruction count.
+After the fix the profile is `transform::forward` 19.16%, `inter::put_luma`
+10.01%, `quantize` collect 6.16%, `choose_luma` 5.99%, libc memmove 5.13%.
+
+Output is bit-identical: `out.hevc` md5 `7c0a21d83884ee177503b6b616dd674d`
+before and after. The full-DCT `transform::forward` is now the top named
+hotspot.
+
 ## Tried and rejected (2026-12-12)
 
 Guarding the trace-only coefficient summary in `cavlc.rs` with

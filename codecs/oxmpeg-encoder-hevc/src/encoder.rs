@@ -825,7 +825,7 @@ impl<'a> SliceCoder<'a> {
         let lambda2 = self.lambda2();
 
         // Alternative 1: the whole CU.
-        let saved = self.clone();
+        let mut saved = self.clone();
         let rate0 = self.rate_state();
         self.encode_bin(
             ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize,
@@ -833,10 +833,11 @@ impl<'a> SliceCoder<'a> {
         );
         self.encode_cu(x0, y0, log2, depth);
         let cost_whole = self.cu_sse(x0, y0, log2) as f64 + lambda2 * self.rate_delta(rate0);
-        let state_whole = self.clone();
-
+        // Park the whole-CU state in `saved` and rewind to the pre-CU state
+        // for the split trial: swapping moves the buffers' pointers, it does
+        // not copy the parse state.
+        std::mem::swap(self, &mut saved);
         // Alternative 2: split into four children coded in z-order.
-        *self = saved;
         let rate0 = self.rate_state();
         self.encode_bin(
             ctx::SPLIT_CODING_UNIT_FLAG_OFFSET + left_deeper as usize + above_deeper as usize,
@@ -851,7 +852,8 @@ impl<'a> SliceCoder<'a> {
         let cost_split = distortion as f64 + lambda2 * self.rate_delta(rate0);
 
         if cost_whole <= cost_split {
-            *self = state_whole;
+            // `saved` holds the whole-CU state; take it back by swapping.
+            std::mem::swap(self, &mut saved);
         }
     }
 
@@ -944,20 +946,20 @@ impl<'a> SliceCoder<'a> {
             IntraPart::Auto => {}
         }
         let lambda2 = self.lambda2();
-        let saved = self.clone();
+        let mut saved = self.clone();
 
         let rate0 = self.rate_state();
         self.encode_intra_2nx2n_part(x0, y0, log2);
         let cost_2nx2n = self.cu_sse(x0, y0, log2) as f64 + lambda2 * self.rate_delta(rate0);
-        let state_2nx2n = self.clone();
+        // Park the 2Nx2N state in `saved` and rewind by swapping pointers.
+        std::mem::swap(self, &mut saved);
 
-        *self = saved;
         let rate0 = self.rate_state();
         self.encode_intra_nxn(x0, y0, log2);
         let cost_nxn = self.cu_sse(x0, y0, log2) as f64 + lambda2 * self.rate_delta(rate0);
 
         if cost_2nx2n <= cost_nxn {
-            *self = state_2nx2n;
+            std::mem::swap(self, &mut saved);
         }
     }
 
@@ -994,7 +996,7 @@ impl<'a> SliceCoder<'a> {
         // like the decoder's luma_intra_pred_mode(); the picture is rolled
         // back afterwards because the transform-tree planner re-predicts the
         // children itself.
-        let pic_before = self.pic.clone();
+        let pic_before = self.pic.save_region(x0, y0, 1usize << log2);
         let mut modes = [0u8; 4];
         let mut cands = [[0u8; 3]; 4];
         for (k, &(dx, dy)) in offsets.iter().enumerate() {
@@ -1021,7 +1023,7 @@ impl<'a> SliceCoder<'a> {
             );
             modes[k] = mode;
         }
-        self.pic = pic_before;
+        self.pic.restore_region(&pic_before);
 
         // intra_prediction_unit(): every prev flag first, then one mode each.
         for k in 0..4 {
@@ -2237,7 +2239,9 @@ impl<'a> SliceCoder<'a> {
         // Intra NxN forces the luma split at the CU root, like the decoder's
         // intra_split (max_transform_hierarchy_depth_intra + 1).
         let force_split = matches!(pred, TuPred::IntraNxn { .. }) && log2 == 3;
-        let saved = self.pic.clone();
+        // A trial only writes inside the TU footprint, so roll back with a
+        // region snapshot instead of a full-picture copy.
+        let saved = self.pic.save_region(x0, y0, 1usize << log2);
         let mut leaf = None;
         let mut leaf_cost = f64::INFINITY;
         if !force_split {
@@ -2248,7 +2252,7 @@ impl<'a> SliceCoder<'a> {
             }
             leaf = Some(l);
         }
-        self.pic = saved.clone();
+        self.pic.restore_region(&saved);
         let half = 1usize << (log2 - 1);
         let mut children = Vec::with_capacity(4);
         // The node's chroma CBFs are only known after its children are
@@ -2319,7 +2323,7 @@ impl<'a> SliceCoder<'a> {
             return split;
         }
         let leaf = leaf.expect("a non-forced node planned a leaf");
-        self.pic = saved;
+        self.pic.restore_region(&saved);
         self.commit_tu(&leaf);
         leaf
     }
