@@ -53,6 +53,9 @@ pub struct Vp9Encoder {
     tx_select: bool,
     /// Lambda scale (percent) for the transform-size part of the RD search.
     tx_lambda_pct: u32,
+    /// Distortion-per-bit weighting mode for the RD searches: 1 = libvpx
+    /// qindex formula scaled to SSE units (default), 0 = legacy (`0.85 * ac_quant^2`).
+    rd_lambda: u64,
     /// Whether frames after the first may be coded as inter P-frames. Off
     /// forces every frame to be an intra keyframe (the M4 behaviour).
     inter: bool,
@@ -108,6 +111,11 @@ impl Vp9Encoder {
             .get_i64("tx_lambda_pct")
             .unwrap_or(100)
             .clamp(0, 10000) as u32;
+        let rd_lambda = builder
+            .options
+            .get_i64("rd_lambda")
+            .unwrap_or(1)
+            .clamp(0, 1) as u64;
         let inter = builder.options.get_i64("inter").unwrap_or(1) != 0;
         let adapt = builder.options.get_i64("adapt").unwrap_or(1) != 0;
         let golden_interval = builder
@@ -121,6 +129,7 @@ impl Vp9Encoder {
             qp,
             tx_select,
             tx_lambda_pct,
+            rd_lambda,
             inter,
             adapt,
             golden: None,
@@ -239,6 +248,7 @@ impl Vp9Encoder {
                     &src,
                     self.tx_select,
                     self.tx_lambda_pct,
+                    self.rd_lambda,
                     None,
                     &self.prob_ctx,
                     &self.coef_ctx,
@@ -270,6 +280,7 @@ impl Vp9Encoder {
                     &src,
                     self.tx_select,
                     self.tx_lambda_pct,
+                    self.rd_lambda,
                     Some(&inter),
                     &self.prob_ctx,
                     &self.coef_ctx,
