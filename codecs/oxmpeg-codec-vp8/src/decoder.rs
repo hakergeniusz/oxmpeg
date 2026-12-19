@@ -41,6 +41,9 @@ pub struct Vp8Decoder {
     probs: Probabilities,
     /// Loop-filter deltas persist across frames when `update` is not signalled.
     lf_delta: LfDelta,
+    /// Segmentation state persisted across frames (FFmpeg keeps it in
+    /// VP8Context). Reset on keyframes from the header parse.
+    segmentation: Segmentation,
     refs: References,
     width: u32,
     height: u32,
@@ -63,6 +66,7 @@ impl Vp8Decoder {
             },
             probs: crate::header::initial_probabilities(),
             lf_delta: LfDelta::default(),
+            segmentation: Segmentation::default(),
             refs: References::new(),
             width: 0,
             height: 0,
@@ -76,7 +80,14 @@ impl Vp8Decoder {
             info,
             coder,
             coeff_partitions,
-        } = decode_frame_header(data, &self.probs, &self.lf_delta, self.width, self.height)?;
+        } = decode_frame_header(
+            data,
+            &self.probs,
+            &self.lf_delta,
+            &self.segmentation,
+            self.width,
+            self.height,
+        )?;
 
         debug!(
             keyframe = info.keyframe,
@@ -309,6 +320,10 @@ impl Vp8Decoder {
             self.probs = info.probs.clone();
         }
         self.lf_delta = info.lf_delta;
+        // Segmentation feature data (base quantiser, filter level, absolute
+        // flag) persists across interframes that do not signal an update
+        // (FFmpeg keeps it in VP8Context.segmentation).
+        self.segmentation = info.segmentation;
 
         if !info.invisible {
             let mut frame = cur.to_frame(pts, self.params.time_base);
@@ -454,6 +469,7 @@ fn predict_inter(
             bh,
             mv,
             epel,
+            info.profile,
         );
     };
 
@@ -477,7 +493,13 @@ fn predict_inter(
                         }
                     }
                     let round = |v: i32| -> i32 { (v + 2 + (v >> 31)) >> 2 };
-                    let uvmv = Mv::new(round(sx) as i16, round(sy) as i16);
+                    let mut uvmv = Mv::new(round(sx) as i16, round(sy) as i16);
+                    if info.profile == 3 {
+                        // FFmpeg masks the chroma MV to integer pel for
+                        // profile 3 (vp8.c inter_predict, 4x4 split path).
+                        uvmv.x &= !7;
+                        uvmv.y &= !7;
+                    }
                     let cmx = (uvmv.x as i32 & 7) as usize;
                     let cmy = (uvmv.y as i32 & 7) as usize;
                     let cx = ((x_off >> 1) + 4 * x) as i32 + (uvmv.x as i32 >> 3);
@@ -650,6 +672,7 @@ impl Decoder for Vp8Decoder {
         self.refs.clear();
         self.probs = crate::header::initial_probabilities();
         self.lf_delta = LfDelta::default();
+        self.segmentation = Segmentation::default();
         self.width = 0;
         self.height = 0;
     }
