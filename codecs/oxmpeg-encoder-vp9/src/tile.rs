@@ -23,7 +23,7 @@ use oxmpeg_codec_vp9::header::FrameHeader;
 use oxmpeg_codec_vp9::loopfilter::loop_filter_frame;
 use oxmpeg_codec_vp9::mvs::{MvSearchCtx, find_ref_mvs};
 use oxmpeg_codec_vp9::prob::{CoefProbArray, CountContext};
-use oxmpeg_codec_vp9::quant::get_ac_quant;
+use oxmpeg_codec_vp9::quant::{get_ac_quant, get_dc_quant};
 use oxmpeg_codec_vp9::recon::{FrameBuffer, Plane};
 use oxmpeg_codec_vp9::refs::MvRefPair;
 use oxmpeg_codec_vp9::types::{BlockPartition, BlockSize, IntraMode, ProbContext, TxSize};
@@ -142,8 +142,7 @@ struct FrameParams<'a> {
     tx8p: [u8; 2],
     tx16p: [[u8; 2]; 2],
     tx32p: [[u8; 3]; 2],
-    /// Distortion per bit for the partition and mode searches
-    /// (`0.85 * ac_q^2`).
+    /// Distortion per bit for the partition and mode searches.
     lambda: f64,
     /// Lambda scale (percent) for the transform-size decision.
     tx_lambda_pct: u32,
@@ -255,6 +254,29 @@ fn write_tx_size(
     }
 }
 
+/// Distortion-per-bit weight for the partition and mode searches.
+///
+/// `mode == 0` keeps the legacy heuristic `0.85 * ac_quant(qp)^2`.
+///
+/// `mode == 1` applies libvpx's lambda scaled to this encoder's units.
+/// libvpx computes `rdmult = dc_quant^2 * (factor + 0.001 * qindex)` with
+/// `factor` 4.35 for key frames, 4.25 for golden-frame refreshes and 4.15
+/// otherwise, then compares candidates with
+/// `RDCOST = rate_512 * rdmult / 2^9 + dist * 2^7`, where `rate_512` is the
+/// cost in units of 1/512 bit and `dist = 16 * SSE`. Rearranged to
+/// `SSE + rate * lambda` that is `lambda = rdmult / (16 * 2^7)`. Golden frames
+/// use the inter factor here; the encoder never refreshes golden outside a
+/// small fraction of frames and the difference is 2.4%.
+fn rd_lambda_sse_per_bit(qp: u8, is_keyframe: bool, mode: u64) -> f64 {
+    if mode == 1 {
+        let q = f64::from(get_dc_quant(qp, 0, 8));
+        let factor = if is_keyframe { 4.35 } else { 4.15 };
+        (q * q * (factor + 0.001 * f64::from(qp))) / 2048.0
+    } else {
+        0.85 * f64::from(get_ac_quant(qp, 0, 8)).powi(2)
+    }
+}
+
 /// Write the tile bitstream for one frame.
 ///
 /// `inter` selects the frame type: `None` writes an intra keyframe, `Some`
@@ -269,6 +291,7 @@ pub(crate) fn write_tile(
     src: &SourceFrame<'_>,
     tx_select: bool,
     tx_lambda_pct: u32,
+    rd_lambda: u64,
     inter: Option<&InterFrame<'_>>,
     prob: &ProbContext,
     coef: &CoefProbArray,
@@ -314,7 +337,7 @@ pub(crate) fn write_tile(
         tx8p: probs.tx8p,
         tx16p: probs.tx16p,
         tx32p: probs.tx32p,
-        lambda: 0.85 * f64::from(get_ac_quant(qp, 0, 8)).powi(2),
+        lambda: rd_lambda_sse_per_bit(qp, is_keyframe, rd_lambda),
         tx_lambda_pct,
     };
 
@@ -2270,6 +2293,7 @@ mod tests {
                 &src,
                 true,
                 100,
+                0,
                 None,
                 &default_prob_context(),
                 &oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS,
