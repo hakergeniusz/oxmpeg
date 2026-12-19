@@ -55,6 +55,16 @@ pub(crate) struct OggDemuxer {
     /// accumulating durations; our thin `InputContext` has no such layer, so
     /// the demuxer reproduces it here for bit-exact framecrc parity.
     next_pts: Vec<i64>,
+    /// Stream slots claimed by the BOS pages of the current link. A link's
+    /// BOS pages are contiguous, so the claims are dropped on the first
+    /// non-BOS page. Used to map a new link's streams onto the existing ones.
+    link_claimed: Vec<bool>,
+    /// Timestamp continuation for a stream replaced by a new link: pending
+    /// until the link's first kept timestamp, then the offset added to it.
+    /// A chained link restarts its granule timeline at zero; the offset keeps
+    /// the stream timeline continuous across the link boundary.
+    chain_pending: Vec<bool>,
+    chain_offset: Vec<i64>,
     /// Attached-picture packets from `METADATA_BLOCK_PICTURE` comments. FFmpeg
     /// queues these in `avformat_queue_attached_pictures()`; we drain them
     /// first because `read_packet()` has no cross-stream DTS interleaving and
@@ -71,12 +81,34 @@ impl OggDemuxer {
             headers: false,
             header_read: false,
             next_pts: Vec::new(),
+            link_claimed: Vec::new(),
+            chain_pending: Vec::new(),
+            chain_offset: Vec::new(),
             pending_pictures: VecDeque::new(),
         }
     }
 
     fn find_stream(&self, serial: u32) -> Option<usize> {
         self.streams.iter().position(|s| s.serial == serial)
+    }
+
+    /// `ogg_replace_stream()`: map a BOS page of a new link onto one of the
+    /// existing stream slots. Prefer an unclaimed slot with the same codec;
+    /// otherwise take the next unclaimed slot, which the caller's codec check
+    /// then rejects like FFmpeg does. Returns `None` when the link has more
+    /// streams than the file was opened with.
+    fn claim_link_slot(&mut self, codec: CodecKind) -> Option<usize> {
+        if self.link_claimed.len() < self.streams.len() {
+            self.link_claimed.resize(self.streams.len(), false);
+        }
+        let idx = self
+            .streams
+            .iter()
+            .enumerate()
+            .position(|(i, s)| !self.link_claimed[i] && s.codec == Some(codec))
+            .or_else(|| self.link_claimed.iter().position(|claimed| !claimed))?;
+        self.link_claimed[idx] = true;
+        Some(idx)
     }
 
     fn data_packets_seen(&self) -> bool {
@@ -147,17 +179,34 @@ impl OggDemuxer {
             return Ok(PageResult::Skip);
         }
 
+        // A link's BOS pages are contiguous, so a non-BOS page ends the run
+        // and releases the slots for the next link.
+        if flags & OGG_FLAG_BOS == 0 {
+            self.link_claimed.fill(false);
+        }
+
         let idx = if let Some(idx) = self.find_stream(serial) {
             idx
-        } else if self.data_packets_seen() {
-            // Typical webradio situation: a new stream replaces the old one.
-            if self.streams.len() != 1 {
+        } else if self.data_packets_seen() && self.header_read {
+            // A new link starts (chained stream, webradio): its BOS pages
+            // replace the streams of the previous link in place, so the
+            // stream list published by read_header() stays valid. Before the
+            // header is fully read, a BOS page still describes a new stream
+            // of the same link (some muxers do not group all BOS pages first).
+            let Some(codec) = find_codec(&payload) else {
+                debug!(serial, "Cannot identify new stream");
+                return Err(Error::InvalidData);
+            };
+            let Some(idx) = self.claim_link_slot(codec) else {
                 return Err(Error::PatchwelcomeNotImplemented);
-            }
-            if find_codec(&payload).is_none() {
+            };
+            let s = &mut self.streams[idx];
+            if s.codec != Some(codec) {
+                // FFmpeg rejects a link whose codec differs from the one the
+                // stream was opened with (AVStream parameters are fixed).
+                debug!(serial, ?codec, old = ?s.codec, "Codec changed across links");
                 return Err(Error::InvalidData);
             }
-            let s = &mut self.streams[0];
             s.serial = serial;
             s.lastpts = 0;
             s.lastdts = 0;
@@ -165,7 +214,9 @@ impl OggDemuxer {
             s.start_trimming = 0;
             s.end_trimming = 0;
             s.replace = true;
-            0
+            self.chain_pending[idx] = true;
+            self.chain_offset[idx] = 0;
+            idx
         } else {
             self.streams.push(OggStream::new(serial));
             self.streams.len() - 1
@@ -525,6 +576,9 @@ impl Demuxer for OggDemuxer {
         compute_chapters_end(&mut chapters, 0, 0);
 
         self.next_pts = vec![NOPTS; self.streams.len()];
+        self.link_claimed = vec![false; self.streams.len()];
+        self.chain_pending = vec![false; self.streams.len()];
+        self.chain_offset = vec![0; self.streams.len()];
         let _ = OGG_FLAG_EOS;
         self.header_read = true;
         Ok(DemuxerHeader {
@@ -563,6 +617,25 @@ impl Demuxer for OggDemuxer {
             self.streams[idx].replace = false;
             pts = NOPTS;
             dts = Some(NOPTS);
+        } else if self.chain_pending[idx] && pts != NOPTS {
+            // The first timestamp kept from the new link anchors its timeline.
+            // Links restart their granule positions at zero, so when that
+            // timestamp falls behind the stream timeline, shift the whole
+            // link forward by the difference (its "previous chain duration").
+            if self.next_pts[idx] != NOPTS && pts < self.next_pts[idx] {
+                self.chain_offset[idx] = self.next_pts[idx] - pts;
+            }
+            self.chain_pending[idx] = false;
+        }
+        if !self.chain_pending[idx] && self.chain_offset[idx] != 0 {
+            if pts != NOPTS {
+                pts = pts.saturating_add(self.chain_offset[idx]);
+            }
+            if let Some(d) = dts
+                && d != NOPTS
+            {
+                dts = Some(d.saturating_add(self.chain_offset[idx]));
+            }
         }
 
         // Mirror `av_read_frame()`'s compute_pkt_fields(): missing timestamps

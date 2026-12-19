@@ -193,6 +193,27 @@ when passing timestamps to symphonia, we cast `i64` to `u64` which wraps
 negative values. This could cause issues for files with negative DTS, but
 is safe for typical audio files.
 
+## Ogg Chained Links
+
+### Multistream chained Ogg files
+
+**FFmpeg**: when a new link's BOS page carries an unknown serial,
+`ogg_replace_stream()` only supports files with a single logical stream and
+otherwise reports "Changing stream parameters in multistream ogg" and stops
+demuxing (`AVERROR_PATCHWELCOME`). Single-stream links are replaced in place
+and their timestamps continue through `av_read_frame()`.
+
+**Oxmpeg**: each BOS page of a new link is mapped onto the existing stream
+slot with the same codec, so a chained file whose links share their stream
+layout is demuxed to the end while the stream list from `read_header()` stays
+valid. Timestamps continue across the link boundary: when a link restarts its
+granule timeline at zero, its packets are shifted by the previous link's
+duration. A link whose codec cannot be mapped onto an open stream is rejected,
+as in FFmpeg.
+
+**Impact**: multistream chained files return all packets instead of stopping
+at the second link. Single-stream chained files stay bit-exact with FFmpeg.
+
 ## Exp-Golomb Overflow Behavior
 
 ### Signed exp-Golomb at extreme ue values
