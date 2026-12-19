@@ -16,6 +16,13 @@
 //!   Cues               (keyframe index, seekable output only)
 //! ```
 //!
+//! Live / streaming output (non-seekable IO, or `live=1`) mirrors FFmpeg's
+//! `is_live`/`IS_SEEKABLE` path: the Segment and every Cluster keep an
+//! unknown size, blocks are written and flushed as they arrive so a reader
+//! can play while the file grows, no SeekHead/Tags/Cues/Duration are
+//! written, and clusters roll over at the smaller streaming limits
+//! (1 second / 32 KiB instead of 5 seconds / 5 MiB).
+//!
 //! WebVTT subtitle packets carry cue text only. For
 //! D_WEBVTT/SUBTITLES, the muxer owns FFmpeg's id/settings/text block
 //! framing: the optional identifier and settings come from packet side
@@ -62,6 +69,10 @@ const CRC_VALUE_OFFSET: usize = 2;
 const CLUSTER_TIME_LIMIT: i64 = 5000;
 /// Start a new cluster after five megabytes of cluster payload.
 const CLUSTER_SIZE_LIMIT: i64 = 5 * 1024 * 1024;
+/// Live/streaming cluster limits, from FFmpeg's non-seekable defaults:
+/// one second and 32 KiB keep latency low when the output cannot be indexed.
+const LIVE_CLUSTER_TIME_LIMIT: i64 = 1000;
+const LIVE_CLUSTER_SIZE_LIMIT: i64 = 32 * 1024;
 /// For video, start a new cluster on a keyframe once 4 KiB have accumulated.
 const VIDEO_KEYFRAME_CLUSTER_LIMIT: i64 = 4 * 1024;
 
@@ -257,7 +268,12 @@ struct CuePoint {
 struct MatroskaMuxer {
     mode: Mode,
     tracks: Vec<Track>,
+    /// Effective seekability: the IO can seek and `live=1` was not
+    /// requested (FFmpeg's `IS_SEEKABLE`). When false the muxer writes the
+    /// live/streaming layout described in the module docs.
     seekable: bool,
+    /// `live=1` was requested: stream even when the output is seekable.
+    live: bool,
     timestamp_scale: i64,
 
     segment_content_start: u64,
@@ -277,11 +293,16 @@ struct MatroskaMuxer {
     cluster_pos: u64,
     cluster_pts: i64,
     cluster_open: bool,
+    /// Bytes already streamed out for the current Cluster (live mode only),
+    /// tracked because `cluster` is drained after every block.
+    cluster_bytes: i64,
 
     cues: Vec<CuePoint>,
     chapters: Vec<Chapter>,
     duration: i64,
     header_written: bool,
+    /// Applied options, for introspection.
+    options: Vec<(String, String)>,
 }
 
 impl MatroskaMuxer {
@@ -290,6 +311,7 @@ impl MatroskaMuxer {
             mode,
             tracks: Vec::new(),
             seekable: false,
+            live: false,
             timestamp_scale: DEFAULT_TIMECODE_SCALE,
             segment_content_start: 0,
             seekhead_pos: 0,
@@ -307,10 +329,12 @@ impl MatroskaMuxer {
             cluster_pos: 0,
             cluster_pts: 0,
             cluster_open: false,
+            cluster_bytes: 0,
             cues: Vec::new(),
             chapters: Vec::new(),
             duration: 0,
             header_written: false,
+            options: Vec::new(),
         }
     }
 
@@ -347,7 +371,11 @@ impl MatroskaMuxer {
     /// Build the Info master with a floating-point Duration element.
     /// Returns the buffer and the offset of the Duration element (FFmpeg's
     /// `mkv->duration_offset`), which is always eleven bytes long.
-    fn build_info(&self, duration: i64) -> (Vec<u8>, usize) {
+    ///
+    /// `duration` is `None` for live output: FFmpeg's `mkv_write_info()`
+    /// skips the Duration element entirely when `is_live`, and a reader
+    /// treats the absent element as an unknown duration.
+    fn build_info(&self, duration: Option<i64>) -> (Vec<u8>, usize) {
         let mut buf = Vec::new();
         if self.mode.write_crc() {
             put_crc_placeholder(&mut buf);
@@ -356,8 +384,10 @@ impl MatroskaMuxer {
         put_binary(&mut buf, ID_MUXING_APP, LIBAVFORMAT_IDENT.as_bytes());
         put_binary(&mut buf, ID_WRITING_APP, LIBAVFORMAT_IDENT.as_bytes());
         let offset = buf.len();
-        // FFmpeg writes the duration directly in file-clock ticks.
-        put_float(&mut buf, ID_DURATION, duration as f64);
+        if let Some(duration) = duration {
+            // FFmpeg writes the duration directly in file-clock ticks.
+            put_float(&mut buf, ID_DURATION, duration as f64);
+        }
         (buf, offset)
     }
 
@@ -625,6 +655,17 @@ impl MatroskaMuxer {
         if !self.cluster_open {
             return Ok(());
         }
+        if !self.seekable {
+            // Live Cluster: it was opened with an unknown size and its
+            // children were already streamed out, so ending it only means
+            // stopping here. The next Cluster element (or EOF) terminates
+            // it for the reader.
+            self.drain_cluster(io)?;
+            io.flush()?;
+            self.cluster_open = false;
+            self.cluster_bytes = 0;
+            return Ok(());
+        }
         if self.cluster_crc_offset.take().is_some() {
             Self::finish_crc(&mut self.cluster);
         }
@@ -647,18 +688,40 @@ impl MatroskaMuxer {
     /// Start a fresh Cluster for a packet at `ts`.
     fn start_cluster(&mut self, ts: i64) {
         self.cluster.clear();
-        self.cluster_crc_offset = if self.mode.write_crc() {
-            Some(CRC_VALUE_OFFSET)
+        self.cluster_bytes = 0;
+        if !self.seekable {
+            // Unknown-size Cluster, streamed block by block so a reader can
+            // play while the file grows. No CRC: it covers the whole Cluster
+            // payload, which is only known once the Cluster ends.
+            self.cluster_crc_offset = None;
+            put_id(&mut self.cluster, ID_CLUSTER);
+            put_unknown_size(&mut self.cluster, LONG_SIZE_BYTES);
         } else {
-            None
-        };
-        if self.cluster_crc_offset.is_some() {
-            put_crc_placeholder(&mut self.cluster);
+            self.cluster_crc_offset = if self.mode.write_crc() {
+                Some(CRC_VALUE_OFFSET)
+            } else {
+                None
+            };
+            if self.cluster_crc_offset.is_some() {
+                put_crc_placeholder(&mut self.cluster);
+            }
         }
         let cluster_ts = ts.max(0);
         put_uint(&mut self.cluster, ID_CLUSTER_TIMECODE, cluster_ts as u64);
         self.cluster_pts = cluster_ts;
         self.cluster_open = true;
+    }
+
+    /// Live mode: append the buffered Cluster bytes to the output. The
+    /// Cluster has an unknown size, so its children are simply written in
+    /// order; the caller flushes the IO afterwards.
+    fn drain_cluster(&mut self, io: &mut BufferedIo) -> Result<()> {
+        if !self.cluster.is_empty() {
+            io.write_bytes(&self.cluster)?;
+            self.cluster_bytes += self.cluster.len() as i64;
+            self.cluster.clear();
+        }
+        Ok(())
     }
 
     /// Write a SimpleBlock (or a BlockGroup for subtitle durations) into the
@@ -787,7 +850,7 @@ impl Muxer for MatroskaMuxer {
         if streams.is_empty() {
             return Err(Error::StreamNotFound);
         }
-        self.seekable = io.is_seekable();
+        self.seekable = io.is_seekable() && !self.live;
         self.tracks = streams
             .iter()
             .enumerate()
@@ -808,7 +871,12 @@ impl Muxer for MatroskaMuxer {
             io.write_bytes(&reserved)?;
         }
 
-        let (mut info, _) = self.build_info(0);
+        // A seekable output gets an eleven-byte Duration placeholder that the
+        // trailer patches. Live output has no known duration yet, and a
+        // Duration of 0 would tell a player the stream is empty, so the
+        // element is omitted (`Duration: unknown`, as in FFmpeg's is_live).
+        let header_duration = self.seekable.then_some(0);
+        let (mut info, _) = self.build_info(header_duration);
         Self::finish_crc(&mut info);
         self.info_buf = Self::wrap_master(ID_INFO, info);
         self.info_pos = io.tell()?;
@@ -859,10 +927,20 @@ impl Muxer for MatroskaMuxer {
 
         if self.cluster_open {
             let delta = ts - self.cluster_pts;
-            let cluster_len = self.cluster.len() as i64;
+            let cluster_len = self.cluster_bytes + self.cluster.len() as i64;
+            let time_limit = if self.seekable {
+                CLUSTER_TIME_LIMIT
+            } else {
+                LIVE_CLUSTER_TIME_LIMIT
+            };
+            let size_limit = if self.seekable {
+                CLUSTER_SIZE_LIMIT
+            } else {
+                LIVE_CLUSTER_SIZE_LIMIT
+            };
             let too_late = !(-32768..32768).contains(&delta);
-            let too_long = delta > CLUSTER_TIME_LIMIT;
-            let too_big = cluster_len > CLUSTER_SIZE_LIMIT;
+            let too_long = delta > time_limit;
+            let too_big = cluster_len > size_limit;
             let video_keyframe = media_type == MediaType::Video
                 && keyframe
                 && cluster_len > VIDEO_KEYFRAME_CLUSTER_LIMIT;
@@ -873,11 +951,22 @@ impl Muxer for MatroskaMuxer {
         }
         if !self.cluster_open {
             self.start_cluster(ts);
+            if !self.seekable {
+                // Emit the Cluster ID, unknown size and Timecode right away.
+                self.drain_cluster(io)?;
+            }
         }
 
         let duration = self.to_file_time(stream_index, packet.duration);
         let duration = if duration > 0 { duration } else { 0 };
         let relative_pos = self.write_block(packet, stream_index, ts, keyframe, duration);
+        if !self.seekable {
+            // Stream the block immediately and flush the IO: a reader
+            // consuming the growing file sees every packet as soon as it
+            // was muxed.
+            self.drain_cluster(io)?;
+            io.flush()?;
+        }
         self.tracks[stream_index].last_timestamp = ts;
         let end = ts.saturating_add(duration);
         self.tracks[stream_index].duration = self.tracks[stream_index].duration.max(end);
@@ -930,15 +1019,16 @@ impl Muxer for MatroskaMuxer {
         }
 
         if !self.seekable {
-            // Non-seekable output cannot be patched: the Cluster is complete
-            // and the Segment keeps its unknown size. FFmpeg also omits
-            // SeekHead, Tags and Cues for non-seekable output.
+            // Live output cannot be patched: the Segment and the last
+            // Cluster keep their unknown sizes, blocks were already
+            // streamed out, and FFmpeg likewise omits the SeekHead, Tags,
+            // Cues and Duration for non-seekable output.
             io.flush()?;
             return Ok(());
         }
 
         // Rebuild Info with the final duration, then write the Cues element.
-        let (mut info, duration_offset) = self.build_info(self.duration);
+        let (mut info, duration_offset) = self.build_info(Some(self.duration));
         debug_assert_eq!(info.len() - duration_offset, DURATION_PLACEHOLDER_SIZE);
         Self::finish_crc(&mut info);
         self.info_buf = Self::wrap_master(ID_INFO, info);
@@ -1003,6 +1093,25 @@ impl Muxer for MatroskaMuxer {
     fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
         self.chapters = chapters.to_vec();
         Ok(())
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
+        if key != "live" {
+            // Unknown keys are ignored, like the trait's default.
+            return Ok(());
+        }
+        self.live = match value {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => return Err(Error::InvalidArgument),
+        };
+        self.options.retain(|(k, _)| k != key);
+        self.options.push((key.to_string(), value.to_string()));
+        Ok(())
+    }
+
+    fn options(&self) -> &[(String, String)] {
+        &self.options
     }
 }
 
@@ -1169,9 +1278,22 @@ mod tests {
         packets: &[(usize, i64, i64, &[u8], bool)],
         seekable: bool,
     ) -> Vec<u8> {
+        write_file_with_options(mode, streams, packets, seekable, false)
+    }
+
+    fn write_file_with_options(
+        mode: Mode,
+        streams: &[Stream],
+        packets: &[(usize, i64, i64, &[u8], bool)],
+        seekable: bool,
+        live: bool,
+    ) -> Vec<u8> {
         let (io, shared) = MemoryIo::new(seekable);
         let mut io = BufferedIo::new(Box::new(io));
         let mut muxer = MatroskaMuxer::new(mode);
+        if live {
+            muxer.set_option("live", "1").unwrap();
+        }
         muxer.write_header(&mut io, streams).unwrap();
         for &(index, pts, duration, payload, key) in packets {
             let mut packet = Packet::from_slice(payload);
@@ -1187,6 +1309,34 @@ mod tests {
         muxer.write_trailer(&mut io).unwrap();
         io.flush().unwrap();
         shared.lock().unwrap().clone()
+    }
+
+    /// Count Cluster elements in `bytes` (their ID is unique enough for the
+    /// small payloads used here).
+    fn count_clusters(bytes: &[u8]) -> usize {
+        bytes
+            .windows(4)
+            .filter(|w| *w == [0x1f, 0x43, 0xb6, 0x75])
+            .count()
+    }
+
+    /// Every Cluster must be written with an unknown size in streaming mode:
+    /// `1F 43 B6 75` followed by the eight-byte unknown vint.
+    fn assert_clusters_unknown_size(bytes: &[u8]) {
+        let id = [0x1f, 0x43, 0xb6, 0x75];
+        let unknown = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let mut found = 0;
+        for window in bytes.windows(12) {
+            if window[..4] == id {
+                assert_eq!(
+                    &window[4..12],
+                    &unknown,
+                    "Cluster at {found} does not use an unknown size"
+                );
+                found += 1;
+            }
+        }
+        assert!(found > 0, "no Cluster found");
     }
 
     #[test]
@@ -1384,6 +1534,151 @@ mod tests {
         );
         let cluster_id = [0x1f, 0x43, 0xb6, 0x75];
         assert_eq!(bytes.windows(4).filter(|w| *w == cluster_id).count(), 2);
+    }
+
+    /// Non-seekable output uses the live layout: every Cluster is written
+    /// with an unknown size and its blocks are streamed immediately.
+    #[test]
+    fn non_seekable_output_streams_unknown_size_clusters() {
+        let bytes = write_file(
+            Mode::Webm,
+            &[audio_stream(CodecId::Opus, 48000, 2)],
+            &[(0, 0, 25, b"abc", true), (0, 25, 25, b"def", true)],
+            false,
+        );
+        assert_clusters_unknown_size(&bytes);
+        assert!(!bytes.windows(4).any(|w| w == [0x1c, 0x53, 0xbb, 0x6b]));
+    }
+
+    /// `live=1` forces the streaming layout even on a seekable output:
+    /// unknown Segment/Cluster sizes, no SeekHead, Tags, Cues or Duration.
+    #[test]
+    fn live_option_forces_streaming_layout_on_seekable_output() {
+        let bytes = write_file_with_options(
+            Mode::Webm,
+            &[video_stream(CodecId::Vp9, 16, 16)],
+            &[(0, 0, 40, b"frame", true), (0, 40, 40, b"more", true)],
+            true,
+            true,
+        );
+        // Segment size field: the eight-byte unknown vint (the EBML header
+        // length differs between DocTypes, so locate the Segment ID).
+        let segment_id = [0x18, 0x53, 0x80, 0x67];
+        let pos = bytes
+            .windows(4)
+            .position(|w| w == segment_id)
+            .expect("Segment ID");
+        assert_eq!(
+            &bytes[pos + 4..pos + 12],
+            &[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            "Segment keeps its unknown size"
+        );
+        assert_clusters_unknown_size(&bytes);
+        assert!(
+            !bytes.windows(4).any(|w| w == [0x1c, 0x53, 0xbb, 0x6b]),
+            "live output must not contain Cues"
+        );
+        assert!(
+            !bytes.windows(4).any(|w| w == [0x11, 0x4d, 0x9b, 0x74]),
+            "live output must not contain a SeekHead"
+        );
+        assert!(
+            !bytes.windows(2).any(|w| w == [0x44, 0x89]),
+            "live output must not contain a Duration"
+        );
+    }
+
+    /// In streaming mode every block is flushed as soon as it is muxed, so a
+    /// reader of the growing output sees each packet without a trailer.
+    #[test]
+    fn live_output_is_readable_packet_by_packet() {
+        let (io, shared) = MemoryIo::new(false);
+        let mut io = BufferedIo::new(Box::new(io));
+        let mut muxer = MatroskaMuxer::new(Mode::Webm);
+        muxer
+            .write_header(&mut io, &[video_stream(CodecId::Vp9, 16, 16)])
+            .unwrap();
+        // SimpleBlock id, one-byte size (36 | marker = 0xA4), track 1.
+        let block_marker = [0xa3, 0xa4, 0x81];
+        let mut last_len = 0;
+        for i in 0..4usize {
+            let mut packet = Packet::from_slice(&[0x55; 32]);
+            packet.stream_index = 0;
+            packet.pts = i as i64 * 10;
+            packet.dts = i as i64 * 10;
+            packet.duration = 10;
+            packet.flags = PacketFlags::KEY;
+            muxer.write_packet(&mut io, &packet).unwrap();
+            let snapshot = shared.lock().unwrap().clone();
+            assert!(
+                snapshot.len() > last_len,
+                "packet {i} was not flushed to the sink"
+            );
+            last_len = snapshot.len();
+            let blocks = snapshot
+                .windows(block_marker.len())
+                .filter(|w| *w == block_marker)
+                .count();
+            assert_eq!(blocks, i + 1, "packet {i} is not readable yet");
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        assert!(shared.lock().unwrap().len() >= last_len);
+    }
+
+    /// Streaming clusters roll over at FFmpeg's smaller non-seekable limits
+    /// (32 KiB / one second) instead of the 5 MiB / five seconds used for
+    /// seekable output.
+    #[test]
+    fn live_clusters_roll_at_streaming_limits() {
+        let payload = [0x42u8; 8 * 1024];
+        let by_size = write_file(
+            Mode::Webm,
+            &[audio_stream(CodecId::Opus, 48000, 2)],
+            &[
+                (0, 0, 25, &payload, true),
+                (0, 25, 25, &payload, true),
+                (0, 50, 25, &payload, true),
+                (0, 75, 25, &payload, true),
+                (0, 100, 25, &payload, true),
+            ],
+            false,
+        );
+        assert!(
+            count_clusters(&by_size) > 1,
+            "32 KiB of blocks must start a new streaming cluster"
+        );
+
+        let by_time = write_file(
+            Mode::Webm,
+            &[audio_stream(CodecId::Opus, 48000, 2)],
+            &[
+                (0, 0, 25, b"a", true),
+                (0, 2_000, 25, b"b", true),
+                (0, 4_000, 25, b"c", true),
+            ],
+            false,
+        );
+        assert_eq!(
+            count_clusters(&by_time),
+            3,
+            "blocks two seconds apart must each start a new streaming cluster"
+        );
+    }
+
+    #[test]
+    fn live_option_parsing() {
+        let mut muxer = MatroskaMuxer::new(Mode::Webm);
+        muxer.set_option("live", "1").unwrap();
+        assert!(muxer.live);
+        assert_eq!(muxer.options(), &[("live".to_string(), "1".to_string())]);
+        muxer.set_option("live", "0").unwrap();
+        assert!(!muxer.live);
+        assert!(matches!(
+            muxer.set_option("live", "banana"),
+            Err(Error::InvalidArgument)
+        ));
+        // Unknown keys are ignored like the trait's default.
+        muxer.set_option("no_such_option", "1").unwrap();
     }
 
     #[test]

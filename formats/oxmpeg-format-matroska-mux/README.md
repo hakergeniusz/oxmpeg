@@ -13,9 +13,18 @@ Tags (per-track DURATION), Clusters with SimpleBlocks, and Cues. Level-one
 elements carry CRC-32 in Matroska mode, matching FFmpeg's `write_crc32`
 default; WebM mode disables CRC and writes DocType `webm`.
 
+Live / streaming output is selected automatically for non-seekable output or
+with the `live=1` muxer option (FFmpeg's `is_live`): the Segment and every
+Cluster keep an unknown size, each SimpleBlock is written and flushed as it
+arrives, SeekHead / Tags / Cues / Duration are omitted, and clusters roll
+over at the streaming limits (1 second / 32 KiB). Seekable output without
+`live=1` is unchanged.
+
 Verification: unit tests cover EBML primitives and element layout; the FATE
 test includes a byte-for-byte comparison with `ffmpeg -bitexact -f matroska`
-for a single PCM frame (858 bytes, zero differing bytes).
+for a single PCM frame (858 bytes, zero differing bytes), and a live test
+that demuxes the growing stream after every packet and cross-checks it with
+ffprobe.
 
 Do not put this work unit in another crate. Conformance tests belong in
 `tests/fate/tests/fate_format_matroska_mux.rs`.
