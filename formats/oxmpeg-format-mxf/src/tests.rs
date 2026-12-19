@@ -830,6 +830,105 @@ fn rejects_mxf_without_essence() {
     assert!(InputContext::open(&path).is_err());
 }
 
+fn find_program(name: &str) -> Option<String> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|dir| {
+            let p = dir.join(name);
+            p.is_file().then(|| p.to_string_lossy().into_owned())
+        })
+    })
+}
+
+/// Generates a multi-track MXF (video + two PCM audio tracks) with ffmpeg and
+/// compares the packet list of every stream against ffprobe -show_packets:
+/// one stream per essence track, SID-based essence distribution and a separate
+/// edit-unit counter per track.
+#[test]
+fn ffmpeg_generated_multitrack_packets_match_ffprobe() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        eprintln!("SKIP: ffmpeg/ffprobe not available");
+        return;
+    };
+    let path = tmp_path("oxmpeg_mxf_multitrack.mxf");
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000",
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-map",
+            "2",
+            "-t",
+            "1",
+            "-c:v",
+            "mpeg2video",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "mxf",
+            path.as_str(),
+        ])
+        .status()
+        .unwrap();
+    if !status.success() {
+        eprintln!("SKIP: ffmpeg could not write a multi-track MXF");
+        return;
+    }
+    let out = std::process::Command::new(&ffprobe)
+        .args([
+            "-hide_banner",
+            "-show_packets",
+            "-show_entries",
+            "packet=stream_index,pts,size",
+            "-of",
+            "csv",
+            path.as_str(),
+        ])
+        .output()
+        .unwrap();
+    // CSV packet rows are `packet,<stream_index>,<pts>,<size>`; the field
+    // order is ffprobe's fixed packet order, not the requested one.
+    let expected: Vec<(usize, i64, usize)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split(',');
+            if f.next()? != "packet" {
+                return None;
+            }
+            let stream = f.next()?.parse().ok()?;
+            let pts = f.next()?.parse().ok()?;
+            let size = f.next()?.parse().ok()?;
+            Some((stream, pts, size))
+        })
+        .collect();
+    assert!(!expected.is_empty(), "ffprobe returned no packets");
+
+    let mut input = InputContext::open(&path).unwrap();
+    assert_eq!(input.nb_streams(), 3, "one stream per essence track");
+    let pkts = read_all_packets(&mut input);
+    let ours: Vec<(usize, i64, usize)> = pkts
+        .iter()
+        .map(|p| (p.stream_index, p.pts, p.data.size()))
+        .collect();
+    assert_eq!(ours, expected);
+}
+
 #[test]
 fn timecode_and_timestamp_formatting() {
     assert_eq!(
