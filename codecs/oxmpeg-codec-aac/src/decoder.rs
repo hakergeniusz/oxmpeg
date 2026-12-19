@@ -495,7 +495,9 @@ impl AacDecoder {
                 TYPE_FIL => {
                     let mut cnt = elem_id;
                     if elem_id == 15 {
-                        cnt += br.get_bits(8) as usize - 1;
+                        // Same as C's `cnt += get_bits(8) - 1`: add first so a
+                        // zero escape byte cannot underflow.
+                        cnt = cnt + br.get_bits(8) as usize - 1;
                     }
                     if br.bits_left() < 8 * cnt as isize {
                         return Err(Error::InvalidData);
