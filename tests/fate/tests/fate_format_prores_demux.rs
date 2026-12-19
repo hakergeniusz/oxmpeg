@@ -170,8 +170,9 @@ fn prores_mov_and_avi_demux_like_ffmpeg() {
     generate(&ffmpeg, "avi", &avi, false);
     check_prores(Path::new(&avi), PixelFormat::Yuv422p10le);
 
-    // 4444 is 4:4:4; the fourcc carries the chroma family.
+    // 4444 decodes at 12-bit precision like FFmpeg; the fourcc carries both
+    // the chroma family and the precision.
     let mov444 = tmp.path("prores4444.mov");
     generate(&ffmpeg, "mov", &mov444, true);
-    check_prores(Path::new(&mov444), PixelFormat::Yuv444p10le);
+    check_prores(Path::new(&mov444), PixelFormat::Yuv444p12le);
 }
