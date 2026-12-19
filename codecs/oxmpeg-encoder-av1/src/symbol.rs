@@ -102,9 +102,16 @@ impl SymbolEncoder {
         self.store(fl, fh, (cdf.len() - s) as u16);
     }
 
+    /// Code one equiprobable bit, the exact inverse of dav1d's
+    /// `dav1d_msac_decode_bool_equi`.
+    pub(crate) fn bool_equi(&mut self, bit: usize) {
+        debug_assert!(bit < 2);
+        self.symbol(bit, &[16384, 0]);
+    }
+
     /// Code symbol `s` and adapt `cdf` exactly like the decoder will.
-    // Exercised by the round-trip tests; used by tile coding once residuals
-    // (and therefore adaptive CDFs) land.
+    // Exercised by the round-trip tests; the M4 writer keeps CDF adaptation
+    // disabled, so it is unused in the library build.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn symbol_with_update(&mut self, s: usize, cdf: &mut [u16]) {
         self.symbol(s, cdf);
@@ -150,6 +157,7 @@ impl SymbolEncoder {
 
 /// Adapt `cdf` after coding symbol `s`, mirroring the specification's
 /// `update_cdf` (and hence dav1d's decoder-side update exactly).
+// Used by `symbol_with_update` and the mode-context tests only.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn update_cdf(cdf: &mut [u16], s: usize) {
     let n = cdf.len() - 1;

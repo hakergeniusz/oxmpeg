@@ -1,11 +1,10 @@
 //! The `Encoder` implementation and its registry factory.
 //!
-//! Every frame is an AV1 keyframe in the reduced still picture form: one
-//! 64x64 superblock, DC intra prediction and lossless quantisation, so the
-//! decoder reconstructs a uniform mid-grey picture. The pixel content of the
-//! input is validated for geometry but not yet coded; residual coding is the
-//! next milestone. The bitstream is assembled from [`crate::obu`] (headers)
-//! and [`crate::tile`] (entropy-coded tile symbols).
+//! Every frame is an AV1 keyframe in the reduced still picture form, coded as
+//! one tile with a partition tree down to 16x16 leaves, per-leaf intra mode
+//! selection (DC/V/H/SMOOTH/PAETH) and 16x16 luma residuals. The bitstream is
+//! assembled from [`crate::obu`] (headers) and [`crate::tile`]
+//! (entropy-coded tile symbols).
 
 use std::collections::VecDeque;
 
@@ -23,13 +22,13 @@ use crate::obu::{
     OBU_FRAME, OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER, frame_header, sequence_header,
     write_obu,
 };
-use crate::tile::{dimensions_supported, encode_keyframe_tile};
+use crate::tile::{Source, dimensions_supported, encode_keyframe_tile};
 
 /// Native AV1 encoder.
 ///
-/// M1 emits one lossless intra keyframe per input frame: a single 64x64
-/// superblock in one tile, coded as `PARTITION_NONE` with `skip = 1` and DC
-/// prediction. Input must be 8-bit 4:2:0 with both dimensions in `33..=64`.
+/// M4 emits one intra keyframe per input frame: one tile covering the frame,
+/// a partition tree down to 16x16 leaves, per-leaf intra mode selection and
+/// 16x16 luma residuals at `base_q_idx = 20`. Input must be 8-bit 4:2:0.
 pub struct Av1Encoder {
     /// Frame width from the builder; 0 means "take it from the input frame".
     width: u32,
@@ -48,9 +47,6 @@ impl Av1Encoder {
         ) {
             return Err(Error::InvalidArgument);
         }
-        tracing::warn!(
-            "AV1 M1 encoder emits DC-only keyframes: input pixels are validated but not coded"
-        );
         Ok(Self {
             width: builder.width,
             height: builder.height,
@@ -85,6 +81,28 @@ impl Av1Encoder {
     /// header and a frame OBU carrying the header and the tile data.
     fn encode_frame(&self, frame: &Frame) -> Result<Vec<u8>> {
         let (width, height) = self.geometry(frame)?;
+        let video = frame.video().ok_or(Error::InvalidArgument)?;
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let pack = |index: usize, pw: usize, ph: usize| -> Result<Vec<u8>> {
+            let plane = video.planes.get(index).ok_or(Error::InvalidArgument)?;
+            let data = plane.buffer.data();
+            let mut out = Vec::with_capacity(pw * ph);
+            for row in 0..ph {
+                let start = plane.offset + row * plane.linesize;
+                out.extend_from_slice(data.get(start..start + pw).ok_or(Error::InvalidArgument)?);
+            }
+            Ok(out)
+        };
+        let y = pack(0, w, h)?;
+        let u = pack(1, cw, ch)?;
+        let v = pack(2, cw, ch)?;
+        let src = Source {
+            y: &y,
+            u: &u,
+            v: &v,
+        };
+
         let mut out = Vec::new();
         // Empty payload; marks the start of a coded video sequence.
         write_obu(&mut out, OBU_TEMPORAL_DELIMITER, &[]);
@@ -94,7 +112,7 @@ impl Av1Encoder {
             &sequence_header(width, height),
         );
         let mut payload = frame_header(width, height);
-        payload.extend_from_slice(&encode_keyframe_tile());
+        payload.extend_from_slice(&encode_keyframe_tile(&src, width, height));
         write_obu(&mut out, OBU_FRAME, &payload);
         Ok(out)
     }
@@ -193,77 +211,305 @@ mod tests {
         frame
     }
 
-    fn encode_one(width: u32, height: u32) -> Vec<u8> {
+    /// A non-uniform 4:2:0 gradient: each plane ramps in both axes.
+    fn gradient_frame(width: u32, height: u32) -> Frame {
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        let video = frame.video_mut().unwrap();
+        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+        for (index, (pw, ph)) in [(width, height), (cw, ch), (cw, ch)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut data = Vec::with_capacity((pw * ph) as usize);
+            for y in 0..ph as usize {
+                for x in 0..pw as usize {
+                    data.push(((x * 2 + y * 3 + index * 40) % 256) as u8);
+                }
+            }
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize: pw as usize,
+            });
+        }
+        frame
+    }
+
+    /// Encode one frame with the native encoder and return the OBU stream.
+    fn encode_frame(frame: &Frame) -> Vec<u8> {
+        let video = frame.video().unwrap();
         let mut builder = EncoderBuilder::new(CodecId::Av1, MediaType::Video);
-        builder.width = width;
-        builder.height = height;
+        builder.width = video.width;
+        builder.height = video.height;
         builder.pixel_format = PixelFormat::Yuv420p;
         let mut enc = Av1Encoder::new(&builder).unwrap();
-        enc.send_frame(Some(&test_frame(width, height))).unwrap();
+        enc.send_frame(Some(frame)).unwrap();
         enc.send_frame(None).unwrap();
         enc.receive_packet().unwrap().data.data().to_vec()
     }
 
-    /// Decode the encoded stream with the AV1 decoder this workspace ships
-    /// (`oxmpeg-rav1d`) and require a uniform mid-grey 4:2:0 picture.
-    fn check_decodes_with_rav1d(width: u32, height: u32) {
-        let stream = encode_one(width, height);
+    /// Decode an OBU stream with the AV1 decoder this workspace ships
+    /// (`oxmpeg-rav1d`).
+    fn decode_with_rav1d(stream: &[u8], width: u32, height: u32) -> Frame {
         let factory = oxmpeg_rav1d::Rav1dAv1DecoderFactory;
         let params = CodecParameters::new(CodecId::Av1, MediaType::Video);
         let mut dec = factory.create(params).unwrap();
-        let mut packet = Packet::from_slice(&stream);
+        let mut packet = Packet::from_slice(stream);
         packet.pts = 0;
         dec.send_packet(Some(&packet)).unwrap();
         dec.send_packet(None).unwrap();
         let frame = dec.receive_frame().unwrap();
-
         let video = frame.video().unwrap();
         assert_eq!((video.width, video.height), (width, height));
         assert_eq!(video.format, PixelFormat::Yuv420p);
-        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-        for (index, (pw, ph)) in [(width, height), (cw, ch), (cw, ch)].iter().enumerate() {
-            let plane = &video.planes[index];
-            let data = plane.buffer.data();
-            for row in 0..*ph as usize {
-                for x in 0..*pw as usize {
-                    assert_eq!(
-                        data[plane.offset + row * plane.linesize + x],
-                        128,
-                        "{width}x{height} plane {index} at ({x}, {row})"
-                    );
-                }
+        frame
+    }
+
+    /// Tightly packed Y/U/V planes of a 4:2:0 frame.
+    fn packed420(frame: &Frame) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let video = frame.video().unwrap();
+        let (cw, ch) = (video.width.div_ceil(2), video.height.div_ceil(2));
+        let plane = |index: usize, pw: u32, ph: u32| -> Vec<u8> {
+            let p = &video.planes[index];
+            let data = p.buffer.data();
+            let mut out = Vec::with_capacity((pw * ph) as usize);
+            for row in 0..ph as usize {
+                let start = p.offset + row * p.linesize;
+                out.extend_from_slice(&data[start..start + pw as usize]);
+            }
+            out
+        };
+        (
+            plane(0, video.width, video.height),
+            plane(1, cw, ch),
+            plane(2, cw, ch),
+        )
+    }
+
+    /// PSNR in dB between two same-length 8-bit buffers.
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let d = f64::from(*x) - f64::from(*y);
+                d * d
+            })
+            .sum::<f64>()
+            / a.len() as f64;
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    }
+
+    /// Encode one frame and require the rav1d decode to be bit-exact with the
+    /// encoder's own reconstruction, for a range of geometries including
+    /// multi-superblock frames and odd edges.
+    #[test]
+    fn keyframe_decodes_with_rav1d() {
+        for (width, height) in [
+            (64, 64),
+            (64, 128),
+            (128, 64),
+            (128, 96),
+            (65, 65),
+            (33, 64),
+            (40, 40),
+            (17, 9),
+            (1, 1),
+        ] {
+            let frame = test_frame(width, height);
+            let stream = encode_frame(&frame);
+            let decoded = decode_with_rav1d(&stream, width, height);
+            let (dy, du, dv) = packed420(&decoded);
+            let (sy, su, sv) = packed420(&frame);
+
+            // The encoder reconstructs internally; the decoder must agree
+            // bit for bit or the prediction contexts have drifted.
+            let video = frame.video().unwrap();
+            let (w, h) = (video.width as usize, video.height as usize);
+            let src = Source {
+                y: &sy,
+                u: &su,
+                v: &sv,
+            };
+            let (_tile, recon) = crate::tile::encode_keyframe_tile_recon(&src, width, height);
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            for row in 0..h {
+                assert_eq!(
+                    &dy[row * w..(row + 1) * w],
+                    &recon.y[row * recon.pw..row * recon.pw + w],
+                    "{width}x{height} luma row {row}"
+                );
+            }
+            for row in 0..ch {
+                assert_eq!(
+                    &du[row * cw..(row + 1) * cw],
+                    &recon.u[row * recon.cw..row * recon.cw + cw],
+                    "{width}x{height} chroma U row {row}"
+                );
+                assert_eq!(
+                    &dv[row * cw..(row + 1) * cw],
+                    &recon.v[row * recon.cw..row * recon.cw + cw],
+                    "{width}x{height} chroma V row {row}"
+                );
             }
         }
     }
 
+    /// The mode search must beat DC-only on a gradient at the same quantiser:
+    /// both streams share the frame header (so the rate is comparable) and
+    /// the full mode set must give a higher luma PSNR.
     #[test]
-    fn keyframe_decodes_with_rav1d() {
-        // Full superblock, odd edges on either axis, and a non-multiple size.
-        for (width, height) in [(64, 64), (33, 64), (64, 33), (40, 40)] {
-            check_decodes_with_rav1d(width, height);
-        }
+    fn gradient_psnr_beats_dc_only() {
+        let (width, height) = (128u32, 96u32);
+        let frame = gradient_frame(width, height);
+        let stream = encode_frame(&frame);
+        let decoded = decode_with_rav1d(&stream, width, height);
+        let (dy, _, _) = packed420(&decoded);
+        let (sy, su, sv) = packed420(&frame);
+        let src = Source {
+            y: &sy,
+            u: &su,
+            v: &sv,
+        };
+        let tile = crate::tile::encode_keyframe_tile(&src, width, height);
+        let dc_tile = crate::tile::encode_keyframe_tile_dc_only(&src, width, height);
+
+        // Decode the DC-only tile through the same OBU framing.
+        let dc_stream = {
+            let mut out = Vec::new();
+            crate::obu::write_obu(&mut out, crate::obu::OBU_TEMPORAL_DELIMITER, &[]);
+            crate::obu::write_obu(
+                &mut out,
+                crate::obu::OBU_SEQUENCE_HEADER,
+                &crate::obu::sequence_header(width, height),
+            );
+            let mut payload = crate::obu::frame_header(width, height);
+            payload.extend_from_slice(&dc_tile);
+            crate::obu::write_obu(&mut out, crate::obu::OBU_FRAME, &payload);
+            out
+        };
+        let dc_decoded = decode_with_rav1d(&dc_stream, width, height);
+        let (dc_y, _, _) = packed420(&dc_decoded);
+
+        let full_psnr = psnr(&sy, &dy);
+        let dc_psnr = psnr(&sy, &dc_y);
+        eprintln!(
+            "gradient {width}x{height}: {} bytes (full) / {} bytes (DC-only), luma PSNR {full_psnr:.2} dB (full) vs {dc_psnr:.2} dB (DC-only)",
+            tile.len(),
+            dc_tile.len()
+        );
+        assert!(
+            full_psnr > dc_psnr + 0.3,
+            "mode search must beat DC-only: {full_psnr:.2} vs {dc_psnr:.2} dB"
+        );
+        assert!(
+            tile.len() < dc_tile.len(),
+            "mode search must also be cheaper: {} vs {} bytes",
+            tile.len(),
+            dc_tile.len()
+        );
     }
 
     #[test]
     fn rejects_unsupported_geometry() {
+        // A single tile cannot span more than 2304 superblocks.
         let mut builder = EncoderBuilder::new(CodecId::Av1, MediaType::Video);
-        builder.width = 32;
+        builder.width = 4096;
+        builder.height = 4096;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        let mut enc = Av1Encoder::new(&builder).unwrap();
+        assert_eq!(
+            enc.send_frame(Some(&test_frame(4096, 4096))),
+            Err(Error::InvalidArgument)
+        );
+        // A frame whose size differs from the configured geometry is
+        // rejected.
+        let mut builder = EncoderBuilder::new(CodecId::Av1, MediaType::Video);
+        builder.width = 64;
         builder.height = 64;
         builder.pixel_format = PixelFormat::Yuv420p;
         let mut enc = Av1Encoder::new(&builder).unwrap();
         assert_eq!(
-            enc.send_frame(Some(&test_frame(32, 64))),
+            enc.send_frame(Some(&test_frame(40, 40))),
             Err(Error::InvalidArgument)
         );
     }
 
     #[test]
     fn output_is_obu_stream() {
-        let stream = encode_one(64, 64);
+        let stream = encode_frame(&test_frame(64, 64));
         // Temporal delimiter, sequence header, frame.
         assert_eq!(stream[0], 0x12); // temporal delimiter OBU
         assert_eq!(stream[1], 0x00);
         assert_eq!(stream[2], 0x0a); // sequence header OBU
-        assert_eq!(stream[10], 0x32); // frame OBU after the 6-byte sequence header
+    }
+
+    /// Wrap one temporal unit in an IVF container.
+    fn write_ivf(path: &std::path::Path, packet: &[u8], width: u32, height: u32) {
+        let mut ivf: Vec<u8> = Vec::new();
+        ivf.extend_from_slice(b"DKIF");
+        ivf.extend_from_slice(&0u16.to_le_bytes()); // version
+        ivf.extend_from_slice(&32u16.to_le_bytes()); // header length
+        ivf.extend_from_slice(b"AV01");
+        ivf.extend_from_slice(&(width as u16).to_le_bytes());
+        ivf.extend_from_slice(&(height as u16).to_le_bytes());
+        ivf.extend_from_slice(&30u32.to_le_bytes()); // rate
+        ivf.extend_from_slice(&1u32.to_le_bytes()); // scale
+        ivf.extend_from_slice(&1u32.to_le_bytes()); // frame count
+        ivf.extend_from_slice(&0u32.to_le_bytes()); // unused
+        ivf.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+        ivf.extend_from_slice(&0u64.to_le_bytes());
+        ivf.extend_from_slice(packet);
+        std::fs::write(path, ivf).unwrap();
+    }
+
+    /// Write the proof streams (mode-searched and DC-only) plus the source
+    /// YUV for the external decoders. Ignored by default: run with
+    /// `OXMPEG_DUMP_DIR=<dir> cargo test -p oxmpeg-encoder-av1 -- --ignored
+    /// dump_gradient_for_external_decoders`.
+    #[test]
+    #[ignore]
+    fn dump_gradient_for_external_decoders() {
+        let Ok(dir) = std::env::var("OXMPEG_DUMP_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (width, height) = (128u32, 96u32);
+        let frame = gradient_frame(width, height);
+        let stream = encode_frame(&frame);
+        write_ivf(&dir.join("gradient.ivf"), &stream, width, height);
+
+        // The same frame with the DC-only mode set.
+        let (sy, su, sv) = packed420(&frame);
+        let src = Source {
+            y: &sy,
+            u: &su,
+            v: &sv,
+        };
+        let dc_tile = crate::tile::encode_keyframe_tile_dc_only(&src, width, height);
+        let mut dc_stream = Vec::new();
+        crate::obu::write_obu(&mut dc_stream, crate::obu::OBU_TEMPORAL_DELIMITER, &[]);
+        crate::obu::write_obu(
+            &mut dc_stream,
+            crate::obu::OBU_SEQUENCE_HEADER,
+            &crate::obu::sequence_header(width, height),
+        );
+        let mut payload = crate::obu::frame_header(width, height);
+        payload.extend_from_slice(&dc_tile);
+        crate::obu::write_obu(&mut dc_stream, crate::obu::OBU_FRAME, &payload);
+        write_ivf(&dir.join("gradient_dc.ivf"), &dc_stream, width, height);
+
+        // Source planes for PSNR.
+        let mut yuv = sy;
+        yuv.extend_from_slice(&su);
+        yuv.extend_from_slice(&sv);
+        std::fs::write(dir.join("gradient.yuv"), yuv).unwrap();
+        eprintln!("wrote proof streams to {}", dir.display());
     }
 }

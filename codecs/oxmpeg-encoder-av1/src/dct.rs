@@ -1,0 +1,301 @@
+// The AV1 inverse DCT, and the forward transform derived from it.
+//
+// The 1D butterflies below are the AV1 specification's inverse DCT stages
+// (8.7.2, "Inverse DCT array"), matching dav1d's `itx_1d.c` (BSD-2-Clause,
+// VideoLAN and Two Orioles) which the workspace AV1 decoder ports. Only the
+// 16-point transform is used by M2: the luma transform of a 64x64 block is
+// TX_16X16.
+//
+// The encoder needs a *forward* transform. Instead of porting libaom's
+// integer forward butterflies, the forward is the least-squares inverse of
+// the specification's inverse transform: the 1D inverse DCT matrix is
+// measured from the exact butterflies (at a large amplitude, so integer
+// rounding does not distort it), and the 2D forward is
+// `64 * diag(1/||b_k||) B^T R B diag(1/||b_k||)`, the pseudo-inverse of the
+// separable 2D reconstruction `(1/64) sum d[k1][k2] b_k1 x b_k2` (the 1/64
+// combines the 2-bit intermediate shift and the final 4-bit shift of the
+// 16x16 inverse transform). Quantising those coefficients and dequantising
+// them into the same integer inverse transform therefore reconstructs the
+// residual closely.
+//
+// LGPL-2.1-or-later, same as FFmpeg.
+
+/// Amplitude used to measure the 1D basis. Large enough that the butterfly
+/// rounding is negligible, small enough to stay far from overflow.
+const PROBE: i32 = 1 << 12;
+
+/// The 4-point inverse DCT stage on `c[0], c[stride], c[2*stride], c[3*stride]`.
+fn inv_dct4(c: &mut [i32], stride: usize) {
+    let in0 = c[0];
+    let in1 = c[stride];
+    let in2 = c[2 * stride];
+    let in3 = c[3 * stride];
+    let t0 = ((in0 + in2) * 181 + 128) >> 8;
+    let t1 = ((in0 - in2) * 181 + 128) >> 8;
+    let t2 = ((in1 * 1567 - in3 * (3784 - 4096) + 2048) >> 12) - in3;
+    let t3 = ((in1 * (3784 - 4096) + in3 * 1567 + 2048) >> 12) + in1;
+    c[0] = t0 + t3;
+    c[stride] = t1 + t2;
+    c[2 * stride] = t1 - t2;
+    c[3 * stride] = t0 - t3;
+}
+
+/// The 8-point inverse DCT stage.
+fn inv_dct8(c: &mut [i32], stride: usize) {
+    inv_dct4(c, stride * 2);
+
+    let in1 = c[stride];
+    let in3 = c[3 * stride];
+    let in5 = c[5 * stride];
+    let in7 = c[7 * stride];
+
+    let t4a = ((in1 * 799 - in7 * (4017 - 4096) + 2048) >> 12) - in7;
+    let t5a = (in5 * 1703 - in3 * 1138 + 1024) >> 11;
+    let t6a = (in5 * 1138 + in3 * 1703 + 1024) >> 11;
+    let t7a = ((in1 * (4017 - 4096) + in7 * 799 + 2048) >> 12) + in1;
+
+    let t4 = t4a + t5a;
+    let t5a = t4a - t5a;
+    let t7 = t7a + t6a;
+    let t6a = t7a - t6a;
+
+    let t5 = ((t6a - t5a) * 181 + 128) >> 8;
+    let t6 = ((t6a + t5a) * 181 + 128) >> 8;
+
+    let t0 = c[0];
+    let t1 = c[2 * stride];
+    let t2 = c[4 * stride];
+    let t3 = c[6 * stride];
+
+    c[0] = t0 + t7;
+    c[stride] = t1 + t6;
+    c[2 * stride] = t2 + t5;
+    c[3 * stride] = t3 + t4;
+    c[4 * stride] = t3 - t4;
+    c[5 * stride] = t2 - t5;
+    c[6 * stride] = t1 - t6;
+    c[7 * stride] = t0 - t7;
+}
+
+/// The 16-point inverse DCT stage.
+fn inv_dct16(c: &mut [i32], stride: usize) {
+    inv_dct8(c, stride * 2);
+
+    let in1 = c[stride];
+    let in3 = c[3 * stride];
+    let in5 = c[5 * stride];
+    let in7 = c[7 * stride];
+    let in9 = c[9 * stride];
+    let in11 = c[11 * stride];
+    let in13 = c[13 * stride];
+    let in15 = c[15 * stride];
+
+    let t8a = ((in1 * 401 - in15 * (4076 - 4096) + 2048) >> 12) - in15;
+    let t9a = (in9 * 1583 - in7 * 1299 + 1024) >> 11;
+    let t10a = ((in5 * 1931 - in11 * (3612 - 4096) + 2048) >> 12) - in11;
+    let t11a = ((in13 * (3920 - 4096) - in3 * 1189 + 2048) >> 12) + in13;
+    let t12a = ((in13 * 1189 + in3 * (3920 - 4096) + 2048) >> 12) + in3;
+    let t13a = ((in5 * (3612 - 4096) + in11 * 1931 + 2048) >> 12) + in5;
+    let t14a = (in9 * 1299 + in7 * 1583 + 1024) >> 11;
+    let t15a = ((in1 * (4076 - 4096) + in15 * 401 + 2048) >> 12) + in1;
+
+    let t8 = t8a + t9a;
+    let mut t9 = t8a - t9a;
+    let mut t10 = t11a - t10a;
+    let mut t11 = t11a + t10a;
+    let mut t12 = t12a + t13a;
+    let mut t13 = t12a - t13a;
+    let mut t14 = t15a - t14a;
+    let t15 = t15a + t14a;
+
+    let t9a = ((t14 * 1567 - t9 * (3784 - 4096) + 2048) >> 12) - t9;
+    let t14a = ((t14 * (3784 - 4096) + t9 * 1567 + 2048) >> 12) + t14;
+    let t10a = ((-(t13 * (3784 - 4096) + t10 * 1567) + 2048) >> 12) - t13;
+    let t13a = ((t13 * 1567 - t10 * (3784 - 4096) + 2048) >> 12) - t10;
+
+    let t8a = t8 + t11;
+    t9 = t9a + t10a;
+    t10 = t9a - t10a;
+    let t11a = t8 - t11;
+    let t12a = t15 - t12;
+    t13 = t14a - t13a;
+    t14 = t14a + t13a;
+    let t15a = t15 + t12;
+
+    let t10a = ((t13 - t10) * 181 + 128) >> 8;
+    let t13a = ((t13 + t10) * 181 + 128) >> 8;
+    t11 = ((t12a - t11a) * 181 + 128) >> 8;
+    t12 = ((t12a + t11a) * 181 + 128) >> 8;
+
+    let t0 = c[0];
+    let t1 = c[2 * stride];
+    let t2 = c[4 * stride];
+    let t3 = c[6 * stride];
+    let t4 = c[8 * stride];
+    let t5 = c[10 * stride];
+    let t6 = c[12 * stride];
+    let t7 = c[14 * stride];
+
+    c[0] = t0 + t15a;
+    c[stride] = t1 + t14;
+    c[2 * stride] = t2 + t13a;
+    c[3 * stride] = t3 + t12;
+    c[4 * stride] = t4 + t11;
+    c[5 * stride] = t5 + t10a;
+    c[6 * stride] = t6 + t9;
+    c[7 * stride] = t7 + t8a;
+    c[8 * stride] = t7 - t8a;
+    c[9 * stride] = t6 - t9;
+    c[10 * stride] = t5 - t10a;
+    c[11 * stride] = t4 - t11;
+    c[12 * stride] = t3 - t12;
+    c[13 * stride] = t2 - t13a;
+    c[14 * stride] = t1 - t14;
+    c[15 * stride] = t0 - t15a;
+}
+
+/// The 1D inverse DCT of order 16, as a matrix.
+///
+/// `matrix[i][k]` is the output at position `i` for a coefficient at position
+/// `k`, measured at [`PROBE`] amplitude and scaled back, so integer rounding
+/// does not distort the values.
+fn idct16_matrix() -> [[f64; 16]; 16] {
+    let mut matrix = [[0.0; 16]; 16];
+    for k in 0..16 {
+        let mut c = [0i32; 16];
+        c[k] = PROBE;
+        inv_dct16(&mut c, 1);
+        for i in 0..16 {
+            matrix[i][k] = c[i] as f64 / PROBE as f64;
+        }
+    }
+    matrix
+}
+
+/// The 16x16 forward/inverse transform pair used by the M2 encoder.
+pub(crate) struct Dct16 {
+    /// 1D inverse DCT matrix, `basis[i][k]`.
+    basis: [[f64; 16]; 16],
+    /// Squared norm of each 1D basis vector.
+    norm: [f64; 16],
+}
+
+impl Dct16 {
+    /// Build the transform. Cheap: 16 evaluations of the 16-point butterfly.
+    pub(crate) fn new() -> Self {
+        let basis = idct16_matrix();
+        let mut norm = [0.0; 16];
+        for k in 0..16 {
+            norm[k] = (0..16).map(|i| basis[i][k] * basis[i][k]).sum();
+        }
+        Self { basis, norm }
+    }
+
+    /// Forward 2D transform of a 16x16 residual block.
+    ///
+    /// The result is in the dequantised coefficient domain: passing it
+    /// unchanged through the specification's 16x16 inverse transform
+    /// reconstructs the residual.
+    ///
+    /// dav1d composes the inverse transform as `(B C B^T)^T = B C^T B^T`:
+    /// the first pass runs down the coefficient columns and the second over
+    /// the shifted rows, so the output ends up transposed. The forward
+    /// therefore solves for the coefficients of the transposed residual.
+    pub(crate) fn forward(&self, residual: &[f64; 256]) -> [f64; 256] {
+        // tmp = B^T R^T B
+        let mut tmp = [0.0f64; 256];
+        for k1 in 0..16 {
+            for k2 in 0..16 {
+                let mut sum = 0.0;
+                for i in 0..16 {
+                    for j in 0..16 {
+                        sum += self.basis[i][k1] * residual[j * 16 + i] * self.basis[j][k2];
+                    }
+                }
+                tmp[k1 * 16 + k2] = sum;
+            }
+        }
+        // Scale by 64 / (||b_k1|| ||b_k2||): the inverse of the reconstruction
+        // gain of the separable 2D inverse transform.
+        let mut out = [0.0f64; 256];
+        for k1 in 0..16 {
+            for k2 in 0..16 {
+                out[k1 * 16 + k2] = 64.0 * tmp[k1 * 16 + k2] / (self.norm[k1] * self.norm[k2]);
+            }
+        }
+        out
+    }
+
+    /// Reconstruct a coefficient block with the same float model the forward
+    /// transform is the inverse of, including the transpose of dav1d's
+    /// composition (tests only).
+    #[cfg(test)]
+    pub(crate) fn inverse(&self, coeff: &[f64; 256]) -> [f64; 256] {
+        let mut out = [0.0f64; 256];
+        for i in 0..16 {
+            for j in 0..16 {
+                let mut sum = 0.0;
+                for k1 in 0..16 {
+                    for k2 in 0..16 {
+                        sum += coeff[k1 * 16 + k2] * self.basis[i][k1] * self.basis[j][k2];
+                    }
+                }
+                // The decoder writes (B C B^T)[j][i] to pixel (i, j).
+                out[j * 16 + i] = sum / 64.0;
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The DC basis vector is flat (the transform is a DCT) with the expected
+    /// gain: dav1d's 1D inverse DCT maps a DC coefficient to 181/256 of itself
+    /// at every output position.
+    #[test]
+    fn dc_basis_is_flat() {
+        let dct = Dct16::new();
+        for i in 0..16 {
+            assert!((dct.basis[i][0] - 181.0 / 256.0).abs() < 1e-3);
+        }
+    }
+
+    /// Every basis vector is close to orthogonal to the others: the forward
+    /// transform is a good least-squares inverse.
+    #[test]
+    fn basis_is_nearly_orthogonal() {
+        let dct = Dct16::new();
+        for k1 in 0..16 {
+            for k2 in 0..16 {
+                let dot: f64 = (0..16).map(|i| dct.basis[i][k1] * dct.basis[i][k2]).sum();
+                let expected = if k1 == k2 { dct.norm[k1] } else { 0.0 };
+                assert!(
+                    (dot - expected).abs() < 0.02 * dct.norm[k1].max(dct.norm[k2]),
+                    "k1={k1} k2={k2} dot={dot} expected={expected}"
+                );
+            }
+        }
+    }
+
+    /// A ramp residual is captured by the forward transform and rebuilt by
+    /// the matching inverse.
+    #[test]
+    fn forward_then_inverse_reconstructs_a_ramp() {
+        let dct = Dct16::new();
+        let mut residual = [0.0f64; 256];
+        for i in 0..16 {
+            for j in 0..16 {
+                residual[i * 16 + j] = (j as f64 - 8.0) * 6.0 + (i as f64 - 8.0) * 2.0;
+            }
+        }
+        let recon = dct.inverse(&dct.forward(&residual));
+        let mut max_err = 0.0f64;
+        for i in 0..256 {
+            max_err = max_err.max((recon[i] - residual[i]).abs());
+        }
+        assert!(max_err < 1.0, "max reconstruction error {max_err}");
+    }
+}
