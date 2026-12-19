@@ -3778,7 +3778,7 @@ impl MbCoder {
         seed: [i16; 2],
         split_16x8: bool,
     ) -> [SubPart; 2] {
-        let reference = refs[0];
+        let ref_count = self.active_ref_count(mb_x, mb_y).min(refs.len()).max(1);
         let mut parts = [SubPart::EMPTY; 2];
         for (i, part) in parts.iter_mut().enumerate() {
             // 16x8: top then bottom half; 8x16: left then right half.
@@ -3787,36 +3787,52 @@ impl MbCoder {
             } else {
                 (i * 2, 0, 2, 4)
             };
-            let mvp = self.p_part_mvp(mb_x, mb_y, x4, y4, w4, split_16x8, i == 0, 0);
-            let mut predictors = [[0i16; 2]; 2];
-            predictors[0] = mvp;
-            let count = if seed == mvp {
-                1
-            } else {
-                predictors[1] = seed;
-                2
-            };
-            let mv = self.me.search_block(
-                source,
-                reference,
-                mb_x * 16 + x4 * 4,
-                mb_y * 16 + y4 * 4,
-                w4 * 4,
-                h4 * 4,
-                &predictors[..count],
-                self.luma_stride,
-                self.pic_width,
-                self.pic_height,
-            );
-            self.set_mv_block(mb_x, mb_y, x4, y4, w4, h4, mv, 0);
-            *part = SubPart {
+            let mut best = SubPart {
                 x4: x4 as u8,
                 y4: y4 as u8,
                 w4: w4 as u8,
                 h4: h4 as u8,
-                mv,
+                mv: [0, 0],
                 ref_idx: 0,
             };
+            let mut best_cost = f64::MAX;
+            for r in 0..ref_count {
+                let reference = refs[r];
+                let ref_idx = r as i8;
+                let mvp = self.p_part_mvp(mb_x, mb_y, x4, y4, w4, split_16x8, i == 0, ref_idx);
+                let mut predictors = [[0i16; 2]; 2];
+                predictors[0] = mvp;
+                let count = if seed == mvp {
+                    1
+                } else {
+                    predictors[1] = seed;
+                    2
+                };
+                let mv = self.me.search_block(
+                    source,
+                    reference,
+                    mb_x * 16 + x4 * 4,
+                    mb_y * 16 + y4 * 4,
+                    w4 * 4,
+                    h4 * 4,
+                    &predictors[..count],
+                    self.luma_stride,
+                    self.pic_width,
+                    self.pic_height,
+                );
+                let ssd = self.sub_part_ssd(source, reference, mb_x, mb_y, x4, y4, w4, h4, mv);
+                let mvd_bits = se_len(i32::from(mv[0]) - i32::from(mvp[0]))
+                    + se_len(i32::from(mv[1]) - i32::from(mvp[1]));
+                let cost = ssd as f64 / self.lambda2
+                    + f64::from(ref_idx_cost(r as u8, ref_count) + mvd_bits);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best.mv = mv;
+                    best.ref_idx = r as u8;
+                }
+            }
+            self.set_mv_block(mb_x, mb_y, x4, y4, w4, h4, best.mv, best.ref_idx as i8);
+            *part = best;
         }
         parts
     }
@@ -3837,11 +3853,10 @@ impl MbCoder {
         parts: &[SubPart; 2],
         split_16x8: bool,
     ) -> u64 {
-        let reference = refs[0];
         for part in parts {
-            self.mc_partition(
+            self.mc_partition_ref(
                 recon,
-                reference,
+                refs[part.ref_idx as usize],
                 mb_x,
                 mb_y,
                 part.x4 as usize,
@@ -3849,6 +3864,7 @@ impl MbCoder {
                 part.w4 as usize * 4,
                 part.h4 as usize * 4,
                 part.mv,
+                part.ref_idx,
             );
         }
 
@@ -3858,8 +3874,8 @@ impl MbCoder {
             MB_TYPE_P_L0_8X16
         });
         // One ref_idx per partition, all of them before any MVD.
-        for _ in parts {
-            write_ref_idx(bw, 0, self.ref_count_l0);
+        for part in parts {
+            write_ref_idx(bw, part.ref_idx, self.ref_count_l0);
         }
         for (i, part) in parts.iter().enumerate() {
             let mvp = self.p_part_mvp(
@@ -3870,7 +3886,7 @@ impl MbCoder {
                 part.w4 as usize,
                 split_16x8,
                 i == 0,
-                0,
+                part.ref_idx as i8,
             );
             bw.put_se(i32::from(part.mv[0]) - i32::from(mvp[0]));
             bw.put_se(i32::from(part.mv[1]) - i32::from(mvp[1]));
@@ -4027,7 +4043,7 @@ impl MbCoder {
         seed: [i16; 2],
         sub: bool,
     ) -> [PartitionPlan; 4] {
-        let reference = refs[0];
+        let ref_count = self.active_ref_count(mb_x, mb_y).min(refs.len()).max(1);
         let mut plans = [PartitionPlan::EMPTY; 4];
         for i in 0..4 {
             let part_x = (i % 2) * 2;
@@ -4043,78 +4059,96 @@ impl MbCoder {
             let mut best = PartitionPlan::EMPTY;
             let mut best_cost = f64::MAX;
             let mut parent = [0i16; 2];
+            let mut parent_cost = f64::MAX;
             for sub_type in candidates {
                 let layout = SUB_MB_PARTITIONS[sub_type];
-                let state = self.save_mv(mb_x, mb_y);
-                let mut parts = [SubPart::EMPTY; 4];
-                let mut ssd = 0u64;
-                let mut bits = ue_len(sub_type as u32);
-                for (k, &(dx, dy, w4, h4)) in layout.iter().enumerate() {
-                    let x4 = part_x + dx as usize;
-                    let y4 = part_y + dy as usize;
-                    let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, w4 as usize, 0);
-                    // The sub-partition's own predictor gets the full search;
-                    // the parent 8x8 MV and the 16x16 decision are merged.
-                    let mut predictors = [[0i16; 2]; 3];
-                    let mut count = 0;
-                    let extra = if sub_type == 0 {
-                        &[mvp][..]
-                    } else {
-                        &[parent][..]
-                    };
-                    for cand in [mvp, seed].into_iter().chain(extra.iter().copied()) {
-                        if !predictors[..count].contains(&cand) {
-                            predictors[count] = cand;
-                            count += 1;
+                // One ref_idx is signalled per 8x8 partition, shared by all
+                // its sub-partitions, so the reference is chosen jointly
+                // with the sub_mb_type.
+                for r in 0..ref_count {
+                    let reference = refs[r];
+                    let ref_idx = r as i8;
+                    let state = self.save_mv(mb_x, mb_y);
+                    let mut parts = [SubPart::EMPTY; 4];
+                    let mut ssd = 0u64;
+                    let mut bits = ue_len(sub_type as u32) + ref_idx_cost(r as u8, ref_count);
+                    for (k, &(dx, dy, w4, h4)) in layout.iter().enumerate() {
+                        let x4 = part_x + dx as usize;
+                        let y4 = part_y + dy as usize;
+                        let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, w4 as usize, ref_idx);
+                        // The sub-partition's own predictor gets the full search;
+                        // the parent 8x8 MV and the 16x16 decision are merged.
+                        let mut predictors = [[0i16; 2]; 3];
+                        let mut count = 0;
+                        let extra = if sub_type == 0 {
+                            &[mvp][..]
+                        } else {
+                            &[parent][..]
+                        };
+                        for cand in [mvp, seed].into_iter().chain(extra.iter().copied()) {
+                            if !predictors[..count].contains(&cand) {
+                                predictors[count] = cand;
+                                count += 1;
+                            }
                         }
+                        let mv = self.me.search_block(
+                            source,
+                            reference,
+                            mb_x * 16 + x4 * 4,
+                            mb_y * 16 + y4 * 4,
+                            w4 as usize * 4,
+                            h4 as usize * 4,
+                            &predictors[..count],
+                            self.luma_stride,
+                            self.pic_width,
+                            self.pic_height,
+                        );
+                        self.set_mv_block(
+                            mb_x,
+                            mb_y,
+                            x4,
+                            y4,
+                            w4 as usize,
+                            h4 as usize,
+                            mv,
+                            ref_idx,
+                        );
+                        ssd += self.sub_part_ssd(
+                            source,
+                            reference,
+                            mb_x,
+                            mb_y,
+                            x4,
+                            y4,
+                            w4 as usize,
+                            h4 as usize,
+                            mv,
+                        );
+                        bits += se_len(i32::from(mv[0]) - i32::from(mvp[0]))
+                            + se_len(i32::from(mv[1]) - i32::from(mvp[1]));
+                        parts[k] = SubPart {
+                            x4: dx,
+                            y4: dy,
+                            w4,
+                            h4,
+                            mv,
+                            ref_idx: r as u8,
+                        };
                     }
-                    let mv = self.me.search_block(
-                        source,
-                        reference,
-                        mb_x * 16 + x4 * 4,
-                        mb_y * 16 + y4 * 4,
-                        w4 as usize * 4,
-                        h4 as usize * 4,
-                        &predictors[..count],
-                        self.luma_stride,
-                        self.pic_width,
-                        self.pic_height,
-                    );
-                    self.set_mv_block(mb_x, mb_y, x4, y4, w4 as usize, h4 as usize, mv, 0);
-                    ssd += self.sub_part_ssd(
-                        source,
-                        reference,
-                        mb_x,
-                        mb_y,
-                        x4,
-                        y4,
-                        w4 as usize,
-                        h4 as usize,
-                        mv,
-                    );
-                    bits += se_len(i32::from(mv[0]) - i32::from(mvp[0]))
-                        + se_len(i32::from(mv[1]) - i32::from(mvp[1]));
-                    parts[k] = SubPart {
-                        x4: dx,
-                        y4: dy,
-                        w4,
-                        h4,
-                        mv,
-                        ref_idx: 0,
-                    };
-                }
-                self.restore_mv(mb_x, mb_y, state);
-                if sub_type == 0 {
-                    parent = parts[0].mv;
-                }
-                let cost = ssd as f64 + self.lambda2 * f64::from(bits);
-                if cost < best_cost {
-                    best_cost = cost;
-                    best = PartitionPlan {
-                        sub_mb_type: sub_type as u8,
-                        parts,
-                        count: layout.len(),
-                    };
+                    self.restore_mv(mb_x, mb_y, state);
+                    let cost = ssd as f64 + self.lambda2 * f64::from(bits);
+                    if sub_type == 0 && cost < parent_cost {
+                        parent_cost = cost;
+                        parent = parts[0].mv;
+                    }
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best = PartitionPlan {
+                            sub_mb_type: sub_type as u8,
+                            parts,
+                            count: layout.len(),
+                        };
+                    }
                 }
             }
             // Commit the winner so the next partition predicts from it.
@@ -4548,15 +4582,14 @@ impl MbCoder {
         mb_y: usize,
         plans: &[PartitionPlan; 4],
     ) -> u64 {
-        let reference = refs[0];
         // Prediction for all sub-partitions.
         for (i, plan) in plans.iter().enumerate() {
             let part_x = (i % 2) * 2;
             let part_y = (i / 2) * 2;
             for part in plan.parts() {
-                self.mc_partition(
+                self.mc_partition_ref(
                     recon,
-                    reference,
+                    refs[part.ref_idx as usize],
                     mb_x,
                     mb_y,
                     part_x + part.x4 as usize,
@@ -4564,6 +4597,7 @@ impl MbCoder {
                     part.w4 as usize * 4,
                     part.h4 as usize * 4,
                     part.mv,
+                    part.ref_idx,
                 );
             }
         }
@@ -4574,8 +4608,8 @@ impl MbCoder {
         for plan in plans {
             bw.put_ue(u32::from(plan.sub_mb_type));
         }
-        for _ in plans {
-            write_ref_idx(bw, 0, self.ref_count_l0);
+        for plan in plans {
+            write_ref_idx(bw, plan.parts[0].ref_idx, self.ref_count_l0);
         }
         for (i, plan) in plans.iter().enumerate() {
             let part_x = (i % 2) * 2;
@@ -4583,7 +4617,7 @@ impl MbCoder {
             for part in plan.parts() {
                 let x4 = part_x + part.x4 as usize;
                 let y4 = part_y + part.y4 as usize;
-                let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, part.w4 as usize, 0);
+                let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, part.w4 as usize, part.ref_idx as i8);
                 bw.put_se(i32::from(part.mv[0]) - i32::from(mvp[0]));
                 bw.put_se(i32::from(part.mv[1]) - i32::from(mvp[1]));
                 self.set_mv_block(
@@ -4594,7 +4628,7 @@ impl MbCoder {
                     part.w4 as usize,
                     part.h4 as usize,
                     part.mv,
-                    0,
+                    part.ref_idx as i8,
                 );
             }
         }
@@ -5202,11 +5236,10 @@ impl MbCoder {
         parts: &[SubPart; 2],
         split_16x8: bool,
     ) -> u64 {
-        let reference = refs[0];
         for part in parts {
-            self.mc_partition(
+            self.mc_partition_ref(
                 recon,
-                reference,
+                refs[part.ref_idx as usize],
                 mb_x,
                 mb_y,
                 part.x4 as usize,
@@ -5214,6 +5247,7 @@ impl MbCoder {
                 part.w4 as usize * 4,
                 part.h4 as usize * 4,
                 part.mv,
+                part.ref_idx,
             );
         }
 
@@ -5231,7 +5265,7 @@ impl MbCoder {
                     part.y4 as usize,
                     part.w4 as usize,
                     part.h4 as usize,
-                    0,
+                    part.ref_idx,
                 );
             }
         }
@@ -5244,7 +5278,7 @@ impl MbCoder {
                 part.w4 as usize,
                 split_16x8,
                 i == 0,
-                0,
+                part.ref_idx as i8,
             );
             let mvd = [
                 i32::from(part.mv[0]) - i32::from(mvp[0]),
@@ -5266,7 +5300,7 @@ impl MbCoder {
                 part.w4 as usize,
                 part.h4 as usize,
                 part.mv,
-                0,
+                part.ref_idx as i8,
             );
         }
         cabac.end_inter_mb(mb_x, mb_y);
@@ -5326,15 +5360,14 @@ impl MbCoder {
         mb_y: usize,
         plans: &[PartitionPlan; 4],
     ) -> u64 {
-        let reference = refs[0];
         // Prediction for all sub-partitions.
         for (i, plan) in plans.iter().enumerate() {
             let part_x = (i % 2) * 2;
             let part_y = (i / 2) * 2;
             for part in plan.parts() {
-                self.mc_partition(
+                self.mc_partition_ref(
                     recon,
-                    reference,
+                    refs[part.ref_idx as usize],
                     mb_x,
                     mb_y,
                     part_x + part.x4 as usize,
@@ -5342,6 +5375,7 @@ impl MbCoder {
                     part.w4 as usize * 4,
                     part.h4 as usize * 4,
                     part.mv,
+                    part.ref_idx,
                 );
             }
         }
@@ -5356,7 +5390,7 @@ impl MbCoder {
         cabac.begin_inter_mb(mb_x, mb_y);
         if self.ref_count_l0 > 1 {
             for i in 0..plans.len() {
-                cabac.partition_ref(0, (i % 2) * 2, (i / 2) * 2, 2, 2, 0);
+                cabac.partition_ref(0, (i % 2) * 2, (i / 2) * 2, 2, 2, plans[i].parts[0].ref_idx);
             }
         }
         for (i, plan) in plans.iter().enumerate() {
@@ -5365,7 +5399,7 @@ impl MbCoder {
             for part in plan.parts() {
                 let x4 = part_x + part.x4 as usize;
                 let y4 = part_y + part.y4 as usize;
-                let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, part.w4 as usize, 0);
+                let mvp = self.p8x8_mvp_at(mb_x, mb_y, x4, y4, part.w4 as usize, part.ref_idx as i8);
                 let mvd = [
                     i32::from(part.mv[0]) - i32::from(mvp[0]),
                     i32::from(part.mv[1]) - i32::from(mvp[1]),
@@ -5379,7 +5413,7 @@ impl MbCoder {
                     part.w4 as usize,
                     part.h4 as usize,
                     part.mv,
-                    0,
+                    part.ref_idx as i8,
                 );
             }
         }
