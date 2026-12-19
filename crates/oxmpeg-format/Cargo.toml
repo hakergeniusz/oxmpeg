@@ -21,8 +21,6 @@ tracing = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "logging"] }
 # Platform trust store for certificate verification.
 rustls-native-certs = "0.8"
-# PEM parsing for the `ca_file` option.
-rustls-pemfile = "2"
 
 [dev-dependencies]
 # End-to-end protocol tests demux a real WAV stream served over TCP.

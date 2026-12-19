@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oxmpeg_core::error::{Error, Result};
+use rustls::pki_types::pem::PemObject;
 
 use crate::io::{Interrupt, IoContext};
 use crate::protocol::{Protocol, ProtocolFlags};
@@ -366,9 +367,10 @@ fn load_roots(ca_file: Option<&Path>) -> Result<rustls::RootCertStore> {
             let data = std::fs::read(path).map_err(|e| {
                 Error::from(e).with_context(format!("failed to read CA file '{}'", path.display()))
             })?;
-            let mut reader = std::io::BufReader::new(&data[..]);
             let mut count = 0usize;
-            for cert in rustls_pemfile::certs(&mut reader) {
+            // rustls-pki-types has the PEM parser; rustls-pemfile is
+            // unmaintained (RUSTSEC-2025-0134).
+            for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&data) {
                 let cert = cert.map_err(|e| {
                     Error::Other(format!("invalid CA file '{}': {e}", path.display()))
                 })?;
