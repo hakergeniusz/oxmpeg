@@ -465,7 +465,8 @@ impl MatroskaChapter {
 // WebM demuxer state
 // ---------------------------------------------------------------------------
 
-struct WebmDemuxer {
+/// WebM/Matroska (EBML) container demuxer.
+pub struct WebmDemuxer {
     /// Parsed video tracks.
     tracks: Vec<TrackInfo>,
     /// TimecodeScale from the Info element (nanoseconds per timestamp unit).
@@ -527,8 +528,15 @@ struct ClusterIndexEntry {
     pos: u64,
 }
 
+impl Default for WebmDemuxer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WebmDemuxer {
-    fn new() -> Self {
+    /// Create an empty demuxer; call `read_header` before reading packets.
+    pub fn new() -> Self {
         Self {
             tracks: Vec::new(),
             timecode_scale_ns: 1_000_000,
@@ -595,8 +603,9 @@ impl WebmDemuxer {
         {
             let mut with_config = if track.codec_private.first() == Some(&0x81) {
                 // AV1CodecConfigurationRecord: 4-byte header
-                // followed by concatenated config OBUs.
-                track.codec_private[4..].to_vec()
+                // followed by concatenated config OBUs. A truncated record
+                // has no config OBUs to prepend.
+                track.codec_private.get(4..).unwrap_or_default().to_vec()
             } else {
                 track.codec_private.clone()
             };
@@ -2348,6 +2357,18 @@ mod tests {
         assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmS24le);
         assert_eq!(header.streams[0].codec_params.sample_rate, 44_100);
         assert_eq!(header.streams[0].codec_params.channel_layout.nb_channels, 2);
+    }
+
+    #[test]
+    fn short_av1_config_record_is_not_sliced() {
+        // AV1 CodecPrivate starting with 0x81 is an AV1CodecConfigurationRecord,
+        // which is at least 4 bytes long. A truncated one must not make the
+        // block path slice past the end of the buffer.
+        let mut bytes = matroska_file(&[video_entry(1, "V_AV1", &[0x81], 320, 240)]);
+        bytes.extend_from_slice(&cluster(0, &[simple_block(1, 0, true, b"frame")]));
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        // Ok or Err are both fine; a panic is the bug.
+        let _ = demuxer.read_packet(&mut io);
     }
 
     #[test]

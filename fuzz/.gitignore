@@ -1,0 +1,7 @@
+artifacts
+coverage
+target
+
+# The repository root ignores media files (*.mp4); the fuzz corpus
+# deliberately commits small container samples.
+!corpus/**/*.mp4

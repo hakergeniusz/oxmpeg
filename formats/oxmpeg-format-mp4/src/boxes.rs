@@ -28,7 +28,7 @@ impl BoxHeader {
         if self.size == 0 {
             None
         } else {
-            Some(self.size - self.header_size as u64)
+            Some(self.size.saturating_sub(self.header_size as u64))
         }
     }
 }
@@ -49,6 +49,13 @@ pub fn read_box_header(io: &mut BufferedIo) -> Result<BoxHeader> {
     } else {
         (size32 as u64, 8u8)
     };
+
+    // A box size covers its own header. Anything smaller is malformed and
+    // would underflow the payload/seek arithmetic (FFmpeg rejects it too in
+    // ff_mov_read_box_header()).
+    if size != 0 && size < u64::from(header_size) {
+        return Err(Error::InvalidData);
+    }
 
     Ok(BoxHeader {
         box_type,
@@ -890,6 +897,17 @@ pub fn parse_ctts(io: &mut BufferedIo) -> Result<Vec<(u32, i32)>> {
 mod tests {
     use super::*;
     use oxmpeg_format::io::FileIo;
+
+    #[test]
+    fn read_box_header_rejects_undersized_box() {
+        let path = std::env::temp_dir().join("oxmpeg_box_undersized.bin");
+        // Size 4 does not even cover the 8-byte box header.
+        std::fs::write(&path, [0u8, 0, 0, 4, b'f', b't', b'y', b'p']).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        assert!(matches!(read_box_header(&mut io), Err(Error::InvalidData)));
+        std::fs::remove_file(&path).ok();
+    }
 
     #[test]
     fn parse_stsd_keeps_every_entry() {
