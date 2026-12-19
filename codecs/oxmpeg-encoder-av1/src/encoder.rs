@@ -2,9 +2,9 @@
 //!
 //! Every frame is an AV1 keyframe in the reduced still picture form, coded as
 //! one tile with a partition tree down to 16x16 leaves, per-leaf intra mode
-//! selection (DC/V/H/SMOOTH/PAETH) and 16x16 luma residuals. The bitstream is
-//! assembled from [`crate::obu`] (headers) and [`crate::tile`]
-//! (entropy-coded tile symbols).
+//! selection (DC/V/H/SMOOTH/PAETH), a 16x16 luma residual and the two 8x8
+//! chroma residuals. The bitstream is assembled from [`crate::obu`] (headers)
+//! and [`crate::tile`] (entropy-coded tile symbols).
 
 use std::collections::VecDeque;
 
@@ -26,9 +26,10 @@ use crate::tile::{Source, dimensions_supported, encode_keyframe_tile};
 
 /// Native AV1 encoder.
 ///
-/// M4 emits one intra keyframe per input frame: one tile covering the frame,
-/// a partition tree down to 16x16 leaves, per-leaf intra mode selection and
-/// 16x16 luma residuals at `base_q_idx = 20`. Input must be 8-bit 4:2:0.
+/// M5 emits one intra keyframe per input frame: one tile covering the frame,
+/// a partition tree down to 16x16 leaves, per-leaf intra mode selection, a
+/// 16x16 luma residual and the 8x8 chroma residuals at `base_q_idx = 20`.
+/// Input must be 8-bit 4:2:0.
 pub struct Av1Encoder {
     /// Frame width from the builder; 0 means "take it from the input frame".
     width: u32,
@@ -235,6 +236,63 @@ mod tests {
         frame
     }
 
+    /// An RGB gradient converted to 4:2:0 (BT.601 limited range): both luma
+    /// and chroma vary across the frame, so a chroma-all-skip stream would
+    /// show it.
+    fn rgb_gradient_frame(width: u32, height: u32) -> Frame {
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let rgb = |col: usize, row: usize| -> (f64, f64, f64) {
+            let r = col as f64 * 255.0 / (w - 1).max(1) as f64;
+            let g = row as f64 * 255.0 / (h - 1).max(1) as f64;
+            let b = (col + row) as f64 * 255.0 / (w + h - 2).max(1) as f64;
+            (r, g, b)
+        };
+        let luma =
+            |(r, g, b): (f64, f64, f64)| 16.0 + (65.481 * r + 128.553 * g + 24.966 * b) / 255.0;
+        let cb =
+            |(r, g, b): (f64, f64, f64)| 128.0 + (-37.797 * r - 74.203 * g + 112.0 * b) / 255.0;
+        let cr = |(r, g, b): (f64, f64, f64)| 128.0 + (112.0 * r - 93.786 * g - 18.214 * b) / 255.0;
+        let mut y = vec![0u8; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                y[row * w + col] = luma(rgb(col, row)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let mut u = vec![0u8; cw * ch];
+        let mut v = vec![0u8; cw * ch];
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let mut su = 0.0;
+                let mut sv = 0.0;
+                let mut n = 0.0;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let col = (2 * cx + dx).min(w - 1);
+                        let row = (2 * cy + dy).min(h - 1);
+                        let p = rgb(col, row);
+                        su += cb(p);
+                        sv += cr(p);
+                        n += 1.0;
+                    }
+                }
+                u[cy * cw + cx] = (su / n).round().clamp(0.0, 255.0) as u8;
+                v[cy * cw + cx] = (sv / n).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        let video = frame.video_mut().unwrap();
+        for (data, pw) in [(y, w), (u, cw), (v, cw)] {
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize: pw,
+            });
+        }
+        frame
+    }
+
     /// Encode one frame with the native encoder and return the OBU stream.
     fn encode_frame(frame: &Frame) -> Vec<u8> {
         let video = frame.video().unwrap();
@@ -415,6 +473,29 @@ mod tests {
         );
     }
 
+    /// The chroma planes carry real residuals: on an RGB gradient the
+    /// decoded chroma must be finite and well above the all-skip floor at
+    /// q = 20 (`BASE_Q_IDX`).
+    #[test]
+    fn chroma_gradient_psnr() {
+        let (width, height) = (128u32, 96u32);
+        let frame = rgb_gradient_frame(width, height);
+        let stream = encode_frame(&frame);
+        let decoded = decode_with_rav1d(&stream, width, height);
+        let (dy, du, dv) = packed420(&decoded);
+        let (sy, su, sv) = packed420(&frame);
+        let (py, pu, pv) = (psnr(&sy, &dy), psnr(&su, &du), psnr(&sv, &dv));
+        eprintln!(
+            "RGB gradient {width}x{height} at q={}: luma {py:.2} dB, chroma U {pu:.2} dB, V {pv:.2} dB",
+            crate::tile::BASE_Q_IDX
+        );
+        for (name, p) in [("luma", py), ("U", pu), ("V", pv)] {
+            assert!(p.is_finite(), "{name} PSNR must be finite, got {p}");
+        }
+        assert!(pu > 30.0, "chroma U PSNR {pu:.2} dB is not above 30 dB");
+        assert!(pv > 30.0, "chroma V PSNR {pv:.2} dB is not above 30 dB");
+    }
+
     #[test]
     fn rejects_unsupported_geometry() {
         // A single tile cannot span more than 2304 superblocks.
@@ -511,5 +592,84 @@ mod tests {
         yuv.extend_from_slice(&sv);
         std::fs::write(dir.join("gradient.yuv"), yuv).unwrap();
         eprintln!("wrote proof streams to {}", dir.display());
+    }
+
+    /// Cross-decoder proof for chroma residuals: the rav1d adapter, the
+    /// dav1d CLI and FFmpeg must agree bit for bit on the decoded YUV.
+    #[test]
+    #[ignore = "runs the external dav1d and ffmpeg decoders"]
+    fn chroma_gradient_agrees_with_external_decoders() {
+        use std::process::Command;
+        let available = |bin: &str, arg: &str| {
+            Command::new(bin)
+                .arg(arg)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !available("dav1d", "--version") || !available("ffmpeg", "-version") {
+            eprintln!("SKIP: dav1d or ffmpeg not available");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("oxmpeg-av1-chroma-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (width, height) = (128u32, 96u32);
+        let frame = rgb_gradient_frame(width, height);
+        let stream = encode_frame(&frame);
+        let ivf = dir.join("gradient.ivf");
+        write_ivf(&ivf, &stream, width, height);
+
+        let (sy, su, sv) = packed420(&frame);
+        let source = [sy.as_slice(), su.as_slice(), sv.as_slice()].concat();
+
+        // Our decoder: the rav1d adapter.
+        let decoded = decode_with_rav1d(&stream, width, height);
+        let (oy, ou, ov) = packed420(&decoded);
+        let ours = [oy.as_slice(), ou.as_slice(), ov.as_slice()].concat();
+
+        let dav1d_path = dir.join("dav1d.yuv");
+        let status = Command::new("dav1d")
+            .args([
+                "-q",
+                "-i",
+                ivf.to_str().unwrap(),
+                "-o",
+                dav1d_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("dav1d failed to run");
+        assert!(status.success(), "dav1d exited with {status}");
+        let dav1d_yuv = std::fs::read(&dav1d_path).unwrap();
+
+        let ff = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-i",
+                ivf.to_str().unwrap(),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-",
+            ])
+            .output()
+            .expect("ffmpeg failed to run");
+        assert!(
+            ff.status.success(),
+            "ffmpeg failed: {}",
+            String::from_utf8_lossy(&ff.stderr)
+        );
+
+        assert_eq!(dav1d_yuv.len(), source.len(), "dav1d output size");
+        assert_eq!(ff.stdout.len(), source.len(), "ffmpeg output size");
+        assert_eq!(dav1d_yuv, ours, "dav1d and the rav1d adapter disagree");
+        assert_eq!(ff.stdout, ours, "ffmpeg and the rav1d adapter disagree");
+        eprintln!(
+            "PASS: three decoders agree on {} bytes; chroma PSNR U {:.2} dB V {:.2} dB",
+            ours.len(),
+            psnr(&su, &ou),
+            psnr(&sv, &ov)
+        );
     }
 }

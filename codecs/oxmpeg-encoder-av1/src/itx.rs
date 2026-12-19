@@ -143,21 +143,27 @@ fn inv_dct16(c: &mut [i32], stride: usize, min: i32, max: i32) {
     c[15 * stride] = clip(t0 - t15a);
 }
 
-/// Add the inverse 16x16 DCT_DCT transform of `coeff` to `dst`.
+/// Dispatch to the `W`-point inverse DCT stage.
+fn inv_dct_n<const W: usize>(c: &mut [i32], stride: usize, min: i32, max: i32) {
+    match W {
+        8 => inv_dct8(c, stride, min, max),
+        16 => inv_dct16(c, stride, min, max),
+        _ => unreachable!("only 8- and 16-point transforms are used"),
+    }
+}
+
+/// Add the inverse `W` x `W` DCT_DCT transform of `coeff` to `dst`.
 ///
 /// `coeff` holds dequantised coefficients in raster order (the order the
 /// decoder stores them in after `cf[scan[i]] = dequant`), `eob` the scan
 /// index of the last non-zero coefficient. `dst` is the top-left of the
 /// prediction block with the given `stride`, and is clipped to 8 bits after
 /// the residual is added, exactly like dav1d's `inv_txfm_add`.
-pub(crate) fn itxfm_add_16x16_dct_dct(
-    dst: &mut [u8],
-    stride: usize,
-    coeff: &[i32; 256],
-    eob: usize,
-) {
-    const SHIFT: i32 = 2;
-    let rnd = 1 << SHIFT >> 1;
+fn itxfm_add_dct_dct<const W: usize>(dst: &mut [u8], stride: usize, coeff: &[i32], eob: usize) {
+    // dav1d's `inv_txfm_add`: the intermediate shift is 1 for 8x8 and 2 for
+    // 16x16.
+    let shift: i32 = if W == 8 { 1 } else { 2 };
+    let rnd = 1 << shift >> 1;
     let clip_min = i16::MIN as i32;
     let clip_max = i16::MAX as i32;
 
@@ -165,10 +171,10 @@ pub(crate) fn itxfm_add_16x16_dct_dct(
         // dav1d's DC-only shortcut for DCT_DCT.
         let mut dc = coeff[0];
         dc = (dc * 181 + 128) >> 8;
-        dc = (dc + rnd) >> SHIFT;
+        dc = (dc + rnd) >> shift;
         dc = (dc * 181 + 128 + 2048) >> 12;
-        for y in 0..16 {
-            for x in 0..16 {
+        for y in 0..W {
+            for x in 0..W {
                 let p = &mut dst[y * stride + x];
                 *p = (*p as i32 + dc).clamp(0, 255) as u8;
             }
@@ -177,29 +183,44 @@ pub(crate) fn itxfm_add_16x16_dct_dct(
     }
 
     // First pass: transform the columns, reading the coefficient block in
-    // the transposed order dav1d uses (`coeff[y + x * 16]` for row `y`).
-    let mut tmp = [0i32; 256];
-    for y in 0..16 {
-        let mut c = [0i32; 16];
-        for x in 0..16 {
-            c[x] = coeff[y + x * 16];
+    // the transposed order dav1d uses (`coeff[y + x * W]` for row `y`).
+    let mut tmp = [0i32; 16 * 16];
+    for y in 0..W {
+        let mut c = [0i32; W];
+        for x in 0..W {
+            c[x] = coeff[y + x * W];
         }
-        inv_dct16(&mut c, 1, clip_min, clip_max);
-        tmp[y * 16..(y + 1) * 16].copy_from_slice(&c);
+        inv_dct_n::<W>(&mut c, 1, clip_min, clip_max);
+        tmp[y * W..(y + 1) * W].copy_from_slice(&c);
     }
-    for v in &mut tmp {
-        *v = ((*v + rnd) >> SHIFT).clamp(clip_min, clip_max);
+    for v in &mut tmp[..W * W] {
+        *v = ((*v + rnd) >> shift).clamp(clip_min, clip_max);
     }
     // Second pass over the rows.
-    for x in 0..16 {
-        inv_dct16(&mut tmp[x..], 16, clip_min, clip_max);
+    for x in 0..W {
+        inv_dct_n::<W>(&mut tmp[x..], W, clip_min, clip_max);
     }
-    for y in 0..16 {
-        for x in 0..16 {
+    for y in 0..W {
+        for x in 0..W {
             let p = &mut dst[y * stride + x];
-            *p = (*p as i32 + ((tmp[y * 16 + x] + 8) >> 4)).clamp(0, 255) as u8;
+            *p = (*p as i32 + ((tmp[y * W + x] + 8) >> 4)).clamp(0, 255) as u8;
         }
     }
+}
+
+/// Add the inverse 16x16 DCT_DCT transform of `coeff` to `dst`.
+pub(crate) fn itxfm_add_16x16_dct_dct(
+    dst: &mut [u8],
+    stride: usize,
+    coeff: &[i32; 256],
+    eob: usize,
+) {
+    itxfm_add_dct_dct::<16>(dst, stride, coeff, eob);
+}
+
+/// Add the inverse 8x8 DCT_DCT transform of `coeff` to `dst`.
+pub(crate) fn itxfm_add_8x8_dct_dct(dst: &mut [u8], stride: usize, coeff: &[i32; 64], eob: usize) {
+    itxfm_add_dct_dct::<8>(dst, stride, coeff, eob);
 }
 
 #[cfg(test)]
@@ -236,5 +257,60 @@ mod tests {
         let mut dst = [250u8; 256];
         itxfm_add_16x16_dct_dct(&mut dst, 16, &coeff, 0);
         assert!(dst.iter().all(|&p| p == 255));
+    }
+
+    /// The 8x8 driver behaves like the 16x16 one: a DC-only block is flat.
+    #[test]
+    fn dc_only_is_flat_8x8() {
+        let mut coeff = [0i32; 64];
+        coeff[0] = 24 * 40;
+        let mut dst = [100u8; 64];
+        itxfm_add_8x8_dct_dct(&mut dst, 8, &coeff, 0);
+        assert!(dst.iter().all(|&p| p == dst[0]));
+    }
+
+    /// An AC coefficient produces a non-flat 8x8 residual.
+    #[test]
+    fn ac_coefficient_varies_8x8() {
+        let mut coeff = [0i32; 64];
+        coeff[1] = 27 * 8;
+        let mut dst = [128u8; 64];
+        itxfm_add_8x8_dct_dct(&mut dst, 8, &coeff, 1);
+        assert!(dst.windows(2).any(|w| w[0] != w[1]));
+        assert!(dst.iter().all(|&p| (120..=136).contains(&p)));
+    }
+
+    /// The 8x8 forward transform in `dct` is calibrated to this integer
+    /// inverse: quantise a ramp, reconstruct, and compare with the source.
+    #[test]
+    fn forward_matches_integer_inverse_8x8() {
+        let dct = crate::dct::Dct8::new();
+        let mut residual = [0.0f64; 64];
+        for i in 0..8 {
+            for j in 0..8 {
+                residual[i * 8 + j] = (j as f64 - 4.0) * 6.0 + (i as f64 - 4.0) * 2.0;
+            }
+        }
+        let coeff = dct.forward(&residual);
+        let mut dequant = [0i32; 64];
+        for (k, d) in dequant.iter_mut().enumerate() {
+            let dq = if k == 0 { 24 } else { 27 };
+            *d = (coeff[k] / dq as f64).round() as i32 * dq;
+        }
+        let mut eob = 0;
+        for i in (1..64).rev() {
+            if dequant[crate::coef::SCAN_8X8[i] as usize] != 0 {
+                eob = i;
+                break;
+            }
+        }
+        let mut dst = [128u8; 64];
+        itxfm_add_8x8_dct_dct(&mut dst, 8, &dequant, eob);
+        let mut max_err = 0.0f64;
+        for i in 0..64 {
+            let want = (128.0 + residual[i]).clamp(0.0, 255.0);
+            max_err = max_err.max((dst[i] as f64 - want).abs());
+        }
+        assert!(max_err < 3.0, "max reconstruction error {max_err}");
     }
 }

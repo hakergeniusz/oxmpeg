@@ -15,13 +15,15 @@
 // - when neither half fits, dav1d descends a partition level without coding
 //   anything, and so does the writer.
 //
-// Every 16x16 leaf selects its luma and chroma intra mode by SSE plus a rate
-// term, codes the mode syntax with the specification's above/left contexts,
-// codes a 16x16 luma residual with [`crate::coef`] and codes the 8x8 chroma
-// transform blocks as all-skip. The encoder reconstructs each block with the
-// decoder's exact integer inverse transform ([`crate::itx`]) into padded
-// picture planes, so the next block's prediction reads the same neighbour
-// pixels the decoder will.
+// Every 16x16 leaf selects its luma intra mode by SSE plus a rate term, codes
+// the mode syntax with the specification's above/left contexts, codes a 16x16
+// luma residual and the two 8x8 chroma residuals (4:2:0, TX_8X8) with
+// [`crate::coef`]. Chroma prediction is DC and its residual uses DCT_DCT, the
+// transform type the decoder derives from `DC_PRED`; edge leaves (skip) still
+// pick the best chroma prediction mode. The encoder reconstructs each block
+// with the decoder's exact integer inverse transforms ([`crate::itx`]) into
+// padded picture planes, so the next block's prediction reads the same
+// neighbour pixels the decoder will.
 //
 // CDF adaptation is disabled in the frame header, so every symbol uses the
 // default CDF unchanged; the shared context arrays (partition, skip, mode,
@@ -31,14 +33,13 @@
 // LGPL-2.1-or-later, same as FFmpeg.
 
 use crate::cdf::{
-    AL_PART_CTX, ANGLE_DELTA, COEF_SKIP_8X8, DC_PRED, INTRA_MODE_CONTEXT, KF_Y_MODE, PARTITION_8,
-    PARTITION_16, PARTITION_32, PARTITION_64, PARTITION_NONE, PARTITION_SPLIT, SKIP, TXSZ, UV_MODE,
-    V_PRED,
+    AL_PART_CTX, ANGLE_DELTA, DC_PRED, INTRA_MODE_CONTEXT, KF_Y_MODE, PARTITION_8, PARTITION_16,
+    PARTITION_32, PARTITION_64, PARTITION_NONE, PARTITION_SPLIT, SKIP, TXSZ, UV_MODE, V_PRED,
 };
 use crate::coef::{self, Neighbors};
-use crate::dct::Dct16;
+use crate::dct::{Dct8, Dct16};
 use crate::ipred::{CANDIDATE_MODES, predict, prepare_edges};
-use crate::itx::itxfm_add_16x16_dct_dct;
+use crate::itx::{itxfm_add_8x8_dct_dct, itxfm_add_16x16_dct_dct};
 use crate::symbol::SymbolEncoder;
 
 /// Partition level of the 64x64 superblock root; `16 >> level` is half the
@@ -239,12 +240,29 @@ impl Recon {
     }
 }
 
+/// One planned 8x8 chroma transform block: quantised tokens and
+/// reconstruction.
+#[derive(Clone, Copy)]
+struct ChromaPlan {
+    tokens: [i32; 64],
+    recon: [u8; 64],
+}
+
+impl ChromaPlan {
+    /// Whether the block codes as all-skip (no coefficient syntax).
+    fn is_skip(&self) -> bool {
+        self.tokens.iter().all(|&t| t == 0)
+    }
+}
+
 /// One planned block: the chosen modes, tokens and reconstruction.
 struct BlockPlan {
     y_mode: usize,
     uv_mode: usize,
     skip: bool,
     tokens: [i32; 256],
+    /// U and V transform blocks (8x8 each).
+    chroma: [ChromaPlan; 2],
     /// Reconstructed luma block, row-major 16x16 (for 16x16 leaves).
     recon: [u8; 256],
 }
@@ -259,6 +277,7 @@ struct TileWriter<'a> {
     ctx: Ctx,
     recon: Recon,
     dct: Dct16,
+    dct8: Dct8,
     /// Modes the RD search may pick (all of them, or DC only for the
     /// baseline measurement).
     modes: &'static [usize],
@@ -287,6 +306,7 @@ impl<'a> TileWriter<'a> {
             ctx: Ctx::new(bw4),
             recon: Recon::new(bw4, bh4),
             dct: Dct16::new(),
+            dct8: Dct8::new(),
             modes,
         }
     }
@@ -403,15 +423,17 @@ impl<'a> TileWriter<'a> {
         out
     }
 
-    /// Choose the best mode for a 16x16 luma block, returning the plan.
+    /// Choose the best luma mode for a 16x16 block and plan its chroma
+    /// transform blocks, returning the block plan.
     fn plan_luma(&self, x4: usize, y4: usize) -> BlockPlan {
         let x = x4 * 4;
         let y = y4 * 4;
+        // The chroma residual codes with DCT_DCT, which the decoder derives
+        // from DC_PRED; the other chroma modes would need ADST transforms.
+        let uv_mode = DC_PRED;
+        let chroma = self.plan_chroma(x4, y4, uv_mode);
+        let chroma_skip = chroma.iter().all(ChromaPlan::is_skip);
         let mut best: Option<(f64, BlockPlan)> = None;
-        // The chroma mode does not depend on the luma mode, but its symbol
-        // does (the uv_mode CDF is indexed by y_mode), so it is fixed here
-        // and priced inside each trial.
-        let uv_mode = self.best_chroma_mode(x4, y4, 8);
         for &mode in self.modes {
             let pred = self.predict_block(0, x, y, 16, mode);
             let mut residual = [0.0f64; 256];
@@ -433,14 +455,14 @@ impl<'a> TileWriter<'a> {
             }
             let mut eob = 0usize;
             for i in (1..256).rev() {
-                if tokens[coef::SCAN[i] as usize] != 0 {
+                if tokens[coef::SCAN_16X16[i] as usize] != 0 {
                     eob = i;
                     break;
                 }
             }
-            let skip = tokens.iter().all(|&t| t == 0);
+            let luma_skip = tokens.iter().all(|&t| t == 0);
             let mut recon = pred;
-            if !skip {
+            if !luma_skip {
                 let mut dequant = [0i32; 256];
                 for (k, &t) in tokens.iter().enumerate() {
                     let dq = if k == 0 { DC_DQ } else { AC_DQ } as i32;
@@ -460,8 +482,9 @@ impl<'a> TileWriter<'a> {
             let plan = BlockPlan {
                 y_mode: mode,
                 uv_mode,
-                skip,
+                skip: luma_skip && chroma_skip,
                 tokens,
+                chroma,
                 recon,
             };
             let bits = self.trial_bits(x4, y4, 16, &plan);
@@ -473,9 +496,61 @@ impl<'a> TileWriter<'a> {
         best.expect("candidate modes are non-empty").1
     }
 
+    /// Plan the two 8x8 chroma transform blocks of a 16x16 leaf with chroma
+    /// mode `uv_mode`, quantising and reconstructing exactly like luma.
+    fn plan_chroma(&self, x4: usize, y4: usize, uv_mode: usize) -> [ChromaPlan; 2] {
+        let cx = x4 * 2;
+        let cy = y4 * 2;
+        let mut out = [ChromaPlan {
+            tokens: [0; 64],
+            recon: [0; 64],
+        }; 2];
+        for (pl, slot) in out.iter_mut().enumerate() {
+            let plane = pl + 1;
+            let pred = self.predict_block(plane, cx, cy, 8, uv_mode);
+            let mut residual = [0.0f64; 64];
+            for i in 0..8 {
+                for j in 0..8 {
+                    residual[i * 8 + j] = match self.source_pixel(plane, cx + j, cy + i) {
+                        Some(p) => p as f64 - pred[i * 8 + j] as f64,
+                        None => 0.0,
+                    };
+                }
+            }
+            let coeff = self.dct8.forward(&residual);
+            let mut tokens = [0i32; 64];
+            for (k, token) in tokens.iter_mut().enumerate() {
+                let dq = if k == 0 { DC_DQ } else { AC_DQ } as f64;
+                *token = (coeff[k] / dq).round() as i32;
+                *token = (*token).clamp(-MAX_TOKEN, MAX_TOKEN);
+            }
+            let mut eob = 0usize;
+            for i in (1..64).rev() {
+                if tokens[coef::SCAN_8X8[i] as usize] != 0 {
+                    eob = i;
+                    break;
+                }
+            }
+            let mut recon = [0u8; 64];
+            recon.copy_from_slice(&pred[..64]);
+            if eob != 0 || tokens[0] != 0 {
+                let mut dequant = [0i32; 64];
+                for (k, &t) in tokens.iter().enumerate() {
+                    let dq = if k == 0 { DC_DQ } else { AC_DQ } as i32;
+                    dequant[k] = t * dq;
+                }
+                itxfm_add_8x8_dct_dct(&mut recon, 8, &dequant, eob);
+            }
+            *slot = ChromaPlan { tokens, recon };
+        }
+        out
+    }
+
     /// Choose the chroma mode by SSE of the prediction over both planes.
     ///
-    /// `n` is the chroma block size for a luma block at `(x4, y4)`.
+    /// `n` is the chroma block size for a luma block at `(x4, y4)`. Used for
+    /// prediction-only (skip) edge blocks, which code no transform type, so
+    /// any intra mode is legal there.
     fn best_chroma_mode(&self, x4: usize, y4: usize, n: usize) -> usize {
         let cx = x4 * 2;
         let cy = y4 * 2;
@@ -526,7 +601,7 @@ impl<'a> TileWriter<'a> {
                 }
             }
         }
-        self.reconstruct_chroma(x4, y4, 8, plan.uv_mode);
+        self.store_chroma(x4, y4, &plan.chroma);
     }
 
     /// Code one 8x8 edge block as skip = 1 (prediction only).
@@ -556,6 +631,10 @@ impl<'a> TileWriter<'a> {
             uv_mode,
             skip: true,
             tokens: [0; 256],
+            chroma: [ChromaPlan {
+                tokens: [0; 64],
+                recon: [0; 64],
+            }; 2],
             recon: [0; 256],
         };
         write_block(&mut self.enc, &mut self.ctx, &plan, x4, y4, 8);
@@ -575,16 +654,15 @@ impl<'a> TileWriter<'a> {
         }
     }
 
-    /// Store the chroma predictions for a 16x16 luma block.
-    fn reconstruct_chroma(&mut self, x4: usize, y4: usize, n: usize, uv_mode: usize) {
+    /// Store the reconstructed chroma transform blocks of a 16x16 luma block.
+    fn store_chroma(&mut self, x4: usize, y4: usize, chroma: &[ChromaPlan; 2]) {
         let cx = x4 * 2;
         let cy = y4 * 2;
-        for plane in [1usize, 2] {
-            let pred = self.predict_block(plane, cx, cy, n, uv_mode);
-            let (dst, stride) = self.recon.plane_mut(plane);
-            for i in 0..n {
-                for j in 0..n {
-                    dst[(cy + i) * stride + cx + j] = pred[i * n + j];
+        for (pl, cp) in chroma.iter().enumerate() {
+            let (dst, stride) = self.recon.plane_mut(pl + 1);
+            for i in 0..8 {
+                for j in 0..8 {
+                    dst[(cy + i) * stride + cx + j] = cp.recon[i * 8 + j];
                 }
             }
         }
@@ -686,25 +764,38 @@ fn write_block(
     if !plan.skip {
         debug_assert_eq!(n, 16, "residual is only coded for 16x16 leaves");
         // Luma residual: one 16x16 transform block.
+        let layout = coef::luma16_layout(plan.y_mode);
         let mut neighbors = Neighbors {
             above: &mut ctx.lcoef_above,
             left: &mut ctx.lcoef_left,
             bx4: x4,
             by4,
+            w4: 4,
+            h4: 4,
+            chroma: false,
         };
-        let cf_ctx = coef::encode_block(enc, &plan.tokens, &mut neighbors, plan.y_mode);
+        let cf_ctx = coef::encode_block(enc, &plan.tokens, &layout, &mut neighbors);
         for i in 0..4 {
             ctx.lcoef_above[x4 + i] = cf_ctx;
             ctx.lcoef_left[by4 + i] = cf_ctx;
         }
 
-        // Chroma transform blocks are all-skip: one 8x8 block per plane.
-        enc.symbol(1, &COEF_SKIP_8X8[7]);
-        enc.symbol(1, &COEF_SKIP_8X8[7]);
-        for pl in 0..2 {
+        // Chroma residuals: one 8x8 transform block per plane.
+        for (pl, cp) in plan.chroma.iter().enumerate() {
+            let layout = coef::chroma8_layout();
+            let mut neighbors = Neighbors {
+                above: &mut ctx.ccoef_above[pl],
+                left: &mut ctx.ccoef_left[pl],
+                bx4: cbx4,
+                by4: cby4,
+                w4: 2,
+                h4: 2,
+                chroma: true,
+            };
+            let cf_ctx = coef::encode_block(enc, &cp.tokens, &layout, &mut neighbors);
             for i in 0..cbw4 {
-                ctx.ccoef_above[pl][cbx4 + i] = 0x40;
-                ctx.ccoef_left[pl][cby4 + i] = 0x40;
+                ctx.ccoef_above[pl][cbx4 + i] = cf_ctx;
+                ctx.ccoef_left[pl][cby4 + i] = cf_ctx;
             }
         }
     } else {
