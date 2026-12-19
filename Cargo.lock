@@ -3178,8 +3178,8 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
- "oxmpeg-codec-png",
  "oxmpeg-codec-pgs",
+ "oxmpeg-codec-png",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-webp",
@@ -3613,6 +3613,7 @@ name = "oxmpeg-format-mp4"
 version = "0.4.0"
 dependencies = [
  "inventory",
+ "md-5",
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
