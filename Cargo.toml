@@ -263,6 +263,7 @@ oxmpeg-format-ogg = { path = "formats/oxmpeg-format-ogg", version = "0.4.0" }
 oxmpeg-bsf-h264-mp4toannexb = { path = "codecs/oxmpeg-bsf-h264-mp4toannexb", version = "0.4.0" }
 oxmpeg-bsf-hevc-mp4toannexb = { path = "codecs/oxmpeg-bsf-hevc-mp4toannexb", version = "0.4.0" }
 oxmpeg-bsf-aac-adtstoasc = { path = "codecs/oxmpeg-bsf-aac-adtstoasc", version = "0.4.0" }
+oxmpeg-bsf-extract-extradata = { path = "codecs/oxmpeg-bsf-extract-extradata", version = "0.4.0" }
 oxmpeg-bsf-vp9-superframe = { path = "codecs/oxmpeg-bsf-vp9-superframe", version = "0.4.0" }
 oxmpeg-bsf-vp9-superframe-split = { path = "codecs/oxmpeg-bsf-vp9-superframe-split", version = "0.4.0" }
 oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.4.0" }

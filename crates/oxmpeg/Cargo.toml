@@ -161,6 +161,7 @@ full = [
     "bsf-h264-mp4toannexb",
     "bsf-hevc-mp4toannexb",
     "bsf-aac-adtstoasc",
+    "dep:oxmpeg-bsf-extract-extradata",
     "bsf-vp9-superframe",
     "bsf-vp9-superframe-split",
     "wav",
@@ -279,6 +280,7 @@ oxmpeg-rav1e = { workspace = true, optional = true }
 oxmpeg-bsf-h264-mp4toannexb = { workspace = true, optional = true }
 oxmpeg-bsf-hevc-mp4toannexb = { workspace = true, optional = true }
 oxmpeg-bsf-aac-adtstoasc = { workspace = true, optional = true }
+oxmpeg-bsf-extract-extradata = { workspace = true, optional = true }
 oxmpeg-bsf-vp9-superframe = { workspace = true, optional = true }
 oxmpeg-bsf-vp9-superframe-split = { workspace = true, optional = true }
 

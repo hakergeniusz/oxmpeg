@@ -2462,6 +2462,7 @@ dependencies = [
  "oxmpeg-ac3-oxideav",
  "oxmpeg-ass-oxideav",
  "oxmpeg-bsf-aac-adtstoasc",
+ "oxmpeg-bsf-extract-extradata",
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-bsf-vp9-superframe",
@@ -2606,6 +2607,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-bsf-extract-extradata"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+]
+
+[[package]]
 name = "oxmpeg-bsf-h264-mp4toannexb"
 version = "0.4.0"
 dependencies = [
@@ -2650,6 +2660,7 @@ dependencies = [
  "oxmpeg-ac3-oxideav",
  "oxmpeg-ass-oxideav",
  "oxmpeg-bsf-aac-adtstoasc",
+ "oxmpeg-bsf-extract-extradata",
  "oxmpeg-bsf-h264-mp4toannexb",
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
