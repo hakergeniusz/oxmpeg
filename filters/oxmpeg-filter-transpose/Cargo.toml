@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Work unit for libavfilter/vf_transpose.c (scaffolding, not yet implemented)"
+description = "Transpose video filter (port of libavfilter/vf_transpose.c)"
 repository.workspace = true
 publish = false
 
