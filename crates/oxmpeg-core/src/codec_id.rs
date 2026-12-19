@@ -69,6 +69,7 @@ pub enum CodecId {
     Alac = 0x15010,
     Tta = 0x15016, // AV_CODEC_ID_TTA
     WavPack = 0x15019,
+    Speex = 0x15023,
     Opus = 0x1503C,
 
     // Subtitle codecs — start at 0x17000
@@ -147,6 +148,7 @@ impl CodecId {
             CodecId::Tta => "tta",
             CodecId::WavPack => "wavpack",
             CodecId::Opus => "opus",
+            CodecId::Speex => "speex",
             CodecId::SubDvdSubtitle => "dvd_subtitle",
             CodecId::SubDvbSubtitle => "dvb_subtitle",
             CodecId::SubText => "text",
@@ -225,6 +227,7 @@ impl CodecId {
             "tta" => Self::Tta,
             "wavpack" => Self::WavPack,
             "opus" | "libopus" => Self::Opus,
+            "speex" | "libspeex" => Self::Speex,
             "dvd_subtitle" => Self::SubDvdSubtitle,
             "dvb_subtitle" => Self::SubDvbSubtitle,
             "text" => Self::SubText,
@@ -308,6 +311,7 @@ mod tests {
             CodecId::Tta,
             CodecId::WavPack,
             CodecId::Opus,
+            CodecId::Speex,
             CodecId::SubDvdSubtitle,
             CodecId::SubDvbSubtitle,
             CodecId::SubText,

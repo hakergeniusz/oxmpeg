@@ -566,3 +566,68 @@ fn chained_theora_link_keeps_the_timeline_monotonic() {
         "second link does not continue the first: {pts:?}"
     );
 }
+
+/// A Speex identification header (Ogg mapping, 80 bytes).
+fn speex_header(
+    rate: u32,
+    mode: u32,
+    channels: u32,
+    frame_size: u32,
+    frames_per_packet: u32,
+) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(b"Speex   ");
+    p.extend_from_slice(b"1.2.0");
+    p.resize(28, 0); // version string is 20 bytes
+    p.extend_from_slice(&1u32.to_le_bytes()); // speex_version_id
+    p.extend_from_slice(&80u32.to_le_bytes()); // header_size
+    p.extend_from_slice(&rate.to_le_bytes());
+    p.extend_from_slice(&mode.to_le_bytes());
+    p.extend_from_slice(&4u32.to_le_bytes()); // bitstream version
+    p.extend_from_slice(&channels.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // bitrate
+    p.extend_from_slice(&frame_size.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // vbr
+    p.extend_from_slice(&frames_per_packet.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // extra_headers
+    p.extend_from_slice(&0u32.to_le_bytes()); // reserved1
+    p.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+    assert_eq!(p.len(), 80);
+    p
+}
+
+#[test]
+fn synthetic_speex_stream_demux() {
+    let serial = 0x5150_5358;
+    let header = speex_header(16_000, 1, 2, 320, 1);
+    let mut data = Vec::new();
+    data.extend(make_page(0, 2, 0, serial, 0, &header));
+    data.extend(make_page(
+        0,
+        0,
+        0,
+        serial,
+        1,
+        &vorbis_comments(&["TITLE=speex"]),
+    ));
+    data.extend(make_page(0, 0, 320, serial, 2, &[0x11; 20]));
+    data.extend(make_page(0, 4, 640, serial, 3, &[0x22; 20]));
+
+    let mut io = buffered_io(data);
+    let mut demuxer = OggDemuxerFactory.create().unwrap();
+    let h = demuxer.read_header(&mut io).unwrap();
+    assert_eq!(h.streams.len(), 1);
+    assert_eq!(h.streams[0].codec_params.codec_id, CodecId::Speex);
+    assert_eq!(h.streams[0].codec_params.sample_rate, 16_000);
+    assert_eq!(h.streams[0].codec_params.channel_layout.nb_channels, 2);
+    assert_eq!(h.streams[0].codec_params.extradata, header);
+    assert_eq!(h.streams[0].time_base, Rational::new(1, 16_000));
+
+    // packet_size = frame_size * frames_per_packet = 320.
+    let p1 = demuxer.read_packet(&mut io).unwrap();
+    assert_eq!(p1.pts, 0);
+    assert_eq!(p1.duration, 320);
+    let p2 = demuxer.read_packet(&mut io).unwrap();
+    assert_eq!(p2.pts, 320);
+    assert_eq!(p2.duration, 320);
+}

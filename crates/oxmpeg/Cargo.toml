@@ -52,6 +52,7 @@ mpeg4-oxideav = ["dep:oxmpeg-mpeg4-oxideav"]
 ffv1-oxideav = ["dep:oxmpeg-ffv1-oxideav"]
 vorbis-enc = ["dep:oxmpeg-vorbis-enc"]
 vorbis = ["dep:oxmpeg-codec-vorbis"]
+speex = ["dep:oxmpeg-codec-speex"]
 opus-enc = ["dep:oxmpeg-opus-enc"]
 subtitle-oxideav = ["dep:oxmpeg-subtitle-oxideav"]
 ass-oxideav = ["dep:oxmpeg-ass-oxideav"]
@@ -205,6 +206,7 @@ full = [
     "vkvideo",
     "caf",
     "vorbis",
+    "speex",
     "dep:oxmpeg-codec-gif",
     "dep:oxmpeg-format-gif",
 ]
@@ -264,6 +266,7 @@ oxmpeg-mpeg4-oxideav = { workspace = true, optional = true }
 oxmpeg-ffv1-oxideav = { workspace = true, optional = true }
 oxmpeg-vorbis-enc = { workspace = true, optional = true }
 oxmpeg-codec-vorbis = { workspace = true, optional = true }
+oxmpeg-codec-speex = { workspace = true, optional = true }
 oxmpeg-opus-enc = { workspace = true, optional = true }
 oxmpeg-subtitle-oxideav = { workspace = true, optional = true }
 oxmpeg-ass-oxideav = { workspace = true, optional = true }
