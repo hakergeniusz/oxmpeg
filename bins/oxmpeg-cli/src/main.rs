@@ -17,7 +17,7 @@
 // opt_filter_complex(), fftools/cmdutils.c parse_time(),
 // fftools/ffmpeg_filter.c graph setup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::io;
 use std::path::Path;
@@ -2073,10 +2073,6 @@ fn stream_duration_us(stream: &Stream, fallback_us: i64) -> i64 {
 
 fn time_window(
     opts: &CliOptions,
-    input: &InputContext,
-    video: Option<usize>,
-    audio: Option<usize>,
-    subtitle: Option<usize>,
     seek: Option<InputSeek>,
     input_duration_us: Option<i64>,
 ) -> Option<TimeWindow> {
@@ -2111,26 +2107,297 @@ fn time_window(
         end_us = Some(end_us.map_or(end, |e| e.min(end)));
     }
 
-    if opts.shortest {
-        let mut shortest = None;
-        for idx in [video, audio, subtitle].into_iter().flatten() {
-            if let Some(stream) = input.streams.get(idx) {
-                let d = stream_duration_us(stream, input.duration);
-                if d > 0 {
-                    shortest = Some(shortest.map_or(d, |prev: i64| prev.min(d)));
-                }
-            }
-        }
-        if let Some(d) = shortest {
-            let candidate = start_us.saturating_add(d);
-            end_us = Some(end_us.map_or(candidate, |e| e.min(candidate)));
-        }
-    }
+    // -shortest is not part of this window: it is enforced on the output
+    // packets across all pipelines (see ShortestState).
 
     if start_us == 0 && end_us.is_none() && !(seek.is_some() && opts.accurate_seek) {
         None
     } else {
         Some(TimeWindow { start_us, end_us })
+    }
+}
+
+/// End timestamp (microseconds, output timeline) of one selected input stream,
+/// used as the expected end of its output stream for `-shortest`.
+fn selected_stream_end_us(
+    opts: &CliOptions,
+    input: &InputContext,
+    stream_index: usize,
+    seek: Option<InputSeek>,
+) -> Option<i64> {
+    let stream = input.streams.get(stream_index)?;
+    let duration = stream_duration_us(stream, input.duration);
+    if duration <= 0 {
+        return None;
+    }
+    match seek {
+        // -copyts keeps the absolute timestamps, so the stream still ends at
+        // the seek target plus its own length.
+        Some(s) if opts.copy_ts => Some(s.target_us.saturating_add(duration)),
+        // After an input -ss the demuxer is seeked and timestamps are
+        // shifted: only the part after the target is left.
+        Some(s) => {
+            let remaining = duration.saturating_sub(s.target_us);
+            (remaining > 0).then_some(remaining)
+        }
+        None => Some(duration),
+    }
+}
+
+/// One output stream's progress for `-shortest`.
+struct ShortestStream {
+    /// Time base of the packets sent to this stream.
+    time_base: Rational,
+    /// Packets waiting for the shortest stream, in mux order.
+    fifo: VecDeque<Packet>,
+    /// End timestamp (pts + duration, microseconds) of the newest packet.
+    head_us: Option<i64>,
+    /// Container duration hint: the stream ends once its head reaches this,
+    /// which is how a sequential demux loop sees an EOF that FFmpeg's parallel
+    /// demuxer threads detect per stream.
+    expected_end_us: Option<i64>,
+    /// No more packets are accepted: the stream is at or past the shortest.
+    finished: bool,
+}
+
+/// Buffering cap per stream, FFmpeg's default `-shortest_buf_duration` (10 s):
+/// past it the oldest packets are released, so a stream that never reports its
+/// end cannot grow the queue without bound (sq's overflow_heartbeat()).
+const SHORTEST_BUF_DURATION_US: i64 = 10_000_000;
+
+/// `-shortest` bookkeeping, following FFmpeg's sync queue
+/// (fftools/sync_queue.c): packets are buffered per output stream and released
+/// while they end at or before the head of the slowest stream. When the
+/// shortest stream ends, its end becomes the deadline, every stream ahead of it
+/// is finished, and their remaining packets are dropped.
+///
+/// FFmpeg runs this queue while input threads deliver packets in parallel. This
+/// CLI demuxes one input at a time, so the queue also holds packets of a long
+/// input that is processed before a short one until the short stream speaks.
+struct ShortestState {
+    /// Only an output with several streams is affected: FFmpeg creates no
+    /// sync queue for a single stream.
+    enabled: bool,
+    streams: Vec<ShortestStream>,
+    /// Deadline (microseconds): end of the shortest finished stream.
+    limit_us: Option<i64>,
+    /// Packets released by the last send/flush, ready for the muxer.
+    ready: Vec<Packet>,
+}
+
+impl ShortestState {
+    fn new(enabled: bool, streams: &[Stream], expected_ends: &[Option<i64>]) -> Self {
+        Self {
+            enabled: enabled && streams.len() > 1,
+            streams: streams
+                .iter()
+                .enumerate()
+                .map(|(index, stream)| ShortestStream {
+                    time_base: stream.time_base,
+                    fifo: VecDeque::new(),
+                    head_us: None,
+                    expected_end_us: expected_ends.get(index).copied().flatten(),
+                    finished: false,
+                })
+                .collect(),
+            limit_us: None,
+            ready: Vec::new(),
+        }
+    }
+
+    /// End timestamp of `packet` in microseconds.
+    fn packet_end_us(time_base: Rational, packet: &Packet) -> Option<i64> {
+        let pts = if packet.pts != NOPTS_VALUE {
+            packet.pts
+        } else {
+            packet.dts
+        };
+        if pts == NOPTS_VALUE {
+            return None;
+        }
+        Some(rescale_q(
+            pts.saturating_add(packet.duration.max(0)),
+            time_base,
+            av_time_base_q(),
+        ))
+    }
+
+    /// Queues a packet for `stream_index`. Mirrors FFmpeg's `sq_send()`: a
+    /// finished stream rejects packets, and a stream whose head passes the
+    /// shortest finished one is finished too.
+    fn send(&mut self, stream_index: usize, packet: &Packet) {
+        if !self.enabled {
+            self.ready.push(packet.clone());
+            return;
+        }
+        let Some(stream) = self.streams.get(stream_index) else {
+            self.ready.push(packet.clone());
+            return;
+        };
+        if stream.finished {
+            return;
+        }
+        let time_base = stream.time_base;
+        if let Some(end) = Self::packet_end_us(time_base, packet) {
+            let stream = &mut self.streams[stream_index];
+            if stream.head_us.is_none_or(|head| end > head) {
+                stream.head_us = Some(end);
+            }
+        }
+        self.streams[stream_index].fifo.push_back(packet.clone());
+
+        let stream = &self.streams[stream_index];
+        let past_limit = self
+            .limit_us
+            .is_some_and(|limit| stream.head_us.is_some_and(|head| head >= limit));
+        let past_hint = stream.head_us.is_some_and(|head| {
+            stream
+                .expected_end_us
+                .is_some_and(|expected| head >= expected)
+        });
+        if past_limit || past_hint {
+            self.finish_stream(stream_index);
+        }
+        self.flush();
+    }
+
+    /// Releases every buffered packet that is safe to mux.
+    fn flush(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let queue_head = self.queue_head();
+        for stream_index in 0..self.streams.len() {
+            loop {
+                let stream = &self.streams[stream_index];
+                let Some(front) = stream.fifo.front() else {
+                    break;
+                };
+                let end = Self::packet_end_us(stream.time_base, front);
+                let release = match end {
+                    // Untimestamped packets pass through (sq: "Frames with no
+                    // timestamps are just passed through").
+                    None => true,
+                    Some(end) => match queue_head {
+                        // Release frames that do not end after the slowest
+                        // stream's head, or the oldest ones once the stream is
+                        // ahead of its own tail by the buffering cap.
+                        Some(head) => {
+                            end <= head
+                                || stream
+                                    .head_us
+                                    .is_some_and(|head| head - end > SHORTEST_BUF_DURATION_US)
+                        }
+                        None => stream
+                            .head_us
+                            .is_some_and(|head| head - end > SHORTEST_BUF_DURATION_US),
+                    },
+                };
+                if !release {
+                    break;
+                }
+                let packet = self.streams[stream_index]
+                    .fifo
+                    .pop_front()
+                    .expect("the front packet exists");
+                self.ready.push(packet);
+            }
+        }
+    }
+
+    /// Head timestamp of the whole queue: the smallest head among the streams,
+    /// or None while a stream has not sent anything yet (queue_head_update()).
+    fn queue_head(&self) -> Option<i64> {
+        let mut head: Option<i64> = None;
+        for stream in &self.streams {
+            match stream.head_us {
+                Some(ts) => head = Some(head.map_or(ts, |h: i64| h.min(ts))),
+                None if stream.finished => {}
+                None => return None,
+            }
+        }
+        head
+    }
+
+    /// Marks a stream finished and cuts every stream whose head is at or past
+    /// it, like `finish_stream()` in sync_queue.c.
+    fn finish_stream(&mut self, stream_index: usize) {
+        let stream = &mut self.streams[stream_index];
+        stream.finished = true;
+        let Some(head) = stream.head_us else {
+            return;
+        };
+        if self.limit_us.is_none_or(|limit| head < limit) {
+            self.limit_us = Some(head);
+        }
+        let limit = self.limit_us.unwrap_or(head);
+        for (index, stream) in self.streams.iter_mut().enumerate() {
+            if index != stream_index && stream.head_us.is_some_and(|head| head >= limit) {
+                stream.finished = true;
+            }
+        }
+    }
+
+    /// Finishes the streams produced by one pipeline once its encoders drained,
+    /// then releases what the new deadline allows.
+    fn finish_pipeline(&mut self, stream_indices: &[usize]) {
+        if !self.enabled {
+            return;
+        }
+        for &index in stream_indices {
+            self.finish_stream(index);
+        }
+        self.flush();
+    }
+
+    /// True when every stream of the pipeline is finished: the remaining
+    /// packets would only be dropped, so the demux loop can stop.
+    fn pipeline_finished(&self, stream_indices: &[usize]) -> bool {
+        self.enabled
+            && !stream_indices.is_empty()
+            && stream_indices.iter().all(|&index| {
+                self.streams
+                    .get(index)
+                    .is_some_and(|stream| stream.finished)
+            })
+    }
+
+    /// Packets released since the last call.
+    fn take_ready(&mut self) -> std::vec::Drain<'_, Packet> {
+        self.ready.drain(..)
+    }
+}
+
+/// Muxer sink with `-shortest` queueing applied to every packet.
+struct OutputSink<'a> {
+    output: &'a mut OutputContext,
+    shortest: &'a mut ShortestState,
+}
+
+impl OutputSink<'_> {
+    /// Queues the packet and writes whatever the shortest stream allows.
+    fn write_packet(&mut self, packet: &Packet) -> oxmpeg_core::Result<()> {
+        self.write_packet_as(packet.stream_index, packet)
+    }
+
+    /// Same, for a packet whose stream index must be given explicitly (copy
+    /// paths carry the demuxer index, which can differ from the muxer's).
+    fn write_packet_as(&mut self, stream_index: usize, packet: &Packet) -> oxmpeg_core::Result<()> {
+        self.shortest.send(stream_index, packet);
+        for packet in self.shortest.take_ready() {
+            self.output.write_packet(&packet)?;
+        }
+        Ok(())
+    }
+
+    /// Ends one pipeline's streams and writes everything left before the
+    /// shortest stream's deadline.
+    fn finish_pipeline(&mut self, stream_indices: &[usize]) -> oxmpeg_core::Result<()> {
+        self.shortest.finish_pipeline(stream_indices);
+        for packet in self.shortest.take_ready() {
+            self.output.write_packet(&packet)?;
+        }
+        Ok(())
     }
 }
 
@@ -2718,15 +2985,41 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         chapters,
     )?;
 
+    // -shortest: container durations are the only per-stream EOF a sequential
+    // demux loop can see, so they bound each output stream's expected end.
+    let mut shortest_expected: Vec<Option<i64>> = vec![None; output_streams.len()];
+    if opts.shortest {
+        for pipeline in &pipelines {
+            let input = &inputs[pipeline.file];
+            let seek = input_seeks[pipeline.file];
+            for (stream_index, out_index) in [
+                (pipeline.video_stream_idx, pipeline.video_out_stream),
+                (pipeline.audio_stream_idx, pipeline.audio_out_stream),
+                (pipeline.subtitle_stream_idx, pipeline.subtitle_out_stream),
+            ] {
+                let (Some(stream_index), Some(out_index)) = (stream_index, out_index) else {
+                    continue;
+                };
+                shortest_expected[out_index] =
+                    selected_stream_end_us(opts, input, stream_index, seek);
+            }
+        }
+    }
+    let mut shortest = ShortestState::new(opts.shortest, &output_streams, &shortest_expected);
+
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
     let mut total_video_frames = 0u64;
     for pipeline in &mut pipelines {
         let input_path = opts.inputs[pipeline.file].clone();
+        let mut sink = OutputSink {
+            output: &mut output,
+            shortest: &mut shortest,
+        };
         total_video_frames += run_pipeline(
             opts,
             &mut inputs[pipeline.file],
             pipeline,
-            &mut output,
+            &mut sink,
             interrupt,
             input_seeks[pipeline.file],
             opts.input_duration_us.get(pipeline.file).copied().flatten(),
@@ -3202,7 +3495,7 @@ fn run_pipeline(
     opts: &CliOptions,
     input: &mut InputContext,
     pipeline: &mut SelectionPipeline,
-    output: &mut OutputContext,
+    sink: &mut OutputSink<'_>,
     interrupt: &Interrupt,
     seek: Option<InputSeek>,
     input_duration_us: Option<i64>,
@@ -3215,15 +3508,23 @@ fn run_pipeline(
     let video_out_stream_idx = pipeline.video_out_stream.unwrap_or(0);
     let audio_out_stream_idx = pipeline.audio_out_stream.unwrap_or(0);
     let subtitle_out_stream_idx = pipeline.subtitle_out_stream.unwrap_or(0);
-    let window = time_window(
-        opts,
-        input,
-        video_stream_idx,
-        audio_stream_idx,
-        subtitle_stream_idx,
-        seek,
-        input_duration_us,
-    );
+    // Muxer streams this pipeline writes, for -shortest bookkeeping.
+    let pipeline_out_streams: Vec<usize> = [
+        pipeline.video_out_stream,
+        pipeline.audio_out_stream,
+        pipeline.subtitle_out_stream,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let window = time_window(opts, seek, input_duration_us);
+    // Selected streams and those that already reached the -t end, to stop
+    // only when none of them can still produce an in-window packet.
+    let selected_stream_count = [video_stream_idx, audio_stream_idx, subtitle_stream_idx]
+        .into_iter()
+        .flatten()
+        .count();
+    let mut streams_past_end: HashSet<usize> = HashSet::new();
     // Codec names for error context; captured before the decoders are
     // borrowed mutably by the loop below.
     let video_decoder_name = pipeline
@@ -3253,6 +3554,11 @@ fn run_pipeline(
         // Ctrl-C also stops a loop that is still draining buffered packets.
         if interrupt.is_cancelled() {
             return Err(Error::Interrupted);
+        }
+        // -shortest: every stream is past the shortest stream's end, so the
+        // remaining packets would only be dropped.
+        if sink.shortest.pipeline_finished(&pipeline_out_streams) {
+            break;
         }
         let mut packet = match input.read_packet() {
             Ok(pkt) => pkt,
@@ -3284,7 +3590,10 @@ fn run_pipeline(
             }
         }
 
-        // -ss / -t / -shortest: skip packets outside the requested window.
+        // -ss / -t: skip packets outside the requested window. -t applies to
+        // every output stream (FFmpeg limits each one), so the loop only stops
+        // once all selected streams passed the end: streams stored in bursts
+        // must not lose the ones behind the first.
         if let Some(ref w) = window
             && let Some(us) = packet_time_us(&packet, &input.streams[stream_idx])
         {
@@ -3294,7 +3603,11 @@ fn run_pipeline(
             if let Some(end) = w.end_us
                 && us >= end
             {
-                break;
+                streams_past_end.insert(stream_idx);
+                if streams_past_end.len() >= selected_stream_count {
+                    break;
+                }
+                continue;
             }
             last_time_us = us;
         }
@@ -3306,7 +3619,10 @@ fn run_pipeline(
             }
 
             if opts.copy_video {
-                output.write_packet(&packet)?;
+                // Stamp the muxer stream index: the demuxer index can differ
+                // when several inputs or streams are muxed together.
+                packet.stream_index = video_out_stream_idx;
+                sink.write_packet_as(video_out_stream_idx, &packet)?;
                 video_frames_out += 1;
                 packets_out += 1;
             } else if let (Some(dec), Some(enc)) =
@@ -3331,7 +3647,7 @@ fn run_pipeline(
                                     enc.send_frame(Some(&frame))?;
                                     drain_encoder_to_output(
                                         &mut **enc,
-                                        output,
+                                        sink,
                                         video_out_stream_idx,
                                     )?;
                                     video_frames_out += 1;
@@ -3361,7 +3677,8 @@ fn run_pipeline(
         // Audio stream
         if Some(stream_idx) == audio_stream_idx {
             if opts.copy_audio {
-                output.write_packet(&packet)?;
+                packet.stream_index = audio_out_stream_idx;
+                sink.write_packet_as(audio_out_stream_idx, &packet)?;
                 packets_out += 1;
             } else if let (Some(dec), Some(enc)) =
                 (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder)
@@ -3374,7 +3691,7 @@ fn run_pipeline(
                             let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
                             for frame in frames {
                                 enc.send_frame(Some(&frame))?;
-                                drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
+                                drain_encoder_to_output(&mut **enc, sink, audio_out_stream_idx)?;
                                 packets_out += 1;
                             }
                         }
@@ -3404,7 +3721,7 @@ fn run_pipeline(
                 // when -map selects a stream that is not first in the file.
                 let mut pkt = packet.clone();
                 pkt.stream_index = subtitle_out_stream_idx;
-                output.write_packet(&pkt)?;
+                sink.write_packet(&pkt)?;
                 packets_out += 1;
             } else if let (Some(dec), Some(enc)) = (
                 &mut pipeline.subtitle_decoder,
@@ -3415,7 +3732,7 @@ fn run_pipeline(
                 // AV_TIME_BASE_Q before handing it to the decoder.
                 let pkt = rescale_subtitle_packet(&packet, input.streams[stream_idx].time_base);
                 dec.send_packet(Some(&pkt))?;
-                drain_subtitle_frames(dec.as_mut(), enc.as_mut(), output, subtitle_out_stream_idx)?;
+                drain_subtitle_frames(dec.as_mut(), enc.as_mut(), sink, subtitle_out_stream_idx)?;
             }
         }
     }
@@ -3428,7 +3745,7 @@ fn run_pipeline(
                 && let Some(enc) = pipeline.video_encoder.as_mut()
             {
                 enc.send_frame(Some(&frame))?;
-                drain_encoder_to_output(&mut **enc, output, video_out_stream_idx)?;
+                drain_encoder_to_output(&mut **enc, sink, video_out_stream_idx)?;
                 video_frames_out += 1;
                 packets_out += 1;
             }
@@ -3448,7 +3765,7 @@ fn run_pipeline(
                     for frame in frames {
                         if video_frames_out < frame_limit {
                             enc.send_frame(Some(&frame))?;
-                            drain_encoder_to_output(&mut **enc, output, video_out_stream_idx)?;
+                            drain_encoder_to_output(&mut **enc, sink, video_out_stream_idx)?;
                             video_frames_out += 1;
                             packets_out += 1;
                         }
@@ -3461,7 +3778,7 @@ fn run_pipeline(
             }
         }
         enc.send_frame(None)?;
-        drain_encoder_to_output(&mut **enc, output, video_out_stream_idx)?;
+        drain_encoder_to_output(&mut **enc, sink, video_out_stream_idx)?;
     }
 
     if let Some(graph) = pipeline.audio_graph.as_mut() {
@@ -3469,7 +3786,7 @@ fn run_pipeline(
         for frame in graph.drain() {
             if let Some(enc) = pipeline.audio_encoder.as_mut() {
                 enc.send_frame(Some(&frame))?;
-                drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
+                drain_encoder_to_output(&mut **enc, sink, audio_out_stream_idx)?;
                 packets_out += 1;
             }
         }
@@ -3484,7 +3801,7 @@ fn run_pipeline(
                     let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
                     for frame in frames {
                         enc.send_frame(Some(&frame))?;
-                        drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
+                        drain_encoder_to_output(&mut **enc, sink, audio_out_stream_idx)?;
                         packets_out += 1;
                     }
                 }
@@ -3495,7 +3812,7 @@ fn run_pipeline(
             }
         }
         enc.send_frame(None)?;
-        drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
+        drain_encoder_to_output(&mut **enc, sink, audio_out_stream_idx)?;
     }
 
     if let (Some(dec), Some(enc)) = (
@@ -3503,10 +3820,14 @@ fn run_pipeline(
         &mut pipeline.subtitle_encoder,
     ) {
         dec.send_packet(None)?;
-        drain_subtitle_frames(dec.as_mut(), enc.as_mut(), output, subtitle_out_stream_idx)?;
+        drain_subtitle_frames(dec.as_mut(), enc.as_mut(), sink, subtitle_out_stream_idx)?;
         enc.send_frame(None)?;
-        drain_subtitle_encoder(enc.as_mut(), output, subtitle_out_stream_idx, 0)?;
+        drain_subtitle_encoder(enc.as_mut(), sink, subtitle_out_stream_idx, 0)?;
     }
+
+    // -shortest: the pipeline is done, so its streams' final end timestamps
+    // are known. This tightens the deadline for the pipelines still to run.
+    sink.finish_pipeline(&pipeline_out_streams)?;
 
     print_stats(
         opts.stats,
@@ -3554,7 +3875,7 @@ fn autoscale_frames(
 
 fn drain_encoder_to_output(
     enc: &mut dyn oxmpeg_codec::encoder::Encoder,
-    output: &mut OutputContext,
+    output: &mut OutputSink<'_>,
     stream_index: usize,
 ) -> oxmpeg_core::Result<()> {
     loop {
@@ -3597,7 +3918,7 @@ fn rescale_subtitle_packet(packet: &Packet, tb: Rational) -> Packet {
 fn drain_subtitle_frames(
     dec: &mut dyn Decoder,
     enc: &mut dyn Encoder,
-    output: &mut OutputContext,
+    output: &mut OutputSink<'_>,
     stream_index: usize,
 ) -> oxmpeg_core::Result<()> {
     loop {
@@ -3620,7 +3941,7 @@ fn drain_subtitle_frames(
 /// AV_TIME_BASE units.
 fn drain_subtitle_encoder(
     enc: &mut dyn Encoder,
-    output: &mut OutputContext,
+    output: &mut OutputSink<'_>,
     stream_index: usize,
     fallback_duration: i64,
 ) -> oxmpeg_core::Result<()> {
@@ -4002,5 +4323,122 @@ mod media_type_tests {
         for id in subtitle {
             assert_eq!(media_type_for_codec(id), MediaType::Subtitle, "{id:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shortest_tests {
+    use super::*;
+    use oxmpeg_codec::decoder::CodecParameters;
+    use oxmpeg_core::buffer::Buffer;
+
+    fn stream(index: usize, tb: Rational) -> Stream {
+        let mut stream = Stream::new(
+            index,
+            CodecParameters::new(CodecId::PcmS16le, MediaType::Audio),
+        );
+        stream.time_base = tb;
+        stream
+    }
+
+    fn packet(pts: i64, duration: i64, stream_index: usize) -> Packet {
+        Packet {
+            data: Buffer::new(0),
+            pts,
+            dts: pts,
+            duration,
+            stream_index,
+            ..Packet::new()
+        }
+    }
+
+    /// 1 ms time base, two streams.
+    fn two_streams(expected: &[Option<i64>; 2]) -> ShortestState {
+        let streams = [
+            stream(0, Rational::new(1, 1000)),
+            stream(1, Rational::new(1, 1000)),
+        ];
+        ShortestState::new(true, &streams, expected)
+    }
+
+    /// Released packets as (pts_ms, stream_index).
+    fn ready(state: &mut ShortestState) -> Vec<(i64, usize)> {
+        state
+            .take_ready()
+            .map(|p| (p.pts, p.stream_index))
+            .collect()
+    }
+
+    #[test]
+    fn single_stream_is_not_limited() {
+        let streams = [stream(0, Rational::new(1, 1000))];
+        let mut state = ShortestState::new(true, &streams, &[Some(500)]);
+        assert!(!state.enabled);
+        state.send(0, &packet(900, 200, 0));
+        assert_eq!(ready(&mut state), [(900, 0)]);
+    }
+
+    #[test]
+    fn packets_wait_for_every_stream() {
+        let mut state = two_streams(&[None, None]);
+        state.send(0, &packet(0, 1_000, 0));
+        // Stream 1 has not spoken yet: sq waits for one timestamp each.
+        assert!(ready(&mut state).is_empty());
+        state.send(1, &packet(0, 500, 1));
+        // The 500 ms packet is at the queue head; the 1 s one is held back.
+        assert_eq!(ready(&mut state), [(0, 1)]);
+    }
+
+    #[test]
+    fn shortest_stream_cuts_the_long_one() {
+        let mut state = two_streams(&[None, None]);
+        for i in 0..6 {
+            state.send(0, &packet(i * 500, 500, 0)); // video: 0..3 s
+            state.send(1, &packet(i * 250, 250, 1)); // audio: 0..1.5 s
+        }
+        // Everything ending before the 1.5 s audio head got through.
+        let released = ready(&mut state);
+        assert!(
+            released.iter().all(|&(pts, _)| pts <= 1_500),
+            "{released:?}"
+        );
+        state.finish_pipeline(&[1]);
+        state.finish_pipeline(&[0]);
+        // The video packets ending after the deadline stay buffered forever.
+        assert!(ready(&mut state).is_empty());
+        assert_eq!(state.streams[0].fifo.len(), 3);
+        assert!(state.pipeline_finished(&[0, 1]));
+    }
+
+    #[test]
+    fn expected_end_finishes_a_stream_early() {
+        let mut state = two_streams(&[None, Some(500)]);
+        state.send(0, &packet(0, 3_000, 0));
+        assert!(ready(&mut state).is_empty());
+        // The audio head reaches its container duration: treat it as EOF.
+        state.send(1, &packet(0, 500, 1));
+        assert_eq!(state.limit_us, Some(500_000));
+        assert!(state.streams[0].finished);
+        assert!(state.pipeline_finished(&[0, 1]));
+    }
+
+    #[test]
+    fn unknown_timestamps_pass_through() {
+        let mut state = two_streams(&[None, None]);
+        state.send(0, &packet(NOPTS_VALUE, 0, 0));
+        assert_eq!(ready(&mut state), [(NOPTS_VALUE, 0)]);
+    }
+
+    #[test]
+    fn buffering_is_capped() {
+        let mut state = two_streams(&[None, None]);
+        for i in 0..15 {
+            state.send(0, &packet(i * 1_000, 1_000, 0));
+        }
+        // Stream 1 never spoke: past the 10 s cap the oldest packets are
+        // released instead of buffering the whole stream (overflow_heartbeat).
+        let released = ready(&mut state);
+        assert!(!released.is_empty(), "the cap must release old packets");
+        assert!(state.streams[0].fifo.len() <= 11);
     }
 }
