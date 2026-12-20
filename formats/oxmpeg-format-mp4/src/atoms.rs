@@ -4,6 +4,9 @@
 // This is the standard approach for two-pass muxing where moov is written last.
 
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::color_primaries::ColorPrimaries;
+use oxmpeg_core::color_trc::ColorTransferCharacteristic;
+use oxmpeg_core::frame::ColorSpace;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::Chapter;
@@ -759,6 +762,32 @@ fn write_tx3g_entry(track: &TrackState) -> Vec<u8> {
     mp4_box(b"tx3g", &c)
 }
 
+/// `colr` box with an `nclx` colour parameter type, mirroring
+/// `mov_write_colr_tag()` in FFmpeg's movenc.c.
+///
+/// Written only when the stream carries a complete colour description
+/// (primaries, transfer and matrix all specified), exactly like FFmpeg's
+/// `has_color_info` check. The full-range flag is set for JPEG range.
+fn write_colr(track: &TrackState) -> Option<Vec<u8>> {
+    let has_color_info = track.color_primaries != ColorPrimaries::Unspecified
+        && track.color_trc != ColorTransferCharacteristic::Unspecified
+        && track.color_space != ColorSpace::Unspecified;
+    if !has_color_info {
+        return None;
+    }
+    let mut c = Vec::with_capacity(11);
+    c.extend_from_slice(b"nclx");
+    c.extend_from_slice(&track.color_primaries.code_point().to_be_bytes());
+    c.extend_from_slice(&track.color_trc.code_point().to_be_bytes());
+    c.extend_from_slice(&track.color_space.code_point().to_be_bytes());
+    c.push(if track.color_range.is_full_range() {
+        0x80
+    } else {
+        0
+    });
+    Some(mp4_box(b"colr", &c))
+}
+
 /// avc1 sample entry for H.264.
 fn write_avc1_entry(track: &TrackState) -> Vec<u8> {
     let mut c = Vec::with_capacity(86 + track.extradata.len());
@@ -780,6 +809,9 @@ fn write_avc1_entry(track: &TrackState) -> Vec<u8> {
     // avcC box (raw extradata is already in avcC format)
     if !track.extradata.is_empty() {
         c.extend_from_slice(&mp4_box(b"avcC", &track.extradata));
+    }
+    if let Some(colr) = write_colr(track) {
+        c.extend_from_slice(&colr);
     }
 
     mp4_box(b"avc1", &c)
@@ -803,6 +835,9 @@ fn write_prores_entry(track: &TrackState) -> Vec<u8> {
     c.extend_from_slice(&[0u8; 32]); // compressorname
     c.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
     c.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined = -1
+    if let Some(colr) = write_colr(track) {
+        c.extend_from_slice(&colr);
+    }
     mp4_box(b"apcn", &c)
 }
 
@@ -829,6 +864,9 @@ fn write_hvc1_entry(track: &TrackState) -> Vec<u8> {
         && let Ok(record) = hvcc::build_hvcc(&track.extradata)
     {
         c.extend_from_slice(&mp4_box(b"hvcC", &record));
+    }
+    if let Some(colr) = write_colr(track) {
+        c.extend_from_slice(&colr);
     }
 
     mp4_box(b"hvc1", &c)
@@ -869,6 +907,9 @@ fn write_av01_entry(track: &TrackState) -> Vec<u8> {
             buf
         };
         c.extend_from_slice(&mp4_box(b"av1C", &av1c_content));
+    }
+    if let Some(colr) = write_colr(track) {
+        c.extend_from_slice(&colr);
     }
 
     mp4_box(b"av01", &c)
@@ -1303,6 +1344,10 @@ mod tests {
             timescale: 48_000,
             width: 0,
             height: 0,
+            color_range: oxmpeg_core::frame::ColorRange::Unspecified,
+            color_space: ColorSpace::Unspecified,
+            color_primaries: ColorPrimaries::Unspecified,
+            color_trc: ColorTransferCharacteristic::Unspecified,
             sample_rate: 48_000,
             channels: 1,
             bits_per_sample: 16,

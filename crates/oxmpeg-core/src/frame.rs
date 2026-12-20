@@ -43,6 +43,19 @@ pub enum ColorRange {
     Jpeg = 2,
 }
 
+impl ColorRange {
+    /// The range for a container's full-range flag: a set flag means
+    /// JPEG (full) range, a clear one MPEG (limited) range.
+    pub fn from_full_range(full_range: bool) -> Self {
+        if full_range { Self::Jpeg } else { Self::Mpeg }
+    }
+
+    /// Whether this is the full (JPEG) range.
+    pub fn is_full_range(self) -> bool {
+        matches!(self, Self::Jpeg)
+    }
+}
+
 /// Color space, matching FFmpeg's AVColorSpace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -57,6 +70,50 @@ pub enum ColorSpace {
     Ycgco = 8,
     Bt2020Ncl = 9,
     Bt2020Cl = 10,
+}
+
+impl ColorSpace {
+    /// The ISO/IEC 23091-2 code point stored in a container (e.g. the MP4
+    /// `colr` box). The enum discriminants are the code points.
+    pub fn code_point(self) -> u16 {
+        self as u32 as u16
+    }
+
+    /// Parse the FFmpeg-compatible string name (case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "rgb" | "gbr" => Self::Rgb,
+            "bt709" => Self::Bt709,
+            "unknown" | "unspecified" => Self::Unspecified,
+            "fcc" => Self::Fcc,
+            "bt470bg" => Self::Bt470bg,
+            "smpte170m" => Self::Smpte170m,
+            "smpte240m" => Self::Smpte240m,
+            "ycgco" => Self::Ycgco,
+            "bt2020nc" | "bt2020ncl" => Self::Bt2020Ncl,
+            "bt2020c" | "bt2020cl" => Self::Bt2020Cl,
+            _ => return None,
+        })
+    }
+
+    /// Map a container code point back to the enum. Unknown code points map
+    /// to [`ColorSpace::Unspecified`], matching FFmpeg's demuxer
+    /// normalization.
+    pub fn from_code_point(value: u16) -> Self {
+        match value {
+            0 => Self::Rgb,
+            1 => Self::Bt709,
+            2 => Self::Unspecified,
+            4 => Self::Fcc,
+            5 => Self::Bt470bg,
+            6 => Self::Smpte170m,
+            7 => Self::Smpte240m,
+            8 => Self::Ycgco,
+            9 => Self::Bt2020Ncl,
+            10 => Self::Bt2020Cl,
+            _ => Self::Unspecified,
+        }
+    }
 }
 
 bitflags! {

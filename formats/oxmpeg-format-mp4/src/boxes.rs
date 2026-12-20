@@ -262,6 +262,65 @@ pub struct StsdEntry {
     pub sample_rate: u32,
     /// Codec-specific extradata (avcC for H.264, AudioSpecificConfig for AAC)
     pub extradata: Vec<u8>,
+    /// Colour information from a `colr` box in a visual sample entry.
+    pub color: Option<ColorInfo>,
+}
+
+/// Colour information from a `colr` box (`mov_read_colr` in FFmpeg's mov.c).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColorInfo {
+    pub primaries: u16,
+    pub transfer: u16,
+    pub matrix: u16,
+    /// `Some(full_range)` for the `nclx` type, `None` for `nclc`, which has
+    /// no range byte.
+    pub full_range: Option<bool>,
+}
+
+/// Parse the payload of a `colr` box.
+///
+/// `nclx`/`nclc` carry primaries, transfer, matrix and (for `nclx`) a byte
+/// whose top bit is the full-range flag; `prof` carries an ICC profile,
+/// which is not represented in stream parameters and is skipped.
+fn parse_colr_box(io: &mut BufferedIo, payload: u64) -> Result<Option<ColorInfo>> {
+    if payload < 4 {
+        io.skip(payload)?;
+        return Ok(None);
+    }
+    let mut color_type = [0u8; 4];
+    io.read_exact(&mut color_type)?;
+    let rest = payload - 4;
+    match &color_type {
+        b"nclx" if rest >= 7 => {
+            let primaries = io.read_u16be()?;
+            let transfer = io.read_u16be()?;
+            let matrix = io.read_u16be()?;
+            let full_range = io.read_u8()? >> 7 != 0;
+            io.skip(rest - 7)?;
+            Ok(Some(ColorInfo {
+                primaries,
+                transfer,
+                matrix,
+                full_range: Some(full_range),
+            }))
+        }
+        b"nclc" if rest >= 6 => {
+            let primaries = io.read_u16be()?;
+            let transfer = io.read_u16be()?;
+            let matrix = io.read_u16be()?;
+            io.skip(rest - 6)?;
+            Ok(Some(ColorInfo {
+                primaries,
+                transfer,
+                matrix,
+                full_range: None,
+            }))
+        }
+        _ => {
+            io.skip(rest)?;
+            Ok(None)
+        }
+    }
 }
 
 /// Parse every entry of a Sample Description box.
@@ -306,6 +365,7 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
                     channel_count: 0,
                     sample_rate: 0,
                     extradata: Vec::new(),
+                    color: None,
                 }
             }
         };
@@ -358,6 +418,7 @@ fn parse_tx3g_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count: 0,
         sample_rate: 0,
         extradata,
+        color: None,
     })
 }
 
@@ -379,8 +440,9 @@ fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     io.skip(2)?; // depth
     io.skip(2)?; // pre_defined
 
-    // Parse sub-boxes looking for avcC
+    // Parse sub-boxes looking for avcC and colr
     let mut extradata = Vec::new();
+    let mut color = None;
     let fixed_fields_size = 6 + 2 + 2 + 2 + 12 + 2 + 2 + 4 + 4 + 4 + 2 + 32 + 2 + 2;
     let remaining = payload_size.saturating_sub(fixed_fields_size);
     let end_pos = start_pos + payload_size;
@@ -395,6 +457,11 @@ fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         let sub_payload = sub.payload_size().unwrap_or(0);
         if &sub.box_type == b"avcC" {
             extradata = io.read_bytes(sub_payload as usize)?;
+            consumed += sub.header_size as u64 + sub_payload;
+        } else if &sub.box_type == b"colr" {
+            if let Some(info) = parse_colr_box(io, sub_payload)? {
+                color = Some(info);
+            }
             consumed += sub.header_size as u64 + sub_payload;
         } else {
             if sub_payload > 0 {
@@ -417,6 +484,7 @@ fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count: 0,
         sample_rate: 0,
         extradata,
+        color,
     })
 }
 
@@ -444,6 +512,7 @@ fn parse_hev1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     let end_pos = start_pos + payload_size;
 
     let mut extradata = Vec::new();
+    let mut color = None;
     let mut consumed = 0u64;
     while consumed + 8 <= remaining {
         let current = io.tell()?;
@@ -454,6 +523,10 @@ fn parse_hev1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         let sub_payload = sub.payload_size().unwrap_or(0);
         if &sub.box_type == b"hvcC" {
             extradata = io.read_bytes(sub_payload as usize)?;
+        } else if &sub.box_type == b"colr" {
+            if let Some(info) = parse_colr_box(io, sub_payload)? {
+                color = Some(info);
+            }
         } else if sub_payload > 0 {
             io.skip(sub_payload)?;
         }
@@ -472,6 +545,7 @@ fn parse_hev1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count: 0,
         sample_rate: 0,
         extradata,
+        color,
     })
 }
 
@@ -499,8 +573,9 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     io.skip(2)?; // depth
     io.skip(2)?; // pre_defined
 
-    // Parse sub-boxes looking for av1C
+    // Parse sub-boxes looking for av1C and colr
     let mut extradata = Vec::new();
+    let mut color = None;
     let end_pos = start_pos + payload_size;
 
     loop {
@@ -517,6 +592,10 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
             let obu_len = sub_payload as usize - 4;
             if obu_len > 0 {
                 extradata = io.read_bytes(obu_len)?;
+            }
+        } else if &sub.box_type == b"colr" {
+            if let Some(info) = parse_colr_box(io, sub_payload)? {
+                color = Some(info);
             }
         } else if sub_payload > 0 {
             io.skip(sub_payload)?;
@@ -536,6 +615,7 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count: 0,
         sample_rate: 0,
         extradata,
+        color,
     })
 }
 
@@ -566,7 +646,20 @@ fn parse_prores_entry(
     io.skip(2)?; // depth
     io.skip(2)?; // pre_defined
 
+    // Scan sub-boxes for colr; everything else is irrelevant to the stream.
+    let mut color = None;
     let end_pos = start_pos + payload_size;
+    while io.tell()? + 8 <= end_pos {
+        let sub = read_box_header(io)?;
+        let sub_payload = sub.payload_size().unwrap_or(0);
+        if &sub.box_type == b"colr" {
+            if let Some(info) = parse_colr_box(io, sub_payload)? {
+                color = Some(info);
+            }
+        } else if sub_payload > 0 {
+            io.skip(sub_payload)?;
+        }
+    }
     let actual_end = io.tell()?;
     if actual_end < end_pos {
         io.skip(end_pos - actual_end)?;
@@ -579,6 +672,7 @@ fn parse_prores_entry(
         channel_count: 0,
         sample_rate: 0,
         extradata: Vec::new(),
+        color,
     })
 }
 
@@ -626,6 +720,7 @@ fn parse_mp4a_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count,
         sample_rate,
         extradata,
+        color: None,
     })
 }
 
@@ -680,6 +775,7 @@ fn parse_opus_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         channel_count,
         sample_rate: 48_000,
         extradata,
+        color: None,
     })
 }
 
