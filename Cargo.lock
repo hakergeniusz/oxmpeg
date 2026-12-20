@@ -2334,6 +2334,7 @@ dependencies = [
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-tta",
  "oxmpeg-codec-vorbis",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-webp",
@@ -2368,6 +2369,7 @@ dependencies = [
  "oxmpeg-format-ogg",
  "oxmpeg-format-png",
  "oxmpeg-format-rawvideo",
+ "oxmpeg-format-tta",
  "oxmpeg-format-wav",
  "oxmpeg-format-webp",
  "oxmpeg-rav1e",
@@ -2747,6 +2749,18 @@ dependencies = [
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-tta"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-tta",
  "tracing",
 ]
 
@@ -3490,6 +3504,17 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+]
+
+[[package]]
+name = "oxmpeg-format-tta"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
 ]
 
 [[package]]
