@@ -1,7 +1,7 @@
 # `oxmpeg-format-matroska-mux`
 
 - Kind: format
-- FFmpeg reference: `~/Projects/FFmpeg/libavformat/matroskaenc.c`
+- FFmpeg reference: `FFmpeg/libavformat/matroskaenc.c`
   (EBML IDs from `libavformat/matroska.h`, codec tags from `matroska.c`)
 - Owner: one subagent, this crate directory only
 - Status: implemented (Matroska + WebM muxer, registered as `matroska` and `webm`)

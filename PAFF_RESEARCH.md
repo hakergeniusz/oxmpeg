@@ -1,6 +1,6 @@
 # FFmpeg H.264 PAFF (Picture Adaptive Frame/Field) Implementation Reference
 
-Source: `/var/cache/zstd5/ffmpeg-src-w62/libavcodec/` (FFmpeg 8.0.git, commit `05c674c913`)
+Source: `<ffmpeg-src>/libavcodec/` (FFmpeg 8.0.git, commit `05c674c913`)
 
 ## Status summary (2026-11-27)
 
@@ -987,7 +987,7 @@ FFmpeg before theorising further.
 ## Appendix E: FFmpeg vs Oxmpeg PAFF ground truth (2026-11-26, measured)
 
 Source: `/tmp/ai-agent/PAFF_GROUND_TRUTH.md` (gdb + temporary `trace!` probes, all reverted).
-Vector: `/var/cache/zstd5/tmp/freh7_2f.264` (352x288, 22x18 MBs, High/PIC-AFF, CABAC,
+Vector: `<local-scratch>/tmp/freh7_2f.264` (352x288, 22x18 MBs, High/PIC-AFF, CABAC,
 POC type 0, top-first complementary I+P field pair). Debug FFmpeg with `-threads 1 -bitexact`.
 
 ### Output level
@@ -1220,7 +1220,7 @@ MV-prediction hypothesis in Appendix K: prediction, ref selection and
 probability states all agree; the arithmetic coder diverges earlier.
 
 Measured on 2026-11-27. All values below are extracted directly with gdb from
-`/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g` (debug build, `--disable-asm
+`<ffmpeg-src>/ffmpeg_g` (debug build, `--disable-asm
 --disable-optimizations --enable-debug=3`) running with
 `-threads 1 -bitexact -i .../FRext/Freh7_B.264`.
 
@@ -1378,12 +1378,12 @@ without a measured bin-level divergence.
 
 # H.264 MBAFF measured ground truth: HCAMFF1_HHI (2026-11-27)
 
-Agent worktree: `/home/hakergeniusz/.local/share/opencode/worktree/695063/h264-mbaff`
+Agent worktree: `<worktree>/h264-mbaff`
 Base: HEAD `5e47eb4`, tree left clean. No patch committed.
 
 ## Vector and reproduction
 
-Chosen vector: `/var/cache/zstd5/wedeo-ref/jvt-vectors/JVT-FR-EXT/HCAMFF1_HHI.264`
+Chosen vector: `$JVT_VECTORS/JVT-FR-EXT/HCAMFF1_HHI.264`
 (19,978 bytes, 352x288, yuv420p, 10 frames). Per `PAFF_RESEARCH.md` Appendix B
 this is MBAFF-only (0 top / 0 bottom / 10 frame slices), so the PAFF pairing path
 is not involved. It is not `Freh7_B.264` (owned by another agent) and is not one
@@ -1393,13 +1393,13 @@ Commands (both decoders, raw YUV byte comparison):
 
 ```
 oxmpeg-framecrc <vec> --raw-yuv <oxmpeg.yuv>
-/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g -y -v error -threads 1 -bitexact \
+<ffmpeg-src>/ffmpeg_g -y -v error -threads 1 -bitexact \
   -i <vec> -f rawvideo -pix_fmt yuv420p <ffmpeg.yuv>
 python3 /tmp/ai-agent/mbaff_compare.py <vec>
 ```
 
 Reproduction is deterministic: the prebuilt
-`/var/cache/zstd5/wedeo-target/release/oxmpeg-framecrc` and a fresh release build
+`<local-scratch>/wedeo-target/release/oxmpeg-framecrc` and a fresh release build
 from this worktree produced identical first-divergence values.
 
 Baseline (deblocking on): all 10 frames DIFF; frame 0 first divergence at
@@ -1428,7 +1428,7 @@ at the field/frame transition (MB x=3 field, MB x=6 frame).
 
 ## FFmpeg ground truth (gdb, debug build)
 
-Debug binary: `/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g`
+Debug binary: `<ffmpeg-src>/ffmpeg_g`
 (`--disable-optimizations --enable-debug=3 --disable-stripping --disable-asm`),
 `-threads 1 -bitexact`. GDB scripts are in `/tmp/ai-agent/mbaff_*.gdb`, raw output
 in `/tmp/ai-agent/mbaff_ffmpeg_*.txt`.
@@ -1567,20 +1567,20 @@ Appendix Q later added a bounded implementation.
 
 # H.264 PAFF bottom-field first divergent CABAC bin (2026-11-27)
 
-Worktree: `/home/hakergeniusz/.local/share/opencode/worktree/695063/paff-bins`
+Worktree: `<worktree>/paff-bins`
 Base: HEAD `5e47eb4`. Temporary `tracing::trace!` probes were added and then
 fully reverted; no probe code remains in the final diff.
 
 ## Vector and slice
 
-`/var/cache/zstd5/wedeo-ref/jvt-vectors/JVT-FR-EXT/Freh7_B.264`, first
+`$JVT_VECTORS/JVT-FR-EXT/Freh7_B.264`, first
 bottom-field P slice (`frame_num=0`, `picture_structure=PICT_BOTTOM_FIELD`,
 `mb_field_decoding_flag=1`, `mb_x=0/mb_y=1`, first coded MB is P_8x8 with
 sub-MB type 1 / 8x4). This is the complementary bottom field of the IDR picture.
 
 ## Method
 
-FFmpeg: gdb on `/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g`
+FFmpeg: gdb on `<ffmpeg-src>/ffmpeg_g`
 (`--disable-asm --disable-optimizations --enable-debug=3`), breakpoints at
 `ff_h264_decode_mb_cabac`, `libavcodec/cabac_functions.h:128` (post-bin in the
 inlined `get_cabac`), `:150`/`:153` (bypass), plus marker breakpoints at
@@ -1676,7 +1676,7 @@ trace (mvd_x `ctx=40 bin=0`, `low=33693200 range=286` after renormalization).
   without it. Not part of this entropy fix.
 - Full JVT FRext suite: baseline 42/69 and fixed 42/69, identical 27-name FAIL
   set (`diff` of sorted FAIL lists is empty), zero `timed out`/`ERROR` lines.
-  Run with `JVT_VECTORS=/var/cache/zstd5/wedeo-ref/jvt-vectors python3
+  Run with `JVT_VECTORS=<jvt-vectors> python3
   scripts/suite_runner.py --suite jvt-fr-ext` on release binaries.
 - `cargo fmt --all -- --check` and `cargo clippy -p oxmpeg-codec-h264
   --all-targets` both clean (only pre-existing workspace-dependency warnings).
@@ -2233,7 +2233,7 @@ bottom-field pre-deblock and inline PAFF deblock) changed the Sharp MD5 from
 `45260a25...` to `e109d40a...` (expected `069ca956...`) but left the four-suite
 TOTAL at 201/283; (2) additionally stepping CAVLC by field rows also left every
 suite count unchanged. No new ERROR/timeout, but no gain, so no patch was kept.
-Evidence: `/var/cache/zstd5/w17-yuv/` (ephemeral).
+Evidence: `<local-scratch>/w17-yuv/` (ephemeral).
 
 ## Appendix AH: PAFF row-step hang mechanism (2026-11-28, no patch)
 
@@ -2568,7 +2568,7 @@ further gain.
 Full four-suite sweep stayed at 201/283 at every step, with no vector flipping
 to MATCH and no new ERROR/timeout in the final version, so all changes were
 reverted. The complete patch is preserved at
-`/var/cache/zstd5/w28-cvfi-paff.patch` for a future combined attempt.
+`<local-scratch>/w28-cvfi-paff.patch` for a future combined attempt.
 
 ## Appendix AP: CAMA Stage C first pixel gap (2026-11-29, no patch)
 
@@ -2645,12 +2645,12 @@ disabled the vector still has 438388 differing samples, so deblock is not the
 root cause. `CVMAQP2/3` differ by only 107 samples in frame 0 and become exact
 in frame 0 with deblock off, but still diverge by ~36k samples per frame from
 frame 1 onward. No single-point patch could flip any candidate, so nothing was
-committed. Ranking scripts and JSON are in `/var/cache/zstd5/w30_rank*.py/json`.
+committed. Ranking scripts and JSON are in `<local-scratch>/w30_rank*.py/json`.
 
 ## Appendix AS: systematic field-reference model tried (2026-11-29, no patch)
 
 Wave 30 implemented the full accumulated model at `1460d63`: pure-PAFF slice
-setup from `/var/cache/zstd5/w28-cvfi-paff.patch`, per-MB `mb_mbaff`, NAL
+setup from `<local-scratch>/w28-cvfi-paff.patch`, per-MB `mb_mbaff`, NAL
 raw-parity CABAC init, field-domain ref_idx kept through MC, MBAFF field-view
 references at `16+2i`/`16+2i+1` with `(16+ref)^(mb_y&1)` mapping, doubled
 CAVLC ref_count for field MBs, field parity/chroma phase, and the L1
@@ -2662,7 +2662,7 @@ stayed byte-exact (10741 differing samples, first diff at (144,59)); CAMA
 dec1 reached 396 MB with first diff Y(16,0) and ~82153 differing samples;
 `HCHP3_HHI_A` stayed FAIL without hanging; all six I-frame vectors were
 unchanged. Because the main gate did not rise, the 953-line patch was reverted,
-not committed. It is preserved at `/var/cache/zstd5/w30-field-model.patch`.
+not committed. It is preserved at `<local-scratch>/w30-field-model.patch`.
 
 This confirms that even the systematic field-view model fixes the measured
 pixel paths but cannot cross the per-vector framecrc gate; the remaining
@@ -2730,7 +2730,7 @@ fold-back out of it, retain `!chroma422` chroma parity, and require TOTAL >
 
 ### Patch-base audit (2026-11-29, read-only)
 
-`/var/cache/zstd5/w30-field-model.patch` applies cleanly with zero conflicts at
+`<local-scratch>/w30-field-model.patch` applies cleanly with zero conflicts at
 `1c81861` (`git apply --check` exit 0 on both the live repo and a clean
 `git archive` snapshot). It already contains all 21 hunks of the w28 patch, so
 w28 must not be applied again. It has no w32-style `ref_idx` fold-back (only
@@ -2766,8 +2766,8 @@ from 89/62 to 91/62 with 6123 differing samples and still failed its MD5. No
 ablation builds were possible because the build slot was saturated.
 
 Everything was reverted; no commit. The 1256-line combined patch is preserved
-at `/var/cache/zstd5/w33-rewrite.patch`, with the full sweep log at
-`/var/cache/zstd5/w33-sweep1.log`.
+at `<local-scratch>/w33-rewrite.patch`, with the full sweep log at
+`<local-scratch>/w33-sweep1.log`.
 
 ## Appendix AW: field-POC pipeline verified and exhausted (2026-11-29, no patch)
 
@@ -2806,7 +2806,7 @@ sweep stayed at 201/283 with no new ERROR/timeout and no MATCH flip; 27 FAIL
 vectors changed MD5 but stayed FAIL. `CVMAQP3` frames 1-14 and 16 still
 diverge with deblock disabled, so the remaining error is entropy/MC. The
 patch was reverted; it is preserved at
-`/var/cache/zstd5/snapshots/w33-h264-deblock/topxy-deblock.patch`.
+`<local-scratch>/snapshots/w33-h264-deblock/topxy-deblock.patch`.
 
 ## Appendix AY: all persistent patches applied together (2026-11-29, no patch)
 
@@ -2826,8 +2826,8 @@ Zero MATCH regressions, zero new ERROR/timeout, I-frame vectors unchanged.
 Representative CRC chains: CAMA1_TOSHIBA_B `8040e421 -> 8fcd3cb3 ->
 893b9705 -> 61db1d7e`, CVMAQP3 `8c25e82c -> ... -> de545c6f`,
 Hi422FREXT16 `df9bb164 -> ... -> e19c8f81`; all stayed FAIL. The 1646-line
-combined patch is preserved at `/var/cache/zstd5/w35-combo.patch`, logs at
-`/var/cache/zstd5/w35-step{1..4}.sweep.log`. Everything was reverted without a
+combined patch is preserved at `<local-scratch>/w35-combo.patch`, logs at
+`<local-scratch>/w35-step{1..4}.sweep.log`. Everything was reverted without a
 commit. The missing piece is not the simultaneous presence of these fixes.
 
 ## Appendix AZ: HF19 skip/field stage exonerated (2026-11-29, no patch)
@@ -2863,7 +2863,7 @@ the bitstream desynchronized. Applying the doubling on top of the deblock
 frame 1 differences 36536 -> 31039 with max delta 255 -> 199, but the four-suite
 TOTAL stayed 201/283 with no new ERROR/timeout and no I-frame regression. The
 candidate was reverted and is preserved at
-`/var/cache/zstd5/w36-cvmaqp-candidate.patch`. Remaining divergence is further
+`<local-scratch>/w36-cvmaqp-candidate.patch`. Remaining divergence is further
 downstream in field reference selection/MC/row mapping, not entropy.
 
 ## Appendix BB: CAVLC field scan + ref_count align entropy (2026-11-29, no patch)
@@ -2886,5 +2886,5 @@ Oxmpeg used left MV `(-3,0)` and considered top/corner neighbours available
 with `mv=(0,0)`, so `mvp=(0,0)`, MVD `(-5,0)` and final MV `(-5,0)`. The
 remaining split is MBAFF CAVLC MV-neighbour availability/ref mapping, i.e. the
 MAP_MVS/FIX_MV_MBAFF area that earlier waves found could not flip a vector by
-itself. Evidence: `/var/cache/zstd5/w38-cavlc-field/`.
+itself. Evidence: `<local-scratch>/w38-cavlc-field/`.
 

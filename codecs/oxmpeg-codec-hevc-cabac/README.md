@@ -1,7 +1,7 @@
 # `oxmpeg-codec-hevc-cabac`
 
 - Kind: codec (library)
-- FFmpeg reference: `~/Projects/FFmpeg/libavcodec/hevc/cabac.c`
+- FFmpeg reference: `FFmpeg/libavcodec/hevc/cabac.c`
   (plus `libavcodec/cabac.c`, `cabac_functions.h`, `cabac.h`)
 - Owner: one subagent, this crate directory only
 - Status: implemented

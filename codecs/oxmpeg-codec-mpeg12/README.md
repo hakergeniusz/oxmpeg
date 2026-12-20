@@ -1,7 +1,7 @@
 # `oxmpeg-codec-mpeg12`
 
 - Kind: codec
-- FFmpeg reference: `~/Projects/FFmpeg/libavcodec/mpeg12dec.c` (with
+- FFmpeg reference: `FFmpeg/libavcodec/mpeg12dec.c` (with
   `mpegvideo_dec.c`, `mpegvideo_motion.c`, `mpegvideo_unquantize.c`,
   `mpeg12data.c` and `simple_idct_template.c`)
 - Owner: one subagent, this crate directory only

@@ -1,7 +1,7 @@
 # `oxmpeg-codec-vp8`
 
 - Kind: codec
-- FFmpeg reference: `~/Projects/FFmpeg/libavcodec/vp8.c`
+- FFmpeg reference: `FFmpeg/libavcodec/vp8.c`
 - Owner: one subagent, this crate directory only
 - Status: scaffolding (no implementation yet)
 

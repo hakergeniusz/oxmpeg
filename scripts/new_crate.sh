@@ -76,7 +76,7 @@ cat > "$ROOT/$DIR/README.md" <<EOF
 # \`$CRATE\`
 
 - Kind: $KIND
-- FFmpeg reference: \`~/Projects/FFmpeg/$REF\`
+- FFmpeg reference: \`./FFmpeg/$REF\`
 - Owner: one subagent, this crate directory only
 - Status: scaffolding (no implementation yet)
 
@@ -94,7 +94,7 @@ cat > "$ROOT/scripts/work_units/$CRATE.md" <<EOF
 # Task: $CRATE
 
 - Kind: $KIND
-- FFmpeg reference: \`~/Projects/FFmpeg/$REF\`
+- FFmpeg reference: \`./FFmpeg/$REF\`
 - Owned files: \`$DIR/**\`, \`tests/fate/tests/$TEST.rs\`
 - Forbidden files: root Cargo.toml, Cargo.lock, core traits, baselines, status docs
 - Done when: implementation + FATE tests pass, bitexact or documented SNR

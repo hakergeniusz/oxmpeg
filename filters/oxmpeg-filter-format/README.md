@@ -1,7 +1,7 @@
 # `oxmpeg-filter-format`
 
 - Kind: filter
-- FFmpeg reference: `~/Projects/FFmpeg/libavfilter/vf_format.c`
+- FFmpeg reference: `FFmpeg/libavfilter/vf_format.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented (metadata-only `format` filter, registered via `inventory`)
 

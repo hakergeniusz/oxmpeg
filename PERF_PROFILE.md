@@ -24,8 +24,7 @@ Wall time is the hyperfine median; RSS is the peak from the same runs.
 | `src19td.IBP.264` | 720x480 High, 257 frames | 257 | 3.068 s | 160.0 MiB | 39.18 G | 12.32 G |
 
 The 1080p Hi422 vector is synthetic (system ffmpeg, `testsrc2`, 25 frames),
-generated because no 1920x1088 10-bit 4:2:2 conformance sample exists locally.
-It lives at `/var/cache/zstd5/perf/vectors/hi422_10bit_1080p.264`.
+generated because no 1920x1088 10-bit 4:2:2 conformance sample exists.
 `src19td.IBP.264` is the same vector as the 2026-11-27 profile.
 
 ## Top self-time symbols

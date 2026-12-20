@@ -1,7 +1,7 @@
 # `oxmpeg-bsf-h264-mp4toannexb`
 
 - Kind: bsf
-- FFmpeg reference: `~/Projects/FFmpeg/libavcodec/bsf/h264_mp4toannexb.c`
+- FFmpeg reference: `FFmpeg/libavcodec/bsf/h264_mp4toannexb.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented (AVCC to Annex B conversion, SPS/PPS injection, IDR detection)
 

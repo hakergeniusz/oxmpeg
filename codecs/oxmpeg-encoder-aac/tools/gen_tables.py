@@ -11,7 +11,7 @@ import re
 import sys
 from pathlib import Path
 
-src = Path(sys.argv[1] if len(sys.argv) > 1 else "/var/cache/zstd5/aac1/ffsrc/libavcodec")
+src = Path(sys.argv[1] if len(sys.argv) > 1 else "FFmpeg/libavcodec")
 aactab_c = (src / "aactab.c").read_text()
 aacenctab_h = (src / "aacenctab.h").read_text()
 aacenctab_c = (src / "aacenctab.c").read_text()

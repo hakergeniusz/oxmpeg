@@ -1,7 +1,7 @@
 # `oxmpeg-format-flv-demux`
 
 - Kind: format
-- FFmpeg reference: `~/Projects/FFmpeg/libavformat/flvdec.c`
+- FFmpeg reference: `FFmpeg/libavformat/flvdec.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented (tag parsing, AVC/AAC/HEVC/AV1/VP9/Opus/FLAC/AC-3,
   AMF metadata and keyframe index, timestamp/byte seek)

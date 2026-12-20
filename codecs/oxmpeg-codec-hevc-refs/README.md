@@ -1,9 +1,9 @@
 # `oxmpeg-codec-hevc-refs`
 
 - Kind: codec library
-- FFmpeg reference: `~/Projects/FFmpeg/libavcodec/hevc/refs.c`,
-  `~/Projects/FFmpeg/libavcodec/hevc/mvs.c`,
-  `~/Projects/FFmpeg/libavutil/refstruct.c`
+- FFmpeg reference: `FFmpeg/libavcodec/hevc/refs.c`,
+  `FFmpeg/libavcodec/hevc/mvs.c`,
+  `FFmpeg/libavutil/refstruct.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented
 

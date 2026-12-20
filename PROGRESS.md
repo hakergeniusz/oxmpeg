@@ -60,8 +60,8 @@ for the authoritative compact table and the evidence links.
 Workspace gates pass: `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`, and the workspace test
 suite (the 1477 count predates the latest merges and was not re-run for this
-refresh). CI is green on PR #75. Running suites requires both `TMPDIR=/var/cache/zstd5/tmp`
-and `CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/target-live`; see `AGENTS.md`.
+refresh). CI is green on PR #75. Running suites needs a `TMPDIR` on local disk
+with room for large artifacts and a persistent `CARGO_TARGET_DIR`; see `AGENTS.md`.
 
 ## VP9 Decoder (historical snapshot, 2026-04-05)
 

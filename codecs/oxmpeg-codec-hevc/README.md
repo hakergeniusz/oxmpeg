@@ -1,7 +1,7 @@
 # `oxmpeg-codec-hevc`
 
 - Kind: codec (native HEVC / H.265 decoder)
-- FFmpeg reference: `~/Projects/FFmpeg/libavcodec/hevc/hevcdec.c`
+- FFmpeg reference: `FFmpeg/libavcodec/hevc/hevcdec.c`
   (plus `filter.c`, `cabac.c`, `mvs.c`, `refs.c`, `ps.c`, `pred_template.c`)
 - Owner: one subagent, this crate directory only
 - Status: implemented
