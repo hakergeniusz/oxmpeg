@@ -2639,3 +2639,78 @@ fn mp4_input_ss_parity_with_ffmpeg() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn probe_output_flags_parse() {
+    let opts = ok(&[
+        "-i",
+        "in.wav",
+        "-show_format",
+        "-show_streams",
+        "-of",
+        "json",
+    ]);
+    assert!(opts.show_format);
+    assert!(opts.show_streams);
+    assert_eq!(opts.output_format.as_deref(), Some("json"));
+
+    // -print_format is ffprobe's long alias; default is the INI writer.
+    let opts = ok(&["-i", "in.wav", "-print_format", "default"]);
+    assert_eq!(opts.output_format.as_deref(), Some("default"));
+    assert!(!opts.show_format && !opts.show_streams);
+
+    let e = err(&["-i", "in.wav", "-of", "xml"]);
+    assert!(e.contains("json or default"), "{e}");
+}
+
+#[test]
+fn probe_json_prints_to_stdout_and_exits_zero() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../codecs/oxmpeg-encoder-aac/tests/fixtures/audiogen_stereo_44100.wav");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args([
+            "-hide_banner",
+            "-i",
+            path.to_str().unwrap(),
+            "-show_streams",
+            "-of",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["streams"][0]["codec_name"], "pcm_s16le");
+    assert_eq!(json["streams"][0]["codec_type"], "audio");
+    assert_eq!(json["streams"][0]["sample_rate"], "44100");
+    assert!(json.get("format").is_none(), "-show_streams only");
+}
+
+#[test]
+fn probe_default_output_prints_ini_sections() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../codecs/oxmpeg-encoder-aac/tests/fixtures/audiogen_stereo_44100.wav");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args([
+            "-hide_banner",
+            "-i",
+            path.to_str().unwrap(),
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "default",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("[STREAM]\n"), "{text}");
+    assert!(text.contains("\n[FORMAT]\n"), "{text}");
+    assert!(text.contains("\nformat_name=wav\n"), "{text}");
+}
