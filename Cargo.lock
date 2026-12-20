@@ -2497,6 +2497,7 @@ dependencies = [
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-avi-mux",
  "oxmpeg-format-caf",
+ "oxmpeg-format-concat",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
  "oxmpeg-format-gif",
@@ -2661,6 +2662,7 @@ dependencies = [
  "oxmpeg-format-aiff",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-caf",
+ "oxmpeg-format-concat",
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -3390,6 +3392,18 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-concat"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-wav",
  "tracing",
 ]
 

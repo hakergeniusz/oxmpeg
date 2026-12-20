@@ -114,6 +114,7 @@ members = [
     "formats/oxmpeg-format-gif",
     "codecs/oxmpeg-codec-pgs",
     "formats/oxmpeg-format-sup-demux",
+    "formats/oxmpeg-format-concat",
 ]
 resolver = "3"
 
@@ -279,6 +280,7 @@ oxmpeg-codec-dvdsub = { path = "codecs/oxmpeg-codec-dvdsub", version = "0.4.0" }
 oxmpeg-format-png = { path = "formats/oxmpeg-format-png", version = "0.4.0" }
 oxmpeg-codec-pgs = { path = "codecs/oxmpeg-codec-pgs", version = "0.4.0" }
 oxmpeg-format-sup-demux = { path = "formats/oxmpeg-format-sup-demux", version = "0.4.0" }
+oxmpeg-format-concat = { path = "formats/oxmpeg-format-concat", version = "0.4.0" }
 oxmpeg-limits = { path = "crates/oxmpeg-limits", version = "0.4.0" }
 oxmpeg-format-hevc = { path = "formats/oxmpeg-format-hevc", version = "0.4.0" }
 oxmpeg-format-rawvideo = { path = "formats/oxmpeg-format-rawvideo", version = "0.4.0" }

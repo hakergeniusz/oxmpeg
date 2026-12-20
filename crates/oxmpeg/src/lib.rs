@@ -92,6 +92,8 @@ use oxmpeg_codec_png as _;
 use oxmpeg_format_aiff as _;
 #[cfg(feature = "caf")]
 use oxmpeg_format_caf as _;
+#[cfg(feature = "concat")]
+use oxmpeg_format_concat as _;
 #[cfg(feature = "h264-format")]
 use oxmpeg_format_h264 as _;
 #[cfg(feature = "mp4")]
