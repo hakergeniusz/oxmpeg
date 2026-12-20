@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Raw subtitle demuxers: SubRip (SRT), WebVTT, ASS/SSA and TTML.
+//! Raw subtitle demuxers: SubRip (SRT), WebVTT, ASS/SSA, TTML and EBU STL.
 //!
 //! Translated from FFmpeg's `libavformat/srtdec.c`,
 //! `libavformat/webvttdec.c` and `libavformat/assdec.c`, with the shared text
@@ -8,6 +8,10 @@
 //! The TTML demuxer parses the XML document (`<tt><body><div><p>`) per the
 //! W3C TTML specification, since FFmpeg ships only a TTML muxer. Each
 //! paragraph becomes one plain-text packet with its resolved timing.
+//!
+//! The EBU STL demuxer parses the binary EBU Tech 3264 exchange format (GSI
+//! block plus TTI blocks); FFmpeg's `stldec.c` is the unrelated Spruce text
+//! format, so there is no C demuxer to translate.
 //!
 //! Text subtitle files are small, so each demuxer parses the whole input in
 //! `read_header()`: it fills an in-memory queue with one packet per subtitle
@@ -25,12 +29,14 @@
 mod ass;
 mod queue;
 mod srt;
+mod stl;
 mod text;
 mod ttml;
 mod webvtt;
 
 pub use ass::AssDemuxer;
 pub use srt::SrtDemuxer;
+pub use stl::StlDemuxer;
 pub use ttml::TtmlDemuxer;
 pub use webvtt::WebVttDemuxer;
 
