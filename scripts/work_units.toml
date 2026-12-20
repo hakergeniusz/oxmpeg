@@ -32,6 +32,12 @@ kind = "filter"
 ffmpeg_ref = "libavfilter/vf_hflip.c"
 
 [[crate]]
+name = "oxmpeg-filter-hue"
+path = "filters/oxmpeg-filter-hue"
+kind = "filter"
+ffmpeg_ref = "libavfilter/vf_hue.c"
+
+[[crate]]
 name = "oxmpeg-filter-vflip"
 path = "filters/oxmpeg-filter-vflip"
 kind = "filter"

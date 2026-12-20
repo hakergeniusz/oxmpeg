@@ -1,0 +1,17 @@
+[package]
+name = "oxmpeg-filter-hue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hue/saturation and equalizer video filters (port of libavfilter/vf_hue.c and vf_eq.c)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-filter = { workspace = true }
+inventory = { workspace = true }
+
+[lints]
+workspace = true

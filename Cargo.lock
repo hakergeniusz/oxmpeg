@@ -2489,6 +2489,7 @@ dependencies = [
  "oxmpeg-filter-fps",
  "oxmpeg-filter-graph",
  "oxmpeg-filter-hflip",
+ "oxmpeg-filter-hue",
  "oxmpeg-filter-pad",
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
@@ -2650,6 +2651,7 @@ dependencies = [
  "oxmpeg-filter-fps",
  "oxmpeg-filter-graph",
  "oxmpeg-filter-hflip",
+ "oxmpeg-filter-hue",
  "oxmpeg-filter-pad",
  "oxmpeg-filter-scale",
  "oxmpeg-filter-transpose",
@@ -3141,6 +3143,7 @@ dependencies = [
  "oxmpeg-filter-fps",
  "oxmpeg-filter-graph",
  "oxmpeg-filter-hflip",
+ "oxmpeg-filter-hue",
  "oxmpeg-filter-pad",
  "oxmpeg-filter-scale",
  "oxmpeg-filter-transpose",
@@ -3256,6 +3259,15 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-hflip"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+]
+
+[[package]]
+name = "oxmpeg-filter-hue"
 version = "0.4.0"
 dependencies = [
  "inventory",

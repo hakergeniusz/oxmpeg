@@ -65,6 +65,7 @@ use oxmpeg_filter_format as _;
 use oxmpeg_filter_fps as _;
 use oxmpeg_filter_graph as _;
 use oxmpeg_filter_hflip as _;
+use oxmpeg_filter_hue as _;
 use oxmpeg_filter_pad as _;
 use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
@@ -1115,6 +1116,8 @@ pub fn parse_filter_chain(chain: &str, video: bool) -> Result<Vec<FilterSpec>, S
         let allowed_video = [
             "hflip",
             "vflip",
+            "hue",
+            "eq",
             "crop",
             "transpose",
             "pad",
@@ -1196,6 +1199,18 @@ fn parse_filter_spec(element: &str) -> Result<FilterSpec, String> {
             Vec::new()
         }
         "crop" => named(&["w", "h", "x", "y"])?,
+        "hue" => named(&["h", "s", "H", "b"])?,
+        "eq" => named(&[
+            "contrast",
+            "brightness",
+            "saturation",
+            "gamma",
+            "gamma_r",
+            "gamma_g",
+            "gamma_b",
+            "gamma_weight",
+            "eval",
+        ])?,
         "pad" => named(&["w", "h", "x", "y", "color"])?,
         "transpose" => {
             let args = named(&["dir"])?;
@@ -1740,7 +1755,7 @@ fn print_usage() {
     );
     println!("  -frames:v, -vframes <n> stop after n video frames");
     println!(
-        "  -vf <chain>            video filter chain (hflip,vflip,crop,transpose,pad,fps,format)"
+        "  -vf <chain>            video filter chain (hflip,vflip,hue,eq,crop,transpose,pad,fps,format)"
     );
     println!("  -af <chain>            audio filter chain (anull,copy,aresample)");
     println!("  -ar <rate>             output audio sample rate (resamples the audio)");
