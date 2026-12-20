@@ -50,6 +50,14 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
 ];
 const MAX_MATCH: usize = 4096;
 const MIN_MATCH: usize = 3;
+/// How many earlier occurrences of the same pixel the matcher inspects
+/// per position. libwebp bounds its hash-chain search the same way:
+/// the newest occurrence is often a short match while an older one
+/// starts a long repeated run.
+const MAX_CHAIN: usize = 128;
+/// Stop walking the chain once a match this long is found: searching
+/// further costs more than the match can save.
+const GOOD_MATCH: usize = 256;
 /// Largest linear pixel distance a VP8L distance code can express:
 /// the distance value is capped at 2^20 (prefix 39) and long distances
 /// store `distance + 120`.
@@ -566,76 +574,276 @@ fn pixel_key(argb: &[u8], idx: usize) -> u32 {
     (u32::from(b[0]) << 24) | (u32::from(b[1]) << 16) | (u32::from(b[2]) << 8) | u32::from(b[3])
 }
 
-fn tokenize_pixels(argb: &[u8], width: u32, cache_bits: u32) -> Vec<PixelToken> {
+/// Per-symbol bit costs (Huffman code lengths from a first parsing
+/// pass) used by the cost-aware second pass.
+struct TokenCosts {
+    green: Vec<u8>,
+    red: Vec<u8>,
+    blue: Vec<u8>,
+    alpha: Vec<u8>,
+    dist: Vec<u8>,
+}
+
+impl TokenCosts {
+    /// Code length of `sym`, or the length limit for a symbol the first
+    /// pass never used (it can still appear in the second pass).
+    fn bits(lengths: &[u8], sym: usize) -> u64 {
+        match lengths.get(sym) {
+            Some(&len) if len > 0 => u64::from(len),
+            _ => 15,
+        }
+    }
+}
+
+/// Symbol frequencies of a token stream, in the five VP8L alphabets.
+fn token_frequencies(tokens: &[PixelToken], argb: &[u8], cache_size: usize) -> [Vec<u64>; 5] {
+    let mut freq_g = vec![0u64; 280 + cache_size];
+    let mut freq_r = vec![0u64; 256];
+    let mut freq_b = vec![0u64; 256];
+    let mut freq_a = vec![0u64; 256];
+    let mut freq_d = vec![0u64; 40];
+    for token in tokens {
+        match *token {
+            PixelToken::Literal(idx) => {
+                let i = idx as usize * 4;
+                freq_g[usize::from(argb[i + 2])] += 1;
+                freq_r[usize::from(argb[i + 1])] += 1;
+                freq_b[usize::from(argb[i + 3])] += 1;
+                freq_a[usize::from(argb[i])] += 1;
+            }
+            PixelToken::Match {
+                len_prefix,
+                dist_prefix,
+            } => {
+                freq_g[256 + len_prefix.code as usize] += 1;
+                freq_d[dist_prefix.code as usize] += 1;
+            }
+            PixelToken::Cache(slot) => {
+                freq_g[280 + slot as usize] += 1;
+            }
+        }
+    }
+    [freq_g, freq_r, freq_b, freq_a, freq_d]
+}
+
+fn costs_from_frequencies(freqs: &[Vec<u64>; 5]) -> TokenCosts {
+    let lengths = |f: &[u64]| limited_code_lengths(f, 15);
+    TokenCosts {
+        green: lengths(&freqs[0]),
+        red: lengths(&freqs[1]),
+        blue: lengths(&freqs[2]),
+        alpha: lengths(&freqs[3]),
+        dist: lengths(&freqs[4]),
+    }
+}
+
+/// Colour-cache slot and hit flag for every pixel. The decoder's cache
+/// contents do not depend on the parse: inserting a pixel and hitting
+/// on it leave the same value in the slot, so one forward pass over
+/// every pixel reproduces the decoder state exactly.
+fn cache_states(argb: &[u8], cache_bits: u32) -> (Vec<bool>, Vec<u32>) {
+    let npix = argb.len() / 4;
+    let mut hits = vec![false; npix];
+    let mut slots = vec![0u32; npix];
+    if cache_bits == 0 {
+        return (hits, slots);
+    }
+    let mut cache = vec![0u32; 1usize << cache_bits];
+    for j in 0..npix {
+        let key = pixel_key(argb, j);
+        let idx = cache_index(key, cache_bits);
+        slots[j] = idx as u32;
+        hits[j] = cache[idx] == key;
+        cache[idx] = key;
+    }
+    (hits, slots)
+}
+
+/// One parse of the pixel stream. `costs` selects the cost-aware
+/// decision: a match is kept only when its bit cost beats coding the
+/// covered pixels as literals or cache hits. Without it the longest
+/// match wins.
+fn tokenize_pass(
+    argb: &[u8],
+    width: u32,
+    hits: &[bool],
+    slots: &[u32],
+    costs: Option<&TokenCosts>,
+    max_chain: usize,
+) -> Vec<PixelToken> {
     let npix = argb.len() / 4;
     let short_map = short_distance_map(width);
-    let mut last_seen: HashMap<u32, u32> = HashMap::new();
-    // The decoder inserts every literal and backward-referenced pixel
-    // into the cache (in stream order) and does not insert cache hits.
-    // Mirror that here so a hit is only emitted when the decoder's
-    // slot really holds this colour at this position.
-    let mut cache: Vec<u32> = if cache_bits > 0 {
-        vec![0u32; 1usize << cache_bits]
-    } else {
-        Vec::new()
-    };
-    let put_cache = |cache: &mut [u32], key: u32| {
-        if cache_bits > 0 {
-            cache[cache_index(key, cache_bits)] = key;
+    // Hash chain over pixel values, like libwebp's backward references:
+    // `head` holds the most recent position of a value and `prev[p]` the
+    // previous occurrence of the same value, so the matcher can inspect
+    // older occurrences than just the newest one. Every position is
+    // linked in order, so the chain does not depend on the parse.
+    let mut head: HashMap<u32, u32> = HashMap::new();
+    let mut prev: Vec<u32> = vec![u32::MAX; npix];
+    // Prefix sums of the literal/cache-hit cost of each pixel, so the
+    // alternative cost of a match span is O(1).
+    let cover_prefix: Vec<u64> = match costs {
+        Some(c) => {
+            let mut pref = Vec::with_capacity(npix + 1);
+            let mut acc = 0u64;
+            for j in 0..npix {
+                let i = j * 4;
+                acc += if hits[j] {
+                    TokenCosts::bits(&c.green, 280 + slots[j] as usize)
+                } else {
+                    TokenCosts::bits(&c.green, usize::from(argb[i + 2]))
+                        + TokenCosts::bits(&c.red, usize::from(argb[i + 1]))
+                        + TokenCosts::bits(&c.blue, usize::from(argb[i + 3]))
+                        + TokenCosts::bits(&c.alpha, usize::from(argb[i]))
+                };
+                pref.push(acc);
+            }
+            pref.push(acc);
+            pref
         }
+        None => Vec::new(),
     };
     let mut tokens: Vec<PixelToken> = Vec::new();
     let mut pos = 0usize;
     while pos < npix {
         let key = pixel_key(argb, pos);
-        let mut found: Option<(usize, u32)> = None;
-        if let Some(&cand_u) = last_seen.get(&key) {
-            let cand = usize::try_from(cand_u).unwrap_or(usize::MAX);
-            if cand < pos {
-                let dist = u32::try_from(pos - cand).unwrap_or(u32::MAX);
-                if dist <= MAX_DISTANCE {
-                    let max_len = MAX_MATCH.min(npix - pos);
-                    let mut len = 0usize;
-                    while len < max_len && pixel_key(argb, cand + len) == pixel_key(argb, pos + len)
-                    {
-                        len += 1;
+        // Link this position into the chain before searching it.
+        prev[pos] = head.insert(key, pos as u32).unwrap_or(u32::MAX);
+        let max_len = MAX_MATCH.min(npix - pos);
+        let mut best_len = 0usize;
+        let mut best_dist = 0u32;
+        let mut best_gain = 0i64;
+        let mut cand = prev[pos];
+        let mut tried = 0usize;
+        while cand != u32::MAX && tried < max_chain {
+            let cand_pos = cand as usize;
+            let dist = pos - cand_pos;
+            if dist > MAX_DISTANCE as usize {
+                break;
+            }
+            let mut len = 0usize;
+            while len < max_len && pixel_key(argb, cand_pos + len) == pixel_key(argb, pos + len) {
+                len += 1;
+            }
+            if len >= MIN_MATCH {
+                if let Some(c) = costs {
+                    let len_prefix = encode_prefix(len as u32).expect("match length fits prefix");
+                    let dist_value = short_map
+                        .get(dist)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(dist as u32 + 120);
+                    let dist_prefix = encode_prefix(dist_value).expect("distance fits prefix");
+                    let match_cost = TokenCosts::bits(&c.green, 256 + len_prefix.code as usize)
+                        + u64::from(len_prefix.extra_bits)
+                        + TokenCosts::bits(&c.dist, dist_prefix.code as usize)
+                        + u64::from(dist_prefix.extra_bits);
+                    let gain =
+                        (cover_prefix[pos + len] - cover_prefix[pos]) as i64 - match_cost as i64;
+                    if gain > best_gain {
+                        best_gain = gain;
+                        best_len = len;
+                        best_dist = dist as u32;
+                        if len == max_len || len >= GOOD_MATCH {
+                            break;
+                        }
                     }
-                    if len >= MIN_MATCH {
-                        found = Some((len, dist));
+                } else if len > best_len {
+                    best_len = len;
+                    best_dist = dist as u32;
+                    if len == max_len || len >= GOOD_MATCH {
+                        break;
                     }
                 }
             }
+            cand = prev[cand_pos];
+            tried += 1;
         }
-        if let Some((len, dist)) = found {
-            let len_prefix = encode_prefix(len as u32).expect("match length fits prefix");
+
+        if best_len >= MIN_MATCH && (costs.is_none() || best_gain > 0) {
+            let len_prefix = encode_prefix(best_len as u32).expect("match length fits prefix");
             let dist_value = short_map
-                .get(dist as usize)
+                .get(best_dist as usize)
                 .copied()
                 .flatten()
-                .unwrap_or(dist + 120);
+                .unwrap_or(best_dist + 120);
             let dist_prefix = encode_prefix(dist_value).expect("distance fits prefix");
             tokens.push(PixelToken::Match {
                 len_prefix,
                 dist_prefix,
             });
-            for j in pos..pos + len {
+            for j in pos + 1..pos + best_len {
                 let k = pixel_key(argb, j);
-                last_seen.insert(k, j as u32);
-                put_cache(&mut cache, k);
+                prev[j] = head.insert(k, j as u32).unwrap_or(u32::MAX);
             }
-            pos += len;
-        } else if cache_bits > 0 && cache[cache_index(key, cache_bits)] == key {
-            tokens.push(PixelToken::Cache(cache_index(key, cache_bits) as u32));
-            last_seen.insert(key, pos as u32);
+            pos += best_len;
+        } else if hits[pos] {
+            tokens.push(PixelToken::Cache(slots[pos]));
             pos += 1;
         } else {
             tokens.push(PixelToken::Literal(pos as u32));
-            last_seen.insert(key, pos as u32);
-            put_cache(&mut cache, key);
             pos += 1;
         }
     }
     tokens
+}
+
+/// Estimated bit cost of a token stream: Huffman code lengths of its own
+/// symbol frequencies plus the length/distance extra bits.
+fn estimate_bits(tokens: &[PixelToken], argb: &[u8], cache_size: usize) -> u64 {
+    let freqs = token_frequencies(tokens, argb, cache_size);
+    let costs = costs_from_frequencies(&freqs);
+    let mut bits = 0u64;
+    for token in tokens {
+        match *token {
+            PixelToken::Literal(idx) => {
+                let i = idx as usize * 4;
+                bits += TokenCosts::bits(&costs.green, usize::from(argb[i + 2]))
+                    + TokenCosts::bits(&costs.red, usize::from(argb[i + 1]))
+                    + TokenCosts::bits(&costs.blue, usize::from(argb[i + 3]))
+                    + TokenCosts::bits(&costs.alpha, usize::from(argb[i]));
+            }
+            PixelToken::Match {
+                len_prefix,
+                dist_prefix,
+            } => {
+                bits += TokenCosts::bits(&costs.green, 256 + len_prefix.code as usize)
+                    + u64::from(len_prefix.extra_bits)
+                    + TokenCosts::bits(&costs.dist, dist_prefix.code as usize)
+                    + u64::from(dist_prefix.extra_bits);
+            }
+            PixelToken::Cache(slot) => {
+                bits += TokenCosts::bits(&costs.green, 280 + slot as usize);
+            }
+        }
+    }
+    bits
+}
+
+fn tokenize_pixels(argb: &[u8], width: u32, cache_bits: u32) -> Vec<PixelToken> {
+    let (hits, slots) = cache_states(argb, cache_bits);
+    let single = tokenize_pass(argb, width, &hits, &slots, None, 1);
+    if argb.len() / 4 < 64 {
+        return single;
+    }
+    let cache_size = if cache_bits > 0 {
+        1usize << cache_bits
+    } else {
+        0
+    };
+    // Cost-aware parse seeded by the newest-occurrence parse: the chain
+    // alone can pick expensive long-distance matches, so the second pass
+    // scores every candidate against the literal/cache alternative.
+    let costs = costs_from_frequencies(&token_frequencies(&single, argb, cache_size));
+    let costed = tokenize_pass(argb, width, &hits, &slots, Some(&costs), MAX_CHAIN);
+    // Neither parse wins everywhere (the chain hurts on noisy
+    // low-repetition images), so keep whichever stream is estimated
+    // cheaper.
+    if estimate_bits(&costed, argb, cache_size) < estimate_bits(&single, argb, cache_size) {
+        costed
+    } else {
+        single
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2163,6 +2371,54 @@ mod tests {
             crate::vp8l::decode_lossless(&colour_best).unwrap().argb,
             corr
         );
+    }
+
+    /// Length encoded by a length prefix token, mirroring the decoder.
+    fn match_len(p: &PrefixCode) -> usize {
+        if p.code < 4 {
+            p.code as usize + 1
+        } else {
+            let off = (2 + (p.code & 1)) << p.extra_bits;
+            (off + p.extra + 1) as usize
+        }
+    }
+
+    /// The hash chain must reach an older occurrence when the newest
+    /// occurrence of a pixel only matches briefly.
+    #[test]
+    fn chain_finds_older_longer_occurrences() {
+        let w = 64usize;
+        let block: Vec<[u8; 4]> = (0..w)
+            .map(|i| [255, (i * 37) as u8, (i * 91) as u8, (i * 53) as u8])
+            .collect();
+        let mut argb = Vec::new();
+        for px in &block {
+            argb.extend_from_slice(px);
+        }
+        // A short block that starts with block[0] but diverges at once:
+        // the newest occurrence of block[0] matches only one pixel.
+        argb.extend_from_slice(&block[0]);
+        argb.extend_from_slice(&[255, 1, 2, 3]);
+        argb.extend_from_slice(&[255, 4, 5, 6]);
+        for px in &block {
+            argb.extend_from_slice(px);
+        }
+        let (hits, slots) = cache_states(&argb, 0);
+        let longest = |tokens: &[PixelToken]| -> usize {
+            tokens
+                .iter()
+                .map(|t| match t {
+                    PixelToken::Match { len_prefix, .. } => match_len(len_prefix),
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let single = tokenize_pass(&argb, w as u32, &hits, &slots, None, 1);
+        let chained = tokenize_pass(&argb, w as u32, &hits, &slots, None, MAX_CHAIN);
+        assert_eq!(longest(&single), w - 1, "newest-only should only reach 63");
+        assert_eq!(longest(&chained), w, "chain should reach the full block");
+        roundtrip(&argb, (argb.len() / 4) as u32, 1);
     }
 
     // ------------------------------------------------------------------
