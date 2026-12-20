@@ -374,6 +374,18 @@ impl CliOptions {
             .map(|o| o.value.as_str())
     }
 
+    /// Demuxer forced by `-f` before the `index`-th `-i`.
+    ///
+    /// FFmpeg attaches `-f` to the next input file, so a later `-i` is not
+    /// forced by an earlier `-f`. `None` means the format is auto-detected.
+    pub fn input_format_for(&self, index: usize) -> Option<&str> {
+        self.scoped_options
+            .iter()
+            .rev()
+            .find(|o| o.scope == OptionScope::Input(index) && (o.key == "-f" || o.key == "-format"))
+            .map(|o| o.value.as_str())
+    }
+
     /// Last value of `key` given after `-i`.
     pub fn output_option(&self, key: &str) -> Option<&str> {
         self.scoped_options
@@ -1616,8 +1628,8 @@ fn main() {
 
     // No output file = probe mode (like ffprobe / ffmpeg -i with no output)
     if opts.output.is_none() {
-        for input in &opts.inputs {
-            if let Err(e) = cmd_probe(input, &interrupt) {
+        for (index, input) in opts.inputs.iter().enumerate() {
+            if let Err(e) = cmd_probe(input, opts.input_format_for(index), &interrupt) {
                 eprintln!("Error probing {input}: {e}");
                 process::exit(1);
             }
@@ -1718,7 +1730,8 @@ fn print_usage() {
     println!("  -q:v, -crf <value>     video quality (passed to the encoder)");
     println!("  -preset <name>         encoder preset");
     println!("  -threads <n|auto>      encoder thread count");
-    println!("Raw input options (before -i):");
+    println!("Input options (before -i):");
+    println!("  -f <format>            force the input demuxer by name (e.g. wav, srt)");
     println!("  -f rawvideo            input is raw video frames (needs -video_size)");
     println!("  -s, -video_size <W>x<H> raw frame dimensions");
     println!("  -pix_fmt <fmt>         raw pixel format (yuv420p only)");
@@ -1762,8 +1775,12 @@ fn format_duration(us: i64) -> String {
     format!("{h:02}:{m:02}:{s:06.3}")
 }
 
-fn cmd_probe(path: &str, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
-    let mut ctx = InputContext::open_with_interrupt(path, interrupt.clone())?;
+fn cmd_probe(
+    path: &str,
+    forced_format: Option<&str>,
+    interrupt: &Interrupt,
+) -> oxmpeg_core::Result<()> {
+    let mut ctx = open_input(path, forced_format, interrupt)?;
     // Complete streams whose parameters the container header does not carry
     // (FFmpeg's avformat_find_stream_info()).
     ctx.find_stream_info()?;
@@ -2534,8 +2551,8 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     // not carry are completed from the first packets, like the
     // avformat_find_stream_info() call in FFmpeg's open_input_file().
     let mut inputs: Vec<InputContext> = Vec::with_capacity(opts.inputs.len());
-    for path in &opts.inputs {
-        let mut input = InputContext::open_with_interrupt(path, interrupt.clone())?;
+    for (index, path) in opts.inputs.iter().enumerate() {
+        let mut input = open_input(path, opts.input_format_for(index), interrupt)?;
         input.find_stream_info()?;
         inputs.push(input);
     }
@@ -3731,6 +3748,27 @@ fn guess_format_from_path(path: &str) -> Option<String> {
     let ext = Path::new(path).extension()?.to_str()?;
     let factory = format_registry::guess_muxer_by_extension(ext)?;
     Some(factory.descriptor().name.to_string())
+}
+
+/// Open one input, honouring a per-input `-f <format>`.
+///
+/// Mirrors FFmpeg's `open_input_file()`: `av_find_input_format()` resolves the
+/// forced name (case-insensitive, aliases split on commas) and an unknown name
+/// is a fatal `Unknown input format: 'x'`.
+fn open_input(
+    path: &str,
+    forced_format: Option<&str>,
+    interrupt: &Interrupt,
+) -> oxmpeg_core::Result<InputContext> {
+    match forced_format {
+        Some(name) => {
+            if format_registry::find_demuxer_by_name(name).is_none() {
+                return Err(Error::Other(format!("Unknown input format: '{name}'")));
+            }
+            InputContext::open_with_format_and_interrupt(path, name, &[], interrupt.clone())
+        }
+        None => InputContext::open_with_interrupt(path, interrupt.clone()),
+    }
 }
 
 /// Apply `-threads` (or the machine's parallelism when set to auto) to the
