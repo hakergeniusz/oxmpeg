@@ -476,6 +476,116 @@ fn subtitle_mux_validated_by_ffprobe_and_ffmpeg() {
     );
 }
 
+#[test]
+fn attachment_mux_roundtrips_and_validated_by_ffprobe_and_ffmpeg() {
+    let data: &[u8] = b"OTTO\x00 fake font bytes \x01\x02\x03";
+    let tmp = TempDir::new("matroska_mux_attachment");
+    let path = tmp.path("oxmpeg_fate_mkv_attachment.mkv");
+
+    let attachment = {
+        let mut params = CodecParameters::new(CodecId::None, MediaType::Attachment);
+        params.extradata = data.to_vec();
+        let mut stream = Stream::new(0, params);
+        stream.time_base = Rational::new(1, 1000);
+        stream.metadata.set("filename", "myfont.ttf");
+        stream.metadata.set("mimetype", "font/ttf");
+        stream.metadata.set("title", "My Font");
+        stream
+    };
+
+    let streams = [pcm_stream(), attachment];
+    let mut out = OutputContext::create(&path, "matroska", &streams).unwrap();
+    let mut packet = Packet::from_slice(&[0u8; 400]);
+    packet.pts = 0;
+    packet.dts = 0;
+    packet.duration = 25;
+    packet.flags = PacketFlags::KEY;
+    out.write_packet(&packet).unwrap();
+    out.finish().unwrap();
+
+    // Our demuxer reads the attachment back: an Attachment stream with the
+    // file bytes in extradata and the original metadata.
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(input.nb_streams(), 2);
+    let read_back = &input.streams[1];
+    assert_eq!(read_back.codec_params.media_type, MediaType::Attachment);
+    assert_eq!(read_back.codec_params.extradata, data);
+    assert_eq!(read_back.metadata.get("filename"), Some("myfont.ttf"));
+    assert_eq!(read_back.metadata.get("mimetype"), Some("font/ttf"));
+    assert_eq!(read_back.metadata.get("title"), Some("My Font"));
+    // Drop the input before ffprobe opens the same file.
+    drop(input);
+
+    let have_ffprobe = Command::new("ffprobe")
+        .args(["-version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !have_ffprobe {
+        eprintln!("SKIP: ffprobe not available");
+        return;
+    }
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type:stream_tags=filename,mimetype",
+            "-of",
+            "csv=p=0",
+            &path,
+        ])
+        .output()
+        .expect("run ffprobe");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let probed = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        probed
+            .lines()
+            .any(|l| l == "attachment,myfont.ttf,font/ttf"),
+        "ffprobe should list the attachment with its tags: {probed}"
+    );
+
+    // ffmpeg extracts the attachment byte-identically.
+    let have_ffmpeg = Command::new("ffmpeg")
+        .args(["-version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !have_ffmpeg {
+        eprintln!("SKIP: ffmpeg not available");
+        return;
+    }
+    let extracted = tmp.path("extracted.ttf");
+    let dump = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-dump_attachment:t",
+            &extracted,
+            "-i",
+            &path,
+            "-map",
+            "0:a",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        dump.status.success(),
+        "ffmpeg attachment dump failed: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    assert_eq!(std::fs::read(&extracted).unwrap(), data);
+}
+
 // ---------------------------------------------------------------------------
 // Live / streaming WebM output
 // ---------------------------------------------------------------------------
