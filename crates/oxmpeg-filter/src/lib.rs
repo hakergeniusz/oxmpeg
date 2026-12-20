@@ -63,6 +63,24 @@ pub trait Filter: Send {
     /// frames (e.g. fps) return more than one. Metadata is carried on `Frame`.
     fn filter_frame(&mut self, frame: Frame) -> Result<Vec<Frame>>;
 
+    /// Transform a set of input frames, one slot per input pad, into zero or
+    /// more output frames.
+    ///
+    /// `frames[i]` holds the frame queued on input pad `i`, or `None` when
+    /// that pad has nothing available this round; a filter consumes a frame
+    /// by taking it out of its slot. Multi-input filters (e.g. `overlay`)
+    /// override this and buffer whatever they cannot pair yet.
+    ///
+    /// The default implementation adapts single-input filters: the pad 0
+    /// frame is forwarded to [`Self::filter_frame`] and the remaining slots
+    /// are ignored. Existing filters therefore need no change.
+    fn filter_frames(&mut self, frames: &mut [Option<Frame>]) -> Result<Vec<Frame>> {
+        match frames.first_mut().and_then(Option::take) {
+            Some(frame) => self.filter_frame(frame),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Query formats supported by the filter on its inputs and outputs.
     ///
     /// FFmpeg's `query_formats()` callback (libavfilter/filters.h) is called
