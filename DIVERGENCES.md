@@ -477,3 +477,21 @@ Whole `PG`-framed packets are also accepted directly as a superset of the
 raw-segment packet form. Segment errors are logged and ignored by default
 and propagate only with the `err_recognition` option's `AV_EF_EXPLODE`
 bit (8), matching FFmpeg's default `decode()` behavior.
+
+## Theora decoder (keyframe milestone)
+
+**FFmpeg**: `libavcodec/vp3.c` decodes VP3/VP4/Theora, including inter frames,
+and outputs the coded frame with crop metadata (`frame->crop_*` set from the
+identification header's visible area and offsets).
+
+**Oxmpeg**: `oxmpeg-codec-theora` ports the Theora keyframe (intra) path from
+`vp3.c`/`vp3dsp.c`. Inter frames are detected and skipped as unsupported
+instead of being decoded incorrectly. The output frame is cropped to the
+visible area, so `Frame` dimensions are the visible dimensions rather than the
+coded (macroblock-aligned) ones. Pre-alpha3 bitstreams (`version < 0x030200`),
+which use the old flipped frame layout, are rejected.
+
+**Safety divergences**: a zero run that would touch `num_coded_frags[64]`
+(one past the per-plane array in C, i.e. undefined behaviour) is clamped to the
+block end; a loop filter limit above 127 (C `av_assert0` aborts) is clamped to
+127; an invalid Huffman code returns `InvalidData` instead of reading garbage.

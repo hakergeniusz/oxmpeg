@@ -107,6 +107,8 @@ use oxmpeg_codec_gif as _;
 #[cfg(feature = "mjpeg")]
 use oxmpeg_codec_mjpeg as _;
 #[cfg(feature = "full")]
+use oxmpeg_codec_theora as _;
+#[cfg(feature = "full")]
 use oxmpeg_format_gif as _;
 #[cfg(feature = "mjpeg")]
 use oxmpeg_format_mjpeg_demux as _;

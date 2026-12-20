@@ -98,6 +98,7 @@ members = [
     "codecs/oxmpeg-codec-mjpeg",
     "formats/oxmpeg-format-mjpeg-demux",
     "codecs/oxmpeg-codec-vp8",
+    "codecs/oxmpeg-codec-theora",
     "codecs/oxmpeg-codec-webp",
     "formats/oxmpeg-format-webp",
     "codecs/oxmpeg-codec-hevc-ps",
@@ -267,6 +268,7 @@ oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.
 oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.4.0" }
 oxmpeg-codec-mjpeg = { path = "codecs/oxmpeg-codec-mjpeg", version = "0.4.0" }
 oxmpeg-codec-vp8 = { path = "codecs/oxmpeg-codec-vp8", version = "0.4.0" }
+oxmpeg-codec-theora = { path = "codecs/oxmpeg-codec-theora", version = "0.4.0" }
 oxmpeg-codec-webp = { path = "codecs/oxmpeg-codec-webp", version = "0.4.0" }
 oxmpeg-format-webp = { path = "formats/oxmpeg-format-webp", version = "0.4.0" }
 oxmpeg-codec-hevc-ps = { path = "codecs/oxmpeg-codec-hevc-ps", version = "0.4.0" }
