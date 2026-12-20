@@ -6,7 +6,8 @@
 //!
 //! Usage:
 //!   flac_encode --input in.raw --output out.flac --sr 44100 \
-//!       --channels 2 --bps 16 [--level 5] [--frame-size N]
+//!       --channels 2 --bps 16 [--level 5] [--frame-size N] \
+//!       [--opt KEY=VALUE]...
 
 use std::process::ExitCode;
 
@@ -75,6 +76,12 @@ where
                     .parse::<i64>()
                     .map_err(|_| "bad --frame-size".to_string())?;
                 extra.push(("frame_size".to_string(), frame_size.to_string()));
+            }
+            "--opt" => {
+                let (key, val) = value
+                    .split_once('=')
+                    .ok_or_else(|| "bad --opt (want KEY=VALUE)".to_string())?;
+                extra.push((key.to_string(), val.to_string()));
             }
             other => return Err(format!("unknown option {other}")),
         }
@@ -249,5 +256,52 @@ mod tests {
             };
             assert!(error.contains(flag), "{error}");
         }
+    }
+
+    #[test]
+    fn opt_flag_forwards_key_value_pairs() {
+        let args = parse_args_from([
+            "--input",
+            "input.raw",
+            "--output",
+            "output.flac",
+            "--sr",
+            "44100",
+            "--channels",
+            "1",
+            "--bps",
+            "16",
+            "--opt",
+            "max_prediction_order=12",
+            "--opt",
+            "frame_size=4608",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.extra,
+            vec![
+                ("max_prediction_order".to_string(), "12".to_string()),
+                ("frame_size".to_string(), "4608".to_string()),
+            ]
+        );
+
+        let error = match parse_args_from([
+            "--input",
+            "i",
+            "--output",
+            "o",
+            "--sr",
+            "1",
+            "--channels",
+            "1",
+            "--bps",
+            "16",
+            "--opt",
+            "novalue",
+        ]) {
+            Ok(_) => panic!("--opt without '=' was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("--opt"), "{error}");
     }
 }
