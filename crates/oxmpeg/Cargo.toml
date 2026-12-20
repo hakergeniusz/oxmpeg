@@ -80,6 +80,7 @@ caf = ["dep:oxmpeg-format-caf"]
 flac = ["dep:oxmpeg-format-flac"]
 au = ["dep:oxmpeg-format-au"]
 voc = ["dep:oxmpeg-format-voc"]
+concat = ["dep:oxmpeg-format-concat"]
 h264-format = ["dep:oxmpeg-format-h264"]
 hevc-format = ["dep:oxmpeg-format-hevc"]
 mp4 = ["dep:oxmpeg-format-mp4"]
@@ -233,6 +234,7 @@ full = [
     "speex",
     "dep:oxmpeg-codec-gif",
     "dep:oxmpeg-format-gif",
+    "concat",
 ]
 hls = ["dep:oxmpeg-format-hls"]
 
@@ -265,6 +267,7 @@ oxmpeg-format-aiff = { workspace = true, optional = true }
 oxmpeg-format-caf = { workspace = true, optional = true }
 oxmpeg-format-au = { workspace = true, optional = true }
 oxmpeg-format-voc = { workspace = true, optional = true }
+oxmpeg-format-concat = { workspace = true, optional = true }
 oxmpeg-format-h264 = { workspace = true, optional = true }
 oxmpeg-format-mp4 = { workspace = true, optional = true }
 oxmpeg-encoder-mp2 = { workspace = true, optional = true }
