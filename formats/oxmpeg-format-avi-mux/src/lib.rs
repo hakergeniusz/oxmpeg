@@ -19,10 +19,11 @@
 //
 // The hdrl/movi/idx1 list sizes and the avih/strh frame counters are patched
 // through the seekable BufferedIo, exactly like FFmpeg's `ff_end_tag()` and
-// `avi_write_counters()`. FFmpeg's OpenDML multi-RIFF path (`avi_write_ix()`,
-// AVIX chunks once the output exceeds AVI_MAX_RIFF_SIZE) is not implemented,
-// and unlike FFmpeg's streaming path, which leaves the sizes unpatched, a
-// non-seekable output is rejected.
+// `avi_write_counters()`. Once the output exceeds AVI_MAX_RIFF_SIZE the file is
+// continued as an OpenDML AVI: the movi list is closed and a new `AVIX` RIFF is
+// started, with the OpenDML master index (`indx`/`ix##`) written as in
+// FFmpeg's `avi_write_ix()`. Unlike FFmpeg's streaming path, which leaves the
+// sizes unpatched, a non-seekable output is rejected.
 
 mod riff;
 
@@ -101,18 +102,26 @@ struct IndexEntry {
     len: u32,
 }
 
-/// Per-stream muxer state (`AVIStream`).
+/// Per-stream muxer state (`AVIStream` plus its `AVIIndex`).
 #[derive(Debug)]
 struct AviStreamState {
     /// File offset of the strh `dwLength` field.
     frames_hdr_strm: u64,
     packet_count: u32,
     audio_strm_length: u64,
+    /// Index entries of the current RIFF.
     entries: Vec<IndexEntry>,
     max_size: u32,
     last_dts: i64,
     block_align: u32,
     codec_type: MediaType,
+    codec_id: CodecId,
+    /// File offset of the OpenDML master index (`indx` or its JUNK placeholder).
+    indx_start: u64,
+    /// `audio_strm_length` at the start of the current RIFF.
+    audio_strm_offset: u64,
+    /// First RIFF id covered by the current master index.
+    master_odml_riff_id_base: i32,
 }
 
 impl AviStreamState {
@@ -126,6 +135,10 @@ impl AviStreamState {
             last_dts: 0,
             block_align: stream.codec_params.block_align,
             codec_type: stream.codec_params.media_type,
+            codec_id: stream.codec_params.codec_id,
+            indx_start: 0,
+            audio_strm_offset: 0,
+            master_odml_riff_id_base: 0,
         }
     }
 }
@@ -135,8 +148,13 @@ struct AviMuxer {
     streams: Vec<AviStreamState>,
     riff_start: u64,
     movi_list: u64,
+    odml_list: u64,
     frames_hdr_all: u64,
+    /// `AVIContext.riff_id`: 1 for the first RIFF, then one per AVIX RIFF.
+    riff_id: i32,
     master_index_max_size: u64,
+    /// `AVI_MAX_RIFF_SIZE` in production; tests lower it to force OpenDML.
+    max_riff_size: u64,
     metadata: Vec<(String, String)>,
     options: Vec<(String, String)>,
     reserve_index_space: u32,
@@ -152,8 +170,11 @@ impl AviMuxer {
             streams: Vec::new(),
             riff_start: 0,
             movi_list: 0,
+            odml_list: 0,
             frames_hdr_all: 0,
+            riff_id: 0,
             master_index_max_size: AVI_MASTER_INDEX_SIZE_DEFAULT,
+            max_riff_size: AVI_MAX_RIFF_SIZE,
             metadata: Vec::new(),
             options: Vec::new(),
             reserve_index_space: 0,
@@ -199,24 +220,133 @@ impl AviMuxer {
         end_tag(io, list)
     }
 
-    /// `write_odml_master()`: reserve space for the OpenDML master index. The
-    /// chunk is a JUNK placeholder for a single-RIFF AVI.
-    fn write_odml_master(
-        &self,
+    /// `avi_start_new_riff()`: open a new RIFF (`AVI ` for the header, `AVIX`
+    /// once the file outgrows the AVI 1.0 offset range) with a list inside.
+    /// Returns the position of the list payload (after `LIST` + size).
+    fn start_new_riff(
+        &mut self,
         io: &mut BufferedIo,
-        stream_index: usize,
-        media_type: MediaType,
-    ) -> Result<()> {
+        riff_tag: &[u8; 4],
+        list_tag: &[u8; 4],
+    ) -> Result<u64> {
+        self.riff_id += 1;
+        for st in &mut self.streams {
+            st.audio_strm_offset = st.audio_strm_length;
+            // indexes.entry = 0: the per-RIFF index starts over.
+            st.entries.clear();
+        }
+        self.riff_start = start_tag(io, b"RIFF")?;
+        io.write_bytes(riff_tag)?;
+        let list = start_tag(io, b"LIST")?;
+        io.write_bytes(list_tag)?;
+        Ok(list)
+    }
+
+    /// `write_odml_master()`: reserve space for the OpenDML master index. The
+    /// chunk is a JUNK placeholder until entries are written into it.
+    /// Returns the position of its payload (`indx_start`).
+    fn write_odml_master(&self, io: &mut BufferedIo, stream_index: usize) -> Result<u64> {
         let start = start_tag(io, b"JUNK")?;
         io.write_u16le(4)?; // wLongsPerEntry
         io.write_u8(0)?; // bIndexSubType (0 == frame index)
         io.write_u8(0)?; // bIndexType (0 == AVI_INDEX_OF_INDEXES)
         io.write_u32le(0)?; // nEntriesInUse, filled out later
-        io.write_bytes(&riff::stream2fourcc(stream_index, media_type))?; // dwChunkId
+        io.write_bytes(&riff::stream2fourcc(
+            stream_index,
+            self.streams[stream_index].codec_type,
+        ))?; // dwChunkId
         // dwReserved[3] + 16 bytes per master index entry.
         let zeros = vec![0u8; (3 * 4) as usize + 16 * self.master_index_max_size as usize];
         io.write_bytes(&zeros)?;
-        end_tag(io, start)
+        end_tag(io, start)?;
+        Ok(start)
+    }
+
+    /// `update_odml_entry()`: fill one entry of the OpenDML master index with
+    /// the position and size of a leaf index chunk.
+    fn update_odml_entry(
+        &self,
+        io: &mut BufferedIo,
+        stream_index: usize,
+        ix: u64,
+        size: u32,
+    ) -> Result<()> {
+        let pos = io.tell()?;
+        let st = &self.streams[stream_index];
+        let n = self.riff_id - st.master_odml_riff_id_base;
+
+        io.seek(st.indx_start.checked_sub(8).ok_or(Error::InvalidData)?)?;
+        io.write_bytes(b"indx")?; // enabling this entry
+        io.seek(st.indx_start.saturating_add(4))?;
+        io.write_u32le(n as u32)?; // nEntriesInUse
+        io.seek(st.indx_start.saturating_add(8 + 16 * n as u64))?;
+        io.write_u64le(ix)?; // qwOffset
+        io.write_u32le(size)?; // dwSize
+        if st.codec_type == MediaType::Audio && st.block_align > 0 {
+            // dwDuration is the sample count for audio.
+            let audio_segm_size = st.audio_strm_length - st.audio_strm_offset;
+            io.write_u32le((audio_segm_size / u64::from(st.block_align)) as u32)?;
+        } else {
+            io.write_u32le(st.entries.len() as u32)?; // dwDuration (packet count)
+        }
+
+        io.seek(pos)?;
+        Ok(())
+    }
+
+    /// `avi_write_ix()`: write the OpenDML leaf indexes (`ix##`) and point the
+    /// master index entries at them.
+    fn write_ix(&mut self, io: &mut BufferedIo) -> Result<()> {
+        for i in 0..self.streams.len() {
+            let master_full = {
+                let st = &self.streams[i];
+                self.riff_id - st.master_odml_riff_id_base == self.master_index_max_size as i32
+            };
+            if master_full {
+                let pos = io.tell()?;
+                let size = (AVI_MASTER_INDEX_PREFIX_SIZE
+                    + AVI_MASTER_INDEX_ENTRY_SIZE * self.master_index_max_size)
+                    as u32;
+                self.update_odml_entry(io, i, pos, size)?;
+                let indx_start = self.write_odml_master(io, i)?;
+                let st = &mut self.streams[i];
+                st.indx_start = indx_start;
+                st.master_odml_riff_id_base = self.riff_id - 1;
+                debug_assert_eq!(io.tell()? - pos, u64::from(size));
+            }
+        }
+
+        for i in 0..self.streams.len() {
+            let fourcc = riff::stream2fourcc(i, self.streams[i].codec_type);
+            // FFmpeg: ix_tag[] = "ix00"; ix_tag[3] = '0' + i;
+            let ix_tag = [b'i', b'x', b'0', b'0'.wrapping_add(i as u8)];
+            let entries = &self.streams[i].entries;
+
+            let ix = io.tell()?;
+            io.write_bytes(&ix_tag)?;
+            io.write_u32le((entries.len() * 8 + 24) as u32)?; // chunk size
+            io.write_u16le(2)?; // wLongsPerEntry
+            io.write_u8(0)?; // bIndexSubType (0 == frame index)
+            io.write_u8(1)?; // bIndexType (1 == AVI_INDEX_OF_CHUNKS)
+            io.write_u32le(entries.len() as u32)?; // nEntriesInUse
+            io.write_bytes(&fourcc)?; // dwChunkId
+            io.write_u64le(self.movi_list)?; // qwBaseOffset
+            io.write_u32le(0)?; // dwReserved_3 (must be 0)
+            for entry in entries {
+                io.write_u32le(entry.pos.wrapping_add(8))?;
+                io.write_u32le(
+                    (entry.len & !0x8000_0000)
+                        | if entry.flags & AVIIF_KEYFRAME != 0 {
+                            0
+                        } else {
+                            0x8000_0000
+                        },
+                )?;
+            }
+            let size = (io.tell()? - ix) as u32;
+            self.update_odml_entry(io, i, ix, size)?;
+        }
+        Ok(())
     }
 
     /// `write_skip_frames()`: pad gaps in the DTS sequence of a stream with
@@ -252,7 +382,6 @@ impl AviMuxer {
     fn write_packet_internal(&mut self, io: &mut BufferedIo, packet: &Packet) -> Result<()> {
         let stream_index = packet.stream_index;
         let seekable = self.io_seekable;
-        let movi_list = self.movi_list;
         let Some(st) = self.streams.get_mut(stream_index) else {
             return Err(Error::InvalidArgument);
         };
@@ -261,6 +390,21 @@ impl AviMuxer {
         }
         st.packet_count = st.packet_count.wrapping_add(1);
 
+        // Make sure to put an OpenDML chunk when the file size exceeds the
+        // AVI 1.0 limits.
+        if self.io_seekable && io.tell()?.saturating_sub(self.riff_start) > self.max_riff_size {
+            self.write_ix(io)?;
+            end_tag(io, self.movi_list)?;
+
+            if self.riff_id == 1 {
+                self.write_idx1(io)?;
+            }
+
+            end_tag(io, self.riff_start)?;
+            self.movi_list = self.start_new_riff(io, b"AVIX", b"movi")?;
+        }
+
+        let st = &mut self.streams[stream_index];
         let size = packet.data.size() as u32;
         let tag = riff::stream2fourcc(stream_index, st.codec_type);
         let flags = if packet.flags.contains(PacketFlags::KEY) {
@@ -274,7 +418,7 @@ impl AviMuxer {
         if seekable {
             let pos = io
                 .tell()?
-                .checked_sub(movi_list)
+                .checked_sub(self.movi_list)
                 .ok_or(Error::InvalidData)?;
             st.entries.push(IndexEntry {
                 tag: [0; 4],
@@ -326,15 +470,16 @@ impl AviMuxer {
             written[stream_index] += 1;
         }
         end_tag(io, idx_chunk)?;
-        self.write_counters(io)
+        self.write_counters(io, self.riff_id)
     }
 
-    /// `avi_write_counters()`: patch dwLength in each strh and dwTotalFrames
-    /// in avih.
-    fn write_counters(&mut self, io: &mut BufferedIo) -> Result<()> {
+    /// `avi_write_counters()`: patch dwLength in each strh and, for the first
+    /// RIFF, dwTotalFrames in avih.
+    fn write_counters(&mut self, io: &mut BufferedIo, riff_id: i32) -> Result<()> {
         let file_size = io.tell()?;
         let mut nb_frames = 0u32;
-        for st in &self.streams {
+        for i in 0..self.streams.len() {
+            let st = &self.streams[i];
             io.seek(st.frames_hdr_strm)?;
             if st.block_align == 0 {
                 io.write_u32le(st.packet_count)?;
@@ -345,8 +490,10 @@ impl AviMuxer {
                 nb_frames = nb_frames.max(st.packet_count);
             }
         }
-        io.seek(self.frames_hdr_all)?;
-        io.write_u32le(nb_frames)?;
+        if riff_id == 1 {
+            io.seek(self.frames_hdr_all)?;
+            io.write_u32le(nb_frames)?;
+        }
         io.seek(file_size)?;
         Ok(())
     }
@@ -459,10 +606,8 @@ impl Muxer for AviMuxer {
             self.master_index_max_size = self.master_index_max_size.max(guess);
         }
 
-        self.riff_start = start_tag(io, b"RIFF")?;
-        io.write_bytes(b"AVI ")?;
-        let list1 = start_tag(io, b"LIST")?;
-        io.write_bytes(b"hdrl")?;
+        self.riff_id = 0;
+        let list1 = self.start_new_riff(io, b"AVI ", b"hdrl")?;
 
         // Main AVI header.
         io.write_bytes(b"avih")?;
@@ -577,17 +722,18 @@ impl Muxer for AviMuxer {
                 }
             }
 
-            self.write_odml_master(io, i, par.media_type)?;
+            let indx_start = self.write_odml_master(io, i)?;
+            self.streams[i].indx_start = indx_start;
             end_tag(io, list2)?;
         }
 
         // AVI could become an OpenDML one if it grows beyond the 2 GB range.
-        let odml_list = start_tag(io, b"JUNK")?;
+        self.odml_list = start_tag(io, b"JUNK")?;
         io.write_bytes(b"odml")?;
         io.write_bytes(b"dmlh")?;
         io.write_u32le(248)?;
         io.write_bytes(&[0u8; 248])?;
-        end_tag(io, odml_list)?;
+        end_tag(io, self.odml_list)?;
 
         end_tag(io, list1)?;
 
@@ -630,13 +776,45 @@ impl Muxer for AviMuxer {
             self.write_skip_frames(io, i, last_dts)?;
         }
 
-        end_tag(io, self.movi_list)?;
-        self.write_idx1(io)?;
-        end_tag(io, self.riff_start)?;
+        if self.riff_id == 1 {
+            end_tag(io, self.movi_list)?;
+            self.write_idx1(io)?;
+            end_tag(io, self.riff_start)?;
+        } else {
+            self.write_ix(io)?;
+            end_tag(io, self.movi_list)?;
+            end_tag(io, self.riff_start)?;
+
+            // Make this AVI an OpenDML one and store the total frame count in
+            // dmlh. The odml JUNK was already sized by ff_end_tag.
+            let file_size = io.tell()?;
+            io.seek(self.odml_list.checked_sub(8).ok_or(Error::InvalidData)?)?;
+            io.write_bytes(b"LIST")?;
+            io.seek(self.odml_list.saturating_add(12))?;
+            let mut nb_frames = 0u32;
+            for st in &self.streams {
+                if st.codec_type == MediaType::Video {
+                    nb_frames = nb_frames.max(st.packet_count);
+                } else if matches!(st.codec_id, CodecId::Mp2 | CodecId::Mp3) {
+                    nb_frames = nb_frames.wrapping_add(st.packet_count);
+                }
+            }
+            io.write_u32le(nb_frames)?;
+            io.seek(file_size)?;
+
+            self.write_counters(io, self.riff_id)?;
+            if self.riff_id as u64 >= self.master_index_max_size {
+                trace!(
+                    riff_id = self.riff_id,
+                    "output not strictly OpenDML compliant"
+                );
+            }
+        }
 
         // Patch the largest chunk size into strh.
         let file_size = io.tell()?;
-        for st in &self.streams {
+        for i in 0..self.streams.len() {
+            let st = &self.streams[i];
             io.seek(st.frames_hdr_strm + 4)?;
             io.write_u32le(st.max_size)?;
         }
