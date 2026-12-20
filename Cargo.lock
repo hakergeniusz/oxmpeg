@@ -3881,6 +3881,7 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "tracing",
 ]
 
 [[package]]

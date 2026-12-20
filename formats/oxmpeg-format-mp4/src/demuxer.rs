@@ -6,12 +6,15 @@
 //
 // Reference: ISO 14496-12 (ISOBMFF), ISO 14496-14 (MP4 file format).
 
+use std::collections::VecDeque;
+
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::color_primaries::ColorPrimaries;
 use oxmpeg_core::color_trc::ColorTransferCharacteristic;
+use oxmpeg_core::disposition::Disposition;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{ColorRange, ColorSpace};
 use oxmpeg_core::media_type::MediaType;
@@ -374,6 +377,10 @@ impl Mp4TrackState {
 
 pub struct Mp4Demuxer {
     tracks: Vec<Mp4TrackState>,
+    /// Attached-picture packets (cover art) queued by `read_header`, in
+    /// stream order. FFmpeg delivers them before any regular packet
+    /// (`ff_read_packet` drains the raw packet buffer first).
+    cover_packets: VecDeque<Packet>,
 }
 
 impl Default for Mp4Demuxer {
@@ -384,8 +391,18 @@ impl Default for Mp4Demuxer {
 
 impl Mp4Demuxer {
     pub fn new() -> Self {
-        Self { tracks: Vec::new() }
+        Self {
+            tracks: Vec::new(),
+            cover_packets: VecDeque::new(),
+        }
     }
+}
+
+/// One cover image found in an iTunes `covr` atom, waiting to become a
+/// stream.
+struct PendingCover {
+    codec_id: CodecId,
+    data: Vec<u8>,
 }
 
 impl Demuxer for Mp4Demuxer {
@@ -396,6 +413,7 @@ impl Demuxer for Mp4Demuxer {
         let mut track_states: Vec<TrackParseState> = Vec::new();
         let mut chapters: Vec<Chapter> = Vec::new();
         let mut metadata = Metadata::new();
+        let mut covers: Vec<PendingCover> = Vec::new();
         let mut fragmented = false;
         let mut trex: Vec<TrexEntry> = Vec::new();
 
@@ -427,6 +445,7 @@ impl Demuxer for Mp4Demuxer {
                     &mut track_states,
                     &mut chapters,
                     &mut metadata,
+                    &mut covers,
                     &mut fragmented,
                     &mut trex,
                 )?;
@@ -659,6 +678,29 @@ impl Demuxer for Mp4Demuxer {
             });
         }
 
+        // Cover art from `udta/meta/ilst/covr`: each image becomes an
+        // attached-picture video stream whose single packet is the image
+        // bytes, exactly like FFmpeg's mov_read_covr(). Streams are appended
+        // after every regular track so earlier stream indices stay valid.
+        self.cover_packets.clear();
+        for cover in covers {
+            let stream_index = streams.len();
+            let mut params = CodecParameters::new(cover.codec_id, MediaType::Video);
+            // FFmpeg's mov demuxer leaves attached-pic streams on the mov
+            // default time base (1/90000).
+            params.time_base = Rational::new(1, 90_000);
+            let mut stream = Stream::new(stream_index, params);
+            stream.time_base = Rational::new(1, 90_000);
+            stream.disposition = Disposition::ATTACHED_PIC;
+            streams.push(stream);
+
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&cover.data);
+            pkt.stream_index = stream_index;
+            pkt.flags = PacketFlags::KEY;
+            self.cover_packets.push_back(pkt);
+        }
+
         if streams.is_empty() {
             return Err(Error::StreamNotFound);
         }
@@ -693,6 +735,12 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn read_packet(&mut self, io: &mut BufferedIo) -> Result<Packet> {
+        // Attached pictures are queued at header time and delivered first,
+        // like FFmpeg's raw packet buffer.
+        if let Some(pkt) = self.cover_packets.pop_front() {
+            return Ok(pkt);
+        }
+
         // Find the track with the lowest DTS among remaining samples
         let mut best_track: Option<usize> = None;
         let mut best_dts: i64 = i64::MAX;
@@ -832,6 +880,7 @@ fn parse_moov(
     tracks: &mut Vec<TrackParseState>,
     chapters: &mut Vec<Chapter>,
     metadata: &mut Metadata,
+    covers: &mut Vec<PendingCover>,
     fragmented: &mut bool,
     trex: &mut Vec<TrexEntry>,
 ) -> Result<()> {
@@ -852,7 +901,10 @@ fn parse_moov(
                 tracks.push(tps);
             }
             b"udta" => {
-                parse_udta(io, box_end, chapters, metadata)?;
+                parse_udta(io, box_end, chapters, metadata, covers)?;
+            }
+            b"meta" => {
+                parse_meta(io, box_end, metadata, covers)?;
             }
             b"mvex" => {
                 // Presence of mvex marks a fragmented file.
@@ -922,13 +974,14 @@ fn parse_mvex(io: &mut BufferedIo, end_pos: u64, trex: &mut Vec<TrexEntry>) -> R
 const MAX_TAG_SIZE: u64 = 16 * 1024 * 1024;
 
 /// Parse a `udta` box: the Nero chapter list (`chpl`), the iTunes metadata
-/// (`meta/ilst`) and QuickTime-style string tags (`mov_read_udta_string()` in
-/// FFmpeg's mov.c).
+/// (`meta/ilst`, which carries string tags and cover art in `covr`) and
+/// QuickTime-style string tags (`mov_read_udta_string()` in FFmpeg's mov.c).
 fn parse_udta(
     io: &mut BufferedIo,
     end_pos: u64,
     chapters: &mut Vec<Chapter>,
     metadata: &mut Metadata,
+    covers: &mut Vec<PendingCover>,
 ) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
@@ -950,7 +1003,7 @@ fn parse_udta(
                     chapters.push(chapter);
                 }
             }
-            b"meta" => parse_meta(io, box_end, metadata)?,
+            b"meta" => parse_meta(io, box_end, metadata, covers)?,
             atom => parse_udta_string(io, box_end, atom, metadata)?,
         }
 
@@ -995,7 +1048,12 @@ fn parse_udta_string(
 /// Parse an iTunes `meta` box inside `udta`. `meta` is a full box in ISO
 /// BMFF but a plain container in QuickTime, so scan for the `hdlr` child and
 /// parse boxes from there, like mov_read_meta().
-fn parse_meta(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
+fn parse_meta(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    metadata: &mut Metadata,
+    covers: &mut Vec<PendingCover>,
+) -> Result<()> {
     let mut word_pos = io.tell()?;
     while word_pos + 8 <= end_pos {
         io.seek(word_pos)?;
@@ -1003,14 +1061,19 @@ fn parse_meta(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Res
         if &word.to_be_bytes() == b"hdlr" {
             // Rewind to the size field of the hdlr box and parse children.
             io.seek(word_pos.saturating_sub(4))?;
-            return parse_meta_children(io, end_pos, metadata);
+            return parse_meta_children(io, end_pos, metadata, covers);
         }
         word_pos += 4;
     }
     Ok(())
 }
 
-fn parse_meta_children(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
+fn parse_meta_children(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    metadata: &mut Metadata,
+    covers: &mut Vec<PendingCover>,
+) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
         let box_end = io
@@ -1020,7 +1083,7 @@ fn parse_meta_children(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadat
             .min(end_pos);
 
         if &header.box_type == b"ilst" {
-            parse_ilst(io, box_end, metadata)?;
+            parse_ilst(io, box_end, metadata, covers)?;
         }
 
         let current = io.tell()?;
@@ -1033,8 +1096,13 @@ fn parse_meta_children(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadat
 
 /// Parse an `ilst` box: one tag atom per metadata entry, each holding one or
 /// more `data` boxes (mov_read_ilst() and the iTunes branch of
-/// mov_read_udta_string()).
-fn parse_ilst(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
+/// mov_read_udta_string()), plus `covr` atoms holding cover images.
+fn parse_ilst(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    metadata: &mut Metadata,
+    covers: &mut Vec<PendingCover>,
+) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
         let box_end = io
@@ -1045,6 +1113,8 @@ fn parse_ilst(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Res
 
         if tag_info(&header.box_type).is_some() {
             parse_ilst_tag(io, box_end, &header.box_type, metadata)?;
+        } else if &header.box_type == b"covr" {
+            parse_covr(io, box_end, covers)?;
         }
 
         let current = io.tell()?;
@@ -1081,6 +1151,51 @@ fn parse_ilst_tag(
         let _locale = io.read_u32be()?;
         let payload = io.read_bytes((data_size - 16) as usize)?;
         apply_ilst_value(metadata, key, kind, data_type, &payload);
+    }
+    Ok(())
+}
+
+/// Parse a `covr` box: a sequence of `data` boxes, each holding a
+/// 4-byte image type, a 4-byte locale and the image bytes (FFmpeg's
+/// mov_read_udta_string covr path + mov_read_covr).
+fn parse_covr(io: &mut BufferedIo, end_pos: u64, covers: &mut Vec<PendingCover>) -> Result<()> {
+    while io.tell()? + 16 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
+        let box_end = box_end.min(end_pos);
+        if &header.box_type != b"data" {
+            let current = io.tell()?;
+            if current < box_end {
+                io.skip(box_end - current)?;
+            }
+            continue;
+        }
+        if box_end < io.tell()? + 8 {
+            return Err(Error::InvalidData);
+        }
+        let data_type = io.read_u32be()?;
+        let _locale = io.read_u32be()?;
+        let len = (box_end - io.tell()?) as usize;
+        let data = io.read_bytes(len)?;
+        let codec_id = match data_type {
+            // FFmpeg sniffs the PNG signature even when the data box claims
+            // JPEG or PNG (mov_read_covr), because muxers get it wrong.
+            0xd | 0xe => {
+                if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+                    CodecId::Png
+                } else {
+                    CodecId::Mjpeg
+                }
+            }
+            // FFmpeg also accepts BMP (0x1b); no BMP codec id exists here.
+            other => {
+                tracing::warn!("Unknown cover type: 0x{other:x}");
+                continue;
+            }
+        };
+        if !data.is_empty() {
+            covers.push(PendingCover { codec_id, data });
+        }
     }
     Ok(())
 }
@@ -2733,7 +2848,15 @@ mod tests {
         let mut io = BufferedIo::new(Box::new(file_io));
         let mut metadata = Metadata::new();
         let mut chapters = Vec::new();
-        parse_udta(&mut io, content.len() as u64, &mut chapters, &mut metadata).unwrap();
+        let mut covers = Vec::new();
+        parse_udta(
+            &mut io,
+            content.len() as u64,
+            &mut chapters,
+            &mut metadata,
+            &mut covers,
+        )
+        .unwrap();
         std::fs::remove_file(path).ok();
 
         assert_eq!(metadata.get("title"), Some("QuickTime Title"));

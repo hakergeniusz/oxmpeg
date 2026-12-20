@@ -4046,3 +4046,56 @@ fn metadata_maps_to_unknown_input_or_chapter_fail() {
     let mut fixture = MappingFixture::new();
     assert!(fixture.resolve(&bad_chapter).is_err());
 }
+
+#[test]
+fn stream_qualified_codec_and_disposition() {
+    let opts = ok(&[
+        "-i",
+        "a.mp4",
+        "-i",
+        "b.jpg",
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-c:v:1",
+        "copy",
+        "-disposition:v:1",
+        "attached_pic",
+        "out.mp4",
+    ]);
+    assert_eq!(opts.stream_codec(MediaType::Video, 0), None);
+    assert_eq!(opts.stream_codec(MediaType::Video, 1), Some("copy"));
+    assert_eq!(
+        opts.disposition_override(MediaType::Video, 1),
+        Some("attached_pic")
+    );
+    assert_eq!(opts.disposition_override(MediaType::Video, 0), None);
+    assert_eq!(opts.disposition_override(MediaType::Audio, 1), None);
+
+    // The last matching option wins, as in FFmpeg.
+    let opts = ok(&["-i", "a.mp4", "-c:v:0", "h264", "-c:v:0", "copy", "out.mp4"]);
+    assert_eq!(opts.stream_codec(MediaType::Video, 0), Some("copy"));
+}
+
+#[test]
+fn bare_disposition_matches_every_stream() {
+    let opts = ok(&["-i", "a.mp4", "-disposition", "attached_pic", "out.mp4"]);
+    assert_eq!(
+        opts.disposition_override(MediaType::Video, 3),
+        Some("attached_pic")
+    );
+    assert_eq!(
+        opts.disposition_override(MediaType::Audio, 0),
+        Some("attached_pic")
+    );
+}
+
+#[test]
+fn invalid_disposition_spec_is_rejected() {
+    let message = err(&["-i", "a.mp4", "-disposition:x:0", "attached_pic", "out.mp4"]);
+    assert!(
+        message.contains("disposition stream specifier"),
+        "unexpected error: {message}"
+    );
+}

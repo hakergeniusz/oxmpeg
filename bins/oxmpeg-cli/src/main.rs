@@ -145,6 +145,7 @@ use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::color_primaries::ColorPrimaries;
 use oxmpeg_core::color_trc::ColorTransferCharacteristic;
+use oxmpeg_core::disposition::Disposition;
 use oxmpeg_core::error::Error;
 use oxmpeg_core::frame::{ColorRange, ColorSpace, Frame};
 use oxmpeg_core::media_type::MediaType;
@@ -496,6 +497,14 @@ pub struct CliOptions {
     pub bsf_audio: Option<String>,
     /// `-bsf:s`: bitstream filter chain for subtitle streams.
     pub bsf_subtitle: Option<String>,
+    /// Per-output-stream codec choices from `-c:v:N` / `-c:a:N` / `-c:s:N`
+    /// (FFmpeg's stream-qualified codec specifier). The index counts output
+    /// streams of that media type in mux order; later entries override
+    /// earlier ones.
+    pub stream_codecs: Vec<(MediaType, u32, String)>,
+    /// Per-output-stream dispositions from `-disposition[:v|a|s][:N] NAME`
+    /// (FFmpeg's `-disposition` AVOption).
+    pub dispositions: Vec<(Option<MediaType>, Option<u32>, String)>,
     /// Every recognized option with the scope in which it was parsed.
     pub scoped_options: Vec<ScopedOption>,
     /// Set instead of exiting from the parser so tests can inspect errors.
@@ -570,6 +579,8 @@ impl CliOptions {
             bsf_video: None,
             bsf_audio: None,
             bsf_subtitle: None,
+            stream_codecs: Vec::new(),
+            dispositions: Vec::new(),
             scoped_options: Vec::new(),
             parse_error: None,
         }
@@ -647,6 +658,29 @@ impl CliOptions {
         }
         self.input_to_us[file] = Some(us);
     }
+
+    /// Stream-qualified codec choice for the `ordinal`-th output stream of
+    /// `media_type` (`-c:v:1 copy`); the last matching option wins.
+    pub fn stream_codec(&self, media_type: MediaType, ordinal: u32) -> Option<&str> {
+        self.stream_codecs
+            .iter()
+            .rev()
+            .find(|(mt, idx, _)| *mt == media_type && *idx == ordinal)
+            .map(|(_, _, value)| value.as_str())
+    }
+
+    /// Disposition override for the `ordinal`-th output stream of
+    /// `media_type` (`-disposition:v:1 attached_pic`); the last matching
+    /// option wins. A bare `-disposition` matches every stream.
+    pub fn disposition_override(&self, media_type: MediaType, ordinal: u32) -> Option<&str> {
+        self.dispositions
+            .iter()
+            .rev()
+            .find(|(mt, idx, _)| {
+                mt.is_none_or(|mt| mt == media_type) && idx.is_none_or(|idx| idx == ordinal)
+            })
+            .map(|(_, _, value)| value.as_str())
+    }
 }
 
 impl Default for CliOptions {
@@ -664,6 +698,69 @@ fn scope_at(args: &[String], i: usize, input_index: usize) -> OptionScope {
     } else {
         OptionScope::Output
     }
+}
+
+/// Parse a stream-qualified codec option such as `-c:v:1` into its media type
+/// and the stream ordinal within that type (FFmpeg's `-c:v:1`).
+fn parse_stream_codec_spec(arg: &str) -> Option<(MediaType, u32)> {
+    let mut parts = arg.strip_prefix("-c:")?.split(':');
+    let media_type = match parts.next()? {
+        "v" => MediaType::Video,
+        "a" => MediaType::Audio,
+        "s" => MediaType::Subtitle,
+        _ => return None,
+    };
+    let index = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((media_type, index))
+}
+
+/// Parse the stream specifier of `-disposition[:v|a|s][:N]` into a media type
+/// and an optional stream ordinal (`None` matches every stream).
+fn parse_disposition_spec(arg: &str) -> Result<(Option<MediaType>, Option<u32>), String> {
+    let rest = arg
+        .strip_prefix("-disposition")
+        .ok_or_else(|| format!("not a -disposition option: {arg}"))?;
+    let Some(rest) = rest.strip_prefix(':') else {
+        return Ok((None, None));
+    };
+    let mut parts = rest.split(':');
+    let media_type = match parts.next().unwrap_or("") {
+        "v" => MediaType::Video,
+        "a" => MediaType::Audio,
+        "s" => MediaType::Subtitle,
+        other => {
+            return Err(format!(
+                "Unsupported disposition stream specifier: '{other}'"
+            ));
+        }
+    };
+    let index = match parts.next() {
+        Some(index) => Some(
+            index
+                .parse()
+                .map_err(|_| format!("Invalid disposition stream index: '{index}'"))?,
+        ),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return Err(format!("Invalid disposition stream specifier: {arg}"));
+    }
+    Ok((Some(media_type), index))
+}
+
+/// Parse a `-disposition` value like `attached_pic` or `default+forced` into
+/// disposition flags (FFmpeg's `av_opt_set` on the stream disposition).
+fn parse_disposition_names(value: &str) -> oxmpeg_core::Result<Disposition> {
+    let mut disposition = Disposition::empty();
+    for name in value.split('+').filter(|name| !name.is_empty()) {
+        let flag = Disposition::from_ffmpeg_name(name)
+            .ok_or_else(|| Error::Other(format!("Unknown disposition: '{name}'")))?;
+        disposition |= flag;
+    }
+    Ok(disposition)
 }
 
 /// Parse arguments without ever exiting; errors are reported in
@@ -1274,6 +1371,27 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             "-h" | "-help" | "--help" => {
                 opts.record(OptionScope::Global, arg, "1");
                 opts.help = true;
+            }
+
+            // Stream-qualified codec options: -c:v:1, -c:a:0, -c:s:2 ...
+            other if parse_stream_codec_spec(other).is_some() => {
+                let (media_type, index) = parse_stream_codec_spec(other).unwrap();
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                opts.stream_codecs.push((media_type, index, value));
+            }
+
+            // Stream dispositions: -disposition[:v|a|s][:N] NAME.
+            other if other == "-disposition" || other.starts_with("-disposition:") => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match parse_disposition_spec(arg) {
+                    Ok((media_type, index)) => opts.dispositions.push((media_type, index, value)),
+                    Err(e) => {
+                        opts.fail(e);
+                        return opts;
+                    }
+                }
             }
 
             // Codec-private options: -key value (anything starting with -).
@@ -2370,7 +2488,7 @@ fn cmd_probe(
         match cp.media_type {
             MediaType::Video => {
                 eprintln!(
-                    "    Stream #0:{}: Video: {}, {}, {}x{}, {} kb/s, {} tbr, {} tbn",
+                    "    Stream #0:{}: Video: {}, {}, {}x{}, {} kb/s, {} tbr, {} tbn{}",
                     stream.index,
                     cp.codec_id.name(),
                     cp.pixel_format.name(),
@@ -2379,6 +2497,11 @@ fn cmd_probe(
                     cp.bit_rate / 1000,
                     frame_rate_from_time_base(stream.time_base),
                     stream.time_base,
+                    if stream.is_attached_pic() {
+                        " (attached pic)"
+                    } else {
+                        ""
+                    },
                 );
             }
             MediaType::Audio => {
@@ -4647,6 +4770,12 @@ struct SelectionPipeline {
     subtitle_encoder: Option<Box<dyn Encoder>>,
     video_graph: Option<Graph>,
     audio_graph: Option<Graph>,
+    /// Per-branch stream-copy decisions. Usually the global `-c:v copy` /
+    /// `-c:a copy` / `-c:s copy`, but `-c:v:N copy` overrides them for one
+    /// output stream.
+    video_copy: bool,
+    audio_copy: bool,
+    subtitle_copy: bool,
     /// Index of the video/audio/subtitle stream in the muxer's stream list,
     /// used to stamp encoded packets (FFmpeg's OutputStream index).
     video_out_stream: Option<usize>,
@@ -4684,6 +4813,37 @@ fn build_pipeline(
     let mut subtitle_out_stream = None;
     let mut stream_sources = Vec::new();
 
+    // Stream-qualified options (-c:v:N, -disposition:v:N) are keyed by the
+    // ordinal of the output stream within its media type, counted in mux
+    // order (FFmpeg's OutputStream index).
+    let ordinal = |streams: &[Stream], media_type: MediaType| -> u32 {
+        streams
+            .iter()
+            .filter(|s| s.codec_params.media_type == media_type)
+            .count() as u32
+    };
+    let video_ordinal = ordinal(output_streams, MediaType::Video);
+    let audio_ordinal = ordinal(output_streams, MediaType::Audio);
+    let subtitle_ordinal = ordinal(output_streams, MediaType::Subtitle);
+    let video_codec = opts.stream_codec(MediaType::Video, video_ordinal);
+    let audio_codec = opts.stream_codec(MediaType::Audio, audio_ordinal);
+    let subtitle_codec = opts.stream_codec(MediaType::Subtitle, subtitle_ordinal);
+    let copy_video = match video_codec {
+        Some("copy") => true,
+        Some(_) => false,
+        None => opts.copy_video,
+    };
+    let copy_audio = match audio_codec {
+        Some("copy") => true,
+        Some(_) => false,
+        None => opts.copy_audio,
+    };
+    let copy_subtitle = match subtitle_codec {
+        Some("copy") => true,
+        Some(_) => false,
+        None => opts.copy_subtitle,
+    };
+
     // --- Video ---
     if let Some(idx) = video_stream_idx {
         // The video branch appends exactly one muxer stream (copy or encode).
@@ -4691,15 +4851,41 @@ fn build_pipeline(
         let in_stream = &input.streams[idx];
         let in_params = &in_stream.codec_params;
 
-        if opts.copy_video {
+        // The output disposition starts from the input's (FFmpeg copies it
+        // for video streams in ffmpeg_mux_init.c), then -disposition
+        // overrides apply. A copied picture from a still-image demuxer is
+        // treated as cover art even without an explicit -disposition, so
+        // `-i cover.jpg -map 1 -c:v:1 copy` embeds it.
+        let disposition_override = opts.disposition_override(MediaType::Video, video_ordinal);
+        let mut disposition = in_stream.disposition;
+        if let Some(spec) = disposition_override {
+            disposition = parse_disposition_names(spec)?;
+        } else if copy_video
+            && matches!(input.format_name(), "mjpeg" | "png")
+            && matches!(
+                in_params.codec_id,
+                CodecId::Mjpeg | CodecId::Png | CodecId::Gif
+            )
+        {
+            // A copied picture from a still-image demuxer is cover art, so
+            // `-i cover.jpg -map 1 -c:v:1 copy` embeds it without an
+            // explicit -disposition.
+            disposition |= Disposition::ATTACHED_PIC;
+        }
+
+        if copy_video {
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
             apply_color_options(&mut out_stream.codec_params, opts);
             stream_sources.push((out_stream.index, idx));
+            out_stream.disposition = disposition;
             output_streams.push(out_stream);
         } else {
-            let out_codec_id = if let Some(ref name) = opts.video_codec {
+            let out_codec_id = if let Some(name) = video_codec.filter(|name| *name != "copy") {
+                CodecId::from_name(name)
+                    .ok_or_else(|| Error::Other(format!("Unknown video codec: '{name}'")))?
+            } else if let Some(ref name) = opts.video_codec {
                 CodecId::from_name(name)
                     .ok_or_else(|| Error::Other(format!("Unknown video codec: '{name}'")))?
             } else {
@@ -4821,6 +5007,7 @@ fn build_pipeline(
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
             stream_sources.push((out_stream.index, idx));
+            out_stream.disposition = disposition;
             output_streams.push(out_stream);
         }
     }
@@ -4832,14 +5019,17 @@ fn build_pipeline(
         let in_stream = &input.streams[idx];
         let in_params = &in_stream.codec_params;
 
-        if opts.copy_audio {
+        if copy_audio {
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
             stream_sources.push((out_stream.index, idx));
             output_streams.push(out_stream);
         } else {
-            let out_codec_id = if let Some(ref name) = opts.audio_codec {
+            let out_codec_id = if let Some(name) = audio_codec.filter(|name| *name != "copy") {
+                CodecId::from_name(name)
+                    .ok_or_else(|| Error::Other(format!("Unknown audio codec: '{name}'")))?
+            } else if let Some(ref name) = opts.audio_codec {
                 CodecId::from_name(name)
                     .ok_or_else(|| Error::Other(format!("Unknown audio codec: '{name}'")))?
             } else {
@@ -4980,14 +5170,17 @@ fn build_pipeline(
         let in_stream = &input.streams[idx];
         let in_params = &in_stream.codec_params;
 
-        if opts.copy_subtitle {
+        if copy_subtitle {
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
             stream_sources.push((out_stream.index, idx));
             output_streams.push(out_stream);
         } else {
-            let out_codec_id = if let Some(ref name) = opts.subtitle_codec {
+            let out_codec_id = if let Some(name) = subtitle_codec.filter(|name| *name != "copy") {
+                CodecId::from_name(name)
+                    .ok_or_else(|| Error::Other(format!("Unknown subtitle codec: '{name}'")))?
+            } else if let Some(ref name) = opts.subtitle_codec {
                 let id = CodecId::from_name(name)
                     .ok_or_else(|| Error::Other(format!("Unknown subtitle codec: '{name}'")))?;
                 if media_type_for_codec(id) != MediaType::Subtitle {
@@ -5077,6 +5270,9 @@ fn build_pipeline(
         subtitle_encoder,
         video_graph,
         audio_graph,
+        video_copy: copy_video,
+        audio_copy: copy_audio,
+        subtitle_copy: copy_subtitle,
         video_out_stream,
         audio_out_stream,
         subtitle_out_stream,
@@ -5260,9 +5456,9 @@ fn run_pipeline(
                 continue;
             }
 
-            if opts.copy_video {
-                // Stamp the muxer stream index: the demuxer index can differ
-                // when several inputs or streams are muxed together.
+            if pipeline.video_copy {
+                // Stamp the muxer stream index: with several inputs the
+                // demuxer index can differ from the output stream's.
                 packet.stream_index = video_out_stream_idx;
                 sink.write_packet_as(video_out_stream_idx, &packet)?;
                 bench.stage(BenchStage::Mux);
@@ -5325,7 +5521,7 @@ fn run_pipeline(
 
         // Audio stream
         if Some(stream_idx) == audio_stream_idx {
-            if opts.copy_audio {
+            if pipeline.audio_copy {
                 packet.stream_index = audio_out_stream_idx;
                 sink.write_packet_as(audio_out_stream_idx, &packet)?;
                 bench.stage(BenchStage::Mux);
@@ -5385,7 +5581,7 @@ fn run_pipeline(
 
         // Subtitle stream
         if Some(stream_idx) == subtitle_stream_idx {
-            if opts.copy_subtitle {
+            if pipeline.subtitle_copy {
                 // Stamp the muxer stream index: the demuxer index can differ
                 // when -map selects a stream that is not first in the file.
                 let mut pkt = packet.clone();
