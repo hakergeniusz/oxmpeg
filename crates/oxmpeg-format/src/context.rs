@@ -451,10 +451,34 @@ impl OutputContext {
         options: &[(String, String)],
         chapters: &[Chapter],
     ) -> Result<Self> {
+        Self::create_with_options_metadata_and_chapters(
+            path,
+            format_name,
+            streams,
+            options,
+            &[],
+            chapters,
+        )
+    }
+
+    /// Create an output file with muxer options, global metadata and chapters.
+    ///
+    /// All three must be in place before `avformat_write_header()`, exactly
+    /// like FFmpeg's `AVFormatContext` fields after `-map_metadata` /
+    /// `-metadata` / `-map_chapters` are applied: header-based muxers bake
+    /// them into the file header (Ogg comments, FLAC Vorbis comments).
+    pub fn create_with_options_metadata_and_chapters(
+        path: &str,
+        format_name: &str,
+        streams: &[Stream],
+        options: &[(String, String)],
+        metadata: &[(String, String)],
+        chapters: &[Chapter],
+    ) -> Result<Self> {
         let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
         let muxer = factory.create()?;
         let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
-        Self::create_with_io_and_chapters(muxer, io, streams, options, &[], chapters, &[])
+        Self::create_with_io_and_chapters(muxer, io, streams, options, metadata, chapters, &[])
     }
 
     /// Create an output file with chapters already available to the muxer.

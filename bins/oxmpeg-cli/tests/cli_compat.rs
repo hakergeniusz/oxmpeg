@@ -11,19 +11,24 @@
 mod cli;
 
 use cli::{
-    CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, InputStreamInfo,
-    MapTarget, OptionScope, aresample_rate, build_graph, parse_args_from, parse_filter_chain,
+    CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, InputMetadataView,
+    InputStreamInfo, MapTarget, MetadataMap, MetadataOption, MetadataSpec, OptionScope,
+    StreamSource, StreamSpec, aresample_rate, build_graph, parse_args_from, parse_filter_chain,
     parse_filter_complex, parse_frame_rate, parse_map_spec, parse_stream_label, parse_time,
-    resolve_filter_complex,
+    resolve_filter_complex, resolve_output_metadata,
 };
+use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::frame::{Frame, FramePlane};
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_filter_graph::FilterFormat;
+use oxmpeg_format::demuxer::{Chapter, Stream};
 
 fn args(tokens: &[&str]) -> Vec<String> {
     tokens.iter().map(|s| (*s).to_string()).collect()
@@ -703,13 +708,125 @@ fn quality_preset_threads_metadata_and_movflags_are_parsed() {
     assert!(has("threads", "4"));
     assert_eq!(
         opts.metadata,
-        vec![("title".to_string(), "demo".to_string())]
+        vec![MetadataOption {
+            spec: MetadataSpec::Global,
+            key: "title".to_string(),
+            value: "demo".to_string(),
+        }]
     );
     assert_eq!(opts.movflags, vec!["faststart"]);
     assert_eq!(
         opts.codec_options.iter().filter(|(k, _)| k == "qp").count(),
         2
     );
+}
+
+#[test]
+fn metadata_and_chapter_mapping_specifiers_are_parsed() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-metadata",
+        "title=global",
+        "-metadata:g",
+        "artist=second",
+        "-metadata:s:a:0",
+        "title=audio",
+        "-metadata:c:1",
+        "title=chapter",
+        "-map_metadata",
+        "1",
+        "-map_metadata:g",
+        "0",
+        "-map_metadata:s:a:0",
+        "1",
+        "-map_chapters",
+        "-1",
+        "out.mkv",
+    ]);
+    assert_eq!(opts.metadata.len(), 4);
+    assert_eq!(opts.metadata[0].spec, MetadataSpec::Global);
+    assert_eq!(opts.metadata[1].spec, MetadataSpec::Global);
+    assert_eq!(
+        opts.metadata[2].spec,
+        MetadataSpec::Stream(StreamSpec {
+            media_type: Some(MediaType::Audio),
+            index: Some(0),
+        })
+    );
+    assert_eq!(opts.metadata[3].spec, MetadataSpec::Chapter(Some(1)));
+    assert_eq!(opts.map_metadata.len(), 3);
+    assert_eq!(
+        opts.map_metadata[0],
+        MetadataMap {
+            out_spec: None,
+            input: 1,
+            in_spec: None,
+        }
+    );
+    assert_eq!(
+        opts.map_metadata[1],
+        MetadataMap {
+            out_spec: Some(MetadataSpec::Global),
+            input: 0,
+            in_spec: None,
+        }
+    );
+    assert_eq!(
+        opts.map_metadata[2],
+        MetadataMap {
+            out_spec: Some(MetadataSpec::Stream(StreamSpec {
+                media_type: Some(MediaType::Audio),
+                index: Some(0),
+            })),
+            input: 1,
+            in_spec: None,
+        }
+    );
+    assert_eq!(opts.map_chapters, Some(-1));
+}
+
+#[test]
+fn map_metadata_accepts_an_input_side_specifier() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-map_metadata",
+        "0:s:a:0",
+        "-map_chapters",
+        "0",
+        "out.mkv",
+    ]);
+    assert_eq!(
+        opts.map_metadata[0],
+        MetadataMap {
+            out_spec: None,
+            input: 0,
+            in_spec: Some(MetadataSpec::Stream(StreamSpec {
+                media_type: Some(MediaType::Audio),
+                index: Some(0),
+            })),
+        }
+    );
+    assert_eq!(opts.map_chapters, Some(0));
+}
+
+#[test]
+fn invalid_metadata_and_chapter_specifiers_are_rejected() {
+    for bad in [
+        &["-i", "in.mp4", "-metadata:x", "title=t", "out.mkv"][..],
+        &["-i", "in.mp4", "-metadata:s:q", "title=t", "out.mkv"][..],
+        &["-i", "in.mp4", "-metadata:s:a:zero", "title=t", "out.mkv"][..],
+        &["-i", "in.mp4", "-map_metadata:q", "0", "out.mkv"][..],
+        &["-i", "in.mp4", "-map_metadata", "nope", "out.mkv"][..],
+        &["-i", "in.mp4", "-map_metadata", "0:q", "out.mkv"][..],
+        &["-i", "in.mp4", "-map_chapters", "nope", "out.mkv"][..],
+    ] {
+        let message = err(bad);
+        assert!(!message.is_empty(), "empty error for {bad:?}");
+    }
 }
 
 #[test]
@@ -2638,4 +2755,266 @@ fn mp4_input_ss_parity_with_ffmpeg() {
     }
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Metadata / chapter mapping resolution
+// ---------------------------------------------------------------------------
+
+fn metadata(pairs: &[(&str, &str)]) -> Metadata {
+    let mut metadata = Metadata::new();
+    for (key, value) in pairs {
+        metadata.set(*key, *value);
+    }
+    metadata
+}
+
+fn test_stream(index: usize, media_type: MediaType, tags: &[(&str, &str)]) -> Stream {
+    let params = CodecParameters::new(CodecId::None, media_type);
+    let mut stream = Stream::new(index, params);
+    stream.metadata = metadata(tags);
+    stream
+}
+
+fn test_chapter(id: i64, title: &str) -> Chapter {
+    let mut chapter = Chapter::new(id, Rational::new(1, 1000), id * 1000, (id + 1) * 1000);
+    chapter.set_title(title);
+    chapter
+}
+
+/// Two inputs (global/stream/chapter tags) and one output audio stream taken
+/// from the second input.
+struct MappingFixture {
+    in0_global: Metadata,
+    in0_streams: Vec<Stream>,
+    in0_chapters: Vec<Chapter>,
+    in1_global: Metadata,
+    in1_streams: Vec<Stream>,
+    in1_chapters: Vec<Chapter>,
+    outputs: Vec<Stream>,
+}
+
+impl MappingFixture {
+    fn new() -> Self {
+        Self {
+            in0_global: metadata(&[("title", "A"), ("artist", "first")]),
+            in0_streams: vec![test_stream(0, MediaType::Audio, &[("title", "streamA")])],
+            in0_chapters: vec![test_chapter(0, "Intro")],
+            in1_global: metadata(&[("title", "B"), ("album", "second")]),
+            in1_streams: vec![test_stream(0, MediaType::Audio, &[("title", "streamB")])],
+            in1_chapters: vec![test_chapter(5, "BIntro")],
+            outputs: vec![test_stream(0, MediaType::Audio, &[])],
+        }
+    }
+
+    fn resolve(&mut self, opts: &CliOptions) -> oxmpeg_core::Result<(Metadata, Vec<Chapter>)> {
+        let inputs = [
+            InputMetadataView {
+                format: &self.in0_global,
+                streams: &self.in0_streams,
+                chapters: &self.in0_chapters,
+            },
+            InputMetadataView {
+                format: &self.in1_global,
+                streams: &self.in1_streams,
+                chapters: &self.in1_chapters,
+            },
+        ];
+        let sources = [StreamSource {
+            output: 0,
+            input_file: 1,
+            input_stream: 0,
+        }];
+        resolve_output_metadata(opts, &inputs, &mut self.outputs, &sources)
+    }
+}
+
+#[test]
+fn metadata_defaults_copy_global_stream_and_chapters() {
+    let opts = ok(&["-i", "a.mkv", "-i", "b.mkv", "out.mkv"]);
+    let mut fixture = MappingFixture::new();
+    let (global, chapters) = fixture.resolve(&opts).unwrap();
+
+    // Global metadata comes from the first input, stream metadata from the
+    // input stream the output stream was created from, chapters from the
+    // first input that has them.
+    assert_eq!(global.get("title"), Some("A"));
+    assert_eq!(global.get("artist"), Some("first"));
+    assert_eq!(fixture.outputs[0].metadata.get("title"), Some("streamB"));
+    assert_eq!(chapters.len(), 1);
+    assert_eq!(chapters[0].title(), Some("Intro"));
+}
+
+#[test]
+fn map_metadata_selects_another_input() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata",
+        "1",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (global, chapters) = fixture.resolve(&opts).unwrap();
+
+    // Only the global copy is remapped; stream metadata and chapters keep
+    // their defaults (FFmpeg's metadata_global_manual flag).
+    assert_eq!(global.get("title"), Some("B"));
+    assert_eq!(global.get("album"), Some("second"));
+    assert_eq!(global.get("artist"), None);
+    assert_eq!(fixture.outputs[0].metadata.get("title"), Some("streamB"));
+    assert_eq!(chapters[0].title(), Some("Intro"));
+}
+
+#[test]
+fn map_metadata_minus_one_disables_every_copy() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata",
+        "-1",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (global, chapters) = fixture.resolve(&opts).unwrap();
+
+    assert!(global.is_empty());
+    assert!(fixture.outputs[0].metadata.is_empty());
+    // Chapters are still copied, but without their metadata.
+    assert_eq!(chapters.len(), 1);
+    assert!(chapters[0].metadata.is_empty());
+}
+
+#[test]
+fn map_metadata_stream_specifier_copies_per_stream() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata:s:a:0",
+        "0:s:a:0",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (global, _) = fixture.resolve(&opts).unwrap();
+
+    // A stream-targeted map turns off the default stream copy, so the explicit
+    // source (input 0's first audio stream) wins over the stream the output
+    // was made from.
+    assert_eq!(fixture.outputs[0].metadata.get("title"), Some("streamA"));
+    // Its global side is untouched, so the first input still provides it.
+    assert_eq!(global.get("title"), Some("A"));
+}
+
+#[test]
+fn map_metadata_explicit_stream_map_wins_over_default_copy() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata",
+        "1",
+        "-map_metadata:s:a:0",
+        "0:s:a:0",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let _ = fixture.resolve(&opts).unwrap();
+    // The explicit stream map copies input 0's tag; the default copy from the
+    // second input must not overwrite it.
+    assert_eq!(fixture.outputs[0].metadata.get("title"), Some("streamA"));
+}
+
+#[test]
+fn map_chapters_selects_the_input() {
+    let map_b = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_chapters",
+        "1",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (_, chapters) = fixture.resolve(&map_b).unwrap();
+    assert_eq!(chapters.len(), 1);
+    assert_eq!(chapters[0].title(), Some("BIntro"));
+
+    let drop = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_chapters",
+        "-1",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (_, chapters) = fixture.resolve(&drop).unwrap();
+    assert!(chapters.is_empty());
+
+    let invalid = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_chapters",
+        "7",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    assert!(fixture.resolve(&invalid).is_err());
+}
+
+#[test]
+fn metadata_overrides_win_over_maps_and_later_wins() {
+    let opts = ok(&[
+        "-i",
+        "a.mkv",
+        "-i",
+        "b.mkv",
+        "-map_metadata",
+        "1",
+        "-metadata",
+        "title=Override",
+        "-metadata",
+        "title=Later",
+        "-metadata:s:a:0",
+        "artist=StreamTag",
+        "-metadata:c:0",
+        "title=ChapterOverride",
+        "out.mkv",
+    ]);
+    let mut fixture = MappingFixture::new();
+    let (global, chapters) = fixture.resolve(&opts).unwrap();
+    assert_eq!(global.get("title"), Some("Later"));
+    assert_eq!(global.get("album"), Some("second"));
+    assert_eq!(fixture.outputs[0].metadata.get("artist"), Some("StreamTag"));
+    assert_eq!(chapters[0].title(), Some("ChapterOverride"));
+}
+
+#[test]
+fn empty_metadata_value_removes_the_key() {
+    let opts = ok(&["-i", "a.mkv", "-metadata", "title=", "out.mkv"]);
+    let mut fixture = MappingFixture::new();
+    let (global, _) = fixture.resolve(&opts).unwrap();
+    assert_eq!(global.get("title"), None);
+}
+
+#[test]
+fn metadata_maps_to_unknown_input_or_chapter_fail() {
+    let bad_input = ok(&["-i", "a.mkv", "-map_metadata", "3", "out.mkv"]);
+    let mut fixture = MappingFixture::new();
+    assert!(fixture.resolve(&bad_input).is_err());
+
+    let bad_chapter = ok(&["-i", "a.mkv", "-metadata:c:4", "title=x", "out.mkv"]);
+    let mut fixture = MappingFixture::new();
+    assert!(fixture.resolve(&bad_chapter).is_err());
 }

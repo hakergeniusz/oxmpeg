@@ -120,6 +120,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
 use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::{Rational, reduce, rescale_q};
@@ -182,6 +183,144 @@ impl MapTarget {
             MapTarget::Label(_) => None,
         }
     }
+}
+
+/// Stream specifier of a metadata option, e.g. `a:0` in `-metadata:s:a:0`.
+///
+/// Subset of FFmpeg's `avformat_match_stream_specifier()`
+/// (libavformat/avformat.c): a media type letter and an optional index. The
+/// index counts streams of that type when a type is given (`a:0` is the first
+/// audio stream) and is the global stream index otherwise.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamSpec {
+    /// Media type letter: `v`, `a`, `s`, `d` or `t`; `None` matches every type.
+    pub media_type: Option<MediaType>,
+    /// Index among the streams of that type, or the global index without one.
+    pub index: Option<u32>,
+}
+
+impl StreamSpec {
+    /// Whether this specifier matches the stream at `position` in `streams`.
+    pub fn matches(&self, streams: &[Stream], position: usize) -> bool {
+        let Some(stream) = streams.get(position) else {
+            return false;
+        };
+        if let Some(media_type) = self.media_type
+            && stream.codec_params.media_type != media_type
+        {
+            return false;
+        }
+        match self.index {
+            None => true,
+            Some(n) => match self.media_type {
+                // `a:0` is the first audio stream, like check_stream_specifier().
+                Some(media_type) => {
+                    streams[..=position]
+                        .iter()
+                        .filter(|s| s.codec_params.media_type == media_type)
+                        .count()
+                        == n as usize + 1
+                }
+                // A bare index is FFmpeg's `st->index`.
+                None => stream.index == n as usize,
+            },
+        }
+    }
+}
+
+/// Target (or source) of a metadata option, from FFmpeg's `parse_meta_type()`:
+/// `[g|s[:stream_spec]|c[:index]|p[:index]]`, empty meaning global.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataSpec {
+    /// `g` or no specifier: the format context's metadata.
+    Global,
+    /// `s[:stream_spec]`: stream metadata.
+    Stream(StreamSpec),
+    /// `c[:index]`: chapter metadata (index defaults to 0).
+    Chapter(Option<usize>),
+    /// `p[:index]`: program metadata (index defaults to 0).
+    Program(Option<usize>),
+}
+
+impl MetadataSpec {
+    /// Parse one specifier without its leading `:`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let (kind, rest) = match spec.split_once(':') {
+            Some((kind, rest)) => (kind, Some(rest)),
+            None => (spec, None),
+        };
+        match kind {
+            "" | "g" => {
+                if rest.is_some() {
+                    return Err(format!("Invalid metadata specifier '{spec}'"));
+                }
+                Ok(MetadataSpec::Global)
+            }
+            "s" => Ok(MetadataSpec::Stream(parse_stream_spec(rest.unwrap_or(""))?)),
+            "c" | "p" => {
+                let index = match rest {
+                    None | Some("") => None,
+                    Some(text) => Some(
+                        text.parse::<usize>()
+                            .map_err(|_| format!("Invalid metadata specifier '{spec}'"))?,
+                    ),
+                };
+                if kind == "c" {
+                    Ok(MetadataSpec::Chapter(index))
+                } else {
+                    Ok(MetadataSpec::Program(index))
+                }
+            }
+            other => Err(format!("Invalid metadata type '{other}'")),
+        }
+    }
+}
+
+/// Parse a stream specifier (`[v|a|s|d|t][:index]`) used after `s`.
+fn parse_stream_spec(spec: &str) -> Result<StreamSpec, String> {
+    if spec.is_empty() {
+        return Ok(StreamSpec::default());
+    }
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() > 2 {
+        return Err(format!("Invalid stream specifier '{spec}'"));
+    }
+    let media_type = match parts[0] {
+        "" => None,
+        "v" => Some(MediaType::Video),
+        "a" => Some(MediaType::Audio),
+        "s" => Some(MediaType::Subtitle),
+        "d" => Some(MediaType::Data),
+        "t" => Some(MediaType::Attachment),
+        other => return Err(format!("Invalid stream specifier '{other}'")),
+    };
+    let index = match parts.get(1) {
+        None => None,
+        Some(text) => Some(
+            text.parse::<u32>()
+                .map_err(|_| format!("Invalid stream index '{text}'"))?,
+        ),
+    };
+    Ok(StreamSpec { media_type, index })
+}
+
+/// One `-metadata[:spec] key=value` entry, in command-line order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataOption {
+    pub spec: MetadataSpec,
+    pub key: String,
+    pub value: String,
+}
+
+/// One `-map_metadata[:out_spec] input[:in_spec]` entry, in command-line order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataMap {
+    /// Output-side specifier from the option name (`-map_metadata:s:a:0`).
+    pub out_spec: Option<MetadataSpec>,
+    /// Input file index; a negative value turns off the automatic copies.
+    pub input: i64,
+    /// Input-side specifier from the value (`-map_metadata 0:s:a:0`).
+    pub in_spec: Option<MetadataSpec>,
 }
 
 /// One filter in a comma-separated `-vf` / `-af` chain, with named options.
@@ -288,7 +427,13 @@ pub struct CliOptions {
     /// `-threads`: `None` means auto (let the encoder decide).
     pub thread_count: Option<u32>,
     pub maps: Vec<MapTarget>,
-    pub metadata: Vec<(String, String)>,
+    /// `-metadata[:spec] key=value` entries, in command-line order.
+    pub metadata: Vec<MetadataOption>,
+    /// `-map_metadata[:spec] input[:spec]` entries, in command-line order.
+    pub map_metadata: Vec<MetadataMap>,
+    /// `-map_chapters input_index`; `-1` drops chapters, `None` keeps the
+    /// first input that has them (FFmpeg's INT_MAX default).
+    pub map_chapters: Option<i64>,
     pub movflags: Vec<String>,
     /// Every recognized option with the scope in which it was parsed.
     pub scoped_options: Vec<ScopedOption>,
@@ -345,6 +490,8 @@ impl CliOptions {
             thread_count: None,
             maps: Vec::new(),
             metadata: Vec::new(),
+            map_metadata: Vec::new(),
+            map_chapters: None,
             movflags: Vec::new(),
             scoped_options: Vec::new(),
             parse_error: None,
@@ -734,16 +881,90 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                 }
             }
 
-            "-metadata" => {
+            // -metadata[:specifier] key=value: the specifier selects global,
+            // stream, chapter or program metadata (FFmpeg parse_meta_type()).
+            other if other == "-metadata" || other.starts_with("-metadata:") => {
+                let spec = if other == "-metadata" {
+                    MetadataSpec::Global
+                } else {
+                    match MetadataSpec::parse(&other["-metadata:".len()..]) {
+                        Ok(spec) => spec,
+                        Err(e) => {
+                            opts.fail(format!("Invalid metadata specifier in {other}: {e}"));
+                            return opts;
+                        }
+                    }
+                };
                 let value = take_value!(arg);
-                opts.record(scope_at(args, i, input_index), arg, &value);
+                opts.record(scope_at(args, i, input_index), other, &value);
                 match value.split_once('=') {
                     Some((k, v)) if !k.is_empty() => {
-                        opts.metadata.push((k.to_string(), v.to_string()));
+                        opts.metadata.push(MetadataOption {
+                            spec,
+                            key: k.to_string(),
+                            value: v.to_string(),
+                        });
                     }
                     _ => {
                         opts.fail(format!(
                             "Invalid metadata value for -metadata: '{value}' (expected key=value)"
+                        ));
+                        return opts;
+                    }
+                }
+            }
+            // -map_metadata[:out_spec] input[:in_spec] (ffmpeg_opt.c).
+            other if other == "-map_metadata" || other.starts_with("-map_metadata:") => {
+                let out_spec = if other == "-map_metadata" {
+                    None
+                } else {
+                    match MetadataSpec::parse(&other["-map_metadata:".len()..]) {
+                        Ok(spec) => Some(spec),
+                        Err(e) => {
+                            opts.fail(format!("Invalid metadata specifier in {other}: {e}"));
+                            return opts;
+                        }
+                    }
+                };
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), other, &value);
+                let (index_text, in_spec_text) = match value.split_once(':') {
+                    Some((index, spec)) => (index, Some(spec)),
+                    None => (value.as_str(), None),
+                };
+                let input = match index_text.trim().parse::<i64>() {
+                    Ok(index) => index,
+                    Err(_) => {
+                        opts.fail(format!(
+                            "Invalid input file index '{index_text}' for {other} (expected a number)"
+                        ));
+                        return opts;
+                    }
+                };
+                let in_spec = match in_spec_text {
+                    None => None,
+                    Some(text) => match MetadataSpec::parse(text) {
+                        Ok(spec) => Some(spec),
+                        Err(e) => {
+                            opts.fail(format!("Invalid metadata specifier in {other}: {e}"));
+                            return opts;
+                        }
+                    },
+                };
+                opts.map_metadata.push(MetadataMap {
+                    out_spec,
+                    input,
+                    in_spec,
+                });
+            }
+            "-map_chapters" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match value.trim().parse::<i64>() {
+                    Ok(index) => opts.map_chapters = Some(index),
+                    Err(_) => {
+                        opts.fail(format!(
+                            "Invalid input file index '{value}' for -map_chapters (expected a number)"
                         ));
                         return opts;
                     }
@@ -1746,7 +1967,11 @@ fn print_usage() {
     println!("  -ar <rate>             output audio sample rate (resamples the audio)");
     println!("  -shortest              finish when the shortest selected stream ends");
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");
-    println!("  -metadata key=value    set output metadata");
+    println!("  -metadata[:spec] k=v set output metadata (spec: g, s[:a:0], c[:0])");
+    println!(
+        "  -map_metadata[:spec] <i> copy metadata from input i (-1 to drop); spec as -metadata"
+    );
+    println!("  -map_chapters <i>      copy chapters from input i (-1 to drop)");
     println!("  -movflags +flag        container flags (e.g. +faststart, +frag_keyframe)");
     println!();
     println!("Codec-private options of the form -key value are passed to the encoder.");
@@ -2320,10 +2545,270 @@ pub fn build_graph(
     Ok(Some(graph))
 }
 
-fn apply_metadata(stream: &mut Stream, metadata: &[(String, String)]) {
-    for (key, value) in metadata {
-        stream.metadata.set(key, value);
+/// Borrowed metadata of one input file, as `-map_metadata` sees it.
+pub struct InputMetadataView<'a> {
+    pub format: &'a Metadata,
+    pub streams: &'a [Stream],
+    pub chapters: &'a [Chapter],
+}
+
+/// Maps one output stream back to the input stream it was created from, so
+/// stream metadata can be inherited like FFmpeg's `ost->ist` copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSource {
+    pub output: usize,
+    pub input_file: usize,
+    pub input_stream: usize,
+}
+
+/// Copy `src` entries into `dst`; with `overwrite` a later entry wins, without
+/// it the first one does (FFmpeg's `av_dict_copy()` and `AV_DICT_DONT_OVERWRITE`).
+fn merge_metadata(dst: &mut Metadata, src: &Metadata, overwrite: bool) {
+    for (key, value) in src.iter() {
+        if overwrite || dst.get(key).is_none() {
+            dst.set(key, value);
+        }
     }
+}
+
+/// Apply one `-metadata` entry: a value sets the key, an empty value deletes it
+/// (FFmpeg's `av_dict_set(m, key, *val ? val : NULL, 0)`).
+fn set_or_remove(metadata: &mut Metadata, key: &str, value: &str) {
+    if value.is_empty() {
+        metadata.remove(key);
+    } else {
+        metadata.set(key, value);
+    }
+}
+
+/// The three "manual" flags of FFmpeg's `copy_meta()`: a metadata map that
+/// targets a kind turns off the automatic copy for that kind. `-map_metadata
+/// -1` with no specifiers turns all of them off.
+fn metadata_manual_flags(maps: &[MetadataMap]) -> (bool, bool, bool) {
+    let mut global = false;
+    let mut streams = false;
+    let mut chapters = false;
+    for map in maps {
+        global |= matches!(map.out_spec, None | Some(MetadataSpec::Global))
+            || matches!(map.in_spec, None | Some(MetadataSpec::Global));
+        streams |= matches!(map.out_spec, Some(MetadataSpec::Stream(_)))
+            || matches!(map.in_spec, Some(MetadataSpec::Stream(_)));
+        chapters |= matches!(map.out_spec, Some(MetadataSpec::Chapter(_)))
+            || matches!(map.in_spec, Some(MetadataSpec::Chapter(_)));
+        if map.input < 0 && map.out_spec.is_none() && map.in_spec.is_none() {
+            global = true;
+            streams = true;
+            chapters = true;
+        }
+    }
+    (global, streams, chapters)
+}
+
+/// Chapters selected for the output: `-map_chapters` picks the input, `-1`
+/// drops them, and without it the first input that has chapters wins
+/// (FFmpeg's `chapters_input_file` default INT_MAX).
+fn select_chapters(
+    opts: &CliOptions,
+    inputs: &[InputMetadataView<'_>],
+    chapters_manual: bool,
+) -> oxmpeg_core::Result<Vec<Chapter>> {
+    let source = match opts.map_chapters {
+        Some(index) if index < 0 => None,
+        Some(index) => {
+            let index = index as usize;
+            if index >= inputs.len() {
+                return Err(Error::Other(format!(
+                    "Invalid input file index {index} in chapter mapping"
+                )));
+            }
+            Some(index)
+        }
+        None => inputs.iter().position(|input| !input.chapters.is_empty()),
+    };
+    let mut chapters: Vec<Chapter> = source
+        .map(|index| inputs[index].chapters.to_vec())
+        .unwrap_or_default();
+    if chapters_manual {
+        // FFmpeg copies chapters into a zeroed AVChapter and only copies their
+        // metadata when no chapter metadata mapping was requested.
+        for chapter in &mut chapters {
+            chapter.metadata = Metadata::new();
+        }
+    }
+    Ok(chapters)
+}
+
+/// Metadata the given spec reads from one input.
+fn metadata_source<'a>(
+    spec: &MetadataSpec,
+    input: &'a InputMetadataView<'_>,
+) -> oxmpeg_core::Result<&'a Metadata> {
+    match spec {
+        MetadataSpec::Global => Ok(input.format),
+        MetadataSpec::Stream(stream_spec) => {
+            let position = (0..input.streams.len())
+                .find(|&position| stream_spec.matches(input.streams, position))
+                .ok_or_else(|| {
+                    Error::Other("Stream specifier does not match any input streams".into())
+                })?;
+            Ok(&input.streams[position].metadata)
+        }
+        MetadataSpec::Chapter(index) => {
+            let index = index.unwrap_or(0);
+            input
+                .chapters
+                .get(index)
+                .map(|chapter| &chapter.metadata)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "Invalid chapter index {index} while processing metadata maps"
+                    ))
+                })
+        }
+        MetadataSpec::Program(_) => Err(Error::Other(
+            "Program metadata is not supported by oxmpeg-cli".into(),
+        )),
+    }
+}
+
+/// Run `apply` on every metadata dictionary the spec targets.
+fn apply_to_metadata_target(
+    spec: &MetadataSpec,
+    global: &mut Metadata,
+    output_streams: &mut [Stream],
+    chapters: &mut [Chapter],
+    apply: impl Fn(&mut Metadata),
+) -> oxmpeg_core::Result<()> {
+    match spec {
+        MetadataSpec::Global => apply(global),
+        MetadataSpec::Stream(stream_spec) => {
+            // Resolve first: matching needs the slice immutably.
+            let positions: Vec<usize> = (0..output_streams.len())
+                .filter(|&position| stream_spec.matches(output_streams, position))
+                .collect();
+            for position in positions {
+                apply(&mut output_streams[position].metadata);
+            }
+        }
+        MetadataSpec::Chapter(index) => {
+            let index = index.unwrap_or(0);
+            let chapter = chapters.get_mut(index).ok_or_else(|| {
+                Error::Other(format!(
+                    "Invalid chapter index {index} in metadata specifier"
+                ))
+            })?;
+            apply(&mut chapter.metadata);
+        }
+        MetadataSpec::Program(_) => {
+            return Err(Error::Other(
+                "Program metadata is not supported by oxmpeg-cli".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Apply one `-map_metadata` entry (FFmpeg's `copy_metadata()`).
+fn apply_metadata_map(
+    map: &MetadataMap,
+    inputs: &[InputMetadataView<'_>],
+    output_streams: &mut [Stream],
+    global: &mut Metadata,
+    chapters: &mut [Chapter],
+) -> oxmpeg_core::Result<()> {
+    // A negative index only disables the automatic copies.
+    if map.input < 0 {
+        return Ok(());
+    }
+    let input = inputs.get(map.input as usize).ok_or_else(|| {
+        Error::Other(format!(
+            "Invalid input file index {} while processing metadata maps",
+            map.input
+        ))
+    })?;
+    let out_spec = map.out_spec.clone().unwrap_or(MetadataSpec::Global);
+    let in_spec = map.in_spec.clone().unwrap_or(MetadataSpec::Global);
+    let pairs: Vec<(String, String)> = metadata_source(&in_spec, input)?
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    apply_to_metadata_target(&out_spec, global, output_streams, chapters, |target| {
+        for (key, value) in &pairs {
+            if target.get(key).is_none() {
+                target.set(key, value);
+            }
+        }
+    })
+}
+
+/// Apply one `-metadata` entry after all mappings, so it always wins.
+fn apply_metadata_override(
+    entry: &MetadataOption,
+    output_streams: &mut [Stream],
+    global: &mut Metadata,
+    chapters: &mut [Chapter],
+) -> oxmpeg_core::Result<()> {
+    apply_to_metadata_target(&entry.spec, global, output_streams, chapters, |target| {
+        set_or_remove(target, &entry.key, &entry.value)
+    })
+}
+
+/// Resolve the output's global metadata and chapters from the inputs:
+/// explicit `-map_metadata` entries, then the automatic copies (global
+/// metadata from the first input, stream metadata from each source stream,
+/// chapters from the first input that has them), then `-metadata` overrides.
+/// Mirrors FFmpeg's `copy_meta()` + `of_add_metadata()` in ffmpeg_mux_init.c.
+pub fn resolve_output_metadata(
+    opts: &CliOptions,
+    inputs: &[InputMetadataView<'_>],
+    output_streams: &mut [Stream],
+    stream_sources: &[StreamSource],
+) -> oxmpeg_core::Result<(Metadata, Vec<Chapter>)> {
+    let (global_manual, streams_manual, chapters_manual) =
+        metadata_manual_flags(&opts.map_metadata);
+
+    // Chapters first, so `-map_metadata:c` and `-metadata:c` can address them.
+    let mut chapters = select_chapters(opts, inputs, chapters_manual)?;
+    let mut global = Metadata::new();
+
+    for map in &opts.map_metadata {
+        apply_metadata_map(map, inputs, output_streams, &mut global, &mut chapters)?;
+    }
+
+    if !global_manual && let Some(first) = inputs.first() {
+        merge_metadata(&mut global, first.format, false);
+        // FFmpeg drops tags that describe the old file, not the new one
+        // (copy_meta(): creation_time and the muxer identity always, duration
+        // once the output is trimmed).
+        global.remove("creation_time");
+        global.remove("company_name");
+        global.remove("product_name");
+        global.remove("product_version");
+        if opts.duration_us.is_some() {
+            global.remove("duration");
+        }
+    }
+
+    if !streams_manual {
+        for source in stream_sources {
+            let Some(input) = inputs.get(source.input_file) else {
+                continue;
+            };
+            let Some(in_stream) = input.streams.get(source.input_stream) else {
+                continue;
+            };
+            let Some(out_stream) = output_streams.get_mut(source.output) else {
+                continue;
+            };
+            merge_metadata(&mut out_stream.metadata, &in_stream.metadata, false);
+        }
+    }
+
+    for entry in &opts.metadata {
+        apply_metadata_override(entry, output_streams, &mut global, &mut chapters)?;
+    }
+
+    Ok((global, chapters))
 }
 
 fn print_stats(enabled: bool, frames: u64, packets: u64, started: Instant, time_us: i64) {
@@ -2695,14 +3180,37 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         )?);
     }
 
-    // FFmpeg copies chapters from the first input file that has them
-    // (ffmpeg_mux_init.c copy_chapters()) before avformat_write_header():
-    // header-based muxers such as Ogg write them into the comment header.
-    let chapters: &[Chapter] = inputs
+    // Metadata and chapters are resolved before the header is written, like
+    // FFmpeg's copy_meta()/of_add_metadata() running before
+    // avformat_write_header(): header-based muxers (Ogg, FLAC) bake them into
+    // the file header.
+    let input_metadata: Vec<InputMetadataView<'_>> = inputs
         .iter()
-        .find(|i| !i.chapters.is_empty())
-        .map(|i| i.chapters.as_slice())
-        .unwrap_or(&[]);
+        .map(|input| InputMetadataView {
+            format: &input.metadata,
+            streams: &input.streams,
+            chapters: &input.chapters,
+        })
+        .collect();
+    let stream_sources: Vec<StreamSource> = pipelines
+        .iter()
+        .flat_map(|pipeline| {
+            pipeline
+                .stream_sources
+                .iter()
+                .map(|&(output, input_stream)| StreamSource {
+                    output,
+                    input_file: pipeline.file,
+                    input_stream,
+                })
+        })
+        .collect();
+    let (global_metadata, chapters) =
+        resolve_output_metadata(opts, &input_metadata, &mut output_streams, &stream_sources)?;
+    let global_metadata: Vec<(String, String)> = global_metadata
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
     // Muxer options (-movflags ...) are applied before the header is written,
     // like FFmpeg's av_dict_set() on the output context.
     let muxer_options: Vec<(String, String)> = if opts.movflags.is_empty() {
@@ -2710,12 +3218,13 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     } else {
         vec![("movflags".to_string(), opts.movflags.join("+"))]
     };
-    let mut output = OutputContext::create_with_options_and_chapters(
+    let mut output = OutputContext::create_with_options_metadata_and_chapters(
         output_path,
         &format_name,
         &output_streams,
         &muxer_options,
-        chapters,
+        &global_metadata,
+        &chapters,
     )?;
 
     // Demux -> decode -> (filter) -> encode -> mux, one input at a time.
@@ -2764,6 +3273,9 @@ struct SelectionPipeline {
     video_out_stream: Option<usize>,
     audio_out_stream: Option<usize>,
     subtitle_out_stream: Option<usize>,
+    /// `(output stream, input stream)` pairs created from this input, for
+    /// default stream metadata inheritance.
+    stream_sources: Vec<(usize, usize)>,
 }
 
 /// Create decoders/encoders for one selection's streams and append their
@@ -2791,6 +3303,7 @@ fn build_pipeline(
     let mut video_out_stream = None;
     let mut audio_out_stream = None;
     let mut subtitle_out_stream = None;
+    let mut stream_sources = Vec::new();
 
     // --- Video ---
     if let Some(idx) = video_stream_idx {
@@ -2803,7 +3316,7 @@ fn build_pipeline(
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
-            apply_metadata(&mut out_stream, &opts.metadata);
+            stream_sources.push((out_stream.index, idx));
             output_streams.push(out_stream);
         } else {
             let out_codec_id = if let Some(ref name) = opts.video_codec {
@@ -2913,7 +3426,7 @@ fn build_pipeline(
             let mut out_stream = Stream::new(output_streams.len(), out_params);
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
-            apply_metadata(&mut out_stream, &opts.metadata);
+            stream_sources.push((out_stream.index, idx));
             output_streams.push(out_stream);
         }
     }
@@ -2929,7 +3442,7 @@ fn build_pipeline(
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
-            apply_metadata(&mut out_stream, &opts.metadata);
+            stream_sources.push((out_stream.index, idx));
             output_streams.push(out_stream);
         } else {
             let out_codec_id = if let Some(ref name) = opts.audio_codec {
@@ -3058,7 +3571,7 @@ fn build_pipeline(
             } else {
                 in_stream.duration
             };
-            apply_metadata(&mut out_stream, &opts.metadata);
+            stream_sources.push((out_stream.index, idx));
             output_streams.push(out_stream);
         }
     }
@@ -3077,7 +3590,7 @@ fn build_pipeline(
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
-            apply_metadata(&mut out_stream, &opts.metadata);
+            stream_sources.push((out_stream.index, idx));
             output_streams.push(out_stream);
         } else {
             let out_codec_id = if let Some(ref name) = opts.subtitle_codec {
@@ -3139,7 +3652,7 @@ fn build_pipeline(
             } else {
                 in_stream.duration
             };
-            apply_metadata(&mut out_stream, &opts.metadata);
+            stream_sources.push((out_stream.index, idx));
             output_streams.push(out_stream);
         }
     }
@@ -3160,6 +3673,7 @@ fn build_pipeline(
         video_out_stream,
         audio_out_stream,
         subtitle_out_stream,
+        stream_sources,
     })
 }
 
