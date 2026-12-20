@@ -871,6 +871,23 @@ pub fn parse_stss(io: &mut BufferedIo) -> Result<Vec<u32>> {
     Ok(indices)
 }
 
+/// Sample dependency values for one `sdtp` entry (`MOV_SAMPLE_DEPENDENCY_*`
+/// in FFmpeg's isom.h).
+pub const SDTP_DEPENDENCY_UNKNOWN: u8 = 0;
+pub const SDTP_DEPENDENCY_YES: u8 = 1;
+pub const SDTP_DEPENDENCY_NO: u8 = 2;
+
+/// sdtp — independent and disposable samples (ISO 14496-12 8.6.4).
+///
+/// One byte per sample with no entry count: the payload after the
+/// version/flags header is the whole table. Each byte packs is_leading(2) |
+/// sample_depends_on(2) | sample_is_depended_on(2) | sample_has_redundancy(2).
+/// `entries` is the payload size minus the 4-byte full-box header.
+pub fn parse_sdtp(io: &mut BufferedIo, entries: usize) -> Result<Vec<u8>> {
+    let (_version, _flags) = read_full_box_header(io)?;
+    io.read_bytes(entries)
+}
+
 /// ctts — composition time offsets: Vec<(sample_count, sample_offset)>.
 /// Version 0: offsets are unsigned (stored as u32).
 /// Version 1: offsets are signed (stored as i32).

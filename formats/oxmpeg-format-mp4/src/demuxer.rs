@@ -46,6 +46,9 @@ struct SampleEntry {
     duration: u32,
     /// Whether this sample is a sync (keyframe) sample.
     is_keyframe: bool,
+    /// Whether this sample is disposable, from sdtp (FFmpeg's
+    /// AV_PKT_FLAG_DISPOSABLE when sample_is_depended_on is NO).
+    is_disposable: bool,
     /// 1-based sample description index from stsc (0 when unknown).
     stsd_index: u32,
     /// Decoded samples to drop from the start of this packet, from the edit
@@ -56,20 +59,34 @@ struct SampleEntry {
     trim_end: u32,
 }
 
+/// Sample table boxes of one track, as parsed from `stbl`.
+struct SampleTables<'a> {
+    stts: &'a [(u32, u32)],
+    stsc: &'a [(u32, u32, u32)],
+    fixed_sample_size: u32,
+    sample_sizes: &'a [u32],
+    chunk_offsets: &'a [u64],
+    sync_samples: &'a [u32],
+    ctts: &'a [(u32, i32)],
+    sdtp: &'a [u8],
+}
+
 /// Build the flat sample index from the parsed sample table boxes.
 ///
 /// Combines stts (time-to-sample), stsc (sample-to-chunk), stsz (sample sizes),
-/// stco/co64 (chunk offsets), stss (sync samples), and ctts (composition offsets)
-/// into a single Vec<SampleEntry>.
-fn build_sample_index(
-    stts: &[(u32, u32)],
-    stsc: &[(u32, u32, u32)],
-    fixed_sample_size: u32,
-    sample_sizes: &[u32],
-    chunk_offsets: &[u64],
-    sync_samples: &[u32],
-    ctts: &[(u32, i32)],
-) -> Vec<SampleEntry> {
+/// stco/co64 (chunk offsets), stss (sync samples), ctts (composition offsets)
+/// and sdtp (sample dependencies) into a single Vec<SampleEntry>.
+fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
+    let SampleTables {
+        stts,
+        stsc,
+        fixed_sample_size,
+        sample_sizes,
+        chunk_offsets,
+        sync_samples,
+        ctts,
+        sdtp,
+    } = *tables;
     // Count total samples from stts
     let total_samples: u64 = stts.iter().map(|&(count, _)| count as u64).sum();
     let total_samples = total_samples as usize;
@@ -90,6 +107,7 @@ fn build_sample_index(
                 cts_offset: 0,
                 duration: delta,
                 is_keyframe: false,
+                is_disposable: false,
                 stsd_index: 0,
                 trim_start: 0,
                 trim_end: 0,
@@ -168,6 +186,16 @@ fn build_sample_index(
         }
     }
 
+    // Step 5: Mark disposable samples from sdtp. FFmpeg's mov_read_packet()
+    // sets AV_PKT_FLAG_DISPOSABLE when sample_is_depended_on is NO; sdtp may
+    // be shorter than the sample table, so only covered samples are marked.
+    for (i, s) in samples.iter_mut().enumerate() {
+        if let Some(&flags) = sdtp.get(i) {
+            let is_depended_on = (flags >> 2) & 0x3;
+            s.is_disposable = is_depended_on == boxes::SDTP_DEPENDENCY_NO;
+        }
+    }
+
     samples
 }
 
@@ -195,6 +223,8 @@ struct TrackParseState {
     chunk_offsets: Vec<u64>,
     sync_samples: Vec<u32>,
     ctts: Vec<(u32, i32)>,
+    /// Per-sample dependency bytes from sdtp, in sample order.
+    sdtp: Vec<u8>,
     /// Edit list entries from `edts/elst`, if present.
     elst: Vec<boxes::ElstEntry>,
     /// Samples collected from `moof` fragments, appended after the moov ones.
@@ -219,6 +249,7 @@ impl TrackParseState {
             chunk_offsets: Vec::new(),
             sync_samples: Vec::new(),
             ctts: Vec::new(),
+            sdtp: Vec::new(),
             elst: Vec::new(),
             frag_samples: Vec::new(),
         }
@@ -226,6 +257,20 @@ impl TrackParseState {
 
     fn is_video(&self) -> bool {
         &self.handler_type == b"vide"
+    }
+
+    /// The sample table boxes collected for this track.
+    fn sample_tables(&self) -> SampleTables<'_> {
+        SampleTables {
+            stts: &self.stts,
+            stsc: &self.stsc,
+            fixed_sample_size: self.fixed_sample_size,
+            sample_sizes: &self.sample_sizes,
+            chunk_offsets: &self.chunk_offsets,
+            sync_samples: &self.sync_samples,
+            ctts: &self.ctts,
+            sdtp: &self.sdtp,
+        }
     }
 
     /// DTS of the end of the moov-provided sample table (0 when empty).
@@ -380,15 +425,7 @@ impl Demuxer for Mp4Demuxer {
                 - 1;
             let stsd = &tps.stsd_entries[primary_stsd_index];
 
-            let mut samples = build_sample_index(
-                &tps.stts,
-                &tps.stsc,
-                tps.fixed_sample_size,
-                &tps.sample_sizes,
-                &tps.chunk_offsets,
-                &tps.sync_samples,
-                &tps.ctts,
-            );
+            let mut samples = build_sample_index(&tps.sample_tables());
             samples.extend_from_slice(&tps.frag_samples);
 
             let nb_frames = samples.len() as i64;
@@ -571,6 +608,9 @@ impl Demuxer for Mp4Demuxer {
         pkt.pos = sample.offset as i64;
         if sample.is_keyframe {
             pkt.flags = PacketFlags::KEY;
+        }
+        if sample.is_disposable {
+            pkt.flags |= PacketFlags::DISPOSABLE;
         }
 
         // FFmpeg's mov_change_extradata(): when the sample description
@@ -932,6 +972,13 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
             }
             b"ctts" => {
                 tps.ctts = boxes::parse_ctts(io)?;
+            }
+            b"sdtp" => {
+                // Payload minus the 4-byte version/flags header is one byte
+                // per sample; there is no entry count.
+                let entries = usize::try_from(payload_size.saturating_sub(4))
+                    .map_err(|_| Error::InvalidData)?;
+                tps.sdtp = boxes::parse_sdtp(io, entries)?;
             }
             _ => {
                 let current = io.tell()?;
@@ -1314,6 +1361,7 @@ fn parse_trun(
             is_keyframe: sample_flags
                 & (FRAG_SAMPLE_FLAG_IS_NON_SYNC | FRAG_SAMPLE_FLAG_DEPENDS_YES)
                 == 0,
+            is_disposable: false,
             stsd_index: traf.stsd_id,
             trim_start: 0,
             trim_end: 0,
@@ -1362,15 +1410,7 @@ fn read_qt_chapters(
         if tps.is_video() {
             continue;
         }
-        let samples = build_sample_index(
-            &tps.stts,
-            &tps.stsc,
-            tps.fixed_sample_size,
-            &tps.sample_sizes,
-            &tps.chunk_offsets,
-            &tps.sync_samples,
-            &tps.ctts,
-        );
+        let samples = build_sample_index(&tps.sample_tables());
         if samples.is_empty() {
             continue;
         }
@@ -1725,7 +1765,16 @@ mod tests {
         let stsc = [(1u32, 2u32, 1u32), (2, 2, 2)];
         let sizes = [10u32, 20, 30, 40];
         let chunks = [100u64, 200];
-        let samples = build_sample_index(&stts, &stsc, 0, &sizes, &chunks, &[], &[]);
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &[],
+            ctts: &[],
+            sdtp: &[],
+        });
 
         assert_eq!(samples.len(), 4);
         assert_eq!(samples[0].stsd_index, 1);
@@ -1738,6 +1787,47 @@ mod tests {
         assert_eq!(samples[3].offset, 230);
     }
 
+    #[test]
+    fn test_sample_index_marks_sdtp_disposable() {
+        // Three samples: sync, plain P, disposable B (sample_is_depended_on=NO).
+        let stts = [(3u32, 1u32)];
+        let stsc = [(1u32, 3u32, 1u32)];
+        let sizes = [10u32, 10, 10];
+        let chunks = [100u64];
+        let sync = [1u32];
+        let sdtp = [0x20u8, 0x10, 0x18];
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &sync,
+            ctts: &[],
+            sdtp: &sdtp,
+        });
+
+        assert!(samples[0].is_keyframe);
+        assert!(!samples[0].is_disposable);
+        assert!(!samples[1].is_keyframe);
+        assert!(!samples[1].is_disposable);
+        assert!(!samples[2].is_keyframe);
+        assert!(samples[2].is_disposable);
+
+        // A short sdtp table leaves the uncovered samples non-disposable.
+        let short = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &sync,
+            ctts: &[],
+            sdtp: &[0x20],
+        });
+        assert!(short.iter().all(|s| !s.is_disposable));
+    }
+
     fn sample(dts: i64, duration: u32) -> SampleEntry {
         SampleEntry {
             offset: 0,
@@ -1746,6 +1836,7 @@ mod tests {
             cts_offset: 0,
             duration,
             is_keyframe: true,
+            is_disposable: false,
             stsd_index: 1,
             trim_start: 0,
             trim_end: 0,
