@@ -223,12 +223,46 @@ fn decode_all_filter_types() {
         FilterChoice::Average,
         FilterChoice::Paeth,
         FilterChoice::Heuristic,
+        FilterChoice::Adaptive,
     ] {
         let f = frame_with(PixelFormat::Rgb24, 3, 3, vec![(data.clone(), 9)]);
         let png = encode_png(&f, 6, choice).unwrap();
         let back = decode_png(&png).unwrap();
         assert_eq!(plane0(&back), data.as_slice(), "filter {choice:?}");
     }
+}
+
+#[test]
+fn adaptive_filter_keeps_smallest_result() {
+    // Smooth gradient: per-row MSAD is a local proxy, so a fixed filter
+    // can beat the heuristic; Adaptive must return the smallest of all.
+    let (w, h) = (64u32, 32u32);
+    let mut data = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            data.extend_from_slice(&[(x + y) as u8, (x * 3 + y) as u8, (x ^ y) as u8]);
+        }
+    }
+    let f = frame_with(
+        PixelFormat::Rgb24,
+        w,
+        h,
+        vec![(data.clone(), w as usize * 3)],
+    );
+    let adaptive = encode_png(&f, 6, FilterChoice::Adaptive).unwrap();
+    let mut best = encode_png(&f, 6, FilterChoice::Heuristic).unwrap().len();
+    for choice in [
+        FilterChoice::None,
+        FilterChoice::Sub,
+        FilterChoice::Up,
+        FilterChoice::Average,
+        FilterChoice::Paeth,
+    ] {
+        best = best.min(encode_png(&f, 6, choice).unwrap().len());
+    }
+    assert_eq!(adaptive.len(), best);
+    let back = decode_png(&adaptive).unwrap();
+    assert_eq!(plane0(&back), data.as_slice());
 }
 
 #[test]

@@ -29,7 +29,10 @@
 //! (palette taken from plane 1). Rows use a per-row minimum-sum-of-
 //! absolute-differences filter heuristic over all five filters, and IDAT
 //! is zlib-compressed (flate2/miniz_oxide); compression level 0 stored
-//! blocks are available via the `compression_level` codec option.
+//! blocks are available via the `compression_level` codec option. The
+//! `filter` codec option forces a single filter (`none`, `sub`, `up`,
+//! `average`, `paeth`) or `adaptive`, which tries each fixed filter plus
+//! the heuristic and keeps the smallest compressed result.
 //!
 //! Known gaps (M1): APNG frames beyond the first image are not decoded
 //! (a leading `acTL`/`fcTL` sequence still decodes its default image via
@@ -783,9 +786,11 @@ fn write_pixel(
 // Encoding
 // ---------------------------------------------------------------------------
 
-/// Filter heuristic for [`encode_png`]: `0` picks per row by minimum sum
-/// of absolute (signed) filtered bytes; `1`..=`4` force Sub/Up/Average/
-/// Paeth for every row.
+/// Row-filter policy for [`encode_png`]. `Heuristic` picks per row by
+/// minimum sum of absolute (signed) filtered bytes (the libpng rule);
+/// `None`/`Sub`/`Up`/`Average`/`Paeth` force one filter for every row;
+/// `Adaptive` encodes with each of those six policies and keeps the
+/// smallest deflate result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterChoice {
     Heuristic,
@@ -794,6 +799,7 @@ pub enum FilterChoice {
     Up,
     Average,
     Paeth,
+    Adaptive,
 }
 
 struct EncodeSpec {
@@ -933,6 +939,54 @@ fn filter_row(filter: u8, row: &[u8], prev: &[u8], bpp: usize) -> Vec<u8> {
     out
 }
 
+/// Filter every row with `choice` and return the PNG filtered stream
+/// (one filter-type byte followed by the filtered row, per row).
+/// `Adaptive` behaves like `Heuristic` here; [`encode_png`] handles it by
+/// trying each fixed policy and keeping the smallest compressed result.
+fn filter_rows(rows: &[Vec<u8>], bpp: usize, choice: FilterChoice) -> Vec<u8> {
+    let row_bytes = rows.first().map_or(0, Vec::len);
+    let zero_row = vec![0u8; row_bytes];
+    let mut filtered: Vec<u8> = Vec::with_capacity((row_bytes + 1) * rows.len());
+    for (y, row) in rows.iter().enumerate() {
+        let prev: &[u8] = if y == 0 { &zero_row } else { &rows[y - 1] };
+        let chosen: u8 = match choice {
+            FilterChoice::None => 0,
+            FilterChoice::Sub => 1,
+            FilterChoice::Up => 2,
+            FilterChoice::Average => 3,
+            FilterChoice::Paeth => 4,
+            FilterChoice::Heuristic | FilterChoice::Adaptive => {
+                let mut best: Option<(u64, u8)> = None;
+                for f in 0..=4u8 {
+                    let cand = filter_row(f, row, prev, bpp);
+                    let score: u64 = cand
+                        .iter()
+                        .map(|&b| u64::from((b as i8).unsigned_abs()))
+                        .sum();
+                    if best.is_none_or(|(bs, _)| score < bs) {
+                        best = Some((score, f));
+                    }
+                }
+                best.map_or(0, |(_, f)| f)
+            }
+        };
+        filtered.push(chosen);
+        filtered.extend_from_slice(&filter_row(chosen, row, prev, bpp));
+    }
+    filtered
+}
+
+fn deflate(data: &[u8], level: u32) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(level));
+    encoder
+        .write_all(data)
+        .map_err(|e| Error::Other(format!("png: zlib deflate failed: {e}")))?;
+    encoder
+        .finish()
+        .map_err(|e| Error::Other(format!("png: zlib deflate failed: {e}")))
+}
+
 /// Encode a video frame as a complete PNG file. `compression_level` is a
 /// zlib level 0 (stored blocks) through 9; values above 9 clamp to 9.
 pub fn encode_png(frame: &Frame, compression_level: u32, filter: FilterChoice) -> Result<Vec<u8>> {
@@ -989,44 +1043,32 @@ pub fn encode_png(frame: &Frame, compression_level: u32, filter: FilterChoice) -
     } else {
         spec.src_bpp
     };
-    let mut filtered: Vec<u8> = Vec::with_capacity((row_bytes + 1) * h as usize);
-    let zero_row = vec![0u8; row_bytes];
-    for (y, row) in rows.iter().enumerate() {
-        let prev: &[u8] = if y == 0 { &zero_row } else { &rows[y - 1] };
-        let chosen: u8 = match filter {
-            FilterChoice::None => 0,
-            FilterChoice::Sub => 1,
-            FilterChoice::Up => 2,
-            FilterChoice::Average => 3,
-            FilterChoice::Paeth => 4,
-            FilterChoice::Heuristic => {
-                let mut best: Option<(u64, u8)> = None;
-                for f in 0..=4u8 {
-                    let cand = filter_row(f, row, prev, filter_bpp);
-                    let score: u64 = cand
-                        .iter()
-                        .map(|&b| u64::from((b as i8).unsigned_abs()))
-                        .sum();
-                    if best.is_none_or(|(bs, _)| score < bs) {
-                        best = Some((score, f));
-                    }
-                }
-                best.map_or(0, |(_, f)| f)
-            }
-        };
-        filtered.push(chosen);
-        filtered.extend_from_slice(&filter_row(chosen, row, prev, filter_bpp));
-    }
-
     let level = compression_level.min(9);
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(level));
-    use std::io::Write;
-    encoder
-        .write_all(&filtered)
-        .map_err(|e| Error::Other(format!("png: zlib deflate failed: {e}")))?;
-    let idat = encoder
-        .finish()
-        .map_err(|e| Error::Other(format!("png: zlib deflate failed: {e}")))?;
+    // Adaptive pays one deflate pass per candidate policy but keeps the
+    // smallest result: per-row MSAD is a local proxy and measurably loses
+    // to a fixed filter on smooth gradients, where deflate matches whole
+    // rows against each other.
+    let idat = if filter == FilterChoice::Adaptive {
+        let mut best: Option<Vec<u8>> = None;
+        for candidate in [
+            FilterChoice::Heuristic,
+            FilterChoice::None,
+            FilterChoice::Sub,
+            FilterChoice::Up,
+            FilterChoice::Average,
+            FilterChoice::Paeth,
+        ] {
+            let filtered = filter_rows(&rows, filter_bpp, candidate);
+            let idat = deflate(&filtered, level)?;
+            if best.as_ref().is_none_or(|b| idat.len() < b.len()) {
+                best = Some(idat);
+            }
+        }
+        best.ok_or(Error::InvalidArgument)?
+    } else {
+        let filtered = filter_rows(&rows, filter_bpp, filter);
+        deflate(&filtered, level)?
+    };
 
     let mut out: Vec<u8> = Vec::with_capacity(idat.len() + 8 + 25 + 12);
     out.extend_from_slice(&PNG_SIGNATURE);
@@ -1193,6 +1235,7 @@ impl PngEncoder {
             "up" => FilterChoice::Up,
             "average" | "avg" => FilterChoice::Average,
             "paeth" => FilterChoice::Paeth,
+            "adaptive" => FilterChoice::Adaptive,
             _ => FilterChoice::Heuristic,
         };
         Ok(Self {
