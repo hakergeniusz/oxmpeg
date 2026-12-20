@@ -52,6 +52,11 @@
 //!   three input pictures - and not a QP offset artefact; moving regions of
 //!   a mixed clip gain less than half of what static regions gain. Keep it
 //!   opt-in: no content threshold separates the winners from the losers.
+//! - `refs` (1..=3, default 2): maximum number of past reference pictures
+//!   kept in the DPB and searched per list. Every active reference gets its
+//!   own motion search, AMVP derivation and `ref_idx` RD cost; 1 is the
+//!   single-reference encoder, 2 the historical default. The VPS DPB size is
+//!   derived from it.
 //! - `bitrate` / `target_bitrate` (bits/s; `EncoderBuilder::bit_rate` wins
 //!   when set): enable bitrate-based rate control (see `rate_control`): each
 //!   picture's QP moves by `clamp(3*log2(ema_bits/target_bits), -6, 6)`
