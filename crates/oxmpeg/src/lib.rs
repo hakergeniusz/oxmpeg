@@ -144,6 +144,24 @@ use oxmpeg_ass_oxideav as _;
 use oxmpeg_codec_dvdsub as _;
 #[cfg(feature = "flac-native")]
 use oxmpeg_codec_flac_native as _;
+#[cfg(feature = "png")]
+use oxmpeg_codec_png as _;
+#[cfg(feature = "aiff")]
+use oxmpeg_format_aiff as _;
+#[cfg(feature = "caf")]
+use oxmpeg_format_caf as _;
+#[cfg(feature = "concat")]
+use oxmpeg_format_concat as _;
+#[cfg(feature = "h264-format")]
+use oxmpeg_format_h264 as _;
+#[cfg(feature = "mp4")]
+use oxmpeg_format_mp4 as _;
+#[cfg(feature = "png")]
+use oxmpeg_format_png as _;
+#[cfg(feature = "wav")]
+use oxmpeg_format_wav as _;
+// Note: oxmpeg-rav1d (AV1) is not available through this facade because it
+// depends on a git-only crate. Add oxmpeg-rav1d directly to use AV1 decoding.
 #[cfg(feature = "full")]
 use oxmpeg_codec_gif as _;
 #[cfg(feature = "jpegxl")]
@@ -156,8 +174,6 @@ use oxmpeg_codec_movtext as _;
 use oxmpeg_codec_mpeg12 as _;
 #[cfg(feature = "mpegvideo")]
 use oxmpeg_codec_mpegvideo as _;
-#[cfg(feature = "png")]
-use oxmpeg_codec_png as _;
 #[cfg(feature = "vc1")]
 use oxmpeg_codec_vc1 as _;
 #[cfg(feature = "vp9")]
@@ -210,14 +226,10 @@ use oxmpeg_format_ac3 as _;
 use oxmpeg_format_adts as _;
 #[cfg(feature = "adts-mux")]
 use oxmpeg_format_adts_mux as _;
-#[cfg(feature = "aiff")]
-use oxmpeg_format_aiff as _;
 #[cfg(feature = "avi-demux")]
 use oxmpeg_format_avi_demux as _;
 #[cfg(feature = "avi-mux")]
 use oxmpeg_format_avi_mux as _;
-#[cfg(feature = "caf")]
-use oxmpeg_format_caf as _;
 #[cfg(feature = "flac")]
 use oxmpeg_format_flac as _;
 #[cfg(feature = "flv-demux")]
@@ -226,8 +238,6 @@ use oxmpeg_format_flv_demux as _;
 use oxmpeg_format_flv_mux as _;
 #[cfg(feature = "full")]
 use oxmpeg_format_gif as _;
-#[cfg(feature = "h264-format")]
-use oxmpeg_format_h264 as _;
 #[cfg(feature = "hevc-format")]
 use oxmpeg_format_hevc as _;
 #[cfg(feature = "ivf")]
@@ -244,8 +254,6 @@ use oxmpeg_format_mp2_mux as _;
 use oxmpeg_format_mp3_demux as _;
 #[cfg(feature = "mp3-mux")]
 use oxmpeg_format_mp3_mux as _;
-#[cfg(feature = "mp4")]
-use oxmpeg_format_mp4 as _;
 #[cfg(feature = "mpegts-demux")]
 use oxmpeg_format_mpegts_demux as _;
 #[cfg(feature = "mpegts-mux")]
@@ -254,16 +262,12 @@ use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_mxf as _;
 #[cfg(feature = "ogg")]
 use oxmpeg_format_ogg as _;
-#[cfg(feature = "png")]
-use oxmpeg_format_png as _;
 #[cfg(feature = "rawvideo")]
 use oxmpeg_format_rawvideo as _;
 #[cfg(feature = "subtitle-demux")]
 use oxmpeg_format_subtitle_demux as _;
 #[cfg(feature = "subtitle-mux")]
 use oxmpeg_format_subtitle_mux as _;
-#[cfg(feature = "wav")]
-use oxmpeg_format_wav as _;
 #[cfg(feature = "webm")]
 use oxmpeg_format_webm as _;
 #[cfg(feature = "webp")]
