@@ -81,6 +81,7 @@ oxmpeg-format-avi-demux = { workspace = true }
 oxmpeg-format-mxf = { workspace = true }
 oxmpeg-format-mjpeg-demux = { workspace = true }
 oxmpeg-format-mpegts-demux = { workspace = true }
+oxmpeg-format-mpegps = { workspace = true }
 oxmpeg-format-mpegts-mux = { workspace = true }
 oxmpeg-format-matroska-mux = { workspace = true }
 oxmpeg-format-ogg = { workspace = true }

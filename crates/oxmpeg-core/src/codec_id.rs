@@ -48,10 +48,12 @@ pub enum CodecId {
     PcmS24be = 0x1000D,
     PcmU24le = 0x1000E,
     PcmU24be = 0x1000F,
+    PcmDvd = 0x10013,
     PcmF32be = 0x10014,
     PcmF32le = 0x10015,
     PcmF64be = 0x10016,
     PcmF64le = 0x10017,
+    PcmDvda = 0x10025,
 
     // ADPCM codecs — start at 0x11000 per FFmpeg
     AdpcmImaWav = 0x11001,
@@ -62,11 +64,14 @@ pub enum CodecId {
     Mp3 = 0x15001,
     Aac = 0x15002,
     Ac3 = 0x15003,
+    Dts = 0x15004,
     Eac3 = 0x15028,
     Vorbis = 0x15005,
     Flac = 0x1500C,
     Alac = 0x15010,
+    Mlp = 0x1501d,
     WavPack = 0x15019,
+    TrueHd = 0x1502c,
     Opus = 0x1503C,
 
     // Subtitle codecs — start at 0x17000
@@ -80,6 +85,7 @@ pub enum CodecId {
     SubSrt = 0x17008,
     SubWebvtt = 0x17012,
     SubTtml = 0x17018, // AV_CODEC_ID_TTML
+    DvdNav = 0x1701b,  // AV_CODEC_ID_DVD_NAV
 }
 
 impl CodecId {
@@ -130,6 +136,8 @@ impl CodecId {
             CodecId::PcmF32be => "pcm_f32be",
             CodecId::PcmF64le => "pcm_f64le",
             CodecId::PcmF64be => "pcm_f64be",
+            CodecId::PcmDvd => "pcm_dvd",
+            CodecId::PcmDvda => "pcm_dvda",
             CodecId::AdpcmImaWav => "adpcm_ima_wav",
             CodecId::AdpcmMs => "adpcm_ms",
             CodecId::Mp1 => "mp1",
@@ -137,7 +145,10 @@ impl CodecId {
             CodecId::Mp3 => "mp3",
             CodecId::Aac => "aac",
             CodecId::Ac3 => "ac3",
+            CodecId::Dts => "dts",
             CodecId::Eac3 => "eac3",
+            CodecId::Mlp => "mlp",
+            CodecId::TrueHd => "truehd",
             CodecId::Vorbis => "vorbis",
             CodecId::Flac => "flac",
             CodecId::Alac => "alac",
@@ -153,6 +164,7 @@ impl CodecId {
             CodecId::SubSrt => "srt",
             CodecId::SubWebvtt => "webvtt",
             CodecId::SubTtml => "ttml",
+            CodecId::DvdNav => "dvd_nav",
         }
     }
 
@@ -206,6 +218,8 @@ impl CodecId {
             "pcm_f32be" => Self::PcmF32be,
             "pcm_f64le" => Self::PcmF64le,
             "pcm_f64be" => Self::PcmF64be,
+            "pcm_dvd" => Self::PcmDvd,
+            "pcm_dvda" => Self::PcmDvda,
             "adpcm_ima_wav" => Self::AdpcmImaWav,
             "adpcm_ms" => Self::AdpcmMs,
             "mp1" => Self::Mp1,
@@ -213,7 +227,10 @@ impl CodecId {
             "mp3" | "libmp3lame" => Self::Mp3,
             "aac" | "libfdk_aac" => Self::Aac,
             "ac3" => Self::Ac3,
+            "dts" => Self::Dts,
             "eac3" => Self::Eac3,
+            "mlp" => Self::Mlp,
+            "truehd" => Self::TrueHd,
             "vorbis" | "libvorbis" => Self::Vorbis,
             "flac" => Self::Flac,
             "alac" => Self::Alac,
@@ -229,6 +246,7 @@ impl CodecId {
             "srt" | "subrip" => Self::SubSrt,
             "webvtt" => Self::SubWebvtt,
             "ttml" => Self::SubTtml,
+            "dvd_nav" => Self::DvdNav,
             _ => return None,
         };
         Some(id)
@@ -287,6 +305,8 @@ mod tests {
             CodecId::PcmF32le,
             CodecId::PcmF64be,
             CodecId::PcmF64le,
+            CodecId::PcmDvd,
+            CodecId::PcmDvda,
             CodecId::AdpcmImaWav,
             CodecId::AdpcmMs,
             CodecId::Mp1,
@@ -294,7 +314,10 @@ mod tests {
             CodecId::Mp3,
             CodecId::Aac,
             CodecId::Ac3,
+            CodecId::Dts,
             CodecId::Eac3,
+            CodecId::Mlp,
+            CodecId::TrueHd,
             CodecId::Vorbis,
             CodecId::Flac,
             CodecId::Alac,
@@ -310,6 +333,7 @@ mod tests {
             CodecId::SubSrt,
             CodecId::SubWebvtt,
             CodecId::SubTtml,
+            CodecId::DvdNav,
         ];
         for id in all {
             assert_eq!(
