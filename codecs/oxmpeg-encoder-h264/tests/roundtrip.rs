@@ -1154,6 +1154,45 @@ fn p_weighted_prediction_decodes_identically_with_ffmpeg() {
     assert_eq!(oxmpeg, ffmpeg);
 }
 
+/// Explicit B weighted prediction (`b_weight = explicit`): on a fade the
+/// weighted stream is smaller, and both decoders reconstruct it
+/// bit-identically, in CAVLC and CABAC.
+#[test]
+fn b_explicit_weighted_prediction_decodes_identically_with_ffmpeg() {
+    let frames = fade_clip(64, 48, 9);
+    for entropy in ["cavlc", "cabac"] {
+        let base = [("qp", "26"), ("bframes", "2"), ("entropy", entropy)];
+        let plain = encode_b_stream(&frames, 64, 48, &base);
+        let mut options = base.to_vec();
+        options.push(("b_weight", "explicit"));
+        let weighted = encode_b_stream(&frames, 64, 48, &options);
+        assert!(
+            count_b_pictures(&weighted) > 0,
+            "{entropy}: the clip must contain B pictures"
+        );
+        assert_ne!(
+            plain, weighted,
+            "{entropy}: b_weight must change the stream on a fade"
+        );
+        assert!(
+            weighted.len() < plain.len(),
+            "{entropy}: weighted prediction must save bits on a fade: {} >= {}",
+            weighted.len(),
+            plain.len()
+        );
+        let decoded = decode(&weighted);
+        assert_eq!(decoded.len(), frames.len(), "{entropy}");
+        let Some(ffmpeg) = ffmpeg_decode_frames(&weighted, 64, 48, frames.len(), "b-weight") else {
+            return;
+        };
+        let mut oxmpeg = Vec::new();
+        for frame in &decoded {
+            oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(oxmpeg, ffmpeg, "{entropy}: decoders disagree");
+    }
+}
+
 /// Oxmpeg's decoder and FFmpeg must reconstruct every picture of a P-slice
 /// stream bit-identically (equal frames imply equal framecrc).
 #[test]

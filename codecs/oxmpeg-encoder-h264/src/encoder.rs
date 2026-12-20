@@ -93,6 +93,19 @@ enum PicKind {
     B,
 }
 
+/// How B pictures use weighted prediction (PPS `weighted_bipred_idc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BWeight {
+    /// No weighted prediction (`weighted_bipred_idc = 0`).
+    Off,
+    /// Implicit weights derived from the POC distances of the two
+    /// references (`weighted_bipred_idc = 2`, H.264 8.4.2.3.2).
+    Implicit,
+    /// Explicit per-slice weight tables fitted from the source and the
+    /// reference pictures (`weighted_bipred_idc = 1`, H.264 7.3.3.2).
+    Explicit,
+}
+
 /// One picture being encoded: the padded source and the reconstructed samples
 /// that prediction reads from.
 struct Picture {
@@ -188,9 +201,8 @@ pub struct H264Encoder {
     b16mix: bool,
     /// Whether B_8x8 sub types include B_Direct_8x8.
     b8dir: bool,
-    /// Whether B pictures use implicit weighted bi-prediction
-    /// (`weighted_bipred_idc = 2`).
-    b_weight: bool,
+    /// How B pictures use weighted prediction.
+    b_weight: BWeight,
     /// Whether P pictures signal and use explicit weighted prediction
     /// (`weighted_pred_flag = 1` with a per-slice `pred_weight_table`).
     p_weight: bool,
@@ -324,7 +336,14 @@ impl H264Encoder {
         let b_l1 = builder.options.get_bool("b_l1").unwrap_or(true);
         let b16mix = builder.options.get_bool("b16mix").unwrap_or(true);
         let b8dir = builder.options.get_bool("b8dir").unwrap_or(true);
-        let b_weight = builder.options.get_bool("b_weight").unwrap_or(false);
+        let b_weight = match builder.options.get("b_weight") {
+            Some("explicit") => BWeight::Explicit,
+            Some("implicit") => BWeight::Implicit,
+            _ => match builder.options.get_bool("b_weight") {
+                Some(true) => BWeight::Implicit,
+                Some(false) | None => BWeight::Off,
+            },
+        };
         let p_weight = builder.options.get_bool("p_weight").unwrap_or(false);
         let direct_spatial = match builder.options.get("direct") {
             Some("temporal") => false,
@@ -413,13 +432,18 @@ impl H264Encoder {
             // CAVLC codes them, and frame pairs work in both entropies.
             return Err(Error::InvalidArgument);
         }
-        if b_weight
+        if b_weight == BWeight::Implicit
             && bframes > 0
             && matches!(field_mode, PairFieldMode::Field | PairFieldMode::Mixed)
         {
             // Implicit bi-prediction weights of field-coded pairs derive from
             // per-field picture order counts; the encoder computes frame
             // weights only.
+            return Err(Error::InvalidArgument);
+        }
+        if b_weight == BWeight::Explicit && (mbaff || paff) {
+            // Explicit B weights are estimated and applied on frame pictures;
+            // field pictures and field-coded pairs are not supported yet.
             return Err(Error::InvalidArgument);
         }
         if p_weight && (mbaff || paff) {
@@ -591,8 +615,17 @@ impl H264Encoder {
         let ref_capacity = refs_max.max(if bframes > 0 { 2 } else { 1 });
         params.num_ref_frames = ref_capacity;
         // Implicit weighted bi-prediction derives its weights from the POC
-        // distances, so the PPS only has to signal the mode.
-        params.weighted_bipred_idc = if b_weight && bframes > 0 { 2 } else { 0 };
+        // distances, explicit weighting codes them in a per-slice table, so
+        // the PPS only has to signal the mode.
+        params.weighted_bipred_idc = if bframes > 0 {
+            match b_weight {
+                BWeight::Off => 0,
+                BWeight::Implicit => 2,
+                BWeight::Explicit => 1,
+            }
+        } else {
+            0
+        };
         params.weighted_pred_flag = p_weight;
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
@@ -751,6 +784,50 @@ impl H264Encoder {
         self.put_deblocking_header(bw, filter);
     }
 
+    /// `pred_weight_table()` (H.264 7.3.3.2) of a P or B slice:
+    /// `weights[list]` is the table of that list (list 1 is unused by P) and
+    /// `ref_counts[list]` its active reference count. Entries equal to the
+    /// default `(1 << denom, 0)` are signalled with their flag clear; a list
+    /// coded without weights signals only defaults.
+    fn put_pred_weight_table(
+        bw: &mut BitWriter,
+        weights: [Option<&PWeights>; 2],
+        ref_counts: [usize; 2],
+        luma_denom: u32,
+        chroma_denom: u32,
+    ) {
+        bw.put_ue(luma_denom);
+        bw.put_ue(chroma_denom);
+        let luma_default = 1i32 << luma_denom;
+        let chroma_default = 1i32 << chroma_denom;
+        for list in 0..2 {
+            for r in 0..ref_counts[list] {
+                let (lw, lo) = weights[list]
+                    .and_then(|w| w.luma.get(r))
+                    .copied()
+                    .unwrap_or((luma_default, 0));
+                let luma_flag = lw != luma_default || lo != 0;
+                bw.put_bit(luma_flag);
+                if luma_flag {
+                    bw.put_se(lw);
+                    bw.put_se(lo);
+                }
+                let chroma = weights[list]
+                    .and_then(|w| w.chroma.get(r))
+                    .copied()
+                    .unwrap_or([(chroma_default, 0); 2]);
+                let chroma_flag = chroma.iter().any(|&(w, o)| w != chroma_default || o != 0);
+                bw.put_bit(chroma_flag);
+                if chroma_flag {
+                    for (w, o) in chroma {
+                        bw.put_se(w);
+                        bw.put_se(o);
+                    }
+                }
+            }
+        }
+    }
+
     /// Slice header for a non-IDR P slice: `num_refs` active list-0 references
     /// and no list modification (the default order is the DPB order, most
     /// recent first) (H.264 7.3.3).
@@ -783,34 +860,13 @@ impl H264Encoder {
                 .map_or((LUMA_WEIGHT_DENOM, CHROMA_WEIGHT_DENOM), |w| {
                     (w.luma_log2_denom, w.chroma_log2_denom)
                 });
-            bw.put_ue(luma_denom);
-            bw.put_ue(chroma_denom);
-            let luma_default = 1i32 << luma_denom;
-            let chroma_default = 1i32 << chroma_denom;
-            for r in 0..num_refs {
-                let (lw, lo) = weights
-                    .and_then(|w| w.luma.get(r))
-                    .copied()
-                    .unwrap_or((luma_default, 0));
-                let luma_flag = lw != luma_default || lo != 0;
-                bw.put_bit(luma_flag);
-                if luma_flag {
-                    bw.put_se(lw);
-                    bw.put_se(lo);
-                }
-                let chroma = weights
-                    .and_then(|w| w.chroma.get(r))
-                    .copied()
-                    .unwrap_or([(chroma_default, 0); 2]);
-                let chroma_flag = chroma.iter().any(|&(w, o)| w != chroma_default || o != 0);
-                bw.put_bit(chroma_flag);
-                if chroma_flag {
-                    for (w, o) in chroma {
-                        bw.put_se(w);
-                        bw.put_se(o);
-                    }
-                }
-            }
+            Self::put_pred_weight_table(
+                bw,
+                [weights, None],
+                [num_refs, 0],
+                luma_denom,
+                chroma_denom,
+            );
         }
         // dec_ref_pic_marking(), IdrPicFlag = 0: sliding window
         bw.put_bit(false); // adaptive_ref_pic_marking_mode_flag
@@ -824,7 +880,15 @@ impl H264Encoder {
     /// Slice header for a non-reference B slice (H.264 7.3.3): spatial direct
     /// prediction, the PPS default of one reference per list and no list
     /// modification. `nal_ref_idc` is 0, so there is no `dec_ref_pic_marking`.
-    fn slice_header_b(&self, bw: &mut BitWriter, filter: bool, poc_lsb: u32) {
+    /// With `weighted_bipred_idc = 1` the explicit `pred_weight_table` of both
+    /// lists follows (`weights` is list 0 then list 1).
+    fn slice_header_b(
+        &self,
+        bw: &mut BitWriter,
+        filter: bool,
+        poc_lsb: u32,
+        weights: Option<&[PWeights; 2]>,
+    ) {
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(1); // slice_type: B
         bw.put_ue(0); // pic_parameter_set_id
@@ -835,6 +899,19 @@ impl H264Encoder {
         bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default (1, 1)
         bw.put_bit(false); // ref_pic_list_modification_flag_l0
         bw.put_bit(false); // ref_pic_list_modification_flag_l1
+        if self.b_weight == BWeight::Explicit {
+            let (luma_denom, chroma_denom) = weights
+                .map_or((LUMA_WEIGHT_DENOM, CHROMA_WEIGHT_DENOM), |t| {
+                    (t[0].luma_log2_denom, t[0].chroma_log2_denom)
+                });
+            Self::put_pred_weight_table(
+                bw,
+                [weights.map(|t| &t[0]), weights.map(|t| &t[1])],
+                [1, 1],
+                luma_denom,
+                chroma_denom,
+            );
+        }
         if self.cabac {
             bw.put_ue(0); // cabac_init_idc: P/B init table 0
         }
@@ -1432,15 +1509,133 @@ impl H264Encoder {
         weights
     }
 
-    /// One B picture: every macroblock is B_Skip, B_Direct_16x16, B_L0_16x16
-    /// or intra, chosen by rate-distortion. The picture is not a reference, so
-    /// it is not stored for later pictures.
+    /// Weighted-prediction tables of one B picture: the least-squares
+    /// `(weight, offset)` of each list mapping its reference onto the source.
+    /// Chroma entries are dropped when no luma entry is signalled: the decoder
+    /// only takes the weighted path for a non-default luma weight
+    /// (FFmpeg h264_mb.c mc_part), so chroma-only weights would never apply.
+    fn estimate_b_weights(
+        &self,
+        source: &PaddedPlanes,
+        past: &PaddedPlanes,
+        future: &PaddedPlanes,
+    ) -> [PWeights; 2] {
+        let mut tables = [
+            self.estimate_p_weights(source, &[past], 1),
+            self.estimate_p_weights(source, &[future], 1),
+        ];
+        let luma_signalled = tables.iter().any(|t| {
+            let default = 1i32 << t.luma_log2_denom;
+            t.luma.first().copied().unwrap_or((default, 0)) != (default, 0)
+        });
+        if !luma_signalled {
+            for table in &mut tables {
+                let chroma_default = 1i32 << table.chroma_log2_denom;
+                table.chroma.fill([(chroma_default, 0); 2]);
+            }
+        }
+        tables
+    }
+
+    /// Weight table of one list holding a single `(weight, offset)` for luma
+    /// and chroma, the shape every B picture here signals (one reference per
+    /// list).
+    fn single_ref_table(weight: i32, offset: i32) -> PWeights {
+        PWeights {
+            luma_log2_denom: LUMA_WEIGHT_DENOM,
+            chroma_log2_denom: CHROMA_WEIGHT_DENOM,
+            luma: vec![(weight, offset)],
+            chroma: vec![[(weight, offset); 2]],
+        }
+    }
+
+    /// The two tables that reproduce implicit weighted bi-prediction
+    /// (H.264 8.4.2.3.2) through the explicit syntax: list 0 gets `w0` and
+    /// list 1 its complement, both with zero offset, exactly what
+    /// `weighted_avg_inplace` and FFmpeg's implicit path compute.
+    fn implicit_b_tables(&self, poc: i32) -> [PWeights; 2] {
+        let w0 = i32::from(MbCoder::implicit_bi_weight(
+            poc,
+            self.dpb[1].poc,
+            self.dpb[0].poc,
+        ));
+        [
+            Self::single_ref_table(w0, 0),
+            Self::single_ref_table(64 - w0, 0),
+        ]
+    }
+
+    /// Rate-distortion cost `bits + ssd / lambda^2` of one coded picture.
+    fn picture_rd_cost(&self, rbsp: &[u8], recon: &PaddedPlanes, source: &PaddedPlanes) -> f64 {
+        let lambda = 0.85 * 2f64.powf((f64::from(self.qp) - 12.0) / 6.0);
+        let ssd = self.visible_ssd(source, recon);
+        rbsp.len() as f64 * 8.0 + ssd as f64 / (lambda * lambda)
+    }
+
+    /// One B picture with the per-picture choice of weighted-prediction
+    /// tables when `b_weight = explicit`: the plain picture and every
+    /// candidate table (the least-squares fit and the implicit POC weights)
+    /// are coded and the lowest rate-distortion cost wins. A frame-level
+    /// weight fit can be wrong under motion, so it is never trusted without
+    /// this measurement.
     fn b_slice_rbsp(
         &self,
         picture: &mut Picture,
         filter: bool,
         poc_lsb: u32,
         poc: i32,
+    ) -> (Vec<u8>, Vec<MbDeblockInfo>) {
+        let mut candidates: Vec<[PWeights; 2]> = Vec::new();
+        if self.b_weight == BWeight::Explicit {
+            let future = &self
+                .dpb
+                .front()
+                .expect("a B picture is only coded after its future reference")
+                .planes;
+            let past = &self
+                .dpb
+                .get(1)
+                .expect("a B picture is only coded between two references")
+                .planes;
+            let fitted = self.estimate_b_weights(&picture.source, past, future);
+            if fitted.iter().any(|w| !w.is_identity()) {
+                candidates.push(fitted);
+            }
+            let implicit = self.implicit_b_tables(poc);
+            if implicit.iter().any(|w| !w.is_identity()) {
+                candidates.push(implicit);
+            }
+        }
+        let recon_start = picture.recon.clone();
+        // The plain pass always has to run: with weighted_bipred_idc = 1 its
+        // slice header still carries the (default) weight table.
+        let mut best = self.b_slice_pass_once(picture, filter, poc_lsb, poc, None);
+        let mut best_recon = picture.recon.clone();
+        let mut best_cost = self.picture_rd_cost(&best.0, &best_recon, &picture.source);
+        for tables in &candidates {
+            picture.recon = recon_start.clone();
+            let pass = self.b_slice_pass_once(picture, filter, poc_lsb, poc, Some(tables));
+            let cost = self.picture_rd_cost(&pass.0, &picture.recon, &picture.source);
+            if cost < best_cost {
+                best = pass;
+                best_recon = picture.recon.clone();
+                best_cost = cost;
+            }
+        }
+        picture.recon = best_recon;
+        best
+    }
+
+    /// One coding pass over a B picture with explicit weight tables
+    /// (`None` signals default weights). The picture is not a reference, so it
+    /// is not stored for later pictures.
+    fn b_slice_pass_once(
+        &self,
+        picture: &mut Picture,
+        filter: bool,
+        poc_lsb: u32,
+        poc: i32,
+        weights: Option<&[PWeights; 2]>,
     ) -> (Vec<u8>, Vec<MbDeblockInfo>) {
         let future = &self
             .dpb
@@ -1463,7 +1658,7 @@ impl H264Encoder {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_b(&mut bw, filter, poc_lsb);
+        self.slice_header_b(&mut bw, filter, poc_lsb, weights);
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
@@ -1482,13 +1677,18 @@ impl H264Encoder {
             self.b8dir,
         );
         coder.set_direct(self.direct_spatial, [poc, self.dpb[0].poc, self.dpb[1].poc]);
-        coder.set_bi_weight(if self.b_weight {
+        if self.b_weight == BWeight::Implicit {
             // L0 points at the past anchor (dpb[1]), L1 at the future one
             // (dpb[0]); implicit weights derive from their POC distances.
-            MbCoder::implicit_bi_weight(poc, self.dpb[1].poc, self.dpb[0].poc)
-        } else {
-            32
-        });
+            coder.set_bi_weight(MbCoder::implicit_bi_weight(
+                poc,
+                self.dpb[1].poc,
+                self.dpb[0].poc,
+            ));
+        }
+        if let Some(tables) = weights {
+            coder.set_b_weights(tables.clone());
+        }
         if self.mbaff {
             coder.set_mbaff(true);
             coder.set_pair_field_mode(self.field_mode);
@@ -3642,6 +3842,30 @@ mod tests {
         frame
     }
 
+    /// A fading version of [`gen_frame`]: the texture scales toward black as
+    /// `t` grows, which is exactly what weighted prediction models.
+    fn fade_frame(width: u32, height: u32, t: u32) -> Frame {
+        let mut frame = gen_frame(width, height, t);
+        let scale = 256u32.saturating_sub(t * 18);
+        let video = frame.video_mut().unwrap();
+        let (w, h) = (video.width as usize, video.height as usize);
+        for (plane_idx, plane) in video.planes.iter_mut().enumerate() {
+            let (pw, ph) = if plane_idx == 0 {
+                (w, h)
+            } else {
+                (w.div_ceil(2), h.div_ceil(2))
+            };
+            let data = plane.buffer.data_mut();
+            for y in 0..ph {
+                for x in 0..pw {
+                    let i = plane.offset + y * plane.linesize + x;
+                    data[i] = ((u32::from(data[i]) * scale) >> 8).min(255) as u8;
+                }
+            }
+        }
+        frame
+    }
+
     /// Encodes `frames` with `options`, returning the packets and the
     /// encoder's reconstruction of every picture, sorted by display index.
     fn encode_and_collect(
@@ -4115,6 +4339,52 @@ mod tests {
             let mean = psnr_sum / frames.len() as f64;
             println!("{options:?}: mean PSNR {mean:.2} dB");
             assert!(mean > 34.0, "{options:?}: mean PSNR {mean:.2} dB");
+        }
+    }
+
+    /// Explicit B weighted prediction, CAVLC and CABAC, alone and combined
+    /// with P weighting: the encoder's closed-loop reconstruction must equal
+    /// what the decoder reconstructs from the emitted syntax, and the weights
+    /// must actually be signalled on a fade.
+    #[test]
+    fn b_weighted_reconstruction_matches_decoder() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames: Vec<Frame> = (0..9u32).map(|t| fade_frame(W, H, t)).collect();
+        let (plain, _, _) = encode_and_collect(&frames, W, H, &[("qp", "26"), ("bframes", "2")]);
+        let mut plain_stream = Vec::new();
+        for p in &plain {
+            plain_stream.extend_from_slice(p.data.data());
+        }
+        for options in [
+            vec![("qp", "26"), ("bframes", "2"), ("b_weight", "explicit")],
+            vec![
+                ("qp", "26"),
+                ("bframes", "3"),
+                ("b_weight", "explicit"),
+                ("entropy", "cabac"),
+            ],
+            vec![
+                ("qp", "30"),
+                ("bframes", "2"),
+                ("b_weight", "explicit"),
+                ("p_weight", "1"),
+            ],
+        ] {
+            let (packets, recons, _) = encode_and_collect(&frames, W, H, &options);
+            let mut stream = Vec::new();
+            for p in &packets {
+                stream.extend_from_slice(p.data.data());
+            }
+            assert_ne!(
+                stream, plain_stream,
+                "{options:?}: weights must be signalled"
+            );
+            let decoded = decode_packets(&packets);
+            assert_eq!(decoded.len(), recons.len(), "{options:?}");
+            for (t, (frame, (_, recon))) in decoded.iter().zip(&recons).enumerate() {
+                assert_reference_matches(frame, recon, t, W, H);
+            }
         }
     }
 

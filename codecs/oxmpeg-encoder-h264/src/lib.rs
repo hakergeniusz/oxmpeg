@@ -143,6 +143,16 @@
 //!   rate-distortion cost is kept, so a bad fit is never trusted. Big wins on
 //!   fades (BD-rate -37% P-only, -16% with B pictures measured on a synthetic
 //!   fade), neutral on ordinary content. Progressive streams only.
+//! - `b_weight` (`0`/`1`, or `implicit`/`explicit`, default off): weighted
+//!   prediction for B pictures. `1`/`implicit` sets PPS
+//!   `weighted_bipred_idc = 2`: bi-predicted blocks derive their weights from
+//!   the POC distances of the two references (H.264 8.4.2.3.2).
+//!   `explicit` sets `weighted_bipred_idc = 1` and codes a
+//!   `pred_weight_table` in every B slice with luma and chroma weights fitted
+//!   from the source and each reference picture; each B picture is then coded
+//!   both with and without them and the lower rate-distortion cost is kept.
+//!   `explicit` is for progressive streams only (field-coded pairs and PAFF
+//!   are rejected).
 //! - `p8x8` (default on): allow P macroblocks to split into four 8x8
 //!   partitions (P_8x8) when that wins the rate-distortion comparison.
 //! - `p16x8` (default on): allow P macroblocks to split into two 16x8 or two
