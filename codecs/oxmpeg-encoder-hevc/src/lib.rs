@@ -83,6 +83,12 @@
 //!   bits): optional soft VBV constraint under rate control. A low buffer
 //!   raises QP before the leaky bucket underflows.
 //! - `deblock` (default on): run the in-loop deblocking filter.
+//! - `deblock_search` (default on): after coding each picture, run the real
+//!   deblocking filter over its reconstruction with every beta/tc offset
+//!   pair in -6..=6 (div2 units, the slice header syntax range) and keep
+//!   the SSD-minimal pair; the slice header signals it. `deblock_beta` /
+//!   `deblock_tc` (-6..=6 div2) pin explicit PPS offsets and turn the
+//!   search off.
 //! - `sao` (default on): enable sample adaptive offset.
 //! - `weighted_pred` (default off): enable weighted prediction. The PPS then
 //!   allows a `pred_weight_table` in P and B slices: each picture estimates
