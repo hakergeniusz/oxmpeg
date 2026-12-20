@@ -12,9 +12,9 @@ mod cli;
 
 use cli::{
     CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, InputStreamInfo,
-    MapTarget, OptionScope, aresample_rate, build_graph, parse_args_from, parse_filter_chain,
-    parse_filter_complex, parse_frame_rate, parse_map_spec, parse_stream_label, parse_time,
-    resolve_filter_complex,
+    MapTarget, MetadataMap, MetadataSpec, OptionScope, aresample_rate, build_graph,
+    parse_args_from, parse_filter_chain, parse_filter_complex, parse_frame_rate, parse_map_spec,
+    parse_stream_label, parse_time, resolve_filter_complex,
 };
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
@@ -709,6 +709,43 @@ fn quality_preset_threads_metadata_and_movflags_are_parsed() {
         opts.codec_options.iter().filter(|(k, _)| k == "qp").count(),
         2
     );
+}
+
+#[test]
+fn map_metadata_is_parsed_with_ffmpeg_semantics() {
+    let opts = ok(&[
+        "-i",
+        "a.mp4",
+        "-i",
+        "b.mp4",
+        "-map_metadata",
+        "1",
+        "-map_metadata:g",
+        "-1",
+        "out.mp4",
+    ]);
+    assert_eq!(
+        opts.metadata_map,
+        vec![
+            MetadataMap {
+                spec: MetadataSpec::Global,
+                file: 1,
+            },
+            MetadataMap {
+                spec: MetadataSpec::Global,
+                file: -1,
+            },
+        ]
+    );
+
+    // The input specifier may also sit in the value: infile:metadata_spec_in.
+    let opts = ok(&["-i", "a.mp4", "-map_metadata", "0:g", "out.mp4"]);
+    assert_eq!(opts.metadata_map[0].file, 0);
+
+    let msg = err(&["-i", "a.mp4", "-map_metadata", "x", "out.mp4"]);
+    assert!(msg.contains("-map_metadata"), "{msg}");
+    let msg = err(&["-i", "a.mp4", "-map_metadata:s", "0", "out.mp4"]);
+    assert!(msg.contains("global"), "{msg}");
 }
 
 #[test]
