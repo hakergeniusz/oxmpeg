@@ -3,8 +3,10 @@
 // (LGPL-2.1-or-later). Scope of this milestone: probe, header metadata
 // (partition packs, primer, header metadata sets in the header partition
 // and index table segments in the footer partition), stream construction
-// from MaterialPackage -> SourceClip -> SourcePackage -> Descriptor, and
-// frame-wrapped essence packets plus clip-wrapped PCM audio splitting.
+// from MaterialPackage -> SourceClip -> SourcePackage -> Descriptor (one
+// stream per essence track, with BodySID-aware essence distribution into the
+// matching stream), and frame-wrapped essence packets plus clip-wrapped PCM
+// audio splitting.
 // Index-table seeking (mxf_read_seek) is implemented. Encrypted essence,
 // MCA channel labels and colour metadata are not implemented yet; unknown
 // essence types surface as CodecId::None.
@@ -1892,13 +1894,13 @@ impl MxfDemuxer {
             };
             let mut edit_units_per_packet: i64 = 1;
             // mxf_compute_edit_units_per_packet(): only when the index
-            // segment (or the fake segment for a missing index) has a
-            // small EditUnitByteCount.
-            let seg_eubc_ok = self
+            // table has exactly one segment with a small EditUnitByteCount.
+            let segs: Vec<&IndexSegment> = self
                 .segments
                 .iter()
-                .find(|s| s.index_sid == index_sid)
-                .is_none_or(|s| s.edit_unit_byte_count < 32);
+                .filter(|s| s.index_sid == index_sid)
+                .collect();
+            let seg_eubc_ok = segs.len() == 1 && segs[0].edit_unit_byte_count < 32;
             if wrapping == Wrapping::Clip
                 && media_type == MediaType::Audio
                 && is_pcm_codec(codec_id)
