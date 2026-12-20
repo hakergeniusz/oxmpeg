@@ -457,6 +457,27 @@ impl OutputContext {
         Self::create_with_io_and_chapters(muxer, io, streams, options, &[], chapters, &[])
     }
 
+    /// Create an output file with muxer options, container metadata and
+    /// chapters already available to the muxer.
+    ///
+    /// `-metadata key=value` entries without a stream specifier are forwarded
+    /// through [`Muxer::set_metadata`] before the header is written (FFmpeg
+    /// writes them into `AVFormatContext->metadata`), while chapters come
+    /// from `-map_chapters` / the first input that has them.
+    pub fn create_with_options_metadata_and_chapters(
+        path: &str,
+        format_name: &str,
+        streams: &[Stream],
+        options: &[(String, String)],
+        metadata: &[(String, String)],
+        chapters: &[Chapter],
+    ) -> Result<Self> {
+        let factory = registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
+        let muxer = factory.create()?;
+        let io = BufferedIo::new(open_url(path, ProtocolFlags::WRITE)?);
+        Self::create_with_io_and_chapters(muxer, io, streams, options, metadata, chapters, &[])
+    }
+
     /// Create an output file with chapters already available to the muxer.
     ///
     /// FFmpeg's `avformat_write_header()` reads `AVFormatContext->chapters`,

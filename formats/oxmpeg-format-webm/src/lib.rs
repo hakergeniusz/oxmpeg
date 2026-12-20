@@ -55,12 +55,16 @@ const SEGMENT: u32 = 0x1853_8067;
 const INFO: u32 = 0x1549_A966;
 const TIMECODE_SCALE: u32 = 0x2AD7B1;
 const DURATION: u32 = 0x4489;
+const TITLE: u32 = 0x7BA9;
 
 // Tracks
 const TRACKS: u32 = 0x1654_AE6B;
 const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_NUMBER: u32 = 0xD7;
+const TRACK_UID: u32 = 0x73C5;
 const TRACK_TYPE: u32 = 0x83;
+const TRACK_NAME: u32 = 0x536E;
+const TRACK_LANGUAGE: u32 = 0x22B59C;
 const CODEC_ID: u32 = 0x86;
 const CODEC_PRIVATE: u32 = 0x63A2;
 const DEFAULT_DURATION: u32 = 0x0023_E383;
@@ -116,6 +120,12 @@ const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
 // Other top-level elements to skip
 const CUES: u32 = 0x1C53_BB6B;
 const TAGS: u32 = 0x1254_C367;
+const TAG: u32 = 0x7373;
+const TARGETS: u32 = 0x63C0;
+const TAG_TRACK_UID: u32 = 0x63C5;
+const SIMPLE_TAG: u32 = 0x67C8;
+const TAG_NAME: u32 = 0x45A3;
+const TAG_STRING: u32 = 0x4487;
 const ATTACHMENTS: u32 = 0x1941_A469;
 
 // Cues (the seek index written by most muxers)
@@ -288,6 +298,29 @@ fn read_string(io: &mut BufferedIo, size: u64) -> Result<String> {
     String::from_utf8(data[..end].to_vec()).map_err(|_| Error::InvalidData)
 }
 
+/// Parse one SimpleTag: collect its TagName/TagString pair. Nested SimpleTags
+/// and language variants are ignored, like the tags this muxer writes.
+fn parse_simple_tag(io: &mut BufferedIo, size: u64, out: &mut Vec<(String, String)>) -> Result<()> {
+    let end = io.tell()? + size;
+    let mut name: Option<String> = None;
+    let mut value: Option<String> = None;
+
+    while io.tell()? < end {
+        let child_id = read_element_id(io)?;
+        let child_size = read_vint_size(io)?;
+        match child_id {
+            TAG_NAME => name = Some(read_string(io, child_size)?),
+            TAG_STRING => value = Some(read_string(io, child_size)?),
+            _ => skip_element(io, child_size)?,
+        }
+    }
+
+    if let (Some(name), Some(value)) = (name, value) {
+        out.push((name, value));
+    }
+    Ok(())
+}
+
 /// Convert nanoseconds to samples at `sample_rate`, rounding to nearest.
 ///
 /// Params: signed `ns` duration and `sample_rate` in Hz.
@@ -411,6 +444,8 @@ fn refine_pcm_by_bitdepth(codec_id: CodecId, bit_depth: u32) -> CodecId {
 struct TrackInfo {
     /// Matroska track number (used in SimpleBlock headers).
     number: u64,
+    /// Track UID, the target of per-track Tags.
+    uid: u64,
     /// Track type (1 = video, 2 = audio, 0x11 = subtitle).
     track_type: u8,
     /// Mapped codec ID.
@@ -431,6 +466,8 @@ struct TrackInfo {
     av1_config_sent: bool,
     /// Index into the output streams vector.
     stream_index: usize,
+    /// Track metadata from TrackEntry (title, language) and Tags.
+    metadata: Metadata,
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +528,11 @@ pub struct WebmDemuxer {
     seek_entries: Vec<(u32, u64)>,
     /// Chapters parsed from the Chapters element.
     chapters: Vec<Chapter>,
+    /// Container metadata from Info (Title) and global Tags.
+    metadata: Metadata,
+    /// Whether the Tags element was already parsed, so the SeekHead
+    /// fallback does not parse it twice.
+    tags_seen: bool,
     /// Cluster seek index, built lazily on the first seek: (timestamp in
     /// timecode units, absolute byte position of the Cluster element),
     /// sorted by timestamp. Comes from the Cues element when present,
@@ -548,6 +590,8 @@ impl WebmDemuxer {
             stream_time_base: Rational::new(1, 1000),
             seek_entries: Vec::new(),
             chapters: Vec::new(),
+            metadata: Metadata::new(),
+            tags_seen: false,
             cluster_index: Vec::new(),
             index_built: false,
             skip_before: None,
@@ -755,12 +799,78 @@ impl WebmDemuxer {
                     let dur = read_float(io, child_size)?;
                     debug!(duration_ms = dur, "Segment duration");
                 }
+                TITLE => {
+                    self.metadata.set("title", read_string(io, child_size)?);
+                }
                 _ => {
                     skip_element(io, child_size)?;
                 }
             }
         }
 
+        Ok(())
+    }
+
+    /// Parse the Tags element: global simple tags go into the container
+    /// metadata, TrackUID-targeted ones into the matching track's metadata.
+    fn parse_tags(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+
+            if child_id == TAG {
+                self.parse_tag(io, child_size)?;
+            } else {
+                skip_element(io, child_size)?;
+            }
+        }
+        self.tags_seen = true;
+        Ok(())
+    }
+
+    /// Parse one Tag: its Targets and SimpleTag children.
+    fn parse_tag(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        let end = io.tell()? + size;
+        let mut target_uid: Option<u64> = None;
+        let mut simple: Vec<(String, String)> = Vec::new();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                TARGETS => {
+                    let targets_end = io.tell()? + child_size;
+                    while io.tell()? < targets_end {
+                        let id = read_element_id(io)?;
+                        let len = read_vint_size(io)?;
+                        if id == TAG_TRACK_UID {
+                            target_uid = Some(read_uint(io, len)?);
+                        } else {
+                            skip_element(io, len)?;
+                        }
+                    }
+                }
+                SIMPLE_TAG => parse_simple_tag(io, child_size, &mut simple)?,
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        match target_uid {
+            Some(uid) => {
+                if let Some(track) = self.tracks.iter_mut().find(|t| t.uid == uid) {
+                    for (name, value) in simple {
+                        track.metadata.set(name, value);
+                    }
+                }
+            }
+            None => {
+                for (name, value) in simple {
+                    self.metadata.set(name, value);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -828,7 +938,10 @@ impl WebmDemuxer {
         let end = io.tell()? + size;
 
         let mut track_number: u64 = 0;
+        let mut track_uid: u64 = 0;
         let mut track_type: u8 = 0;
+        let mut track_name: Option<String> = None;
+        let mut track_language: Option<String> = None;
         let mut codec_string = String::new();
         let mut codec_private: Vec<u8> = Vec::new();
         let mut width: u32 = 0;
@@ -846,8 +959,17 @@ impl WebmDemuxer {
                 TRACK_NUMBER => {
                     track_number = read_uint(io, child_size)?;
                 }
+                TRACK_UID => {
+                    track_uid = read_uint(io, child_size)?;
+                }
                 TRACK_TYPE => {
                     track_type = read_uint(io, child_size)? as u8;
+                }
+                TRACK_NAME => {
+                    track_name = Some(read_string(io, child_size)?);
+                }
+                TRACK_LANGUAGE => {
+                    track_language = Some(read_string(io, child_size)?);
                 }
                 CODEC_ID => {
                     codec_string = read_string(io, child_size)?;
@@ -909,8 +1031,17 @@ impl WebmDemuxer {
             "track"
         );
 
+        let mut metadata = Metadata::new();
+        if let Some(name) = track_name {
+            metadata.set("title", name);
+        }
+        if let Some(language) = track_language {
+            metadata.set("language", language);
+        }
+
         self.tracks.push(TrackInfo {
             number: track_number,
+            uid: track_uid,
             track_type,
             codec_id,
             width,
@@ -921,6 +1052,7 @@ impl WebmDemuxer {
             codec_private,
             av1_config_sent: false,
             stream_index,
+            metadata,
         });
 
         Ok(())
@@ -1617,7 +1749,13 @@ impl Demuxer for WebmDemuxer {
                     }
                     self.parse_chapters(io, child_size)?;
                 }
-                CUES | TAGS | ATTACHMENTS => {
+                TAGS => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    self.parse_tags(io, child_size)?;
+                }
+                CUES | ATTACHMENTS => {
                     trace!(
                         id = child_id,
                         size = child_size,
@@ -1665,6 +1803,22 @@ impl Demuxer for WebmDemuxer {
             let size = read_vint_size(io)?;
             if id == CHAPTERS && size != SIZE_UNKNOWN {
                 self.parse_chapters(io, size)?;
+            }
+            io.seek(resume)?;
+        }
+
+        // Tags are commonly written after the clusters too; follow the
+        // SeekHead entry when they were not seen before the first Cluster.
+        if !self.tags_seen
+            && io.is_seekable()
+            && let Some(&(_, position)) = self.seek_entries.iter().find(|(id, _)| *id == TAGS)
+        {
+            let resume = io.tell()?;
+            io.seek(seg_data_start + position)?;
+            let id = read_element_id(io)?;
+            let size = read_vint_size(io)?;
+            if id == TAGS && size != SIZE_UNKNOWN {
+                self.parse_tags(io, size)?;
             }
             io.seek(resume)?;
         }
@@ -1742,6 +1896,7 @@ impl Demuxer for WebmDemuxer {
                 return Err(Error::InvalidData);
             }
             stream.time_base = Rational::new(reduced_num as i32, reduced_den as i32);
+            stream.metadata = track.metadata.clone();
 
             streams.push(stream);
         }
@@ -1760,7 +1915,7 @@ impl Demuxer for WebmDemuxer {
 
         Ok(DemuxerHeader {
             streams,
-            metadata: Metadata::new(),
+            metadata: std::mem::take(&mut self.metadata),
             duration: 0,
             start_time: 0,
             chapters: std::mem::take(&mut self.chapters),

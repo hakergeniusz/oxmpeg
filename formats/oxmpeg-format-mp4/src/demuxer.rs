@@ -197,6 +197,11 @@ struct TrackParseState {
     ctts: Vec<(u32, i32)>,
     /// Edit list entries from `edts/elst`, if present.
     elst: Vec<boxes::ElstEntry>,
+    /// ISO 639-2/T language from `mdhd`, if specified.
+    language: Option<String>,
+    /// Track title from `trak/udta/name` (FFmpeg writes the stream title
+    /// there; its demuxer exposes the atom as `name`).
+    title: Option<String>,
     /// Samples collected from `moof` fragments, appended after the moov ones.
     frag_samples: Vec<SampleEntry>,
 }
@@ -220,6 +225,8 @@ impl TrackParseState {
             sync_samples: Vec::new(),
             ctts: Vec::new(),
             elst: Vec::new(),
+            language: None,
+            title: None,
             frag_samples: Vec::new(),
         }
     }
@@ -296,6 +303,7 @@ impl Demuxer for Mp4Demuxer {
         let mut movie_duration = 0u64;
         let mut track_states: Vec<TrackParseState> = Vec::new();
         let mut chapters: Vec<Chapter> = Vec::new();
+        let mut metadata = Metadata::new();
         let mut fragmented = false;
         let mut trex: Vec<TrexEntry> = Vec::new();
 
@@ -326,6 +334,7 @@ impl Demuxer for Mp4Demuxer {
                     &mut movie_duration,
                     &mut track_states,
                     &mut chapters,
+                    &mut metadata,
                     &mut fragmented,
                     &mut trex,
                 )?;
@@ -425,6 +434,7 @@ impl Demuxer for Mp4Demuxer {
                 stream.time_base = Rational::new(1, tps.timescale as i32);
                 stream.duration = track_duration;
                 stream.nb_frames = nb_frames;
+                apply_track_metadata(&mut stream, tps);
                 streams.push(stream);
             } else if tps.is_audio() {
                 // Audio
@@ -463,6 +473,7 @@ impl Demuxer for Mp4Demuxer {
                 stream.duration = edit_list_total(&tps.elst, movie_timescale, tps.timescale)
                     .map_or(track_duration, |total| track_duration.min(total));
                 stream.nb_frames = nb_frames;
+                apply_track_metadata(&mut stream, tps);
                 streams.push(stream);
             } else {
                 // Subtitle: 3GPP timed text. Packets carry the raw tx3g
@@ -483,6 +494,7 @@ impl Demuxer for Mp4Demuxer {
                 stream.time_base = Rational::new(1, timescale as i32);
                 stream.duration = tps.duration as i64;
                 stream.nb_frames = nb_frames;
+                apply_track_metadata(&mut stream, tps);
                 streams.push(stream);
             }
 
@@ -521,7 +533,7 @@ impl Demuxer for Mp4Demuxer {
 
         Ok(DemuxerHeader {
             streams,
-            metadata: Metadata::new(),
+            metadata,
             duration,
             start_time: 0,
             chapters,
@@ -660,6 +672,7 @@ fn parse_moov(
     movie_duration: &mut u64,
     tracks: &mut Vec<TrackParseState>,
     chapters: &mut Vec<Chapter>,
+    metadata: &mut Metadata,
     fragmented: &mut bool,
     trex: &mut Vec<TrexEntry>,
 ) -> Result<()> {
@@ -680,7 +693,7 @@ fn parse_moov(
                 tracks.push(tps);
             }
             b"udta" => {
-                parse_udta(io, box_end, chapters)?;
+                parse_udta(io, box_end, chapters, metadata)?;
             }
             b"mvex" => {
                 // Presence of mvex marks a fragmented file.
@@ -745,25 +758,117 @@ fn parse_mvex(io: &mut BufferedIo, end_pos: u64, trex: &mut Vec<TrexEntry>) -> R
     Ok(())
 }
 
-/// Parse a `udta` box, picking up the Nero chapter list (`chpl`).
-fn parse_udta(io: &mut BufferedIo, end_pos: u64, chapters: &mut Vec<Chapter>) -> Result<()> {
+/// Parse a `udta` box: the Nero chapter list (`chpl`) and the iTunes
+/// metadata (`meta/ilst`).
+fn parse_udta(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    chapters: &mut Vec<Chapter>,
+    metadata: &mut Metadata,
+) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
         let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
         let box_end = box_end.min(end_pos);
         let payload_size = header.payload_size().unwrap_or(box_end - io.tell()?);
 
-        if &header.box_type == b"chpl" {
-            // Nero chapters use a 1/10_000_000 time base and store no end time.
-            for (i, chpl) in boxes::parse_chpl(io, payload_size)?.iter().enumerate() {
-                let mut chapter = Chapter::new(
-                    i as i64,
-                    Rational::new(1, 10_000_000),
-                    chpl.start as i64,
-                    NOPTS_VALUE,
-                );
-                chapter.set_title(chpl.title.clone());
-                chapters.push(chapter);
+        match &header.box_type {
+            b"chpl" => {
+                // Nero chapters use a 1/10_000_000 time base and store no end time.
+                for (i, chpl) in boxes::parse_chpl(io, payload_size)?.iter().enumerate() {
+                    let mut chapter = Chapter::new(
+                        i as i64,
+                        Rational::new(1, 10_000_000),
+                        chpl.start as i64,
+                        NOPTS_VALUE,
+                    );
+                    chapter.set_title(chpl.title.clone());
+                    chapters.push(chapter);
+                }
+            }
+            b"meta" => parse_meta(io, box_end, metadata)?,
+            _ => {}
+        }
+
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse an iTunes `meta` box (a full box holding `hdlr` and `ilst`).
+fn parse_meta(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
+    io.skip(4)?; // version/flags
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
+        let box_end = box_end.min(end_pos);
+
+        if &header.box_type == b"ilst" {
+            parse_ilst(io, box_end, metadata)?;
+        }
+
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse an iTunes `ilst`: one atom per tag (`©nam` title, ...), each holding
+/// a `data` box whose payload is the value after the 4-byte type and locale
+/// fields. Key mapping follows FFmpeg's mov_read_udta_string().
+fn parse_ilst(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
+        let box_end = box_end.min(end_pos);
+
+        let key = match &header.box_type {
+            b"\xa9nam" => Some("title"),
+            b"\xa9ART" => Some("artist"),
+            b"aART" => Some("album_artist"),
+            b"\xa9wrt" => Some("composer"),
+            b"\xa9alb" => Some("album"),
+            b"\xa9day" => Some("date"),
+            b"\xa9too" => Some("encoding_tool"),
+            b"\xa9cmt" => Some("comment"),
+            b"\xa9gen" => Some("genre"),
+            b"cprt" => Some("copyright"),
+            b"\xa9grp" => Some("grouping"),
+            b"\xa9lyr" => Some("lyrics"),
+            b"desc" => Some("description"),
+            b"ldes" => Some("synopsis"),
+            b"tvsh" => Some("show"),
+            b"tven" => Some("episode_id"),
+            b"tvnn" => Some("network"),
+            b"keyw" => Some("keywords"),
+            _ => None,
+        };
+        if let Some(key) = key {
+            while io.tell()? + 8 <= box_end {
+                let data_header = boxes::read_box_header(io)?;
+                let data_end = io
+                    .tell()?
+                    .saturating_sub(data_header.header_size as u64)
+                    .saturating_add(data_header.size)
+                    .min(box_end);
+                if &data_header.box_type == b"data" {
+                    let _type = io.read_u32be()?; // 1 = UTF-8
+                    let _locale = io.read_u32be()?;
+                    let len = data_end.saturating_sub(io.tell()?);
+                    let value = io.read_up_to(len as usize)?;
+                    if !value.is_empty() {
+                        metadata.set(key, String::from_utf8_lossy(&value).into_owned());
+                    }
+                }
+                let current = io.tell()?;
+                if current < data_end {
+                    io.skip(data_end - current)?;
+                }
             }
         }
 
@@ -796,6 +901,9 @@ fn parse_trak(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
             }
             b"mdia" => {
                 parse_mdia(io, box_end, tps)?;
+            }
+            b"udta" => {
+                parse_track_udta(io, box_end, tps)?;
             }
             _ => {}
         }
@@ -850,6 +958,39 @@ fn parse_edts(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
     Ok(())
 }
 
+/// Parse a track-level `udta`: FFmpeg writes the stream title as a `name`
+/// atom (`mov_write_track_metadata()` in movenc.c).
+fn parse_track_udta(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> Result<()> {
+    while io.tell()? + 8 <= end_pos {
+        let header = boxes::read_box_header(io)?;
+        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
+        let box_end = box_end.min(end_pos);
+
+        if &header.box_type == b"name" {
+            let len = box_end.saturating_sub(io.tell()?);
+            let bytes = io.read_up_to(len as usize)?;
+            tps.title = Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+
+        let current = io.tell()?;
+        if current < box_end {
+            io.skip(box_end - current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy the track language and title parsed from the container into the
+/// stream metadata used by muxers and the probe output.
+fn apply_track_metadata(stream: &mut Stream, tps: &TrackParseState) {
+    if let Some(language) = &tps.language {
+        stream.metadata.set("language", language);
+    }
+    if let Some(title) = &tps.title {
+        stream.metadata.set("title", title);
+    }
+}
+
 fn parse_mdia(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
@@ -862,6 +1003,7 @@ fn parse_mdia(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
                 let mdhd = boxes::parse_mdhd(io)?;
                 tps.timescale = mdhd.timescale;
                 tps.duration = mdhd.duration;
+                tps.language = boxes::mdhd_language(mdhd.language);
             }
             b"hdlr" => {
                 let hdlr = boxes::parse_hdlr(io, payload_size)?;

@@ -38,6 +38,7 @@ use ebml::*;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideDataType};
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::{Chapter, Stream};
@@ -209,6 +210,9 @@ struct Track {
     width: u32,
     height: u32,
     extradata: Vec<u8>,
+    /// Stream metadata from the muxer's `Stream` (title, language, ...):
+    /// title and language go into TrackEntry, the rest into Tags.
+    metadata: Metadata,
     last_timestamp: i64,
     duration: i64,
     has_cue: bool,
@@ -246,6 +250,7 @@ impl Track {
             width: par.width,
             height: par.height,
             extradata: par.extradata.clone(),
+            metadata: stream.metadata.clone(),
             last_timestamp: 0,
             duration: 0,
             has_cue: false,
@@ -303,6 +308,9 @@ struct MatroskaMuxer {
     header_written: bool,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
+    /// Container metadata (`-metadata key=value` without a stream
+    /// specifier): `title` goes into Segment Info, the rest into Tags.
+    metadata: Metadata,
 }
 
 impl MatroskaMuxer {
@@ -335,6 +343,7 @@ impl MatroskaMuxer {
             duration: 0,
             header_written: false,
             options: Vec::new(),
+            metadata: Metadata::new(),
         }
     }
 
@@ -381,6 +390,11 @@ impl MatroskaMuxer {
             put_crc_placeholder(&mut buf);
         }
         put_uint(&mut buf, ID_TIMECODE_SCALE, self.timestamp_scale as u64);
+        // FFmpeg's mkv_write_info() writes the container title into Info;
+        // every other metadata key goes into Tags.
+        if let Some(title) = self.metadata.get("title") {
+            put_binary(&mut buf, ID_TITLE, title.as_bytes());
+        }
         put_binary(&mut buf, ID_MUXING_APP, LIBAVFORMAT_IDENT.as_bytes());
         put_binary(&mut buf, ID_WRITING_APP, LIBAVFORMAT_IDENT.as_bytes());
         let offset = buf.len();
@@ -422,7 +436,17 @@ impl MatroskaMuxer {
             put_uint(&mut entry, ID_TRACK_NUMBER, track.number);
             put_uid(&mut entry, ID_TRACK_UID, track.uid);
             put_uint(&mut entry, ID_TRACK_FLAG_LACING, 0);
-            put_binary(&mut entry, ID_TRACK_LANGUAGE, b"und");
+            // FFmpeg's mkv_write_track(): TrackName from the stream title,
+            // TrackLanguage from the stream language ("und" when absent).
+            if let Some(title) = track.metadata.get("title") {
+                put_binary(&mut entry, ID_TRACK_NAME, title.as_bytes());
+            }
+            let language = track
+                .metadata
+                .get("language")
+                .filter(|lang| !lang.is_empty())
+                .unwrap_or("und");
+            put_binary(&mut entry, ID_TRACK_LANGUAGE, language.as_bytes());
             // FFmpeg's default_mode is "passthrough", so no track has
             // AV_DISPOSITION_DEFAULT; FlagDefault is explicitly cleared.
             put_uint(&mut entry, ID_TRACK_FLAG_DEFAULT, 0);
@@ -485,47 +509,55 @@ impl MatroskaMuxer {
         buf
     }
 
-    /// Build the Tags master with one DURATION simple tag per track. The
-    /// 19-byte string payload keeps element sizes stable so the trailer can
-    /// patch values in place.
+    /// Build the Tags master: one DURATION simple tag per track (patched in
+    /// place by the trailer) plus the container and per-stream metadata that
+    /// is not written into Info/TrackEntry. The 19-byte DURATION payload
+    /// keeps element sizes stable so the trailer can patch values in place.
     fn build_tags(&self) -> (Vec<u8>, Vec<usize>) {
         let mut buf = Vec::new();
         if self.mode.write_crc() {
             put_crc_placeholder(&mut buf);
         }
         let mut duration_offsets = Vec::new();
+
+        // Container metadata: one Tag without a TrackUID target
+        // (mkv_write_tags()'s first mkv_write_tag() call).
+        let mut global = Vec::new();
+        for (key, value) in self.metadata.iter() {
+            if tag_name_allowed(key, false) {
+                put_simple_tag(&mut global, key, value);
+            }
+        }
+        if !global.is_empty() {
+            put_tag(&mut buf, &[], &global);
+        }
+
         for track in &self.tracks {
-            let tag_start = buf.len();
             let mut targets = Vec::new();
             put_uid(&mut targets, ID_TAG_TRACK_UID, track.uid);
+
             let mut simple = Vec::new();
-            put_binary(&mut simple, ID_TAG_NAME, b"DURATION");
-            put_id(&mut simple, ID_TAG_STRING);
-            put_num(&mut simple, DURATION_STRING_LENGTH as u64, 1);
-            let local_duration_offset = simple.len();
-            simple.resize(simple.len() + DURATION_STRING_LENGTH, 0);
+            for (key, value) in track.metadata.iter() {
+                if tag_name_allowed(key, true) {
+                    put_simple_tag(&mut simple, key, value);
+                }
+            }
+            let duration_offset = put_duration_placeholder(&mut simple);
 
-            let mut tag = Vec::new();
-            put_id(&mut tag, ID_TARGETS);
-            put_length(&mut tag, targets.len() as u64);
-            tag.extend_from_slice(&targets);
-            let simple_tag_offset = tag.len();
-            put_id(&mut tag, ID_SIMPLE_TAG);
-            put_length(&mut tag, simple.len() as u64);
-            tag.extend_from_slice(&simple);
-
+            let tag_start = buf.len();
+            put_tag(&mut buf, &targets, &simple);
+            let tag_body_len = id_size(ID_TARGETS)
+                + length_size(targets.len() as u64)
+                + targets.len()
+                + simple.len();
             let absolute = tag_start
                 + id_size(ID_TAG)
-                + length_size(tag.len() as u64)
-                + simple_tag_offset
-                + id_size(ID_SIMPLE_TAG)
-                + length_size(simple.len() as u64)
-                + local_duration_offset;
+                + length_size(tag_body_len as u64)
+                + id_size(ID_TARGETS)
+                + length_size(targets.len() as u64)
+                + targets.len()
+                + duration_offset;
             duration_offsets.push(absolute);
-
-            put_id(&mut buf, ID_TAG);
-            put_length(&mut buf, tag.len() as u64);
-            buf.extend_from_slice(&tag);
         }
         (buf, duration_offsets)
     }
@@ -845,6 +877,63 @@ impl MatroskaMuxer {
     }
 }
 
+/// Append one SimpleTag (Name + String) to `buf`, normalizing the name like
+/// FFmpeg's `mkv_write_simpletag()`: uppercase, spaces become underscores.
+fn put_simple_tag(buf: &mut Vec<u8>, key: &str, value: &str) {
+    let name: String = key
+        .chars()
+        .map(|c| match c {
+            ' ' => '_',
+            c => c.to_ascii_uppercase(),
+        })
+        .collect();
+    let mut payload = Vec::new();
+    put_binary(&mut payload, ID_TAG_NAME, name.as_bytes());
+    put_binary(&mut payload, ID_TAG_STRING, value.as_bytes());
+    put_id(buf, ID_SIMPLE_TAG);
+    put_length(buf, payload.len() as u64);
+    buf.extend_from_slice(&payload);
+}
+
+/// Append a DURATION SimpleTag whose string is a 19-byte placeholder for the
+/// trailer to patch. Returns the placeholder's offset within `buf`.
+fn put_duration_placeholder(buf: &mut Vec<u8>) -> usize {
+    let mut payload = Vec::new();
+    put_binary(&mut payload, ID_TAG_NAME, b"DURATION");
+    put_id(&mut payload, ID_TAG_STRING);
+    put_num(&mut payload, DURATION_STRING_LENGTH as u64, 1);
+    let local = payload.len();
+    payload.resize(payload.len() + DURATION_STRING_LENGTH, 0);
+    put_id(buf, ID_SIMPLE_TAG);
+    put_length(buf, payload.len() as u64);
+    let start = buf.len();
+    buf.extend_from_slice(&payload);
+    start + local
+}
+
+/// Append a Tag master with the given Targets payload and already-wrapped
+/// SimpleTags.
+fn put_tag(buf: &mut Vec<u8>, targets: &[u8], simple_tags: &[u8]) {
+    let mut tag = Vec::new();
+    put_id(&mut tag, ID_TARGETS);
+    put_length(&mut tag, targets.len() as u64);
+    tag.extend_from_slice(targets);
+    tag.extend_from_slice(simple_tags);
+    put_id(buf, ID_TAG);
+    put_length(buf, tag.len() as u64);
+    buf.extend_from_slice(&tag);
+}
+
+/// FFmpeg's `mkv_check_tag_name()`: keys already carried by Info or
+/// TrackEntry are not repeated as Tags.
+fn tag_name_allowed(name: &str, track_target: bool) -> bool {
+    let name = name.to_ascii_lowercase();
+    !matches!(
+        name.as_str(),
+        "title" | "stereo_mode" | "creation_time" | "encoding_tool" | "duration"
+    ) && !(track_target && name == "language")
+}
+
 impl Muxer for MatroskaMuxer {
     fn write_header(&mut self, io: &mut BufferedIo, streams: &[Stream]) -> Result<()> {
         if streams.is_empty() {
@@ -1092,6 +1181,11 @@ impl Muxer for MatroskaMuxer {
 
     fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
         self.chapters = chapters.to_vec();
+        Ok(())
+    }
+
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
+        self.metadata.set(key, value);
         Ok(())
     }
 

@@ -12,10 +12,12 @@ mod cli;
 
 use cli::{
     CliOptions, FilterChain, FilterComplexGraph, FilterSpec, GraphGeometry, InputStreamInfo,
-    MapTarget, OptionScope, aresample_rate, build_graph, parse_args_from, parse_filter_chain,
-    parse_filter_complex, parse_frame_rate, parse_map_spec, parse_stream_label, parse_time,
-    resolve_filter_complex,
+    MapTarget, MetadataTarget, OptionScope, StreamMetadataEntry, apply_stream_metadata,
+    aresample_rate, build_graph, metadata_target_matches, parse_args_from, parse_filter_chain,
+    parse_filter_complex, parse_frame_rate, parse_map_spec, parse_metadata_target,
+    parse_stream_label, parse_time, resolve_filter_complex,
 };
+
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::frame::{Frame, FramePlane};
@@ -710,6 +712,160 @@ fn quality_preset_threads_metadata_and_movflags_are_parsed() {
         opts.codec_options.iter().filter(|(k, _)| k == "qp").count(),
         2
     );
+}
+
+#[test]
+fn metadata_stream_specifiers_are_parsed() {
+    let opts = ok(&[
+        "-i",
+        "in.wav",
+        "-metadata",
+        "title=global",
+        "-metadata:g",
+        "artist=someone",
+        "-metadata:s:a:0",
+        "language=eng",
+        "-metadata:s:a:0",
+        "title=English audio",
+        "-metadata:s:s:1",
+        "language=fra",
+        "-metadata:s:2",
+        "foo=bar",
+        "-metadata:s",
+        "comment=all",
+        "out.mkv",
+    ]);
+    assert_eq!(
+        opts.metadata,
+        vec![
+            ("title".to_string(), "global".to_string()),
+            ("artist".to_string(), "someone".to_string()),
+        ]
+    );
+    let entry = |target, key: &str, value: &str| StreamMetadataEntry {
+        target,
+        key: key.to_string(),
+        value: value.to_string(),
+    };
+    assert_eq!(
+        opts.stream_metadata,
+        vec![
+            entry(
+                MetadataTarget::StreamType {
+                    media_type: MediaType::Audio,
+                    index: Some(0),
+                },
+                "language",
+                "eng"
+            ),
+            entry(
+                MetadataTarget::StreamType {
+                    media_type: MediaType::Audio,
+                    index: Some(0),
+                },
+                "title",
+                "English audio"
+            ),
+            entry(
+                MetadataTarget::StreamType {
+                    media_type: MediaType::Subtitle,
+                    index: Some(1),
+                },
+                "language",
+                "fra"
+            ),
+            entry(MetadataTarget::StreamIndex(2), "foo", "bar"),
+            entry(MetadataTarget::AllStreams, "comment", "all"),
+        ]
+    );
+}
+
+#[test]
+fn metadata_target_grammar() {
+    assert_eq!(parse_metadata_target("g").unwrap(), None);
+    assert_eq!(parse_metadata_target("").unwrap(), None);
+    assert_eq!(
+        parse_metadata_target("s").unwrap(),
+        Some(MetadataTarget::AllStreams)
+    );
+    assert_eq!(
+        parse_metadata_target("s:v").unwrap(),
+        Some(MetadataTarget::StreamType {
+            media_type: MediaType::Video,
+            index: None,
+        })
+    );
+    assert_eq!(
+        parse_metadata_target("s:a:3").unwrap(),
+        Some(MetadataTarget::StreamType {
+            media_type: MediaType::Audio,
+            index: Some(3),
+        })
+    );
+    assert_eq!(
+        parse_metadata_target("s:0").unwrap(),
+        Some(MetadataTarget::StreamIndex(0))
+    );
+    assert!(parse_metadata_target("x:0").is_err());
+    assert!(parse_metadata_target("s:a:x").is_err());
+    assert!(parse_metadata_target("s:a:0:1").is_err());
+}
+
+#[test]
+fn invalid_metadata_specifier_is_rejected() {
+    let opts = parse_args_from(&args(&["-i", "in.wav", "-metadata:x", "a=b", "out.mkv"]));
+    assert!(
+        opts.parse_error
+            .expect("expected an error")
+            .contains("metadata specifier")
+    );
+}
+
+#[test]
+fn stream_metadata_targets_output_streams() {
+    use oxmpeg_codec::decoder::CodecParameters;
+    use oxmpeg_core::codec_id::CodecId;
+    use oxmpeg_format::demuxer::Stream;
+
+    let stream = |codec_id, media_type| Stream::new(0, CodecParameters::new(codec_id, media_type));
+    let mut streams = vec![
+        stream(CodecId::Aac, MediaType::Audio),
+        stream(CodecId::SubSrt, MediaType::Subtitle),
+        stream(CodecId::Aac, MediaType::Audio),
+    ];
+    let entry = |target, key: &str, value: &str| StreamMetadataEntry {
+        target,
+        key: key.to_string(),
+        value: value.to_string(),
+    };
+    let entries = vec![
+        // Second audio stream (type-relative index counts audio only).
+        entry(
+            MetadataTarget::StreamType {
+                media_type: MediaType::Audio,
+                index: Some(1),
+            },
+            "language",
+            "fra",
+        ),
+        // Absolute stream index 1 (the subtitle).
+        entry(MetadataTarget::StreamIndex(1), "title", "subs"),
+        entry(MetadataTarget::AllStreams, "comment", "all"),
+    ];
+    apply_stream_metadata(&mut streams, &entries);
+
+    assert_eq!(streams[0].metadata.get("language"), None);
+    assert_eq!(streams[2].metadata.get("language"), Some("fra"));
+    assert_eq!(streams[1].metadata.get("title"), Some("subs"));
+    assert_eq!(streams[0].metadata.get("title"), None);
+    for stream in &streams {
+        assert_eq!(stream.metadata.get("comment"), Some("all"));
+    }
+
+    assert!(!metadata_target_matches(&entries[0].target, &streams, 0));
+    assert!(metadata_target_matches(&entries[0].target, &streams, 2));
+    assert!(metadata_target_matches(&entries[1].target, &streams, 1));
+    assert!(!metadata_target_matches(&entries[1].target, &streams, 2));
 }
 
 #[test]

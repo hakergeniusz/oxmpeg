@@ -201,6 +201,8 @@ pub fn parse_tkhd(io: &mut BufferedIo) -> Result<Tkhd> {
 pub struct Mdhd {
     pub timescale: u32,
     pub duration: u64,
+    /// Raw 15-bit ISO 639-2/T language field (0x55C4 is "und").
+    pub language: u16,
 }
 
 pub fn parse_mdhd(io: &mut BufferedIo) -> Result<Mdhd> {
@@ -210,20 +212,42 @@ pub fn parse_mdhd(io: &mut BufferedIo) -> Result<Mdhd> {
         io.skip(8)?; // modification_time
         let timescale = io.read_u32be()?;
         let duration = io.read_u64be()?;
+        let language = io.read_u16be()?;
+        io.skip(2)?; // pre_defined
         Ok(Mdhd {
             timescale,
             duration,
+            language,
         })
     } else {
         io.skip(4)?; // creation_time
         io.skip(4)?; // modification_time
         let timescale = io.read_u32be()?;
         let duration = io.read_u32be()? as u64;
+        let language = io.read_u16be()?;
+        io.skip(2)?; // pre_defined
         Ok(Mdhd {
             timescale,
             duration,
+            language,
         })
     }
+}
+
+/// Decode the mdhd 15-bit language field into a 3-letter ISO 639-2 code
+/// (`ff_mov_lang_to_iso639()` in isom.c). Returns `None` for the unspecified
+/// value and for legacy QuickTime language codes, which are not 5-bit packed.
+pub fn mdhd_language(code: u16) -> Option<String> {
+    if code < 0x400 || code == 0x7fff {
+        return None;
+    }
+    let mut bytes = [0u8; 3];
+    let mut code = code;
+    for byte in bytes.iter_mut().rev() {
+        *byte = 0x60 + (code & 0x1f) as u8;
+        code >>= 5;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 // ---------------------------------------------------------------------------
