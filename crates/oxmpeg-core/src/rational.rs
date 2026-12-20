@@ -423,6 +423,19 @@ mod tests {
     }
 
     #[test]
+    fn test_rescale_overflow_paths() {
+        // Exact large products that still fit must not be mistaken for
+        // overflow by the 64-bit guard.
+        assert_eq!(rescale(i64::MAX, 1, 1), i64::MAX);
+        assert_eq!(rescale(i64::MAX / 2, 2, 1), i64::MAX - 1);
+        // A product that cannot fit is reported as INT64_MIN, like FFmpeg.
+        assert_eq!(rescale(i64::MAX, 2, 1), i64::MIN);
+        // A denominator above INT_MAX takes the 128-bit path.
+        assert_eq!(rescale(1, i64::MAX, i64::MAX), 1);
+        assert_eq!(rescale(i64::MAX, 1, i64::MAX), 1);
+    }
+
+    #[test]
     fn test_gcd() {
         assert_eq!(gcd(12, 8), 4);
         assert_eq!(gcd(0, 5), 5);

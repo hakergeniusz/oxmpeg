@@ -18,11 +18,12 @@ use std::io::{BufReader, Read, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use oxmpeg_core::error::{Error, Result};
 use rustls::pki_types::pem::PemObject;
 
+use crate::clock::Deadline;
 use crate::io::{Interrupt, IoContext};
 use crate::protocol::{Protocol, ProtocolFlags};
 
@@ -682,10 +683,10 @@ impl HttpIo {
         let conn = rustls::ClientConnection::new(config, server_name)
             .map_err(|e| Error::Other(format!("TLS setup failed: {e}")))?;
         let mut stream = rustls::StreamOwned::new(conn, tcp);
-        let deadline = Instant::now() + TLS_HANDSHAKE_TIMEOUT;
+        let deadline = Deadline::after(TLS_HANDSHAKE_TIMEOUT);
         while stream.conn.is_handshaking() {
             check_interrupt(&self.interrupt)?;
-            if Instant::now() >= deadline {
+            if deadline.expired() {
                 return Err(Error::Io(std::io::ErrorKind::TimedOut));
             }
             match stream.conn.complete_io(&mut stream.sock) {
@@ -814,8 +815,8 @@ impl HttpIo {
     /// Sleep before reconnect attempt `attempt`, staying interruptible.
     fn backoff(&self, attempt: u32) -> Result<()> {
         let delay = RECONNECT_DELAY.saturating_mul(1 << attempt.saturating_sub(1).min(4));
-        let deadline = Instant::now() + delay;
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let deadline = Deadline::after(delay);
+        while let Some(left) = deadline.remaining() {
             check_interrupt(&self.interrupt)?;
             std::thread::sleep(left.min(Duration::from_millis(5)));
         }
