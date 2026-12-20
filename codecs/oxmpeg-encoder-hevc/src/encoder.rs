@@ -62,7 +62,7 @@ use crate::intra::{self, Picture};
 use crate::nal::{
     NAL_TYPE_IDR_W_RADL, NAL_TYPE_PPS, NAL_TYPE_SPS, NAL_TYPE_TRAIL_R, NAL_TYPE_VPS, nal_to_annexb,
 };
-use crate::params::{CTB_SIZE, EncoderParams};
+use crate::params::{CTB_SIZE, EncoderParams, SubpelSearch};
 use crate::rate_control::{
     PictureKind, RateControl, resolve_b_qp_offset, resolve_bitrate, resolve_fps,
     resolve_i_qp_offset, resolve_vbv,
@@ -1160,8 +1160,14 @@ impl<'a> SliceCoder<'a> {
                 if ri as u32 >= self.sh.nb_refs[list] {
                     break;
                 }
-                let mut mv =
-                    inter::motion_estimate(src_luma, stride, reference, &merge_mvs[list], block);
+                let mut mv = inter::motion_estimate(
+                    src_luma,
+                    stride,
+                    reference,
+                    &merge_mvs[list],
+                    block,
+                    self.params.me_subpel,
+                );
                 // Weighted trials re-run the fractional refinement under
                 // the weight table: the search above minimises unweighted
                 // SSD, whose optimum shifts when the coded prediction is
@@ -3413,6 +3419,13 @@ impl HevcEncoder {
         // Transform skip for 4x4 residual blocks: the PPS codes the flag and
         // each block picks the lower-RD of transform and no transform.
         params.transform_skip = builder.options.get_bool("transform_skip").unwrap_or(false);
+        // Sub-pel motion refinement: the default keeps the historical
+        // positive-quadrant SSD search bit-exact; `full` runs the complete
+        // half-pel then quarter-pel SATD neighbourhood.
+        params.me_subpel = match builder.options.get("me_subpel") {
+            Some("full") => SubpelSearch::Full,
+            _ => SubpelSearch::Legacy,
+        };
         // Residual quadtree depth: 0 keeps one TU per CU, 1 splits 16x16 into
         // 8x8 TUs, 2 also splits 8x8 into 4x4 TUs (chroma carried to the last
         // 4x4 child, like the decoder's hls_transform_unit blk_idx == 3 path).
