@@ -3089,12 +3089,19 @@ fn build_pipeline(
                     )));
                 }
                 id
-            } else if format_name == "webm" {
-                // WebM only allows WebVTT text tracks.
-                CodecId::SubWebvtt
             } else {
-                // Matroska's default subtitle codec is S_TEXT/UTF8 (SubRip).
-                CodecId::SubSrt
+                // The muxer's declared default (FFmpeg's
+                // AVOutputFormat.subtitle_codec): ASS for Matroska and the
+                // ASS writer, WebVTT for WebM.
+                let default = format_registry::find_muxer_by_name(format_name)
+                    .map(|factory| factory.descriptor().subtitle_codec)
+                    .unwrap_or(CodecId::None);
+                if default == CodecId::None {
+                    return Err(Error::Other(format!(
+                        "Format '{format_name}' has no default subtitle codec. Use -c:s."
+                    )));
+                }
+                default
             };
             if codec_registry::find_encoder(out_codec_id).is_none() {
                 return Err(Error::Other(format!(
@@ -3121,6 +3128,12 @@ fn build_pipeline(
 
             let mut enc_builder = EncoderBuilder::new(out_codec_id, MediaType::Subtitle);
             enc_builder.time_base = subtitle_time_base;
+            // ffmpeg_enc.c copies the decoder's subtitle header to the
+            // encoder. The ASS encoder re-exposes it as extradata so the
+            // muxer keeps the styles in CodecPrivate instead of dropping them.
+            if in_params.codec_id == CodecId::SubSsa {
+                enc_builder.extradata = in_params.extradata.clone();
+            }
             for (key, value) in &opts.codec_options {
                 enc_builder.options.set(key, value);
             }

@@ -22,6 +22,7 @@ mod common;
 
 use oxmpeg_format_matroska_mux as _;
 use oxmpeg_format_mp4 as _;
+use oxmpeg_format_subtitle_mux as _;
 use oxmpeg_format_webm as _;
 // Link the subtitle codec adapters into the test binary.
 use oxmpeg_ass_oxideav as _;
@@ -609,4 +610,141 @@ fn subtitle_mp4_mux_converts_srt() {
     assert_eq!(packets[1].data.data(), &expected[..]);
     assert_eq!(packets[1].pts, 1000);
     assert_eq!(packets[1].duration, 2500);
+}
+
+// ---------------------------------------------------------------------------
+// ASS/SSA styling roundtrip through Matroska
+// ---------------------------------------------------------------------------
+
+/// A styled ASS header, the part Matroska carries in CodecPrivate: script
+/// info plus three styles with different fonts, colours, alignments and
+/// margins.
+const STYLED_ASS_HEADER: &[u8] = b"[Script Info]
+Title: ASS roundtrip fixture
+ScriptType: v4.00+
+WrapStyle: 0
+PlayResX: 640
+PlayResY: 480
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+Style: TopTitle,Times New Roman,28,&H0000FFFF,&H00FF00FF,&H00000000,&H80000000,-1,0,0,0,100,100,2,0,1,3,2,8,20,20,20,1
+Style: Sign,DejaVu Sans,18,&H00FF00FF,&H000000FF,&H00000000,&H00000000,0,-1,0,0,90,110,1,5,1,1,0,5,40,40,30,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+";
+
+/// Canonical `S_TEXT/ASS` block payloads (FFmpeg assdec form) with their
+/// millisecond timestamps: layer, style, speaker, margins, effect and text
+/// all differ between events.
+const STYLED_ASS_EVENTS: [(&[u8], i64, i64); 3] = [
+    (
+        b"0,0,Default,,0,0,0,,Hello, world - with a comma",
+        1000,
+        2500,
+    ),
+    (
+        b"1,1,TopTitle,Speaker,10,20,30,,{\\pos(320,40)}Top title{\\b1} bold{\\b0}",
+        4000,
+        2000,
+    ),
+    (
+        b"2,2,Sign,,0,0,0,Fade,,A sign\\Nwith a line break",
+        7250,
+        2500,
+    ),
+];
+
+/// Decode and re-encode canonical ASS payloads, returning the encoded
+/// packets and the header the encoder exposes as extradata.
+fn encode_ass_events(header: &[u8], events: &[(&[u8], i64, i64)]) -> (Vec<Packet>, Vec<u8>) {
+    let mut params = CodecParameters::new(CodecId::SubSsa, MediaType::Subtitle);
+    params.time_base = Rational::new(1, 1000);
+    params.extradata = header.to_vec();
+    let mut decoder = DecoderBuilder::new(params)
+        .open()
+        .expect("open ASS decoder");
+
+    let mut builder = EncoderBuilder::new(CodecId::SubSsa, MediaType::Subtitle);
+    builder.time_base = Rational::new(1, 1_000_000);
+    builder.extradata = header.to_vec();
+    let mut encoder = builder.open().expect("open ASS encoder");
+
+    let mut encoded = Vec::new();
+    for &(payload, pts_ms, duration_ms) in events {
+        decoder
+            .send_packet(Some(&packet(pts_ms, duration_ms, payload)))
+            .expect("decode ASS event");
+        let frame = decoder.receive_frame().expect("ASS frame");
+        encoder.send_frame(Some(&frame)).expect("encode ASS event");
+        encoded.push(encoder.receive_packet().expect("ASS packet"));
+    }
+    let extradata = encoder.extradata().expect("ASS encoder exposes header");
+    (encoded, extradata)
+}
+
+/// ASS -> Matroska -> ASS: the CodecPrivate header (styles, fonts, colours,
+/// positions), every event payload and its timing must survive, and the ASS
+/// file written back must still carry the styles and the dialogue fields.
+#[test]
+fn ass_styles_survive_matroska_roundtrip() {
+    let tmp = TempDir::new("ass_styles_roundtrip");
+
+    // Decode -> encode keeps each payload byte for byte and the header.
+    let (encoded, header) = encode_ass_events(STYLED_ASS_HEADER, &STYLED_ASS_EVENTS);
+    assert_eq!(header, STYLED_ASS_HEADER, "ASS encoder extradata");
+    for (pkt, &(payload, _, _)) in encoded.iter().zip(STYLED_ASS_EVENTS.iter()) {
+        assert_eq!(
+            pkt.data.data(),
+            payload,
+            "ASS payload must survive decode+encode"
+        );
+    }
+
+    // Mux to Matroska: styles go into CodecPrivate.
+    let mkv = tmp.path("styled.mkv");
+    let stream =
+        subtitle_stream_with_time_base(CodecId::SubSsa, &header, Rational::new(1, 1_000_000));
+    let mut out = OutputContext::create(&mkv, "matroska", &[stream]).expect("create Matroska");
+    for pkt in &encoded {
+        out.write_packet(pkt).expect("write ASS packet");
+    }
+    out.finish().expect("finish Matroska");
+
+    // Demux: CodecPrivate comes back as extradata and blocks are untouched.
+    let (params, time_base, packets) = demux_packets(&mkv);
+    assert_eq!(params.codec_id, CodecId::SubSsa);
+    assert_eq!(
+        params.extradata, STYLED_ASS_HEADER,
+        "the ASS header with [V4+ Styles] must live in CodecPrivate"
+    );
+    assert_eq!(packets.len(), STYLED_ASS_EVENTS.len());
+    for (pkt, &(payload, pts_ms, duration_ms)) in packets.iter().zip(STYLED_ASS_EVENTS.iter()) {
+        assert_eq!(pkt.data.data(), payload, "stored ASS payload");
+        assert_eq!((pkt.pts, pkt.duration), (pts_ms, duration_ms), "ASS timing");
+    }
+
+    // Write the demuxed stream back as an ASS file.
+    let ass = tmp.path("back.ass");
+    let stream = subtitle_stream_with_time_base(CodecId::SubSsa, &params.extradata, time_base);
+    let mut out = OutputContext::create(&ass, "ass", &[stream]).expect("create ASS output");
+    for pkt in &packets {
+        out.write_packet(pkt).expect("write ASS file packet");
+    }
+    out.finish().expect("finish ASS file");
+    let text = std::fs::read_to_string(&ass).expect("read ASS output");
+
+    for style in ["Style: Default,", "Style: TopTitle,", "Style: Sign,"] {
+        assert!(text.contains(style), "missing {style:?} in:\n{text}");
+    }
+    for line in [
+        "Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,Hello, world - with a comma",
+        "Dialogue: 1,0:00:04.00,0:00:06.00,TopTitle,Speaker,10,20,30,,{\\pos(320,40)}Top title{\\b1} bold{\\b0}",
+        "Dialogue: 2,0:00:07.25,0:00:09.75,Sign,,0,0,0,Fade,,A sign\\Nwith a line break",
+    ] {
+        assert!(text.contains(line), "missing {line:?} in:\n{text}");
+    }
 }
