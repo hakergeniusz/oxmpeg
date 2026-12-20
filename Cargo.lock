@@ -2483,6 +2483,7 @@ dependencies = [
  "oxmpeg-codec-webp",
  "oxmpeg-core",
  "oxmpeg-filter",
+ "oxmpeg-filter-colorspace",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
  "oxmpeg-filter-format",
@@ -2644,6 +2645,7 @@ dependencies = [
  "oxmpeg-encoder-mp3",
  "oxmpeg-encoder-vp9",
  "oxmpeg-ffv1-oxideav",
+ "oxmpeg-filter-colorspace",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
  "oxmpeg-filter-format",
@@ -3135,6 +3137,7 @@ dependencies = [
  "oxmpeg-encoder-aac",
  "oxmpeg-encoder-vp8",
  "oxmpeg-ffv1-oxideav",
+ "oxmpeg-filter-colorspace",
  "oxmpeg-filter-copy",
  "oxmpeg-filter-crop",
  "oxmpeg-filter-format",
@@ -3203,6 +3206,15 @@ dependencies = [
  "bitflags 2.13.2",
  "inventory",
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-filter-colorspace"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
 ]
 
 [[package]]
