@@ -11,7 +11,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_format::demuxer::{DemuxerHeader, Stream};
-use oxmpeg_format::io::{BufferedIo, FileIo};
+use oxmpeg_format::io::{BufferedIo, FileIo, IoContext};
 use oxmpeg_format::muxer::Muxer;
 use oxmpeg_format::registry::{DemuxerFactory, find_muxer_by_name, guess_muxer_by_extension};
 
@@ -145,6 +145,8 @@ fn rf64_auto_small_file_stays_riff() {
     assert_eq!(&bytes[0..4], b"RIFF");
     // The reserved ds64 slot stays a JUNK chunk.
     assert_eq!(&bytes[36..40], b"JUNK");
+    assert_eq!(u32_at(&bytes, 40), 28);
+    assert!(bytes[44..72].iter().all(|&b| b == 0));
     assert_eq!(&bytes[72..76], b"data");
     assert_eq!(u32_at(&bytes, 4) as u64, bytes.len() as u64 - 8);
     assert_eq!(u32_at(&bytes, 76) as usize, pcm.len());
@@ -176,9 +178,14 @@ fn rf64_auto_converts_large_file() {
 
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(&bytes[0..4], b"RF64");
+    assert_eq!(u32_at(&bytes, 4), u32::MAX);
     assert_eq!(&bytes[8..12], b"WAVE");
     assert_eq!(&bytes[12..16], b"ds64");
-    assert_eq!(u64_at(&bytes, 28), u64::from(u32::MAX) + 1);
+    assert_eq!(u32_at(&bytes, 16), 28);
+    assert_eq!(u64_at(&bytes, 20), bytes.len() as u64 - 8); // riff size
+    assert_eq!(u64_at(&bytes, 28), u64::from(u32::MAX) + 1); // data size
+    assert_eq!(u64_at(&bytes, 36), (u64::from(u32::MAX) + 1) / 4); // sample count
+    assert_eq!(u32_at(&bytes, 44), 0); // table entries
     assert_eq!(&bytes[48..52], b"fmt ");
     assert_eq!(&bytes[72..76], b"data");
     assert_eq!(u32_at(&bytes, 76), u32::MAX);
@@ -194,6 +201,286 @@ fn rf64_option_rejects_unknown_value() {
     assert!(muxer.options().is_empty());
     // Unknown keys are ignored like the default Muxer::set_option().
     assert!(muxer.set_option("write_bext", "1").is_ok());
+}
+
+#[test]
+fn rf64_never_writes_plain_riff() {
+    let path = temp_path("rf64-never");
+    let pcm = test_pcm();
+    let mut muxer = WavMuxer::new();
+    muxer.set_option("rf64", "never").unwrap();
+    mux_to_file(&mut muxer, &path, &pcm);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(u32_at(&bytes, 4) as u64, bytes.len() as u64 - 8);
+    assert_eq!(&bytes[12..16], b"fmt ");
+    assert_eq!(&bytes[36..40], b"data");
+    assert_eq!(u32_at(&bytes, 40) as usize, pcm.len());
+    assert!(!bytes[..44].windows(4).any(|w| w == b"JUNK"));
+
+    let (_, demuxed) = demux_file(&path);
+    assert_eq!(demuxed, pcm);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// alaw/mulaw go through the same RF64 path: the ds64 sampleCount is the
+/// number of frames (data size / block align), like FFmpeg's fact count.
+#[test]
+fn rf64_always_alaw_mulaw_round_trip() {
+    for (codec_id, layout, block_align) in [
+        (CodecId::PcmAlaw, ChannelLayout::stereo(), 2u32),
+        (CodecId::PcmMulaw, ChannelLayout::mono(), 1u32),
+    ] {
+        let path = temp_path(&format!("rf64-{codec_id:?}"));
+        let mut params = CodecParameters::new(codec_id, MediaType::Audio);
+        params.sample_rate = 8000;
+        params.channel_layout = layout;
+        params.bits_per_coded_sample = 8;
+        params.block_align = block_align;
+        let pcm: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+
+        let mut muxer = WavMuxer::new();
+        muxer.set_option("rf64", "always").unwrap();
+        let stream = Stream::new(0, params);
+        let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&pcm);
+        muxer.write_packet(&mut io, &pkt).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        drop(io);
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RF64");
+        assert_eq!(&bytes[12..16], b"ds64");
+        assert_eq!(u64_at(&bytes, 28), pcm.len() as u64);
+        assert_eq!(
+            u64_at(&bytes, 36),
+            pcm.len() as u64 / u64::from(block_align)
+        );
+
+        let (header, demuxed) = demux_file(&path);
+        assert_eq!(header.streams[0].codec_params.codec_id, codec_id);
+        assert_eq!(demuxed, pcm);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// A file that reports itself as a pipe: the trailer cannot seek back, so
+/// the size placeholders stay as written in the header, exactly like
+/// FFmpeg writing WAV to stdout (-1 for both sizes).
+struct NonSeekableIo(FileIo);
+
+impl IoContext for NonSeekableIo {
+    fn read(&mut self, buf: &mut [u8]) -> oxmpeg_core::error::Result<usize> {
+        IoContext::read(&mut self.0, buf)
+    }
+    fn write(&mut self, buf: &[u8]) -> oxmpeg_core::error::Result<usize> {
+        IoContext::write(&mut self.0, buf)
+    }
+    fn seek(&mut self, pos: std::io::SeekFrom) -> oxmpeg_core::error::Result<u64> {
+        IoContext::seek(&mut self.0, pos)
+    }
+    fn tell(&mut self) -> oxmpeg_core::error::Result<u64> {
+        IoContext::tell(&mut self.0)
+    }
+    fn size(&mut self) -> oxmpeg_core::error::Result<u64> {
+        IoContext::size(&mut self.0)
+    }
+    fn is_seekable(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn non_seekable_output_keeps_ffmpeg_placeholders() {
+    let path = temp_path("non-seekable");
+    let pcm = test_pcm();
+    let mut muxer = WavMuxer::new();
+    // Auto mode cannot patch a pipe, so it is demoted to never (wav_init()).
+    muxer.set_option("rf64", "auto").unwrap();
+    let io = FileIo::create(path.to_str().unwrap()).unwrap();
+    let mut io = BufferedIo::new(Box::new(NonSeekableIo(io)));
+    muxer
+        .write_header(&mut io, &[Stream::new(0, test_params())])
+        .unwrap();
+    assert_eq!(muxer.rf64, Rf64Mode::Never);
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(&pcm);
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    drop(io);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(u32_at(&bytes, 4), u32::MAX); // unpatched RIFF size
+    assert_eq!(&bytes[12..16], b"fmt ");
+    assert_eq!(&bytes[36..40], b"data");
+    assert_eq!(u32_at(&bytes, 40), u32::MAX); // unpatched data size
+    assert_eq!(&bytes[44..], &pcm[..]);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn non_seekable_rf64_always_keeps_zero_ds64() {
+    let path = temp_path("non-seekable-always");
+    let pcm = test_pcm();
+    let mut muxer = WavMuxer::new();
+    muxer.set_option("rf64", "always").unwrap();
+    let io = FileIo::create(path.to_str().unwrap()).unwrap();
+    let mut io = BufferedIo::new(Box::new(NonSeekableIo(io)));
+    muxer
+        .write_header(&mut io, &[Stream::new(0, test_params())])
+        .unwrap();
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(&pcm);
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    drop(io);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"RF64");
+    assert_eq!(u32_at(&bytes, 4), u32::MAX);
+    assert_eq!(&bytes[12..16], b"ds64");
+    assert_eq!(u32_at(&bytes, 16), 28);
+    // The ds64 sizes cannot be patched on a pipe and stay zero.
+    assert_eq!(u64_at(&bytes, 20), 0);
+    assert_eq!(u64_at(&bytes, 28), 0);
+    assert_eq!(u64_at(&bytes, 36), 0);
+    assert_eq!(u32_at(&bytes, 44), 0);
+    assert_eq!(&bytes[48..52], b"fmt ");
+    assert_eq!(&bytes[72..76], b"data");
+    assert_eq!(u32_at(&bytes, 76), u32::MAX);
+    assert_eq!(&bytes[80..], &pcm[..]);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn bw64_magic_variant_round_trips() {
+    // BW64 is the EBU 3306 successor of RF64: same ds64 layout, new magic.
+    let path = temp_path("bw64-alias");
+    let pcm = test_pcm();
+    let mut muxer = WavMuxer::new();
+    muxer.set_option("rf64", "always").unwrap();
+    mux_to_file(&mut muxer, &path, &pcm);
+
+    let bytes = std::fs::read(&path).unwrap();
+    // The RF64 output with the BW64 magic: the data chunk size field stays
+    // 0xFFFFFFFF, so the demuxer keeps scanning past data like FFmpeg.
+    let mut rf64_alias = bytes.clone();
+    rf64_alias[0..4].copy_from_slice(b"BW64");
+    std::fs::write(&path, &rf64_alias).unwrap();
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(header.streams[0].duration, 2048);
+    assert_eq!(demuxed, pcm);
+
+    // The usual BW64 layout: the data chunk size field is 0 and the real
+    // size lives only in ds64 (wav_read_header() stops at data in that case).
+    let mut bw64_zero = bytes;
+    bw64_zero[0..4].copy_from_slice(b"BW64");
+    bw64_zero[76..80].copy_from_slice(&0u32.to_le_bytes());
+    std::fs::write(&path, &bw64_zero).unwrap();
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(header.streams[0].duration, 2048);
+    assert_eq!(demuxed, pcm);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rf64_always_is_readable_by_ffprobe() {
+    let Some(ffprobe) = find_program("ffprobe") else {
+        eprintln!("skipping: ffprobe not found");
+        return;
+    };
+    let path = temp_path("rf64-ffprobe");
+    let pcm = test_pcm();
+    let mut muxer = WavMuxer::new();
+    muxer.set_option("rf64", "always").unwrap();
+    mux_to_file(&mut muxer, &path, &pcm);
+
+    let output = std::process::Command::new(&ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name,sample_rate,channels,duration",
+            "-of",
+            "default=nw=1",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ffprobe");
+    assert!(
+        output.status.success(),
+        "ffprobe rejected the RF64 file: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("codec_name=pcm_s16le"), "{stdout}");
+    assert!(stdout.contains("sample_rate=48000"), "{stdout}");
+    assert!(stdout.contains("channels=2"), "{stdout}");
+    let duration: f64 = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("duration="))
+        .expect("ffprobe duration")
+        .parse()
+        .unwrap();
+    // 8192 bytes / 4 bytes per frame = 2048 frames at 48 kHz.
+    assert!((duration - 2048.0 / 48000.0).abs() < 0.001, "{stdout}");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The whole file for each rf64 mode is byte-identical to FFmpeg's output.
+#[test]
+fn rf64_modes_match_ffmpeg() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    let pcm = test_pcm();
+    // The plain WAV source is already byte-identical to FFmpeg's.
+    let src = temp_path("rf64-src");
+    mux_to_file(&mut WavMuxer::new(), &src, &pcm);
+
+    for mode in ["always", "auto", "never"] {
+        let ours = temp_path(&format!("rf64-ours-{mode}"));
+        let mut muxer = WavMuxer::new();
+        muxer.set_option("rf64", mode).unwrap();
+        mux_to_file(&mut muxer, &ours, &pcm);
+
+        let theirs = temp_path(&format!("rf64-ff-{mode}"));
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                src.to_str().unwrap(),
+                "-c",
+                "copy",
+                "-fflags",
+                "+bitexact",
+                "-rf64",
+                mode,
+                theirs.to_str().unwrap(),
+            ])
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success(), "ffmpeg failed for rf64={mode}");
+
+        let a = std::fs::read(&ours).unwrap();
+        let b = std::fs::read(&theirs).unwrap();
+        assert_eq!(a.len(), b.len(), "rf64={mode}: file size differs");
+        assert_eq!(a, b, "rf64={mode}: output differs from ffmpeg");
+
+        let _ = std::fs::remove_file(&ours);
+        let _ = std::fs::remove_file(&theirs);
+    }
+    let _ = std::fs::remove_file(&src);
 }
 
 // --- Wave64 ---------------------------------------------------------------
