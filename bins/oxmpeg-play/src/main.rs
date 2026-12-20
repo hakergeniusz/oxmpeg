@@ -80,7 +80,7 @@ use oxmpeg_core::{MediaType, Packet};
 use oxmpeg_format::context::InputContext;
 use oxmpeg_format::demuxer::SeekFlags;
 use oxmpeg_resample::{Quality, Resampler};
-use subtitle::{BitmapOverlay, CueContent, SubtitleCue};
+use subtitle::{BitmapOverlay, CueContent, SubPosition, SubtitleCue, SubtitleStyle};
 
 // ---------------------------------------------------------------------------
 // WGSL shader: full-screen triangle + YUV420p → RGB with color space support
@@ -413,6 +413,8 @@ struct App {
     pending_audio: Vec<f32>,
     /// Decoded subtitle cues, sorted by start time.
     cues: Vec<SubtitleCue>,
+    /// Presentation overrides from the `--sub-*` options.
+    sub_style: SubtitleStyle,
     frame_count: u64,
     eof: bool,
     audio_playing: bool,
@@ -494,6 +496,7 @@ fn main() {
     let mut seek_test = false;
     let mut sub_test = false;
     let mut sub_select = SubSelect::Auto;
+    let mut sub_style = SubtitleStyle::default();
     let mut seek_cases: Vec<SeekCase> = Vec::new();
     let mut seek_tolerance = 2.0f64;
     let mut av_bound = 0.5f64;
@@ -522,6 +525,48 @@ fn main() {
                     std::process::exit(1);
                 });
                 sub_select = SubSelect::Index(n);
+            }
+            "--sub-font-scale" => {
+                i += 1;
+                let v: f32 = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--sub-font-scale requires a number between 0.5 and 3");
+                    std::process::exit(1);
+                });
+                if !v.is_finite() || !(0.5..=3.0).contains(&v) {
+                    eprintln!("--sub-font-scale must be between 0.5 and 3 (got {v})");
+                    std::process::exit(1);
+                }
+                sub_style.font_scale = v;
+            }
+            "--sub-color" => {
+                i += 1;
+                let value = args.get(i).map(String::as_str).unwrap_or_else(|| {
+                    eprintln!("--sub-color requires #RRGGBB");
+                    std::process::exit(1);
+                });
+                sub_style.color = Some(subtitle::parse_hex_color(value).unwrap_or_else(|| {
+                    eprintln!("--sub-color requires #RRGGBB (got {value})");
+                    std::process::exit(1);
+                }));
+            }
+            "--sub-position" => {
+                i += 1;
+                let value = args.get(i).map(String::as_str).unwrap_or_else(|| {
+                    eprintln!("--sub-position requires bottom, top or a row number");
+                    std::process::exit(1);
+                });
+                sub_style.position = SubPosition::parse(value).unwrap_or_else(|| {
+                    eprintln!("--sub-position requires bottom, top or a row number (got {value})");
+                    std::process::exit(1);
+                });
+            }
+            "--sub-delay" => {
+                i += 1;
+                let ms: i64 = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--sub-delay requires a number of milliseconds");
+                    std::process::exit(1);
+                });
+                sub_style.delay = ms as f64 / 1000.0;
             }
             "--seek-at" | "--paused-seek-at" => {
                 let paused = args[i] == "--paused-seek-at";
@@ -615,6 +660,8 @@ fn main() {
     let file = file.unwrap_or_else(|| {
         eprintln!(
             "Usage: oxmpeg-play <input-file> [--scale N] [--sid N | --no-sub]\n\
+             \x20   [--sub-font-scale 0.5..3] [--sub-color '#RRGGBB']\n\
+             \x20   [--sub-position bottom|top|ROW] [--sub-delay MS]\n\
              \x20   [--audio-device NAME | --audio-device list] [--volume 0..100] [--mute]\n\
              \n\
              Scripted seek test (headless, no window or audio device):\n\
@@ -634,12 +681,13 @@ fn main() {
     let result = if seek_test {
         run_seek_test(&file, &seek_cases, seek_tolerance, av_bound)
     } else if sub_test {
-        run_sub_test(&file, sub_select)
+        run_sub_test(&file, sub_select, sub_style)
     } else {
         run(
             &file,
             scale,
             sub_select,
+            sub_style,
             audio_device.as_deref(),
             volume_percent,
             start_muted,
@@ -803,6 +851,7 @@ fn run(
     path: &str,
     initial_scale: Option<usize>,
     sub: SubSelect,
+    sub_style: SubtitleStyle,
     audio_device: Option<&str>,
     volume_percent: f32,
     start_muted: bool,
@@ -999,6 +1048,7 @@ fn run(
         pending_video: VecDeque::new(),
         pending_audio: Vec::new(),
         cues: Vec::new(),
+        sub_style,
         frame_count: 0,
         eof: false,
         audio_playing: false,
@@ -1558,7 +1608,7 @@ fn run_seek_test(
 /// Headless smoke test of the subtitle path: runs the real read/decode
 /// threads, draws cues onto decoded frames inside their PTS window, and
 /// reports what came through. No window and no audio device.
-fn run_sub_test(path: &str, sub: SubSelect) -> oxmpeg_core::Result<()> {
+fn run_sub_test(path: &str, sub: SubSelect, style: SubtitleStyle) -> oxmpeg_core::Result<()> {
     let (ctx, setup) = open_input(path, sub)?;
     if setup.subtitle_idx.is_none() {
         return Err(Error::Other(
@@ -1597,7 +1647,7 @@ fn run_sub_test(path: &str, sub: SubSelect) -> oxmpeg_core::Result<()> {
             match pipeline.video_rx.try_recv() {
                 Ok(mut frame) => {
                     frames += 1;
-                    if subtitle::overlay_subtitles(&mut frame, &cues).is_some() {
+                    if subtitle::overlay_subtitles_with_style(&mut frame, &cues, &style).is_some() {
                         frames_with_cues += 1;
                     }
                     got_data = true;
@@ -1666,8 +1716,9 @@ impl App {
             }
         }
         if added_cue {
-            // Drop cues that ended well before the displayed position.
-            let horizon = self.last_video_pts - 1.0;
+            // Drop cues that ended well before the displayed position. A
+            // positive delay keeps them alive longer, matching the overlay.
+            let horizon = self.last_video_pts - 1.0 - self.sub_style.delay;
             self.cues.retain(|c| c.end >= horizon);
         }
 
@@ -2026,7 +2077,7 @@ impl App {
                     self.last_video_pts = frame.pts_sec;
                     // Draw the subtitle cues covering this frame's PTS into
                     // the YUV planes before the GPU upload.
-                    subtitle::overlay_subtitles(&mut frame, &self.cues);
+                    subtitle::overlay_subtitles_with_style(&mut frame, &self.cues, &self.sub_style);
                     let gpu = self.gpu.as_mut().unwrap();
                     if frame.width != gpu.tex_width || frame.height != gpu.tex_height {
                         gpu.recreate_textures(frame.width, frame.height);
