@@ -107,7 +107,7 @@ ffmpeg_ref = "libavformat/mpegtsenc.c"
 name = "oxmpeg-format-hls"
 path = "formats/oxmpeg-format-hls"
 kind = "format"
-ffmpeg_ref = "libavformat/hlsenc.c"
+ffmpeg_ref = "libavformat/hlsenc.c (muxer), libavformat/hls.c (demuxer)"
 
 [[crate]]
 name = "oxmpeg-format-matroska-mux"
