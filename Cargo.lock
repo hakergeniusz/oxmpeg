@@ -2502,6 +2502,7 @@ dependencies = [
  "oxmpeg-format-gif",
  "oxmpeg-format-h264",
  "oxmpeg-format-hevc",
+ "oxmpeg-format-hls",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
  "oxmpeg-format-mjpeg-demux",
@@ -2667,6 +2668,7 @@ dependencies = [
  "oxmpeg-format-gif",
  "oxmpeg-format-h264",
  "oxmpeg-format-hevc",
+ "oxmpeg-format-hls",
  "oxmpeg-format-ivf",
  "oxmpeg-format-ivf-mux",
  "oxmpeg-format-matroska-mux",
@@ -3462,6 +3464,18 @@ dependencies = [
  "oxmpeg-codec-hevc-ps",
  "oxmpeg-core",
  "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-hls"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-mpegts-demux",
  "tracing",
 ]
 

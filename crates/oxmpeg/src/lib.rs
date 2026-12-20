@@ -112,6 +112,8 @@ use oxmpeg_format_gif as _;
 use oxmpeg_format_mjpeg_demux as _;
 #[cfg(feature = "full")]
 use oxmpeg_format_rawvideo as _;
+#[cfg(feature = "hls")]
+use oxmpeg_format_hls as _;
 #[cfg(feature = "symphonia")]
 use oxmpeg_symphonia as _;
 

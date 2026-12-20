@@ -1,0 +1,22 @@
+[package]
+name = "oxmpeg-format-hls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Apple HTTP Live Streaming (HLS) demuxer (FFmpeg libavformat/hls.c)"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-codec = { workspace = true }
+oxmpeg-format = { workspace = true }
+# HLS segments are usually MPEG-TS; depending on the demuxer links its
+# registration into any binary that uses HLS.
+oxmpeg-format-mpegts-demux = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

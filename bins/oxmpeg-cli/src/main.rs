@@ -80,6 +80,7 @@ use oxmpeg_format_flv_mux as _;
 use oxmpeg_format_gif as _;
 use oxmpeg_format_h264 as _;
 use oxmpeg_format_hevc as _;
+use oxmpeg_format_hls as _;
 use oxmpeg_format_ivf as _;
 use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
