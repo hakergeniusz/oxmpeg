@@ -1,8 +1,9 @@
-//! WavPack lossless decoder, ported from FFmpeg `libavcodec/wavpack.c`.
+//! WavPack decoder, ported from FFmpeg `libavcodec/wavpack.c`.
 //!
-//! Supported: lossless integer PCM (16-bit and 32-bit output, mono, stereo,
-//! false stereo and multichannel block sequences). Hybrid (lossy), floating
-//! point and DSD blocks are reported as unsupported.
+//! Supported: integer PCM (16-bit and 32-bit output), floating-point output
+//! (FLTP), hybrid mode (lossy, or lossless when a correction stream is
+//! supplied), mono, stereo, false stereo and multichannel block sequences.
+//! DSD blocks are reported as unsupported.
 
 use std::collections::VecDeque;
 
@@ -21,7 +22,7 @@ use oxmpeg_core::sample_format::SampleFormat;
 use tracing::{debug, warn};
 
 use crate::bitreader::BitReader;
-use crate::data::wp_exp2;
+use crate::data::{wp_exp2, wp_log2};
 
 /// `MAX_TERMS` from `libavcodec/wavpack.h`.
 const MAX_TERMS: usize = 16;
@@ -35,10 +36,23 @@ const WV_FLOAT_DATA: u32 = 0x0000_0080;
 const WV_FALSE_STEREO: u32 = 0x4000_0000;
 const WV_DSD_DATA: u32 = 0x8000_0000;
 const WV_HYBRID_MODE: u32 = 0x0000_0008;
+const WV_HYBRID_BITRATE: u32 = 0x0000_0200;
 const WV_INITIAL_BLOCK: u32 = 0x0000_0800;
 const WV_FINAL_BLOCK: u32 = 0x0000_1000;
 const WV_SINGLE_BLOCK: u32 = WV_INITIAL_BLOCK | WV_FINAL_BLOCK;
 const WV_MAX_SAMPLES: u32 = 150_000;
+
+// `WV_FLT_*` from `libavcodec/wavpack.h`.
+const WV_FLT_SHIFT_ONES: u32 = 0x01;
+const WV_FLT_SHIFT_SAME: u32 = 0x02;
+const WV_FLT_SHIFT_SENT: u32 = 0x04;
+const WV_FLT_ZERO_SENT: u32 = 0x08;
+const WV_FLT_ZERO_SIGN: u32 = 0x10;
+
+/// `AV_INPUT_BUFFER_PADDING_SIZE`: zero padding FFmpeg guarantees after every
+/// packet buffer, which `wv_get_value_float()` accounts for when deciding
+/// whether a full float can still be read.
+const AV_INPUT_BUFFER_PADDING_SIZE: i32 = 64;
 
 // `enum WP_ID` from wavpack.h.
 const WP_ID_DECTERMS: u8 = 2;
@@ -75,12 +89,14 @@ struct Decorr {
     samples_b: [i32; MAX_TERM],
 }
 
-/// `WvChannel` from `wavpack.h` (the hybrid-only fields are not needed for
-/// lossless decoding).
+/// `WvChannel` from `wavpack.h`.
 #[derive(Clone, Copy, Default)]
 struct WvChannel {
     median: [i32; 3],
     slow_level: i32,
+    error_limit: i32,
+    bitrate_acc: u32,
+    bitrate_delta: u32,
 }
 
 /// Per-block state, equivalent to `WavpackFrameContext`.
@@ -102,6 +118,13 @@ struct FrameContext {
     post_shift: u32,
     /// CRC of the extra bits, from the `WP_ID_EXTRABITS` sub-block.
     crc_extra_bits: u32,
+    hybrid: bool,
+    hybrid_bitrate: bool,
+    hybrid_maxclip: i32,
+    hybrid_minclip: i32,
+    float_flag: u32,
+    float_shift: u32,
+    float_max_exp: i32,
     ch: [WvChannel; 2],
 }
 
@@ -124,6 +147,13 @@ impl FrameContext {
             shift: 0,
             post_shift: 0,
             crc_extra_bits: 0,
+            hybrid: false,
+            hybrid_bitrate: false,
+            hybrid_maxclip: 0,
+            hybrid_minclip: 0,
+            float_flag: 0,
+            float_shift: 0,
+            float_max_exp: 0,
             ch: [WvChannel::default(); 2],
         }
     }
@@ -153,6 +183,47 @@ fn inc_med(c: &mut WvChannel, n: usize) {
 /// `LEVEL_DECAY()` from `wavpack.c`.
 fn level_decay(a: i32) -> i32 {
     a.wrapping_add(0x80) >> 8
+}
+
+/// `update_error_limit()` from `wavpack.c`. Returns `false` where the C
+/// version returns `AVERROR_INVALIDDATA` (bitrate accumulator overflow).
+fn update_error_limit(ctx: &mut FrameContext) -> bool {
+    let mut br = [0i32; 2];
+    let mut sl = [0i32; 2];
+    for i in 0..=usize::from(ctx.stereo_in) {
+        let ch = &mut ctx.ch[i];
+        if ch.bitrate_acc > u32::MAX - ch.bitrate_delta {
+            return false;
+        }
+        ch.bitrate_acc = ch.bitrate_acc.wrapping_add(ch.bitrate_delta);
+        br[i] = (ch.bitrate_acc >> 16) as i32;
+        sl[i] = level_decay(ch.slow_level);
+    }
+    if ctx.stereo_in && ctx.hybrid_bitrate {
+        let balance = (sl[1] - sl[0] + br[1] + 1) >> 1;
+        if balance > br[0] {
+            br[1] = br[0] * 2;
+            br[0] = 0;
+        } else if -balance > br[0] {
+            br[0] *= 2;
+            br[1] = 0;
+        } else {
+            br[1] = br[0] + balance;
+            br[0] -= balance;
+        }
+    }
+    for i in 0..=usize::from(ctx.stereo_in) {
+        if ctx.hybrid_bitrate {
+            ctx.ch[i].error_limit = if sl[i] - br[i] > -0x100 {
+                wp_exp2((sl[i] - br[i] + 0x100) as i16)
+            } else {
+                0
+            };
+        } else {
+            ctx.ch[i].error_limit = wp_exp2(br[i] as i16);
+        }
+    }
+    true
 }
 
 /// `UPDATE_WEIGHT_CLIP()` from `wavpack.h`.
@@ -212,8 +283,7 @@ fn wv_get_value_error(gb: &BitReader<'_>) -> (i32, bool) {
     (0, true)
 }
 
-/// `wv_get_value()` from `wavpack.c`, lossless path only (the hybrid
-/// `error_limit` branch is unreachable because hybrid blocks are rejected).
+/// `wv_get_value()` from `wavpack.c`, including the hybrid error-limit path.
 fn wv_get_value(ctx: &mut FrameContext, gb: &mut BitReader<'_>, channel: usize) -> (i32, bool) {
     let mut c = ctx.ch[channel];
 
@@ -284,6 +354,13 @@ fn wv_get_value(ctx: &mut FrameContext, gb: &mut BitReader<'_>, channel: usize) 
         ctx.zero = i32::from(ctx.one == 0);
     }
 
+    if ctx.hybrid && channel == 0 && !update_error_limit(ctx) {
+        return wv_get_value_error(gb);
+    }
+    // In C, `c` points into `ctx->ch`, so it sees the error limit that
+    // `update_error_limit()` just wrote; refresh the local copy.
+    c = ctx.ch[channel];
+
     let base: i32;
     let add: i32;
     match t {
@@ -315,13 +392,48 @@ fn wv_get_value(ctx: &mut FrameContext, gb: &mut BitReader<'_>, channel: usize) 
             inc_med(&mut c, 2);
         }
     }
-    ctx.ch[channel] = c;
-
-    let ret = base.wrapping_add(get_tail(gb, add as u32) as i32);
-    if gb.bits_left() <= 0 {
-        return wv_get_value_error(gb);
-    }
+    let ret = if c.error_limit == 0 {
+        let ret = base.wrapping_add(get_tail(gb, add as u32) as i32);
+        if gb.bits_left() <= 0 {
+            return wv_get_value_error(gb);
+        }
+        ret
+    } else {
+        // Hybrid: binary-search the tail instead of reading it.
+        let mut base = base;
+        let mut add = add;
+        let mut mid = ((base as u32)
+            .wrapping_mul(2)
+            .wrapping_add(add as u32)
+            .wrapping_add(1)
+            >> 1) as i32;
+        while add > c.error_limit {
+            if gb.bits_left() <= 0 {
+                return wv_get_value_error(gb);
+            }
+            if gb.get_bits1() != 0 {
+                add = add.wrapping_sub(mid.wrapping_sub(base));
+                base = mid;
+            } else {
+                add = mid.wrapping_sub(base).wrapping_sub(1);
+            }
+            mid = ((base as u32)
+                .wrapping_mul(2)
+                .wrapping_add(add as u32)
+                .wrapping_add(1)
+                >> 1) as i32;
+        }
+        mid
+    };
     let sign = gb.get_bits1();
+    if ctx.hybrid_bitrate {
+        let decay = level_decay(c.slow_level);
+        c.slow_level = c
+            .slow_level
+            .wrapping_add(wp_log2(ret as u32))
+            .wrapping_sub(decay);
+    }
+    ctx.ch[channel] = c;
     if sign != 0 {
         (!ret, false)
     } else {
@@ -355,15 +467,175 @@ fn wv_get_value_integer(
         .wrapping_shl(ctx.shift)
         .wrapping_sub(bit);
 
-    (bit.wrapping_shl(ctx.post_shift)) as i32
+    if ctx.hybrid {
+        bit = (bit as i32).clamp(ctx.hybrid_minclip, ctx.hybrid_maxclip) as u32;
+    }
+
+    bit.wrapping_shl(ctx.post_shift) as i32
+}
+
+/// `wv_get_value_float()` from `wavpack.c`: turn the decorrelated integer
+/// value into an IEEE-754 float, consuming mantissa/exponent/sign bits from
+/// the extra-bits stream when the FLOATINFO flags ask for them.
+fn wv_get_value_float(
+    ctx: &FrameContext,
+    crc: &mut u32,
+    mut s: i32,
+    mut extra: Option<&mut BitReader<'_>>,
+) -> f32 {
+    let mut sign: u32;
+    let mut exp = ctx.float_max_exp;
+
+    if extra.is_some() {
+        let max_bits = 1 + 23 + 8 + 1;
+        let left_bits = extra.as_ref().map(|gb| gb.bits_left()).unwrap_or(0);
+        // FFmpeg's packet buffers are padded with zeros, so reads past the
+        // end are safe up to the padding size.
+        if left_bits + 8 * AV_INPUT_BUFFER_PADDING_SIZE < max_bits {
+            return 0.0;
+        }
+    }
+
+    if s != 0 {
+        s = s.wrapping_mul((1u32 << ctx.float_shift) as i32);
+        sign = u32::from(s < 0);
+        if s < 0 {
+            s = s.wrapping_neg();
+        }
+        if s as u32 >= 0x100_0000 {
+            if let Some(gb) = extra.as_deref_mut()
+                && gb.get_bits1() != 0
+            {
+                s = gb.get_bits(23) as i32;
+            } else {
+                s = 0;
+            }
+            exp = 255;
+        } else if exp != 0 {
+            let mut shift = 23 - av_log2(s as u32) as i32;
+            exp = ctx.float_max_exp;
+            if exp <= shift {
+                exp -= 1;
+                shift = exp;
+            }
+            exp -= shift;
+
+            if shift != 0 {
+                s = ((s as u32) << shift) as i32;
+                if ctx.float_flag & WV_FLT_SHIFT_ONES != 0
+                    || (extra.is_some()
+                        && ctx.float_flag & WV_FLT_SHIFT_SAME != 0
+                        && extra.as_deref_mut().map(|gb| gb.get_bits1()).unwrap_or(0) != 0)
+                {
+                    s |= (1i32 << shift) - 1;
+                } else if ctx.float_flag & WV_FLT_SHIFT_SENT != 0
+                    && let Some(gb) = extra.as_deref_mut()
+                {
+                    s |= gb.get_bits(shift as u32) as i32;
+                }
+            }
+        } else {
+            exp = ctx.float_max_exp;
+        }
+        s &= 0x7f_ffff;
+    } else {
+        sign = 0;
+        exp = 0;
+        if let Some(gb) = extra
+            && ctx.float_flag & WV_FLT_ZERO_SENT != 0
+        {
+            if gb.get_bits1() != 0 {
+                s = gb.get_bits(23) as i32;
+                if ctx.float_max_exp >= 25 {
+                    exp = gb.get_bits(8) as i32;
+                }
+                sign = gb.get_bits1();
+            } else if ctx.float_flag & WV_FLT_ZERO_SIGN != 0 {
+                sign = gb.get_bits1();
+            }
+        }
+    }
+
+    *crc = crc
+        .wrapping_mul(27)
+        .wrapping_add((s as u32).wrapping_mul(9))
+        .wrapping_add((exp as u32).wrapping_mul(3))
+        .wrapping_add(sign);
+
+    f32::from_bits((sign << 31) | ((exp as u32) << 23) | (s as u32))
+}
+
+/// One decoded channel plane, typed by the decoder's output format.
+#[derive(Clone)]
+enum PlaneBuf {
+    Int(Vec<i32>),
+    Float(Vec<f32>),
+}
+
+impl PlaneBuf {
+    fn with_capacity(format: SampleFormat, capacity: usize) -> Self {
+        if format == SampleFormat::Fltp {
+            Self::Float(Vec::with_capacity(capacity))
+        } else {
+            Self::Int(Vec::with_capacity(capacity))
+        }
+    }
+
+    fn push_int(&mut self, value: i32) {
+        match self {
+            Self::Int(samples) => samples.push(value),
+            Self::Float(_) => unreachable!("integer sample for a float plane"),
+        }
+    }
+
+    fn push_float(&mut self, value: f32) {
+        match self {
+            Self::Float(samples) => samples.push(value),
+            Self::Int(_) => unreachable!("float sample for an integer plane"),
+        }
+    }
+
+    /// `memset()` of the samples a truncated block did not produce.
+    fn resize_zero(&mut self, len: usize) {
+        match self {
+            Self::Int(samples) => samples.resize(len, 0),
+            Self::Float(samples) => samples.resize(len, 0.0),
+        }
+    }
+
+    fn to_frame_plane(&self, format: SampleFormat) -> FramePlane {
+        let mut bytes = Vec::new();
+        match self {
+            Self::Int(samples) => {
+                bytes.reserve(samples.len() * format.bytes_per_sample());
+                for &s in samples {
+                    match format {
+                        SampleFormat::S16p => bytes.extend_from_slice(&(s as i16).to_le_bytes()),
+                        _ => bytes.extend_from_slice(&s.to_le_bytes()),
+                    }
+                }
+            }
+            Self::Float(samples) => {
+                bytes.reserve(samples.len() * 4);
+                for s in samples {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
+        FramePlane {
+            buffer: Buffer::from_slice(&bytes),
+            offset: 0,
+            linesize: bytes.len(),
+        }
+    }
 }
 
 /// `wv_unpack_stereo()` from `wavpack.c`.
 fn wv_unpack_stereo(
     ctx: &mut FrameContext,
     gb: &mut BitReader<'_>,
-    dst_l: &mut Vec<i32>,
-    dst_r: &mut Vec<i32>,
+    dst_l: &mut PlaneBuf,
+    dst_r: &mut PlaneBuf,
     sample_fmt: SampleFormat,
     mut extra: Option<&mut BitReader<'_>>,
 ) {
@@ -523,18 +795,17 @@ fn wv_unpack_stereo(
             .wrapping_mul(3)
             .wrapping_add(r as u32);
 
-        dst_l.push(wv_get_value_integer(
-            ctx,
-            &mut crc_extra_bits,
-            extra.as_deref_mut(),
-            l as u32,
-        ));
-        dst_r.push(wv_get_value_integer(
-            ctx,
-            &mut crc_extra_bits,
-            extra.as_deref_mut(),
-            r as u32,
-        ));
+        if sample_fmt == SampleFormat::Fltp {
+            let l = wv_get_value_float(ctx, &mut crc_extra_bits, l, extra.as_deref_mut());
+            let r = wv_get_value_float(ctx, &mut crc_extra_bits, r, extra.as_deref_mut());
+            dst_l.push_float(l);
+            dst_r.push_float(r);
+        } else {
+            let l = wv_get_value_integer(ctx, &mut crc_extra_bits, extra.as_deref_mut(), l as u32);
+            let r = wv_get_value_integer(ctx, &mut crc_extra_bits, extra.as_deref_mut(), r as u32);
+            dst_l.push_int(l);
+            dst_r.push_int(r);
+        }
         count += 1;
         if count >= ctx.samples {
             break;
@@ -542,8 +813,8 @@ fn wv_unpack_stereo(
     }
 
     if last && count < ctx.samples {
-        dst_l.resize(ctx.samples, 0);
-        dst_r.resize(ctx.samples, 0);
+        dst_l.resize_zero(ctx.samples);
+        dst_r.resize_zero(ctx.samples);
     }
 
     if crc != ctx.crc {
@@ -564,7 +835,7 @@ fn wv_unpack_stereo(
 fn wv_unpack_mono(
     ctx: &mut FrameContext,
     gb: &mut BitReader<'_>,
-    dst: &mut Vec<i32>,
+    dst: &mut PlaneBuf,
     sample_fmt: SampleFormat,
     mut extra: Option<&mut BitReader<'_>>,
 ) {
@@ -628,12 +899,13 @@ fn wv_unpack_mono(
         pos = (pos + 1) & 7;
         crc = crc.wrapping_mul(3).wrapping_add(t as u32);
 
-        dst.push(wv_get_value_integer(
-            ctx,
-            &mut crc_extra_bits,
-            extra.as_deref_mut(),
-            t as u32,
-        ));
+        if sample_fmt == SampleFormat::Fltp {
+            let t = wv_get_value_float(ctx, &mut crc_extra_bits, t, extra.as_deref_mut());
+            dst.push_float(t);
+        } else {
+            let t = wv_get_value_integer(ctx, &mut crc_extra_bits, extra.as_deref_mut(), t as u32);
+            dst.push_int(t);
+        }
         count += 1;
         if count >= ctx.samples {
             break;
@@ -641,7 +913,7 @@ fn wv_unpack_mono(
     }
 
     if last && count < ctx.samples {
-        dst.resize(ctx.samples, 0);
+        dst.resize_zero(ctx.samples);
     }
 
     if crc != ctx.crc {
@@ -715,7 +987,7 @@ fn le32(data: &[u8]) -> u32 {
 /// Output of decoding one WavPack block.
 struct BlockOutput {
     /// Decoded channel planes, one per output channel covered by the block.
-    planes: Vec<Vec<i32>>,
+    planes: Vec<PlaneBuf>,
     /// Channel offset after the block.
     ch_offset: u32,
 }
@@ -741,7 +1013,7 @@ impl WavpackDecoder {
                 media_type: MediaType::Audio,
                 name: "wavpack",
                 long_name: "WavPack",
-                properties: CodecProperties::LOSSLESS,
+                properties: CodecProperties::LOSSLESS.union(CodecProperties::LOSSY),
                 profiles: &[],
             },
             output_queue: VecDeque::new(),
@@ -769,7 +1041,7 @@ impl WavpackDecoder {
         let mut buf = data;
         let mut buf_size = data.len();
         let mut ch_offset = 0u32;
-        let mut planes: Vec<Vec<i32>> = Vec::new();
+        let mut planes: Vec<PlaneBuf> = Vec::new();
         let mut sample_fmt = SampleFormat::None;
 
         while buf_size > WV_HEADER_SIZE {
@@ -806,7 +1078,10 @@ impl WavpackDecoder {
         frame.duration = i64::from(samples);
         frame.time_base = self.time_base;
         if let FrameData::Audio(ref mut audio) = frame.data {
-            audio.planes = planes.iter().map(|p| plane_bytes(p, sample_fmt)).collect();
+            audio.planes = planes
+                .iter()
+                .map(|p| p.to_frame_plane(sample_fmt))
+                .collect();
         }
         self.output_queue.push_back(frame);
         Ok(())
@@ -832,10 +1107,9 @@ impl WavpackDecoder {
         if frame_flags & WV_DSD_DATA != 0 {
             return Err(Error::PatchwelcomeNotImplemented);
         }
-        if frame_flags & WV_FLOAT_DATA != 0 {
-            return Err(Error::PatchwelcomeNotImplemented);
-        }
-        let sample_fmt = if frame_flags & 0x03 <= 1 {
+        let sample_fmt = if frame_flags & WV_FLOAT_DATA != 0 {
+            SampleFormat::Fltp
+        } else if frame_flags & 0x03 <= 1 {
             SampleFormat::S16p
         } else {
             SampleFormat::S32p
@@ -852,9 +1126,6 @@ impl WavpackDecoder {
         let stereo_in = frame_flags & WV_FALSE_STEREO == 0 && stereo;
         let joint = frame_flags & WV_JOINT_STEREO != 0;
         let hybrid = frame_flags & WV_HYBRID_MODE != 0;
-        if hybrid {
-            return Err(Error::PatchwelcomeNotImplemented);
-        }
         let post_shift = bpp * 8 - orig_bpp as i32 + ((frame_flags >> 13) & 0x1f) as i32;
         if !(0..=31).contains(&post_shift) {
             return Err(Error::InvalidData);
@@ -868,6 +1139,10 @@ impl WavpackDecoder {
         ctx.crc = crc;
         ctx.samples = samples as usize;
         ctx.post_shift = post_shift as u32;
+        ctx.hybrid = hybrid;
+        ctx.hybrid_bitrate = frame_flags & WV_HYBRID_BITRATE != 0;
+        ctx.hybrid_maxclip = ((1i64 << (orig_bpp - 1)) - 1) as i32;
+        ctx.hybrid_minclip = ((-1i64) << (orig_bpp - 1)) as i32;
 
         let mut got_terms = false;
         let mut got_weights = false;
@@ -875,6 +1150,8 @@ impl WavpackDecoder {
         let mut got_entropy = false;
         let mut got_pcm = false;
         let mut got_extra_bits = false;
+        let mut got_float = false;
+        let mut got_hybrid = false;
         let mut crc_extra_bits = 0u32;
         let mut pcm_gb: Option<BitReader<'_>> = None;
         let mut extra_gb: Option<BitReader<'_>> = None;
@@ -993,13 +1270,46 @@ impl WavpackDecoder {
                     got_entropy = true;
                 }
                 WP_ID_HYBRID => {
-                    // Hybrid streams are rejected above; consume like the
-                    // default case so the metadata walk stays in sync.
-                    gbc.skip(ssize as usize);
+                    if ctx.hybrid_bitrate {
+                        for i in 0..=usize::from(stereo_in) {
+                            ctx.ch[i].slow_level = wp_exp2(gbc.get_le16() as i16);
+                            size -= 2;
+                        }
+                    }
+                    for i in 0..=usize::from(stereo_in) {
+                        ctx.ch[i].bitrate_acc = u32::from(gbc.get_le16()) << 16;
+                        size -= 2;
+                    }
+                    if size > 0 {
+                        for i in 0..=usize::from(stereo_in) {
+                            ctx.ch[i].bitrate_delta = wp_exp2(gbc.get_le16() as i16) as u32;
+                        }
+                    } else {
+                        for i in 0..=usize::from(stereo_in) {
+                            ctx.ch[i].bitrate_delta = 0;
+                        }
+                    }
+                    got_hybrid = true;
                 }
                 WP_ID_FLOATINFO => {
-                    // Floating point streams are rejected above.
-                    gbc.skip(ssize as usize);
+                    if size != 4 {
+                        debug!("wavpack: invalid FLOATINFO, size = {size}");
+                        gbc.skip(ssize as usize);
+                        continue 'meta;
+                    }
+                    ctx.float_flag = u32::from(gbc.get_byte());
+                    ctx.float_shift = u32::from(gbc.get_byte());
+                    ctx.float_max_exp = i32::from(gbc.get_byte());
+                    if ctx.float_shift > 31 {
+                        debug!(
+                            "wavpack: invalid FLOATINFO, shift = {} (> 31)",
+                            ctx.float_shift
+                        );
+                        ctx.float_shift = 0;
+                        continue 'meta;
+                    }
+                    got_float = true;
+                    gbc.skip(1);
                 }
                 WP_ID_INT32INFO => {
                     if size != 4 {
@@ -1041,6 +1351,15 @@ impl WavpackDecoder {
                         ctx.or = 0;
                         ctx.shift = 0;
                         continue 'meta;
+                    }
+                    // The original WavPack decoder forces 32-bit lossy sound
+                    // to be treated as 24-bit in order to have proper
+                    // clipping.
+                    if ctx.hybrid && bpp == 4 && ctx.post_shift < 8 && ctx.shift > 8 {
+                        ctx.post_shift += 8;
+                        ctx.shift -= 8;
+                        ctx.hybrid_maxclip >>= 8;
+                        ctx.hybrid_minclip >>= 8;
                     }
                 }
                 WP_ID_DATA => {
@@ -1111,6 +1430,14 @@ impl WavpackDecoder {
         if got_pcm {
             if !got_terms || !got_weights || !got_samples || !got_entropy {
                 debug!("wavpack: incomplete block (missing decorrelation or entropy info)");
+                return Err(Error::InvalidData);
+            }
+            if ctx.hybrid && !got_hybrid {
+                debug!("wavpack: hybrid config not found");
+                return Err(Error::InvalidData);
+            }
+            if !got_float && sample_fmt == SampleFormat::Fltp {
+                debug!("wavpack: float information not found");
                 return Err(Error::InvalidData);
             }
             if got_extra_bits && sample_fmt != SampleFormat::Fltp {
@@ -1184,8 +1511,8 @@ impl WavpackDecoder {
         } else {
             None
         };
-        let mut planes: Vec<Vec<i32>> = (0..(1 + usize::from(stereo)))
-            .map(|_| Vec::with_capacity(samples as usize))
+        let mut planes: Vec<PlaneBuf> = (0..(1 + usize::from(stereo)))
+            .map(|_| PlaneBuf::with_capacity(sample_fmt, samples as usize))
             .collect();
 
         if stereo_in {
@@ -1235,22 +1562,6 @@ fn default_layout(channels: i32) -> ChannelLayout {
     }
 }
 
-/// Pack decoded samples into a frame plane in the decoder's output format.
-fn plane_bytes(samples: &[i32], format: SampleFormat) -> FramePlane {
-    let mut bytes = Vec::with_capacity(samples.len() * format.bytes_per_sample());
-    for &s in samples {
-        match format {
-            SampleFormat::S16p => bytes.extend_from_slice(&(s as i16).to_le_bytes()),
-            _ => bytes.extend_from_slice(&s.to_le_bytes()),
-        }
-    }
-    FramePlane {
-        buffer: Buffer::from_slice(&bytes),
-        offset: 0,
-        linesize: bytes.len(),
-    }
-}
-
 impl Decoder for WavpackDecoder {
     fn send_packet(&mut self, packet: Option<&Packet>) -> Result<()> {
         let Some(packet) = packet else {
@@ -1292,7 +1603,7 @@ impl DecoderFactory for WavpackDecoderFactory {
             long_name: "WavPack",
             media_type: MediaType::Audio,
             capabilities: CodecCapabilities::DR1.union(CodecCapabilities::CHANNEL_CONF),
-            properties: CodecProperties::LOSSLESS,
+            properties: CodecProperties::LOSSLESS.union(CodecProperties::LOSSY),
             priority: 100,
         };
         &DESC
