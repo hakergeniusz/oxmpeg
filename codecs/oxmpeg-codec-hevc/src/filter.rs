@@ -3,6 +3,7 @@
 //! FFmpeg reference: `libavcodec/hevc/filter.c`
 //! (`deblocking_filter_CTB`, `sao_filter_CTB`, `copy_CTB_to_hv`) and
 //! `libavcodec/h26x/h2656_{deblock,sao}_template.c`.
+#![allow(unsafe_code)] // CTB-row wavefront sharing, documented at `FilterShared`
 
 use oxmpeg_codec_hevc_dsp as dsp;
 use oxmpeg_codec_hevc_dsp::sao::{
@@ -12,7 +13,12 @@ use oxmpeg_codec_hevc_ps::{Pps, Sps};
 use oxmpeg_codec_hevc_refs::{Mv, MvField, PredFlag, RefPicList};
 use oxmpeg_core::Result;
 
+use std::cell::UnsafeCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::picture::Picture;
+use crate::threading::{RowProgress, decode_thread_count};
 
 /// Apply deblocking to all CTBs, then SAO to all CTBs. FFmpeg's one-CTB delay
 /// guarantees that deblocking of a CTB is complete before SAO of that CTB
@@ -26,6 +32,12 @@ pub fn filter_picture(
     let ctb_size = 1i32 << sps.log2_ctb_size;
 
     restore_pcm_boundary_strengths(pic, sps, rpl, pps);
+    // A CTB-row wavefront is only worth its thread setup for pictures with
+    // several CTB rows; see `threading.rs` for the model.
+    let threads = decode_thread_count().min(sps.ctb_height as usize);
+    if threads > 1 && sps.ctb_height >= 4 {
+        return filter_picture_wavefront(pic, sps, pps, threads);
+    }
     for ry in 0..sps.ctb_height as i32 {
         for rx in 0..sps.ctb_width as i32 {
             let ctb = (ry * sps.ctb_width as i32 + rx) as usize;
@@ -56,46 +68,7 @@ pub fn filter_picture(
         // CTB when pcm_loop_filter_disabled (or transquant_bypass) is set:
         // SAO must not change I_PCM samples. Save them before the SAO pass
         // and write them back after it.
-        let pcmf = (sps.pcm_enabled && sps.pcm.pcm_loop_filter_disabled)
-            || pps.transquant_bypass_enable_flag;
-        let mut pcm_saved: Vec<(usize, usize, u16)> = Vec::new();
-        if pcmf {
-            let min_pu = 1usize << sps.log2_min_pu_size;
-            let comp_count = if sps.chroma_format_idc != 0 { 3 } else { 1 };
-            for py in 0..sps.min_pu_height as usize {
-                for px in 0..pic.min_pu_width {
-                    if pic
-                        .is_pcm
-                        .get(py * pic.min_pu_width + px)
-                        .copied()
-                        .unwrap_or(0)
-                        == 0
-                    {
-                        continue;
-                    }
-                    let x0 = px << sps.log2_min_pu_size;
-                    let y0 = py << sps.log2_min_pu_size;
-                    for c in 0..comp_count {
-                        let (hs, vs) = if c == 0 {
-                            (0, 0)
-                        } else {
-                            (sps.hshift[c], sps.vshift[c])
-                        };
-                        let (pw, ph) = pic.plane_size[c];
-                        for j in 0..(min_pu >> vs) {
-                            for i in 0..(min_pu >> hs) {
-                                let x = (x0 >> hs) + i;
-                                let y = (y0 >> vs) + j;
-                                if x < pw && y < ph {
-                                    let idx = pic.index(c, x, y);
-                                    pcm_saved.push((c, idx, pic.planes[c][idx]));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let pcm_saved = save_pcm_samples(pic, sps, pps);
 
         // FFmpeg's `hevcdec.c:150-166` allocates one `sao_pixel_buffer_h/v`
         // pair per component. Each plane has its own width/height, so a
@@ -122,11 +95,266 @@ pub fn filter_picture(
                 )?;
             }
         }
-        for (c, idx, value) in pcm_saved {
-            pic.planes[c][idx] = value;
-        }
+        restore_pcm_samples(pic, &pcm_saved);
     }
     Ok(())
+}
+
+/// Collect the I_PCM / transquant-bypass samples that SAO must not change
+/// (`restore_tqb_pixels()` in FFmpeg's `sao_filter_CTB`).
+fn save_pcm_samples(pic: &Picture, sps: &Sps, pps: &Pps) -> Vec<(usize, usize, u16)> {
+    let pcmf =
+        (sps.pcm_enabled && sps.pcm.pcm_loop_filter_disabled) || pps.transquant_bypass_enable_flag;
+    let mut saved: Vec<(usize, usize, u16)> = Vec::new();
+    if !pcmf {
+        return saved;
+    }
+    let min_pu = 1usize << sps.log2_min_pu_size;
+    let comp_count = if sps.chroma_format_idc != 0 { 3 } else { 1 };
+    for py in 0..sps.min_pu_height as usize {
+        for px in 0..pic.min_pu_width {
+            if pic
+                .is_pcm
+                .get(py * pic.min_pu_width + px)
+                .copied()
+                .unwrap_or(0)
+                == 0
+            {
+                continue;
+            }
+            let x0 = px << sps.log2_min_pu_size;
+            let y0 = py << sps.log2_min_pu_size;
+            for c in 0..comp_count {
+                let (hs, vs) = if c == 0 {
+                    (0, 0)
+                } else {
+                    (sps.hshift[c], sps.vshift[c])
+                };
+                let (pw, ph) = pic.plane_size[c];
+                for j in 0..(min_pu >> vs) {
+                    for i in 0..(min_pu >> hs) {
+                        let x = (x0 >> hs) + i;
+                        let y = (y0 >> vs) + j;
+                        if x < pw && y < ph {
+                            let idx = pic.index(c, x, y);
+                            saved.push((c, idx, pic.planes[c][idx]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    saved
+}
+
+/// Write back the samples collected by [`save_pcm_samples`].
+fn restore_pcm_samples(pic: &mut Picture, saved: &[(usize, usize, u16)]) {
+    for &(c, idx, value) in saved {
+        pic.planes[c][idx] = value;
+    }
+}
+
+/// CTB-row wavefront over the deblock and SAO passes.
+///
+/// Each pass runs up to `threads` workers, one CTB row at a time. Before
+/// touching CTB `(row, col)` a worker waits until row `row - 1` has finished
+/// `col + 1` (`RowProgress`), which is FFmpeg's one-CTB delay: the samples,
+/// saved SAO borders and SAO parameters this CTB reads from the row above,
+/// and the samples its top-edge deblocking writes into that row, all belong
+/// to CTBs the row above has already finished. The two passes stay
+/// sequential (all deblocking before any SAO), exactly like the serial path,
+/// so every CTB sees the same samples in both.
+fn filter_picture_wavefront(pic: &mut Picture, sps: &Sps, pps: &Pps, threads: usize) -> Result<()> {
+    let ctb_w = sps.ctb_width as usize;
+    let ctb_h = sps.ctb_height as usize;
+    let ctb_size = 1i32 << sps.log2_ctb_size;
+
+    // Pass 1: deblocking. Writes plane samples only; every table it reads is
+    // complete before `filter_picture` runs.
+    {
+        let shared = FilterShared {
+            pic: UnsafeCell::new(pic),
+            sao_h: UnsafeCell::new(Vec::new()),
+            sao_v: UnsafeCell::new(Vec::new()),
+            progress: RowProgress::new(ctb_h, ctb_w),
+            ctb_height: ctb_h,
+        };
+        run_row_wavefront(&shared, threads, |shared, row| {
+            for rx in 0..ctb_w {
+                shared.progress.wait(row, rx);
+                // SAFETY: this worker owns CTB `(row, rx)`; the wavefront
+                // wait above guarantees that the row above is finished with
+                // every CTB whose samples this one reads or writes, and the
+                // picture is filtered in CTB order within a row.
+                let pic = unsafe { shared.pic_mut() };
+                let ctb = row * ctb_w + rx;
+                let (left_beta, left_tc) = if rx > 0 {
+                    (pic.deblock_beta[ctb - 1], pic.deblock_tc[ctb - 1])
+                } else {
+                    (0, 0)
+                };
+                let res = deblock_ctb(
+                    pic,
+                    sps,
+                    pps,
+                    rx as i32 * ctb_size,
+                    row as i32 * ctb_size,
+                    pic.deblock_beta[ctb],
+                    pic.deblock_tc[ctb],
+                    left_beta,
+                    left_tc,
+                );
+                shared.progress.publish(row, rx);
+                res?;
+            }
+            Ok(())
+        })?;
+    }
+
+    // Pass 2: SAO. Writes plane samples of its own CTB and its own `sao`
+    // parameters; neighbours only read saved borders published by the
+    // wavefront.
+    if sps.sao_enabled {
+        let pcm_saved = save_pcm_samples(pic, sps, pps);
+        // FFmpeg's `hevcdec.c:150-166` allocates one `sao_pixel_buffer_h/v`
+        // pair per component; each plane has its own width/height.
+        let comp_count = if sps.chroma_format_idc != 0 { 3 } else { 1 };
+        let mut sao_h = Vec::with_capacity(comp_count);
+        let mut sao_v = Vec::with_capacity(comp_count);
+        for c in 0..comp_count {
+            let (pw, ph) = pic.plane_size[c];
+            sao_h.push(vec![0u16; pw * 2 * ctb_h]);
+            sao_v.push(vec![0u16; ph * 2 * ctb_w]);
+        }
+        {
+            let shared = FilterShared {
+                pic: UnsafeCell::new(pic),
+                sao_h: UnsafeCell::new(sao_h),
+                sao_v: UnsafeCell::new(sao_v),
+                progress: RowProgress::new(ctb_h, ctb_w),
+                ctb_height: ctb_h,
+            };
+            run_row_wavefront(&shared, threads, |shared, row| {
+                for rx in 0..ctb_w {
+                    shared.progress.wait(row, rx);
+                    // SAFETY: as in the deblock pass. `sao_ctb` writes only
+                    // CTB `(row, rx)` samples, `sao[row * ctb_w + rx]` and
+                    // the saved-border segments of this CTB; the row above
+                    // is finished with all of those for `col <= rx + 1`.
+                    let pic = unsafe { shared.pic_mut() };
+                    let sao_h = unsafe { shared.sao_h_mut() };
+                    let sao_v = unsafe { shared.sao_v_mut() };
+                    let res = sao_ctb(
+                        pic,
+                        sps,
+                        pps,
+                        sao_h,
+                        sao_v,
+                        rx as i32 * ctb_size,
+                        row as i32 * ctb_size,
+                    );
+                    shared.progress.publish(row, rx);
+                    res?;
+                }
+                Ok(())
+            })?;
+        }
+        restore_pcm_samples(pic, &pcm_saved);
+    }
+    Ok(())
+}
+
+/// The picture and saved SAO borders, shared by the wavefront workers.
+///
+/// SAFETY: concurrent access is mediated by [`RowProgress`]: a worker owns
+/// CTB `(row, col)` exclusively once `progress.wait(row, col)` returns, and
+/// the wavefront dependency makes every cross-row read/write target a CTB the
+/// row above has finished. Writes from different workers are therefore to
+/// disjoint samples, table entries and border segments. As with the H.264
+/// decoder's `SharedPicture` (docs/SAFETY_AUDIT.md), the references handed
+/// out cover the whole struct while the actual accesses are disjoint.
+struct FilterShared<'a> {
+    pic: UnsafeCell<&'a mut Picture>,
+    sao_h: UnsafeCell<Vec<Vec<u16>>>,
+    sao_v: UnsafeCell<Vec<Vec<u16>>>,
+    progress: RowProgress,
+    ctb_height: usize,
+}
+
+// SAFETY: every field access goes through the wavefront contract above;
+// `RowProgress` is atomic and `UnsafeCell` is the only interior mutability,
+// handed out exclusively per CTB.
+unsafe impl Sync for FilterShared<'_> {}
+
+impl FilterShared<'_> {
+    /// # Safety
+    ///
+    /// The caller must be the worker that passed `progress.wait(row, col)`
+    /// for the CTB it is about to touch, and must not keep the reference
+    /// across its `progress.publish`.
+    #[allow(clippy::mut_from_ref)] // sole-writer capability of the wavefront
+    unsafe fn pic_mut(&self) -> &mut Picture {
+        // SAFETY: `UnsafeCell::get` is non-null and points at the live
+        // picture borrowed for the scope; the wavefront gives this worker
+        // exclusive access to the CTB it touches.
+        unsafe { &mut **self.pic.get() }
+    }
+
+    /// # Safety
+    ///
+    /// As [`Self::pic_mut`]; additionally the caller owns the saved-border
+    /// segments of its CTB.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn sao_h_mut(&self) -> &mut [Vec<u16>] {
+        // SAFETY: as in `pic_mut`.
+        unsafe { &mut *self.sao_h.get() }
+    }
+
+    /// # Safety
+    ///
+    /// As [`Self::sao_h_mut`].
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn sao_v_mut(&self) -> &mut [Vec<u16>] {
+        // SAFETY: as in `pic_mut`.
+        unsafe { &mut *self.sao_v.get() }
+    }
+}
+
+/// Run `f(shared, row)` for every CTB row on `threads` workers.
+///
+/// Rows are handed out dynamically. A failing row is aborted (its progress is
+/// set to the row length) so rows below cannot wait forever; the first error
+/// is returned after every worker has stopped.
+fn run_row_wavefront<F>(shared: &FilterShared<'_>, threads: usize, f: F) -> Result<()>
+where
+    F: Fn(&FilterShared<'_>, usize) -> Result<()> + Sync,
+{
+    let next_row = AtomicUsize::new(0);
+    let error: Mutex<Option<oxmpeg_core::Error>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let row = next_row.fetch_add(1, Ordering::Relaxed);
+                    if row >= shared.ctb_height {
+                        break;
+                    }
+                    if let Err(e) = f(shared, row) {
+                        shared.progress.abort(row);
+                        let mut slot = error.lock().unwrap_or_else(|p| p.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    match error.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Replay FFmpeg's incremental filtering for an incomplete picture.
