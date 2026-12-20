@@ -77,6 +77,7 @@ oxmpeg-filter-format = { workspace = true }
 oxmpeg-filter-crop = { workspace = true }
 oxmpeg-filter-fade = { workspace = true }
 oxmpeg-filter-hflip = { workspace = true }
+oxmpeg-filter-hue = { workspace = true }
 oxmpeg-filter-vflip = { workspace = true }
 oxmpeg-filter-pad = { workspace = true }
 oxmpeg-filter-transpose = { workspace = true }

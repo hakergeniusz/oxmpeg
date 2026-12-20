@@ -683,6 +683,23 @@ fn video_filter_chains_are_parsed_into_named_options() {
             args: vec![("w".into(), "100".into()), ("h".into(), "80".into())],
         }]
     );
+    assert_eq!(
+        parse_filter_chain("hue=h=90:s=1.5", true).unwrap(),
+        vec![FilterSpec {
+            name: "hue".into(),
+            args: vec![("h".into(), "90".into()), ("s".into(), "1.5".into())],
+        }]
+    );
+    assert_eq!(
+        parse_filter_chain("eq=contrast=2:brightness=0.3", true).unwrap(),
+        vec![FilterSpec {
+            name: "eq".into(),
+            args: vec![
+                ("contrast".into(), "2".into()),
+                ("brightness".into(), "0.3".into()),
+            ],
+        }]
+    );
     assert_eq!(parse_filter_chain("anull,copy", false).unwrap().len(), 2);
 }
 
@@ -727,6 +744,7 @@ fn unsupported_filter_chains_fail_clearly() {
         ("transpose=dir=banana", true),
         ("fps=abc", true),
         ("hflip=x", true),
+        ("hue=z=1", true),
         ("crop=w=1:bogus=2", true),
         ("hflip", false),
         ("", true),
