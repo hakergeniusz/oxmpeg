@@ -71,9 +71,9 @@ release time.
 - Measured status, conformance and performance documents refreshed (`aff605af`, `05e4f6fe`, `10dfc740`, `71be9d3f`, `b0f021b8`, `285d5a35`)
 - H.264 encoder reference audit recorded in `CREDITS.md` (`416e04c9`); Opus decoder figures and crate references corrected (`c1156c71`)
 
-## Unreleased (since v0.3.0)
+## v0.4.0 - 2026-12-20
 
-Work merged into `main` after the v0.3.0 tag. Release date not decided.
+Work merged into `main` after the v0.3.0 tag.
 
 ### Codecs / decoders
 
