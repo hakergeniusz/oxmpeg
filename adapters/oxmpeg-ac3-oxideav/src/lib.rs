@@ -18,6 +18,7 @@ use oxmpeg_codec::descriptor::{CodecCapabilities, CodecProperties};
 use oxmpeg_codec::encoder::{Encoder as WEncoder, EncoderBuilder};
 use oxmpeg_codec::registry::{DecoderFactory, EncoderFactory};
 use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::channel_layout::{Channel, ChannelLayout};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{Frame as WFrame, FrameData, FramePlane};
@@ -68,6 +69,7 @@ fn encoder_params(b: &EncoderBuilder) -> OParams {
     p.sample_rate = Some(b.sample_rate);
     p.channels = Some(b.channel_layout.nb_channels.max(1) as u16);
     p.sample_format = Some(OSample::S16);
+    p.channel_layout = oxideav_layout(&b.channel_layout);
     if b.bit_rate > 0 {
         p.bit_rate = Some(b.bit_rate as u64);
     }
@@ -75,6 +77,118 @@ fn encoder_params(b: &EncoderBuilder) -> OParams {
         p.options.insert(k, v);
     }
     p
+}
+
+/// Map an oxmpeg channel layout onto oxideav's layout enum. Only the
+/// 3-channel case changes encoder behaviour (2.1 vs 3/0), but the full
+/// mapping keeps the parameters truthful for every supported count.
+fn oxideav_layout(l: &ChannelLayout) -> Option<oxideav_core::ChannelLayout> {
+    use oxideav_core::ChannelLayout as OL;
+    match l.nb_channels {
+        1 => Some(OL::Mono),
+        2 => Some(OL::Stereo),
+        3 if has_lfe(l) => Some(OL::Stereo21),
+        3 => Some(OL::Surround30),
+        4 if l.channels.contains(&Channel::BackCenter) => Some(OL::Surround40),
+        4 if l.channels.iter().any(|c| is_surround(*c)) => Some(OL::Quad),
+        5 => Some(OL::Surround50),
+        6 => Some(OL::Surround51),
+        _ => None,
+    }
+}
+
+fn has_lfe(l: &ChannelLayout) -> bool {
+    l.channels.contains(&Channel::LowFrequency)
+}
+
+fn is_surround(c: Channel) -> bool {
+    matches!(
+        c,
+        Channel::BackLeft
+            | Channel::BackRight
+            | Channel::SideLeft
+            | Channel::SideRight
+            | Channel::SurroundDirectLeft
+            | Channel::SurroundDirectRight
+    )
+}
+
+/// AC-3 bitstream channel order (the order the encoder consumes PCM in),
+/// expressed as speaker identities. This mirrors FFmpeg's
+/// `ac3_enc_channel_map` in `ac3enc.c`: AC-3 stores L,C,R,(Ls,Rs),LFE
+/// regardless of the source layout order.
+fn ac3_channel_slots(channels: usize, l: &ChannelLayout) -> Vec<Channel> {
+    use Channel::*;
+    match channels {
+        1 => vec![FrontCenter],
+        2 => vec![FrontLeft, FrontRight],
+        3 if has_lfe(l) => vec![FrontLeft, FrontRight, LowFrequency],
+        3 => vec![FrontLeft, FrontCenter, FrontRight],
+        4 => vec![FrontLeft, FrontRight, BackLeft, BackRight],
+        5 => vec![FrontLeft, FrontCenter, FrontRight, BackLeft, BackRight],
+        6 => vec![
+            FrontLeft,
+            FrontCenter,
+            FrontRight,
+            BackLeft,
+            BackRight,
+            LowFrequency,
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Permutation from AC-3 slot order to source interleaved index, or the
+/// identity when the layout cannot be resolved unambiguously (unspecified
+/// order, mismatched channel count, missing speaker).
+fn ac3_channel_map(channels: usize, l: &ChannelLayout) -> Vec<usize> {
+    let identity: Vec<usize> = (0..channels).collect();
+    let slots = ac3_channel_slots(channels, l);
+    if l.channels.len() != channels || slots.len() != channels {
+        return identity;
+    }
+    let mut map = Vec::with_capacity(channels);
+    for slot in slots {
+        let found = l.channels.iter().position(|&c| {
+            c == slot
+                || (is_surround(slot)
+                    && is_surround(c)
+                    && matches!(
+                        (slot, c),
+                        (Channel::BackLeft, Channel::SideLeft)
+                            | (Channel::BackRight, Channel::SideRight)
+                            | (Channel::SideLeft, Channel::BackLeft)
+                            | (Channel::SideRight, Channel::BackRight)
+                            | (Channel::SurroundDirectLeft, Channel::BackLeft)
+                            | (Channel::SurroundDirectLeft, Channel::SideLeft)
+                            | (Channel::SurroundDirectRight, Channel::BackRight)
+                            | (Channel::SurroundDirectRight, Channel::SideRight)
+                    ))
+        });
+        match found {
+            Some(i) if !map.contains(&i) => map.push(i),
+            _ => return identity,
+        }
+    }
+    map
+}
+
+/// Reorder interleaved S16 samples into AC-3 channel order. `map[slot]` is
+/// the source channel index for AC-3 slot `slot`; samples past `samples`
+/// (padding) are left untouched at the end.
+fn reorder_s16(data: &[u8], channels: usize, samples: usize, map: &[usize]) -> Vec<u8> {
+    let frame_bytes = channels * 2;
+    let n = samples.min(data.len() / frame_bytes);
+    let mut out = Vec::with_capacity(data.len());
+    for i in 0..n {
+        let base = i * frame_bytes;
+        for &src in map {
+            let off = base + src * 2;
+            out.extend_from_slice(&data[off..off + 2]);
+        }
+    }
+    out.extend_from_slice(&data[n * frame_bytes..]);
+    out
 }
 
 fn time_base(tb: Rational) -> oxideav_core::TimeBase {
@@ -335,6 +449,15 @@ impl WEncoder for OxideavAc3Encoder {
                 for plane in &audio.planes {
                     data.extend_from_slice(&plane.buffer.data()[plane.offset..]);
                 }
+                // The AC-3 encoder consumes channels in bitstream order
+                // (L,C,R,Ls,Rs,LFE), while oxmpeg frames are in FFmpeg's
+                // native layout order. Remap so 5.0/5.1 content is not
+                // silently assigned to the wrong speakers.
+                let channels = audio.channel_layout.nb_channels.max(1) as usize;
+                let map = ac3_channel_map(channels, &audio.channel_layout);
+                if map.iter().enumerate().any(|(i, &src)| i != src) {
+                    data = reorder_s16(&data, channels, audio.nb_samples as usize, &map);
+                }
                 let of = OFrame::Audio(OAudioFrame {
                     samples: audio.nb_samples,
                     pts: if frame.pts == NOPTS {
@@ -418,3 +541,89 @@ encoder_factory!(
     "E-AC-3 Audio [pure-Rust oxideav-ac3 encoder]",
     true
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxmpeg_core::channel_layout::ChannelOrder;
+
+    fn layout(channels: Vec<Channel>) -> ChannelLayout {
+        ChannelLayout {
+            order: ChannelOrder::Native,
+            nb_channels: channels.len() as i32,
+            channels,
+        }
+    }
+
+    #[test]
+    fn ac3_order_matches_ffmpeg_channel_map() {
+        use Channel::*;
+        // ac3enc.c ac3_enc_channel_map: SMPTE order -> AC-3 order.
+        assert_eq!(
+            ac3_channel_map(6, &ChannelLayout::surround_5_1()),
+            vec![0, 2, 1, 4, 5, 3]
+        );
+        assert_eq!(
+            ac3_channel_map(
+                6,
+                &layout(vec![
+                    FrontLeft,
+                    FrontRight,
+                    FrontCenter,
+                    LowFrequency,
+                    SideLeft,
+                    SideRight
+                ])
+            ),
+            vec![0, 2, 1, 4, 5, 3]
+        );
+        assert_eq!(
+            ac3_channel_map(
+                5,
+                &layout(vec![
+                    FrontLeft,
+                    FrontRight,
+                    FrontCenter,
+                    BackLeft,
+                    BackRight
+                ])
+            ),
+            vec![0, 2, 1, 3, 4]
+        );
+        assert_eq!(ac3_channel_map(2, &ChannelLayout::stereo()), vec![0, 1]);
+        assert_eq!(
+            ac3_channel_map(6, &ChannelLayout::unspec(6)),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn reorder_places_channels_in_ac3_slots() {
+        // Two frames of 6 channels; sample value = channel index.
+        let mut data = Vec::new();
+        for _ in 0..2 {
+            for ch in 0..6i16 {
+                data.extend_from_slice(&ch.to_le_bytes());
+            }
+        }
+        let out = reorder_s16(&data, 6, 2, &[0, 2, 1, 4, 5, 3]);
+        let got: Vec<i16> = out
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(got, vec![0, 2, 1, 4, 5, 3, 0, 2, 1, 4, 5, 3]);
+    }
+
+    #[test]
+    fn three_channel_layout_is_forwarded() {
+        use Channel::*;
+        assert_eq!(
+            oxideav_layout(&layout(vec![FrontLeft, FrontRight, LowFrequency])),
+            Some(oxideav_core::ChannelLayout::Stereo21)
+        );
+        assert_eq!(
+            oxideav_layout(&layout(vec![FrontLeft, FrontRight, FrontCenter])),
+            Some(oxideav_core::ChannelLayout::Surround30)
+        );
+    }
+}
