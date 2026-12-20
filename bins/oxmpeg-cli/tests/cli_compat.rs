@@ -3361,3 +3361,84 @@ fn converts_microdvd_and_scc_subtitles_to_srt() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// End-to-end through the CLI binary: -vf colorspace
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_parses_colorspace_filter_options() {
+    let specs = parse_filter_chain(
+        "colorspace=space=bt709:range=tv:ispace=smpte170m:irange=tv",
+        true,
+    )
+    .expect("colorspace must be in the -vf allowlist");
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].name, "colorspace");
+    assert_eq!(
+        specs[0].args,
+        vec![
+            ("space".to_string(), "bt709".to_string()),
+            ("range".to_string(), "tv".to_string()),
+            ("ispace".to_string(), "smpte170m".to_string()),
+            ("irange".to_string(), "tv".to_string()),
+        ]
+    );
+}
+
+/// `-vf colorspace` converts matrix and range end to end on a real sample.
+///
+/// The filter itself is verified bit-exactly against FFmpeg's yuv2yuv path in
+/// `tests/fate/tests/fate_filter_colorspace.rs`. Through the CLI the frame is
+/// decoded and re-encoded, so like the neighbouring filter tests the content
+/// comparison to FFmpeg uses the documented mean-absolute-error tolerance
+/// that covers codec rounding (the H.264 encoder runs at 50 Mbit/s).
+#[test]
+fn cli_vf_colorspace_works_end_to_end() {
+    let Some(sample) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-colorspace-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let output_path = dir.join("colorspace.mp4");
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-hide_banner", "-v", "error", "-i"])
+        .arg(&sample)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "colorspace=space=bt709:range=tv:ispace=smpte170m:irange=tv",
+            "-c:v",
+            "h264",
+            "-b:v",
+            "50M",
+            "-y",
+        ])
+        .arg(&output_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "oxmpeg-cli failed");
+
+    let frame = decode_first_video_frame(&output_path);
+    let ours = frame_yuv420p_bytes(&frame);
+
+    // `fast=1` isolates the yuv2yuv path this port implements; matching
+    // primaries/trc keep FFmpeg's RGB pipeline a pass-through.
+    let chain = "colorspace=fast=1:ispace=smpte170m:irange=tv:iprimaries=bt709:itrc=bt709:\
+                 space=bt709:range=tv:primaries=bt709:trc=bt709";
+    let Some(reference) = ffmpeg_reference_yuv420p(&sample, chain) else {
+        eprintln!("SKIP: ffmpeg not available for the content comparison");
+        return;
+    };
+    assert_eq!(ours.len(), reference.len(), "frame sizes differ");
+    let mae = mean_abs_diff(&ours, &reference);
+    eprintln!("-vf colorspace mean abs diff vs ffmpeg: {mae:.3}");
+    assert!(
+        mae < 8.0,
+        "mean absolute pixel difference vs ffmpeg is {mae} (expected < 8)"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
