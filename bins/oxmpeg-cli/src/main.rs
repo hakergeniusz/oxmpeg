@@ -23,7 +23,7 @@ use std::io;
 use std::path::Path;
 use std::process;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // Ensure inventory registrations are linked in.
 use mjpeg_native as _;
@@ -240,6 +240,8 @@ pub struct CliOptions {
     pub help: bool,
     pub hide_banner: bool,
     pub stats: bool,
+    pub benchmark: bool,
+    pub benchmark_all: bool,
     pub shortest: bool,
     pub copy_video: bool,
     pub copy_audio: bool,
@@ -319,6 +321,8 @@ impl CliOptions {
             help: false,
             hide_banner: false,
             stats: false,
+            benchmark: false,
+            benchmark_all: false,
             shortest: false,
             copy_video: false,
             copy_audio: false,
@@ -778,6 +782,14 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             "-stats" => {
                 opts.record(OptionScope::Global, arg, "1");
                 opts.stats = true;
+            }
+            "-benchmark" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.benchmark = true;
+            }
+            "-benchmark_all" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.benchmark_all = true;
             }
             "-vn" => {
                 opts.record(scope_at(args, i, input_index), arg, "1");
@@ -1638,10 +1650,14 @@ fn main() {
     }
 
     // Transcode/remux mode
-    if let Err(e) = cmd_transcode(&opts, &interrupt) {
+    let mut benchmark = Benchmark::new(opts.benchmark, opts.benchmark_all);
+    if let Err(e) = cmd_transcode(&opts, &interrupt, &mut benchmark) {
         eprintln!("Error: {e}");
         process::exit(1);
     }
+    // FFmpeg prints the benchmark report only after a successful transcode
+    // (fftools/ffmpeg.c: `if (ret >= 0 && do_benchmark)`).
+    benchmark.print();
 }
 
 fn init_tracing(level: &str) {
@@ -1703,6 +1719,8 @@ fn print_usage() {
     println!("  -n                     never overwrite output files");
     println!("  -hide_banner           suppress the startup banner");
     println!("  -stats                 print progress statistics");
+    println!("  -benchmark             add timings for benchmarking");
+    println!("  -benchmark_all         add timings for each task");
     println!("  -v, -loglevel <level>  set logging level (quiet, error, warn, info, debug, trace)");
     println!("  -h, -help, --help      show this help");
     println!();
@@ -1907,6 +1925,15 @@ struct InputSeek {
     /// Absolute seek timestamp in AV_TIME_BASE units: the requested time plus
     /// the input start_time, like FFmpeg's `timestamp` in open_input_file().
     target_us: i64,
+}
+
+/// Per-input demuxer limits handed to run_pipeline(): the `-ss` seek already
+/// applied to the input and the `-t` input duration, both indexed by input
+/// file in cmd_transcode().
+#[derive(Default, Clone, Copy)]
+struct InputLimits {
+    seek: Option<InputSeek>,
+    duration_us: Option<i64>,
 }
 
 fn nth_stream(input: &InputContext, media_type: MediaType, n: u32) -> Option<usize> {
@@ -2338,6 +2365,169 @@ fn print_stats(enabled: bool, frames: u64, packets: u64, started: Instant, time_
     );
 }
 
+// ---------------------------------------------------------------------------
+// Benchmarking (-benchmark / -benchmark_all)
+// ---------------------------------------------------------------------------
+
+/// One timed operation of the transcode pipeline, reported by
+/// `-benchmark_all`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchStage {
+    Demux,
+    Decode,
+    Encode,
+    Mux,
+}
+
+impl BenchStage {
+    /// Every stage, in FFmpeg's demux -> decode -> encode -> mux order.
+    const ALL: [BenchStage; 4] = [
+        BenchStage::Demux,
+        BenchStage::Decode,
+        BenchStage::Encode,
+        BenchStage::Mux,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            BenchStage::Demux => "demuxing",
+            BenchStage::Decode => "decoding",
+            BenchStage::Encode => "encoding",
+            BenchStage::Mux => "muxing",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            BenchStage::Demux => 0,
+            BenchStage::Decode => 1,
+            BenchStage::Encode => 2,
+            BenchStage::Mux => 3,
+        }
+    }
+}
+
+/// Timings collected for `-benchmark` and `-benchmark_all`.
+///
+/// Mirrors FFmpeg's BenchmarkTimeStamps: `rtime` is wall clock from a
+/// monotonic clock (`Instant`), `utime`/`stime` are the process CPU times.
+struct Benchmark {
+    /// `-benchmark`: print the final utime/stime/rtime summary.
+    summary: bool,
+    /// `-benchmark_all`: print the per-operation totals.
+    stages_enabled: bool,
+    started: Instant,
+    start_user: Duration,
+    start_sys: Duration,
+    last_user: Duration,
+    stages: [Duration; BenchStage::ALL.len()],
+}
+
+impl Benchmark {
+    fn new(summary: bool, stages_enabled: bool) -> Self {
+        let (user, sys) = if summary || stages_enabled {
+            cpu_times()
+        } else {
+            (Duration::ZERO, Duration::ZERO)
+        };
+        Self {
+            summary,
+            stages_enabled,
+            started: Instant::now(),
+            start_user: user,
+            start_sys: sys,
+            last_user: user,
+            stages: [Duration::ZERO; BenchStage::ALL.len()],
+        }
+    }
+
+    /// Close the current stage, charging the CPU time since the previous
+    /// boundary to `stage` (FFmpeg's update_benchmark()).
+    fn stage(&mut self, stage: BenchStage) {
+        if !self.stages_enabled {
+            return;
+        }
+        let (user, _) = cpu_times();
+        self.stages[stage.index()] += user.saturating_sub(self.last_user);
+        self.last_user = user;
+    }
+
+    /// Print the report to stderr at exit, like FFmpeg's main() and
+    /// update_benchmark().
+    fn print(&self) {
+        if self.summary {
+            let (user, sys) = cpu_times();
+            eprintln!(
+                "{}",
+                format_bench(
+                    self.started.elapsed(),
+                    user.saturating_sub(self.start_user),
+                    sys.saturating_sub(self.start_sys),
+                )
+            );
+        }
+        if self.stages_enabled {
+            for stage in BenchStage::ALL {
+                let stage_time = self.stages[stage.index()];
+                eprintln!("{}", format_bench_stage(stage.label(), stage_time));
+            }
+        }
+    }
+}
+
+/// The `-benchmark` summary line: `bench: utime=0.123s stime=0.045s
+/// rtime=1.234s` (fftools/ffmpeg.c, "bench: utime=%0.3fs stime=%0.3fs
+/// rtime=%0.3fs").
+fn format_bench(rtime: Duration, utime: Duration, stime: Duration) -> String {
+    format!(
+        "bench: utime={:.3}s stime={:.3}s rtime={:.3}s",
+        utime.as_secs_f64(),
+        stime.as_secs_f64(),
+        rtime.as_secs_f64()
+    )
+}
+
+/// One `-benchmark_all` operation line: `bench: demuxing utime=0.123s`.
+fn format_bench_stage(op: &str, utime: Duration) -> String {
+    format!("bench: {op} utime={:.3}s", utime.as_secs_f64())
+}
+
+/// Process CPU time `(user, system)`.
+///
+/// FFmpeg reads this with getrusage() (fftools/ffmpeg.c
+/// get_benchmark_time_stamps()), but this crate is `#![forbid(unsafe_code)]`,
+/// so the libc call is not available. On Linux /proc/self/stat exposes the
+/// same utime/stime counters (fields 14 and 15) in clock ticks, which std::fs
+/// reads safely; USER_HZ is 100 on the Linux targets this CLI builds for.
+/// Elsewhere (no /proc) both are zero and only rtime is measured.
+fn cpu_times() -> (Duration, Duration) {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return (Duration::ZERO, Duration::ZERO);
+    };
+    let Some((user_ticks, sys_ticks)) = parse_proc_stat_ticks(&stat) else {
+        return (Duration::ZERO, Duration::ZERO);
+    };
+    const USER_HZ: u64 = 100;
+    (
+        Duration::from_millis(user_ticks * 1000 / USER_HZ),
+        Duration::from_millis(sys_ticks * 1000 / USER_HZ),
+    )
+}
+
+/// utime and stime (clock ticks) from one /proc/self/stat line.
+///
+/// The comm field (field 2) may contain spaces and parentheses, so parsing
+/// resumes after its closing parenthesis; the remaining fields start at
+/// field 3 (state), which puts utime (field 14) at index 11 and stime
+/// (field 15) at index 12.
+fn parse_proc_stat_ticks(stat: &str) -> Option<(u64, u64)> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let utime = fields.get(11)?.parse().ok()?;
+    let stime = fields.get(12)?.parse().ok()?;
+    Some((utime, stime))
+}
+
 /// Encode a raw YUV 4:2:0 file (-f rawvideo, see the usage text) to an
 /// Annex B H.264 or HEVC stream.
 ///
@@ -2518,7 +2708,11 @@ fn cmd_encode_rawvideo(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core:
     Ok(())
 }
 
-fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
+fn cmd_transcode(
+    opts: &CliOptions,
+    interrupt: &Interrupt,
+    benchmark: &mut Benchmark,
+) -> oxmpeg_core::Result<()> {
     let output_path = opts.output.as_deref().unwrap();
 
     // Check overwrite. Pipes are not files and are never refused
@@ -2728,8 +2922,11 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
             pipeline,
             &mut output,
             interrupt,
-            input_seeks[pipeline.file],
-            opts.input_duration_us.get(pipeline.file).copied().flatten(),
+            InputLimits {
+                seek: input_seeks[pipeline.file],
+                duration_us: opts.input_duration_us.get(pipeline.file).copied().flatten(),
+            },
+            benchmark,
         )
         .map_err(|e| e.with_context_if_failure(format!("while processing '{input_path}'")))?;
     }
@@ -3204,9 +3401,13 @@ fn run_pipeline(
     pipeline: &mut SelectionPipeline,
     output: &mut OutputContext,
     interrupt: &Interrupt,
-    seek: Option<InputSeek>,
-    input_duration_us: Option<i64>,
+    limits: InputLimits,
+    bench: &mut Benchmark,
 ) -> oxmpeg_core::Result<u64> {
+    let InputLimits {
+        seek,
+        duration_us: input_duration_us,
+    } = limits;
     let video_stream_idx = pipeline.video_stream_idx;
     let audio_stream_idx = pipeline.audio_stream_idx;
     let subtitle_stream_idx = pipeline.subtitle_stream_idx;
@@ -3254,7 +3455,9 @@ fn run_pipeline(
         if interrupt.is_cancelled() {
             return Err(Error::Interrupted);
         }
-        let mut packet = match input.read_packet() {
+        let read = input.read_packet();
+        bench.stage(BenchStage::Demux);
+        let mut packet = match read {
             Ok(pkt) => pkt,
             Err(Error::Eof) => break,
             Err(e) => return Err(e),
@@ -3307,18 +3510,22 @@ fn run_pipeline(
 
             if opts.copy_video {
                 output.write_packet(&packet)?;
+                bench.stage(BenchStage::Mux);
                 video_frames_out += 1;
                 packets_out += 1;
             } else if let (Some(dec), Some(enc)) =
                 (&mut pipeline.video_decoder, &mut pipeline.video_encoder)
             {
-                dec.send_packet(Some(&packet))
-                    .map_err(|e| decoder_error(e, video_decoder_name, stream_idx))?;
+                let sent = dec.send_packet(Some(&packet));
+                bench.stage(BenchStage::Decode);
+                sent.map_err(|e| decoder_error(e, video_decoder_name, stream_idx))?;
                 video_pending += 1;
                 if video_pending >= DECODE_BATCH {
                     video_pending = 0;
                     loop {
-                        match dec.receive_frame() {
+                        let decoded = dec.receive_frame();
+                        bench.stage(BenchStage::Decode);
+                        match decoded {
                             Ok(frame) => {
                                 let frames = autoscale_frames(
                                     filter_frames(pipeline.video_graph.as_mut(), frame)?,
@@ -3328,11 +3535,14 @@ fn run_pipeline(
                                     if video_frames_out >= frame_limit {
                                         break;
                                     }
-                                    enc.send_frame(Some(&frame))?;
+                                    let sent = enc.send_frame(Some(&frame));
+                                    bench.stage(BenchStage::Encode);
+                                    sent?;
                                     drain_encoder_to_output(
                                         &mut **enc,
                                         output,
                                         video_out_stream_idx,
+                                        bench,
                                     )?;
                                     video_frames_out += 1;
                                     packets_out += 1;
@@ -3362,19 +3572,30 @@ fn run_pipeline(
         if Some(stream_idx) == audio_stream_idx {
             if opts.copy_audio {
                 output.write_packet(&packet)?;
+                bench.stage(BenchStage::Mux);
                 packets_out += 1;
             } else if let (Some(dec), Some(enc)) =
                 (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder)
             {
-                dec.send_packet(Some(&packet))
-                    .map_err(|e| decoder_error(e, audio_decoder_name, stream_idx))?;
+                let sent = dec.send_packet(Some(&packet));
+                bench.stage(BenchStage::Decode);
+                sent.map_err(|e| decoder_error(e, audio_decoder_name, stream_idx))?;
                 loop {
-                    match dec.receive_frame() {
+                    let decoded = dec.receive_frame();
+                    bench.stage(BenchStage::Decode);
+                    match decoded {
                         Ok(frame) => {
                             let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
                             for frame in frames {
-                                enc.send_frame(Some(&frame))?;
-                                drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
+                                let sent = enc.send_frame(Some(&frame));
+                                bench.stage(BenchStage::Encode);
+                                sent?;
+                                drain_encoder_to_output(
+                                    &mut **enc,
+                                    output,
+                                    audio_out_stream_idx,
+                                    bench,
+                                )?;
                                 packets_out += 1;
                             }
                         }
@@ -3405,6 +3626,7 @@ fn run_pipeline(
                 let mut pkt = packet.clone();
                 pkt.stream_index = subtitle_out_stream_idx;
                 output.write_packet(&pkt)?;
+                bench.stage(BenchStage::Mux);
                 packets_out += 1;
             } else if let (Some(dec), Some(enc)) = (
                 &mut pipeline.subtitle_decoder,
@@ -3414,8 +3636,16 @@ fn run_pipeline(
                 // decode.c rescales the packet from pkt_timebase to
                 // AV_TIME_BASE_Q before handing it to the decoder.
                 let pkt = rescale_subtitle_packet(&packet, input.streams[stream_idx].time_base);
-                dec.send_packet(Some(&pkt))?;
-                drain_subtitle_frames(dec.as_mut(), enc.as_mut(), output, subtitle_out_stream_idx)?;
+                let sent = dec.send_packet(Some(&pkt));
+                bench.stage(BenchStage::Decode);
+                sent?;
+                drain_subtitle_frames(
+                    dec.as_mut(),
+                    enc.as_mut(),
+                    output,
+                    subtitle_out_stream_idx,
+                    bench,
+                )?;
             }
         }
     }
@@ -3427,8 +3657,10 @@ fn run_pipeline(
             if video_frames_out < frame_limit
                 && let Some(enc) = pipeline.video_encoder.as_mut()
             {
-                enc.send_frame(Some(&frame))?;
-                drain_encoder_to_output(&mut **enc, output, video_out_stream_idx)?;
+                let sent = enc.send_frame(Some(&frame));
+                bench.stage(BenchStage::Encode);
+                sent?;
+                drain_encoder_to_output(&mut **enc, output, video_out_stream_idx, bench)?;
                 video_frames_out += 1;
                 packets_out += 1;
             }
@@ -3436,10 +3668,13 @@ fn run_pipeline(
     }
     if let (Some(dec), Some(enc)) = (&mut pipeline.video_decoder, &mut pipeline.video_encoder) {
         let stream_index = video_stream_idx.unwrap_or(0);
-        dec.send_packet(None)
-            .map_err(|e| decoder_error(e, video_decoder_name, stream_index))?;
+        let sent = dec.send_packet(None);
+        bench.stage(BenchStage::Decode);
+        sent.map_err(|e| decoder_error(e, video_decoder_name, stream_index))?;
         loop {
-            match dec.receive_frame() {
+            let decoded = dec.receive_frame();
+            bench.stage(BenchStage::Decode);
+            match decoded {
                 Ok(frame) => {
                     let frames = autoscale_frames(
                         filter_frames(pipeline.video_graph.as_mut(), frame)?,
@@ -3447,8 +3682,15 @@ fn run_pipeline(
                     )?;
                     for frame in frames {
                         if video_frames_out < frame_limit {
-                            enc.send_frame(Some(&frame))?;
-                            drain_encoder_to_output(&mut **enc, output, video_out_stream_idx)?;
+                            let sent = enc.send_frame(Some(&frame));
+                            bench.stage(BenchStage::Encode);
+                            sent?;
+                            drain_encoder_to_output(
+                                &mut **enc,
+                                output,
+                                video_out_stream_idx,
+                                bench,
+                            )?;
                             video_frames_out += 1;
                             packets_out += 1;
                         }
@@ -3460,31 +3702,40 @@ fn run_pipeline(
                 }
             }
         }
-        enc.send_frame(None)?;
-        drain_encoder_to_output(&mut **enc, output, video_out_stream_idx)?;
+        let sent = enc.send_frame(None);
+        bench.stage(BenchStage::Encode);
+        sent?;
+        drain_encoder_to_output(&mut **enc, output, video_out_stream_idx, bench)?;
     }
 
     if let Some(graph) = pipeline.audio_graph.as_mut() {
         graph.close()?;
         for frame in graph.drain() {
             if let Some(enc) = pipeline.audio_encoder.as_mut() {
-                enc.send_frame(Some(&frame))?;
-                drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
+                let sent = enc.send_frame(Some(&frame));
+                bench.stage(BenchStage::Encode);
+                sent?;
+                drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx, bench)?;
                 packets_out += 1;
             }
         }
     }
     if let (Some(dec), Some(enc)) = (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder) {
         let stream_index = audio_stream_idx.unwrap_or(0);
-        dec.send_packet(None)
-            .map_err(|e| decoder_error(e, audio_decoder_name, stream_index))?;
+        let sent = dec.send_packet(None);
+        bench.stage(BenchStage::Decode);
+        sent.map_err(|e| decoder_error(e, audio_decoder_name, stream_index))?;
         loop {
-            match dec.receive_frame() {
+            let decoded = dec.receive_frame();
+            bench.stage(BenchStage::Decode);
+            match decoded {
                 Ok(frame) => {
                     let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
                     for frame in frames {
-                        enc.send_frame(Some(&frame))?;
-                        drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
+                        let sent = enc.send_frame(Some(&frame));
+                        bench.stage(BenchStage::Encode);
+                        sent?;
+                        drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx, bench)?;
                         packets_out += 1;
                     }
                 }
@@ -3494,18 +3745,30 @@ fn run_pipeline(
                 }
             }
         }
-        enc.send_frame(None)?;
-        drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx)?;
+        let sent = enc.send_frame(None);
+        bench.stage(BenchStage::Encode);
+        sent?;
+        drain_encoder_to_output(&mut **enc, output, audio_out_stream_idx, bench)?;
     }
 
     if let (Some(dec), Some(enc)) = (
         &mut pipeline.subtitle_decoder,
         &mut pipeline.subtitle_encoder,
     ) {
-        dec.send_packet(None)?;
-        drain_subtitle_frames(dec.as_mut(), enc.as_mut(), output, subtitle_out_stream_idx)?;
-        enc.send_frame(None)?;
-        drain_subtitle_encoder(enc.as_mut(), output, subtitle_out_stream_idx, 0)?;
+        let sent = dec.send_packet(None);
+        bench.stage(BenchStage::Decode);
+        sent?;
+        drain_subtitle_frames(
+            dec.as_mut(),
+            enc.as_mut(),
+            output,
+            subtitle_out_stream_idx,
+            bench,
+        )?;
+        let sent = enc.send_frame(None);
+        bench.stage(BenchStage::Encode);
+        sent?;
+        drain_subtitle_encoder(enc.as_mut(), output, subtitle_out_stream_idx, 0, bench)?;
     }
 
     print_stats(
@@ -3556,14 +3819,18 @@ fn drain_encoder_to_output(
     enc: &mut dyn oxmpeg_codec::encoder::Encoder,
     output: &mut OutputContext,
     stream_index: usize,
+    bench: &mut Benchmark,
 ) -> oxmpeg_core::Result<()> {
     loop {
-        match enc.receive_packet() {
+        let received = enc.receive_packet();
+        bench.stage(BenchStage::Encode);
+        match received {
             Ok(mut pkt) => {
                 // Encoders do not know the output stream index; stamp it here
                 // so the muxer routes audio and video to the right tracks.
                 pkt.stream_index = stream_index;
                 output.write_packet(&pkt)?;
+                bench.stage(BenchStage::Mux);
             }
             Err(Error::Again | Error::Eof) => break,
             Err(e) => return Err(e),
@@ -3599,13 +3866,18 @@ fn drain_subtitle_frames(
     enc: &mut dyn Encoder,
     output: &mut OutputContext,
     stream_index: usize,
+    bench: &mut Benchmark,
 ) -> oxmpeg_core::Result<()> {
     loop {
-        match dec.receive_frame() {
+        let decoded = dec.receive_frame();
+        bench.stage(BenchStage::Decode);
+        match decoded {
             Ok(frame) => {
                 let duration = frame.duration;
-                enc.send_frame(Some(&frame))?;
-                drain_subtitle_encoder(enc, output, stream_index, duration)?;
+                let sent = enc.send_frame(Some(&frame));
+                bench.stage(BenchStage::Encode);
+                sent?;
+                drain_subtitle_encoder(enc, output, stream_index, duration, bench)?;
             }
             Err(Error::Again | Error::Eof) => break,
             Err(e) => return Err(e),
@@ -3623,15 +3895,19 @@ fn drain_subtitle_encoder(
     output: &mut OutputContext,
     stream_index: usize,
     fallback_duration: i64,
+    bench: &mut Benchmark,
 ) -> oxmpeg_core::Result<()> {
     loop {
-        match enc.receive_packet() {
+        let received = enc.receive_packet();
+        bench.stage(BenchStage::Encode);
+        match received {
             Ok(mut pkt) => {
                 if pkt.duration <= 0 {
                     pkt.duration = fallback_duration;
                 }
                 pkt.stream_index = stream_index;
                 output.write_packet(&pkt)?;
+                bench.stage(BenchStage::Mux);
             }
             Err(Error::Again | Error::Eof) => break,
             Err(e) => return Err(e),
@@ -4002,5 +4278,48 @@ mod media_type_tests {
         for id in subtitle {
             assert_eq!(media_type_for_codec(id), MediaType::Subtitle, "{id:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::*;
+
+    #[test]
+    fn summary_line_matches_ffmpeg_format() {
+        assert_eq!(
+            format_bench(
+                Duration::from_millis(1234),
+                Duration::from_millis(321),
+                Duration::from_millis(45)
+            ),
+            "bench: utime=0.321s stime=0.045s rtime=1.234s"
+        );
+    }
+
+    #[test]
+    fn stage_line_matches_benchmark_all_format() {
+        assert_eq!(
+            format_bench_stage("demuxing", Duration::from_millis(250)),
+            "bench: demuxing utime=0.250s"
+        );
+        assert_eq!(
+            format_bench_stage("muxing", Duration::from_secs(2)),
+            "bench: muxing utime=2.000s"
+        );
+    }
+
+    #[test]
+    fn proc_stat_cpu_fields() {
+        // comm contains spaces and parentheses; utime=12 and stime=34 are
+        // fields 14 and 15.
+        let stat = "1234 (oxmpeg (cli)) S 1 1234 1234 0 -1 4194560 100 0 0 0 12 34 0 0 20 0 1 0 999 1000 10";
+        assert_eq!(parse_proc_stat_ticks(stat), Some((12, 34)));
+    }
+
+    #[test]
+    fn proc_stat_rejects_truncated_line() {
+        assert_eq!(parse_proc_stat_ticks("1234 (oxmpeg) S 1 1234"), None);
+        assert_eq!(parse_proc_stat_ticks("no comm here"), None);
     }
 }
