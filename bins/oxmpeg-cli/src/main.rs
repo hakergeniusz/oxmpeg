@@ -122,8 +122,10 @@ use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
 use oxmpeg_codec::registry as codec_registry;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::color_primaries::ColorPrimaries;
+use oxmpeg_core::color_trc::ColorTransferCharacteristic;
 use oxmpeg_core::error::Error;
-use oxmpeg_core::frame::Frame;
+use oxmpeg_core::frame::{ColorRange, ColorSpace, Frame};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
@@ -380,6 +382,12 @@ pub struct CliOptions {
     pub filter_complex: Option<FilterComplexGraph>,
     /// `-threads`: `None` means auto (let the encoder decide).
     pub thread_count: Option<u32>,
+    /// Output video color description (`-color_primaries`, `-color_trc`,
+    /// `-colorspace`, `-color_range`), stored on the muxer stream params.
+    pub color_primaries: Option<ColorPrimaries>,
+    pub color_trc: Option<ColorTransferCharacteristic>,
+    pub color_space: Option<ColorSpace>,
+    pub color_range: Option<ColorRange>,
     pub maps: Vec<MapTarget>,
     /// Global metadata: `-metadata key=value` and `-metadata[:g] key=value`.
     pub metadata: Vec<(String, String)>,
@@ -453,6 +461,10 @@ impl CliOptions {
             audio_filters: Vec::new(),
             filter_complex: None,
             thread_count: None,
+            color_primaries: None,
+            color_trc: None,
+            color_space: None,
+            color_range: None,
             maps: Vec::new(),
             metadata: Vec::new(),
             stream_metadata: Vec::new(),
@@ -765,6 +777,51 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                 let value = take_value!(arg);
                 opts.record(scope_at(args, i, input_index), arg, &value);
                 opts.input_pixel_format = Some(value);
+            }
+            "-color_primaries" | "-color_primaries:v" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match ColorPrimaries::from_name(&value) {
+                    Some(v) => opts.color_primaries = Some(v),
+                    None => {
+                        opts.fail(format!("Invalid color primaries: '{value}'"));
+                        return opts;
+                    }
+                }
+            }
+            "-color_trc" | "-color_trc:v" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match ColorTransferCharacteristic::from_name(&value) {
+                    Some(v) => opts.color_trc = Some(v),
+                    None => {
+                        opts.fail(format!("Invalid color transfer: '{value}'"));
+                        return opts;
+                    }
+                }
+            }
+            "-colorspace" | "-color_space" | "-colorspace:v" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match ColorSpace::from_name(&value) {
+                    Some(v) => opts.color_space = Some(v),
+                    None => {
+                        opts.fail(format!("Invalid colorspace: '{value}'"));
+                        return opts;
+                    }
+                }
+            }
+            "-color_range" | "-color_range:v" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match value.to_ascii_lowercase().as_str() {
+                    "tv" | "mpeg" | "limited" => opts.color_range = Some(ColorRange::Mpeg),
+                    "pc" | "jpeg" | "full" => opts.color_range = Some(ColorRange::Jpeg),
+                    _ => {
+                        opts.fail(format!("Invalid color range: '{value}'"));
+                        return opts;
+                    }
+                }
             }
             "-ss" => {
                 let value = take_value!(arg);
@@ -1979,6 +2036,10 @@ fn print_usage() {
     println!("  -q:v, -crf <value>     video quality (passed to the encoder)");
     println!("  -preset <name>         encoder preset");
     println!("  -threads <n|auto>      encoder thread count");
+    println!("  -color_primaries <p>   output color primaries (e.g. bt709, bt2020)");
+    println!("  -color_trc <t>         output transfer characteristic (e.g. bt709, smpte2084)");
+    println!("  -colorspace <m>        output matrix coefficients (e.g. bt709, bt2020nc)");
+    println!("  -color_range <r>       output color range: tv|mpeg|limited or pc|jpeg|full");
     println!("Input options (before -i):");
     println!("  -f <format>            force the input demuxer by name (e.g. wav, srt)");
     println!("  -f rawvideo            input is raw video frames (needs -video_size)");
@@ -3624,6 +3685,7 @@ fn build_pipeline(
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
+            apply_color_options(&mut out_stream.codec_params, opts);
             output_streams.push(out_stream);
         } else {
             let out_codec_id = if let Some(ref name) = opts.video_codec {
@@ -3730,6 +3792,14 @@ fn build_pipeline(
             out_params.width = out_video_size.0;
             out_params.height = out_video_size.1;
             out_params.pixel_format = out_pixel_format;
+            // The encoder API carries no colour description; inherit the
+            // input stream's (what FFmpeg gets from the frames) and let
+            // explicit -color_* options override it.
+            out_params.color_range = in_params.color_range;
+            out_params.color_space = in_params.color_space;
+            out_params.color_primaries = in_params.color_primaries;
+            out_params.color_trc = in_params.color_trc;
+            apply_color_options(&mut out_params, opts);
             let mut out_stream = Stream::new(output_streams.len(), out_params);
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
@@ -4645,6 +4715,24 @@ fn decoder_params_with_threads(
     params
 }
 
+/// Override the stream's colour description with any explicit `-color_*`
+/// output options (FFmpeg's `-color_primaries`, `-color_trc`, `-colorspace`
+/// and `-color_range`).
+fn apply_color_options(params: &mut oxmpeg_codec::decoder::CodecParameters, opts: &CliOptions) {
+    if let Some(v) = opts.color_range {
+        params.color_range = v;
+    }
+    if let Some(v) = opts.color_space {
+        params.color_space = v;
+    }
+    if let Some(v) = opts.color_primaries {
+        params.color_primaries = v;
+    }
+    if let Some(v) = opts.color_trc {
+        params.color_trc = v;
+    }
+}
+
 fn parse_bitrate(s: &str) -> i64 {
     let s = s.trim();
     if let Some(prefix) = s.strip_suffix('k').or_else(|| s.strip_suffix('K')) {
@@ -4862,5 +4950,43 @@ mod media_type_tests {
         for id in subtitle {
             assert_eq!(media_type_for_codec(id), MediaType::Subtitle, "{id:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod color_option_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> CliOptions {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse_args_from(&args)
+    }
+
+    #[test]
+    fn color_options_are_parsed() {
+        let opts = parse(&[
+            "-i",
+            "in.mp4",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
+            "out.mp4",
+        ]);
+        assert!(opts.parse_error.is_none(), "{:?}", opts.parse_error);
+        assert_eq!(opts.color_primaries, Some(ColorPrimaries::Bt709));
+        assert_eq!(opts.color_trc, Some(ColorTransferCharacteristic::Bt709));
+        assert_eq!(opts.color_space, Some(ColorSpace::Bt709));
+        assert_eq!(opts.color_range, Some(ColorRange::Mpeg));
+    }
+
+    #[test]
+    fn invalid_color_option_fails() {
+        let opts = parse(&["-i", "in.mp4", "-colorspace", "nope", "out.mp4"]);
+        assert!(opts.parse_error.is_some());
     }
 }

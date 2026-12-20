@@ -10,7 +10,10 @@ use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::color_primaries::ColorPrimaries;
+use oxmpeg_core::color_trc::ColorTransferCharacteristic;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::frame::{ColorRange, ColorSpace};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
@@ -466,6 +469,29 @@ impl Demuxer for Mp4Demuxer {
                 };
                 params.extradata = stsd.extradata.clone();
                 params.time_base = Rational::new(1, tps.timescale as i32);
+                // `mov_read_colr`: reserved code points carry no colour
+                // information and are reset to unspecified.
+                if let Some(color) = stsd.color {
+                    params.color_primaries = match ColorPrimaries::from_code_point(color.primaries)
+                    {
+                        ColorPrimaries::Reserved0 | ColorPrimaries::Reserved => {
+                            ColorPrimaries::Unspecified
+                        }
+                        primaries => primaries,
+                    };
+                    params.color_trc =
+                        match ColorTransferCharacteristic::from_code_point(color.transfer) {
+                            ColorTransferCharacteristic::Reserved0
+                            | ColorTransferCharacteristic::Reserved => {
+                                ColorTransferCharacteristic::Unspecified
+                            }
+                            trc => trc,
+                        };
+                    params.color_space = ColorSpace::from_code_point(color.matrix);
+                    if let Some(full_range) = color.full_range {
+                        params.color_range = ColorRange::from_full_range(full_range);
+                    }
+                }
 
                 let mut stream = Stream::new(stream_index, params);
                 stream.time_base = Rational::new(1, tps.timescale as i32);

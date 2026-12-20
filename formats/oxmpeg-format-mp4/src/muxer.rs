@@ -4,7 +4,10 @@
 // the end with all sample tables. Requires a seekable output.
 
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::color_primaries::ColorPrimaries;
+use oxmpeg_core::color_trc::ColorTransferCharacteristic;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::frame::{ColorRange, ColorSpace};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags};
@@ -26,6 +29,11 @@ pub struct TrackState {
     // Video
     pub width: u32,
     pub height: u32,
+    /// Color description carried into the `colr` box of the sample entry.
+    pub color_range: ColorRange,
+    pub color_space: ColorSpace,
+    pub color_primaries: ColorPrimaries,
+    pub color_trc: ColorTransferCharacteristic,
 
     // Audio
     pub sample_rate: u32,
@@ -161,6 +169,10 @@ impl TrackState {
             timescale,
             width: 0,
             height: 0,
+            color_range: ColorRange::Unspecified,
+            color_space: ColorSpace::Unspecified,
+            color_primaries: ColorPrimaries::Unspecified,
+            color_trc: ColorTransferCharacteristic::Unspecified,
             sample_rate: 0,
             channels: 0,
             bits_per_sample: 0,
@@ -402,6 +414,10 @@ impl Muxer for Mp4Muxer {
                 timescale,
                 width: params.width,
                 height: params.height,
+                color_range: params.color_range,
+                color_space: params.color_space,
+                color_primaries: params.color_primaries,
+                color_trc: params.color_trc,
                 sample_rate: params.sample_rate,
                 channels: params.channel_layout.nb_channels as u16,
                 bits_per_sample: params.bits_per_coded_sample as u16,
@@ -2082,6 +2098,113 @@ mod tests {
         }
     }
 
+    /// Mux three H.264 packets with `params` to `path` and return the bytes.
+    fn mux_h264_mp4(path: &std::path::Path, params: CodecParameters) -> Vec<u8> {
+        let stream = Stream::new(0, params);
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(path.to_str().unwrap()).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for i in 0..3 {
+            let pkt = test_packet(0, i, i, 1, i == 0, &[0u8; 64]);
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+        std::fs::read(path).expect("read muxed file")
+    }
+
+    /// Stream parameters of the first stream of the MP4 at `path`.
+    fn demux_first_stream_params(path: &std::path::Path) -> CodecParameters {
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+        header.streams[0].codec_params.clone()
+    }
+
+    /// `colr` box: nclx with BT.709 primaries/transfer/matrix and the
+    /// limited-range flag, written into the avc1 sample entry, then read back
+    /// by our demuxer and by ffprobe.
+    #[test]
+    fn test_colr_nclx_roundtrip() {
+        let path =
+            std::env::temp_dir().join(format!("oxmpeg_colr_roundtrip_{}.mp4", std::process::id()));
+
+        let mut params = test_h264_params();
+        params.color_primaries = ColorPrimaries::Bt709;
+        params.color_trc = ColorTransferCharacteristic::Bt709;
+        params.color_space = ColorSpace::Bt709;
+        params.color_range = ColorRange::Mpeg;
+
+        let data = mux_h264_mp4(&path, params.clone());
+
+        // Raw box: colr -> nclx, pri 1, trc 1, matrix 1, limited range.
+        let colr = data
+            .windows(4)
+            .position(|w| w == b"colr")
+            .expect("colr box written");
+        assert_eq!(
+            &data[colr + 4..colr + 15],
+            &[b'n', b'c', b'l', b'x', 0, 1, 0, 1, 0, 1, 0]
+        );
+
+        let demuxed = demux_first_stream_params(&path);
+        assert_eq!(demuxed.color_primaries, params.color_primaries);
+        assert_eq!(demuxed.color_trc, params.color_trc);
+        assert_eq!(demuxed.color_space, params.color_space);
+        assert_eq!(demuxed.color_range, params.color_range);
+
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=color_primaries,color_transfer,color_space,color_range",
+                "-of",
+                "default=noprint_wrappers=1",
+                path.to_str().unwrap(),
+            ])
+            .output();
+        std::fs::remove_file(&path).ok();
+        if let Ok(result) = output {
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(stdout.contains("color_primaries=bt709"), "got: {stdout}");
+            assert!(stdout.contains("color_transfer=bt709"), "got: {stdout}");
+            assert!(stdout.contains("color_space=bt709"), "got: {stdout}");
+            assert!(stdout.contains("color_range=tv"), "got: {stdout}");
+        }
+    }
+
+    /// Without a complete colour description no colr box is written, and the
+    /// output stays byte-identical to the pre-existing no-metadata output.
+    #[test]
+    fn test_colr_absent_without_color_info() {
+        let path =
+            std::env::temp_dir().join(format!("oxmpeg_colr_absent_{}.mp4", std::process::id()));
+
+        let baseline = mux_h264_mp4(&path, test_h264_params());
+        assert!(!baseline.windows(4).any(|w| w == b"colr"));
+
+        // Range alone cannot be written (FFmpeg requires primaries, transfer
+        // and matrix), so the output is unchanged.
+        let mut range_only = test_h264_params();
+        range_only.color_range = ColorRange::Jpeg;
+        assert_eq!(baseline, mux_h264_mp4(&path, range_only));
+
+        // Same for an incomplete primaries-only description.
+        let mut primaries_only = test_h264_params();
+        primaries_only.color_primaries = ColorPrimaries::Bt709;
+        assert_eq!(baseline, mux_h264_mp4(&path, primaries_only));
+
+        std::fs::remove_file(&path).ok();
+    }
+
     /// Non-seekable writer that shares its buffer, so a test can inspect the
     /// bytes a pipe would have received.
     #[derive(Clone)]
@@ -3460,6 +3583,10 @@ mod tests {
             timescale: 1000, // match movie_timescale so rescale is 1:1
             width: 0,
             height: 0,
+            color_range: ColorRange::Unspecified,
+            color_space: ColorSpace::Unspecified,
+            color_primaries: ColorPrimaries::Unspecified,
+            color_trc: ColorTransferCharacteristic::Unspecified,
             sample_rate: 44100,
             channels: 2,
             bits_per_sample: 16,

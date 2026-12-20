@@ -22,6 +22,56 @@ pub enum ColorPrimaries {
 }
 
 impl ColorPrimaries {
+    /// The ISO/IEC 23091-2 code point stored in a container (e.g. the MP4
+    /// `colr` box). The enum discriminants are the code points.
+    pub fn code_point(self) -> u16 {
+        self as i32 as u16
+    }
+
+    /// Map a container code point back to the enum. Unknown and reserved
+    /// code points map to [`ColorPrimaries::Unspecified`], matching
+    /// FFmpeg's demuxer normalization; code points that name a reserved
+    /// value keep their reserved variant.
+    pub fn from_code_point(value: u16) -> Self {
+        match value as i32 {
+            0 => Self::Reserved0,
+            1 => Self::Bt709,
+            2 => Self::Unspecified,
+            3 => Self::Reserved,
+            4 => Self::Bt470m,
+            5 => Self::Bt470bg,
+            6 => Self::Smpte170m,
+            7 => Self::Smpte240m,
+            8 => Self::Film,
+            9 => Self::Bt2020,
+            10 => Self::Smpte428,
+            11 => Self::Smpte431,
+            12 => Self::Smpte432,
+            22 => Self::Ebu3213,
+            _ => Self::Unspecified,
+        }
+    }
+
+    /// Parse the FFmpeg-compatible string name (case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "reserved" => Self::Reserved,
+            "bt709" => Self::Bt709,
+            "unknown" | "unspecified" => Self::Unspecified,
+            "bt470m" => Self::Bt470m,
+            "bt470bg" => Self::Bt470bg,
+            "smpte170m" => Self::Smpte170m,
+            "smpte240m" => Self::Smpte240m,
+            "film" => Self::Film,
+            "bt2020" => Self::Bt2020,
+            "smpte428" => Self::Smpte428,
+            "smpte431" => Self::Smpte431,
+            "smpte432" => Self::Smpte432,
+            "ebu3213" => Self::Ebu3213,
+            _ => return None,
+        })
+    }
+
     /// Returns the FFmpeg-compatible string name.
     pub fn name(self) -> &'static str {
         match self {
@@ -71,5 +121,36 @@ mod tests {
         assert_eq!(format!("{}", ColorPrimaries::Bt709), "bt709");
         assert_eq!(format!("{}", ColorPrimaries::Unspecified), "unknown");
         assert_eq!(format!("{}", ColorPrimaries::Smpte170m), "smpte170m");
+    }
+
+    #[test]
+    fn test_code_point_roundtrip() {
+        for value in [
+            ColorPrimaries::Bt709,
+            ColorPrimaries::Bt470bg,
+            ColorPrimaries::Smpte170m,
+            ColorPrimaries::Bt2020,
+            ColorPrimaries::Ebu3213,
+        ] {
+            assert_eq!(ColorPrimaries::from_code_point(value.code_point()), value);
+        }
+        // Unknown code points carry no information.
+        assert_eq!(
+            ColorPrimaries::from_code_point(999),
+            ColorPrimaries::Unspecified
+        );
+    }
+
+    #[test]
+    fn test_from_name() {
+        assert_eq!(
+            ColorPrimaries::from_name("BT709"),
+            Some(ColorPrimaries::Bt709)
+        );
+        assert_eq!(
+            ColorPrimaries::from_name("bt2020"),
+            Some(ColorPrimaries::Bt2020)
+        );
+        assert_eq!(ColorPrimaries::from_name("nope"), None);
     }
 }

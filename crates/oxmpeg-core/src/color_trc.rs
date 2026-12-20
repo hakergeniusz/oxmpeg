@@ -27,6 +27,65 @@ pub enum ColorTransferCharacteristic {
 }
 
 impl ColorTransferCharacteristic {
+    /// The ISO/IEC 23091-2 code point stored in a container (e.g. the MP4
+    /// `colr` box). The enum discriminants are the code points.
+    pub fn code_point(self) -> u16 {
+        self as i32 as u16
+    }
+
+    /// Map a container code point back to the enum. Unknown code points map
+    /// to [`ColorTransferCharacteristic::Unspecified`], matching FFmpeg's
+    /// demuxer normalization.
+    pub fn from_code_point(value: u16) -> Self {
+        match value as i32 {
+            0 => Self::Reserved0,
+            1 => Self::Bt709,
+            2 => Self::Unspecified,
+            3 => Self::Reserved,
+            4 => Self::Gamma22,
+            5 => Self::Gamma28,
+            6 => Self::Smpte170m,
+            7 => Self::Smpte240m,
+            8 => Self::Linear,
+            9 => Self::Log,
+            10 => Self::LogSqrt,
+            11 => Self::Iec61966_2_4,
+            12 => Self::Bt1361Ecg,
+            13 => Self::Iec61966_2_1,
+            14 => Self::Bt2020_10,
+            15 => Self::Bt2020_12,
+            16 => Self::Smpte2084,
+            17 => Self::Smpte428,
+            18 => Self::AribStdB67,
+            _ => Self::Unspecified,
+        }
+    }
+
+    /// Parse the FFmpeg-compatible string name (case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "reserved" => Self::Reserved,
+            "bt709" => Self::Bt709,
+            "unknown" | "unspecified" => Self::Unspecified,
+            "bt470m" => Self::Gamma22,
+            "bt470bg" => Self::Gamma28,
+            "smpte170m" => Self::Smpte170m,
+            "smpte240m" => Self::Smpte240m,
+            "linear" => Self::Linear,
+            "log100" => Self::Log,
+            "log316" => Self::LogSqrt,
+            "iec61966-2-4" => Self::Iec61966_2_4,
+            "bt1361e" => Self::Bt1361Ecg,
+            "iec61966-2-1" => Self::Iec61966_2_1,
+            "bt2020-10" => Self::Bt2020_10,
+            "bt2020-12" => Self::Bt2020_12,
+            "smpte2084" => Self::Smpte2084,
+            "smpte428" => Self::Smpte428,
+            "arib-std-b67" => Self::AribStdB67,
+            _ => return None,
+        })
+    }
+
     /// Returns the FFmpeg-compatible string name.
     pub fn name(self) -> &'static str {
         match self {
@@ -77,6 +136,39 @@ mod tests {
         assert_eq!(ColorTransferCharacteristic::Bt709 as i32, 1);
         assert_eq!(ColorTransferCharacteristic::Smpte2084 as i32, 16);
         assert_eq!(ColorTransferCharacteristic::AribStdB67 as i32, 18);
+    }
+
+    #[test]
+    fn test_code_point_roundtrip() {
+        for value in [
+            ColorTransferCharacteristic::Bt709,
+            ColorTransferCharacteristic::Gamma22,
+            ColorTransferCharacteristic::Smpte2084,
+            ColorTransferCharacteristic::Bt2020_10,
+            ColorTransferCharacteristic::AribStdB67,
+        ] {
+            assert_eq!(
+                ColorTransferCharacteristic::from_code_point(value.code_point()),
+                value
+            );
+        }
+        assert_eq!(
+            ColorTransferCharacteristic::from_code_point(999),
+            ColorTransferCharacteristic::Unspecified
+        );
+    }
+
+    #[test]
+    fn test_from_name() {
+        assert_eq!(
+            ColorTransferCharacteristic::from_name("bt709"),
+            Some(ColorTransferCharacteristic::Bt709)
+        );
+        assert_eq!(
+            ColorTransferCharacteristic::from_name("smpte2084"),
+            Some(ColorTransferCharacteristic::Smpte2084)
+        );
+        assert_eq!(ColorTransferCharacteristic::from_name("nope"), None);
     }
 
     #[test]
