@@ -164,6 +164,8 @@ use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 #[cfg(feature = "png")]
 use oxmpeg_codec_png as _;
+#[cfg(feature = "full")]
+use oxmpeg_codec_theora as _;
 #[cfg(feature = "vc1")]
 use oxmpeg_codec_vc1 as _;
 #[cfg(feature = "vp9")]
