@@ -16,10 +16,17 @@ oxmpeg-codec = { workspace = true }
 bitflags = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
+# TLS for https:// URLs. `ring` keeps the build pure Rust plus C, avoiding
+# the cmake-based aws-lc-rs backend; verification is on by default in http.rs.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "logging"] }
+# Platform trust store for certificate verification.
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 # End-to-end protocol tests demux a real WAV stream served over TCP.
 oxmpeg-format-wav = { workspace = true }
+# Self-signed certificates for the local HTTPS test server.
+rcgen = "0.14"
 
 [lints]
 workspace = true
