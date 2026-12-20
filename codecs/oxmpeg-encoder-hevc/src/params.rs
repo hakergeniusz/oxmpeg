@@ -76,6 +76,10 @@ pub struct EncoderParams {
     pub deblock_beta_div2: i32,
     /// `pps_tc_offset_div2` (doubled into the slice header's tc offset).
     pub deblock_tc_div2: i32,
+    /// Pick the deblocking offsets of every picture by measuring the
+    /// filtered reconstruction, and signal them in the slice header
+    /// (`deblocking_filter_override_enabled_flag` in the PPS).
+    pub deblock_search: bool,
     /// Sample adaptive offset enabled in the SPS.
     pub sao: bool,
     /// Scale of the RD lambda used only by the SAO decision. SAO is an
@@ -156,6 +160,7 @@ impl EncoderParams {
             deblock: true,
             deblock_beta_div2: 0,
             deblock_tc_div2: 0,
+            deblock_search: true,
             sao: true,
             sao_lambda_scale: 0.5,
             tu_depth: 0,
@@ -313,7 +318,9 @@ impl EncoderParams {
         bw.put_bit(false); // entropy_coding_sync_enabled_flag
         bw.put_bit(false); // pps_loop_filter_across_slices_enabled_flag
         bw.put_bit(true); // deblocking_filter_control_present_flag
-        bw.put_bit(false); // deblocking_filter_override_enabled_flag
+        // With the per-picture offset search the slice header carries the
+        // chosen offsets (H.265 7.3.6.1 slice_deblocking_filter_override_flag).
+        bw.put_bit(self.deblock_search && self.deblock); // deblocking_filter_override_enabled_flag
         bw.put_bit(!self.deblock); // pps_deblocking_filter_disabled_flag
         if self.deblock {
             bw.put_se(self.deblock_beta_div2); // pps_beta_offset_div2
@@ -387,6 +394,9 @@ mod tests {
         assert!(!pps.disable_dbf);
         assert_eq!(pps.beta_offset, 0);
         assert_eq!(pps.tc_offset, 0);
+        // The per-picture offset search overrides the offsets in the slice
+        // header, so the PPS must allow it.
+        assert!(pps.deblocking_filter_override_enabled_flag);
         assert_eq!(pps.log2_sao_offset_scale_luma, 0);
         assert_eq!(pps.log2_sao_offset_scale_chroma, 0);
     }

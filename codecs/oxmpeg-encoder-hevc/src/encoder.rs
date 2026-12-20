@@ -78,6 +78,9 @@ const DEFAULT_QP: i32 = 26;
 const CTB_LOG2: u32 = 4;
 /// Maximum number of merge candidates (`five_minus_max_num_merge_cand = 0`).
 const MAX_MERGE_CAND: u32 = 5;
+/// Half-range of the per-picture deblocking offset search, in div2 units:
+/// the full slice header syntax range (H.265 7.3.6.1, -6..=6).
+const DEBLOCK_SEARCH_RANGE: i32 = 6;
 /// Maximum number of past references a B picture signals per list. Two past
 /// entries plus the future anchor make ref_idx > 0 select a distinct picture.
 const MAX_B_NEG: usize = 2;
@@ -656,6 +659,13 @@ impl<'a> SliceCoder<'a> {
                     Some(pps),
                 );
             }
+            if self.params.deblock_search {
+                let (beta, tc) = self.pick_deblock_offsets(&mut dpic);
+                self.sh.beta_offset = beta;
+                self.sh.tc_offset = tc;
+                dpic.deblock_beta.fill(beta);
+                dpic.deblock_tc.fill(tc);
+            }
         }
         filter_picture(&mut dpic, sps, pps, &self.rpl)
             .expect("valid deblock parameters for this picture");
@@ -668,6 +678,74 @@ impl<'a> SliceCoder<'a> {
                 self.pic.planes[c][y * self.pic.widths[c]..][..pw].copy_from_slice(filtered);
             }
         }
+    }
+
+    /// The deblocking offsets chosen for this picture (already doubled, the
+    /// units the slice header signals in div2).
+    fn deblock_offsets(&self) -> (i32, i32) {
+        (self.sh.beta_offset, self.sh.tc_offset)
+    }
+
+    /// Pick the deblocking offset pair of this picture: run the real filter
+    /// with every candidate pair over the coded reconstruction and keep the
+    /// SSD-minimal one.
+    ///
+    /// Boundary strengths come from the coded picture, so intra, residual and
+    /// motion edges all weigh in. The pair is signalled in this picture's
+    /// slice header (the offsets are syntax, not a coding decision: the slice
+    /// data does not depend on them).
+    fn pick_deblock_offsets(&self, pic: &mut HevcPicture) -> (i32, i32) {
+        let mut sps = self.sps.clone();
+        // Measure the deblocked samples only; SAO is decided afterwards.
+        sps.sao_enabled = false;
+        let saved = pic.planes.clone();
+        let mut best = self.deblock_offsets();
+        let mut best_sse = self.deblocked_sse(pic, &sps, best);
+        pic.planes.clone_from(&saved);
+        for beta_div2 in -DEBLOCK_SEARCH_RANGE..=DEBLOCK_SEARCH_RANGE {
+            for tc_div2 in -DEBLOCK_SEARCH_RANGE..=DEBLOCK_SEARCH_RANGE {
+                let cand = (2 * beta_div2, 2 * tc_div2);
+                if cand == best {
+                    continue;
+                }
+                let sse = self.deblocked_sse(pic, &sps, cand);
+                pic.planes.clone_from(&saved);
+                if sse < best_sse {
+                    best_sse = sse;
+                    best = cand;
+                }
+            }
+        }
+        best
+    }
+
+    /// Squared error of the source against `pic` deblocked with `offsets`.
+    /// Leaves `pic`'s samples filtered; the caller restores them.
+    fn deblocked_sse(&self, pic: &mut HevcPicture, sps: &Sps, offsets: (i32, i32)) -> u64 {
+        pic.deblock_beta.fill(offsets.0);
+        pic.deblock_tc.fill(offsets.1);
+        filter_picture(pic, sps, self.pps, &self.rpl)
+            .expect("valid deblock parameters for this picture");
+        let luma_stride = self.params.width as usize;
+        let mut sse = 0u64;
+        for c in 0..3 {
+            let (pw, ph) = pic.plane_size[c];
+            let stride = if c == 0 { luma_stride } else { luma_stride / 2 };
+            let src = match c {
+                0 => &self.planes.luma,
+                1 => &self.planes.cb,
+                _ => &self.planes.cr,
+            };
+            for y in 0..ph {
+                let s = &src[y * stride..][..pw];
+                let d = &pic.planes[c][(y + HEVC_PAD) * pic.stride[c] + HEVC_PAD..][..pw];
+                for (&a, &b) in s.iter().zip(d) {
+                    let e = i32::from(a) - i32::from(b);
+                    sse += (e * e) as u64;
+                }
+            }
+        }
+        sse
     }
 
     /// Choose SAO parameters per CTB and component from the deblocked
@@ -3351,6 +3429,13 @@ impl HevcEncoder {
             |key: &str| -> i32 { builder.options.get_i64(key).unwrap_or(0).clamp(-6, 6) as i32 };
         params.deblock_beta_div2 = offset("deblock_beta");
         params.deblock_tc_div2 = offset("deblock_tc");
+        // Per-picture offsets are searched unless the caller pins them.
+        let manual_offsets = builder.options.get("deblock_beta").is_some()
+            || builder.options.get("deblock_tc").is_some();
+        params.deblock_search = builder
+            .options
+            .get_bool("deblock_search")
+            .unwrap_or(!manual_offsets);
         let qp = match builder.options.get_i64("qp") {
             Some(qp) => i32::try_from(qp.clamp(0, 51)).map_err(|_| Error::InvalidArgument)?,
             None => DEFAULT_QP,
@@ -3581,25 +3666,35 @@ impl HevcEncoder {
         self.refs.retain(|e| e.pic.poc >= horizon);
     }
 
+    /// `slice_deblocking_filter_override_flag` and, when it is set, the
+    /// overridden deblocking parameters (H.265 7.3.6.1).
+    ///
+    /// The offsets are a property of the filtered picture, not of the slice
+    /// data, so the caller writes this after coding the picture and before
+    /// `byte_alignment`.
+    fn write_deblock_header(&self, bw: &mut BitWriter, disable: bool, offsets: (i32, i32)) {
+        if !self.pps.deblocking_filter_control_present_flag
+            || !self.pps.deblocking_filter_override_enabled_flag
+        {
+            return;
+        }
+        let override_flag = disable != self.pps.disable_dbf
+            || offsets.0 != self.pps.beta_offset
+            || offsets.1 != self.pps.tc_offset;
+        bw.put_bit(override_flag);
+        if override_flag {
+            bw.put_bit(disable); // slice_deblocking_filter_disabled_flag
+            if !disable {
+                bw.put_se(offsets.0 / 2); // slice_beta_offset_div2
+                bw.put_se(offsets.1 / 2); // slice_tc_offset_div2
+            }
+        }
+    }
+
     /// Slice header (H.265 7.3.6.1) for an IDR I slice, followed by the CABAC
     /// slice data (7.3.8.1).
     fn idr_slice_rbsp(&mut self, planes: &PackedPlanes, poc: i32) -> Vec<u8> {
         let ctb_count = self.params.ctb_width * self.params.ctb_height;
-        let mut bw = BitWriter::with_capacity(32);
-        // slice_segment_header()
-        bw.put_bit(true); // first_slice_segment_in_pic_flag
-        bw.put_bit(false); // no_output_of_prior_pics_flag (IRAP)
-        bw.put_ue(0); // slice_pic_parameter_set_id
-        bw.put_ue(2); // slice_type: I
-        if self.params.sao {
-            bw.put_bit(true); // slice_sao_luma_flag
-            bw.put_bit(true); // slice_sao_chroma_flag
-        }
-        bw.put_se(self.qp - 26); // slice_qp_delta (init_qp_minus26 = 0)
-        bw.byte_alignment();
-
-        // The decoder derives these from the PPS: deblocking_filter_override
-        // is disabled, so the slice inherits the PPS filter settings.
         let sh = SliceHeader {
             first_slice_in_pic_flag: true,
             slice_type: SliceType::I,
@@ -3633,7 +3728,7 @@ impl HevcEncoder {
             intra_rd: self.intra_rd,
             collect_weights: false,
         };
-        let (slice_data, recon, mvf) = if self.params.sao {
+        let (slice_data, recon, mvf, deblock) = if self.params.sao {
             // Analysis pass without SAO syntax, then a final pass that codes
             // the parameters chosen from the deblocked reconstruction.
             let plan = {
@@ -3643,13 +3738,31 @@ impl HevcEncoder {
             };
             let mut writer = SliceCoder::new(make_setup(Some(plan)), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic, writer.mvf)
+            let deblock = writer.deblock_offsets();
+            (data, writer.pic, writer.mvf, deblock)
         } else {
             let mut writer = SliceCoder::new(make_setup(None), ctb_count);
             let data = writer.encode_picture();
-            (data, writer.pic, writer.mvf)
+            let deblock = writer.deblock_offsets();
+            (data, writer.pic, writer.mvf, deblock)
         };
         self.finish_picture(recon, poc, SliceType::I, mvf, [RefPicList::default(); 2]);
+
+        // The header comes last: the deblocking offsets are only known once
+        // the picture has been coded and filtered.
+        let mut bw = BitWriter::with_capacity(32);
+        // slice_segment_header()
+        bw.put_bit(true); // first_slice_segment_in_pic_flag
+        bw.put_bit(false); // no_output_of_prior_pics_flag (IRAP)
+        bw.put_ue(0); // slice_pic_parameter_set_id
+        bw.put_ue(2); // slice_type: I
+        if self.params.sao {
+            bw.put_bit(true); // slice_sao_luma_flag
+            bw.put_bit(true); // slice_sao_chroma_flag
+        }
+        bw.put_se(self.qp - 26); // slice_qp_delta (init_qp_minus26 = 0)
+        self.write_deblock_header(&mut bw, sh.disable_deblocking_filter_flag, deblock);
+        bw.byte_alignment();
 
         let mut out = bw.into_bytes();
         out.extend_from_slice(&slice_data);
@@ -3852,16 +3965,18 @@ impl HevcEncoder {
                         SliceCoder::new(make_setup(Some(plan), &sh_f, false), ctb_count);
                     let data = writer.encode_picture();
                     let cost = rd_cost(data.len(), writer.picture_sse(), table.as_ref());
-                    (cost, data, writer.pic, writer.mvf)
+                    let deblock = writer.deblock_offsets();
+                    (cost, data, writer.pic, writer.mvf, deblock)
                 } else {
                     let cost = rd_cost($data.len(), coder.picture_sse(), table.as_ref());
-                    (cost, $data, coder.pic, coder.mvf)
+                    let deblock = coder.deblock_offsets();
+                    (cost, $data, coder.pic, coder.mvf, deblock)
                 }
             }};
         }
 
         // The unweighted candidate exactly as it would be emitted.
-        let (base_cost, base_data, base_pic, base_mvf) = match probe {
+        let (base_cost, base_data, base_pic, base_mvf, base_deblock) = match probe {
             Some((probe_coder, probe_data)) => finalize_candidate!(probe_coder, probe_data, None),
             None => {
                 let mut coder = SliceCoder::new(make_setup(None, &sh, false), ctb_count);
@@ -3887,18 +4002,19 @@ impl HevcEncoder {
                 let mut trial = SliceCoder::new(make_setup(None, &sh_w, true), ctb_count);
                 let data = trial.encode_picture();
                 let stats2 = trial.weight_stats;
-                let (cost, data, pic, mvf) = finalize_candidate!(trial, data, Some(table.clone()));
-                weighted_best = Some((cost, table.clone(), data, pic, mvf));
+                let (cost, data, pic, mvf, deblock) =
+                    finalize_candidate!(trial, data, Some(table.clone()));
+                weighted_best = Some((cost, table.clone(), data, pic, mvf, deblock));
                 let table2 = estimate_weight_table(&stats2, nb_refs, b_slice, lambda2);
                 if !weight_table_is_identity(&table2) && table2 != table {
                     let mut sh_w2 = sh.clone();
                     sh_w2.pred_weight_table = Some(table2.clone());
                     let mut trial2 = SliceCoder::new(make_setup(None, &sh_w2, false), ctb_count);
                     let data2 = trial2.encode_picture();
-                    let (cost2, data2, pic2, mvf2) =
+                    let (cost2, data2, pic2, mvf2, deblock2) =
                         finalize_candidate!(trial2, data2, Some(table2.clone()));
                     if weighted_best.as_ref().is_none_or(|best| cost2 < best.0) {
-                        weighted_best = Some((cost2, table2, data2, pic2, mvf2));
+                        weighted_best = Some((cost2, table2, data2, pic2, mvf2, deblock2));
                     }
                 }
             }
@@ -3906,14 +4022,17 @@ impl HevcEncoder {
 
         // 0 selects the plain PPS, 1 the weighted one.
         let mut pps_id = 0u32;
-        let (slice_data, recon, mvf) = match weighted_best {
-            Some((cost, table, data, pic, mvf)) if cost < base_cost => {
+        let (slice_data, recon, mvf, deblock) = match weighted_best {
+            Some((cost, table, data, pic, mvf, deblock)) if cost < base_cost => {
                 sh.pred_weight_table = Some(table);
                 pps_id = 1;
-                (data, pic, mvf)
+                (data, pic, mvf, deblock)
             }
-            _ => (base_data, base_pic, base_mvf),
+            _ => (base_data, base_pic, base_mvf, base_deblock),
         };
+        // The header signals the offsets the emitted encode chose.
+        sh.beta_offset = deblock.0;
+        sh.tc_offset = deblock.1;
 
         // Slice segment header, with the weight table the analysis pass chose.
         let mut bw = BitWriter::with_capacity(32);
@@ -3982,6 +4101,7 @@ impl HevcEncoder {
         }
         bw.put_ue(0); // five_minus_max_num_merge_cand
         bw.put_se(self.qp - 26); // slice_qp_delta
+        self.write_deblock_header(&mut bw, sh.disable_deblocking_filter_flag, deblock);
         bw.byte_alignment();
 
         // slice_data/recon/mvf came from the winning candidate above: the
@@ -4312,6 +4432,54 @@ mod tests {
         let data = encode_packet(&mut enc, &f);
         let dec = decode(&data);
         assert_recon_matches(&dec, enc.last_recon.as_ref().unwrap());
+    }
+
+    /// Squared error of the source against a reconstruction, all planes.
+    fn recon_sse(f: &Frame, recon: &[Vec<u8>; 3]) -> u64 {
+        let v = f.video().unwrap();
+        let mut sse = 0u64;
+        for (c, p) in v.planes.iter().enumerate() {
+            let shift = usize::from(c > 0);
+            let w = (v.width as usize) >> shift;
+            let h = (v.height as usize) >> shift;
+            let bytes = p.buffer.data();
+            for y in 0..h {
+                for x in 0..w {
+                    let a = i32::from(bytes[p.offset + y * p.linesize + x]);
+                    let b = i32::from(recon[c][y * w + x]);
+                    sse += ((a - b) * (a - b)) as u64;
+                }
+            }
+        }
+        sse
+    }
+
+    /// The offset search minimises the deblocked SSD, so it can never lose
+    /// to the fixed zero offsets, and the signalled offsets must still decode
+    /// to the encoder's own reconstruction.
+    #[test]
+    fn deblock_search_never_loses_to_fixed_offsets() {
+        let content = |x: u32, y: u32| ((x * 5 + y * 11) % 256) as u8;
+        let mut fixed_b = builder(64, 48, 32);
+        fixed_b.options.set("deblock_search", "0");
+        let mut fixed = HevcEncoder::new(&fixed_b).unwrap();
+        let fixed_data = encode_packet(&mut fixed, &frame(64, 48, content));
+        let fixed_sse = recon_sse(&frame(64, 48, content), fixed.last_recon.as_ref().unwrap());
+
+        let mut searched = HevcEncoder::new(&builder(64, 48, 32)).unwrap();
+        let searched_data = encode_packet(&mut searched, &frame(64, 48, content));
+        let searched_sse = recon_sse(
+            &frame(64, 48, content),
+            searched.last_recon.as_ref().unwrap(),
+        );
+        eprintln!(
+            "fixed SSE {fixed_sse} ({} bytes), searched SSE {searched_sse} ({} bytes)",
+            fixed_data.len(),
+            searched_data.len()
+        );
+        assert!(searched_sse <= fixed_sse);
+        let dec = decode(&searched_data);
+        assert_recon_matches(&dec, searched.last_recon.as_ref().unwrap());
     }
 
     /// A residual quadtree split must keep the encoder's prediction loop
