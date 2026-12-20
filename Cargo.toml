@@ -275,6 +275,7 @@ oxmpeg-format-avi-mux = { path = "formats/oxmpeg-format-avi-mux", version = "0.4
 oxmpeg-format-mjpeg-demux = { path = "formats/oxmpeg-format-mjpeg-demux", version = "0.4.0" }
 oxmpeg-format-mjpeg-mux = { path = "formats/oxmpeg-format-mjpeg-mux", version = "0.4.0" }
 oxmpeg-format-mpegts-demux = { path = "formats/oxmpeg-format-mpegts-demux", version = "0.4.0" }
+oxmpeg-format-mpegps = { path = "formats/oxmpeg-format-mpegps", version = "0.4.0" }
 oxmpeg-format-mpegts-mux = { path = "formats/oxmpeg-format-mpegts-mux", version = "0.4.0" }
 oxmpeg-format-hls = { path = "formats/oxmpeg-format-hls", version = "0.4.0" }
 oxmpeg-format-matroska-mux = { path = "formats/oxmpeg-format-matroska-mux", version = "0.4.0" }
