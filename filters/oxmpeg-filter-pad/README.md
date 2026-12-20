@@ -1,7 +1,7 @@
 # `oxmpeg-filter-pad`
 
 - Kind: filter
-- FFmpeg reference: `~/Projects/FFmpeg/libavfilter/vf_pad.c`
+- FFmpeg reference: `FFmpeg/libavfilter/vf_pad.c`
 - Owner: one subagent, this crate directory only
 - Status: scaffolding (no implementation yet)
 

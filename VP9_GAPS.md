@@ -162,11 +162,11 @@ bit-exact on FATE high-depth vectors may the early return be removed.
 
 # VP9 8-bit non-210x202 ground-truth triage (2026-11-27)
 
-Worktree: `/home/hakergeniusz/.local/share/opencode/worktree/695063/vp9-other8`
+Worktree: `<worktree>/vp9-other8`
 Base commit: `5e47eb4` (clean tree, no patch committed).
-Binaries: `oxmpeg-framecrc` from `CARGO_TARGET_DIR=/var/cache/zstd5/wedeo-target-vp9-other8`
-and FFmpeg debug build `/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g`.
-Corpus: `/var/cache/zstd5/wedeo-ref/fate-suite/vp9-test-vectors/`.
+Binaries: `oxmpeg-framecrc` from `CARGO_TARGET_DIR=<local-scratch>/wedeo-target-vp9-other8`
+and FFmpeg debug build `<ffmpeg-src>/ffmpeg_g`.
+Corpus: `$FATE_SUITE/vp9-test-vectors/`.
 
 ## Reproduction and symmetric comparison
 
@@ -254,13 +254,13 @@ leaving three CRC differences; see `STATUS.md`.
 
 # VP9 remaining 8-bit differences: ground truth (2026-11-27)
 
-Worktree: `/home/hakergeniusz/.local/share/opencode/worktree/695063/vp9-remaining`
+Worktree: `<worktree>/vp9-remaining`
 Base: `d86b9d2` (clean; all experiments were reverted, no commit).
-Corpus: `/var/cache/zstd5/wedeo-ref/fate-suite/vp9-test-vectors/` (226 files).
-FFmpeg: `/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g`, run with
+Corpus: `$FATE_SUITE/vp9-test-vectors/` (226 files).
+FFmpeg: `<ffmpeg-src>/ffmpeg_g`, run with
 `-threads 1 -loglevel error -bitexact -i FILE -f framecrc -`.
 Oxmpeg: release `oxmpeg-framecrc` built in
-`CARGO_TARGET_DIR=/var/cache/zstd5/wedeo-target-vp9-rem`.
+`CARGO_TARGET_DIR=<local-scratch>/wedeo-target-vp9-rem`.
 
 ## Enumerated set (baseline binary at `d86b9d2`)
 
@@ -331,7 +331,7 @@ Hypothesis B is disproved; the change was reverted.
 
 - No source changes remain; `git status --short` is empty; HEAD `d86b9d2`.
 - No commit was made and nothing was pushed.
-- `/var/cache/zstd5/wedeo-target-vp9-rem/release/oxmpeg-framecrc` still holds
+- `<local-scratch>/wedeo-target-vp9-rem/release/oxmpeg-framecrc` still holds
   the experiment-B binary; rebuild from the clean worktree before reuse.
 - Scripts/logs: `/tmp/ai-agent/vp9_rem_sweep.py`, `vp9-rem-verify.log`,
   `vp9_rem_ff_hdr.out`, `vp9_rem_ff_chroma2.out`, `vp9_rem_w_mc_trace.log`,
@@ -517,7 +517,7 @@ reconstruction and MC before removing the gate.
 # VP9 high-depth U16 wiring: verification and implementation design
 
 Scope: verification only. No source file was modified. Worktree
-`/home/hakergeniusz/.local/share/opencode/worktree/695063/vp9-highdepth-verify`,
+`<worktree>/vp9-highdepth-verify`,
 HEAD `f827688`, tree clean at the end of this review.
 
 ## 1. Verified state
@@ -525,7 +525,7 @@ HEAD `f827688`, tree clean at the end of this review.
 ### 1.1 Unit tests
 
 `cargo test -p oxmpeg-codec-vp9` (flock-serialised, low priority, dedicated
-`CARGO_TARGET_DIR=/var/cache/zstd5/wedeo-target-hdverify`) passes:
+`CARGO_TARGET_DIR=<local-scratch>/wedeo-target-hdverify`) passes:
 
     test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
@@ -560,7 +560,7 @@ checks:
 
 A fresh 226-vector sweep was run with
 `/tmp/ai-agent/vp9_hdverify_sweep.py` using
-`/var/cache/zstd5/wedeo-target-jvthash/release/oxmpeg-framecrc`. That binary
+`<local-scratch>/wedeo-target-jvthash/release/oxmpeg-framecrc`. That binary
 was built from worktree `h264-jvt-hash`, verified to be at exactly `f827688`,
 the same commit as this worktree. Reference was system
 `ffmpeg -v error -threads 1 -bitexact -i FILE -f framecrc -`.

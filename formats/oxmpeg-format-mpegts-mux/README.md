@@ -1,7 +1,7 @@
 # `oxmpeg-format-mpegts-mux`
 
 - Kind: format (muxer)
-- FFmpeg reference: `~/Projects/FFmpeg/libavformat/mpegtsenc.c`
+- FFmpeg reference: `FFmpeg/libavformat/mpegtsenc.c`
 - Owner: one subagent, this crate directory only
 
 Pure-Rust MPEG-2 Transport Stream muxer translated from FFmpeg's

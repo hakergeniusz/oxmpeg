@@ -273,11 +273,12 @@ python3 scripts/suite_runner.py --suite all --format yuv420p \
   --check-snapshot --snapshot-dir test_suites/baselines
 ```
 
-For FATE tests that read external vectors, set the read-only asset paths first:
+For FATE tests that read external vectors, fetch them locally
+(`scripts/fetch-fate-suite.sh`, `scripts/fetch_jvt.py`) and point the harness at them:
 
 ```bash
-export FATE_SUITE=/var/cache/zstd5/wedeo-ref/fate-suite
-export JVT_VECTORS=/var/cache/zstd5/wedeo-ref/jvt-vectors
+export FATE_SUITE=<fate-suite>
+export JVT_VECTORS=<jvt-vectors>
 ```
 
 More focused helpers live in `scripts/`: `conformance_full.py`, `framecrc_compare.py`, `regression_check.py`, `fate_cross_validate.py`, and `fetch_jvt.py`.
@@ -292,7 +293,7 @@ adapters/        pure-Rust external crates (rav1d, rav1e, symphonia)
 filters/         filter graph and individual filters
 bins/            oxmpeg-cli and oxmpeg-play
 tests/fate/      framecrc and FATE/JVT cross-validation harness
-scripts/         conformance runners, agent orchestration, crate factory
+scripts/         conformance runners, crate scaffolding, work-unit tooling
 ```
 
 Codecs, formats, filters, and bitstream filters register themselves with `inventory::submit!`, so there is no central codec enum to edit. Each work unit owns one crate. `scripts/new_crate.sh` creates a new work-unit crate, and `scripts/AGENT_PROTOCOL.md` documents the parallel-agent workflow used to build this fork.

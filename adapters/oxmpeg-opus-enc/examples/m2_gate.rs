@@ -15,7 +15,7 @@
 //! s16 decode against the source after dropping `trim` samples per channel.
 //!
 //! Run from the repository root:
-//! `cargo run -p oxmpeg-opus-enc --example m2_gate -- write /var/cache/zstd5/opus-enc-m2/gate/5.1 6 audio 256000 vbr 2 tones`
+//! `cargo run -p oxmpeg-opus-enc --example m2_gate -- write <out-dir>/gate/5.1 6 audio 256000 vbr 2 tones`
 
 use std::env;
 use std::error::Error;

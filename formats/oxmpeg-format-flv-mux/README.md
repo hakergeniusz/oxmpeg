@@ -1,7 +1,7 @@
 # `oxmpeg-format-flv-mux`
 
 - Kind: format
-- FFmpeg reference: `~/Projects/FFmpeg/libavformat/flvenc.c` (+ `flv.h`)
+- FFmpeg reference: `FFmpeg/libavformat/flvenc.c` (+ `flv.h`)
 - Owner: one subagent, this crate directory only
 - Status: implemented
 

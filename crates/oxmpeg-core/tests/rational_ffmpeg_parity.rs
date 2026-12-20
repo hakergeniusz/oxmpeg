@@ -433,7 +433,7 @@ fn compare_ts_same_time_base_orders_timestamps() {
 }
 
 /// Values measured from a real libavutil build
-/// (`/var/cache/zstd5/ffmpeg-src-w61`, FFmpeg 8.x) with a small C harness.
+/// (a local FFmpeg 8.x checkout) with a small C harness.
 /// They pin the transcription above to the actual C implementation.
 #[test]
 fn measured_ffmpeg_reference() {

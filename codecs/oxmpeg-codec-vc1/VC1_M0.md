@@ -11,23 +11,23 @@ Tree search (`rg -i 'vc-1|vc1|wmv3|wnv3'`):
 - No VC-1 decoder, format, or `CodecId` existed. Only incidental hits:
   H.264 NEON asm guarded by `CONFIG_VC1DSP` (`codecs/oxmpeg-codec-h264/asm/aarch64/h264cmc_neon.S`, `build.rs` defines it 0), and fourcc tables in mp4/avi/flv/mpegts format crates.
 - `./FFmpeg` in the worktree is an uninitialised submodule (empty dir).
-  The C reference used here is `~/Projects/FFmpeg` (full checkout):
+  The C reference used here is `FFmpeg` (full checkout):
   `libavcodec/vc1*.c/h` (13,176 lines), `vc1dec.c`, `vc1_parser.c`,
   `libavformat/vc1dec.c` (raw `.vc1`), `libavformat/vc1test.c` (`.rcv`).
-- `/var/cache/zstd5/wedeo-ref/fate-suite` contains only `h264`,
+- `$FATE_SUITE` contains only `h264`,
   `h264-conformance`, `hevc`, `hevc-conformance`, `opus` - no VC-1 assets.
   `jvt-vectors` is H.264 only.
 - System `/usr/bin/ffmpeg` (n9.1): decoders `vc1`, `wmv3`, `vc1image`,
   `wmv3image`, `wnv1`; encoders only `wmv1`/`wmv2` (no VC-1 encoder).
   The pinned debug `ffmpeg_g` referenced in AGENTS.md
-  (`/var/cache/zstd5/ffmpeg-src-w62/ffmpeg_g`) no longer exists on disk.
+  (`<ffmpeg-src>/ffmpeg_g`) no longer exists on disk.
 
 ## 2. Sample acquisition
 
 `scripts/fetch-fate-suite.sh` rsyncs the whole suite from
 `rsync://fate-suite.ffmpeg.org/fate-suite/`. A list-only query showed
 the VC-1-relevant entries are small, so only those directories were
-fetched to `/var/cache/zstd5/vc1-m0/samples/` (5.6 MB total, official
+fetched to `<local-scratch>/vc1-m0/samples/` (5.6 MB total, official
 FFmpeg FATE server, same mechanism as the repo script):
 
 | Sample | Codec (ffmpeg probe) | Size/res |
@@ -58,7 +58,7 @@ Notes:
   still-image-ish codec; sample fetched for completeness, decoder is
   out of scope for the VC-1 milestones below.
 - All samples decode headlessly with system ffmpeg (`-f framecrc`
-  refs in `~/Projects/FFmpeg/tests/ref/fate/vc1_*`).
+  refs in `FFmpeg/tests/ref/fate/vc1_*`).
 
 ## 3. Bitstream entry points (FFmpeg C map)
 

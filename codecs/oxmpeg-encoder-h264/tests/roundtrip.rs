@@ -2486,7 +2486,7 @@ fn yuv420_from_bytes(data: &[u8], width: u32, height: u32) -> Frame {
 /// checking every stream against FFmpeg's framecrc. Run with:
 ///
 /// ```sh
-/// OXMPEG_RD_CLIP_DIR=/var/cache/zstd5/h264-crf/clips \
+/// OXMPEG_RD_CLIP_DIR=<clip-dir> \
 ///   cargo test -p oxmpeg-encoder-h264 --test roundtrip rd_sweep -- --ignored --nocapture
 /// ```
 #[test]

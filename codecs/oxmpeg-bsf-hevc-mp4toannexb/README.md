@@ -1,7 +1,7 @@
 # `oxmpeg-bsf-hevc-mp4toannexb`
 
 - Kind: bsf
-- FFmpeg reference: `~/Projects/FFmpeg/libavcodec/bsf/hevc_mp4toannexb.c`
+- FFmpeg reference: `FFmpeg/libavcodec/bsf/hevc_mp4toannexb.c`
 - Owner: one subagent, this crate directory only
 - Status: implemented
 

@@ -6,7 +6,7 @@ see the update at the end of this file.
 
 ## Vector
 
-`/var/cache/zstd5/wedeo-ref/fate-suite/hevc-conformance/MERGE_E_TI_3.bit`
+`$FATE_SUITE/hevc-conformance/MERGE_E_TI_3.bit`
 (15971 bytes, 8 frames, 416x240, yuv420p, Main profile). Both decoders emit 8
 frames of 149760 bytes, so this is a pixel divergence, not a frame-count issue.
 

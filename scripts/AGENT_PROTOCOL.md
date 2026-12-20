@@ -19,27 +19,24 @@ FATE harness. You do not edit any of those files.
 ## Setup
 
 ```bash
-git worktree add -b agent/<id> /var/tmp/oxmpeg-agent-<id> main
-cd /var/tmp/oxmpeg-agent-<id>
-source scripts/agent_env.sh <id>
+git worktree add -b agent/<id> ../oxmpeg-agent-<id> main
+cd ../oxmpeg-agent-<id>
 ```
 
-`agent_env.sh` sets a shared `CARGO_TARGET_DIR` (disk is limited), a private
-`TMPDIR` (FATE tests use fixed temp filenames), and a private snapshot dir.
-Conformance assets in `/var/cache/zstd5/wedeo-ref/` are read-only.
+Keep build artifacts out of the source tree: set `CARGO_TARGET_DIR` to a
+directory with space (share one if disk is limited), a private `TMPDIR` (FATE
+tests use fixed temp filenames), and a private snapshot dir. Conformance assets
+checked out locally (`FATE_SUITE`, `JVT_VECTORS`) are read-only.
 
 Large temp artifacts (raw YUV decodes, hundreds of MB per vector) do not follow
-`TMPDIR`: `scripts/oxmpeg_utils.py` (`large_temp_dir()`) resolves
-`$OXMPEG_TMP_DIR` first, then the shared scratch `/var/cache/zstd5/tmp`, then
-`TMPDIR`, then the system temp dir. The shared scratch is local btrfs: the CIFS
-build cache (`/mnt/remote-cache/rust-build-cache/wedeo/tmp`) is not used for temp
-because a stalled mount hangs a run for minutes; point `OXMPEG_TMP_DIR` there
-explicitly only if local disk is tight. Temp files are removed after each vector.
+`TMPDIR` by default: `scripts/oxmpeg_utils.py` (`large_temp_dir()`) resolves
+`$OXMPEG_TMP_DIR` first, then `TMPDIR`, then the system temp dir. Point
+`OXMPEG_TMP_DIR` at a disk with room. Temp files are removed after each vector.
 
 ## Implementation contract
 
 1. Read the FFmpeg C reference listed in `scripts/work_units.toml` from
-   `~/Projects/FFmpeg/` **before writing Rust**. Copy FFmpeg comments verbatim.
+   `./FFmpeg/` **before writing Rust**. Copy FFmpeg comments verbatim.
 2. Implement the whole work unit. No partial codecs: decoder/format plus
    conformance tests must land together, or nothing lands.
 3. Register via `inventory::submit!` using the exact pattern from an existing
@@ -61,7 +58,8 @@ python3 scripts/suite_runner.py --suite <your-shard> --check-snapshot \
 ```
 
 Never pass `--save-snapshot` with `test_suites/baselines` from an agent tree.
-If you need to record new passes, write to `$OXMPEG_SNAPSHOT_DIR`.
+If you need to record new passes, set `$OXMPEG_SNAPSHOT_DIR` to a private
+directory and write there.
 
 ## Deliverable
 

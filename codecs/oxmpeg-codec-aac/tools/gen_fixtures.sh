@@ -26,7 +26,7 @@ PY
 for ch in 1 2; do
     name=$([ "$ch" = 1 ] && echo mono || echo stereo)
     /usr/bin/ffmpeg -hide_banner -loglevel error -y -i "$work/src.wav" -ac $ch -c:a aac -b:a $((ch * 96))k -f adts "$work/$name.aac"
-    ffmpeg_g=${FFMPEG_G:-/var/cache/zstd5/aac1/ffsrc/ffmpeg_g}
+    ffmpeg_g=${FFMPEG_G:-ffmpeg_g}
     "$ffmpeg_g" -hide_banner -loglevel error -y -i "$work/$name.aac" -c:a pcm_f32le -f wav "$work/$name.wav"
     python3 - "$work/$name.wav" "tests/fixtures/aac_lc_${name}.f32" <<'PY'
 import struct, sys

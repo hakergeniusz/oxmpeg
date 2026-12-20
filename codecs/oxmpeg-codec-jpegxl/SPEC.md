@@ -3,7 +3,7 @@
 // Status: M0 + M1 parser + M2a entropy foundation + M2b modular still
 // decoding implemented in codecs/oxmpeg-codec-jpegxl. VarDCT pixel
 // decoding does not exist yet (clean Unsupported).
-// Reference tree used for all FFmpeg citations: /var/cache/zstd5/ffmpeg-src-w61
+// Reference tree used for all FFmpeg citations: <ffmpeg-src>
 // (the ./FFmpeg submodule directory in the main worktree is empty in this
 // environment). Oracle tools: cjxl/djxl v0.13.0 and system ffmpeg with
 // libjxl encoders/decoders (libjxl, libjxl_anim).
@@ -141,7 +141,7 @@
 //   ffmpeg -i FILE.jxl -f framemd5 -         (frame hash reference)
 //   ffmpeg -i SRC -i REF -filter_complex psnr -f null -   (PSNR baseline)
 //
-// M0 corpus is generated under /var/cache/zstd5/jxl-m0/{src,samples,ref}
+// M0 corpus is generated under <local-scratch>/jxl-m0/{src,samples,ref}
 // (machine-local, not committed as binaries): PPM/PGM/PAM sources
 // (rgb64x48 gradient, gray32x24, rgba64x48 PAM, rgb16x16 two-colour) encoded
 // with cjxl v0.13.0 as: modular lossless (bare + container), VarDCT lossy
