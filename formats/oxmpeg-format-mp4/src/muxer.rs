@@ -80,6 +80,9 @@ pub struct TrackState {
     // Fragmented output (only used when fragmentation is enabled).
     /// Samples buffered for the fragment currently being built.
     pub frag_samples: Vec<FragSample>,
+    /// One record per written fragment, for the `sidx` segment index
+    /// (`MOVFragmentInfo` in FFmpeg's movenc.h).
+    pub frag_infos: Vec<FragInfo>,
     /// DTS of the first sample of the track; the `tfdt` base.
     pub start_dts: Option<i64>,
 
@@ -87,6 +90,24 @@ pub struct TrackState {
     /// in FFmpeg's movenc.c), written from the container chapters. It has no
     /// backing stream; its samples are the chapter titles.
     pub chapter_track: bool,
+}
+
+/// One written fragment as seen by the segment index (`MOVFragmentInfo` in
+/// FFmpeg's movenc.h).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FragInfo {
+    /// File offset of the fragment's `moof`, before any `sidx` insertion.
+    pub moof_offset: u64,
+    /// Size of the whole subsegment: `moof` plus `mdat`, headers included.
+    pub size: u64,
+    /// Media duration of this track's samples in the fragment, in the
+    /// track timescale.
+    pub duration: u64,
+    /// Presentation time of the first sample in the track timeline (the
+    /// `tfdt` base plus its composition offset), clamped to zero.
+    pub time: i64,
+    /// Whether the fragment starts with a sync sample (a SAP).
+    pub starts_with_sap: bool,
 }
 
 /// One ASS `[V4+ Styles]` row, reduced to what timed-text styling needs.
@@ -153,6 +174,7 @@ impl TrackState {
             ass_styles: Vec::new(),
             subtitle_last_is_end: false,
             frag_samples: Vec::new(),
+            frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: true,
         }
@@ -208,6 +230,11 @@ pub struct Mp4Muxer {
     frag_sequence: u32,
     /// Total payload bytes buffered in the current fragment.
     pending_frag_bytes: u64,
+    /// File offset just past the initial `moov`, where fragments start and
+    /// where the `sidx` boxes are inserted at trailer time. `Some` enables
+    /// segment-index writing and is only set for seekable fragmented output:
+    /// a non-seekable sink cannot shift the fragments to make room.
+    sidx_header_pos: Option<u64>,
     /// Whether `write_header` has run: layout-changing options are rejected
     /// once the header (and its moov placement) is already on the wire.
     header_written: bool,
@@ -233,6 +260,7 @@ impl Mp4Muxer {
             // FFmpeg's first fragment is numbered 1 too.
             frag_sequence: 1,
             pending_frag_bytes: 0,
+            sidx_header_pos: None,
             header_written: false,
         }
     }
@@ -248,6 +276,7 @@ impl Mp4Muxer {
             fragment: options.fragment,
             frag_sequence: 1,
             pending_frag_bytes: 0,
+            sidx_header_pos: None,
             header_written: false,
         }
     }
@@ -378,6 +407,7 @@ impl Muxer for Mp4Muxer {
                 ass_styles: sub_defaults.ass_styles,
                 subtitle_last_is_end: false,
                 frag_samples: Vec::new(),
+                frag_infos: Vec::new(),
                 start_dts: None,
                 chapter_track: false,
             });
@@ -433,6 +463,14 @@ impl Muxer for Mp4Muxer {
             let moov =
                 atoms::write_moov_fragmented(&self.tracks, self.movie_timescale, &self.chapters);
             io.write_bytes(&moov)?;
+            // Seekable output gets a segment index before the first fragment.
+            // Its size is only known once every fragment is written, so it is
+            // inserted by the trailer, which shifts the fragments forward
+            // (movenc.c's global_sidx second pass). A non-seekable sink keeps
+            // the plain streaming layout: no shifting there.
+            if io.is_seekable() {
+                self.sidx_header_pos = Some(io.tell()?);
+            }
             io.flush()?;
             self.header_written = true;
             return Ok(());
@@ -521,6 +559,12 @@ impl Muxer for Mp4Muxer {
         if self.fragment.is_some() {
             // Flush the last fragment; no mdat size or moov patching here.
             self.flush_fragment(io)?;
+            io.flush()?;
+            // Insert the segment index now that every fragment's size and
+            // duration is known (`mov_write_trailer`'s global_sidx pass).
+            if let Some(header_pos) = self.sidx_header_pos {
+                self.write_sidx(io, header_pos)?;
+            }
             io.flush()?;
             return Ok(());
         }
@@ -790,6 +834,12 @@ impl Mp4Muxer {
         let options = self.fragment.unwrap_or_default();
         let moof_start = io.tell()?;
 
+        // The trailer-inserted sidx shifts every fragment forward. Addresses
+        // relative to the moof survive the shift; absolute base_data_offset
+        // values do not, so the indexed layout uses default-base-is-moof
+        // (movenc.c forces it for +global_sidx too).
+        let default_base_moof = options.default_base_moof || self.sidx_header_pos.is_some();
+
         // First pass: measure the moof with a zero data offset. Every field is
         // fixed-width, so the second pass with the real offsets is the same
         // size (mov_write_moof_tag() also builds the box twice).
@@ -797,7 +847,7 @@ impl Mp4Muxer {
             self.frag_sequence,
             &self.tracks,
             moof_start,
-            options.default_base_moof,
+            default_base_moof,
             0,
         );
         let moof_size = probe.len() as u64;
@@ -805,7 +855,7 @@ impl Mp4Muxer {
             self.frag_sequence,
             &self.tracks,
             moof_start,
-            options.default_base_moof,
+            default_base_moof,
             moof_size,
         );
         debug_assert_eq!(moof.len() as u64, moof_size);
@@ -819,6 +869,34 @@ impl Mp4Muxer {
         let mdat_size = u32::try_from(payload_size + 8)
             .map_err(|_| Error::Other("fragment mdat too large".into()))?;
 
+        // Record the fragment in each track's index log before draining the
+        // samples. Every track references the same moof+mdat subsegment. The
+        // log is only kept when the trailer will write a sidx; a pipe stream
+        // would otherwise grow it forever.
+        if self.sidx_header_pos.is_some() {
+            let subsegment_size = moof_size + u64::from(mdat_size);
+            for track in &mut self.tracks {
+                let Some(first) = track.frag_samples.first() else {
+                    continue;
+                };
+                let duration: u64 = track
+                    .frag_samples
+                    .iter()
+                    .map(|s| u64::from(s.duration))
+                    .sum();
+                let base_dts = track.start_dts.unwrap_or(first.dts);
+                let time = (first.dts - base_dts + i64::from(first.cts)).max(0);
+                let starts_with_sap = first.is_key || track.media_type == MediaType::Audio;
+                track.frag_infos.push(FragInfo {
+                    moof_offset: moof_start,
+                    size: subsegment_size,
+                    duration,
+                    time,
+                    starts_with_sap,
+                });
+            }
+        }
+
         io.write_bytes(&moof)?;
         io.write_u32be(mdat_size)?;
         io.write_bytes(b"mdat")?;
@@ -830,6 +908,27 @@ impl Mp4Muxer {
         self.frag_sequence += 1;
         self.pending_frag_bytes = 0;
         io.flush()?;
+        Ok(())
+    }
+
+    /// Insert the `sidx` segment index after the initial `moov`.
+    ///
+    /// The index size is only known once every fragment is written, so the
+    /// fragments are shifted forward by that size and the index is written
+    /// into the gap (`mov_write_sidx_tags()` plus `shift_data()` in movenc.c,
+    /// the global_sidx second pass). Only called for seekable output.
+    fn write_sidx(&mut self, io: &mut BufferedIo, header_pos: u64) -> Result<()> {
+        let boxes = atoms::write_sidx_boxes(&self.tracks, header_pos);
+        if boxes.is_empty() {
+            return Ok(());
+        }
+        let total: u64 = boxes.iter().map(|b| b.len() as u64).sum();
+        let data_end = io.tell()?;
+        shift_data_forward(io, header_pos, data_end - header_pos, total)?;
+        io.seek(header_pos)?;
+        for b in &boxes {
+            io.write_bytes(b)?;
+        }
         Ok(())
     }
 
@@ -1955,6 +2054,62 @@ mod tests {
         }
     }
 
+    /// Seekable writer over a shared in-memory buffer: read-back and
+    /// repositioning (the sidx insertion shifts the fragments) without
+    /// touching the disk.
+    #[derive(Clone)]
+    struct SharedSeekableWriter {
+        data: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        pos: u64,
+    }
+
+    impl oxmpeg_format::io::IoContext for SharedSeekableWriter {
+        fn read(&mut self, buf: &mut [u8]) -> oxmpeg_core::error::Result<usize> {
+            let data = self.data.lock().unwrap();
+            let start = (self.pos as usize).min(data.len());
+            let n = (data.len() - start).min(buf.len());
+            buf[..n].copy_from_slice(&data[start..start + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+        fn write(&mut self, buf: &[u8]) -> oxmpeg_core::error::Result<usize> {
+            let mut data = self.data.lock().unwrap();
+            let start = self.pos as usize;
+            if data.len() < start {
+                data.resize(start, 0);
+            }
+            let end = start + buf.len();
+            if data.len() < end {
+                data.resize(end, 0);
+            }
+            data[start..end].copy_from_slice(buf);
+            self.pos = end as u64;
+            Ok(buf.len())
+        }
+        fn seek(&mut self, pos: std::io::SeekFrom) -> oxmpeg_core::error::Result<u64> {
+            let len = self.data.lock().unwrap().len() as i64;
+            let target = match pos {
+                std::io::SeekFrom::Start(p) => p as i64,
+                std::io::SeekFrom::Current(d) => self.pos as i64 + d,
+                std::io::SeekFrom::End(d) => len + d,
+            };
+            if target < 0 {
+                return Err(Error::InvalidArgument);
+            }
+            self.pos = target as u64;
+            Ok(self.pos)
+        }
+        fn tell(&mut self) -> oxmpeg_core::error::Result<u64> {
+            Ok(self.pos)
+        }
+        fn size(&mut self) -> oxmpeg_core::error::Result<u64> {
+            Ok(self.data.lock().unwrap().len() as u64)
+        }
+        fn is_seekable(&self) -> bool {
+            true
+        }
+    }
+
     /// Fragment a short H.264 stream into a non-seekable sink and read it back
     /// with the demuxer: ftyp+moov(mvex) then one moof+mdat per keyframe.
     #[test]
@@ -2061,6 +2216,151 @@ mod tests {
         }
     }
 
+    /// Seekable fragmented output: a sidx sits between moov and the first
+    /// moof, and its entries describe exactly the fragments that were written.
+    #[test]
+    fn test_fragmented_seekable_sidx_matches_fragments() {
+        let stream = Stream::new(0, test_h264_params());
+        // Six video samples, keyframes at 0 and 3: two fragments of three.
+        let payloads: Vec<Vec<u8>> = (0..6).map(|i| vec![0xA0 + i as u8; 80 + i * 9]).collect();
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| test_packet(0, i as i64, i as i64, 1, i == 0 || i == 3, p))
+            .collect();
+        let data = mux_fragmented_seekable(
+            &[stream],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let boxes = parse_top_level_boxes(&data);
+        let types: Vec<&str> = boxes.iter().map(|(t, _, _)| t.as_str()).collect();
+        assert_eq!(
+            types,
+            vec!["ftyp", "moov", "sidx", "moof", "mdat", "moof", "mdat"],
+            "sidx must sit right after moov and before the first moof"
+        );
+
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), 2);
+        for frag in &frags {
+            for traf in &frag.trafs {
+                // Inserting the sidx shifted the whole file; absolute
+                // base offsets would be stale, so tfhd must be moof-relative.
+                assert!(traf.base_data_offset.is_none());
+            }
+        }
+
+        let (_, sidx_start, sidx_size) = boxes[2];
+        let sidx = summarize_sidx(&data, sidx_start);
+        assert_eq!(sidx.track_id, 1);
+        assert_eq!(sidx.timescale, 25);
+        assert_eq!(sidx.earliest_presentation_time, 0);
+        assert_eq!(sidx.entries.len(), frags.len());
+        // first_offset is measured from the end of the sidx to the first moof.
+        assert_eq!(
+            sidx.first_offset,
+            frags[0].moof_start as u64 - (sidx_start + sidx_size) as u64
+        );
+        for (i, (size, duration, sap)) in sidx.entries.iter().enumerate() {
+            let frag = &frags[i];
+            let expected_size = (frag.moof_size + frag.mdat_size) as u32;
+            let expected_duration: u32 = frag.trafs[0].sample_durations.iter().sum();
+            assert_eq!(*size, expected_size, "fragment {i} referenced_size");
+            assert_eq!(*duration, expected_duration, "fragment {i} duration");
+            assert!(*sap, "fragment {i} starts on a keyframe");
+        }
+
+        // The demuxer still reads the shifted file back.
+        let (_, demuxed) = demux_bytes(&data, "sidx");
+        assert_eq!(demuxed.len(), packets.len());
+
+        // ffprobe must accept it as well.
+        if let Some(probed) = ffprobe_packets(&data, "sidx") {
+            assert_eq!(probed.len(), packets.len());
+        }
+    }
+
+    /// One sidx per track, each carrying that track's own fragment durations
+    /// while referencing the same shared moof+mdat subsegments.
+    #[test]
+    fn test_fragmented_seekable_sidx_per_track() {
+        let video = Stream::new(0, test_h264_params());
+        let audio = Stream::new(1, test_aac_params());
+        let packets = vec![
+            test_packet(0, 0, 0, 1, true, &[0x10; 40]),
+            test_packet(1, 0, 0, 1024, true, &[0x20; 30]),
+            test_packet(0, 1, 1, 1, false, &[0x11; 41]),
+            test_packet(1, 1024, 1024, 1024, true, &[0x21; 31]),
+            test_packet(0, 2, 2, 1, false, &[0x12; 42]),
+            // The keyframe cuts the first fragment.
+            test_packet(0, 3, 3, 1, true, &[0x13; 43]),
+            test_packet(1, 2048, 2048, 1024, true, &[0x22; 32]),
+            test_packet(0, 4, 4, 1, false, &[0x14; 44]),
+        ];
+        let data = mux_fragmented_seekable(
+            &[video, audio],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let boxes = parse_top_level_boxes(&data);
+        let sidxs: Vec<(usize, usize)> = boxes
+            .iter()
+            .filter(|(t, _, _)| t == "sidx")
+            .map(|(_, start, size)| (*start, *size))
+            .collect();
+        assert_eq!(sidxs.len(), 2, "one sidx per track");
+        let first = summarize_sidx(&data, sidxs[0].0);
+        let second = summarize_sidx(&data, sidxs[1].0);
+        assert_eq!((first.track_id, second.track_id), (1, 2));
+        assert_eq!((first.timescale, second.timescale), (25, 44100));
+        // Fragment 1 holds v0..v2 and a0..a1; fragment 2 holds v3, v4 and a2.
+        let video_durations: Vec<u32> = first.entries.iter().map(|e| e.1).collect();
+        let audio_durations: Vec<u32> = second.entries.iter().map(|e| e.1).collect();
+        assert_eq!(video_durations, vec![3, 2]);
+        assert_eq!(audio_durations, vec![2048, 1024]);
+        // Both tracks reference the same moof+mdat subsegments.
+        for (a, b) in first.entries.iter().zip(second.entries.iter()) {
+            assert_eq!(a.0, b.0, "shared subsegment sizes");
+        }
+        if let Some(probed) = ffprobe_packets(&data, "sidx_multi") {
+            assert_eq!(probed.len(), packets.len());
+        }
+    }
+
+    /// Regular two-pass output is untouched by the segment index: no sidx,
+    /// same top-level layout as before.
+    #[test]
+    fn test_non_fragmented_output_has_no_sidx() {
+        let stream = Stream::new(0, test_h264_params());
+        let mut muxer = Mp4Muxer::new();
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut io = BufferedIo::new(Box::new(SharedSeekableWriter {
+            data: sink.clone(),
+            pos: 0,
+        }));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        let pkt = test_packet(0, 0, 0, 1, true, &[0x30; 64]);
+        muxer.write_packet(&mut io, &pkt).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        let data = sink.lock().unwrap().clone();
+        let types: Vec<String> = parse_top_level_boxes(&data)
+            .iter()
+            .map(|(t, _, _)| t.clone())
+            .collect();
+        assert_eq!(types, vec!["ftyp", "mdat", "moov"]);
+        assert!(!data.windows(4).any(|w| w == b"sidx"));
+    }
+
     // ------------------------------------------------------------------
     // Fragmented output edge cases
     // ------------------------------------------------------------------
@@ -2118,6 +2418,88 @@ mod tests {
         muxer.write_trailer(&mut io).unwrap();
         drop(io);
         sink.lock().unwrap().clone()
+    }
+
+    /// Like [`mux_fragmented`], but into a seekable sink, the layout that gets
+    /// a `sidx` segment index.
+    fn mux_fragmented_seekable(
+        streams: &[Stream],
+        options: FragmentOptions,
+        packets: &[Packet],
+    ) -> Vec<u8> {
+        let mut muxer = Mp4Muxer::with_options(Mp4MuxerOptions {
+            fragment: Some(options),
+            ..Default::default()
+        });
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut io = BufferedIo::new(Box::new(SharedSeekableWriter {
+            data: sink.clone(),
+            pos: 0,
+        }));
+        muxer.write_header(&mut io, streams).unwrap();
+        for pkt in packets {
+            muxer.write_packet(&mut io, pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        sink.lock().unwrap().clone()
+    }
+
+    /// Decoded fields of one `sidx` box.
+    #[derive(Debug)]
+    struct SidxSummary {
+        track_id: u32,
+        timescale: u32,
+        earliest_presentation_time: u64,
+        first_offset: u64,
+        /// (referenced_size, subsegment_duration, starts_with_SAP)
+        entries: Vec<(u32, u32, bool)>,
+    }
+
+    fn summarize_sidx(data: &[u8], start: usize) -> SidxSummary {
+        let size = u32::from_be_bytes(data[start..start + 4].try_into().unwrap()) as usize;
+        assert_eq!(&data[start + 4..start + 8], b"sidx");
+        let mut off = start + 8;
+        let version = data[off];
+        let flags = u32::from_be_bytes(data[off..off + 4].try_into().unwrap()) & 0x00FF_FFFF;
+        assert_eq!(flags, 0, "sidx flags");
+        off += 4;
+        let track_id = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+        off += 4;
+        let timescale = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+        off += 4;
+        let (earliest_presentation_time, first_offset) = if version == 1 {
+            let e = u64::from_be_bytes(data[off..off + 8].try_into().unwrap());
+            let f = u64::from_be_bytes(data[off + 8..off + 16].try_into().unwrap());
+            off += 16;
+            (e, f)
+        } else {
+            let e = u32::from_be_bytes(data[off..off + 4].try_into().unwrap()) as u64;
+            let f = u32::from_be_bytes(data[off + 4..off + 8].try_into().unwrap()) as u64;
+            off += 8;
+            (e, f)
+        };
+        off += 2; // reserved
+        let count = u16::from_be_bytes(data[off..off + 2].try_into().unwrap());
+        off += 2;
+        let mut entries = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let ref_word = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
+            assert_eq!(ref_word >> 31, 0, "reference_type must be media");
+            let duration = u32::from_be_bytes(data[off + 4..off + 8].try_into().unwrap());
+            let sap = u32::from_be_bytes(data[off + 8..off + 12].try_into().unwrap());
+            assert_eq!(sap & 0x7000_0000, 0, "SAP_type/delta");
+            entries.push((ref_word & 0x7FFF_FFFF, duration, sap >> 31 == 1));
+            off += 12;
+        }
+        assert_eq!(off, start + size, "sidx size must match its entries");
+        SidxSummary {
+            track_id,
+            timescale,
+            earliest_presentation_time,
+            first_offset,
+            entries,
+        }
     }
 
     /// Write `data` to a temp file and read it back with our own demuxer.
@@ -3048,6 +3430,7 @@ mod tests {
             ass_styles: Vec::new(),
             subtitle_last_is_end: false,
             frag_samples: Vec::new(),
+            frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: false,
         };
