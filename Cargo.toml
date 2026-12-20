@@ -39,6 +39,7 @@ members = [
     "formats/oxmpeg-format-mp3-demux",
     "formats/oxmpeg-format-subtitle-mux",
     "formats/oxmpeg-format-subtitle-demux",
+    "formats/oxmpeg-format-ffmetadata",
     "formats/oxmpeg-format-mp4",
     "formats/oxmpeg-format-mxf",
     "codecs/oxmpeg-codec-vp9",
@@ -305,6 +306,7 @@ oxmpeg-encoder-mp3 = { path = "codecs/oxmpeg-encoder-mp3", version = "0.4.0" }
 oxmpeg-codec-tta = { path = "codecs/oxmpeg-codec-tta", version = "0.4.0" }
 oxmpeg-codec-jpegxl = { path = "codecs/oxmpeg-codec-jpegxl", version = "0.4.0" }
 oxmpeg-codec-vc1 = { path = "codecs/oxmpeg-codec-vc1", version = "0.4.0" }
+oxmpeg-format-ffmetadata = { path = "formats/oxmpeg-format-ffmetadata", version = "0.4.0" }
 
 [patch.crates-io]
 # Local copy of oxideav-mpeg4video (MIT, vendored under vendor/) that adds the

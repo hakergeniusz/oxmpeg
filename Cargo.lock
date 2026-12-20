@@ -2701,6 +2701,7 @@ dependencies = [
  "oxmpeg-format-aiff",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-caf",
+ "oxmpeg-format-ffmetadata",
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -3178,8 +3179,8 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
- "oxmpeg-codec-png",
  "oxmpeg-codec-pgs",
+ "oxmpeg-codec-png",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-webp",
@@ -3447,6 +3448,17 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-caf"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-ffmetadata"
 version = "0.4.0"
 dependencies = [
  "inventory",
