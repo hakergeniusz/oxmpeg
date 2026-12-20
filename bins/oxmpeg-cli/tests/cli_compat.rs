@@ -129,7 +129,8 @@ fn options_before_i_are_input_scoped_and_after_are_output_scoped() {
     assert_eq!(opts.input_option("-t"), None);
     assert_eq!(opts.output_option("-t"), Some("1.5"));
     assert_eq!(opts.output_option("-vf"), Some("hflip"));
-    assert_eq!(opts.seek_us, Some(2_000_000));
+    assert_eq!(opts.input_seek_us, vec![Some(2_000_000)]);
+    assert_eq!(opts.seek_us, None);
     assert_eq!(opts.duration_us, Some(1_500_000));
     assert_eq!(opts.effective_option("-ss"), Some("00:00:02"));
 
@@ -2343,6 +2344,277 @@ fn mov_text_subtitle_transcode_end_to_end() {
         );
         let events = parse_srt_events(&std::fs::read_to_string(&from_ffmpeg).unwrap());
         assert_eq!(events, expected, "FFmpeg mov_text -> SRT");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// -ss input seek vs output trim
+// ---------------------------------------------------------------------------
+
+/// PCM payload of a WAV file, whatever chunk layout the writer used.
+fn wav_payload(bytes: &[u8]) -> &[u8] {
+    let mut i = 12;
+    while i + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
+        if &bytes[i..i + 4] == b"data" {
+            return &bytes[i + 8..(i + 8 + len).min(bytes.len())];
+        }
+        i += 8 + len + (len & 1);
+    }
+    &[]
+}
+
+/// First video packet PTS in microseconds and the number of video packets of
+/// a media file, read with the oxmpeg demuxer.
+fn first_video_pts_us(path: &std::path::Path) -> (i64, usize) {
+    use oxmpeg_format::context::InputContext;
+    let mut ctx = InputContext::open(path.to_str().unwrap()).expect("open output");
+    let video = ctx
+        .streams
+        .iter()
+        .find(|s| s.codec_params.media_type == MediaType::Video)
+        .map(|s| (s.index, s.time_base))
+        .expect("output has a video stream");
+    let mut first = None;
+    let mut count = 0;
+    while let Ok(pkt) = ctx.read_packet() {
+        if pkt.stream_index == video.0 && pkt.pts != oxmpeg_core::timestamp::NOPTS_VALUE {
+            first.get_or_insert(pkt.pts);
+            count += 1;
+        }
+    }
+    let pts = first.expect("at least one video packet");
+    (
+        oxmpeg_core::rational::rescale_q(pts, video.1, Rational::new(1, 1_000_000)),
+        count,
+    )
+}
+
+#[test]
+fn ss_and_t_split_between_input_and_output_scope() {
+    let opts = ok(&[
+        "-ss", "2", "-t", "3", "-i", "a.mp4", "-ss", "1", "-i", "b.mp4", "-ss", "0.5", "-t",
+        "0.25", "out.mkv",
+    ]);
+    assert_eq!(opts.input_seek_us, vec![Some(2_000_000), Some(1_000_000)]);
+    assert_eq!(opts.seek_us, Some(500_000));
+    assert_eq!(opts.input_duration_us, vec![Some(3_000_000)]);
+    assert_eq!(opts.duration_us, Some(250_000));
+}
+
+#[test]
+fn copyts_accurate_seek_and_seek_timestamp_flags() {
+    let opts = ok(&[
+        "-copyts",
+        "-noaccurate_seek",
+        "-seek_timestamp",
+        "-ss",
+        "2",
+        "-i",
+        "in.mp4",
+        "out.mkv",
+    ]);
+    assert!(opts.copy_ts);
+    assert!(!opts.accurate_seek);
+    assert!(opts.seek_timestamp);
+
+    let opts = ok(&["-accurate_seek", "-i", "in.mp4", "out.mkv"]);
+    assert!(opts.accurate_seek);
+    assert!(!opts.copy_ts);
+    assert!(!opts.seek_timestamp);
+}
+
+#[test]
+fn input_ss_seeks_the_demuxer_and_output_ss_only_trims() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-seek-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let rate = 8000u32;
+    // 10 s stereo ramp: a sample value identifies its position exactly
+    // (frame i has value i/4, unique over the file).
+    let samples: Vec<i16> = (0..rate as usize * 10)
+        .flat_map(|i| {
+            let v = (i / 4) as i16;
+            [v, -v]
+        })
+        .collect();
+    write_wav(&input, rate, 2, &samples);
+
+    let run = |args: &[&str], out: &std::path::Path| -> String {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .args(["-v", "debug"])
+            .args(args)
+            .arg("-i")
+            .arg(&input)
+            .args(["-f", "wav", "-y"])
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let pcm = |path: &std::path::Path| -> Vec<i16> {
+        wav_payload(&std::fs::read(path).unwrap())
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect()
+    };
+
+    // -ss before -i: the demuxer is seeked and the output continues at 2 s.
+    let seek_out = dir.join("seek.wav");
+    let log = run(&["-ss", "2"], &seek_out);
+    assert!(
+        log.contains("seeked stream"),
+        "input -ss must seek the demuxer, not only drop packets: {log}"
+    );
+    let got = pcm(&seek_out);
+    assert_eq!(got.len(), rate as usize * 8 * 2, "8 s remain after -ss 2");
+    assert_eq!(
+        &got[..],
+        &samples[rate as usize * 2 * 2..],
+        "samples must continue exactly at 2 s"
+    );
+
+    // -t after the input seek: one second from the seek position.
+    let window_out = dir.join("window.wav");
+    run(&["-ss", "2", "-t", "1"], &window_out);
+    let got = pcm(&window_out);
+    // WAV packets are 512 frames, so allow one packet of slack.
+    let expected = rate as usize * 2;
+    assert!(
+        got.len() >= expected && got.len() <= expected + 512 * 2,
+        "one second of samples, got {} frames",
+        got.len() / 2
+    );
+
+    // -ss after -i: no demuxer seek; the old packet-drop trim stays.
+    let trim_out = dir.join("trim.wav");
+    let log = run(&[], &trim_out);
+    assert!(!log.contains("seeked stream"), "no seek without -ss");
+
+    let trim_out2 = dir.join("trim2.wav");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-v", "debug", "-i"])
+        .arg(&input)
+        .args(["-ss", "2", "-f", "wav", "-y"])
+        .arg(&trim_out2)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !log.contains("seeked stream"),
+        "output -ss must not seek the demuxer: {log}"
+    );
+    let got = pcm(&trim_out2);
+    // Packet granularity: the first kept packet starts at or after 2 s.
+    let first_frame = got[0] as usize * 4;
+    assert!(
+        (rate as usize * 2..=rate as usize * 2 + 1024).contains(&first_frame),
+        "output -ss drops whole packets, first frame {first_frame}"
+    );
+    assert!(got.len() < rate as usize * 8 * 2 + 1024);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn mp4_input_ss_parity_with_ffmpeg() {
+    // h264refframeregression.mp4: 7.84 s, 188 frames, keyframes at 0 and 4.8 s.
+    let Some(sample) = fate_sample("h264/h264refframeregression.mp4") else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-mp4-seek-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run_ox = |args: &[&str], name: &str| -> (String, std::path::PathBuf) {
+        let out = dir.join(name);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .args(["-v", "debug"])
+            .args(args)
+            .arg("-i")
+            .arg(&sample)
+            .args(["-c", "copy", "-f", "matroska", "-y"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (String::from_utf8_lossy(&output.stderr).into_owned(), out)
+    };
+
+    // Accurate seek (default): demuxer seek, then drop until 2 s. Timestamps
+    // are shifted so the first output packet is at (almost) 0.
+    let (log, seek_out) = run_ox(&["-ss", "2"], "seek.mkv");
+    assert!(
+        log.contains("seeked stream"),
+        "input -ss must seek the demuxer: {log}"
+    );
+    let (pts_acc, frames) = first_video_pts_us(&seek_out);
+    assert!(
+        (-200_000..200_000).contains(&pts_acc),
+        "shifted first PTS {pts_acc} us should be near 0"
+    );
+    assert!(
+        (100..160).contains(&frames),
+        "6 s of 25 fps remain after 2 s, got {frames}"
+    );
+
+    // -copyts: timestamps are not shifted; the trim still starts at 2 s.
+    let (_, copyts_out) = run_ox(&["-copyts", "-ss", "2"], "copyts.mkv");
+    let (pts_copyts, copyts_frames) = first_video_pts_us(&copyts_out);
+    assert!(
+        (1_900_000..2_200_000).contains(&pts_copyts),
+        "with -copyts the first PTS {pts_copyts} us stays on the original timeline"
+    );
+    assert_eq!(copyts_frames, frames, "the same frames are trimmed");
+
+    // -copyts -noaccurate_seek: start at the keyframe the seek landed on
+    // (0 s here) instead of trimming to 2 s.
+    let (_, noacc_out) = run_ox(&["-copyts", "-noaccurate_seek", "-ss", "2"], "noacc.mkv");
+    let (pts_noacc, noacc_frames) = first_video_pts_us(&noacc_out);
+    assert!(
+        pts_noacc < 2_000_000,
+        "without accurate seek the first PTS {pts_noacc} us is at the keyframe"
+    );
+    assert!(
+        noacc_frames > frames,
+        "noaccurate_seek keeps the frames before 2 s: {noacc_frames} vs {frames}"
+    );
+
+    // -t after the input seek: one second at 25 fps.
+    let (_, window_out) = run_ox(&["-ss", "2", "-t", "1"], "window.mkv");
+    let (_, window_frames) = first_video_pts_us(&window_out);
+    assert!(
+        (20..30).contains(&window_frames),
+        "one second of frames, got {window_frames}"
+    );
+
+    // Reference: FFmpeg on the same command, demuxed back with oxmpeg.
+    if ffmpeg_available() {
+        let ff_out = dir.join("ffmpeg.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", "2", "-i"])
+            .arg(&sample)
+            .args(["-c", "copy", "-f", "matroska", "-y"])
+            .arg(&ff_out)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg failed");
+        let (ff_pts, _) = first_video_pts_us(&ff_out);
+        assert!(
+            (pts_acc - ff_pts).abs() < 200_000,
+            "first PTS {pts_acc} us vs FFmpeg {ff_pts} us"
+        );
     }
 
     std::fs::remove_dir_all(&dir).unwrap();
