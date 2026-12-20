@@ -21,8 +21,13 @@
 //! formats. The oxmpeg CLI links this crate so `-i in.srt` opens a SubRip
 //! file, and the SRT decoder (`oxmpeg-subtitle-oxideav`) turns the packets
 //! into cue frames.
+//!
+//! The crate also carries the CEA-708 (DTVCC) caption decoder used for
+//! digital-television caption data: [`Cea708Decoder`] turns `cc_data()`
+//! triplets into timed text cues.
 
 mod ass;
+mod cea708;
 mod queue;
 mod srt;
 mod text;
@@ -30,6 +35,7 @@ mod ttml;
 mod webvtt;
 
 pub use ass::AssDemuxer;
+pub use cea708::{CaptionCue, Cea708Decoder, DEFAULT_SERVICE};
 pub use srt::SrtDemuxer;
 pub use ttml::TtmlDemuxer;
 pub use webvtt::WebVttDemuxer;
