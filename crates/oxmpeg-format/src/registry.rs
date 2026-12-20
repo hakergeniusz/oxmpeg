@@ -47,17 +47,28 @@ pub fn probe(data: &ProbeData<'_>) -> Option<&'static dyn DemuxerFactory> {
     best.map(|(f, _, _)| f)
 }
 
-/// Find a demuxer factory by name.
+/// Whether a requested format name names a registered one.
+///
+/// Mirrors FFmpeg's `av_match_name()`: the comparison is case-insensitive and
+/// a registered name may be a comma-separated list of aliases
+/// (e.g. `mov,mp4,m4a,3gp,3g2,mj2`), any of which matches.
+fn match_name(requested: &str, registered: &str) -> bool {
+    registered
+        .split(',')
+        .any(|alias| alias.trim().eq_ignore_ascii_case(requested.trim()))
+}
+
+/// Find a demuxer factory by name (FFmpeg's `av_find_input_format`).
 pub fn find_demuxer_by_name(name: &str) -> Option<&'static dyn DemuxerFactory> {
     inventory::iter::<&'static dyn DemuxerFactory>()
-        .find(|f| f.descriptor().name == name)
+        .find(|f| match_name(name, f.descriptor().name))
         .copied()
 }
 
-/// Find a muxer factory by name.
+/// Find a muxer factory by name (FFmpeg's `av_guess_format` with a name).
 pub fn find_muxer_by_name(name: &str) -> Option<&'static dyn MuxerFactory> {
     inventory::iter::<&'static dyn MuxerFactory>()
-        .find(|f| f.descriptor().name == name)
+        .find(|f| match_name(name, f.descriptor().name))
         .copied()
 }
 
@@ -82,4 +93,19 @@ pub fn guess_muxer_by_extension(ext: &str) -> Option<&'static dyn MuxerFactory> 
                 .any(|e| e.trim() == ext_lower)
         })
         .copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_name;
+
+    #[test]
+    fn format_names_match_case_insensitively_and_by_alias() {
+        assert!(match_name("wav", "wav"));
+        assert!(match_name("WAV", "wav"));
+        assert!(match_name("mp4", "mov,mp4,m4a,3gp,3g2,mj2"));
+        assert!(match_name("mov", "mov,mp4,m4a,3gp,3g2,mj2"));
+        assert!(!match_name("w64", "wav"));
+        assert!(!match_name("wav", "wavx"));
+    }
 }

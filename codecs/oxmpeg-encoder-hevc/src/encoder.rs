@@ -1508,12 +1508,32 @@ impl<'a> SliceCoder<'a> {
         let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
         let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
         // A merge 2Nx2N CU with no residual is coded as a skip CU, which has
-        // no transform tree at all.
+        // no transform tree at all, so its reconstruction is the prediction.
         let skip = use_merge && all_zero;
-        let inter_cost = if skip {
-            pred_sse as f64 + lambda2 * (3.0 + merge_idx as f64)
+        // The intra candidate is priced with its reconstruction SSE, so the
+        // inter candidate is too: the prediction-only SSE ignores the residual
+        // that is actually coded and already reconstructed above.
+        let inter_dist = if skip {
+            pred_sse
         } else {
-            pred_sse as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
+            intra::sse(src_luma, stride, &luma.recon, size)
+                + intra::sse(
+                    &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
+                    cstride,
+                    &cb.recon,
+                    csize,
+                )
+                + intra::sse(
+                    &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
+                    cstride,
+                    &cr.recon,
+                    csize,
+                )
+        };
+        let inter_cost = if skip {
+            inter_dist as f64 + lambda2 * (3.0 + merge_idx as f64)
+        } else {
+            inter_dist as f64 + lambda2 * (8.0 + pred_bits + 2.0 * inter_nz as f64)
         };
 
         if inter_cost < intra_cost {

@@ -140,6 +140,56 @@ fn cmp(a: i32, b: i32) -> i32 {
     i32::from(a > b) - i32::from(a < b)
 }
 
+/// One edge-offset pass with the neighbour direction fixed at compile time.
+///
+/// `EO` is the `eo_class`: 0 horizontal, 1 vertical, 2 135 degree, 3 45 degree.
+/// Centre and neighbour rows are addressed as slices so the per-sample loop
+/// has no index math or bounds checks, and the offset selection is a
+/// branchless chain that vectorises.
+#[allow(clippy::too_many_arguments)] // mirrors FFmpeg's sao_edge_filter inputs
+#[inline(always)]
+fn sao_edge_filter_dir<const EO: usize>(
+    dst: &mut [u16],
+    dst_stride: usize,
+    src: &[u16],
+    src_stride: usize,
+    table: &[i32; 5],
+    width: usize,
+    height: usize,
+    max: i32,
+) {
+    // (dx, dy) of the two neighbours relative to the centre sample.
+    let (ax, ay, bx, by): (isize, isize, isize, isize) = match EO {
+        0 => (-1, 0, 1, 0),
+        1 => (0, -1, 0, 1),
+        2 => (-1, -1, 1, 1),
+        _ => (1, -1, -1, 1),
+    };
+    let stride = src_stride as isize;
+    for y in 0..height {
+        let cy = y + 1;
+        let center = &src[cy * src_stride + 1..][..width];
+        let a_off = (cy as isize + ay) * stride + 1 + ax;
+        let b_off = (cy as isize + by) * stride + 1 + bx;
+        let a_row = &src[a_off as usize..a_off as usize + width];
+        let b_row = &src[b_off as usize..b_off as usize + width];
+        let dst_row = &mut dst[y * dst_stride..][..width];
+        for (((d, &c), &a), &b) in dst_row.iter_mut().zip(center).zip(a_row).zip(b_row) {
+            let center = i32::from(c);
+            let s = 2 + cmp(center, i32::from(a)) + cmp(center, i32::from(b));
+            // EDGE_IDX[0..5] = [1, 2, 0, 3, 4] applied to `table`.
+            let off = match s {
+                0 => table[0],
+                1 => table[1],
+                2 => table[2],
+                3 => table[3],
+                _ => table[4],
+            };
+            *d = (center + off).clamp(0, max) as u16;
+        }
+    }
+}
+
 /// `FUNC(sao_edge_filter)`: EO offset classification from the two neighbours
 /// selected by `eo_class`. `src_stride` is the padded source stride.
 #[allow(clippy::too_many_arguments)] // mirrors FFmpeg's sao_edge_filter
@@ -172,36 +222,20 @@ pub fn sao_edge_filter(
             have: src.len(),
         });
     }
-    // pos[4][2][2] from h2656_sao_template.c, expressed as flat strides.
-    const OFFSETS: [[isize; 2]; 4] = [
-        [-1, 1], // horizontal
-        [0, 0],  // vertical (strides below)
-        [-1, 1], // 135 degree
-        [1, -1], // 45 degree
+    // `EDGE_IDX[2 + diff0 + diff1]` with EDGE_IDX = [1, 2, 0, 3, 4].
+    let table = [
+        i32::from(offsets[1]),
+        i32::from(offsets[2]),
+        i32::from(offsets[0]),
+        i32::from(offsets[3]),
+        i32::from(offsets[4]),
     ];
-    const ROW_OFFSETS: [[isize; 2]; 4] = [
-        [0, 0],  // horizontal
-        [-1, 1], // vertical
-        [-1, 1], // 135 degree
-        [-1, 1], // 45 degree
-    ];
-    const EDGE_IDX: [usize; 5] = [1, 2, 0, 3, 4];
-    let idx = usize::from(eo);
-    let src_stride_isize = src_stride as isize;
-    let a_stride = OFFSETS[idx][0] + ROW_OFFSETS[idx][0] * src_stride_isize;
-    let b_stride = OFFSETS[idx][1] + ROW_OFFSETS[idx][1] * src_stride_isize;
-    for y in 0..height {
-        for x in 0..width {
-            let base = 1 + x + (1 + y) * src_stride;
-            let a = (base as isize + a_stride) as usize;
-            let b = (base as isize + b_stride) as usize;
-            let center = i32::from(src[base]);
-            let diff0 = cmp(center, i32::from(src[a]));
-            let diff1 = cmp(center, i32::from(src[b]));
-            let offset_val = EDGE_IDX[(2 + diff0 + diff1) as usize];
-            dst[x + y * dst_stride] =
-                clip_pixel(center + i32::from(offsets[offset_val]), bit_depth);
-        }
+    let max = ((1u32 << bit_depth) - 1) as i32;
+    match eo {
+        0 => sao_edge_filter_dir::<0>(dst, dst_stride, src, src_stride, &table, width, height, max),
+        1 => sao_edge_filter_dir::<1>(dst, dst_stride, src, src_stride, &table, width, height, max),
+        2 => sao_edge_filter_dir::<2>(dst, dst_stride, src, src_stride, &table, width, height, max),
+        _ => sao_edge_filter_dir::<3>(dst, dst_stride, src, src_stride, &table, width, height, max),
     }
     Ok(())
 }

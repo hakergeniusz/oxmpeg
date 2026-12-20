@@ -237,6 +237,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "asn1-rs"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8"
+dependencies = [
+ "asn1-rs-derive",
+ "asn1-rs-impl",
+ "displaydoc",
+ "nom 7.1.3",
+ "num-traits",
+ "rusticata-macros",
+ "thiserror 2.0.21",
+ "time",
+]
+
+[[package]]
+name = "asn1-rs-derive"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "synstructure",
+]
+
+[[package]]
+name = "asn1-rs-impl"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "assert_matches"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -378,10 +417,16 @@ dependencies = [
  "anyhow",
  "arrayvec",
  "log",
- "nom",
+ "nom 8.0.0",
  "num-rational",
  "v_frame",
 ]
+
+[[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bit-set"
@@ -397,6 +442,9 @@ name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bitflags"
@@ -676,6 +724,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-foundation"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -688,7 +746,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c07782be35f9e1140080c6b96f0d44b739e2278479f64e02fdab4e32dfd8b081"
 dependencies = [
  "bitflags 1.3.2",
- "core-foundation",
+ "core-foundation 0.9.4",
  "core-graphics-types",
  "foreign-types",
  "libc",
@@ -701,7 +759,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "45390e6114f68f718cc7a830514a96f903cccd70d02a8f6d9f643ac4ba45afaf"
 dependencies = [
  "bitflags 1.3.2",
- "core-foundation",
+ "core-foundation 0.9.4",
  "libc",
 ]
 
@@ -843,6 +901,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
+name = "data-encoding"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+
+[[package]]
 name = "dcv-color-primitives"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -853,6 +917,26 @@ dependencies = [
  "spin",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "der-parser"
+version = "10.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
+dependencies = [
+ "asn1-rs",
+ "displaydoc",
+ "nom 7.1.3",
+ "num-bigint",
+ "num-traits",
+ "rusticata-macros",
+]
+
+[[package]]
+name = "deranged"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "digest"
@@ -878,6 +962,17 @@ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.5",
+]
+
+[[package]]
+name = "displaydoc"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1095,6 +1190,17 @@ checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
  "rustix 1.1.6",
  "windows-link",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "wasi",
 ]
 
 [[package]]
@@ -1610,6 +1716,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1702,6 +1814,16 @@ dependencies = [
 
 [[package]]
 name = "nom"
+version = "7.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+dependencies = [
+ "memchr",
+ "minimal-lexical",
+]
+
+[[package]]
+name = "nom"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
@@ -1742,6 +1864,12 @@ checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
 dependencies = [
  "num-traits",
 ]
+
+[[package]]
+name = "num-conv"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "num-derive"
@@ -2118,6 +2246,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oid-registry"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
+dependencies = [
+ "asn1-rs",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2128,6 +2265,12 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "openssl-probe"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orbclient"
@@ -2313,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "oxmpeg-bsf-aac-adtstoasc",
  "oxmpeg-bsf-h264-mp4toannexb",
@@ -2334,6 +2477,7 @@ dependencies = [
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-tta",
  "oxmpeg-codec-vorbis",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-webp",
@@ -2369,6 +2513,7 @@ dependencies = [
  "oxmpeg-format-ogg",
  "oxmpeg-format-png",
  "oxmpeg-format-rawvideo",
+ "oxmpeg-format-tta",
  "oxmpeg-format-wav",
  "oxmpeg-format-webp",
  "oxmpeg-rav1e",
@@ -2379,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-aac-oxideav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxideav-aac",
@@ -2391,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-ac3-oxideav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxideav-ac3",
@@ -2403,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-ass-oxideav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxideav-ass",
@@ -2415,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-bsf-aac-adtstoasc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2424,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-bsf-h264-mp4toannexb"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2433,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-bsf-hevc-mp4toannexb"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2442,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-bsf-vp9-superframe"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-bsf-vp9-superframe-split",
@@ -2452,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-bsf-vp9-superframe-split"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2461,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "oxmpeg-aac-oxideav",
  "oxmpeg-ac3-oxideav",
@@ -2556,12 +2701,13 @@ dependencies = [
  "oxmpeg-symphonia",
  "oxmpeg-vorbis-enc",
  "signal-hook",
+ "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "oxmpeg-codec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "av-bitstream",
  "bitflags 2.13.2",
@@ -2571,7 +2717,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-aac"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2582,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-dvdsub"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2592,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-flac-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2602,7 +2748,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-gif"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2613,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-h264"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cc",
  "divan",
@@ -2625,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2639,7 +2785,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc-cabac"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2650,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc-dsp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2659,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc-ps"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2668,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-hevc-refs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2678,7 +2824,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-jpegxl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "oxmpeg-core",
  "tracing",
@@ -2686,7 +2832,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-mjpeg"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2697,7 +2843,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-movtext"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2706,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-mpeg12"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2715,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-mpegvideo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2724,7 +2870,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-pcm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2733,7 +2879,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-pgs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2743,7 +2889,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-png"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "inventory",
@@ -2753,8 +2899,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-codec-tta"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-tta",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-codec-vc1"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2763,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-vorbis"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2775,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-vp8"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2785,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-vp9"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "inventory",
@@ -2796,7 +2954,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-webp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2809,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aligned-vec",
  "bitflags 2.13.2",
@@ -2818,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-aac"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2833,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-av1"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2844,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-flac"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2855,7 +3013,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-h264"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2866,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-hevc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2881,7 +3039,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-mjpeg"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2891,7 +3049,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-mp2"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2907,7 +3065,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-mp3"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2924,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-vp8"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2936,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-encoder-vp9"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -2948,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-fate"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "adler2",
  "md-5",
@@ -3031,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-ffv1-oxideav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3042,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bitflags 2.13.2",
  "inventory",
@@ -3051,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-copy"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3060,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-crop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3069,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-format"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3078,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-fps"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3088,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-graph"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3100,7 +3258,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-hflip"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3109,7 +3267,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-pad"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3118,14 +3276,14 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-scale"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "oxmpeg-core",
 ]
 
 [[package]]
 name = "oxmpeg-filter-transpose"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3134,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-filter-vflip"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3143,19 +3301,22 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bitflags 2.13.2",
  "inventory",
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format-wav",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
  "tracing",
 ]
 
 [[package]]
 name = "oxmpeg-format-ac3"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "md-5",
@@ -3168,7 +3329,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-adts"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3180,7 +3341,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-adts-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3192,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-aiff"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3203,7 +3364,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-avi-demux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3214,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-avi-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3225,7 +3386,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-caf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3236,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-flac"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3248,7 +3409,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-flv-demux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3260,7 +3421,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-flv-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3271,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-gif"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3284,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-h264"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3296,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-hevc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3308,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-ivf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3319,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-ivf-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3330,7 +3491,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-matroska-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3341,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mjpeg-demux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3353,7 +3514,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mp2-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-core",
@@ -3362,7 +3523,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mp3-demux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "adler2",
  "inventory",
@@ -3376,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mp3-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3388,7 +3549,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mp4"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3398,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mpegps"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3409,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mpegts-demux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3420,7 +3581,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mpegts-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3431,7 +3592,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-mxf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3442,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-ogg"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3453,7 +3614,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-png"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3464,7 +3625,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-rawvideo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3474,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-subtitle-demux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3486,7 +3647,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-subtitle-mux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3497,7 +3658,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-sup-demux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3506,8 +3667,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-tta"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-wav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3518,7 +3690,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-webm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3529,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-format-webp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3540,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-h264-rusty"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3552,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-h265-oxideav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3564,14 +3736,14 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-limits"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "oxmpeg-core",
 ]
 
 [[package]]
 name = "oxmpeg-mpeg4-oxideav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3582,7 +3754,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-nvcodec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "libloading",
@@ -3593,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-opus-enc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3606,7 +3778,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-play"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cpal",
  "oxmpeg-ass-oxideav",
@@ -3669,7 +3841,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-prores-oxideav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3681,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-rav1d"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "libc",
@@ -3693,7 +3865,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-rav1e"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3704,7 +3876,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-resample"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "audioadapter-buffers",
  "oxmpeg-core",
@@ -3713,7 +3885,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-scale"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dcv-color-primitives",
  "oxmpeg-core",
@@ -3721,7 +3893,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-sub-image-oxideav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3732,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-subtitle-oxideav"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxideav-core",
@@ -3743,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-symphonia"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3755,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-vkvideo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ash",
  "oxmpeg-core",
@@ -3764,7 +3936,7 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-vorbis-enc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
@@ -3812,6 +3984,16 @@ name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
+name = "pem"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
+dependencies = [
+ "base64",
+ "serde_core",
+]
 
 [[package]]
 name = "percent-encoding"
@@ -3891,6 +4073,12 @@ checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
 ]
+
+[[package]]
+name = "powerfmt"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "ppv-lite86"
@@ -4070,7 +4258,7 @@ dependencies = [
  "maybe-rayon",
  "nasm-rs",
  "new_debug_unreachable",
- "nom",
+ "nom 8.0.0",
  "noop_proc_macro",
  "num-derive",
  "num-traits",
@@ -4131,6 +4319,20 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "rcgen"
+version = "0.14.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "x509-parser",
+ "yasna",
 ]
 
 [[package]]
@@ -4199,6 +4401,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "ring"
+version = "0.17.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "getrandom 0.2.17",
+ "libc",
+ "untrusted",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "ringbuf"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4255,6 +4471,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusticata-macros"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
+dependencies = [
+ "nom 7.1.3",
+]
+
+[[package]]
 name = "rustix"
 version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4278,6 +4503,53 @@ dependencies = [
  "libc",
  "linux-raw-sys 0.12.1",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rustls"
+version = "0.23.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
+dependencies = [
+ "log",
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-native-certs"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
+dependencies = [
+ "openssl-probe",
+ "rustls-pki-types",
+ "schannel",
+ "security-framework",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "untrusted",
 ]
 
 [[package]]
@@ -4346,6 +4618,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b53b0a5db882a8e2fdaae0a43f7b39e7e9082389e978398bdf223a55b581248"
 
 [[package]]
+name = "schannel"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
+
+[[package]]
 name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4368,6 +4646,29 @@ dependencies = [
  "memmap2",
  "smithay-client-toolkit",
  "tiny-skia",
+]
+
+[[package]]
+name = "security-framework"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "libc",
+ "security-framework-sys",
+]
+
+[[package]]
+name = "security-framework-sys"
+version = "2.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]
@@ -4601,6 +4902,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
 name = "symphonia"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4821,6 +5128,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "synstructure"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "termcolor"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4886,6 +5204,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "time"
+version = "0.3.55"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
+dependencies = [
+ "deranged",
+ "num-conv",
+ "powerfmt",
+ "serde_core",
+ "time-core",
+ "time-macros",
+]
+
+[[package]]
+name = "time-core"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "time-macros"
+version = "0.2.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
+dependencies = [
+ "num-conv",
+ "time-core",
 ]
 
 [[package]]
@@ -5060,6 +5408,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
+name = "untrusted"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
 name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5120,6 +5474,12 @@ dependencies = [
  "same-file",
  "winapi-util",
 ]
+
+[[package]]
+name = "wasi"
+version = "0.11.1+wasi-snapshot-preview1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasip2"
@@ -5792,7 +6152,7 @@ dependencies = [
  "calloop",
  "cfg_aliases",
  "concurrent-queue",
- "core-foundation",
+ "core-foundation 0.9.4",
  "core-graphics",
  "cursor-icon",
  "dpi",
@@ -5877,6 +6237,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
+name = "x509-parser"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
+dependencies = [
+ "asn1-rs",
+ "data-encoding",
+ "der-parser",
+ "lazy_static",
+ "nom 7.1.3",
+ "oid-registry",
+ "ring",
+ "rusticata-macros",
+ "thiserror 2.0.21",
+ "time",
+]
+
+[[package]]
 name = "xcursor"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5912,6 +6290,16 @@ name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
+
+[[package]]
+name = "yasna"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
+dependencies = [
+ "bit-vec",
+ "time",
+]
 
 [[package]]
 name = "zerocopy"
@@ -5953,6 +6341,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zmij"

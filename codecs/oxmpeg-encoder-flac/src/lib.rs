@@ -13,9 +13,10 @@
 //!   `NEW_EXTRADATA` side-data packet on flush like FFmpeg.
 //! - Subframes: CONSTANT, VERBATIM (fallback), FIXED orders 0-4 and
 //!   LPC with Welch-windowed autocorrelation solved directly
-//!   (Yule-Walker Gaussian elimination, see `lpc.rs`), default order
-//!   cap 5, Rice residuals with exact per-partition parameter search
-//!   including escape partitions.
+//!   (Yule-Walker Gaussian elimination, see `lpc.rs`), orders up to
+//!   the level's `max_prediction_order` (32 at level 12), Rice
+//!   residuals with exact per-partition parameter search including
+//!   escape partitions.
 //! - Stereo decorrelation (independent, left/side, right/side,
 //!   mid/side) estimated per frame like FFmpeg, or forced with the
 //!   `ch_mode` option; the 33 bps side-channel path is used at
@@ -23,11 +24,10 @@
 //! - Input formats S16/S16p (16 bps) and S32/S32p (32 bps by
 //!   default, or 24 bps with `bits_per_raw_sample=24`; see `new`).
 //!
-//! Not yet: LPC orders above the default cap of 5 are only reachable
-//! through the explicit `max_prediction_order` option (up to 32),
-//! no Cholesky LPC, no multi-dimensional coefficient quantization,
-//! and no SEEKTABLE/PADDING/PICTURE metadata (that is the muxer's
-//! job; `VORBIS_COMMENT` passthrough belongs to the FLAC muxer too).
+//! Not yet: no Cholesky LPC, no multi-dimensional coefficient
+//! quantization, and no SEEKTABLE/PADDING/PICTURE metadata (that is
+//! the muxer's job; `VORBIS_COMMENT` passthrough belongs to the FLAC
+//! muxer too).
 
 mod bitwriter;
 mod crc;
@@ -64,9 +64,6 @@ const FLAC_MAX_CHANNELS: u32 = 8;
 const FLAC_MIN_BLOCKSIZE: usize = 16;
 /// `FLAC_MAX_BLOCKSIZE` from flac.h.
 const FLAC_MAX_BLOCKSIZE: usize = 65535;
-/// Default cap on the LPC prediction order for M1 (FFmpeg levels go
-/// to 8/12/32; raise with the `max_prediction_order` option).
-const MAX_DEFAULT_LPC_ORDER: usize = 5;
 /// `MAX_PARTITION_ORDER` from flacenc.c.
 const MAX_PARTITION_ORDER: u32 = 8;
 
@@ -271,10 +268,7 @@ impl Options {
             .unwrap_or([2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1][level]);
         let mut max_order = opt_i64(options, "max_prediction_order")
             .map(|v| v.clamp(-1, i32::MAX as i64) as i32)
-            .unwrap_or(
-                [3, 4, 4, 6, 8, 8, 8, 8, 12, 12, 12, 32, 32][level]
-                    .min(MAX_DEFAULT_LPC_ORDER as i32),
-            );
+            .unwrap_or([3, 4, 4, 6, 8, 8, 8, 8, 12, 12, 12, 32, 32][level]);
 
         let min_partition = opt_i64(options, "min_partition_order")
             .map(|v| v.clamp(0, MAX_PARTITION_ORDER as i64) as u32)
@@ -1005,9 +999,19 @@ mod tests {
         let opts = Options::from_options(&CodecOptions::new()).unwrap();
         assert_eq!(opts.lpc_type, LpcType::Levinson);
         assert_eq!(opts.min_order, 1);
-        assert_eq!(opts.max_order, 5); // FFmpeg level 5: 8, capped for M1.
+        assert_eq!(opts.max_order, 8); // FFmpeg level 5.
         assert_eq!(opts.block_time_ms, 105);
         assert_eq!((opts.min_partition, opts.max_partition), (0, 8));
+
+        let mut level8 = CodecOptions::new();
+        level8.set("compression_level", "8");
+        let opts = Options::from_options(&level8).unwrap();
+        assert_eq!(opts.max_order, 12);
+
+        let mut level12 = CodecOptions::new();
+        level12.set("compression_level", "12");
+        let opts = Options::from_options(&level12).unwrap();
+        assert_eq!(opts.max_order, 32);
 
         let mut level0 = CodecOptions::new();
         level0.set("compression_level", "0");

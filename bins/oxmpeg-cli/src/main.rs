@@ -128,9 +128,10 @@ use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph, find_filter_by_name};
 use oxmpeg_format::context::{InputContext, OutputContext};
-use oxmpeg_format::demuxer::{Chapter, Stream};
+use oxmpeg_format::demuxer::{Chapter, SeekFlags, Stream};
 use oxmpeg_format::io::Interrupt;
 use oxmpeg_format::registry as format_registry;
+use tracing::{debug, warn};
 
 // ---------------------------------------------------------------------------
 // Parsed CLI options
@@ -256,8 +257,28 @@ pub struct CliOptions {
     pub input_video_size: Option<(u32, u32)>,
     /// Output-scoped `-s`: the encoder frame size.
     pub output_video_size: Option<(u32, u32)>,
+    /// `-ss` after the last `-i`: accurate trim of the output, in AV_TIME_BASE
+    /// units. Plain packet dropping, no demuxer seek (FFmpeg's output
+    /// `start_time`, applied as a trim filter).
     pub seek_us: Option<i64>,
+    /// `-ss` before an `-i`, indexed by input file: fast demuxer seek, in
+    /// AV_TIME_BASE units (FFmpeg's input `start_time`, open_input_file()).
+    pub input_seek_us: Vec<Option<i64>>,
+    /// `-t` after the last `-i`: stop after this many AV_TIME_BASE units from
+    /// the output start.
     pub duration_us: Option<i64>,
+    /// `-t` before an `-i`, indexed by input file: stop reading the input
+    /// after this long.
+    pub input_duration_us: Vec<Option<i64>>,
+    /// `-copyts`: keep the original timestamps after an input seek instead of
+    /// subtracting the seek target.
+    pub copy_ts: bool,
+    /// `-accurate_seek` / `-noaccurate_seek`: after the demuxer seek, drop
+    /// packets before the requested position (default on).
+    pub accurate_seek: bool,
+    /// `-seek_timestamp`: `-ss` is already an absolute timestamp, so the
+    /// input's start_time is not added to it.
+    pub seek_timestamp: bool,
     pub frame_rate: Option<String>,
     /// `-ar` / `-sample_rate`: output audio sample rate.
     pub sample_rate: Option<u32>,
@@ -311,7 +332,12 @@ impl CliOptions {
             input_video_size: None,
             output_video_size: None,
             seek_us: None,
+            input_seek_us: Vec::new(),
             duration_us: None,
+            input_duration_us: Vec::new(),
+            copy_ts: false,
+            accurate_seek: true,
+            seek_timestamp: false,
             frame_rate: None,
             sample_rate: None,
             video_filters: Vec::new(),
@@ -349,6 +375,18 @@ impl CliOptions {
             .map(|o| o.value.as_str())
     }
 
+    /// Demuxer forced by `-f` before the `index`-th `-i`.
+    ///
+    /// FFmpeg attaches `-f` to the next input file, so a later `-i` is not
+    /// forced by an earlier `-f`. `None` means the format is auto-detected.
+    pub fn input_format_for(&self, index: usize) -> Option<&str> {
+        self.scoped_options
+            .iter()
+            .rev()
+            .find(|o| o.scope == OptionScope::Input(index) && (o.key == "-f" || o.key == "-format"))
+            .map(|o| o.value.as_str())
+    }
+
     /// Last value of `key` given after `-i`.
     pub fn output_option(&self, key: &str) -> Option<&str> {
         self.scoped_options
@@ -361,6 +399,22 @@ impl CliOptions {
     /// Output value if present, otherwise the input-side value.
     pub fn effective_option(&self, key: &str) -> Option<&str> {
         self.output_option(key).or_else(|| self.input_option(key))
+    }
+
+    /// Record `-ss` for input file `file` (per-input fast seek).
+    fn set_input_seek(&mut self, file: usize, us: i64) {
+        if self.input_seek_us.len() <= file {
+            self.input_seek_us.resize(file + 1, None);
+        }
+        self.input_seek_us[file] = Some(us);
+    }
+
+    /// Record `-t` for input file `file` (per-input read limit).
+    fn set_input_duration(&mut self, file: usize, us: i64) {
+        if self.input_duration_us.len() <= file {
+            self.input_duration_us.resize(file + 1, None);
+        }
+        self.input_duration_us[file] = Some(us);
     }
 }
 
@@ -583,9 +637,15 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             }
             "-ss" => {
                 let value = take_value!(arg);
-                opts.record(scope_at(args, i, input_index), arg, &value);
+                let scope = scope_at(args, i, input_index);
+                opts.record(scope, arg, &value);
                 match parse_time(&value) {
-                    Ok(us) => opts.seek_us = Some(us),
+                    // Before -i this is the input's fast demuxer seek; after
+                    // the last -i it trims the output (ffmpeg_opt.c).
+                    Ok(us) => match scope {
+                        OptionScope::Input(file) => opts.set_input_seek(file, us),
+                        _ => opts.seek_us = Some(us),
+                    },
                     Err(e) => {
                         opts.fail(format!("Invalid time for option -ss: {e}"));
                         return opts;
@@ -594,14 +654,36 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             }
             "-t" => {
                 let value = take_value!(arg);
-                opts.record(scope_at(args, i, input_index), arg, &value);
+                let scope = scope_at(args, i, input_index);
+                opts.record(scope, arg, &value);
                 match parse_time(&value) {
-                    Ok(us) => opts.duration_us = Some(us),
+                    Ok(us) => match scope {
+                        OptionScope::Input(file) => opts.set_input_duration(file, us),
+                        _ => opts.duration_us = Some(us),
+                    },
                     Err(e) => {
                         opts.fail(format!("Invalid duration for option -t: {e}"));
                         return opts;
                     }
                 }
+            }
+            // -copyts / -seek_timestamp / -accurate_seek: global flags that
+            // change how input -ss is applied (ffmpeg_opt.c option table).
+            "-copyts" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.copy_ts = true;
+            }
+            "-seek_timestamp" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.seek_timestamp = true;
+            }
+            "-accurate_seek" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.accurate_seek = true;
+            }
+            "-noaccurate_seek" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.accurate_seek = false;
             }
 
             "-vf" | "-filter:v" => {
@@ -1547,8 +1629,8 @@ fn main() {
 
     // No output file = probe mode (like ffprobe / ffmpeg -i with no output)
     if opts.output.is_none() {
-        for input in &opts.inputs {
-            if let Err(e) = cmd_probe(input, &interrupt) {
+        for (index, input) in opts.inputs.iter().enumerate() {
+            if let Err(e) = cmd_probe(input, opts.input_format_for(index), &interrupt) {
                 eprintln!("Error probing {input}: {e}");
                 process::exit(1);
             }
@@ -1628,7 +1710,12 @@ fn print_usage() {
     println!("Input / output options:");
     println!("  -i <file>              input file (repeatable for multiple inputs)");
     println!("  -ss <time>             start at time (seconds, HH:MM:SS, or Ns/Nm/Nh/Nms)");
+    println!("                         before -i: fast demuxer seek; after -i: accurate trim");
     println!("  -t <duration>          stop after duration");
+    println!("  -copyts                keep input timestamps after an input -ss");
+    println!("  -accurate_seek         drop packets before -ss after the seek (default)");
+    println!("  -noaccurate_seek       start at the keyframe the seek landed on");
+    println!("  -seek_timestamp        treat -ss as an absolute timestamp (do not add start time)");
     println!("  -map <spec>            map input stream: file[:v[:N]|a[:N]|s[:N]], or [label]");
     println!("  -filter_complex <gr>   build a filter graph; use -map [label] to select outputs");
     println!("  -lavfi <gr>            alias of -filter_complex");
@@ -1644,7 +1731,8 @@ fn print_usage() {
     println!("  -q:v, -crf <value>     video quality (passed to the encoder)");
     println!("  -preset <name>         encoder preset");
     println!("  -threads <n|auto>      encoder thread count");
-    println!("Raw input options (before -i):");
+    println!("Input options (before -i):");
+    println!("  -f <format>            force the input demuxer by name (e.g. wav, srt)");
     println!("  -f rawvideo            input is raw video frames (needs -video_size)");
     println!("  -s, -video_size <W>x<H> raw frame dimensions");
     println!("  -pix_fmt <fmt>         raw pixel format (yuv420p only)");
@@ -1688,8 +1776,12 @@ fn format_duration(us: i64) -> String {
     format!("{h:02}:{m:02}:{s:06.3}")
 }
 
-fn cmd_probe(path: &str, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
-    let mut ctx = InputContext::open_with_interrupt(path, interrupt.clone())?;
+fn cmd_probe(
+    path: &str,
+    forced_format: Option<&str>,
+    interrupt: &Interrupt,
+) -> oxmpeg_core::Result<()> {
+    let mut ctx = open_input(path, forced_format, interrupt)?;
     // Complete streams whose parameters the container header does not carry
     // (FFmpeg's avformat_find_stream_info()).
     ctx.find_stream_info()?;
@@ -1801,9 +1893,21 @@ fn frame_rate_from_time_base(tb: Rational) -> String {
 // ---------------------------------------------------------------------------
 
 /// Microsecond window `[start, end)` used to skip packets outside `-ss`/`-t`.
+///
+/// Times are in the packet timeline: after an input `-ss` the demuxer has
+/// been seeked and (unless `-copyts`) packet timestamps are shifted by the
+/// seek target, so the window is relative to that shifted timeline.
 struct TimeWindow {
     start_us: i64,
     end_us: Option<i64>,
+}
+
+/// State of the `-ss` input seek for one input file.
+#[derive(Debug, Clone, Copy)]
+struct InputSeek {
+    /// Absolute seek timestamp in AV_TIME_BASE units: the requested time plus
+    /// the input start_time, like FFmpeg's `timestamp` in open_input_file().
+    target_us: i64,
 }
 
 fn nth_stream(input: &InputContext, media_type: MediaType, n: u32) -> Option<usize> {
@@ -1974,9 +2078,39 @@ fn time_window(
     video: Option<usize>,
     audio: Option<usize>,
     subtitle: Option<usize>,
+    seek: Option<InputSeek>,
+    input_duration_us: Option<i64>,
 ) -> Option<TimeWindow> {
-    let start_us = opts.seek_us.unwrap_or(0).max(0);
-    let mut end_us = opts.duration_us.map(|d| start_us.saturating_add(d.max(0)));
+    // Input -ss trim: after the demuxer seek, accurate_seek drops packets
+    // before the target. Timestamps are already shifted unless -copyts, so
+    // the threshold is 0 in the default case and the absolute target with
+    // -copyts (FFmpeg's trim_start_us, ffmpeg_demux.c).
+    let mut start_us = 0i64;
+    if let Some(s) = seek
+        && opts.accurate_seek
+    {
+        start_us = if opts.copy_ts { s.target_us } else { 0 };
+    }
+    // Output -ss: trim from that position in the output timeline.
+    if let Some(ss) = opts.seek_us {
+        start_us = start_us.max(ss.max(0));
+    }
+
+    let mut end_us: Option<i64> = None;
+    // Output -t: duration counted from the output -ss position.
+    if let Some(t) = opts.duration_us {
+        let base = opts.seek_us.map(|s| s.max(0)).unwrap_or(0);
+        end_us = Some(base.saturating_add(t.max(0)));
+    }
+    // Input -t: stop reading after that long. With -copyts the timestamps are
+    // not shifted, so the limit is relative to the seek target.
+    if let Some(t) = input_duration_us {
+        let end = match seek {
+            Some(s) if opts.copy_ts => s.target_us.saturating_add(t.max(0)),
+            _ => t.max(0),
+        };
+        end_us = Some(end_us.map_or(end, |e| e.min(end)));
+    }
 
     if opts.shortest {
         let mut shortest = None;
@@ -1994,11 +2128,70 @@ fn time_window(
         }
     }
 
-    if start_us == 0 && end_us.is_none() {
+    if start_us == 0 && end_us.is_none() && !(seek.is_some() && opts.accurate_seek) {
         None
     } else {
         Some(TimeWindow { start_us, end_us })
     }
+}
+
+/// Rational for AV_TIME_BASE units (1/1_000_000), the timeline `-ss`/`-t`
+/// values and `InputContext::start_time` use.
+fn av_time_base_q() -> Rational {
+    Rational::new(1, 1_000_000)
+}
+
+/// Perform the `-ss` input seek on one demuxer, like FFmpeg's
+/// open_input_file() (`avformat_seek_file(ic, -1, INT64_MIN, timestamp,
+/// timestamp, 0)`).
+///
+/// The seek target is the requested time plus the input's start_time (unless
+/// `-seek_timestamp`), and the seek goes to the default stream (first video,
+/// otherwise the first stream), like `av_find_default_stream_index()`.
+/// A demuxer that cannot seek is only a warning: FFmpeg still shifts the
+/// timestamps and lets the accurate-seek trim drop frames.
+fn seek_input(input: &mut InputContext, seek_us: i64, opts: &CliOptions) -> InputSeek {
+    let start_time = if opts.seek_timestamp || input.start_time == NOPTS_VALUE {
+        0
+    } else {
+        input.start_time
+    };
+    let target_us = seek_us.saturating_add(start_time);
+    let state = InputSeek { target_us };
+
+    let stream_idx = input
+        .streams
+        .iter()
+        .position(|s| s.codec_params.media_type == MediaType::Video)
+        .or_else(|| (!input.streams.is_empty()).then_some(0));
+    let Some(stream_idx) = stream_idx else {
+        warn!(target: "oxmpeg_cli", "-ss {seek_us}: input has no streams to seek");
+        return state;
+    };
+    let time_base = input.streams[stream_idx].time_base;
+    if time_base.num == 0 || time_base.den == 0 {
+        warn!(target: "oxmpeg_cli", "-ss {seek_us}: stream #{stream_idx} has no time base");
+        return state;
+    }
+    let timestamp = rescale_q(target_us, av_time_base_q(), time_base);
+    match input.seek(stream_idx, timestamp, SeekFlags::empty()) {
+        Ok(()) => {
+            debug!(
+                target: "oxmpeg_cli",
+                "-ss {seek_us}: seeked stream #{stream_idx} to {timestamp} ({} us)",
+                target_us
+            );
+        }
+        Err(e) => {
+            // FFmpeg: "could not seek to position %0.3f" and keeps going.
+            warn!(
+                target: "oxmpeg_cli",
+                "could not seek to position {:.3}: {e}",
+                target_us as f64 / 1_000_000.0
+            );
+        }
+    }
+    state
 }
 
 fn packet_time_us(pkt: &Packet, stream: &Stream) -> Option<i64> {
@@ -2359,10 +2552,19 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     // not carry are completed from the first packets, like the
     // avformat_find_stream_info() call in FFmpeg's open_input_file().
     let mut inputs: Vec<InputContext> = Vec::with_capacity(opts.inputs.len());
-    for path in &opts.inputs {
-        let mut input = InputContext::open_with_interrupt(path, interrupt.clone())?;
+    for (index, path) in opts.inputs.iter().enumerate() {
+        let mut input = open_input(path, opts.input_format_for(index), interrupt)?;
         input.find_stream_info()?;
         inputs.push(input);
+    }
+
+    // -ss before -i: seek each demuxer once, now that the streams are known
+    // and before any packet is read (FFmpeg open_input_file()).
+    let mut input_seeks: Vec<Option<InputSeek>> = vec![None; inputs.len()];
+    for (file, input) in inputs.iter_mut().enumerate() {
+        if let Some(seek_us) = opts.input_seek_us.get(file).copied().flatten() {
+            input_seeks[file] = Some(seek_input(input, seek_us, opts));
+        }
     }
 
     // Determine output format
@@ -2527,6 +2729,8 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
             pipeline,
             &mut output,
             interrupt,
+            input_seeks[pipeline.file],
+            opts.input_duration_us.get(pipeline.file).copied().flatten(),
         )
         .map_err(|e| e.with_context_if_failure(format!("while processing '{input_path}'")))?;
     }
@@ -3001,6 +3205,8 @@ fn run_pipeline(
     pipeline: &mut SelectionPipeline,
     output: &mut OutputContext,
     interrupt: &Interrupt,
+    seek: Option<InputSeek>,
+    input_duration_us: Option<i64>,
 ) -> oxmpeg_core::Result<u64> {
     let video_stream_idx = pipeline.video_stream_idx;
     let audio_stream_idx = pipeline.audio_stream_idx;
@@ -3016,6 +3222,8 @@ fn run_pipeline(
         video_stream_idx,
         audio_stream_idx,
         subtitle_stream_idx,
+        seek,
+        input_duration_us,
     );
     // Codec names for error context; captured before the decoders are
     // borrowed mutably by the loop below.
@@ -3047,7 +3255,7 @@ fn run_pipeline(
         if interrupt.is_cancelled() {
             return Err(Error::Interrupted);
         }
-        let packet = match input.read_packet() {
+        let mut packet = match input.read_packet() {
             Ok(pkt) => pkt,
             Err(Error::Eof) => break,
             Err(e) => return Err(e),
@@ -3059,6 +3267,22 @@ fn run_pipeline(
             || Some(stream_idx) == subtitle_stream_idx;
         if !selected {
             continue;
+        }
+
+        // -ss before -i: timestamps are shifted by the seek target unless
+        // -copyts, like FFmpeg's ts_fixup() (ffmpeg_demux.c) adding
+        // ifile->ts_offset to pts/dts.
+        if let Some(s) = seek
+            && !opts.copy_ts
+        {
+            let time_base = input.streams[stream_idx].time_base;
+            let offset = rescale_q(-s.target_us, av_time_base_q(), time_base);
+            if packet.pts != NOPTS_VALUE {
+                packet.pts += offset;
+            }
+            if packet.dts != NOPTS_VALUE {
+                packet.dts += offset;
+            }
         }
 
         // -ss / -t / -shortest: skip packets outside the requested window.
@@ -3527,6 +3751,27 @@ fn guess_format_from_path(path: &str) -> Option<String> {
     Some(factory.descriptor().name.to_string())
 }
 
+/// Open one input, honouring a per-input `-f <format>`.
+///
+/// Mirrors FFmpeg's `open_input_file()`: `av_find_input_format()` resolves the
+/// forced name (case-insensitive, aliases split on commas) and an unknown name
+/// is a fatal `Unknown input format: 'x'`.
+fn open_input(
+    path: &str,
+    forced_format: Option<&str>,
+    interrupt: &Interrupt,
+) -> oxmpeg_core::Result<InputContext> {
+    match forced_format {
+        Some(name) => {
+            if format_registry::find_demuxer_by_name(name).is_none() {
+                return Err(Error::Other(format!("Unknown input format: '{name}'")));
+            }
+            InputContext::open_with_format_and_interrupt(path, name, &[], interrupt.clone())
+        }
+        None => InputContext::open_with_interrupt(path, interrupt.clone()),
+    }
+}
+
 /// Apply `-threads` (or the machine's parallelism when set to auto) to the
 /// decoder parameters. Codecs that support threading, such as rav1d, use it;
 /// others ignore the hint.
@@ -3620,6 +3865,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Vorbis
         | CodecId::Flac
         | CodecId::Alac
+        | CodecId::Tta
         | CodecId::WavPack
         | CodecId::Opus => MediaType::Audio,
         CodecId::SubDvdSubtitle
@@ -3724,6 +3970,7 @@ mod media_type_tests {
             (CodecId::Vorbis, MediaType::Audio),
             (CodecId::Flac, MediaType::Audio),
             (CodecId::Alac, MediaType::Audio),
+            (CodecId::Tta, MediaType::Audio),
             (CodecId::WavPack, MediaType::Audio),
             (CodecId::Opus, MediaType::Audio),
             // Subtitles.
