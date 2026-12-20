@@ -2652,6 +2652,7 @@ dependencies = [
  "oxmpeg-filter-hflip",
  "oxmpeg-filter-pad",
  "oxmpeg-filter-scale",
+ "oxmpeg-filter-setpts",
  "oxmpeg-filter-transpose",
  "oxmpeg-filter-vflip",
  "oxmpeg-format",
@@ -3277,6 +3278,16 @@ name = "oxmpeg-filter-scale"
 version = "0.4.0"
 dependencies = [
  "oxmpeg-core",
+]
+
+[[package]]
+name = "oxmpeg-filter-setpts"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-core",
+ "oxmpeg-filter",
+ "tracing",
 ]
 
 [[package]]

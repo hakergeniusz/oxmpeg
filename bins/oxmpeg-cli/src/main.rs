@@ -66,6 +66,7 @@ use oxmpeg_filter_fps as _;
 use oxmpeg_filter_graph as _;
 use oxmpeg_filter_hflip as _;
 use oxmpeg_filter_pad as _;
+use oxmpeg_filter_setpts as _;
 use oxmpeg_filter_transpose as _;
 use oxmpeg_filter_vflip as _;
 use oxmpeg_format_ac3 as _;
@@ -1119,11 +1120,12 @@ pub fn parse_filter_chain(chain: &str, video: bool) -> Result<Vec<FilterSpec>, S
             "transpose",
             "pad",
             "fps",
+            "setpts",
             "format",
             "copy",
             "null",
         ];
-        let allowed_audio = ["anull", "copy", "aresample"];
+        let allowed_audio = ["anull", "copy", "aresample", "asetpts"];
         let allowed = if video {
             &allowed_video[..]
         } else {
@@ -1213,6 +1215,8 @@ fn parse_filter_spec(element: &str) -> Result<FilterSpec, String> {
             }
             args
         }
+        "setpts" => named(&["expr", "strip_fps"])?,
+        "asetpts" => named(&["expr"])?,
         "format" => named(&["pix_fmts"])?,
         // `aresample=44100:fltp` uses positional osr/osf like FFmpeg's
         // aresample, whose first two options are the output rate and format.
@@ -1740,9 +1744,9 @@ fn print_usage() {
     );
     println!("  -frames:v, -vframes <n> stop after n video frames");
     println!(
-        "  -vf <chain>            video filter chain (hflip,vflip,crop,transpose,pad,fps,format)"
+        "  -vf <chain>            video filter chain (hflip,vflip,crop,transpose,pad,fps,setpts,format)"
     );
-    println!("  -af <chain>            audio filter chain (anull,copy,aresample)");
+    println!("  -af <chain>            audio filter chain (anull,copy,aresample,asetpts)");
     println!("  -ar <rate>             output audio sample rate (resamples the audio)");
     println!("  -shortest              finish when the shortest selected stream ends");
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");

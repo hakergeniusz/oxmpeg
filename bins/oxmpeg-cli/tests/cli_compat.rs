@@ -654,6 +654,39 @@ fn video_filter_chains_are_parsed_into_named_options() {
 }
 
 #[test]
+fn setpts_and_asetpts_chains_are_parsed() {
+    assert_eq!(
+        parse_filter_chain("setpts=PTS*2", true).unwrap(),
+        vec![FilterSpec {
+            name: "setpts".into(),
+            args: vec![("expr".into(), "PTS*2".into())],
+        }]
+    );
+    assert_eq!(
+        parse_filter_chain("setpts=expr=PTS-STARTPTS:strip_fps=1", true).unwrap(),
+        vec![FilterSpec {
+            name: "setpts".into(),
+            args: vec![
+                ("expr".into(), "PTS-STARTPTS".into()),
+                ("strip_fps".into(), "1".into()),
+            ],
+        }]
+    );
+    assert_eq!(
+        parse_filter_chain("asetpts=PTS*2", false).unwrap(),
+        vec![FilterSpec {
+            name: "asetpts".into(),
+            args: vec![("expr".into(), "PTS*2".into())],
+        }]
+    );
+    // setpts is a video filter and asetpts an audio filter.
+    assert!(parse_filter_chain("setpts=PTS", false).is_err());
+    assert!(parse_filter_chain("asetpts=PTS", true).is_err());
+    // Unknown option names are rejected like av_opt_set().
+    assert!(parse_filter_chain("setpts=bogus=1", true).is_err());
+}
+
+#[test]
 fn unsupported_filter_chains_fail_clearly() {
     for (chain, video) in [
         ("bogus", true),
@@ -1602,6 +1635,178 @@ fn cli_af_rate_change_works_end_to_end() {
         (data_len as i64 - 800 * 4).abs() < 64,
         "data chunk {data_len} bytes"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cli_af_asetpts_keeps_audio_samples_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-asetpts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.wav");
+    let output = dir.join("out.wav");
+
+    let samples: Vec<i16> = (0..4800)
+        .map(|i| ((i as f64 * 0.1).sin() * 8000.0) as i16)
+        .collect();
+    write_wav(&input, 48000, 1, &samples);
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-af", "asetpts=PTS*2", "-c:a", "pcm_s16le", "-y"])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success(), "oxmpeg-cli failed");
+
+    // asetpts rewrites timestamps only: the PCM samples are untouched.
+    let bytes = std::fs::read(&output).unwrap();
+    let (channels, rate, data_len) = read_wav_info(&bytes);
+    assert_eq!((channels, rate), (1, 48000));
+    let expected: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    assert_eq!(data_len as usize, expected.len());
+    let data_start = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+    assert_eq!(
+        &bytes[data_start..data_start + data_len as usize],
+        &expected[..]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end through the CLI binary: -vf setpts timestamp rewriting
+// ---------------------------------------------------------------------------
+
+/// Presentation timestamps stored in the per-frame headers of an IVF file,
+/// together with the file's time base.
+///
+/// IVF is used because it records each packet timestamp verbatim (unlike
+/// containers that reconstruct timestamps from frame durations), so the
+/// values are exactly what the filter chain produced.
+fn ivf_frame_pts(path: &std::path::Path) -> (Rational, Vec<i64>) {
+    let bytes = std::fs::read(path).unwrap();
+    assert!(bytes.starts_with(b"DKIF"), "not an IVF file");
+    // Header: 'DKIF', version, size, FourCC, w, h, rate (tb den), scale (tb num).
+    let rate = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let scale = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+    let mut pts = Vec::new();
+    let mut pos = 32; // IVF file header
+    while pos + 12 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let timestamp = u64::from_le_bytes(bytes[pos + 4..pos + 12].try_into().unwrap());
+        pts.push(timestamp as i64);
+        pos += 12 + size;
+    }
+    (Rational::new(scale as i32, rate as i32), pts)
+}
+
+/// Run system FFmpeg with `-vf <chain> -f framecrc` and return the time base
+/// and presentation timestamps of the filtered frames.
+///
+/// Returns `None` when FFmpeg is missing or fails (the caller skips).
+fn ffmpeg_framecrc_pts(input: &std::path::Path, chain: &str) -> Option<(Rational, Vec<i64>)> {
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(input)
+        .args(["-vf", chain, "-f", "framecrc", "-"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut time_base = None;
+    let mut pts = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("#tb 0: ") {
+            let (num, den) = rest.split_once('/').unwrap();
+            time_base = Some(Rational::new(num.parse().unwrap(), den.parse().unwrap()));
+        } else if !line.starts_with('#') && !line.is_empty() {
+            // stream_index, dts, pts, duration, size, crc
+            let pts_field = line.split(',').nth(2).unwrap().trim();
+            pts.push(pts_field.parse().unwrap());
+        }
+    }
+    Some((time_base?, pts))
+}
+
+/// `-vf setpts` end-to-end: the CLI rewrites timestamps exactly like FFmpeg's
+/// `setpts` on the same input.
+///
+/// The reference timestamps come from `ffmpeg -vf <chain> -f framecrc`, i.e.
+/// FFmpeg's own filter output, and the oxmpeg timestamps from an IVF file the
+/// CLI wrote after VP9 encoding. The two are compared in seconds because the
+/// framecrc encoder rescales frames to the stream frame rate.
+#[test]
+fn cli_vf_setpts_matches_ffmpeg_timestamps() {
+    use std::process::Command;
+
+    // FFmpeg generates the input and the reference timestamps.
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-setpts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.mp4");
+    let generated = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=0.5:size=32x32:rate=10",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&input)
+        .status();
+    let Ok(status) = generated else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    if !status.success() {
+        // No libx264 in this FFmpeg build: nothing to compare against.
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    for chain in ["setpts=PTS*2", "setpts=PTS+50,setpts=PTS-STARTPTS"] {
+        let ivf = dir.join("out.ivf");
+        let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .arg("-i")
+            .arg(&input)
+            .args(["-vf", chain, "-c:v", "vp9", "-f", "ivf", "-y"])
+            .arg(&ivf)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "oxmpeg-cli failed for {chain}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let (ox_tb, ox_pts) = ivf_frame_pts(&ivf);
+        let (ref_tb, ref_pts) =
+            ffmpeg_framecrc_pts(&input, chain).expect("ffmpeg reference timestamps");
+        let ox_times: Vec<f64> = ox_pts.iter().map(|&p| p as f64 * ox_tb.to_f64()).collect();
+        let ref_times: Vec<f64> = ref_pts
+            .iter()
+            .map(|&p| p as f64 * ref_tb.to_f64())
+            .collect();
+        assert_eq!(ox_times.len(), ref_times.len(), "frame count for {chain}");
+        for (index, (ox, reference)) in ox_times.iter().zip(ref_times.iter()).enumerate() {
+            assert!(
+                (ox - reference).abs() < 1e-9,
+                "frame {index} timestamp for {chain}: oxmpeg {ox} vs ffmpeg {reference}"
+            );
+        }
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
