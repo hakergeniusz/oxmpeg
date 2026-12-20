@@ -9,11 +9,13 @@
 // LGPL-2.1-or-later, same as FFmpeg.
 
 pub mod anim;
+pub mod anim_encoder;
 pub mod container;
 pub mod decoder;
 pub mod encoder;
 pub mod vp8l;
 
 pub use anim::WebpAnimDecoder;
+pub use anim_encoder::WebpAnimEncoder;
 pub use decoder::WebpDecoder;
 pub use encoder::{WebpEncoder, encode_lossless, wrap_webp_lossless};

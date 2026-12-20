@@ -65,7 +65,7 @@ fn cache_index(colour: u32, bits: u32) -> usize {
     (CACHE_INDEX_MULTIPLIER.wrapping_mul(colour) >> (32 - bits)) as usize
 }
 /// Supported input pixel formats, all converted to packed ARGB here.
-const SUPPORTED_PIXEL_FORMATS: &[PixelFormat] = &[
+pub(crate) const SUPPORTED_PIXEL_FORMATS: &[PixelFormat] = &[
     PixelFormat::Argb,
     PixelFormat::Rgba,
     PixelFormat::Bgra,
