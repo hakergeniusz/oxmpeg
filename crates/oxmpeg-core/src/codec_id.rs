@@ -82,6 +82,9 @@ pub enum CodecId {
     SubSrt = 0x17008,
     SubWebvtt = 0x17012,
     SubTtml = 0x17018, // AV_CODEC_ID_TTML
+
+    // Dummy codec for streams carrying only metadata (ffmetadata demuxer).
+    Ffmetadata = 0x21000, // AV_CODEC_ID_FFMETADATA
 }
 
 impl CodecId {
@@ -157,6 +160,7 @@ impl CodecId {
             CodecId::SubSrt => "srt",
             CodecId::SubWebvtt => "webvtt",
             CodecId::SubTtml => "ttml",
+            CodecId::Ffmetadata => "ffmetadata",
         }
     }
 
@@ -235,6 +239,7 @@ impl CodecId {
             "srt" | "subrip" => Self::SubSrt,
             "webvtt" => Self::SubWebvtt,
             "ttml" => Self::SubTtml,
+            "ffmetadata" => Self::Ffmetadata,
             _ => return None,
         };
         Some(id)
@@ -318,6 +323,7 @@ mod tests {
             CodecId::SubSrt,
             CodecId::SubWebvtt,
             CodecId::SubTtml,
+            CodecId::Ffmetadata,
         ];
         for id in all {
             assert_eq!(
