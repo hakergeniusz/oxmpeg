@@ -32,7 +32,7 @@ pub struct AboveContext {
     /// Segment-ID prediction context (above_segpred_ctx).
     pub seg_id: Vec<u8>,
     /// Non-zero coefficient context per plane (above_y_nnz_ctx and
-    /// above_uv_nnz_ctx[2]).  Index 0 = luma, 1 = Cb, 2 = Cr.
+    /// `above_uv_nnz_ctx[2]`).  Index 0 = luma, 1 = Cb, 2 = Cr.
     /// Luma has `sb_cols * 16` entries; each chroma plane has
     /// `sb_cols * 16 >> ss_h` entries.  For simplicity we store all three
     /// at the luma width and let the caller index appropriately.
@@ -130,7 +130,7 @@ pub struct LeftContext {
     /// Segment-ID prediction context per 4×4 row (left_segpred_ctx, 8 entries).
     pub seg_id: [u8; 8],
     /// Non-zero coefficient context per plane (left_y_nnz_ctx,
-    /// left_uv_nnz_ctx[2]).  Index 0 = luma (16 entries), 1–2 = chroma.
+    /// `left_uv_nnz_ctx[2]`).  Index 0 = luma (16 entries), 1–2 = chroma.
     pub coef: [[u8; 16]; 3],
     // --- Inter-prediction context arrays ---
     /// Intra flag per 4×4 row (left_intra_ctx, 8 entries).

@@ -30,7 +30,7 @@
 //!
 //! Level-one masters carry a CRC-32 element in Matroska mode, exactly like
 //! FFmpeg's `write_crc32` option (which defaults to true for Matroska and is
-//! forced off for WebM). The EBML primitives and the CRC live in [`ebml`].
+//! forced off for WebM). The EBML primitives and the CRC live in `ebml`.
 
 mod ebml;
 
