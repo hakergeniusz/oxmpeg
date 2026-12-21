@@ -2681,6 +2681,7 @@ dependencies = [
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-pgs",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-vorbis",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-webp",
