@@ -50,6 +50,7 @@ oxmpeg-ac3-oxideav = { workspace = true }
 oxmpeg-prores-oxideav = { workspace = true }
 oxmpeg-mpeg4-oxideav = { workspace = true }
 oxmpeg-ffv1-oxideav = { workspace = true }
+oxmpeg-codec-vorbis = { workspace = true }
 oxmpeg-vorbis-enc = { workspace = true }
 oxmpeg-opus-enc = { workspace = true }
 oxmpeg-subtitle-oxideav = { workspace = true }
