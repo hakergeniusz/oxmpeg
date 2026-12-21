@@ -191,7 +191,8 @@ fn eq_yuv420p_bitexact_vs_ffmpeg() {
             &[(&input[0..8], 4), (&input[8..10], 2), (&input[10..12], 2)],
         );
         let got = raw_from_frame(&run(options, frame));
-        if let Some(reference) = ffmpeg_eq("yuv420p", 4, 2, &input, filter, tag) {
+        // Only the bytes of this one 4x2 frame: the full `input` is two frames.
+        if let Some(reference) = ffmpeg_eq("yuv420p", 4, 2, &input[..12], filter, tag) {
             assert_eq!(got, reference, "eq {filter} differs from FFmpeg");
         }
     }

@@ -114,13 +114,20 @@ pub(crate) fn av_clip_uint8(a: i32) -> u8 {
 
 /// `av_clipf()` from `libavutil/common.h`: NaN passes through unchanged.
 pub(crate) fn av_clipf(a: f64, amin: f64, amax: f64) -> f64 {
-    if a < amin {
+    // FFmpeg's av_clipf takes and returns `float`, so values round through
+    // f32. That rounding is visible downstream (e.g. eq's brightness -0.2
+    // becomes -0.2000000029, and (int)(100 * b + 100) is then 79, not 80).
+    let a = a as f32;
+    let amin = amin as f32;
+    let amax = amax as f32;
+    let clipped = if a < amin {
         amin
     } else if a > amax {
         amax
     } else {
         a
-    }
+    };
+    clipped as f64
 }
 
 /// Parse a constant numeric option. FFmpeg's options are expression strings;
