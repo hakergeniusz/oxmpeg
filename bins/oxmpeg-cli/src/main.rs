@@ -3290,13 +3290,13 @@ fn cmd_subtitle_images(
         };
         let window = time_window(
             opts,
+            sel.file,
             input,
             None,
             None,
             Some(idx),
             seeks.get(sel.file).copied().flatten(),
-            opts.input_duration_us.get(sel.file).copied().flatten(),
-        );
+        )?;
 
         let mut decoder = DecoderBuilder::new(params.clone()).open().map_err(|e| {
             Error::Other(format!(
