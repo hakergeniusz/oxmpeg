@@ -748,3 +748,118 @@ fn multiple_programs_get_one_pmt_each() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// PSI sections vs ffmpeg
+// ---------------------------------------------------------------------------
+
+/// First complete PSI section on `target_pid` in a TS byte stream. PAT, PMT
+/// and SDT written by both muxers are short enough to fit in one packet.
+fn psi_section(ts: &[u8], target_pid: u16) -> Vec<u8> {
+    for packet in ts.chunks(188) {
+        if pid(packet) != target_pid || packet[3] & 0x10 == 0 || packet[1] & 0x40 == 0 {
+            continue;
+        }
+        let afc = (packet[3] >> 4) & 3;
+        let start = 4 + if afc & 2 != 0 {
+            1 + packet[4] as usize
+        } else {
+            0
+        };
+        assert_eq!(packet[start], 0, "single-section pointer field");
+        let payload = &packet[start + 1..];
+        let len = 3 + (((payload[1] as usize & 0x0f) << 8) | payload[2] as usize);
+        return payload[..len].to_vec();
+    }
+    panic!("no PSI section on pid {target_pid:#x}");
+}
+
+/// The SDT, PAT and PMT sections must be byte-identical to what the ffmpeg
+/// CLI writes for the same elementary stream and the same default settings.
+#[test]
+fn psi_sections_match_live_ffmpeg() {
+    if !common::require_interop_ffmpeg("ffmpeg") {
+        return;
+    }
+    let tmp = TempDir::new("mpegts_live_ffmpeg_psi");
+    let es_path = tmp.path("raw.m1v");
+    std::fs::write(&es_path, M1V_ES).unwrap();
+    let reference_path = tmp.path("ffmpeg.ts");
+    let output = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-bitexact",
+            "-i",
+            &es_path,
+            "-c",
+            "copy",
+            "-bitexact",
+            "-f",
+            "mpegts",
+            &reference_path,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "ffmpeg failed: {output:?}");
+    let reference = std::fs::read(&reference_path).unwrap();
+
+    let ours_path = tmp.path("oxmpeg.ts");
+    let stream = video_stream(CodecId::Mpeg1video, Rational::new(1, 1_200_000));
+    let mut out = OutputContext::create(&ours_path, "mpegts", &[stream]).unwrap();
+    let frames: &[(i64, i64, &[u8], PacketFlags)] = &[
+        (0, 0, &M1V_ES[0..333], PacketFlags::KEY),
+        (48_000, 48_000, &M1V_ES[333..404], PacketFlags::empty()),
+        (NOPTS_VALUE, 96_000, &M1V_ES[404..432], PacketFlags::empty()),
+    ];
+    for (pts, dts, payload, flags) in frames {
+        let mut packet = oxmpeg_core::packet::Packet::from_slice(payload);
+        packet.pts = *pts;
+        packet.dts = *dts;
+        packet.duration = 48_000;
+        packet.flags = *flags;
+        out.write_packet(&packet).unwrap();
+    }
+    out.finish().unwrap();
+    let ours = std::fs::read(&ours_path).unwrap();
+
+    for (target_pid, table) in [(0x0011u16, "SDT"), (0x0000, "PAT"), (0x1000, "PMT")] {
+        assert_eq!(
+            psi_section(&ours, target_pid),
+            psi_section(&reference, target_pid),
+            "{table} section differs from ffmpeg"
+        );
+    }
+}
+
+/// `-metadata service_name=...` / `service_provider=...` configure the SDT of
+/// the default service (FFmpeg reads them from AVFormatContext metadata).
+#[test]
+fn context_metadata_names_the_default_service() {
+    let tmp = TempDir::new("mpegts_context_metadata");
+    let path = tmp.path("context_metadata.ts");
+    let metadata = [
+        ("service_name".to_string(), "Metadata TV".to_string()),
+        ("service_provider".to_string(), "Provider Y".to_string()),
+    ];
+    let mut out =
+        OutputContext::create_with_options(&path, "mpegts", &av_streams(), &[], &metadata).unwrap();
+    write_av_packets(&mut out);
+    out.finish().unwrap();
+
+    let input = InputContext::open(&path).unwrap();
+    let program = &input.programs[0];
+    assert_eq!(program.metadata.get("service_name"), Some("Metadata TV"));
+    assert_eq!(program.metadata.get("service_provider"), Some("Provider Y"));
+
+    if let Some(probed) = ffprobe_programs(&path) {
+        assert_eq!(
+            probed[0].tags,
+            vec![
+                ("service_name".into(), "Metadata TV".into()),
+                ("service_provider".into(), "Provider Y".into()),
+            ]
+        );
+    }
+}
