@@ -2484,6 +2484,239 @@ fn h264_mp4_encode_decode_roundtrip() {
     assert_eq!(decoded, FRAMES, "every encoded picture must decode back");
 }
 
+/// `-filter_complex_script` must parse to exactly the same graph as the same
+/// text passed inline, and a two-input overlay graph must resolve identically
+/// (this CLI rejects multi-input chains, so the error is the observable).
+#[test]
+fn filter_complex_script_parses_like_inline() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-fcs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("graph.txt");
+    let graph = "[0:v][1:v]overlay=10:10[v]";
+    // A plain text file usually ends with a newline; the parser must not care.
+    std::fs::write(&script, format!("{graph}\n")).unwrap();
+    let path = script.to_str().unwrap();
+
+    let from_file = ok(&[
+        "-filter_complex_script",
+        path,
+        "-i",
+        "a.mp4",
+        "-i",
+        "b.mp4",
+        "out.mp4",
+    ]);
+    let inline = ok(&[
+        "-filter_complex",
+        graph,
+        "-i",
+        "a.mp4",
+        "-i",
+        "b.mp4",
+        "out.mp4",
+    ]);
+    assert_eq!(from_file.filter_complex, inline.filter_complex);
+    let parsed = from_file.filter_complex.as_ref().unwrap();
+
+    // Resolving the overlay graph fails the same way from both spellings.
+    let inputs = vec![
+        vec![InputStreamInfo {
+            index: 0,
+            media_type: MediaType::Video,
+        }],
+        vec![InputStreamInfo {
+            index: 0,
+            media_type: MediaType::Video,
+        }],
+    ];
+    let inline_resolved =
+        resolve_filter_complex(inline.filter_complex.as_ref().unwrap(), &[], &inputs);
+    let script_resolved = resolve_filter_complex(parsed, &[], &inputs);
+    assert_eq!(
+        format!("{inline_resolved:?}"),
+        format!("{script_resolved:?}"),
+        "inline and script graph must resolve identically"
+    );
+
+    // Both options share one slot: the last one wins, like repeated -vf.
+    let both = ok(&[
+        "-filter_complex",
+        "[0:v]hflip[a]",
+        "-filter_complex_script",
+        path,
+        "-i",
+        "a.mp4",
+        "-i",
+        "b.mp4",
+        "out.mp4",
+    ]);
+    assert_eq!(both.filter_complex, inline.filter_complex);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Missing, empty and malformed graph files are reported cleanly instead of
+/// being silently treated as an empty filter graph.
+#[test]
+fn filter_complex_script_rejects_missing_and_bad_files() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-fcs-err-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let parse = |path: &std::path::Path| {
+        err(&[
+            "-filter_complex_script",
+            path.to_str().unwrap(),
+            "-i",
+            "in.mp4",
+            "out.mp4",
+        ])
+    };
+
+    let missing = dir.join("missing.txt");
+    let message = parse(&missing);
+    assert!(
+        message.contains("Could not read filter graph from"),
+        "{message}"
+    );
+    assert!(message.contains("missing.txt"), "{message}");
+
+    let empty = dir.join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let message = parse(&empty);
+    assert!(message.contains("filter graph file"), "{message}");
+    assert!(message.contains("is empty"), "{message}");
+
+    let blank = dir.join("blank.txt");
+    std::fs::write(&blank, " \n\t\n").unwrap();
+    let message = parse(&blank);
+    assert!(message.contains("is empty"), "{message}");
+
+    let bad = dir.join("bad.txt");
+    std::fs::write(&bad, "[0:v]hflip[").unwrap();
+    let message = parse(&bad);
+    assert!(message.contains("Invalid filter graph"), "{message}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `-filter_script` is the file form of `-vf` / `-af`, including `:v` and `:a`.
+#[test]
+fn filter_script_reads_simple_chains() {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-fs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let video = dir.join("video.txt");
+    std::fs::write(&video, "hflip,vflip\n").unwrap();
+    let video_path = video.to_str().unwrap();
+
+    for option in ["-filter_script", "-filter_script:v"] {
+        let opts = ok(&[option, video_path, "-i", "in.mp4", "out.mp4"]);
+        let names: Vec<&str> = opts.video_filters.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["hflip", "vflip"], "{option}");
+        assert!(opts.audio_filters.is_empty(), "{option}");
+    }
+
+    let audio = dir.join("audio.txt");
+    std::fs::write(&audio, "anull\n").unwrap();
+    let opts = ok(&[
+        "-filter_script:a",
+        audio.to_str().unwrap(),
+        "-i",
+        "in.mp4",
+        "out.mp4",
+    ]);
+    assert!(opts.video_filters.is_empty());
+    assert_eq!(opts.audio_filters.len(), 1);
+    assert_eq!(opts.audio_filters[0].name, "anull");
+
+    let empty = dir.join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let message = err(&[
+        "-filter_script:v",
+        empty.to_str().unwrap(),
+        "-i",
+        "in.mp4",
+        "out.mp4",
+    ]);
+    assert!(message.contains("is empty"), "{message}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Inline `-filter_complex` and `-filter_complex_script` must produce
+/// byte-identical encoded output for the same graph.
+#[test]
+fn filter_complex_script_matches_inline_output_bytes() {
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const FRAMES: u32 = 4;
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-fcs-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.yuv");
+    let mut raw = Vec::new();
+    for t in 0..FRAMES {
+        for y in 0..H {
+            for x in 0..W {
+                raw.push((x * 3 + y * 5 + t * 7) as u8);
+            }
+        }
+        for _plane in 0..2 {
+            for y in 0..(H / 2) {
+                for x in 0..(W / 2) {
+                    raw.push((x * 2 + y + t * 5) as u8);
+                }
+            }
+        }
+    }
+    std::fs::write(&input, &raw).unwrap();
+
+    let graph = "[0:v]hflip";
+    let script = dir.join("graph.txt");
+    std::fs::write(&script, format!("{graph}\n")).unwrap();
+
+    let run = |filter_args: &[&str], out_name: &str| -> Vec<u8> {
+        let output = dir.join(out_name);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-s",
+                "32x32",
+                "-framerate",
+                "25",
+                "-i",
+            ])
+            .arg(&input)
+            .args(filter_args)
+            .args(["-c:v", "h264", "-b:v", "40k", "-y"])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI failed for {filter_args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read(&output).unwrap()
+    };
+
+    let inline = run(&["-filter_complex", graph], "inline.h264");
+    let from_script = run(
+        &["-filter_complex_script", script.to_str().unwrap()],
+        "script.h264",
+    );
+    assert!(!inline.is_empty(), "inline encode produced no output");
+    assert_eq!(
+        inline, from_script,
+        "-filter_complex_script must encode the same bytes as inline -filter_complex"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Error context: the CLI prints the full where/why chain
 // ---------------------------------------------------------------------------
