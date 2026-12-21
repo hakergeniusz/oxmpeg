@@ -64,6 +64,7 @@ use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
 use oxmpeg_encoder_mp2 as _;
 use oxmpeg_encoder_mp3 as _;
+use oxmpeg_encoder_mpeg12 as _;
 use oxmpeg_ffv1_oxideav as _;
 use oxmpeg_filter_colorspace as _;
 use oxmpeg_filter_copy as _;
