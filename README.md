@@ -20,7 +20,7 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 - **Encoders:** native H.264, HEVC, VP9, AAC-LC, and lossless WebP still-image encoders, plus AV1 encoding via the rav1e adapter and Opus encoding via the rusty-opus adapter.
 - **Containers:** demuxers for WAV, IVF, MP4/MOV, Matroska/WebM (including H.264/HEVC tracks and subtitle tracks), MPEG-TS, Ogg, FLV, AVI, FLAC, MP3, AIFF, AC3, MXF (OP1a/OP-Atom), raw H.264/HEVC/MJPEG, and registered rawvideo. Muxers for WAV, IVF, MP4/MOV, Matroska/WebM (including subtitle tracks), MPEG-TS, FLV, AVI, ADTS, MP3, FLAC, AIFF, AC3, WebP, and rawvideo. The complete registry is in the generated [support matrix](#support-matrix).
 - **Bitstream filters:** H.264 and HEVC MP4-to-Annex B, VP9 superframe merge/split, and AAC ADTS-to-ASC, with registry-driven initialization.
-- **Filters:** a DAG-based filter graph with FFmpeg 8 style format negotiation, options, and EOF flush, plus crop, copy, format, fps, flip, pad, and transpose filters.
+- **Filters:** a DAG-based filter graph with FFmpeg 8 style format negotiation, options, and EOF flush, plus crop, copy, format, fps, flip, pad, setpts/asetpts, and transpose filters.
 - **Adapters:** AV1 decoding through pure-Rust `rav1d` (the 30-clip decode corpus pass is on the unmerged `agent/av1-dec-corpus` branch, not in main or v0.3.0); audio through `symphonia`; AV1 encoding through `rav1e`; Opus encoding through `rusty-opus`; hardware decoding through the feature-gated NVDEC adapter (explicit-only, priority 40).
 - **Player:** `oxmpeg-play` renders video with wgpu and uses ffplay-style A/V sync.
 
