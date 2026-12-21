@@ -43,25 +43,25 @@ Workspace gates pass: `cargo fmt --all -- --check`,
 **Always set both temp and target dirs for any suite or framecrc run:**
 
 ```sh
-export TMPDIR=/var/cache/zstd5/tmp
+export TMPDIR=/mnt/remote-cache/rust-build-cache/wedeo/tmp
 export CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/agents-targets/<worktree>
 ```
 
 Without `TMPDIR`, the run hits `Disk quota exceeded` and reports a false 197/283.
 Without `CARGO_TARGET_DIR`, `oxmpeg-framecrc` is missing and the runner fails with
-`FileNotFoundError`. `scripts/agent_env.sh` exports both: `TMPDIR` stays local,
-and the target dir is one remote-cache subdir per worktree
-(`agents-targets/<sanitized worktree basename>`; the primary checkout keeps
-`target-live`). Cargo fingerprints by mtime, so a shared dir lets a rebuild
+`FileNotFoundError`. `scripts/agent_env.sh` exports both: the target dir is one
+remote-cache subdir per worktree (`agents-targets/<sanitized worktree basename>`;
+the primary checkout keeps `target-live`), and `TMPDIR` defaults to the shared
+remote temp cache. Cargo fingerprints by mtime, so a shared dir lets a rebuild
 reuse another worktree's stale rlibs. Set `OXMPEG_TARGET_DIR` (or a pre-set
-`CARGO_TARGET_DIR`) to override the target dir for an exception.
+`CARGO_TARGET_DIR`) to override the target dir, and a pre-set `TMPDIR` (or
+`OXMPEG_TMP_DIR`) to override the temp dir.
 
-Keep `TMPDIR` on local disk. Network mounts are fine for the build target and
-cache, but a stalled mount ("Host is down" during a reboot) hangs a build for
-minutes when temp files live there: the CIFS mount
-`/mnt/remote-cache/rust-build-cache/wedeo` and the sshfs mount
-`/mnt/bad-computer/rust-build-cache/wedeo` are build/cache locations only, never
-`TMPDIR`.
+Temp files may live on the CIFS mount again by owner decision (2026-12-20), to
+spare local SSD writes. The mount can stall with "Host is down" and hang builds
+for minutes: fall back with `TMPDIR=/var/cache/zstd5/tmp` (or `OXMPEG_TMP_DIR`)
+when that happens. The sshfs mount
+`/mnt/bad-computer/rust-build-cache/wedeo` stays a build/cache location only.
 
 Cargo builds into a per-worktree target dir under
 `/mnt/remote-cache/rust-build-cache/wedeo/agents-targets/<worktree>` (CIFS;
@@ -79,7 +79,7 @@ a per-worktree dir instead.
 Full H.264 suite (the gate for any H.264 change):
 
 ```sh
-env TMPDIR=/var/cache/zstd5/tmp CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/agents-targets/<worktree> \
+env TMPDIR=/mnt/remote-cache/rust-build-cache/wedeo/tmp CARGO_TARGET_DIR=/mnt/remote-cache/rust-build-cache/wedeo/agents-targets/<worktree> \
   JVT_VECTORS=/var/cache/zstd5/wedeo-ref/jvt-vectors \
   FATE_SUITE=/var/cache/zstd5/wedeo-ref/fate-suite \
   python3 scripts/suite_runner.py --suite all
@@ -94,18 +94,20 @@ vectors in `/var/cache/zstd5/wedeo-ref/jvt-vectors`, debug FFmpeg at
 - Never write YUV dumps, trace logs or other large artifacts under `/tmp`.
   `/tmp` is a 7.8 GB tmpfs; past agents filled it with multi-gigabyte dumps.
   Put all such files under `/var/cache/zstd5/<task>/` instead.
-- `TMPDIR` is `/var/cache/zstd5/tmp` (local btrfs). Never point it at the CIFS
-  build cache `/mnt/remote-cache/rust-build-cache/wedeo/tmp`: a stalled mount
-  hangs builds for minutes. That remote path is opt-in only (`OXMPEG_TMP_DIR`)
-  when local disk is truly tight.
+- `TMPDIR` defaults to `/mnt/remote-cache/rust-build-cache/wedeo/tmp` (CIFS).
+  The mount can stall with "Host is down" and hang a build for minutes: fall
+  back with `TMPDIR=/var/cache/zstd5/tmp` (local btrfs) or set `OXMPEG_TMP_DIR`.
 - Build target dirs go to the remote cache, one per worktree
   (`/mnt/remote-cache/rust-build-cache/wedeo/agents-targets/<worktree>`, or
   `target-live` for the primary checkout; exported by `scripts/agent_env.sh`,
-  `OXMPEG_TARGET_DIR` overrides). `TMPDIR` stays local: target dirs may live on
-  the network, temp files never do.
-- `scripts/agent_env.sh` sets `TMPDIR` and snapshots to persistent paths under
-  `/var/cache/zstd5/`; source it before spawning work. Subagent prompts must
-  repeat this requirement because each subagent starts with a fresh context.
+  `OXMPEG_TARGET_DIR` overrides). Temp caches may live on the network too
+  (owner decision); parallel FATE runs still need distinct `TMPDIR`s because
+  tests use fixed filenames.
+- `scripts/agent_env.sh` sets `TMPDIR` (remote temp cache by default) and
+  per-agent snapshot dirs under
+  `/var/cache/zstd5/snapshots/oxmpeg/`; source it before spawning work. Subagent
+  prompts must repeat this requirement because each subagent starts with a
+  fresh context.
 - Run `scripts/check_tmp.sh` after any agent run. It fails if any file under
   `/tmp/ai-agent` exceeds 50 MB or if `/tmp` is over 50% full. Do not commit or
   declare a wave done while it fails.

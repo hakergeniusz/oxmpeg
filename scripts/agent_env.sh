@@ -8,8 +8,10 @@
 # /home is ~96% full), one subdir per worktree. Cargo fingerprints by mtime, so
 # sharing a single target dir between worktrees lets a rebuild silently reuse
 # another worktree's stale rlibs; isolating by worktree removes that race.
-# TMPDIR and snapshot dirs are per-agent so fixed filenames in FATE tests and
-# non-atomic snapshot writers cannot collide across processes.
+# TMPDIR defaults to the shared remote temp cache (owner decision 2026-12-20)
+# and snapshot dirs are per-agent. Parallel FATE runs still need a per-agent
+# TMPDIR so fixed filenames in tests and non-atomic snapshot writers cannot
+# collide across processes.
 #
 # A suite run must never measure whatever binary happens to be there "now":
 # suite_runner/conformance_full/regression_check pin their binaries under
@@ -51,17 +53,22 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
 # Disk guard: stop new agent work before the filesystem gets critically full.
 # A past swarm hit 2 GB free and needed an emergency `cargo clean`.
-FREE_KB="$(df -P / | awk 'NR==2 {print $4}')"
+# statfs on / directly: `df` walks every mount and can hang for minutes when a
+# network mount (the CIFS build cache) is stalled.
+FREE_KB="$(stat -f -c '%a %S' / | awk '{printf "%.0f", $1 * $2 / 1024}')"
 if [ "${FREE_KB:-0}" -lt 3145728 ]; then
     echo "ERROR: less than 3 GB free ($FREE_KB KB). Stop builds and clean the target dir." >&2
     return 1 2>/dev/null || exit 1
 fi
 
-# Per-agent scratch. std::env::temp_dir() honours TMPDIR, so Rust FATE tests
-# with fixed filenames (asynth-44100-2.wav etc.) stay isolated.
-# Scratch must live on the persistent disk, never on tmpfs: YUV dumps and trace
-# logs from conformance runs routinely exceed 100 MB and have filled /tmp.
-export TMPDIR="/var/cache/zstd5/agent-scratch/oxmpeg-agent-$OXMPEG_AGENT_ID/tmp"
+# Temp scratch. std::env::temp_dir() honours TMPDIR. Owner decision
+# (2026-12-20): temp caches live on the remote build cache again to spare local
+# SSD writes. The CIFS mount can stall with "Host is down" and hang a build for
+# minutes; fall back with `TMPDIR=/var/cache/zstd5/tmp` (local btrfs) or
+# OXMPEG_TMP_DIR when that happens. A pre-set TMPDIR or OXMPEG_TMP_DIR wins.
+# Concurrent agents running FATE in parallel should pass distinct TMPDIRs: FATE
+# tests use fixed filenames (asynth-44100-2.wav etc.) and would collide.
+export TMPDIR="${TMPDIR:-${OXMPEG_TMP_DIR:-/mnt/remote-cache/rust-build-cache/wedeo/tmp}}"
 export OXMPEG_SNAPSHOT_DIR="/var/cache/zstd5/snapshots/oxmpeg/agent-$OXMPEG_AGENT_ID"
 mkdir -p "$TMPDIR" "$OXMPEG_SNAPSHOT_DIR"
 
