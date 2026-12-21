@@ -1131,7 +1131,9 @@ impl MuxerFactory for MatroskaMuxerFactory {
                 .union(OutputFormatFlags::TS_NONSTRICT),
             audio_codec: CodecId::Vorbis,
             video_codec: CodecId::H264,
-            subtitle_codec: CodecId::None,
+            // FFmpeg's matroska muxer declares ASS as its default subtitle
+            // codec (`ff_matroska_muxer.p.subtitle_codec`).
+            subtitle_codec: CodecId::SubSsa,
         };
         &DESC
     }
@@ -1155,7 +1157,9 @@ impl MuxerFactory for WebmMuxerFactory {
                 .union(OutputFormatFlags::TS_NONSTRICT),
             audio_codec: CodecId::Opus,
             video_codec: CodecId::Vp9,
-            subtitle_codec: CodecId::None,
+            // FFmpeg's webm muxer declares WebVTT as its default subtitle
+            // codec (`ff_webm_muxer.p.subtitle_codec`).
+            subtitle_codec: CodecId::SubWebvtt,
         };
         &DESC
     }
