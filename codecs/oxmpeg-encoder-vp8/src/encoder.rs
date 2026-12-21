@@ -4,9 +4,10 @@
 //! Interframes (P-frames) predict each macroblock from the LAST reference with
 //! a 16x16 MV partition, signalled as ZEROMV, NEARMV or NEWMV, where the MV
 //! comes from a full-pel + half-pel SAD search. Residuals are coded with the
-//! default token probabilities and there is no loop filter. The macroblock
-//! loop mirrors the decoder's `decode_frame` and reconstructs in a closed
-//! loop with the decoder's own prediction and IDCT functions, so the
+//! default token probabilities, then the in-loop deblocking filter runs over
+//! the reconstruction (its level chosen per frame by an SSE search). The
+//! macroblock loop mirrors the decoder's `decode_frame` and reconstructs in a
+//! closed loop with the decoder's own prediction and IDCT functions, so the
 //! encoder's reference is exactly what a decoder builds.
 
 use std::collections::VecDeque;
@@ -22,6 +23,7 @@ use oxmpeg_codec_vp8::data::{
 use oxmpeg_codec_vp8::header::initial_probabilities;
 use oxmpeg_codec_vp8::idct;
 use oxmpeg_codec_vp8::intra_pred::{check_intra_pred8x8, pred_block};
+use oxmpeg_codec_vp8::loopfilter::{self, MacroblockState};
 use oxmpeg_codec_vp8::mb::{clamp_mv, mv_bounds, mv_predictors};
 use oxmpeg_codec_vp8::mc::mc_part;
 use oxmpeg_codec_vp8::recon::FrameBuffer;
@@ -151,13 +153,43 @@ impl MvCoding {
     }
 }
 
+/// Loop filter selection, from the `loop_filter` option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopFilter {
+    /// Search the level that minimises reconstruction SSE on every frame.
+    Auto,
+    /// Never filter.
+    Off,
+    /// Fixed filter level, 1..=63.
+    Level(u8),
+}
+
+impl LoopFilter {
+    /// Parse `loop_filter`: `auto` (default), `off`, or a level 0..=63.
+    fn parse(value: Option<&str>) -> Result<Self> {
+        match value {
+            None | Some("auto") => Ok(Self::Auto),
+            Some("off") => Ok(Self::Off),
+            Some(v) => {
+                let level: u8 = v.parse().map_err(|_| Error::InvalidArgument)?;
+                match level {
+                    0 => Ok(Self::Off),
+                    1..=63 => Ok(Self::Level(level)),
+                    _ => Err(Error::InvalidArgument),
+                }
+            }
+        }
+    }
+}
+
 /// Native VP8 encoder.
 ///
 /// The first frame (and any frame whose size changes) is a keyframe: intra
 /// 16x16 DC prediction. Later frames are interferrames predicted from LAST.
-/// A single coefficient partition, no loop filter, no segmentation, default
-/// token probabilities and a quantised 4x4 DCT + luma WHT residual. Input is
-/// YUV 4:2:0.
+/// A single coefficient partition, no segmentation, default token
+/// probabilities and a quantised 4x4 DCT + luma WHT residual, followed by the
+/// in-loop deblocking filter (level chosen per frame by an SSE search unless
+/// the `loop_filter` option pins it). Input is YUV 4:2:0.
 pub struct Vp8Encoder {
     /// Frame width from the builder; 0 means "take it from the input frame".
     width: u32,
@@ -165,6 +197,8 @@ pub struct Vp8Encoder {
     height: u32,
     /// Base quantiser index (`yac_qi`), 0..=127.
     qp: u8,
+    /// How the per-frame loop filter level is chosen.
+    loop_filter: LoopFilter,
     pending: VecDeque<Frame>,
     draining: bool,
     /// Reconstruction of the previous frame: the LAST reference for P-frames.
@@ -187,10 +221,12 @@ impl Vp8Encoder {
         if qp > 127 {
             return Err(Error::InvalidArgument);
         }
+        let loop_filter = LoopFilter::parse(builder.options.get("loop_filter"))?;
         Ok(Self {
             width: builder.width,
             height: builder.height,
             qp,
+            loop_filter,
             pending: VecDeque::new(),
             draining: false,
             last_ref: None,
@@ -235,6 +271,44 @@ impl Vp8Encoder {
         let src_u = plane_view(&planes[1], cw, ch)?;
         let src_v = plane_view(&planes[2], cw, ch)?;
 
+        let inter = self
+            .last_ref
+            .as_ref()
+            .filter(|r| r.width == w && r.height == h);
+
+        // First pass without filtering: its reconstruction and macroblock
+        // state drive the filter-level decision.
+        let (data, recon, states) = self.encode_pass(&src_y, &src_u, &src_v, inter, 0);
+        let level = match self.loop_filter {
+            LoopFilter::Off => 0,
+            LoopFilter::Level(level) => level,
+            LoopFilter::Auto => choose_filter_level(&recon, &states, &src_y, w, h),
+        };
+        let (data, recon) = if level == 0 {
+            (data, recon)
+        } else {
+            // The level lives in the header, so the frame is coded again with
+            // it. Macroblock decisions are deterministic and unchanged.
+            let (data, mut recon, _) = self.encode_pass(&src_y, &src_u, &src_v, inter, level);
+            apply_loop_filter(&mut recon, &states, level);
+            (data, recon)
+        };
+
+        self.last_ref = Some(recon.clone());
+        Ok((data, recon))
+    }
+
+    /// Code one complete frame at `filter_level`, returning the bitstream,
+    /// the unfiltered reconstruction and the per-MB loop filter state.
+    fn encode_pass(
+        &self,
+        src_y: &PlaneView<'_>,
+        src_u: &PlaneView<'_>,
+        src_v: &PlaneView<'_>,
+        inter: Option<&FrameBuffer>,
+        filter_level: u8,
+    ) -> (Vec<u8>, FrameBuffer, Vec<MacroblockState>) {
+        let (w, h) = (src_y.width, src_y.height);
         let qmat = qmat_for(self.qp);
         let mut probs = initial_probabilities();
         probs.intra = INTRA_PROB;
@@ -248,15 +322,11 @@ impl Vp8Encoder {
         let mb_w = w.div_ceil(16);
         let mb_h = h.div_ceil(16);
         let mut top_nnz = vec![[0u8; 9]; mb_w];
-
-        let inter = self
-            .last_ref
-            .as_ref()
-            .filter(|r| r.width == w && r.height == h);
+        let mut states = Vec::with_capacity(mb_w * mb_h);
 
         let data = if let Some(reference) = inter {
             recon.is_keyframe = false;
-            write_inter_header(&mut header, self.qp);
+            write_inter_header(&mut header, self.qp, filter_level);
             let mut mb_grid = vec![MbState::default(); mb_w * mb_h];
             for mb_y in 0..mb_h {
                 let mut left_nnz = [0u8; 9];
@@ -266,9 +336,9 @@ impl Vp8Encoder {
                         mb_y,
                         mb_w,
                         mb_h,
-                        &src_y,
-                        &src_u,
-                        &src_v,
+                        src_y,
+                        src_u,
+                        src_v,
                         &qmat,
                         &probs,
                         reference,
@@ -281,19 +351,25 @@ impl Vp8Encoder {
                     );
                 }
             }
+            states.extend(mb_grid.iter().map(|mb| MacroblockState {
+                skip: mb.skip,
+                mode: mb.mode,
+                ref_frame: mb.ref_frame,
+                segment: mb.segment,
+            }));
             assemble_inter_frame(&header.finish(), &coeff.finish())
         } else {
             recon.is_keyframe = true;
-            write_header(&mut header, self.qp);
+            write_header(&mut header, self.qp, filter_level);
             for mb_y in 0..mb_h {
                 let mut left_nnz = [0u8; 9];
                 for mb_x in 0..mb_w {
-                    self.encode_mb(
+                    let skip = self.encode_mb(
                         mb_x,
                         mb_y,
-                        &src_y,
-                        &src_u,
-                        &src_v,
+                        src_y,
+                        src_u,
+                        src_v,
                         &qmat,
                         &probs.token,
                         &mut header,
@@ -302,18 +378,22 @@ impl Vp8Encoder {
                         &mut top_nnz,
                         &mut left_nnz,
                     );
+                    states.push(MacroblockState {
+                        skip,
+                        mode: DC_PRED8x8,
+                        ref_frame: FrameType::Current,
+                        segment: 0,
+                    });
                 }
             }
-            assemble_frame(width, height, &header.finish(), &coeff.finish())
+            assemble_frame(w as u32, h as u32, &header.finish(), &coeff.finish())
         };
-
-        self.last_ref = Some(recon.clone());
-        Ok((data, recon))
+        (data, recon, states)
     }
 
     /// Code one keyframe macroblock: predict intra 16x16 DC, transform,
     /// quantise, tokenise and reconstruct in place. Mirrors the decoder's
-    /// per-MB path.
+    /// per-MB path. Returns whether the macroblock was coded as a skip.
     #[allow(clippy::too_many_arguments)]
     fn encode_mb(
         &self,
@@ -329,7 +409,7 @@ impl Vp8Encoder {
         recon: &mut FrameBuffer,
         top_nnz: &mut [[u8; 9]],
         left_nnz: &mut [u8; 9],
-    ) {
+    ) -> bool {
         let y_stride = recon.stride_y;
         let uv_stride = recon.stride_uv;
         let y_base = recon.base_y() + mb_y * 16 * y_stride + mb_x * 16;
@@ -355,6 +435,7 @@ impl Vp8Encoder {
         } else {
             reset_skip_nnz(left_nnz, top_nnz, mb_x);
         }
+        residual.skip
     }
 
     /// Code one inter macroblock: pick an MV, predict from LAST with a 16x16
@@ -769,6 +850,77 @@ impl Vp8Encoder {
     }
 }
 
+/// Run the decoder's loop filter over a reconstruction, macroblock by
+/// macroblock in raster order, exactly as `Vp8Decoder` does after decoding a
+/// frame. Sharpness is fixed at 0 and there are no per-MB deltas.
+fn apply_loop_filter(recon: &mut FrameBuffer, states: &[MacroblockState], level: u8) {
+    if level == 0 {
+        return;
+    }
+    let mb_w = recon.width.div_ceil(16);
+    let mb_h = recon.height.div_ceil(16);
+    let keyframe = recon.is_keyframe;
+    let (stride_y, stride_uv) = (recon.stride_y, recon.stride_uv);
+    let (base_y, base_uv) = (recon.base_y(), recon.base_uv());
+    let (y, u, v) = (&mut recon.y, &mut recon.u, &mut recon.v);
+    for mb_y in 0..mb_h {
+        for mb_x in 0..mb_w {
+            let f = loopfilter::frame_filter_strength(level, 0, &states[mb_y * mb_w + mb_x]);
+            loopfilter::filter_mb(
+                y, u, v, stride_y, stride_uv, base_y, base_uv, mb_x, mb_y, f, false, keyframe,
+            );
+        }
+    }
+}
+
+/// Pick the loop filter level whose filtered reconstruction is closest to the
+/// source, measured as luma SSE. Levels are searched coarse to fine because
+/// every trial runs the real filter over the whole frame.
+fn choose_filter_level(
+    recon: &FrameBuffer,
+    states: &[MacroblockState],
+    src: &PlaneView<'_>,
+    w: usize,
+    h: usize,
+) -> u8 {
+    let mut best_sse = luma_sse(recon, src, w, h);
+    let mut best_level = 0u8;
+    for level in [8u8, 16, 24, 32, 40, 48, 56, 63] {
+        let mut trial = recon.clone();
+        apply_loop_filter(&mut trial, states, level);
+        let sse = luma_sse(&trial, src, w, h);
+        if sse < best_sse {
+            best_sse = sse;
+            best_level = level;
+        }
+    }
+    let lo = best_level.saturating_sub(7).max(1);
+    let hi = (best_level + 7).min(63);
+    for level in lo..=hi {
+        let mut trial = recon.clone();
+        apply_loop_filter(&mut trial, states, level);
+        let sse = luma_sse(&trial, src, w, h);
+        if sse < best_sse {
+            best_sse = sse;
+            best_level = level;
+        }
+    }
+    best_level
+}
+
+/// Sum of squared luma differences over the visible frame area.
+fn luma_sse(recon: &FrameBuffer, src: &PlaneView<'_>, w: usize, h: usize) -> u64 {
+    let mut sum = 0u64;
+    let base = recon.base_y();
+    for y in 0..h {
+        for x in 0..w {
+            let d = i32::from(recon.y[base + y * recon.stride_y + x]) - i32::from(src.get(x, y));
+            sum += (d * d) as u64;
+        }
+    }
+    sum
+}
+
 /// Clear the neighbour non-zero contexts on the decoder's skip path:
 /// indices 0..8 always, index 8 (the separate luma DC predictor) when the MB
 /// would have had a DC block - i.e. not I4x4 and not SPLIT. Both the keyframe
@@ -1071,12 +1223,105 @@ mod tests {
     }
 
     fn encoder(width: u32, height: u32, qp: u8) -> Vp8Encoder {
+        encoder_opts(width, height, qp, &[])
+    }
+
+    fn encoder_opts(width: u32, height: u32, qp: u8, options: &[(&str, &str)]) -> Vp8Encoder {
         let mut builder = EncoderBuilder::new(CodecId::Vp8, MediaType::Video);
         builder.width = width;
         builder.height = height;
         builder.pixel_format = PixelFormat::Yuv420p;
         builder.options.set("qp", qp.to_string());
+        for (key, value) in options {
+            builder.options.set(*key, *value);
+        }
         Vp8Encoder::new(&builder).unwrap()
+    }
+
+    /// Parse the loop filter level the encoder signalled for one packet.
+    fn signalled_filter_level(data: &[u8], width: u32, height: u32) -> u8 {
+        use oxmpeg_codec_vp8::header::{decode_frame_header, initial_probabilities};
+        use oxmpeg_codec_vp8::types::LfDelta;
+        decode_frame_header(
+            data,
+            &initial_probabilities(),
+            &LfDelta::default(),
+            width,
+            height,
+        )
+        .unwrap()
+        .info
+        .filter_level
+    }
+
+    #[test]
+    fn loop_filter_option_parses() {
+        assert_eq!(LoopFilter::parse(None).unwrap(), LoopFilter::Auto);
+        assert_eq!(LoopFilter::parse(Some("auto")).unwrap(), LoopFilter::Auto);
+        assert_eq!(LoopFilter::parse(Some("off")).unwrap(), LoopFilter::Off);
+        assert_eq!(LoopFilter::parse(Some("0")).unwrap(), LoopFilter::Off);
+        assert_eq!(
+            LoopFilter::parse(Some("32")).unwrap(),
+            LoopFilter::Level(32)
+        );
+        assert!(LoopFilter::parse(Some("64")).is_err());
+        assert!(LoopFilter::parse(Some("bogus")).is_err());
+    }
+
+    /// The level the encoder decides on reaches the bitstream, and `off`
+    /// signals level 0.
+    #[test]
+    fn loop_filter_level_is_signalled() {
+        let frame = test_frame(64, 48);
+        let mut off = encoder_opts(64, 48, 32, &[("loop_filter", "off")]);
+        let (data, _) = off.encode_frame(&frame).unwrap();
+        assert_eq!(signalled_filter_level(&data, 64, 48), 0);
+
+        let mut fixed = encoder_opts(64, 48, 32, &[("loop_filter", "16")]);
+        let (data, _) = fixed.encode_frame(&frame).unwrap();
+        assert_eq!(signalled_filter_level(&data, 64, 48), 16);
+    }
+
+    /// Filtering must raise the decoded quality of a P-frame sequence at a
+    /// comparable size.
+    #[test]
+    fn loop_filter_improves_sequence_psnr() {
+        let (w, h) = (96u32, 64u32);
+        let frames: Vec<Frame> = (0..6).map(|t| motion_frame(w, h, t)).collect();
+        let run = |lf: &str| -> (usize, f64) {
+            let mut enc = encoder_opts(w, h, 72, &[("loop_filter", lf)]);
+            let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
+            let mut dec = Vp8Decoder::new(params).unwrap();
+            let mut bytes = 0;
+            let mut psnr = 0f64;
+            for frame in &frames {
+                let (data, _) = enc.encode_frame(frame).unwrap();
+                bytes += data.len();
+                if lf == "auto" {
+                    assert!(
+                        signalled_filter_level(&data, w, h) > 0,
+                        "auto must filter this sequence"
+                    );
+                }
+                dec.send_packet(Some(&Packet::from_slice(&data))).unwrap();
+                psnr += psnr_y(frame, &dec.receive_frame().unwrap());
+            }
+            (bytes, psnr / frames.len() as f64)
+        };
+        let (off_bytes, off_psnr) = run("off");
+        let (auto_bytes, auto_psnr) = run("auto");
+        println!(
+            "loop filter: off {off_bytes} bytes {off_psnr:.2} dB, \
+             auto {auto_bytes} bytes {auto_psnr:.2} dB"
+        );
+        assert!(
+            auto_psnr > off_psnr + 0.5,
+            "filtered {auto_psnr:.2} dB vs unfiltered {off_psnr:.2} dB"
+        );
+        assert!(
+            auto_bytes * 100 < off_bytes * 105,
+            "filtered {auto_bytes} bytes vs unfiltered {off_bytes} bytes"
+        );
     }
 
     /// Encode one keyframe and require the decoder's output to equal the
@@ -1123,15 +1368,17 @@ mod tests {
         hash
     }
 
-    /// The keyframe bitstream must stay byte-identical to the merged M1
-    /// encoder; these hashes were recorded from it.
+    /// The keyframe bitstream is locked so unintended coding changes are
+    /// caught. These hashes were re-recorded when the loop filter became the
+    /// default (the previous values came from the merged M1 encoder, which
+    /// never filtered).
     #[test]
     fn keyframe_bitstream_is_stable() {
         for (w, h, qp, want_hash, want_len) in [
-            (320u32, 240u32, 32u8, 0x55f9_e67a_f776_0ca3u64, 29296usize),
-            (33, 17, 32, 0xbcc9_2e57_9b2c_c734, 204),
-            (64, 48, 0, 0xf979_4254_4113_aa78, 3158),
-            (64, 48, 127, 0x8345_6cc0_2899_7f51, 227),
+            (320u32, 240u32, 32u8, 0xec3f_3d3b_d8f0_274bu64, 29296usize),
+            (33, 17, 32, 0x9e7d_f927_01b6_77a8, 204),
+            (64, 48, 0, 0xa239_8792_9424_9671, 3158),
+            (64, 48, 127, 0x283e_e2e4_4108_56e4, 227),
         ] {
             let mut enc = encoder(w, h, qp);
             let (data, _) = enc.encode_frame(&test_frame(w, h)).unwrap();
@@ -1184,6 +1431,23 @@ mod tests {
 
     /// The same closed loop across frame sizes, including a partially
     /// covered edge macroblock and a full-size frame.
+    /// Every loop-filter setting must keep the encoder's reference equal to
+    /// the decoder's output: the filter is part of the reconstruction.
+    #[test]
+    fn loop_filter_levels_closed_loop() {
+        let (w, h) = (64u32, 48u32);
+        let frames: Vec<Frame> = (0..4).map(|t| motion_frame(w, h, t)).collect();
+        for lf in ["off", "auto", "1", "16", "63"] {
+            let mut enc = encoder_opts(w, h, 40, &[("loop_filter", lf)]);
+            let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
+            let mut dec = Vp8Decoder::new(params).unwrap();
+            for frame in &frames {
+                let (data, recon) = enc.encode_frame(frame).unwrap();
+                assert_matches_decoder(&mut dec, &data, &recon, &format!("loop filter {lf}"));
+            }
+        }
+    }
+
     #[test]
     fn inter_frames_closed_loop_sizes() {
         for (w, h) in [(33u32, 17u32), (320, 240)] {
