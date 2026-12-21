@@ -2470,6 +2470,7 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
  "oxmpeg-codec-adpcm",
+ "oxmpeg-codec-bmp",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-gif",
@@ -2523,6 +2524,7 @@ dependencies = [
  "oxmpeg-format-au",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-avi-mux",
+ "oxmpeg-format-bmp",
  "oxmpeg-format-caf",
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
@@ -2675,6 +2677,7 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
  "oxmpeg-codec-adpcm",
+ "oxmpeg-codec-bmp",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-gif",
@@ -2727,6 +2730,7 @@ dependencies = [
  "oxmpeg-format-aiff",
  "oxmpeg-format-au",
  "oxmpeg-format-avi-demux",
+ "oxmpeg-format-bmp",
  "oxmpeg-format-caf",
  "oxmpeg-format-ffmetadata",
  "oxmpeg-format-flac",
@@ -2806,6 +2810,16 @@ dependencies = [
  "oxmpeg-core",
  "oxmpeg-format",
  "oxmpeg-format-wav",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-bmp"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
  "tracing",
 ]
 
@@ -3538,6 +3552,18 @@ version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-bmp"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-bmp",
  "oxmpeg-core",
  "oxmpeg-format",
  "tracing",

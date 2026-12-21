@@ -36,6 +36,7 @@ use oxmpeg_bsf_h264_mp4toannexb as _;
 use oxmpeg_bsf_hevc_mp4toannexb as _;
 use oxmpeg_codec_aac as _;
 use oxmpeg_codec_adpcm as _;
+use oxmpeg_codec_bmp as _;
 use oxmpeg_codec_flac_native as _;
 use oxmpeg_codec_gif as _;
 use oxmpeg_codec_h264 as _;
@@ -81,6 +82,7 @@ use oxmpeg_format_adts_mux as _;
 use oxmpeg_format_aiff as _;
 use oxmpeg_format_au as _;
 use oxmpeg_format_avi_demux as _;
+use oxmpeg_format_bmp as _;
 use oxmpeg_format_caf as _;
 use oxmpeg_format_ffmetadata as _;
 use oxmpeg_format_flac as _;
@@ -4968,6 +4970,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Vc1
         | CodecId::Wmv3 => MediaType::Video,
         CodecId::Png | CodecId::Apng | CodecId::Tiff => MediaType::Video,
+        CodecId::Bmp => MediaType::Video,
         CodecId::PcmS16le
         | CodecId::PcmS16be
         | CodecId::PcmU16le

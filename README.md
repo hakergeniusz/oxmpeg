@@ -62,6 +62,7 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 | `ogg` | yes | yes | Ogg |
 | `ogg_symphonia` | yes | - | OGG (Ogg container) [symphonia] |
 | `png` | yes | yes | PNG image |
+| `bmp` | yes | yes | BMP image |
 | `rawvideo` | yes | yes | raw video |
 | `srt` | yes | yes | SubRip subtitle |
 | `w64` | - | yes | Sony Wave64 |
@@ -88,6 +89,7 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 | `mpeg2video` | yes | - | MPEG-2 video |
 | `mpeg4_oxideav` | yes | yes | MPEG-4 Part 2 Video [pure-Rust oxideav-mpeg4video] |
 | `png` | yes† | yes | PNG image |
+| `bmp` | yes | yes | BMP (Windows and OS/2 bitmap) image |
 | `prores_oxideav` | yes | yes | ProRes Video [pure-Rust oxideav-prores] |
 | `vp8` | yes | yes† | VP8 Video |
 | `vp9` | yes | yes† | VP9 Video |

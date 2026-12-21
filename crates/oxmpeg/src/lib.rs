@@ -104,6 +104,8 @@
 use oxmpeg_aac_oxideav as _;
 #[cfg(feature = "aac")]
 use oxmpeg_codec_aac as _;
+#[cfg(feature = "bmp")]
+use oxmpeg_codec_bmp as _;
 #[cfg(feature = "h264")]
 use oxmpeg_codec_h264 as _;
 #[cfg(feature = "hevc")]
@@ -224,6 +226,8 @@ use oxmpeg_format_aiff as _;
 use oxmpeg_format_avi_demux as _;
 #[cfg(feature = "avi-mux")]
 use oxmpeg_format_avi_mux as _;
+#[cfg(feature = "bmp")]
+use oxmpeg_format_bmp as _;
 #[cfg(feature = "caf")]
 use oxmpeg_format_caf as _;
 #[cfg(feature = "flac")]

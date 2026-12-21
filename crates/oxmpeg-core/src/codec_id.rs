@@ -30,6 +30,7 @@ pub enum CodecId {
     JpegXl = 255,   // AV_CODEC_ID_JPEGXL
     Png = 61,       // AV_CODEC_ID_PNG (FFmpeg codec_id.h positional enum)
     Tiff = 96,      // AV_CODEC_ID_TIFF (right before AV_CODEC_ID_GIF)
+    Bmp = 78,       // AV_CODEC_ID_BMP
     Gif = 97,       // AV_CODEC_ID_GIF
     Apng = 207,     // AV_CODEC_ID_APNG (verified against system libavcodec)
 
@@ -117,6 +118,7 @@ impl CodecId {
             CodecId::JpegXl => "jpegxl",
             CodecId::Png => "png",
             CodecId::Tiff => "tiff",
+            CodecId::Bmp => "bmp",
             CodecId::Gif => "gif",
             CodecId::Apng => "apng",
             CodecId::PcmS16le => "pcm_s16le",
@@ -198,6 +200,7 @@ impl CodecId {
             "jpegxl" | "libjxl" | "jxl" => Self::JpegXl,
             "png" => Self::Png,
             "tiff" | "tif" => Self::Tiff,
+            "bmp" => Self::Bmp,
             "gif" => Self::Gif,
             "apng" => Self::Apng,
             "pcm_s16le" => Self::PcmS16le,
@@ -284,6 +287,7 @@ mod tests {
             CodecId::JpegXl,
             CodecId::Png,
             CodecId::Tiff,
+            CodecId::Bmp,
             CodecId::Gif,
             CodecId::Apng,
             CodecId::PcmS16le,
