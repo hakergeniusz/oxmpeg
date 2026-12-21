@@ -26,11 +26,15 @@ fn list(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 }
 
 fn avih(width: u32, height: u32, frames: u32) -> Vec<u8> {
+    avih_flags(width, height, frames, 0)
+}
+
+fn avih_flags(width: u32, height: u32, frames: u32, flags: u32) -> Vec<u8> {
     let fields = [
         40_000u32, // dwMicroSecPerFrame
         0,         // dwMaxBytesPerSec
         0,         // dwPaddingGranularity
-        0,         // dwFlags
+        flags,     // dwFlags
         0,         // reserved[0]
         0,         // reserved[1]
         frames,    // dwTotalFrames
@@ -336,4 +340,292 @@ fn rejects_invalid_riff_header() {
     let path = dir.path("clip.avi");
     std::fs::write(&path, data).unwrap();
     assert!(InputContext::open(&path).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// OpenDML (AVIX) multi-RIFF files
+// ---------------------------------------------------------------------------
+
+/// `##dc` (video) / `##wb` (audio) chunk tag for a stream.
+fn stream_fourcc(stream: usize, video: bool) -> [u8; 4] {
+    let mut tag = *b"00wb";
+    tag[0] = b'0' + (stream / 10) as u8;
+    tag[1] = b'0' + (stream % 10) as u8;
+    if video {
+        tag[2] = b'd';
+        tag[3] = b'c';
+    }
+    tag
+}
+
+/// `ix##` OpenDML leaf index tag for a stream.
+fn ix_fourcc(stream: usize) -> [u8; 4] {
+    let mut tag = *b"ix00";
+    tag[2] = b'0' + (stream / 10) as u8;
+    tag[3] = b'0' + (stream % 10) as u8;
+    tag
+}
+
+fn patch_u32(buf: &mut [u8], pos: usize, value: u32) {
+    buf[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Build an OpenDML multi-RIFF AVI from `(stream, payload)` chunks, at most
+/// `split` chunks per RIFF. Stream 0 is H.264 video, stream 1 is PCM audio.
+///
+/// With `with_index` the first RIFF carries a `dmlh`, one `indx` master index
+/// per stream, every `movi` list ends with the `ix##` leaf indexes, and the
+/// first RIFF ends with an `idx1`. Without it the file is plain multi-RIFF.
+fn build_opendml_avi(
+    chunks: &[(usize, Vec<u8>)],
+    split: usize,
+    with_index: bool,
+    avih_flags_value: u32,
+) -> Vec<u8> {
+    assert!(split > 0);
+    let video_frames = chunks.iter().filter(|(s, _)| *s == 0).count() as u32;
+    let groups: Vec<&[(usize, Vec<u8>)]> = chunks.chunks(split).collect();
+
+    // hdrl, with zeroed master index entries patched after the layout is known.
+    let mut hdrl_payload = avih_flags(160, 120, video_frames, avih_flags_value);
+    let mut strl = strh_video(1, 25, video_frames);
+    strl.extend_from_slice(&strf_video(160, 120, b"H264"));
+    hdrl_payload.extend_from_slice(&list(b"strl", &strl));
+    let mut strl = strh_audio(2);
+    strl.extend_from_slice(&strf_audio(1, 8000, 8, 2));
+    hdrl_payload.extend_from_slice(&list(b"strl", &strl));
+    hdrl_payload.extend_from_slice(&list(b"odml", &chunk(b"dmlh", &[0u8; 4])));
+
+    // (stream, offset of the 16-byte master entry inside hdrl_payload)
+    let mut master_entries = Vec::new();
+    if with_index {
+        for stream in 0..2usize {
+            let leaves = groups
+                .iter()
+                .filter(|g| g.iter().any(|(s, _)| *s == stream))
+                .count();
+            let mut p = Vec::new();
+            p.extend_from_slice(&4u16.to_le_bytes()); // wLongsPerEntry
+            p.push(0); // bIndexSubType
+            p.push(0); // bIndexType: AVI_INDEX_OF_INDEXES
+            p.extend_from_slice(&(leaves as u32).to_le_bytes());
+            p.extend_from_slice(&stream_fourcc(stream, stream == 0));
+            p.extend_from_slice(&[0u8; 12]); // dwReserved[3]
+            for _ in 0..leaves {
+                master_entries.push((stream, 8 + hdrl_payload.len() + p.len()));
+                p.extend_from_slice(&[0u8; 16]);
+            }
+            hdrl_payload.extend_from_slice(&chunk(b"indx", &p));
+        }
+    }
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"RIFF");
+    file.extend_from_slice(&0u32.to_le_bytes());
+    file.extend_from_slice(b"AVI ");
+    file.extend_from_slice(&list(b"hdrl", &hdrl_payload));
+
+    // (stream, position of the ix## chunk header, payload size)
+    let mut leaves: Vec<(usize, u64, u32)> = Vec::new();
+    for (gi, group) in groups.iter().enumerate() {
+        let riff_start = if gi == 0 {
+            0
+        } else {
+            let start = file.len();
+            file.extend_from_slice(b"RIFF");
+            file.extend_from_slice(&0u32.to_le_bytes());
+            file.extend_from_slice(b"AVIX");
+            start
+        };
+        let movi_start = file.len();
+        file.extend_from_slice(b"LIST");
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(b"movi");
+
+        // Chunk header offsets relative to the movi fourcc, per stream.
+        let mut entries: [Vec<(u32, u32)>; 2] = [Vec::new(), Vec::new()];
+        let mut idx1 = Vec::new();
+        for (stream, data) in group.iter() {
+            let offset = (file.len() - movi_start) as u32;
+            entries[*stream].push((offset, data.len() as u32));
+            if gi == 0 {
+                idx1.extend_from_slice(&stream_fourcc(*stream, *stream == 0));
+                idx1.extend_from_slice(&0x10u32.to_le_bytes());
+                idx1.extend_from_slice(&offset.to_le_bytes());
+                idx1.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            }
+            file.extend_from_slice(&stream_fourcc(*stream, *stream == 0));
+            file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            file.extend_from_slice(data);
+            if data.len() & 1 != 0 {
+                file.push(0);
+            }
+        }
+
+        if with_index {
+            for (stream, stream_entries) in entries.iter().enumerate() {
+                if stream_entries.is_empty() {
+                    continue;
+                }
+                let mut p = Vec::new();
+                p.extend_from_slice(&2u16.to_le_bytes()); // wLongsPerEntry
+                p.push(0); // bIndexSubType
+                p.push(1); // bIndexType: AVI_INDEX_OF_CHUNKS
+                p.extend_from_slice(&(stream_entries.len() as u32).to_le_bytes());
+                p.extend_from_slice(&stream_fourcc(stream, stream == 0));
+                p.extend_from_slice(&(movi_start as u64).to_le_bytes()); // qwBaseOffset
+                p.extend_from_slice(&0u32.to_le_bytes()); // dwReserved_3
+                for (offset, len) in stream_entries {
+                    p.extend_from_slice(&(offset + 8).to_le_bytes());
+                    p.extend_from_slice(&len.to_le_bytes()); // keyframe flag clear
+                }
+                let ix = chunk(&ix_fourcc(stream), &p);
+                leaves.push((stream, file.len() as u64, (ix.len() - 8) as u32));
+                file.extend_from_slice(&ix);
+            }
+        }
+
+        let movi_size = (file.len() - movi_start - 8) as u32;
+        patch_u32(&mut file, movi_start + 4, movi_size);
+
+        if gi == 0 && !idx1.is_empty() {
+            file.extend_from_slice(&chunk(b"idx1", &idx1));
+        }
+
+        let riff_size = (file.len() - riff_start - 8) as u32;
+        patch_u32(&mut file, riff_start + 4, riff_size);
+    }
+
+    // Patch the master index entries now that the ix## positions are known.
+    let mut per_stream: Vec<Vec<(u64, u32)>> = vec![Vec::new(); 2];
+    for (stream, pos, size) in &leaves {
+        per_stream[*stream].push((*pos, *size));
+    }
+    let mut next = [0usize; 2];
+    for (stream, off) in master_entries {
+        let (pos, size) = per_stream[stream][next[stream]];
+        next[stream] += 1;
+        let abs = 24 + off; // hdrl payload starts after the 12-byte RIFF header
+        patch_u32(&mut file, abs, pos as u32);
+        patch_u32(&mut file, abs + 4, (pos >> 32) as u32);
+        patch_u32(&mut file, abs + 8, size);
+        patch_u32(&mut file, abs + 12, 0); // dwDuration
+    }
+    file
+}
+
+/// Open `path` and drain every packet as `(stream, dts, payload)`.
+fn open_and_read_full(path: &str) -> Vec<(usize, i64, Vec<u8>)> {
+    let mut input = InputContext::open(path).unwrap();
+    let mut packets = Vec::new();
+    loop {
+        match input.read_packet() {
+            Ok(p) => packets.push((p.stream_index, p.dts, p.data.data().to_vec())),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    packets
+}
+
+/// Open `path` and drain every packet as `(stream, payload)`.
+fn open_and_read(path: &str) -> Vec<(usize, Vec<u8>)> {
+    open_and_read_full(path)
+        .into_iter()
+        .map(|(stream, _, payload)| (stream, payload))
+        .collect()
+}
+
+/// Interleaved video/audio chunks with odd and even payload sizes.
+fn opendml_chunks() -> Vec<(usize, Vec<u8>)> {
+    let mut chunks = Vec::new();
+    for i in 0..6u8 {
+        chunks.push((0, vec![i.wrapping_mul(3); 11 + i as usize]));
+        if i % 2 == 0 {
+            chunks.push((1, vec![0xA0 + i; 4]));
+        }
+    }
+    chunks.push((1, vec![0xEE; 6]));
+    chunks
+}
+
+#[test]
+fn opendml_multi_riff_with_index_reads_all_packets() {
+    let chunks = opendml_chunks();
+    let data = build_opendml_avi(&chunks, 3, true, 0);
+    // Several RIFFs, only the first is 'AVI '.
+    assert!(data.windows(4).any(|w| w == b"AVIX"));
+    assert_eq!(&data[8..12], b"AVI ");
+
+    let dir = TempDir::new("opendml-index");
+    let path = dir.path("clip.avi");
+    std::fs::write(&path, &data).unwrap();
+    assert_eq!(open_and_read(&path), chunks);
+}
+
+#[test]
+fn opendml_multi_riff_without_index_falls_back_to_linear_scan() {
+    let chunks = opendml_chunks();
+    let data = build_opendml_avi(&chunks, 3, false, 0);
+    assert!(data.windows(4).any(|w| w == b"AVIX"));
+
+    let dir = TempDir::new("opendml-linear");
+    let path = dir.path("clip.avi");
+    std::fs::write(&path, &data).unwrap();
+    assert_eq!(open_and_read(&path), chunks);
+}
+
+#[test]
+fn opendml_invalid_master_index_falls_back_to_linear_scan() {
+    let chunks = opendml_chunks();
+    let mut data = build_opendml_avi(&chunks, 3, true, 0);
+    // Set bIndexType of the first master index to an invalid value.
+    let p = data.windows(4).position(|w| w == b"indx").unwrap();
+    data[p + 8 + 3] = 2;
+
+    let dir = TempDir::new("opendml-bad-index");
+    let path = dir.path("clip.avi");
+    std::fs::write(&path, &data).unwrap();
+    assert_eq!(open_and_read(&path), chunks);
+}
+
+#[test]
+fn opendml_must_use_index_reads_by_index() {
+    // Grouped layout: all video chunks first, then all audio. The index is
+    // the only way to find every packet, and only the OpenDML index covers
+    // the AVIX RIFFs (idx1 stops at the first RIFF end).
+    let mut chunks = Vec::new();
+    for i in 0..8u8 {
+        chunks.push((0, vec![i; 5]));
+    }
+    for i in 0..8u8 {
+        chunks.push((1, vec![0x40 + i; 4]));
+    }
+    let data = build_opendml_avi(&chunks, 4, true, 0x20 /* AVIF_MUSTUSEINDEX */);
+
+    let dir = TempDir::new("opendml-ni");
+    let path = dir.path("clip.avi");
+    std::fs::write(&path, &data).unwrap();
+
+    let packets = open_and_read_full(&path);
+    // Every input packet is returned exactly once.
+    let mut expected: Vec<(usize, Vec<u8>)> = chunks.clone();
+    expected.sort();
+    let mut got: Vec<(usize, Vec<u8>)> = packets
+        .iter()
+        .map(|(stream, _, payload)| (*stream, payload.clone()))
+        .collect();
+    got.sort();
+    assert_eq!(got, expected);
+    // Non-interleaved reading follows the index, i.e. per-stream DTS order.
+    for stream in 0..2 {
+        let dts: Vec<i64> = packets
+            .iter()
+            .filter(|(s, _, _)| *s == stream)
+            .map(|(_, dts, _)| *dts)
+            .collect();
+        let mut sorted = dts.clone();
+        sorted.sort();
+        assert_eq!(dts, sorted, "stream {stream} packets out of order");
+    }
 }

@@ -9,10 +9,21 @@
 //         'strh' <stream header>
 //         'strf' <stream format: BITMAPINFOHEADER or WAVEFORMATEX>
 //         'strd' <optional codec private data>
+//       LIST 'odml' ('dmlh' <OpenDML extended header>)
+//       'indx' <OpenDML master index, one per stream>
 //     LIST 'INFO' <metadata>
 //     LIST 'movi'
 //       '##dc' <compressed video> / '##wb' <audio> / '##pc' <palette>
+//       'ix##' <OpenDML leaf index at the end of the list>
 //     'idx1' <optional AVI index>
+//   'RIFF' <size> 'AVIX'          (repeated until EOF for > 1 GiB files)
+//     LIST 'movi'
+//       '##dc' / '##wb' / 'ix##'   (chunk numbering continues)
+//
+// The first RIFF carries the headers; every following AVIX RIFF only carries
+// another `movi` list. Packet reading walks the file linearly across all RIFFs
+// (`avi_sync()`), which is also how FFmpeg reads OpenDML files; the OpenDML
+// master index is parsed for non-interleaved reading and keyframe flags.
 //
 // Timestamps are derived from each stream's `strh` scale/rate pair; the AVI
 // frame counter is advanced by `get_duration()` exactly as in FFmpeg.
@@ -30,7 +41,7 @@ use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags};
-use oxmpeg_core::rational::Rational;
+use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::{
     Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
     SeekFlags, Stream,
@@ -49,6 +60,12 @@ use tags::{bmp_tag_to_codec_id, mov_tag_to_codec_id, tag_pixel_format, wav_tag_t
 const AVIF_MUSTUSEINDEX: u32 = 0x0000_0020;
 /// `AVIIF_INDEX`: idx1 entry flag marking a keyframe.
 const AVIIF_INDEX: u32 = 0x0000_0010;
+/// `AVINDEX_KEYFRAME`: internal index entry flag marking a keyframe.
+const AVINDEX_KEYFRAME: u32 = 0x0001;
+/// `AV_TIME_BASE`: microseconds per second.
+const AV_TIME_BASE: i64 = 1_000_000;
+/// `MAX_ODML_DEPTH`: recursion limit for nested OpenDML index chunks.
+const MAX_ODML_DEPTH: i32 = 1000;
 
 const TAG_RIFF: u32 = u32::from_le_bytes(*b"RIFF");
 const TAG_ON2: u32 = u32::from_le_bytes(*b"ON2 ");
@@ -71,6 +88,8 @@ const TAG_DATS: u32 = u32::from_le_bytes(*b"dats");
 const TAG_PADS: u32 = u32::from_le_bytes(*b"pads");
 const TAG_DXSB: u32 = u32::from_le_bytes(*b"DXSB");
 const TAG_DXSA: u32 = u32::from_le_bytes(*b"DXSA");
+const TAG_DMLH: u32 = u32::from_le_bytes(*b"dmlh");
+const TAG_INDX: u32 = u32::from_le_bytes(*b"indx");
 
 /// AVI metadata tags read by `avi_read_tag()` (avidec.c:323).
 const METADATA_TAGS: [u32; 9] = [
@@ -94,11 +113,12 @@ const AVI_HEADERS: [[u8; 4]; 5] = [*b"AVI ", *b"AVIX", *b"AVI\x19", *b"ON2f", *b
 
 #[derive(Debug, Clone)]
 struct IndexEntry {
-    /// Absolute file offset of the chunk payload.
+    /// Absolute file offset of the chunk header.
     pos: u64,
     /// Frame counter (or byte counter) at this entry.
     timestamp: i64,
     size: u32,
+    /// `AVINDEX_*` flags.
     flags: u32,
 }
 
@@ -161,6 +181,16 @@ struct AviDemuxer {
     non_interleaved: bool,
     header_read: bool,
     frame_period: u32,
+    /// Set by the `dmlh` chunk: the file is OpenDML (multi-RIFF).
+    is_odml: bool,
+    /// Recursion depth while reading nested OpenDML index chunks.
+    odml_depth: i32,
+    /// Index bytes consumed by `read_odml_index()` (loop guard).
+    odml_read: i64,
+    /// Highest index position read by `read_odml_index()` (loop guard).
+    odml_max_pos: i64,
+    /// Highest packet DTS seen, used to detect poor interleaving.
+    dts_max: i64,
 }
 
 impl AviDemuxer {
@@ -177,6 +207,11 @@ impl AviDemuxer {
             non_interleaved: false,
             header_read: false,
             frame_period: 0,
+            is_odml: false,
+            odml_depth: 0,
+            odml_read: 0,
+            odml_max_pos: 0,
+            dts_max: 0,
         }
     }
 }
@@ -207,6 +242,52 @@ fn get_stream_idx(d: &[u8; 2]) -> usize {
     } else {
         100
     }
+}
+
+/// `av_index_search_timestamp()` from seek.c:245, for the `AVSEEK_FLAG_ANY`
+/// callers used by the AVI demuxer (no discarded frames in AVI).
+///
+/// Returns the last entry with `timestamp <= wanted` when `backward` is set,
+/// otherwise the first entry with `timestamp >= wanted`; -1 past the end.
+fn index_search_timestamp(entries: &[IndexEntry], wanted: i64, backward: bool) -> i32 {
+    let mut a: i32 = -1;
+    let mut b: i32 = entries.len() as i32;
+    if b != 0 && entries[(b - 1) as usize].timestamp < wanted {
+        a = b - 1;
+    }
+    while b - a > 1 {
+        let m = (a + b) >> 1;
+        let timestamp = entries[m as usize].timestamp;
+        if timestamp >= wanted {
+            b = m;
+        }
+        if timestamp <= wanted {
+            a = m;
+        }
+    }
+    let m = if backward { a } else { b };
+    if m == entries.len() as i32 { -1 } else { m }
+}
+
+/// `av_add_index_entry()` from seek.c: inserts keeping entries sorted by
+/// timestamp, after any existing entry with the same timestamp.
+fn add_index_entry(index: &mut Vec<IndexEntry>, entry: IndexEntry) {
+    if index.is_empty() || index[index.len() - 1].timestamp < entry.timestamp {
+        index.push(entry);
+        return;
+    }
+    let mut a: i32 = -1;
+    let mut b = index.len() as i32;
+    while b - a > 1 {
+        let m = (a + b) >> 1;
+        if index[m as usize].timestamp >= entry.timestamp {
+            b = m;
+        }
+        if index[m as usize].timestamp <= entry.timestamp {
+            a = m;
+        }
+    }
+    index.insert(a.max(0) as usize, entry);
 }
 
 /// Read a chunk header, translating a clean EOF into `InvalidData` for the
@@ -539,48 +620,86 @@ impl AviDemuxer {
         Ok(())
     }
 
-    /// `avi_read_idx1()` from avidec.c:1625-1709 (simplified: no data_offset
-    /// correction, which is zero for well-formed AVI files).
+    /// `avi_read_idx1()` from avidec.c:1625-1709. The chunk offsets in idx1
+    /// are relative to the `movi` fourcc; `data_offset` normalizes files whose
+    /// first entry uses another origin (the `MMES` special case is not ported).
     fn load_idx1(&mut self, io: &mut BufferedIo, size: u32) -> Result<()> {
         let nb_entries = (size / 16) as usize;
         if nb_entries == 0 {
             return Err(Error::InvalidData);
         }
-        let base = self.movi_list.wrapping_add(4);
+
+        // Locate the first packet to derive the index origin.
+        let idx1_pos = io.tell()?;
+        io.seek(self.movi_list.wrapping_add(4))?;
+        let mut first_packet_pos = 0u64;
+        if self.avi_sync(io, true).is_ok() {
+            first_packet_pos = io.tell()?.wrapping_sub(8);
+        }
+        self.stream_index = -1;
+        io.seek(idx1_pos)?;
+
         let mut any_key = false;
+        let mut first_packet = true;
+        let mut data_offset: i64 = 0;
+        let mut last_pos: i64 = -1;
+        let mut last_idx: i64 = -1;
         for _ in 0..nb_entries {
             let tag = io.read_u32le()?;
             let flags = io.read_u32le()?;
-            let pos = io.read_u32le()?;
+            let pos = i64::from(io.read_u32le()?);
             let len = io.read_u32le()?;
 
             let index = (tag & 0xff).wrapping_sub(u32::from(b'0')) * 10
                 + (tag >> 8 & 0xff).wrapping_sub(u32::from(b'0'));
-            if index as usize >= self.streams_state.len() {
+            let index = index as usize;
+            if index >= self.streams_state.len() {
                 continue;
             }
             // Skip 'xxpc' palette change entries in the index.
             if tag >> 16 & 0xff == u32::from(b'p') && tag >> 24 & 0xff == u32::from(b'c') {
                 continue;
             }
-            let ast = &mut self.streams_state[index as usize];
-            let entry = IndexEntry {
-                pos: base.wrapping_add(u64::from(pos)),
-                timestamp: ast.cum_len,
-                size: len,
-                flags,
-            };
-            if len != 0 && ast.index.last().is_none_or(|e| e.pos != entry.pos) {
+
+            if first_packet && first_packet_pos != 0 {
+                if self.movi_list.wrapping_add(4) as i64 != pos
+                    || pos + 500 > first_packet_pos as i64
+                {
+                    data_offset = first_packet_pos as i64 - pos;
+                }
+                first_packet = false;
+            }
+            let pos = pos.wrapping_add(data_offset);
+
+            let ast = &mut self.streams_state[index];
+            // Even with a single stream, switch to non-interleaved so the
+            // timestamps stay correct.
+            if last_pos == pos {
+                self.non_interleaved = true;
+            }
+            if last_idx != pos && len != 0 {
+                let entry = IndexEntry {
+                    pos: pos as u64,
+                    timestamp: ast.cum_len,
+                    size: len,
+                    flags: if flags & AVIIF_INDEX != 0 {
+                        AVINDEX_KEYFRAME
+                    } else {
+                        0
+                    },
+                };
                 trace!(pos = entry.pos, size = entry.size, "AVI idx1 entry");
-                ast.index.push(entry);
+                add_index_entry(&mut ast.index, entry);
+                last_idx = pos;
             }
             ast.cum_len += get_duration(ast, len as i32);
+            last_pos = pos;
             any_key |= flags & AVIIF_INDEX != 0;
         }
         if !any_key {
             for ast in &mut self.streams_state {
                 if let Some(first) = ast.index.first_mut() {
-                    first.flags |= AVIIF_INDEX;
+                    first.flags |= AVINDEX_KEYFRAME;
                 }
             }
         }
@@ -618,6 +737,210 @@ impl AviDemuxer {
             }
         }
         let _ = io.seek(pos);
+        Ok(())
+    }
+
+    /// `read_odml_index()` from avidec.c:175-295. Parses an OpenDML index
+    /// chunk: either a master index (`indx`, `bIndexType == 0`, whose entries
+    /// point at `ix##` leaf indexes) or a leaf index (`ix##`,
+    /// `bIndexType == 1`, whose entries point at chunks in the `movi` lists).
+    /// Index entries are per stream, so extended `movi` lists appear in each
+    /// stream's index in file order.
+    fn read_odml_index(&mut self, io: &mut BufferedIo, mut frame_num: i64) -> Result<()> {
+        let longs_per_entry = io.read_u16le()?;
+        let index_sub_type = io.read_u8()?;
+        let index_type = io.read_u8()?;
+        let entries_in_use = io.read_u32le()?;
+        let chunk_id = io.read_u32le()?;
+        let mut base = io.read_u64le()? as i64;
+        let stream_id = ((chunk_id & 0xFF).wrapping_sub(u32::from(b'0')) * 10)
+            + ((chunk_id >> 8 & 0xFF).wrapping_sub(u32::from(b'0')));
+
+        trace!(
+            longs_per_entry,
+            index_type, entries_in_use, chunk_id, base, frame_num, "OpenDML index"
+        );
+
+        if stream_id as usize >= self.streams_state.len() {
+            return Err(Error::InvalidData);
+        }
+        if index_sub_type != 0 || entries_in_use > i32::MAX as u32 {
+            return Err(Error::InvalidData);
+        }
+        let _reserved = io.read_u32le()?;
+        if index_type != 0 && longs_per_entry != 2 {
+            return Err(Error::InvalidData);
+        }
+        if index_type > 1 {
+            return Err(Error::InvalidData);
+        }
+
+        if self.fsize > 0 && base >= self.fsize as i64 {
+            debug!(base, fsize = self.fsize, "ODML index invalid");
+            if base >> 32 == (base & 0xFFFF_FFFF)
+                && (base & 0xFFFF_FFFF) < self.fsize as i64
+                && self.fsize <= 0xFFFF_FFFF
+            {
+                base &= 0xFFFF_FFFF;
+            } else {
+                return Err(Error::InvalidData);
+            }
+        }
+
+        let mut last_pos: i64 = -1;
+        for _ in 0..entries_in_use {
+            self.odml_max_pos = self.odml_max_pos.max(io.tell()? as i64);
+            // Reading the same bytes twice means the index is corrupt.
+            if self.odml_read > self.odml_max_pos {
+                return Err(Error::InvalidData);
+            }
+            if index_type == 1 {
+                let pos = i64::from(io.read_u32le()?)
+                    .wrapping_add(base)
+                    .wrapping_sub(8);
+                let len = io.read_u32le()? as i32;
+                let key = len >= 0;
+                let len = len & 0x7FFF_FFFF;
+                self.odml_read += 8;
+                trace!(pos, len, "OpenDML index entry");
+
+                if last_pos == pos || pos == base.wrapping_sub(8) {
+                    self.non_interleaved = true;
+                }
+                let ast = &mut self.streams_state[stream_id as usize];
+                if last_pos != pos && len != 0 {
+                    let entry = IndexEntry {
+                        pos: pos as u64,
+                        timestamp: ast.cum_len,
+                        size: len as u32,
+                        flags: if key { AVINDEX_KEYFRAME } else { 0 },
+                    };
+                    add_index_entry(&mut ast.index, entry);
+                }
+                ast.cum_len += get_duration(ast, len);
+                last_pos = pos;
+            } else {
+                let offset = io.read_u64le()? as i64;
+                let _size = io.read_u32le()?;
+                let duration = io.read_u32le()?;
+                self.odml_read += 16;
+
+                if offset > i64::MAX - 8 {
+                    return Err(Error::InvalidData);
+                }
+                let pos = io.tell()?;
+                if self.odml_depth > MAX_ODML_DEPTH {
+                    debug!("too deeply nested ODML indexes");
+                    return Err(Error::InvalidData);
+                }
+                if offset < 0 {
+                    return Err(Error::InvalidData);
+                }
+                io.seek((offset + 8) as u64)?;
+                self.odml_depth += 1;
+                let ret = self.read_odml_index(io, frame_num);
+                self.odml_depth -= 1;
+                frame_num = frame_num.wrapping_add(i64::from(duration));
+                io.seek(pos)?;
+                ret?;
+            }
+        }
+        self.index_loaded = true;
+        Ok(())
+    }
+
+    /// `clean_index()` from avidec.c:298-326: a stream with exactly one index
+    /// entry is split into `max(sample_size, 1024)`-sized entries so
+    /// non-interleaved reading can return packets smaller than the entry.
+    fn clean_index(&mut self) {
+        for ast in &mut self.streams_state {
+            let n = ast.index.len();
+            let mut max = ast.sample_size;
+            if n != 1 || max == 0 {
+                continue;
+            }
+            while max < 1024 {
+                max += max;
+            }
+            let entry = ast.index[0].clone();
+            let size = entry.size as i64;
+            let mut j: i64 = 0;
+            while j < size {
+                let len = (i64::from(max)).min(size - j) as u32;
+                add_index_entry(
+                    &mut ast.index,
+                    IndexEntry {
+                        pos: entry.pos.wrapping_add(j as u64),
+                        timestamp: entry.timestamp.wrapping_add(j),
+                        size: len,
+                        flags: AVINDEX_KEYFRAME,
+                    },
+                );
+                j += i64::from(max);
+            }
+        }
+    }
+
+    /// `ni_prepare_read()` from avidec.c:1406-1467: in non-interleaved mode,
+    /// pick the stream whose next packet has the smallest timestamp, seek to
+    /// its index position and set up the partial-packet state.
+    fn ni_prepare_read(&mut self, io: &mut BufferedIo) -> Result<()> {
+        let mut best_ts = i64::MAX;
+        let mut best_stream: Option<usize> = None;
+        for (i, ast) in self.streams_state.iter().enumerate() {
+            let mut ts = ast.frame_offset;
+            if ast.index.is_empty() {
+                continue;
+            }
+            let last_ts = ast.index[ast.index.len() - 1].timestamp;
+            if ast.remaining == 0 && ts > last_ts {
+                continue;
+            }
+            ts = rescale_q(
+                ts,
+                Rational::new(ast.scale as i32, ast.rate as i32),
+                Rational::new(ast.sample_size.max(1), AV_TIME_BASE as i32),
+            );
+            trace!(
+                ts,
+                scale = ast.scale,
+                rate = ast.rate,
+                frame_offset = ast.frame_offset,
+                "AVI ni candidate"
+            );
+            if ts < best_ts {
+                best_ts = ts;
+                best_stream = Some(i);
+            }
+        }
+        let Some(best) = best_stream else {
+            return Err(Error::Eof);
+        };
+
+        let ast = &mut self.streams_state[best];
+        let best_ts = ast.frame_offset;
+        let idx = if ast.remaining != 0 {
+            index_search_timestamp(&ast.index, best_ts, true)
+        } else {
+            let idx = index_search_timestamp(&ast.index, best_ts, false);
+            if idx >= 0 {
+                ast.frame_offset = ast.index[idx as usize].timestamp;
+            }
+            idx
+        };
+        if idx < 0 {
+            return Err(Error::Eof);
+        }
+        let entry = ast.index[idx as usize].clone();
+        let pos = entry
+            .pos
+            .wrapping_add(u64::from(ast.packet_size.wrapping_sub(ast.remaining)));
+        io.seek(pos.wrapping_add(8))?;
+        self.stream_index = best as i32;
+        if ast.remaining == 0 {
+            ast.packet_size = entry.size;
+            ast.remaining = entry.size;
+        }
         Ok(())
     }
 
@@ -724,6 +1047,20 @@ impl AviDemuxer {
                     self.stream_index = n as i32;
                     ast.packet_size = size.wrapping_add(8);
                     ast.remaining = size;
+                    if size != 0 {
+                        let pos = io.tell()?.wrapping_sub(8);
+                        if ast.index.last().is_none_or(|e| e.pos < pos) {
+                            add_index_entry(
+                                &mut ast.index,
+                                IndexEntry {
+                                    pos,
+                                    timestamp: ast.frame_offset,
+                                    size,
+                                    flags: AVINDEX_KEYFRAME,
+                                },
+                            );
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -855,6 +1192,20 @@ impl Demuxer for AviDemuxer {
                 TAG_IDX1 | TAG_NDX | TAG_JUNK => {
                     skip_chunk(io, size)?;
                 }
+                TAG_DMLH => {
+                    // OpenDML extended header: marks the file as multi-RIFF.
+                    self.is_odml = true;
+                    skip_chunk(io, size)?;
+                }
+                TAG_INDX => {
+                    // OpenDML master index; entries point at the `ix##` leaf
+                    // indexes inside the movi lists.
+                    let pos = io.tell()?;
+                    if let Err(e) = self.read_odml_index(io, 0) {
+                        debug!("ignoring invalid OpenDML index: {e}");
+                    }
+                    io.seek(pos + u64::from(size))?;
+                }
                 TAG_IDIT => {
                     // IDIT holds an AVI creation-time string (e.g.
                     // "Mon Mar 10 15:04:43 2003"). Keep it verbatim.
@@ -899,11 +1250,24 @@ impl Demuxer for AviDemuxer {
         }
 
         // avi_load_index(): the idx1 index sits at the end of the movi list.
-        self.load_index(io)?;
+        // Skipped when the OpenDML master index already provided one.
+        if !self.index_loaded {
+            self.load_index(io)?;
+        }
         self.index_loaded = true;
 
         for (i, st) in streams.iter_mut().enumerate() {
             st.nb_frames = self.streams_state[i].nb_frames;
+        }
+
+        debug!(
+            is_odml = self.is_odml,
+            non_interleaved = self.non_interleaved,
+            "AVI header parsed"
+        );
+        if self.non_interleaved {
+            debug!("non-interleaved AVI");
+            self.clean_index();
         }
 
         self.header_read = true;
@@ -920,6 +1284,9 @@ impl Demuxer for AviDemuxer {
     fn read_packet(&mut self, io: &mut BufferedIo) -> Result<Packet> {
         if !self.header_read {
             return Err(Error::InvalidData);
+        }
+        if self.non_interleaved {
+            self.ni_prepare_read(io)?;
         }
         if self.stream_index < 0 {
             self.avi_sync(io, false)?;
@@ -962,13 +1329,17 @@ impl Demuxer for AviDemuxer {
             dts /= i64::from(ast.sample_size);
         }
 
-        // Keyframe detection: video streams with an index use idx1 flags;
-        // AVI has no keyframe flag for all other packets.
+        // Keyframe detection: video streams with an index use the index
+        // flags; AVI has no keyframe flag for all other packets.
         let mut is_key = true;
-        if ast.codec_type == MediaType::Video
-            && let Some(e) = ast.index.iter().find(|e| e.timestamp == ast.frame_offset)
-        {
-            is_key = e.flags & AVIIF_INDEX != 0;
+        if ast.codec_type == MediaType::Video {
+            let idx = index_search_timestamp(&ast.index, ast.frame_offset, false);
+            if idx >= 0 {
+                let e = &ast.index[idx as usize];
+                if e.timestamp == ast.frame_offset {
+                    is_key = e.flags & AVINDEX_KEYFRAME != 0;
+                }
+            }
         }
 
         let duration = get_duration(ast, data.len() as i32);
@@ -988,6 +1359,22 @@ impl Demuxer for AviDemuxer {
         if ast.remaining == 0 {
             self.stream_index = -1;
             ast.packet_size = 0;
+        }
+
+        // avi_read_packet(): switch to non-interleaved mode when the packet
+        // DTS moves backwards by more than two seconds.
+        if !self.non_interleaved && ast.index.len() > 1 && self.index_loaded {
+            let dts = rescale_q(
+                dts,
+                Rational::new(ast.scale as i32, ast.rate as i32),
+                Rational::new(1, AV_TIME_BASE as i32),
+            );
+            if self.dts_max < dts {
+                self.dts_max = dts;
+            } else if (self.dts_max.wrapping_sub(dts)) as u64 > 2 * AV_TIME_BASE as u64 {
+                self.non_interleaved = true;
+                debug!("Switching to NI mode, due to poor interleaving");
+            }
         }
 
         trace!(
