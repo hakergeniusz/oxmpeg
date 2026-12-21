@@ -24,6 +24,8 @@ oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
 oxmpeg-codec-pcm = { workspace = true }
 oxmpeg-codec-h264 = { workspace = true }
+oxmpeg-codec-png = { workspace = true }
+oxmpeg-format-png = { workspace = true }
 oxmpeg-codec-vp9 = { workspace = true }
 oxmpeg-format-ivf = { workspace = true }
 oxmpeg-format-webm = { workspace = true }

@@ -34,9 +34,14 @@
 //! `average`, `paeth`) or `adaptive`, which tries each fixed filter plus
 //! the heuristic and keeps the smallest compressed result.
 //!
-//! Known gaps (M1): APNG frames beyond the first image are not decoded
-//! (a leading `acTL`/`fcTL` sequence still decodes its default image via
-//! IDAT); iCCP/cICP color metadata other than gAMA is ignored.
+//! Animated PNG is decoded by `ApngDecoder` (see apng.rs): the format
+//! crate slices the file into per-frame packets with IHDR-to-first-fcTL
+//! extradata, and the decoder composites each frame with the APNG dispose
+//! and blend operations.
+//!
+//! Known gaps: iCCP/cICP color metadata other than gAMA is ignored;
+//! interlaced APNG sub-frames are rejected; 16-bit alpha blending is not
+//! implemented (FFmpeg rejects it too).
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -56,6 +61,9 @@ use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::{Buffer, SampleFormat};
 use tracing::debug;
+
+pub mod apng;
+pub use apng::ApngDecoder;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
