@@ -80,6 +80,8 @@
 
 #[cfg(feature = "aac")]
 use oxmpeg_codec_aac as _;
+#[cfg(feature = "bmp")]
+use oxmpeg_codec_bmp as _;
 #[cfg(feature = "dvdsub")]
 use oxmpeg_codec_dvdsub as _;
 #[cfg(feature = "h264")]
@@ -90,6 +92,8 @@ use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_png as _;
 #[cfg(feature = "aiff")]
 use oxmpeg_format_aiff as _;
+#[cfg(feature = "bmp")]
+use oxmpeg_format_bmp as _;
 #[cfg(feature = "caf")]
 use oxmpeg_format_caf as _;
 #[cfg(feature = "h264-format")]

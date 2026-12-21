@@ -29,6 +29,7 @@ pub enum CodecId {
     Prores = 147,   // AV_CODEC_ID_PRORES
     JpegXl = 255,   // AV_CODEC_ID_JPEGXL
     Png = 61,       // AV_CODEC_ID_PNG (FFmpeg codec_id.h positional enum)
+    Bmp = 78,       // AV_CODEC_ID_BMP
     Gif = 97,       // AV_CODEC_ID_GIF
 
     // Audio codecs — start at 0x10000 per FFmpeg
@@ -110,6 +111,7 @@ impl CodecId {
             CodecId::Prores => "prores",
             CodecId::JpegXl => "jpegxl",
             CodecId::Png => "png",
+            CodecId::Bmp => "bmp",
             CodecId::Gif => "gif",
             CodecId::PcmS16le => "pcm_s16le",
             CodecId::PcmS16be => "pcm_s16be",
@@ -187,6 +189,7 @@ impl CodecId {
             "prores" => Self::Prores,
             "jpegxl" | "libjxl" | "jxl" => Self::JpegXl,
             "png" => Self::Png,
+            "bmp" => Self::Bmp,
             "gif" => Self::Gif,
             "pcm_s16le" => Self::PcmS16le,
             "pcm_s16be" => Self::PcmS16be,
@@ -269,6 +272,7 @@ mod tests {
             CodecId::Prores,
             CodecId::JpegXl,
             CodecId::Png,
+            CodecId::Bmp,
             CodecId::Gif,
             CodecId::PcmS16le,
             CodecId::PcmS16be,
