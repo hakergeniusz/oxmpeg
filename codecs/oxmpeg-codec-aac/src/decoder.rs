@@ -639,48 +639,96 @@ impl AacDecoder {
         Ok(())
     }
 
-    /// Assemble a multichannel frame: decode every element, then place its
-    /// channels in native layout order.  AAC-LC only; multichannel SBR is
-    /// not supported.
+    /// Assemble a multichannel frame: decode every element, apply SBR to each
+    /// element that carries it, then place its channels in native layout
+    /// order (`spectral_to_sample`).
+    ///
+    /// Like the C decoder, every element runs through a QMF stage once SBR is
+    /// active, the LFE included: an element with no SBR data of its own stays
+    /// in pure upsampling mode (`sbr->start` off) but still doubles its rate.
     fn output_multichannel(&mut self, present: &[(u8, usize)], packet: &Packet) -> Result<()> {
-        if self.sbr_active {
-            return Err(Error::PatchwelcomeNotImplemented);
-        }
-        // (element type, element id, decoded channel cores)
+        let multiplier = usize::from(self.sbr_active && self.ext_sample_rate > self.sample_rate);
+        let samples = FRAME_SAMPLES << multiplier;
+        let downsampled = self.sbr_active
+            && self.ext_sample_rate != 0
+            && self.ext_sample_rate < 2 * self.sample_rate;
+        // (element type, element id, decoded channel samples)
         let mut cores: Vec<(u8, usize, [Vec<f32>; 2])> = Vec::new();
         for &(ty, id) in present {
-            match ty {
+            let mut core = [[0.0f32; FRAME_SAMPLES]; 2];
+            let nch = match ty {
                 TYPE_SCE => {
                     let sce = self.sce[id].as_mut().ok_or(Error::InvalidData)?;
                     if sce.tns.present {
                         apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
                     }
-                    let core = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
-                    cores.push((ty, id, [core.to_vec(), Vec::new()]));
+                    core[0] = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
+                    1
                 }
                 TYPE_CPE => {
                     let cpe = self.cpe[id].as_mut().ok_or(Error::InvalidData)?;
-                    let mut out: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
                     for ch in 0..2 {
                         let sce = &mut cpe.ch[ch];
                         if sce.tns.present {
                             apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
                         }
-                        out[ch] =
-                            imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved).to_vec();
+                        core[ch] = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
                     }
-                    cores.push((ty, id, out));
+                    2
                 }
                 TYPE_LFE => {
                     let sce = self.lfe[id].as_mut().ok_or(Error::InvalidData)?;
                     if sce.tns.present {
                         apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
                     }
-                    let core = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
-                    cores.push((ty, id, [core.to_vec(), Vec::new()]));
+                    core[0] = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
+                    1
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let out = if self.sbr_active {
+                let mut out0 = vec![0.0f32; samples];
+                let mut out1 = vec![0.0f32; samples];
+                // PS is only signalled for a mono core, but the C decoder
+                // still exposes the second synthesis buffer when it is set.
+                let ps = self.ps == 1;
+                let sbr = self.sbr[ty as usize * MAX_ELEM_ID + id]
+                    .get_or_insert_with(|| Box::new(Sbr::new()));
+                match nch {
+                    2 => {
+                        let [c0, c1] = &mut core;
+                        sbr.apply(
+                            ty,
+                            &mut [c0, c1],
+                            &mut [&mut out0[..], &mut out1[..]],
+                            downsampled,
+                            false,
+                        );
+                    }
+                    _ if ps => {
+                        sbr.apply(
+                            ty,
+                            &mut [&mut core[0]],
+                            &mut [&mut out0[..], &mut out1[..]],
+                            downsampled,
+                            true,
+                        );
+                    }
+                    _ => {
+                        sbr.apply(
+                            ty,
+                            &mut [&mut core[0]],
+                            &mut [&mut out0[..]],
+                            downsampled,
+                            false,
+                        );
+                    }
+                }
+                [out0, out1]
+            } else {
+                [core[0].to_vec(), core[1].to_vec()]
+            };
+            cores.push((ty, id, out));
         }
         let mut planes = Vec::with_capacity(self.channel_map.len());
         for &(ty, id, ch) in &self.channel_map {
@@ -694,15 +742,15 @@ impl AacDecoder {
             return Err(Error::InvalidData);
         }
         let mut frame = Frame::new_audio(
-            FRAME_SAMPLES as u32,
+            samples as u32,
             SampleFormat::Fltp,
-            self.sample_rate,
+            self.sample_rate << multiplier,
             self.layout.clone(),
         );
         frame.pts = packet.pts;
         frame.pkt_dts = packet.dts;
         frame.best_effort_timestamp = packet.pts;
-        frame.duration = FRAME_SAMPLES as i64;
+        frame.duration = samples as i64;
         frame.time_base = self.time_base;
         if let FrameData::Audio(audio) = &mut frame.data {
             audio.planes = planes;
