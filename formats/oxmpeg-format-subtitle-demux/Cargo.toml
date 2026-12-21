@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Raw subtitle demuxers: SubRip, WebVTT, ASS/SSA and TTML (FFmpeg srtdec.c, webvttdec.c, assdec.c, W3C TTML)"
+description = "Raw subtitle demuxers: SubRip, WebVTT, ASS/SSA, TTML and EBU STL (FFmpeg srtdec.c, webvttdec.c, assdec.c, W3C TTML, EBU Tech 3264)"
 repository.workspace = true
 publish = false
 
