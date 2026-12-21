@@ -133,6 +133,8 @@ use oxmpeg_format::io::Interrupt;
 use oxmpeg_format::registry as format_registry;
 use tracing::{debug, warn};
 
+mod probe;
+
 // ---------------------------------------------------------------------------
 // Parsed CLI options
 // ---------------------------------------------------------------------------
@@ -241,6 +243,11 @@ pub struct CliOptions {
     pub help: bool,
     pub hide_banner: bool,
     pub stats: bool,
+    /// ffprobe-style probe output: `-show_format` / `-show_streams`.
+    pub show_format: bool,
+    pub show_streams: bool,
+    /// `-of` / `-print_format`: `json` or `default` (INI).
+    pub output_format: Option<String>,
     pub shortest: bool,
     pub copy_video: bool,
     pub copy_audio: bool,
@@ -326,6 +333,9 @@ impl CliOptions {
             help: false,
             hide_banner: false,
             stats: false,
+            show_format: false,
+            show_streams: false,
+            output_format: None,
             shortest: false,
             copy_video: false,
             copy_audio: false,
@@ -813,6 +823,28 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             "-stats" => {
                 opts.record(OptionScope::Global, arg, "1");
                 opts.stats = true;
+            }
+            // ffprobe-style informational output.
+            "-show_format" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.show_format = true;
+            }
+            "-show_streams" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.show_streams = true;
+            }
+            "-of" | "-print_format" => {
+                let value = take_value!(arg);
+                opts.record(OptionScope::Global, arg, &value);
+                match value.as_str() {
+                    "json" | "default" => opts.output_format = Some(value),
+                    other => {
+                        opts.fail(format!(
+                            "Invalid output format '{other}' for {arg}: expected json or default"
+                        ));
+                        return opts;
+                    }
+                }
             }
             "-vn" => {
                 opts.record(scope_at(args, i, input_index), arg, "1");
@@ -1631,7 +1663,8 @@ fn main() {
     // Ctrl-C / SIGTERM cancel blocking I/O instead of leaving a read stuck.
     let interrupt = install_interrupt_handler();
 
-    if !opts.hide_banner {
+    // ffprobe-style probe output is machine-readable: no banner around it.
+    if !opts.hide_banner && !(opts.output.is_none() && probe_sections_requested(&opts)) {
         print_banner();
     }
     if opts.help {
@@ -1663,6 +1696,16 @@ fn main() {
 
     // No output file = probe mode (like ffprobe / ffmpeg -i with no output)
     if opts.output.is_none() {
+        // `-show_format` / `-show_streams` / `-of` switch to ffprobe-style
+        // section output, which takes a single input like ffprobe.
+        if probe_sections_requested(&opts) {
+            let input = &opts.inputs[0];
+            if let Err(e) = cmd_probe_sections(input, &opts, &interrupt) {
+                eprintln!("Error probing {input}: {e}");
+                process::exit(1);
+            }
+            return;
+        }
         for (index, input) in opts.inputs.iter().enumerate() {
             if let Err(e) = cmd_probe(input, opts.input_format_for(index), &interrupt) {
                 eprintln!("Error probing {input}: {e}");
@@ -1730,6 +1773,9 @@ fn print_usage() {
         "usage: oxmpeg-cli [global_options] [input_options] -i input_file [output_options] output_file"
     );
     println!("       oxmpeg-cli -i input_file                    (probe input)");
+    println!(
+        "       oxmpeg-cli -i input_file -show_format -show_streams -of json (ffprobe-style probe)"
+    );
     println!("       (use - or pipe:0 for stdin, - or pipe:1 for stdout)");
     println!("       oxmpeg-cli -codecs | -formats | -decoders | -encoders");
     println!();
@@ -1739,6 +1785,9 @@ fn print_usage() {
     println!("  -hide_banner           suppress the startup banner");
     println!("  -stats                 print progress statistics");
     println!("  -v, -loglevel <level>  set logging level (quiet, error, warn, info, debug, trace)");
+    println!("  -show_format           probe: print the format section");
+    println!("  -show_streams          probe: print every stream section");
+    println!("  -of, -print_format <fmt>  probe output format: json or default (INI)");
     println!("  -h, -help, --help      show this help");
     println!();
     println!("Input / output options:");
@@ -1913,6 +1962,30 @@ fn cmd_probe(
         }
     }
 
+    Ok(())
+}
+
+/// Whether `-show_format`, `-show_streams` or `-of` asked for ffprobe-style
+/// section output instead of the human-readable probe.
+fn probe_sections_requested(opts: &CliOptions) -> bool {
+    opts.show_format || opts.show_streams || opts.output_format.is_some()
+}
+
+/// `-show_format -show_streams [-of json|default]`: print the requested
+/// sections to stdout, like ffprobe.
+fn cmd_probe_sections(
+    path: &str,
+    opts: &CliOptions,
+    interrupt: &Interrupt,
+) -> oxmpeg_core::Result<()> {
+    let mut ctx = open_input(path, opts.input_format_for(0), interrupt)?;
+    ctx.find_stream_info()?;
+    let report = probe::build_report(&ctx, path, opts.show_format, opts.show_streams);
+    let text = match opts.output_format.as_deref() {
+        Some("json") => probe::render_json(&report),
+        _ => probe::render_default(&report),
+    };
+    print!("{text}");
     Ok(())
 }
 

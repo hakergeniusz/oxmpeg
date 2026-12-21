@@ -63,6 +63,7 @@ oxmpeg-format-ivf = { workspace = true }
 oxmpeg-format-webm = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+serde_json = { workspace = true }
 signal-hook = "0.3"
 
 oxmpeg-filter-graph = { workspace = true }

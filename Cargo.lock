@@ -2737,6 +2737,7 @@ dependencies = [
  "oxmpeg-subtitle-oxideav",
  "oxmpeg-symphonia",
  "oxmpeg-vorbis-enc",
+ "serde_json",
  "signal-hook",
  "tracing",
  "tracing-subscriber",
