@@ -35,6 +35,7 @@ use oxmpeg_bsf_extract_extradata as _;
 use oxmpeg_bsf_h264_mp4toannexb as _;
 use oxmpeg_bsf_hevc_mp4toannexb as _;
 use oxmpeg_codec_aac as _;
+use oxmpeg_codec_adpcm as _;
 use oxmpeg_codec_flac_native as _;
 use oxmpeg_codec_gif as _;
 use oxmpeg_codec_h264 as _;

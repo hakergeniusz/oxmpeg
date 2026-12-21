@@ -14,6 +14,7 @@ members = [
     "formats/oxmpeg-format-hevc",
     "formats/oxmpeg-format-rawvideo",
     "codecs/oxmpeg-codec-pcm",
+    "codecs/oxmpeg-codec-adpcm",
     "codecs/oxmpeg-codec-movtext",
     "codecs/oxmpeg-encoder-h264",
     "codecs/oxmpeg-encoder-aac",
@@ -161,6 +162,7 @@ oxmpeg-filter = { path = "crates/oxmpeg-filter", version = "0.4.0" }
 oxmpeg-resample = { path = "crates/oxmpeg-resample", version = "0.4.0" }
 oxmpeg-scale = { path = "crates/oxmpeg-scale", version = "0.4.0" }
 oxmpeg-codec-pcm = { path = "codecs/oxmpeg-codec-pcm", version = "0.4.0" }
+oxmpeg-codec-adpcm = { path = "codecs/oxmpeg-codec-adpcm", version = "0.4.0" }
 oxmpeg-codec-movtext = { path = "codecs/oxmpeg-codec-movtext", version = "0.4.0" }
 oxmpeg-format-wav = { path = "formats/oxmpeg-format-wav", version = "0.4.0" }
 oxmpeg-format-flac = { path = "formats/oxmpeg-format-flac", version = "0.4.0" }
