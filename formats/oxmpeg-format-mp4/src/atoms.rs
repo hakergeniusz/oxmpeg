@@ -9,6 +9,7 @@ use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::Chapter;
 
+use crate::boxes::{SDTP_DEPENDENCY_NO, SDTP_DEPENDENCY_UNKNOWN, SDTP_DEPENDENCY_YES};
 use crate::hvcc;
 use crate::muxer::{FragInfo, TrackState};
 
@@ -638,6 +639,12 @@ fn write_stbl(track: &TrackState) -> Vec<u8> {
             content.extend_from_slice(&write_stss(track));
         }
     }
+    if track.media_type == MediaType::Video
+        && track.sample_count > 0
+        && track.sample_disposable.iter().any(|&disposable| disposable)
+    {
+        content.extend_from_slice(&write_sdtp(track));
+    }
     mp4_box(b"stbl", &content)
 }
 
@@ -799,6 +806,41 @@ fn write_stss(track: &TrackState) -> Vec<u8> {
         c.extend_from_slice(&sample_num.to_be_bytes());
     }
     full_box(b"stss", 0, 0, &c)
+}
+
+/// sdtp — independent and disposable samples (ISO 14496-12 8.6.4).
+///
+/// Mirrors FFmpeg's `mov_write_sdtp_tag()`: a sync sample does not depend on
+/// others (`MOV_SAMPLE_DEPENDENCY_NO`), every other sample does
+/// (`MOV_SAMPLE_DEPENDENCY_YES`), and a disposable sample (a B frame, flagged
+/// `AV_PKT_FLAG_DISPOSABLE` by the encoder) is not depended on by others.
+/// is_leading and has_redundancy stay unknown, exactly like FFmpeg.
+fn write_sdtp(track: &TrackState) -> Vec<u8> {
+    let mut sync = track.sync_samples.iter().copied().peekable();
+    let mut c = Vec::with_capacity(track.sample_disposable.len());
+    for (i, &disposable) in track.sample_disposable.iter().enumerate() {
+        let sample_num = i as u32 + 1;
+        while sync.peek().is_some_and(|&s| s < sample_num) {
+            sync.next();
+        }
+        let depends_on = if sync.peek() == Some(&sample_num) {
+            SDTP_DEPENDENCY_NO
+        } else {
+            SDTP_DEPENDENCY_YES
+        };
+        let is_depended_on = if disposable {
+            SDTP_DEPENDENCY_NO
+        } else {
+            SDTP_DEPENDENCY_UNKNOWN
+        };
+        c.push(
+            (SDTP_DEPENDENCY_UNKNOWN << 6)
+                | (depends_on << 4)
+                | (is_depended_on << 2)
+                | SDTP_DEPENDENCY_UNKNOWN,
+        );
+    }
+    full_box(b"sdtp", 0, 0, &c)
 }
 
 // ---------------------------------------------------------------------------
@@ -1490,6 +1532,7 @@ mod tests {
             sync_samples: vec![1],
             cts_offsets: vec![0; 48],
             has_cts: false,
+            sample_disposable: Vec::new(),
             duration_ts: 49_152,
             edit_trim_start: 1_024,
             edit_trim_end: 128,

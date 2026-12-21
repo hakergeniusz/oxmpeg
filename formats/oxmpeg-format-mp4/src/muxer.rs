@@ -50,6 +50,10 @@ pub struct TrackState {
     pub sync_samples: Vec<u32>,
     pub cts_offsets: Vec<i32>,
     pub has_cts: bool,
+    /// Per-sample `AV_PKT_FLAG_DISPOSABLE`, parallel to the sample tables.
+    /// The `sdtp` box is written only when a video sample is disposable,
+    /// matching FFmpeg's `has_disposable` gate in movenc.c.
+    pub sample_disposable: Vec<bool>,
 
     pub duration_ts: u64,
 
@@ -171,6 +175,7 @@ impl TrackState {
             sync_samples: Vec::new(),
             cts_offsets: Vec::new(),
             has_cts: false,
+            sample_disposable: Vec::new(),
             duration_ts: 0,
             edit_trim_start: 0,
             edit_trim_end: 0,
@@ -411,6 +416,7 @@ impl Muxer for Mp4Muxer {
                 sync_samples: Vec::new(),
                 cts_offsets: Vec::new(),
                 has_cts: false,
+                sample_disposable: Vec::new(),
                 duration_ts: 0,
                 edit_trim_start: 0,
                 edit_trim_end: 0,
@@ -547,6 +553,14 @@ impl Muxer for Mp4Muxer {
         // Sync samples (keyframes) — 1-indexed
         if packet.flags.contains(PacketFlags::KEY) {
             track.sync_samples.push(track.sample_count);
+        }
+
+        // Disposable samples feed sdtp (FFmpeg's MOV_DISPOSABLE_SAMPLE).
+        // Only video tracks get an sdtp box, so only they are recorded.
+        if track.media_type == MediaType::Video {
+            track
+                .sample_disposable
+                .push(packet.flags.contains(PacketFlags::DISPOSABLE));
         }
 
         // CTS offset (pts - dts)
@@ -3460,6 +3474,7 @@ mod tests {
             sync_samples: vec![1],
             cts_offsets: vec![0],
             has_cts: false,
+            sample_disposable: Vec::new(),
             duration_ts: u32::MAX as u64 + 1000, // exceeds u32
             edit_trim_start: 0,
             edit_trim_end: 0,
@@ -3911,6 +3926,140 @@ mod tests {
         }
         assert_eq!(out, pts_dts.to_vec());
         std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// Locate a box by 4CC anywhere in `data`, returning its payload
+    /// (after the 8-byte header). Panics when absent.
+    fn find_box_payload<'a>(data: &'a [u8], box_type: &[u8; 4]) -> &'a [u8] {
+        let pos = data
+            .windows(4)
+            .position(|w| w == box_type)
+            .unwrap_or_else(|| panic!("missing {} box", String::from_utf8_lossy(box_type)));
+        let size = u32::from_be_bytes(data[pos - 4..pos].try_into().unwrap()) as usize;
+        &data[pos + 4..pos - 4 + size]
+    }
+
+    /// sdtp carries FFmpeg's sample dependency types (mov_write_sdtp_tag):
+    /// sync samples are independent, disposable packets (B frames) are
+    /// marked as not depended on, and the box is omitted when nothing is
+    /// disposable.
+    #[test]
+    fn test_sdtp_sample_dependencies() {
+        let tmp_path = "/tmp/oxmpeg_test_sdtp.mp4";
+        let stream = Stream::new(0, test_h264_params());
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+
+        // Decode order I B B P I with composition reordering; the B frames
+        // are flagged disposable like an encoder marks non-reference frames.
+        let samples: [(i64, i64, bool, bool); 5] = [
+            (0, 0, true, false),  // I
+            (2, 1, false, true),  // B
+            (3, 2, false, true),  // B
+            (1, 3, false, false), // P
+            (4, 4, true, false),  // I
+        ];
+        for (pts, dts, key, disposable) in samples {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0xABu8; 32]);
+            pkt.stream_index = 0;
+            pkt.pts = pts;
+            pkt.dts = dts;
+            pkt.duration = 1;
+            if key {
+                pkt.flags |= PacketFlags::KEY;
+            }
+            if disposable {
+                pkt.flags |= PacketFlags::DISPOSABLE;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).unwrap();
+        let payload = find_box_payload(&data, b"sdtp");
+        assert_eq!(&payload[..4], &[0, 0, 0, 0], "version 0, flags 0");
+        // is_leading | depends_on | is_depended_on | redundancy:
+        // I: depends_on=NO; B: depends_on=YES + is_depended_on=NO;
+        // P: depends_on=YES.
+        assert_eq!(&payload[4..], &[0x20, 0x18, 0x18, 0x10, 0x20]);
+
+        // The demuxer turns the B entries back into DISPOSABLE packet flags.
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+        let mut flags = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            flags.push((
+                pkt.flags.contains(PacketFlags::KEY),
+                pkt.flags.contains(PacketFlags::DISPOSABLE),
+            ));
+        }
+        assert_eq!(
+            flags,
+            vec![
+                (true, false),
+                (false, true),
+                (false, true),
+                (false, false),
+                (true, false)
+            ]
+        );
+
+        // ffprobe accepts the file with the sdtp box present.
+        let output = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json", tmp_path])
+            .output();
+        if let Ok(result) = output {
+            assert!(
+                result.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// Without a disposable sample FFmpeg writes no sdtp, so the output must
+    /// stay byte-identical to the pre-sdtp layout.
+    #[test]
+    fn test_sdtp_omitted_without_disposable_samples() {
+        let mux = |path: &str| {
+            let stream = Stream::new(0, test_h264_params());
+            let mut muxer = Mp4Muxer::new();
+            let file_io = FileIo::create(path).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            muxer.write_header(&mut io, &[stream]).unwrap();
+            for i in 0..4 {
+                let mut pkt = Packet::new();
+                pkt.data = Buffer::from_slice(&[0xCDu8; 24]);
+                pkt.stream_index = 0;
+                pkt.pts = i;
+                pkt.dts = i;
+                pkt.duration = 1;
+                if i == 0 {
+                    pkt.flags = PacketFlags::KEY;
+                }
+                muxer.write_packet(&mut io, &pkt).unwrap();
+            }
+            muxer.write_trailer(&mut io).unwrap();
+            drop(io);
+            let data = std::fs::read(path).unwrap();
+            std::fs::remove_file(path).ok();
+            data
+        };
+
+        let without_flags = mux("/tmp/oxmpeg_test_sdtp_absent_a.mp4");
+        let without_disposable = mux("/tmp/oxmpeg_test_sdtp_absent_b.mp4");
+        assert!(!without_flags.windows(4).any(|w| w == b"sdtp"));
+        assert_eq!(
+            without_flags, without_disposable,
+            "no sdtp means no change to the muxed bytes"
+        );
     }
 
     #[test]
