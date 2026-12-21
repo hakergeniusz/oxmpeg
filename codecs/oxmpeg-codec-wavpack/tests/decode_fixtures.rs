@@ -27,11 +27,19 @@
 //! ffmpeg  -i fx_flt32_mono.wv  -f f32le fx_flt32_mono.f32le
 //! ```
 //!
+//! DSD fixtures are a sigma-delta modulated tone, written as DSF and encoded
+//! with `wavpack`, and the `.dsd` references are FFmpeg's raw
+//! `AV_SAMPLE_FMT_DSD` output from a harness built against the reference tree
+//! (`request_sample_fmt = AV_SAMPLE_FMT_DSD`, one byte per sample and channel,
+//! interleaved). The `.wv` files exercise the copy (`fx_dsd_copy`), fast
+//! (`fx_dsd_mono`) and fast+high (`fx_dsd_mixed`) DSD coding modes.
+//!
 //! The hybrid references are FFmpeg's lossy decode of the `.wv` alone, so
 //! they pin our output to FFmpeg's, not to the original waveform.
 
 use oxmpeg_codec::decoder::DecoderBuilder;
 use oxmpeg_codec_wavpack as _;
+use oxmpeg_core::SampleFormat;
 use oxmpeg_core::frame::FrameData;
 use oxmpeg_format::demuxer::Demuxer;
 use oxmpeg_format::io::{BufferedIo, FileIo};
@@ -172,6 +180,67 @@ fn decodes_float_mono_fixture() {
     assert_eq!(rate, 44100);
     assert_eq!(channels, 1);
     assert_eq!(pcm, std::fs::read(fixture("fx_flt32_mono.f32le")).unwrap());
+}
+
+/// Demux and decode a DSD fixture, returning `(sample_rate, channels,
+/// interleaved DSD bytes)`. DSD is exposed as a single packed U8 plane, so
+/// the channel count comes from the frame's channel layout.
+fn decode_dsd(name: &str) -> (u32, usize, Vec<u8>) {
+    let mut io = BufferedIo::new(Box::new(
+        FileIo::open(&fixture(name)).expect("open fixture"),
+    ));
+    let mut dmx = WvDemuxer::new();
+    let header = dmx.read_header(&mut io).expect("read header");
+    let params = header.streams[0].codec_params.clone();
+    let mut dec = DecoderBuilder::new(params).open().expect("open decoder");
+
+    let mut out = Vec::new();
+    let mut sample_rate = 0;
+    let mut channels = 0;
+    loop {
+        let pkt = match dmx.read_packet(&mut io) {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        dec.send_packet(Some(&pkt)).expect("send packet");
+        while let Ok(frame) = dec.receive_frame() {
+            let FrameData::Audio(audio) = frame.data else {
+                panic!("not audio");
+            };
+            assert_eq!(audio.format, SampleFormat::U8, "DSD must be packed U8");
+            assert_eq!(audio.planes.len(), 1, "DSD must be a single packed plane");
+            sample_rate = audio.sample_rate;
+            channels = audio.channel_layout.nb_channels.max(0) as usize;
+            let n = audio.nb_samples as usize;
+            let plane = &audio.planes[0];
+            out.extend_from_slice(&plane.buffer.data()[plane.offset..plane.offset + n * channels]);
+        }
+    }
+    (sample_rate, channels, out)
+}
+
+#[test]
+fn decodes_dsd_mono_fixture_like_ffmpeg() {
+    let (rate, channels, dsd) = decode_dsd("fx_dsd_mono.wv");
+    assert_eq!(rate, 352800); // DSD byte rate (DSD64)
+    assert_eq!(channels, 1);
+    assert_eq!(dsd, std::fs::read(fixture("fx_dsd_mono.dsd")).unwrap());
+}
+
+#[test]
+fn decodes_dsd_copy_mode_fixture_like_ffmpeg() {
+    let (rate, channels, dsd) = decode_dsd("fx_dsd_copy.wv");
+    assert_eq!(rate, 352800);
+    assert_eq!(channels, 2);
+    assert_eq!(dsd, std::fs::read(fixture("fx_dsd_copy.dsd")).unwrap());
+}
+
+#[test]
+fn decodes_dsd_fast_and_high_modes_like_ffmpeg() {
+    let (rate, channels, dsd) = decode_dsd("fx_dsd_mixed.wv");
+    assert_eq!(rate, 352800);
+    assert_eq!(channels, 2);
+    assert_eq!(dsd, std::fs::read(fixture("fx_dsd_mixed.dsd")).unwrap());
 }
 
 #[test]
