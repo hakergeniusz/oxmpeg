@@ -116,13 +116,14 @@ use vp9_native as _;
 use oxmpeg_codec::decoder::{Decoder, DecoderBuilder};
 use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
 use oxmpeg_codec::registry as codec_registry;
+use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
 use oxmpeg_core::frame::Frame;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
-use oxmpeg_core::rational::{Rational, reduce, rescale_q};
+use oxmpeg_core::rational::{Rational, Rounding, reduce, rescale_q, rescale_q_rnd};
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_filter_graph::{FilterFormat, FilterLinkConfig, Graph, find_filter_by_name};
@@ -269,6 +270,12 @@ pub struct CliOptions {
     /// `-t` before an `-i`, indexed by input file: stop reading the input
     /// after this long.
     pub input_duration_us: Vec<Option<i64>>,
+    /// `-to` after the last `-i`: stop writing the output at this absolute
+    /// position of the output timeline.
+    pub output_to_us: Option<i64>,
+    /// `-to` before an `-i`, indexed by input file: stop reading that input
+    /// at this absolute position.
+    pub input_to_us: Vec<Option<i64>>,
     /// `-copyts`: keep the original timestamps after an input seek instead of
     /// subtracting the seek target.
     pub copy_ts: bool,
@@ -334,6 +341,8 @@ impl CliOptions {
             input_seek_us: Vec::new(),
             duration_us: None,
             input_duration_us: Vec::new(),
+            output_to_us: None,
+            input_to_us: Vec::new(),
             copy_ts: false,
             accurate_seek: true,
             seek_timestamp: false,
@@ -414,6 +423,14 @@ impl CliOptions {
             self.input_duration_us.resize(file + 1, None);
         }
         self.input_duration_us[file] = Some(us);
+    }
+
+    /// Record `-to` for input file `file` (per-input absolute stop position).
+    fn set_input_to(&mut self, file: usize, us: i64) {
+        if self.input_to_us.len() <= file {
+            self.input_to_us.resize(file + 1, None);
+        }
+        self.input_to_us[file] = Some(us);
     }
 }
 
@@ -662,6 +679,24 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                     },
                     Err(e) => {
                         opts.fail(format!("Invalid duration for option -t: {e}"));
+                        return opts;
+                    }
+                }
+            }
+            "-to" => {
+                let value = take_value!(arg);
+                let scope = scope_at(args, i, input_index);
+                opts.record(scope, arg, &value);
+                match parse_time(&value) {
+                    // Before -i this is that input's absolute stop position;
+                    // after the last -i it is a position in the output
+                    // timeline (ffmpeg_opt.c: OPT_INPUT | OPT_OUTPUT).
+                    Ok(us) => match scope {
+                        OptionScope::Input(file) => opts.set_input_to(file, us),
+                        _ => opts.output_to_us = Some(us),
+                    },
+                    Err(e) => {
+                        opts.fail(format!("Invalid time for option -to: {e}"));
                         return opts;
                     }
                 }
@@ -1711,6 +1746,8 @@ fn print_usage() {
     println!("  -ss <time>             start at time (seconds, HH:MM:SS, or Ns/Nm/Nh/Nms)");
     println!("                         before -i: fast demuxer seek; after -i: accurate trim");
     println!("  -t <duration>          stop after duration");
+    println!("  -to <time>             stop at time: before -i an input position, after -i an");
+    println!("                         output position (-t wins when both are in one scope)");
     println!("  -copyts                keep input timestamps after an input -ss");
     println!("  -accurate_seek         drop packets before -ss after the seek (default)");
     println!("  -noaccurate_seek       start at the keyframe the seek landed on");
@@ -2073,13 +2110,13 @@ fn stream_duration_us(stream: &Stream, fallback_us: i64) -> i64 {
 
 fn time_window(
     opts: &CliOptions,
+    file: usize,
     input: &InputContext,
     video: Option<usize>,
     audio: Option<usize>,
     subtitle: Option<usize>,
     seek: Option<InputSeek>,
-    input_duration_us: Option<i64>,
-) -> Option<TimeWindow> {
+) -> oxmpeg_core::Result<Option<TimeWindow>> {
     // Input -ss trim: after the demuxer seek, accurate_seek drops packets
     // before the target. Timestamps are already shifted unless -copyts, so
     // the threshold is 0 in the default case and the absolute target with
@@ -2101,9 +2138,43 @@ fn time_window(
         let base = opts.seek_us.map(|s| s.max(0)).unwrap_or(0);
         end_us = Some(base.saturating_add(t.max(0)));
     }
-    // Input -t: stop reading after that long. With -copyts the timestamps are
-    // not shifted, so the limit is relative to the seek target.
-    if let Some(t) = input_duration_us {
+    // Output -to: an absolute position in the output timeline. -t and -to in
+    // the same scope cannot be used together: FFmpeg keeps -t and ignores
+    // -to (ffmpeg_mux_init.c of_open).
+    if let Some(to) = opts.output_to_us {
+        if opts.duration_us.is_some() {
+            warn!(target: "oxmpeg_cli", "-t and -to cannot be used together; using -t.");
+        } else {
+            let base = opts.seek_us.unwrap_or(0);
+            if to <= base {
+                return Err(Error::Other("-to value smaller than -ss; aborting.".into()));
+            }
+            end_us = Some(end_us.map_or(to, |e| e.min(to)));
+        }
+    }
+    // Input -t / -to: both limit how much of the input is read, and both are
+    // durations counted from the input -ss position. -to is a position, so
+    // FFmpeg converts it with `recording_time = stop_time - start_time`
+    // (ffmpeg_demux.c open_input_file); -t wins when the two share a scope.
+    let input_t = opts.input_duration_us.get(file).copied().flatten();
+    let input_to = opts.input_to_us.get(file).copied().flatten();
+    let input_recording_us = if let Some(t) = input_t {
+        if input_to.is_some() {
+            warn!(target: "oxmpeg_cli", "-t and -to cannot be used together; using -t.");
+        }
+        Some(t)
+    } else if let Some(to) = input_to {
+        let ss = opts.input_seek_us.get(file).copied().flatten().unwrap_or(0);
+        if to <= ss {
+            return Err(Error::Other("-to value smaller than -ss; aborting.".into()));
+        }
+        Some(to - ss)
+    } else {
+        None
+    };
+    if let Some(t) = input_recording_us {
+        // With -copyts the timestamps are not shifted, so the limit is
+        // relative to the seek target.
         let end = match seek {
             Some(s) if opts.copy_ts => s.target_us.saturating_add(t.max(0)),
             _ => t.max(0),
@@ -2127,11 +2198,13 @@ fn time_window(
         }
     }
 
-    if start_us == 0 && end_us.is_none() && !(seek.is_some() && opts.accurate_seek) {
-        None
-    } else {
-        Some(TimeWindow { start_us, end_us })
-    }
+    Ok(
+        if start_us == 0 && end_us.is_none() && !(seek.is_some() && opts.accurate_seek) {
+            None
+        } else {
+            Some(TimeWindow { start_us, end_us })
+        },
+    )
 }
 
 /// Rational for AV_TIME_BASE units (1/1_000_000), the timeline `-ss`/`-t`
@@ -2208,6 +2281,118 @@ fn packet_time_us(pkt: &Packet, stream: &Stream) -> Option<i64> {
         return None;
     }
     Some(rescale_q(ts, stream.time_base, Rational::new(1, 1_000_000)))
+}
+
+/// End of a packet in AV_TIME_BASE units, from its DTS and duration.
+/// `None` when the packet carries no usable duration.
+fn packet_end_us(pkt: &Packet, stream: &Stream) -> Option<i64> {
+    let start = packet_time_us(pkt, stream)?;
+    if pkt.duration <= 0 {
+        return None;
+    }
+    Some(start.saturating_add(rescale_q(pkt.duration, stream.time_base, av_time_base_q())))
+}
+
+/// Trim a decoded audio frame to the `-ss`/`-t`/`-to` window.
+///
+/// FFmpeg inserts an `atrim` filter with `starti`/`durationi` in front of the
+/// user graph for the input options and after it for the output options
+/// (ffmpeg_filter.c insert_trim). Whole packets cannot express the window,
+/// because one PCM packet is thousands of samples long, so the excess samples
+/// of a straddling frame are cut here. Video and subtitle frames are left
+/// alone: their packets are dropped whole, like FFmpeg's non-filtered paths.
+fn trim_audio_frame(
+    mut frame: Frame,
+    window: &TimeWindow,
+    stream_tb: Rational,
+) -> oxmpeg_core::Result<Option<Frame>> {
+    let Some(audio) = frame.audio() else {
+        return Ok(Some(frame));
+    };
+    let rate = audio.sample_rate;
+    let nb_samples = i64::from(audio.nb_samples);
+    // The decoder may leave the frame time base unset (the Symphonia adapter
+    // stamps only the packet PTS), so fall back to the stream's.
+    let tb = if frame.time_base.num > 0 && frame.time_base.den > 0 {
+        frame.time_base
+    } else {
+        stream_tb
+    };
+    if rate == 0 || nb_samples == 0 || tb.num <= 0 || tb.den <= 0 || frame.pts == NOPTS_VALUE {
+        return Ok(Some(frame));
+    }
+    let us = av_time_base_q();
+    let sample_tb = rate_time_base(rate);
+    // Window bounds on the frame's timestamp grid: the start rounds up so no
+    // sample before -ss survives, the end rounds down.
+    let start_ts = rescale_q_rnd(window.start_us, us, tb, Rounding::Up, false);
+    let end_ts = window
+        .end_us
+        .map(|e| rescale_q_rnd(e, us, tb, Rounding::Down, false));
+    let frame_end = frame
+        .pts
+        .saturating_add(rescale_q(nb_samples, sample_tb, tb));
+
+    if let Some(end) = end_ts
+        && frame.pts >= end
+    {
+        return Ok(None);
+    }
+    if frame_end <= start_ts {
+        return Ok(None);
+    }
+    let skip = if frame.pts < start_ts {
+        rescale_q_rnd(start_ts - frame.pts, tb, sample_tb, Rounding::Up, false).min(nb_samples)
+    } else {
+        0
+    };
+    let keep = match end_ts {
+        Some(end) if frame_end > end => {
+            let cut = rescale_q_rnd(end - frame.pts, tb, sample_tb, Rounding::Down, false);
+            (cut - skip).clamp(0, nb_samples - skip)
+        }
+        _ => nb_samples - skip,
+    };
+    if keep <= 0 {
+        return Ok(None);
+    }
+    if skip == 0 && keep == nb_samples {
+        return Ok(Some(frame));
+    }
+
+    let skip_n = skip as usize;
+    let keep_n = keep as usize;
+    let Some(audio) = frame.audio_mut() else {
+        return Ok(Some(frame));
+    };
+    let bytes_per_sample = audio.format.bytes_per_sample();
+    let channels = audio.channel_layout.nb_channels.max(1) as usize;
+    // Planar layouts store one channel per plane; packed layouts interleave
+    // every channel in one plane, so a sample step covers all of them.
+    let stride = if audio.format.is_planar() {
+        bytes_per_sample
+    } else {
+        bytes_per_sample * channels
+    };
+    for plane in &mut audio.planes {
+        let start = plane.offset + skip_n * stride;
+        let end = start + keep_n * stride;
+        let Some(data) = plane.buffer.data().get(start..end) else {
+            return Err(Error::InvalidData);
+        };
+        plane.buffer = Buffer::from_slice(data);
+        plane.offset = 0;
+        plane.linesize = keep_n * stride;
+    }
+    audio.nb_samples = keep as u32;
+
+    let pts = frame.pts.saturating_add(rescale_q(skip, sample_tb, tb));
+    frame.pts = pts;
+    if frame.best_effort_timestamp != NOPTS_VALUE {
+        frame.best_effort_timestamp = pts;
+    }
+    frame.duration = keep;
+    Ok(Some(frame))
 }
 
 /// Frame geometry at the two ends of a filter graph.
@@ -2729,7 +2914,6 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
             &mut output,
             interrupt,
             input_seeks[pipeline.file],
-            opts.input_duration_us.get(pipeline.file).copied().flatten(),
         )
         .map_err(|e| e.with_context_if_failure(format!("while processing '{input_path}'")))?;
     }
@@ -3205,7 +3389,6 @@ fn run_pipeline(
     output: &mut OutputContext,
     interrupt: &Interrupt,
     seek: Option<InputSeek>,
-    input_duration_us: Option<i64>,
 ) -> oxmpeg_core::Result<u64> {
     let video_stream_idx = pipeline.video_stream_idx;
     let audio_stream_idx = pipeline.audio_stream_idx;
@@ -3217,13 +3400,13 @@ fn run_pipeline(
     let subtitle_out_stream_idx = pipeline.subtitle_out_stream.unwrap_or(0);
     let window = time_window(
         opts,
+        pipeline.file,
         input,
         video_stream_idx,
         audio_stream_idx,
         subtitle_stream_idx,
         seek,
-        input_duration_us,
-    );
+    )?;
     // Codec names for error context; captured before the decoders are
     // borrowed mutably by the loop below.
     let video_decoder_name = pipeline
@@ -3284,12 +3467,23 @@ fn run_pipeline(
             }
         }
 
-        // -ss / -t / -shortest: skip packets outside the requested window.
+        // -ss / -t / -to / -shortest: skip packets outside the requested
+        // window. A decoded audio packet that straddles the start is kept so
+        // trim_audio_frame() can cut its samples exactly (FFmpeg's atrim);
+        // every other stream drops whole packets.
         if let Some(ref w) = window
             && let Some(us) = packet_time_us(&packet, &input.streams[stream_idx])
         {
             if us < w.start_us {
-                continue;
+                let trims_audio = Some(stream_idx) == audio_stream_idx
+                    && !opts.copy_audio
+                    && pipeline.audio_decoder.is_some();
+                let straddles = trims_audio
+                    && packet_end_us(&packet, &input.streams[stream_idx])
+                        .is_some_and(|end| end > w.start_us);
+                if !straddles {
+                    continue;
+                }
             }
             if let Some(end) = w.end_us
                 && us >= end
@@ -3371,6 +3565,15 @@ fn run_pipeline(
                 loop {
                     match dec.receive_frame() {
                         Ok(frame) => {
+                            let frame = match window {
+                                Some(ref w) => {
+                                    trim_audio_frame(frame, w, input.streams[stream_idx].time_base)?
+                                }
+                                None => Some(frame),
+                            };
+                            let Some(frame) = frame else {
+                                continue;
+                            };
                             let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
                             for frame in frames {
                                 enc.send_frame(Some(&frame))?;
@@ -3476,11 +3679,23 @@ fn run_pipeline(
     }
     if let (Some(dec), Some(enc)) = (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder) {
         let stream_index = audio_stream_idx.unwrap_or(0);
+        let stream_tb = input
+            .streams
+            .get(stream_index)
+            .map(|s| s.time_base)
+            .unwrap_or_else(av_time_base_q);
         dec.send_packet(None)
             .map_err(|e| decoder_error(e, audio_decoder_name, stream_index))?;
         loop {
             match dec.receive_frame() {
                 Ok(frame) => {
+                    let frame = match window {
+                        Some(ref w) => trim_audio_frame(frame, w, stream_tb)?,
+                        None => Some(frame),
+                    };
+                    let Some(frame) = frame else {
+                        continue;
+                    };
                     let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
                     for frame in frames {
                         enc.send_frame(Some(&frame))?;

@@ -121,6 +121,27 @@ fn dash_is_accepted_as_input_and_output() {
 }
 
 #[test]
+fn to_is_input_scoped_before_i_and_output_scoped_after() {
+    let opts = ok(&["-to", "2", "-ss", "1", "-i", "a.wav", "-to", "3", "out.wav"]);
+    assert_eq!(opts.input_to_us, vec![Some(2_000_000)]);
+    assert_eq!(opts.output_to_us, Some(3_000_000));
+    assert_eq!(opts.input_seek_us, vec![Some(1_000_000)]);
+
+    // Per input: each -to belongs to the next -i.
+    let opts = ok(&[
+        "-to", "1", "-i", "a.wav", "-to", "2", "-i", "b.wav", "-map", "1:a:0", "out.wav",
+    ]);
+    assert_eq!(opts.input_to_us, vec![Some(1_000_000), Some(2_000_000)]);
+    assert_eq!(opts.output_to_us, None);
+
+    // Same time syntax as -ss/-t.
+    let opts = ok(&["-i", "a.wav", "-to", "00:00:01.5", "out.wav"]);
+    assert_eq!(opts.output_to_us, Some(1_500_000));
+    let msg = err(&["-i", "a.wav", "-to", "nope", "out.wav"]);
+    assert!(msg.contains("Invalid time for option -to"), "{msg}");
+}
+
+#[test]
 fn options_before_i_are_input_scoped_and_after_are_output_scoped() {
     let opts = ok(&[
         "-ss", "00:00:02", "-y", "-i", "in.mp4", "-t", "1.5", "-vf", "hflip", "-n", "out.mkv",
