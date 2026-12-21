@@ -1,13 +1,22 @@
 //! WebVTT muxer, translated from FFmpeg's `libavformat/webvttenc.c`.
+//!
+//! On top of FFmpeg's output (a `WEBVTT` header and one cue per packet) this
+//! muxer keeps WebVTT structure FFmpeg drops: `STYLE` blocks carried as
+//! `webvtt_style` metadata, and cue settings derived from the subtitle
+//! position rectangle side data. A raw `-->` inside cue text is escaped as
+//! `--&gt;`, since a WebVTT cue payload must not contain that sequence.
+
+use std::borrow::Cow;
 
 use oxmpeg_core::codec_id::CodecId;
-use oxmpeg_core::error::Result;
+use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::packet::{Packet, PacketSideData, PacketSideDataType};
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
+use tracing::warn;
 
 use crate::{MS_TIME_BASE, rescale_duration, rescale_ts};
 
@@ -16,6 +25,11 @@ use crate::{MS_TIME_BASE, rescale_duration, rescale_ts};
 pub struct WebVttMuxer {
     /// Time base of the incoming packets.
     time_base: Rational,
+    /// Reference canvas for position side data, `(width, height)`; zero
+    /// entries mean unknown.
+    canvas: (u32, u32),
+    /// `STYLE` block contents written between the header and the cues.
+    styles: Vec<String>,
 }
 
 impl WebVttMuxer {
@@ -23,6 +37,15 @@ impl WebVttMuxer {
     pub fn new() -> Self {
         Self {
             time_base: MS_TIME_BASE,
+            canvas: (0, 0),
+            styles: Vec::new(),
+        }
+    }
+
+    /// Add a `STYLE` block unless the same block is already queued.
+    fn add_style(&mut self, style: &str) {
+        if !style.is_empty() && !self.styles.iter().any(|s| s == style) {
+            self.styles.push(style.to_string());
         }
     }
 }
@@ -61,13 +84,131 @@ fn c_string(data: &[u8]) -> &[u8] {
     }
 }
 
+/// Read one little-endian `int` from a position side data blob.
+fn read_i32(data: &[u8], offset: usize) -> i32 {
+    let mut bytes = [0u8; 4];
+    bytes.copy_from_slice(&data[offset..offset + 4]);
+    i32::from_le_bytes(bytes)
+}
+
+/// `value` as a rounded percentage of `total`, clamped to `0..=100`.
+fn percent(value: i64, total: u32) -> i64 {
+    let total = i64::from(total);
+    let value = value.clamp(0, total);
+    (value * 100 + total / 2) / total
+}
+
+/// Map FFmpeg's subtitle position rectangle (`x1, y1, x2, y2`, `-1` when
+/// unset) to WebVTT cue settings.
+///
+/// `position` is the anchor the `align` setting refers to: the left edge for
+/// `align:start`, the right edge for `align:end` and the center otherwise.
+/// `line` is the top of the rectangle, matching WebVTT's default
+/// `line-align:start`.
+fn position_settings(packet: &Packet, canvas: (u32, u32)) -> Option<String> {
+    let (width, height) = canvas;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let position = side_data(packet, PacketSideDataType::SubtitlePosition)?;
+    if position.data.len() != 16 {
+        return None;
+    }
+    let x1 = i64::from(read_i32(&position.data, 0));
+    let y1 = i64::from(read_i32(&position.data, 4));
+    let x2 = i64::from(read_i32(&position.data, 8));
+    let y2 = i64::from(read_i32(&position.data, 12));
+
+    let horizontal = match (x1 >= 0, x2 >= 0) {
+        (true, true) => {
+            let center = (x1 + x2) / 2;
+            let width = i64::from(width);
+            Some(if center * 3 < width {
+                ("start", x1)
+            } else if center * 3 > width * 2 {
+                ("end", x2)
+            } else {
+                ("center", center)
+            })
+        }
+        (true, false) => Some(("start", x1)),
+        (false, true) => Some(("end", x2)),
+        (false, false) => None,
+    };
+    let line = if y1 >= 0 {
+        Some(y1)
+    } else if y2 >= 0 {
+        Some(y2)
+    } else {
+        None
+    };
+
+    let mut settings = Vec::new();
+    if let Some((align, _)) = horizontal {
+        settings.push(format!("align:{align}"));
+    }
+    if let Some(line) = line {
+        settings.push(format!("line:{}%", percent(line, height)));
+    }
+    if let Some((_, anchor)) = horizontal {
+        settings.push(format!("position:{}%", percent(anchor, width)));
+    }
+    if settings.is_empty() {
+        None
+    } else {
+        Some(settings.join(" "))
+    }
+}
+
+/// Escape `-->` in cue text as `--&gt;`.
+///
+/// WebVTT forbids the raw sequence inside a cue payload, and `&gt;` is the
+/// character reference a WebVTT parser turns back into `>`.
+fn escape_cue_text(data: &[u8]) -> Cow<'_, [u8]> {
+    if !data.windows(3).any(|window| window == b"-->") {
+        return Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(data.len() + 8);
+    let mut i = 0;
+    while i < data.len() {
+        if data[i..].starts_with(b"-->") {
+            out.extend_from_slice(b"--&gt;");
+            i += 3;
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Parse a `WIDTHxHEIGHT` canvas option.
+fn parse_canvas(value: &str) -> Option<(u32, u32)> {
+    let (width, height) = value.split_once(['x', 'X'])?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+}
+
 impl Muxer for WebVttMuxer {
     fn write_header(&mut self, io: &mut BufferedIo, streams: &[Stream]) -> Result<()> {
         // avpriv_set_pts_info(s, 64, 1, 1000)
         if let Some(stream) = streams.first() {
             self.time_base = stream.time_base;
+            if self.canvas == (0, 0) {
+                self.canvas = (stream.codec_params.width, stream.codec_params.height);
+            }
+            if let Some(style) = stream.metadata.get("webvtt_style") {
+                self.add_style(style);
+            }
         }
-        io.write_bytes(b"WEBVTT\n")
+        io.write_bytes(b"WEBVTT\n")?;
+        for style in &self.styles {
+            io.write_bytes(b"\nSTYLE\n")?;
+            io.write_bytes(style.as_bytes())?;
+            if !style.ends_with('\n') {
+                io.write_bytes(b"\n")?;
+            }
+        }
+        Ok(())
     }
 
     fn write_packet(&mut self, io: &mut BufferedIo, packet: &Packet) -> Result<()> {
@@ -91,20 +232,44 @@ impl Muxer for WebVttMuxer {
         write_time(&mut times, end);
         io.write_bytes(times.as_bytes())?;
 
-        if let Some(settings) = side_data(packet, PacketSideDataType::WebvttSettings) {
-            let settings = c_string(&settings.data);
-            if !settings.is_empty() {
-                io.write_bytes(b" ")?;
-                io.write_bytes(settings)?;
-            }
+        let explicit = side_data(packet, PacketSideDataType::WebvttSettings)
+            .map(|settings| c_string(&settings.data))
+            .filter(|settings| !settings.is_empty());
+        let generated = position_settings(packet, self.canvas);
+        if let Some(settings) = explicit {
+            io.write_bytes(b" ")?;
+            io.write_bytes(settings)?;
+        } else if let Some(settings) = generated {
+            io.write_bytes(b" ")?;
+            io.write_bytes(settings.as_bytes())?;
         }
 
         io.write_bytes(b"\n")?;
-        io.write_bytes(packet.data.data())?;
+        io.write_bytes(&escape_cue_text(packet.data.data()))?;
         io.write_bytes(b"\n")
     }
 
     fn write_trailer(&mut self, _io: &mut BufferedIo) -> Result<()> {
+        Ok(())
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "canvas" => {
+                self.canvas = parse_canvas(value).ok_or(Error::InvalidArgument)?;
+                Ok(())
+            }
+            _ => {
+                warn!(key, "unknown WebVTT muxer option");
+                Ok(())
+            }
+        }
+    }
+
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
+        if key.eq_ignore_ascii_case("webvtt_style") {
+            self.add_style(value);
+        }
         Ok(())
     }
 }
@@ -146,6 +311,27 @@ mod tests {
         subtitle_stream(CodecId::SubWebvtt, Rational::new(1, 1000), &[])
     }
 
+    /// A stream with a reference canvas, as a video stream would provide.
+    fn canvas_stream(width: u32, height: u32) -> Stream {
+        let mut stream = stream();
+        stream.codec_params.width = width;
+        stream.codec_params.height = height;
+        stream
+    }
+
+    fn position_packet(values: [i32; 4]) -> Packet {
+        let mut packet = subtitle_packet(b"pos", 0, 1000);
+        let data = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        packet.side_data.push(PacketSideData {
+            data_type: PacketSideDataType::SubtitlePosition,
+            data,
+        });
+        packet
+    }
+
     #[test]
     fn header_only() {
         let out = mux(&mut WebVttMuxer::new(), &[stream()], &[]);
@@ -154,8 +340,6 @@ mod tests {
 
     #[test]
     fn writes_cues_with_identifier_and_settings() {
-        use oxmpeg_core::packet::PacketSideData;
-
         let mut first = subtitle_packet(b"Hello", 1000, 2000);
         first.side_data.push(PacketSideData {
             data_type: PacketSideDataType::WebvttIdentifier,
@@ -195,6 +379,145 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "WEBVTT\n\n00:01.000 --> 00:01.500\nx\n"
+        );
+    }
+
+    #[test]
+    fn position_side_data_becomes_cue_settings() {
+        // Centered horizontally, near the bottom.
+        let out = mux(
+            &mut WebVttMuxer::new(),
+            &[canvas_stream(1000, 1000)],
+            &[position_packet([100, 600, 500, 700])],
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\n00:00.000 --> 00:01.000 align:start line:60% position:10%\npos\n"
+        );
+    }
+
+    #[test]
+    fn position_alignment_follows_the_rectangle_center() {
+        let mux_one = |values| {
+            let out = mux(
+                &mut WebVttMuxer::new(),
+                &[canvas_stream(1000, 1000)],
+                &[position_packet(values)],
+            );
+            String::from_utf8(out).unwrap()
+        };
+        // Center at 500 -> align:center, position at the center.
+        assert!(mux_one([400, 600, 600, 700]).contains("align:center line:60% position:50%"));
+        // Center at 900 -> align:end, position at the right edge.
+        assert!(mux_one([800, 600, 1000, 700]).contains("align:end line:60% position:100%"));
+    }
+
+    #[test]
+    fn position_with_partial_rectangle() {
+        // Only x1/y1 present: left edge and top line.
+        let out = mux(
+            &mut WebVttMuxer::new(),
+            &[canvas_stream(1000, 500)],
+            &[position_packet([250, 125, -1, -1])],
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\n00:00.000 --> 00:01.000 align:start line:25% position:25%\npos\n"
+        );
+    }
+
+    #[test]
+    fn position_is_ignored_without_a_canvas_or_valid_data() {
+        // No canvas on the stream.
+        let out = mux(
+            &mut WebVttMuxer::new(),
+            &[stream()],
+            &[position_packet([0, 0, 10, 10])],
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\n00:00.000 --> 00:01.000\npos\n"
+        );
+
+        // Truncated position side data.
+        let mut packet = subtitle_packet(b"pos", 0, 1000);
+        packet.side_data.push(PacketSideData {
+            data_type: PacketSideDataType::SubtitlePosition,
+            data: vec![0; 8],
+        });
+        let out = mux(
+            &mut WebVttMuxer::new(),
+            &[canvas_stream(1000, 1000)],
+            &[packet],
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\n00:00.000 --> 00:01.000\npos\n"
+        );
+    }
+
+    #[test]
+    fn explicit_settings_win_over_position() {
+        let mut packet = position_packet([100, 600, 500, 700]);
+        packet.side_data.push(PacketSideData {
+            data_type: PacketSideDataType::WebvttSettings,
+            data: b"align:end".to_vec(),
+        });
+        let out = mux(
+            &mut WebVttMuxer::new(),
+            &[canvas_stream(1000, 1000)],
+            &[packet],
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\n00:00.000 --> 00:01.000 align:end\npos\n"
+        );
+    }
+
+    #[test]
+    fn canvas_option_overrides_the_stream_size() {
+        let mut muxer = WebVttMuxer::new();
+        muxer.set_option("canvas", "200x100").unwrap();
+        let out = mux(
+            &mut muxer,
+            &[canvas_stream(1000, 1000)],
+            &[position_packet([50, 25, 50, 50])],
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\n00:00.000 --> 00:01.000 align:start line:25% position:25%\npos\n"
+        );
+        assert!(parse_canvas("nope").is_none());
+    }
+
+    #[test]
+    fn escapes_arrow_inside_cue_text() {
+        let packets = [
+            subtitle_packet(b"a --> b", 0, 1000),
+            subtitle_packet(b"no arrow", 1000, 1000),
+        ];
+        let out = mux(&mut WebVttMuxer::new(), &[stream()], &packets);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\n00:00.000 --> 00:01.000\na --&gt; b\n\
+             \n00:01.000 --> 00:02.000\nno arrow\n"
+        );
+    }
+
+    #[test]
+    fn style_blocks_from_stream_and_container_metadata() {
+        let mut stream = stream();
+        stream.metadata.set("webvtt_style", "::cue { color: red }");
+        let mut muxer = WebVttMuxer::new();
+        muxer
+            .set_metadata("webvtt_style", "::cue(b) { font-weight: bold }")
+            .unwrap();
+        let out = mux(&mut muxer, &[stream], &[subtitle_packet(b"x", 0, 1000)]);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\nSTYLE\n::cue(b) { font-weight: bold }\n\
+             \nSTYLE\n::cue { color: red }\n\
+             \n00:00.000 --> 00:01.000\nx\n"
         );
     }
 
