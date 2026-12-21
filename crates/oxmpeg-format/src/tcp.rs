@@ -9,7 +9,7 @@
 //! `tcp_nodelay`.
 //!
 //! Like FFmpeg (`h->is_streamed = 1`), the stream is not seekable and has no
-//! known size. Blocking transfers wake up every [`POLL_INTERVAL`] to observe
+//! known size. Blocking transfers wake up every `POLL_INTERVAL` to observe
 //! [`Interrupt`], so a cancelled read returns [`Error::Interrupted`] promptly.
 //! The interrupt handle is installed after [`Protocol::open`] returns, so
 //! connecting and accepting are bounded by the timeout options instead,

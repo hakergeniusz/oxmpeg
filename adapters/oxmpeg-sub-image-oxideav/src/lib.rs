@@ -6,7 +6,7 @@
 //!
 //! # CREDITS.md provenance note
 //!
-//! `oxideav-sub-image` 0.0.9 (MIT, https://github.com/OxideAV/oxideav-sub-image,
+//! `oxideav-sub-image` 0.0.9 (MIT, <https://github.com/OxideAV/oxideav-sub-image>,
 //! author Mark Karpeles) is used as a Cargo dependency only. This adapter
 //! crate is LGPL-2.1-or-later. The upstream crate decodes PGS (`.sup`), DVB
 //! subtitles and VobSub to RGBA video frames; it encodes PGS and DVB

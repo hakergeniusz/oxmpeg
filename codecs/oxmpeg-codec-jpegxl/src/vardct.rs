@@ -117,7 +117,7 @@ pub struct QuantizerInfo {
     pub inv_global_scale: f32,
     pub inv_quant_dc: f32,
     /// DC dequantization multipliers per XYB channel:
-    /// inv_quant_dc * dc_quant[c] (libjxl Quantizer::MulDC).
+    /// `inv_quant_dc * dc_quant[c]` (libjxl Quantizer::MulDC).
     pub mul_dc: [f32; 3],
 }
 
@@ -151,7 +151,7 @@ pub struct ColorCorrelationInfo {
     pub base_correlation_b: f32,
     pub ytox_dc: i32,
     pub ytob_dc: i32,
-    /// DCFactors()[0] and [2]: ratios applied to dequantized Y.
+    /// `DCFactors()[0]` and `[2]`: ratios applied to dequantized Y.
     pub dc_factor_x: f32,
     pub dc_factor_b: f32,
 }
@@ -620,7 +620,7 @@ fn decode_coeff_orders(
 #[derive(Debug, Clone, PartialEq)]
 pub struct DctWeightParamsInfo {
     pub num_bands: usize,
-    /// [channel][band], only the first num_bands entries per channel are set.
+    /// `[channel][band]`, only the first num_bands entries per channel are set.
     pub bands: [[f32; 16]; 3],
 }
 
@@ -638,7 +638,7 @@ pub struct QuantEncodingInfo {
     pub dct_params: DctWeightParamsInfo,
     pub dct_params_afv_4x4: DctWeightParamsInfo,
     pub qraw_den: f32,
-    /// RAW table values in [c][y][x] order (empty unless mode == RAW).
+    /// RAW table values in `[c][y][x]` order (empty unless mode == RAW).
     pub qraw_table: Vec<i32>,
 }
 

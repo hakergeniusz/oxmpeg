@@ -27,7 +27,7 @@ pub struct CoeffState {
     /// FFmpeg layout: `[6][4][16]` - 6 planes, 4 blocks each.
     pub blocks: [[[i16; 16]; 4]; 6],
     pub block_dc: [i16; 16],
-    /// non_zero_count_cache[6][4]
+    /// `non_zero_count_cache[6][4]`
     pub nz: [[u8; 4]; 6],
 }
 

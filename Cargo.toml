@@ -122,9 +122,7 @@ version = "0.4.0"
 edition = "2024"
 rust-version = "1.95"
 license = "LGPL-2.1-or-later"
-description = "Rust rewrite of FFmpeg"
 repository = "https://github.com/hakergeniusz/oxmpeg"
-readme = "README.md"
 keywords = ["video", "ffmpeg", "h264", "codec", "multimedia"]
 categories = ["multimedia::video", "multimedia::encoding"]
 
@@ -146,7 +144,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 cc = "1"
 
 cpal = "0.17"
-minifb = "0.28"
 pollster = "0.4"
 ringbuf = "0.5.2"
 wgpu = "29"
@@ -168,7 +165,6 @@ oxmpeg-encoder-h264 = { path = "codecs/oxmpeg-encoder-h264", version = "0.4.0" }
 oxmpeg-encoder-hevc = { path = "codecs/oxmpeg-encoder-hevc", version = "0.4.0" }
 oxmpeg-encoder-vp9 = { path = "codecs/oxmpeg-encoder-vp9", version = "0.4.0" }
 oxmpeg-encoder-vp8 = { path = "codecs/oxmpeg-encoder-vp8", version = "0.4.0" }
-oxmpeg-encoder-av1 = { path = "codecs/oxmpeg-encoder-av1", version = "0.4.0" }
 oxmpeg-encoder-mjpeg = { path = "codecs/oxmpeg-encoder-mjpeg", version = "0.4.0" }
 oxmpeg-format-h264 = { path = "formats/oxmpeg-format-h264", version = "0.4.0" }
 oxmpeg-format-mp4 = { path = "formats/oxmpeg-format-mp4", version = "0.4.0" }
@@ -258,7 +254,6 @@ oxmpeg-format-ogg = { path = "formats/oxmpeg-format-ogg", version = "0.4.0" }
 oxmpeg-bsf-h264-mp4toannexb = { path = "codecs/oxmpeg-bsf-h264-mp4toannexb", version = "0.4.0" }
 oxmpeg-bsf-hevc-mp4toannexb = { path = "codecs/oxmpeg-bsf-hevc-mp4toannexb", version = "0.4.0" }
 oxmpeg-bsf-aac-adtstoasc = { path = "codecs/oxmpeg-bsf-aac-adtstoasc", version = "0.4.0" }
-oxmpeg-bsf-vp9-superframe = { path = "codecs/oxmpeg-bsf-vp9-superframe", version = "0.4.0" }
 oxmpeg-bsf-vp9-superframe-split = { path = "codecs/oxmpeg-bsf-vp9-superframe-split", version = "0.4.0" }
 oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.4.0" }
 oxmpeg-codec-vorbis = { path = "codecs/oxmpeg-codec-vorbis", version = "0.4.0" }

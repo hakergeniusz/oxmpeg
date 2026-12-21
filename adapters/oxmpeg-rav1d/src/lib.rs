@@ -19,7 +19,7 @@
 //!   the upscaled picture. (FFmpeg's native AV1 decoder instead uses the coded
 //!   `frame_width_minus_1`, i.e. it does not upscale.)
 //! - Film grain is synthesized because `Dav1dSettings::apply_grain` is
-//!   enabled in [`Rav1dDecoderWrapper::new`], matching FFmpeg's libdav1d
+//!   enabled in `Rav1dDecoderWrapper::new`, matching FFmpeg's libdav1d
 //!   wrapper default. FFmpeg's native AV1 decoder exports grain as frame side
 //!   data instead of applying it.
 //!

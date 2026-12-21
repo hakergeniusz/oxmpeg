@@ -6,7 +6,7 @@
 //!
 //! # CREDITS.md provenance note
 //!
-//! `oxideav-ass` 0.0.11 (MIT, https://github.com/OxideAV/oxideav-ass, author
+//! `oxideav-ass` 0.0.11 (MIT, <https://github.com/OxideAV/oxideav-ass>, author
 //! Mark Karpeles) is used as a Cargo dependency only. It also depends on
 //! `oxideav-subtitle` (MIT) for the shared `SubtitleCue` IR and the
 //! `segments_to_ass_text` writer used here. Both are built with default

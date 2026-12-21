@@ -7,17 +7,17 @@
 use crate::types::{CompPredMode, MvCompProbs, ProbContext};
 
 /// Type alias for the 6-dimensional coefficient probability array (3 probs per entry).
-/// Dimensions: [tx_size(4)][block_type(2)][intra(2)][band(6)][ctx(6)][3].
+/// Dimensions: `[tx_size(4)][block_type(2)][intra(2)][band(6)][ctx(6)][3]`.
 #[allow(clippy::type_complexity)]
 pub type CoefProbArray = [[[[[[u8; 3]; 6]; 6]; 2]; 2]; 4];
 
 /// Type alias for the 6-dimensional coefficient count array (3 counts per entry).
-/// Dimensions: [tx_size(4)][block_type(2)][intra(2)][band(6)][ctx(6)][3].
+/// Dimensions: `[tx_size(4)][block_type(2)][intra(2)][band(6)][ctx(6)][3]`.
 #[allow(clippy::type_complexity)]
 pub type CoefCountArray = [[[[[[u32; 3]; 6]; 6]; 2]; 2]; 4];
 
 /// Type alias for the 6-dimensional eob count array (2 counts per entry).
-/// Dimensions: [tx_size(4)][block_type(2)][intra(2)][band(6)][ctx(6)][2].
+/// Dimensions: `[tx_size(4)][block_type(2)][intra(2)][band(6)][ctx(6)][2]`.
 #[allow(clippy::type_complexity)]
 pub type EobCountArray = [[[[[[u32; 2]; 6]; 6]; 2]; 2]; 4];
 
