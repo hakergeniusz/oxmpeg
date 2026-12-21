@@ -299,6 +299,22 @@ decodes the video and checksums the raw YUV output.
 (matching FFmpeg's `-c copy`). The output format matches FFmpeg's header lines
 (`#codec_id 0: rawvideo`, `#dimensions 0: WxH`, `#sar 0: N/D`).
 
+### Error concealment (damaged streams)
+
+**FFmpeg**: `ff_er_frame_end()` marks undecoded/errored MBs, guesses motion
+vectors from the neighbors (`guess_mv`), reconstructs each concealed MB through
+the normal inter path against `ref_list[0][0]`, falls back to intra DC
+prediction when no reference exists, and applies its own block filter.
+
+**Oxmpeg**: Fills undecoded MBs by copying the co-located MB of the first L0
+(or L1) reference with a zero motion vector, or with a DC fill from decoded
+neighbors when there is no usable reference. Field pictures are skipped,
+matching FFmpeg. There is no MV guessing and no ER block filter.
+
+**Impact**: On damaged test streams the concealed output is not bit-identical
+to FFmpeg's, but measured luma PSNR against the pristine decode is equal or
+higher on every tested vector.
+
 ## Adler-32 Checksum
 
 **FFmpeg**: Initializes Adler-32 with `s1=0, s2=0` (non-standard, differs

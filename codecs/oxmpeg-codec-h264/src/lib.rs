@@ -11,6 +11,7 @@ pub mod cabac;
 pub mod cabac_tables;
 pub mod cavlc;
 pub mod cavlc_tables;
+pub mod conceal;
 pub mod deblock;
 pub mod decoder;
 pub mod dequant;
