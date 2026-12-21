@@ -11,6 +11,11 @@ use std::path::Path;
 use std::process::Command;
 
 fn run_sub_test(fixture: &str) -> String {
+    run_sub_test_with_args(fixture, &[])
+}
+
+/// Run `--sub-test` with extra display options and return stderr.
+fn run_sub_test_with_args(fixture: &str, args: &[&str]) -> String {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data")
         .join(fixture);
@@ -19,6 +24,7 @@ fn run_sub_test(fixture: &str) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_oxmpeg-play"))
         .arg(&fixture)
         .arg("--sub-test")
+        .args(args)
         .output()
         .expect("spawn oxmpeg-play");
 
@@ -70,5 +76,37 @@ fn player_draws_bitmap_subtitles_headless() {
     assert!(
         summary_value(&stderr, "frames_with_subtitles") > 0,
         "bitmap overlays must be drawn onto video frames: {stderr}"
+    );
+}
+
+#[test]
+fn sub_display_options_are_accepted_headless() {
+    let stderr = run_sub_test_with_args(
+        "subtitles.mkv",
+        &[
+            "--sub-font-scale",
+            "2",
+            "--sub-color",
+            "#FF0000",
+            "--sub-position",
+            "top",
+            "--sub-delay",
+            "200",
+        ],
+    );
+    assert!(summary_value(&stderr, "cues") > 0);
+}
+
+#[test]
+fn out_of_range_sub_font_scale_is_rejected() {
+    let output = Command::new(env!("CARGO_BIN_EXE_oxmpeg-play"))
+        .args(["unused.mkv", "--sub-font-scale", "9"])
+        .output()
+        .expect("spawn oxmpeg-play");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("between 0.5 and 3"),
+        "missing range error: {stderr}"
     );
 }

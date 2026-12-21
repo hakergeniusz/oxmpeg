@@ -30,6 +30,71 @@ pub enum CueContent {
     ClearBitmap,
 }
 
+/// Presentation overrides for the subtitle overlay.
+///
+/// The default value reproduces the original rendering exactly: font scale
+/// derived from the frame height, white glyphs, bottom-centred box and no
+/// timing shift. Scale, colour and position affect text cues; the delay
+/// shifts every cue, and bitmap subtitles keep their authored colours and
+/// placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubtitleStyle {
+    /// Multiplier on the frame-derived font scale (1.0 = default).
+    pub font_scale: f32,
+    /// Primary glyph colour as RGB; `None` keeps the frame's white.
+    pub color: Option<[u8; 3]>,
+    /// Vertical anchor of the text box.
+    pub position: SubPosition,
+    /// Shift added to cue times in seconds: positive values show cues later.
+    pub delay: f64,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            font_scale: 1.0,
+            color: None,
+            position: SubPosition::Bottom,
+            delay: 0.0,
+        }
+    }
+}
+
+/// Vertical anchor for the text subtitle box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubPosition {
+    /// Above the bottom edge, the default.
+    Bottom,
+    /// Below the top edge, one margin in.
+    Top,
+    /// Top edge at this luma row, clamped to the frame.
+    Row(u32),
+}
+
+impl SubPosition {
+    /// Parse the `--sub-position` value: `bottom`, `top` or a row number.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "bottom" => Some(Self::Bottom),
+            "top" => Some(Self::Top),
+            other => other.parse().ok().map(Self::Row),
+        }
+    }
+}
+
+/// Parse a `#RRGGBB` colour.
+pub fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ])
+}
+
 /// A decoded bitmap subtitle, cropped to its painted area.
 ///
 /// The decoders compose objects onto a canvas: for PGS and DVB that canvas is
@@ -153,25 +218,31 @@ pub fn insert_cue(cues: &mut Vec<SubtitleCue>, cue: SubtitleCue) {
     cues.sort_by(|a, b| a.start.total_cmp(&b.start));
 }
 
-/// Draw every cue active at `frame.pts_sec` over the frame, returning the
-/// rectangle drawn (the union when several overlays applied).
-pub fn overlay_subtitles(frame: &mut VideoFrame, cues: &[SubtitleCue]) -> Option<OverlayRect> {
+/// Draw every cue active at the (delayed) frame position with presentation
+/// overrides, returning the rectangle drawn.
+pub fn overlay_subtitles_with_style(
+    frame: &mut VideoFrame,
+    cues: &[SubtitleCue],
+    style: &SubtitleStyle,
+) -> Option<OverlayRect> {
     let mut drawn: Option<OverlayRect> = None;
+    // A positive delay shows cues later, so compare against an earlier time.
+    let pts = frame.pts_sec - style.delay;
 
-    let text = active_text(cues, frame.pts_sec);
+    let text = active_text(cues, pts);
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
     if !lines.is_empty()
-        && let Some(rect) = draw_lines(frame, &lines)
+        && let Some(rect) = draw_lines(frame, &lines, style)
     {
         drawn = Some(rect);
     }
 
     for cue in cues {
-        if frame.pts_sec < cue.start || frame.pts_sec >= cue.end {
+        if pts < cue.start || pts >= cue.end {
             continue;
         }
         if let CueContent::Bitmap(bitmap) = &cue.content
@@ -257,15 +328,28 @@ fn clean_cue_text(raw: &str) -> String {
     out
 }
 
-/// Lay out and draw the lines, bottom-centered.
-fn draw_lines(frame: &mut VideoFrame, lines: &[&str]) -> Option<OverlayRect> {
+/// How a glyph pixel is painted: the default luma-only white, or an explicit
+/// YUV triple from `--sub-color`.
+#[derive(Debug, Clone, Copy)]
+enum GlyphPaint {
+    Luma(u8),
+    Color(u8, u8, u8),
+}
+
+/// Lay out and draw the lines, anchored according to `style`.
+fn draw_lines(
+    frame: &mut VideoFrame,
+    lines: &[&str],
+    style: &SubtitleStyle,
+) -> Option<OverlayRect> {
     let width = frame.width;
     let height = frame.height;
     if width == 0 || height == 0 {
         return None;
     }
 
-    let scale = (height / 180).clamp(1, 6);
+    let base_scale = (height / 180).clamp(1, 6) as f32;
+    let scale = (base_scale * style.font_scale).round().clamp(1.0, 18.0) as u32;
     let glyph_h = 7 * scale;
     let advance = 6 * scale;
     let line_h = glyph_h + 2 * scale;
@@ -282,12 +366,28 @@ fn draw_lines(frame: &mut VideoFrame, lines: &[&str]) -> Option<OverlayRect> {
     let box_h = text_h.saturating_add(2 * pad).min(height);
     let box_x = width.saturating_sub(box_w) / 2;
     let margin = (height / 16).max(4);
-    let box_y = height.saturating_sub(box_h.saturating_add(margin));
+    let max_y = height.saturating_sub(box_h);
+    let box_y = match style.position {
+        SubPosition::Bottom => height.saturating_sub(box_h.saturating_add(margin)),
+        SubPosition::Top => margin.min(max_y),
+        SubPosition::Row(row) => row.min(max_y),
+    };
 
     let (bg, fg) = if frame.full_range != 0 {
-        (0u8, 255u8)
+        (0u8, GlyphPaint::Luma(255))
     } else {
-        (16u8, 235u8)
+        (16u8, GlyphPaint::Luma(235))
+    };
+    let fg = match style.color {
+        Some([r, g, b]) => {
+            let (y, u, v) = rgb_to_yuv(r, g, b, frame.color_matrix, frame.full_range != 0);
+            GlyphPaint::Color(
+                y.round().clamp(0.0, 255.0) as u8,
+                u.round().clamp(0.0, 255.0) as u8,
+                v.round().clamp(0.0, 255.0) as u8,
+            )
+        }
+        None => fg,
     };
 
     // Dark box behind the text so it stays readable over any picture.
@@ -323,6 +423,12 @@ fn draw_lines(frame: &mut VideoFrame, lines: &[&str]) -> Option<OverlayRect> {
 
 /// Fill the same rectangle in luma and both chroma planes (chroma neutral).
 fn fill_yuv_rect(frame: &mut VideoFrame, rect: Rect, luma: u8) {
+    fill_yuv_rect_color(frame, rect, luma, 128, 128);
+}
+
+/// Fill the same rectangle in luma and both chroma planes with an explicit
+/// YUV colour (used by `--sub-color`).
+fn fill_yuv_rect_color(frame: &mut VideoFrame, rect: Rect, luma: u8, u: u8, v: u8) {
     let (width, height) = (frame.width, frame.height);
     fill_plane(&mut frame.y_data, width, height, rect, luma);
     let cw = width / 2;
@@ -333,8 +439,8 @@ fn fill_yuv_rect(frame: &mut VideoFrame, rect: Rect, luma: u8) {
         w: rect.w.div_ceil(2),
         h: rect.h.div_ceil(2),
     };
-    fill_plane(&mut frame.u_data, cw, ch, chroma, 128);
-    fill_plane(&mut frame.v_data, cw, ch, chroma, 128);
+    fill_plane(&mut frame.u_data, cw, ch, chroma, u);
+    fill_plane(&mut frame.v_data, cw, ch, chroma, v);
 }
 
 /// Pixel rectangle, clipped to the plane it is drawn into.
@@ -364,21 +470,21 @@ fn fill_plane(plane: &mut [u8], stride: u32, rows: u32, rect: Rect, value: u8) {
     }
 }
 
-fn draw_glyph(frame: &mut VideoFrame, ch: char, x: u32, y: u32, scale: u32, luma: u8) {
+fn draw_glyph(frame: &mut VideoFrame, ch: char, x: u32, y: u32, scale: u32, paint: GlyphPaint) {
     let rows = glyph(ch);
     for (row, bits) in rows.iter().enumerate() {
         for col in 0..5u32 {
             if bits & (0x10 >> col) != 0 {
-                fill_yuv_rect(
-                    frame,
-                    Rect {
-                        x: x + col * scale,
-                        y: y + row as u32 * scale,
-                        w: scale,
-                        h: scale,
-                    },
-                    luma,
-                );
+                let rect = Rect {
+                    x: x + col * scale,
+                    y: y + row as u32 * scale,
+                    w: scale,
+                    h: scale,
+                };
+                match paint {
+                    GlyphPaint::Luma(luma) => fill_yuv_rect(frame, rect, luma),
+                    GlyphPaint::Color(y, u, v) => fill_yuv_rect_color(frame, rect, y, u, v),
+                }
             }
         }
     }
@@ -705,6 +811,24 @@ mod tests {
         }
     }
 
+    /// Draw with the default style, the pre-option behaviour.
+    fn overlay(frame: &mut VideoFrame, cues: &[SubtitleCue]) -> Option<OverlayRect> {
+        overlay_subtitles_with_style(frame, cues, &SubtitleStyle::default())
+    }
+
+    /// Whether the 2x2 chroma sample covering pixel `(x, y)` lies fully
+    /// outside the box's chroma footprint. Chroma is subsampled, so for an
+    /// odd luma edge the painted chroma rect can reach one sample beyond it.
+    fn chroma_sample_outside(rect: OverlayRect, x: u32, y: u32) -> bool {
+        let (cx, cy) = (x / 2, y / 2);
+        let (x0, y0) = (rect.x / 2, rect.y / 2);
+        let (x1, y1) = (
+            (rect.x + rect.width).div_ceil(2),
+            (rect.y + rect.height).div_ceil(2),
+        );
+        cx < x0 || cx >= x1 || cy < y0 || cy >= y1
+    }
+
     /// Solid `w x h` RGBA block with the given color and alpha.
     fn block(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
         rgba.iter()
@@ -741,17 +865,17 @@ mod tests {
 
         let mut before = test_frame(64, 48);
         before.pts_sec = 0.4;
-        assert!(overlay_subtitles(&mut before, &cues).is_none());
+        assert!(overlay(&mut before, &cues).is_none());
         assert!(before.y_data.iter().all(|&p| p == 128), "before window");
         assert!(before.u_data.iter().all(|&p| p == 200), "before window");
 
         let mut during = test_frame(64, 48);
         during.pts_sec = 1.0;
-        assert!(overlay_subtitles(&mut during, &cues).is_some());
+        assert!(overlay(&mut during, &cues).is_some());
 
         let mut after = test_frame(64, 48);
         after.pts_sec = 1.5; // end is exclusive
-        assert!(overlay_subtitles(&mut after, &cues).is_none());
+        assert!(overlay(&mut after, &cues).is_none());
         assert!(after.y_data.iter().all(|&p| p == 128), "after window");
     }
 
@@ -759,7 +883,7 @@ mod tests {
     fn overlay_changes_pixels_only_inside_the_text_box() {
         let mut frame = test_frame(64, 48);
         frame.pts_sec = 1.0;
-        let bbox = overlay_subtitles(&mut frame, &[cue(0.5, 1.5, "HI")]).expect("active cue");
+        let bbox = overlay(&mut frame, &[cue(0.5, 1.5, "HI")]).expect("active cue");
 
         assert!(bbox.width > 0 && bbox.height > 0);
         assert!(bbox.x + bbox.width <= frame.width);
@@ -806,12 +930,12 @@ mod tests {
         let mut frame = test_frame(128, 96);
         frame.pts_sec = 1.0;
         let cues = [cue(0.0, 2.0, "FIRST"), cue(1.0, 3.0, "SECOND")];
-        let bbox = overlay_subtitles(&mut frame, &cues).expect("two active cues");
+        let bbox = overlay(&mut frame, &cues).expect("two active cues");
         // Two lines are taller than one.
         let single = {
             let mut f = test_frame(128, 96);
             f.pts_sec = 1.0;
-            overlay_subtitles(&mut f, &[cue(1.0, 3.0, "SECOND")]).unwrap()
+            overlay(&mut f, &[cue(1.0, 3.0, "SECOND")]).unwrap()
         };
         assert!(bbox.height > single.height);
     }
@@ -820,8 +944,196 @@ mod tests {
     fn empty_text_draws_nothing() {
         let mut frame = test_frame(64, 48);
         frame.pts_sec = 1.0;
-        assert!(overlay_subtitles(&mut frame, &[cue(0.5, 1.5, "   ")]).is_none());
-        assert!(overlay_subtitles(&mut frame, &[]).is_none());
+        assert!(overlay(&mut frame, &[cue(0.5, 1.5, "   ")]).is_none());
+        assert!(overlay(&mut frame, &[]).is_none());
+    }
+
+    // -- presentation options ----------------------------------------------
+
+    #[test]
+    fn default_style_matches_the_unstyled_overlay() {
+        let cues = [cue(0.5, 1.5, "HI")];
+        let mut plain = test_frame(64, 48);
+        plain.pts_sec = 1.0;
+        let mut styled = test_frame(64, 48);
+        styled.pts_sec = 1.0;
+
+        let plain_rect = overlay(&mut plain, &cues);
+        let styled_rect =
+            overlay_subtitles_with_style(&mut styled, &cues, &SubtitleStyle::default());
+
+        assert_eq!(plain_rect, styled_rect);
+        assert_eq!(plain.y_data, styled.y_data);
+        assert_eq!(plain.u_data, styled.u_data);
+        assert_eq!(plain.v_data, styled.v_data);
+    }
+
+    #[test]
+    fn font_scale_enlarges_the_text_box() {
+        let cues = [cue(0.0, 2.0, "HI")];
+        let render = |font_scale: f32| {
+            let mut frame = test_frame(128, 96);
+            frame.pts_sec = 1.0;
+            let style = SubtitleStyle {
+                font_scale,
+                ..SubtitleStyle::default()
+            };
+            let rect = overlay_subtitles_with_style(&mut frame, &cues, &style).expect("drawn");
+            (frame, rect)
+        };
+        let (_, base) = render(1.0);
+        let (scaled_frame, scaled) = render(2.0);
+        assert!(
+            scaled.width > base.width,
+            "{} <= {}",
+            scaled.width,
+            base.width
+        );
+        assert!(
+            scaled.height > base.height,
+            "{} <= {}",
+            scaled.height,
+            base.height
+        );
+
+        // The larger glyphs stay inside the reported box; everything outside
+        // it keeps the untouched frame values.
+        let mut foreground = 0usize;
+        for y in 0..scaled_frame.height {
+            for x in 0..scaled_frame.width {
+                let idx = (y * scaled_frame.width + x) as usize;
+                let inside = x >= scaled.x
+                    && x < scaled.x + scaled.width
+                    && y >= scaled.y
+                    && y < scaled.y + scaled.height;
+                if inside {
+                    if scaled_frame.y_data[idx] == 235 {
+                        foreground += 1;
+                    }
+                } else {
+                    assert_eq!(scaled_frame.y_data[idx], 128, "luma at ({x},{y})");
+                    if chroma_sample_outside(scaled, x, y) {
+                        let cidx = ((y / 2) * (scaled_frame.width / 2) + x / 2) as usize;
+                        assert_eq!(scaled_frame.u_data[cidx], 200, "chroma at ({x},{y})");
+                    }
+                }
+            }
+        }
+        assert!(foreground > 0, "no glyph pixels drawn");
+    }
+
+    #[test]
+    fn color_override_tints_glyph_chroma() {
+        let cues = [cue(0.0, 2.0, "HI")];
+        let mut plain = test_frame(64, 48);
+        plain.pts_sec = 1.0;
+        let plain_rect = overlay(&mut plain, &cues).expect("drawn");
+        // Default glyphs are luma-only: neutral chroma inside the box.
+        for y in plain_rect.y..plain_rect.y + plain_rect.height {
+            for x in plain_rect.x..plain_rect.x + plain_rect.width {
+                let cidx = ((y / 2) * 32 + x / 2) as usize;
+                assert_eq!(plain.u_data[cidx], 128);
+                assert_eq!(plain.v_data[cidx], 128);
+            }
+        }
+
+        let mut colored = test_frame(64, 48);
+        colored.pts_sec = 1.0;
+        let style = SubtitleStyle {
+            color: Some([255, 0, 0]),
+            ..SubtitleStyle::default()
+        };
+        let rect =
+            overlay_subtitles_with_style(&mut colored, &cues, &style).expect("colored drawn");
+        assert_eq!(rect, plain_rect, "colour must not move the box");
+
+        // Red glyphs raise Cr above neutral somewhere in the box.
+        let mut max_v = 0u8;
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                max_v = max_v.max(colored.v_data[((y / 2) * 32 + x / 2) as usize]);
+            }
+        }
+        assert!(max_v > 128, "cr stayed neutral: {max_v}");
+
+        // Outside the box both luma and chroma are untouched.
+        for y in 0..colored.height {
+            for x in 0..colored.width {
+                let inside = x >= rect.x
+                    && x < rect.x + rect.width
+                    && y >= rect.y
+                    && y < rect.y + rect.height;
+                if !inside {
+                    assert_eq!(colored.y_data[(y * 64 + x) as usize], 128);
+                    if chroma_sample_outside(rect, x, y) {
+                        assert_eq!(colored.u_data[((y / 2) * 32 + x / 2) as usize], 200);
+                        assert_eq!(colored.v_data[((y / 2) * 32 + x / 2) as usize], 200);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn position_anchors_the_text_box() {
+        let cues = [cue(0.0, 2.0, "HI")];
+        let render = |position| {
+            let mut frame = test_frame(64, 48);
+            frame.pts_sec = 1.0;
+            let style = SubtitleStyle {
+                position,
+                ..SubtitleStyle::default()
+            };
+            overlay_subtitles_with_style(&mut frame, &cues, &style).expect("drawn")
+        };
+        let bottom = render(SubPosition::Bottom);
+        let top = render(SubPosition::Top);
+        let row = render(SubPosition::Row(10));
+
+        assert_eq!(top.y, 4, "top margin is max(height/16, 4)");
+        assert_eq!(row.y, 10);
+        assert!(bottom.y > row.y, "bottom {} vs row {}", bottom.y, row.y);
+
+        // A row past the bottom clamps so the box stays inside the frame.
+        let clamped = render(SubPosition::Row(u32::MAX));
+        assert_eq!(clamped.y + clamped.height, 48);
+    }
+
+    #[test]
+    fn delay_shifts_the_cue_window() {
+        let cues = [cue(1.0, 2.0, "HI")];
+        let drawn = |pts: f64, delay: f64| {
+            let mut frame = test_frame(64, 48);
+            frame.pts_sec = pts;
+            let style = SubtitleStyle {
+                delay,
+                ..SubtitleStyle::default()
+            };
+            overlay_subtitles_with_style(&mut frame, &cues, &style).is_some()
+        };
+        assert!(!drawn(0.9, 0.0));
+        assert!(drawn(1.0, 0.0));
+        // +200 ms shows the cue 200 ms later.
+        assert!(!drawn(1.1, 0.2));
+        assert!(drawn(1.2, 0.2));
+        assert!(!drawn(2.2, 0.2));
+        // Negative delay shows it earlier.
+        assert!(drawn(0.9, -0.2));
+    }
+
+    #[test]
+    fn sub_position_and_color_parse_from_cli_values() {
+        assert_eq!(SubPosition::parse("bottom"), Some(SubPosition::Bottom));
+        assert_eq!(SubPosition::parse("top"), Some(SubPosition::Top));
+        assert_eq!(SubPosition::parse("12"), Some(SubPosition::Row(12)));
+        assert_eq!(SubPosition::parse("-1"), None);
+        assert_eq!(SubPosition::parse("middle"), None);
+
+        assert_eq!(parse_hex_color("#FF8000"), Some([255, 128, 0]));
+        assert_eq!(parse_hex_color("#000000"), Some([0, 0, 0]));
+        assert_eq!(parse_hex_color("FF8000"), None);
+        assert_eq!(parse_hex_color("#FF80"), None);
+        assert_eq!(parse_hex_color("#GG8000"), None);
     }
 
     // -- bitmap overlay -----------------------------------------------------
@@ -860,7 +1172,7 @@ mod tests {
         let bmp = BitmapOverlay::from_canvas(&canvas, 64, 48).expect("painted");
         let mut frame = test_frame(64, 48);
         frame.pts_sec = 1.0;
-        let rect = overlay_subtitles(&mut frame, &[bitmap_cue(0.5, 1.5, bmp)]).expect("drawn");
+        let rect = overlay(&mut frame, &[bitmap_cue(0.5, 1.5, bmp)]).expect("drawn");
         assert_eq!((rect.x, rect.y, rect.width, rect.height), (10, 20, 8, 4));
 
         for y in 0..48 {
@@ -909,7 +1221,7 @@ mod tests {
         };
         let mut frame = test_frame(64, 48);
         frame.pts_sec = 1.0;
-        assert!(overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).is_none());
+        assert!(overlay(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).is_none());
         assert!(frame.y_data.iter().all(|&p| p == 128));
         assert!(frame.u_data.iter().all(|&p| p == 200));
         assert!(frame.v_data.iter().all(|&p| p == 200));
@@ -923,7 +1235,7 @@ mod tests {
         let bmp = BitmapOverlay::from_canvas(&canvas, 16, 8).expect("painted");
         let mut frame = test_frame(16, 8);
         frame.pts_sec = 1.0;
-        overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).expect("drawn");
+        overlay(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).expect("drawn");
         // Limited-range white: Y = 235, chroma neutral.
         assert_eq!(frame.y_data[(3 * 16 + 3) as usize], 235);
         assert_eq!(frame.u_data[8 + 1], 128);
@@ -945,7 +1257,7 @@ mod tests {
         };
         let mut frame = test_frame(16, 8);
         frame.pts_sec = 1.0;
-        overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, half)]).expect("drawn");
+        overlay(&mut frame, &[bitmap_cue(0.0, 2.0, half)]).expect("drawn");
         let y = frame.y_data[0];
         // Halfway from 128 to 235.
         assert!((180..=183).contains(&y), "blended luma {y}");
@@ -958,7 +1270,7 @@ mod tests {
         let bmp = BitmapOverlay::from_canvas(&canvas, 32, 24).expect("painted");
         let mut frame = test_frame(16, 12);
         frame.pts_sec = 1.0;
-        let rect = overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).expect("drawn");
+        let rect = overlay(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).expect("drawn");
         assert_eq!((rect.x, rect.y, rect.width, rect.height), (4, 4, 2, 2));
     }
 
@@ -969,7 +1281,7 @@ mod tests {
         let bmp = BitmapOverlay::from_canvas(&canvas, 4, 2).expect("painted");
         let mut frame = test_frame(64, 48);
         frame.pts_sec = 1.0;
-        let rect = overlay_subtitles(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).expect("drawn");
+        let rect = overlay(&mut frame, &[bitmap_cue(0.0, 2.0, bmp)]).expect("drawn");
         assert_eq!((rect.x, rect.y), (30 + 1, 46));
         // Red, BT.601 limited: Y = 16 + 219 * 0.299 = 81.5, rounded.
         assert!((81..=82).contains(&frame.y_data[(46 * 64 + 31) as usize]));
