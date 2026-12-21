@@ -129,3 +129,22 @@ just a conformance regression.
   thread, after which the main test waits forever. That file is outside this
   work unit; the failure reproduces when the test is run alone and is
   unrelated to the unsafe-comment changes made here.
+
+## HEVC filter wavefront (`codecs/oxmpeg-codec-hevc/src/filter.rs`)
+
+Scope: the `unsafe` surface added for CTB-row threading of the deblock and SAO
+passes. `threading.rs` contains no unsafe code; `RowProgress` is safe atomics.
+
+| File:line | Construct | Rationale | Remaining risk |
+| --- | --- | --- | --- |
+| `filter.rs` `FilterShared` | `unsafe impl Sync for FilterShared` | The struct holds `UnsafeCell` references to the picture and the saved SAO border buffers plus a `RowProgress`. A worker owns CTB `(row, col)` exclusively after `RowProgress::wait(row, col)` returns; that wait requires the row above to have finished `col + 1` CTBs, which covers every cross-row sample, SAO parameter and saved-border segment the CTB reads or writes (FFmpeg's one-CTB delay). Writes from different workers are therefore to disjoint elements. `RowProgress` is atomic; the other payload is owned `Vec`s/integers. | Whole-struct aliasing limitation, same as `SharedPicture` below: `&mut Picture` covers the whole struct while workers touch disjoint CTBs. |
+| `filter.rs` `FilterShared::pic_mut` | `&mut **self.pic.get()` | `UnsafeCell::get` on a live `&self` is non-null/aligned and points at the picture borrowed for the scope; the returned `&mut` is bounded by `&self` and dropped before `progress.publish`. | Caller must hold the wavefront contract; `#[allow(clippy::mut_from_ref)]` documents the sole-writer capability. |
+| `filter.rs` `FilterShared::sao_h_mut`, `sao_v_mut` | `&mut *self.sao_h.get()` | As above; the caller owns its CTB's saved-border segments. Segments of different CTB rows are disjoint (`sao_h` is indexed by CTB row, `sao_v` by column and pixel row range). | Same wavefront contract. |
+
+### Known limitation
+
+The concurrent `&mut Picture` handed to different row workers is the same
+Stacked/Tree Borrows limitation documented for the H.264 `SharedPicture`: the
+row protocol prevents physical data races but not a whole-struct aliasing
+model violation. Fixing it would need per-CTB/row-scoped accessor APIs rather
+than whole-`Picture` references.
