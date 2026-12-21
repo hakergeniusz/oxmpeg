@@ -163,10 +163,12 @@ impl Muxer for WavMuxer {
             io.write_u64le(0)?; // sample count
             io.write_u32le(0)?; // table entries for non-'data' chunks
         } else {
-            // RIFF header
+            // RIFF header. Like wav_write_header() the size fields start as
+            // -1 and are patched by the trailer; on a non-seekable output
+            // they stay -1, which is what FFmpeg writes.
             io.write_bytes(b"RIFF")?;
             self.riff_size_pos = 4; // position of the size field
-            io.write_u32le(0)?; // placeholder for RIFF size
+            io.write_u32le(u32::MAX)?; // placeholder for RIFF size
             io.write_bytes(b"WAVE")?;
         }
 
@@ -187,11 +189,7 @@ impl Muxer for WavMuxer {
         // data chunk header
         io.write_bytes(b"data")?;
         self.data_size_pos = io.tell()?;
-        io.write_u32le(if self.rf64 == Rf64Mode::Always {
-            u32::MAX
-        } else {
-            0 // placeholder for data size
-        })?;
+        io.write_u32le(u32::MAX)?; // placeholder for data size
         self.data_offset = io.tell()?;
 
         io.flush()?;
