@@ -191,6 +191,7 @@ oxmpeg-ass-oxideav = { path = "adapters/oxmpeg-ass-oxideav", version = "0.4.0" }
 oxmpeg-sub-image-oxideav = { path = "adapters/oxmpeg-sub-image-oxideav", version = "0.4.0" }
 oxmpeg-nvcodec = { path = "adapters/oxmpeg-nvcodec", version = "0.4.0" }
 oxmpeg-format-tta = { path = "formats/oxmpeg-format-tta", version = "0.4.0" }
+oxmpeg-vkvideo = { path = "adapters/oxmpeg-vkvideo", version = "0.4.0" }
 
 # Pure-Rust H.264 encoder (BSD-2-Clause). `default-features = false` avoids
 # the global allocator and the unsafe accel crate; `std` keeps diagnostics.
@@ -299,6 +300,8 @@ oxmpeg-encoder-mp2 = { path = "codecs/oxmpeg-encoder-mp2", version = "0.4.0" }
 oxmpeg-encoder-flac = { path = "codecs/oxmpeg-encoder-flac", version = "0.4.0" }
 oxmpeg-encoder-mp3 = { path = "codecs/oxmpeg-encoder-mp3", version = "0.4.0" }
 oxmpeg-codec-tta = { path = "codecs/oxmpeg-codec-tta", version = "0.4.0" }
+oxmpeg-codec-jpegxl = { path = "codecs/oxmpeg-codec-jpegxl", version = "0.4.0" }
+oxmpeg-codec-vc1 = { path = "codecs/oxmpeg-codec-vc1", version = "0.4.0" }
 
 [patch.crates-io]
 # Local copy of oxideav-mpeg4video (MIT, vendored under vendor/) that adds the
