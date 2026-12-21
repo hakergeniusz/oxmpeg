@@ -9,7 +9,7 @@ use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::Chapter;
 
 use crate::hvcc;
-use crate::muxer::TrackState;
+use crate::muxer::{FragInfo, TrackState};
 
 // ---------------------------------------------------------------------------
 // Core box primitives
@@ -1045,6 +1045,82 @@ fn write_mfhd(sequence_number: u32) -> Vec<u8> {
     full_box(b"mfhd", 0, 0, &sequence_number.to_be_bytes())
 }
 
+/// Most fragment references one `sidx` can hold: `reference_count` is a
+/// 16-bit field (ISO 14496-12 8.16.3).
+const MAX_SIDX_ENTRIES: usize = u16::MAX as usize;
+
+/// Build the `sidx` segment index boxes for fragmented output
+/// (`mov_write_sidx_tag()` in movenc.c).
+///
+/// One index is written per track that has fragments, each listing every
+/// fragment of that track (version 1, 64-bit times). `header_pos` is the file
+/// offset where the boxes will be written, just past the initial `moov`; the
+/// caller shifts the fragments forward by the total index size afterwards, so
+/// `first_offset` is computed against the final layout. A track with more
+/// fragments than `reference_count` can hold gets several consecutive
+/// indexes.
+pub fn write_sidx_boxes(tracks: &[TrackState], header_pos: u64) -> Vec<Vec<u8>> {
+    struct Chunk<'a> {
+        track_id: u32,
+        timescale: u32,
+        infos: &'a [FragInfo],
+    }
+
+    let mut chunks = Vec::new();
+    for (i, track) in tracks.iter().enumerate() {
+        for infos in track.frag_infos.chunks(MAX_SIDX_ENTRIES) {
+            chunks.push(Chunk {
+                track_id: i as u32 + 1,
+                timescale: track.timescale,
+                infos,
+            });
+        }
+    }
+
+    // Box size: 12 (header, version/flags) + 4 reference_ID + 4 timescale
+    // + 8 earliest_presentation_time + 8 first_offset + 2 reserved
+    // + 2 reference_count, then 12 bytes per entry.
+    let sizes: Vec<u64> = chunks
+        .iter()
+        .map(|c| 40 + 12 * c.infos.len() as u64)
+        .collect();
+    let total: u64 = sizes.iter().sum();
+
+    let mut boxes = Vec::with_capacity(chunks.len());
+    let mut pos = header_pos;
+    for (chunk, &size) in chunks.iter().zip(&sizes) {
+        // first_offset is the distance from the byte after this box to the
+        // first referenced moof (ISO 14496-12 8.16.3). The fragments move
+        // forward by `total` when the indexes are inserted.
+        let first_moof = chunk.infos[0].moof_offset + total;
+        let first_offset = first_moof.saturating_sub(pos + size);
+
+        let mut c = Vec::with_capacity(28 + 12 * chunk.infos.len());
+        c.extend_from_slice(&chunk.track_id.to_be_bytes());
+        c.extend_from_slice(&chunk.timescale.to_be_bytes());
+        c.extend_from_slice(&(chunk.infos[0].time.max(0) as u64).to_be_bytes());
+        c.extend_from_slice(&first_offset.to_be_bytes());
+        c.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        c.extend_from_slice(&(chunk.infos.len() as u16).to_be_bytes());
+        for info in chunk.infos {
+            // reference_type 0 (media) | referenced_size. The 31-bit mask
+            // matches movenc.c, which truncates oversized fragments.
+            c.extend_from_slice(&((info.size & 0x7FFF_FFFF) as u32).to_be_bytes());
+            c.extend_from_slice(&(info.duration.min(u32::MAX as u64) as u32).to_be_bytes());
+            // starts_with_SAP | SAP_type (0 = unknown) | SAP_delta_time.
+            let sap = if info.starts_with_sap {
+                0x8000_0000u32
+            } else {
+                0
+            };
+            c.extend_from_slice(&sap.to_be_bytes());
+        }
+        boxes.push(full_box(b"sidx", 1, 0, &c));
+        pos += size;
+    }
+    boxes
+}
+
 /// Build one `moof` for the samples buffered in `tracks`.
 ///
 /// `base_data_offset` is the file position of the moof start and `moof_size`
@@ -1329,6 +1405,7 @@ mod tests {
             ass_styles: Vec::new(),
             subtitle_last_is_end: false,
             frag_samples: Vec::new(),
+            frag_infos: Vec::new(),
             start_dts: None,
             chapter_track: false,
         };
