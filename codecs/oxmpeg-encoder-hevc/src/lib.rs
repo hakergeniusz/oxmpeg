@@ -88,6 +88,11 @@
 //!   allows a `pred_weight_table` in P and B slices: each picture estimates
 //!   luma and chroma weights per reference by least squares over its coded
 //!   prediction and only signals them when they beat the identity table.
+//! - `me_subpel` (`legacy` or `full`, default `legacy`): sub-pel motion
+//!   refinement. `legacy` scores the nine quarter-pel positions of the
+//!   positive quadrant around the integer best with SSD; `full` searches the
+//!   eight half-pel neighbours and then the eight quarter-pel neighbours of
+//!   the half-pel winner with SATD, the complete HEVC sub-pel neighbourhood.
 //! - `pcm_fallback` (default on): let a CTB switch to I_PCM when it wins the
 //!   rate-distortion comparison.
 //! - `intra` (`pcm`): force every CTB to I_PCM (lossless output, all IDR).
@@ -112,5 +117,5 @@ mod sao;
 mod transform;
 
 pub use encoder::HevcEncoder;
-pub use params::EncoderParams;
+pub use params::{EncoderParams, SubpelSearch};
 pub use rate_control::{PictureKind, RateControl};

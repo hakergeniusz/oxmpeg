@@ -39,6 +39,21 @@ const LEVEL_MAX_LUMA_PS: [(u8, u64); 13] = [
     (186, 35_651_584), // 6.2
 ];
 
+/// Sub-pel motion-search policy (`me_subpel` option).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubpelSearch {
+    /// The historical refinement: nine quarter-pel positions in the positive
+    /// quadrant of the best integer vector, scored by SSD.
+    #[default]
+    Legacy,
+    /// Full refinement: the eight half-pel neighbours of the integer best,
+    /// then the eight quarter-pel neighbours of that half-pel best, both
+    /// scored by SATD. HEVC interpolates half-pel luma with an 8-tap filter
+    /// and quarter-pel with a 7-tap one, so the quarter-pel grid is only
+    /// reachable through the half-pel stage.
+    Full,
+}
+
 /// Geometry and parameter-set state shared by all pictures of a session.
 #[derive(Debug, Clone)]
 pub struct EncoderParams {
@@ -102,6 +117,8 @@ pub struct EncoderParams {
     /// residual without the transform. When on, every coded 4x4 block codes
     /// the flag bin, and the encoder picks the lower-RD of the two.
     pub transform_skip: bool,
+    /// Sub-pel motion-search policy (see [`SubpelSearch`]).
+    pub me_subpel: SubpelSearch,
 }
 
 impl EncoderParams {
@@ -167,6 +184,7 @@ impl EncoderParams {
             max_refs: 2,
             weighted_pred: false,
             transform_skip: false,
+            me_subpel: SubpelSearch::Legacy,
         })
     }
 

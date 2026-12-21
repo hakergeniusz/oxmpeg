@@ -509,6 +509,29 @@ fn p_slice_multi_frame_roundtrips() {
     }
 }
 
+/// The full sub-pel search produces a stream both decoders reconstruct
+/// identically (the option is opt-in, so no quality assertion here).
+#[test]
+fn full_subpel_search_cross_decoder() {
+    let frames = moving_clip(64, 48, 4);
+    let mut b = builder(64, 48);
+    b.options.set("me_subpel", "full");
+    let mut enc = HevcEncoder::new(&b).unwrap();
+    let mut stream = Vec::new();
+    for frame in &frames {
+        stream.extend_from_slice(&encode(&mut enc, frame));
+    }
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "subpel-full") {
+        assert_eq!(oxmpeg, ffmpeg, "Oxmpeg and FFmpeg decodes differ");
+    }
+}
+
 /// At equal QP, P pictures must beat all-intra on moving content.
 #[test]
 fn p_slice_improves_psnr_over_all_intra() {
