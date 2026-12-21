@@ -7,6 +7,7 @@
 //   oxmpeg-cli -i input.mp4 -c:v av1 output.mp4          (transcode with codec selection)
 //   oxmpeg-cli -i input.mp4 -c copy -y output.mkv        (remux, bit-exact)
 //   oxmpeg-cli -i a.mp4 -i b.mp4 -map 1:v:0 -c copy out.mkv (multi-input mapping)
+//   oxmpeg-cli -i stereo.wav -map_channel 0.0.0 out0.wav (extract one audio channel)
 //   oxmpeg-cli -i in.mp4 -filter_complex '[0:v]hflip[v]' -map '[v]' out.mp4
 //   oxmpeg-cli -ss 1 -t 2 -vf hflip -i input.mp4 out.mp4 (time window + filters)
 //   oxmpeg-cli -f rawvideo -pix_fmt yuv420p -s 64x48 -framerate 30 -i in.yuv -c:v h264 -b:v 100k out.h264 (encode raw YUV)
@@ -142,11 +143,12 @@ use oxmpeg_codec::descriptor::CodecProperties;
 use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
 use oxmpeg_codec::registry as codec_registry;
 use oxmpeg_core::buffer::Buffer;
+use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::color_primaries::ColorPrimaries;
 use oxmpeg_core::color_trc::ColorTransferCharacteristic;
 use oxmpeg_core::error::Error;
-use oxmpeg_core::frame::{ColorRange, ColorSpace, Frame};
+use oxmpeg_core::frame::{ColorRange, ColorSpace, Frame, FramePlane};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
@@ -353,6 +355,34 @@ pub struct MetadataMap {
     pub in_spec: Option<MetadataSpec>,
 }
 
+/// One `-map_channel` entry, mirroring FFmpeg's `AudioChannelMap`
+/// (fftools/ffmpeg_opt.c: opt_map_channel()).
+///
+/// `-1` means "unset" for `file`/`stream`/`ofile`/`ostream` and "muted
+/// channel" for `channel`, exactly like the C struct's sentinels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioChannelMap {
+    pub file: i32,
+    pub stream: i32,
+    pub channel: i32,
+    pub ofile: i32,
+    pub ostream: i32,
+    /// Trailing `?`: an invalid channel is ignored instead of failing.
+    pub optional: bool,
+}
+
+impl AudioChannelMap {
+    /// Whether this is the `-1` muted-channel form (no input channel).
+    pub fn is_mute(&self) -> bool {
+        self.file == -1 && self.stream == -1 && self.channel == -1
+    }
+}
+
+/// Upper bound on `-map_channel` output stream ordinals. Every ordinal below
+/// a requested one becomes an output stream, so this keeps a typo like
+/// `:0.2000000000` from allocating millions of duplicate streams.
+const MAX_MAP_CHANNEL_OUTPUT_STREAMS: i32 = 64;
+
 /// One filter in a comma-separated `-vf` / `-af` chain, with named options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterSpec {
@@ -480,6 +510,9 @@ pub struct CliOptions {
     pub color_space: Option<ColorSpace>,
     pub color_range: Option<ColorRange>,
     pub maps: Vec<MapTarget>,
+    /// `-map_channel` entries in command-line order. Each entry extracts one
+    /// input audio channel into an output audio stream (or mutes one).
+    pub map_channels: Vec<AudioChannelMap>,
     /// `-metadata[:spec] key=value` entries, in command-line order.
     pub metadata: Vec<MetadataOption>,
     /// `-map_metadata[:spec] input[:spec]` entries, in command-line order.
@@ -562,6 +595,7 @@ impl CliOptions {
             color_space: None,
             color_range: None,
             maps: Vec::new(),
+            map_channels: Vec::new(),
             metadata: Vec::new(),
             map_metadata: Vec::new(),
             map_chapters: None,
@@ -1019,6 +1053,21 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                     Ok(target) => opts.maps.push(target),
                     Err(e) => {
                         opts.fail(format!("Invalid stream specifier for -map: {e}"));
+                        return opts;
+                    }
+                }
+            }
+
+            // -map_channel is per-output in FFmpeg (OPT_PERFILE|OPT_OUTPUT),
+            // so scope_at() records it like -map. Its value may start with
+            // '-' for the muted-channel form, which take_value! accepts.
+            "-map_channel" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match parse_map_channel_spec(&value) {
+                    Ok(map) => opts.map_channels.push(map),
+                    Err(e) => {
+                        opts.fail(format!("Invalid -map_channel value: {e}"));
                         return opts;
                     }
                 }
@@ -1557,6 +1606,84 @@ pub fn parse_map_spec(spec: &str) -> Result<MapTarget, String> {
         }
         _ => Err(format!("unsupported stream specifier: '{spec}'")),
     }
+}
+
+/// Parse FFmpeg's `-map_channel` value (fftools/ffmpeg_opt.c:
+/// opt_map_channel()):
+///
+/// `[file.stream.channel|-1][:ofile.ostream][?]`
+///
+/// The numbers mirror the C struct: `file`/`stream` index the input and its
+/// streams, `channel` is the channel inside that audio stream, and
+/// `ofile`/`ostream` select the output stream. A trailing `?` makes an invalid
+/// channel non-fatal.
+pub fn parse_map_channel_spec(spec: &str) -> Result<AudioChannelMap, String> {
+    let (body, optional) = match spec.strip_suffix('?') {
+        Some(body) => (body, true),
+        None => (spec, false),
+    };
+    if body.is_empty() {
+        return Err("empty value".to_string());
+    }
+
+    let mut map = AudioChannelMap {
+        file: -1,
+        stream: -1,
+        channel: -1,
+        ofile: -1,
+        ostream: -1,
+        optional,
+    };
+
+    // Muted-channel syntax: `-1` or `-1:ofile.ostream`.
+    if body == "-1" {
+        return Ok(map);
+    }
+    if let Some(rest) = body.strip_prefix("-1:") {
+        let (ofile, ostream) = parse_map_channel_output(rest)?;
+        map.ofile = ofile;
+        map.ostream = ostream;
+        return Ok(map);
+    }
+
+    let (input_part, output_part) = match body.split_once(':') {
+        Some((input, output)) => (input, Some(output)),
+        None => (body, None),
+    };
+    let input: Vec<&str> = input_part.split('.').collect();
+    if input.len() != 3 {
+        return Err(format!(
+            "syntax error, mapchan usage: [file.stream.channel|-1][:ofile.ostream]: '{spec}'"
+        ));
+    }
+    map.file = parse_map_channel_int(input[0], spec)?;
+    map.stream = parse_map_channel_int(input[1], spec)?;
+    map.channel = parse_map_channel_int(input[2], spec)?;
+    if let Some(output) = output_part {
+        let (ofile, ostream) = parse_map_channel_output(output)?;
+        map.ofile = ofile;
+        map.ostream = ostream;
+    }
+    Ok(map)
+}
+
+fn parse_map_channel_output(spec: &str) -> Result<(i32, i32), String> {
+    let parts: Vec<&str> = spec.split('.').collect();
+    if parts.len() != 2 {
+        return Err(format!(
+            "syntax error, mapchan usage: [file.stream.channel|-1][:ofile.ostream]: '{spec}'"
+        ));
+    }
+    Ok((
+        parse_map_channel_int(parts[0], spec)?,
+        parse_map_channel_int(parts[1], spec)?,
+    ))
+}
+
+fn parse_map_channel_int(value: &str, spec: &str) -> Result<i32, String> {
+    value.parse::<i32>().map_err(|_| {
+        format!("syntax error, mapchan usage: [file.stream.channel|-1][:ofile.ostream]: '{spec}'")
+    })
 }
 
 /// Parse a comma-separated `-vf` / `-af` chain into filter instances with
@@ -2254,6 +2381,9 @@ fn print_usage() {
     println!("  -noaccurate_seek       start at the keyframe the seek landed on");
     println!("  -seek_timestamp        treat -ss as an absolute timestamp (do not add start time)");
     println!("  -map <spec>            map input stream: file[:v[:N]|a[:N]|s[:N]], or [label]");
+    println!(
+        "  -map_channel <spec>    map one audio channel: file.stream.channel[:ofile.ostream], or -1"
+    );
     println!("  -filter_complex <gr>   build a filter graph; use -map [label] to select outputs");
     println!("  -filter_complex_script <file>  read the filter graph from a file (last one wins)");
     println!("  -lavfi <gr>            alias of -filter_complex");
@@ -2530,10 +2660,14 @@ pub struct InputSelection {
 /// Resolve `-map` targets to per-file stream selections, or apply the default
 /// first-video/first-audio streams when no `-map` was given (FFmpeg with no
 /// mappings, fftools/ffmpeg_opt.c: opt_map()).
+///
+/// `-map_channel` entries naming an input stream also imply a mapping of that
+/// stream (FFmpeg documents `-map_channel` as implying `-map`).
 fn select_streams(
     opts: &CliOptions,
     inputs: &[InputContext],
     mux_subtitles: bool,
+    channel_maps: &[AudioChannelMap],
 ) -> oxmpeg_core::Result<Vec<InputSelection>> {
     let mut selections = Vec::new();
     for (file, input) in inputs.iter().enumerate() {
@@ -2546,9 +2680,10 @@ fn select_streams(
             .iter()
             .filter(|m| m.file() == Some(file))
             .collect();
+        let channel_source = map_channel_source(channel_maps, file)?;
 
         if !file_maps.is_empty() {
-            for target in file_maps {
+            for target in file_maps.iter().copied() {
                 match target {
                     MapTarget::Video { index, .. } => {
                         if opts.video_disabled {
@@ -2617,6 +2752,21 @@ fn select_streams(
                     MapTarget::Label(_) => {}
                 }
             }
+            if let Some(idx) = channel_source {
+                if opts.audio_disabled {
+                    return Err(Error::Other(
+                        "audio stream mapped with -map_channel but disabled with -an".into(),
+                    ));
+                }
+                match audio {
+                    Some(prev) if prev != idx => {
+                        return Err(Error::Other(format!(
+                            "-map_channel selects stream #{file}.{idx} but -map selects #{file}.{prev}: each output stream can only contain channels from a single input stream"
+                        )));
+                    }
+                    _ => audio = Some(idx),
+                }
+            }
         } else if opts.maps.is_empty() {
             // No -map anywhere: default to the first video/audio stream of
             // every input, like FFmpeg with default mappings. Subtitles are
@@ -2642,6 +2792,20 @@ fn select_streams(
         // When -map was given but nothing targets this file, no streams are
         // selected from it, matching FFmpeg.
 
+        // -map_channel implies its input stream even when no -map targets
+        // this file (FFmpeg documents it as implying -map). This also
+        // overrides the default first-audio pick above.
+        if file_maps.is_empty()
+            && let Some(idx) = channel_source
+        {
+            if opts.audio_disabled {
+                return Err(Error::Other(
+                    "audio stream mapped with -map_channel but disabled with -an".into(),
+                ));
+            }
+            audio = Some(idx);
+        }
+
         if video.is_some() || audio.is_some() || subtitle.is_some() {
             selections.push(InputSelection {
                 file,
@@ -2656,6 +2820,257 @@ fn select_streams(
         return Err(Error::Other("No streams selected for output".into()));
     }
     Ok(selections)
+}
+
+/// The input stream selected by `-map_channel` entries for `file`.
+///
+/// FFmpeg's per-output pan filter can only read channels from one input
+/// stream (doc/ffmpeg.texi: "each output stream can only contain channels
+/// from a single input stream"), so entries naming different streams of the
+/// same file are an error.
+fn map_channel_source(maps: &[AudioChannelMap], file: usize) -> oxmpeg_core::Result<Option<usize>> {
+    let mut source = None;
+    for map in maps {
+        if map.is_mute() || map.file != file as i32 {
+            continue;
+        }
+        let idx = usize::try_from(map.stream).map_err(|_| {
+            Error::Other(format!(
+                "mapchan: invalid input stream index: {}",
+                map.stream
+            ))
+        })?;
+        match source {
+            Some(prev) if prev != idx => {
+                return Err(Error::Other(format!(
+                    "mapchan: cannot combine channels of streams #{file}.{prev} and #{file}.{idx}: each output stream can only contain channels from a single input stream"
+                )));
+            }
+            _ => source = Some(idx),
+        }
+    }
+    Ok(source)
+}
+
+/// Validate `-map_channel` entries against the opened inputs. An optional
+/// entry (trailing `?`) with a nonexistent channel is kept but muted, which is
+/// what FFmpeg's pan filter ends up doing (FFmpeg opt_map_channel(),
+/// fftools/ffmpeg_opt.c).
+fn resolve_map_channels(
+    opts: &CliOptions,
+    inputs: &[InputContext],
+) -> oxmpeg_core::Result<Vec<AudioChannelMap>> {
+    let mut resolved = Vec::with_capacity(opts.map_channels.len());
+    for map in &opts.map_channels {
+        if map.ofile < -1 || map.ofile > 0 {
+            return Err(Error::Other(format!(
+                "mapchan: invalid output file index: {} (only one output file)",
+                map.ofile
+            )));
+        }
+        // Each requested ordinal below this one becomes an output stream, so
+        // an unbounded index would allocate that many duplicate streams.
+        if map.ostream < -1 || map.ostream >= MAX_MAP_CHANNEL_OUTPUT_STREAMS {
+            return Err(Error::Other(format!(
+                "mapchan: invalid output stream index: {} (at most {} audio output streams)",
+                map.ostream,
+                MAX_MAP_CHANNEL_OUTPUT_STREAMS - 1
+            )));
+        }
+        if map.is_mute() {
+            resolved.push(*map);
+            continue;
+        }
+        let file = map.file;
+        if file < 0 || file as usize >= inputs.len() {
+            return Err(Error::Other(format!(
+                "mapchan: invalid input file index: {file}"
+            )));
+        }
+        let input = &inputs[file as usize];
+        if map.stream < 0 || map.stream as usize >= input.streams.len() {
+            return Err(Error::Other(format!(
+                "mapchan: invalid input file stream index #{}.{}",
+                file, map.stream
+            )));
+        }
+        let stream = &input.streams[map.stream as usize];
+        if stream.codec_params.media_type != MediaType::Audio {
+            return Err(Error::Other(format!(
+                "mapchan: stream #{}.{} is not an audio stream",
+                file, map.stream
+            )));
+        }
+        let channels = stream.codec_params.channel_layout.nb_channels;
+        if map.channel < 0 || map.channel >= channels {
+            if map.optional {
+                // FFmpeg keeps the entry; the pan filter then reads a
+                // nonexistent channel, which comes out as silence. Model
+                // that by muting the channel.
+                debug!(
+                    "mapchan: invalid audio channel #{}.{}.{}, muting it",
+                    file, map.stream, map.channel
+                );
+                let mut muted = *map;
+                muted.channel = -1;
+                resolved.push(muted);
+                continue;
+            }
+            return Err(Error::Other(format!(
+                "mapchan: invalid audio channel #{}.{}.{}\nTo ignore this, add a trailing '?' to the map_channel.",
+                file, map.stream, map.channel
+            )));
+        }
+        resolved.push(*map);
+    }
+    Ok(resolved)
+}
+
+/// Split `-map_channel` entries into per-output-stream channel lists.
+///
+/// The outer index is the output audio stream's 0-based ordinal (the
+/// `ostream` field of an entry, global stream indices being meaningless with
+/// a single output file). Each inner vector lists the source channel for
+/// every output channel, in `-map_channel` order; `-1` means a muted channel.
+/// An empty inner vector means "no mapping": the stream passes through
+/// unchanged.
+///
+/// FFmpeg applies entries without an output specifier to every audio output
+/// stream (fftools/ffmpeg_opt.c: new_audio_stream()), so untargeted entries
+/// are copied into all groups. Stream 0 always exists (the default audio
+/// mapping creates it), and an explicit `:ofile.ostream` creates the stream
+/// when it does not.
+pub fn audio_channel_groups(
+    maps: &[AudioChannelMap],
+    file: usize,
+    stream_idx: usize,
+) -> oxmpeg_core::Result<Vec<Vec<i32>>> {
+    let applicable: Vec<&AudioChannelMap> = maps
+        .iter()
+        .filter(|map| map.is_mute() || (map.file == file as i32 && map.stream == stream_idx as i32))
+        .collect();
+    if applicable.is_empty() {
+        return Ok(vec![Vec::new()]);
+    }
+
+    // Every index up to the largest requested one gets a stream, so an
+    // explicit `:ofile.ostream` really lands on that stream ordinal; the
+    // gaps keep the plain passthrough (empty map), like the streams `-map`
+    // would have created in FFmpeg at those indices.
+    let last = applicable
+        .iter()
+        .filter(|map| map.ostream >= 0)
+        .map(|map| map.ostream)
+        .max()
+        .unwrap_or(0);
+
+    let mut groups = Vec::with_capacity(last as usize + 1);
+    for id in 0..=last {
+        let group: Vec<i32> = applicable
+            .iter()
+            .filter(|map| map.ostream < 0 || map.ostream == id)
+            .map(|map| map.channel)
+            .collect();
+        groups.push(group);
+    }
+    Ok(groups)
+}
+
+/// FFmpeg's `av_get_default_channel_layout()` for the counts we can name,
+/// unspecified otherwise.
+fn default_channel_layout(channels: usize) -> ChannelLayout {
+    match channels {
+        1 => ChannelLayout::mono(),
+        2 => ChannelLayout::stereo(),
+        n => ChannelLayout::unspec(i32::try_from(n).unwrap_or(i32::MAX)),
+    }
+}
+
+/// Extract/remix audio channels: output channel `i` is source channel
+/// `map[i]`, or silence when it is `-1`. The sample format, rate and
+/// timestamps are preserved; only the channel count and layout change, like
+/// FFmpeg's `pan` filter inserted for `-map_channel`.
+pub fn map_audio_channels(frame: &Frame, map: &[i32]) -> oxmpeg_core::Result<Frame> {
+    if map.is_empty() {
+        return Ok(frame.clone());
+    }
+    let audio = frame.audio().ok_or(Error::InvalidData)?;
+    let src_channels = if audio.channel_layout.nb_channels > 0 {
+        audio.channel_layout.nb_channels as usize
+    } else if audio.format.is_planar() {
+        audio.planes.len().max(1)
+    } else {
+        1
+    };
+    for &channel in map {
+        if channel < -1 || (channel >= 0 && channel as usize >= src_channels) {
+            return Err(Error::Other(format!(
+                "mapchan: invalid audio channel {channel} (stream has {src_channels} channels)"
+            )));
+        }
+    }
+    let bytes = audio.format.bytes_per_sample();
+    if bytes == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let nb_samples = audio.nb_samples as usize;
+    let out_channels = map.len();
+
+    let planes: Vec<FramePlane> = if audio.format.is_planar() {
+        map.iter()
+            .map(|&channel| {
+                let data = if channel < 0 {
+                    vec![0u8; nb_samples * bytes]
+                } else {
+                    let plane = audio
+                        .planes
+                        .get(channel as usize)
+                        .ok_or(Error::InvalidData)?;
+                    audio_plane_bytes(plane, nb_samples * bytes)?.to_vec()
+                };
+                Ok(FramePlane {
+                    buffer: Buffer::from_slice(&data),
+                    offset: 0,
+                    linesize: data.len(),
+                })
+            })
+            .collect::<oxmpeg_core::Result<_>>()?
+    } else {
+        let plane = audio.planes.first().ok_or(Error::InvalidData)?;
+        let src = audio_plane_bytes(plane, nb_samples * src_channels * bytes)?;
+        let mut data = Vec::with_capacity(nb_samples * out_channels * bytes);
+        for sample in 0..nb_samples {
+            for &channel in map {
+                if channel < 0 {
+                    data.extend(std::iter::repeat_n(0u8, bytes));
+                } else {
+                    let offset = (sample * src_channels + channel as usize) * bytes;
+                    data.extend_from_slice(&src[offset..offset + bytes]);
+                }
+            }
+        }
+        vec![FramePlane {
+            buffer: Buffer::from_slice(&data),
+            offset: 0,
+            linesize: data.len(),
+        }]
+    };
+
+    let mut out = frame.clone();
+    if let Some(audio) = out.audio_mut() {
+        audio.planes = planes;
+        audio.channel_layout = default_channel_layout(out_channels);
+    }
+    Ok(out)
+}
+
+fn audio_plane_bytes(plane: &FramePlane, len: usize) -> oxmpeg_core::Result<&[u8]> {
+    let end = plane.offset.checked_add(len).ok_or(Error::InvalidData)?;
+    plane
+        .buffer
+        .data()
+        .get(plane.offset..end)
+        .ok_or(Error::InvalidData)
 }
 
 fn stream_duration_us(stream: &Stream, fallback_us: i64) -> i64 {
@@ -4199,11 +4614,21 @@ fn cmd_transcode(
         complex_plan = Some(plan);
     }
 
+    // -map_channel entries are validated against the opened inputs, like
+    // FFmpeg's opt_map_channel(); an optional entry with a bad channel is
+    // muted rather than dropped.
+    let channel_maps = resolve_map_channels(opts, &inputs)?;
+
     // Subtitles are auto-mapped only when the muxer can carry them: FFmpeg's
     // map_auto_subtitle() checks the output format's subtitle codec.
     let mux_subtitles = format_registry::find_muxer_by_name(&format_name)
         .is_some_and(|factory| factory.descriptor().subtitle_codec != CodecId::None);
     let selections = if let Some(plan) = &complex_plan {
+        if !channel_maps.is_empty() {
+            return Err(Error::Other(
+                "Cannot mix -map_channel with -filter_complex".into(),
+            ));
+        }
         vec![InputSelection {
             file: plan.source_file,
             video: (plan.media_type == MediaType::Video).then_some(plan.source_stream),
@@ -4211,7 +4636,7 @@ fn cmd_transcode(
             subtitle: None,
         }]
     } else {
-        select_streams(opts, &inputs, mux_subtitles)?
+        select_streams(opts, &inputs, mux_subtitles, &channel_maps)?
     };
 
     // Video filters: -r behaves like an implicit fps filter on transcode.
@@ -4264,6 +4689,7 @@ fn cmd_transcode(
             &audio_filter_specs,
             &inputs[sel.file],
             sel,
+            &channel_maps,
             &mut output_streams,
         )?);
     }
@@ -4331,14 +4757,24 @@ fn cmd_transcode(
         for pipeline in &pipelines {
             let input = &inputs[pipeline.file];
             let seek = input_seeks[pipeline.file];
+            let mut pairs: Vec<(usize, usize)> = Vec::new();
             for (stream_index, out_index) in [
                 (pipeline.video_stream_idx, pipeline.video_out_stream),
-                (pipeline.audio_stream_idx, pipeline.audio_out_stream),
                 (pipeline.subtitle_stream_idx, pipeline.subtitle_out_stream),
             ] {
-                let (Some(stream_index), Some(out_index)) = (stream_index, out_index) else {
-                    continue;
-                };
+                if let (Some(stream_index), Some(out_index)) = (stream_index, out_index) {
+                    pairs.push((stream_index, out_index));
+                }
+            }
+            if let Some(stream_index) = pipeline.audio_stream_idx {
+                let audio_outs = pipeline
+                    .audio_outputs
+                    .iter()
+                    .map(|out| out.out_stream)
+                    .chain(pipeline.audio_copy_out_stream);
+                pairs.extend(audio_outs.map(|out_index| (stream_index, out_index)));
+            }
+            for (stream_index, out_index) in pairs {
                 shortest_expected[out_index] =
                     selected_stream_end_us(opts, input, stream_index, seek);
             }
@@ -4450,7 +4886,7 @@ fn cmd_subtitle_images(
             })
             .collect::<Vec<_>>()
     } else {
-        select_streams(opts, inputs, true)?
+        select_streams(opts, inputs, true, &[])?
     };
     if selections.is_empty() {
         return Err(Error::Other(
@@ -4632,6 +5068,18 @@ fn write_bitmap_png(
     Ok(())
 }
 
+/// One encoded audio output stream: its encoder, the filter graph feeding it
+/// (rate/format conversion included) and the channel extraction applied
+/// before the graph.
+struct AudioOutput {
+    encoder: Box<dyn Encoder>,
+    graph: Option<Graph>,
+    /// Index in the muxer's stream list (FFmpeg's OutputStream index).
+    out_stream: usize,
+    /// Source channel per output channel, or `None` for a plain passthrough.
+    channel_map: Option<Vec<i32>>,
+}
+
 /// Everything needed to process one selected input file: decoders/encoders
 /// for its selected streams plus the graphs for `-vf` / `-af`.
 struct SelectionPipeline {
@@ -4642,15 +5090,17 @@ struct SelectionPipeline {
     video_decoder: Option<Box<dyn Decoder>>,
     video_encoder: Option<Box<dyn Encoder>>,
     audio_decoder: Option<Box<dyn Decoder>>,
-    audio_encoder: Option<Box<dyn Encoder>>,
+    /// One entry per output audio stream: `-map_channel` can split a single
+    /// input stream into several mono/multi-channel outputs.
+    audio_outputs: Vec<AudioOutput>,
+    /// Stream-copy audio target (stream copy never remaps channels).
+    audio_copy_out_stream: Option<usize>,
     subtitle_decoder: Option<Box<dyn Decoder>>,
     subtitle_encoder: Option<Box<dyn Encoder>>,
     video_graph: Option<Graph>,
-    audio_graph: Option<Graph>,
-    /// Index of the video/audio/subtitle stream in the muxer's stream list,
+    /// Index of the video/subtitle stream in the muxer's stream list,
     /// used to stamp encoded packets (FFmpeg's OutputStream index).
     video_out_stream: Option<usize>,
-    audio_out_stream: Option<usize>,
     subtitle_out_stream: Option<usize>,
     /// `(output stream, input stream)` pairs created from this input, for
     /// default stream metadata inheritance.
@@ -4659,6 +5109,9 @@ struct SelectionPipeline {
 
 /// Create decoders/encoders for one selection's streams and append their
 /// output streams to `output_streams`.
+// The CLI wiring passes the parsed options plus the per-selection pieces;
+// bundling them into a struct would only move the same fields around.
+#[allow(clippy::too_many_arguments)]
 fn build_pipeline(
     opts: &CliOptions,
     format_name: &str,
@@ -4666,6 +5119,7 @@ fn build_pipeline(
     audio_filter_specs: &[FilterSpec],
     input: &InputContext,
     sel: &InputSelection,
+    channel_maps: &[AudioChannelMap],
     output_streams: &mut Vec<Stream>,
 ) -> oxmpeg_core::Result<SelectionPipeline> {
     let video_stream_idx = sel.video;
@@ -4674,13 +5128,12 @@ fn build_pipeline(
     let mut video_decoder = None;
     let mut video_encoder = None;
     let mut audio_decoder = None;
-    let mut audio_encoder = None;
+    let mut audio_outputs: Vec<AudioOutput> = Vec::new();
+    let mut audio_copy_out_stream = None;
     let mut subtitle_decoder = None;
     let mut subtitle_encoder = None;
     let mut video_graph = None;
-    let mut audio_graph = None;
     let mut video_out_stream = None;
-    let mut audio_out_stream = None;
     let mut subtitle_out_stream = None;
     let mut stream_sources = Vec::new();
 
@@ -4827,146 +5280,41 @@ fn build_pipeline(
 
     // --- Audio ---
     if let Some(idx) = audio_stream_idx {
-        // The audio branch appends exactly one muxer stream (copy or encode).
-        audio_out_stream = Some(output_streams.len());
         let in_stream = &input.streams[idx];
         let in_params = &in_stream.codec_params;
+        let groups = audio_channel_groups(channel_maps, sel.file, idx)?;
 
         if opts.copy_audio {
+            if groups.iter().any(|group| !group.is_empty()) {
+                eprintln!("Warning: -map_channel is ignored with stream copy (-c:a copy)");
+            }
+            audio_copy_out_stream = Some(output_streams.len());
             let mut out_stream = Stream::new(output_streams.len(), in_params.clone());
             out_stream.time_base = in_stream.time_base;
             out_stream.duration = in_stream.duration;
             stream_sources.push((out_stream.index, idx));
             output_streams.push(out_stream);
         } else {
-            let out_codec_id = if let Some(ref name) = opts.audio_codec {
-                CodecId::from_name(name)
-                    .ok_or_else(|| Error::Other(format!("Unknown audio codec: '{name}'")))?
-            } else {
-                let muxer_factory =
-                    format_registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
-                let default_codec = muxer_factory.descriptor().audio_codec;
-                if default_codec == CodecId::None {
-                    return Err(Error::Other(format!(
-                        "Format '{format_name}' has no default audio codec. Use -c:a."
-                    )));
-                }
-                default_codec
-            };
-
-            // FFmpeg's audio links use time_base = 1/sample_rate. The graph's
-            // last node is an explicit aresample to the rate and sample format
-            // the encoder consumes, so frames really come out converted even
-            // when negotiation cannot express rates (there are no sample-rate
-            // format lists yet).
-            let in_rate = if in_params.sample_rate > 0 {
-                in_params.sample_rate
-            } else {
-                48000
-            };
-            let out_rate = opts
-                .sample_rate
-                .or_else(|| aresample_rate(audio_filter_specs))
-                .unwrap_or(in_rate);
-            let supported: Vec<SampleFormat> = codec_registry::find_encoder(out_codec_id)
-                .map(|factory| factory.descriptor().supported_sample_formats.to_vec())
-                .unwrap_or_default();
-            let out_sample_format = if audio_filter_specs.is_empty() && out_rate == in_rate {
-                in_params.sample_format
-            } else {
-                let preferred = if supported.contains(&in_params.sample_format) {
-                    in_params.sample_format
-                } else {
-                    supported
-                        .first()
-                        .copied()
-                        .unwrap_or(in_params.sample_format)
-                };
-                let mut specs = audio_filter_specs.to_vec();
-                specs.push(FilterSpec {
-                    name: "aresample".to_string(),
-                    args: vec![
-                        ("osr".to_string(), out_rate.to_string()),
-                        ("osf".to_string(), preferred.name().to_string()),
-                    ],
-                });
-                audio_graph = build_graph(
-                    &specs,
-                    rate_time_base(in_rate),
-                    rate_time_base(out_rate),
-                    false,
-                    FilterFormat::Sample(in_params.sample_format),
-                    GraphGeometry::default(),
-                )?;
-                preferred
-            };
-
             let dec = DecoderBuilder::new(decoder_params_with_threads(
                 in_params.clone(),
                 opts.thread_count,
             ))
             .open()?;
             audio_decoder = Some(dec);
-
-            let audio_time_base = if out_rate != in_rate {
-                rate_time_base(out_rate)
-            } else {
-                in_stream.time_base
-            };
-            let mut enc_builder = EncoderBuilder::new(out_codec_id, MediaType::Audio);
-            enc_builder.sample_rate = out_rate;
-            enc_builder.sample_format = out_sample_format;
-            enc_builder.channel_layout = in_params.channel_layout.clone();
-            enc_builder.time_base = audio_time_base;
-            // Containers such as MP4 need global headers (ASC for AAC) and
-            // raw access units instead of ADTS frames.
-            if let Some(muxer_factory) = format_registry::find_muxer_by_name(format_name) {
-                let mflags = muxer_factory.descriptor().flags;
-                if mflags.contains(oxmpeg_format::muxer::OutputFormatFlags::GLOBALHEADER) {
-                    enc_builder.flags |= CodecFlags::GLOBAL_HEADER;
-                }
+            for group in groups {
+                let out = build_audio_output(
+                    opts,
+                    format_name,
+                    audio_filter_specs,
+                    in_stream,
+                    group,
+                    output_streams,
+                )?;
+                // Default stream metadata inherits from the source stream,
+                // one entry per encoded audio output.
+                stream_sources.push((out.out_stream, idx));
+                audio_outputs.push(out);
             }
-            let threads = opts.thread_count.filter(|&n| n > 0).unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
-            });
-            enc_builder = enc_builder.with_thread_count(threads);
-
-            if let Some(br) = opts.bitrate_audio {
-                enc_builder.bit_rate = br;
-            }
-
-            // Apply codec-private options (as the video branch does): this is
-            // how `-application audio`, `-frame_size`, `-cbr` and friends
-            // reach the audio encoder.
-            for (key, value) in &opts.codec_options {
-                enc_builder.options.set(key, value);
-            }
-
-            let enc = enc_builder.open()?;
-            let encoder_extradata = enc.extradata();
-            audio_encoder = Some(enc);
-
-            let mut out_params =
-                oxmpeg_codec::decoder::CodecParameters::new(out_codec_id, MediaType::Audio);
-            out_params.extradata = encoder_extradata.unwrap_or_default();
-            out_params.time_base = audio_time_base;
-            out_params.sample_rate = out_rate;
-            out_params.sample_format = out_sample_format;
-            out_params.channel_layout = in_params.channel_layout.clone();
-            let mut out_stream = Stream::new(output_streams.len(), out_params);
-            out_stream.time_base = audio_time_base;
-            // The stream duration is in time-base units, so it moves with the
-            // time base when a rate change redefines it.
-            out_stream.duration = if out_rate != in_rate
-                && in_stream.time_base.num != 0
-                && in_stream.time_base.den != 0
-            {
-                rescale_q(in_stream.duration, in_stream.time_base, audio_time_base)
-            } else {
-                in_stream.duration
-            };
-            stream_sources.push((out_stream.index, idx));
-            output_streams.push(out_stream);
         }
     }
 
@@ -5072,15 +5420,165 @@ fn build_pipeline(
         video_decoder,
         video_encoder,
         audio_decoder,
-        audio_encoder,
+        audio_outputs,
+        audio_copy_out_stream,
         subtitle_decoder,
         subtitle_encoder,
         video_graph,
-        audio_graph,
         video_out_stream,
-        audio_out_stream,
         subtitle_out_stream,
         stream_sources,
+    })
+}
+
+/// Create one encoded audio output stream, appending it to `output_streams`.
+///
+/// `channel_map` lists the source channel for every output channel (`-1`
+/// mutes); an empty map keeps the input layout. Extraction runs before the
+/// `-af` graph, like the `pan` filter FFmpeg inserts for `-map_channel`
+/// (fftools/ffmpeg_filter.c: configure_output_audio_filter()).
+fn build_audio_output(
+    opts: &CliOptions,
+    format_name: &str,
+    audio_filter_specs: &[FilterSpec],
+    in_stream: &Stream,
+    channel_map: Vec<i32>,
+    output_streams: &mut Vec<Stream>,
+) -> oxmpeg_core::Result<AudioOutput> {
+    let in_params = &in_stream.codec_params;
+    let out_codec_id = if let Some(ref name) = opts.audio_codec {
+        CodecId::from_name(name)
+            .ok_or_else(|| Error::Other(format!("Unknown audio codec: '{name}'")))?
+    } else {
+        let muxer_factory =
+            format_registry::find_muxer_by_name(format_name).ok_or(Error::MuxerNotFound)?;
+        let default_codec = muxer_factory.descriptor().audio_codec;
+        if default_codec == CodecId::None {
+            return Err(Error::Other(format!(
+                "Format '{format_name}' has no default audio codec. Use -c:a."
+            )));
+        }
+        default_codec
+    };
+
+    let mapped = !channel_map.is_empty();
+    let out_layout = if mapped {
+        default_channel_layout(channel_map.len())
+    } else {
+        in_params.channel_layout.clone()
+    };
+
+    // FFmpeg's audio links use time_base = 1/sample_rate. The graph's
+    // last node is an explicit aresample to the rate and sample format
+    // the encoder consumes, so frames really come out converted even
+    // when negotiation cannot express rates (there are no sample-rate
+    // format lists yet).
+    let in_rate = if in_params.sample_rate > 0 {
+        in_params.sample_rate
+    } else {
+        48000
+    };
+    let out_rate = opts
+        .sample_rate
+        .or_else(|| aresample_rate(audio_filter_specs))
+        .unwrap_or(in_rate);
+    let supported: Vec<SampleFormat> = codec_registry::find_encoder(out_codec_id)
+        .map(|factory| factory.descriptor().supported_sample_formats.to_vec())
+        .unwrap_or_default();
+    let mut graph = None;
+    let out_sample_format = if audio_filter_specs.is_empty() && out_rate == in_rate {
+        in_params.sample_format
+    } else {
+        let preferred = if supported.contains(&in_params.sample_format) {
+            in_params.sample_format
+        } else {
+            supported
+                .first()
+                .copied()
+                .unwrap_or(in_params.sample_format)
+        };
+        let mut specs = audio_filter_specs.to_vec();
+        specs.push(FilterSpec {
+            name: "aresample".to_string(),
+            args: vec![
+                ("osr".to_string(), out_rate.to_string()),
+                ("osf".to_string(), preferred.name().to_string()),
+            ],
+        });
+        graph = build_graph(
+            &specs,
+            rate_time_base(in_rate),
+            rate_time_base(out_rate),
+            false,
+            FilterFormat::Sample(in_params.sample_format),
+            GraphGeometry::default(),
+        )?;
+        preferred
+    };
+
+    let audio_time_base = if out_rate != in_rate {
+        rate_time_base(out_rate)
+    } else {
+        in_stream.time_base
+    };
+    let mut enc_builder = EncoderBuilder::new(out_codec_id, MediaType::Audio);
+    enc_builder.sample_rate = out_rate;
+    enc_builder.sample_format = out_sample_format;
+    enc_builder.channel_layout = out_layout.clone();
+    enc_builder.time_base = audio_time_base;
+    // Containers such as MP4 need global headers (ASC for AAC) and
+    // raw access units instead of ADTS frames.
+    if let Some(muxer_factory) = format_registry::find_muxer_by_name(format_name) {
+        let mflags = muxer_factory.descriptor().flags;
+        if mflags.contains(oxmpeg_format::muxer::OutputFormatFlags::GLOBALHEADER) {
+            enc_builder.flags |= CodecFlags::GLOBAL_HEADER;
+        }
+    }
+    let threads = opts
+        .thread_count
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
+    enc_builder = enc_builder.with_thread_count(threads);
+
+    if let Some(br) = opts.bitrate_audio {
+        enc_builder.bit_rate = br;
+    }
+
+    // Apply codec-private options (as the video branch does): this is
+    // how `-application audio`, `-frame_size`, `-cbr` and friends
+    // reach the audio encoder.
+    for (key, value) in &opts.codec_options {
+        enc_builder.options.set(key, value);
+    }
+
+    let enc = enc_builder.open()?;
+    let encoder_extradata = enc.extradata();
+
+    let mut out_params =
+        oxmpeg_codec::decoder::CodecParameters::new(out_codec_id, MediaType::Audio);
+    out_params.extradata = encoder_extradata.unwrap_or_default();
+    out_params.time_base = audio_time_base;
+    out_params.sample_rate = out_rate;
+    out_params.sample_format = out_sample_format;
+    out_params.channel_layout = out_layout;
+    let out_stream = output_streams.len();
+    let mut stream = Stream::new(out_stream, out_params);
+    stream.time_base = audio_time_base;
+    // The stream duration is in time-base units, so it moves with the
+    // time base when a rate change redefines it.
+    stream.duration =
+        if out_rate != in_rate && in_stream.time_base.num != 0 && in_stream.time_base.den != 0 {
+            rescale_q(in_stream.duration, in_stream.time_base, audio_time_base)
+        } else {
+            in_stream.duration
+        };
+    output_streams.push(stream);
+
+    Ok(AudioOutput {
+        encoder: enc,
+        graph,
+        out_stream,
+        channel_map: mapped.then_some(channel_map),
     })
 }
 
@@ -5135,17 +5633,15 @@ fn run_pipeline(
     // Muxer stream indices for stamped encoder packets, which can differ from
     // the demuxer's stream indices.
     let video_out_stream_idx = pipeline.video_out_stream.unwrap_or(0);
-    let audio_out_stream_idx = pipeline.audio_out_stream.unwrap_or(0);
     let subtitle_out_stream_idx = pipeline.subtitle_out_stream.unwrap_or(0);
     // Muxer streams this pipeline writes, for -shortest bookkeeping.
-    let pipeline_out_streams: Vec<usize> = [
-        pipeline.video_out_stream,
-        pipeline.audio_out_stream,
-        pipeline.subtitle_out_stream,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let pipeline_out_streams: Vec<usize> =
+        [pipeline.video_out_stream, pipeline.subtitle_out_stream]
+            .into_iter()
+            .flatten()
+            .chain(pipeline.audio_outputs.iter().map(|out| out.out_stream))
+            .chain(pipeline.audio_copy_out_stream)
+            .collect();
     let window = time_window(opts, pipeline.file, seek)?;
     // Selected streams and those that already reached the -t end, to stop
     // only when none of them can still produce an in-window packet.
@@ -5326,13 +5822,12 @@ fn run_pipeline(
         // Audio stream
         if Some(stream_idx) == audio_stream_idx {
             if opts.copy_audio {
-                packet.stream_index = audio_out_stream_idx;
-                sink.write_packet_as(audio_out_stream_idx, &packet)?;
+                let out_stream = pipeline.audio_copy_out_stream.unwrap_or(0);
+                packet.stream_index = out_stream;
+                sink.write_packet_as(out_stream, &packet)?;
                 bench.stage(BenchStage::Mux);
                 packets_out += 1;
-            } else if let (Some(dec), Some(enc)) =
-                (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder)
-            {
+            } else if let Some(dec) = &mut pipeline.audio_decoder {
                 let sent = dec.send_packet(Some(&packet));
                 bench.stage(BenchStage::Decode);
                 sent.map_err(|e| decoder_error(e, audio_decoder_name, stream_idx))?;
@@ -5350,19 +5845,12 @@ fn run_pipeline(
                             let Some(frame) = frame else {
                                 continue;
                             };
-                            let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
-                            for frame in frames {
-                                let sent = enc.send_frame(Some(&frame));
-                                bench.stage(BenchStage::Encode);
-                                sent?;
-                                drain_encoder_to_output(
-                                    &mut **enc,
-                                    sink,
-                                    audio_out_stream_idx,
-                                    bench,
-                                )?;
-                                packets_out += 1;
-                            }
+                            packets_out += encode_audio_frame(
+                                &mut pipeline.audio_outputs,
+                                frame,
+                                sink,
+                                bench,
+                            )?;
                         }
                         Err(Error::Again) => break,
                         Err(e) => {
@@ -5468,19 +5956,19 @@ fn run_pipeline(
         drain_encoder_to_output(&mut **enc, sink, video_out_stream_idx, bench)?;
     }
 
-    if let Some(graph) = pipeline.audio_graph.as_mut() {
-        graph.close()?;
-        for frame in graph.drain() {
-            if let Some(enc) = pipeline.audio_encoder.as_mut() {
-                let sent = enc.send_frame(Some(&frame));
+    for out in &mut pipeline.audio_outputs {
+        if let Some(graph) = out.graph.as_mut() {
+            graph.close()?;
+            for frame in graph.drain() {
+                let sent = out.encoder.send_frame(Some(&frame));
                 bench.stage(BenchStage::Encode);
                 sent?;
-                drain_encoder_to_output(&mut **enc, sink, audio_out_stream_idx, bench)?;
+                drain_encoder_to_output(&mut *out.encoder, sink, out.out_stream, bench)?;
                 packets_out += 1;
             }
         }
     }
-    if let (Some(dec), Some(enc)) = (&mut pipeline.audio_decoder, &mut pipeline.audio_encoder) {
+    if let Some(dec) = &mut pipeline.audio_decoder {
         let stream_index = audio_stream_idx.unwrap_or(0);
         let stream_tb = input
             .streams
@@ -5502,14 +5990,8 @@ fn run_pipeline(
                     let Some(frame) = frame else {
                         continue;
                     };
-                    let frames = filter_frames(pipeline.audio_graph.as_mut(), frame)?;
-                    for frame in frames {
-                        let sent = enc.send_frame(Some(&frame));
-                        bench.stage(BenchStage::Encode);
-                        sent?;
-                        drain_encoder_to_output(&mut **enc, sink, audio_out_stream_idx, bench)?;
-                        packets_out += 1;
-                    }
+                    packets_out +=
+                        encode_audio_frame(&mut pipeline.audio_outputs, frame, sink, bench)?;
                 }
                 Err(Error::Eof | Error::Again) => break,
                 Err(e) => {
@@ -5517,10 +5999,12 @@ fn run_pipeline(
                 }
             }
         }
-        let sent = enc.send_frame(None);
-        bench.stage(BenchStage::Encode);
-        sent?;
-        drain_encoder_to_output(&mut **enc, sink, audio_out_stream_idx, bench)?;
+        for out in &mut pipeline.audio_outputs {
+            let sent = out.encoder.send_frame(None);
+            bench.stage(BenchStage::Encode);
+            sent?;
+            drain_encoder_to_output(&mut *out.encoder, sink, out.out_stream, bench)?;
+        }
     }
 
     if let (Some(dec), Some(enc)) = (
@@ -5555,6 +6039,32 @@ fn run_pipeline(
         last_time_us,
     );
     Ok(video_frames_out)
+}
+
+/// Push one decoded audio frame through every audio output of a pipeline:
+/// channel extraction, the `-af` graph, then the encoder. Returns the number
+/// of encoded packets written.
+fn encode_audio_frame(
+    outputs: &mut [AudioOutput],
+    frame: Frame,
+    sink: &mut OutputSink<'_>,
+    bench: &mut Benchmark,
+) -> oxmpeg_core::Result<u64> {
+    let mut packets = 0;
+    for out in outputs {
+        let mapped = match &out.channel_map {
+            Some(map) => map_audio_channels(&frame, map)?,
+            None => frame.clone(),
+        };
+        for frame in filter_frames(out.graph.as_mut(), mapped)? {
+            let sent = out.encoder.send_frame(Some(&frame));
+            bench.stage(BenchStage::Encode);
+            sent?;
+            drain_encoder_to_output(&mut *out.encoder, sink, out.out_stream, bench)?;
+            packets += 1;
+        }
+    }
+    Ok(packets)
 }
 
 fn filter_frames(graph: Option<&mut Graph>, frame: Frame) -> oxmpeg_core::Result<Vec<Frame>> {
