@@ -797,3 +797,250 @@ fn stream2fourcc_names() {
     assert_eq!(stream2fourcc(2, MediaType::Subtitle), *b"02sb");
     assert_eq!(stream2fourcc(3, MediaType::Data), *b"03wb");
 }
+
+// ---------------------------------------------------------------------------
+// OpenDML (multi-RIFF) output
+// ---------------------------------------------------------------------------
+
+fn le_u64(bytes: &[u8], pos: usize) -> u64 {
+    u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap())
+}
+
+/// Mux with a lowered RIFF size limit so the OpenDML path is reachable
+/// without writing a real 1 GiB file. `reserve_index_space` is applied through
+/// the public option when non-zero.
+fn mux_to_vec_opendml(
+    streams: &[Stream],
+    packets: &[Packet],
+    max_riff_size: u64,
+    reserve_index_space: Option<u32>,
+) -> Vec<u8> {
+    let (io, shared) = MemoryIo::new(true);
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = AviMuxer::new();
+    muxer.max_riff_size = max_riff_size;
+    if let Some(reserve) = reserve_index_space {
+        muxer
+            .set_option("reserve_index_space", &reserve.to_string())
+            .unwrap();
+    }
+    muxer.write_header(&mut io, streams).unwrap();
+    for packet in packets {
+        muxer.write_packet(&mut io, packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    shared.lock().unwrap().clone()
+}
+
+/// A top-level RIFF chunk.
+#[derive(Debug, Clone, Copy)]
+struct Riff {
+    /// 'AVI ' or 'AVIX'.
+    tag: [u8; 4],
+    /// Offset of the form type fourcc (after `RIFF` + size).
+    payload: usize,
+    end: usize,
+}
+
+fn riffs(bytes: &[u8]) -> Vec<Riff> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos + 12 <= bytes.len() {
+        assert_eq!(&bytes[pos..pos + 4], b"RIFF");
+        let size = le_u32(bytes, pos + 4) as usize;
+        out.push(Riff {
+            tag: [
+                bytes[pos + 8],
+                bytes[pos + 9],
+                bytes[pos + 10],
+                bytes[pos + 11],
+            ],
+            payload: pos + 8,
+            end: pos + 8 + size + (size & 1),
+        });
+        pos += 8 + size + (size & 1);
+    }
+    out
+}
+
+/// Walk every chunk nested in a top-level RIFF, returning the chunks of each
+/// `LIST` as flattened `Chunk`s (the list itself included).
+fn all_chunks(bytes: &[u8], riff: &Riff) -> Vec<Chunk> {
+    let mut out = Vec::new();
+    let mut queue = walk(bytes, riff.payload + 4, riff.end);
+    while let Some(chunk) = queue.pop() {
+        if chunk.tag == *b"LIST" {
+            queue.extend(walk(bytes, chunk.payload + 4, chunk.end()));
+        }
+        out.push(chunk);
+    }
+    out
+}
+
+fn movi_list(bytes: &[u8], riff: &Riff) -> Chunk {
+    walk(bytes, riff.payload + 4, riff.end)
+        .into_iter()
+        .find(|c| c.tag == *b"LIST" && &bytes[c.payload..c.payload + 4] == b"movi")
+        .unwrap()
+}
+
+#[test]
+fn opendml_multi_riff_structure() {
+    let streams = [
+        video_stream(
+            CodecId::Mpeg4,
+            u32::from_le_bytes(*b"FMP4"),
+            16,
+            16,
+            Rational::new(1, 25),
+        ),
+        pcm_stream(),
+    ];
+    let mut packets = Vec::new();
+    for i in 0..12 {
+        packets.push(packet(0, &[i as u8; 30], true, i));
+        packets.push(packet(1, &[0u8; 20], false, i));
+    }
+    // Every RIFF holds a couple of packets.
+    let bytes = mux_to_vec_opendml(&streams, &packets, 100, None);
+    let riffs = riffs(&bytes);
+    assert!(
+        riffs.len() > 2,
+        "expected several RIFFs, got {}",
+        riffs.len()
+    );
+    assert_eq!(riffs[0].tag, *b"AVI ");
+    for riff in &riffs[1..] {
+        assert_eq!(riff.tag, *b"AVIX");
+    }
+
+    // The first RIFF still ends with idx1; the AVIX ones have none.
+    let first_top = walk(&bytes, riffs[0].payload + 4, riffs[0].end);
+    assert!(find(&first_top, b"idx1").is_some());
+    for riff in &riffs[1..] {
+        let top = walk(&bytes, riff.payload + 4, riff.end);
+        assert!(find(&top, b"idx1").is_none());
+    }
+
+    // hdrl dmlh was turned into a LIST and carries the total frame count.
+    let hdrl = walk(&bytes, riffs[0].payload + 4, riffs[0].end)
+        .into_iter()
+        .find(|c| c.tag == *b"LIST" && &bytes[c.payload..c.payload + 4] == b"hdrl")
+        .unwrap();
+    let hdrl_chunks = walk(&bytes, hdrl.payload + 4, hdrl.end());
+    let odml = hdrl_chunks
+        .iter()
+        .find(|c| c.tag == *b"LIST" && &bytes[c.payload..c.payload + 4] == b"odml")
+        .expect("odml placeholder turned into LIST");
+    assert_eq!(&bytes[odml.payload + 4..odml.payload + 8], b"dmlh");
+    assert_eq!(le_u32(&bytes, odml.payload + 8), 248);
+    assert_eq!(le_u32(&bytes, odml.payload + 12), 12, "dmlh total frames");
+
+    // The per-stream master index (JUNK -> indx) has one entry per RIFF and
+    // each points at the matching ix## leaf chunk.
+    let chunk_map: Vec<(usize, [u8; 4], u32)> = riffs
+        .iter()
+        .flat_map(|riff| {
+            let movi = movi_list(&bytes, riff);
+            walk(&bytes, movi.payload + 4, movi.end())
+                .into_iter()
+                .map(|c| (c.start, c.tag, c.size))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    for stream_index in 0..streams.len() {
+        let fourcc =
+            super::riff::stream2fourcc(stream_index, streams[stream_index].codec_params.media_type);
+        let indx = all_chunks(&bytes, &riffs[0])
+            .into_iter()
+            .find(|c| c.tag == *b"indx" && bytes[c.payload + 8..c.payload + 12] == fourcc)
+            .expect("master index patched from JUNK to indx");
+        assert_eq!(le_u16(&bytes, indx.payload), 4, "wLongsPerEntry");
+        assert_eq!(bytes[indx.payload + 2], 0, "frame index");
+        assert_eq!(bytes[indx.payload + 3], 0, "index of indexes");
+        assert_eq!(
+            le_u32(&bytes, indx.payload + 4) as usize,
+            riffs.len(),
+            "one master entry per RIFF"
+        );
+        for (j, _riff) in riffs.iter().enumerate() {
+            let entry = indx.payload + 24 + j * 16;
+            let offset = le_u64(&bytes, entry) as usize;
+            let size = le_u32(&bytes, entry + 8);
+            let duration = le_u32(&bytes, entry + 12);
+            let ix_tag = [b'i', b'x', b'0', b'0'.wrapping_add(stream_index as u8)];
+            assert_eq!(&bytes[offset..offset + 4], &ix_tag, "master -> ix chunk");
+            assert_eq!(size as usize, 8 + le_u32(&bytes, offset + 4) as usize);
+            let ix = walk(&bytes, offset, offset + size as usize)[0];
+            // Leaf entries address real chunks inside the leaf RIFF.
+            let base = le_u64(&bytes, ix.payload + 12) as usize;
+            assert_eq!(base, movi_list(&bytes, &riffs[j]).payload);
+            let count = le_u32(&bytes, ix.payload + 4);
+            assert_eq!(
+                duration,
+                if streams[stream_index].codec_params.media_type == MediaType::Audio {
+                    // 20 bytes per RIFF / block_align 4.
+                    count * 5
+                } else {
+                    count
+                },
+                "dwDuration"
+            );
+            for k in 0..count as usize {
+                let e = ix.payload + 24 + k * 8;
+                let pos = base + le_u32(&bytes, e) as usize - 8;
+                let len = le_u32(&bytes, e + 4) & 0x7fff_ffff;
+                let (_, tag, size) = chunk_map
+                    .iter()
+                    .find(|(start, _, _)| *start == pos)
+                    .unwrap_or_else(|| {
+                        panic!("ix entry {k} of stream {stream_index} points nowhere")
+                    });
+                assert_eq!(*tag, fourcc);
+                assert_eq!(*size, len);
+            }
+        }
+    }
+}
+
+#[test]
+fn opendml_master_index_grows() {
+    let streams = [video_stream(
+        CodecId::Mpeg4,
+        0,
+        16,
+        16,
+        Rational::new(1, 25),
+    )];
+    let packets: Vec<Packet> = (0..40)
+        .map(|i| packet(0, &[i as u8; 20], true, i))
+        .collect();
+    // reserve_index_space = prefix (32) + 16 * 16 entries: the master index
+    // overflows after 16 RIFFs and a second one is appended.
+    let bytes = mux_to_vec_opendml(&streams, &packets, 60, Some(32 + 16 * 16));
+    let riffs = riffs(&bytes);
+    assert!(riffs.len() > 16, "need > 16 RIFFs, got {}", riffs.len());
+
+    let indexes: Vec<Chunk> = (0..riffs.len())
+        .flat_map(|r| all_chunks(&bytes, &riffs[r]))
+        .filter(|c| c.tag == *b"indx")
+        .collect();
+    assert_eq!(indexes.len(), 2, "master index chain");
+
+    let first = indexes[0];
+    assert_eq!(le_u32(&bytes, first.payload + 4), 16, "first master full");
+    // The last entry of the first master points at the second master.
+    let last = first.payload + 24 + 15 * 16;
+    assert_eq!(le_u64(&bytes, last) as usize, indexes[1].start);
+    assert_eq!(
+        le_u32(&bytes, last + 8) as usize,
+        8 + indexes[1].size as usize
+    );
+    // The second master covers the remaining RIFFs.
+    assert_eq!(
+        le_u32(&bytes, indexes[1].payload + 4) as usize,
+        riffs.len() - 15
+    );
+}
