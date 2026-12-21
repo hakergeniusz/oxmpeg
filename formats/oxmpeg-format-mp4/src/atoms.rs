@@ -111,6 +111,15 @@ fn rescale_duration_up(duration_ts: u64, media_timescale: u32, movie_timescale: 
     (duration_ts * movie_timescale as u64).div_ceil(ts)
 }
 
+/// Convert a duration from media timescale to movie timescale, rounding down
+/// (FFmpeg's `AV_ROUND_DOWN` for the fragmented edit-list delay).
+fn rescale_duration_down(duration_ts: u64, media_timescale: u32, movie_timescale: u32) -> u64 {
+    if media_timescale == 0 {
+        return 0;
+    }
+    (duration_ts * movie_timescale as u64) / media_timescale as u64
+}
+
 /// Track duration in movie timescale. An edited track counts only the
 /// presentation duration (FFmpeg's `calc_pts_duration()`), otherwise the
 /// plain media duration is used.
@@ -152,12 +161,18 @@ fn write_moov_inner(
     chapters: &[Chapter],
     fragmented: bool,
 ) -> Vec<u8> {
-    // Compute movie duration (max of all track durations, scaled to movie timescale)
-    let movie_duration: u64 = tracks
-        .iter()
-        .map(|t| track_movie_duration(t, movie_timescale))
-        .max()
-        .unwrap_or(0);
+    // Compute movie duration (max of all track durations, scaled to movie timescale).
+    // A fragmented moov precedes every sample (FFmpeg's empty moov): its
+    // durations stay 0 and the fragments carry the real timing.
+    let movie_duration: u64 = if fragmented {
+        0
+    } else {
+        tracks
+            .iter()
+            .map(|t| track_movie_duration(t, movie_timescale))
+            .max()
+            .unwrap_or(0)
+    };
 
     let next_track_id = tracks.len() as u32 + 1;
     let mvhd = write_mvhd(movie_timescale, movie_duration, next_track_id);
@@ -173,13 +188,18 @@ fn write_moov_inner(
     moov_content.extend_from_slice(&mvhd);
     for (i, track) in tracks.iter().enumerate() {
         let track_id = i as u32 + 1;
-        let track_duration_movie = track_movie_duration(track, movie_timescale);
+        let track_duration_movie = if fragmented {
+            0
+        } else {
+            track_movie_duration(track, movie_timescale)
+        };
         let trak = write_trak(
             track,
             track_id,
             track_duration_movie,
             movie_timescale,
             chapter_track_id,
+            fragmented,
         );
         moov_content.extend_from_slice(&trak);
     }
@@ -277,13 +297,21 @@ fn write_trak(
     duration_movie: u64,
     movie_timescale: u32,
     chapter_track_id: Option<u32>,
+    fragmented: bool,
 ) -> Vec<u8> {
     let mut content = Vec::new();
     content.extend_from_slice(&write_tkhd(track, track_id, duration_movie));
     // FFmpeg writes edts between tkhd and mdia. The chapter text track gets
-    // a full-span no-op edit list like any other track in movenc.
-    if track.has_edit_list() || track.chapter_track {
-        content.extend_from_slice(&write_edts(track, movie_timescale));
+    // a full-span no-op edit list like any other track in movenc. A
+    // fragmented moov is written before the first fragment, so its edit list
+    // is only emitted when it says something (priming or start delay).
+    let needs_edts = if fragmented {
+        track.fragmented_edit_needed()
+    } else {
+        track.has_edit_list() || track.chapter_track
+    };
+    if needs_edts {
+        content.extend_from_slice(&write_edts(track, movie_timescale, fragmented));
     }
     // `tref` follows edts: regular tracks point at the chapter track.
     if let Some(chapter_id) = chapter_track_id
@@ -291,7 +319,7 @@ fn write_trak(
     {
         content.extend_from_slice(&write_tref_chap(chapter_id));
     }
-    content.extend_from_slice(&write_mdia(track, movie_timescale));
+    content.extend_from_slice(&write_mdia(track, movie_timescale, fragmented));
     mp4_box(b"trak", &content)
 }
 
@@ -302,13 +330,33 @@ fn write_tref_chap(track_id: u32) -> Vec<u8> {
     mp4_box(b"tref", &chap)
 }
 
+/// One `elst` entry: segment duration (movie timescale), media time (track
+/// timescale, -1 = empty edit) and the media rate.
+fn write_elst_entry(out: &mut Vec<u8>, version: u8, duration: u64, media_time: i64) {
+    if version == 1 {
+        out.extend_from_slice(&duration.to_be_bytes());
+        out.extend_from_slice(&media_time.to_be_bytes());
+    } else {
+        out.extend_from_slice(&(duration as u32).to_be_bytes());
+        out.extend_from_slice(&(media_time as i32).to_be_bytes());
+    }
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // media rate = 1.0
+}
+
 /// Build an `edts` box with a single `elst` entry that trims the codec priming
 /// from the start of the track (FFmpeg's `mov_write_edts_tag()`).
 ///
 /// The entry duration is the presentation duration in movie timescale (rounded
 /// up, like FFmpeg) and `media_time` is the number of priming samples to skip,
 /// in media timescale.
-pub fn write_edts(track: &TrackState, movie_timescale: u32) -> Vec<u8> {
+///
+/// `fragmented` selects the fragmented form: the initial moov is written
+/// before the rest of the fragments, so the real edit's duration is 0 (open
+/// ended) and a positive start delay becomes a leading empty edit.
+pub fn write_edts(track: &TrackState, movie_timescale: u32, fragmented: bool) -> Vec<u8> {
+    if fragmented {
+        return write_fragmented_edts(track, movie_timescale);
+    }
     let duration = rescale_duration_up(
         track.presentation_duration_ts(),
         track.timescale,
@@ -320,18 +368,50 @@ pub fn write_edts(track: &TrackState, movie_timescale: u32) -> Vec<u8> {
     let version: u8 = if duration < i32::MAX as u64 { 0 } else { 1 };
 
     let mut entry = Vec::with_capacity(if version == 1 { 20 } else { 12 });
-    if version == 1 {
-        entry.extend_from_slice(&duration.to_be_bytes());
-        entry.extend_from_slice(&media_time.to_be_bytes());
-    } else {
-        entry.extend_from_slice(&(duration as u32).to_be_bytes());
-        entry.extend_from_slice(&(media_time as i32).to_be_bytes());
-    }
-    entry.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // media rate = 1.0
+    write_elst_entry(&mut entry, version, duration, media_time);
 
     let mut content = Vec::with_capacity(4 + entry.len());
     content.extend_from_slice(&1u32.to_be_bytes()); // entry_count
     content.extend_from_slice(&entry);
+    let elst = full_box(b"elst", version, 0, &content);
+    mp4_box(b"edts", &elst)
+}
+
+/// Edit list of a track in a fragmented moov (`mov_write_edts_tag()` with
+/// `FF_MOV_FLAG_FRAGMENT` set).
+///
+/// A positive start delay becomes an empty edit (`media_time` -1) and the
+/// encoder priming is trimmed by the real edit's `media_time`, like FFmpeg.
+/// The real edit's duration is 0: the remaining content comes from future
+/// fragments, whose length is unknown when the moov is written.
+fn write_fragmented_edts(track: &TrackState, movie_timescale: u32) -> Vec<u8> {
+    let start_dts = track.start_dts.unwrap_or(0);
+    // FFmpeg computes the delay from start_dts + start_cts; oxmpeg carries the
+    // encoder delay in trim_start instead of a negative dts, so a positive
+    // first dts is the delay and trim_start is the media time to trim.
+    let delay = rescale_duration_down(start_dts.max(0) as u64, track.timescale, movie_timescale);
+    let media_time = track.edit_trim_start as i64 + start_dts.saturating_neg().max(0);
+    let entry_count = 1 + u32::from(delay > 0);
+
+    let media_time_fits = i32::try_from(media_time).is_ok();
+    let version: u8 = if delay < i32::MAX as u64 && media_time_fits {
+        0
+    } else {
+        1
+    };
+
+    let entry_size = if version == 1 { 20 } else { 12 };
+    let mut entries = Vec::with_capacity(entry_count as usize * entry_size);
+    if delay > 0 {
+        // Empty edit: delay the presentation, then trim the same amount from
+        // the actual content (FFmpeg's mov_write_edts_tag()).
+        write_elst_entry(&mut entries, version, delay, -1);
+    }
+    write_elst_entry(&mut entries, version, 0, media_time);
+
+    let mut content = Vec::with_capacity(4 + entries.len());
+    content.extend_from_slice(&entry_count.to_be_bytes());
+    content.extend_from_slice(&entries);
     let elst = full_box(b"elst", version, 0, &content);
     mp4_box(b"edts", &elst)
 }
@@ -381,31 +461,29 @@ fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8>
 // Media boxes
 // ---------------------------------------------------------------------------
 
-fn write_mdia(track: &TrackState, _movie_timescale: u32) -> Vec<u8> {
+fn write_mdia(track: &TrackState, _movie_timescale: u32, fragmented: bool) -> Vec<u8> {
     let mut content = Vec::new();
-    content.extend_from_slice(&write_mdhd(track));
+    content.extend_from_slice(&write_mdhd(track, fragmented));
     content.extend_from_slice(&write_hdlr(track));
     content.extend_from_slice(&write_minf(track));
     mp4_box(b"mdia", &content)
 }
 
-fn write_mdhd(track: &TrackState) -> Vec<u8> {
-    let version = if track.duration_ts > u32::MAX as u64 {
-        1
-    } else {
-        0
-    };
+fn write_mdhd(track: &TrackState, fragmented: bool) -> Vec<u8> {
+    // An empty moov carries no sample duration.
+    let duration = if fragmented { 0 } else { track.duration_ts };
+    let version = if duration > u32::MAX as u64 { 1 } else { 0 };
     let mut c = Vec::with_capacity(32);
     if version == 1 {
         c.extend_from_slice(&0u64.to_be_bytes()); // creation_time
         c.extend_from_slice(&0u64.to_be_bytes()); // modification_time
         c.extend_from_slice(&track.timescale.to_be_bytes());
-        c.extend_from_slice(&track.duration_ts.to_be_bytes());
+        c.extend_from_slice(&duration.to_be_bytes());
     } else {
         c.extend_from_slice(&0u32.to_be_bytes()); // creation_time
         c.extend_from_slice(&0u32.to_be_bytes()); // modification_time
         c.extend_from_slice(&track.timescale.to_be_bytes());
-        c.extend_from_slice(&(track.duration_ts as u32).to_be_bytes());
+        c.extend_from_slice(&(duration as u32).to_be_bytes());
     }
     c.extend_from_slice(&0x55C4u16.to_be_bytes()); // language = undetermined
     c.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
@@ -1333,7 +1411,7 @@ mod tests {
             chapter_track: false,
         };
 
-        let edts = write_edts(&track, 48_000);
+        let edts = write_edts(&track, 48_000, false);
         #[rustfmt::skip]
         let expected: [u8; 36] = [
             0x00, 0x00, 0x00, 0x24, b'e', b'd', b't', b's',
@@ -1345,6 +1423,82 @@ mod tests {
             0x00, 0x01, 0x00, 0x00, // media rate 1.0
         ];
         assert_eq!(edts, expected);
+    }
+
+    /// The fragmented edit list mirrors FFmpeg's `mov_write_edts_tag()` with
+    /// `FF_MOV_FLAG_FRAGMENT`: the real edit has duration 0, a positive start
+    /// delay adds a leading empty edit (`media_time` -1).
+    #[test]
+    fn fragmented_edts_matches_ffmpeg_layout() {
+        let mut track = TrackState {
+            stream_index: 0,
+            codec_id: CodecId::Aac,
+            media_type: MediaType::Audio,
+            timescale: 44_100,
+            width: 0,
+            height: 0,
+            sample_rate: 44_100,
+            channels: 1,
+            bits_per_sample: 16,
+            bit_rate: 128_000,
+            extradata: vec![0x11, 0x90],
+            sample_count: 3,
+            sample_sizes: vec![100; 3],
+            sample_durations: vec![1024; 3],
+            chunk_offsets: (0..3).map(|i| 100 + i * 100).collect(),
+            sync_samples: vec![1],
+            cts_offsets: vec![0; 3],
+            has_cts: false,
+            duration_ts: 3_072,
+            edit_trim_start: 1_024,
+            edit_trim_end: 0,
+            tx3g_config: None,
+            tx3g_fonts: Vec::new(),
+            tx3g_default_font_id: 1,
+            tx3g_default_flags: 0,
+            tx3g_default_fontsize: 0x12,
+            tx3g_default_color: 0xFFFF_FFFF,
+            tx3g_bg_color: 0,
+            ass_styles: Vec::new(),
+            subtitle_last_is_end: false,
+            frag_samples: Vec::new(),
+            start_dts: Some(0),
+            chapter_track: false,
+        };
+
+        // Encoder priming, no start delay: one open-ended edit at media time
+        // 1024 (the AAC priming), exactly what FFmpeg writes for
+        // `-movflags +frag_keyframe+delay_moov`.
+        #[rustfmt::skip]
+        let expected_priming: [u8; 36] = [
+            0x00, 0x00, 0x00, 0x24, b'e', b'd', b't', b's',
+            0x00, 0x00, 0x00, 0x1c, b'e', b'l', b's', b't',
+            0x00, 0x00, 0x00, 0x00, // version 0, flags 0
+            0x00, 0x00, 0x00, 0x01, // entry_count
+            0x00, 0x00, 0x00, 0x00, // segment duration 0 (open ended)
+            0x00, 0x00, 0x04, 0x00, // media time 1024 (track timescale)
+            0x00, 0x01, 0x00, 0x00, // media rate 1.0
+        ];
+        assert_eq!(write_edts(&track, 1_000, true), expected_priming);
+
+        // Positive start delay: an empty edit of 1 s (1000 in movie
+        // timescale) followed by the open-ended real edit.
+        track.start_dts = Some(44_100);
+        track.edit_trim_start = 0;
+        #[rustfmt::skip]
+        let expected_delay: [u8; 48] = [
+            0x00, 0x00, 0x00, 0x30, b'e', b'd', b't', b's',
+            0x00, 0x00, 0x00, 0x28, b'e', b'l', b's', b't',
+            0x00, 0x00, 0x00, 0x00, // version 0, flags 0
+            0x00, 0x00, 0x00, 0x02, // entry_count
+            0x00, 0x00, 0x03, 0xe8, // empty edit duration 1000 (movie timescale)
+            0xff, 0xff, 0xff, 0xff, // media time -1 (empty edit)
+            0x00, 0x01, 0x00, 0x00, // media rate 1.0
+            0x00, 0x00, 0x00, 0x00, // real edit duration 0 (open ended)
+            0x00, 0x00, 0x00, 0x00, // media time 0
+            0x00, 0x01, 0x00, 0x00, // media rate 1.0
+        ];
+        assert_eq!(write_edts(&track, 1_000, true), expected_delay);
     }
 
     #[test]

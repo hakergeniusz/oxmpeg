@@ -116,6 +116,14 @@ impl TrackState {
         self.edit_trim_start > 0 || self.edit_trim_end > 0
     }
 
+    /// Whether the initial moov of a fragmented file needs an edit list for
+    /// this track: encoder priming to trim or a nonzero start offset to
+    /// express as an empty edit. The fragmented edit list has no duration,
+    /// so padding trims alone do not need one.
+    pub fn fragmented_edit_needed(&self) -> bool {
+        self.edit_trim_start > 0 || self.start_dts.is_some_and(|dts| dts != 0)
+    }
+
     /// Synthetic QuickTime chapter text track (`mov_create_chapter_track()`
     /// in FFmpeg's movenc.c). The samples are written in the trailer, after
     /// every media sample, so the track starts empty.
@@ -161,9 +169,11 @@ impl TrackState {
 
 /// Fragmentation knobs, the subset of FFmpeg's `movflags` that changes the
 /// file layout. Enabling fragmentation switches the muxer to the streaming
-/// layout of `movflags +frag_keyframe+empty_moov`: `ftyp` + `moov` with
-/// `mvex` first, then one `moof`+`mdat` per fragment, so no box size ever has
-/// to be patched and the output can go to a non-seekable pipe.
+/// layout of `movflags +frag_keyframe+empty_moov+delay_moov`: `ftyp` first,
+/// then a `moov` with `mvex` (written right before the first fragment so its
+/// edit list can describe the first packets), then one `moof`+`mdat` per
+/// fragment, so no box size ever has to be patched and the output can go to a
+/// non-seekable pipe.
 #[derive(Clone, Copy, Default)]
 pub struct FragmentOptions {
     /// Start a new fragment at every video keyframe.
@@ -211,6 +221,10 @@ pub struct Mp4Muxer {
     /// Whether `write_header` has run: layout-changing options are rejected
     /// once the header (and its moov placement) is already on the wire.
     header_written: bool,
+    /// Whether the moov of a fragmented file has been written. It goes out
+    /// lazily, right before the first fragment, so the edit list can use the
+    /// first packets' timestamps and priming (FFmpeg's `delay_moov`).
+    moov_written: bool,
 }
 
 impl Default for Mp4Muxer {
@@ -234,6 +248,7 @@ impl Mp4Muxer {
             frag_sequence: 1,
             pending_frag_bytes: 0,
             header_written: false,
+            moov_written: false,
         }
     }
 
@@ -249,6 +264,7 @@ impl Mp4Muxer {
             frag_sequence: 1,
             pending_frag_bytes: 0,
             header_written: false,
+            moov_written: false,
         }
     }
 
@@ -427,12 +443,11 @@ impl Muxer for Mp4Muxer {
         io.write_bytes(&ftyp)?;
 
         if self.fragment.is_some() {
-            // Streaming layout: ftyp + moov (with mvex) now, moof+mdat per
-            // fragment later. faststart does not apply (movenc.c ignores it
-            // for fragmented output too).
-            let moov =
-                atoms::write_moov_fragmented(&self.tracks, self.movie_timescale, &self.chapters);
-            io.write_bytes(&moov)?;
+            // Streaming layout: ftyp now, then the moov (with mvex) right
+            // before the first fragment and moof+mdat per fragment after it.
+            // The moov is delayed so the edit list can use the first
+            // packets' timestamps and priming (FFmpeg's delay_moov). faststart
+            // does not apply (movenc.c ignores it for fragmented output too).
             io.flush()?;
             self.header_written = true;
             return Ok(());
@@ -521,6 +536,8 @@ impl Muxer for Mp4Muxer {
         if self.fragment.is_some() {
             // Flush the last fragment; no mdat size or moov patching here.
             self.flush_fragment(io)?;
+            // A fragmented file without any packet still needs its moov.
+            self.write_pending_moov(io)?;
             io.flush()?;
             return Ok(());
         }
@@ -724,15 +741,6 @@ impl Mp4Muxer {
         packet: &Packet,
         track_idx: usize,
     ) -> Result<()> {
-        // Fragmented output writes the moov before the packets arrive; the
-        // packet-level edit-list trims of the regular path cannot be recorded
-        // retroactively, so reject them instead of discarding them silently.
-        if packet.trim_start > 0 || packet.trim_end > 0 {
-            return Err(Error::Other(
-                "fragmented MP4 output does not support AAC packet trims (edit list)".into(),
-            ));
-        }
-
         let options = self.fragment.unwrap_or_default();
         // FFmpeg defaults to frag_keyframe when fragmenting without a trigger.
         let frag_keyframe =
@@ -770,6 +778,14 @@ impl Mp4Muxer {
 
         let track = &mut self.tracks[track_idx];
         track.start_dts.get_or_insert(dts);
+        // Encoder priming becomes the initial moov's edit list. The moov is
+        // written before the first fragment, so only trims of samples
+        // buffered by then can be recorded; the padding trim has no place in
+        // a fragmented edit list (its real edit is open ended).
+        if track.media_type == MediaType::Audio {
+            track.edit_trim_start += u64::from(packet.trim_start);
+            track.edit_trim_end += u64::from(packet.trim_end);
+        }
         track.frag_samples.push(FragSample {
             data: packet.data.data().to_vec(),
             dts,
@@ -781,12 +797,28 @@ impl Mp4Muxer {
         Ok(())
     }
 
+    /// Write the initial moov of a fragmented file if it is still pending.
+    /// It goes out right before the first fragment so its edit list can
+    /// describe the first packets (FFmpeg's `delay_moov` writes the moov at
+    /// the first `mov_flush_fragment()`).
+    fn write_pending_moov(&mut self, io: &mut BufferedIo) -> Result<()> {
+        if self.moov_written {
+            return Ok(());
+        }
+        let moov = atoms::write_moov_fragmented(&self.tracks, self.movie_timescale, &self.chapters);
+        io.write_bytes(&moov)?;
+        self.moov_written = true;
+        Ok(())
+    }
+
     /// Write the buffered samples as one `moof`+`mdat` pair and reset the
     /// buffers (`mov_flush_fragment()` in movenc.c).
     fn flush_fragment(&mut self, io: &mut BufferedIo) -> Result<()> {
         if self.tracks.iter().all(|t| t.frag_samples.is_empty()) {
             return Ok(());
         }
+        // The initial moov precedes the first fragment.
+        self.write_pending_moov(io)?;
         let options = self.fragment.unwrap_or_default();
         let moof_start = io.tell()?;
 
@@ -2010,6 +2042,10 @@ mod tests {
                 String::from_utf8_lossy(name)
             );
         }
+        assert!(
+            !data.windows(4).any(|w| w == b"edts"),
+            "an unedited video track must not get an edit list"
+        );
 
         // Demux it back: same packets, same PTS/DTS.
         let path = std::env::temp_dir().join("oxmpeg_test_mp4_frag_roundtrip.mp4");
@@ -2827,6 +2863,175 @@ mod tests {
             assert_eq!(pkt.dts, i as i64 * 1024);
             assert_eq!(pkt.data.data(), a_payloads[i].as_slice());
         }
+    }
+
+    /// Decode every `elst` of the initial moov, in trak order:
+    /// `(version, [(segment duration, media time)])` per edited track.
+    fn moov_elst_entries(data: &[u8]) -> Vec<(u8, Vec<(u64, i64)>)> {
+        let mut out = Vec::new();
+        let boxes = parse_top_level_boxes(data);
+        let Some((_, moov_start, moov_size)) = boxes.iter().find(|(name, _, _)| name == "moov")
+        else {
+            return out;
+        };
+        for (trak, trak_start, trak_size) in child_boxes(data, *moov_start, *moov_size) {
+            if &trak != b"trak" {
+                continue;
+            }
+            for (edts, edts_start, edts_size) in child_boxes(data, trak_start, trak_size) {
+                if &edts != b"edts" {
+                    continue;
+                }
+                for (elst, elst_start, _) in child_boxes(data, edts_start, edts_size) {
+                    if &elst != b"elst" {
+                        continue;
+                    }
+                    let p = elst_start + 8;
+                    let version = data[p];
+                    let count = u32::from_be_bytes(data[p + 4..p + 8].try_into().unwrap());
+                    let mut q = p + 8;
+                    let mut entries = Vec::new();
+                    for _ in 0..count {
+                        let entry = if version == 1 {
+                            let duration = u64::from_be_bytes(data[q..q + 8].try_into().unwrap());
+                            let media_time =
+                                i64::from_be_bytes(data[q + 8..q + 16].try_into().unwrap());
+                            q += 16;
+                            (duration, media_time)
+                        } else {
+                            let duration =
+                                u32::from_be_bytes(data[q..q + 4].try_into().unwrap()) as u64;
+                            let media_time =
+                                i32::from_be_bytes(data[q + 4..q + 8].try_into().unwrap()) as i64;
+                            q += 8;
+                            (duration, media_time)
+                        };
+                        q += 4; // media rate
+                        entries.push(entry);
+                    }
+                    out.push((version, entries));
+                }
+            }
+        }
+        out
+    }
+
+    /// Encoder priming on the first packet becomes the initial moov's
+    /// open-ended edit, exactly like FFmpeg's `-movflags +delay_moov`, and
+    /// both demuxers expose the priming (first pts -1024, AAC skip 1024).
+    /// Fragment/sample counts are untouched.
+    #[test]
+    fn test_fragmented_edit_list_priming() {
+        let stream = Stream::new(0, test_aac_params());
+        let packets: Vec<Packet> = (0..5)
+            .map(|i| {
+                let mut pkt = test_packet(0, i * 1024, i * 1024, 1024, true, &[0x20 + i as u8; 80]);
+                if i == 0 {
+                    pkt.trim_start = 1024; // encoder priming
+                }
+                pkt
+            })
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_every_frame: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        // Layout is unchanged: ftyp, moov, then one moof+mdat per packet.
+        let types: Vec<String> = parse_top_level_boxes(&data)
+            .iter()
+            .map(|(t, _, _)| t.clone())
+            .collect();
+        assert_eq!(types[0..3], ["ftyp", "moov", "moof"]);
+        assert_eq!(types.len(), 2 + 5 * 2);
+
+        // One edit, open ended, at the priming (track timescale).
+        assert_eq!(moov_elst_entries(&data), vec![(0, vec![(0, 1024)])]);
+
+        // Every fragment still carries exactly one sample.
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), 5);
+        for frag in &frags {
+            let samples: usize = frag.trafs.iter().map(|t| t.sample_sizes.len()).sum();
+            assert_eq!(samples, 1);
+        }
+
+        // Our demuxer resolves the same timeline FFmpeg does.
+        let (header, demuxed) = demux_bytes(&data, "frag_elst_priming");
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(demuxed.len(), 5);
+        assert_eq!((demuxed[0].pts, demuxed[0].dts), (-1024, -1024));
+        assert_eq!(demuxed[0].trim_start, 1024);
+        assert_eq!(demuxed[1].pts, 0);
+
+        // And FFmpeg's demuxer sees the same first timestamp.
+        if let Some(probe) = ffprobe_packets(&data, "frag_elst_priming") {
+            assert_eq!(probe.len(), 5);
+            assert_eq!((probe[0].1, probe[0].2), (-1024, -1024));
+        }
+    }
+
+    /// A positive start offset becomes a leading empty edit plus the
+    /// open-ended real edit; demuxing puts the delay back on the timestamps.
+    #[test]
+    fn test_fragmented_edit_list_start_delay() {
+        let stream = Stream::new(0, test_aac_params());
+        let packets: Vec<Packet> = (0..3)
+            .map(|i| {
+                let ts = 44_100 + i * 1024;
+                test_packet(0, ts, ts, 1024, true, &[0x30 + i as u8; 80])
+            })
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_every_frame: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        // 44100 in track timescale is 1000 in the 1000-unit movie timescale:
+        // an empty edit of 1000, then the real edit at media time 0.
+        assert_eq!(
+            moov_elst_entries(&data),
+            vec![(0, vec![(1000, -1), (0, 0)])]
+        );
+
+        let (_, demuxed) = demux_bytes(&data, "frag_elst_delay");
+        assert_eq!(demuxed.len(), 3);
+        assert_eq!(demuxed[0].pts, 44_100);
+
+        if let Some(probe) = ffprobe_packets(&data, "frag_elst_delay") {
+            assert_eq!(probe.len(), 3);
+            assert_eq!(probe[0].1, 44_100);
+        }
+    }
+
+    /// A fragmented file with no packets still gets its initial moov.
+    #[test]
+    fn test_fragmented_empty_file_writes_moov() {
+        let stream = Stream::new(0, test_aac_params());
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_every_frame: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        let types: Vec<String> = parse_top_level_boxes(&data)
+            .iter()
+            .map(|(t, _, _)| t.clone())
+            .collect();
+        assert_eq!(types, ["ftyp", "moov"]);
+        assert!(data.windows(4).any(|w| w == b"mvex"));
     }
 
     /// Non-seekable I/O for testing the seekable guard.
