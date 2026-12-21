@@ -390,22 +390,40 @@ mod tests {
     }
 
     #[test]
-    fn muxer_writes_aifc_for_sowt() {
-        let payload = [1u8, 2, 3, 4, 5, 6];
-        let bytes = mux(CodecId::PcmS16le, &payload);
+    fn muxer_writes_aifc_for_every_compressed_codec() {
+        for (codec_id, tag) in [
+            (CodecId::PcmS16le, b"sowt"),
+            (CodecId::PcmF32be, b"fl32"),
+            (CodecId::PcmF64be, b"fl64"),
+            (CodecId::PcmAlaw, b"alaw"),
+            (CodecId::PcmMulaw, b"ulaw"),
+            (CodecId::PcmU8, b"raw "),
+        ] {
+            let payload = [1u8; 16];
+            let bytes = mux(codec_id, &payload);
 
-        assert_eq!(&bytes[8..12], b"AIFC");
-        assert_eq!(&bytes[12..16], b"FVER");
-        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 4);
-        assert_eq!(
-            u32::from_be_bytes(bytes[20..24].try_into().unwrap()),
-            demux::AIFF_C_VERSION1
-        );
-        assert_eq!(&bytes[24..28], b"COMM");
-        assert_eq!(u32::from_be_bytes(bytes[28..32].try_into().unwrap()), 24);
-        // Compression fourcc and empty pstring length.
-        assert_eq!(&bytes[50..54], b"sowt");
-        assert_eq!(&bytes[54..56], &[0, 0]);
+            assert_eq!(&bytes[8..12], b"AIFC", "{codec_id:?}");
+            assert_eq!(&bytes[12..16], b"FVER", "{codec_id:?}");
+            assert_eq!(
+                u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
+                4,
+                "{codec_id:?}"
+            );
+            assert_eq!(
+                u32::from_be_bytes(bytes[20..24].try_into().unwrap()),
+                demux::AIFF_C_VERSION1,
+                "{codec_id:?}"
+            );
+            assert_eq!(&bytes[24..28], b"COMM", "{codec_id:?}");
+            assert_eq!(
+                u32::from_be_bytes(bytes[28..32].try_into().unwrap()),
+                24,
+                "{codec_id:?}"
+            );
+            // Compression fourcc and empty pstring length.
+            assert_eq!(&bytes[50..54], tag, "{codec_id:?}");
+            assert_eq!(&bytes[54..56], &[0, 0], "{codec_id:?}");
+        }
     }
 
     #[test]
@@ -415,6 +433,11 @@ mod tests {
             (CodecId::PcmS16le, vec![1, 2, 3, 4]),
             (CodecId::PcmS24be, vec![9; 12]),
             (CodecId::PcmS32be, vec![7; 16]),
+            (CodecId::PcmF32be, vec![5; 16]),
+            (CodecId::PcmF64be, vec![6; 16]),
+            (CodecId::PcmAlaw, vec![0xd5; 16]),
+            (CodecId::PcmMulaw, vec![0xff; 16]),
+            (CodecId::PcmU8, vec![0x80; 16]),
         ] {
             let bytes = mux(codec_id, &payload);
             let (data, stream) = demux(&bytes);
