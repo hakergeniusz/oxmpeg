@@ -2848,6 +2848,25 @@ mod tests {
         }
     }
 
+    /// Same invariant for CABAC: whichever transform size the CABAC inter RD
+    /// picks must decode to the encoder's own reference reconstruction.
+    #[test]
+    fn inter_8x8_rd_cabac_reference_matches_decoder_reconstruction() {
+        let (decoded, references, width, height, _) = encode_and_decode_rd(true, None, true);
+        for (t, (frame, reference)) in decoded.iter().zip(&references).enumerate() {
+            assert_reference_matches(frame, reference, t, width, height);
+        }
+    }
+
+    /// The CABAC inter 8x8 decision must actually change the bitstream,
+    /// otherwise the RD comparison would be vacuous.
+    #[test]
+    fn inter_8x8_rd_cabac_changes_inter_streams() {
+        let (_, _, _, _, plain) = encode_and_decode_rd(false, None, true);
+        let (_, _, _, _, rd) = encode_and_decode_rd(true, None, true);
+        assert_ne!(plain, rd, "i8x8_rd did not change any CABAC inter decision");
+    }
+
     /// MBAFF frame pairs: with the interlaced SPS and per-pair field flags in
     /// the stream, the encoder's reference must still equal the decoder's
     /// reconstruction picture by picture, in CAVLC and CABAC, filter on/off.

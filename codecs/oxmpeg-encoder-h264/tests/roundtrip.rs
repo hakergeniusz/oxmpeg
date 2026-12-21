@@ -1650,6 +1650,57 @@ fn i8x8_p_slices_decode_identically_with_ffmpeg() {
     assert_eq!(oxmpeg, ffmpeg);
 }
 
+/// The CABAC inter 8x8 transform RD must actually change decisions and its
+/// streams must decode identically in oxmpeg and FFmpeg.
+#[test]
+fn i8x8_rd_cabac_p_slices_decode_identically_with_ffmpeg() {
+    let frames = moving_clip(64, 48, 6);
+    let encode = |rd: &str| {
+        let mut enc = H264Encoder::new(&builder_with(
+            64,
+            48,
+            &[
+                ("qp", "24"),
+                ("i8x8", "1"),
+                ("i8x8_rd", rd),
+                ("entropy", "cabac"),
+            ],
+        ))
+        .unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    let plain = encode("0");
+    let stream = encode("1");
+    assert_ne!(
+        plain, stream,
+        "i8x8_rd did not change any CABAC inter transform decision"
+    );
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), "i8x8rd-cabac") else {
+        return;
+    };
+    let mut oxmpeg = Vec::new();
+    for frame in &decoded {
+        oxmpeg.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(oxmpeg, ffmpeg, "decoders differ on the CABAC 8x8 RD stream");
+}
+
+/// The option defaults to off: leaving `i8x8_rd` unset must produce exactly
+/// the stream of an explicit `i8x8_rd=0`.
+#[test]
+fn i8x8_rd_off_is_byte_identical_to_unset() {
+    let frames = moving_clip(64, 48, 4);
+    let encode = |extra: &[(&str, &str)]| {
+        let mut options = vec![("qp", "26"), ("i8x8", "1"), ("entropy", "cabac")];
+        options.extend_from_slice(extra);
+        let mut enc = H264Encoder::new(&builder_with(64, 48, &options)).unwrap();
+        encode_frames(&mut enc, &frames).concat()
+    };
+    assert_eq!(encode(&[]), encode(&[("i8x8_rd", "0")]));
+}
+
 /// FFmpeg's framecrc hash: Adler-32 with the non-standard zero init.
 fn framecrc_hash(data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
