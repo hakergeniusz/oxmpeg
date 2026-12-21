@@ -56,6 +56,9 @@ pub struct Vp9Encoder {
     /// Distortion-per-bit weighting mode for the RD searches: 1 = libvpx
     /// qindex formula scaled to SSE units (default), 0 = legacy (`0.85 * ac_quant^2`).
     rd_lambda: u64,
+    /// Whether the partition planner scores each candidate with the exact RD
+    /// block search (1) or the cheap prediction-SSE ranking (0, default).
+    part_rd: u64,
     /// Whether frames after the first may be coded as inter P-frames. Off
     /// forces every frame to be an intra keyframe (the M4 behaviour).
     inter: bool,
@@ -116,6 +119,7 @@ impl Vp9Encoder {
             .get_i64("rd_lambda")
             .unwrap_or(1)
             .clamp(0, 1) as u64;
+        let part_rd = builder.options.get_i64("part_rd").unwrap_or(0).clamp(0, 1) as u64;
         let inter = builder.options.get_i64("inter").unwrap_or(1) != 0;
         let adapt = builder.options.get_i64("adapt").unwrap_or(1) != 0;
         let golden_interval = builder
@@ -130,6 +134,7 @@ impl Vp9Encoder {
             tx_select,
             tx_lambda_pct,
             rd_lambda,
+            part_rd,
             inter,
             adapt,
             golden: None,
@@ -249,6 +254,7 @@ impl Vp9Encoder {
                     self.tx_select,
                     self.tx_lambda_pct,
                     self.rd_lambda,
+                    self.part_rd,
                     None,
                     &self.prob_ctx,
                     &self.coef_ctx,
@@ -281,6 +287,7 @@ impl Vp9Encoder {
                     self.tx_select,
                     self.tx_lambda_pct,
                     self.rd_lambda,
+                    self.part_rd,
                     Some(&inter),
                     &self.prob_ctx,
                     &self.coef_ctx,

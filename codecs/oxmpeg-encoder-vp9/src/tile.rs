@@ -146,6 +146,9 @@ struct FrameParams<'a> {
     lambda: f64,
     /// Lambda scale (percent) for the transform-size decision.
     tx_lambda_pct: u32,
+    /// Whether the partition planner uses the exact RD block search for each
+    /// candidate cost (instead of the cheap prediction-SSE ranking).
+    part_rd: u64,
 }
 
 /// Maximum transform size per block size, indexed by `BlockSize`
@@ -292,6 +295,7 @@ pub(crate) fn write_tile(
     tx_select: bool,
     tx_lambda_pct: u32,
     rd_lambda: u64,
+    part_rd: u64,
     inter: Option<&InterFrame<'_>>,
     prob: &ProbContext,
     coef: &CoefProbArray,
@@ -339,6 +343,7 @@ pub(crate) fn write_tile(
         tx32p: probs.tx32p,
         lambda: rd_lambda_sse_per_bit(qp, is_keyframe, rd_lambda),
         tx_lambda_pct,
+        part_rd,
     };
 
     let mut blocks: Vec<BlockRec> = Vec::new();
@@ -347,8 +352,8 @@ pub(crate) fn write_tile(
         for sb_col in 0..sb_cols {
             let base = st.clone();
             let (plan, _) = plan_sb(&mut st, &fp, sb_row * 16, sb_col * 16, 0);
-            // The search ran with cheap block coding; re-code the chosen
-            // plan for real so every leaf gets the full mode search.
+            // The search may have run with cheap block coding; re-code the
+            // chosen plan for real so every leaf gets the full mode search.
             st = base;
             emit_sb(
                 &mut st,
@@ -560,7 +565,16 @@ fn plan_sb(
     if bl == 3 {
         // 8x8 is the leaf level: always a full partition tree, always NONE.
         st.be.put(false, p[0]);
-        let cost = write_block(st, fp, row, col, bs_from_bl_bp(bl, 0), true, false, None);
+        let cost = write_block(
+            st,
+            fp,
+            row,
+            col,
+            bs_from_bl_bp(bl, 0),
+            fp.part_rd == 0,
+            false,
+            None,
+        );
         return (Plan::Blocks(BlockPartition::None), cost);
     }
 
@@ -619,7 +633,17 @@ fn plan_sb(
             }
             (Plan::Split(plans), total)
         } else {
-            let cost = write_partition_blocks(&mut trial, fp, row, col, bl, bp, true, false, None);
+            let cost = write_partition_blocks(
+                &mut trial,
+                fp,
+                row,
+                col,
+                bl,
+                bp,
+                fp.part_rd == 0,
+                false,
+                None,
+            );
             (Plan::Blocks(bp), cost)
         };
         // Charge the partition tree symbols to this candidate: the child
@@ -2283,48 +2307,64 @@ mod tests {
     #[test]
     fn closed_loop_reconstruction_matches_decoder() {
         for (width, height) in [(320usize, 240usize), (322, 242), (65, 65), (96, 96)] {
-            let (y, u, v) = gradient(width, height);
-            let src = source(&y, &u, &v, width, height);
-            let qp = 60u8;
-            let tile = write_tile(
-                width as u32,
-                height as u32,
-                qp,
-                &src,
-                true,
-                100,
-                0,
-                None,
-                &default_prob_context(),
-                &oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS,
-            );
-            let frame = decode_frame(
-                width as u32,
-                height as u32,
-                qp,
-                &tile.data,
-                tile.filter_level,
-            );
-            let video = frame.video().unwrap();
+            check_closed_loop(width, height, true, 0);
+        }
+    }
 
-            let uv_w = width.div_ceil(2);
-            let uv_h = height.div_ceil(2);
-            for (index, pw, ph) in [(0usize, width, height), (1, uv_w, uv_h), (2, uv_w, uv_h)] {
-                let plane = &video.planes[index];
-                let (recon, stride) = match index {
-                    0 => (&tile.recon.y, tile.recon.y.stride),
-                    1 => (&tile.recon.u, tile.recon.u.stride),
-                    _ => (&tile.recon.v, tile.recon.v.stride),
-                };
-                for row in 0..ph {
-                    for x in 0..pw {
-                        let dec = plane.buffer.data()[plane.offset + row * plane.linesize + x];
-                        let enc = recon.data[row * stride + x];
-                        assert_eq!(
-                            dec, enc,
-                            "{width}x{height} plane {index} mismatch at ({x}, {row}): decoder {dec}, encoder {enc}"
-                        );
-                    }
+    /// The same closed-loop check with the partition planner running the exact
+    /// RD block search.
+    #[test]
+    fn closed_loop_reconstruction_matches_decoder_with_rd_planning() {
+        for (width, height) in [(65usize, 65usize), (96, 96)] {
+            check_closed_loop(width, height, true, 1);
+        }
+    }
+
+    /// Encode one gradient frame with the given search options, decode it and
+    /// compare the encoder's closed-loop reference against the decoder output.
+    fn check_closed_loop(width: usize, height: usize, tx_select: bool, part_rd: u64) {
+        let (y, u, v) = gradient(width, height);
+        let src = source(&y, &u, &v, width, height);
+        let qp = 60u8;
+        let tile = write_tile(
+            width as u32,
+            height as u32,
+            qp,
+            &src,
+            tx_select,
+            100,
+            0,
+            part_rd,
+            None,
+            &default_prob_context(),
+            &oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS,
+        );
+        let frame = decode_frame(
+            width as u32,
+            height as u32,
+            qp,
+            &tile.data,
+            tile.filter_level,
+        );
+        let video = frame.video().unwrap();
+
+        let uv_w = width.div_ceil(2);
+        let uv_h = height.div_ceil(2);
+        for (index, pw, ph) in [(0usize, width, height), (1, uv_w, uv_h), (2, uv_w, uv_h)] {
+            let plane = &video.planes[index];
+            let (recon, stride) = match index {
+                0 => (&tile.recon.y, tile.recon.y.stride),
+                1 => (&tile.recon.u, tile.recon.u.stride),
+                _ => (&tile.recon.v, tile.recon.v.stride),
+            };
+            for row in 0..ph {
+                for x in 0..pw {
+                    let dec = plane.buffer.data()[plane.offset + row * plane.linesize + x];
+                    let enc = recon.data[row * stride + x];
+                    assert_eq!(
+                        dec, enc,
+                        "{width}x{height} plane {index} mismatch at ({x}, {row}): decoder {dec}, encoder {enc} (tx_select {tx_select}, part_rd {part_rd})"
+                    );
                 }
             }
         }
