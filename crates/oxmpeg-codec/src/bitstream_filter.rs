@@ -30,6 +30,14 @@ pub trait BitstreamFilter: Send {
     fn set_parameters(&mut self, _params: &CodecParameters) -> Result<()> {
         Ok(())
     }
+
+    /// Set a private option before initialization, mirroring `av_opt_set()` on
+    /// the filter's `AVClass` context (FFmpeg's `-bsf:v name=key=value`).
+    ///
+    /// The default rejects every option with [`Error::OptionNotFound`].
+    fn set_option(&mut self, _key: &str, _value: &str) -> Result<()> {
+        Err(Error::OptionNotFound)
+    }
 }
 
 /// Registry metadata for a bitstream filter.
@@ -89,6 +97,16 @@ pub fn create_initialized_bitstream_filter(
     name: &str,
     params: &CodecParameters,
 ) -> Result<Box<dyn BitstreamFilter>> {
+    create_initialized_bitstream_filter_with_options(name, params, &[])
+}
+
+/// Like [`create_initialized_bitstream_filter`], but sets private options
+/// (FFmpeg's `name=key=value:key=value` syntax) before `init`.
+pub fn create_initialized_bitstream_filter_with_options(
+    name: &str,
+    params: &CodecParameters,
+    options: &[(String, String)],
+) -> Result<Box<dyn BitstreamFilter>> {
     let factory = find_bitstream_filter(name).ok_or(Error::FilterNotFound)?;
 
     // FFmpeg's av_bsf_init() rejects a codec the filter does not support.
@@ -97,6 +115,9 @@ pub fn create_initialized_bitstream_filter(
     }
 
     let mut filter = factory.create()?;
+    for (key, value) in options {
+        filter.set_option(key, value)?;
+    }
     factory.init(filter.as_mut(), params)?;
     Ok(filter)
 }
@@ -177,7 +198,6 @@ mod tests {
     }
 
     struct PlainFactory;
-
     static PLAIN_DESC: BitstreamFilterDescriptor = BitstreamFilterDescriptor {
         name: "plain_test_bsf",
         long_name: "plain test filter",
@@ -305,5 +325,20 @@ mod tests {
                 .expect("initialized filter");
         let out = filter.filter(&Packet::from_slice(&[9])).expect("filter");
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn options_are_rejected_by_default() {
+        // NeedyFilter does not override set_option(): the trait default
+        // rejects every option with OptionNotFound.
+        assert_eq!(
+            create_initialized_bitstream_filter_with_options(
+                "counting_test_bsf",
+                &params(CodecId::Vp8, &[1]),
+                &[("remove".to_string(), "1".to_string())],
+            )
+            .err(),
+            Some(Error::OptionNotFound)
+        );
     }
 }
