@@ -77,6 +77,7 @@ flac = ["dep:oxmpeg-format-flac"]
 h264-format = ["dep:oxmpeg-format-h264"]
 hevc-format = ["dep:oxmpeg-format-hevc"]
 mp4 = ["dep:oxmpeg-format-mp4"]
+tiff = ["dep:oxmpeg-codec-tiff", "dep:oxmpeg-format-tiff"]
 mxf = ["dep:oxmpeg-format-mxf"]
 ivf = ["dep:oxmpeg-format-ivf"]
 ivf-mux = ["dep:oxmpeg-format-ivf-mux"]
@@ -140,6 +141,7 @@ full = [
     "mjpeg-encoder",
     "webp",
     "png",
+    "tiff",
     "jpegxl",
     "vc1",
     "mpegvideo",
@@ -328,5 +330,7 @@ oxmpeg-vkvideo = { workspace = true, optional = true }
 oxmpeg-codec-gif = { workspace = true, optional = true }
 oxmpeg-format-gif = { workspace = true, optional = true }
 
+oxmpeg-codec-tiff = { workspace = true, optional = true }
+oxmpeg-format-tiff = { workspace = true, optional = true }
 [lints]
 workspace = true

@@ -29,6 +29,7 @@ pub enum CodecId {
     Prores = 147,   // AV_CODEC_ID_PRORES
     JpegXl = 255,   // AV_CODEC_ID_JPEGXL
     Png = 61,       // AV_CODEC_ID_PNG (FFmpeg codec_id.h positional enum)
+    Tiff = 96,      // AV_CODEC_ID_TIFF (right before AV_CODEC_ID_GIF)
     Gif = 97,       // AV_CODEC_ID_GIF
     Apng = 207,     // AV_CODEC_ID_APNG (verified against system libavcodec)
 
@@ -111,6 +112,7 @@ impl CodecId {
             CodecId::Prores => "prores",
             CodecId::JpegXl => "jpegxl",
             CodecId::Png => "png",
+            CodecId::Tiff => "tiff",
             CodecId::Gif => "gif",
             CodecId::Apng => "apng",
             CodecId::PcmS16le => "pcm_s16le",
@@ -189,6 +191,7 @@ impl CodecId {
             "prores" => Self::Prores,
             "jpegxl" | "libjxl" | "jxl" => Self::JpegXl,
             "png" => Self::Png,
+            "tiff" | "tif" => Self::Tiff,
             "gif" => Self::Gif,
             "apng" => Self::Apng,
             "pcm_s16le" => Self::PcmS16le,
@@ -272,6 +275,7 @@ mod tests {
             CodecId::Prores,
             CodecId::JpegXl,
             CodecId::Png,
+            CodecId::Tiff,
             CodecId::Gif,
             CodecId::Apng,
             CodecId::PcmS16le,
@@ -327,6 +331,16 @@ mod tests {
                 id.name()
             );
         }
+    }
+
+    #[test]
+    fn tiff_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_TIFF sits directly before AV_CODEC_ID_GIF in
+        // codec_id.h; oxmpeg pins GIF at 97.
+        assert_eq!(CodecId::Tiff as u32, 96);
+        assert_eq!(CodecId::Tiff.name(), "tiff");
+        assert_eq!(CodecId::from_name("tiff"), Some(CodecId::Tiff));
+        assert_eq!(CodecId::from_name("tif"), Some(CodecId::Tiff));
     }
 
     #[test]

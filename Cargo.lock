@@ -2484,6 +2484,7 @@ dependencies = [
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-tiff",
  "oxmpeg-codec-tta",
  "oxmpeg-codec-vc1",
  "oxmpeg-codec-vorbis",
@@ -2540,6 +2541,7 @@ dependencies = [
  "oxmpeg-format-rawvideo",
  "oxmpeg-format-subtitle-demux",
  "oxmpeg-format-subtitle-mux",
+ "oxmpeg-format-tiff",
  "oxmpeg-format-tta",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
@@ -2670,6 +2672,7 @@ dependencies = [
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-pgs",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-tiff",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-webp",
@@ -2724,6 +2727,7 @@ dependencies = [
  "oxmpeg-format-subtitle-demux",
  "oxmpeg-format-subtitle-mux",
  "oxmpeg-format-sup-demux",
+ "oxmpeg-format-tiff",
  "oxmpeg-format-wav",
  "oxmpeg-format-webm",
  "oxmpeg-format-webp",
@@ -2938,6 +2942,17 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-png"
+version = "0.4.0"
+dependencies = [
+ "flate2",
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-tiff"
 version = "0.4.0"
 dependencies = [
  "flate2",
@@ -3178,8 +3193,8 @@ dependencies = [
  "oxmpeg-codec-mpeg12",
  "oxmpeg-codec-mpegvideo",
  "oxmpeg-codec-pcm",
- "oxmpeg-codec-png",
  "oxmpeg-codec-pgs",
+ "oxmpeg-codec-png",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-webp",
@@ -3715,6 +3730,18 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+]
+
+[[package]]
+name = "oxmpeg-format-tiff"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-codec-tiff",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
 ]
 
 [[package]]
