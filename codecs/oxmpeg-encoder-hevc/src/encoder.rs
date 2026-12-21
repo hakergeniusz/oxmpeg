@@ -78,11 +78,12 @@ const DEFAULT_QP: i32 = 26;
 const CTB_LOG2: u32 = 4;
 /// Maximum number of merge candidates (`five_minus_max_num_merge_cand = 0`).
 const MAX_MERGE_CAND: u32 = 5;
-/// Maximum number of past references a B picture signals per list. Two past
-/// entries plus the future anchor make ref_idx > 0 select a distinct picture.
-const MAX_B_NEG: usize = 2;
-/// Maximum number of references kept per list for the explicit-prediction RD.
-const MAX_EXPLICIT_REFS: usize = 2;
+/// Default number of past references searched per list: the behaviour the
+/// encoder had before the `refs` option existed.
+const DEFAULT_MAX_REFS: u32 = 2;
+/// Upper bound of the `refs` option: the DPB declaration and ref_idx syntax
+/// stay small, and three past pictures plus a future anchor fit MAX_REFS.
+const MAX_REFS_OPTION: u32 = 3;
 
 /// Intra part-mode policy (`intra_part` option): RD choice (default), or a
 /// forced mode for tests and A/B comparisons.
@@ -1329,7 +1330,7 @@ impl<'a> SliceCoder<'a> {
                 ref_cands[list].push((ri as u32, mv, ssd));
             }
             ref_cands[list].sort_unstable_by_key(|&(_, _, ssd)| ssd);
-            ref_cands[list].truncate(MAX_EXPLICIT_REFS);
+            ref_cands[list].truncate(self.params.max_refs as usize);
         }
 
         // Rate cost of ref_idx_lx: truncated unary, idx bins plus one when a
@@ -3520,6 +3521,14 @@ impl HevcEncoder {
             builder.options.get_i64("bframes").unwrap_or(0).clamp(0, 3) as u32
         };
         params.bframes = bframes;
+        // Past references kept per list. 1 is the single-reference encoder,
+        // 2 the historical default, 3 the deepest setting the DPB declaration
+        // and ref_idx syntax are sized for.
+        params.max_refs = builder
+            .options
+            .get_i64("refs")
+            .unwrap_or(i64::from(DEFAULT_MAX_REFS))
+            .clamp(1, i64::from(MAX_REFS_OPTION)) as u32;
         let vps_rbsp = params.vps_rbsp();
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp(0, false);
@@ -3666,9 +3675,11 @@ impl HevcEncoder {
             anchor: slice_type != SliceType::B,
         });
         // Keep the current mini-GOP's pictures: anchors plus the B pictures
-        // that later B pictures of the pyramid predict from.
+        // that later B pictures of the pyramid predict from, and at least
+        // `refs` past pictures for multi-reference prediction.
         let newest = self.refs.iter().map(|e| e.pic.poc).max().unwrap_or(0);
-        let horizon = newest - (self.bframes as i32 + 1);
+        let keep = (self.bframes + 2).max(self.params.max_refs);
+        let horizon = newest - (keep as i32 - 1);
         self.refs.retain(|e| e.pic.poc >= horizon);
     }
 
@@ -3767,11 +3778,10 @@ impl HevcEncoder {
 
         // Past references on the DPB, nearest first. The DPB keeps the
         // current mini-GOP's pictures, so a B picture can predict from the
-        // earlier B of its pyramid and from the previous anchor. At most two
-        // negative entries are signalled: with the future anchor, L0 then
-        // carries two distinct past pictures, so ref_idx > 0 selects a
-        // different reference instead of the same pair swapped. P pictures
-        // keep a single reference.
+        // earlier B of its pyramid and from the previous anchor. Up to
+        // `refs` negative entries are signalled: with the future anchor, L0
+        // then carries distinct past pictures, so ref_idx > 0 selects a
+        // different reference instead of the same pair swapped.
         let mut neg: Vec<i32> = refs
             .iter()
             .filter(|e| e.pic.poc < poc)
@@ -3782,7 +3792,7 @@ impl HevcEncoder {
         }
         neg.sort_unstable_by(|a, b| b.cmp(a));
         neg.dedup();
-        neg.truncate(MAX_B_NEG);
+        neg.truncate(self.params.max_refs as usize);
         if neg.is_empty() {
             neg.push(before);
         }
@@ -4607,6 +4617,46 @@ mod tests {
         assert_eq!(qps, [30, 29, 32, 34, 34, 29, 32, 34, 34, 29, 29, 29]);
         let dec = decode_packets(&packets);
         assert_recon_matches(&dec, &recon);
+    }
+
+    /// The `refs` option sets the reference depth: the default is two past
+    /// references, 1 and 3 change the stream, and every picture still
+    /// reconstructs exactly like the decoder.
+    #[test]
+    fn refs_option_selects_reference_depth() {
+        let f = |t: u32| {
+            frame(64, 48, move |x, y| {
+                ((x * (5 + t) + y * 11 + t * 17) % 256) as u8
+            })
+        };
+        let encode = |refs: Option<&str>| -> Vec<Vec<u8>> {
+            let mut b = builder(64, 48, 30);
+            if let Some(r) = refs {
+                b.options.set("refs", r);
+            }
+            let mut enc = HevcEncoder::new(&b).unwrap();
+            let mut packets = Vec::new();
+            for t in 0..10 {
+                enc.send_frame(Some(&f(t))).unwrap();
+                while let Ok(p) = enc.receive_packet() {
+                    packets.push(p.data.data().to_vec());
+                }
+            }
+            enc.send_frame(None).unwrap();
+            while let Ok(p) = enc.receive_packet() {
+                packets.push(p.data.data().to_vec());
+            }
+            packets
+        };
+        let default = encode(None);
+        let two = encode(Some("2"));
+        assert_eq!(default, two, "the default is two references");
+        let one = encode(Some("1"));
+        let three = encode(Some("3"));
+        assert_ne!(one, default, "refs=1 must drop the second reference");
+        assert_ne!(three, default, "refs=3 must add a third reference");
+        decode_packets(&one);
+        decode_packets(&three);
     }
 
     /// A lower QP must reconstruct closer to the source than a higher one.

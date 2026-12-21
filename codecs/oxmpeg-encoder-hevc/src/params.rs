@@ -89,6 +89,10 @@ pub struct EncoderParams {
     /// Number of B pictures between two anchors (0 = P-only low delay).
     /// Nonzero enables reordering, temporal MVP and a larger DPB in the SPS.
     pub bframes: u32,
+    /// Maximum number of past reference pictures kept in the DPB and offered
+    /// to each list (1 disables multi-reference prediction). The DPB size in
+    /// the VPS is derived from it.
+    pub max_refs: u32,
     /// Weighted prediction: a second PPS with `weighted_pred_flag` and
     /// `weighted_bipred_flag` is written, and a P/B slice references it
     /// (carrying its `pred_weight_table`) only when the per-picture weights
@@ -160,6 +164,7 @@ impl EncoderParams {
             sao_lambda_scale: 0.5,
             tu_depth: 0,
             bframes: 0,
+            max_refs: 2,
             weighted_pred: false,
             transform_skip: false,
         })
@@ -168,7 +173,7 @@ impl EncoderParams {
     /// DPB size in pictures: references plus reorder depth plus the current
     /// picture. B pictures need two anchors and two pending outputs.
     fn max_dec_pic_buffering(&self) -> u32 {
-        if self.bframes > 0 { 5 } else { 3 }
+        (self.max_refs + self.bframes + 1).max(if self.bframes > 0 { 5 } else { 3 })
     }
 
     /// Pictures held for display reordering.
