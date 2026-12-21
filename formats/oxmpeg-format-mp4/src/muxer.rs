@@ -6,6 +6,7 @@
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_core::timestamp::NOPTS_VALUE;
@@ -33,6 +34,13 @@ pub struct TrackState {
     pub bit_rate: i64,
 
     pub extradata: Vec<u8>,
+
+    /// ISO 639-2/T language of the track (`Stream::metadata["language"]`),
+    /// packed into the mdhd language field. `None` writes "und".
+    pub language: Option<String>,
+    /// Track title (`Stream::metadata["title"]`), written as `udta/name`
+    /// like FFmpeg's mov_write_track_metadata().
+    pub title: Option<String>,
 
     // Sample table data (accumulated during write_packet)
     pub sample_count: u32,
@@ -154,6 +162,8 @@ impl TrackState {
             bits_per_sample: 0,
             bit_rate: 0,
             extradata: Vec::new(),
+            language: None,
+            title: None,
             sample_count: 0,
             sample_sizes: Vec::new(),
             sample_durations: Vec::new(),
@@ -224,6 +234,9 @@ pub struct Mp4Muxer {
     faststart: bool,
     /// Chapters to write into moov/udta/chpl.
     chapters: Vec<Chapter>,
+    /// Container-level metadata (`-metadata key=value` without a stream
+    /// specifier), written into moov/udta/meta/ilst.
+    metadata: Metadata,
     /// Fragmented output options (`None` = regular two-pass MP4).
     fragment: Option<FragmentOptions>,
     /// Sequence number of the next `moof` (mfhd).
@@ -255,6 +268,7 @@ impl Mp4Muxer {
             movie_timescale: 1000,
             faststart: false,
             chapters: Vec::new(),
+            metadata: Metadata::new(),
             fragment: None,
             // mfhd sequence numbers are 1-based (ISO 14496-12 8.8.5.1);
             // FFmpeg's first fragment is numbered 1 too.
@@ -273,6 +287,7 @@ impl Mp4Muxer {
             movie_timescale: 1000,
             faststart: options.faststart,
             chapters: Vec::new(),
+            metadata: Metadata::new(),
             fragment: options.fragment,
             frag_sequence: 1,
             pending_frag_bytes: 0,
@@ -387,6 +402,8 @@ impl Muxer for Mp4Muxer {
                 bits_per_sample: params.bits_per_coded_sample as u16,
                 bit_rate: params.bit_rate,
                 extradata: params.extradata.clone(),
+                language: stream.metadata.get("language").map(str::to_string),
+                title: stream.metadata.get("title").map(str::to_string),
                 sample_count: 0,
                 sample_sizes: Vec::new(),
                 sample_durations: Vec::new(),
@@ -460,8 +477,12 @@ impl Muxer for Mp4Muxer {
             // Streaming layout: ftyp + moov (with mvex) now, moof+mdat per
             // fragment later. faststart does not apply (movenc.c ignores it
             // for fragmented output too).
-            let moov =
-                atoms::write_moov_fragmented(&self.tracks, self.movie_timescale, &self.chapters);
+            let moov = atoms::write_moov_fragmented(
+                &self.tracks,
+                self.movie_timescale,
+                &self.chapters,
+                &self.metadata,
+            );
             io.write_bytes(&moov)?;
             // Seekable output gets a segment index before the first fragment.
             // Its size is only known once every fragment is written, so it is
@@ -620,11 +641,21 @@ impl Muxer for Mp4Muxer {
         } else {
             // Standard layout: moov at end
             io.seek(mdat_end)?;
-            let moov = atoms::write_moov(&self.tracks, self.movie_timescale, &self.chapters);
+            let moov = atoms::write_moov(
+                &self.tracks,
+                self.movie_timescale,
+                &self.chapters,
+                &self.metadata,
+            );
             io.write_bytes(&moov)?;
             io.flush()?;
         }
 
+        Ok(())
+    }
+
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
+        self.metadata.set(key, value);
         Ok(())
     }
 
@@ -946,7 +977,12 @@ impl Mp4Muxer {
             .collect();
 
         // Iteration 1: trial build to get moov size
-        let trial_moov = atoms::write_moov(&self.tracks, self.movie_timescale, &self.chapters);
+        let trial_moov = atoms::write_moov(
+            &self.tracks,
+            self.movie_timescale,
+            &self.chapters,
+            &self.metadata,
+        );
         let mut moov_size = trial_moov.len() as u64;
 
         for max_iter in 0..2 {
@@ -955,7 +991,12 @@ impl Mp4Muxer {
                 track.chunk_offsets = orig.iter().map(|&o| o + moov_size).collect();
             }
 
-            let moov = atoms::write_moov(&self.tracks, self.movie_timescale, &self.chapters);
+            let moov = atoms::write_moov(
+                &self.tracks,
+                self.movie_timescale,
+                &self.chapters,
+                &self.metadata,
+            );
             let new_size = moov.len() as u64;
 
             if new_size == moov_size || max_iter == 1 {
@@ -3410,6 +3451,8 @@ mod tests {
             bits_per_sample: 16,
             bit_rate: 128000,
             extradata: vec![0x12, 0x10],
+            language: None,
+            title: None,
             sample_count: 1,
             sample_sizes: vec![100],
             sample_durations: vec![1024],
@@ -3435,7 +3478,7 @@ mod tests {
             chapter_track: false,
         };
 
-        let moov = atoms::write_moov(&[track], 1000, &[]);
+        let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new());
 
         // Parse moov → mvhd, check it uses version 1
         let inner = parse_top_level_boxes(&moov[8..]); // skip moov header

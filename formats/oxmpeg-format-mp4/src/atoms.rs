@@ -5,6 +5,7 @@
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::Chapter;
 
@@ -130,8 +131,13 @@ pub(crate) fn track_movie_duration(track: &TrackState, movie_timescale: u32) -> 
 }
 
 /// Build the complete moov box for all tracks (and chapters, if any).
-pub fn write_moov(tracks: &[TrackState], movie_timescale: u32, chapters: &[Chapter]) -> Vec<u8> {
-    write_moov_inner(tracks, movie_timescale, chapters, false)
+pub fn write_moov(
+    tracks: &[TrackState],
+    movie_timescale: u32,
+    chapters: &[Chapter],
+    metadata: &Metadata,
+) -> Vec<u8> {
+    write_moov_inner(tracks, movie_timescale, chapters, metadata, false)
 }
 
 /// Build the initial moov of a fragmented file: the regular moov plus an
@@ -142,14 +148,16 @@ pub fn write_moov_fragmented(
     tracks: &[TrackState],
     movie_timescale: u32,
     chapters: &[Chapter],
+    metadata: &Metadata,
 ) -> Vec<u8> {
-    write_moov_inner(tracks, movie_timescale, chapters, true)
+    write_moov_inner(tracks, movie_timescale, chapters, metadata, true)
 }
 
 fn write_moov_inner(
     tracks: &[TrackState],
     movie_timescale: u32,
     chapters: &[Chapter],
+    metadata: &Metadata,
     fragmented: bool,
 ) -> Vec<u8> {
     // Compute movie duration (max of all track durations, scaled to movie timescale)
@@ -190,16 +198,75 @@ fn write_moov_inner(
     }
 
     // FFmpeg writes udta after every trak (mov_write_udta_tag in movenc.c).
-    if !chapters.is_empty() {
-        moov_content.extend_from_slice(&write_udta(chapters));
+    // It holds the iTunes metadata (meta/ilst) and the Nero chapter list.
+    let meta = write_meta(metadata);
+    if meta.is_some() || !chapters.is_empty() {
+        let mut udta_content = meta.unwrap_or_default();
+        if !chapters.is_empty() {
+            udta_content.extend_from_slice(&write_chpl(chapters));
+        }
+        moov_content.extend_from_slice(&mp4_box(b"udta", &udta_content));
     }
 
     mp4_box(b"moov", &moov_content)
 }
 
-/// Build a udta box holding the Nero chapter list.
-fn write_udta(chapters: &[Chapter]) -> Vec<u8> {
-    mp4_box(b"udta", &write_chpl(chapters))
+/// iTunes-style `meta` box with an `ilst` of string tags, or `None` when no
+/// metadata key this muxer writes is set (`mov_write_meta_tag()` in movenc.c
+/// with `mov_write_itunes_hdlr_tag()` / `mov_write_ilst_tag()`).
+fn write_meta(metadata: &Metadata) -> Option<Vec<u8>> {
+    // (ilst atom, metadata key) pairs from FFmpeg's mov_write_ilst_tag().
+    const STRING_TAGS: &[(&[u8; 4], &str)] = &[
+        (b"\xa9nam", "title"),
+        (b"\xa9ART", "artist"),
+        (b"aART", "album_artist"),
+        (b"\xa9wrt", "composer"),
+        (b"\xa9alb", "album"),
+        (b"\xa9day", "date"),
+        (b"\xa9too", "encoding_tool"),
+        (b"\xa9cmt", "comment"),
+        (b"\xa9gen", "genre"),
+        (b"cprt", "copyright"),
+        (b"\xa9grp", "grouping"),
+        (b"\xa9lyr", "lyrics"),
+        (b"desc", "description"),
+        (b"ldes", "synopsis"),
+        (b"tvsh", "show"),
+        (b"tven", "episode_id"),
+        (b"tvnn", "network"),
+        (b"keyw", "keywords"),
+    ];
+    let mut ilst_content = Vec::new();
+    for (atom, key) in STRING_TAGS {
+        let Some(value) = metadata.get(key) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let mut data = Vec::with_capacity(8 + value.len());
+        data.extend_from_slice(&1u32.to_be_bytes()); // well-known type: UTF-8
+        data.extend_from_slice(&0u32.to_be_bytes()); // country/language
+        data.extend_from_slice(value.as_bytes());
+        ilst_content.extend_from_slice(&mp4_box(atom, &mp4_box(b"data", &data)));
+    }
+    if ilst_content.is_empty() {
+        return None;
+    }
+
+    // mov_write_itunes_hdlr_tag(): 33-byte hdlr with handler "mdir"/"appl".
+    let mut hdlr = Vec::with_capacity(25);
+    hdlr.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
+    hdlr.extend_from_slice(b"mdir"); // handler_type
+    hdlr.extend_from_slice(b"appl"); // manufacturer
+    hdlr.extend_from_slice(&[0u8; 9]); // reserved
+    let hdlr = full_box(b"hdlr", 0, 0, &hdlr);
+
+    let mut content = Vec::new();
+    content.extend_from_slice(&0u32.to_be_bytes()); // version/flags
+    content.extend_from_slice(&hdlr);
+    content.extend_from_slice(&mp4_box(b"ilst", &ilst_content));
+    Some(mp4_box(b"meta", &content))
 }
 
 /// Build the Nero chapter list box (`mov_write_chpl_tag()` in movenc.c).
@@ -292,6 +359,13 @@ fn write_trak(
         content.extend_from_slice(&write_tref_chap(chapter_id));
     }
     content.extend_from_slice(&write_mdia(track, movie_timescale));
+    // FFmpeg's mov_write_track_udta_tag(): the stream title goes into a
+    // track-level `udta`/`name` atom (not the iTunes ilst).
+    if let Some(title) = &track.title
+        && !title.is_empty()
+    {
+        content.extend_from_slice(&mp4_box(b"udta", &mp4_box(b"name", title.as_bytes())));
+    }
     mp4_box(b"trak", &content)
 }
 
@@ -407,9 +481,32 @@ fn write_mdhd(track: &TrackState) -> Vec<u8> {
         c.extend_from_slice(&track.timescale.to_be_bytes());
         c.extend_from_slice(&(track.duration_ts as u32).to_be_bytes());
     }
-    c.extend_from_slice(&0x55C4u16.to_be_bytes()); // language = undetermined
+    // ISO 639-2/T language, 5 bits per letter (FFmpeg's movenc packs it with
+    // ff_mov_iso639_to_lang(); absent or invalid codes fall back to "und" /
+    // the unspecified value, exactly like mov_write_mdhd_tag()).
+    let language = track
+        .language
+        .as_deref()
+        .filter(|lang| !lang.is_empty())
+        .map_or(0x55C4, |lang| mov_language_code(lang).unwrap_or(0x7FFF));
+    c.extend_from_slice(&language.to_be_bytes());
     c.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
     full_box(b"mdhd", version, 0, &c)
+}
+
+/// Pack a 3-letter ISO 639-2 code into the mdhd language field: 5-bit letters
+/// offset from 0x60 (`ff_mov_iso639_to_lang()` in isom.c, MP4 mode).
+fn mov_language_code(language: &str) -> Option<u16> {
+    let bytes = language.as_bytes();
+    let mut code = 0u16;
+    for i in 0..3 {
+        let letter = bytes.get(i).copied().unwrap_or(0).wrapping_sub(0x60);
+        if letter > 0x1f {
+            return None;
+        }
+        code = (code << 5) | u16::from(letter);
+    }
+    Some(code)
 }
 
 fn write_hdlr(track: &TrackState) -> Vec<u8> {
@@ -1384,6 +1481,8 @@ mod tests {
             bits_per_sample: 16,
             bit_rate: 128_000,
             extradata: vec![0x11, 0x90],
+            language: None,
+            title: None,
             sample_count: 48,
             sample_sizes: vec![100; 48],
             sample_durations: vec![1024; 48],
