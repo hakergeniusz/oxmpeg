@@ -3,7 +3,9 @@
 //! Supported: integer PCM (16-bit and 32-bit output), floating-point output
 //! (FLTP), hybrid mode (lossy, or lossless when a correction stream is
 //! supplied), mono, stereo, false stereo and multichannel block sequences.
-//! DSD blocks are reported as unsupported.
+//! DSD blocks (copy, fast and high modes) decode to the raw DSD bitstream,
+//! exposed as packed U8 bytes because the workspace has no DSD sample
+//! format.
 
 use std::collections::VecDeque;
 
@@ -71,6 +73,24 @@ const WP_ID_SAMPLE_RATE: u8 = 0x27;
 const WP_IDF_MASK: u8 = 0x3F;
 const WP_IDF_ODD: u8 = 0x40;
 const WP_IDF_LONG: u8 = 0x80;
+
+// DSD range coder constants, from `libavcodec/wavpack.c`.
+const PTABLE_BITS: usize = 8;
+const PTABLE_BINS: usize = 1 << PTABLE_BITS;
+const PTABLE_MASK: i32 = PTABLE_BINS as i32 - 1;
+const UP: i32 = 0x0100_00fe;
+const DOWN: i32 = 0x0001_0000;
+const DECAY: u32 = 8;
+const PRECISION: u32 = 20;
+const VALUE_ONE: i32 = 1 << PRECISION;
+const PRECISION_USE: u32 = 12;
+const RATE_S: u8 = 20;
+const MAX_HISTORY_BITS: u8 = 5;
+const MAX_HISTORY_BINS: usize = 1 << MAX_HISTORY_BITS;
+/// `MAX_BIN_BYTES` from `wavpack.c` (for value_lookup, per bin).
+const MAX_BIN_BYTES: usize = 1280;
+/// The value FFmpeg's `wv_dsd_silence()` writes when a block's CRC fails.
+const DSD_SILENCE: u8 = 0x69;
 
 /// `wv_rates` from `libavcodec/wavpack.h`; index 15 means "custom rate".
 const WV_RATES: [u32; 16] = [
@@ -570,12 +590,16 @@ fn wv_get_value_float(
 enum PlaneBuf {
     Int(Vec<i32>),
     Float(Vec<f32>),
+    /// Packed bytes (DSD): one byte per sample, interleaved by channel.
+    Bytes(Vec<u8>),
 }
 
 impl PlaneBuf {
     fn with_capacity(format: SampleFormat, capacity: usize) -> Self {
         if format == SampleFormat::Fltp {
             Self::Float(Vec::with_capacity(capacity))
+        } else if format == SampleFormat::U8 {
+            Self::Bytes(Vec::with_capacity(capacity))
         } else {
             Self::Int(Vec::with_capacity(capacity))
         }
@@ -584,14 +608,14 @@ impl PlaneBuf {
     fn push_int(&mut self, value: i32) {
         match self {
             Self::Int(samples) => samples.push(value),
-            Self::Float(_) => unreachable!("integer sample for a float plane"),
+            _ => unreachable!("integer sample for a non-integer plane"),
         }
     }
 
     fn push_float(&mut self, value: f32) {
         match self {
             Self::Float(samples) => samples.push(value),
-            Self::Int(_) => unreachable!("float sample for an integer plane"),
+            _ => unreachable!("float sample for a non-float plane"),
         }
     }
 
@@ -600,6 +624,7 @@ impl PlaneBuf {
         match self {
             Self::Int(samples) => samples.resize(len, 0),
             Self::Float(samples) => samples.resize(len, 0.0),
+            Self::Bytes(samples) => samples.resize(len, 0),
         }
     }
 
@@ -621,6 +646,7 @@ impl PlaneBuf {
                     bytes.extend_from_slice(&s.to_le_bytes());
                 }
             }
+            Self::Bytes(samples) => bytes = samples.clone(),
         }
         FramePlane {
             buffer: Buffer::from_slice(&bytes),
@@ -970,6 +996,16 @@ impl<'a> ByteCursor<'a> {
         u32::from(self.get_le16()) | (u32::from(self.get_le16()) << 16)
     }
 
+    /// `bytestream2_get_be32()`.
+    fn get_be32(&mut self) -> u32 {
+        u32::from_be_bytes([
+            self.get_byte(),
+            self.get_byte(),
+            self.get_byte(),
+            self.get_byte(),
+        ])
+    }
+
     /// `bytestream2_skip()`: clamps at the end of the buffer.
     fn skip(&mut self, n: usize) {
         self.pos = self.pos.saturating_add(n).min(self.data.len());
@@ -978,6 +1014,460 @@ impl<'a> ByteCursor<'a> {
     fn buffer(&self) -> &'a [u8] {
         &self.data[self.pos..]
     }
+}
+
+// --- DSD (Direct Stream Digital) -------------------------------------------
+//
+// A DSD block codes one byte of DSD per sample per channel: 8 one-bit
+// samples, MSB first, exactly the byte order FFmpeg's WavPack decoder emits
+// for `AV_SAMPLE_FMT_DSD`. The workspace has no DSD sample format, so the
+// output is exposed as packed `SampleFormat::U8`: a single interleaved plane
+// with one byte per sample and channel, and the frame's sample rate is the
+// DSD byte rate (1/8 of the bit rate). FFmpeg's deprecated DSD-to-PCM
+// conversion is not implemented; only the raw bitstream is produced.
+
+/// `DSDfilters` from `wavpack.c`.
+#[derive(Clone, Copy, Default)]
+struct DsdFilters {
+    value: i32,
+    fltr0: i32,
+    fltr1: i32,
+    fltr2: i32,
+    fltr3: i32,
+    fltr4: i32,
+    fltr5: i32,
+    fltr6: i32,
+    factor: i32,
+    byte: u32,
+}
+
+/// `DSD_BYTE_READY()` from `wavpack.c`.
+fn dsd_byte_ready(low: u32, high: u32) -> bool {
+    (low ^ high) & 0xff00_0000 == 0
+}
+
+/// `init_ptable()` from `wavpack.c`.
+fn init_ptable(table: &mut [i32; PTABLE_BINS], rate_i: u8, rate_s: u8) {
+    let mut value: i32 = 0x0080_8000;
+    let mut rate = i32::from(rate_i) << 8;
+
+    for _ in 0..(rate + 128) >> 8 {
+        value = value.wrapping_add((DOWN - value) >> DECAY);
+    }
+
+    for i in 0..PTABLE_BINS / 2 {
+        table[i] = value;
+        table[PTABLE_BINS - 1 - i] = 0x0100_ffff_i32.wrapping_sub(value);
+
+        if value > 0x0001_0000 {
+            rate = rate.wrapping_add(rate.wrapping_mul(i32::from(rate_s)).wrapping_add(128) >> 8);
+
+            for _ in 0..(rate + 64) >> 7 {
+                value = value.wrapping_add((DOWN - value) >> DECAY);
+            }
+        }
+    }
+}
+
+/// `wv_dsd_silence()` from `wavpack.c`: fill a block's CRC-failed output.
+fn dsd_silence(dst: &mut [u8], samples: usize, stride: usize, stereo: bool) {
+    for i in 0..samples {
+        dst[i * stride] = DSD_SILENCE;
+        if stereo {
+            dst[i * stride + 1] = DSD_SILENCE;
+        }
+    }
+}
+
+/// `wv_unpack_dsd_high()` from `wavpack.c` (DSD "high" mode, range coder with
+/// an adaptive filter). Returns `false` where the C version returns
+/// `AVERROR_INVALIDDATA`.
+fn wv_unpack_dsd_high(
+    ctx: &FrameContext,
+    gbyte: &mut ByteCursor<'_>,
+    dst: &mut [u8],
+    stride: usize,
+    stereo: bool,
+) -> bool {
+    let total_samples = ctx.samples;
+    let mut filters = [DsdFilters::default(); 2];
+    let mut ptable = [0i32; PTABLE_BINS];
+    let mut checksum: u32 = 0xFFFF_FFFF;
+    let mut high: u32 = 0xFFFF_FFFF;
+    let mut low: u32 = 0;
+
+    if gbyte.bytes_left() < if stereo { 20 } else { 13 } {
+        return false;
+    }
+
+    let rate_i = gbyte.get_byte();
+    let rate_s = gbyte.get_byte();
+
+    if rate_s != RATE_S {
+        return false;
+    }
+
+    init_ptable(&mut ptable, rate_i, rate_s);
+
+    for sp in filters.iter_mut().take(if stereo { 2 } else { 1 }) {
+        sp.fltr1 = i32::from(gbyte.get_byte()) << (PRECISION - 8);
+        sp.fltr2 = i32::from(gbyte.get_byte()) << (PRECISION - 8);
+        sp.fltr3 = i32::from(gbyte.get_byte()) << (PRECISION - 8);
+        sp.fltr4 = i32::from(gbyte.get_byte()) << (PRECISION - 8);
+        sp.fltr5 = i32::from(gbyte.get_byte()) << (PRECISION - 8);
+        sp.fltr6 = 0;
+        sp.factor = i32::from(gbyte.get_byte());
+        sp.factor |= i32::from(gbyte.get_byte()) << 8;
+        sp.factor = ((sp.factor as u32) << 16) as i32 >> 16;
+    }
+
+    let mut value = gbyte.get_be32();
+
+    for sample in 0..total_samples {
+        let mut bitcount = 8;
+
+        filters[0].value = filters[0]
+            .fltr1
+            .wrapping_sub(filters[0].fltr5)
+            .wrapping_add(filters[0].fltr6.wrapping_mul(filters[0].factor) >> 2);
+
+        if stereo {
+            filters[1].value = filters[1]
+                .fltr1
+                .wrapping_sub(filters[1].fltr5)
+                .wrapping_add(filters[1].fltr6.wrapping_mul(filters[1].factor) >> 2);
+        }
+
+        while bitcount > 0 {
+            bitcount -= 1;
+            if !dsd_high_bit(
+                &mut filters[0],
+                &mut ptable,
+                &mut value,
+                &mut high,
+                &mut low,
+                gbyte,
+            ) {
+                return false;
+            }
+            if stereo
+                && !dsd_high_bit(
+                    &mut filters[1],
+                    &mut ptable,
+                    &mut value,
+                    &mut high,
+                    &mut low,
+                    gbyte,
+                )
+            {
+                return false;
+            }
+        }
+
+        let l = (filters[0].byte & 0xff) as u8;
+        dst[sample * stride] = l;
+        checksum = checksum
+            .wrapping_add(checksum.wrapping_shl(1))
+            .wrapping_add(u32::from(l));
+        filters[0].factor = filters[0]
+            .factor
+            .wrapping_sub(filters[0].factor.wrapping_add(512) >> 10);
+
+        if stereo {
+            let r = (filters[1].byte & 0xff) as u8;
+            dst[sample * stride + 1] = r;
+            checksum = checksum
+                .wrapping_add(checksum.wrapping_shl(1))
+                .wrapping_add(u32::from(r));
+            filters[1].factor = filters[1]
+                .factor
+                .wrapping_sub(filters[1].factor.wrapping_add(512) >> 10);
+        }
+    }
+
+    if checksum != ctx.crc {
+        debug!("wavpack: DSD CRC error (high mode)");
+        dsd_silence(dst, total_samples, stride, stereo);
+    }
+    true
+}
+
+/// One decoded bit of the "high" DSD range coder, for one channel.
+fn dsd_high_bit(
+    sp: &mut DsdFilters,
+    ptable: &mut [i32; PTABLE_BINS],
+    value: &mut u32,
+    high: &mut u32,
+    low: &mut u32,
+    gbyte: &mut ByteCursor<'_>,
+) -> bool {
+    let pp = &mut ptable[((sp.value >> (PRECISION - PRECISION_USE)) & PTABLE_MASK) as usize];
+    let split = low.wrapping_add((high.wrapping_sub(*low) >> 8).wrapping_mul((*pp >> 16) as u32));
+
+    if *value <= split {
+        *high = split;
+        *pp = pp.wrapping_add((UP - *pp) >> DECAY);
+        sp.fltr0 = -1;
+    } else {
+        *low = split.wrapping_add(1);
+        *pp = pp.wrapping_add((DOWN - *pp) >> DECAY);
+        sp.fltr0 = 0;
+    }
+
+    if dsd_byte_ready(*low, *high) && gbyte.bytes_left() == 0 {
+        return false;
+    }
+
+    while dsd_byte_ready(*low, *high) && gbyte.bytes_left() > 0 {
+        *value = value.wrapping_shl(8) | u32::from(gbyte.get_byte());
+        *high = high.wrapping_shl(8) | 0xff;
+        *low = low.wrapping_shl(8);
+    }
+
+    sp.value = sp.value.wrapping_add(sp.fltr6.wrapping_mul(8));
+    sp.byte = sp.byte.wrapping_shl(1) | (sp.fltr0 as u32 & 1);
+    sp.factor = sp.factor.wrapping_add(
+        (((sp.value ^ sp.fltr0) >> 31) | 1)
+            & ((sp.value ^ (sp.value.wrapping_sub(sp.fltr6.wrapping_mul(16)))) >> 31),
+    );
+    sp.fltr1 = sp
+        .fltr1
+        .wrapping_add((sp.fltr0 & VALUE_ONE).wrapping_sub(sp.fltr1) >> 6);
+    sp.fltr2 = sp
+        .fltr2
+        .wrapping_add((sp.fltr0 & VALUE_ONE).wrapping_sub(sp.fltr2) >> 4);
+    sp.fltr3 = sp.fltr3.wrapping_add(sp.fltr2.wrapping_sub(sp.fltr3) >> 4);
+    sp.fltr4 = sp.fltr4.wrapping_add(sp.fltr3.wrapping_sub(sp.fltr4) >> 4);
+    sp.value = sp.fltr4.wrapping_sub(sp.fltr5) >> 4;
+    sp.fltr5 = sp.fltr5.wrapping_add(sp.value);
+    sp.fltr6 = sp.fltr6.wrapping_add(sp.value.wrapping_sub(sp.fltr6) >> 3);
+    sp.value = sp
+        .fltr1
+        .wrapping_sub(sp.fltr5)
+        .wrapping_add(sp.fltr6.wrapping_mul(sp.factor) >> 2);
+    true
+}
+
+/// `wv_unpack_dsd_fast()` from `wavpack.c` (DSD "fast" mode, entropy coder
+/// with a per-history-bin probability model).
+fn wv_unpack_dsd_fast(
+    ctx: &FrameContext,
+    gbyte: &mut ByteCursor<'_>,
+    dst: &mut [u8],
+    stride: usize,
+    stereo: bool,
+) -> bool {
+    let mut probabilities = [[0u8; 256]; MAX_HISTORY_BINS];
+    let mut summed_probabilities = [[0u16; 256]; MAX_HISTORY_BINS];
+    let mut value_lookup = [0usize; MAX_HISTORY_BINS];
+    let mut value_lookup_buffer: Vec<u8> = Vec::new();
+    let mut checksum: u32 = 0xFFFF_FFFF;
+    let mut low: u32 = 0;
+    let mut high: u32 = 0xFFFF_FFFF;
+
+    if gbyte.bytes_left() == 0 {
+        return false;
+    }
+
+    let history_bits = gbyte.get_byte();
+
+    if gbyte.bytes_left() == 0 || history_bits > MAX_HISTORY_BITS {
+        return false;
+    }
+
+    let history_bins = 1usize << history_bits;
+    let max_probability = gbyte.get_byte();
+
+    if max_probability < 0xff {
+        let outend = 256 * history_bins;
+        let mut outptr = 0usize;
+
+        while outptr < outend && gbyte.bytes_left() > 0 {
+            let code = gbyte.get_byte();
+
+            if code > max_probability {
+                let mut zcount = code - max_probability;
+
+                while outptr < outend && zcount > 0 {
+                    probabilities[outptr >> 8][outptr & 0xff] = 0;
+                    outptr += 1;
+                    zcount -= 1;
+                }
+            } else if code != 0 {
+                probabilities[outptr >> 8][outptr & 0xff] = code;
+                outptr += 1;
+            } else {
+                break;
+            }
+        }
+
+        if outptr < outend || (gbyte.bytes_left() > 0 && gbyte.get_byte() != 0) {
+            return false;
+        }
+    } else if gbyte.bytes_left() > 256 * history_bins {
+        for row in probabilities.iter_mut().take(history_bins) {
+            for v in row.iter_mut() {
+                *v = gbyte.get_byte();
+            }
+        }
+    } else {
+        return false;
+    }
+
+    let mut total_summed_probabilities = 0i32;
+
+    for p0 in 0..history_bins {
+        let mut sum_values = 0i32;
+
+        for i in 0..256 {
+            sum_values += i32::from(probabilities[p0][i]);
+            summed_probabilities[p0][i] = sum_values as u16;
+        }
+
+        if sum_values != 0 {
+            total_summed_probabilities += sum_values;
+
+            if total_summed_probabilities > (history_bins * MAX_BIN_BYTES) as i32 {
+                return false;
+            }
+
+            value_lookup[p0] = value_lookup_buffer.len();
+
+            for i in 0..256 {
+                for _ in 0..probabilities[p0][i] {
+                    value_lookup_buffer.push(i as u8);
+                }
+            }
+        }
+    }
+
+    if gbyte.bytes_left() < 4 {
+        return false;
+    }
+
+    let mut chan = 0usize;
+    let mut p0 = 0usize;
+    let mut p1 = 0usize;
+    let mut value = gbyte.get_be32();
+    let mut total_samples = if stereo { ctx.samples * 2 } else { ctx.samples };
+    let mut sample = 0usize;
+
+    while total_samples > 0 {
+        total_samples -= 1;
+
+        if summed_probabilities[p0][255] == 0 {
+            return false;
+        }
+
+        let mut mult = high.wrapping_sub(low) / u32::from(summed_probabilities[p0][255]);
+
+        if mult == 0 {
+            if gbyte.bytes_left() >= 4 {
+                value = gbyte.get_be32();
+            }
+
+            low = 0;
+            high = 0xFFFF_FFFF;
+            mult = high / u32::from(summed_probabilities[p0][255]);
+
+            if mult == 0 {
+                return false;
+            }
+        }
+
+        let index = value.wrapping_sub(low) / mult;
+
+        if index >= u32::from(summed_probabilities[p0][255]) {
+            return false;
+        }
+
+        let code = value_lookup_buffer[value_lookup[p0] + index as usize];
+
+        if code != 0 {
+            low = low.wrapping_add(
+                u32::from(summed_probabilities[p0][code as usize - 1]).wrapping_mul(mult),
+            );
+        }
+
+        if stereo {
+            if chan != 0 {
+                dst[sample * stride + 1] = code;
+            } else {
+                dst[sample * stride] = code;
+            }
+            chan ^= 1;
+            if chan == 0 {
+                sample += 1;
+            }
+        } else {
+            dst[sample * stride] = code;
+            sample += 1;
+        }
+
+        high = low
+            .wrapping_add(u32::from(probabilities[p0][code as usize]).wrapping_mul(mult))
+            .wrapping_sub(1);
+        checksum = checksum
+            .wrapping_add(checksum.wrapping_shl(1))
+            .wrapping_add(u32::from(code));
+
+        if stereo {
+            p0 = p1;
+            p1 = usize::from(code) & (history_bins - 1);
+        } else {
+            p0 = usize::from(code) & (history_bins - 1);
+        }
+
+        while dsd_byte_ready(low, high) && gbyte.bytes_left() > 0 {
+            value = value.wrapping_shl(8) | u32::from(gbyte.get_byte());
+            high = high.wrapping_shl(8) | 0xff;
+            low = low.wrapping_shl(8);
+        }
+    }
+
+    if checksum != ctx.crc {
+        debug!("wavpack: DSD CRC error (fast mode)");
+        dsd_silence(dst, ctx.samples, stride, stereo);
+    }
+    true
+}
+
+/// `wv_unpack_dsd_copy()` from `wavpack.c` (uncompressed DSD).
+fn wv_unpack_dsd_copy(
+    ctx: &FrameContext,
+    gbyte: &mut ByteCursor<'_>,
+    dst: &mut [u8],
+    stride: usize,
+    stereo: bool,
+) -> bool {
+    let total_samples = ctx.samples;
+    let mut checksum: u32 = 0xFFFF_FFFF;
+
+    if gbyte.bytes_left() != total_samples * if stereo { 2 } else { 1 } {
+        return false;
+    }
+
+    for sample in 0..total_samples {
+        let l = gbyte.get_byte();
+        dst[sample * stride] = l;
+        checksum = checksum
+            .wrapping_add(checksum.wrapping_shl(1))
+            .wrapping_add(u32::from(l));
+
+        if stereo {
+            let r = gbyte.get_byte();
+            dst[sample * stride + 1] = r;
+            checksum = checksum
+                .wrapping_add(checksum.wrapping_shl(1))
+                .wrapping_add(u32::from(r));
+        }
+    }
+
+    if checksum != ctx.crc {
+        debug!("wavpack: DSD CRC error (copy mode)");
+        dsd_silence(dst, total_samples, stride, stereo);
+    }
+    true
 }
 
 fn le32(data: &[u8]) -> u32 {
@@ -1037,11 +1527,14 @@ impl WavpackDecoder {
             debug!("wavpack: invalid number of samples: {samples}");
             return Err(Error::InvalidData);
         }
+        // Modulation is a property of the packet, from its first block header.
+        let dsd_modulation = le32(&data[24..28]) & WV_DSD_DATA != 0;
 
         let mut buf = data;
         let mut buf_size = data.len();
         let mut ch_offset = 0u32;
         let mut planes: Vec<PlaneBuf> = Vec::new();
+        let mut dsd_out: Option<Vec<u8>> = None;
         let mut sample_fmt = SampleFormat::None;
 
         while buf_size > WV_HEADER_SIZE {
@@ -1052,7 +1545,14 @@ impl WavpackDecoder {
                 return Err(Error::InvalidData);
             }
             let block = &buf[..frame_size as usize];
-            let out = self.decode_block(block, ch_offset, samples, &mut sample_fmt)?;
+            let out = self.decode_block(
+                block,
+                ch_offset,
+                samples,
+                &mut sample_fmt,
+                dsd_modulation,
+                &mut dsd_out,
+            )?;
             planes.extend(out.planes);
             ch_offset = out.ch_offset;
             buf = &buf[frame_size as usize..];
@@ -1065,6 +1565,11 @@ impl WavpackDecoder {
                 ch_offset, self.channels
             );
             return Err(Error::InvalidData);
+        }
+
+        if let Some(buf) = dsd_out {
+            // DSD is a single packed, interleaved plane.
+            planes = vec![PlaneBuf::Bytes(buf)];
         }
 
         let mut frame = Frame::new_audio(
@@ -1094,6 +1599,8 @@ impl WavpackDecoder {
         ch_offset: u32,
         packet_samples: u32,
         out_fmt: &mut SampleFormat,
+        dsd_modulation: bool,
+        dsd_out: &mut Option<Vec<u8>>,
     ) -> Result<BlockOutput> {
         let mut gbc = ByteCursor::new(data);
 
@@ -1104,10 +1611,11 @@ impl WavpackDecoder {
         }
         let frame_flags = gbc.get_le32();
 
-        if frame_flags & WV_DSD_DATA != 0 {
-            return Err(Error::PatchwelcomeNotImplemented);
-        }
-        let sample_fmt = if frame_flags & WV_FLOAT_DATA != 0 {
+        // Raw DSD bitstream, exposed as packed U8 bytes (see the DSD section
+        // above); FFmpeg uses AV_SAMPLE_FMT_DSD here.
+        let sample_fmt = if frame_flags & WV_DSD_DATA != 0 {
+            SampleFormat::U8
+        } else if frame_flags & WV_FLOAT_DATA != 0 {
             SampleFormat::Fltp
         } else if frame_flags & 0x03 <= 1 {
             SampleFormat::S16p
@@ -1149,11 +1657,15 @@ impl WavpackDecoder {
         let mut got_samples = false;
         let mut got_entropy = false;
         let mut got_pcm = false;
+        let mut got_dsd = false;
         let mut got_extra_bits = false;
         let mut got_float = false;
         let mut got_hybrid = false;
         let mut crc_extra_bits = 0u32;
         let mut pcm_gb: Option<BitReader<'_>> = None;
+        let mut dsd_gb: Option<ByteCursor<'_>> = None;
+        let mut dsd_mode = 0u8;
+        let mut rate_x = 1u32;
         let mut extra_gb: Option<BitReader<'_>> = None;
         let mut chmask = 0u32;
         let mut chan = 0u32;
@@ -1368,8 +1880,24 @@ impl WavpackDecoder {
                     got_pcm = true;
                 }
                 WP_ID_DSD_DATA => {
-                    // DSD streams are rejected above.
-                    gbc.skip(ssize as usize);
+                    if size < 2 {
+                        debug!("wavpack: invalid DSD_DATA, size = {size}");
+                        gbc.skip(ssize as usize);
+                        continue 'meta;
+                    }
+                    let rate_x_byte = gbc.get_byte();
+                    if rate_x_byte > 30 {
+                        return Err(Error::InvalidData);
+                    }
+                    rate_x = 1u32 << rate_x_byte;
+                    dsd_mode = gbc.get_byte();
+                    if dsd_mode != 0 && dsd_mode != 1 && dsd_mode != 3 {
+                        debug!("wavpack: invalid DSD encoding mode: {dsd_mode}");
+                        return Err(Error::InvalidData);
+                    }
+                    dsd_gb = Some(ByteCursor::new(&gbc.buffer()[..(size - 2) as usize]));
+                    gbc.skip((size - 2) as usize);
+                    got_dsd = true;
                 }
                 WP_ID_EXTRABITS => {
                     if size <= 4 {
@@ -1453,15 +1981,20 @@ impl WavpackDecoder {
             }
         }
 
-        if !got_pcm {
+        if !got_pcm && !got_dsd {
             debug!("wavpack: packed samples not found");
+            return Err(Error::InvalidData);
+        }
+
+        if (got_pcm && dsd_modulation) || (got_dsd && !dsd_modulation) {
+            debug!("wavpack: invalid PCM/DSD mix encountered");
             return Err(Error::InvalidData);
         }
 
         // First block of a packet: derive stream properties like FFmpeg.
         if ch_offset == 0 {
             let sr = (frame_flags >> 23) & 0xf;
-            let new_samplerate = if sr == 0xf {
+            let mut new_samplerate = if sr == 0xf {
                 if sample_rate == 0 {
                     debug!("wavpack: custom sample rate missing");
                     return Err(Error::InvalidData);
@@ -1473,6 +2006,10 @@ impl WavpackDecoder {
             if new_samplerate == 0 {
                 return Err(Error::InvalidData);
             }
+            if u64::from(new_samplerate) * u64::from(rate_x) > i32::MAX as u64 {
+                return Err(Error::InvalidData);
+            }
+            new_samplerate *= rate_x;
             let layout = if multiblock {
                 if chmask != 0 {
                     let layout = ChannelLayout::from_wav_channel_mask(chmask);
@@ -1500,6 +2037,35 @@ impl WavpackDecoder {
             return Ok(BlockOutput {
                 planes: Vec::new(),
                 ch_offset,
+            });
+        }
+
+        if got_dsd {
+            if dsd_out.is_none() {
+                *dsd_out = Some(vec![0u8; samples as usize * self.channels as usize]);
+            }
+            let Some(mut dsd_gb) = dsd_gb.take() else {
+                return Err(Error::InvalidData);
+            };
+            let stride = self.channels as usize;
+            let dst = &mut dsd_out.as_mut().unwrap()[ch_offset as usize..];
+            let ok = match dsd_mode {
+                3 => wv_unpack_dsd_high(&ctx, &mut dsd_gb, dst, stride, stereo_in),
+                1 => wv_unpack_dsd_fast(&ctx, &mut dsd_gb, dst, stride, stereo_in),
+                _ => wv_unpack_dsd_copy(&ctx, &mut dsd_gb, dst, stride, stereo_in),
+            };
+            if !ok {
+                return Err(Error::InvalidData);
+            }
+            if !stereo_in && stereo {
+                // WV_FALSE_STEREO: the right channel repeats the left one.
+                for i in 0..samples as usize {
+                    dst[i * stride + 1] = dst[i * stride];
+                }
+            }
+            return Ok(BlockOutput {
+                planes: Vec::new(),
+                ch_offset: ch_offset + 1 + u32::from(stereo),
             });
         }
 
