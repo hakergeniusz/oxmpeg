@@ -9,7 +9,9 @@
 // its VP8/VP8L/ALPH sub-chunks), mirroring `webp_anim_decode_frame`
 // and the animated WebP demuxer. The still-image decoder keeps
 // rejecting animated files; the animated decoder consumes ANMF
-// packets (or a whole animated file) through `parse_anmf`.
+// packets (or a whole animated file) through `parse_anmf`. The
+// writing helpers at the bottom (`push_chunk`, `anmf_header`,
+// `write_animated`) are the inverse used by the animated encoder.
 // LGPL-2.1-or-later, same as FFmpeg.
 
 use oxmpeg_core::error::{Error, Result};
@@ -358,6 +360,117 @@ pub fn parse(data: &[u8]) -> Result<ParsedWebp<'_>> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Writing (encoder side)
+// ---------------------------------------------------------------------------
+
+fn put_le24(out: &mut [u8], value: u32) {
+    out[0] = value as u8;
+    out[1] = (value >> 8) as u8;
+    out[2] = (value >> 16) as u8;
+}
+
+/// Append one RIFF chunk (fourcc, 32-bit little-endian size, payload and
+/// the pad byte that keeps chunks even-sized) to `out`.
+pub fn push_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    if payload.len() & 1 == 1 {
+        out.push(0);
+    }
+}
+
+/// Serialize the 16-byte ANMF frame header, the inverse of the header
+/// part of [`parse_anmf`].
+///
+/// Offsets are stored halved, so they must be even; dimensions are
+/// stored minus one. All five values are 24-bit little-endian, which
+/// bounds `x`/`y` at `2 * (2^24 - 1)`, dimensions at `2^24` and the
+/// duration (milliseconds) at `2^24 - 1`.
+pub fn anmf_header(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    duration: u32,
+    flags: u8,
+) -> Result<[u8; 16]> {
+    if x & 1 != 0 || y & 1 != 0 || x / 2 > 0xFF_FFFF || y / 2 > 0xFF_FFFF {
+        return Err(
+            Error::InvalidArgument.with_context("webp: ANMF offsets must be even and fit 24 bits")
+        );
+    }
+    if width == 0 || height == 0 || width > 1 << 24 || height > 1 << 24 || duration > 0xFF_FFFF {
+        return Err(Error::InvalidArgument
+            .with_context("webp: ANMF dimensions must be in 1..=2^24 and duration in 0..=2^24-1"));
+    }
+    let mut out = [0u8; 16];
+    put_le24(&mut out[0..3], x / 2);
+    put_le24(&mut out[3..6], y / 2);
+    put_le24(&mut out[6..9], width - 1);
+    put_le24(&mut out[9..12], height - 1);
+    put_le24(&mut out[12..15], duration);
+    out[15] = flags;
+    Ok(out)
+}
+
+/// Serialize a complete animated WebP file: RIFF/WEBP header, VP8X
+/// (canvas size plus animation and alpha flags), ANIM (background
+/// colour in BGRA file order and loop count) and the given `ANMF`
+/// chunks in order.
+pub fn write_animated(
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    background_bgra: [u8; 4],
+    loop_count: u16,
+    anmf_chunks: &[Vec<u8>],
+) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(
+            Error::InvalidArgument.with_context("webp: canvas dimensions must be in 1..=16384")
+        );
+    }
+    if anmf_chunks.is_empty() {
+        return Err(Error::InvalidArgument.with_context("webp: animation needs at least one frame"));
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WEBP");
+
+    let mut flags = VP8X_FLAG_ANIMATION;
+    if has_alpha {
+        flags |= VP8X_FLAG_ALPHA;
+    }
+    let mut vp8x = vec![flags, 0, 0, 0];
+    let mut dims = [0u8; 3];
+    put_le24(&mut dims, width - 1);
+    vp8x.extend_from_slice(&dims);
+    put_le24(&mut dims, height - 1);
+    vp8x.extend_from_slice(&dims);
+    push_chunk(&mut body, b"VP8X", &vp8x);
+
+    let mut anim = Vec::with_capacity(6);
+    anim.extend_from_slice(&background_bgra);
+    anim.extend_from_slice(&loop_count.to_le_bytes());
+    push_chunk(&mut body, b"ANIM", &anim);
+
+    for chunk in anmf_chunks {
+        if chunk.len() < 8 || &chunk[0..4] != b"ANMF" {
+            return Err(
+                Error::InvalidArgument.with_context("webp: animation frame is not an ANMF chunk")
+            );
+        }
+        body.extend_from_slice(chunk);
+    }
+
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,5 +613,73 @@ mod tests {
         let mut truncated = riff(&[(b"VP8 ", &[1, 2])]);
         truncated.truncate(14);
         assert!(parse(&truncated).is_err());
+    }
+
+    #[test]
+    fn anmf_header_roundtrips_through_parse() {
+        let header = anmf_header(6, 4, 11, 9, 150, 0x03).unwrap();
+        let mut payload = header.to_vec();
+        payload.extend_from_slice(b"VP8L");
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(&[7, 8]);
+        let frame = parse_anmf(&payload).unwrap();
+        assert_eq!((frame.x, frame.y, frame.width, frame.height), (6, 4, 11, 9));
+        assert_eq!(frame.duration, 150);
+        assert_eq!(frame.flags, 0x03);
+        assert_eq!(frame.subchunks, vec![AnmfSubChunk::Vp8l(&[7, 8][..])]);
+        // Bounds and even-offset checks.
+        assert!(anmf_header(1, 0, 4, 4, 100, 0).is_err());
+        assert!(anmf_header(0, 0, 0, 4, 100, 0).is_err());
+        assert!(anmf_header(0, 0, 4, 4, 1 << 24, 0).is_err());
+    }
+
+    #[test]
+    fn write_animated_roundtrips_through_parse() {
+        let mut frame0 = Vec::new();
+        let mut payload = anmf_header(0, 0, 4, 3, 100, ANMF_FLAG_NO_BLEND)
+            .unwrap()
+            .to_vec();
+        push_chunk(&mut payload, b"VP8L", &[0x2f, 1, 2, 3]);
+        push_chunk(&mut frame0, b"ANMF", &payload);
+
+        let mut frame1 = Vec::new();
+        let mut payload = anmf_header(2, 0, 2, 2, 150, 0).unwrap().to_vec();
+        push_chunk(&mut payload, b"VP8L", &[0x2f, 9]);
+        push_chunk(&mut frame1, b"ANMF", &payload);
+
+        let file = write_animated(
+            4,
+            3,
+            true,
+            [0x30, 0x20, 0x10, 0xFF],
+            5,
+            &[frame0.clone(), frame1],
+        )
+        .unwrap();
+        let parsed = parse(&file).unwrap();
+        assert!(parsed.animated);
+        let vp8x = parsed.vp8x.unwrap();
+        assert_eq!((vp8x.width, vp8x.height), (4, 3));
+        assert!(vp8x.has_animation());
+        assert!(vp8x.has_alpha());
+        let anim = parsed.anim.unwrap();
+        assert_eq!(anim.background_bgra, [0x30, 0x20, 0x10, 0xFF]);
+        assert_eq!(anim.loop_count, 5);
+        assert_eq!(parsed.frames.len(), 2);
+        assert_eq!(parsed.frames[0].duration, 100);
+        assert_eq!(parsed.frames[0].flags, ANMF_FLAG_NO_BLEND);
+        assert_eq!(parsed.frames[1].duration, 150);
+        assert_eq!((parsed.frames[1].x, parsed.frames[1].width), (2, 2));
+        assert_eq!(
+            parsed.frames[1].subchunks,
+            vec![AnmfSubChunk::Vp8l(&[0x2f, 9][..])]
+        );
+
+        // No alpha flag when every frame is opaque, and argument checks.
+        let file = write_animated(4, 3, false, [0; 4], 0, &[frame0]).unwrap();
+        assert!(!parse(&file).unwrap().vp8x.unwrap().has_alpha());
+        assert!(write_animated(0, 3, false, [0; 4], 0, &[vec![0; 8]]).is_err());
+        assert!(write_animated(4, 3, false, [0; 4], 0, &[]).is_err());
+        assert!(write_animated(4, 3, false, [0; 4], 0, &[vec![0; 8]]).is_err());
     }
 }
