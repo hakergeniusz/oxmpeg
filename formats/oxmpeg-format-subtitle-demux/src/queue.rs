@@ -26,6 +26,14 @@ pub(crate) struct SubtitleQueue {
 }
 
 impl SubtitleQueue {
+    /// An empty queue, for demuxers that fill it in `read_header()`.
+    pub(crate) fn empty() -> Self {
+        Self {
+            packets: Vec::new(),
+            index: 0,
+        }
+    }
+
     /// Build the queue from raw events: set missing durations, sort by
     /// `(pts, pos)` and optionally drop exact duplicates
     /// (`ff_subtitles_queue_finalize()`).

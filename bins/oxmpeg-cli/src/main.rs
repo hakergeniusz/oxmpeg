@@ -370,6 +370,8 @@ pub struct CliOptions {
     /// input's start_time is not added to it.
     pub seek_timestamp: bool,
     pub frame_rate: Option<String>,
+    /// `-subfps`: fallback frame rate of a MicroDVD input.
+    pub subfps: Option<String>,
     /// `-ar` / `-sample_rate`: output audio sample rate.
     pub sample_rate: Option<u32>,
     pub video_filters: Vec<FilterSpec>,
@@ -445,6 +447,7 @@ impl CliOptions {
             accurate_seek: true,
             seek_timestamp: false,
             frame_rate: None,
+            subfps: None,
             sample_rate: None,
             video_filters: Vec::new(),
             audio_filters: Vec::new(),
@@ -717,6 +720,15 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                     return opts;
                 }
                 opts.frame_rate = Some(value);
+            }
+            "-subfps" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                if let Err(e) = parse_frame_rate(&value) {
+                    opts.fail(format!("Invalid frame rate for option {arg}: {e}"));
+                    return opts;
+                }
+                opts.subfps = Some(value);
             }
             "-ar" | "-sample_rate" => {
                 let value = take_value!(arg);
@@ -1850,7 +1862,12 @@ fn main() {
             return;
         }
         for (index, input) in opts.inputs.iter().enumerate() {
-            if let Err(e) = cmd_probe(input, opts.input_format_for(index), &interrupt) {
+            if let Err(e) = cmd_probe(
+                input,
+                opts.input_format_for(index),
+                opts.subfps.as_deref(),
+                &interrupt,
+            ) {
                 eprintln!("Error probing {input}: {e}");
                 process::exit(1);
             }
@@ -1970,6 +1987,7 @@ fn print_usage() {
     println!(
         "  -r, -framerate <rate>  output frame rate (N, N/D or N.N); before -i, the raw input rate"
     );
+    println!("  -subfps <rate>         frame rate of a MicroDVD input without a frame rate header");
     println!("  -frames:v, -vframes <n> stop after n video frames");
     println!(
         "  -vf <chain>            video filter chain (hflip,vflip,crop,transpose,pad,fps,setpts,format)"
@@ -2014,9 +2032,12 @@ fn format_duration(us: i64) -> String {
 fn cmd_probe(
     path: &str,
     forced_format: Option<&str>,
+    subfps: Option<&str>,
     interrupt: &Interrupt,
 ) -> oxmpeg_core::Result<()> {
-    let mut ctx = open_input(path, forced_format, interrupt)?;
+    let subfps_options: Vec<(&str, &str)> =
+        subfps.map(|fps| vec![("subfps", fps)]).unwrap_or_default();
+    let mut ctx = open_input(path, forced_format, &subfps_options, interrupt)?;
     // Complete streams whose parameters the container header does not carry
     // (FFmpeg's avformat_find_stream_info()).
     ctx.find_stream_info()?;
@@ -2128,7 +2149,12 @@ fn cmd_probe_sections(
     opts: &CliOptions,
     interrupt: &Interrupt,
 ) -> oxmpeg_core::Result<()> {
-    let mut ctx = open_input(path, opts.input_format_for(0), interrupt)?;
+    let subfps_options: Vec<(&str, &str)> = opts
+        .subfps
+        .as_deref()
+        .map(|fps| vec![("subfps", fps)])
+        .unwrap_or_default();
+    let mut ctx = open_input(path, opts.input_format_for(0), &subfps_options, interrupt)?;
     ctx.find_stream_info()?;
     let report = probe::build_report(&ctx, path, opts.show_format, opts.show_streams);
     let text = match opts.output_format.as_deref() {
@@ -3065,8 +3091,18 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     // not carry are completed from the first packets, like the
     // avformat_find_stream_info() call in FFmpeg's open_input_file().
     let mut inputs: Vec<InputContext> = Vec::with_capacity(opts.inputs.len());
+    let subfps_options: Vec<(&str, &str)> = opts
+        .subfps
+        .as_deref()
+        .map(|fps| vec![("subfps", fps)])
+        .unwrap_or_default();
     for (index, path) in opts.inputs.iter().enumerate() {
-        let mut input = open_input(path, opts.input_format_for(index), interrupt)?;
+        let mut input = open_input(
+            path,
+            opts.input_format_for(index),
+            &subfps_options,
+            interrupt,
+        )?;
         input.find_stream_info()?;
         inputs.push(input);
     }
@@ -4581,6 +4617,7 @@ fn guess_format_from_path(path: &str) -> Option<String> {
 fn open_input(
     path: &str,
     forced_format: Option<&str>,
+    options: &[(&str, &str)],
     interrupt: &Interrupt,
 ) -> oxmpeg_core::Result<InputContext> {
     match forced_format {
@@ -4588,9 +4625,9 @@ fn open_input(
             if format_registry::find_demuxer_by_name(name).is_none() {
                 return Err(Error::Other(format!("Unknown input format: '{name}'")));
             }
-            InputContext::open_with_format_and_interrupt(path, name, &[], interrupt.clone())
+            InputContext::open_with_format_and_interrupt(path, name, options, interrupt.clone())
         }
-        None => InputContext::open_with_interrupt(path, interrupt.clone()),
+        None => InputContext::open_with_options_and_interrupt(path, options, interrupt.clone()),
     }
 }
 
