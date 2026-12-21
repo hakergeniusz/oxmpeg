@@ -152,6 +152,95 @@ fn inv_dct_n<const W: usize>(c: &mut [i32], stride: usize, min: i32, max: i32) {
     }
 }
 
+/// The 8-point inverse ADST stage, dav1d's `inv_adst8_1d`.
+fn inv_adst8(c: &mut [i32], stride: usize, min: i32, max: i32) {
+    let clip = |v: i32| v.clamp(min, max);
+    let in0 = c[0];
+    let in1 = c[stride];
+    let in2 = c[2 * stride];
+    let in3 = c[3 * stride];
+    let in4 = c[4 * stride];
+    let in5 = c[5 * stride];
+    let in6 = c[6 * stride];
+    let in7 = c[7 * stride];
+
+    let t0a = (((4076 - 4096) * in7 + 401 * in0 + 2048) >> 12) + in7;
+    let t1a = ((401 * in7 - (4076 - 4096) * in0 + 2048) >> 12) - in0;
+    let t2a = (((3612 - 4096) * in5 + 1931 * in2 + 2048) >> 12) + in5;
+    let t3a = ((1931 * in5 - (3612 - 4096) * in2 + 2048) >> 12) - in2;
+    let mut t4a = (1299 * in3 + 1583 * in4 + 1024) >> 11;
+    let mut t5a = (1583 * in3 - 1299 * in4 + 1024) >> 11;
+    let mut t6a = ((1189 * in1 + (3920 - 4096) * in6 + 2048) >> 12) + in6;
+    let mut t7a = (((3920 - 4096) * in1 - 1189 * in6 + 2048) >> 12) + in1;
+
+    let t0 = clip(t0a + t4a);
+    let t1 = clip(t1a + t5a);
+    let mut t2 = clip(t2a + t6a);
+    let mut t3 = clip(t3a + t7a);
+    let t4 = clip(t0a - t4a);
+    let t5 = clip(t1a - t5a);
+    let mut t6 = clip(t2a - t6a);
+    let mut t7 = clip(t3a - t7a);
+
+    t4a = (((3784 - 4096) * t4 + 1567 * t5 + 2048) >> 12) + t4;
+    t5a = ((1567 * t4 - (3784 - 4096) * t5 + 2048) >> 12) - t5;
+    t6a = (((3784 - 4096) * t7 - 1567 * t6 + 2048) >> 12) + t7;
+    t7a = ((1567 * t7 + (3784 - 4096) * t6 + 2048) >> 12) + t6;
+
+    c[0] = clip(t0 + t2);
+    c[7 * stride] = -clip(t1 + t3);
+    t2 = clip(t0 - t2);
+    t3 = clip(t1 - t3);
+    c[stride] = -clip(t4a + t6a);
+    c[6 * stride] = clip(t5a + t7a);
+    t6 = clip(t4a - t6a);
+    t7 = clip(t5a - t7a);
+    c[3 * stride] = -(((t2 + t3) * 181 + 128) >> 8);
+    c[4 * stride] = ((t2 - t3) * 181 + 128) >> 8;
+    c[2 * stride] = ((t6 + t7) * 181 + 128) >> 8;
+    c[5 * stride] = -(((t6 - t7) * 181 + 128) >> 8);
+}
+
+/// The inverse transform types the 8x8 chroma block can carry. The decoder
+/// derives the type from the chroma mode (`dav1d_txtp_from_uvmode`), so the
+/// encoder must reconstruct with the same one it signals.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Tx8Type {
+    DctDct,
+    AdstDct,
+    DctAdst,
+    AdstAdst,
+}
+
+impl Tx8Type {
+    /// The transform type the decoder derives from a chroma intra mode.
+    pub(crate) fn for_uv_mode(mode: usize) -> Self {
+        use crate::cdf::{H_PRED, PAETH_PRED, SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED, V_PRED};
+        match mode {
+            V_PRED | SMOOTH_V_PRED => Self::AdstDct,
+            H_PRED | SMOOTH_H_PRED => Self::DctAdst,
+            SMOOTH_PRED | PAETH_PRED => Self::AdstAdst,
+            _ => Self::DctDct,
+        }
+    }
+
+    /// Whether the first (column) and second (row) passes use the ADST.
+    fn passes(self) -> (bool, bool) {
+        match self {
+            Self::DctDct => (false, false),
+            // dav1d's type names are flipped relative to the pass order.
+            Self::AdstDct => (false, true),
+            Self::DctAdst => (true, false),
+            Self::AdstAdst => (true, true),
+        }
+    }
+
+    /// Dense index for tables keyed by transform type.
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Add the inverse `W` x `W` DCT_DCT transform of `coeff` to `dst`.
 ///
 /// `coeff` holds dequantised coefficients in raster order (the order the
@@ -219,8 +308,72 @@ pub(crate) fn itxfm_add_16x16_dct_dct(
 }
 
 /// Add the inverse 8x8 DCT_DCT transform of `coeff` to `dst`.
+#[cfg(test)]
 pub(crate) fn itxfm_add_8x8_dct_dct(dst: &mut [u8], stride: usize, coeff: &[i32; 64], eob: usize) {
-    itxfm_add_dct_dct::<8>(dst, stride, coeff, eob);
+    itxfm_add_8x8(dst, stride, coeff, eob, Tx8Type::DctDct);
+}
+
+/// Add the inverse 8x8 transform of `coeff` with type `tx` to `dst`.
+///
+/// Mirrors dav1d's `inv_txfm_add` for a square 8x8 block: intermediate shift
+/// 1, per-stage i16 clipping, and the DC-only shortcut that only DCT_DCT has.
+pub(crate) fn itxfm_add_8x8(
+    dst: &mut [u8],
+    stride: usize,
+    coeff: &[i32; 64],
+    eob: usize,
+    tx: Tx8Type,
+) {
+    let shift: i32 = 1;
+    let rnd = 1 << shift >> 1;
+    let clip_min = i16::MIN as i32;
+    let clip_max = i16::MAX as i32;
+
+    if tx == Tx8Type::DctDct && eob == 0 {
+        // dav1d's DC-only shortcut for DCT_DCT.
+        let mut dc = coeff[0];
+        dc = (dc * 181 + 128) >> 8;
+        dc = (dc + rnd) >> shift;
+        dc = (dc * 181 + 128 + 2048) >> 12;
+        for y in 0..8 {
+            for x in 0..8 {
+                let p = &mut dst[y * stride + x];
+                *p = (*p as i32 + dc).clamp(0, 255) as u8;
+            }
+        }
+        return;
+    }
+
+    let inv_1d = |c: &mut [i32], stride: usize, adst: bool| {
+        if adst {
+            inv_adst8(c, stride, clip_min, clip_max);
+        } else {
+            inv_dct8(c, stride, clip_min, clip_max);
+        }
+    };
+    let (first_adst, second_adst) = tx.passes();
+
+    let mut tmp = [0i32; 64];
+    for y in 0..8 {
+        let mut c = [0i32; 8];
+        for x in 0..8 {
+            c[x] = coeff[y + x * 8];
+        }
+        inv_1d(&mut c, 1, first_adst);
+        tmp[y * 8..(y + 1) * 8].copy_from_slice(&c);
+    }
+    for v in &mut tmp {
+        *v = ((*v + rnd) >> shift).clamp(clip_min, clip_max);
+    }
+    for x in 0..8 {
+        inv_1d(&mut tmp[x..], 8, second_adst);
+    }
+    for y in 0..8 {
+        for x in 0..8 {
+            let p = &mut dst[y * stride + x];
+            *p = (*p as i32 + ((tmp[y * 8 + x] + 8) >> 4)).clamp(0, 255) as u8;
+        }
+    }
 }
 
 #[cfg(test)]

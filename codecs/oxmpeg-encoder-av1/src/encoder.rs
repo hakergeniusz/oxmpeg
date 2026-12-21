@@ -2,9 +2,10 @@
 //!
 //! Every frame is an AV1 keyframe in the reduced still picture form, coded as
 //! one tile with a partition tree down to 16x16 leaves, per-leaf intra mode
-//! selection (DC/V/H/SMOOTH/PAETH), a 16x16 luma residual and the two 8x8
-//! chroma residuals. The bitstream is assembled from [`crate::obu`] (headers)
-//! and [`crate::tile`] (entropy-coded tile symbols).
+//! selection (luma DC/V/H/SMOOTH/SMOOTH_V/SMOOTH_H/PAETH, chroma the same set
+//! plus CFL), a 16x16 luma residual and the two 8x8 chroma residuals. The
+//! bitstream is assembled from [`crate::obu`] (headers) and [`crate::tile`]
+//! (entropy-coded tile symbols).
 
 use std::collections::VecDeque;
 
@@ -26,8 +27,9 @@ use crate::tile::{Source, dimensions_supported, encode_keyframe_tile};
 
 /// Native AV1 encoder.
 ///
-/// M5 emits one intra keyframe per input frame: one tile covering the frame,
-/// a partition tree down to 16x16 leaves, per-leaf intra mode selection, a
+/// M6 emits one intra keyframe per input frame: one tile covering the frame,
+/// a partition tree down to 16x16 leaves, per-leaf joint luma/chroma intra
+/// mode selection over all non-directional modes plus CFL for chroma, a
 /// 16x16 luma residual and the 8x8 chroma residuals at `base_q_idx = 20`.
 /// Input must be 8-bit 4:2:0.
 pub struct Av1Encoder {
@@ -363,6 +365,21 @@ mod tests {
         }
     }
 
+    /// Mean squared error implied by a plane's PSNR.
+    fn mse_of(psnr: f64) -> f64 {
+        255.0 * 255.0 / 10f64.powf(psnr / 10.0)
+    }
+
+    /// The rate-distortion score the mode search minimises: SSE over the
+    /// three planes plus [`RD_LAMBDA`](crate::tile::RD_LAMBDA) times the
+    /// tile's bits.
+    fn rd_score(psnr_planes: (f64, f64, f64), sizes: (usize, usize, usize), bytes: usize) -> f64 {
+        let sse = mse_of(psnr_planes.0) * sizes.0 as f64
+            + mse_of(psnr_planes.1) * sizes.1 as f64
+            + mse_of(psnr_planes.2) * sizes.2 as f64;
+        sse + crate::tile::RD_LAMBDA * (bytes * 8) as f64
+    }
+
     /// Encode one frame and require the rav1d decode to be bit-exact with the
     /// encoder's own reconstruction, for a range of geometries including
     /// multi-superblock frames and odd edges.
@@ -418,6 +435,47 @@ mod tests {
         }
     }
 
+    /// A frame whose chroma is a linear function of the (subsampled) luma:
+    /// the best case for chroma-from-luma.
+    fn luma_correlated_frame(width: u32, height: u32) -> Frame {
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let mut y = vec![0u8; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                y[row * w + col] = ((col * 2 + row * 3) % 220 + 16) as u8;
+            }
+        }
+        let (mut u, mut v) = (vec![0u8; cw * ch], vec![0u8; cw * ch]);
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let mut sum = 0u32;
+                let mut n = 0u32;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let col = (2 * cx + dx).min(w - 1);
+                        let row = (2 * cy + dy).min(h - 1);
+                        sum += y[row * w + col] as u32;
+                        n += 1;
+                    }
+                }
+                let avg = (sum / n) as i32;
+                u[cy * cw + cx] = (128 + (avg - 128) / 2).clamp(0, 255) as u8;
+                v[cy * cw + cx] = (128 - (avg - 128) / 3).clamp(0, 255) as u8;
+            }
+        }
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        let video = frame.video_mut().unwrap();
+        for (data, pw) in [(y, w), (u, cw), (v, cw)] {
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize: pw,
+            });
+        }
+        frame
+    }
+
     /// The mode search must beat DC-only on a gradient at the same quantiser:
     /// both streams share the frame header (so the rate is comparable) and
     /// the full mode set must give a higher luma PSNR.
@@ -470,6 +528,49 @@ mod tests {
             "mode search must also be cheaper: {} vs {} bytes",
             tile.len(),
             dc_tile.len()
+        );
+    }
+
+    /// CFL must be selected on a frame whose chroma is a function of luma,
+    /// and must improve both chroma planes over the M5 mode set.
+    #[test]
+    fn cfl_improves_correlated_chroma() {
+        let (width, height) = (128u32, 96u32);
+        let frame = luma_correlated_frame(width, height);
+        let src = packed420(&frame);
+        let source = Source {
+            y: &src.0,
+            u: &src.1,
+            v: &src.2,
+        };
+        let without = crate::tile::encode_keyframe_tile_m5(&source, width, height);
+        let with = crate::tile::encode_keyframe_tile(&source, width, height);
+        assert_ne!(
+            with, without,
+            "CFL was never selected, so the mode search did not run"
+        );
+        let (_, u0, v0) = tile_psnr(&without, width, height, &src);
+        let (_, u1, v1) = tile_psnr(&with, width, height, &src);
+        eprintln!(
+            "correlated chroma: {} bytes (no CFL) / {} bytes (CFL), U {u0:.2} -> {u1:.2} dB, V {v0:.2} -> {v1:.2} dB",
+            without.len(),
+            with.len()
+        );
+        // CFL is one joint uv_mode for both planes: on this frame it strongly
+        // improves U and the combined chroma error while shrinking the
+        // stream. V has to accept U's mode, and its ideal alpha is small
+        // enough that the extra alpha symbol can cost more than the
+        // prediction saves, so V alone is not required to improve.
+        assert!(u1 > u0 + 0.5, "CFL must improve U: {u0:.2} -> {u1:.2}");
+        assert!(
+            mse_of(u1) + mse_of(v1) < mse_of(u0) + mse_of(v0),
+            "CFL must improve the combined chroma error: U {u0:.2} -> {u1:.2}, V {v0:.2} -> {v1:.2}"
+        );
+        assert!(
+            with.len() < without.len(),
+            "CFL must shrink the stream: {} vs {} bytes",
+            with.len(),
+            without.len()
         );
     }
 
@@ -528,6 +629,99 @@ mod tests {
         assert_eq!(stream[0], 0x12); // temporal delimiter OBU
         assert_eq!(stream[1], 0x00);
         assert_eq!(stream[2], 0x0a); // sequence header OBU
+    }
+
+    /// Wrap one tile into a complete OBU stream.
+    fn wrap_tile(tile: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::obu::write_obu(&mut out, crate::obu::OBU_TEMPORAL_DELIMITER, &[]);
+        crate::obu::write_obu(
+            &mut out,
+            crate::obu::OBU_SEQUENCE_HEADER,
+            &crate::obu::sequence_header(width, height),
+        );
+        let mut payload = crate::obu::frame_header(width, height);
+        payload.extend_from_slice(tile);
+        crate::obu::write_obu(&mut out, crate::obu::OBU_FRAME, &payload);
+        out
+    }
+
+    /// PSNR of one encoded tile, decoded with the rav1d adapter.
+    fn tile_psnr(
+        tile: &[u8],
+        width: u32,
+        height: u32,
+        src: &(Vec<u8>, Vec<u8>, Vec<u8>),
+    ) -> (f64, f64, f64) {
+        let stream = wrap_tile(tile, width, height);
+        let decoded = decode_with_rav1d(&stream, width, height);
+        let (dy, du, dv) = packed420(&decoded);
+        (psnr(&src.0, &dy), psnr(&src.1, &du), psnr(&src.2, &dv))
+    }
+
+    /// The M4, M5 and M6 writers on the same frame at the same quantiser.
+    ///
+    /// The search optimises rate-distortion, not raw PSNR: M6 spends fewer
+    /// bits and may give back a little distortion, so the assertions check
+    /// the RD objective (SSE + lambda * bits) plus the chroma floor, and the
+    /// printed table is the measured evidence for the report.
+    #[test]
+    fn psnr_table_m6_beats_m4_and_m5() {
+        let (width, height) = (128u32, 96u32);
+        let frame = rgb_gradient_frame(width, height);
+        let src = packed420(&frame);
+        let source = Source {
+            y: &src.0,
+            u: &src.1,
+            v: &src.2,
+        };
+        let rows = [
+            (
+                "M4",
+                crate::tile::encode_keyframe_tile_m4(&source, width, height),
+            ),
+            (
+                "M5",
+                crate::tile::encode_keyframe_tile_m5(&source, width, height),
+            ),
+            (
+                "M6",
+                crate::tile::encode_keyframe_tile(&source, width, height),
+            ),
+        ];
+        let sizes = (src.0.len(), src.1.len(), src.2.len());
+        let mut measured = Vec::new();
+        for (name, tile) in &rows {
+            let (py, pu, pv) = tile_psnr(tile, width, height, &src);
+            let rd = rd_score((py, pu, pv), sizes, tile.len());
+            eprintln!(
+                "{name}: {:5} bytes | Y {py:6.2} dB | U {pu:6.2} dB | V {pv:6.2} dB | RD {rd:9.0}",
+                tile.len()
+            );
+            measured.push((name, tile.len(), py, pu, pv, rd));
+        }
+        let (_, _, _, m4_u, m4_v, m4_rd) = measured[0];
+        let (_, m5_bytes, _, _, _, m5_rd) = measured[1];
+        let (_, m6_bytes, _, m6_u, m6_v, m6_rd) = measured[2];
+        assert!(
+            m6_rd < m5_rd,
+            "M6 must beat M5 in RD: {m6_rd:.0} vs {m5_rd:.0}"
+        );
+        assert!(
+            m6_rd < m4_rd,
+            "M6 must beat M4 in RD: {m6_rd:.0} vs {m4_rd:.0}"
+        );
+        // The chroma residual path is real: M4 predicted chroma without
+        // coding any, so M6 must be far above it on both planes.
+        assert!(
+            m6_u > m4_u + 10.0 && m6_v > m4_v + 10.0,
+            "M6 chroma PSNR must beat M4: U {m6_u:.2}/{m4_u:.2}, V {m6_v:.2}/{m4_v:.2}"
+        );
+        // And the extra modes also lower the rate against M5.
+        assert!(
+            m6_bytes < m5_bytes,
+            "M6 tile must be smaller than M5: {m6_bytes} vs {m5_bytes} bytes"
+        );
     }
 
     /// Wrap one temporal unit in an IVF container.
@@ -594,11 +788,12 @@ mod tests {
         eprintln!("wrote proof streams to {}", dir.display());
     }
 
-    /// Cross-decoder proof for chroma residuals: the rav1d adapter, the
-    /// dav1d CLI and FFmpeg must agree bit for bit on the decoded YUV.
+    /// Cross-decoder proof for the M6 tools: the rav1d adapter, the dav1d
+    /// CLI and FFmpeg must agree bit for bit on the decoded YUV, for the RGB
+    /// gradient (smooth chroma modes) and the luma-correlated frame (CFL).
     #[test]
     #[ignore = "runs the external dav1d and ffmpeg decoders"]
-    fn chroma_gradient_agrees_with_external_decoders() {
+    fn m6_modes_agree_with_external_decoders() {
         use std::process::Command;
         let available = |bin: &str, arg: &str| {
             Command::new(bin)
@@ -611,65 +806,75 @@ mod tests {
             eprintln!("SKIP: dav1d or ffmpeg not available");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("oxmpeg-av1-chroma-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("oxmpeg-av1-m6-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (width, height) = (128u32, 96u32);
-        let frame = rgb_gradient_frame(width, height);
-        let stream = encode_frame(&frame);
-        let ivf = dir.join("gradient.ivf");
-        write_ivf(&ivf, &stream, width, height);
+        for (name, frame) in [
+            ("rgb", rgb_gradient_frame(width, height)),
+            ("cfl", luma_correlated_frame(width, height)),
+        ] {
+            let stream = encode_frame(&frame);
+            let ivf = dir.join(format!("{name}.ivf"));
+            write_ivf(&ivf, &stream, width, height);
 
-        let (sy, su, sv) = packed420(&frame);
-        let source = [sy.as_slice(), su.as_slice(), sv.as_slice()].concat();
+            let (sy, su, sv) = packed420(&frame);
+            let source = [sy.as_slice(), su.as_slice(), sv.as_slice()].concat();
 
-        // Our decoder: the rav1d adapter.
-        let decoded = decode_with_rav1d(&stream, width, height);
-        let (oy, ou, ov) = packed420(&decoded);
-        let ours = [oy.as_slice(), ou.as_slice(), ov.as_slice()].concat();
+            // Our decoder: the rav1d adapter.
+            let decoded = decode_with_rav1d(&stream, width, height);
+            let (oy, ou, ov) = packed420(&decoded);
+            let ours = [oy.as_slice(), ou.as_slice(), ov.as_slice()].concat();
 
-        let dav1d_path = dir.join("dav1d.yuv");
-        let status = Command::new("dav1d")
-            .args([
-                "-q",
-                "-i",
-                ivf.to_str().unwrap(),
-                "-o",
-                dav1d_path.to_str().unwrap(),
-            ])
-            .status()
-            .expect("dav1d failed to run");
-        assert!(status.success(), "dav1d exited with {status}");
-        let dav1d_yuv = std::fs::read(&dav1d_path).unwrap();
+            let dav1d_path = dir.join(format!("{name}-dav1d.yuv"));
+            let status = Command::new("dav1d")
+                .args([
+                    "-q",
+                    "-i",
+                    ivf.to_str().unwrap(),
+                    "-o",
+                    dav1d_path.to_str().unwrap(),
+                ])
+                .status()
+                .expect("dav1d failed to run");
+            assert!(status.success(), "dav1d exited with {status}");
+            let dav1d_yuv = std::fs::read(&dav1d_path).unwrap();
 
-        let ff = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-i",
-                ivf.to_str().unwrap(),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "yuv420p",
-                "-",
-            ])
-            .output()
-            .expect("ffmpeg failed to run");
-        assert!(
-            ff.status.success(),
-            "ffmpeg failed: {}",
-            String::from_utf8_lossy(&ff.stderr)
-        );
+            let ff = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-i",
+                    ivf.to_str().unwrap(),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-",
+                ])
+                .output()
+                .expect("ffmpeg failed to run");
+            assert!(
+                ff.status.success(),
+                "ffmpeg failed: {}",
+                String::from_utf8_lossy(&ff.stderr)
+            );
 
-        assert_eq!(dav1d_yuv.len(), source.len(), "dav1d output size");
-        assert_eq!(ff.stdout.len(), source.len(), "ffmpeg output size");
-        assert_eq!(dav1d_yuv, ours, "dav1d and the rav1d adapter disagree");
-        assert_eq!(ff.stdout, ours, "ffmpeg and the rav1d adapter disagree");
-        eprintln!(
-            "PASS: three decoders agree on {} bytes; chroma PSNR U {:.2} dB V {:.2} dB",
-            ours.len(),
-            psnr(&su, &ou),
-            psnr(&sv, &ov)
-        );
+            assert_eq!(dav1d_yuv.len(), source.len(), "{name}: dav1d output size");
+            assert_eq!(ff.stdout.len(), source.len(), "{name}: ffmpeg output size");
+            assert_eq!(
+                dav1d_yuv, ours,
+                "{name}: dav1d and the rav1d adapter disagree"
+            );
+            assert_eq!(
+                ff.stdout, ours,
+                "{name}: ffmpeg and the rav1d adapter disagree"
+            );
+            eprintln!(
+                "PASS {name}: three decoders agree on {} bytes; chroma PSNR U {:.2} dB V {:.2} dB",
+                ours.len(),
+                psnr(&su, &ou),
+                psnr(&sv, &ov)
+            );
+        }
     }
 }
