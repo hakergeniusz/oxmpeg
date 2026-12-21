@@ -37,7 +37,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
 use oxmpeg_core::frame::{Frame, FrameData, FramePlane};
 use oxmpeg_core::media_type::MediaType;
-use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::context::{InputContext, OutputContext};
@@ -301,16 +301,70 @@ fn subtitle_matroska_mux_demux_decode_roundtrip() {
             assert_eq!(pkt.pts, cue.pts_ms, "packet pts {i}");
             assert_eq!(pkt.dts, cue.pts_ms, "packet dts {i}");
             assert_eq!(pkt.duration, cue.duration_ms, "packet duration {i}");
-            assert_eq!(
-                pkt.data.data(),
-                stored_matroska_payload(codec_id, cue, i).as_slice(),
-                "packet payload {i}"
-            );
+            if codec_id == CodecId::SubWebvtt {
+                // The demuxer splits D_WEBVTT blocks into id/settings
+                // side data plus text-only data (matroska_parse_webvtt);
+                // the muxed id and settings are empty here.
+                assert_eq!(pkt.data.data(), cue.text.as_bytes(), "packet payload {i}");
+                assert!(pkt.side_data.is_empty(), "side data {i}");
+            } else {
+                assert_eq!(
+                    pkt.data.data(),
+                    stored_matroska_payload(codec_id, cue, i).as_slice(),
+                    "packet payload {i}"
+                );
+            }
         }
 
         let decoded = decode_cues(codec_id, time_base, &packets);
         assert_cue_texts(&decoded, &cues, codec_id);
     }
+}
+
+/// D_WEBVTT blocks carry `<id>\n<settings>\n<text>`; the Matroska
+/// demuxer must split them into WebvttIdentifier/WebvttSettings side
+/// data and a text-only payload, mirroring FFmpeg's
+/// matroska_parse_webvtt().
+#[test]
+fn webvtt_matroska_demux_splits_id_and_settings() {
+    let tmp = TempDir::new("webvtt_side_data");
+    let path = tmp.path("oxmpeg_webvtt_side_data.mkv");
+    let mut out = OutputContext::create(
+        &path,
+        "matroska",
+        &[subtitle_stream(CodecId::SubWebvtt, &[])],
+    )
+    .expect("create matroska output");
+    // The Matroska muxer owns the D_WEBVTT block framing: cue text in the
+    // payload, identifier and settings as packet side data.
+    let mut webvtt = packet(1000, 2500, b"Hello\nworld");
+    webvtt.side_data.push(PacketSideData {
+        data_type: PacketSideDataType::WebvttIdentifier,
+        data: b"cue-1".to_vec(),
+    });
+    webvtt.side_data.push(PacketSideData {
+        data_type: PacketSideDataType::WebvttSettings,
+        data: b"align:start position:10%".to_vec(),
+    });
+    out.write_packet(&webvtt).expect("write webvtt packet");
+    out.finish().expect("finish matroska output");
+
+    let (params, _time_base, packets) = demux_packets(&path);
+    assert_eq!(params.codec_id, CodecId::SubWebvtt);
+    assert_eq!(packets.len(), 1);
+    let pkt = &packets[0];
+    assert_eq!(pkt.data.data(), b"Hello\nworld");
+    assert_eq!(pkt.side_data.len(), 2);
+    assert_eq!(
+        pkt.side_data[0].data_type,
+        PacketSideDataType::WebvttIdentifier
+    );
+    assert_eq!(pkt.side_data[0].data, b"cue-1");
+    assert_eq!(
+        pkt.side_data[1].data_type,
+        PacketSideDataType::WebvttSettings
+    );
+    assert_eq!(pkt.side_data[1].data, b"align:start position:10%");
 }
 
 fn ffmpeg_available() -> bool {
@@ -530,11 +584,14 @@ fn subtitle_encoder_matroska_ffmpeg_composition() {
     let (_, _, stored) = demux_packets(&encoded_mkv);
     assert_eq!(stored.len(), cues.len());
     for (packet, cue) in stored.iter().zip(cues.iter()) {
+        // The demuxer splits D_WEBVTT blocks into id/settings side data
+        // (empty here) plus text-only data (matroska_parse_webvtt).
         assert_eq!(
             packet.data.data(),
-            stored_matroska_payload(CodecId::SubWebvtt, cue, 0).as_slice(),
+            cue.text.as_bytes(),
             "stored D_WEBVTT/SUBTITLES payload"
         );
+        assert!(packet.side_data.is_empty(), "stored D_WEBVTT side data");
     }
 
     let srt = ffmpeg_extract_srt(&encoded_mkv).expect("ffmpeg available");
@@ -565,15 +622,21 @@ fn subtitle_encoder_matroska_ffmpeg_composition() {
     let (params, time_base, packets) = demux_packets(&ffmpeg_mkv);
     assert_eq!(params.codec_id, CodecId::SubWebvtt);
     assert_eq!(packets.len(), 1);
+    // The demuxer splits the D_WEBVTT block back into id/settings side
+    // data and a text-only payload (matroska_parse_webvtt).
     let payload = std::str::from_utf8(packets[0].data.data()).expect("UTF-8 WebVTT payload");
-    let mut lines = payload.lines();
-    assert_eq!(lines.next(), Some("cue-1"), "WebVTT identifier line");
-    assert_eq!(lines.next(), Some("align:start"), "WebVTT settings line");
+    assert_eq!(payload, "Hello Oxmpeg\nsecond line", "WebVTT text body");
+    assert_eq!(packets[0].side_data.len(), 2);
     assert_eq!(
-        lines.collect::<Vec<_>>().join("\n"),
-        "Hello Oxmpeg\nsecond line",
-        "WebVTT text body"
+        packets[0].side_data[0].data_type,
+        PacketSideDataType::WebvttIdentifier
     );
+    assert_eq!(packets[0].side_data[0].data, b"cue-1");
+    assert_eq!(
+        packets[0].side_data[1].data_type,
+        PacketSideDataType::WebvttSettings
+    );
+    assert_eq!(packets[0].side_data[1].data, b"align:start");
 
     let expected = [Cue {
         pts_ms: 1000,

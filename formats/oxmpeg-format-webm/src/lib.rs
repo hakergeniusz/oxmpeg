@@ -20,7 +20,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
-use oxmpeg_core::packet::{Packet, PacketFlags};
+use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
@@ -534,6 +534,65 @@ impl Default for WebmDemuxer {
     }
 }
 
+/// Split a D_WEBVTT block payload into its text and the optional cue
+/// identifier and settings, mirroring FFmpeg's `matroska_parse_webvtt()`
+/// (libavformat/matroskadec.c).
+///
+/// WebM stores a WebVTT cue as `<id>\n<settings>\n<text>`, where the
+/// identifier and settings lines may be empty (`webm_reformat_vtt()` in
+/// matroskaenc.c writes exactly that). CRLF line endings are accepted and
+/// trailing CR/LF bytes are trimmed from the text.
+///
+/// Returns `(text, id, settings)` with empty slices for absent fields, or
+/// `None` when the payload does not contain two line breaks.
+fn split_webvtt_block(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let mut p = 0;
+
+    let id_start = p;
+    while p < data.len() && data[p] != b'\r' && data[p] != b'\n' {
+        p += 1;
+    }
+    if p >= data.len() {
+        return None;
+    }
+    let id = &data[id_start..p];
+    if data[p] == b'\r' {
+        p += 1;
+    }
+    if p >= data.len() || data[p] != b'\n' {
+        return None;
+    }
+    p += 1;
+
+    let settings_start = p;
+    while p < data.len() && data[p] != b'\r' && data[p] != b'\n' {
+        p += 1;
+    }
+    if p >= data.len() {
+        return None;
+    }
+    let settings = &data[settings_start..p];
+    if data[p] == b'\r' {
+        p += 1;
+    }
+    if p >= data.len() || data[p] != b'\n' {
+        return None;
+    }
+    p += 1;
+
+    let mut text_len = data.len() - p;
+    while text_len > 0 {
+        let len = text_len - 1;
+        let c = data[p + len];
+        if c != b'\r' && c != b'\n' {
+            break;
+        }
+        text_len = len;
+    }
+    let text = &data[p..p + text_len];
+    Some((text, id, settings))
+}
+
 impl WebmDemuxer {
     /// Create an empty demuxer; call `read_header` before reading packets.
     pub fn new() -> Self {
@@ -627,7 +686,29 @@ impl WebmDemuxer {
         let pts = self.cluster_timecode + timecode_delta as i64;
 
         let mut pkt = Packet::new();
-        pkt.data = Buffer::from_slice(&frame_data);
+        let mut pkt_data = frame_data.as_slice();
+        // D_WEBVTT blocks are `<id>\n<settings>\n<text>`; FFmpeg's
+        // matroska_parse_webvtt() splits them back into packet side data
+        // and a text-only payload (matroskadec.c).
+        if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
+            && track.codec_id == CodecId::SubWebvtt
+        {
+            let (text, id, settings) = split_webvtt_block(&frame_data).ok_or(Error::InvalidData)?;
+            if !id.is_empty() {
+                pkt.side_data.push(PacketSideData {
+                    data_type: PacketSideDataType::WebvttIdentifier,
+                    data: id.to_vec(),
+                });
+            }
+            if !settings.is_empty() {
+                pkt.side_data.push(PacketSideData {
+                    data_type: PacketSideDataType::WebvttSettings,
+                    data: settings.to_vec(),
+                });
+            }
+            pkt_data = text;
+        }
+        pkt.data = Buffer::from_slice(pkt_data);
         pkt.pts = pts;
         pkt.dts = pts;
         pkt.stream_index = stream_index;
@@ -2381,6 +2462,91 @@ mod tests {
         // Negative padding trims the start.
         assert_eq!(ns_to_samples(-11_875_000, 48_000), -570);
         assert_eq!(ns_to_samples(0, 48_000), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // WebVTT block splitting
+    // -----------------------------------------------------------------------
+
+    /// Matroska file with one D_WEBVTT/SUBTITLES track and one Block
+    /// carrying `payload`.
+    fn webvtt_file(payload: &[u8]) -> Vec<u8> {
+        let mut bytes = matroska_file(&[subtitle_entry(1, "D_WEBVTT/SUBTITLES")]);
+        bytes.extend_from_slice(&cluster(0, &[simple_block(1, 0, true, payload)]));
+        bytes
+    }
+
+    fn read_webvtt_packet(payload: &[u8]) -> Packet {
+        let (mut demuxer, mut io) = open_seek_demuxer(webvtt_file(payload));
+        demuxer.read_packet(&mut io).expect("read webvtt packet")
+    }
+
+    #[test]
+    fn webvtt_block_splits_id_and_settings_into_side_data() {
+        // What webm_reformat_vtt() writes: id line, settings line, text.
+        let pkt = read_webvtt_packet(b"cue-1\nalign:start position:10%\nHello\nworld\n");
+        assert_eq!(pkt.data.data(), b"Hello\nworld");
+        assert_eq!(pkt.side_data.len(), 2);
+        assert_eq!(
+            pkt.side_data[0].data_type,
+            PacketSideDataType::WebvttIdentifier
+        );
+        assert_eq!(pkt.side_data[0].data, b"cue-1");
+        assert_eq!(
+            pkt.side_data[1].data_type,
+            PacketSideDataType::WebvttSettings
+        );
+        assert_eq!(pkt.side_data[1].data, b"align:start position:10%");
+    }
+
+    #[test]
+    fn webvtt_block_with_empty_id_and_settings_has_no_side_data() {
+        let pkt = read_webvtt_packet(b"\n\nHello");
+        assert_eq!(pkt.data.data(), b"Hello");
+        assert!(pkt.side_data.is_empty());
+    }
+
+    #[test]
+    fn webvtt_block_crlf_and_trailing_newlines() {
+        let pkt = read_webvtt_packet(b"id\r\nsettings\r\nHello\r\n");
+        assert_eq!(pkt.data.data(), b"Hello");
+        assert_eq!(pkt.side_data[0].data, b"id");
+        assert_eq!(pkt.side_data[1].data, b"settings");
+    }
+
+    #[test]
+    fn webvtt_block_without_two_line_breaks_is_invalid() {
+        // FFmpeg's matroska_parse_webvtt() rejects payloads that do not
+        // contain both an id and a settings line.
+        for payload in [b"".as_slice(), b"bare text", b"id\nonly text"] {
+            let (mut demuxer, mut io) = open_seek_demuxer(webvtt_file(payload));
+            assert!(
+                matches!(demuxer.read_packet(&mut io), Err(Error::InvalidData)),
+                "payload {payload:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn split_webvtt_block_matches_ffmpeg_rules() {
+        assert_eq!(
+            split_webvtt_block(b"id\nsettings\ntext"),
+            Some((&b"text"[..], &b"id"[..], &b"settings"[..]))
+        );
+        // Empty id/settings lines are kept as empty slices.
+        assert_eq!(
+            split_webvtt_block(b"\n\ntext"),
+            Some((&b"text"[..], &b""[..], &b""[..]))
+        );
+        // CRLF is accepted; trailing CR/LF is trimmed from the text only.
+        assert_eq!(
+            split_webvtt_block(b"id\r\nsettings\r\ntext\r\n"),
+            Some((&b"text"[..], &b"id"[..], &b"settings"[..]))
+        );
+        // A lone CR must be followed by LF.
+        assert_eq!(split_webvtt_block(b"id\rx\nsettings\ntext"), None);
+        assert_eq!(split_webvtt_block(b"id\nsettings"), None);
+        assert_eq!(split_webvtt_block(b""), None);
     }
 
     // -----------------------------------------------------------------------
