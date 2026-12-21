@@ -10,6 +10,13 @@
 // Index-table seeking (mxf_read_seek) is implemented. Encrypted essence,
 // MCA channel labels and colour metadata are not implemented yet; unknown
 // essence types surface as CodecId::None.
+// OP-Atom (SMPTE 390m, OperationalPattern 1A) is handled for the single-file
+// case: one essence track per file, matched by BodySID, clip-wrapped, with
+// packets split by the index EditUnitByteCount and a synthesized index segment
+// when the index lives in a separate file. Multi-file OP-Atom (external
+// essence references, e.g. Avid MediaFiles) is not resolved: external file
+// names and physical source packages are an external concern, and only essence
+// present in the opened file is demuxed.
 // The minimal OP1a PCM muxer lives in muxer.rs.
 
 mod muxer;
@@ -550,6 +557,10 @@ struct TrackState {
     original_duration: i64,
     /// Stream time base, used by mxf_compute_sample_count().
     stream_time_base: Rational,
+    /// Stream duration in `stream_time_base` units (AVStream::duration).
+    stream_duration: i64,
+    /// Bytes per packet while reading clip-wrapped essence (0 = whole KLV).
+    packet_bytes: u64,
 }
 
 struct BuiltStreams {
@@ -1116,6 +1127,124 @@ impl MxfDemuxer {
         }
     }
 
+    /// mxf_handle_missing_index_segment(): OP-Atom essence can carry its index
+    /// in a separate file. When a clip-wrapped track has no IndexTableSegment
+    /// and the file holds a single essence partition, guess a constant edit
+    /// unit byte count so packetization and seeking still work.
+    fn handle_missing_index_segments(&mut self) {
+        for i in 0..self.tracks.len() {
+            let (
+                wrapping,
+                body_sid,
+                mut index_sid,
+                media_type,
+                codec_id,
+                bytes_per_unit,
+                stream_duration,
+                stream_time_base,
+            ) = {
+                let t = &self.tracks[i];
+                (
+                    t.wrapping,
+                    t.body_sid,
+                    t.index_sid,
+                    t.media_type,
+                    t.codec_id,
+                    t.bytes_per_unit,
+                    t.stream_duration,
+                    t.stream_time_base,
+                )
+            };
+            if wrapping != Wrapping::Clip {
+                continue;
+            }
+            if self.segments.iter().any(|s| s.body_sid == body_sid) {
+                continue;
+            }
+            let mut essence_partitions = self.partitions.iter().filter(|p| p.body_sid == body_sid);
+            let Some(partition) = essence_partitions.next() else {
+                continue;
+            };
+            // Only handle files with a single essence partition.
+            if essence_partitions.next().is_some() {
+                continue;
+            }
+            let first_essence_length = partition
+                .first_essence
+                .as_ref()
+                .map(|k| k.length)
+                .unwrap_or(0);
+            let edit_unit_byte_count = if media_type == MediaType::Audio && is_pcm_codec(codec_id) {
+                u32::try_from(bytes_per_unit).unwrap_or(0)
+            } else if stream_duration > 0
+                && first_essence_length > 0
+                && first_essence_length % stream_duration as u64 == 0
+            {
+                (first_essence_length / stream_duration as u64).min(u64::from(u32::MAX)) as u32
+            } else {
+                0
+            };
+            if edit_unit_byte_count == 0 {
+                continue;
+            }
+            debug!(
+                stream = i,
+                edit_unit_byte_count, "guessing MXF index for stream"
+            );
+            if index_sid == 0 {
+                index_sid = body_sid;
+                self.tracks[i].index_sid = index_sid;
+            }
+            self.segments.push(IndexSegment {
+                body_sid,
+                index_sid,
+                edit_unit_byte_count,
+                index_edit_rate: stream_time_base.invert(),
+                index_start_position: 0,
+                index_duration: stream_duration.max(0) as u64,
+                entries: Vec::new(),
+                offset: 0,
+            });
+        }
+    }
+
+    /// mxf_compute_edit_units_per_packet(): group small clip-wrapped PCM edit
+    /// units so one packet carries a whole audio frame, and record how many
+    /// bytes one packet spans (index EditUnitByteCount, else PCM sample size).
+    fn compute_edit_units_per_packet(&mut self) {
+        for i in 0..self.tracks.len() {
+            let index_sid = self.tracks[i].index_sid;
+            let mut segs = self.segments.iter().filter(|s| s.index_sid == index_sid);
+            let first = segs.next();
+            let nb_segments = usize::from(first.is_some()) + segs.count();
+            let eubc = first.map(|s| s.edit_unit_byte_count).unwrap_or(0);
+            let track = &mut self.tracks[i];
+            track.edit_units_per_packet = 1;
+            track.packet_bytes = 0;
+            if track.wrapping != Wrapping::Clip {
+                continue;
+            }
+            if nb_segments == 1
+                && eubc < 32
+                && track.media_type == MediaType::Audio
+                && is_pcm_codec(track.codec_id)
+                && track.bytes_per_unit > 0
+                && track.bytes_per_unit < 32
+            {
+                track.edit_units_per_packet =
+                    (i64::from(track.edit_rate.num) / i64::from(track.edit_rate.den) / 25).max(1);
+            }
+            let unit = if eubc > 0 {
+                u64::from(eubc)
+            } else {
+                track.bytes_per_unit.max(0) as u64
+            };
+            if unit > 0 {
+                track.packet_bytes = unit.saturating_mul(track.edit_units_per_packet.max(1) as u64);
+            }
+        }
+    }
+
     /// mxf_absolute_bodysid_offset(): absolute file offset of an essence
     /// container offset within a BodySID.
     fn absolute_bodysid_offset(
@@ -1674,6 +1803,8 @@ impl MxfDemuxer {
                     bytes_per_unit: 0,
                     original_duration: -1,
                     stream_time_base: edit_rate.invert(),
+                    stream_duration: NOPTS_VALUE,
+                    packet_bytes: 0,
                 });
                 continue;
             }
@@ -1892,25 +2023,6 @@ impl MxfDemuxer {
             } else {
                 0
             };
-            let mut edit_units_per_packet: i64 = 1;
-            // mxf_compute_edit_units_per_packet(): only when the index
-            // table has exactly one segment with a small EditUnitByteCount.
-            let segs: Vec<&IndexSegment> = self
-                .segments
-                .iter()
-                .filter(|s| s.index_sid == index_sid)
-                .collect();
-            let seg_eubc_ok = segs.len() == 1 && segs[0].edit_unit_byte_count < 32;
-            if wrapping == Wrapping::Clip
-                && media_type == MediaType::Audio
-                && is_pcm_codec(codec_id)
-                && bytes_per_unit > 0
-                && bytes_per_unit < 32
-                && seg_eubc_ok
-            {
-                edit_units_per_packet =
-                    (i64::from(edit_rate.num) / i64::from(edit_rate.den) / 25).max(1);
-            }
             tracks.push(TrackState {
                 active: true,
                 track_number,
@@ -1924,10 +2036,12 @@ impl MxfDemuxer {
                 sample_rate,
                 counter: 0,
                 ptses: None,
-                edit_units_per_packet,
+                edit_units_per_packet: 1,
                 bytes_per_unit,
                 original_duration: duration_edit.unwrap_or(-1),
                 stream_time_base: stream_tb,
+                stream_duration,
+                packet_bytes: 0,
             });
         }
 
@@ -2142,18 +2256,21 @@ impl Demuxer for MxfDemuxer {
 
         let built = self.build_streams()?;
         let streams = built.streams;
-        let mut tracks = built.tracks;
+        let tracks = built.tracks;
         let metadata = built.metadata;
         let duration = built.duration;
         let start_time = built.start_time;
-        for t in &mut tracks {
-            if t.index_sid != 0 {
-                t.ptses = Self::compute_ptses(&self.segments, t.index_sid);
+        self.tracks = tracks;
+        self.handle_missing_index_segments();
+        for i in 0..self.tracks.len() {
+            let index_sid = self.tracks[i].index_sid;
+            if index_sid != 0 {
+                self.tracks[i].ptses = Self::compute_ptses(&self.segments, index_sid);
             }
         }
-        self.tracks = tracks;
         self.compute_index_offsets();
         self.compute_essence_containers();
+        self.compute_edit_units_per_packet();
         self.header_read = true;
         io.seek(self.essence_offset)?;
         trace!(
@@ -2179,14 +2296,8 @@ impl Demuxer for MxfDemuxer {
             if self.current_klv_remaining > 0 {
                 let stream_index = self.current_klv_stream.ok_or(Error::InvalidData)?;
                 let track = &self.tracks[stream_index];
-                let chunk = if track.bytes_per_unit > 0 && track.edit_units_per_packet > 0 {
-                    let units_bytes =
-                        (track.edit_units_per_packet * track.bytes_per_unit).max(0) as u64;
-                    if units_bytes == 0 {
-                        self.current_klv_remaining
-                    } else {
-                        units_bytes.min(self.current_klv_remaining)
-                    }
+                let chunk = if track.packet_bytes > 0 {
+                    track.packet_bytes.min(self.current_klv_remaining)
                 } else {
                     self.current_klv_remaining
                 };
@@ -2214,11 +2325,7 @@ impl Demuxer for MxfDemuxer {
                     continue;
                 };
                 let track = &self.tracks[stream_index];
-                if track.wrapping == Wrapping::Clip
-                    && track.media_type == MediaType::Audio
-                    && is_pcm_codec(track.codec_id)
-                    && track.bytes_per_unit > 0
-                {
+                if track.wrapping == Wrapping::Clip && track.packet_bytes > 0 {
                     self.current_klv_remaining = klv.length;
                     self.current_klv_stream = Some(stream_index);
                     continue;

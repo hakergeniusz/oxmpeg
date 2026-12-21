@@ -206,6 +206,7 @@ impl Builder {
 
 struct Cfg {
     op_atom: bool,
+    opatom_no_index: bool,
     h264: bool,
     video_frames: Vec<Vec<u8>>,
     audio_chunks: Vec<Vec<u8>>,
@@ -521,8 +522,8 @@ fn build_mxf(cfg: &Cfg) -> Vec<u8> {
     }
 
     // Footer partition with index segment.
-    let footer_offset = b.partition(4, 1, 2, op_ul, &BWF_CONTAINER_UL);
-    if cfg.op_atom {
+    let footer_offset = b.partition(4, 0, 2, op_ul, &BWF_CONTAINER_UL);
+    if cfg.op_atom && !cfg.opatom_no_index {
         b.append(&set_klv(
             INDEX_SET_KEY,
             uid(0xf),
@@ -608,6 +609,7 @@ fn read_all_packets(input: &mut InputContext) -> Vec<Packet> {
 fn op1a_cfg() -> Cfg {
     Cfg {
         op_atom: false,
+        opatom_no_index: false,
         h264: false,
         video_frames: vec![
             b"frame0-video-data".to_vec(),
@@ -749,6 +751,7 @@ fn opatom_clip_wrapped_pcm_is_split() {
     let payload: Vec<u8> = (0..9600u32).map(|i| (i % 251) as u8).collect();
     let cfg = Cfg {
         op_atom: true,
+        opatom_no_index: false,
         h264: false,
         video_frames: Vec::new(),
         audio_chunks: vec![payload.clone()],
@@ -767,6 +770,28 @@ fn opatom_clip_wrapped_pcm_is_split() {
     assert_eq!(pts, vec![0, 1920, 3840]);
     let durations: Vec<i64> = pkts.iter().map(|p| p.duration).collect();
     assert_eq!(durations, vec![1920, 1920, 960]);
+    let joined: Vec<u8> = pkts.iter().flat_map(|p| p.data.data().to_vec()).collect();
+    assert_eq!(joined, payload);
+}
+
+#[test]
+fn opatom_without_index_guesses_edit_unit_byte_count() {
+    // OP-Atom files may keep the index in a separate file; the demuxer then
+    // synthesizes a constant-size index segment from the PCM sample size so
+    // packets stay one audio frame long instead of one sample.
+    let payload: Vec<u8> = (0..9600u32).map(|i| (i % 251) as u8).collect();
+    let cfg = Cfg {
+        op_atom: true,
+        opatom_no_index: true,
+        h264: false,
+        video_frames: Vec::new(),
+        audio_chunks: vec![payload.clone()],
+    };
+    let mut input = open_synthetic("oxmpeg_mxf_unit_opatom_no_index.mxf", &cfg);
+    assert_eq!(input.nb_streams(), 1);
+    let pkts = read_all_packets(&mut input);
+    let sizes: Vec<usize> = pkts.iter().map(|p| p.data.data().len()).collect();
+    assert_eq!(sizes, vec![3840, 3840, 1920]);
     let joined: Vec<u8> = pkts.iter().flat_map(|p| p.data.data().to_vec()).collect();
     assert_eq!(joined, payload);
 }
@@ -927,6 +952,142 @@ fn ffmpeg_generated_multitrack_packets_match_ffprobe() {
         .map(|p| (p.stream_index, p.pts, p.data.size()))
         .collect();
     assert_eq!(ours, expected);
+}
+
+fn run_ffmpeg(ffmpeg: &str, args: &[&str]) -> bool {
+    std::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(args)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Packet list as `(stream_index, pts, size)` from ffprobe -show_packets.
+fn ffprobe_packet_list(ffprobe: &str, path: &str) -> Vec<(usize, i64, usize)> {
+    let out = std::process::Command::new(ffprobe)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-show_packets",
+            "-show_entries",
+            "packet=stream_index,pts,size",
+            "-of",
+            "csv",
+            path,
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split(',');
+            if f.next()? != "packet" {
+                return None;
+            }
+            let stream = f.next()?.parse().ok()?;
+            let pts = f.next()?.parse().ok()?;
+            let size = f.next()?.parse().ok()?;
+            Some((stream, pts, size))
+        })
+        .collect()
+}
+
+/// Demuxes an OP-Atom MXF written by ffmpeg's mxf_opatom muxer and compares
+/// every packet with ffprobe: one clip-wrapped essence track, BodySID-matched,
+/// split into edit units by the index EditUnitByteCount.
+#[test]
+fn ffmpeg_generated_opatom_pcm_packets_match_ffprobe() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        eprintln!("SKIP: ffmpeg/ffprobe not available");
+        return;
+    };
+    let path = tmp_path("oxmpeg_mxf_opatom_pcm.mxf");
+    let wrote = run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.1",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "mxf_opatom",
+            path.as_str(),
+        ],
+    );
+    if !wrote {
+        eprintln!("SKIP: ffmpeg could not write an OP-Atom MXF");
+        return;
+    }
+    let expected = ffprobe_packet_list(&ffprobe, &path);
+    assert!(!expected.is_empty(), "ffprobe returned no packets");
+
+    let mut input = InputContext::open(&path).unwrap();
+    assert_eq!(input.nb_streams(), 1);
+    let st = input.stream(0).unwrap();
+    assert_eq!(st.codec_params.codec_id, CodecId::PcmS16le);
+    assert_eq!(st.codec_params.media_type, MediaType::Audio);
+    assert_eq!(st.codec_params.sample_rate, 48000);
+    assert_eq!(st.time_base, Rational::new(1, 48000));
+    let ours: Vec<(usize, i64, usize)> = read_all_packets(&mut input)
+        .iter()
+        .map(|p| (p.stream_index, p.pts, p.data.size()))
+        .collect();
+    assert_eq!(ours, expected);
+}
+
+/// The same for a video OP-Atom file: ffmpeg's mxf_opatom writes DNxHD as one
+/// big clip-wrapped KLV, and each packet must be exactly one edit unit.
+#[test]
+fn ffmpeg_generated_opatom_dnxhd_packets_match_ffprobe() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        eprintln!("SKIP: ffmpeg/ffprobe not available");
+        return;
+    };
+    let path = tmp_path("oxmpeg_mxf_opatom_dnxhd.mxf");
+    let wrote = run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=25",
+            "-t",
+            "0.2",
+            "-c:v",
+            "dnxhd",
+            "-b:v",
+            "90M",
+            "-pix_fmt",
+            "yuv422p",
+            "-f",
+            "mxf_opatom",
+            path.as_str(),
+        ],
+    );
+    if !wrote {
+        eprintln!("SKIP: ffmpeg cannot write a DNxHD OP-Atom MXF");
+        return;
+    }
+    let expected = ffprobe_packet_list(&ffprobe, &path);
+    assert!(expected.len() >= 2, "ffprobe returned too few packets");
+
+    let mut input = InputContext::open(&path).unwrap();
+    assert_eq!(input.nb_streams(), 1);
+    let st = input.stream(0).unwrap();
+    assert_eq!(st.codec_params.media_type, MediaType::Video);
+    assert_eq!(st.codec_params.width, 1280);
+    assert_eq!(st.codec_params.height, 720);
+    let ours: Vec<(usize, i64, usize)> = read_all_packets(&mut input)
+        .iter()
+        .map(|p| (p.stream_index, p.pts, p.data.size()))
+        .collect();
+    assert_eq!(ours, expected);
+    // Constant frame size: every packet is one edit unit.
+    assert!(expected.iter().all(|p| p.2 == expected[0].2));
 }
 
 #[test]
