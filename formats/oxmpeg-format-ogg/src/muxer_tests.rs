@@ -21,7 +21,7 @@ use oxmpeg_format::registry::{
 
 use crate::crc::page_crc;
 use crate::demuxer::OggDemuxerFactory;
-use crate::muxer::{OggMuxer, OggMuxerFactory, opus_headers, vorbis_headers};
+use crate::muxer::{OggMuxer, OggMuxerFactory, opus_headers, speex_headers, vorbis_headers};
 use crate::page::{PAGE_FLAG_BOS, PAGE_FLAG_CONT, PAGE_FLAG_EOS};
 use crate::vorbis_parser::VorbisParser;
 
@@ -1081,4 +1081,81 @@ fn factory_descriptor_and_registration() {
         Some("ogg")
     );
     assert!(muxers().any(|f| f.descriptor().name == "ogg"));
+
+    // The `spx` alias selects the same Ogg muxer for Speex streams.
+    assert_eq!(
+        guess_muxer_by_extension("spx").map(|f| f.descriptor().name),
+        Some("spx")
+    );
+    assert_eq!(
+        find_muxer_by_name("spx").map(|f| f.descriptor().audio_codec),
+        Some(CodecId::Speex)
+    );
+}
+
+#[test]
+fn speex_headers_are_synthesized_and_round_trip() {
+    let metadata = oxmpeg_core::metadata::Metadata::new();
+    let (headers, rate, packet_size) = speex_headers(&[], 8000, 1, 15_000, &metadata).unwrap();
+    assert_eq!(rate, 8000);
+    assert_eq!(packet_size, 160);
+    assert_eq!(headers.len(), 2);
+    assert_eq!(&headers[0][..8], b"Speex   ");
+    assert_eq!(
+        u32::from_le_bytes(headers[0][36..40].try_into().unwrap()),
+        8000
+    );
+    // extra_headers is forced to zero.
+    assert_eq!(
+        u32::from_le_bytes(headers[0][68..72].try_into().unwrap()),
+        0
+    );
+
+    // An existing head is preserved; only extra_headers is cleared, and
+    // whatever follows the 80-byte head is reused as the tag packet.
+    let mut ext = headers[0].clone();
+    ext[68..72].copy_from_slice(&7u32.to_le_bytes());
+    ext.extend_from_slice(b"tags");
+    let (h2, _, _) = speex_headers(&ext, 8000, 1, 0, &metadata).unwrap();
+    assert_eq!(h2[0], headers[0]);
+    assert_eq!(h2[1], b"tags");
+
+    let payloads = [vec![1u8; 38], vec![2u8; 38]];
+    let (io, shared) = MemoryIo::new();
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = OggMuxer::new();
+    muxer.set_option("serial", "77").unwrap();
+    muxer
+        .write_header(&mut io, &[stream(CodecId::Speex, headers[0].clone(), 8000)])
+        .unwrap();
+    for (i, data) in payloads.iter().enumerate() {
+        let mut packet = Packet::from_slice(data);
+        packet.pts = i as i64 * 160;
+        packet.duration = 160;
+        muxer.write_packet(&mut io, &packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    let bytes = shared.lock().unwrap().clone();
+
+    let pages = parse_pages(&bytes);
+    assert_eq!(pages[0].flags, PAGE_FLAG_BOS);
+    assert_eq!(pages[1].granule, 0);
+    let last = pages.last().unwrap();
+    assert_eq!(last.flags, PAGE_FLAG_EOS);
+    // Two 160-sample packets at 8 kHz: granule counts decoded samples.
+    assert_eq!(last.granule, 320);
+
+    let (header, packets) = demux_stream(bytes);
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Speex);
+    assert_eq!(header.streams[0].codec_params.sample_rate, 8000);
+    assert_eq!(
+        packets
+            .iter()
+            .map(|p| p.data.data().to_vec())
+            .collect::<Vec<_>>(),
+        payloads
+    );
+    assert!(packets.iter().all(|p| p.duration == 160));
 }
