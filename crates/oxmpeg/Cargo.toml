@@ -11,7 +11,7 @@ description = "AI-generated Rust rewrite of FFmpeg — pure-Rust multimedia fram
 readme = "README.md"
 
 [features]
-default = ["h264", "pcm", "wav", "h264-format", "mp4", "symphonia", "png"]
+default = ["h264", "pcm", "wav", "h264-format", "mp4", "symphonia", "png", "bmp"]
 
 # Codecs and encoders.
 h264 = ["dep:oxmpeg-codec-h264"]
@@ -40,6 +40,7 @@ mjpeg = ["dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux", "dep:oxmpeg-
 mjpeg-encoder = ["dep:oxmpeg-encoder-mjpeg"]
 webp = ["dep:oxmpeg-codec-webp", "dep:oxmpeg-format-webp"]
 png = ["dep:oxmpeg-codec-png", "dep:oxmpeg-format-png"]
+bmp = ["dep:oxmpeg-codec-bmp", "dep:oxmpeg-format-bmp"]
 jpegxl = ["dep:oxmpeg-codec-jpegxl"]
 vc1 = ["dep:oxmpeg-codec-vc1"]
 mpegvideo = ["dep:oxmpeg-codec-mpegvideo"]
@@ -152,6 +153,7 @@ full = [
     "mjpeg-encoder",
     "webp",
     "png",
+    "bmp",
     "tiff",
     "jpegxl",
     "vc1",
@@ -371,5 +373,7 @@ oxmpeg-format-gif = { workspace = true, optional = true }
 
 oxmpeg-codec-tiff = { workspace = true, optional = true }
 oxmpeg-format-tiff = { workspace = true, optional = true }
+oxmpeg-codec-bmp = { workspace = true, optional = true }
+oxmpeg-format-bmp = { workspace = true, optional = true }
 [lints]
 workspace = true
