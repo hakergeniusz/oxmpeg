@@ -26,18 +26,19 @@ use crate::tables;
 const SPEEX_INBAND_STEREO: u32 = 9;
 
 const QMF_ORDER: usize = 64;
-const NB_ORDER: usize = 10;
-const NB_FRAME_SIZE: usize = 160;
+pub(crate) const NB_ORDER: usize = 10;
+pub(crate) const NB_FRAME_SIZE: usize = 160;
 const SB_SUBMODE_BITS: u32 = 3;
 
-const NB_SUBFRAME_SIZE: usize = 40;
-const NB_NB_SUBFRAMES: usize = 4;
-const NB_PITCH_START: i32 = 17;
-const NB_PITCH_END: i32 = 144;
+pub(crate) const NB_SUBFRAME_SIZE: usize = 40;
+pub(crate) const NB_NB_SUBFRAMES: usize = 4;
+pub(crate) const NB_PITCH_START: i32 = 17;
+pub(crate) const NB_PITCH_END: i32 = 144;
 
-const NB_DEC_BUFFER: usize = NB_FRAME_SIZE + 2 * NB_PITCH_END as usize + NB_SUBFRAME_SIZE + 12;
+pub(crate) const NB_DEC_BUFFER: usize =
+    NB_FRAME_SIZE + 2 * NB_PITCH_END as usize + NB_SUBFRAME_SIZE + 12;
 /// `st->exc` offset inside `exc_buf`.
-const EXC_IDX: usize = 2 * NB_PITCH_END as usize + NB_SUBFRAME_SIZE + 6;
+pub(crate) const EXC_IDX: usize = 2 * NB_PITCH_END as usize + NB_SUBFRAME_SIZE + 6;
 
 // LSP helpers (`LSP_*` macros).
 fn lsp_linear(i: usize) -> f32 {
@@ -57,7 +58,7 @@ fn lsp_div_1024(x: i8) -> f32 {
 }
 
 /// `av_clipf()`: `FFMIN(FFMAX(a, amin), amax)`.
-fn av_clipf(a: f32, amin: f32, amax: f32) -> f32 {
+pub(crate) fn av_clipf(a: f32, amin: f32, amax: f32) -> f32 {
     a.max(amin).min(amax)
 }
 
@@ -666,7 +667,7 @@ fn iir_mem(x: &[f32], den: &[f32], y: &mut [f32], n: usize, ord: usize, mem: &mu
     }
 }
 
-fn highpass(x: &[f32], y: &mut [f32], len: usize, mem: &mut [f32; 2], wide: usize) {
+pub(crate) fn highpass(x: &[f32], y: &mut [f32], len: usize, mem: &mut [f32; 2], wide: usize) {
     const PCOEF: [[f32; 3]; 2] = [[1.0, -1.92683, 0.93071], [1.0, -1.97226, 0.97332]];
     const ZCOEF: [[f32; 3]; 2] = [[0.96446, -1.92879, 0.96446], [0.98645, -1.97277, 0.98645]];
     let den = PCOEF[wide];
@@ -814,7 +815,7 @@ fn lsp_unquant(kind: LspUnquant, lsp: &mut [f32], order: usize, gb: &mut BitRead
 }
 
 /// `lsp_interpolate()`.
-fn lsp_interpolate(
+pub(crate) fn lsp_interpolate(
     old_lsp: &[f32],
     new_lsp: &[f32],
     lsp: &mut [f32],
@@ -837,7 +838,7 @@ fn lsp_interpolate(
 }
 
 /// `lsp_to_lpc()`: convert LSP frequencies to LPC coefficients.
-fn lsp_to_lpc(freq: &[f32], ak: &mut [f32], lpcrdr: usize) {
+pub(crate) fn lsp_to_lpc(freq: &[f32], ak: &mut [f32], lpcrdr: usize) {
     let m = lpcrdr >> 1;
     let mut wp = [0.0f32; 4 * NB_ORDER + 2];
     let mut x_freq = [0.0f32; NB_ORDER];
@@ -950,8 +951,23 @@ fn pitch_unquant_3tap(
     gain_val[0] = gain[0];
     gain_val[1] = gain[1];
     gain_val[2] = gain[2];
-    exc_out[..nsf].fill(0.0);
+    pitch_3tap(exc_buf, origin, exc_out, pitch, &gain, nsf);
+}
 
+/// The 3-tap pitch predictor, shared by the decoder and the encoder:
+/// for tap `i`, `pp = pitch + 1 - i` and
+/// `exc_out[j] += gain[2-i] * exc_buf[origin + j - pp]`, with the second
+/// half of each tap reading one pitch period further back when
+/// `pp <= j < pp + pitch` (the C source's wrap for short pitches).
+pub(crate) fn pitch_3tap(
+    exc_buf: &[f32],
+    origin: usize,
+    exc_out: &mut [f32],
+    pitch: i32,
+    gain: &[f32; 3],
+    nsf: usize,
+) {
+    exc_out[..nsf].fill(0.0);
     for i in 0..3i32 {
         let pp = pitch + 1 - i;
         let mut tmp1 = nsf as i32;

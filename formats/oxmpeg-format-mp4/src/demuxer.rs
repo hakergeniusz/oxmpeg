@@ -175,17 +175,25 @@ fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
         }
     }
 
-    // Step 4: Mark keyframes from stss (1-indexed).
-    // If stss is absent, all samples are keyframes.
+    // Step 4: Mark keyframes from stss, mirroring mov_build_index() in
+    // FFmpeg's mov.c. Entries are 1-indexed, but a table whose first entry is
+    // 0 is treated as 0-indexed (`key_off`), and the cursor advances only when
+    // an entry matches, so a malformed unsorted table marks the same samples
+    // FFmpeg would. If stss is absent (or present but empty), every sample is
+    // a sync sample (ISO/IEC 14496-12 8.6.6).
     if sync_samples.is_empty() {
         for s in &mut samples {
             s.is_keyframe = true;
         }
     } else {
-        for &sync_idx in sync_samples {
-            let idx = sync_idx.saturating_sub(1) as usize;
-            if idx < samples.len() {
-                samples[idx].is_keyframe = true;
+        let key_off = usize::from(sync_samples[0] > 0);
+        let mut stss_index = 0;
+        for (i, s) in samples.iter_mut().enumerate() {
+            if i + key_off == sync_samples[stss_index] as usize {
+                s.is_keyframe = true;
+                if stss_index + 1 < sync_samples.len() {
+                    stss_index += 1;
+                }
             }
         }
     }
@@ -409,6 +417,18 @@ impl Demuxer for Mp4Demuxer {
         // described by the moof/trun boxes that follow (or precede) it.
         if fragmented {
             scan_fragments(io, file_size, &trex, &mut track_states)?;
+            // FFmpeg disables advanced edit lists for fragmented MP4: the edit
+            // list only shifts the fragment timestamps by its media time
+            // (`MOVStreamContext::time_offset`).
+            for tps in &mut track_states {
+                let (time_offset, _) =
+                    fragment_edit_times(&tps.elst, movie_timescale, tps.timescale);
+                if time_offset != 0 {
+                    for sample in &mut tps.frag_samples {
+                        sample.dts = sample.dts.saturating_sub(time_offset);
+                    }
+                }
+            }
         }
 
         // Build streams and sample indices from parsed tracks
@@ -522,20 +542,46 @@ impl Demuxer for Mp4Demuxer {
                 params.extradata = stsd.extradata.clone();
                 params.time_base = Rational::new(1, tps.timescale as i32);
 
-                // Edit list: trim encoder priming and padding from the
-                // decoded samples (FFmpeg's mov_fix_index skip_samples).
-                apply_edit_list(
-                    &mut samples,
-                    &tps.elst,
-                    movie_timescale,
-                    tps.timescale,
-                    stsd.sample_rate,
-                );
+                if fragmented {
+                    // The edit list's media time is the AAC decoder's
+                    // initial padding (mov_read_header): hand it over as the
+                    // first packets' trim, like FFmpeg's skip_samples.
+                    if codec_id == CodecId::Aac {
+                        let (_, start_time) =
+                            fragment_edit_times(&tps.elst, movie_timescale, tps.timescale);
+                        let mut priming =
+                            rescale_samples(start_time, stsd.sample_rate, tps.timescale);
+                        for sample in samples.iter_mut() {
+                            if priming == 0 {
+                                break;
+                            }
+                            let take = priming.min(sample.duration);
+                            sample.trim_start = sample.trim_start.saturating_add(take);
+                            priming -= take;
+                        }
+                    }
+                } else {
+                    // Edit list: trim encoder priming and padding from the
+                    // decoded samples (FFmpeg's mov_fix_index skip_samples).
+                    apply_edit_list(
+                        &mut samples,
+                        &tps.elst,
+                        movie_timescale,
+                        tps.timescale,
+                        stsd.sample_rate,
+                    );
+                }
 
                 let mut stream = Stream::new(stream_index, params);
                 stream.time_base = Rational::new(1, tps.timescale as i32);
-                stream.duration = edit_list_total(&tps.elst, movie_timescale, tps.timescale)
-                    .map_or(track_duration, |total| track_duration.min(total));
+                // The simple fragmented edit list does not shorten the
+                // stream; the fragments carry its duration.
+                stream.duration = if fragmented {
+                    track_duration
+                } else {
+                    edit_list_total(&tps.elst, movie_timescale, tps.timescale)
+                        .map_or(track_duration, |total| track_duration.min(total))
+                };
                 stream.nb_frames = nb_frames;
                 apply_track_metadata(&mut stream, tps);
                 streams.push(stream);
@@ -1892,6 +1938,42 @@ fn edit_list_total(elst: &[boxes::ElstEntry], movie_timescale: u32, timescale: u
     )
 }
 
+/// Edit-list times of a fragmented track, mirroring FFmpeg's
+/// `mov_build_index()` when `advanced_editlist` is disabled (it always is for
+/// fragmented MP4): `(time_offset, start_time)` in track timescale units.
+///
+/// `time_offset` is the media time of the first non-empty edit minus the
+/// duration of a leading empty edit; fragment timestamps are shifted by it.
+/// `start_time` is that media time itself, exposed as the AAC decoder's
+/// initial padding.
+fn fragment_edit_times(
+    elst: &[boxes::ElstEntry],
+    movie_timescale: u32,
+    timescale: u32,
+) -> (i64, i64) {
+    if elst.is_empty() || movie_timescale == 0 || timescale == 0 {
+        return (0, 0);
+    }
+    let mut empty_duration = 0i64;
+    let mut start_time = 0i64;
+    let mut edit_start_index = 0usize;
+    for (i, edit) in elst.iter().enumerate() {
+        if i == 0 && edit.media_time == -1 {
+            // The first empty edit is the stream start relative to the
+            // presentation; its duration is in movie timescale units.
+            empty_duration = rescale_units(
+                edit.duration,
+                i64::from(timescale),
+                i64::from(movie_timescale),
+            );
+            edit_start_index = 1;
+        } else if i == edit_start_index && edit.media_time >= 0 {
+            start_time = edit.media_time;
+        }
+    }
+    (start_time.saturating_sub(empty_duration), start_time)
+}
+
 /// Translate an edit list into per-sample priming/padding trims.
 ///
 /// Mirrors FFmpeg's mov_fix_index(): samples before an edit's media time are
@@ -2144,6 +2226,73 @@ mod tests {
         assert!(short.iter().all(|s| !s.is_disposable));
     }
 
+    #[test]
+    fn test_sample_index_marks_stss_sync_samples() {
+        // Five samples, stss (1-indexed) at positions 1 and 4.
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let sync = [1u32, 4];
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &sync,
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert_eq!(
+            samples.iter().map(|s| s.is_keyframe).collect::<Vec<_>>(),
+            [true, false, false, true, false]
+        );
+
+        // Absent stss: every sample is a sync sample.
+        let absent = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &[],
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert!(absent.iter().all(|s| s.is_keyframe));
+    }
+
+    #[test]
+    fn test_sample_index_stss_ffmpeg_quirks() {
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let build = |sync: &[u32]| {
+            build_sample_index(&SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: sync,
+                ctts: &[],
+                sdtp: &[],
+            })
+            .iter()
+            .map(|s| s.is_keyframe)
+            .collect::<Vec<_>>()
+        };
+
+        // mov_build_index() treats a table whose first entry is 0 as
+        // 0-indexed (key_off = 0), so [0, 3] marks samples 1 and 4.
+        assert_eq!(build(&[0, 3]), [true, false, false, true, false]);
+        // The stss cursor only advances on a match: an unsorted [4, 2] marks
+        // sample 4, then never finds the already-passed 2.
+        assert_eq!(build(&[4, 2]), [false, false, false, true, false]);
+    }
+
     fn sample(dts: i64, duration: u32) -> SampleEntry {
         SampleEntry {
             offset: 0,
@@ -2184,6 +2333,39 @@ mod tests {
         assert_eq!(samples[2].trim_end, 0);
         // Frame 3 is past the edit end: dropped.
         assert_eq!(samples[3].trim_start, 1024);
+    }
+
+    /// Fragmented edit lists only shift timestamps: media time minus a
+    /// leading empty edit is the offset, media time itself is the padding.
+    #[test]
+    fn test_fragment_edit_times() {
+        // AAC priming: one open-ended edit at 1024.
+        let priming = [boxes::ElstEntry {
+            duration: 0,
+            media_time: 1024,
+        }];
+        assert_eq!(fragment_edit_times(&priming, 1000, 44100), (1024, 1024));
+
+        // Start delay: empty edit of 1 s (movie timescale 1000) then the
+        // real edit at 0. The offset is negative, so timestamps move forward.
+        let delay = [
+            boxes::ElstEntry {
+                duration: 1000,
+                media_time: -1,
+            },
+            boxes::ElstEntry {
+                duration: 0,
+                media_time: 0,
+            },
+        ];
+        assert_eq!(
+            fragment_edit_times(&delay, 1000, 44100),
+            (-44100, 0),
+            "the empty edit is rescaled to track timescale"
+        );
+
+        // No edit list: no shift.
+        assert_eq!(fragment_edit_times(&[], 1000, 44100), (0, 0));
     }
 
     #[test]

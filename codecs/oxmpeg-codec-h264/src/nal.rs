@@ -61,7 +61,7 @@ pub struct NalUnit {
 /// The `0x03` byte is stripped, leaving the two zero bytes followed by whatever byte
 /// came after the `0x03`. This prevents NAL payload data from accidentally containing
 /// start code patterns (`0x00, 0x00, 0x00` or `0x00, 0x00, 0x01`).
-fn remove_emulation_prevention_bytes(data: &[u8]) -> Vec<u8> {
+pub(crate) fn remove_emulation_prevention_bytes(data: &[u8]) -> Vec<u8> {
     let mut rbsp = Vec::with_capacity(data.len());
     let mut i = 0;
     while i < data.len() {

@@ -6,6 +6,7 @@
 // coefficient partition. LGPL-2.1-or-later, same as FFmpeg.
 
 use oxmpeg_codec_vp8::data::{MV_UPDATE_PROB, TOKEN_UPDATE_PROBS};
+use oxmpeg_codec_vp8::types::FrameType;
 
 use crate::bool_encoder::BoolEncoder;
 
@@ -70,9 +71,18 @@ pub(crate) fn write_header(c: &mut BoolEncoder, qp: u8) {
 }
 
 /// Write an interframe header into `c` up to (and including) the
-/// `mb_skip_coeff` probability. Golden and altref are left untouched, LAST is
-/// refreshed with this frame, and every probability stays at its default.
-pub(crate) fn write_inter_header(c: &mut BoolEncoder, qp: u8) {
+/// `mb_skip_coeff` probability. `refresh_golden` / `refresh_altref` select
+/// whether GOLDEN / ALTREF become this frame (otherwise the slot is kept),
+/// and `sign_bias` carries the two sign-bias bits the MV predictor uses.
+/// LAST is always refreshed with this frame, and every probability stays at
+/// its default.
+pub(crate) fn write_inter_header(
+    c: &mut BoolEncoder,
+    qp: u8,
+    refresh_golden: bool,
+    refresh_altref: bool,
+    sign_bias: [i8; 4],
+) {
     // segmentation_enabled = 0.
     c.put_bit(false);
     // filter_type (simple), filter_level = 0 (no loop filter), sharpness.
@@ -88,14 +98,20 @@ pub(crate) fn write_inter_header(c: &mut BoolEncoder, qp: u8) {
     for _ in 0..5 {
         c.put_sint(0, 4);
     }
-    // refresh_golden_frame = 0 / refresh_alternate_frame = 0, each followed
-    // by the 2-bit copy selector (0 = keep the buffer), then the sign biases.
-    c.put_bit(false);
-    c.put_bit(false);
-    c.put_uint(0, 2);
-    c.put_uint(0, 2);
-    c.put_bit(false);
-    c.put_bit(false);
+    // refresh_golden_frame / refresh_alternate_frame. A 0 flag is followed by
+    // the 2-bit copy selector (0 = keep the buffer); a 1 flag refreshes the
+    // slot with this frame and carries no selector. The two sign-bias bits
+    // follow (GOLDEN then ALTREF); LAST's bias is implicitly 0.
+    c.put_bit(refresh_golden);
+    c.put_bit(refresh_altref);
+    if !refresh_golden {
+        c.put_uint(0, 2);
+    }
+    if !refresh_altref {
+        c.put_uint(0, 2);
+    }
+    c.put_bit(sign_bias[FrameType::Golden.index()] != 0);
+    c.put_bit(sign_bias[FrameType::AltRef.index()] != 0);
     // refresh_entropy_probs: the (all-default) probabilities below stay valid
     // for future frames.
     c.put_bit(true);
@@ -205,43 +221,57 @@ mod tests {
     #[test]
     fn inter_header_parses_with_the_decoder() {
         for qp in [0u8, 32, 127] {
-            let mut c = BoolEncoder::new();
-            write_inter_header(&mut c, qp);
-            let header = c.finish();
-            let frame = assemble_inter_frame(&header, &[0u8; 8]);
-            let parsed = decode_frame_header(
-                &frame,
-                &initial_probabilities(),
-                &LfDelta::default(),
-                320,
-                192,
-            )
-            .expect("header parses");
-            assert!(!parsed.info.keyframe);
-            assert!(!parsed.info.invisible);
-            // Interframes carry no dimensions: they come from the caller.
-            assert_eq!((parsed.info.width, parsed.info.height), (320, 192));
-            assert_eq!((parsed.info.mb_width, parsed.info.mb_height), (20, 12));
-            assert!(!parsed.info.segmentation.enabled);
-            assert_eq!(parsed.info.filter_level, 0);
-            assert!(!parsed.info.lf_delta.enabled);
-            assert!(parsed.info.mbskip_enabled);
-            assert_eq!(parsed.info.probs.mbskip, SKIP_PROB);
-            assert_eq!(parsed.info.probs.intra, INTRA_PROB);
-            assert_eq!(parsed.info.probs.last, LAST_PROB);
-            assert_eq!(parsed.info.probs.golden, GOLDEN_PROB);
-            assert_eq!(parsed.info.probs.pred16x16, PRED16X16_PROB_INTER);
-            assert_eq!(parsed.info.probs.pred8x8c, PRED8X8C_PROB_INTER);
-            assert_eq!(parsed.info.probs.mvc, MV_DEFAULT_PROB);
-            assert!(parsed.info.update_last);
-            assert_eq!(parsed.info.update_golden, FRAME_NONE);
-            assert_eq!(parsed.info.update_altref, FRAME_NONE);
-            assert_eq!(parsed.info.sign_bias, [0; 4]);
-            assert_eq!(parsed.info.num_coeff_partitions, 1);
-            assert_eq!(
-                parsed.info.qmat[0].luma_qmul,
-                crate::quant::qmat_for(qp).luma_qmul
-            );
+            for (refresh_golden, refresh_altref, sign_bias) in [
+                (false, false, [0i8; 4]),
+                (true, false, [0, 0, 1, 0]),
+                (false, true, [0, 0, 0, 1]),
+                (true, true, [0, 0, 1, 1]),
+            ] {
+                let mut c = BoolEncoder::new();
+                write_inter_header(&mut c, qp, refresh_golden, refresh_altref, sign_bias);
+                let header = c.finish();
+                let frame = assemble_inter_frame(&header, &[0u8; 8]);
+                let parsed = decode_frame_header(
+                    &frame,
+                    &initial_probabilities(),
+                    &LfDelta::default(),
+                    320,
+                    192,
+                )
+                .expect("header parses");
+                assert!(!parsed.info.keyframe);
+                assert!(!parsed.info.invisible);
+                // Interframes carry no dimensions: they come from the caller.
+                assert_eq!((parsed.info.width, parsed.info.height), (320, 192));
+                assert_eq!((parsed.info.mb_width, parsed.info.mb_height), (20, 12));
+                assert!(!parsed.info.segmentation.enabled);
+                assert_eq!(parsed.info.filter_level, 0);
+                assert!(!parsed.info.lf_delta.enabled);
+                assert!(parsed.info.mbskip_enabled);
+                assert_eq!(parsed.info.probs.mbskip, SKIP_PROB);
+                assert_eq!(parsed.info.probs.intra, INTRA_PROB);
+                assert_eq!(parsed.info.probs.last, LAST_PROB);
+                assert_eq!(parsed.info.probs.golden, GOLDEN_PROB);
+                assert_eq!(parsed.info.probs.pred16x16, PRED16X16_PROB_INTER);
+                assert_eq!(parsed.info.probs.pred8x8c, PRED8X8C_PROB_INTER);
+                assert_eq!(parsed.info.probs.mvc, MV_DEFAULT_PROB);
+                assert!(parsed.info.update_last);
+                let want = |refresh: bool| {
+                    if refresh {
+                        FrameType::Current as i32
+                    } else {
+                        FRAME_NONE
+                    }
+                };
+                assert_eq!(parsed.info.update_golden, want(refresh_golden));
+                assert_eq!(parsed.info.update_altref, want(refresh_altref));
+                assert_eq!(parsed.info.sign_bias, sign_bias);
+                assert_eq!(parsed.info.num_coeff_partitions, 1);
+                assert_eq!(
+                    parsed.info.qmat[0].luma_qmul,
+                    crate::quant::qmat_for(qp).luma_qmul
+                );
+            }
         }
     }
 }
