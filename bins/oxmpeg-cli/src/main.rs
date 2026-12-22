@@ -50,6 +50,7 @@ use oxmpeg_codec_mpegvideo as _;
 use oxmpeg_codec_pcm as _;
 use oxmpeg_codec_pgs as _;
 use oxmpeg_codec_png as _;
+use oxmpeg_codec_speex as _;
 use oxmpeg_codec_vp8 as _;
 use oxmpeg_codec_vp9 as _;
 use oxmpeg_codec_webp as _;
@@ -4744,7 +4745,8 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Alac
         | CodecId::Tta
         | CodecId::WavPack
-        | CodecId::Opus => MediaType::Audio,
+        | CodecId::Opus
+        | CodecId::Speex => MediaType::Audio,
         CodecId::SubDvdSubtitle
         | CodecId::SubDvbSubtitle
         | CodecId::SubText

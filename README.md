@@ -132,6 +132,7 @@ See [STATUS.md](STATUS.md) for a one-page snapshot of the current measured state
 | `pcm_u32be` | yes | yes | PCM unsigned 32-bit big-endian [symphonia] |
 | `pcm_u32le` | yes | yes | PCM unsigned 32-bit little-endian [symphonia] |
 | `pcm_u8` | yes | yes | PCM unsigned 8-bit [symphonia] |
+| `speex` | yes | - | Speex [native] |
 | `vorbis_oxideav` | - | yes | Vorbis Audio [pure-Rust vorbis-enc / aoTuV] |
 | `vorbis_symphonia` | yes | - | Vorbis [symphonia] |
 | `wavpack_symphonia` | yes | - | WavPack [symphonia] |
