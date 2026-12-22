@@ -87,6 +87,7 @@ const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
 const BLOCK_DURATION: u32 = 0x9B;
+const REFERENCE_BLOCK: u32 = 0xFB;
 const DISCARD_PADDING: u32 = 0x75A2;
 
 // EBML global elements (can appear anywhere)
@@ -833,7 +834,9 @@ impl WebmDemuxer {
     ///
     /// Params: raw block `data` (track VINT, 16-bit timecode delta, flags
     /// byte, laces), byte `pos`, optional `block_duration` in timestamp
-    /// units, and `discard_padding_ns` (positive trims the end, negative
+    /// units, `is_keyframe` (None for a SimpleBlock, whose keyframe bit is
+    /// authoritative; Some for a BlockGroup, whose ReferenceBlock presence
+    /// decides), and `discard_padding_ns` (positive trims the end, negative
     /// trims the start).
     /// Returns: one packet per lace for a wanted track (a single packet when
     /// the block is not laced), or an empty vector when the block belongs to
@@ -843,6 +846,7 @@ impl WebmDemuxer {
         data: &[u8],
         pos: u64,
         block_duration: Option<u64>,
+        is_keyframe: Option<bool>,
         discard_padding_ns: i64,
     ) -> Result<Vec<Packet>> {
         // Parse track number (VINT with size encoding).
@@ -855,9 +859,13 @@ impl WebmDemuxer {
         // Timecode delta: signed 16-bit big-endian.
         let timecode_delta = i16::from_be_bytes([data[vint_len], data[vint_len + 1]]);
 
-        // Flags byte: bit 7 keyframe, bits 2-1 lacing, bit 0 invisible.
+        // Flags byte: bit 7 keyframe, bits 2-1 lacing, bit 3 invisible, bit 0
+        // discardable. FFmpeg's matroska_parse_block only reads the keyframe
+        // bit, and only for SimpleBlocks: invisible and discardable blocks
+        // keep their normal packet flags. For a BlockGroup the caller passes
+        // the keyframe decision instead (ReferenceBlock presence).
         let flags_byte = data[vint_len + 2];
-        let keyframe = flags_byte & 0x80 != 0;
+        let keyframe = is_keyframe.unwrap_or(flags_byte & 0x80 != 0);
         let lacing = (flags_byte >> 1) & 0x03;
 
         // Split the block body into laces; a plain block is one lace.
@@ -880,7 +888,8 @@ impl WebmDemuxer {
         // therefore counts once per lace (FFmpeg: `default_duration * laces`).
         // It is split across the laces below.
         let duration = if let Some(duration) = block_duration {
-            duration as i64
+            // FFmpeg clamps BlockDuration to INT64_MAX before using it.
+            duration.min(i64::MAX as u64) as i64
         } else if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
             && track.default_duration_ns > 0
             && self.timecode_scale_ns > 0
@@ -958,19 +967,27 @@ impl WebmDemuxer {
             pkt.duration = ((total * (n_i + 1) / laces_i) - (total * n_i / laces_i)) as i64;
 
             // Matroska DiscardPadding is in nanoseconds and trims decoded
-            // samples at the end (or the start when negative), matching
-            // FFmpeg's AV_PKT_DATA_SKIP_SAMPLES mapping. FFmpeg attaches it
+            // samples at the end (or the start when negative). FFmpeg maps it
+            // to AV_PKT_DATA_SKIP_SAMPLES side data; we fill the convenience
+            // trim fields and attach the same side data. FFmpeg attaches it
             // to every lace of the block, so do the same.
             if discard_padding_ns != 0
                 && let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
                 && track.sample_rate > 0
             {
                 let samples = ns_to_samples(discard_padding_ns, track.sample_rate);
+                let mut side = [0u8; 10];
                 if samples >= 0 {
                     pkt.trim_end = samples.min(i64::from(u32::MAX)) as u32;
+                    side[4..8].copy_from_slice(&pkt.trim_end.to_le_bytes());
                 } else {
                     pkt.trim_start = (-samples).min(i64::from(u32::MAX)) as u32;
+                    side[0..4].copy_from_slice(&pkt.trim_start.to_le_bytes());
                 }
+                pkt.side_data.push(PacketSideData {
+                    data_type: PacketSideDataType::SkipSamples,
+                    data: side.to_vec(),
+                });
             }
 
             trace!(
@@ -2427,7 +2444,7 @@ impl Demuxer for WebmDemuxer {
                         return Err(Error::InvalidData);
                     }
 
-                    let packets = self.emit_block(&data, pos, None, 0)?;
+                    let packets = self.emit_block(&data, pos, None, None, 0)?;
                     if let Some(pkt) = self.deliver_block(packets) {
                         return Ok(pkt);
                     }
@@ -2445,6 +2462,7 @@ impl Demuxer for WebmDemuxer {
                     let mut block: Option<Vec<u8>> = None;
                     let mut block_duration: Option<u64> = None;
                     let mut discard_padding_ns: i64 = 0;
+                    let mut has_reference = false;
                     while io.tell()? < group_end {
                         let child_id = read_element_id(io)?;
                         let child_size = read_vint_size(io)?;
@@ -2462,6 +2480,12 @@ impl Demuxer for WebmDemuxer {
                             }
                             BLOCK_DURATION => {
                                 block_duration = Some(read_uint(io, child_size)?);
+                            }
+                            REFERENCE_BLOCK => {
+                                // FFmpeg: a non-simple block is a keyframe
+                                // only when it has no ReferenceBlock.
+                                has_reference = true;
+                                skip_element(io, child_size)?;
                             }
                             DISCARD_PADDING => {
                                 if child_size == 0 || child_size > 8 {
@@ -2481,8 +2505,13 @@ impl Demuxer for WebmDemuxer {
                         }
                     }
                     if let Some(block) = block {
-                        let packets =
-                            self.emit_block(&block, pos, block_duration, discard_padding_ns)?;
+                        let packets = self.emit_block(
+                            &block,
+                            pos,
+                            block_duration,
+                            Some(!has_reference),
+                            discard_padding_ns,
+                        )?;
                         if let Some(pkt) = self.deliver_block(packets) {
                             return Ok(pkt);
                         }
@@ -3440,6 +3469,109 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Block flag tests
+    // -----------------------------------------------------------------------
+
+    /// A raw Block/SimpleBlock payload with an explicit flags byte.
+    fn plain_block(track: u64, delta: i16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x80 | track as u8];
+        data.extend_from_slice(&delta.to_be_bytes());
+        data.push(flags);
+        data.extend_from_slice(payload);
+        data
+    }
+
+    fn skip_samples_side_data(pkt: &Packet) -> Option<&[u8]> {
+        pkt.side_data
+            .iter()
+            .find(|side| side.data_type == PacketSideDataType::SkipSamples)
+            .map(|side| side.data.as_slice())
+    }
+
+    #[test]
+    fn simple_block_key_bit_sets_key_flag() {
+        // 0x80 set means key, and the mapping is not inverted.
+        let key = audio_file_with_block(element(&[0xA3], &plain_block(2, 0, 0x80, b"k")));
+        let packets = demux_packets(key);
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].flags.contains(PacketFlags::KEY));
+
+        let non_key = audio_file_with_block(element(&[0xA3], &plain_block(2, 0, 0x00, b"n")));
+        let packets = demux_packets(non_key);
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn simple_block_invisible_and_discardable_bits_keep_flags() {
+        // FFmpeg's matroska demuxer only reads the keyframe bit out of the
+        // SimpleBlock flags byte: invisible (0x08) and discardable (0x01)
+        // do not set AV_PKT_FLAG_DISCARD or drop the packet.
+        let bytes = audio_file_with_block(element(&[0xA3], &plain_block(2, 0, 0x09, b"x")));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].flags.contains(PacketFlags::KEY));
+        assert!(!packets[0].flags.contains(PacketFlags::DISCARD));
+        assert_eq!(packets[0].data.data(), b"x");
+    }
+
+    #[test]
+    fn block_group_without_reference_block_is_key() {
+        // The Block flags byte is 0 (it is undefined for a Block), yet a
+        // BlockGroup with no ReferenceBlock is a keyframe in FFmpeg.
+        let group = element(&[0xA1], &plain_block(2, 0, 0x00, b"g"));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn block_group_with_reference_block_is_not_key() {
+        // A ReferenceBlock wins even when the Block flags byte has 0x80 set:
+        // FFmpeg ignores the flags byte for non-simple blocks.
+        let mut group = element(&[0xA1], &plain_block(2, 0, 0x80, b"g"));
+        group.extend_from_slice(&element(&[0xFB], &[0x81]));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].flags.contains(PacketFlags::KEY));
+    }
+
+    #[test]
+    fn block_group_discard_padding_becomes_skip_samples_side_data() {
+        // 1 ms at 48 kHz is 48 samples of end trim.
+        let mut group = element(&[0xA1], &plain_block(2, 0, 0x00, b"g"));
+        group.extend_from_slice(&uint_element(&[0x9B], 100));
+        group.extend_from_slice(&element(&[0x75, 0xA2], &1_000_000i64.to_be_bytes()));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        let pkt = &packets[0];
+        assert_eq!(pkt.duration, 100);
+        assert_eq!(pkt.trim_end, 48);
+        assert_eq!(pkt.trim_start, 0);
+        let mut expected = [0u8; 10];
+        expected[4..8].copy_from_slice(&48u32.to_le_bytes());
+        assert_eq!(skip_samples_side_data(pkt), Some(&expected[..]));
+    }
+
+    #[test]
+    fn block_group_negative_discard_padding_trims_the_start() {
+        let mut group = element(&[0xA1], &plain_block(2, 0, 0x00, b"g"));
+        group.extend_from_slice(&element(&[0x75, 0xA2], &(-1_000_000i64).to_be_bytes()));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 1);
+        let pkt = &packets[0];
+        assert_eq!(pkt.trim_start, 48);
+        assert_eq!(pkt.trim_end, 0);
+        let mut expected = [0u8; 10];
+        expected[0..4].copy_from_slice(&48u32.to_le_bytes());
+        assert_eq!(skip_samples_side_data(pkt), Some(&expected[..]));
+    }
+
+    // -----------------------------------------------------------------------
     // Seek tests
     // -----------------------------------------------------------------------
 
@@ -3455,9 +3587,13 @@ mod tests {
         element(&[0xA3], &block_payload(track, delta, keyframe, payload))
     }
 
+    /// BlockGroup holding a non-key video block: the ReferenceBlock makes it
+    /// non-key regardless of the (ignored) Block flags byte, matching
+    /// FFmpeg's matroska_parse_block.
     fn block_group(track: u64, delta: i16, payload: &[u8]) -> Vec<u8> {
         let mut group = element(&[0xA1], &block_payload(track, delta, false, payload));
         group.extend_from_slice(&uint_element(&[0x9B], 33));
+        group.extend_from_slice(&element(&[0xFB], &[0x81]));
         element(&[0xA0], &group)
     }
 
