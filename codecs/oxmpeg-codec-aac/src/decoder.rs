@@ -1031,7 +1031,9 @@ impl Decoder for AacDecoder {
         for sbr in self.sbr.iter_mut().flatten() {
             sbr.reset();
         }
-        self.random_state = 0x1f2e3d4c;
+        // `random_state` is deliberately not reset: FFmpeg's flush() only
+        // clears the overlap buffers and SBR/USAC state, so the PNS noise
+        // sequence keeps running across a seek (aacdec.c, flush()).
     }
 
     fn descriptor(&self) -> &CodecDescriptor {
@@ -1659,5 +1661,18 @@ mod tests {
         dec.setup_channel_config(6).unwrap();
         assert_eq!(dec.layout.channels[0], Channel::FrontLeft);
         assert_eq!(dec.channel_map[0], (TYPE_CPE, 0, 0));
+    }
+
+    #[test]
+    fn flush_keeps_pns_random_state_like_ffmpeg() {
+        // FFmpeg's flush() clears the overlap buffers and SBR/USAC state but
+        // keeps ac->random_state (libavcodec/aac/aacdec.c), so the PNS noise
+        // sequence continues after a seek instead of restarting at the seed.
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.extradata = vec![0x12, 0x10];
+        let mut dec = AacDecoder::from_params(&params).unwrap();
+        dec.random_state = 0x1234_5678;
+        dec.flush();
+        assert_eq!(dec.random_state, 0x1234_5678);
     }
 }
