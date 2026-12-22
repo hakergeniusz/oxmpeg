@@ -26,6 +26,7 @@ use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::registry::DemuxerFactory;
 
 use crate::boxes;
+use crate::metadata::{TagKind, tag_info};
 
 // ---------------------------------------------------------------------------
 // Sample index
@@ -798,8 +799,13 @@ fn parse_mvex(io: &mut BufferedIo, end_pos: u64, trex: &mut Vec<TrexEntry>) -> R
     Ok(())
 }
 
-/// Parse a `udta` box: the Nero chapter list (`chpl`) and the iTunes
-/// metadata (`meta/ilst`).
+/// Largest tag payload accepted from `udta`; metadata strings are tiny and a
+/// corrupt box must not trigger a huge allocation.
+const MAX_TAG_SIZE: u64 = 16 * 1024 * 1024;
+
+/// Parse a `udta` box: the Nero chapter list (`chpl`), the iTunes metadata
+/// (`meta/ilst`) and QuickTime-style string tags (`mov_read_udta_string()` in
+/// FFmpeg's mov.c).
 fn parse_udta(
     io: &mut BufferedIo,
     end_pos: u64,
@@ -827,7 +833,7 @@ fn parse_udta(
                 }
             }
             b"meta" => parse_meta(io, box_end, metadata)?,
-            _ => {}
+            atom => parse_udta_string(io, box_end, atom, metadata)?,
         }
 
         let current = io.tell()?;
@@ -838,13 +844,62 @@ fn parse_udta(
     Ok(())
 }
 
-/// Parse an iTunes `meta` box (a full box holding `hdlr` and `ilst`).
+/// Parse one QuickTime-style `udta` string tag: 16-bit length, 16-bit
+/// language code, then the text. Falls back to the raw payload when the
+/// length field does not fit (mov_read_udta_string's "retry raw" path).
+fn parse_udta_string(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    atom: &[u8; 4],
+    metadata: &mut Metadata,
+) -> Result<()> {
+    let Some((key, TagKind::Text)) = tag_info(atom) else {
+        return Ok(());
+    };
+    let start = io.tell()?;
+    let remaining = end_pos.saturating_sub(start);
+    if remaining <= 4 || remaining > MAX_TAG_SIZE {
+        return Ok(());
+    }
+    let len = io.read_u16be()? as u64;
+    let _lang = io.read_u16be()?;
+    let available = end_pos.saturating_sub(io.tell()?);
+    let text = if len <= available {
+        io.read_bytes(len as usize)?
+    } else {
+        io.seek(start)?;
+        io.read_bytes(remaining as usize)?
+    };
+    set_text(metadata, key, &text, false);
+    Ok(())
+}
+
+/// Parse an iTunes `meta` box inside `udta`. `meta` is a full box in ISO
+/// BMFF but a plain container in QuickTime, so scan for the `hdlr` child and
+/// parse boxes from there, like mov_read_meta().
 fn parse_meta(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
-    io.skip(4)?; // version/flags
+    let mut word_pos = io.tell()?;
+    while word_pos + 8 <= end_pos {
+        io.seek(word_pos)?;
+        let word = io.read_u32be()?;
+        if &word.to_be_bytes() == b"hdlr" {
+            // Rewind to the size field of the hdlr box and parse children.
+            io.seek(word_pos.saturating_sub(4))?;
+            return parse_meta_children(io, end_pos, metadata);
+        }
+        word_pos += 4;
+    }
+    Ok(())
+}
+
+fn parse_meta_children(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
-        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
-        let box_end = box_end.min(end_pos);
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
 
         if &header.box_type == b"ilst" {
             parse_ilst(io, box_end, metadata)?;
@@ -858,58 +913,20 @@ fn parse_meta(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Res
     Ok(())
 }
 
-/// Parse an iTunes `ilst`: one atom per tag (`©nam` title, ...), each holding
-/// a `data` box whose payload is the value after the 4-byte type and locale
-/// fields. Key mapping follows FFmpeg's mov_read_udta_string().
+/// Parse an `ilst` box: one tag atom per metadata entry, each holding one or
+/// more `data` boxes (mov_read_ilst() and the iTunes branch of
+/// mov_read_udta_string()).
 fn parse_ilst(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Result<()> {
     while io.tell()? + 8 <= end_pos {
         let header = boxes::read_box_header(io)?;
-        let box_end = io.tell()?.saturating_sub(header.header_size as u64) + header.size;
-        let box_end = box_end.min(end_pos);
+        let box_end = io
+            .tell()?
+            .saturating_sub(header.header_size as u64)
+            .saturating_add(header.size)
+            .min(end_pos);
 
-        let key = match &header.box_type {
-            b"\xa9nam" => Some("title"),
-            b"\xa9ART" => Some("artist"),
-            b"aART" => Some("album_artist"),
-            b"\xa9wrt" => Some("composer"),
-            b"\xa9alb" => Some("album"),
-            b"\xa9day" => Some("date"),
-            b"\xa9too" => Some("encoding_tool"),
-            b"\xa9cmt" => Some("comment"),
-            b"\xa9gen" => Some("genre"),
-            b"cprt" => Some("copyright"),
-            b"\xa9grp" => Some("grouping"),
-            b"\xa9lyr" => Some("lyrics"),
-            b"desc" => Some("description"),
-            b"ldes" => Some("synopsis"),
-            b"tvsh" => Some("show"),
-            b"tven" => Some("episode_id"),
-            b"tvnn" => Some("network"),
-            b"keyw" => Some("keywords"),
-            _ => None,
-        };
-        if let Some(key) = key {
-            while io.tell()? + 8 <= box_end {
-                let data_header = boxes::read_box_header(io)?;
-                let data_end = io
-                    .tell()?
-                    .saturating_sub(data_header.header_size as u64)
-                    .saturating_add(data_header.size)
-                    .min(box_end);
-                if &data_header.box_type == b"data" {
-                    let _type = io.read_u32be()?; // 1 = UTF-8
-                    let _locale = io.read_u32be()?;
-                    let len = data_end.saturating_sub(io.tell()?);
-                    let value = io.read_up_to(len as usize)?;
-                    if !value.is_empty() {
-                        metadata.set(key, String::from_utf8_lossy(&value).into_owned());
-                    }
-                }
-                let current = io.tell()?;
-                if current < data_end {
-                    io.skip(data_end - current)?;
-                }
-            }
+        if tag_info(&header.box_type).is_some() {
+            parse_ilst_tag(io, box_end, &header.box_type, metadata)?;
         }
 
         let current = io.tell()?;
@@ -918,6 +935,137 @@ fn parse_ilst(io: &mut BufferedIo, end_pos: u64, metadata: &mut Metadata) -> Res
         }
     }
     Ok(())
+}
+
+fn parse_ilst_tag(
+    io: &mut BufferedIo,
+    end_pos: u64,
+    atom: &[u8; 4],
+    metadata: &mut Metadata,
+) -> Result<()> {
+    let Some((key, kind)) = tag_info(atom) else {
+        return Ok(());
+    };
+    loop {
+        let remaining = end_pos.saturating_sub(io.tell()?);
+        if remaining < 8 {
+            break;
+        }
+        let data_size = io.read_u32be()? as u64;
+        let mut fourcc = [0u8; 4];
+        io.read_exact(&mut fourcc)?;
+        // A `data` box with a 16-byte header (size, tag, type, locale).
+        if &fourcc != b"data" || data_size < 16 || data_size > remaining || data_size > MAX_TAG_SIZE
+        {
+            break;
+        }
+        let data_type = io.read_u32be()?;
+        let _locale = io.read_u32be()?;
+        let payload = io.read_bytes((data_size - 16) as usize)?;
+        apply_ilst_value(metadata, key, kind, data_type, &payload);
+    }
+    Ok(())
+}
+
+/// Store one `data` payload under its metadata key, mirroring the value
+/// conversions of mov_read_udta_string().
+fn apply_ilst_value(
+    metadata: &mut Metadata,
+    key: &str,
+    kind: TagKind,
+    data_type: u32,
+    payload: &[u8],
+) {
+    match kind {
+        TagKind::Text => match data_type {
+            // 1 = UTF-8, 4 = UTF-8 sort; 0 is treated as text too.
+            0 | 1 | 4 => set_text(metadata, key, payload, true),
+            21 => {
+                if let Some(value) = be_int(payload) {
+                    metadata.set(key, value.to_string());
+                }
+            }
+            22 => {
+                if let Some(value) = be_uint(payload) {
+                    metadata.set(key, value.to_string());
+                }
+            }
+            23 if payload.len() >= 4 => {
+                let bits = u32::from_be_bytes(payload[..4].try_into().unwrap());
+                metadata.set(key, format!("{:.6}", f32::from_bits(bits)));
+            }
+            _ => {}
+        },
+        TagKind::Int8 => {
+            if let Some(&value) = payload.first() {
+                metadata.set(key, value.to_string());
+            }
+        }
+        TagKind::Int8Bypass => {
+            if let Some(&value) = payload.get(3) {
+                metadata.set(key, value.to_string());
+            }
+        }
+        TagKind::TrackDisc => {
+            if payload.len() >= 4 {
+                let current = u16::from_be_bytes([payload[2], payload[3]]);
+                let total = if payload.len() >= 6 {
+                    u16::from_be_bytes([payload[4], payload[5]])
+                } else {
+                    0
+                };
+                let value = if total == 0 {
+                    current.to_string()
+                } else {
+                    format!("{current}/{total}")
+                };
+                metadata.set(key, value);
+            }
+        }
+    }
+}
+
+/// Store a text payload. iTunes tags append to an existing value with ';'
+/// (FFmpeg's AV_DICT_APPEND), QuickTime tags replace it.
+fn set_text(metadata: &mut Metadata, key: &str, bytes: &[u8], append: bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_end_matches('\0');
+    if text.is_empty() {
+        return;
+    }
+    if append && let Some(existing) = metadata.get(key) {
+        let joined = format!("{existing};{text}");
+        metadata.set(key, joined);
+        return;
+    }
+    metadata.set(key, text);
+}
+
+/// Big-endian signed integer of 1 to 4 bytes.
+fn be_int(payload: &[u8]) -> Option<i32> {
+    let len = payload.len().min(4);
+    if len == 0 {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in &payload[..len] {
+        value = (value << 8) | byte as u32;
+    }
+    let bits = len as u32 * 8;
+    Some(((value << (32 - bits)) as i32) >> (32 - bits))
+}
+
+/// Big-endian unsigned integer of 1 to 4 bytes.
+fn be_uint(payload: &[u8]) -> Option<u32> {
+    let len = payload.len().min(4);
+    if len == 0 {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in &payload[..len] {
+        value = (value << 8) | byte as u32;
+    }
+    Some(value)
 }
 
 fn parse_trak(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> Result<()> {
@@ -2082,6 +2230,135 @@ mod tests {
         }
 
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn test_metadata_roundtrip() {
+        let path = "/tmp/oxmpeg_test_mp4_metadata_roundtrip.mp4";
+
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        muxer.set_metadata("title", "Metadata Title").unwrap();
+        muxer.set_metadata("artist", "Some Artist").unwrap();
+        muxer.set_metadata("album", "An Album").unwrap();
+        muxer.set_metadata("comment", "A comment").unwrap();
+        muxer.set_metadata("date", "2026").unwrap();
+        muxer.set_metadata("genre", "Electronic").unwrap();
+        muxer.set_metadata("copyright", "(c) 2026").unwrap();
+        muxer.set_metadata("track", "3/11").unwrap();
+        muxer.set_metadata("disc", "1/2").unwrap();
+        muxer.set_metadata("media_type", "9").unwrap();
+        muxer.set_metadata("compilation", "1").unwrap();
+        muxer.set_metadata("episode_sort", "4").unwrap();
+        // ©too is read back under FFmpeg's demux name "encoder".
+        muxer.set_metadata("encoding_tool", "oxmpeg").unwrap();
+
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&[0xAA; 100]);
+        pkt.stream_index = 0;
+        pkt.pts = 0;
+        pkt.dts = 0;
+        pkt.duration = 1;
+        pkt.flags = PacketFlags::KEY;
+        muxer.write_packet(&mut io, &pkt).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let mut demuxer = Mp4Demuxer::new();
+        let file_io = FileIo::open(path).expect("open file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let header = demuxer.read_header(&mut io).unwrap();
+
+        assert_eq!(header.metadata.get("title"), Some("Metadata Title"));
+        assert_eq!(header.metadata.get("artist"), Some("Some Artist"));
+        assert_eq!(header.metadata.get("album"), Some("An Album"));
+        assert_eq!(header.metadata.get("comment"), Some("A comment"));
+        assert_eq!(header.metadata.get("date"), Some("2026"));
+        assert_eq!(header.metadata.get("genre"), Some("Electronic"));
+        assert_eq!(header.metadata.get("copyright"), Some("(c) 2026"));
+        assert_eq!(header.metadata.get("track"), Some("3/11"));
+        assert_eq!(header.metadata.get("disc"), Some("1/2"));
+        assert_eq!(header.metadata.get("media_type"), Some("9"));
+        assert_eq!(header.metadata.get("compilation"), Some("1"));
+        assert_eq!(header.metadata.get("episode_sort"), Some("4"));
+        assert_eq!(header.metadata.get("encoder"), Some("oxmpeg"));
+
+        // ffprobe must see the same tags.
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags",
+                "-of",
+                "json",
+                path,
+            ])
+            .output();
+        std::fs::remove_file(path).ok();
+        if let Ok(result) = output {
+            assert!(
+                result.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            for expected in [
+                "\"title\": \"Metadata Title\"",
+                "\"artist\": \"Some Artist\"",
+                "\"album\": \"An Album\"",
+                "\"comment\": \"A comment\"",
+                "\"date\": \"2026\"",
+                "\"genre\": \"Electronic\"",
+                "\"track\": \"3/11\"",
+                "\"disc\": \"1/2\"",
+            ] {
+                assert!(
+                    stdout.contains(expected),
+                    "ffprobe output missing {expected}: {stdout}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_quicktime_udta_string() {
+        let path = "/tmp/oxmpeg_test_mp4_qt_udta.mp4";
+        let text = b"QuickTime Title";
+
+        // A QuickTime-style udta string: atom size, atom type, 16-bit string
+        // length, 16-bit language, then the text.
+        let mut content = Vec::new();
+        content.extend_from_slice(&((8 + 4 + text.len()) as u32).to_be_bytes());
+        content.extend_from_slice(b"\xa9nam");
+        content.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        content.extend_from_slice(&0x55C4u16.to_be_bytes());
+        content.extend_from_slice(text);
+
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        io.write_bytes(&content).unwrap();
+        io.flush().unwrap();
+        drop(io);
+
+        let file_io = FileIo::open(path).expect("open file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let mut metadata = Metadata::new();
+        let mut chapters = Vec::new();
+        parse_udta(&mut io, content.len() as u64, &mut chapters, &mut metadata).unwrap();
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(metadata.get("title"), Some("QuickTime Title"));
     }
 
     #[test]

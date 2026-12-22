@@ -3679,6 +3679,7 @@ name = "oxmpeg-format-mp4"
 version = "0.4.0"
 dependencies = [
  "inventory",
+ "md-5",
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",

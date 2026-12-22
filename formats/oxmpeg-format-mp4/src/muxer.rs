@@ -590,6 +590,11 @@ impl Muxer for Mp4Muxer {
         Ok(())
     }
 
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
+        self.metadata.set(key, value);
+        Ok(())
+    }
+
     fn write_trailer(&mut self, io: &mut BufferedIo) -> Result<()> {
         if self.fragment.is_some() {
             // Flush the last fragment; no mdat size or moov patching here.
@@ -665,11 +670,6 @@ impl Muxer for Mp4Muxer {
             io.flush()?;
         }
 
-        Ok(())
-    }
-
-    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
-        self.metadata.set(key, value);
         Ok(())
     }
 
@@ -4369,5 +4369,44 @@ mod tests {
         ));
 
         std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// Without metadata the muxed bytes must stay exactly what they were
+    /// before metadata support: the golden digest is the pre-change output.
+    #[test]
+    fn test_no_metadata_output_is_byte_identical() {
+        use md5::{Digest, Md5};
+
+        let tmp_path = "/tmp/oxmpeg_test_mp4_no_metadata.mp4";
+        let mut params = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        params.sample_rate = 44100;
+        params.channel_layout.nb_channels = 2;
+        params.bits_per_coded_sample = 16;
+        params.extradata = vec![0x12, 0x10];
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for i in 0..3u8 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[i; 100]);
+            pkt.stream_index = 0;
+            pkt.pts = i as i64 * 1024;
+            pkt.dts = i as i64 * 1024;
+            pkt.duration = 1024;
+            if i == 0 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).expect("read file");
+        std::fs::remove_file(tmp_path).ok();
+        let digest = Md5::digest(&data);
+        assert_eq!(format!("{digest:x}"), "1fce9e67351a5e6ed53dcab2f73bad61");
     }
 }
