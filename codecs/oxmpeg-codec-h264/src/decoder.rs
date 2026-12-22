@@ -828,13 +828,17 @@ impl H264Decoder {
         // Pre-set reorder_depth from VUI num_reorder_frames (matching FFmpeg
         // h264_slice.c:1304-1306). This ensures the reorder buffer is active
         // before the first B-frame arrives.
-        if sps.num_reorder_frames >= 0 {
-            self.has_bitstream_restriction = true;
+        //
+        // FFmpeg reads `sps->bitstream_restriction_flag` from the *current*
+        // SPS on every selection (h264_slice.c:1334,1357), so the flag is not
+        // sticky across SPS changes; reorder_depth itself only grows.
+        self.has_bitstream_restriction = sps.num_reorder_frames >= 0;
+        if self.has_bitstream_restriction {
             let nr = sps.num_reorder_frames as usize;
             if nr > self.reorder_depth {
                 self.reorder_depth = nr;
             }
-        } else if !self.has_bitstream_restriction && sps.profile_idc != 66 {
+        } else if sps.profile_idc != 66 {
             // When VUI bitstream_restriction is absent and the profile
             // supports B-frames (non-Baseline), estimate reorder depth
             // from the level's max DPB capacity (matching FFmpeg
@@ -4068,6 +4072,28 @@ mod tests {
         decoder.flush();
         assert!(!decoder.draining);
         assert!(decoder.output_queue.is_empty());
+    }
+
+    #[test]
+    fn apply_sps_tracks_bitstream_restriction_per_sps() {
+        // FFmpeg reads bitstream_restriction_flag from the current SPS, so a
+        // later SPS without VUI restriction must re-enable dynamic growth.
+        let mut decoder = H264Decoder::new(make_params()).unwrap();
+
+        let restricted = Sps {
+            num_reorder_frames: 2,
+            ..Sps::default()
+        };
+        decoder.apply_sps(&restricted);
+        assert!(decoder.has_bitstream_restriction);
+        assert_eq!(decoder.reorder_depth, 2);
+
+        // Unrestricted SPS: the restriction flag clears, depth stays (it
+        // only grows, like FFmpeg's has_b_frames).
+        let unrestricted = Sps::default();
+        decoder.apply_sps(&unrestricted);
+        assert!(!decoder.has_bitstream_restriction);
+        assert_eq!(decoder.reorder_depth, 2);
     }
 
     #[test]
