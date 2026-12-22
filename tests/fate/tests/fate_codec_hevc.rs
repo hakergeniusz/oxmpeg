@@ -126,6 +126,80 @@ fn hevc_bitexact_frame_packing_persistence() {
     assert_eq!(frames, 8, "expected eight bitexact frames");
 }
 
+/// Tile-scan order regression: `tiles_nodeblock.hevc` is a 832x480 Main
+/// profile stream whose PPS enables tiles without deblocking across tile
+/// boundaries, so a decoder that walks CTBs in raster order instead of the
+/// RS -> TS tile mapping desynchronises the CABAC stream. Expected per-frame
+/// CRCs come from `ffmpeg -bitexact -i tiles_nodeblock.hevc -f framecrc -`.
+#[test]
+fn hevc_tiles_nodeblock_bitexact() {
+    const EXPECTED: [u32; 15] = [
+        0x0c2d_0ff4,
+        0xbb24_0afc,
+        0x2a58_7dd1,
+        0x63d9_f737,
+        0xe621_85e1,
+        0x3640_fd36,
+        0x71a7_f607,
+        0xf7a7_97ae,
+        0x743e_ddfb,
+        0x2e1d_612d,
+        0x97d2_b583,
+        0x6186_fbcc,
+        0xd963_b62f,
+        0x47b2_2c72,
+        0x6a73_ff19,
+    ];
+    let data = match std::fs::read(fate_path("tiles_nodeblock.hevc")) {
+        Ok(d) => d,
+        Err(_) => return, // sample not installed in this shard
+    };
+    let mut decoder = match DecoderBuilder::new(codec_params(data.clone())).open() {
+        Ok(d) => d,
+        Err(e) => panic!("failed to open HEVC decoder: {e}"),
+    };
+    for nal in oxmpeg_codec_hevc_ps::annex_b_split(&data) {
+        let mut nal_data = Vec::with_capacity(nal.len() + 3);
+        nal_data.extend_from_slice(&[0, 0, 1]);
+        nal_data.extend_from_slice(nal);
+        let mut packet = Packet::from_slice(&nal_data);
+        packet.pts = 0;
+        let _ = decoder.send_packet(Some(&packet));
+    }
+    let _ = decoder.send_packet(None);
+    let mut frames = 0usize;
+    loop {
+        match decoder.receive_frame() {
+            Ok(frame) => {
+                if let Some(video) = frame.video() {
+                    let w = video.width as usize;
+                    let h = video.height as usize;
+                    let mut raw = Vec::new();
+                    for (plane, pw, ph) in [
+                        (&video.planes[0], w, h),
+                        (&video.planes[1], w / 2, h / 2),
+                        (&video.planes[2], w / 2, h / 2),
+                    ] {
+                        for y in 0..ph {
+                            let start = plane.offset + y * plane.linesize;
+                            raw.extend_from_slice(&plane.buffer.data()[start..start + pw]);
+                        }
+                    }
+                    assert_eq!(
+                        framecrc_adler32(&raw),
+                        *EXPECTED.get(frames).expect("more frames than expected"),
+                        "frame {frames} does not match FFmpeg framecrc"
+                    );
+                }
+                frames += 1;
+            }
+            Err(oxmpeg_core::Error::Again) | Err(oxmpeg_core::Error::Eof) => break,
+            Err(_) => break,
+        }
+    }
+    assert_eq!(frames, EXPECTED.len(), "expected 15 bitexact frames");
+}
+
 /// A 4:4:4 intra vector whose TUs have all-zero CBFs on many blocks. FFmpeg
 /// still runs chroma intra prediction in that case (hevcdec.c:1506-1533), so
 /// the chroma planes must not collapse to the neutral 128 fill value.
