@@ -120,6 +120,8 @@ use oxmpeg_codec_hevc_ps as _;
 use oxmpeg_codec_hevc_refs as _;
 #[cfg(feature = "pcm")]
 use oxmpeg_codec_pcm as _;
+#[cfg(feature = "speex")]
+use oxmpeg_codec_speex as _;
 #[cfg(feature = "tiff")]
 use oxmpeg_codec_tiff as _;
 #[cfg(feature = "vp8")]
