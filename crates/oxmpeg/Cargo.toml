@@ -114,6 +114,7 @@ filter-copy = ["dep:oxmpeg-filter-copy"]
 filter-format = ["dep:oxmpeg-filter-format"]
 filter-crop = ["dep:oxmpeg-filter-crop"]
 filter-hflip = ["dep:oxmpeg-filter-hflip"]
+filter-hue = ["dep:oxmpeg-filter-hue"]
 filter-vflip = ["dep:oxmpeg-filter-vflip"]
 filter-pad = ["dep:oxmpeg-filter-pad"]
 filter-transpose = ["dep:oxmpeg-filter-transpose"]
@@ -214,6 +215,7 @@ full = [
     "filter-format",
     "filter-crop",
     "filter-hflip",
+    "filter-hue",
     "filter-vflip",
     "filter-pad",
     "filter-transpose",
@@ -353,6 +355,7 @@ oxmpeg-filter-copy = { workspace = true, optional = true }
 oxmpeg-filter-format = { workspace = true, optional = true }
 oxmpeg-filter-crop = { workspace = true, optional = true }
 oxmpeg-filter-hflip = { workspace = true, optional = true }
+oxmpeg-filter-hue = { workspace = true, optional = true }
 oxmpeg-filter-vflip = { workspace = true, optional = true }
 oxmpeg-filter-pad = { workspace = true, optional = true }
 oxmpeg-filter-transpose = { workspace = true, optional = true }
