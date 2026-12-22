@@ -77,6 +77,7 @@ const TAG_AMVH: u32 = u32::from_le_bytes(*b"amvh");
 const TAG_STRH: u32 = u32::from_le_bytes(*b"strh");
 const TAG_STRF: u32 = u32::from_le_bytes(*b"strf");
 const TAG_STRD: u32 = u32::from_le_bytes(*b"strd");
+const TAG_VPRP: u32 = u32::from_le_bytes(*b"vprp");
 const TAG_IDX1: u32 = u32::from_le_bytes(*b"idx1");
 const TAG_IDIT: u32 = u32::from_le_bytes(*b"IDIT");
 const TAG_NDX: u32 = u32::from_le_bytes(*b"ndx ");
@@ -1187,6 +1188,41 @@ impl Demuxer for AviDemuxer {
                         } else {
                             skip_chunk(io, size)?;
                         }
+                    }
+                }
+                TAG_VPRP => {
+                    // Video properties header (avidec.c:1005-1032): the sample
+                    // aspect ratio is the active aspect divided by the active
+                    // frame size. The remaining fields (display size, field
+                    // layout) are not exposed by FFmpeg's demuxer either.
+                    let idx = stream_index;
+                    if idx >= 0 && (idx as usize) < streams.len() && size > 9 * 4 {
+                        let st = &mut streams[idx as usize];
+                        io.read_u32le()?; // video format
+                        io.read_u32le()?; // video standard
+                        io.read_u32le()?; // frame rate
+                        io.read_u32le()?; // frame width
+                        io.read_u32le()?; // frame height
+                        let aspect_den = i64::from(io.read_u16le()?);
+                        let aspect_num = i64::from(io.read_u16le()?);
+                        let active_num = i64::from(io.read_u32le()?);
+                        let active_den = i64::from(io.read_u32le()?);
+                        io.read_u32le()?; // fields per frame
+                        if aspect_num != 0 && aspect_den != 0 && active_num != 0 && active_den != 0
+                        {
+                            let aspect = Rational::new(aspect_num as i32, aspect_den as i32);
+                            let active = Rational::new(active_num as i32, active_den as i32);
+                            st.sample_aspect_ratio = aspect / active;
+                            trace!(
+                                aspect = ?aspect,
+                                active = ?active,
+                                "vprp sample aspect ratio"
+                            );
+                        }
+                        // FFmpeg skips the remainder without RIFF padding.
+                        io.skip(u64::from(size) - 9 * 4)?;
+                    } else {
+                        io.skip(u64::from(size))?;
                     }
                 }
                 TAG_IDX1 | TAG_NDX | TAG_JUNK => {
