@@ -334,6 +334,7 @@ impl MpegTsDemuxer {
             let desc_end = (p + es_info_len).min(end);
             let mut es_reg_desc = 0u32;
             let mut language = None;
+            let mut desc_codec = None;
             let mut dp = p;
             while dp + 2 <= desc_end {
                 let tag = section[dp];
@@ -351,13 +352,23 @@ impl MpegTsDemuxer {
                             .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
                             .collect::<String>(),
                     );
+                } else if let Some(codec) = descriptor_codec(tag) {
+                    desc_codec = Some(codec);
                 }
                 dp += len;
             }
             p = desc_end;
 
-            let (codec_id, media_type) =
+            let (mut codec_id, mut media_type) =
                 stream_type_to_codec(stream_type, prog_reg_desc, es_reg_desc);
+            // FFmpeg's ff_parse_mpeg2_descriptor() fills the codec from the
+            // descriptor table only while the stream type left it unknown.
+            if codec_id == CodecId::None
+                && let Some((desc_codec_id, desc_media_type)) = desc_codec
+            {
+                codec_id = desc_codec_id;
+                media_type = desc_media_type;
+            }
             if codec_id == CodecId::None {
                 trace!(stream_type, es_pid, "skipping unknown stream type");
                 continue;
@@ -809,14 +820,27 @@ fn stream_type_to_codec(
         }
         stream_type::VIDEO_HEVC => (CodecId::Hevc, MediaType::Video),
         stream_type::VIDEO_MPEG4 => (CodecId::Mpeg4, MediaType::Video),
-        stream_type::ATSC_AUDIO_AC3
-        | stream_type::ATSC_AUDIO_EAC3
-        | stream_type::HLS_SE_AUDIO_AC3
-        | stream_type::HLS_SE_AUDIO_EAC3 => (CodecId::Ac3, MediaType::Audio),
+        stream_type::ATSC_AUDIO_AC3 | stream_type::HLS_SE_AUDIO_AC3 => {
+            (CodecId::Ac3, MediaType::Audio)
+        }
+        stream_type::ATSC_AUDIO_EAC3 | stream_type::HLS_SE_AUDIO_EAC3 => {
+            (CodecId::Eac3, MediaType::Audio)
+        }
         stream_type::PRIVATE_DATA if reg_desc == av1_reg => (CodecId::Av1, MediaType::Video),
         stream_type::PRIVATE_DATA if reg_desc == opus_reg => (CodecId::Opus, MediaType::Audio),
         stream_type::PRIVATE_DATA if reg_desc == ac3_reg => (CodecId::Ac3, MediaType::Audio),
         _ => (CodecId::None, MediaType::Data),
+    }
+}
+
+/// Codec announced by an elementary-stream descriptor: FFmpeg's `DESC_types[]`
+/// in `mpegts.c` (DVB AC-3 0x6a, enhanced AC-3 0x7a), plus the ATSC AC-3 audio
+/// descriptor (0x81, ATSC A/65), which FFmpeg's TS demuxer does not map.
+fn descriptor_codec(tag: u8) -> Option<(CodecId, MediaType)> {
+    match tag {
+        descriptor::AC3 | descriptor::ATSC_AC3 => Some((CodecId::Ac3, MediaType::Audio)),
+        descriptor::ENHANCED_AC3 => Some((CodecId::Eac3, MediaType::Audio)),
+        _ => None,
     }
 }
 
@@ -1184,15 +1208,35 @@ mod tests {
     }
 
     fn pmt(entries: &[(u8, u16)]) -> Vec<u8> {
+        let with_desc: Vec<(u8, u16, &[u8])> = entries
+            .iter()
+            .map(|&(st, pid)| (st, pid, &[][..]))
+            .collect();
+        pmt_with_desc(&with_desc)
+    }
+
+    /// A PMT whose ES entries each carry an ES_info descriptor list.
+    fn pmt_with_desc(entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
         body.extend_from_slice(&0xf000u16.to_be_bytes()); // program_info_length
-        for &(st, pid) in entries {
+        for &(st, pid, desc) in entries {
             body.push(st);
             body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
-            body.extend_from_slice(&0xf000u16.to_be_bytes()); // ES_info_length
+            body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+            body.extend_from_slice(desc);
         }
         section(constants::PMT_TID, 1, &body)
+    }
+
+    /// Demux a PAT plus the given PMT and return the parsed header.
+    fn header_for_pmt(pmt_section: &[u8]) -> DemuxerHeader {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(0x1000, pmt_section));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        demuxer.read_header(&mut io).unwrap()
     }
 
     fn pes(stream_id: u8, pts: i64, payload: &[u8]) -> Vec<u8> {
@@ -1428,6 +1472,60 @@ mod tests {
         assert_eq!(decode_dvb_string(&[0x10, 0x00, 0x01, 0xfc]), "ü");
         // Default ISO-6937: ASCII passes through, high bytes map one-to-one.
         assert_eq!(decode_dvb_string(&[b'a', 0xe9]), "aé");
+    }
+
+    #[test]
+    fn maps_ac3_stream_types() {
+        for (st, want) in [
+            (stream_type::ATSC_AUDIO_AC3, CodecId::Ac3),
+            (stream_type::ATSC_AUDIO_EAC3, CodecId::Eac3),
+            (stream_type::HLS_SE_AUDIO_AC3, CodecId::Ac3),
+            (stream_type::HLS_SE_AUDIO_EAC3, CodecId::Eac3),
+        ] {
+            assert_eq!(
+                stream_type_to_codec(st, 0, 0),
+                (want, MediaType::Audio),
+                "stream type {st:#04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn ac3_descriptors_map_private_streams() {
+        // DVB AC-3 descriptor (0x6a) with component_type_flag set: the codec
+        // comes from the descriptor tag, the payload only drives disposition.
+        let desc = [constants::descriptor::AC3, 3, 0x80, 0x02, 0x00];
+        let header = header_for_pmt(&pmt_with_desc(&[(0x06, 0x101, &desc)]));
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Ac3);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Audio);
+
+        // ATSC AC-3 audio descriptor (0x81).
+        let desc = [constants::descriptor::ATSC_AC3, 0];
+        let header = header_for_pmt(&pmt_with_desc(&[(0x06, 0x102, &desc)]));
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Ac3);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Audio);
+    }
+
+    #[test]
+    fn enhanced_ac3_descriptor_maps_private_stream() {
+        let desc = [constants::descriptor::ENHANCED_AC3, 1, 0];
+        let header = header_for_pmt(&pmt_with_desc(&[(0x06, 0x101, &desc)]));
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Eac3);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Audio);
+    }
+
+    #[test]
+    fn ac3_descriptor_does_not_override_known_stream_type() {
+        // FFmpeg maps descriptors only while the codec is still unknown: an
+        // H.264 stream carrying an AC-3 descriptor stays H.264.
+        let desc = [constants::descriptor::AC3, 1, 0];
+        let header = header_for_pmt(&pmt_with_desc(&[(0x1b, 0x103, &desc)]));
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::H264);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Video);
     }
 
     #[test]
