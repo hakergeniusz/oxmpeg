@@ -56,7 +56,7 @@ pub struct MvSearchCtx {
     pub tile_col_start: usize,
     pub cols_4x4: usize,
     pub rows_4x4: usize,
-    /// sign_bias[ref_frame], indexed 0-2 for LAST/GOLDEN/ALTREF.
+    /// `sign_bias[ref_frame]`, indexed 0-2 for LAST/GOLDEN/ALTREF.
     /// -1 indices will never be looked up.
     pub sign_bias: [bool; 3],
 }

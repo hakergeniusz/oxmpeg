@@ -150,9 +150,9 @@ pub struct FrameHeader {
     pub reset_context: u8,
     /// Refresh flags bitmask (8 bits) for the reference frame slots.
     pub refresh_ref_mask: u8,
-    /// Reference frame indices for inter prediction [3].
+    /// Reference frame indices for inter prediction, one per reference slot.
     pub ref_idx: [u8; 3],
-    /// Reference frame sign bias [3].
+    /// Reference frame sign bias, one per reference slot.
     pub sign_bias: [bool; 3],
     pub bit_depth: u8,
     pub width: u32,
@@ -190,7 +190,7 @@ pub struct FrameHeader {
     // Probability context after compressed-header updates.
     pub prob: ProbContext,
     /// Coefficient probabilities (updated during compressed header).
-    /// Layout: [tx_size(4)][block_type(2)][intra(2)][band(6)][ctx(6)][3].
+    /// Layout: `[tx_size(4)][block_type(2)][intra(2)][band(6)][ctx(6)][3]`.
     #[allow(clippy::type_complexity)]
     pub coef: [[[[[[u8; 3]; 6]; 6]; 2]; 2]; 4],
     // Tx mode.
@@ -206,7 +206,7 @@ pub struct FrameHeader {
     pub parallel_mode: bool,
     pub frame_ctx_id: u8,
     pub use_last_frame_mvs: bool,
-    /// If width/height are 0, this indicates which ref_idx[i] to copy
+    /// If width/height are 0, this indicates which `ref_idx[i]` to copy
     /// dimensions from. -1 means explicit dimensions were given.
     pub size_from_ref: i8,
     /// FFmpeg `mvscale[i][dim]`: reference-to-current size ratio in 1/2^14

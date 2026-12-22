@@ -617,11 +617,11 @@ impl RateControl {
     /// allocates the second pass's bits.
     ///
     /// A picture of pass-1 size `c` gets a share of the total budget
-    /// proportional to `c^alpha` (see [`TWO_PASS_ALPHA`]), clamped to
-    /// [`TWO_PASS_MIN_SHARE`]..[`TWO_PASS_MAX_SHARE`] of the average picture
+    /// proportional to `c^alpha` (see `TWO_PASS_ALPHA`), clamped to
+    /// `TWO_PASS_MIN_SHARE`..`TWO_PASS_MAX_SHARE` of the average picture
     /// and renormalized to the exact total. The second pass derives each
     /// picture's QP from the pass-1 rate curve and the remaining budget (see
-    /// [`TwoPassPlan`]), so the total converges on the sequence budget
+    /// `TwoPassPlan`), so the total converges on the sequence budget
     /// without the one-pass controller's per-picture oscillation.
     pub fn two_pass(
         bitrate_bps: u64,
@@ -641,8 +641,8 @@ impl RateControl {
         ))
     }
 
-    /// Two-pass allocation from a full [`TwoPassConfig`]: grouped into
-    /// logical pictures when its `unit` is [`TwoPassUnit::Logical`] and
+    /// Two-pass allocation from a full `TwoPassConfig`: grouped into
+    /// logical pictures when its `unit` is `TwoPassUnit::Logical` and
     /// `kinds` describes every picture in display order, so a reference
     /// picture and the B pictures that follow it form one unit whose total
     /// complexity sets one QP for the group. Falls back to per-picture

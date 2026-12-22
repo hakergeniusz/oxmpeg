@@ -44,7 +44,7 @@ pub enum FrameSideDataType {
     RegionsOfInterest = 18,
     /// Encoding parameters for a video frame.
     VideoEncParams = 19,
-    /// User data unregistered metadata (H.26[45] UDU SEI message).
+    /// User data unregistered metadata (`H.26[45]` UDU SEI message).
     SeiUnregistered = 20,
     /// Film grain parameters for a frame.
     FilmGrainParams = 21,

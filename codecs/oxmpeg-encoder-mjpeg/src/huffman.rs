@@ -36,7 +36,7 @@ pub const MAX_CODE_LENGTH: usize = 16;
 #[derive(Debug, Clone)]
 pub struct BuiltTable {
     /// Code-length counts, index 0 unused (same layout as the `BITS_*`
-    /// constants in [`crate::tables`]).
+    /// constants in `crate::tables`).
     pub bits: [u8; 17],
     /// Symbols grouped by increasing code length (canonical order).
     pub vals: Vec<u8>,

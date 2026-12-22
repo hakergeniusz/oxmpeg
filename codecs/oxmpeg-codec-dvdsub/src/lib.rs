@@ -26,7 +26,8 @@
 //! ([`METADATA_X`], [`METADATA_Y`], [`METADATA_START_DISPLAY_TIME`],
 //! [`METADATA_END_DISPLAY_TIME`], [`METADATA_FORCED`]) and
 //! `frame.duration` is the display duration in the stream time base.
-//! The same object also implements [`SubtitleDecoder`] for the structured
+//! The same object also implements
+//! [`SubtitleDecoder`](oxmpeg_codec::subtitle::SubtitleDecoder) for the structured
 //! palette-indexed form.
 //!
 //! # Not wired

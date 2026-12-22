@@ -6,7 +6,7 @@
 //!
 //! # CREDITS.md provenance note
 //!
-//! `oxideav-subtitle` 0.1.5 (MIT, https://github.com/OxideAV/oxideav-subtitle,
+//! `oxideav-subtitle` 0.1.5 (MIT, <https://github.com/OxideAV/oxideav-subtitle>,
 //! author Mark Karpeles) is used as a Cargo dependency only. This adapter
 //! crate is LGPL-2.1-or-later, like the rest of oxmpeg. The dependency is built
 //! with `default-features = false`: the `text` feature (TrueType shaping via

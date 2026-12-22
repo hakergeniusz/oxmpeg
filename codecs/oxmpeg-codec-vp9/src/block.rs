@@ -60,8 +60,8 @@ pub struct BlockInfo {
     pub is_inter: bool,
     /// True if compound (two-reference) prediction is used.
     pub comp: bool,
-    /// Reference frame indices. ref_frame[0] is always valid for inter;
-    /// ref_frame[1] is valid when comp=true. Values: 0=LAST, 1=GOLDEN,
+    /// Reference frame indices. `ref_frame[0]` is always valid for inter;
+    /// `ref_frame[1]` is valid when comp=true. Values: 0=LAST, 1=GOLDEN,
     /// 2=ALTREF. -1 = unused (intra or single-ref second slot).
     pub ref_frame: [i8; 2],
     /// Per-sub-block inter prediction mode (NEARESTMV=10..NEWMV=13).
