@@ -2380,6 +2380,73 @@ fn cli_filter_complex_works_end_to_end() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Encode through the CLI to MP4 and decode the result back with our own
+/// decoder: every encoded picture must come out.
+///
+/// The H.264 encoder emits Annex B access units while the MP4 sample entry
+/// carries avcC extradata (length-prefixed NAL units). A muxer that writes the
+/// samples verbatim makes the decoder read `00 00 00 01` as a 1-byte NAL and
+/// drop the stream entirely, which this test catches as a frame-count
+/// mismatch instead of an `Eof` deep inside a filter test.
+#[test]
+fn h264_mp4_encode_decode_roundtrip() {
+    use oxmpeg_codec::decoder::DecoderBuilder;
+    use oxmpeg_format::context::InputContext;
+
+    const FRAMES: u32 = 5;
+    let Some(sample) = fate_sample("h264-conformance/BA1_Sony_D.jsv") else {
+        eprintln!("SKIP: h264-conformance/BA1_Sony_D.jsv not available");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-h264-rt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let output_path = dir.join("roundtrip.mp4");
+    let frame_limit = FRAMES.to_string();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args(["-hide_banner", "-v", "error", "-i"])
+        .arg(&sample)
+        .args(["-frames:v", frame_limit.as_str(), "-c:v", "h264", "-y"])
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut input = InputContext::open(output_path.to_str().unwrap()).expect("open mp4");
+    let (stream_index, codec_params) = input
+        .streams
+        .iter()
+        .find(|s| s.codec_params.media_type == MediaType::Video)
+        .map(|s| (s.index, s.codec_params.clone()))
+        .expect("video stream in mp4");
+    let mut decoder = DecoderBuilder::new(codec_params)
+        .open()
+        .expect("open decoder");
+    let mut decoded = 0;
+    loop {
+        let packet = match input.read_packet() {
+            Ok(packet) => packet,
+            Err(_) => break,
+        };
+        if packet.stream_index != stream_index {
+            continue;
+        }
+        decoder.send_packet(Some(&packet)).expect("send packet");
+        while decoder.receive_frame().is_ok() {
+            decoded += 1;
+        }
+    }
+    decoder.send_packet(None).expect("flush decoder");
+    while decoder.receive_frame().is_ok() {
+        decoded += 1;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(decoded, FRAMES, "every encoded picture must decode back");
+}
+
 // ---------------------------------------------------------------------------
 // Error context: the CLI prints the full where/why chain
 // ---------------------------------------------------------------------------
