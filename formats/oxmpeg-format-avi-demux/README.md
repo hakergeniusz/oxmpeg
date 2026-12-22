@@ -1,7 +1,7 @@
 # `oxmpeg-format-avi-demux`
 
 - Kind: format
-- FFmpeg reference: `~/Projects/FFmpeg/libavformat/avidec.c`
+- FFmpeg reference: `FFmpeg/libavformat/avidec.c`
 - Owner: one subagent, this crate directory only
 - Status: scaffolding (no implementation yet)
 

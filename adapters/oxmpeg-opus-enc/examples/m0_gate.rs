@@ -12,7 +12,7 @@
 //! the source sine after dropping `trim` samples (the codec lookahead).
 //!
 //! Run from the repository root:
-//! `cargo run -p oxmpeg-opus-enc --example m0_gate -- write /var/cache/zstd5/opus-enc/m0`
+//! `cargo run -p oxmpeg-opus-enc --example m0_gate -- write <out-dir>/m0`
 
 use std::env;
 use std::error::Error;

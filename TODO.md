@@ -103,5 +103,4 @@ Remaining optimizations:
 
 - [x] **Rename the project to `oxmpeg`** - done in commit `refactor(rename)`.
   All crates, binaries, docs and CI now use `oxmpeg-*`; the upstream
-  `sharifhsn/wedeo` references and the `~/Projects/wedeo` working directory are
-  intentionally unchanged.
+  `sharifhsn/wedeo` references are intentionally unchanged.

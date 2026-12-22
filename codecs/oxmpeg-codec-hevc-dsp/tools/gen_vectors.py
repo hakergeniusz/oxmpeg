@@ -2,7 +2,7 @@
 """Generate FFmpeg-derived reference vectors for oxmpeg-codec-hevc-dsp.
 
 The C functions are *extracted verbatim* from the FFmpeg source tree at
-``~/Projects/FFmpeg`` and compiled into a small harness with stubbed FFmpeg
+``FFmpeg`` and compiled into a small harness with stubbed FFmpeg
 helpers. The harness feeds deterministic pseudo-random inputs through those
 functions and prints Rust constants into ``src/reference_vectors.rs``.
 

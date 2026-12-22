@@ -1,7 +1,7 @@
 # `oxmpeg-filter-vflip`
 
 - Kind: filter
-- FFmpeg reference: `~/Projects/FFmpeg/libavfilter/vf_vflip.c`
+- FFmpeg reference: `FFmpeg/libavfilter/vf_vflip.c`
 - Owner: one subagent, this crate directory only
 - Status: scaffolding (no implementation yet)
 

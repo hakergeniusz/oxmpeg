@@ -72,14 +72,14 @@ Every PR must pass:
 - Bitexact framecrc or SNR measurement vs FFmpeg for codec work
 - New divergences documented in [DIVERGENCES.md](DIVERGENCES.md)
 
-For the FATE and JVT suites, point the harness at the read-only vectors and
-keep scratch space on the remote temp cache (fall back to local disk if the
-mount stalls with "Host is down"):
+For the FATE and JVT suites, check out the vectors locally
+(`scripts/fetch-fate-suite.sh`, `scripts/fetch_jvt.py`), point the harness at
+them, and keep scratch space on a disk with room for large artifacts:
 
 ```bash
-export TMPDIR=/mnt/remote-cache/rust-build-cache/wedeo/tmp
-export FATE_SUITE=/var/cache/zstd5/wedeo-ref/fate-suite
-export JVT_VECTORS=/var/cache/zstd5/wedeo-ref/jvt-vectors
+export TMPDIR=<scratch on local disk>
+export FATE_SUITE=<fate-suite>
+export JVT_VECTORS=<jvt-vectors>
 cargo nextest run --profile fate -p oxmpeg-fate
 ```
 

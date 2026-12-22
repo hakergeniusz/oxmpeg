@@ -1,7 +1,7 @@
 # `oxmpeg-format-mpegts-demux`
 
 - Kind: format (demuxer)
-- FFmpeg reference: `~/Projects/FFmpeg/libavformat/mpegts.c` (with `mpegts.h`)
+- FFmpeg reference: `FFmpeg/libavformat/mpegts.c` (with `mpegts.h`)
 - Owner: one subagent, this crate directory only
 
 Pure-Rust MPEG-2 Transport Stream demuxer:

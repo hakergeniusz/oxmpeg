@@ -57,7 +57,7 @@ adapter emits 96). At `3492364c` a default sweep measures 190/227.
 
 Vectors `hevc/tile_row_order_damaged.hevc` (6 frames, 256x192) and
 `hevc/two_first_slice.mp4` (1920x1080, truncated, 34 reference frames).
-Reference: `/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g`, `ffmpeg version
+Reference: `<ffmpeg-src>/ffmpeg_g`, `ffmpeg version
 N-129241-g05c674c913`, md5 `8516db0d2b432b06355e973504db64d9`. Command, the
 same one the sweep uses:
 
@@ -127,7 +127,7 @@ sweep.
 ## The three reference-undecodable vectors, characterized (2026-12-18)
 
 The three REFFAIL entries of the 222/227 sweep are vectors the reference
-FFmpeg (N-129241-g05c674c913, `/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g`)
+FFmpeg (N-129241-g05c674c913, `<ffmpeg-src>/ffmpeg_g`)
 rejects before emitting any frame. The system FFmpeg (n9.1) rejects all three
 identically. Measured with a fresh build of this tree at `3492364c` and
 `OXMPEG_DECODER=hevc`; the native sweep reproduces 222/227 exactly.
@@ -599,7 +599,7 @@ Wave 36/37 added two more HEVC matches:
   fail (RASL skipping, extradata NAL order, RPL modification).
 
 Both fixes were verified on main together: all gates green, 83/227 with the
-same three pre-existing ERROR entries, and `scripts/check_tmp.sh` passing.
+same three pre-existing ERROR entries.
 
 ## CCLM gate divergence, measured on QMATRIX (2026-12-05, landed 2026-12-06)
 
@@ -609,7 +609,7 @@ reference the tree measures **83/227** (the documented baseline). The
 system n9.1 ffmpeg gives 81/227 because its RExt 12-bit 4:4:4 decoding differs
 (`12bit-444-qp74/75` CRCs `0x676fd247`/`0x7305dde0` vs the w62-era
 `0xe49d741e`/`0xd93c96fd`). Always pin
-`REF_FFMPEG=/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g` for parity sweeps.
+`REF_FFMPEG=<ffmpeg-src>/ffmpeg_g` for parity sweeps.
 
 An initial CCLM attempt did measure no parity change, but it was measured
 before the accompanying fixes landed (see the next section); the combined
@@ -646,9 +646,9 @@ reuses that latched value across the whole transform tree; Oxmpeg's
 `cross_pf` reads `self.intra.chroma_modes[sel]` where `sel = blk_idx & 3` for
 every format. Measure the per-TU latched value on both sides before any fix.
 
-Evidence: `/var/cache/zstd5/qmatrix-ff-gates.txt`,
-`/var/cache/zstd5/qmatrix-ox-gates.txt`, `/var/cache/zstd5/hevc-sweep-clean.log`.
-Reference assets: `/var/cache/zstd5/wedeo-ref/fate-suite/{hevc,hevc-conformance}`.
+Evidence: `<local-scratch>/qmatrix-ff-gates.txt`,
+`<local-scratch>/qmatrix-ox-gates.txt`, `<local-scratch>/hevc-sweep-clean.log`.
+Reference assets: `$FATE_SUITE/{hevc,hevc-conformance}`.
 
 ## QMATRIX transform-split divergence (2026-12-05, no patch)
 
@@ -658,8 +658,8 @@ CABAC states diverge, upstream of CCLM entirely:
 - At `x=24 y=0 lts=3 depth=0 blk=0`, FFmpeg decodes
   `split_transform_flag=0` (8x8 TU, no split) while Oxmpeg decodes `1`
   (four 4x4 TUs at `depth=1`). Evidence:
-  `/var/cache/zstd5/qmatrix-ff-split.txt`,
-  `/var/cache/zstd5/qmatrix-ox-split.txt`.
+  `<local-scratch>/qmatrix-ff-split.txt`,
+  `<local-scratch>/qmatrix-ox-split.txt`.
 - Both decoders report `part=Part2Nx2N` / `intra_split_flag=0` there, so the
   split flag itself is the first structural divergence.
 - FFmpeg's chroma-mode latch at transform-tree entry
@@ -686,8 +686,8 @@ the first entropy divergence:
   `decode_part_mode` at bin 835. So bins 40-834 are the **residual coefficient
   stream** of that CU, and bin 85 lies inside it.
 
-Evidence: `/var/cache/zstd5/qmatrix-ff-bins.txt`,
-`/var/cache/zstd5/qmatrix-ox-bins.txt`, `/var/cache/zstd5/qmatrix-ox-syntax.txt`.
+Evidence: `<local-scratch>/qmatrix-ff-bins.txt`,
+`<local-scratch>/qmatrix-ox-bins.txt`, `<local-scratch>/qmatrix-ox-syntax.txt`.
 This is upstream of both the transform-split divergence and CCLM: the two
 decoders disagree inside residual coefficient decoding of the first CU. Next
 step is to identify the exact coefficient-decode bin at index 85 on both sides
@@ -723,7 +723,7 @@ Two changes landed together against `5af2515`:
    `decode_coeff_sign_flag`) instead of per-bin bypass reads — the bulk path
    leaves a different `low` behind and is not optional (see cabac.c).
 
-Sweep with the pinned reference (`/var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g`,
+Sweep with the pinned reference (`<ffmpeg-src>/ffmpeg_g`,
 227 vectors incl. the `.mov/.mp4/.bin/.h265` container files):
 
 - HEAD `5af2515`: **83/227** bit-exact.
@@ -1050,7 +1050,7 @@ Full sweep on main: 188/227 -> 192/227 (84.6%), no vector lost.
 one of the 5 vectors that "error out in the reference FFmpeg itself". The
 reference is only blocked by the invocation:
 
-    /var/cache/zstd5/ffmpeg-src-w61/ffmpeg_g -bitexact -v error -noautorotate \
+    <ffmpeg-src>/ffmpeg_g -bitexact -v error -noautorotate \
         -i fate-suite/hevc/dv84.mov -an -f framecrc -
 
 decodes 100/100 frames (rc 0). Without `-an` the minimal reference build fails

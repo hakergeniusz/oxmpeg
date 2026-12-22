@@ -10,7 +10,7 @@ Measured 2026-11-27 at HEAD `5e47eb4`. No source change was committed.
 
 The FREH10 vectors named in `test_suites/h264/JVT-FR-EXT.json` are not in the
 FATE `FRext/` directory. They live in
-`/var/cache/zstd5/wedeo-ref/jvt-vectors/JVT-FR-EXT/`:
+`$JVT_VECTORS/JVT-FR-EXT/`:
 
 - FREH10-1: `WB_10bit_QP21_I-Only_1920x1088.264` (High 10, yuv420p10le,
   1920x1088, 360 frames, one slice per frame, `transform_8x8_mode=false`,
@@ -188,11 +188,11 @@ HF19 MB(5,0) `0x3040, cbp=0, mv=[0,-11]`.
 Repair order: (A) per-MB `mb_mbaff`, NAL raw-parity unaligned init, and
 field-domain `ref_idx` preservation for HF17/HF19; (B) PAFF neighbour/row
 stepping for HF16/HF18, reusing only the shared hunks of
-`/var/cache/zstd5/w28-cvfi-paff.patch` and keeping the `!chroma422` chroma
+`<local-scratch>/w28-cvfi-paff.patch` and keeping the `!chroma422` chroma
 parity guard; (C) u16 4:2:2 prediction/IDCT trace at top-field row 32 if the
 residual `505/495` values remain. Do not apply the W20 P_SKIP-only fix,
 W13 row stepping alone, or any CAVLC-specific hunks. Evidence:
-`/var/cache/zstd5/hi422-measure/` (persistent).
+`<local-scratch>/hi422-measure/` (persistent).
 
 ## Measured staged attempt at 1921981 (2026-11-29, no patch)
 
@@ -219,7 +219,7 @@ The four-suite TOTAL was 201/283 at every stage (50/52, 27/27, 80/135,
 44/69) with no new ERROR/timeout in the final variants. Stage C was not needed
 because the `505/495` row-32 residual disappeared after Stage B. All
 candidates were reverted; no commit. Logs: `/tmp/ai-agent/w32-*.log`
-(ephemeral), YUV/scripts in `/var/cache/zstd5/hi422-measure/`.
+(ephemeral), YUV/scripts in `<local-scratch>/hi422-measure/`.
 
 ## Wave 33 frame-1 ground truth and reproducibility caveat (2026-11-29, no patch)
 

@@ -1,7 +1,7 @@
 # `oxmpeg-filter-transpose`
 
 - Kind: filter
-- FFmpeg reference: `~/Projects/FFmpeg/libavfilter/vf_transpose.c`
+- FFmpeg reference: `FFmpeg/libavfilter/vf_transpose.c`
 - Owner: one subagent, this crate directory only
 - Status: scaffolding (no implementation yet)
 

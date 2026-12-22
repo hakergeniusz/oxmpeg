@@ -63,7 +63,7 @@ release time.
 
 - Restore the Ubuntu archive when apt packages are missing (`b69bfa4a`)
 - Pin suite binaries per run to stop cross-agent measurement corruption (`1e787649`)
-- Route large temporary artifacts away from the local NVMe (`25b298f3`)
+- Route large temporary artifacts away from the system temp dir (`25b298f3`)
 - Bump serde_json to 1.0.157 for recent advisories (`92e10e86`)
 
 ### Docs
