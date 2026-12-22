@@ -27,7 +27,7 @@ use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::debug;
 
-use crate::{DISP_KEY, INST_KEY, encode_hex};
+use crate::{DISP_KEY, INST_KEY, IXML_KEY, encode_hex};
 
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_ADPCM: u16 = 0x0002;
@@ -39,6 +39,10 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 /// Maximum number of fmt-chunk bytes we parse. WAVEFORMATEXTENSIBLE needs 40.
 const FMT_PARSE_BYTES: u64 = 64;
+
+/// Largest metadata chunk we buffer. FFmpeg caps BEXT coding history at 1 MB;
+/// iXML payloads are far smaller in practice.
+const MAX_METADATA_CHUNK: u64 = 1 << 20;
 
 // Sony Wave64 GUIDs (libavformat/w64.c). A Wave64 file is a RIFF-like
 // structure whose chunk ids are 16-byte GUIDs and whose sizes are 64-bit
@@ -73,6 +77,8 @@ enum ChunkKind {
     Fact,
     Disp,
     Inst,
+    Ixml,
+    Bext,
     Other,
 }
 
@@ -381,6 +387,109 @@ fn field_u32(data: &[u8], offset: usize, big_endian: bool) -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
+// Metadata chunks (iXML, bext)
+// ---------------------------------------------------------------------------
+
+/// Read the raw XML payload of an `iXML` chunk into metadata. iXML is the
+/// production metadata field recorders embed (project, scene, take, notes...).
+fn read_ixml(io: &mut BufferedIo, size: u64, metadata: &mut Metadata) -> Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+    if size > MAX_METADATA_CHUNK {
+        debug!(size, "skipping oversized iXML chunk");
+        return Ok(());
+    }
+    let data = io.read_bytes(size as usize)?;
+    match String::from_utf8(data) {
+        Ok(xml) => metadata.set(IXML_KEY, xml),
+        Err(_) => debug!("iXML chunk is not valid UTF-8; ignored"),
+    }
+    Ok(())
+}
+
+/// Parse a `bext` Broadcast Wave extension chunk (`wav_parse_bext_tag()` in
+/// libavformat/wavdec.c), storing the fields FFmpeg exposes as metadata.
+fn parse_bext(data: &[u8], metadata: &mut Metadata) {
+    const STRING_FIELDS: [(&str, usize); 5] = [
+        ("description", 256),
+        ("originator", 32),
+        ("originator_reference", 32),
+        ("origination_date", 10),
+        ("origination_time", 8),
+    ];
+
+    let mut pos = 0usize;
+    for (key, len) in STRING_FIELDS {
+        let Some(field) = data.get(pos..pos + len) else {
+            return;
+        };
+        pos += len;
+        let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+        let value = String::from_utf8_lossy(&field[..end]);
+        if !value.is_empty() {
+            metadata.set(key, value.as_ref());
+        }
+    }
+
+    let Some(field) = data.get(pos..pos + 8) else {
+        return;
+    };
+    pos += 8;
+    let time_reference = u64::from_le_bytes(field.try_into().expect("8 bytes"));
+    metadata.set("time_reference", time_reference.to_string());
+
+    let Some(field) = data.get(pos..pos + 2) else {
+        return;
+    };
+    pos += 2;
+    let version = u16::from_le_bytes([field[0], field[1]]);
+    if version >= 1 {
+        // UMID: 8 big-endian 64-bit parts (SMPTE 330M-2004 Annex C).
+        let mut umid_parts = [0u64; 8];
+        for part in &mut umid_parts {
+            let Some(field) = data.get(pos..pos + 8) else {
+                return;
+            };
+            *part = u64::from_be_bytes(field.try_into().expect("8 bytes"));
+            pos += 8;
+        }
+        if umid_parts.iter().any(|&p| p != 0) {
+            let basic = umid_parts[4..].iter().all(|&p| p == 0);
+            let mut umid = String::from("0x");
+            for part in &umid_parts[..if basic { 4 } else { 8 }] {
+                umid.push_str(&format!("{part:016X}"));
+            }
+            metadata.set("umid", umid);
+        }
+        pos += 190;
+    } else {
+        pos += 254;
+    }
+
+    if data.len() > pos {
+        // CodingHistory fills everything past the fixed 602-byte header. It is
+        // a C string in FFmpeg, so an embedded NUL ends it.
+        let tail = &data[pos..];
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        let coding_history = String::from_utf8_lossy(&tail[..end]);
+        metadata.set("coding_history", coding_history.as_ref());
+    }
+
+    // wav_metadata_conv from wavdec.c: native BEXT keys to generic tags.
+    for (native, generic) in [
+        ("description", "comment"),
+        ("originator", "encoded_by"),
+        ("origination_date", "date"),
+        ("origination_time", "creation_time"),
+    ] {
+        if let Some(value) = metadata.remove(native) {
+            metadata.set(generic, value);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Demuxer state
 // ---------------------------------------------------------------------------
 
@@ -615,9 +724,9 @@ impl Demuxer for WavDemuxer {
         let mut got_fmt = false;
         let mut data_size: u64 = ds64_data_size;
         let mut got_data = false;
-        // Container metadata: chunks such as `DISP` or `inst` can sit before
-        // or after the audio payload in RF64 files, so they are collected
-        // here.
+        // Container metadata: chunks such as `DISP`, `inst`, iXML and BEXT
+        // can sit before or after the audio payload in RF64 files, so they
+        // are collected here and returned once the chunk scan is over.
         let mut metadata = Metadata::new();
 
         loop {
@@ -666,6 +775,8 @@ impl Demuxer for WavDemuxer {
                     b"fact" => ChunkKind::Fact,
                     b"DISP" => ChunkKind::Disp,
                     b"inst" => ChunkKind::Inst,
+                    b"iXML" => ChunkKind::Ixml,
+                    b"bext" => ChunkKind::Bext,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -679,6 +790,9 @@ impl Demuxer for WavDemuxer {
                 .tell()?
                 .saturating_add(payload_size)
                 .saturating_add(padding);
+            // Set when the chunk scan must stop at 'data' (unknown length or
+            // a non-seekable input), like FFmpeg's break_loop path.
+            let mut stop_after_data = false;
 
             if kind == ChunkKind::Fmt {
                 // Only parse the first fmt chunk.
@@ -723,6 +837,7 @@ impl Demuxer for WavDemuxer {
                 }
             } else if kind == ChunkKind::Data {
                 let data_ofs = io.tell()?;
+                let mut known_size = true;
                 if rf64 {
                     // ds64 holds the real data size; the data chunk's 32-bit
                     // size is normally the 0xFFFFFFFF placeholder.
@@ -738,18 +853,23 @@ impl Demuxer for WavDemuxer {
                 } else {
                     // Unknown length: read until EOF, like FFmpeg's INT64_MAX.
                     data_size = io.size().unwrap_or(0).saturating_sub(data_ofs);
+                    known_size = false;
                 }
-                self.data_offset = data_ofs;
-                self.data_end = data_ofs.saturating_add(data_size);
-                got_data = true;
-                // wav_read_header(): RF64 keeps scanning past 'data' (the
-                // real size is only known from ds64, and trailing chunks
-                // such as 'fact' or a late 'fmt ' still count); BW64 stops
-                // unless the 32-bit size field is set. Plain RIFF keeps the
-                // old behavior and stops here: some files carry junk chunks
-                // after data.
-                if !(rf64 && io.is_seekable() && (!bw64 || raw_size != 0)) {
-                    break;
+                if !got_data {
+                    self.data_offset = data_ofs;
+                    self.data_end = data_ofs.saturating_add(data_size);
+                    got_data = true;
+                }
+                // wav_read_header() keeps scanning past 'data' when the input
+                // is seekable and the payload length is known, so footer chunks
+                // (iXML, bext, LIST, a late fmt) still count. RF64 always
+                // scans; BW64 and plain RIFF stop when the 32-bit size field
+                // is 0. Otherwise stop at data: some files carry junk chunks
+                // after it.
+                if !known_size || !io.is_seekable() || (!(rf64 && !bw64) && raw_size == 0) {
+                    stop_after_data = true;
+                } else if !self.w64 {
+                    next_tag_ofs = self.data_end.saturating_add(data_size & 1);
                 }
             } else if kind == ChunkKind::Inst {
                 // FFmpeg's wav_read_header() skips `inst` as an unknown chunk;
@@ -785,6 +905,16 @@ impl Demuxer for WavDemuxer {
                 {
                     metadata.set(DISP_KEY, encode_hex(&data));
                 }
+            } else if kind == ChunkKind::Ixml {
+                read_ixml(io, payload_size, &mut metadata)?;
+            } else if kind == ChunkKind::Bext {
+                let len = payload_size.min(MAX_METADATA_CHUNK) as usize;
+                let data = io.read_bytes(len)?;
+                parse_bext(&data, &mut metadata);
+            }
+
+            if stop_after_data {
+                break;
             }
 
             // Seek/skip to the next chunk (chunks are word/8-byte aligned).

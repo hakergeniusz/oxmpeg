@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
@@ -58,6 +59,22 @@ pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
             Some(((hi as u8) << 4) | lo as u8)
         })
         .collect()
+}
+
+/// Metadata key carrying the raw XML of an `iXML` production-metadata chunk.
+pub(crate) const IXML_KEY: &str = "iXML";
+
+/// `set_string_bool()` from libavutil/opt.c, for boolean AVOptions.
+fn parse_bool_option(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "y" | "yes" | "enable" | "enabled" | "on" => Some(true),
+        "false" | "n" | "no" | "disable" | "disabled" | "off" => Some(false),
+        _ => match value.parse::<i64>().ok()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
+    }
 }
 
 // --- WAV Muxer ---
@@ -149,6 +166,11 @@ struct WavMuxer {
     /// Raw payload of a `DISP` chunk (displayable text/artwork), re-emitted
     /// verbatim before the data chunk when set.
     disp: Option<Vec<u8>>,
+    /// Container metadata (FFmpeg's `AVFormatContext->metadata`): iXML is
+    /// written back verbatim and BEXT fields feed the `write_bext` chunk.
+    metadata: Metadata,
+    /// Write a BEXT broadcast-extension chunk (`write_bext` AVOption).
+    write_bext: bool,
     /// RF64 auto-mode promotion limit. Production uses the 32-bit size limit
     /// of the RIFF fields; unit tests lower it to exercise the rewrite path
     /// with real data instead of faking `data_size`.
@@ -173,11 +195,21 @@ impl WavMuxer {
             rf64: Rf64Mode::Never,
             fmt: None,
             disp: None,
+            metadata: Metadata::new(),
+            write_bext: false,
             #[cfg(test)]
             rf64_threshold: u64::from(u32::MAX),
             inst: None,
             options: Vec::new(),
         }
+    }
+
+    /// Append the iXML chunk when the metadata carries one.
+    fn write_ixml(&self, io: &mut BufferedIo) -> Result<()> {
+        if let Some(ixml) = self.metadata.get(IXML_KEY) {
+            write_chunk(io, b"iXML", ixml.as_bytes())?;
+        }
+        Ok(())
     }
 }
 
@@ -190,6 +222,52 @@ fn write_chunk(io: &mut BufferedIo, id: &[u8; 4], payload: &[u8]) -> Result<()> 
         io.write_u8(0)?;
     }
     Ok(())
+}
+
+/// `bwf_write_bext_chunk()` from libavformat/wavenc.c: the Broadcast Wave
+/// extension built from the same metadata keys FFmpeg's demuxer produces.
+fn write_bext_payload(metadata: &Metadata) -> Vec<u8> {
+    fn push_string(out: &mut Vec<u8>, metadata: &Metadata, key: &str, maxlen: usize) {
+        let value = metadata.get(key).unwrap_or("");
+        let bytes = value.as_bytes();
+        let len = bytes.len().min(maxlen);
+        out.extend_from_slice(&bytes[..len]);
+        out.resize(out.len() + (maxlen - len), 0);
+    }
+
+    let mut out = Vec::new();
+    push_string(&mut out, metadata, "description", 256);
+    push_string(&mut out, metadata, "originator", 32);
+    push_string(&mut out, metadata, "originator_reference", 32);
+    push_string(&mut out, metadata, "origination_date", 10);
+    push_string(&mut out, metadata, "origination_time", 8);
+
+    let time_reference = metadata
+        .get("time_reference")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0) as u64;
+    out.extend_from_slice(&time_reference.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // version 1
+
+    let umid = metadata.get("umid").filter(|v| v.len() > 2);
+    let mut umid_parts = 0;
+    if let Some(umid) = umid {
+        let hex = &umid[2..];
+        for group in hex.as_bytes().chunks_exact(16).take(8) {
+            let text = std::str::from_utf8(group).unwrap_or("");
+            let part = u64::from_str_radix(text, 16).unwrap_or(0);
+            out.extend_from_slice(&part.to_be_bytes());
+            umid_parts += 1;
+        }
+    }
+    out.resize(out.len() + 64 - umid_parts * 8, 0); // zero UMID / remainder
+    out.resize(out.len() + 190, 0); // reserved
+
+    if let Some(coding_history) = metadata.get("coding_history") {
+        out.extend_from_slice(coding_history.as_bytes());
+        out.push(0); // avio_put_str() writes the trailing NUL
+    }
+    out
 }
 
 impl Muxer for WavMuxer {
@@ -276,6 +354,12 @@ impl Muxer for WavMuxer {
             write_chunk(io, b"inst", inst)?;
         }
 
+        if self.write_bext {
+            // bwf_write_bext_chunk(): BEXT goes before the data chunk.
+            let payload = write_bext_payload(&self.metadata);
+            write_chunk(io, b"bext", &payload)?;
+        }
+
         // data chunk header
         io.write_bytes(b"data")?;
         self.data_size_pos = io.tell()?;
@@ -297,6 +381,15 @@ impl Muxer for WavMuxer {
         io.flush()?;
 
         if !io.is_seekable() {
+            // Chunk sizes cannot be patched, but the iXML chunk carries its
+            // own size and can still be appended.
+            if self.metadata.get(IXML_KEY).is_some() {
+                if !self.data_size.is_multiple_of(2) {
+                    io.write_u8(0)?;
+                }
+                self.write_ixml(io)?;
+                io.flush()?;
+            }
             return Ok(());
         }
 
@@ -305,6 +398,11 @@ impl Muxer for WavMuxer {
             io.write_u8(0)?;
             io.flush()?;
         }
+
+        // iXML goes after the audio payload; the RIFF and data sizes below
+        // are patched once the chunk is on disk.
+        self.write_ixml(io)?;
+        io.flush()?;
 
         let file_size = io.tell()?;
         let riff_size = file_size.saturating_sub(8);
@@ -373,15 +471,20 @@ impl Muxer for WavMuxer {
     }
 
     fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
-        if key != "rf64" {
-            return Ok(());
+        match key {
+            "rf64" => {
+                self.rf64 = match value {
+                    "always" | "1" => Rf64Mode::Always,
+                    "auto" | "-1" => Rf64Mode::Auto,
+                    "never" | "0" => Rf64Mode::Never,
+                    _ => return Err(Error::InvalidArgument),
+                };
+            }
+            "write_bext" => {
+                self.write_bext = parse_bool_option(value).ok_or(Error::InvalidArgument)?;
+            }
+            _ => return Ok(()),
         }
-        self.rf64 = match value {
-            "always" | "1" => Rf64Mode::Always,
-            "auto" | "-1" => Rf64Mode::Auto,
-            "never" | "0" => Rf64Mode::Never,
-            _ => return Err(Error::InvalidArgument),
-        };
         self.options.retain(|(k, _)| k != key);
         self.options.push((key.to_string(), value.to_string()));
         Ok(())
@@ -392,6 +495,8 @@ impl Muxer for WavMuxer {
             // The demuxer stores the raw chunk payload as hex; anything else
             // is rejected rather than silently muxing garbage.
             self.disp = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
+        } else {
+            self.metadata.set(key, value);
         }
         if key.eq_ignore_ascii_case(INST_KEY) {
             // The demuxer stores the raw chunk payload as hex; anything else
