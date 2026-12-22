@@ -8,6 +8,7 @@
 mod common;
 
 use oxmpeg_codec_aac as _;
+use oxmpeg_format_adts as _;
 use oxmpeg_format_mp4 as _;
 
 use std::path::Path;
@@ -232,5 +233,28 @@ fn aac_mp4_priming_is_trimmed() {
     assert!(
         diff <= 1024,
         "decoded {samples} samples, FFmpeg {reference} (diff {diff} > one AAC frame)"
+    );
+}
+
+/// FAAC writes a `libfaac x.y` string into the fill element of the first
+/// ADTS frame. FFmpeg's `decode_fill` treats that as one AAC frame of
+/// encoder priming (`avci->skip_samples = 1024`), and `discard_samples`
+/// drops it from the output.
+#[test]
+fn aac_adts_libfaac_priming_is_trimmed() {
+    let Some(sample) = oxmpeg_fate::fate_sample("aac/ct_faac-adts.aac") else {
+        eprintln!("SKIP: aac/ct_faac-adts.aac not available (set FATE_SUITE)");
+        return;
+    };
+
+    let (samples, trim_start, trim_end) = oxmpeg_decoded_samples(&sample);
+
+    // No container metadata: the trim comes from the bitstream itself.
+    assert_eq!((trim_start, trim_end), (0, 0));
+    // The sample has 861 ADTS frames of 1024 per-channel samples; FFmpeg
+    // n9.1 decodes 860 of them after trimming the libfaac priming frame.
+    assert_eq!(
+        samples, 880_640,
+        "one libfaac priming frame must be trimmed"
     );
 }
