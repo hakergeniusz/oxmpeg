@@ -19,6 +19,39 @@ const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_ALAW: u16 = 0x0006;
 const WAVE_FORMAT_MULAW: u16 = 0x0007;
 
+/// Metadata key carrying the raw payload of an `inst` instrument chunk as
+/// lowercase hex. FFmpeg's WAV demuxer ignores `inst` entirely, so oxmpeg
+/// keeps the bytes verbatim and re-emits them on mux: the instrument
+/// definition survives a demux/mux round trip byte for byte.
+pub(crate) const INST_KEY: &str = "inst";
+
+/// Lowercase hex encoding, used to carry binary chunk payloads through the
+/// string-typed [`oxmpeg_core::metadata::Metadata`] container.
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Inverse of [`encode_hex`]; `None` for odd lengths or non-hex characters.
+pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            Some(((hi as u8) << 4) | lo as u8)
+        })
+        .collect()
+}
+
 // --- WAV Muxer ---
 
 /// Reverse mapping from CodecId to WAV format tag and bits per sample.
@@ -98,6 +131,9 @@ struct WavMuxer {
     rf64: Rf64Mode,
     /// Format fields, kept for the RF64 auto-mode header rewrite.
     fmt: Option<WavFmt>,
+    /// Raw payload of an `inst` instrument chunk, re-emitted verbatim
+    /// before the data chunk when set.
+    inst: Option<Vec<u8>>,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -113,9 +149,21 @@ impl WavMuxer {
             ds64_pos: 0,
             rf64: Rf64Mode::Never,
             fmt: None,
+            inst: None,
             options: Vec::new(),
         }
     }
+}
+
+/// Write a RIFF chunk: fourcc, 32-bit payload size, payload, word padding.
+fn write_chunk(io: &mut BufferedIo, id: &[u8; 4], payload: &[u8]) -> Result<()> {
+    io.write_bytes(id)?;
+    io.write_u32le(payload.len() as u32)?;
+    io.write_bytes(payload)?;
+    if !payload.len().is_multiple_of(2) {
+        io.write_u8(0)?;
+    }
+    Ok(())
 }
 
 impl Muxer for WavMuxer {
@@ -184,6 +232,14 @@ impl Muxer for WavMuxer {
             for _ in 0..28 {
                 io.write_u8(0)?;
             }
+        }
+
+        // Instrument chunk (MIDI note/velocity mapping), captured from the
+        // input and kept verbatim. FFmpeg's WAV muxer has no equivalent, so
+        // this is an oxmpeg-only passthrough; it goes before data like other
+        // header chunks and never overlaps the RF64 auto-mode rewrite region.
+        if let Some(inst) = &self.inst {
+            write_chunk(io, b"inst", inst)?;
         }
 
         // data chunk header
@@ -289,6 +345,15 @@ impl Muxer for WavMuxer {
         };
         self.options.retain(|(k, _)| k != key);
         self.options.push((key.to_string(), value.to_string()));
+        Ok(())
+    }
+
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
+        if key.eq_ignore_ascii_case(INST_KEY) {
+            // The demuxer stores the raw chunk payload as hex; anything else
+            // is rejected rather than silently muxing garbage.
+            self.inst = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
+        }
         Ok(())
     }
 
