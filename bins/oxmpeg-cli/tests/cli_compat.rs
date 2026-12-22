@@ -3399,6 +3399,79 @@ fn converts_microdvd_and_scc_subtitles_to_srt() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Encode SRT to MicroDVD (`.sub`) and remux MicroDVD to MicroDVD.
+#[test]
+fn writes_microdvd_subtitles() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-submux-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // SRT -> MicroDVD: -subfps sets the frame rate of the output, frame n is
+    // n * 40 ms at 25 fps.
+    let srt = dir.join("in.srt");
+    std::fs::write(
+        &srt,
+        "1\n00:00:01,000 --> 00:00:02,000\nHello\n\n\
+         2\n00:00:03,000 --> 00:00:04,000\nSecond\nline\n",
+    )
+    .unwrap();
+    let sub = dir.join("out.sub");
+    run(&[
+        "-subfps".as_ref(),
+        "25".as_ref(),
+        "-i".as_ref(),
+        srt.as_os_str(),
+        "-y".as_ref(),
+        sub.as_os_str(),
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(&sub).unwrap(),
+        "{1}{1}25.000\n{25}{50}Hello\n{75}{100}Second|line\n"
+    );
+
+    // MicroDVD -> MicroDVD with -c:s copy: frame numbers, cue text and the
+    // frame rate header survive.
+    let copied = dir.join("copied.sub");
+    run(&[
+        "-i".as_ref(),
+        sub.as_os_str(),
+        "-c:s".as_ref(),
+        "copy".as_ref(),
+        "-y".as_ref(),
+        copied.as_os_str(),
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(&copied).unwrap(),
+        "{1}{1}25.000\n{25}{50}Hello\n{75}{100}Second|line\n"
+    );
+
+    // -subfps is only forwarded to the MicroDVD muxer; the SRT muxer must
+    // not reject it.
+    run(&[
+        "-subfps".as_ref(),
+        "25".as_ref(),
+        "-i".as_ref(),
+        srt.as_os_str(),
+        "-y".as_ref(),
+        dir.join("again.srt").as_os_str(),
+    ]);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // End-to-end through the CLI binary: -vf colorspace
 // ---------------------------------------------------------------------------

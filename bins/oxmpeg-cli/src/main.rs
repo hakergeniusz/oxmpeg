@@ -398,7 +398,8 @@ pub struct CliOptions {
     /// input's start_time is not added to it.
     pub seek_timestamp: bool,
     pub frame_rate: Option<String>,
-    /// `-subfps`: fallback frame rate of a MicroDVD input.
+    /// `-subfps`: frame rate of a MicroDVD input without a frame rate header,
+    /// and of a MicroDVD output.
     pub subfps: Option<String>,
     /// `-ar` / `-sample_rate`: output audio sample rate.
     pub sample_rate: Option<u32>,
@@ -2144,7 +2145,9 @@ fn print_usage() {
     println!(
         "  -r, -framerate <rate>  output frame rate (N, N/D or N.N); before -i, the raw input rate"
     );
-    println!("  -subfps <rate>         frame rate of a MicroDVD input without a frame rate header");
+    println!(
+        "  -subfps <rate>         MicroDVD frame rate: fallback for an input without a header, frame rate for an output"
+    );
     println!("  -frames:v, -vframes <n> stop after n video frames");
     println!(
         "  -vf <chain>            video filter chain (hflip,vflip,crop,fade,transpose,pad,fps,setpts,format)"
@@ -3508,11 +3511,19 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
     let metadata = mapped_metadata(opts, &inputs, None)?;
     // Muxer options (-movflags ...) are applied before the header is written,
     // like FFmpeg's av_dict_set() on the output context.
-    let muxer_options: Vec<(String, String)> = if opts.movflags.is_empty() {
-        Vec::new()
-    } else {
-        vec![("movflags".to_string(), opts.movflags.join("+"))]
-    };
+    let mut muxer_options: Vec<(String, String)> = Vec::new();
+    if !opts.movflags.is_empty() {
+        muxer_options.push(("movflags".to_string(), opts.movflags.join("+")));
+    }
+    // `-subfps` is the MicroDVD frame rate for both directions: the demuxer
+    // reads headerless files at this rate and the muxer writes frames at it.
+    // Other muxers reject unknown options, so only forward it to MicroDVD.
+    if let Some(fps) = &opts.subfps
+        && format_registry::find_muxer_by_name(&format_name)
+            .is_some_and(|factory| factory.descriptor().name == "microdvd")
+    {
+        muxer_options.push(("subfps".to_string(), fps.clone()));
+    }
     let mut output = OutputContext::create_with_options_metadata_and_chapters(
         output_path,
         &format_name,
