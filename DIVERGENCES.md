@@ -71,8 +71,10 @@ is now bounded by ~1-3 MP3 frames. SNR exceeds 120 dB.
 encoder delay and padding, then trims via `trim_start`/`trim_end` on
 packets. Symphonia's MP4 demuxer does not natively support gapless, so
 this is handled in the oxmpeg adapter layer. Sample count difference vs
-FFmpeg is bounded by ~5 AAC frames. For raw ADTS AAC (no container),
-no trimming is applied (same as before).
+FFmpeg is bounded by ~5 AAC frames. For raw ADTS AAC (no container) the
+only priming signal is FAAC's version string in the first frame's fill
+element; the decoder trims one AAC frame for it exactly like FFmpeg's
+`decode_fill` (`avci->skip_samples = 1024`).
 
 ## Decoder Implementation Differences
 

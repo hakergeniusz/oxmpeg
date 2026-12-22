@@ -181,6 +181,11 @@ pub struct AacDecoder {
     /// Configured element count per element type, for `remap_tags`.
     elem_counts: [u8; 4],
     random_state: u32,
+    /// Remaining priming to drop from the decoded output, in output samples.
+    /// FFmpeg's `decode_fill` sets `avci->skip_samples = 1024` when a fill
+    /// element carries a "libfaac" version string, and `discard_samples`
+    /// consumes it from the decoded frames.
+    libfaac_skip: u32,
     output_queue: VecDeque<Frame>,
     draining: bool,
     time_base: Rational,
@@ -217,6 +222,7 @@ impl AacDecoder {
             remap_tags: false,
             elem_counts: [0; 4],
             random_state: 0x1f2e3d4c,
+            libfaac_skip: 0,
             output_queue: VecDeque::new(),
             draining: false,
             time_base: Rational::new(0, 1),
@@ -1047,6 +1053,8 @@ impl AacDecoder {
         let ext_type = br.get_bits(4);
         tracing::trace!(ext_type, cnt, ?che_prev, "extension payload");
         match ext_type {
+            // EXT_FILL: `decode_fill` looks for a libfaac version string.
+            0x0 => self.decode_fill(br, cnt),
             // EXT_SBR_DATA_CRC, EXT_SBR_DATA
             0xe | 0xd => {
                 let crc = ext_type == 0xe;
@@ -1067,11 +1075,58 @@ impl AacDecoder {
                     _ => br.skip_bits(8 * cnt - 4),
                 }
             }
-            // EXT_FILL, EXT_FILL_DATA, EXT_DATA_ELEMENT, EXT_DYNAMIC_RANGE and
+            // EXT_FILL_DATA, EXT_DATA_ELEMENT, EXT_DYNAMIC_RANGE and
             // anything unknown: skipped as in the C decoder.
             _ => br.skip_bits(8 * cnt - 4),
         }
         Ok(cnt)
+    }
+
+    /// `decode_fill`: read the fill payload and mark one frame of priming
+    /// when it carries a libfaac version string.
+    fn decode_fill(&mut self, br: &mut BitReader<'_>, cnt: usize) {
+        let mut len = 8 * cnt - 4;
+        if len < 13 + 7 * 8 {
+            br.skip_bits(len);
+            return;
+        }
+        br.skip_bits(13); // extension type
+        len -= 13;
+        let mut buf = [0u8; 256];
+        let mut i = 0;
+        while i + 1 < buf.len() && len >= 8 {
+            buf[i] = br.get_bits(8) as u8;
+            i += 1;
+            len -= 8;
+        }
+        br.skip_bits(len);
+        if libfaac_version(&buf[..i]).is_some() {
+            self.libfaac_skip = 1024;
+        }
+    }
+
+    /// Consume the `decode_fill` priming from the frames the packet produced,
+    /// like `discard_samples` does for `avci->skip_samples`: the count is in
+    /// output samples and is compared with each frame's `nb_samples`.
+    fn apply_libfaac_priming(&mut self, first: usize) {
+        let mut idx = first;
+        while self.libfaac_skip > 0 && idx < self.output_queue.len() {
+            let samples = self.output_queue[idx]
+                .audio()
+                .map_or(0, |audio| audio.nb_samples as usize);
+            if samples == 0 {
+                idx += 1;
+                continue;
+            }
+            let take = (self.libfaac_skip as usize).min(samples);
+            let keep = trim_audio_frame(&mut self.output_queue[idx], take, 0);
+            self.libfaac_skip -= take as u32;
+            if keep == 0 {
+                self.output_queue.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     /// Map a bitstream element tag to the configured element slot
@@ -1270,6 +1325,7 @@ impl Decoder for AacDecoder {
                 break;
             }
         }
+        self.apply_libfaac_priming(first_frame);
         apply_packet_trim(
             &mut self.output_queue,
             first_frame,
@@ -1293,6 +1349,7 @@ impl Decoder for AacDecoder {
     fn flush(&mut self) {
         self.output_queue.clear();
         self.draining = false;
+        self.libfaac_skip = 0;
         for sce in self.sce.iter_mut().flatten() {
             sce.saved = [0.0; 1536];
         }
@@ -1413,6 +1470,46 @@ fn decode_gain_control(br: &mut BitReader<'_>, ics: &Ics) {
             }
         }
     }
+}
+
+/// `sscanf(buf, "libfaac %d.%d", &major, &minor) == 2`: FAAC writes its
+/// encoder version into the fill element, and FFmpeg treats it as a marker
+/// for one frame of encoder priming.
+fn libfaac_version(buf: &[u8]) -> Option<(i64, i64)> {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let text = std::str::from_utf8(&buf[..end]).ok()?;
+    let rest = text.strip_prefix("libfaac")?;
+    let (major, rest) = sscanf_int(rest)?;
+    let rest = rest.strip_prefix('.')?;
+    let (minor, _) = sscanf_int(rest)?;
+    Some((major, minor))
+}
+
+/// One `%d` conversion: skip leading whitespace, then an optional sign and
+/// decimal digits. Returns the value and the unconverted remainder.
+fn sscanf_int(s: &str) -> Option<(i64, &str)> {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut sign = 1i64;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        if bytes[i] == b'-' {
+            sign = -1;
+        }
+        i += 1;
+    }
+    let start = i;
+    let mut value: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    Some((sign * value, &s[i..]))
 }
 
 /// Trim `start` samples from the front and `end` samples from the back of a
@@ -1934,6 +2031,88 @@ mod tests {
         apply_packet_trim(&mut queue, 1, 100, 0);
         assert_eq!(queue[0].audio().unwrap().nb_samples, 1024);
         assert_eq!(queue[1].audio().unwrap().nb_samples, 924);
+    }
+
+    #[test]
+    fn libfaac_fill_string_matches_sscanf() {
+        assert_eq!(libfaac_version(b"libfaac 1.28"), Some((1, 28)));
+        assert_eq!(libfaac_version(b"libfaac 1.0\0garbage"), Some((1, 0)));
+        assert_eq!(libfaac_version(b"libfaac1.2"), Some((1, 2)));
+        assert_eq!(libfaac_version(b"libfaac  -3.+4"), Some((-3, 4)));
+        assert_eq!(libfaac_version(b"libfaac"), None);
+        assert_eq!(libfaac_version(b"libfaac x.y"), None);
+        assert_eq!(libfaac_version(b"Lavf61.7.100"), None);
+    }
+
+    fn pack_bits(bits: &str) -> Vec<u8> {
+        bits.as_bytes()
+            .chunks(8)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u8, |byte, (i, &c)| byte | ((c - b'0') << (7 - i)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decode_fill_marks_libfaac_priming() {
+        let text = b"libfaac 1.28\0";
+        let mut bits = String::from("0000000000000"); // extension type field
+        for byte in text {
+            bits.push_str(&format!("{byte:08b}"));
+        }
+        while bits.len() % 8 != 0 {
+            bits.push('0');
+        }
+        let data = pack_bits(&bits);
+
+        let mut dec = AacDecoder::new();
+        let mut br = BitReader::new(&data);
+        dec.decode_fill(&mut br, data.len());
+        assert_eq!(dec.libfaac_skip, 1024);
+
+        // A non-libfaac fill leaves the priming untouched.
+        let mut dec = AacDecoder::new();
+        let mut bits = String::from("0000000000000");
+        for byte in b"Lavf61.7.100\0" {
+            bits.push_str(&format!("{byte:08b}"));
+        }
+        while bits.len() % 8 != 0 {
+            bits.push('0');
+        }
+        let data = pack_bits(&bits);
+        let mut br = BitReader::new(&data);
+        dec.decode_fill(&mut br, data.len());
+        assert_eq!(dec.libfaac_skip, 0);
+    }
+
+    #[test]
+    fn libfaac_priming_drops_one_frame() {
+        let mut dec = AacDecoder::new();
+        dec.output_queue.push_back(fltp_frame(1024));
+        dec.output_queue.push_back(fltp_frame(1024));
+        dec.libfaac_skip = 1024;
+        dec.apply_libfaac_priming(0);
+        assert_eq!(dec.output_queue.len(), 1);
+        assert_eq!(dec.output_queue[0].audio().unwrap().nb_samples, 1024);
+        assert_eq!(dec.libfaac_skip, 0);
+    }
+
+    #[test]
+    fn libfaac_priming_spans_and_keeps_earlier_frames() {
+        let mut dec = AacDecoder::new();
+        dec.output_queue.push_back(fltp_frame(1024));
+        dec.output_queue.push_back(fltp_frame(1024));
+        dec.output_queue.push_back(fltp_frame(1024));
+        dec.libfaac_skip = 1500;
+        dec.apply_libfaac_priming(1);
+        // The first frame is untouched; 1500 samples span the next two.
+        assert_eq!(dec.output_queue.len(), 2);
+        assert_eq!(dec.output_queue[0].audio().unwrap().nb_samples, 1024);
+        assert_eq!(dec.output_queue[1].audio().unwrap().nb_samples, 548);
+        assert_eq!(dec.libfaac_skip, 0);
     }
 
     #[test]
