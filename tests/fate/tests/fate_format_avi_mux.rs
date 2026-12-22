@@ -367,6 +367,105 @@ fn remux_fate_sample_roundtrips() {
     );
 }
 
+/// Every `strh` payload in a RIFF/AVI file, in file order.
+fn strh_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
+    fn walk(bytes: &[u8], start: usize, end: usize, out: &mut Vec<Vec<u8>>) {
+        let mut pos = start;
+        while pos + 8 <= end {
+            let tag = &bytes[pos..pos + 4];
+            let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let payload = pos + 8;
+            if tag == b"LIST" {
+                walk(bytes, payload + 4, payload + size, out);
+            } else if tag == b"strh" {
+                out.push(bytes[payload..payload + size].to_vec());
+            }
+            pos = payload + size + (size & 1);
+        }
+    }
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"AVI ");
+    let top_end = 8 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let mut out = Vec::new();
+    walk(bytes, 12, top_end, &mut out);
+    out
+}
+
+fn strh_u32(payload: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap())
+}
+
+/// `strh` fields for a video+audio AVI must match FFmpeg's byte for byte:
+/// `dwQuality` is -1 for every stream and `dwSampleSize` is `block_align` for
+/// audio (0 for video), the two fields this test was written for, plus the
+/// trailer-patched `dwLength`/`dwSuggestedBufferSize`.
+#[test]
+fn strh_matches_ffmpeg_for_av() {
+    if !common::require_interop_ffmpeg("ffmpeg") {
+        eprintln!("ffmpeg not available, skipping");
+        return;
+    }
+    let tmp = TempDir::new("avi_strh_compare");
+    let reference = tmp.path("oxmpeg_strh_reference.avi");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=32x24:rate=25:duration=0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=0.2",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "pcm_s16le",
+            "-ac",
+            "2",
+            "-bitexact",
+            &reference,
+        ])
+        .status()
+        .expect("failed to run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to write the reference AVI");
+
+    let (streams, packets) = demux_all(Path::new(&reference));
+    assert_eq!(streams.len(), 2);
+    let ours = tmp.path("oxmpeg_strh_remux.avi");
+    write_avi(&ours, &streams, &packets);
+
+    let reference_bytes = std::fs::read(&reference).unwrap();
+    let our_bytes = std::fs::read(&ours).unwrap();
+    let reference_strh = strh_payloads(&reference_bytes);
+    let our_strh = strh_payloads(&our_bytes);
+    assert_eq!(reference_strh.len(), 2, "one strh per stream");
+    assert_eq!(our_strh.len(), 2, "one strh per stream");
+    for (index, (theirs, ours)) in reference_strh.iter().zip(&our_strh).enumerate() {
+        assert_eq!(
+            theirs, ours,
+            "strh #{index} differs from FFmpeg's (field offsets: \
+             dwInitialFrames=16, dwScale=20, dwRate=24, dwLength=32, \
+             dwSuggestedBufferSize=36, dwQuality=40, dwSampleSize=44)"
+        );
+    }
+
+    // Spell out the fields this test targets, so a future regression points
+    // at the meaning and not just a byte offset.
+    for (index, payload) in our_strh.iter().enumerate() {
+        assert_eq!(strh_u32(payload, 40), u32::MAX, "strh #{index} dwQuality");
+    }
+    assert_eq!(strh_u32(&our_strh[0], 44), 0, "video dwSampleSize");
+    assert_eq!(
+        strh_u32(&our_strh[1], 44),
+        streams[1].codec_params.block_align,
+        "audio dwSampleSize is block_align"
+    );
+}
+
 fn fate_sample(relative: &str) -> Option<std::path::PathBuf> {
     let dir = std::env::var("FATE_SUITE").unwrap_or_else(|_| "fate-suite".to_string());
     let path = std::path::PathBuf::from(dir).join(relative);
