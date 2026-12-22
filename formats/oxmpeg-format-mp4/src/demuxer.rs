@@ -175,17 +175,25 @@ fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
         }
     }
 
-    // Step 4: Mark keyframes from stss (1-indexed).
-    // If stss is absent, all samples are keyframes.
+    // Step 4: Mark keyframes from stss, mirroring mov_build_index() in
+    // FFmpeg's mov.c. Entries are 1-indexed, but a table whose first entry is
+    // 0 is treated as 0-indexed (`key_off`), and the cursor advances only when
+    // an entry matches, so a malformed unsorted table marks the same samples
+    // FFmpeg would. If stss is absent (or present but empty), every sample is
+    // a sync sample (ISO/IEC 14496-12 8.6.6).
     if sync_samples.is_empty() {
         for s in &mut samples {
             s.is_keyframe = true;
         }
     } else {
-        for &sync_idx in sync_samples {
-            let idx = sync_idx.saturating_sub(1) as usize;
-            if idx < samples.len() {
-                samples[idx].is_keyframe = true;
+        let key_off = usize::from(sync_samples[0] > 0);
+        let mut stss_index = 0;
+        for (i, s) in samples.iter_mut().enumerate() {
+            if i + key_off == sync_samples[stss_index] as usize {
+                s.is_keyframe = true;
+                if stss_index + 1 < sync_samples.len() {
+                    stss_index += 1;
+                }
             }
         }
     }
@@ -2142,6 +2150,73 @@ mod tests {
             sdtp: &[0x20],
         });
         assert!(short.iter().all(|s| !s.is_disposable));
+    }
+
+    #[test]
+    fn test_sample_index_marks_stss_sync_samples() {
+        // Five samples, stss (1-indexed) at positions 1 and 4.
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let sync = [1u32, 4];
+        let samples = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &sync,
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert_eq!(
+            samples.iter().map(|s| s.is_keyframe).collect::<Vec<_>>(),
+            [true, false, false, true, false]
+        );
+
+        // Absent stss: every sample is a sync sample.
+        let absent = build_sample_index(&SampleTables {
+            stts: &stts,
+            stsc: &stsc,
+            fixed_sample_size: 0,
+            sample_sizes: &sizes,
+            chunk_offsets: &chunks,
+            sync_samples: &[],
+            ctts: &[],
+            sdtp: &[],
+        });
+        assert!(absent.iter().all(|s| s.is_keyframe));
+    }
+
+    #[test]
+    fn test_sample_index_stss_ffmpeg_quirks() {
+        let stts = [(5u32, 1u32)];
+        let stsc = [(1u32, 5u32, 1u32)];
+        let sizes = [10u32; 5];
+        let chunks = [100u64];
+        let build = |sync: &[u32]| {
+            build_sample_index(&SampleTables {
+                stts: &stts,
+                stsc: &stsc,
+                fixed_sample_size: 0,
+                sample_sizes: &sizes,
+                chunk_offsets: &chunks,
+                sync_samples: sync,
+                ctts: &[],
+                sdtp: &[],
+            })
+            .iter()
+            .map(|s| s.is_keyframe)
+            .collect::<Vec<_>>()
+        };
+
+        // mov_build_index() treats a table whose first entry is 0 as
+        // 0-indexed (key_off = 0), so [0, 3] marks samples 1 and 4.
+        assert_eq!(build(&[0, 3]), [true, false, false, true, false]);
+        // The stss cursor only advances on a match: an unsorted [4, 2] marks
+        // sample 4, then never finds the already-passed 2.
+        assert_eq!(build(&[4, 2]), [false, false, false, true, false]);
     }
 
     fn sample(dts: i64, duration: u32) -> SampleEntry {

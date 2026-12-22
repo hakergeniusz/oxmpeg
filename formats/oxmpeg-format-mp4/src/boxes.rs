@@ -984,7 +984,9 @@ pub fn parse_co64(io: &mut BufferedIo) -> Result<Vec<u64>> {
 pub fn parse_stss(io: &mut BufferedIo) -> Result<Vec<u32>> {
     let (_version, _flags) = read_full_box_header(io)?;
     let entry_count = io.read_u32be()? as usize;
-    let mut indices = Vec::with_capacity(entry_count);
+    // entry_count is untrusted: preallocating it would let a four-byte count
+    // of 0xFFFFFFFF request a 16 GiB allocation before any entry is read.
+    let mut indices = Vec::new();
     for _ in 0..entry_count {
         indices.push(io.read_u32be()?);
     }
@@ -1068,6 +1070,36 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(&entries[0].fourcc, b"s263");
         assert_eq!(&entries[1].fourcc, b"mp4v");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn parse_stss_reads_entries_and_rejects_truncation() {
+        // Full box header, entry_count 2, entries 1 and 4.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        payload.extend_from_slice(&2u32.to_be_bytes()); // entry_count
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&4u32.to_be_bytes());
+
+        let path = std::env::temp_dir().join("oxmpeg_parse_stss.bin");
+        std::fs::write(&path, &payload).unwrap();
+        {
+            let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            assert_eq!(parse_stss(&mut io).unwrap(), vec![1, 4]);
+        }
+
+        // An untrusted entry count must not drive the allocation: only
+        // entries that are actually present are read, and truncation errors.
+        let mut hostile = 0u32.to_be_bytes().to_vec(); // version + flags
+        hostile.extend_from_slice(&u32::MAX.to_be_bytes()); // entry_count
+        hostile.extend_from_slice(&7u32.to_be_bytes()); // one entry
+        std::fs::write(&path, &hostile).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        assert!(parse_stss(&mut io).is_err());
 
         std::fs::remove_file(&path).ok();
     }
