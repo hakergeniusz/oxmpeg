@@ -6,18 +6,26 @@
 // already reconstructed picture, exactly like the decoder's, so the encoder's
 // prediction matches the decoder's bit for bit.
 //
-// Only the non-directional modes the M4 writer selects are implemented:
-// DC_PRED, V_PRED, H_PRED, SMOOTH_PRED and PAETH_PRED. V and H carry an
-// angle-delta syntax element in the bitstream; the writer always codes a
-// delta of zero, for which the specification reduces the directional
-// predictor to a plain vertical or horizontal copy.
+// Only the non-directional modes the writer selects are implemented:
+// DC_PRED, V_PRED, H_PRED, SMOOTH_PRED, SMOOTH_V_PRED, SMOOTH_H_PRED and
+// PAETH_PRED. V and H carry an angle-delta syntax element in the bitstream;
+// the writer always codes a delta of zero, for which the specification
+// reduces the directional predictor to a plain vertical or horizontal copy.
 //
 // LGPL-2.1-or-later, same as FFmpeg.
 
-use crate::cdf::{DC_PRED, H_PRED, PAETH_PRED, SMOOTH_PRED, V_PRED};
+use crate::cdf::{DC_PRED, H_PRED, PAETH_PRED, SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED, V_PRED};
 
 /// Modes the writer may select, in the order tried by the RD search.
-pub(crate) const CANDIDATE_MODES: [usize; 5] = [DC_PRED, V_PRED, H_PRED, SMOOTH_PRED, PAETH_PRED];
+pub(crate) const CANDIDATE_MODES: [usize; 7] = [
+    DC_PRED,
+    V_PRED,
+    H_PRED,
+    SMOOTH_PRED,
+    SMOOTH_V_PRED,
+    SMOOTH_H_PRED,
+    PAETH_PRED,
+];
 
 /// dav1d's `dav1d_sm_weights`: the weights for a size `n` block start at
 /// index `n` and run for `n` entries.
@@ -218,6 +226,28 @@ pub(crate) fn predict(mode: usize, w: usize, h: usize, e: &Edges, dst: &mut [u8]
                 }
             }
         }
+        SMOOTH_V_PRED => {
+            let weights_ver = &SM_WEIGHTS[h..2 * h];
+            let bottom = e.left[h - 1];
+            for y in 0..h {
+                for x in 0..w {
+                    let pred = weights_ver[y] as u32 * e.above[x] as u32
+                        + (256 - weights_ver[y] as u32) * bottom as u32;
+                    dst[y * w + x] = ((pred + 128) >> 8) as u8;
+                }
+            }
+        }
+        SMOOTH_H_PRED => {
+            let weights_hor = &SM_WEIGHTS[w..2 * w];
+            let right = e.above[w - 1];
+            for y in 0..h {
+                for x in 0..w {
+                    let pred = weights_hor[x] as u32 * e.left[y] as u32
+                        + (256 - weights_hor[x] as u32) * right as u32;
+                    dst[y * w + x] = ((pred + 128) >> 8) as u8;
+                }
+            }
+        }
         PAETH_PRED => {
             if e.have_top && e.have_left {
                 let topleft = e.topleft as i32;
@@ -331,6 +361,37 @@ mod tests {
         assert_eq!(dst[63], 128);
         // Off the diagonal the weighting is asymmetric and not 128.
         assert_ne!(dst[1], dst[8]);
+    }
+
+    #[test]
+    fn smooth_v_interpolates_top_and_bottom() {
+        // Top edge 0, left edge 255: at y = 0 the weight is 255, so the pixel
+        // is almost the top sample: (255*0 + 1*255 + 128) >> 8 = 1. At y = 7
+        // it is 32, so mostly the bottom sample.
+        let e = edges(&[0; 8], &[255; 8], 128);
+        let mut dst = [0u8; 64];
+        predict(SMOOTH_V_PRED, 8, 8, &e, &mut dst);
+        assert_eq!(dst[0], 1);
+        assert!(dst[7 * 8] > 200, "bottom row leans to the left edge");
+        // Constant along x.
+        for y in 0..8 {
+            assert!(dst[y * 8..(y + 1) * 8].iter().all(|&p| p == dst[y * 8]));
+        }
+    }
+
+    #[test]
+    fn smooth_h_interpolates_left_and_right() {
+        let e = edges(&[255; 8], &[0; 8], 128);
+        let mut dst = [0u8; 64];
+        predict(SMOOTH_H_PRED, 8, 8, &e, &mut dst);
+        // Same one-ulp rounding as SMOOTH_V at x = 0: weight 255 on the left
+        // sample (0), so (255*0 + 1*255 + 128) >> 8 = 1.
+        assert_eq!(dst[0], 1);
+        assert!(dst[7] > 200, "right column leans to the top edge");
+        // Constant along y.
+        for x in 0..8 {
+            assert!(dst.iter().skip(x).step_by(8).all(|&p| p == dst[x]));
+        }
     }
 
     #[test]

@@ -155,35 +155,105 @@ fn inv_dct16(c: &mut [i32], stride: usize) {
     c[15 * stride] = t0 - t15a;
 }
 
-/// A separable forward/inverse transform pair of `N` points, derived from
-/// one of the specification's inverse DCT stages.
+/// The 8-point inverse ADST stage, without the intermediate clipping the
+/// decoder applies (the basis measurement runs at a small amplitude, so the
+/// unclipped butterfly is the exact linear map).
+fn inv_adst8_plain(c: &mut [i32], stride: usize) {
+    let in0 = c[0];
+    let in1 = c[stride];
+    let in2 = c[2 * stride];
+    let in3 = c[3 * stride];
+    let in4 = c[4 * stride];
+    let in5 = c[5 * stride];
+    let in6 = c[6 * stride];
+    let in7 = c[7 * stride];
+
+    let t0a = (((4076 - 4096) * in7 + 401 * in0 + 2048) >> 12) + in7;
+    let t1a = ((401 * in7 - (4076 - 4096) * in0 + 2048) >> 12) - in0;
+    let t2a = (((3612 - 4096) * in5 + 1931 * in2 + 2048) >> 12) + in5;
+    let t3a = ((1931 * in5 - (3612 - 4096) * in2 + 2048) >> 12) - in2;
+    let mut t4a = (1299 * in3 + 1583 * in4 + 1024) >> 11;
+    let mut t5a = (1583 * in3 - 1299 * in4 + 1024) >> 11;
+    let mut t6a = ((1189 * in1 + (3920 - 4096) * in6 + 2048) >> 12) + in6;
+    let mut t7a = (((3920 - 4096) * in1 - 1189 * in6 + 2048) >> 12) + in1;
+
+    let t0 = t0a + t4a;
+    let t1 = t1a + t5a;
+    let mut t2 = t2a + t6a;
+    let mut t3 = t3a + t7a;
+    let t4 = t0a - t4a;
+    let t5 = t1a - t5a;
+    let mut t6 = t2a - t6a;
+    let mut t7 = t3a - t7a;
+
+    t4a = (((3784 - 4096) * t4 + 1567 * t5 + 2048) >> 12) + t4;
+    t5a = ((1567 * t4 - (3784 - 4096) * t5 + 2048) >> 12) - t5;
+    t6a = (((3784 - 4096) * t7 - 1567 * t6 + 2048) >> 12) + t7;
+    t7a = ((1567 * t7 + (3784 - 4096) * t6 + 2048) >> 12) + t6;
+
+    c[0] = t0 + t2;
+    c[7 * stride] = -(t1 + t3);
+    t2 = t0 - t2;
+    t3 = t1 - t3;
+    c[stride] = -(t4a + t6a);
+    c[6 * stride] = t5a + t7a;
+    t6 = t4a - t6a;
+    t7 = t5a - t7a;
+    c[3 * stride] = -(((t2 + t3) * 181 + 128) >> 8);
+    c[4 * stride] = ((t2 - t3) * 181 + 128) >> 8;
+    c[2 * stride] = ((t6 + t7) * 181 + 128) >> 8;
+    c[5 * stride] = -(((t6 - t7) * 181 + 128) >> 8);
+}
+
+/// A separable forward transform of `N` points, derived from the AV1 inverse
+/// transform stages of its two directions.
+///
+/// The AV1 2D inverse transform composes a first 1D stage along the output
+/// rows and a second along the output columns (and writes the result
+/// transposed), so the forward needs one basis per direction, not one shared
+/// basis.
 pub(crate) struct Dct<const N: usize> {
-    /// 1D inverse DCT matrix, `basis[i][k]`.
-    basis: [[f64; N]; N],
-    /// Squared norm of each 1D basis vector.
-    norm: [f64; N],
+    /// 1D inverse transform matrix of the first stage, `basis_col[i][k]`.
+    basis_col: [[f64; N]; N],
+    /// 1D inverse transform matrix of the second stage, `basis_row[j][k]`.
+    basis_row: [[f64; N]; N],
+    /// Squared norm of each first-stage basis vector.
+    norm_col: [f64; N],
+    /// Squared norm of each second-stage basis vector.
+    norm_row: [f64; N],
     /// Gain of the integer inverse pipeline the forward inverts.
     scale: f64,
 }
 
 impl<const N: usize> Dct<N> {
-    /// Build the transform from its 1D inverse stage. Cheap: `N` evaluations
-    /// of the butterfly.
-    fn build(one_d: fn(&mut [i32], usize), scale: f64) -> Self {
-        let mut basis = [[0.0; N]; N];
-        for k in 0..N {
-            let mut c = [0i32; N];
-            c[k] = PROBE;
-            one_d(&mut c, 1);
-            for i in 0..N {
-                basis[i][k] = c[i] as f64 / PROBE as f64;
+    /// Build the transform from its two 1D inverse stages. Cheap: `2 * N`
+    /// evaluations of the butterflies.
+    fn build(col: fn(&mut [i32], usize), row: fn(&mut [i32], usize), scale: f64) -> Self {
+        let measure = |one_d: fn(&mut [i32], usize)| {
+            let mut basis = [[0.0; N]; N];
+            for k in 0..N {
+                let mut c = [0i32; N];
+                c[k] = PROBE;
+                one_d(&mut c, 1);
+                for i in 0..N {
+                    basis[i][k] = c[i] as f64 / PROBE as f64;
+                }
             }
+            let mut norm = [0.0; N];
+            for k in 0..N {
+                norm[k] = (0..N).map(|i| basis[i][k] * basis[i][k]).sum();
+            }
+            (basis, norm)
+        };
+        let (basis_col, norm_col) = measure(col);
+        let (basis_row, norm_row) = measure(row);
+        Self {
+            basis_col,
+            basis_row,
+            norm_col,
+            norm_row,
+            scale,
         }
-        let mut norm = [0.0; N];
-        for k in 0..N {
-            norm[k] = (0..N).map(|i| basis[i][k] * basis[i][k]).sum();
-        }
-        Self { basis, norm, scale }
     }
 
     /// Forward 2D transform of an `N` x `N` residual block (row-major).
@@ -198,14 +268,14 @@ impl<const N: usize> Dct<N> {
     /// therefore solves for the coefficients of the transposed residual.
     pub(crate) fn forward(&self, residual: &[f64]) -> Vec<f64> {
         assert_eq!(residual.len(), N * N);
-        // tmp = B^T R^T B
+        // tmp = B_col^T R^T B_row
         let mut tmp = [0.0f64; 256];
         for k1 in 0..N {
             for k2 in 0..N {
                 let mut sum = 0.0;
                 for i in 0..N {
                     for j in 0..N {
-                        sum += self.basis[i][k1] * residual[j * N + i] * self.basis[j][k2];
+                        sum += self.basis_col[i][k1] * residual[j * N + i] * self.basis_row[j][k2];
                     }
                 }
                 tmp[k1 * N + k2] = sum;
@@ -216,7 +286,8 @@ impl<const N: usize> Dct<N> {
         let mut out = vec![0.0; N * N];
         for k1 in 0..N {
             for k2 in 0..N {
-                out[k1 * N + k2] = self.scale * tmp[k1 * N + k2] / (self.norm[k1] * self.norm[k2]);
+                out[k1 * N + k2] =
+                    self.scale * tmp[k1 * N + k2] / (self.norm_col[k1] * self.norm_row[k2]);
             }
         }
         out
@@ -234,7 +305,7 @@ impl<const N: usize> Dct<N> {
                 let mut sum = 0.0;
                 for k1 in 0..N {
                     for k2 in 0..N {
-                        sum += coeff[k1 * N + k2] * self.basis[i][k1] * self.basis[j][k2];
+                        sum += coeff[k1 * N + k2] * self.basis_col[i][k1] * self.basis_row[j][k2];
                     }
                 }
                 // The decoder writes (B C B^T)[j][i] to pixel (i, j).
@@ -253,14 +324,26 @@ pub(crate) type Dct16 = Dct<16>;
 impl Dct8 {
     /// Build the 8x8 transform (intermediate shift 1, so scale 32).
     pub(crate) fn new() -> Self {
-        Self::build(inv_dct8, 32.0)
+        Self::build(inv_dct8, inv_dct8, 32.0)
+    }
+    /// Build the 8x8 forward matching one inverse transform type.
+    pub(crate) fn for_tx(tx: crate::itx::Tx8Type) -> Self {
+        use crate::itx::Tx8Type;
+        match tx {
+            Tx8Type::DctDct => Self::new(),
+            // dav1d's naming is flipped relative to the pass order: ADST_DCT
+            // runs the DCT first (columns) and the ADST second (rows).
+            Tx8Type::AdstDct => Self::build(inv_dct8, inv_adst8_plain, 32.0),
+            Tx8Type::DctAdst => Self::build(inv_adst8_plain, inv_dct8, 32.0),
+            Tx8Type::AdstAdst => Self::build(inv_adst8_plain, inv_adst8_plain, 32.0),
+        }
     }
 }
 
 impl Dct16 {
     /// Build the 16x16 transform (intermediate shift 2, so scale 64).
     pub(crate) fn new() -> Self {
-        Self::build(inv_dct16, 64.0)
+        Self::build(inv_dct16, inv_dct16, 64.0)
     }
 }
 
@@ -275,11 +358,11 @@ mod tests {
     fn dc_basis_is_flat() {
         let dct = Dct16::new();
         for i in 0..16 {
-            assert!((dct.basis[i][0] - 181.0 / 256.0).abs() < 1e-3);
+            assert!((dct.basis_col[i][0] - 181.0 / 256.0).abs() < 1e-3);
         }
         let dct = Dct8::new();
         for i in 0..8 {
-            assert!((dct.basis[i][0] - 181.0 / 256.0).abs() < 1e-3);
+            assert!((dct.basis_col[i][0] - 181.0 / 256.0).abs() < 1e-3);
         }
     }
 
@@ -290,13 +373,54 @@ mod tests {
         let dct = Dct16::new();
         for k1 in 0..16 {
             for k2 in 0..16 {
-                let dot: f64 = (0..16).map(|i| dct.basis[i][k1] * dct.basis[i][k2]).sum();
-                let expected = if k1 == k2 { dct.norm[k1] } else { 0.0 };
+                let dot: f64 = (0..16)
+                    .map(|i| dct.basis_col[i][k1] * dct.basis_col[i][k2])
+                    .sum();
+                let expected = if k1 == k2 { dct.norm_col[k1] } else { 0.0 };
                 assert!(
-                    (dot - expected).abs() < 0.02 * dct.norm[k1].max(dct.norm[k2]),
+                    (dot - expected).abs() < 0.02 * dct.norm_col[k1].max(dct.norm_col[k2]),
                     "k1={k1} k2={k2} dot={dot} expected={expected}"
                 );
             }
+        }
+    }
+
+    /// Every ADST-bearing chroma transform type is calibrated to the integer
+    /// inverse: quantise a ramp, reconstruct, and compare with the source.
+    #[test]
+    fn adst_forwards_match_integer_inverse_8x8() {
+        use crate::itx::{Tx8Type, itxfm_add_8x8};
+        for tx in [Tx8Type::AdstDct, Tx8Type::DctAdst, Tx8Type::AdstAdst] {
+            let mut residual = [0.0f64; 64];
+            for i in 0..8 {
+                for j in 0..8 {
+                    residual[i * 8 + j] = (j as f64 - 4.0) * 6.0 + (i as f64 - 3.0) * 5.0;
+                }
+            }
+            let coeff = Dct8::for_tx(tx).forward(&residual);
+            let mut dequant = [0i32; 64];
+            for (k, d) in dequant.iter_mut().enumerate() {
+                let dq = if k == 0 { 24 } else { 27 };
+                *d = (coeff[k] / dq as f64).round() as i32 * dq;
+            }
+            let mut eob = 0;
+            for i in (1..64).rev() {
+                if dequant[crate::coef::SCAN_8X8[i] as usize] != 0 {
+                    eob = i;
+                    break;
+                }
+            }
+            let mut dst = [128u8; 64];
+            itxfm_add_8x8(&mut dst, 8, &dequant, eob, tx);
+            let mut max_err = 0.0f64;
+            for i in 0..64 {
+                let want = (128.0 + residual[i]).clamp(0.0, 255.0);
+                max_err = max_err.max((dst[i] as f64 - want).abs());
+            }
+            assert!(
+                max_err < 4.0,
+                "tx {tx:?}: max reconstruction error {max_err}"
+            );
         }
     }
 

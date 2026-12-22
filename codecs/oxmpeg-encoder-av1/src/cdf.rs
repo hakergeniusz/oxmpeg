@@ -38,7 +38,11 @@ pub(crate) const DC_PRED: usize = 0;
 pub(crate) const V_PRED: usize = 1;
 pub(crate) const H_PRED: usize = 2;
 pub(crate) const SMOOTH_PRED: usize = 9;
+pub(crate) const SMOOTH_V_PRED: usize = 10;
+pub(crate) const SMOOTH_H_PRED: usize = 11;
 pub(crate) const PAETH_PRED: usize = 12;
+/// `CFL_PRED`: the chroma-from-luma mode, the last `uv_mode` symbol.
+pub(crate) const CFL_PRED: usize = 13;
 /// Partition types in the specification's order (`partition` enum).
 pub(crate) const PARTITION_NONE: usize = 0;
 /// `PARTITION_SPLIT`: four quadrants.
@@ -275,6 +279,39 @@ pub(crate) const UV_MODE: [[[u16; 16]; 13]; 2] = [
     ],
 ];
 
+/// `cfl_sign_cdf`, 8 symbols: the joint sign of the two CFL alphas
+/// (`signU * 3 + signV`, coded minus one).
+pub(crate) const CFL_SIGN: [u16; 8] = cdf!(1418, 2123, 13340, 18405, 26972, 28343, 32294);
+
+/// `cfl_alpha_cdf[ctx]`, 16 symbols: the magnitude minus one of one plane's
+/// CFL alpha. The context is `(sign - 1) * 3 + other_sign`.
+pub(crate) const CFL_ALPHA: [[u16; 16]; 6] = [
+    cdf!(
+        7637, 20719, 31401, 32481, 32657, 32688, 32692, 32696, 32700, 32704, 32708, 32712, 32716,
+        32720, 32724,
+    ),
+    cdf!(
+        14365, 23603, 28135, 31168, 32167, 32395, 32487, 32573, 32620, 32647, 32668, 32672, 32676,
+        32680, 32684,
+    ),
+    cdf!(
+        11532, 22380, 28445, 31360, 32349, 32523, 32584, 32649, 32673, 32677, 32681, 32685, 32689,
+        32693, 32697,
+    ),
+    cdf!(
+        26990, 31402, 32282, 32571, 32692, 32696, 32700, 32704, 32708, 32712, 32716, 32720, 32724,
+        32728, 32732,
+    ),
+    cdf!(
+        17248, 26058, 28904, 30608, 31305, 31877, 32126, 32321, 32394, 32464, 32516, 32560, 32576,
+        32593, 32622,
+    ),
+    cdf!(
+        14738, 21678, 25779, 27901, 29024, 30302, 30980, 31843, 32144, 32413, 32520, 32594, 32622,
+        32656, 32660,
+    ),
+];
+
 pub(crate) const TXSZ: [[[u16; 4]; 3]; 4] = [
     [[12800, 0, 0, 0], [12800, 0, 0, 0], [8448, 0, 0, 0]],
     [
@@ -452,6 +489,10 @@ mod tests {
             for table in max {
                 check(table);
             }
+        }
+        check(&CFL_SIGN);
+        for table in &CFL_ALPHA {
+            check(table);
         }
         for min in &TXTP_INTRA2 {
             for table in min {
