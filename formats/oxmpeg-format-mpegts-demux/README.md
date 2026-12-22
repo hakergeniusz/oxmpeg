@@ -18,6 +18,12 @@ Pure-Rust MPEG-2 Transport Stream demuxer:
   `InputContext::program_events()`, deduplicated per service/event id
 - PID-to-stream mapping with stream-type to `CodecId` conversion (H264, HEVC,
   MPEG-2 video, MP3, AAC/AC3, AV1/Opus via registration descriptors)
+- ATSC A/65 caption service descriptors (0x86) on PMT elementary streams: each
+  announced CEA-608/708 service is stored as `caption_service_<n>` stream
+  metadata (`language`, `digital_cc`, `cc_number`, `easy_reader`,
+  `wide_aspect_ratio`), and a private-data (0x06) caption stream is mapped to
+  the CEA-608/CEA-708 codec. Stream type 0x86 (SCTE-35) is not a caption
+  stream.
 - PES assembly with PTS/DTS extraction, PES length handling and padding skip
 - `Demuxer` trait (`read_header`/`read_packet`/`seek`), `DemuxerFactory` and
   `inventory::submit!` registration under the name `mpegts`
