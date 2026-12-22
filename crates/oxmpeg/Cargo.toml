@@ -191,6 +191,7 @@ full = [
     "avi-mux",
     "mpegts-demux",
     "mpegts-mux",
+    "hls",
     "matroska-mux",
     "rawvideo",
     "filter-graph",
@@ -212,6 +213,7 @@ full = [
     "dep:oxmpeg-codec-gif",
     "dep:oxmpeg-format-gif",
 ]
+hls = ["dep:oxmpeg-format-hls"]
 
 [dependencies]
 # Framework crates (always present).
@@ -312,6 +314,7 @@ oxmpeg-format-avi-demux = { workspace = true, optional = true }
 oxmpeg-format-avi-mux = { workspace = true, optional = true }
 oxmpeg-format-mpegts-demux = { workspace = true, optional = true }
 oxmpeg-format-mpegts-mux = { workspace = true, optional = true }
+oxmpeg-format-hls = { workspace = true, optional = true }
 oxmpeg-format-matroska-mux = { workspace = true, optional = true }
 oxmpeg-format-rawvideo = { workspace = true, optional = true }
 oxmpeg-format-mjpeg-demux = { workspace = true, optional = true }
