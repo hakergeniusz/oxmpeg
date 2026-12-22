@@ -7,9 +7,9 @@
 //! `mpegaudioenc.c` (LGPL-2.1-or-later), and the Layer III bitstream syntax of
 //! `mpegaudiodec_template.c` read in reverse.
 //!
-//! Scope: MPEG-1 (44.1/48/32 kHz), mono and stereo, CBR, long blocks, no
-//! joint stereo, and a first-cut psychoacoustic model with per-band
-//! scalefactors.  See the crate README for the gaps against a production
+//! Scope: MPEG-1 (44.1/48/32 kHz), mono and stereo, CBR, long blocks, M/S
+//! and intensity joint stereo, and a first-cut psychoacoustic model with
+//! per-band scalefactors.  See the crate README for the gaps against a production
 //! encoder.
 
 mod bitwriter;
