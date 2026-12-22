@@ -35,7 +35,7 @@ vp8 = ["dep:oxmpeg-codec-vp8"]
 vp8-encoder = ["dep:oxmpeg-encoder-vp8"]
 vp9 = ["dep:oxmpeg-codec-vp9"]
 vp9-encoder = ["dep:oxmpeg-encoder-vp9"]
-mjpeg = ["dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux"]
+mjpeg = ["dep:oxmpeg-codec-mjpeg", "dep:oxmpeg-format-mjpeg-demux", "dep:oxmpeg-format-mjpeg-mux"]
 mjpeg-encoder = ["dep:oxmpeg-encoder-mjpeg"]
 webp = ["dep:oxmpeg-codec-webp", "dep:oxmpeg-format-webp"]
 png = ["dep:oxmpeg-codec-png", "dep:oxmpeg-format-png"]
@@ -318,6 +318,7 @@ oxmpeg-format-hls = { workspace = true, optional = true }
 oxmpeg-format-matroska-mux = { workspace = true, optional = true }
 oxmpeg-format-rawvideo = { workspace = true, optional = true }
 oxmpeg-format-mjpeg-demux = { workspace = true, optional = true }
+oxmpeg-format-mjpeg-mux = { workspace = true, optional = true }
 oxmpeg-format-webp = { workspace = true, optional = true }
 oxmpeg-format-png = { workspace = true, optional = true }
 

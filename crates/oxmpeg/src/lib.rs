@@ -244,6 +244,8 @@ use oxmpeg_format_ivf_mux as _;
 use oxmpeg_format_matroska_mux as _;
 #[cfg(feature = "mjpeg")]
 use oxmpeg_format_mjpeg_demux as _;
+#[cfg(feature = "mjpeg")]
+use oxmpeg_format_mjpeg_mux as _;
 #[cfg(feature = "mp2-mux")]
 use oxmpeg_format_mp2_mux as _;
 #[cfg(feature = "mp3-demux")]
