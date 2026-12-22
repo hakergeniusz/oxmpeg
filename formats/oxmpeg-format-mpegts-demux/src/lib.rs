@@ -1195,6 +1195,20 @@ mod tests {
         section(constants::PMT_TID, 1, &body)
     }
 
+    /// PMT whose stream entries carry raw ES descriptors.
+    fn pmt_with_es_info(entries: &[(u8, u16, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
+        body.extend_from_slice(&0xf000u16.to_be_bytes()); // program_info_length
+        for &(st, pid, desc) in entries {
+            body.push(st);
+            body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
+            body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+            body.extend_from_slice(desc);
+        }
+        section(constants::PMT_TID, 1, &body)
+    }
+
     fn pes(stream_id: u8, pts: i64, payload: &[u8]) -> Vec<u8> {
         let mut p = vec![0, 0, 1, stream_id];
         let total = 8 + payload.len();
@@ -1444,6 +1458,32 @@ mod tests {
             stream_type_to_codec(stream_type::AUDIO_AAC, 0, 0).0,
             CodecId::Aac
         );
+    }
+
+    #[test]
+    fn av1_registration_descriptor_creates_stream() {
+        // A DVB AV1 stream: private data (0x06) plus an "AV01" registration
+        // descriptor in the PMT ES info.
+        let av1_desc = [
+            constants::descriptor::REGISTRATION,
+            4,
+            b'A',
+            b'V',
+            b'0',
+            b'1',
+        ];
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            0x1000,
+            &pmt_with_es_info(&[(constants::stream_type::PRIVATE_DATA, 0x100, &av1_desc)]),
+        ));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Av1);
+        assert_eq!(header.streams[0].codec_params.media_type, MediaType::Video);
     }
 
     #[test]
