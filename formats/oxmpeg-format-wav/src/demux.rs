@@ -19,9 +19,10 @@ use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::sample_format::SampleFormat;
+use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::{
-    Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX, ProbeData,
-    SeekFlags, Stream,
+    Chapter, Demuxer, DemuxerHeader, InputFormatDescriptor, InputFormatFlags, PROBE_SCORE_MAX,
+    ProbeData, SeekFlags, Stream,
 };
 use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
@@ -73,6 +74,10 @@ enum ChunkKind {
     Fact,
     Disp,
     Inst,
+    /// `cue `: cue points whose sample offsets become chapters.
+    Cue,
+    /// `LIST`: `adtl` sub-chunks carry the `labl` chapter titles.
+    List,
     Other,
 }
 
@@ -619,6 +624,7 @@ impl Demuxer for WavDemuxer {
         // or after the audio payload in RF64 files, so they are collected
         // here.
         let mut metadata = Metadata::new();
+        let mut chapters: Vec<Chapter> = Vec::new();
 
         loop {
             // Read the chunk id and size. RIFF-family chunks use a 4-byte tag
@@ -655,10 +661,16 @@ impl Demuxer for WavDemuxer {
                     Err(Error::Eof) => break,
                     Err(e) => return Err(e),
                 };
-                let size_u32 = if self.big_endian {
-                    io.read_u32be()?
+                let size_u32 = match if self.big_endian {
+                    io.read_u32be()
                 } else {
-                    io.read_u32le()?
+                    io.read_u32le()
+                } {
+                    Ok(v) => v,
+                    // wav_read_header() treats trailing bytes after 'data' as
+                    // EOF, not as an error.
+                    Err(Error::Eof) if got_data => break,
+                    Err(e) => return Err(e),
                 };
                 let kind = match &chunk_tag {
                     b"fmt " => ChunkKind::Fmt,
@@ -666,6 +678,8 @@ impl Demuxer for WavDemuxer {
                     b"fact" => ChunkKind::Fact,
                     b"DISP" => ChunkKind::Disp,
                     b"inst" => ChunkKind::Inst,
+                    b"cue " => ChunkKind::Cue,
+                    b"LIST" | b"list" => ChunkKind::List,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -742,13 +756,12 @@ impl Demuxer for WavDemuxer {
                 self.data_offset = data_ofs;
                 self.data_end = data_ofs.saturating_add(data_size);
                 got_data = true;
-                // wav_read_header(): RF64 keeps scanning past 'data' (the
-                // real size is only known from ds64, and trailing chunks
-                // such as 'fact' or a late 'fmt ' still count); BW64 stops
-                // unless the 32-bit size field is set. Plain RIFF keeps the
-                // old behavior and stops here: some files carry junk chunks
-                // after data.
-                if !(rf64 && io.is_seekable() && (!bw64 || raw_size != 0)) {
+                // wav_read_header() keeps scanning past 'data' when the
+                // stream is seekable and the data size is known: trailing
+                // chunks ('cue ', 'LIST', a late 'fmt ' or 'fact') still
+                // count. BW64 stops unless the 32-bit size field is set.
+                // Wave64 has its own GUID-based reader that stops at data.
+                if self.w64 || !io.is_seekable() || (!(rf64 && !bw64) && raw_size == 0) {
                     break;
                 }
             } else if kind == ChunkKind::Inst {
@@ -784,6 +797,90 @@ impl Demuxer for WavDemuxer {
                     && let Ok(data) = io.read_bytes(payload_size as usize)
                 {
                     metadata.set(DISP_KEY, encode_hex(&data));
+                }
+            } else if kind == ChunkKind::Cue {
+                // wav_read_header(): each cue point is a 24-byte entry; the
+                // last field is the sample offset that becomes the chapter
+                // start. Fields are little-endian even in RIFX files.
+                if payload_size >= 4 && got_fmt && self.sample_rate > 0 {
+                    let nb_cues = io.read_u32le()?;
+                    if payload_size >= u64::from(nb_cues) * 24 + 4 {
+                        let time_base = Rational::new(1, self.sample_rate as i32);
+                        for _ in 0..nb_cues {
+                            let id = io.read_u32le()?;
+                            io.skip(16)?;
+                            let offset = io.read_u32le()?;
+                            chapters.push(Chapter::new(
+                                i64::from(id),
+                                time_base,
+                                i64::from(offset),
+                                NOPTS_VALUE,
+                            ));
+                        }
+                    }
+                }
+            } else if kind == ChunkKind::List {
+                // wav_read_header(): LIST adtl holds 'labl' labels keyed by
+                // cue point id; FFmpeg only applies them to chapters that the
+                // earlier cue chunk created.
+                if payload_size >= 4 {
+                    let list_type = io.read_u32le()?;
+                    if list_type == u32::from_le_bytes(*b"adtl") {
+                        let list_end = next_tag_ofs;
+                        loop {
+                            let pos = io.tell()?;
+                            if chapters.is_empty() || pos >= list_end {
+                                break;
+                            }
+                            let sub_tag = match io.read_u32le() {
+                                Ok(t) => t,
+                                Err(_) => break,
+                            };
+                            if sub_tag != u32::from_le_bytes(*b"labl") {
+                                break;
+                            }
+                            let sub_size = match io.read_u32le() {
+                                Ok(s) => s,
+                                Err(_) => break,
+                            };
+                            if sub_size < 5 {
+                                break;
+                            }
+                            let id = match io.read_u32le() {
+                                Ok(id) => id,
+                                Err(_) => break,
+                            };
+                            // avio_get_str(): keep 511 chars, consume through
+                            // the NUL within the remaining sub-chunk bytes.
+                            let maxlen = sub_size - 4;
+                            let mut label = Vec::new();
+                            let mut read = 0;
+                            while read < maxlen {
+                                let c = match io.read_u8() {
+                                    Ok(c) => c,
+                                    Err(_) => break,
+                                };
+                                read += 1;
+                                if c == 0 {
+                                    break;
+                                }
+                                if label.len() < 511 {
+                                    label.push(c);
+                                }
+                            }
+                            let title = String::from_utf8_lossy(&label).into_owned();
+                            for chapter in &mut chapters {
+                                if chapter.id == i64::from(id) {
+                                    chapter.set_title(title);
+                                    break;
+                                }
+                            }
+                            // avio_skip(pb, avio_tell(pb) & 1): word alignment.
+                            if io.tell()? & 1 == 1 {
+                                io.skip(1)?;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -894,7 +991,7 @@ impl Demuxer for WavDemuxer {
             metadata,
             duration,
             start_time: 0,
-            chapters: Vec::new(),
+            chapters,
             programs: Vec::new(),
         })
     }

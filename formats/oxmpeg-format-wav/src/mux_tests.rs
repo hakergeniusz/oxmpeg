@@ -10,7 +10,7 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::sample_format::SampleFormat;
-use oxmpeg_format::demuxer::{DemuxerHeader, Stream};
+use oxmpeg_format::demuxer::{Chapter, DemuxerHeader, Stream};
 use oxmpeg_format::io::{BufferedIo, FileIo, IoContext};
 use oxmpeg_format::muxer::Muxer;
 use oxmpeg_format::registry::{DemuxerFactory, find_muxer_by_name, guess_muxer_by_extension};
@@ -625,6 +625,124 @@ fn w64_muxer_is_registered() {
     assert_eq!(desc.long_name, "Sony Wave64");
     assert_eq!(desc.audio_codec, CodecId::PcmS16le);
     assert!(factory.create().is_ok());
+}
+
+// --- Chapters (cue + LIST adtl) -------------------------------------------
+
+fn test_chapters() -> Vec<Chapter> {
+    let time_base = oxmpeg_core::rational::Rational::new(1, 48000);
+    let mut intro = Chapter::new(1, time_base, 0, oxmpeg_core::timestamp::NOPTS_VALUE);
+    intro.set_title("Intro");
+    let mut verse = Chapter::new(2, time_base, 1000, oxmpeg_core::timestamp::NOPTS_VALUE);
+    verse.set_title("Verse");
+    vec![intro, verse]
+}
+
+#[test]
+fn chapter_cue_round_trip() {
+    let path = temp_path("chapters");
+    let pcm = test_pcm();
+    let chapters = test_chapters();
+    let mut muxer = WavMuxer::new();
+    muxer.set_chapters(&chapters).unwrap();
+    mux_to_file(&mut muxer, &path, &pcm);
+
+    let bytes = std::fs::read(&path).unwrap();
+    // The cue + adtl pair follows the data chunk.
+    assert!(bytes.windows(4).any(|w| w == b"cue "));
+    assert!(bytes.windows(4).any(|w| w == b"adtl"));
+    assert!(bytes.windows(4).any(|w| w == b"labl"));
+
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(demuxed, pcm);
+    assert_eq!(header.chapters.len(), 2);
+    for (got, want) in header.chapters.iter().zip(&chapters) {
+        assert_eq!(got.start, want.start);
+        assert_eq!(got.time_base, want.time_base);
+        assert_eq!(got.title(), want.title());
+        assert_eq!(got.end, oxmpeg_core::timestamp::NOPTS_VALUE);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn chapter_cue_offsets_are_samples() {
+    let path = temp_path("chapter-offsets");
+    let mut muxer = WavMuxer::new();
+    muxer.set_chapters(&test_chapters()).unwrap();
+    mux_to_file(&mut muxer, &path, &test_pcm());
+
+    let bytes = std::fs::read(&path).unwrap();
+    let cue = bytes.windows(4).position(|w| w == b"cue ").unwrap();
+    assert_eq!(u32_at(&bytes, cue + 4), 4 + 24 * 2); // chunk size
+    assert_eq!(u32_at(&bytes, cue + 8), 2); // cue point count
+    assert_eq!(u32_at(&bytes, cue + 12), 1); // first cue id
+    assert_eq!(&bytes[cue + 20..cue + 24], b"data");
+    assert_eq!(u32_at(&bytes, cue + 32), 0); // first sample offset
+    assert_eq!(u32_at(&bytes, cue + 36), 2); // second cue id
+    assert_eq!(u32_at(&bytes, cue + 56), 1000); // second sample offset
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn no_chapters_output_is_byte_identical() {
+    let plain = temp_path("no-chapters-plain");
+    let empty = temp_path("no-chapters-empty");
+    let pcm = test_pcm();
+    mux_to_file(&mut WavMuxer::new(), &plain, &pcm);
+    let mut muxer = WavMuxer::new();
+    muxer.set_chapters(&[]).unwrap();
+    mux_to_file(&mut muxer, &empty, &pcm);
+
+    let a = std::fs::read(&plain).unwrap();
+    let b = std::fs::read(&empty).unwrap();
+    assert_eq!(a, b);
+    // Nothing chapter-related sneaks into the default output.
+    assert!(!a.windows(4).any(|w| w == b"cue "));
+    assert!(!a.windows(4).any(|w| w == b"adtl"));
+    assert!(!a.windows(4).any(|w| w == b"labl"));
+    let (header, _) = demux_file(&plain);
+    assert!(header.chapters.is_empty());
+    let _ = std::fs::remove_file(&plain);
+    let _ = std::fs::remove_file(&empty);
+}
+
+#[test]
+fn chapters_are_visible_to_ffprobe() {
+    let Some(ffprobe) = find_program("ffprobe") else {
+        eprintln!("skipping: ffprobe not found");
+        return;
+    };
+    let path = temp_path("chapters-ffprobe");
+    let mut muxer = WavMuxer::new();
+    muxer.set_chapters(&test_chapters()).unwrap();
+    mux_to_file(&mut muxer, &path, &test_pcm());
+
+    let output = std::process::Command::new(&ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_chapters",
+            "-of",
+            "default=nw=1",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ffprobe");
+    assert!(
+        output.status.success(),
+        "ffprobe rejected the chaptered WAV: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // `default=nw=1` prints the chapter fields without a [CHAPTER] header.
+    assert_eq!(stdout.matches("time_base=1/48000").count(), 2, "{stdout}");
+    assert!(stdout.contains("title=Intro"), "{stdout}");
+    assert!(stdout.contains("title=Verse"), "{stdout}");
+    assert!(stdout.contains("start_time=0.000000"), "{stdout}");
+    // 1000 samples at 48 kHz.
+    assert!(stdout.contains("start_time=0.020833"), "{stdout}");
+    let _ = std::fs::remove_file(&path);
 }
 
 /// Find a program on PATH; tests that need it skip when it is absent.

@@ -2,7 +2,8 @@
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::packet::Packet;
-use oxmpeg_format::demuxer::Stream;
+use oxmpeg_core::rational::{Rational, rescale_q};
+use oxmpeg_format::demuxer::{Chapter, Stream};
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
@@ -157,6 +158,10 @@ struct WavMuxer {
     /// Raw payload of an `inst` instrument chunk, re-emitted verbatim
     /// before the data chunk when set.
     inst: Option<Vec<u8>>,
+    /// Chapters to write as `cue ` points plus `LIST adtl` labels in the
+    /// trailer. FFmpeg's WAV muxer does not write them; the layout follows the
+    /// RIFF specification so `wavdec.c` reads them back.
+    chapters: Vec<Chapter>,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -176,8 +181,70 @@ impl WavMuxer {
             #[cfg(test)]
             rf64_threshold: u64::from(u32::MAX),
             inst: None,
+            chapters: Vec::new(),
             options: Vec::new(),
         }
+    }
+
+    /// Sample offset of a chapter start, in the stream's 1/sample_rate time
+    /// base.
+    fn chapter_sample_offset(chapter: &Chapter, sample_rate: u32) -> u32 {
+        if sample_rate == 0 {
+            return 0;
+        }
+        let samples = rescale_q(
+            chapter.start,
+            chapter.time_base,
+            Rational::new(1, sample_rate as i32),
+        );
+        samples.clamp(0, i64::from(u32::MAX)) as u32
+    }
+
+    /// Write the `cue ` chunk: one 24-byte cue point per chapter, named by
+    /// its 1-based index (the `labl` labels in the `adtl` list use the same
+    /// ids).
+    fn write_cue_chunk(&self, io: &mut BufferedIo, sample_rate: u32) -> Result<()> {
+        io.write_bytes(b"cue ")?;
+        io.write_u32le(4 + 24 * self.chapters.len() as u32)?;
+        io.write_u32le(self.chapters.len() as u32)?;
+        for (i, chapter) in self.chapters.iter().enumerate() {
+            io.write_u32le(i as u32 + 1)?; // dwName (cue point id)
+            io.write_u32le(0)?; // dwPosition (play order; unused by FFmpeg)
+            io.write_bytes(b"data")?; // fccChunk
+            io.write_u32le(0)?; // dwChunkStart (0 for WAV)
+            io.write_u32le(0)?; // dwBlockStart (0 for WAV)
+            io.write_u32le(Self::chapter_sample_offset(chapter, sample_rate))?;
+        }
+        Ok(())
+    }
+
+    /// Write the `LIST adtl` chunk with one `labl` title per chapter.
+    fn write_adtl_chunk(&self, io: &mut BufferedIo) -> Result<()> {
+        let titles: Vec<&str> = self
+            .chapters
+            .iter()
+            .map(|chapter| chapter.title().unwrap_or(""))
+            .collect();
+        let mut list_size = 4u64; // "adtl"
+        for title in &titles {
+            let sub_size = 4 + title.len() as u64 + 1; // id + text + NUL
+            list_size += 8 + sub_size + (sub_size & 1);
+        }
+        io.write_bytes(b"LIST")?;
+        io.write_u32le(list_size as u32)?;
+        io.write_bytes(b"adtl")?;
+        for (i, title) in titles.iter().enumerate() {
+            let sub_size = 4 + title.len() as u32 + 1;
+            io.write_bytes(b"labl")?;
+            io.write_u32le(sub_size)?;
+            io.write_u32le(i as u32 + 1)?;
+            io.write_bytes(title.as_bytes())?;
+            io.write_u8(0)?;
+            if sub_size & 1 == 1 {
+                io.write_u8(0)?; // word alignment
+            }
+        }
+        Ok(())
     }
 }
 
@@ -306,6 +373,14 @@ impl Muxer for WavMuxer {
             io.flush()?;
         }
 
+        // Chapters go after the data chunk and before the size fields are
+        // patched, so the RIFF size covers them.
+        if !self.chapters.is_empty() {
+            let sample_rate = self.fmt.map(|fmt| fmt.sample_rate).unwrap_or(0);
+            self.write_cue_chunk(io, sample_rate)?;
+            self.write_adtl_chunk(io)?;
+        }
+
         let file_size = io.tell()?;
         let riff_size = file_size.saturating_sub(8);
         // Same trigger as wavenc.c: the size fields no longer fit in 32 bits.
@@ -369,6 +444,11 @@ impl Muxer for WavMuxer {
 
         io.seek(file_size)?;
         io.flush()?;
+        Ok(())
+    }
+
+    fn set_chapters(&mut self, chapters: &[Chapter]) -> Result<()> {
+        self.chapters = chapters.to_vec();
         Ok(())
     }
 
