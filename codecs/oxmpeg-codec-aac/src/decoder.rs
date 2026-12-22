@@ -8,8 +8,9 @@ use std::collections::VecDeque;
 use crate::adts::parse_adts_header;
 use crate::bitreader::BitReader;
 use crate::ics::{
-    AacProfile, INTENSITY_BT, INTENSITY_BT2, Ics, NOISE_BT, Pulse, decode_band_types,
-    decode_ics_info, decode_pulses, decode_scalefactors, dequant_scalefactors,
+    AacProfile, INTENSITY_BT, INTENSITY_BT2, Ics, NOISE_BT, Pulse, ZERO_BT, decode_band_types,
+    decode_ics_info, decode_pulses, decode_scalefactor_symbol, decode_scalefactors,
+    dequant_scalefactors,
 };
 use crate::imdct::imdct_and_windowing;
 use crate::sbr::Sbr;
@@ -102,6 +103,55 @@ impl ChannelPair {
     }
 }
 
+/// Coupling point of a CCE (`CouplingPoint`).
+pub const COUPLING_BEFORE_TNS: u8 = 0;
+pub const COUPLING_BETWEEN_TNS_AND_IMDCT: u8 = 1;
+pub const COUPLING_AFTER_IMDCT: u8 = 3;
+
+/// Maximum gain lists in one CCE: one per target, plus one more for every
+/// CPE target with `ch_select == 3` (separate lists per channel).
+const MAX_CCE_GAINS: usize = 16;
+/// Gain entries per list: 8 window groups times at most 15 short-window SFBs
+/// (a long window is one group with at most 51 SFBs).
+const MAX_CCE_GAIN_BANDS: usize = 120;
+
+/// Coupling channel element state (`ChannelElement` for a CCE).
+#[derive(Clone)]
+pub struct CouplingChannel {
+    /// The CCE's own spectral data (decoded through the SCE machinery).
+    pub ch: SingleChannel,
+    /// Coupling point (`CouplingPoint`).
+    pub coupling_point: u8,
+    /// Number of target elements.
+    pub num_coupled: usize,
+    /// Target element type per entry: SCE or CPE.
+    pub type_: [u8; 8],
+    /// Target element id per entry.
+    pub id_select: [usize; 8],
+    /// Which channels of the target share which gain list: 0 = both share a
+    /// list, 1 = right only, 2 = left only, 3 = one list per channel.
+    pub ch_select: [u8; 8],
+    /// Per-band coupling gains, indexed by gain list then band index.
+    pub gain: [[f32; MAX_CCE_GAIN_BANDS]; MAX_CCE_GAINS],
+    /// IMDCT output, used as the source for AFTER_IMDCT coupling.
+    pub output: [f32; FRAME_SAMPLES],
+}
+
+impl Default for CouplingChannel {
+    fn default() -> Self {
+        Self {
+            ch: SingleChannel::default(),
+            coupling_point: 0,
+            num_coupled: 0,
+            type_: [0; 8],
+            id_select: [0; 8],
+            ch_select: [0; 8],
+            gain: [[0.0; MAX_CCE_GAIN_BANDS]; MAX_CCE_GAINS],
+            output: [0.0; FRAME_SAMPLES],
+        }
+    }
+}
+
 /// Native AAC-LC decoder.
 pub struct AacDecoder {
     sample_rate: u32,
@@ -111,6 +161,7 @@ pub struct AacDecoder {
     layout: ChannelLayout,
     sce: Vec<Option<Box<SingleChannel>>>,
     cpe: Vec<Option<Box<ChannelPair>>>,
+    cce: Vec<Option<Box<CouplingChannel>>>,
     lfe: Vec<Option<Box<SingleChannel>>>,
     /// Per-element SBR contexts, indexed by `elem_type * MAX_ELEM_ID + id`.
     sbr: Vec<Option<Box<Sbr>>>,
@@ -155,6 +206,7 @@ impl AacDecoder {
             layout: ChannelLayout::unspec(0),
             sce: (0..MAX_ELEM_ID).map(|_| None).collect(),
             cpe: (0..MAX_ELEM_ID).map(|_| None).collect(),
+            cce: (0..MAX_ELEM_ID).map(|_| None).collect(),
             lfe: (0..MAX_ELEM_ID).map(|_| None).collect(),
             sbr: (0..4 * MAX_ELEM_ID).map(|_| None).collect(),
             ext_sample_rate: 0,
@@ -419,6 +471,112 @@ impl AacDecoder {
         Ok(())
     }
 
+    /// Decode a coupling channel element (`decode_cce`, table 4.8): coupling
+    /// targets, then the CCE's own spectral data through the SCE machinery,
+    /// then the per-band coupling gains.
+    fn decode_cce(&mut self, id: usize, br: &mut BitReader<'_>) -> Result<()> {
+        // `cce_scale` from aacdec_float.c.
+        const CCE_SCALE: [f32; 4] = [
+            1.090_507_7, // 2^(1/8)
+            1.189_207_1, // 2^(1/4)
+            std::f32::consts::SQRT_2,
+            2.0,
+        ];
+        let profile = AacProfile::from_object_type(self.object_type);
+        let sampling_index = self.sampling_index;
+        let cce = self
+            .cce
+            .get_mut(id)
+            .ok_or(Error::InvalidData)?
+            .get_or_insert_with(|| Box::new(CouplingChannel::default()));
+
+        let mut num_gain = 0usize;
+        cce.coupling_point = 2 * br.get_bits(1) as u8;
+        cce.num_coupled = br.get_bits(3) as usize;
+        for c in 0..=cce.num_coupled {
+            num_gain += 1;
+            cce.type_[c] = if br.get_bit() { TYPE_CPE } else { TYPE_SCE };
+            cce.id_select[c] = br.get_bits(4) as usize;
+            if cce.type_[c] == TYPE_CPE {
+                cce.ch_select[c] = br.get_bits(2) as u8;
+                if cce.ch_select[c] == 3 {
+                    num_gain += 1;
+                }
+            } else {
+                cce.ch_select[c] = 2;
+            }
+        }
+        // `coupling_point += get_bits1(gb) || (coupling_point >> 1)`: the
+        // second bit only matters when the first selected the low point.
+        let low = br.get_bit();
+        cce.coupling_point += u8::from(low || cce.coupling_point >> 1 != 0);
+
+        let sign = br.get_bit();
+        let scale = CCE_SCALE[br.get_bits(2) as usize];
+        tracing::trace!(
+            coupling_point = cce.coupling_point,
+            num_coupled = cce.num_coupled,
+            num_gain,
+            sign,
+            scale,
+            "cce coupling header"
+        );
+
+        let random_state = &mut self.random_state;
+        Self::decode_ics(
+            &mut cce.ch,
+            br,
+            false,
+            sampling_index,
+            profile,
+            random_state,
+        )?;
+
+        for c in 0..num_gain {
+            let mut idx = 0usize;
+            let mut cge = true;
+            let mut gain = 0i32;
+            let mut gain_cache = 1.0f32;
+            if c > 0 {
+                // A single gain for the whole element unless the stream sends
+                // one per band (`cge`); AFTER_IMDCT coupling is always cge.
+                cge = cce.coupling_point == COUPLING_AFTER_IMDCT || br.get_bit();
+                gain = if cge {
+                    decode_scalefactor_symbol(br)? - 60
+                } else {
+                    0
+                };
+                gain_cache = scale.powf(-(gain as f32));
+            }
+            tracing::trace!(c, cge, gain, "cce gain list");
+            if cce.coupling_point == COUPLING_AFTER_IMDCT {
+                cce.gain[c][0] = gain_cache;
+            } else {
+                for _g in 0..cce.ch.ics.num_window_groups {
+                    for _sfb in 0..cce.ch.ics.max_sfb {
+                        if cce.ch.band_type[idx] != ZERO_BT {
+                            if !cge {
+                                let t = decode_scalefactor_symbol(br)? - 60;
+                                if t != 0 {
+                                    gain += t;
+                                    let (t, s) = if sign {
+                                        (gain >> 1, 1.0 - 2.0 * (gain & 1) as f32)
+                                    } else {
+                                        (gain, 1.0)
+                                    };
+                                    gain_cache = scale.powf(-(t as f32)) * s;
+                                }
+                            }
+                            cce.gain[c][idx] = gain_cache;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Parse one raw_data_block (`decode_frame_ga`) and queue the PCM frame.
     fn decode_ga(&mut self, br: &mut BitReader<'_>, packet: &Packet) -> Result<()> {
         let mut present: Vec<(u8, usize)> = Vec::new();
@@ -506,7 +664,10 @@ impl AacDecoder {
                         cnt -= self.decode_extension_payload(br, cnt, che_prev)?;
                     }
                 }
-                TYPE_CCE => return Err(Error::PatchwelcomeNotImplemented),
+                TYPE_CCE => {
+                    self.decode_cce(elem_id, br)?;
+                    present.push((TYPE_CCE, elem_id));
+                }
                 _ => return Err(Error::InvalidData),
             }
 
@@ -532,14 +693,46 @@ impl AacDecoder {
             && self.ext_sample_rate != 0
             && self.ext_sample_rate < 2 * self.sample_rate;
 
+        // Coupling channels run before their targets, as in the C decoder's
+        // element loop (type order): a CCE's gains, and for AFTER_IMDCT
+        // coupling its IMDCT output, must be ready before any target runs.
+        for &(ty, id) in &present {
+            if ty != TYPE_CCE {
+                continue;
+            }
+            let cce = self.cce[id].as_mut().unwrap();
+            if cce.ch.tns.present {
+                apply_tns(&mut cce.ch.coeffs, &cce.ch.tns, &cce.ch.ics, true);
+            }
+            if cce.coupling_point == COUPLING_AFTER_IMDCT {
+                let out = imdct_and_windowing(&cce.ch.ics, &cce.ch.coeffs, &mut cce.ch.saved);
+                cce.output.copy_from_slice(&out);
+            }
+        }
+
         let mut planes: Vec<FramePlane> = Vec::new();
         for &(ty, id) in &present {
+            let cces = &self.cce;
             match ty {
                 TYPE_SCE => {
                     let sce = self.sce[id].as_mut().unwrap();
+                    apply_channel_coupling(
+                        cces,
+                        std::slice::from_mut(&mut **sce),
+                        ty,
+                        id,
+                        COUPLING_BEFORE_TNS,
+                    );
                     if sce.tns.present {
                         apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
                     }
+                    apply_channel_coupling(
+                        cces,
+                        std::slice::from_mut(&mut **sce),
+                        ty,
+                        id,
+                        COUPLING_BETWEEN_TNS_AND_IMDCT,
+                    );
                     let mut core = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
                     if self.sbr_active {
                         let mut up0 = vec![0.0f32; samples];
@@ -563,22 +756,38 @@ impl AacDecoder {
                                 false,
                             );
                         }
+                        // `spectral_to_sample` applies AFTER_IMDCT coupling
+                        // after SBR, on the upsampled output; an SCE target is
+                        // always coupled on its first channel only.
+                        apply_independent_channel_coupling(cces, &mut [&mut up0[..]], ty, id);
                         planes.push(plane_from_samples(&up0));
                         if ps {
                             planes.push(plane_from_samples(&up1));
                         }
                     } else {
+                        apply_independent_channel_coupling(cces, &mut [&mut core[..]], ty, id);
                         planes.push(plane_from_samples(&core));
                     }
                 }
                 TYPE_CPE => {
                     let cpe = self.cpe[id].as_mut().unwrap();
-                    let mut core = [[0.0f32; FRAME_SAMPLES]; 2];
+                    apply_channel_coupling(cces, &mut cpe.ch[..], ty, id, COUPLING_BEFORE_TNS);
                     for ch in 0..2 {
                         let sce = &mut cpe.ch[ch];
                         if sce.tns.present {
                             apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
                         }
+                    }
+                    apply_channel_coupling(
+                        cces,
+                        &mut cpe.ch[..],
+                        ty,
+                        id,
+                        COUPLING_BETWEEN_TNS_AND_IMDCT,
+                    );
+                    let mut core = [[0.0f32; FRAME_SAMPLES]; 2];
+                    for ch in 0..2 {
+                        let sce = &mut cpe.ch[ch];
                         core[ch] = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
                     }
                     if self.sbr_active {
@@ -594,9 +803,22 @@ impl AacDecoder {
                             downsampled,
                             false,
                         );
+                        apply_independent_channel_coupling(
+                            cces,
+                            &mut [&mut up0[..], &mut up1[..]],
+                            ty,
+                            id,
+                        );
                         planes.push(plane_from_samples(&up0));
                         planes.push(plane_from_samples(&up1));
                     } else {
+                        let [c0, c1] = &mut core;
+                        apply_independent_channel_coupling(
+                            cces,
+                            &mut [&mut c0[..], &mut c1[..]],
+                            ty,
+                            id,
+                        );
                         planes.push(plane_from_samples(&core[0]));
                         planes.push(plane_from_samples(&core[1]));
                     }
@@ -652,26 +874,66 @@ impl AacDecoder {
         let downsampled = self.sbr_active
             && self.ext_sample_rate != 0
             && self.ext_sample_rate < 2 * self.sample_rate;
+        // Coupling channels run before their targets (see `decode_ga`).
+        for &(ty, id) in present {
+            if ty != TYPE_CCE {
+                continue;
+            }
+            let cce = self.cce[id].as_mut().ok_or(Error::InvalidData)?;
+            if cce.ch.tns.present {
+                apply_tns(&mut cce.ch.coeffs, &cce.ch.tns, &cce.ch.ics, true);
+            }
+            if cce.coupling_point == COUPLING_AFTER_IMDCT {
+                let out = imdct_and_windowing(&cce.ch.ics, &cce.ch.coeffs, &mut cce.ch.saved);
+                cce.output.copy_from_slice(&out);
+            }
+        }
         // (element type, element id, decoded channel samples)
         let mut cores: Vec<(u8, usize, [Vec<f32>; 2])> = Vec::new();
         for &(ty, id) in present {
+            let cces = &self.cce;
             let mut core = [[0.0f32; FRAME_SAMPLES]; 2];
             let nch = match ty {
                 TYPE_SCE => {
                     let sce = self.sce[id].as_mut().ok_or(Error::InvalidData)?;
+                    apply_channel_coupling(
+                        cces,
+                        std::slice::from_mut(&mut **sce),
+                        ty,
+                        id,
+                        COUPLING_BEFORE_TNS,
+                    );
                     if sce.tns.present {
                         apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
                     }
+                    apply_channel_coupling(
+                        cces,
+                        std::slice::from_mut(&mut **sce),
+                        ty,
+                        id,
+                        COUPLING_BETWEEN_TNS_AND_IMDCT,
+                    );
                     core[0] = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
                     1
                 }
                 TYPE_CPE => {
                     let cpe = self.cpe[id].as_mut().ok_or(Error::InvalidData)?;
+                    apply_channel_coupling(cces, &mut cpe.ch[..], ty, id, COUPLING_BEFORE_TNS);
                     for ch in 0..2 {
                         let sce = &mut cpe.ch[ch];
                         if sce.tns.present {
                             apply_tns(&mut sce.coeffs, &sce.tns, &sce.ics, true);
                         }
+                    }
+                    apply_channel_coupling(
+                        cces,
+                        &mut cpe.ch[..],
+                        ty,
+                        id,
+                        COUPLING_BETWEEN_TNS_AND_IMDCT,
+                    );
+                    for ch in 0..2 {
+                        let sce = &mut cpe.ch[ch];
                         core[ch] = imdct_and_windowing(&sce.ics, &sce.coeffs, &mut sce.saved);
                     }
                     2
@@ -686,7 +948,7 @@ impl AacDecoder {
                 }
                 _ => continue,
             };
-            let out = if self.sbr_active {
+            let mut out = if self.sbr_active {
                 let mut out0 = vec![0.0f32; samples];
                 let mut out1 = vec![0.0f32; samples];
                 // PS is only signalled for a mono core, but the C decoder
@@ -728,6 +990,19 @@ impl AacDecoder {
             } else {
                 [core[0].to_vec(), core[1].to_vec()]
             };
+            {
+                let [o0, o1] = &mut out;
+                if nch == 2 {
+                    apply_independent_channel_coupling(
+                        cces,
+                        &mut [&mut o0[..], &mut o1[..]],
+                        ty,
+                        id,
+                    );
+                } else {
+                    apply_independent_channel_coupling(cces, &mut [&mut o0[..]], ty, id);
+                }
+            }
             cores.push((ty, id, out));
         }
         let mut planes = Vec::with_capacity(self.channel_map.len());
@@ -1024,6 +1299,9 @@ impl Decoder for AacDecoder {
         for cpe in self.cpe.iter_mut().flatten() {
             cpe.ch[0].saved = [0.0; 1536];
             cpe.ch[1].saved = [0.0; 1536];
+        }
+        for cce in self.cce.iter_mut().flatten() {
+            cce.ch.saved = [0.0; 1536];
         }
         for lfe in self.lfe.iter_mut().flatten() {
             lfe.saved = [0.0; 1536];
@@ -1324,6 +1602,101 @@ fn decode_pce(
     Ok(layout.len())
 }
 
+/// Walk a CCE's target list with the C decoder's gain index bookkeeping
+/// (`apply_channel_coupling`), calling `f(target channel, gain list)` for
+/// every coupling that applies to element (`ty`, `id`).
+fn for_each_coupling(cce: &CouplingChannel, ty: u8, id: usize, mut f: impl FnMut(usize, usize)) {
+    let mut index = 0usize;
+    for c in 0..=cce.num_coupled {
+        if cce.type_[c] == ty && cce.id_select[c] == id {
+            if cce.ch_select[c] != 1 {
+                f(0, index);
+                if cce.ch_select[c] != 0 {
+                    index += 1;
+                }
+            }
+            if cce.ch_select[c] != 2 {
+                f(1, index);
+                index += 1;
+            }
+        } else {
+            index += 1 + usize::from(cce.ch_select[c] == 3);
+        }
+    }
+}
+
+/// Apply dependent channel coupling (before the IMDCT) from every CCE
+/// coupling at `point` to the target element (`apply_channel_coupling` with
+/// `apply_dependent_coupling`).
+fn apply_channel_coupling(
+    cces: &[Option<Box<CouplingChannel>>],
+    target: &mut [SingleChannel],
+    ty: u8,
+    id: usize,
+    point: u8,
+) {
+    for cce in cces.iter().flatten() {
+        if cce.coupling_point != point {
+            continue;
+        }
+        for_each_coupling(cce, ty, id, |ch, index| {
+            if let Some(target) = target.get_mut(ch) {
+                apply_dependent_coupling(target, cce, index);
+            }
+        });
+    }
+}
+
+/// Add one gain list's bands of the CCE spectrum to a target channel
+/// (`apply_dependent_coupling`).
+fn apply_dependent_coupling(target: &mut SingleChannel, cce: &CouplingChannel, index: usize) {
+    let ics = &cce.ch.ics;
+    let offsets = ics.swb_offset;
+    let mut idx = 0usize;
+    let mut base = 0usize;
+    for g in 0..ics.num_window_groups {
+        for i in 0..ics.max_sfb {
+            if cce.ch.band_type[idx] != ZERO_BT {
+                let gain = cce.gain[index][idx];
+                let off = offsets[i] as usize;
+                let end = offsets[i + 1] as usize;
+                for group in 0..ics.group_len[g] {
+                    let start = base + group * 128;
+                    for k in off..end {
+                        target.coeffs[start + k] += gain * cce.ch.coeffs[start + k];
+                    }
+                }
+            }
+            idx += 1;
+        }
+        base += ics.group_len[g] * 128;
+    }
+}
+
+/// Apply independent channel coupling (after the IMDCT) from every CCE
+/// coupling at AFTER_IMDCT to the target element's output channels
+/// (`apply_channel_coupling` with `apply_independent_coupling`).
+fn apply_independent_channel_coupling(
+    cces: &[Option<Box<CouplingChannel>>],
+    target: &mut [&mut [f32]],
+    ty: u8,
+    id: usize,
+) {
+    for cce in cces.iter().flatten() {
+        if cce.coupling_point != COUPLING_AFTER_IMDCT {
+            continue;
+        }
+        for_each_coupling(cce, ty, id, |ch, index| {
+            if let Some(target) = target.get_mut(ch) {
+                let gain = cce.gain[index][0];
+                for (d, s) in target.iter_mut().zip(cce.output.iter()) {
+                    *d += gain * s;
+                }
+            }
+        });
+    }
+}
+
 /// `apply_mid_side_stereo` from `aacdec_dsp_template.c`.
 fn apply_mid_side_stereo(cpe: &mut ChannelPair) {
     let ics = cpe.ch[0].ics.clone();
@@ -1460,6 +1833,37 @@ mod tests {
                 .push(plane_from_samples(&vec![0.5; nb_samples]));
         }
         frame
+    }
+
+    #[test]
+    fn coupling_index_walk_matches_c() {
+        // Two targets: CPE 0 with one gain list per channel, SCE 2 with a
+        // single shared list.
+        let mut cce = CouplingChannel {
+            num_coupled: 1,
+            ..CouplingChannel::default()
+        };
+        cce.type_[0] = TYPE_CPE;
+        cce.id_select[0] = 0;
+        cce.ch_select[0] = 3;
+        cce.type_[1] = TYPE_SCE;
+        cce.id_select[1] = 2;
+        cce.ch_select[1] = 2;
+
+        let mut got = Vec::new();
+        for_each_coupling(&cce, TYPE_CPE, 0, |ch, idx| got.push((ch, idx)));
+        assert_eq!(got, vec![(0, 0), (1, 1)]);
+
+        got.clear();
+        for_each_coupling(&cce, TYPE_SCE, 2, |ch, idx| got.push((ch, idx)));
+        // The CPE before it consumed gain lists 0 and 1.
+        assert_eq!(got, vec![(0, 2)]);
+
+        // ch_select 0 makes both channels share one list.
+        cce.ch_select[0] = 0;
+        got.clear();
+        for_each_coupling(&cce, TYPE_CPE, 0, |ch, idx| got.push((ch, idx)));
+        assert_eq!(got, vec![(0, 0), (1, 0)]);
     }
 
     #[test]
