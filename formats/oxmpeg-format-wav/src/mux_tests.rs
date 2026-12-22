@@ -1293,3 +1293,118 @@ fn inst_metadata_must_be_hex() {
     assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
     assert!(muxer.set_metadata("title", "not hex").is_ok());
 }
+
+// --- WAVEFORMATEXTENSIBLE channel masks -------------------------------------
+
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+fn layout_params(layout: ChannelLayout, sample_rate: u32) -> CodecParameters {
+    let mut params = CodecParameters::new(CodecId::PcmS16le, MediaType::Audio);
+    params.sample_rate = sample_rate;
+    params.sample_format = SampleFormat::S16;
+    params.block_align = layout.nb_channels as u32 * 2;
+    params.channel_layout = layout;
+    params.bits_per_coded_sample = 16;
+    params
+}
+
+/// Mux one packet, then demux the file back. Returns the raw file, the
+/// demuxed layout and the demuxed PCM.
+fn mux_params_round_trip(params: CodecParameters, pcm: &[u8]) -> (Vec<u8>, ChannelLayout, Vec<u8>) {
+    let path = temp_path("layout");
+    let stream = Stream::new(0, params);
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+    let mut muxer = WavMuxer::new();
+    muxer.write_header(&mut io, &[stream]).unwrap();
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(pcm);
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    drop(io);
+
+    let bytes = std::fs::read(&path).unwrap();
+    let (header, demuxed) = demux_file(&path);
+    let _ = std::fs::remove_file(&path);
+    (
+        bytes,
+        header.streams[0].codec_params.channel_layout.clone(),
+        demuxed,
+    )
+}
+
+#[test]
+fn extensible_channel_masks_round_trip() {
+    for layout in [
+        ChannelLayout::surround_5_1(),
+        ChannelLayout::from_wav_channel_mask(0x60F), // 5.1(side)
+        ChannelLayout::surround_7_1(),
+        ChannelLayout::from_wav_channel_mask(0x33), // quad
+        ChannelLayout::from_wav_channel_mask(0xF),  // 3.1, non-standard mask
+    ] {
+        let block_align = layout.nb_channels as usize * 2;
+        let pcm = vec![0u8; block_align * 16];
+        let params = layout_params(layout.clone(), 48000);
+        let (_, demuxed_layout, demuxed) = mux_params_round_trip(params, &pcm);
+        assert_eq!(demuxed_layout, layout, "layout round trip of {layout}");
+        assert_eq!(demuxed, pcm, "pcm round trip of {layout}");
+    }
+}
+
+#[test]
+fn extensible_fmt_writes_channel_mask() {
+    let pcm = vec![0u8; 12 * 10];
+
+    // 5.1 (back) writes mask 0x3F.
+    let (bytes, layout, _) =
+        mux_params_round_trip(layout_params(ChannelLayout::surround_5_1(), 48000), &pcm);
+    assert_eq!(&bytes[12..16], b"fmt ");
+    assert_eq!(u32_at(&bytes, 16), 40); // WAVEFORMATEXTENSIBLE chunk size
+    assert_eq!(u16_at(&bytes, 20), 0xFFFE); // wFormatTag
+    assert_eq!(u16_at(&bytes, 36), 22); // cbSize
+    assert_eq!(u32_at(&bytes, 40), 0x3F); // dwChannelMask
+    assert_eq!(layout, ChannelLayout::surround_5_1());
+
+    // 5.1(side) writes its own mask and demuxes back to it.
+    let (bytes, layout, _) = mux_params_round_trip(
+        layout_params(ChannelLayout::from_wav_channel_mask(0x60F), 48000),
+        &pcm,
+    );
+    assert_eq!(u32_at(&bytes, 40), 0x60F);
+    assert_eq!(layout.to_string(), "5.1(side)");
+
+    // 7.1 writes mask 0x63F.
+    let (bytes, layout, _) =
+        mux_params_round_trip(layout_params(ChannelLayout::surround_7_1(), 48000), &pcm);
+    assert_eq!(u32_at(&bytes, 40), 0x63F);
+    assert_eq!(layout, ChannelLayout::surround_7_1());
+}
+
+#[test]
+fn extensible_is_used_for_high_sample_rate_and_deep_pcm() {
+    // 96 kHz stereo: ff_put_wav_header() switches to WAVEFORMATEXTENSIBLE.
+    let (bytes, layout, _) =
+        mux_params_round_trip(layout_params(ChannelLayout::stereo(), 96000), &[0u8; 32]);
+    assert_eq!(u32_at(&bytes, 16), 40);
+    assert_eq!(u32_at(&bytes, 40), 0x3); // stereo mask
+    assert_eq!(layout, ChannelLayout::stereo());
+
+    // 24-bit stereo PCM at 48 kHz is extensible too.
+    let mut params = layout_params(ChannelLayout::stereo(), 48000);
+    params.codec_id = CodecId::PcmS24le;
+    params.bits_per_coded_sample = 24;
+    let (bytes, layout, _) = mux_params_round_trip(params, &[0u8; 60]);
+    assert_eq!(u32_at(&bytes, 16), 40);
+    assert_eq!(layout, ChannelLayout::stereo());
+
+    // IEEE float keeps WAVEFORMATEX even at 32 bits, with the zero cbSize
+    // ff_put_wav_header() writes for every non-PCM codec.
+    let mut params = layout_params(ChannelLayout::stereo(), 48000);
+    params.codec_id = CodecId::PcmF32le;
+    params.sample_format = SampleFormat::Flt;
+    params.bits_per_coded_sample = 32;
+    let (bytes, _, _) = mux_params_round_trip(params, &[0u8; 64]);
+    assert_eq!(u32_at(&bytes, 16), 18);
+}
