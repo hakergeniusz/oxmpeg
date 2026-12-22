@@ -80,6 +80,8 @@ impl Vp8Decoder {
             keyframe = info.keyframe,
             width = info.width,
             height = info.height,
+            hscale = info.hscale,
+            vscale = info.vscale,
             invisible = info.invisible,
             "VP8 frame header decoded"
         );
@@ -597,16 +599,8 @@ impl Decoder for Vp8Decoder {
                 Ok(())
             }
             Some(pkt) => {
-                let frame_count = self.frame_count;
                 self.frame_count += 1;
-                match self.decode_frame(pkt.data.data(), pkt.pts) {
-                    Ok(()) => Ok(()),
-                    Err(Error::PatchwelcomeNotImplemented) => {
-                        debug!(frame = frame_count, "VP8: skipping unsupported frame");
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
+                self.decode_frame(pkt.data.data(), pkt.pts)
             }
         }
     }
