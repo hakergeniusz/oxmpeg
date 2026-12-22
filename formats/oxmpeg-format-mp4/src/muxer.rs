@@ -423,6 +423,7 @@ impl Mp4Muxer {
             .iter()
             .map(|c| rescale_q(c.start, c.time_base, target))
             .collect();
+        let first_start = starts.first().copied().unwrap_or(0);
 
         for (i, chapter) in chapters.iter().enumerate() {
             let start = starts[i];
@@ -452,7 +453,10 @@ impl Mp4Muxer {
             track.sample_sizes.push(sample.len() as u32);
             track.chunk_offsets.push(offset);
             track.sample_durations.push(duration);
-            track.duration_ts += duration as u64;
+            // FFmpeg's track_duration is the last sample end minus the first
+            // sample start (`pkt->dts - start_dts + pkt->duration`), not the
+            // sum of the durations, so gaps between chapters count.
+            track.duration_ts = (end - first_start).max(0) as u64;
             track.sync_samples.push(track.sample_count);
             track.cts_offsets.push(0);
         }
@@ -4401,6 +4405,19 @@ mod tests {
         let types: Vec<&str> = top.iter().map(|(t, _, _)| t.as_str()).collect();
         assert_eq!(types, vec!["ftyp", "moov", "mdat"]);
         assert!(data.windows(4).any(|w| w == b"chpl"));
+        // The chapter track is a QuickTime `text` sample entry whose btrt is
+        // computed from the samples: 2 * 19 bytes * 8 * 1000 / 1000 = 304.
+        assert!(data.windows(8).any(|w| w == b"\x00\x00\x00\x4ftext"));
+        assert!(
+            data.windows(20)
+                .any(|w| w
+                    == b"\x00\x00\x00\x14btrt\x00\x00\x00\x00\x00\x00\x01\x30\x00\x00\x01\x30")
+        );
+        // Samples are len16 + title + encd, the tx3g-style chapter payload.
+        assert!(
+            data.windows(19)
+                .any(|w| w == b"\x00\x05Intro\x00\x00\x00\x0cencd\x00\x00\x01\x00")
+        );
 
         // And the relocated file still demuxes the chapters.
         let mut demuxer = crate::demuxer::Mp4Demuxer::new();
