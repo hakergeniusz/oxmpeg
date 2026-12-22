@@ -663,6 +663,33 @@ fn metadata_written_as_info_list() {
 }
 
 #[test]
+fn no_metadata_output_unchanged() {
+    let streams = [video_stream(
+        CodecId::Mpeg4,
+        0,
+        16,
+        16,
+        Rational::new(1, 25),
+    )];
+    let plain = mux_to_vec(&streams, &[]);
+
+    // Metadata that maps to no RIFF INFO tag must leave the file untouched:
+    // ff_riff_write_info() only emits a LIST when a valid tag is present.
+    let (io, shared) = MemoryIo::new(true);
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = AviMuxer::new();
+    muxer.set_metadata("not-a-riff-tag", "ignored").unwrap();
+    muxer.write_header(&mut io, &streams).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    let tagged = shared.lock().unwrap().clone();
+
+    assert_eq!(plain, tagged, "unknown metadata must not change the output");
+    assert!(!plain.windows(4).any(|w| w == b"INFO".as_slice()));
+    assert!(!plain.windows(4).any(|w| w == b"strn".as_slice()));
+}
+
+#[test]
 fn stream_title_written_as_strn() {
     let mut stream = video_stream(CodecId::Mpeg4, 0, 16, 16, Rational::new(1, 25));
     stream.metadata.set("title", "Camera");

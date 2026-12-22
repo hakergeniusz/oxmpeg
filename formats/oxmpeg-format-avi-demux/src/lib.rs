@@ -107,6 +107,37 @@ const METADATA_TAGS: [u32; 9] = [
 /// Valid RIFF form types (`avi_headers` in avidec.c).
 const AVI_HEADERS: [[u8; 4]; 5] = [*b"AVI ", *b"AVIX", *b"AVI\x19", *b"ON2f", *b"AMV "];
 
+/// `avi_metadata_conv` (avidec.c:119): native AVI metadata keys to the
+/// generic names FFmpeg exposes.
+const AVI_METADATA_CONV: [(&str, &str); 9] = [
+    ("strn", "title"),
+    ("isbj", "subject"),
+    ("inam", "title"),
+    ("iart", "artist"),
+    ("icop", "copyright"),
+    ("icmt", "comment"),
+    ("ignr", "genre"),
+    ("iprd", "product"),
+    ("isft", "software"),
+];
+
+/// `ff_riff_info_conv` (riff.c:636): RIFF INFO fourccs to generic names.
+const RIFF_INFO_CONV: [(&str, &str); 13] = [
+    ("IART", "artist"),
+    ("ICMT", "comment"),
+    ("ICOP", "copyright"),
+    ("ICRD", "date"),
+    ("IGNR", "genre"),
+    ("ILNG", "language"),
+    ("INAM", "title"),
+    ("IPRD", "album"),
+    ("IPRT", "track"),
+    ("ITRK", "track"),
+    ("ISFT", "encoder"),
+    ("ISMP", "timecode"),
+    ("ITCH", "encoded_by"),
+];
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -309,6 +340,23 @@ fn read_chunk_header(io: &mut BufferedIo) -> Result<(u32, u32)> {
 /// Skip a chunk padded to an even boundary, as done for most header tags.
 fn skip_chunk(io: &mut BufferedIo, size: u32) -> Result<()> {
     io.skip(u64::from(size) + u64::from(size & 1))
+}
+
+/// `ff_metadata_conv(&metadata, NULL, conv)`: rename native keys to their
+/// generic names (case-insensitively). Unmapped entries keep their key.
+fn metadata_conv(metadata: &mut Metadata, conv: &[(&str, &str)]) {
+    let entries: Vec<(String, String)> = metadata
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    *metadata = Metadata::new();
+    for (key, value) in entries {
+        let key = conv
+            .iter()
+            .find(|(native, _)| key.eq_ignore_ascii_case(native))
+            .map_or(key, |(_, generic)| (*generic).to_string());
+        metadata.set(key, value);
+    }
 }
 
 /// Read metadata strings from a `LIST INFO` chunk (`ff_read_riff_info`).
@@ -1268,6 +1316,17 @@ impl Demuxer for AviDemuxer {
         if self.non_interleaved {
             debug!("non-interleaved AVI");
             self.clean_index();
+        }
+
+        // avidec.c:1116: expose the on-disk RIFF fourccs under the generic
+        // metadata names, first through avi_metadata_conv, then through
+        // ff_riff_info_conv. The order matters: e.g. `ISFT` first becomes
+        // `software` and is no longer matched by the second table.
+        metadata_conv(&mut metadata, &AVI_METADATA_CONV);
+        metadata_conv(&mut metadata, &RIFF_INFO_CONV);
+        for stream in &mut streams {
+            metadata_conv(&mut stream.metadata, &AVI_METADATA_CONV);
+            metadata_conv(&mut stream.metadata, &RIFF_INFO_CONV);
         }
 
         self.header_read = true;
