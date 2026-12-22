@@ -19,7 +19,7 @@ use crate::demux::{
     W64_GUID_DATA, W64_GUID_FACT, W64_GUID_FMT, W64_GUID_RIFF, W64_GUID_WAVE, WavDemuxerFactory,
 };
 use crate::w64::W64Muxer;
-use crate::{DISP_KEY, Rf64Mode, WavMuxer, encode_hex};
+use crate::{DISP_KEY, INST_KEY, Rf64Mode, WavMuxer, encode_hex};
 
 fn temp_path(name: &str) -> PathBuf {
     temp_path_ext(name, "wav")
@@ -1098,4 +1098,97 @@ fn rf64_auto_promotes_with_small_threshold() {
 
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&always);
+}
+
+// ---------------------------------------------------------------------------
+// inst (instrument / MIDI mapping)
+// ---------------------------------------------------------------------------
+
+/// The 7-byte `inst` payload: baseNote, detune, gain, lowNote, highNote,
+/// lowVelocity, highVelocity.
+fn inst_payload() -> Vec<u8> {
+    vec![60, 0, 0, 0, 127, 1, 127]
+}
+
+#[test]
+fn inst_chunk_round_trips_through_demux_and_mux() {
+    let pcm = test_pcm();
+    let inst = inst_payload();
+    let input = wav_file(&[
+        riff_chunk(b"fmt ", &pcm_fmt_payload()),
+        riff_chunk(b"inst", &inst),
+        riff_chunk(b"data", &pcm),
+    ]);
+    let in_path = temp_path("inst-in");
+    std::fs::write(&in_path, &input).unwrap();
+
+    let (header, demuxed) = demux_file(&in_path);
+    assert_eq!(demuxed, pcm);
+    let hex = header
+        .metadata
+        .get(INST_KEY)
+        .expect("inst chunk captured")
+        .to_string();
+    assert_eq!(hex, encode_hex(&inst));
+
+    let out_path = temp_path("inst-out");
+    let mut muxer = WavMuxer::new();
+    muxer.set_metadata(INST_KEY, &hex).unwrap();
+    mux_to_file(&mut muxer, &out_path, &pcm);
+
+    let output = std::fs::read(&out_path).unwrap();
+    let (offset, payload) = find_chunk(&output, b"inst").expect("inst chunk re-emitted");
+    let (input_offset, _) = find_chunk(&input, b"inst").unwrap();
+    // The whole chunk (id, size, payload and padding) is identical.
+    let chunk_len = 8 + inst.len() + (inst.len() & 1);
+    assert_eq!(
+        &output[offset..offset + chunk_len],
+        &input[input_offset..input_offset + chunk_len]
+    );
+    assert_eq!(payload, inst.as_slice());
+
+    // Audio preserved and the instrument data still parses after a second demux.
+    assert_eq!(find_chunk(&output, b"data").unwrap().1, pcm.as_slice());
+    let (reheader, redemuxed) = demux_file(&out_path);
+    assert_eq!(redemuxed, pcm);
+    assert_eq!(reheader.metadata.get(INST_KEY), Some(hex.as_str()));
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn no_inst_output_is_byte_identical() {
+    let pcm = test_pcm();
+    let first_path = temp_path("no-inst-first");
+    mux_to_file(&mut WavMuxer::new(), &first_path, &pcm);
+    let first = std::fs::read(&first_path).unwrap();
+
+    let (header, demuxed) = demux_file(&first_path);
+    assert_eq!(demuxed, pcm);
+    assert!(header.metadata.get(INST_KEY).is_none());
+
+    let second_path = temp_path("no-inst-second");
+    let mut muxer = WavMuxer::new();
+    for (key, value) in header.metadata.iter() {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    mux_to_file(&mut muxer, &second_path, &pcm);
+    assert_eq!(first, std::fs::read(&second_path).unwrap());
+    assert!(find_chunk(&first, b"inst").is_none());
+
+    let _ = std::fs::remove_file(&first_path);
+    let _ = std::fs::remove_file(&second_path);
+}
+
+#[test]
+fn inst_metadata_must_be_hex() {
+    let mut muxer = WavMuxer::new();
+    assert!(muxer.set_metadata(INST_KEY, "abc").is_err()); // odd length
+    assert!(muxer.set_metadata(INST_KEY, "zz").is_err()); // not hex
+    assert!(muxer.inst.is_none());
+    // Uppercase hex is accepted and unknown keys are ignored.
+    assert!(muxer.set_metadata(INST_KEY, "00FF").is_ok());
+    assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
+    assert!(muxer.set_metadata("title", "not hex").is_ok());
 }
