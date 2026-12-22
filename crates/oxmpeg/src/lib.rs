@@ -315,8 +315,9 @@ use oxmpeg_vkvideo as _;
 
 pub use oxmpeg_core::{
     Buffer, ChannelLayout, ChromaLocation, CodecId, ColorPrimaries, ColorTransferCharacteristic,
-    Error, Frame, FrameSideData, FrameSideDataType, MediaType, Metadata, NOPTS_VALUE, Packet,
-    PixelFormat, Rational, Result, SampleFormat, TIME_BASE, TIME_BASE_Q,
+    Error, FilmGrainAomParams, FilmGrainParams, Frame, FrameSideData, FrameSideDataType, MediaType,
+    Metadata, NOPTS_VALUE, Packet, PixelFormat, Rational, Result, SampleFormat, TIME_BASE,
+    TIME_BASE_Q,
 };
 
 // Submodule types that users commonly need.
