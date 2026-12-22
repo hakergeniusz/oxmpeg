@@ -21,6 +21,7 @@ aac = ["dep:oxmpeg-codec-aac"]
 aac-encoder = ["dep:oxmpeg-encoder-aac"]
 aac-oxideav = ["dep:oxmpeg-aac-oxideav"]
 pcm = ["dep:oxmpeg-codec-pcm"]
+adpcm = ["dep:oxmpeg-codec-adpcm"]
 mp2-encoder = ["dep:oxmpeg-encoder-mp2"]
 hevc = [
     "dep:oxmpeg-codec-hevc-ps",
@@ -132,6 +133,7 @@ full = [
     "aac-encoder",
     "aac-oxideav",
     "pcm",
+    "adpcm",
     "mp2-encoder",
     "hevc",
     "hevc-encoder",
@@ -238,6 +240,7 @@ oxmpeg-codec-aac = { workspace = true, optional = true }
 oxmpeg-encoder-aac = { workspace = true, optional = true }
 oxmpeg-aac-oxideav = { workspace = true, optional = true }
 oxmpeg-codec-pcm = { workspace = true, optional = true }
+oxmpeg-codec-adpcm = { workspace = true, optional = true }
 oxmpeg-format-wav = { workspace = true, optional = true }
 oxmpeg-format-tta = { workspace = true, optional = true }
 oxmpeg-codec-tta = { workspace = true, optional = true }

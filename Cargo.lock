@@ -2469,6 +2469,7 @@ dependencies = [
  "oxmpeg-bsf-vp9-superframe-split",
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
+ "oxmpeg-codec-adpcm",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-gif",
@@ -2671,6 +2672,7 @@ dependencies = [
  "oxmpeg-bsf-hevc-mp4toannexb",
  "oxmpeg-codec",
  "oxmpeg-codec-aac",
+ "oxmpeg-codec-adpcm",
  "oxmpeg-codec-dvdsub",
  "oxmpeg-codec-flac-native",
  "oxmpeg-codec-gif",
@@ -2789,6 +2791,18 @@ dependencies = [
  "oxmpeg-core",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "oxmpeg-codec-adpcm"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-wav",
+ "tracing",
 ]
 
 [[package]]

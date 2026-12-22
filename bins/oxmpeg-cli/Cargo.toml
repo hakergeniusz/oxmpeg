@@ -19,6 +19,7 @@ oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
 oxmpeg-codec-pcm = { workspace = true }
+oxmpeg-codec-adpcm = { workspace = true }
 oxmpeg-codec-aac = { workspace = true }
 oxmpeg-encoder-aac = { workspace = true }
 oxmpeg-encoder-mp2 = { workspace = true }
