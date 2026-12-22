@@ -658,13 +658,19 @@ impl IoContext for MemoryReader {
 
 /// Demux a WebM snapshot with the Oxmpeg demuxer, returning every packet.
 fn demux_webm(data: &[u8]) -> Vec<Packet> {
+    demux_webm_full(data).1
+}
+
+/// Like [`demux_webm`], but also returns the header streams so tests can
+/// inspect codec parameters such as initial_padding / seek_preroll.
+fn demux_webm_full(data: &[u8]) -> (Vec<Stream>, Vec<Packet>) {
     let factory = find_demuxer_by_name("webm").expect("webm demuxer registered");
     let mut demuxer = factory.create().unwrap();
     let mut io = BufferedIo::new(Box::new(MemoryReader {
         data: data.to_vec(),
         pos: 0,
     }));
-    demuxer.read_header(&mut io).expect("read_header");
+    let header = demuxer.read_header(&mut io).expect("read_header");
     let mut packets = Vec::new();
     loop {
         match demuxer.read_packet(&mut io) {
@@ -673,7 +679,84 @@ fn demux_webm(data: &[u8]) -> Vec<Packet> {
             Err(e) => panic!("read_packet: {e:?}"),
         }
     }
-    packets
+    (header.streams, packets)
+}
+
+/// Muxed Opus with a CodecDelay: the demuxer restores the same fields and
+/// timestamps, and FFmpeg reads the same packet times from the file.
+#[test]
+fn opus_codec_delay_roundtrips_and_matches_ffmpeg() {
+    let tmp = TempDir::new("matroska_mux_opus_delay");
+    let path = tmp.path("oxmpeg_fate_opus_delay.webm");
+
+    let mut params = CodecParameters::new(CodecId::Opus, MediaType::Audio);
+    params.sample_rate = 48_000;
+    params.channel_layout = ChannelLayout::unspec(2);
+    // 10 ms of encoder delay, written as Matroska CodecDelay.
+    params.initial_padding = 480;
+    // Minimal OpusHead (version 1, stereo, pre-skip 480, 48 kHz) so
+    // FFmpeg's Opus parser accepts the stream.
+    params.extradata = b"OpusHead\x01\x02\xe0\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
+    let mut stream = Stream::new(0, params);
+    stream.time_base = Rational::new(1, 1000);
+
+    let mut out = OutputContext::create(&path, "webm", &[stream]).unwrap();
+    for i in 0..3i64 {
+        let mut pkt = Packet::from_slice(&[0u8; 8]);
+        pkt.pts = i * 20;
+        pkt.dts = pkt.pts;
+        pkt.duration = 20;
+        pkt.flags = PacketFlags::KEY;
+        out.write_packet(&pkt).unwrap();
+    }
+    out.finish().unwrap();
+
+    let data = std::fs::read(&path).unwrap();
+    let (streams, packets) = demux_webm_full(&data);
+    // CodecDelay (10 ms) and SeekPreRoll (80 ms for Opus), in samples.
+    assert_eq!(streams[0].codec_params.initial_padding, 480);
+    assert_eq!(streams[0].codec_params.seek_preroll, 3840);
+    // The muxer adds the delay to block timestamps and the demuxer
+    // subtracts it again, so the packet times are unchanged.
+    let pts: Vec<i64> = packets.iter().map(|p| p.pts).collect();
+    assert_eq!(pts, [0, 20, 40]);
+
+    if common::require_interop_ffmpeg("ffprobe") {
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+                &path,
+            ])
+            .output()
+            .expect("run ffprobe");
+        assert!(
+            probe.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let ffmpeg_pts: Vec<f64> = String::from_utf8_lossy(&probe.stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.trim().parse().expect("pts_time"))
+            .collect();
+        assert_eq!(ffmpeg_pts.len(), pts.len());
+        for (i, (ours, theirs)) in pts.iter().zip(&ffmpeg_pts).enumerate() {
+            // Our clock is 1 ms; allow one tick of rounding against FFmpeg's
+            // exact 1/48000 audio clock.
+            let ours_s = *ours as f64 / 1000.0;
+            assert!(
+                (ours_s - theirs).abs() <= 0.001 + f64::EPSILON,
+                "packet {i}: oxmpeg {ours_s} s vs ffmpeg {theirs} s"
+            );
+        }
+    }
 }
 
 /// Number of packets ffprobe reports for `path`.

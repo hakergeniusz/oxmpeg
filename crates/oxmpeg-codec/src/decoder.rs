@@ -42,6 +42,15 @@ pub struct CodecParameters {
     pub bits_per_coded_sample: u32,
     pub bits_per_raw_sample: u32,
 
+    /// Encoder delay at the start of the stream, in samples (FFmpeg's
+    /// `AVCodecParameters.initial_padding`). Containers that declare a codec
+    /// delay (Matroska `CodecDelay`) set it so a decoder or muxer can trim or
+    /// re-add the priming samples.
+    pub initial_padding: u32,
+    /// Decoder pre-roll needed after a seek, in samples (FFmpeg's
+    /// `AVCodecParameters.seek_preroll`; Matroska `SeekPreRoll`).
+    pub seek_preroll: u32,
+
     /// Number of threads for decoding. 0 = auto (let the runtime decide).
     pub thread_count: u32,
     /// Codec tag (fourcc) for disambiguation when codec_id alone is ambiguous.
@@ -72,6 +81,8 @@ impl CodecParameters {
             block_align: 0,
             bits_per_coded_sample: 0,
             bits_per_raw_sample: 0,
+            initial_padding: 0,
+            seek_preroll: 0,
             thread_count: 0,
             codec_tag: 0,
             options: CodecOptions::new(),
