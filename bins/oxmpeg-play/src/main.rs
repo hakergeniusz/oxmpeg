@@ -428,8 +428,13 @@ struct App {
     /// PTS of the last displayed video frame, used as the position for
     /// relative seeks when audio is not the master.
     last_video_pts: f64,
-    /// Chapter start times in seconds, in container order.
-    chapters: Vec<f64>,
+    /// Chapters with titles, in container order.
+    chapters: Vec<ChapterInfo>,
+    /// Chapter start times in seconds, kept in sync with `chapters`.
+    chapter_starts: Vec<f64>,
+    /// Chapter currently shown in the status area (avoids redundant title
+    /// updates); `None` before the first chapter.
+    chapter_shown: Option<usize>,
     /// Set when the input supports byte seeking (ffplay's `seek_by_bytes`).
     byte_seek: Option<ByteSeek>,
 
@@ -495,6 +500,8 @@ fn main() {
     let mut file = None;
     let mut seek_test = false;
     let mut sub_test = false;
+    let mut chapter_test = false;
+    let mut start_chapter: Option<usize> = None;
     let mut sub_select = SubSelect::Auto;
     let mut sub_style = SubtitleStyle::default();
     let mut seek_cases: Vec<SeekCase> = Vec::new();
@@ -517,6 +524,15 @@ fn main() {
             }
             "--seek-test" => seek_test = true,
             "--sub-test" => sub_test = true,
+            "--chapter-test" => chapter_test = true,
+            "--chapter" => {
+                i += 1;
+                let index = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--chapter requires a chapter index");
+                    std::process::exit(1);
+                });
+                start_chapter = Some(index);
+            }
             "--no-sub" => sub_select = SubSelect::Off,
             "--sid" => {
                 i += 1;
@@ -671,7 +687,10 @@ fn main() {
              \x20   [--av-bound SECONDS]\n\
              \n\
              Subtitle smoke test (headless, no window or audio device):\n\
-             oxmpeg-play <input-file> --sub-test [--sid N]"
+             oxmpeg-play <input-file> --sub-test [--sid N]\n\
+             \n\
+             Chapter listing (headless, no window or audio device):\n\
+             oxmpeg-play <input-file> --chapter-test [--chapter N]"
         );
         std::process::exit(1);
     });
@@ -682,15 +701,20 @@ fn main() {
         run_seek_test(&file, &seek_cases, seek_tolerance, av_bound)
     } else if sub_test {
         run_sub_test(&file, sub_select, sub_style)
+    } else if chapter_test {
+        run_chapter_test(&file, start_chapter)
     } else {
         run(
             &file,
-            scale,
-            sub_select,
-            sub_style,
-            audio_device.as_deref(),
-            volume_percent,
-            start_muted,
+            PlayOptions {
+                scale,
+                sub: sub_select,
+                sub_style,
+                audio_device,
+                volume_percent,
+                start_muted,
+                start_chapter,
+            },
         )
     };
     if let Err(e) = result {
@@ -839,23 +863,63 @@ fn open_input(path: &str, sub: SubSelect) -> oxmpeg_core::Result<(InputContext, 
     Ok((ctx, setup))
 }
 
-/// Chapter start times in seconds, in container order (ffplay's chapters[]).
-fn chapter_starts(ctx: &InputContext) -> Vec<f64> {
+/// One chapter as the player shows it: its start time and optional title.
+#[derive(Debug, Clone, PartialEq)]
+struct ChapterInfo {
+    /// Start time in seconds.
+    start: f64,
+    /// Chapter title from the container metadata, when present.
+    title: Option<String>,
+}
+
+impl ChapterInfo {
+    /// Title for display, falling back to the start time for untitled
+    /// chapters (ffplay prints nothing there; a player status line needs
+    /// something).
+    fn label(&self) -> String {
+        self.title
+            .clone()
+            .unwrap_or_else(|| format!("{:.3}s", self.start))
+    }
+}
+
+/// Chapters in container order with their titles (ffplay's chapters[]).
+fn chapter_infos(ctx: &InputContext) -> Vec<ChapterInfo> {
     ctx.chapters
         .iter()
-        .map(|ch| timestamp_to_seconds(ch.start, ch.time_base))
+        .map(|ch| ChapterInfo {
+            start: timestamp_to_seconds(ch.start, ch.time_base),
+            title: ch.title().map(str::to_owned),
+        })
         .collect()
 }
 
-fn run(
-    path: &str,
-    initial_scale: Option<usize>,
+/// Start times in seconds, the shape the seek helpers in `seek.rs` use.
+fn chapter_start_times(chapters: &[ChapterInfo]) -> Vec<f64> {
+    chapters.iter().map(|ch| ch.start).collect()
+}
+
+/// Playback options collected from the command line and handed to [`run`].
+struct PlayOptions {
+    scale: Option<usize>,
     sub: SubSelect,
     sub_style: SubtitleStyle,
-    audio_device: Option<&str>,
+    audio_device: Option<String>,
     volume_percent: f32,
     start_muted: bool,
-) -> oxmpeg_core::Result<()> {
+    start_chapter: Option<usize>,
+}
+
+fn run(path: &str, opts: PlayOptions) -> oxmpeg_core::Result<()> {
+    let PlayOptions {
+        scale: initial_scale,
+        sub,
+        sub_style,
+        audio_device,
+        volume_percent,
+        start_muted,
+        start_chapter,
+    } = opts;
     let (ctx, setup) = open_input(path, sub)?;
     let has_audio = setup.audio_idx.is_some();
     let vid_width = setup.vid_width;
@@ -873,7 +937,7 @@ fn run(
     let muted = Arc::new(AtomicBool::new(start_muted));
     let cpal_device = if has_audio {
         let host = cpal::default_host();
-        Some(select_output_device(&host, audio_device)?)
+        Some(select_output_device(&host, audio_device.as_deref())?)
     } else {
         None
     };
@@ -999,7 +1063,23 @@ fn run(
 
     // Chapter list and byte-seek anchor are read from the input before the
     // read thread takes ownership of the context.
-    let chapters = chapter_starts(&ctx);
+    let chapters = chapter_infos(&ctx);
+    let chapter_starts = chapter_start_times(&chapters);
+    // `--chapter N` starts playback at that chapter's start time.
+    let start_target = match start_chapter {
+        Some(index) => Some(
+            chapters
+                .get(index)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "chapter {index} not found (input has {} chapters)",
+                        chapters.len()
+                    ))
+                })?
+                .start,
+        ),
+        None => None,
+    };
     let byte_seek = setup.byte_seek_size.map(|size| ByteSeek {
         size,
         duration: if ctx.duration > 0 {
@@ -1060,6 +1140,10 @@ fn run(
         has_first_frame: false,
         last_video_pts: 0.0,
         chapters,
+        chapter_starts,
+        // A `--chapter N` start is shown as soon as its seek completes; do not
+        // flash chapter 0 while the initial seek is in flight.
+        chapter_shown: start_chapter,
         byte_seek,
         frame_timer: None,
         frame_duration: 1.0 / 24.0, // default; updated from actual PTS gaps
@@ -1068,6 +1152,16 @@ fn run(
         fps_dropped: 0,
         init_error: None,
     };
+
+    // Start at the chapter requested with `--chapter N`: the read thread is
+    // already running from position 0, so this is an ordinary seek (serial
+    // bump discards everything read before it).
+    if let Some(target) = start_target {
+        eprintln!("chapter: start at {target:.3}s");
+        let _ = app.cmd_tx.send(Command::Seek {
+            target: SeekTarget::Time(target),
+        });
+    }
 
     event_loop
         .run_app(&mut app)
@@ -1327,7 +1421,7 @@ fn run_seek_test(
 ) -> oxmpeg_core::Result<()> {
     let (ctx, setup) = open_input(path, SubSelect::Off)?;
     let has_audio = setup.audio_idx.is_some();
-    let chapters = chapter_starts(&ctx);
+    let chapters = chapter_start_times(&chapter_infos(&ctx));
     if chapters.len() > 1 {
         eprintln!(
             "seek-test: chapters=[{}]",
@@ -1605,6 +1699,36 @@ fn run_seek_test(
     Ok(())
 }
 
+/// Headless chapter listing: print every chapter with its start time and
+/// title, and resolve `--chapter N` to the seek target the player would use.
+/// No window, no audio device, no decoding.
+fn run_chapter_test(path: &str, start_chapter: Option<usize>) -> oxmpeg_core::Result<()> {
+    let ctx = InputContext::open(path)?;
+    let chapters = chapter_infos(&ctx);
+    eprintln!("chapter-test: count={}", chapters.len());
+    for (index, chapter) in chapters.iter().enumerate() {
+        eprintln!(
+            "chapter-test: [{index}] start={:.3} title={}",
+            chapter.start,
+            chapter.title.as_deref().unwrap_or("(untitled)")
+        );
+    }
+    if let Some(index) = start_chapter {
+        let chapter = chapters.get(index).ok_or_else(|| {
+            Error::Other(format!(
+                "chapter {index} not found (input has {} chapters)",
+                chapters.len()
+            ))
+        })?;
+        eprintln!(
+            "chapter-test: chapter[{index}] target={:.3} title={}",
+            chapter.start,
+            chapter.title.as_deref().unwrap_or("(untitled)")
+        );
+    }
+    Ok(())
+}
+
 /// Headless smoke test of the subtitle path: runs the real read/decode
 /// threads, draws cues onto decoded frames inside their PTS window, and
 /// reports what came through. No window and no audio device.
@@ -1705,6 +1829,8 @@ impl App {
                 }
             }
         }
+        // Chapter OSD: the status area follows the displayed position.
+        self.update_chapter_status();
 
         // Subtitle cues decoded for the current epoch. Cues are rare, so a
         // plain Vec sorted on insert is enough.
@@ -1907,16 +2033,49 @@ impl App {
     /// ffplay's PageUp/PageDown handler: seek to the next/previous chapter,
     /// or 10 minutes in that direction when there is at most one chapter.
     fn seek_chapter(&mut self, direction: isize) {
-        if self.chapters.len() <= 1 {
+        if self.chapter_starts.len() <= 1 {
             self.request_seek(if direction > 0 { 600.0 } else { -600.0 });
             return;
         }
-        let current = current_chapter(&self.chapters, self.current_position())
+        let current = current_chapter(&self.chapter_starts, self.current_position())
             .map(|i| i as isize)
             .unwrap_or(-1);
-        if let Some((index, target)) = chapter_target(&self.chapters, current + direction) {
-            eprintln!("chapter: seek to {index} at {target:.3}s");
+        if let Some((index, target)) = chapter_target(&self.chapter_starts, current + direction) {
+            let label = self
+                .chapters
+                .get(index)
+                .map(ChapterInfo::label)
+                .unwrap_or_default();
+            eprintln!("chapter: seek to [{index}] {target:.3}s {label}");
             self.request_seek_absolute(target);
+        }
+    }
+
+    /// Chapter containing the current playback position.
+    fn chapter_at_position(&self) -> Option<usize> {
+        current_chapter(&self.chapter_starts, self.current_position())
+    }
+
+    /// Show the current chapter title in the status area (the window title,
+    /// the only OSD this player has) and on stderr whenever the chapter
+    /// changes. Mirrors ffplay's chapter OSD, minus the overlay text.
+    fn update_chapter_status(&mut self) {
+        let current = self.chapter_at_position();
+        if current == self.chapter_shown {
+            return;
+        }
+        self.chapter_shown = current;
+        let Some(index) = current else { return };
+        let label = self
+            .chapters
+            .get(index)
+            .map(ChapterInfo::label)
+            .unwrap_or_default();
+        let last = self.chapters.len().saturating_sub(1);
+        let status = format!("chapter [{index}/{last}] {label}");
+        eprintln!("{status}");
+        if let Some(window) = &self.window {
+            window.set_title(&format!("oxmpeg-play - {} - {status}", self.path));
         }
     }
 
@@ -2186,7 +2345,7 @@ impl ApplicationHandler for App {
         }
 
         let attrs = Window::default_attributes()
-            .with_title(format!("oxmpeg-play — {}", self.path))
+            .with_title(format!("oxmpeg-play - {}", self.path))
             .with_inner_size(LogicalSize::new(self.init_win_size.0, self.init_win_size.1))
             .with_resizable(true);
 
@@ -2246,8 +2405,11 @@ impl ApplicationHandler for App {
                         }
                         // ffplay's PageUp/PageDown: next/previous chapter (or
                         // 10 minutes when the input has no chapter list).
+                        // `n`/`p` are the same actions on plain keys.
                         Key::Named(NamedKey::PageUp) => self.seek_chapter(1),
                         Key::Named(NamedKey::PageDown) => self.seek_chapter(-1),
+                        Key::Character(ref c) if c == "n" => self.seek_chapter(1),
+                        Key::Character(ref c) if c == "p" => self.seek_chapter(-1),
                         Key::Named(NamedKey::ArrowUp) => {
                             self.current_volume = (self.current_volume + 0.1).min(2.0);
                             self.volume
