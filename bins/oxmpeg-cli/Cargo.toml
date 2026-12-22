@@ -81,6 +81,7 @@ oxmpeg-filter-pad = { workspace = true }
 oxmpeg-filter-transpose = { workspace = true }
 oxmpeg-filter-fps = { workspace = true }
 oxmpeg-filter-setpts = { workspace = true }
+oxmpeg-filter-colorspace = { workspace = true }
 oxmpeg-filter-scale = { workspace = true }
 oxmpeg-format-ivf-mux = { workspace = true }
 oxmpeg-format-flv-demux = { workspace = true }

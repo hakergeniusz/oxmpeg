@@ -61,6 +61,7 @@ use oxmpeg_encoder_hevc as _;
 use oxmpeg_encoder_mp2 as _;
 use oxmpeg_encoder_mp3 as _;
 use oxmpeg_ffv1_oxideav as _;
+use oxmpeg_filter_colorspace as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
 use oxmpeg_filter_fade as _;
@@ -1475,6 +1476,7 @@ pub fn parse_filter_chain(chain: &str, video: bool) -> Result<Vec<FilterSpec>, S
             "fps",
             "setpts",
             "format",
+            "colorspace",
             "copy",
             "null",
         ];
@@ -1582,6 +1584,10 @@ fn parse_filter_spec(element: &str) -> Result<FilterSpec, String> {
         "setpts" => named(&["expr", "strip_fps"])?,
         "asetpts" => named(&["expr"])?,
         "format" => named(&["pix_fmts"])?,
+        // FFmpeg's first option is `all`, which this port does not convert
+        // (it implies primaries/transfer conversion); space/range and the
+        // input overrides are supported.
+        "colorspace" => named(&["all", "space", "range", "ispace", "irange"])?,
         // `aresample=44100:fltp` uses positional osr/osf like FFmpeg's
         // aresample, whose first two options are the output rate and format.
         "aresample" => named(&["osr", "osf"])?,

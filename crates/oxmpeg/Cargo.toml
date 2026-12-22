@@ -112,6 +112,7 @@ filter-vflip = ["dep:oxmpeg-filter-vflip"]
 filter-pad = ["dep:oxmpeg-filter-pad"]
 filter-transpose = ["dep:oxmpeg-filter-transpose"]
 filter-fps = ["dep:oxmpeg-filter-fps"]
+filter-colorspace = ["dep:oxmpeg-filter-colorspace"]
 filter-scale = ["dep:oxmpeg-filter-scale"]
 
 # Hardware adapters. The adapter's own hardware backend (`nvdec`,
@@ -204,6 +205,7 @@ full = [
     "filter-pad",
     "filter-transpose",
     "filter-fps",
+    "filter-colorspace",
     "filter-scale",
     "nvcodec",
     "vkvideo",
@@ -335,6 +337,7 @@ oxmpeg-filter-vflip = { workspace = true, optional = true }
 oxmpeg-filter-pad = { workspace = true, optional = true }
 oxmpeg-filter-transpose = { workspace = true, optional = true }
 oxmpeg-filter-fps = { workspace = true, optional = true }
+oxmpeg-filter-colorspace = { workspace = true, optional = true }
 oxmpeg-filter-scale = { workspace = true, optional = true }
 
 # Hardware adapters.

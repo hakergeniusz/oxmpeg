@@ -62,6 +62,12 @@ kind = "filter"
 ffmpeg_ref = "libavfilter/vf_fps.c"
 
 [[crate]]
+name = "oxmpeg-filter-colorspace"
+path = "filters/oxmpeg-filter-colorspace"
+kind = "filter"
+ffmpeg_ref = "libavfilter/vf_colorspace.c"
+
+[[crate]]
 name = "oxmpeg-format-ivf-mux"
 path = "formats/oxmpeg-format-ivf-mux"
 kind = "format"
