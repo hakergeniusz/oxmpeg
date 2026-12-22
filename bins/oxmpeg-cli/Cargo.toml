@@ -95,6 +95,7 @@ oxmpeg-format-mxf = { workspace = true }
 oxmpeg-format-mjpeg-demux = { workspace = true }
 oxmpeg-format-mjpeg-mux = { workspace = true }
 oxmpeg-format-mpegts-demux = { workspace = true }
+oxmpeg-format-mpegps = { workspace = true }
 oxmpeg-format-mpegts-mux = { workspace = true }
 oxmpeg-format-hls = { workspace = true }
 oxmpeg-format-dash = { workspace = true }

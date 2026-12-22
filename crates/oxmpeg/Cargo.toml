@@ -203,6 +203,7 @@ full = [
     "avi-demux",
     "avi-mux",
     "mpegts-demux",
+    "dep:oxmpeg-format-mpegps",
     "mpegts-mux",
     "hls",
     "dash",
@@ -335,6 +336,7 @@ oxmpeg-format-asf-mux = { workspace = true, optional = true }
 oxmpeg-format-avi-demux = { workspace = true, optional = true }
 oxmpeg-format-avi-mux = { workspace = true, optional = true }
 oxmpeg-format-mpegts-demux = { workspace = true, optional = true }
+oxmpeg-format-mpegps = { workspace = true, optional = true }
 oxmpeg-format-mpegts-mux = { workspace = true, optional = true }
 oxmpeg-format-hls = { workspace = true, optional = true }
 oxmpeg-format-dash = { workspace = true, optional = true }

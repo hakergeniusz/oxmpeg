@@ -103,6 +103,7 @@ use oxmpeg_format_mp2_mux as _;
 use oxmpeg_format_mp3_demux as _;
 use oxmpeg_format_mp3_mux as _;
 use oxmpeg_format_mp4 as _;
+use oxmpeg_format_mpegps as _;
 use oxmpeg_format_mpegts_demux as _;
 use oxmpeg_format_mpegts_mux as _;
 use oxmpeg_format_mxf as _;
@@ -4995,6 +4996,8 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::PcmF32le
         | CodecId::PcmF64be
         | CodecId::PcmF64le
+        | CodecId::PcmDvd
+        | CodecId::PcmDvda
         | CodecId::AdpcmImaWav
         | CodecId::AdpcmMs
         | CodecId::Mp1
@@ -5004,7 +5007,10 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::Wmav1
         | CodecId::Wmav2
         | CodecId::Ac3
+        | CodecId::Dts
         | CodecId::Eac3
+        | CodecId::Mlp
+        | CodecId::TrueHd
         | CodecId::Vorbis
         | CodecId::Flac
         | CodecId::Alac
@@ -5023,6 +5029,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::SubWebvtt
         | CodecId::SubTtml => MediaType::Subtitle,
         CodecId::Ffmetadata => MediaType::Data,
+        CodecId::DvdNav => MediaType::Data,
     }
 }
 
@@ -5098,6 +5105,8 @@ mod media_type_tests {
             (CodecId::PcmF32le, MediaType::Audio),
             (CodecId::PcmF64be, MediaType::Audio),
             (CodecId::PcmF64le, MediaType::Audio),
+            (CodecId::PcmDvd, MediaType::Audio),
+            (CodecId::PcmDvda, MediaType::Audio),
             (CodecId::AdpcmImaWav, MediaType::Audio),
             (CodecId::AdpcmMs, MediaType::Audio),
             (CodecId::Mp1, MediaType::Audio),
@@ -5105,7 +5114,10 @@ mod media_type_tests {
             (CodecId::Mp3, MediaType::Audio),
             (CodecId::Aac, MediaType::Audio),
             (CodecId::Ac3, MediaType::Audio),
+            (CodecId::Dts, MediaType::Audio),
             (CodecId::Eac3, MediaType::Audio),
+            (CodecId::Mlp, MediaType::Audio),
+            (CodecId::TrueHd, MediaType::Audio),
             (CodecId::Vorbis, MediaType::Audio),
             (CodecId::Flac, MediaType::Audio),
             (CodecId::Alac, MediaType::Audio),
@@ -5123,6 +5135,7 @@ mod media_type_tests {
             (CodecId::SubSrt, MediaType::Subtitle),
             (CodecId::SubWebvtt, MediaType::Subtitle),
             (CodecId::SubTtml, MediaType::Subtitle),
+            (CodecId::DvdNav, MediaType::Data),
         ];
         for (id, expected) in cases {
             assert_eq!(

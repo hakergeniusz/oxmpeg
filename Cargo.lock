@@ -2544,6 +2544,7 @@ dependencies = [
  "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegps",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-mxf",
@@ -2754,6 +2755,7 @@ dependencies = [
  "oxmpeg-format-mp3-demux",
  "oxmpeg-format-mp3-mux",
  "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegps",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-mxf",
@@ -3815,6 +3817,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmpeg-format-mpegps"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
 name = "oxmpeg-format-mpegts-demux"
 version = "0.4.0"
 dependencies = [
@@ -4100,6 +4113,7 @@ dependencies = [
  "oxmpeg-format-matroska-mux",
  "oxmpeg-format-mjpeg-demux",
  "oxmpeg-format-mp4",
+ "oxmpeg-format-mpegps",
  "oxmpeg-format-mpegts-demux",
  "oxmpeg-format-mpegts-mux",
  "oxmpeg-format-ogg",
