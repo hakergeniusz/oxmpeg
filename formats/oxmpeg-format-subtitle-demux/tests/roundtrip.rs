@@ -12,8 +12,8 @@ use oxmpeg_core::packet::Packet;
 use oxmpeg_format::demuxer::{Demuxer, Stream};
 use oxmpeg_format::io::{BufferedIo, IoContext};
 use oxmpeg_format::muxer::Muxer;
-use oxmpeg_format_subtitle_demux::{AssDemuxer, SrtDemuxer, WebVttDemuxer};
-use oxmpeg_format_subtitle_mux::{AssMuxer, SrtMuxer, WebVttMuxer};
+use oxmpeg_format_subtitle_demux::{AssDemuxer, MicroDvdDemuxer, SrtDemuxer, WebVttDemuxer};
+use oxmpeg_format_subtitle_mux::{AssMuxer, MicroDvdMuxer, SrtMuxer, WebVttMuxer};
 
 /// In-memory I/O for both directions.
 struct MemIo {
@@ -189,6 +189,38 @@ fn ass_demux_mux_demux_roundtrip() {
         streams2[0].codec_params.extradata,
         streams[0].codec_params.extradata
     );
+    assert_eq!(streams2[0].time_base, streams[0].time_base);
+    assert_eq!(cues(&packets2), cues(&packets));
+}
+
+const MICRODVD: &[u8] = b"{1}{1}25.000\n{25}{50}Hello|World\n\
+{75}{100}{y:i}Italic line\n{125}{150}{c:$0000ff}Blue|text\n";
+
+#[test]
+fn microdvd_demux_mux_demux_roundtrip() {
+    let (streams, packets) = demux(&mut MicroDvdDemuxer::new(), MICRODVD);
+    assert_eq!(
+        streams[0].time_base,
+        oxmpeg_core::rational::Rational::new(1, 25)
+    );
+    assert_eq!(
+        cues(&packets),
+        vec![
+            (25, 25, b"Hello\nWorld".to_vec()),
+            (75, 25, b"Italic line".to_vec()),
+            (125, 25, b"Blue\ntext".to_vec()),
+        ]
+    );
+
+    let muxed = mux(&mut MicroDvdMuxer::new(), &streams, &packets);
+    // The writer repeats the frame rate as a header, so the second demux
+    // recovers `1/25` without the `subfps` option.
+    assert!(
+        muxed.starts_with(b"{1}{1}25.000\n"),
+        "{}",
+        String::from_utf8_lossy(&muxed)
+    );
+    let (streams2, packets2) = demux(&mut MicroDvdDemuxer::new(), &muxed);
     assert_eq!(streams2[0].time_base, streams[0].time_base);
     assert_eq!(cues(&packets2), cues(&packets));
 }
