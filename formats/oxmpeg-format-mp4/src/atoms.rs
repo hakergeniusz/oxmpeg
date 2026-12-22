@@ -1420,6 +1420,71 @@ pub fn write_moof(
     mp4_box(b"moof", &content)
 }
 
+/// Per-sample fields of a `trun`, resolved once so the `tfhd` writer knows
+/// which defaults the run can never read.
+struct TrunLayout {
+    flags: u32,
+    version: u8,
+}
+
+impl TrunLayout {
+    /// Decide the `trun` flag word (`mov_write_trun_tag()` in movenc.c): a
+    /// per-sample table is written only when some sample differs from the
+    /// `tfhd` default, and a table that would only serve the first sample is
+    /// replaced by `first_sample_flags`.
+    fn new(
+        samples: &[FragSample],
+        default_duration: u32,
+        default_size: u32,
+        default_flags: u32,
+    ) -> Self {
+        let mut flags = TRUN_DATA_OFFSET;
+        for (i, sample) in samples.iter().enumerate() {
+            if sample.duration != default_duration {
+                flags |= TRUN_SAMPLE_DURATION;
+            }
+            if sample.data.len() as u32 != default_size {
+                flags |= TRUN_SAMPLE_SIZE;
+            }
+            if i > 0 && frag_sample_flags(sample.is_key) != default_flags {
+                flags |= TRUN_SAMPLE_FLAGS;
+            }
+        }
+        if flags & TRUN_SAMPLE_FLAGS == 0 && frag_sample_flags(samples[0].is_key) != default_flags {
+            flags |= TRUN_FIRST_SAMPLE_FLAGS;
+        }
+        if samples.iter().any(|s| s.cts != 0) {
+            flags |= TRUN_SAMPLE_CTS;
+        }
+        // Version 1 carries signed composition offsets (negative CTS).
+        let version = if samples.iter().any(|s| s.cts < 0) {
+            1
+        } else {
+            0
+        };
+        Self { flags, version }
+    }
+
+    /// `tfhd` default fields that still reach a sample. A default shadowed by
+    /// a per-sample table is dead weight and is omitted: the trun value wins
+    /// for every sample (ISO 14496-12 8.8.7.1 / 8.8.8.1). The first-sample
+    /// flags entry does not shadow the default, because the remaining samples
+    /// still fall back to it.
+    fn needed_tfhd_defaults(&self) -> u32 {
+        let mut flags = 0;
+        if self.flags & TRUN_SAMPLE_DURATION == 0 {
+            flags |= TFHD_DEFAULT_DURATION;
+        }
+        if self.flags & TRUN_SAMPLE_SIZE == 0 {
+            flags |= TFHD_DEFAULT_SIZE;
+        }
+        if self.flags & TRUN_SAMPLE_FLAGS == 0 {
+            flags |= TFHD_DEFAULT_FLAGS;
+        }
+        flags
+    }
+}
+
 /// Track fragment (`mov_write_traf_tag()`).
 fn write_traf(
     track: &TrackState,
@@ -1433,45 +1498,45 @@ fn write_traf(
     let default_size = samples[0].data.len() as u32;
     // Set the default flags from the second sample, if available; the first
     // sample can be signalled separately in the trun (mov_write_tfhd_tag).
+    // A lone sample becomes its own default, so the trun needs neither a
+    // per-sample flags table nor a first-sample entry for it.
     let default_flags = if samples.len() > 1 {
         frag_sample_flags(samples[1].is_key)
-    } else if track.media_type == MediaType::Video {
-        FRAG_SAMPLE_FLAG_DEPENDS_YES | FRAG_SAMPLE_FLAG_IS_NON_SYNC
     } else {
-        FRAG_SAMPLE_FLAG_DEPENDS_NO
+        frag_sample_flags(samples[0].is_key)
     };
+    let trun = TrunLayout::new(samples, default_duration, default_size, default_flags);
 
     let mut content = Vec::new();
     content.extend_from_slice(&write_tfhd(
         track_id,
         base_data_offset,
         default_base_moof,
+        trun.needed_tfhd_defaults(),
         default_duration,
         default_size,
         default_flags,
     ));
     let start_dts = track.start_dts.unwrap_or(samples[0].dts);
     content.extend_from_slice(&write_tfdt(samples[0].dts - start_dts));
-    content.extend_from_slice(&write_trun(
-        samples,
-        default_duration,
-        default_size,
-        default_flags,
-        data_offset,
-    ));
+    content.extend_from_slice(&write_trun(samples, &trun, data_offset));
     mp4_box(b"traf", &content)
 }
 
 /// Track fragment header (`mov_write_tfhd_tag()`).
+///
+/// `default_fields` selects which of the three defaults go into the box;
+/// values not selected are not written (the matching trun table carries them).
 fn write_tfhd(
     track_id: u32,
     base_data_offset: u64,
     default_base_moof: bool,
+    default_fields: u32,
     default_duration: u32,
     default_size: u32,
     default_flags: u32,
 ) -> Vec<u8> {
-    let mut flags = TFHD_DEFAULT_DURATION | TFHD_DEFAULT_SIZE | TFHD_DEFAULT_FLAGS;
+    let mut flags = default_fields;
     if default_base_moof {
         flags |= TFHD_DEFAULT_BASE_IS_MOOF;
     } else {
@@ -1482,9 +1547,15 @@ fn write_tfhd(
     if !default_base_moof {
         c.extend_from_slice(&base_data_offset.to_be_bytes());
     }
-    c.extend_from_slice(&default_duration.to_be_bytes());
-    c.extend_from_slice(&default_size.to_be_bytes());
-    c.extend_from_slice(&default_flags.to_be_bytes());
+    if flags & TFHD_DEFAULT_DURATION != 0 {
+        c.extend_from_slice(&default_duration.to_be_bytes());
+    }
+    if flags & TFHD_DEFAULT_SIZE != 0 {
+        c.extend_from_slice(&default_size.to_be_bytes());
+    }
+    if flags & TFHD_DEFAULT_FLAGS != 0 {
+        c.extend_from_slice(&default_flags.to_be_bytes());
+    }
     full_box(b"tfhd", 0, flags, &c)
 }
 
@@ -1495,39 +1566,8 @@ fn write_tfdt(base_media_decode_time: i64) -> Vec<u8> {
 }
 
 /// Track fragment run (`mov_write_trun_tag()`).
-fn write_trun(
-    samples: &[FragSample],
-    default_duration: u32,
-    default_size: u32,
-    default_flags: u32,
-    data_offset: u64,
-) -> Vec<u8> {
-    let mut flags = TRUN_DATA_OFFSET;
-    for (i, sample) in samples.iter().enumerate() {
-        if sample.duration != default_duration {
-            flags |= TRUN_SAMPLE_DURATION;
-        }
-        if sample.data.len() as u32 != default_size {
-            flags |= TRUN_SAMPLE_SIZE;
-        }
-        if i > 0 && frag_sample_flags(sample.is_key) != default_flags {
-            flags |= TRUN_SAMPLE_FLAGS;
-        }
-    }
-    if flags & TRUN_SAMPLE_FLAGS == 0 && frag_sample_flags(samples[0].is_key) != default_flags {
-        flags |= TRUN_FIRST_SAMPLE_FLAGS;
-    }
-    let has_cts = samples.iter().any(|s| s.cts != 0);
-    if has_cts {
-        flags |= TRUN_SAMPLE_CTS;
-    }
-    // Version 1 carries signed composition offsets (negative CTS).
-    let version = if samples.iter().any(|s| s.cts < 0) {
-        1
-    } else {
-        0
-    };
-
+fn write_trun(samples: &[FragSample], layout: &TrunLayout, data_offset: u64) -> Vec<u8> {
+    let flags = layout.flags;
     let mut c = Vec::new();
     c.extend_from_slice(&(samples.len() as u32).to_be_bytes());
     c.extend_from_slice(&(data_offset as u32).to_be_bytes());
@@ -1548,7 +1588,7 @@ fn write_trun(
             c.extend_from_slice(&(sample.cts as u32).to_be_bytes());
         }
     }
-    full_box(b"trun", version, flags, &c)
+    full_box(b"trun", layout.version, flags, &c)
 }
 
 // ---------------------------------------------------------------------------
