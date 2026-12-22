@@ -340,6 +340,7 @@ impl MpegTsDemuxer {
             p += 5;
             let desc_end = (p + es_info_len).min(end);
             let mut es_reg_desc = 0u32;
+            let mut dvb_ext_opus = false;
             let mut language = None;
             let mut desc_codec = None;
             let mut dp = p;
@@ -352,6 +353,9 @@ impl MpegTsDemuxer {
                 }
                 if tag == descriptor::REGISTRATION && len >= 4 {
                     es_reg_desc = u32::from_le_bytes(section[dp..dp + 4].try_into().unwrap());
+                } else if tag == descriptor::DVB_EXTENSION && len >= 1 && section[dp] == 0x80 {
+                    // User defined (provisional Opus), ETSI TS 101 154.
+                    dvb_ext_opus = true;
                 } else if tag == descriptor::ISO_639_LANGUAGE && len >= 3 {
                     language = Some(
                         section[dp..dp + 3]
@@ -367,7 +371,7 @@ impl MpegTsDemuxer {
             p = desc_end;
 
             let (mut codec_id, mut media_type) =
-                stream_type_to_codec(stream_type, prog_reg_desc, es_reg_desc);
+                stream_type_to_codec(stream_type, prog_reg_desc, es_reg_desc, dvb_ext_opus);
             // FFmpeg's ff_parse_mpeg2_descriptor() fills the codec from the
             // descriptor table only while the stream type left it unknown.
             if codec_id == CodecId::None
@@ -851,11 +855,14 @@ fn decode_dvb_string(bytes: &[u8]) -> String {
 
 /// `mpegts_find_stream_type()` / `mpegts_set_stream_info()` in FFmpeg
 /// `mpegts.c`, extended with AV1 signalled via a registration descriptor
-/// (DVB "AV01" on a private-data stream).
+/// (DVB "AV01" on a private-data stream) and Opus signalled either by its
+/// registration descriptor or by the DVB extension descriptor
+/// ("provisional Opus", ETSI TS 101 154).
 fn stream_type_to_codec(
     stream_type: u8,
     prog_reg_desc: u32,
     es_reg_desc: u32,
+    dvb_ext_opus: bool,
 ) -> (CodecId, MediaType) {
     let reg_desc = if es_reg_desc != 0 {
         es_reg_desc
@@ -895,6 +902,8 @@ fn stream_type_to_codec(
         stream_type::PRIVATE_DATA if reg_desc == ac3_reg => (CodecId::Ac3, MediaType::Audio),
         stream_type::BLURAY_SUBTITLE_PGS if is_hdmv => (CodecId::SubPgs, MediaType::Subtitle),
         stream_type::BLURAY_SUBTITLE_TEXT if is_hdmv => (CodecId::SubHdmvText, MediaType::Subtitle),
+        // DVB extension descriptor 0x80: user defined (provisional Opus).
+        stream_type::PRIVATE_DATA if dvb_ext_opus => (CodecId::Opus, MediaType::Audio),
         _ => (CodecId::None, MediaType::Data),
     }
 }
@@ -1751,7 +1760,7 @@ mod tests {
             (stream_type::HLS_SE_AUDIO_EAC3, CodecId::Eac3),
         ] {
             assert_eq!(
-                stream_type_to_codec(st, 0, 0),
+                stream_type_to_codec(st, 0, 0, false),
                 (want, MediaType::Audio),
                 "stream type {st:#04x}"
             );
@@ -1799,15 +1808,21 @@ mod tests {
     #[test]
     fn av1_registration_descriptor() {
         assert_eq!(
-            stream_type_to_codec(stream_type::PRIVATE_DATA, u32::from_le_bytes(*b"AV01"), 0).0,
+            stream_type_to_codec(
+                stream_type::PRIVATE_DATA,
+                u32::from_le_bytes(*b"AV01"),
+                0,
+                false
+            )
+            .0,
             CodecId::Av1
         );
         assert_eq!(
-            stream_type_to_codec(stream_type::VIDEO_H264, 0, 0).0,
+            stream_type_to_codec(stream_type::VIDEO_H264, 0, 0, false).0,
             CodecId::H264
         );
         assert_eq!(
-            stream_type_to_codec(stream_type::AUDIO_AAC, 0, 0).0,
+            stream_type_to_codec(stream_type::AUDIO_AAC, 0, 0, false).0,
             CodecId::Aac
         );
     }
@@ -1846,7 +1861,8 @@ mod tests {
             stream_type_to_codec(
                 stream_type::BLURAY_SUBTITLE_PGS,
                 u32::from_le_bytes(*b"HDMV"),
-                0
+                0,
+                false
             ),
             (CodecId::SubPgs, MediaType::Subtitle)
         );
@@ -1854,13 +1870,14 @@ mod tests {
             stream_type_to_codec(
                 stream_type::BLURAY_SUBTITLE_TEXT,
                 u32::from_le_bytes(*b"HDPR"),
-                0
+                0,
+                false
             ),
             (CodecId::SubHdmvText, MediaType::Subtitle)
         );
         // Without the HDMV registration the types stay unknown.
         assert_eq!(
-            stream_type_to_codec(stream_type::BLURAY_SUBTITLE_PGS, 0, 0),
+            stream_type_to_codec(stream_type::BLURAY_SUBTITLE_PGS, 0, 0, false),
             (CodecId::None, MediaType::Data)
         );
     }
@@ -1890,6 +1907,69 @@ mod tests {
         let text = &header.streams[1].codec_params;
         assert_eq!(text.codec_id, CodecId::SubHdmvText);
         assert_eq!(text.media_type, MediaType::Subtitle);
+    }
+
+    #[test]
+    fn opus_descriptors() {
+        // Registration descriptor "Opus".
+        let (codec_id, media_type) = stream_type_to_codec(
+            stream_type::PRIVATE_DATA,
+            u32::from_le_bytes(*b"Opus"),
+            0,
+            false,
+        );
+        assert_eq!(codec_id, CodecId::Opus);
+        assert_eq!(media_type, MediaType::Audio);
+        // DVB extension descriptor 0x80 alone.
+        let (codec_id, media_type) = stream_type_to_codec(stream_type::PRIVATE_DATA, 0, 0, true);
+        assert_eq!(codec_id, CodecId::Opus);
+        assert_eq!(media_type, MediaType::Audio);
+        // The signal only applies to private-data streams.
+        assert_eq!(
+            stream_type_to_codec(stream_type::AUDIO_AAC, 0, 0, true).0,
+            CodecId::Aac
+        );
+    }
+
+    /// Read one PMT entry with ES descriptors and return the first stream.
+    fn demux_one_pmt(stream_type: u8, desc: &[u8]) -> Stream {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            0x1000,
+            &pmt_with_es_info(&[(stream_type, 0x100, desc)]),
+        ));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 1);
+        header.streams[0].clone()
+    }
+
+    #[test]
+    fn opus_registration_descriptor_creates_stream() {
+        // Private data (0x06) plus an "Opus" registration descriptor.
+        let desc = [
+            constants::descriptor::REGISTRATION,
+            4,
+            b'O',
+            b'p',
+            b'u',
+            b's',
+        ];
+        let stream = demux_one_pmt(constants::stream_type::PRIVATE_DATA, &desc);
+        assert_eq!(stream.codec_params.codec_id, CodecId::Opus);
+        assert_eq!(stream.codec_params.media_type, MediaType::Audio);
+    }
+
+    #[test]
+    fn opus_dvb_extension_descriptor_creates_stream() {
+        // Private data (0x06) plus the DVB extension descriptor
+        // 0x7f 0x02 0x80 0x02 ("provisional Opus", 2 channels).
+        let desc = [constants::descriptor::DVB_EXTENSION, 2, 0x80, 0x02];
+        let stream = demux_one_pmt(constants::stream_type::PRIVATE_DATA, &desc);
+        assert_eq!(stream.codec_params.codec_id, CodecId::Opus);
+        assert_eq!(stream.codec_params.media_type, MediaType::Audio);
     }
 
     #[test]
