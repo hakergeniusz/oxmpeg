@@ -1129,6 +1129,28 @@ fn write_colr(track: &TrackState) -> Option<Vec<u8>> {
     Some(mp4_box(b"colr", &c))
 }
 
+/// `pasp` box carrying the pixel aspect ratio as `hSpacing`/`vSpacing`,
+/// mirroring `mov_write_pasp_tag()` in FFmpeg's movenc.c.
+///
+/// Written only when the SAR is set and not 1:1: an unset ratio carries no
+/// pixel-aspect information, and a square one is the default, so skipping
+/// both keeps the output byte-identical to a stream without SAR.
+fn write_pasp(track: &TrackState) -> Option<Vec<u8>> {
+    let mut sar = track.sample_aspect_ratio;
+    if sar.num <= 0 || sar.den <= 0 {
+        return None;
+    }
+    // av_reduce(..., INT_MAX), as mov_write_pasp_tag() does.
+    sar.reduce(i32::MAX as i64);
+    if sar.num == sar.den {
+        return None;
+    }
+    let mut c = Vec::with_capacity(8);
+    c.extend_from_slice(&(sar.num as u32).to_be_bytes());
+    c.extend_from_slice(&(sar.den as u32).to_be_bytes());
+    Some(mp4_box(b"pasp", &c))
+}
+
 /// avc1 sample entry for H.264.
 fn write_avc1_entry(track: &TrackState) -> Vec<u8> {
     let mut c = Vec::with_capacity(86 + track.extradata.len());
@@ -1154,6 +1176,9 @@ fn write_avc1_entry(track: &TrackState) -> Vec<u8> {
     if let Some(colr) = write_colr(track) {
         c.extend_from_slice(&colr);
     }
+    if let Some(pasp) = write_pasp(track) {
+        c.extend_from_slice(&pasp);
+    }
 
     mp4_box(b"avc1", &c)
 }
@@ -1178,6 +1203,9 @@ fn write_prores_entry(track: &TrackState) -> Vec<u8> {
     c.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined = -1
     if let Some(colr) = write_colr(track) {
         c.extend_from_slice(&colr);
+    }
+    if let Some(pasp) = write_pasp(track) {
+        c.extend_from_slice(&pasp);
     }
     mp4_box(b"apcn", &c)
 }
@@ -1208,6 +1236,9 @@ fn write_hvc1_entry(track: &TrackState) -> Vec<u8> {
     }
     if let Some(colr) = write_colr(track) {
         c.extend_from_slice(&colr);
+    }
+    if let Some(pasp) = write_pasp(track) {
+        c.extend_from_slice(&pasp);
     }
 
     mp4_box(b"hvc1", &c)
@@ -1251,6 +1282,9 @@ fn write_av01_entry(track: &TrackState) -> Vec<u8> {
     }
     if let Some(colr) = write_colr(track) {
         c.extend_from_slice(&colr);
+    }
+    if let Some(pasp) = write_pasp(track) {
+        c.extend_from_slice(&pasp);
     }
 
     mp4_box(b"av01", &c)
@@ -1802,6 +1836,7 @@ mod tests {
             timescale: 48_000,
             width: 0,
             height: 0,
+            sample_aspect_ratio: Rational::new(0, 1),
             color_range: oxmpeg_core::frame::ColorRange::Unspecified,
             color_space: ColorSpace::Unspecified,
             color_primaries: ColorPrimaries::Unspecified,
@@ -1906,6 +1941,7 @@ mod tests {
             timescale: 44_100,
             width: 0,
             height: 0,
+            sample_aspect_ratio: Rational::new(0, 1),
             sample_rate: 44_100,
             channels: 1,
             bits_per_sample: 16,
@@ -2006,6 +2042,7 @@ mod tests {
             timescale: 1_000,
             width: 0,
             height: 0,
+            sample_aspect_ratio: Rational::new(0, 1),
             color_range: oxmpeg_core::frame::ColorRange::Unspecified,
             color_space: ColorSpace::Unspecified,
             color_primaries: ColorPrimaries::Unspecified,

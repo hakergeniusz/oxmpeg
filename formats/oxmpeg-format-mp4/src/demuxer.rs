@@ -18,7 +18,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
-use oxmpeg_core::rational::{Rational, rescale_q};
+use oxmpeg_core::rational::{Rational, reduce, rescale_q};
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::{
@@ -514,8 +514,32 @@ impl Demuxer for Mp4Demuxer {
                     }
                 }
 
+                // mov_read_pasp + mov_read_trak: `pasp` sets the stream SAR,
+                // and only when it is absent does a display (tkhd) size that
+                // differs from the coded (sample entry) size imply one.
+                let mut sample_aspect_ratio = Rational::new(0, 1);
+                if let Some((h_spacing, v_spacing)) = stsd.pasp {
+                    let (num, den, _) = reduce(h_spacing as i64, v_spacing as i64, i32::MAX as i64);
+                    sample_aspect_ratio = Rational::new(num, den);
+                }
+                if sample_aspect_ratio.num == 0
+                    && stsd.width != 0
+                    && stsd.height != 0
+                    && tps.width != 0
+                    && tps.height != 0
+                    && (u32::from(stsd.width) != tps.width || u32::from(stsd.height) != tps.height)
+                {
+                    let (num, den, _) = reduce(
+                        i64::from(stsd.height) * i64::from(tps.width),
+                        i64::from(stsd.width) * i64::from(tps.height),
+                        i32::MAX as i64,
+                    );
+                    sample_aspect_ratio = Rational::new(num, den);
+                }
+
                 let mut stream = Stream::new(stream_index, params);
                 stream.time_base = Rational::new(1, tps.timescale as i32);
+                stream.sample_aspect_ratio = sample_aspect_ratio;
                 stream.duration = track_duration;
                 stream.nb_frames = nb_frames;
                 apply_track_metadata(&mut stream, tps);

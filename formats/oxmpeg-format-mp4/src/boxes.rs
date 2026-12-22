@@ -288,6 +288,9 @@ pub struct StsdEntry {
     pub extradata: Vec<u8>,
     /// Colour information from a `colr` box in a visual sample entry.
     pub color: Option<ColorInfo>,
+    /// Pixel aspect ratio (`hSpacing`, `vSpacing`) from a `pasp` box in a
+    /// visual sample entry.
+    pub pasp: Option<(u32, u32)>,
 }
 
 /// Colour information from a `colr` box (`mov_read_colr` in FFmpeg's mov.c).
@@ -347,6 +350,27 @@ fn parse_colr_box(io: &mut BufferedIo, payload: u64) -> Result<Option<ColorInfo>
     }
 }
 
+/// Parse the payload of a `pasp` box: horizontal and vertical pixel spacing
+/// (`mov_read_pasp` in FFmpeg's mov.c). A zero vertical spacing is not a
+/// usable aspect ratio and is dropped, as FFmpeg does.
+fn parse_pasp_box(io: &mut BufferedIo, payload: u64) -> Result<Option<(u32, u32)>> {
+    if payload < 8 {
+        if payload > 0 {
+            io.skip(payload)?;
+        }
+        return Ok(None);
+    }
+    let h_spacing = io.read_u32be()?;
+    let v_spacing = io.read_u32be()?;
+    if payload > 8 {
+        io.skip(payload - 8)?;
+    }
+    if v_spacing == 0 {
+        return Ok(None);
+    }
+    Ok(Some((h_spacing, v_spacing)))
+}
+
 /// Parse every entry of a Sample Description box.
 ///
 /// All entries are kept: the sample-to-chunk table may switch the sample
@@ -390,6 +414,7 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
                     sample_rate: 0,
                     extradata: Vec::new(),
                     color: None,
+                    pasp: None,
                 }
             }
         };
@@ -443,6 +468,7 @@ fn parse_tx3g_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         sample_rate: 0,
         extradata,
         color: None,
+        pasp: None,
     })
 }
 
@@ -467,6 +493,7 @@ fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     // Parse sub-boxes looking for avcC and colr
     let mut extradata = Vec::new();
     let mut color = None;
+    let mut pasp = None;
     let fixed_fields_size = 6 + 2 + 2 + 2 + 12 + 2 + 2 + 4 + 4 + 4 + 2 + 32 + 2 + 2;
     let remaining = payload_size.saturating_sub(fixed_fields_size);
     let end_pos = start_pos + payload_size;
@@ -486,6 +513,9 @@ fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
             if let Some(info) = parse_colr_box(io, sub_payload)? {
                 color = Some(info);
             }
+            consumed += sub.header_size as u64 + sub_payload;
+        } else if &sub.box_type == b"pasp" {
+            pasp = parse_pasp_box(io, sub_payload)?;
             consumed += sub.header_size as u64 + sub_payload;
         } else {
             if sub_payload > 0 {
@@ -509,6 +539,7 @@ fn parse_avc1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         sample_rate: 0,
         extradata,
         color,
+        pasp,
     })
 }
 
@@ -537,6 +568,7 @@ fn parse_hev1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
 
     let mut extradata = Vec::new();
     let mut color = None;
+    let mut pasp = None;
     let mut consumed = 0u64;
     while consumed + 8 <= remaining {
         let current = io.tell()?;
@@ -551,6 +583,8 @@ fn parse_hev1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
             if let Some(info) = parse_colr_box(io, sub_payload)? {
                 color = Some(info);
             }
+        } else if &sub.box_type == b"pasp" {
+            pasp = parse_pasp_box(io, sub_payload)?;
         } else if sub_payload > 0 {
             io.skip(sub_payload)?;
         }
@@ -570,6 +604,7 @@ fn parse_hev1_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         sample_rate: 0,
         extradata,
         color,
+        pasp,
     })
 }
 
@@ -600,6 +635,7 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     // Parse sub-boxes looking for av1C and colr
     let mut extradata = Vec::new();
     let mut color = None;
+    let mut pasp = None;
     let end_pos = start_pos + payload_size;
 
     loop {
@@ -621,6 +657,8 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
             if let Some(info) = parse_colr_box(io, sub_payload)? {
                 color = Some(info);
             }
+        } else if &sub.box_type == b"pasp" {
+            pasp = parse_pasp_box(io, sub_payload)?;
         } else if sub_payload > 0 {
             io.skip(sub_payload)?;
         }
@@ -640,6 +678,7 @@ fn parse_av01_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         sample_rate: 0,
         extradata,
         color,
+        pasp,
     })
 }
 
@@ -670,8 +709,10 @@ fn parse_prores_entry(
     io.skip(2)?; // depth
     io.skip(2)?; // pre_defined
 
-    // Scan sub-boxes for colr; everything else is irrelevant to the stream.
+    // Scan sub-boxes for colr and pasp; everything else is irrelevant to
+    // the stream.
     let mut color = None;
+    let mut pasp = None;
     let end_pos = start_pos + payload_size;
     while io.tell()? + 8 <= end_pos {
         let sub = read_box_header(io)?;
@@ -680,6 +721,8 @@ fn parse_prores_entry(
             if let Some(info) = parse_colr_box(io, sub_payload)? {
                 color = Some(info);
             }
+        } else if &sub.box_type == b"pasp" {
+            pasp = parse_pasp_box(io, sub_payload)?;
         } else if sub_payload > 0 {
             io.skip(sub_payload)?;
         }
@@ -697,6 +740,7 @@ fn parse_prores_entry(
         sample_rate: 0,
         extradata: Vec::new(),
         color,
+        pasp,
     })
 }
 
@@ -745,6 +789,7 @@ fn parse_mp4a_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         sample_rate,
         extradata,
         color: None,
+        pasp: None,
     })
 }
 
@@ -800,6 +845,7 @@ fn parse_opus_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
         sample_rate: 48_000,
         extradata,
         color: None,
+        pasp: None,
     })
 }
 
