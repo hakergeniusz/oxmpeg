@@ -464,7 +464,8 @@ pub struct CliOptions {
     pub sample_rate: Option<u32>,
     pub video_filters: Vec<FilterSpec>,
     pub audio_filters: Vec<FilterSpec>,
-    /// Parsed graph description from `-filter_complex` / `-lavfi`.
+    /// Parsed graph description from `-filter_complex` / `-lavfi` (or the
+    /// file form `-filter_complex_script`).
     pub filter_complex: Option<FilterComplexGraph>,
     /// `-threads`: `None` means auto (let the encoder decide).
     pub thread_count: Option<u32>,
@@ -1028,6 +1029,46 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                     Ok(graph) => opts.filter_complex = Some(graph),
                     Err(e) => {
                         opts.fail(format!("Invalid filter graph for {arg}: {e}"));
+                        return opts;
+                    }
+                }
+            }
+            // -filter_complex_script reads the same graph text from a file
+            // (FFmpeg opt_filter_complex_script(), fftools/ffmpeg_opt.c).
+            // Both options fill the same slot, so the last one wins - this
+            // CLI runs a single complex graph, where FFmpeg would append a
+            // second graph.
+            "-filter_complex_script" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match read_filter_script(&value).and_then(|text| parse_filter_complex(&text)) {
+                    Ok(graph) => opts.filter_complex = Some(graph),
+                    Err(e) => {
+                        opts.fail(format!("Invalid filter graph for {arg}: {e}"));
+                        return opts;
+                    }
+                }
+            }
+            // -filter_script is the file form of -vf / -af: the bare option
+            // and :v target video, :a targets audio (fftools/ffmpeg_opt.c).
+            "-filter_script" | "-filter_script:v" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match read_filter_script(&value).and_then(|text| parse_filter_chain(&text, true)) {
+                    Ok(specs) => opts.video_filters.extend(specs),
+                    Err(e) => {
+                        opts.fail(format!("Invalid filter chain for {arg}: {e}"));
+                        return opts;
+                    }
+                }
+            }
+            "-filter_script:a" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match read_filter_script(&value).and_then(|text| parse_filter_chain(&text, false)) {
+                    Ok(specs) => opts.audio_filters.extend(specs),
+                    Err(e) => {
+                        opts.fail(format!("Invalid filter chain for {arg}: {e}"));
                         return opts;
                     }
                 }
@@ -1693,6 +1734,20 @@ fn named_any(values: &[&str]) -> Vec<(String, String)> {
     }
 }
 
+/// Read a filter graph from a file for `-filter_complex_script` and
+/// `-filter_script` (FFmpeg `read_file()`, fftools/cmdutils.c).
+///
+/// A missing file, an unreadable file and an empty (or whitespace-only) file
+/// are reported as errors instead of silently producing an empty graph.
+fn read_filter_script(path: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Could not read filter graph from '{path}': {e}"))?;
+    if text.trim().is_empty() {
+        return Err(format!("filter graph file '{path}' is empty"));
+    }
+    Ok(text)
+}
+
 /// Parse a `-filter_complex` graph: chains separated by `;`, each chain
 /// `[in]filter[,filter...][out]` (FFmpeg opt_filter_complex(),
 /// fftools/ffmpeg_opt.c:441).
@@ -2196,7 +2251,9 @@ fn print_usage() {
     println!("  -seek_timestamp        treat -ss as an absolute timestamp (do not add start time)");
     println!("  -map <spec>            map input stream: file[:v[:N]|a[:N]|s[:N]], or [label]");
     println!("  -filter_complex <gr>   build a filter graph; use -map [label] to select outputs");
+    println!("  -filter_complex_script <file>  read the filter graph from a file (last one wins)");
     println!("  -lavfi <gr>            alias of -filter_complex");
+    println!("  -filter_script[:v|:a] <file>   read a -vf / -af chain from a file");
     println!("  -c, -codec <codec>     select encoder for all streams ('copy' to remux)");
     println!("  -c:v, -vcodec <codec>  select video encoder ('copy' to remux video)");
     println!("  -c:a, -acodec <codec>  select audio encoder ('copy' to remux audio)");
