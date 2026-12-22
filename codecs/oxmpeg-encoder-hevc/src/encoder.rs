@@ -1554,6 +1554,7 @@ impl<'a> SliceCoder<'a> {
                         ScanType::Diag,
                         false,
                         self.transform_skip_max_log2(),
+                        false,
                     );
                     let cb = code_block(
                         &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -1564,6 +1565,7 @@ impl<'a> SliceCoder<'a> {
                         ScanType::Diag,
                         false,
                         self.transform_skip_max_log2(),
+                        false,
                     );
                     let cr = code_block(
                         &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -1574,6 +1576,7 @@ impl<'a> SliceCoder<'a> {
                         ScanType::Diag,
                         false,
                         self.transform_skip_max_log2(),
+                        false,
                     );
                     let dist = intra::sse(
                         &self.planes.luma[y0 * stride + x0..],
@@ -1649,6 +1652,7 @@ impl<'a> SliceCoder<'a> {
             ScanType::Diag,
             false,
             self.transform_skip_max_log2(),
+            false,
         );
         let cb = code_block(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -1659,6 +1663,7 @@ impl<'a> SliceCoder<'a> {
             ScanType::Diag,
             false,
             self.transform_skip_max_log2(),
+            false,
         );
         let cr = code_block(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -1669,6 +1674,7 @@ impl<'a> SliceCoder<'a> {
             ScanType::Diag,
             false,
             self.transform_skip_max_log2(),
+            false,
         );
         let all_zero = luma.info.is_none() && cb.info.is_none() && cr.info.is_none();
         let inter_nz = nonzero(&luma) + nonzero(&cb) + nonzero(&cr);
@@ -2252,6 +2258,7 @@ impl<'a> SliceCoder<'a> {
             scan_for_mode(mode, log2),
             log2 == 2,
             self.transform_skip_max_log2(),
+            self.params.transform_skip_rotation,
         )
     }
 
@@ -2300,6 +2307,7 @@ impl<'a> SliceCoder<'a> {
                 scan,
                 false,
                 self.transform_skip_max_log2(),
+                self.params.transform_skip_rotation,
             );
             let cr = code_block(
                 &self.planes.cr[cy * stride + cx..],
@@ -2310,6 +2318,7 @@ impl<'a> SliceCoder<'a> {
                 scan,
                 false,
                 self.transform_skip_max_log2(),
+                self.params.transform_skip_rotation,
             );
             let dist = (intra::sse(
                 &self.planes.cb[cy * stride + cx..],
@@ -2374,6 +2383,7 @@ impl<'a> SliceCoder<'a> {
             scan_c,
             false,
             self.transform_skip_max_log2(),
+            self.params.transform_skip_rotation,
         );
         let pred_cr = intra::predict_tu(&self.pic, self.geo, flags, 2, x0, y0, log2, mode);
         let cr = code_block(
@@ -2385,6 +2395,7 @@ impl<'a> SliceCoder<'a> {
             scan_c,
             false,
             self.transform_skip_max_log2(),
+            self.params.transform_skip_rotation,
         );
         (best_idx, cb, cr)
     }
@@ -2575,6 +2586,7 @@ impl<'a> SliceCoder<'a> {
             scan_luma,
             intra && log2 == 2,
             self.transform_skip_max_log2(),
+            intra && self.params.transform_skip_rotation,
         );
         let (cb, cr, chroma_sse) = self.try_tu_chroma(x0, y0, log2, pred);
         let mut sse = intra::sse(
@@ -2653,6 +2665,7 @@ impl<'a> SliceCoder<'a> {
                 ),
             ),
         };
+        let is_intra = matches!(*pred, TuPred::Intra { .. } | TuPred::IntraNxn { .. });
         let cb = code_block(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
             cstride,
@@ -2662,6 +2675,7 @@ impl<'a> SliceCoder<'a> {
             scan_chroma,
             false,
             self.transform_skip_max_log2(),
+            is_intra && self.params.transform_skip_rotation,
         );
         let cr = code_block(
             &self.planes.cr[(y0 / 2) * cstride + x0 / 2..],
@@ -2672,6 +2686,7 @@ impl<'a> SliceCoder<'a> {
             scan_chroma,
             false,
             self.transform_skip_max_log2(),
+            is_intra && self.params.transform_skip_rotation,
         );
         let mut sse = intra::sse(
             &self.planes.cb[(y0 / 2) * cstride + x0 / 2..],
@@ -3387,7 +3402,8 @@ fn residual_sse(residual: &[i32], recon: &[i16]) -> f64 {
 /// `ts_max_log2` is the PPS transform-skip limit
 /// (`log2_max_transform_skip_block_size`) when `transform_skip_enabled_flag`
 /// is set. Blocks up to that size code the flag bin, so each is also tried
-/// without the transform and the lower-RD candidate wins.
+/// without the transform and the lower-RD candidate wins. `rotation` is the
+/// SPS `transform_skip_rotation_enabled_flag` for an intra block.
 #[allow(clippy::too_many_arguments)] // geometry, QP, scan and transform-skip limit
 fn code_block(
     src: &[u8],
@@ -3398,6 +3414,7 @@ fn code_block(
     scan: ScanType,
     intra_luma_4x4: bool,
     ts_max_log2: Option<u32>,
+    rotation: bool,
 ) -> CodedBlock {
     let size = 1usize << log2;
     let residual: Vec<i32> = (0..size * size)
@@ -3425,7 +3442,7 @@ fn code_block(
         let lambda2 = rd_lambda2(qp);
         let skip_levels = transform::quantize_skip(&residual, qp);
         if let Some(skip_info) = coeff::analyse(&skip_levels, log2, scan) {
-            let skip_residual = transform::reconstruct_skip(&skip_levels, log2, qp, 8);
+            let skip_residual = transform::reconstruct_skip(&skip_levels, log2, qp, 8, rotation);
             let nz_dct = levels.iter().filter(|&&v| v != 0).count() as f64;
             let nz_skip = skip_levels.iter().filter(|&&v| v != 0).count() as f64;
             // Both candidates code the flag bin (0 or 1), so it is left out
@@ -3596,6 +3613,13 @@ impl HevcEncoder {
         // Transform skip for 4x4 residual blocks: the PPS codes the flag and
         // each block picks the lower-RD of transform and no transform.
         params.transform_skip = builder.options.get_bool("transform_skip").unwrap_or(false);
+        // Transform-skip rotation: the SPS range extension signals the
+        // 90-degree rotation of intra 4x4 transform-skip residuals that both
+        // decoders apply before the transform-skip dequantisation.
+        params.transform_skip_rotation = builder
+            .options
+            .get_bool("transform_skip_rotation")
+            .unwrap_or(false);
         // Sub-pel motion refinement: the default keeps the historical
         // positive-quadrant SSD search bit-exact; `full` runs the complete
         // half-pel then quarter-pel SATD neighbourhood.

@@ -121,6 +121,12 @@ pub struct EncoderParams {
     /// residual without the transform. When on, every coded 4x4 block codes
     /// the flag bin, and the encoder picks the lower-RD of the two.
     pub transform_skip: bool,
+    /// `transform_skip_rotation_enabled_flag` (SPS range extension): rotate
+    /// intra 4x4 transform-skip residuals by 90 degrees before the
+    /// transform-skip dequantisation (H.265 8.6.3). Only meaningful with
+    /// [`Self::transform_skip`]; the encoder applies the same rotation to its
+    /// reconstruction so the prediction loop stays decoder-exact.
+    pub transform_skip_rotation: bool,
     /// Sub-pel motion-search policy (see [`SubpelSearch`]).
     pub me_subpel: SubpelSearch,
 }
@@ -189,6 +195,7 @@ impl EncoderParams {
             max_refs: 2,
             weighted_pred: false,
             transform_skip: false,
+            transform_skip_rotation: false,
             me_subpel: SubpelSearch::Legacy,
         })
     }
@@ -304,7 +311,28 @@ impl EncoderParams {
         bw.put_bit(self.bframes > 0); // sps_temporal_mvp_enabled_flag
         bw.put_bit(false); // strong_intra_smoothing_enabled_flag
         bw.put_bit(false); // vui_parameters_present_flag
-        bw.put_bit(false); // sps_extension_present_flag
+        if self.transform_skip && self.transform_skip_rotation {
+            // SPS range extension (H.265 7.3.2.2.2), only the transform-skip
+            // rotation flag: intra 4x4 transform-skip blocks are rotated
+            // before the transform-skip dequantisation.
+            bw.put_bit(true); // sps_extension_present_flag
+            bw.put_bit(true); // sps_range_extension_flag
+            bw.put_bit(false); // sps_multilayer_extension_flag
+            bw.put_bit(false); // sps_3d_extension_flag
+            bw.put_bit(false); // sps_scc_extension_flag
+            bw.put_bits(0, 4); // sps_extension_4bits
+            bw.put_bit(true); // transform_skip_rotation_enabled_flag
+            bw.put_bit(false); // transform_skip_context_enabled_flag
+            bw.put_bit(false); // implicit_rdpcm_enabled_flag
+            bw.put_bit(false); // explicit_rdpcm_enabled_flag
+            bw.put_bit(false); // extended_precision_processing_flag
+            bw.put_bit(false); // intra_smoothing_disabled_flag
+            bw.put_bit(false); // high_precision_offsets_enabled_flag
+            bw.put_bit(false); // persistent_rice_adaptation_enabled_flag
+            bw.put_bit(false); // cabac_bypass_alignment_enabled_flag
+        } else {
+            bw.put_bit(false); // sps_extension_present_flag
+        }
         bw.rbsp_trailing_bits();
         bw.into_bytes()
     }
@@ -436,6 +464,27 @@ mod tests {
         let plain = EncoderParams::new(64, 48).unwrap();
         let pps = parse_pps(&plain.pps_rbsp(0, false), &sps).unwrap();
         assert!(!pps.transform_skip_enabled_flag);
+    }
+
+    #[test]
+    fn sps_transform_skip_rotation_roundtrips() {
+        let mut params = EncoderParams::new(64, 48).unwrap();
+        params.transform_skip = true;
+        params.transform_skip_rotation = true;
+        let sps = parse_sps(&params.sps_rbsp(), 0).unwrap();
+        assert!(sps.extension_present);
+        assert!(sps.range_extension);
+        assert!(sps.range_ext.transform_skip_rotation_enabled);
+        // The other range-extension flags stay off: this stream is still
+        // Main-profile syntax apart from the rotation.
+        assert!(!sps.range_ext.transform_skip_context_enabled);
+        assert!(!sps.range_ext.implicit_rdpcm_enabled);
+        assert!(!sps.range_ext.explicit_rdpcm_enabled);
+
+        let plain = EncoderParams::new(64, 48).unwrap();
+        let sps = parse_sps(&plain.sps_rbsp(), 0).unwrap();
+        assert!(!sps.extension_present);
+        assert!(!sps.range_ext.transform_skip_rotation_enabled);
     }
 
     #[test]

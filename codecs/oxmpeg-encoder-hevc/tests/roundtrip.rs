@@ -695,15 +695,26 @@ fn sao_improves_or_preserves_psnr() {
 /// Transform skip: with `tu_depth = 2` the encoder may code 4x4 luma and
 /// chroma residual blocks with `transform_skip_flag = 1`. Every stream must
 /// still reconstruct bit-identically in Oxmpeg's and FFmpeg's decoders.
+/// `transform_skip_rotation` also signals the SPS range extension, which
+/// rotates intra 4x4 transform-skip residuals before dequantisation in both
+/// decoders.
 #[test]
 fn transform_skip_roundtrips_and_matches_ffmpeg() {
     let frames = moving_clip(64, 48, 4);
     for qp in [22i64, 32, 40] {
-        for ts in [false, true] {
+        // Decoded output with transform skip and the rotation off/on: the
+        // rotation is a nontrivial permutation, so equal output would mean
+        // no intra 4x4 block chose transform skip and the rotated path was
+        // never exercised.
+        let mut unrotated = None;
+        let mut rotated = None;
+        for (ts, rot) in [(false, false), (true, false), (true, true)] {
             let mut b = builder(64, 48);
             b.options.set("qp", qp.to_string());
             b.options.set("tu_depth", "2");
             b.options.set("transform_skip", if ts { "1" } else { "0" });
+            b.options
+                .set("transform_skip_rotation", if rot { "1" } else { "0" });
             let mut enc = HevcEncoder::new(&b).unwrap();
             let packets = encode_frames(&mut enc, &frames);
             let decoded = decode_packets(&packets);
@@ -713,14 +724,24 @@ fn transform_skip_roundtrips_and_matches_ffmpeg() {
             for frame in &decoded {
                 oxmpeg.extend_from_slice(&frame_to_yuv(frame));
             }
-            let tag = format!("txskip-{qp}-{ts}");
+            match (ts, rot) {
+                (true, false) => unrotated = Some(oxmpeg.clone()),
+                (true, true) => rotated = Some(oxmpeg.clone()),
+                _ => {}
+            }
+            let tag = format!("txskip-{qp}-{ts}-{rot}");
             if let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 64, 48, frames.len(), &tag) {
                 assert_eq!(
                     oxmpeg, ffmpeg,
-                    "QP {qp} transform_skip={ts}: decoders differ"
+                    "QP {qp} transform_skip={ts} rotation={rot}: decoders differ"
                 );
             }
         }
+        assert_ne!(
+            unrotated.unwrap(),
+            rotated.unwrap(),
+            "QP {qp}: rotation changed nothing, no 4x4 block chose transform skip"
+        );
     }
 }
 
