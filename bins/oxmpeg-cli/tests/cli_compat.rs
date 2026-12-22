@@ -4046,3 +4046,24 @@ fn metadata_maps_to_unknown_input_or_chapter_fail() {
     let mut fixture = MappingFixture::new();
     assert!(fixture.resolve(&bad_chapter).is_err());
 }
+
+/// The Theora decoder must be linked into the CLI binary, not just the
+/// library facade: `-codecs` lists it only when its inventory registration
+/// is present (`use oxmpeg_codec_theora as _;` in main.rs).
+#[test]
+fn theora_decoder_is_registered_in_the_cli() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .arg("-codecs")
+        .output()
+        .expect("spawn oxmpeg-cli");
+    assert!(out.status.success(), "oxmpeg-cli -codecs failed");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.lines().any(|line| line.contains("theora")),
+        "theora decoder not registered in the CLI:\n{text}"
+    );
+}

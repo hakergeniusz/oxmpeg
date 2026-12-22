@@ -2704,6 +2704,7 @@ dependencies = [
  "oxmpeg-codec-pgs",
  "oxmpeg-codec-png",
  "oxmpeg-codec-speex",
+ "oxmpeg-codec-theora",
  "oxmpeg-codec-tiff",
  "oxmpeg-codec-vorbis",
  "oxmpeg-codec-vp8",
