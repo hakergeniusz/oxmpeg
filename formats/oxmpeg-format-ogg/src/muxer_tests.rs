@@ -9,7 +9,7 @@ use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
-use oxmpeg_core::packet::Packet;
+use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::rational::Rational;
 use oxmpeg_core::timestamp::NOPTS_VALUE;
 use oxmpeg_format::demuxer::{Chapter, Stream};
@@ -1034,6 +1034,261 @@ fn ffmpeg_flac_remux_round_trip() {
             .collect::<Vec<_>>()
     );
 }
+// --- Theora ----------------------------------------------------------------
+
+/// Identification header carrying the fields the muxer reads: version 3.2.1,
+/// 10 fps and a 6-bit keyframe granule shift. Same layout as the demuxer
+/// tests' `theora_id_header()` in `tests.rs`.
+fn theora_id_header() -> Vec<u8> {
+    let mut p = vec![0u8; 42];
+    p[..7].copy_from_slice(b"\x80theora");
+    p[7..10].copy_from_slice(&[3, 2, 1]);
+    p[22..26].copy_from_slice(&10u32.to_be_bytes()); // frame rate denominator
+    p[26..30].copy_from_slice(&1u32.to_be_bytes()); // frame rate numerator
+    let kfgshift = 6u32;
+    p[40] = ((kfgshift >> 3) & 3) as u8;
+    p[41] = ((kfgshift & 7) << 5) as u8;
+    p
+}
+
+fn theora_comment_header() -> Vec<u8> {
+    let mut p = vec![0x81];
+    p.extend_from_slice(b"theora");
+    p.extend_from_slice(&comment_payload(&["TITLE=Sample"]));
+    p
+}
+
+fn theora_setup_header() -> Vec<u8> {
+    let mut p = vec![0x82];
+    p.extend_from_slice(b"theora");
+    p.extend_from_slice(&[0xaa; 16]);
+    p
+}
+
+fn theora_extradata() -> Vec<u8> {
+    xiph_headers(&[
+        theora_id_header(),
+        theora_comment_header(),
+        theora_setup_header(),
+    ])
+}
+
+fn video_stream(codec: CodecId, extradata: Vec<u8>, time_base: Rational) -> Stream {
+    let mut params = CodecParameters::new(codec, MediaType::Video);
+    params.extradata = extradata;
+    params.width = 64;
+    params.height = 64;
+    let mut stream = Stream::new(0, params);
+    stream.time_base = time_base;
+    stream
+}
+
+/// Mux `frames` (`(payload, keyframe)`) at one frame per tick, 10 fps.
+fn write_theora(frames: &[(Vec<u8>, bool)], serial: u32) -> Vec<u8> {
+    let (io, shared) = MemoryIo::new();
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = OggMuxer::new();
+    muxer.set_option("serial", &serial.to_string()).unwrap();
+    let stream = video_stream(CodecId::Theora, theora_extradata(), Rational::new(1, 10));
+    muxer.write_header(&mut io, &[stream]).unwrap();
+    for (i, (data, key)) in frames.iter().enumerate() {
+        let mut packet = Packet::from_slice(data);
+        packet.pts = i as i64;
+        packet.duration = 1;
+        if *key {
+            packet.flags = PacketFlags::KEY;
+        }
+        muxer.write_packet(&mut io, &packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    shared.lock().unwrap().clone()
+}
+
+/// A Theora data packet: bit 0x40 clear marks a keyframe.
+fn theora_frame(i: u8, key: bool) -> Vec<u8> {
+    vec![if key { 0x00 } else { 0x40 }, i]
+}
+
+#[test]
+fn theora_header_pages_and_keyframe_granules() {
+    // Nine frames so the last one is a keyframe: it must stay pending until
+    // the trailer, which flushes it as the EOS page.
+    let frames: Vec<(Vec<u8>, bool)> = (0..9u8)
+        .map(|i| (theora_frame(i, i % 4 == 0), i % 4 == 0))
+        .collect();
+    let bytes = write_theora(&frames, 0x7e);
+    let pages = parse_pages(&bytes);
+    assert_eq!(pages[0].flags, PAGE_FLAG_BOS);
+    assert_eq!(pages[0].granule, 0);
+    assert_eq!(packets_in_page(&pages[0]), vec![theora_id_header()]);
+    assert_eq!(pages[1].flags, 0);
+    assert_eq!(
+        packets_in_page(&pages[1]),
+        vec![theora_comment_header(), theora_setup_header()]
+    );
+
+    // Every keyframe opens its own timestamped page; the granule is
+    // `(frame index of the keyframe) << kfgshift | frames since it`. The
+    // first keyframe ends at frame 1 (pts 0 plus one frame duration), so its
+    // granule is 1 << 6, exactly what libtheora writes (see the .ogv fixture).
+    let data: Vec<&ParsedPage> = pages[2..].iter().collect();
+    assert_eq!(data.len(), 5);
+    assert_eq!(data[0].granule, 1 << 6);
+    assert_eq!(data[1].granule, (1 << 6) | 3);
+    assert_eq!(data[2].granule, 5 << 6);
+    assert_eq!(data[3].granule, (5 << 6) | 3);
+    assert_eq!(data[4].granule, 9 << 6);
+    assert_eq!(data[4].flags, PAGE_FLAG_EOS);
+    assert_eq!(packets_in_page(data[4]), vec![theora_frame(8, true)]);
+
+    // Round trip: the demuxer recovers the same payloads and keyframe flags.
+    let (_, packets) = demux_stream(bytes);
+    assert_eq!(
+        packets
+            .iter()
+            .map(|p| p.data.data().to_vec())
+            .collect::<Vec<_>>(),
+        frames
+            .iter()
+            .map(|(data, _)| data.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        packets
+            .iter()
+            .map(|p| p.flags.contains(PacketFlags::KEY))
+            .collect::<Vec<_>>(),
+        frames.iter().map(|(_, key)| *key).collect::<Vec<_>>()
+    );
+}
+
+/// A real libtheora stream: 64x64, 10 fps, 12 frames, keyframe interval 4.
+const THEORA_SAMPLE: &[u8] = include_bytes!("../tests/data/theora_sample.ogv");
+
+/// Demux the fixture, remux it through the Ogg muxer, demux again: every
+/// packet payload and keyframe flag must be identical.
+#[test]
+fn theora_remux_round_trip_through_demuxer() {
+    let (header, packets) = demux_stream(THEORA_SAMPLE.to_vec());
+    assert_eq!(header.streams.len(), 1);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::Theora);
+    assert!(packets.len() >= 12);
+    let time_base = header.streams[0].time_base;
+    assert_eq!(time_base, Rational::new(1, 10));
+
+    let (io, shared) = MemoryIo::new();
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = OggMuxer::new();
+    muxer.set_option("serial", "1234").unwrap();
+    muxer.write_header(&mut io, &header.streams).unwrap();
+    for packet in &packets {
+        muxer.write_packet(&mut io, packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    let remuxed = shared.lock().unwrap().clone();
+
+    let (header2, packets2) = demux_stream(remuxed);
+    assert_eq!(header2.streams[0].codec_params.codec_id, CodecId::Theora);
+    assert_eq!(header2.streams[0].time_base, time_base);
+    assert_eq!(
+        packets
+            .iter()
+            .map(|p| p.data.data().to_vec())
+            .collect::<Vec<_>>(),
+        packets2
+            .iter()
+            .map(|p| p.data.data().to_vec())
+            .collect::<Vec<_>>(),
+        "packet payloads must survive the remux unchanged"
+    );
+    assert_eq!(
+        packets
+            .iter()
+            .map(|p| p.flags.contains(PacketFlags::KEY))
+            .collect::<Vec<_>>(),
+        packets2
+            .iter()
+            .map(|p| p.flags.contains(PacketFlags::KEY))
+            .collect::<Vec<_>>(),
+        "keyframe flags must survive the remux unchanged"
+    );
+}
+
+/// ffmpeg must read the remuxed file cleanly and report the same duration.
+#[test]
+fn ffmpeg_reads_remuxed_theora() {
+    let (Some(ffmpeg), Some(ffprobe)) = (find_program("ffmpeg"), find_program("ffprobe")) else {
+        return;
+    };
+    let (header, packets) = demux_stream(THEORA_SAMPLE.to_vec());
+    let (io, shared) = MemoryIo::new();
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = OggMuxer::new();
+    muxer.set_option("serial", "77").unwrap();
+    muxer.write_header(&mut io, &header.streams).unwrap();
+    for packet in &packets {
+        muxer.write_packet(&mut io, packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+
+    let dir = std::env::temp_dir().join(format!("oxmpeg-ogg-theora-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.ogv");
+    std::fs::write(&out, shared.lock().unwrap().clone()).unwrap();
+
+    let output = std::process::Command::new(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-i",
+            out.to_str().unwrap(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg could not decode the remuxed Theora: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "",
+        "ffmpeg reported errors for the remuxed Theora"
+    );
+
+    let probe_duration = |path: &std::path::Path| -> f64 {
+        let out = std::process::Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ffprobe");
+        assert!(out.status.success(), "ffprobe failed on {}", path.display());
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let input = dir.join("input.ogv");
+    std::fs::write(&input, THEORA_SAMPLE).unwrap();
+    let before = probe_duration(&input);
+    let after = probe_duration(&out);
+    assert!(
+        (before - after).abs() < 1e-6,
+        "duration changed: {before} vs {after}"
+    );
+    assert!((after - 1.2).abs() < 1e-6, "duration {after}");
+}
+
 #[test]
 fn rejects_bad_streams_and_bad_extradata() {
     let (io, _) = MemoryIo::new();
