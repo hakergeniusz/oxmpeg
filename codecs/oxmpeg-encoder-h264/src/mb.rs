@@ -356,6 +356,35 @@ fn chroma_qp(qp: u8) -> u8 {
     }
 }
 
+/// Lower bound of `mb_qp_delta` (H.264 7.4.5): `-(26 + QpBdOffsetY / 2)`.
+/// The encoder is 8-bit only, so `QpBdOffsetY` is 0.
+pub(crate) const MB_QP_DELTA_MIN: i32 = -26;
+
+/// Upper bound of `mb_qp_delta` (H.264 7.4.5).
+pub(crate) const MB_QP_DELTA_MAX: i32 = 25;
+
+/// Clamps an `mb_qp_delta` to the H.264 7.4.5 range.
+fn clamp_mb_qp_delta(delta: i32) -> i32 {
+    delta.clamp(MB_QP_DELTA_MIN, MB_QP_DELTA_MAX)
+}
+
+/// `mb_qp_delta` that takes the running QP from `last_qp` to `qp`.
+///
+/// A QP pair inside 0..=51 can still differ by more than one delta may
+/// express (the range is asymmetric: -26..=25), so an out-of-range jump is a
+/// caller bug: a per-MB QP mode must clamp the QP it quantizes at before
+/// coding. It is a debug assertion here, and the release build writes the
+/// clamped value rather than an invalid bitstream.
+pub(crate) fn mb_qp_delta(last_qp: i32, qp: i32) -> i32 {
+    let delta = qp - last_qp;
+    debug_assert_eq!(
+        clamp_mb_qp_delta(delta),
+        delta,
+        "mb_qp_delta {delta} outside H.264 7.4.5 range for {last_qp} -> {qp}"
+    );
+    clamp_mb_qp_delta(delta)
+}
+
 /// Gathers the `N` top samples, `N` left samples and the top-left sample for
 /// intra prediction, using 128 (`Pixel::MID`) for unavailable neighbours,
 /// exactly like the decoder's `gather_top`/`gather_left`/`gather_top_left`.
@@ -1168,6 +1197,17 @@ impl MbCoder {
             direct8_ok: true,
             paff_ref_list: None,
         }
+    }
+
+    /// Writes `mb_qp_delta` (H.264 7.4.5) and advances the running QP.
+    ///
+    /// QP is constant within a slice, so the delta is 0 today. Clamping keeps
+    /// a future per-MB QP mode from writing a value outside the spec range,
+    /// and the running QP follows the QP the decoder reconstructs.
+    fn write_mb_qp_delta(&mut self, bw: &mut BitWriter) {
+        let delta = mb_qp_delta(self.last_qp, i32::from(self.qp));
+        bw.put_se(delta);
+        self.last_qp += delta;
     }
 
     /// Enables MBAFF pair syntax: CAVLC then writes
@@ -2159,8 +2199,7 @@ impl MbCoder {
         let cbp = coded.luma_cbp | (coded.chroma.cbp << 4);
         write_cbp_intra4x4(bw, cbp);
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         // Luma blocks in H.264 block scan order (DC is coded in its block).
@@ -2311,8 +2350,7 @@ impl MbCoder {
         let cbp = luma_cbp | (coded.chroma.cbp << 4);
         write_cbp_intra4x4(bw, cbp);
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         // 8x8 luma coefficients, four 4x4 scans each, in H.264 block scan
@@ -2683,8 +2721,7 @@ impl MbCoder {
             + 12 * u32::from(coded.luma_cbp != 0);
         bw.put_ue(mb_type + mb_type_offset);
         bw.put_ue(u32::from(coded.chroma_mode));
-        bw.put_se(i32::from(self.qp) - self.last_qp);
-        self.last_qp = i32::from(self.qp);
+        self.write_mb_qp_delta(bw);
 
         // Luma DC in the macroblock's coefficient scan order.
         let scan = coeff_scan_4x4(self.is_field(mb_x, mb_y));
@@ -5065,8 +5102,7 @@ impl MbCoder {
             bw.put_bit(false); // transform_size_8x8_flag: inter uses 4x4 here
         }
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         // Luma residual blocks in H.264 block scan order.
@@ -5112,8 +5148,7 @@ impl MbCoder {
             bw.put_bit(true); // transform_size_8x8_flag
         }
         if cbp != 0 {
-            bw.put_se(i32::from(self.qp) - self.last_qp);
-            self.last_qp = i32::from(self.qp);
+            self.write_mb_qp_delta(bw);
         }
 
         let mb_width = self.mb_width;
@@ -8506,5 +8541,37 @@ fn copy_mb(
         let row = chroma_v.at(cx, j);
         recon.cb[row..row + 8].copy_from_slice(&source.cb[row..row + 8]);
         recon.cr[row..row + 8].copy_from_slice(&source.cr[row..row + 8]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H.264 7.4.5 bounds `mb_qp_delta` to -26..=25: every QP pair whose
+    /// difference already fits passes through unchanged.
+    #[test]
+    fn mb_qp_delta_passes_every_in_range_qp_pair() {
+        for last in 0..=51 {
+            for qp in 0..=51 {
+                let delta = qp - last;
+                if (MB_QP_DELTA_MIN..=MB_QP_DELTA_MAX).contains(&delta) {
+                    assert_eq!(mb_qp_delta(last, qp), delta, "{last} -> {qp}");
+                }
+            }
+        }
+    }
+
+    /// An out-of-range delta is clamped to the spec bounds (the release path;
+    /// debug builds assert first).
+    #[test]
+    fn out_of_range_mb_qp_delta_is_clamped() {
+        assert_eq!(clamp_mb_qp_delta(26), MB_QP_DELTA_MAX);
+        assert_eq!(clamp_mb_qp_delta(51), MB_QP_DELTA_MAX);
+        assert_eq!(clamp_mb_qp_delta(-27), MB_QP_DELTA_MIN);
+        assert_eq!(clamp_mb_qp_delta(-51), MB_QP_DELTA_MIN);
+        for delta in -100..=100 {
+            assert!((MB_QP_DELTA_MIN..=MB_QP_DELTA_MAX).contains(&clamp_mb_qp_delta(delta)));
+        }
     }
 }
