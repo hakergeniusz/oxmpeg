@@ -516,6 +516,57 @@ fn fate_h264_bamq1_jvc_c_bitexact() {
     }
 }
 
+/// CVBS3_Sony_C.jsv: 199 of the 300 frames are B frames (CAVLC, weighted
+/// prediction), so B-slice spatial/temporal direct prediction runs constantly.
+/// Every decoded frame must match FFmpeg exactly.
+#[test]
+fn fate_h264_cvbs3_b_frames_bitexact() {
+    let path = conformance_file("CVBS3_Sony_C.jsv");
+    if !path.exists() {
+        return;
+    }
+
+    let oxmpeg = match oxmpeg_fate::run_oxmpeg_framecrc(&path) {
+        Ok(lines) => lines,
+        Err(e) => panic!("oxmpeg-framecrc failed: {e}"),
+    };
+
+    let Some(ffmpeg) = oxmpeg_fate::run_ffmpeg_framecrc_video(&path) else {
+        eprintln!("SKIP: ffmpeg not available for cross-validation");
+        return;
+    };
+
+    match oxmpeg_fate::compare_framecrc_lines(&oxmpeg, &ffmpeg) {
+        Ok(()) => eprintln!("PASS: CVBS3_Sony_C.jsv BITEXACT"),
+        Err(e) => panic!("CVBS3_Sony_C.jsv NOT BITEXACT:\n{e}"),
+    }
+}
+
+/// SL1_SVA_B.264: B frames with temporal direct prediction and
+/// direct_8x8_inference_flag = 0 (B_SUB_4x4 direct blocks).
+#[test]
+fn fate_h264_sl1_b_frames_temporal_direct_bitexact() {
+    let path = conformance_file("SL1_SVA_B.264");
+    if !path.exists() {
+        return;
+    }
+
+    let oxmpeg = match oxmpeg_fate::run_oxmpeg_framecrc(&path) {
+        Ok(lines) => lines,
+        Err(e) => panic!("oxmpeg-framecrc failed: {e}"),
+    };
+
+    let Some(ffmpeg) = oxmpeg_fate::run_ffmpeg_framecrc_video(&path) else {
+        eprintln!("SKIP: ffmpeg not available for cross-validation");
+        return;
+    };
+
+    match oxmpeg_fate::compare_framecrc_lines(&oxmpeg, &ffmpeg) {
+        Ok(()) => eprintln!("PASS: SL1_SVA_B.264 BITEXACT"),
+        Err(e) => panic!("SL1_SVA_B.264 NOT BITEXACT:\n{e}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // P-frame decode regression tests
 // ---------------------------------------------------------------------------
