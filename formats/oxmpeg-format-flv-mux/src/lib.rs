@@ -38,7 +38,9 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags, PacketSideDataType};
+use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::hvcc::build_hvcc;
 use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
@@ -322,6 +324,53 @@ fn annexb_units(data: &[u8]) -> Vec<(usize, usize)> {
     units
 }
 
+/// Find the next Annex B start code at or after `from`; returns `data.len()`
+/// when there is none. Mirrors `ff_nal_find_startcode()` (libavformat/nal.c);
+/// the optional leading zero of a 4-byte start code is handled by the caller's
+/// trailing-zero trimming.
+fn find_startcode(data: &[u8], from: usize) -> usize {
+    let mut p = from;
+    while p + 2 < data.len() {
+        if data[p] == 0 && data[p + 1] == 0 && data[p + 2] == 1 {
+            return p;
+        }
+        p += 1;
+    }
+    data.len()
+}
+
+/// `ff_nal_parse_units()` from libavformat/nal.c: rewrite an Annex B byte
+/// stream as 4-byte length-prefixed NAL units, skipping the start codes and
+/// trimming trailing zero bytes from each unit. Returns an empty buffer when
+/// `data` has no start code, matching the C helper.
+fn annexb_to_mp4(data: &[u8]) -> Vec<u8> {
+    let end = data.len();
+    let mut out = Vec::with_capacity(data.len());
+    let mut nal_start = find_startcode(data, 0);
+    loop {
+        // Skip the start code: zero bytes, then the 0x01 marker.
+        while nal_start < end && data[nal_start] == 0 {
+            nal_start += 1;
+        }
+        if nal_start == end {
+            break;
+        }
+        nal_start += 1;
+        if nal_start >= end {
+            break;
+        }
+        let nal_end = find_startcode(data, nal_start);
+        let mut nal_size = nal_end - nal_start;
+        while nal_size > 0 && data[nal_start + nal_size - 1] == 0 {
+            nal_size -= 1;
+        }
+        out.extend_from_slice(&(nal_size as u32).to_be_bytes());
+        out.extend_from_slice(&data[nal_start..nal_start + nal_size]);
+        nal_start = nal_end;
+    }
+    out
+}
+
 /// `ff_isom_write_avcc()` from libavformat/avc.c. When `extradata` is already
 /// an AVCDecoderConfigurationRecord (starts with 0x01), FFmpeg writes it
 /// verbatim; otherwise an Annex-B SPS/PPS stream is converted.
@@ -403,6 +452,8 @@ struct StreamCfg {
     sample_size: u8,
     last_ts: i64,
     track_idx: usize,
+    /// Time base of the packets handed to the muxer; FLV tags are in ms.
+    time_base: Rational,
 }
 
 impl StreamCfg {
@@ -448,6 +499,7 @@ impl StreamCfg {
             },
             last_ts: -1,
             track_idx,
+            time_base: stream.time_base,
         })
     }
 
@@ -523,9 +575,14 @@ impl StreamCfg {
                 if self.track_idx != 0 {
                     wb8(&mut out, self.track_idx as u8);
                 }
-                // FFmpeg calls ff_isom_write_hvcc/vpcc/av1c here. Oxmpeg passes
-                // the configuration record from extradata through unchanged.
-                out.extend_from_slice(&self.extradata);
+                // FFmpeg calls ff_isom_write_hvcc/vpcc/av1c here. Oxmpeg
+                // rebuilds hvcC from either an existing record or Annex B
+                // parameter sets; VP9/AV1 pass extradata through unchanged.
+                if self.codec_id == CodecId::Hevc {
+                    out.extend_from_slice(&build_hvcc(&self.extradata)?);
+                } else {
+                    out.extend_from_slice(&self.extradata);
+                }
             } else {
                 wb8(&mut out, self.codec_tag as u8 | FLV_FRAME_KEY);
                 wb8(&mut out, 0); // AVC sequence header
@@ -793,13 +850,12 @@ impl Muxer for FlvMuxer {
             return Err(Error::InvalidData);
         }
 
-        if self.delay.is_none() {
-            self.delay = Some(packet.dts.wrapping_neg());
+        // flvenc.c converts Annex B HEVC packets to length-prefixed NAL units
+        // when the extradata is not already hvcC.
+        if cfg.codec_id == CodecId::Hevc && !cfg.extradata.is_empty() && cfg.extradata[0] != 1 {
+            data = annexb_to_mp4(&data);
         }
-        if packet.dts < self.delay.unwrap_or(0).wrapping_neg() {
-            warn!("Packets are not in the proper order with respect to DTS");
-            return Err(Error::InvalidArgument);
-        }
+
         if matches!(
             cfg.codec_id,
             CodecId::H264 | CodecId::Mpeg4 | CodecId::Hevc | CodecId::Av1 | CodecId::Vp9
@@ -809,8 +865,32 @@ impl Muxer for FlvMuxer {
             return Err(Error::InvalidArgument);
         }
 
-        if cfg.last_ts < packet.dts {
-            self.streams[cfg_index].last_ts = packet.dts;
+        // FLV tag timestamps are milliseconds: flvenc.c forces the stream
+        // time base to 1/1000 with avpriv_set_pts_info(), so rescale from the
+        // time base the packets arrive in.
+        let time_base = cfg.time_base;
+        let to_ms = |v: i64| -> i64 {
+            if v == oxmpeg_core::timestamp::NOPTS_VALUE || time_base.num <= 0 || time_base.den <= 0
+            {
+                v
+            } else {
+                rescale_q(v, time_base, Rational::new(1, 1000))
+            }
+        };
+        let dts = to_ms(packet.dts);
+        let pts = to_ms(packet.pts);
+        let duration = to_ms(packet.duration);
+
+        if self.delay.is_none() {
+            self.delay = Some(dts.wrapping_neg());
+        }
+        if dts < self.delay.unwrap_or(0).wrapping_neg() {
+            warn!("Packets are not in the proper order with respect to DTS");
+            return Err(Error::InvalidArgument);
+        }
+
+        if cfg.last_ts < dts {
+            self.streams[cfg_index].last_ts = dts;
         }
         // Conservative pre-check (FFmpeg: size + flags_size >= 1 << 24).
         if data.len() + 32 >= MAX_TAG_DATA_SIZE {
@@ -818,7 +898,7 @@ impl Muxer for FlvMuxer {
             return Err(Error::InvalidArgument);
         }
 
-        let ts = packet.dts;
+        let ts = dts;
         let frametype = if packet.flags.contains(PacketFlags::KEY) {
             FLV_FRAME_KEY
         } else {
@@ -858,7 +938,7 @@ impl Muxer for FlvMuxer {
         {
             let h26456 = matches!(cfg.codec_id, CodecId::H264 | CodecId::Hevc);
             let mut pkttype = PACKET_TYPE_CODEDFRAMES;
-            if h26456 && packet.pts == packet.dts {
+            if h26456 && pts == dts {
                 pkttype = PACKET_TYPE_CODEDFRAMES_X;
             }
             if cfg.track_idx != 0 {
@@ -874,7 +954,7 @@ impl Muxer for FlvMuxer {
                 wb8(&mut tag_data, cfg.track_idx as u8);
             }
             if h26456 && pkttype == PACKET_TYPE_CODEDFRAMES {
-                wb24(&mut tag_data, packet.pts.wrapping_sub(packet.dts) as u32);
+                wb24(&mut tag_data, pts.wrapping_sub(dts) as u32);
             }
             tag_data.extend_from_slice(&data);
         } else if is_extended_audio(cfg.codec_id)
@@ -909,7 +989,7 @@ impl Muxer for FlvMuxer {
                 }
                 CodecId::H264 | CodecId::Mpeg4 => {
                     wb8(&mut tag_data, 1); // AVC NALU
-                    wb24(&mut tag_data, packet.pts.wrapping_sub(packet.dts) as u32);
+                    wb24(&mut tag_data, pts.wrapping_sub(dts) as u32);
                 }
                 _ => {}
             }
@@ -924,10 +1004,9 @@ impl Muxer for FlvMuxer {
 
         // flv->duration = FFMAX(flv->duration, pkt->pts + flv->delay + pkt->duration)
         if matches!(cfg.media_type, MediaType::Video | MediaType::Audio) {
-            let packet_end = packet
-                .pts
+            let packet_end = pts
                 .wrapping_add(self.delay.unwrap_or(0))
-                .wrapping_add(packet.duration);
+                .wrapping_add(duration);
             if packet_end > self.duration_ms {
                 self.duration_ms = packet_end;
             }
@@ -1286,8 +1365,47 @@ mod tests {
     }
 
     #[test]
+    fn timestamps_are_rescaled_to_milliseconds() {
+        // 25 fps input: dts in 1/25 units must become ms FLV timestamps.
+        let mut stream = video_stream(CodecId::H264, 64, 48, Rational::new(1, 25), 2);
+        stream.codec_params.extradata = vec![
+            0x01, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x42, 0x00, 0x00, 0x03,
+        ];
+        let packets = [
+            (0, 0, 1, &b"\x00\x00\x00\x02\x65\xaa"[..], PacketFlags::KEY),
+            // pts = 2, dts = 1 -> 40 ms composition time.
+            (
+                2,
+                1,
+                1,
+                &b"\x00\x00\x00\x02\x41\xbb"[..],
+                PacketFlags::empty(),
+            ),
+        ];
+        let bytes = write_all(&[stream], &packets, true);
+
+        let mut pos = 13usize;
+        let mut tags = Vec::new();
+        while pos < bytes.len() {
+            let size = be24(&bytes[pos + 1..]) as usize;
+            let ts = be24(&bytes[pos + 4..]) as i64 | ((bytes[pos + 7] as i64 & 0x7f) << 24);
+            tags.push((bytes[pos], size, ts, pos));
+            pos += 15 + size;
+        }
+        assert_eq!(tags[2].0, FLV_TAG_TYPE_VIDEO);
+        assert_eq!(tags[2].2, 0);
+        assert_eq!(tags[3].0, FLV_TAG_TYPE_VIDEO);
+        assert_eq!(tags[3].2, 40, "dts=1 at 25 fps is 40 ms");
+        // Composition time in the AVC NALU header is rescaled as well.
+        let pkt = tags[3].3;
+        assert_eq!(&bytes[pkt + 11..pkt + 14], &[0x27, 1, 0]);
+        assert_eq!(be24(&bytes[pkt + 13..pkt + 16]), 40);
+    }
+
+    #[test]
     fn video_packet_timestamps_and_eos() {
-        let mut stream = video_stream(CodecId::H264, 64, 48, Rational::new(1, 5), 2);
+        // FLV tags are in ms, so the packet time base is 1/1000.
+        let mut stream = video_stream(CodecId::H264, 64, 48, Rational::new(1, 1000), 400);
         stream.codec_params.extradata = vec![
             0x01, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x42, 0x00, 0x00, 0x03,
         ];
@@ -1388,8 +1506,12 @@ mod tests {
 
     #[test]
     fn extended_video_and_audio_headers() {
+        // A pre-built hvcC record is written verbatim after the hvc1 fourcc.
+        let mut hvcc = vec![0u8; 32];
+        hvcc[0] = 1; // configurationVersion
+        hvcc[21] = 0x03; // lengthSizeMinusOne = 3
         let mut hevc = video_stream(CodecId::Hevc, 64, 48, Rational::new(1, 25), 1);
-        hevc.codec_params.extradata = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        hevc.codec_params.extradata = hvcc.clone();
         let bytes = write_all(
             &[hevc],
             &[(0, 0, 40, &b"\x26\x01\xaa"[..], PacketFlags::KEY)],
@@ -1400,7 +1522,10 @@ mod tests {
         assert_eq!(bytes[seq], FLV_TAG_TYPE_VIDEO);
         assert_eq!(bytes[seq + 11], 0x90); // ex-header + sequence start + key
         assert_eq!(&bytes[seq + 12..seq + 16], b"hvc1");
-        assert_eq!(&bytes[seq + 16..seq + 23], &[1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            &bytes[seq + 16..seq + 11 + be24(&bytes[seq + 1..]) as usize],
+            &hvcc[..]
+        );
         let pkt = seq + 15 + be24(&bytes[seq + 1..]) as usize;
         assert_eq!(bytes[pkt + 11], 0x93); // ex-header + coded frames X + key
         assert_eq!(&bytes[pkt + 12..pkt + 16], b"hvc1");
@@ -1423,6 +1548,80 @@ mod tests {
         let pkt = seq + 15 + be24(&bytes[seq + 1..]) as usize;
         assert_eq!(bytes[pkt + 11], 0x91); // ex-header + coded frames
         assert_eq!(&bytes[pkt + 12..pkt + 16], b"Opus");
+    }
+
+    #[test]
+    fn hevc_annexb_extradata_is_written_as_hvcc() {
+        // VPS/SPS/PPS of a Rext 4:2:2 10-bit stream (fate-suite food.hevc) in
+        // Annex B form, exactly what the raw HEVC demuxer hands to the muxer.
+        #[rustfmt::skip]
+        let annex_b: &[u8] = &[
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00,
+            0xbd, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00, 0x99, 0x18, 0xa3, 0x40, 0xc0, 0x00, 0x00,
+            0x03, 0x00, 0x40, 0x00, 0x00, 0x0c, 0xba,
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xbd, 0x08, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x99, 0xb0, 0x01, 0xe0, 0x20, 0x02, 0x1c, 0x4d, 0x94, 0x62,
+            0x8d, 0x49, 0x36, 0xc2, 0xf0, 0x16, 0xdc, 0xa0, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00,
+            0x00, 0x06, 0x5e, 0x34, 0x40, 0xe6, 0xe0, 0x00, 0xa3, 0x0c, 0x00, 0x14, 0x61, 0xfe,
+            0x58, 0xf1, 0xe8,
+            0, 0, 0, 1, 0x44, 0x01, 0xc0, 0x72, 0xb6, 0x88, 0x4f, 0xb2, 0x40,
+        ];
+
+        let mut hevc = video_stream(CodecId::Hevc, 3840, 2160, Rational::new(1, 25), 1);
+        hevc.codec_params.extradata = annex_b.to_vec();
+        let bytes = write_all(
+            &[hevc],
+            &[(
+                0,
+                0,
+                40,
+                &[0, 0, 0, 1, 0x26, 0x01, 0xaa, 0xbb][..],
+                PacketFlags::KEY,
+            )],
+            true,
+        );
+
+        let meta_size = be24(&bytes[14..17]) as usize;
+        let seq = 13 + 15 + meta_size;
+        assert_eq!(&bytes[seq + 12..seq + 16], b"hvc1");
+        let payload = &bytes[seq + 16..seq + 11 + be24(&bytes[seq + 1..]) as usize];
+        // Not the raw Annex B bytes: a proper HEVCDecoderConfigurationRecord.
+        assert_eq!(payload[0], 1, "configurationVersion");
+        assert_eq!(payload[21] & 0x03, 3, "lengthSizeMinusOne");
+        assert_eq!(payload[22], 3, "VPS, SPS and PPS arrays");
+        // Self-consistency with the shared hvcC builder.
+        assert_eq!(payload, &build_hvcc(annex_b).unwrap()[..]);
+        assert!(payload.windows(57).any(|w| w == &annex_b[41..98]));
+
+        // The Annex B frame is rewritten as a 4-byte length-prefixed NAL.
+        let pkt = seq + 15 + be24(&bytes[seq + 1..]) as usize;
+        assert_eq!(bytes[pkt + 11], 0x93); // ex-header + coded frames X + key
+        assert_eq!(&bytes[pkt + 12..pkt + 16], b"hvc1");
+        assert_eq!(
+            &bytes[pkt + 16..pkt + 11 + be24(&bytes[pkt + 1..]) as usize],
+            &[0, 0, 0, 4, 0x26, 0x01, 0xaa, 0xbb]
+        );
+    }
+
+    #[test]
+    fn annexb_to_mp4_rewrites_start_codes() {
+        // 4-byte start code, then adjacent start codes (an empty NAL), then
+        // trailing zero padding before the last start code.
+        let data = [
+            0, 0, 0, 1, 0x40, 0x01, 0xaa, 0, 0, 1, 0, 0, 1, 0x42, 0x01, 0xbb, 0, 0, 0, 1, 0x44,
+            0x01,
+        ];
+        assert_eq!(
+            annexb_to_mp4(&data),
+            [
+                0, 0, 0, 3, 0x40, 0x01, 0xaa, // first NAL
+                0, 0, 0, 0, // empty NAL between adjacent start codes
+                0, 0, 0, 3, 0x42, 0x01, 0xbb, // trailing zeros trimmed
+                0, 0, 0, 2, 0x44, 0x01,
+            ]
+        );
+        // No start code: the C helper produces nothing.
+        assert!(annexb_to_mp4(&[0x26, 0x01, 0xaa]).is_empty());
     }
 
     #[test]

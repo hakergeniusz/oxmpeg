@@ -11,9 +11,9 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::rational::{Rational, rescale_q};
 use oxmpeg_format::demuxer::Chapter;
+use oxmpeg_format::hvcc;
 
 use crate::boxes::{SDTP_DEPENDENCY_NO, SDTP_DEPENDENCY_UNKNOWN, SDTP_DEPENDENCY_YES};
-use crate::hvcc;
 use crate::metadata as tags;
 use crate::muxer::{FragInfo, TrackState};
 

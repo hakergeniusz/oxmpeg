@@ -2,7 +2,6 @@
 mod atoms;
 mod boxes;
 pub mod demuxer;
-mod hvcc;
 mod metadata;
 pub mod muxer;
 

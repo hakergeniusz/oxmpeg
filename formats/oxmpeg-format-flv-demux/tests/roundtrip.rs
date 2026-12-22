@@ -38,7 +38,7 @@ fn video_stream() -> Stream {
         0x01, 0x42, 0xc0, 0x0a, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x42, 0x00, 0x00, 0x03,
     ];
     let mut stream = Stream::new(0, par);
-    stream.time_base = Rational::new(1, 5); // 5 fps -> framerate 5.0
+    stream.time_base = Rational::new(1, 1000); // FLV tags are in ms
     stream.duration = 2;
     stream
 }
@@ -234,4 +234,59 @@ fn seek_with_real_ffmpeg_keyframe_index() {
 
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(&src).unwrap();
+}
+
+/// Enhanced-RTMP HEVC: the sequence tag carries hvcC with the `hvc1` fourcc
+/// extended header, and coded-frame payloads survive mux -> demux unchanged.
+#[test]
+fn hevc_mux_demux_roundtrip_payload_parity() {
+    let path = temp_path("hevc_roundtrip");
+
+    // Minimal hvcC record: 23-byte header, no arrays, lengthSizeMinusOne = 3.
+    let mut hvcc = vec![0u8; 23];
+    hvcc[0] = 1; // configurationVersion
+    hvcc[1] = 0x01; // Main profile
+    hvcc[12] = 93; // level_idc
+    hvcc[21] = 0x0f; // lengthSizeMinusOne = 3
+
+    let mut par = CodecParameters::new(CodecId::Hevc, MediaType::Video);
+    par.width = 64;
+    par.height = 48;
+    par.extradata = hvcc.clone();
+    let mut stream = Stream::new(0, par);
+    stream.time_base = Rational::new(1, 1000);
+    stream.duration = 80;
+
+    let frame_a: &[u8] = &[0, 0, 0, 4, 0x26, 0x01, 0xaa, 0xbb];
+    let frame_b: &[u8] = &[0, 0, 0, 3, 0x02, 0x01, 0xcc];
+    let mut a = Packet::from_slice(frame_a);
+    a.pts = 0;
+    a.dts = 0;
+    a.duration = 40;
+    a.flags = PacketFlags::KEY;
+    let mut b = Packet::from_slice(frame_b);
+    b.pts = 80;
+    b.dts = 40;
+    b.duration = 40; // pts != dts -> CodedFrames plus 3-byte composition time
+
+    {
+        let mut out = OutputContext::create(path.to_str().unwrap(), "flv", &[stream]).unwrap();
+        out.write_packet(&a).unwrap();
+        out.write_packet(&b).unwrap();
+        out.finish().unwrap();
+    }
+
+    let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(ctx.streams.len(), 1);
+    assert_eq!(ctx.streams[0].codec_params.codec_id, CodecId::Hevc);
+    assert_eq!(ctx.streams[0].codec_params.extradata, hvcc);
+    let mut read = Vec::new();
+    loop {
+        match ctx.read_packet() {
+            Ok(p) => read.push((p.pts, p.dts, p.data.data().to_vec())),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("read_packet: {e:?}"),
+        }
+    }
+    assert_eq!(read, [(0, 0, frame_a.to_vec()), (80, 40, frame_b.to_vec())]);
 }
