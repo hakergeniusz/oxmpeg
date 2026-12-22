@@ -43,7 +43,9 @@ pub struct FlacDemuxer {
     next_sample: u64,
     /// Drop frames until this sample position is reached (after a seek).
     seek_target: Option<u64>,
-    /// (sample, byte offset) pairs from SEEKTABLE and frames read so far.
+    /// SEEKTABLE entries as `(sample, absolute byte offset)`, sorted by sample.
+    seektable: Vec<(u64, u64)>,
+    /// `(sample, byte offset)` pairs of frames read so far.
     index: Vec<(u64, u64)>,
 }
 
@@ -69,6 +71,18 @@ impl FlacDemuxer {
     fn drop_front(&mut self, n: usize) {
         self.buf.drain(..n);
         self.base += n as u64;
+    }
+
+    /// The last SEEKTABLE entry at or before `target`.
+    ///
+    /// The seek points are kept sorted by sample number, so this is a binary
+    /// search - FFmpeg's `av_index_search_timestamp()` with
+    /// `AVSEEK_FLAG_BACKWARD` over the index built from the seektable.
+    fn index_entry(&self, target: u64) -> Option<(u64, u64)> {
+        let count = self
+            .seektable
+            .partition_point(|(sample, _)| *sample <= target);
+        count.checked_sub(1).map(|i| self.seektable[i])
     }
 
     /// Read from `io` until `data` holds `want` bytes or EOF.
@@ -287,12 +301,14 @@ impl Demuxer for FlacDemuxer {
         self.metadata_end = pos as u64;
         self.base = pos as u64;
         self.buf = data.split_off(pos);
-        // SEEKTABLE offsets are relative to the first frame.
-        self.index.extend(
-            seektable
-                .into_iter()
-                .map(|(s, o)| (s, o + self.metadata_end)),
-        );
+        // SEEKTABLE offsets are relative to the first frame. The spec requires
+        // ascending sample numbers; sort anyway so the seek binary search is
+        // valid even for a malformed table.
+        self.seektable = seektable
+            .into_iter()
+            .map(|(s, o)| (s, o + self.metadata_end))
+            .collect();
+        self.seektable.sort_unstable_by_key(|&(sample, _)| sample);
 
         let mut params = CodecParameters::new(CodecId::Flac, MediaType::Audio);
         params.sample_rate = streaminfo.samplerate;
@@ -402,10 +418,11 @@ impl Demuxer for FlacDemuxer {
             self.eof = false;
             self.seek_target = None;
             self.next_sample = self
-                .index
+                .seektable
                 .iter()
-                .rev()
-                .find(|(_, offset)| *offset <= pos)
+                .chain(self.index.iter())
+                .filter(|(_, offset)| *offset <= pos)
+                .max_by_key(|(_, offset)| *offset)
                 .map(|(sample, _)| *sample)
                 .unwrap_or(0);
             return Ok(());
@@ -413,11 +430,22 @@ impl Demuxer for FlacDemuxer {
 
         let target = timestamp.max(0) as u64;
         if target < self.next_sample || self.buf.is_empty() {
-            io.seek(self.metadata_end)?;
-            self.buf.clear();
-            self.base = self.metadata_end;
-            self.eof = false;
-            self.next_sample = 0;
+            // Jump as close as possible to the target using the SEEKTABLE
+            // index, then resynchronise on the next frame sync. Falls back to
+            // the start of the frame stream when there is no seek point.
+            if let Some((sample, offset)) = self.index_entry(target) {
+                io.seek(offset)?;
+                self.buf.clear();
+                self.base = offset;
+                self.eof = false;
+                self.next_sample = sample;
+            } else {
+                io.seek(self.metadata_end)?;
+                self.buf.clear();
+                self.base = self.metadata_end;
+                self.eof = false;
+                self.next_sample = 0;
+            }
         }
         self.seek_target = Some(target);
         Ok(())
@@ -611,6 +639,93 @@ mod tests {
         data.extend_from_slice(&frame(0x55));
         data.extend_from_slice(&frame(0x33));
         data
+    }
+
+    /// Four 256-sample frames preceded by a SEEKTABLE pointing at frames 0
+    /// and 2. Returns the file and the absolute offset of frame 2.
+    fn flac_file_with_seektable() -> (Vec<u8>, u64) {
+        let si = StreamInfo {
+            min_blocksize: 256,
+            max_blocksize: 256,
+            min_framesize: 0,
+            max_framesize: 0,
+            samplerate: 44100,
+            channels: 1,
+            bps: 16,
+            samples: 1024,
+            md5: [0; 16],
+        };
+        let frame0 = frame(0x11);
+        let frame1 = frame(0x22);
+        let frame2 = frame(0x33);
+        let frame3 = frame(0x44);
+        let mut data = b"fLaC".to_vec();
+        data.extend_from_slice(&[0x00, 0x00, 0x00, 34]);
+        data.extend_from_slice(&pack_streaminfo(&si));
+        // SEEKTABLE (type 3, last): samples 0 and 512, offsets relative to
+        // the first frame.
+        data.extend_from_slice(&[0x83, 0x00, 0x00, 36]);
+        for (sample, offset) in [(0u64, 0u64), (512, (frame0.len() + frame1.len()) as u64)] {
+            data.extend_from_slice(&sample.to_be_bytes());
+            data.extend_from_slice(&offset.to_be_bytes());
+            data.extend_from_slice(&256u16.to_be_bytes());
+        }
+        let first_frame = data.len() as u64;
+        data.extend_from_slice(&frame0);
+        data.extend_from_slice(&frame1);
+        let frame2_offset = data.len() as u64;
+        data.extend_from_slice(&frame2);
+        data.extend_from_slice(&frame3);
+        debug_assert_eq!(
+            frame2_offset - first_frame,
+            (frame0.len() + frame1.len()) as u64
+        );
+        (data, frame2_offset)
+    }
+
+    #[test]
+    fn seek_uses_the_seektable() {
+        let (data, frame2_offset) = flac_file_with_seektable();
+        let (mut demuxer, mut io, _header) = open(data);
+        for _ in 0..3 {
+            demuxer.read_packet(&mut io).unwrap();
+        }
+
+        // Target inside the third frame, behind the read position: the
+        // demuxer must jump to the seek point for sample 512 instead of
+        // scanning from the start.
+        demuxer.seek(&mut io, 0, 600, SeekFlags::BACKWARD).unwrap();
+        assert_eq!(io.tell().unwrap(), frame2_offset);
+        let packet = demuxer.read_packet(&mut io).unwrap();
+        assert!(packet.pts <= 600);
+        assert_eq!(packet.pts, 512);
+        assert_eq!(packet.duration, 256);
+    }
+
+    #[test]
+    fn seek_before_first_seekpoint_starts_at_zero() {
+        let (data, _) = flac_file_with_seektable();
+        let (mut demuxer, mut io, _header) = open(data);
+        demuxer.read_packet(&mut io).unwrap();
+        demuxer.read_packet(&mut io).unwrap();
+        demuxer.seek(&mut io, 0, 100, SeekFlags::BACKWARD).unwrap();
+        let packet = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(packet.pts, 0);
+    }
+
+    #[test]
+    fn seek_past_last_seekpoint_uses_last_entry() {
+        let (data, frame2_offset) = flac_file_with_seektable();
+        let (mut demuxer, mut io, _header) = open(data);
+        for _ in 0..4 {
+            demuxer.read_packet(&mut io).unwrap();
+        }
+        demuxer.seek(&mut io, 0, 1000, SeekFlags::BACKWARD).unwrap();
+        assert_eq!(io.tell().unwrap(), frame2_offset);
+        // Frames 2 (512..768) and 3 (768..1024) follow the last seek point;
+        // the frame covering sample 1000 is the last one.
+        let packet = demuxer.read_packet(&mut io).unwrap();
+        assert_eq!(packet.pts, 768);
     }
 
     fn open(data: Vec<u8>) -> (FlacDemuxer, BufferedIo, DemuxerHeader) {
