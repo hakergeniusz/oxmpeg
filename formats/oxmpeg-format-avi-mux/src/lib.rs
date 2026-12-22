@@ -524,6 +524,56 @@ fn end_tag(io: &mut BufferedIo, start: u64) -> Result<()> {
     Ok(())
 }
 
+/// Write the `vprp` video properties header (avienc.c:512-563).
+///
+/// `au_scale`/`au_byterate` are the values written to strh; FFmpeg derives the
+/// frame rate from `st->time_base`, which the AVI muxer has just set to
+/// `au_scale/au_byterate`.
+fn write_vprp(
+    io: &mut BufferedIo,
+    par: &CodecParameters,
+    stream: &Stream,
+    au_scale: i64,
+    au_byterate: i64,
+) -> Result<()> {
+    let vprp = start_tag(io, b"vprp")?;
+
+    // dar = sample_aspect_ratio * (width / height), reduced to 16-bit parts.
+    let mut dar = stream.sample_aspect_ratio * Rational::new(par.width as i32, par.height as i32);
+    dar.reduce(0xFFFF);
+    // Field order is not modeled, so every frame is progressive.
+    let fields: u32 = 1;
+
+    io.write_u32le(0)?; // video format = unknown
+    io.write_u32le(0)?; // video standard = unknown
+    // TODO: should be avg_frame_rate, as in FFmpeg.
+    let frame_rate = if au_scale > 0 {
+        (2 * au_byterate + au_scale - 1) / (2 * au_scale)
+    } else {
+        0
+    };
+    io.write_u32le(frame_rate as u32)?;
+    io.write_u32le(par.width)?; // frame width in pixels
+    io.write_u32le(par.height)?; // frame height in pixels
+    io.write_u16le(dar.den as u16)?; // aspect denominator
+    io.write_u16le(dar.num as u16)?; // aspect numerator
+    io.write_u32le(par.width)?; // frame width
+    io.write_u32le(par.height)?; // frame height
+    io.write_u32le(fields)?; // fields per frame
+    for _ in 0..fields {
+        io.write_u32le(par.height / fields)?; // compressed bitmap height
+        io.write_u32le(par.width)?; // compressed bitmap width
+        io.write_u32le(par.height / fields)?; // valid bitmap height
+        io.write_u32le(par.width)?; // valid bitmap width
+        io.write_u32le(0)?; // valid bitmap X offset
+        io.write_u32le(0)?; // valid bitmap Y offset
+        io.write_u32le(0)?; // valid X offset in T
+        io.write_u32le(0)?; // valid Y start line
+    }
+
+    end_tag(io, vprp)
+}
+
 /// `ff_riff_write_info_tag()`.
 fn write_riff_info_tag(io: &mut BufferedIo, tag: &[u8], value: &str) -> Result<()> {
     if value.is_empty() {
@@ -724,6 +774,16 @@ impl Muxer for AviMuxer {
 
             let indx_start = self.write_odml_master(io, i)?;
             self.streams[i].indx_start = indx_start;
+
+            // Video properties header, only for video streams with a known
+            // sample aspect ratio.
+            if par.media_type == MediaType::Video
+                && stream.sample_aspect_ratio.num > 0
+                && stream.sample_aspect_ratio.den > 0
+            {
+                write_vprp(io, par, stream, au_scale, au_byterate)?;
+            }
+
             end_tag(io, list2)?;
         }
 

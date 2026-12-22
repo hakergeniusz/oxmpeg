@@ -114,9 +114,20 @@ fn strf_audio(channels: u16, sample_rate: u32, bits: u16, block_align: u16) -> V
 
 /// Build an AVI with one video stream and optional PCM audio stream.
 fn build_avi(frames: &[&[u8]], audio: Option<&[u8]>, info_tags: &[([u8; 4], &[u8])]) -> Vec<u8> {
+    build_avi_with_video_strl(frames, audio, info_tags, &[])
+}
+
+/// Same as [`build_avi`], with extra chunks appended to the video `strl`.
+fn build_avi_with_video_strl(
+    frames: &[&[u8]],
+    audio: Option<&[u8]>,
+    info_tags: &[([u8; 4], &[u8])],
+    extra_strl: &[u8],
+) -> Vec<u8> {
     let mut hdrl = avih(160, 120, frames.len() as u32);
     let mut strl = strh_video(1, 25, frames.len() as u32);
     strl.extend_from_slice(&strf_video(160, 120, b"H264"));
+    strl.extend_from_slice(extra_strl);
     hdrl.extend_from_slice(&list(b"strl", &strl));
 
     let mut idx_entries = Vec::new();
@@ -274,6 +285,61 @@ fn parses_synthetic_video_avi() {
         vec![b"frame-one".to_vec(), b"two".to_vec(), b"three!".to_vec()]
     );
     assert_eq!(dts, vec![0, 1, 2]);
+}
+
+/// Payload of a `vprp` chunk: header fields followed by one field entry.
+fn vprp_payload(aspect_num: u16, aspect_den: u16, active_w: u32, active_h: u32) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&0u32.to_le_bytes()); // video format
+    p.extend_from_slice(&0u32.to_le_bytes()); // video standard
+    p.extend_from_slice(&25u32.to_le_bytes()); // frame rate
+    p.extend_from_slice(&active_w.to_le_bytes()); // frame width
+    p.extend_from_slice(&active_h.to_le_bytes()); // frame height
+    p.extend_from_slice(&aspect_den.to_le_bytes());
+    p.extend_from_slice(&aspect_num.to_le_bytes());
+    p.extend_from_slice(&active_w.to_le_bytes()); // active width
+    p.extend_from_slice(&active_h.to_le_bytes()); // active height
+    p.extend_from_slice(&1u32.to_le_bytes()); // fields per frame
+    p.resize(68, 0); // one 8-word field entry
+    p
+}
+
+#[test]
+fn parses_vprp_sample_aspect_ratio() {
+    let vprp = chunk(b"vprp", &vprp_payload(16, 9, 160, 120));
+    let data = build_avi_with_video_strl(&[b"frame"], None, &[], &vprp);
+    let dir = TempDir::new("vprp");
+    let path = dir.path("clip.avi");
+    std::fs::write(&path, &data).unwrap();
+
+    let input = InputContext::open(&path).unwrap();
+    // 16/9 active aspect over a 160x120 frame is 4/3.
+    assert_eq!(
+        input.stream(0).unwrap().sample_aspect_ratio,
+        Rational::new(4, 3)
+    );
+    drop(input);
+
+    // A vprp with a zero active size is ignored, like FFmpeg.
+    let vprp = chunk(b"vprp", &vprp_payload(16, 9, 0, 0));
+    let data = build_avi_with_video_strl(&[b"frame"], None, &[], &vprp);
+    std::fs::write(&path, &data).unwrap();
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(
+        input.stream(0).unwrap().sample_aspect_ratio,
+        Rational::new(0, 1)
+    );
+    drop(input);
+
+    // A truncated vprp (<= 9 words) is skipped without reading past it.
+    let vprp = chunk(b"vprp", &[0u8; 20]);
+    let data = build_avi_with_video_strl(&[b"frame"], None, &[], &vprp);
+    std::fs::write(&path, &data).unwrap();
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(
+        input.stream(0).unwrap().sample_aspect_ratio,
+        Rational::new(0, 1)
+    );
 }
 
 #[test]

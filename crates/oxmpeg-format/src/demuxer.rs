@@ -66,6 +66,9 @@ pub struct Stream {
     pub nb_frames: i64,
     pub metadata: Metadata,
     pub discard: Discard,
+    /// Sample aspect ratio (FFmpeg's `AVStream::sample_aspect_ratio`).
+    /// `0/1` means unknown, matching FFmpeg's default.
+    pub sample_aspect_ratio: Rational,
 }
 
 impl Stream {
@@ -78,6 +81,7 @@ impl Stream {
             nb_frames: 0,
             metadata: Metadata::new(),
             discard: Discard::Default,
+            sample_aspect_ratio: Rational::new(0, 1),
         }
     }
 }
