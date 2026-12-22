@@ -223,6 +223,10 @@
 //!   I_PCM is only available with CAVLC, and CABAC coding covers the
 //!   I_16x16 / I_NxN / P_L0_16x16 / P_16x8 / P_8x16 / P_8x8 decisions plus
 //!   the B direct / B_L0_16x16 / B_Bi_16x16 decisions.
+//! - `threads` (0 = auto, default auto): encoder workers, also settable
+//!   through `EncoderBuilder::with_thread_count`. The independent fallback
+//!   codings of a P picture run concurrently on private copies; the output
+//!   bits are the same for every count.
 
 #![forbid(unsafe_code)]
 
