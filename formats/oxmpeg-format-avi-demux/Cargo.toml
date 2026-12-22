@@ -12,6 +12,7 @@ publish = false
 oxmpeg-core = { workspace = true }
 oxmpeg-codec = { workspace = true }
 oxmpeg-format = { workspace = true }
+oxmpeg-format-mp3-demux = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }
 

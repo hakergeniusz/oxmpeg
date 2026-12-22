@@ -3606,6 +3606,7 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "oxmpeg-format-mp3-demux",
  "tracing",
 ]
 
