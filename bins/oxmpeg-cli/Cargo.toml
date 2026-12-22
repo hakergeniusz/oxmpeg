@@ -73,6 +73,7 @@ oxmpeg-filter-graph = { workspace = true }
 oxmpeg-filter-copy = { workspace = true }
 oxmpeg-filter-format = { workspace = true }
 oxmpeg-filter-crop = { workspace = true }
+oxmpeg-filter-fade = { workspace = true }
 oxmpeg-filter-hflip = { workspace = true }
 oxmpeg-filter-vflip = { workspace = true }
 oxmpeg-filter-pad = { workspace = true }

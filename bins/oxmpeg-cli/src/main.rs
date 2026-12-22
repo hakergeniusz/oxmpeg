@@ -62,6 +62,7 @@ use oxmpeg_encoder_mp3 as _;
 use oxmpeg_ffv1_oxideav as _;
 use oxmpeg_filter_copy as _;
 use oxmpeg_filter_crop as _;
+use oxmpeg_filter_fade as _;
 use oxmpeg_filter_format as _;
 use oxmpeg_filter_fps as _;
 use oxmpeg_filter_graph as _;
@@ -1339,6 +1340,7 @@ pub fn parse_filter_chain(chain: &str, video: bool) -> Result<Vec<FilterSpec>, S
             "hflip",
             "vflip",
             "crop",
+            "fade",
             "transpose",
             "pad",
             "fps",
@@ -1420,6 +1422,17 @@ fn parse_filter_spec(element: &str) -> Result<FilterSpec, String> {
             Vec::new()
         }
         "crop" => named(&["w", "h", "x", "y"])?,
+        // vf_fade.c AVOption order: type, start_frame, nb_frames, alpha,
+        // start_time, duration, color.
+        "fade" => named(&[
+            "type",
+            "start_frame",
+            "nb_frames",
+            "alpha",
+            "start_time",
+            "duration",
+            "color",
+        ])?,
         "pad" => named(&["w", "h", "x", "y", "color"])?,
         "transpose" => {
             let args = named(&["dir"])?;
@@ -1994,7 +2007,7 @@ fn print_usage() {
     println!("  -subfps <rate>         frame rate of a MicroDVD input without a frame rate header");
     println!("  -frames:v, -vframes <n> stop after n video frames");
     println!(
-        "  -vf <chain>            video filter chain (hflip,vflip,crop,transpose,pad,fps,setpts,format)"
+        "  -vf <chain>            video filter chain (hflip,vflip,crop,fade,transpose,pad,fps,setpts,format)"
     );
     println!("  -af <chain>            audio filter chain (anull,copy,aresample,asetpts)");
     println!("  -ar <rate>             output audio sample rate (resamples the audio)");
