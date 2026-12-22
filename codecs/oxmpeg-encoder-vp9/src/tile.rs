@@ -146,6 +146,11 @@ struct FrameParams<'a> {
     lambda: f64,
     /// Lambda scale (percent) for the transform-size decision.
     tx_lambda_pct: u32,
+    /// Force the 64x64 root to split into 32x32 quadrants (the `sb_size = 32`
+    /// option). VP9 has no superblock-size field in the bitstream, so this is
+    /// the closest legal 32x32-superblock emulation: the tile grid is still
+    /// 64x64, but no block larger than 32x32 is coded.
+    force_sb32: bool,
 }
 
 /// Maximum transform size per block size, indexed by `BlockSize`
@@ -291,6 +296,7 @@ pub(crate) fn write_tile(
     src: &SourceFrame<'_>,
     tx_select: bool,
     tx_lambda_pct: u32,
+    sb_size: u32,
     rd_lambda: u64,
     inter: Option<&InterFrame<'_>>,
     prob: &ProbContext,
@@ -339,6 +345,7 @@ pub(crate) fn write_tile(
         tx32p: probs.tx32p,
         lambda: rd_lambda_sse_per_bit(qp, is_keyframe, rd_lambda),
         tx_lambda_pct,
+        force_sb32: sb_size == 32,
     };
 
     let mut blocks: Vec<BlockRec> = Vec::new();
@@ -562,6 +569,41 @@ fn plan_sb(
         st.be.put(false, p[0]);
         let cost = write_block(st, fp, row, col, bs_from_bl_bp(bl, 0), true, false, None);
         return (Plan::Blocks(BlockPartition::None), cost);
+    }
+
+    if bl == 0 && fp.force_sb32 {
+        // Forced 32x32 root: code SPLIT and search each quadrant the decoder
+        // can read at this position, never considering a 64x64 or 64x32/32x64
+        // block.
+        let bits_before = st.be.output_bits();
+        let coords: Vec<(usize, usize)> = if col + hbs < cols && row + hbs < rows {
+            write_partition(&mut st.be, &p, BlockPartition::Split);
+            vec![
+                (row, col),
+                (row, col + hbs),
+                (row + hbs, col),
+                (row + hbs, col + hbs),
+            ]
+        } else if col + hbs < cols {
+            st.be.put(true, p[1]);
+            vec![(row, col), (row, col + hbs)]
+        } else if row + hbs < rows {
+            st.be.put(true, p[2]);
+            vec![(row, col), (row + hbs, col)]
+        } else {
+            // Corner: SPLIT is forced and only the top-left child exists.
+            let (plan, cost) = plan_sb(st, fp, row, col, bl + 1);
+            return (Plan::Split(vec![plan]), cost);
+        };
+        let mut total = Cost::default();
+        let mut plans = Vec::with_capacity(coords.len());
+        for (r, c) in coords {
+            let (plan, child) = plan_sb(st, fp, r, c, bl + 1);
+            plans.push(plan);
+            total = total.merge(child);
+        }
+        total.bits = st.be.output_bits() - bits_before;
+        return (Plan::Split(plans), total);
     }
 
     // Candidate partitions and the child coordinates each one covers.
@@ -2293,6 +2335,7 @@ mod tests {
                 &src,
                 true,
                 100,
+                64,
                 0,
                 None,
                 &default_prob_context(),
@@ -2328,5 +2371,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `sb_size = 32` forces the 64x64 root to SPLIT: every superblock codes
+    /// SPLIT at block level 0 and no other partition type.
+    #[test]
+    fn sb_size_32_forces_root_split() {
+        let (width, height) = (320usize, 240usize);
+        let (y, u, v) = gradient(width, height);
+        let src = source(&y, &u, &v, width, height);
+        let tile = write_tile(
+            width as u32,
+            height as u32,
+            60,
+            &src,
+            true,
+            100,
+            32,
+            0,
+            None,
+            &default_prob_context(),
+            &oxmpeg_codec_vp9::data::DEFAULT_COEF_PROBS,
+        );
+        let level0 = &tile.counts.partition[0][0];
+        let split: u32 = level0
+            .iter()
+            .map(|c| c[BlockPartition::Split as usize])
+            .sum();
+        let other: u32 = level0
+            .iter()
+            .flat_map(|c| {
+                c.iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != BlockPartition::Split as usize)
+                    .map(|(_, n)| *n)
+            })
+            .sum();
+        let superblocks = width.div_ceil(64) * height.div_ceil(64);
+        assert_eq!(split, superblocks as u32);
+        assert_eq!(other, 0);
     }
 }
