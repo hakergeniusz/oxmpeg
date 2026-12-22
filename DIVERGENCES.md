@@ -161,6 +161,11 @@ read and write positions.
 buffering is invalidated on seek/flush. Write buffering flushes on seek
 or explicit `flush()` call. The two buffers are never active simultaneously
 in practice (a given `BufferedIo` is used for either reading or writing).
+`BufferedIo::seek()` also flushes pending writes first and, on a non-seekable
+sink, can only seek within the read buffer. FFmpeg's `avio_seek()` can
+reposition inside the pending write buffer without flushing, so its muxers
+may patch a size field that has not been written out yet; the Wave64 muxer
+sidesteps that by writing chunks with known sizes directly (`w64.rs`).
 
 ## Probe and Registry
 
