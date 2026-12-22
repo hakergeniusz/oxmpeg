@@ -4995,6 +4995,129 @@ mod tests {
         std::fs::remove_file(tmp_path).ok();
     }
 
+    /// Parse a container payload into `(box type, payload)` children.
+    fn box_list(payload: &[u8]) -> Vec<(String, Vec<u8>)> {
+        parse_top_level_boxes(payload)
+            .into_iter()
+            .map(|(t, off, size)| (t, payload[off + 8..off + size].to_vec()))
+            .collect()
+    }
+
+    fn find_child<'a>(children: &'a [(String, Vec<u8>)], name: &str) -> &'a [u8] {
+        &children
+            .iter()
+            .find(|(t, _)| t == name)
+            .unwrap_or_else(|| panic!("missing {name} box"))
+            .1
+    }
+
+    /// Per-track `mdia` children must match FFmpeg's layout: mdhd, hdlr and
+    /// the media information header selected by the handler type (vmhd for
+    /// video, smhd for audio, nmhd for tx3g subtitles). ffprobe must agree on
+    /// the handler names and languages.
+    #[test]
+    fn test_mdia_children_match_ffmpeg() {
+        let tmp_path = "/tmp/oxmpeg_test_mdia_children.mp4";
+
+        let mut vparams = CodecParameters::new(CodecId::H264, MediaType::Video);
+        vparams.width = 160;
+        vparams.height = 120;
+        vparams.time_base = Rational::new(1, 25);
+        vparams.extradata = test_avcc();
+        let mut aparams = CodecParameters::new(CodecId::Aac, MediaType::Audio);
+        aparams.sample_rate = 44100;
+        aparams.channel_layout.nb_channels = 2;
+        aparams.extradata = vec![0x12, 0x10];
+        let mut sparams = CodecParameters::new(CodecId::SubMovText, MediaType::Subtitle);
+        sparams.time_base = Rational::new(1, 1000);
+
+        let mut vstream = Stream::new(0, vparams);
+        vstream.metadata.set("language", "eng");
+        let streams = [vstream, Stream::new(1, aparams), Stream::new(2, sparams)];
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &streams).unwrap();
+
+        let packets: [(usize, &[u8], i64); 3] = [
+            (0, &[0u8; 100], 1),
+            (1, &[0u8; 64], 1024),
+            (2, b"\x00\x02hi", 500),
+        ];
+        for (stream_index, data, duration) in packets {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(data);
+            pkt.stream_index = stream_index;
+            pkt.pts = 0;
+            pkt.dts = 0;
+            pkt.duration = duration;
+            pkt.flags = PacketFlags::KEY;
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).unwrap();
+
+        let moov = box_list(&data);
+        let moov = find_child(&moov, "moov");
+        let traks: Vec<(String, Vec<u8>)> = box_list(moov)
+            .into_iter()
+            .filter(|(t, _)| t == "trak")
+            .collect();
+        assert_eq!(traks.len(), 3);
+
+        // (handler type, media header, handler name, mdhd language)
+        let expected = [
+            ("vide", "vmhd", "VideoHandler\0", 0x15C7u16), // "eng"
+            ("soun", "smhd", "SoundHandler\0", 0x55C4),    // "und"
+            ("sbtl", "nmhd", "SubtitleHandler\0", 0x55C4),
+        ];
+        for (_, trak) in &traks {
+            let trak_children = box_list(trak);
+            let mdia = box_list(find_child(&trak_children, "mdia"));
+            let types: Vec<&str> = mdia.iter().map(|(t, _)| t.as_str()).collect();
+            assert_eq!(types, ["mdhd", "hdlr", "minf"], "mdia children");
+
+            let hdlr = find_child(&mdia, "hdlr");
+            let handler = std::str::from_utf8(&hdlr[8..12]).unwrap();
+            let (_, media_header, name, language) =
+                expected.iter().find(|(h, ..)| *h == handler).unwrap();
+
+            let mdhd = find_child(&mdia, "mdhd");
+            assert_eq!(mdhd[0], 0, "mdhd version of {handler}");
+            assert_eq!(
+                u16::from_be_bytes([mdhd[20], mdhd[21]]),
+                *language,
+                "mdhd language of {handler}"
+            );
+            assert_eq!(&hdlr[24..], name.as_bytes(), "handler name");
+
+            let minf = box_list(find_child(&mdia, "minf"));
+            assert_eq!(minf[0].0, *media_header, "media header of {handler}");
+        }
+
+        // ffprobe reads the same handler names and languages back.
+        let output = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json", tmp_path])
+            .output();
+        std::fs::remove_file(tmp_path).ok();
+        if let Ok(result) = output {
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "ffprobe failed: {stderr}");
+            for name in ["VideoHandler", "SoundHandler", "SubtitleHandler"] {
+                assert!(
+                    stdout.contains(&format!("\"handler_name\": \"{name}\"")),
+                    "ffprobe missing handler {name}: {stdout}"
+                );
+            }
+            assert!(stdout.contains("\"language\": \"eng\""), "{stdout}");
+            assert!(stdout.contains("\"language\": \"und\""), "{stdout}");
+        }
+    }
+
     /// Locate the first `elst` entry in a muxed file and read the version-0
     /// fields: (segment duration, media time).
     fn find_elst(data: &[u8]) -> Option<(u32, i32)> {
