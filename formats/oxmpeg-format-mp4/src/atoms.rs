@@ -73,7 +73,7 @@ const IDENTITY_MATRIX: [u8; 36] = {
 // ---------------------------------------------------------------------------
 
 /// Build ftyp box. Audio-only files use M4A branding.
-pub fn write_ftyp(has_video: bool, has_audio: bool) -> Vec<u8> {
+pub fn write_ftyp(has_video: bool, has_audio: bool, has_h264: bool) -> Vec<u8> {
     let mut content = Vec::with_capacity(24);
     // major_brand
     if has_audio && !has_video {
@@ -86,7 +86,8 @@ pub fn write_ftyp(has_video: bool, has_audio: bool) -> Vec<u8> {
     // compatible_brands
     content.extend_from_slice(b"isom");
     content.extend_from_slice(b"iso2");
-    if has_video {
+    // FFmpeg only advertises the avc1 brand when an H.264 track is present.
+    if has_video && has_h264 {
         content.extend_from_slice(b"avc1");
     }
     if has_audio && !has_video {
@@ -860,6 +861,7 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
             CodecId::Hevc => write_hvc1_entry(track),
             CodecId::Av1 => write_av01_entry(track),
             CodecId::Prores => write_prores_entry(track),
+            CodecId::Mpeg4 if track.media_type == MediaType::Video => write_mp4v_entry(track),
             CodecId::Aac => write_mp4a_entry(track),
             CodecId::SubMovText
             | CodecId::SubSrt
@@ -1158,6 +1160,32 @@ fn write_avc1_entry(track: &TrackState) -> Vec<u8> {
     mp4_box(b"avc1", &c)
 }
 
+/// mp4v sample entry for MPEG-4 Part 2 video, carrying the decoder
+/// configuration in an esds box like FFmpeg's `mov_write_video_tag()`.
+fn write_mp4v_entry(track: &TrackState) -> Vec<u8> {
+    let mut c = Vec::with_capacity(86 + 64);
+    c.extend_from_slice(&[0u8; 6]); // reserved
+    c.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    c.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
+    c.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    c.extend_from_slice(&[0u8; 12]); // pre_defined
+    c.extend_from_slice(&(track.width as u16).to_be_bytes());
+    c.extend_from_slice(&(track.height as u16).to_be_bytes());
+    c.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // horiz resolution 72 dpi
+    c.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // vert resolution 72 dpi
+    c.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    c.extend_from_slice(&1u16.to_be_bytes()); // frame_count
+    c.extend_from_slice(&[0u8; 32]); // compressorname
+    c.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
+    c.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined = -1
+    // FFmpeg writes colr before the codec-specific boxes.
+    if let Some(colr) = write_colr(track) {
+        c.extend_from_slice(&colr);
+    }
+    c.extend_from_slice(&write_esds(track));
+    mp4_box(b"mp4v", &c)
+}
+
 /// ProRes visual sample entry (Apple `apcn`, Standard profile). ProRes is
 /// self-describing, so no configuration box is needed.
 fn write_prores_entry(track: &TrackState) -> Vec<u8> {
@@ -1301,21 +1329,22 @@ fn write_generic_audio_entry(track: &TrackState) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// MPEG-4 descriptor helpers (for AAC esds)
+// MPEG-4 descriptor helpers (esds for AAC and MPEG-4 video)
 // ---------------------------------------------------------------------------
 
-/// Build an esds full box containing the ES_Descriptor for AAC.
+/// Build an `esds` full box containing the ES_Descriptor, mirroring
+/// FFmpeg's `mov_write_esds_tag()` in movenc.c.
 fn write_esds(track: &TrackState) -> Vec<u8> {
     let es_descriptor = build_es_descriptor(track);
     full_box(b"esds", 0, 0, &es_descriptor)
 }
 
-/// Write a descriptor tag + 4-byte length prefix (matching FFmpeg's encoding).
+/// Write a descriptor tag + 4-byte length prefix (FFmpeg's `put_descr()`).
 fn write_descriptor(tag: u8, content: &[u8]) -> Vec<u8> {
     let len = content.len();
     let mut buf = Vec::with_capacity(5 + len);
     buf.push(tag);
-    // 4-byte variable-length encoding (matches FFmpeg)
+    // 4-byte variable-length encoding, always four bytes (matches FFmpeg)
     buf.push(((len >> 21) & 0x7F) as u8 | 0x80);
     buf.push(((len >> 14) & 0x7F) as u8 | 0x80);
     buf.push(((len >> 7) & 0x7F) as u8 | 0x80);
@@ -1324,22 +1353,82 @@ fn write_descriptor(tag: u8, content: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// objectTypeIndication for the codecs we can put in an esds box, from
+/// FFmpeg's `ff_mp4_obj_type` table (isom.c). MPEG-4 video is 0x20 and AAC
+/// is 0x40 (Audio ISO/IEC 14496-3).
+fn object_type_indication(codec_id: CodecId) -> u8 {
+    match codec_id {
+        CodecId::Mpeg4 => 0x20,
+        CodecId::Aac => 0x40,
+        _ => 0,
+    }
+}
+
+/// Stream type byte: 6 bits of streamType, upstream bit, reserved bit set.
+/// FFmpeg writes `0x15` for audio and `0x11` for video.
+fn stream_type_flags(track: &TrackState) -> u8 {
+    if track.media_type == MediaType::Audio {
+        0x15 // AudioStream(5) << 2 | upstream(0) << 1 | reserved(1)
+    } else {
+        0x11 // VisualStream(4) << 2 | upstream(0) << 1 | reserved(1)
+    }
+}
+
+/// Codecs whose esds entry carries a DecoderSpecificInfo, mirroring
+/// `esds_has_decoder_specific_info()` in movenc.c for the codecs this crate
+/// knows.
+fn esds_has_decoder_specific_info(codec_id: CodecId) -> bool {
+    matches!(
+        codec_id,
+        CodecId::Aac | CodecId::Mpeg4 | CodecId::Vorbis | CodecId::SubDvdSubtitle
+    )
+}
+
+/// FFmpeg's `compute_avg_bitrate()`: total sample bytes over the track
+/// duration, in bits per second.
+fn compute_avg_bitrate(track: &TrackState) -> u32 {
+    if track.duration_ts == 0 {
+        return 0;
+    }
+    let size: u64 = track.sample_sizes.iter().map(|&s| s as u64).sum();
+    (size * 8 * track.timescale as u64 / track.duration_ts) as u32
+}
+
+/// The bit-rate triple written into DecoderConfigDescriptor, mirroring
+/// `calculate_mpeg4_bit_rates()` in movenc.c. This pipeline carries no CPB
+/// properties, so the buffer size is always 0 and the average falls back to
+/// the stream bit rate when the samples cannot provide one (fragmented
+/// output writes the moov before any sample is known).
+fn mpeg4_bit_rates(track: &TrackState) -> (u32, u32, u32) {
+    let stream_bit_rate = track.bit_rate.max(0) as u32;
+    let mut avg_bit_rate = compute_avg_bitrate(track);
+    if avg_bit_rate == 0 {
+        avg_bit_rate = stream_bit_rate;
+    }
+    let max_bit_rate = stream_bit_rate.max(avg_bit_rate);
+    (0, max_bit_rate, avg_bit_rate)
+}
+
 fn build_es_descriptor(track: &TrackState) -> Vec<u8> {
-    // DecoderSpecificInfo (tag 0x05) — AudioSpecificConfig
-    let dec_specific = write_descriptor(0x05, &track.extradata);
+    let (buffer_size, max_bit_rate, avg_bit_rate) = mpeg4_bit_rates(track);
+
+    // DecoderSpecificInfo (tag 0x05) — AudioSpecificConfig for AAC, the
+    // MPEG-4 video configuration for mp4v. Omitted when there is no
+    // extradata, like FFmpeg's `write_dsi` gate.
+    let dec_specific =
+        if !track.extradata.is_empty() && esds_has_decoder_specific_info(track.codec_id) {
+            write_descriptor(0x05, &track.extradata)
+        } else {
+            Vec::new()
+        };
 
     // DecoderConfigDescriptor (tag 0x04)
     let mut dec_config_content = Vec::with_capacity(13 + dec_specific.len());
-    dec_config_content.push(0x40); // objectTypeIndication = Audio ISO/IEC 14496-3
-    dec_config_content.push(0x15); // streamType = AudioStream(5) << 2 | upstream(0) << 1 | reserved(1)
-    dec_config_content.extend_from_slice(&[0u8; 3]); // bufferSizeDB (24-bit)
-    let max_bitrate = if track.bit_rate > 0 {
-        track.bit_rate as u32
-    } else {
-        0
-    };
-    dec_config_content.extend_from_slice(&max_bitrate.to_be_bytes());
-    dec_config_content.extend_from_slice(&max_bitrate.to_be_bytes()); // avg = max
+    dec_config_content.push(object_type_indication(track.codec_id));
+    dec_config_content.push(stream_type_flags(track));
+    dec_config_content.extend_from_slice(&buffer_size.to_be_bytes()[1..]); // bufferSizeDB (24-bit)
+    dec_config_content.extend_from_slice(&max_bit_rate.to_be_bytes());
+    dec_config_content.extend_from_slice(&avg_bit_rate.to_be_bytes());
     dec_config_content.extend_from_slice(&dec_specific);
     let dec_config = write_descriptor(0x04, &dec_config_content);
 
@@ -1348,7 +1437,9 @@ fn build_es_descriptor(track: &TrackState) -> Vec<u8> {
 
     // ES_Descriptor (tag 0x03)
     let mut es_content = Vec::with_capacity(3 + dec_config.len() + sl_config.len());
-    es_content.extend_from_slice(&0u16.to_be_bytes()); // ES_ID
+    // ES_ID: the pinned FFmpeg reference (8.0.git movenc.c) writes 0 here;
+    // newer FFmpeg writes the track id instead.
+    es_content.extend_from_slice(&0u16.to_be_bytes());
     es_content.push(0x00); // flags (no streamDependence, no URL, no OCRstream)
     es_content.extend_from_slice(&dec_config);
     es_content.extend_from_slice(&sl_config);

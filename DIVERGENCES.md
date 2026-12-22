@@ -594,3 +594,18 @@ which use the old flipped frame layout, are rejected.
 (one past the per-plane array in C, i.e. undefined behaviour) is clamped to the
 block end; a loop filter limit above 127 (C `av_assert0` aborts) is clamped to
 127; an invalid Huffman code returns `InvalidData` instead of reading garbage.
+
+## MP4 / MOV
+
+### esds ES_ID
+
+**FFmpeg**: FFmpeg 9.x writes the track id as the ES_Descriptor ES_ID, so the
+first track's esds carries `... 0001 00 ...` after the descriptor length.
+
+**Oxmpeg**: `write_esds` follows the pinned FFmpeg 8.0 reference
+(`movenc.c`: `avio_wb16(pb, 0); // ES_ID as stored in the file`) and writes
+ES_ID 0 for every track.
+
+**Impact**: One differing byte pair in the esds box versus FFmpeg 9.x
+output. Demuxers ignore ES_ID, so decoding and round trips are unaffected.
+

@@ -477,6 +477,7 @@ impl Demuxer for Mp4Demuxer {
                     b"avc1" | b"avc3" => CodecId::H264,
                     b"hev1" | b"hvc1" => CodecId::Hevc,
                     b"av01" => CodecId::Av1,
+                    b"mp4v" => CodecId::Mpeg4,
                     b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => CodecId::Prores,
                     _ => continue,
                 };

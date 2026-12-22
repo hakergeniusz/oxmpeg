@@ -375,6 +375,7 @@ pub fn parse_stsd(io: &mut BufferedIo, _payload_size: u64) -> Result<Vec<StsdEnt
                 parse_prores_entry(io, fourcc, entry_payload)?
             }
             b"mp4a" => parse_mp4a_entry(io, fourcc, entry_payload)?,
+            b"mp4v" => parse_mp4v_entry(io, fourcc, entry_payload)?,
             b"opus" | b"Opus" => parse_opus_entry(io, fourcc, entry_payload)?,
             b"tx3g" | b"text" => parse_tx3g_entry(io, fourcc, entry_payload)?,
             _ => {
@@ -748,6 +749,69 @@ fn parse_mp4a_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     })
 }
 
+/// Parse an MPEG-4 Part 2 video sample entry (`mp4v`): VisualSampleEntry
+/// fields followed by an `esds` box carrying the decoder configuration.
+fn parse_mp4v_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
+    let start_pos = io.tell()?;
+
+    io.skip(6)?; // reserved
+    io.skip(2)?; // data_reference_index
+    io.skip(2)?; // pre_defined
+    io.skip(2)?; // reserved
+    io.skip(12)?; // pre_defined
+    let width = io.read_u16be()?;
+    let height = io.read_u16be()?;
+    io.skip(4)?; // horiz_resolution
+    io.skip(4)?; // vert_resolution
+    io.skip(4)?; // reserved
+    io.skip(2)?; // frame_count
+    io.skip(32)?; // compressorname
+    io.skip(2)?; // depth
+    io.skip(2)?; // pre_defined
+
+    let fixed_fields_size = 6 + 2 + 2 + 2 + 12 + 2 + 2 + 4 + 4 + 4 + 2 + 32 + 2 + 2;
+    let remaining = payload_size.saturating_sub(fixed_fields_size);
+    let end_pos = start_pos + payload_size;
+
+    let mut extradata = Vec::new();
+    let mut color = None;
+    let mut consumed = 0u64;
+    while consumed + 8 <= remaining {
+        let current = io.tell()?;
+        if current >= end_pos {
+            break;
+        }
+        let sub = read_box_header(io)?;
+        let sub_payload = sub.payload_size().unwrap_or(0);
+        if &sub.box_type == b"esds" {
+            extradata = parse_esds_extradata(io, sub_payload)?;
+        } else if &sub.box_type == b"colr" {
+            if let Some(info) = parse_colr_box(io, sub_payload)? {
+                color = Some(info);
+            }
+        } else if sub_payload > 0 {
+            io.skip(sub_payload)?;
+        }
+        consumed += sub.header_size as u64 + sub_payload;
+    }
+
+    // Skip any remaining bytes
+    let actual_end = io.tell()?;
+    if actual_end < end_pos {
+        io.skip(end_pos - actual_end)?;
+    }
+
+    Ok(StsdEntry {
+        fourcc,
+        width,
+        height,
+        channel_count: 0,
+        sample_rate: 0,
+        extradata,
+        color,
+    })
+}
+
 /// Parse an `opus` sample entry and build an RFC 7845 OpusHead from its dOps.
 fn parse_opus_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> Result<StsdEntry> {
     let start_pos = io.tell()?;
@@ -803,23 +867,37 @@ fn parse_opus_entry(io: &mut BufferedIo, fourcc: [u8; 4], payload_size: u64) -> 
     })
 }
 
-/// Parse the esds box to extract the AudioSpecificConfig (DecoderSpecificInfo).
+/// Parse the esds box to extract the DecoderSpecificInfo (AudioSpecificConfig
+/// for AAC, the MPEG-4 video configuration for mp4v).
+///
+/// Mirror of FFmpeg's `mov_read_esds()` (mov.c) -> `ff_mov_read_esds()`
+/// (mov_esds.c) -> `ff_mp4_read_dec_config_descr()` (isom.c).
 fn parse_esds_extradata(io: &mut BufferedIo, payload_size: u64) -> Result<Vec<u8>> {
     let start_pos = io.tell()?;
     let end_pos = start_pos + payload_size;
 
     let (_version, _flags) = read_full_box_header(io)?;
 
-    // ES_Descriptor (tag 0x03)
+    // ES_Descriptor (tag 0x03): ES_ID, flags and the optional fields they
+    // announce (`ff_mp4_parse_es_descr()`).
     let tag = io.read_u8()?;
-    if tag != 0x03 {
-        let current = io.tell()?;
-        io.skip(end_pos.saturating_sub(current))?;
-        return Ok(Vec::new());
-    }
     let _es_len = read_descriptor_length(io)?;
-    io.skip(2)?; // ES_ID
-    io.skip(1)?; // flags
+    if tag == 0x03 {
+        io.skip(2)?; // ES_ID
+        let es_flags = io.read_u8()?;
+        if es_flags & 0x80 != 0 {
+            io.skip(2)?; // streamDependenceFlag: dependsOn_ES_ID
+        }
+        if es_flags & 0x40 != 0 {
+            let url_len = io.read_u8()?; // URLlength
+            io.skip(url_len as u64)?;
+        }
+        if es_flags & 0x20 != 0 {
+            io.skip(2)?; // OCRstreamFlag: OCR_ES_Id
+        }
+    } else {
+        io.skip(2)?; // ID
+    }
 
     // DecoderConfigDescriptor (tag 0x04)
     let tag = io.read_u8()?;
@@ -829,24 +907,34 @@ fn parse_esds_extradata(io: &mut BufferedIo, payload_size: u64) -> Result<Vec<u8
         return Ok(Vec::new());
     }
     let _dec_config_len = read_descriptor_length(io)?;
-    io.skip(1)?; // objectTypeIndication
+    let object_type_id = io.read_u8()?;
     io.skip(1)?; // streamType
     io.skip(3)?; // bufferSizeDB
     io.skip(4)?; // maxBitrate
     io.skip(4)?; // avgBitrate
 
-    // DecoderSpecificInfo (tag 0x05) — this is the AudioSpecificConfig
+    // DecoderSpecificInfo (tag 0x05)
     let current = io.tell()?;
     if current >= end_pos {
         return Ok(Vec::new());
     }
     let tag = io.read_u8()?;
+    let asc_len = read_descriptor_length(io)?;
     if tag != 0x05 {
         let current = io.tell()?;
         io.skip(end_pos.saturating_sub(current))?;
         return Ok(Vec::new());
     }
-    let asc_len = read_descriptor_length(io)?;
+    // No DecoderSpecificInfo is defined for MPEG-1/MPEG-2 audio
+    // (14496-3:2009 9.D.2.2); FFmpeg ignores the payload for them.
+    if object_type_id == 0x69 || object_type_id == 0x6b {
+        let current = io.tell()?;
+        io.skip(end_pos.saturating_sub(current))?;
+        return Ok(Vec::new());
+    }
+    if asc_len == 0 || asc_len as u64 > (1 << 30) {
+        return Err(Error::InvalidData);
+    }
     let extradata = io.read_bytes(asc_len as usize)?;
 
     // Skip remaining
@@ -1055,7 +1143,7 @@ mod tests {
         let mut payload = Vec::new();
         payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
         payload.extend_from_slice(&2u32.to_be_bytes()); // entry_count
-        for fourcc in [b"s263", b"mp4v"] {
+        for fourcc in [b"s263", b"zzzz"] {
             payload.extend_from_slice(&16u32.to_be_bytes()); // entry size
             payload.extend_from_slice(fourcc);
             payload.extend_from_slice(&[0u8; 8]); // entry payload
@@ -1069,7 +1157,7 @@ mod tests {
         let entries = parse_stsd(&mut io, payload.len() as u64).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(&entries[0].fourcc, b"s263");
-        assert_eq!(&entries[1].fourcc, b"mp4v");
+        assert_eq!(&entries[1].fourcc, b"zzzz");
 
         std::fs::remove_file(&path).ok();
     }
@@ -1133,5 +1221,122 @@ mod tests {
         assert_eq!(entry.extradata, vec![0u8; 4]);
 
         std::fs::remove_file(&path).ok();
+    }
+
+    fn unhex(hex: &str) -> Vec<u8> {
+        assert!(hex.len().is_multiple_of(2));
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Feed raw `esds` payload bytes (version/flags included) through the
+    /// parser and return the extracted DecoderSpecificInfo.
+    fn parse_esds_payload(payload: &[u8]) -> Result<Vec<u8>> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "oxmpeg_parse_esds_{}.bin",
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, payload).unwrap();
+        let file_io = FileIo::open(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        let result = parse_esds_extradata(&mut io, payload.len() as u64);
+        std::fs::remove_file(&path).ok();
+        result
+    }
+
+    /// esds payload produced by FFmpeg for an AAC track (`mp4a` entry of
+    /// `fate-suite/aac/al04_44.mp4` remuxed with `-c copy`). ES_ID is 1.
+    #[test]
+    fn parse_esds_extracts_aac_asc_from_ffmpeg_bytes() {
+        let payload = unhex(
+            "000000000380808029000100048080801b40150000000000f9c0\
+             0000f9c0058080800912000504002001e000068080800102",
+        );
+        let asc = parse_esds_payload(&payload).unwrap();
+        assert_eq!(asc, unhex("12000504002001e000"));
+    }
+
+    /// esds payload produced by FFmpeg for an MPEG-4 video track (`mp4v`
+    /// entry of `fate-suite/mpeg4/demo.m4v` remuxed with `-c copy`).
+    #[test]
+    fn parse_esds_extracts_mpeg4_video_config_from_ffmpeg_bytes() {
+        let payload = unhex(
+            "00000000038080804e000100048080804020110000000010dbbf\
+             0010dbbf058080802e000001b001000001b5891300000100000001\
+             2000c48d88002d0a041e1442000001b24c61766335342e332e3130\
+             30068080800102",
+        );
+        let dsi = parse_esds_payload(&payload).unwrap();
+        assert_eq!(
+            dsi,
+            unhex(
+                "000001b001000001b58913000001000000012000c48d88002d\
+                 0a041e1442000001b24c61766335342e332e313030"
+            )
+        );
+    }
+
+    /// ES_Descriptor optional fields (streamDependenceFlag, URL_Flag,
+    /// OCRstreamFlag) are skipped before the DecoderConfigDescriptor, as
+    /// `ff_mp4_parse_es_descr()` does.
+    #[test]
+    fn parse_esds_skips_es_descriptor_optional_fields() {
+        let dsi = [0x12u8, 0x10];
+        let mut dec_config = vec![0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        dec_config.push(0x05);
+        dec_config.extend_from_slice(&[0x80, 0x80, 0x80, dsi.len() as u8]);
+        dec_config.extend_from_slice(&dsi);
+
+        let mut es_content = vec![0x00, 0x01]; // ES_ID
+        es_content.push(0xE0); // all three optional fields present
+        es_content.extend_from_slice(&[0x00, 0x02]); // dependsOn_ES_ID
+        es_content.push(3); // URLlength
+        es_content.extend_from_slice(b"abc");
+        es_content.extend_from_slice(&[0x00, 0x04]); // OCR_ES_Id
+        es_content.push(0x04);
+        es_content.extend_from_slice(&[0x80, 0x80, 0x80, dec_config.len() as u8]);
+        es_content.extend_from_slice(&dec_config);
+
+        let mut payload = vec![0, 0, 0, 0]; // version/flags
+        payload.push(0x03);
+        payload.extend_from_slice(&[0x80, 0x80, 0x80, es_content.len() as u8]);
+        payload.extend_from_slice(&es_content);
+        payload.extend_from_slice(&[0x06, 0x80, 0x80, 0x80, 0x01, 0x02]);
+
+        assert_eq!(parse_esds_payload(&payload).unwrap(), dsi);
+    }
+
+    /// MPEG-1/2 audio object types carry no DecoderSpecificInfo
+    /// (14496-3:2009 9.D.2.2): the payload is ignored, not returned.
+    #[test]
+    fn parse_esds_ignores_mpeg12_audio_dsi() {
+        let mut payload = vec![0, 0, 0, 0]; // version/flags
+        payload.extend_from_slice(&[0x03, 0x80, 0x80, 0x80, 0x03, 0x00, 0x00, 0x00]);
+        // objectTypeIndication 0x6b (MPEG-1 audio), 13-byte fixed fields.
+        payload.extend_from_slice(&[
+            0x04, 0x80, 0x80, 0x80, 0x14, 0x6b, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        payload.extend_from_slice(&[0x05, 0x80, 0x80, 0x80, 0x02, 0xAA, 0xBB]);
+        payload.extend_from_slice(&[0x06, 0x80, 0x80, 0x80, 0x01, 0x02]);
+        assert_eq!(parse_esds_payload(&payload).unwrap(), Vec::<u8>::new());
+    }
+
+    /// A zero-length DecoderSpecificInfo is rejected like
+    /// `ff_mp4_read_dec_config_descr()` does.
+    #[test]
+    fn parse_esds_rejects_empty_dsi() {
+        let mut payload = vec![0, 0, 0, 0]; // version/flags
+        payload.extend_from_slice(&[0x03, 0x80, 0x80, 0x80, 0x03, 0x00, 0x00, 0x00]);
+        payload.extend_from_slice(&[
+            0x04, 0x80, 0x80, 0x80, 0x12, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        payload.extend_from_slice(&[0x05, 0x80, 0x80, 0x80, 0x00]);
+        assert!(matches!(
+            parse_esds_payload(&payload),
+            Err(Error::InvalidData)
+        ));
     }
 }
