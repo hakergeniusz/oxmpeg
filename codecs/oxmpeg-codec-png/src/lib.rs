@@ -56,6 +56,7 @@ use oxmpeg_codec::registry::{DecoderFactory, EncoderFactory};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::frame::{ColorRange, ColorSpace, Frame, FrameFlags, FramePlane, PictureType};
+use oxmpeg_core::frame_side_data::{FrameSideData, FrameSideDataType};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
@@ -141,6 +142,46 @@ struct ParsedPng {
     trns: Vec<u8>,
     idat: Vec<u8>,
     gamma: Option<u32>,
+    /// Raw `eXIf` payload: the Exif profile as TIFF bytes, without the
+    /// JPEG APP1 marker or the `Exif\0\0` identifier (PNG spec).
+    exif: Option<Vec<u8>>,
+    /// `tEXt`/`zTXt` keyword/value pairs in chunk order.
+    text: Vec<(String, String)>,
+}
+
+/// FFmpeg's cap on decompressed zTXt payloads (pngdec.c:PNG_ZBUF_MAX_DECOMPRESSED).
+const MAX_TEXT_LEN: u64 = 16 * 1024 * 1024;
+
+/// Latin-1 (ISO 8859-1) bytes to UTF-8, like FFmpeg's iso88591_to_utf8
+/// used for tEXt/zTXt keywords and text.
+fn latin1_to_utf8(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+/// Parse a tEXt/zTXt chunk into (keyword, text). Malformed chunks are
+/// ignored, mirroring FFmpeg's "Broken tEXt/zTXt chunk" warnings.
+fn decode_text_chunk(chunk: &[u8], compressed: bool) -> Option<(String, String)> {
+    let nul = chunk.iter().position(|&b| b == 0)?;
+    let keyword = latin1_to_utf8(&chunk[..nul]);
+    if keyword.is_empty() {
+        return None;
+    }
+    let rest = &chunk[nul + 1..];
+    let text = if compressed {
+        let (&method, data) = rest.split_first()?;
+        if method != 0 {
+            return None;
+        }
+        let mut out = Vec::new();
+        ZlibDecoder::new(data)
+            .take(MAX_TEXT_LEN)
+            .read_to_end(&mut out)
+            .ok()?;
+        out
+    } else {
+        rest.to_vec()
+    };
+    Some((keyword, latin1_to_utf8(&text)))
 }
 
 fn channels_of(color_type: u8) -> Result<u32> {
@@ -162,6 +203,8 @@ fn parse_png(data: &[u8]) -> Result<ParsedPng> {
     let mut trns: Vec<u8> = Vec::new();
     let mut idat: Vec<u8> = Vec::new();
     let mut gamma: Option<u32> = None;
+    let mut exif: Option<Vec<u8>> = None;
+    let mut text: Vec<(String, String)> = Vec::new();
     let mut seen_idat = false;
     let mut pos = 8usize;
     // FFmpeg's png decoder stops at IEND and ignores any trailing bytes.
@@ -190,7 +233,7 @@ fn parse_png(data: &[u8]) -> Result<ParsedPng> {
         // ancillary chunks are skipped without a CRC check, like FFmpeg.
         let known = matches!(
             kind,
-            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"gAMA"
+            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND" | b"gAMA" | b"eXIf"
         );
         if known && crc32(&data[pos + 4..data_end]) != stored_crc {
             return Err(invalid("chunk CRC mismatch"));
@@ -248,6 +291,23 @@ fn parse_png(data: &[u8]) -> Result<ParsedPng> {
             b"gAMA" => {
                 if len == 4 {
                     gamma = Some(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+            b"eXIf" => {
+                if ihdr.is_none() {
+                    return Err(invalid("eXIf before IHDR"));
+                }
+                // The last eXIf wins, like FFmpeg's decode_exif_chunk.
+                exif = Some(chunk.to_vec());
+            }
+            b"tEXt" => {
+                if let Some((key, value)) = decode_text_chunk(chunk, false) {
+                    text.push((key, value));
+                }
+            }
+            b"zTXt" => {
+                if let Some((key, value)) = decode_text_chunk(chunk, true) {
+                    text.push((key, value));
                 }
             }
             b"IDAT" => {
@@ -310,6 +370,8 @@ fn parse_png(data: &[u8]) -> Result<ParsedPng> {
         trns,
         idat,
         gamma,
+        exif,
+        text,
     })
 }
 
@@ -653,6 +715,17 @@ pub fn decode_png(data: &[u8]) -> Result<Frame> {
         frame
             .metadata
             .set("gamma", format!("{}.{:05}", g / 100_000, g % 100_000));
+    }
+    if let Some(exif) = parsed.exif {
+        // Raw TIFF/EXIF payload, preserved byte-for-byte so a PNG -> PNG
+        // re-encode can re-emit the identical eXIf chunk.
+        frame.add_side_data(FrameSideData {
+            data_type: FrameSideDataType::Exif,
+            data: exif,
+        });
+    }
+    for (key, value) in parsed.text {
+        frame.metadata.set(key, value);
     }
     debug!(
         width = ihdr.width,
@@ -1089,6 +1162,13 @@ pub fn encode_png(frame: &Frame, compression_level: u32, filter: FilterChoice) -
     ihdr.push(0); // filter method
     ihdr.push(0); // interlace
     write_chunk(&mut out, b"IHDR", &ihdr);
+
+    // eXIf carries the Exif profile as TIFF bytes and must follow IHDR
+    // (before IDAT is recommended, and before PLTE here, like FFmpeg's
+    // png encoder which writes it before the color chunks).
+    if let Some(exif) = frame.get_side_data(FrameSideDataType::Exif) {
+        write_chunk(&mut out, b"eXIf", &exif.data);
+    }
 
     if format == PixelFormat::Pal8 {
         let pal_plane = video.planes.get(1).ok_or_else(|| {
