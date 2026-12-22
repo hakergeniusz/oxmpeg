@@ -32,7 +32,7 @@ use crate::{DISP_KEY, INST_KEY, SMPL_KEY, encode_hex};
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_ADPCM: u16 = 0x0002;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
-const WAVE_FORMAT_ALAW: u16 = 0x0006;
+    const WAVE_FORMAT_ALAW: u16 = 0x0006;
 const WAVE_FORMAT_MULAW: u16 = 0x0007;
 const WAVE_FORMAT_IMA_ADPCM: u16 = 0x0011;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -78,6 +78,7 @@ enum ChunkKind {
     Disp,
     Inst,
     Smpl,
+    Pad,
     Other,
 }
 
@@ -794,6 +795,14 @@ impl Demuxer for WavDemuxer {
                 {
                     metadata.set(SMPL_KEY, encode_hex(&data));
                 }
+            } else if kind == ChunkKind::Pad {
+                // 'PAD ' is an alignment filler chunk (some mastering tools
+                // pad the data chunk to a sector boundary). FFmpeg's
+                // wav_read_header() has no case for it: the switch falls
+                // through to the default and skips it, keeping no metadata.
+                // The generic seek below skips the payload and the pad byte
+                // of an odd-sized chunk, so the next chunk stays aligned.
+                debug!(size = payload_size, "WAV: skipping 'PAD ' filler chunk");
             } else if kind == ChunkKind::Fact && sample_count == 0 {
                 if self.w64 {
                     if payload_size >= 8 {
