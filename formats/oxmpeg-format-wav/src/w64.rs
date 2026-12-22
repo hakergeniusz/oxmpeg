@@ -123,6 +123,8 @@ impl Muxer for W64Muxer {
             block_align,
             bits_per_sample,
             big_endian: false,
+            // Wave64 keeps its historical 16-byte fmt payload.
+            extension: None,
         };
         self.codec_tag = format_tag;
         // wav_write_header() pins the stream time base to 1/sample_rate;
