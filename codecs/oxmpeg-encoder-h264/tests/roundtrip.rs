@@ -2881,3 +2881,47 @@ fn inter_qp_extremes_decode_identically_with_ffmpeg() {
         assert_eq!(raw, ours, "QP {qp}: decoders differ");
     }
 }
+
+/// Rolling intra refresh (`intra_refresh`): every P picture forces one band
+/// of macroblock rows to intra instead of coding a periodic IDR. 176x144 is
+/// 11x9 macroblocks, so a period of 3 refreshes three rows per picture. Both
+/// decoders must reconstruct the banded stream bit-identically.
+#[test]
+fn intra_refresh_decodes_identically_with_ffmpeg() {
+    let (width, height) = (176, 144);
+    let frames_in: Vec<Frame> = (0..6u32)
+        .map(|t| {
+            yuv420_frame(
+                width,
+                height,
+                move |x, y| {
+                    let sx = x.saturating_sub(2 * t);
+                    let sy = y.saturating_sub(t);
+                    (((sx * 5 + sy * 3) % 200 + 20) & 255) as u8
+                },
+                move |x, y| (((x + t) * 3 + y * 5) & 255) as u8,
+                move |x, y| ((x * 7 + (y + t) * 2) & 255) as u8,
+            )
+        })
+        .collect();
+    let mut enc = H264Encoder::new(&builder_with(
+        width,
+        height,
+        &[("intra_refresh", "1"), ("intra_refresh_period", "3")],
+    ))
+    .unwrap();
+    let packets = encode_frames(&mut enc, &frames_in);
+    let stream = packets.concat();
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames_in.len());
+    let Some(ffmpeg) =
+        ffmpeg_decode_frames(&stream, width, height, frames_in.len(), "intra-refresh")
+    else {
+        return;
+    };
+    let mut ours = Vec::new();
+    for frame in &decoded {
+        ours.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(ours, ffmpeg, "decoders differ on an intra-refresh sequence");
+}

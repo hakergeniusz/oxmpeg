@@ -38,6 +38,12 @@ kind = "filter"
 ffmpeg_ref = "libavfilter/vf_hflip.c"
 
 [[crate]]
+name = "oxmpeg-filter-hue"
+path = "filters/oxmpeg-filter-hue"
+kind = "filter"
+ffmpeg_ref = "libavfilter/vf_hue.c"
+
+[[crate]]
 name = "oxmpeg-filter-vflip"
 path = "filters/oxmpeg-filter-vflip"
 kind = "filter"
@@ -107,7 +113,7 @@ ffmpeg_ref = "libavformat/mpegtsenc.c"
 name = "oxmpeg-format-hls"
 path = "formats/oxmpeg-format-hls"
 kind = "format"
-ffmpeg_ref = "libavformat/hlsenc.c"
+ffmpeg_ref = "libavformat/hlsenc.c (muxer), libavformat/hls.c (demuxer)"
 
 [[crate]]
 name = "oxmpeg-format-matroska-mux"
@@ -199,3 +205,15 @@ path = "codecs/oxmpeg-codec-hevc"
 kind = "codec"
 ffmpeg_ref = "libavcodec/hevc/hevcdec.c"
 
+
+[[crate]]
+name = "oxmpeg-codec-wavpack"
+path = "codecs/oxmpeg-codec-wavpack"
+kind = "codec"
+ffmpeg_ref = "libavcodec/wavpack.c"
+
+[[crate]]
+name = "oxmpeg-format-wv"
+path = "formats/oxmpeg-format-wv"
+kind = "format"
+ffmpeg_ref = "libavformat/wvdec.c"

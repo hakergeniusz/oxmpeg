@@ -295,6 +295,67 @@ fn av_mux_is_read_by_our_demuxer_and_ffmpeg() {
 }
 
 #[test]
+fn vprp_matches_ffmpeg_for_yuv420p() {
+    let tmp = TempDir::new("avi_mux_vprp");
+    let path = tmp.path("oxmpeg_vprp.avi");
+    let raw = tmp.path("frame.yuv");
+    let reference = tmp.path("ffmpeg_vprp.avi");
+
+    // One 16x16 yuv420p frame: luma plus two 8x8 chroma planes.
+    let frame: Vec<u8> = (0..16 * 16 + 2 * 8 * 8).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&raw, &frame).unwrap();
+
+    let mut params = CodecParameters::new(CodecId::Rawvideo, MediaType::Video);
+    params.width = 16;
+    params.height = 16;
+    params.pixel_format = PixelFormat::Yuv420p;
+    params.bits_per_coded_sample = 12;
+    params.codec_tag = u32::from_le_bytes(*b"I420");
+    let mut stream = Stream::new(0, params);
+    stream.time_base = Rational::new(1, 25);
+    stream.sample_aspect_ratio = Rational::new(4, 3);
+    write_avi(&path, &[stream], &[packet(0, &frame, 0)]);
+
+    // Same frame through FFmpeg's AVI muxer with an explicit 4:3 aspect.
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "16x16", "-r",
+            "25", "-i", &raw, "-c:v", "rawvideo", "-aspect", "4:3", &reference,
+        ])
+        .status()
+        .expect("failed to run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to write the reference AVI");
+
+    let ours = vprp_payload(Path::new(&path));
+    let theirs = vprp_payload(Path::new(&reference));
+    assert_eq!(
+        ours, theirs,
+        "vprp payload differs\nours:   {ours:02x?}\nffmpeg: {theirs:02x?}"
+    );
+
+    // Both the oxmpeg and the FFmpeg file read back as 4:3.
+    for file in [&path, &reference] {
+        let (streams, _) = demux_all(Path::new(file));
+        assert_eq!(
+            streams[0].sample_aspect_ratio,
+            Rational::new(4, 3),
+            "sample aspect ratio of {file}"
+        );
+    }
+}
+
+/// First `vprp` chunk payload in a RIFF file.
+fn vprp_payload(path: &Path) -> Vec<u8> {
+    let bytes = std::fs::read(path).unwrap();
+    let pos = bytes
+        .windows(4)
+        .position(|w| w == b"vprp")
+        .unwrap_or_else(|| panic!("no vprp chunk in {}", path.display()));
+    let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+    bytes[pos + 8..pos + 8 + size].to_vec()
+}
+
+#[test]
 fn remux_roundtrip_preserves_streams() {
     let tmp = TempDir::new("avi_mux_remux");
     let path = tmp.path("oxmpeg_fate_avi_mux_first.avi");

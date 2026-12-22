@@ -71,8 +71,10 @@ is now bounded by ~1-3 MP3 frames. SNR exceeds 120 dB.
 encoder delay and padding, then trims via `trim_start`/`trim_end` on
 packets. Symphonia's MP4 demuxer does not natively support gapless, so
 this is handled in the oxmpeg adapter layer. Sample count difference vs
-FFmpeg is bounded by ~5 AAC frames. For raw ADTS AAC (no container),
-no trimming is applied (same as before).
+FFmpeg is bounded by ~5 AAC frames. For raw ADTS AAC (no container) the
+only priming signal is FAAC's version string in the first frame's fill
+element; the decoder trims one AAC frame for it exactly like FFmpeg's
+`decode_fill` (`avci->skip_samples = 1024`).
 
 ## Decoder Implementation Differences
 
@@ -159,6 +161,11 @@ read and write positions.
 buffering is invalidated on seek/flush. Write buffering flushes on seek
 or explicit `flush()` call. The two buffers are never active simultaneously
 in practice (a given `BufferedIo` is used for either reading or writing).
+`BufferedIo::seek()` also flushes pending writes first and, on a non-seekable
+sink, can only seek within the read buffer. FFmpeg's `avio_seek()` can
+reposition inside the pending write buffer without flushing, so its muxers
+may patch a size field that has not been written out yet; the Wave64 muxer
+sidesteps that by writing chunks with known sizes directly (`w64.rs`).
 
 ## Probe and Registry
 
@@ -493,3 +500,79 @@ Whole `PG`-framed packets are also accepted directly as a superset of the
 raw-segment packet form. Segment errors are logged and ignored by default
 and propagate only with the `err_recognition` option's `AV_EF_EXPLODE`
 bit (8), matching FFmpeg's default `decode()` behavior.
+## ASF (WMV/WMA) demuxer
+
+### Stream aspect ratio
+
+**FFmpeg**: Applies `AspectRatioX`/`AspectRatioY` metadata and payload
+extension `0x54` to `AVStream.sample_aspect_ratio`.
+
+**Oxmpeg**: `Stream` has no sample-aspect-ratio field, so the values are
+parsed (to keep the object cursor in sync) and dropped. Pixel dimensions
+are unaffected.
+
+### Language codes
+
+**FFmpeg**: Converts the RFC 1766 primary language tag to ISO 639-2/B with
+`ff_convert_lang_to()` (e.g. `en` -> `eng`).
+
+**Oxmpeg**: Stores the raw two-letter primary tag (`en`) in the stream
+metadata.
+
+### Attached pictures and ID3 tags in metadata
+
+**FFmpeg**: `WM/Picture` byte arrays become attached-picture streams and
+`ID3` byte arrays are parsed as ID3v2 tags (`ff_asf_handle_byte_array()`).
+
+**Oxmpeg**: Byte-array metadata values are skipped; only text and numeric
+tags are kept.
+
+### Missing pts
+
+**FFmpeg**: The ASF demuxer returns packets with only a dts for most
+streams; `compute_pkt_fields()` in avformat fills in `pts = dts` afterwards.
+
+**Oxmpeg**: There is no post-processing layer, so the demuxer itself fills
+a missing pts from the dts before returning the packet. The packets a
+caller sees are the same.
+
+## ASF (WMV/WMA) muxer
+
+### Language list and extended stream properties
+
+**FFmpeg**: Writes a Language List Object inside the Header Extension and one
+Extended Stream Properties Object per stream when any stream carries a
+language tag.
+
+**Oxmpeg**: Not written; the Header Extension Object is empty. Stream
+language metadata is dropped on muxing.
+
+### Aspect ratio metadata
+
+**FFmpeg**: Writes `AspectRatioX`/`AspectRatioY` metadata entries for video
+streams with a sample aspect ratio.
+
+**Oxmpeg**: `Stream` has no sample-aspect-ratio field, so nothing is written.
+
+### Chapters (ASF marker object)
+
+**FFmpeg**: Chapters become an ASF Marker Object in the header.
+
+**Oxmpeg**: `set_chapters()` is not implemented by the ASF muxer; chapters are
+ignored.
+
+### Non-seekable output
+
+**FFmpeg**: The `asf` muxer leaves the placeholder sizes in the header and
+appends an end-of-stream chunk; the `asf_stream` muxer wraps packets in
+streaming chunks.
+
+**Oxmpeg**: The header is only rewritten when the output is seekable; on a
+pipe the placeholder sizes stay and the broadcast flag is set. The
+`asf_stream` variant and its chunk wrapper are not provided.
+
+### Creation time
+
+**FFmpeg**: Uses the `creation_time` metadata tag when present.
+
+**Oxmpeg**: Always writes the Unix epoch as the creation time.

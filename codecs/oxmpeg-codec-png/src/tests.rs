@@ -395,6 +395,79 @@ fn registry_opens_png_codecs() {
     assert_eq!(plane0(&back), &[1, 2, 3, 4, 5, 6]);
 }
 
+fn insert_before_idat(png: &[u8], kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let at = png.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+    let mut out = png[..at].to_vec();
+    chunk(&mut out, kind, data);
+    out.extend_from_slice(&png[at..]);
+    out
+}
+
+#[test]
+fn exif_chunk_roundtrips_through_side_data() {
+    // Minimal TIFF: little-endian header, empty IFD0. The eXIf payload is
+    // the Exif profile itself (no "Exif\0\0" prefix).
+    let exif: Vec<u8> = vec![b'I', b'I', 42, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut f = frame_with(
+        PixelFormat::Rgb24,
+        2,
+        1,
+        vec![(vec![1u8, 2, 3, 4, 5, 6], 6)],
+    );
+    f.add_side_data(FrameSideData {
+        data_type: FrameSideDataType::Exif,
+        data: exif.clone(),
+    });
+    let png = encode_png(&f, 6, FilterChoice::Heuristic).unwrap();
+
+    // eXIf follows IHDR (8-byte signature + 25-byte IHDR chunk) and
+    // precedes IDAT, with the side-data bytes verbatim in the payload.
+    let exif_pos = png.windows(4).position(|w| w == b"eXIf").unwrap();
+    let idat_pos = png.windows(4).position(|w| w == b"IDAT").unwrap();
+    assert_eq!(exif_pos, 33 + 4);
+    assert!(exif_pos < idat_pos);
+    assert_eq!(
+        &png[exif_pos + 4..exif_pos + 4 + exif.len()],
+        exif.as_slice()
+    );
+
+    let back = decode_png(&png).unwrap();
+    let sd = back.get_side_data(FrameSideDataType::Exif).unwrap();
+    assert_eq!(sd.data, exif);
+}
+
+#[test]
+fn no_exif_side_data_writes_no_exif_chunk() {
+    let f = frame_with(PixelFormat::Gray8, 2, 1, vec![(vec![7u8, 8], 2)]);
+    let png = encode_png(&f, 6, FilterChoice::Heuristic).unwrap();
+    assert!(!png.windows(4).any(|w| w == b"eXIf"));
+}
+
+#[test]
+fn text_chunks_become_metadata() {
+    let base = make_png(1, 1, 8, COLOR_GRAY, 0, &[], &[], &[0, 42]);
+    let png = insert_before_idat(&base, b"tEXt", b"Comment\0hello");
+    let png = insert_before_idat(&png, b"tEXt", b"Artist\0J\xf6rg");
+    let f = decode_png(&png).unwrap();
+    assert_eq!(f.metadata.get("Comment"), Some("hello"));
+    // Latin-1 0xf6 decodes to UTF-8 "ö".
+    assert_eq!(f.metadata.get("Artist"), Some("Jörg"));
+}
+
+#[test]
+fn ztxt_chunk_inflates_into_metadata() {
+    let base = make_png(1, 1, 8, COLOR_GRAY, 0, &[], &[], &[0, 42]);
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
+    enc.write_all(b"compressed text").unwrap();
+    let z = enc.finish().unwrap();
+    let mut payload = b"Comment".to_vec();
+    payload.extend_from_slice(&[0, 0]); // NUL separator, compression method 0
+    payload.extend_from_slice(&z);
+    let png = insert_before_idat(&base, b"zTXt", &payload);
+    let f = decode_png(&png).unwrap();
+    assert_eq!(f.metadata.get("Comment"), Some("compressed text"));
+}
+
 #[test]
 fn gamma_recorded_in_metadata() {
     // gAMA 45455 (=0.45455) inserted before IDAT via manual rebuild:

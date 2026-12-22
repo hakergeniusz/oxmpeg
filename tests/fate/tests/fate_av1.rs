@@ -16,6 +16,7 @@ use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::Error;
 use oxmpeg_core::frame::{ColorRange, ColorSpace, FrameFlags, PictureType};
+use oxmpeg_core::frame_side_data::{FilmGrainParams, FrameSideDataType};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 
@@ -91,13 +92,21 @@ struct DecodedFrame {
     color_space: ColorSpace,
     picture_type: PictureType,
     key: bool,
+    film_grain: Option<FilmGrainParams>,
 }
 
 fn decode_ivf(path: &Path) -> Vec<DecodedFrame> {
+    decode_ivf_with_options(path, &[])
+}
+
+fn decode_ivf_with_options(path: &Path, options: &[(&str, &str)]) -> Vec<DecodedFrame> {
     let file_data = std::fs::read(path).expect("failed to read IVF file");
     let (_header, frames) = parse_ivf(&file_data).expect("failed to parse IVF");
 
-    let params = CodecParameters::new(CodecId::Av1, MediaType::Video);
+    let mut params = CodecParameters::new(CodecId::Av1, MediaType::Video);
+    for (key, value) in options {
+        params.options.set(*key, *value);
+    }
     let mut decoder = DecoderBuilder::new(params)
         .open()
         .expect("failed to open AV1 decoder");
@@ -169,6 +178,9 @@ fn drain_one(decoder: &mut dyn Decoder) -> Option<DecodedFrame> {
             }
 
             let crc = adler32(&raw);
+            let film_grain = frame
+                .get_side_data(FrameSideDataType::FilmGrainParams)
+                .and_then(|sd| FilmGrainParams::from_bytes(&sd.data));
             Some(DecodedFrame {
                 pts: frame.pts,
                 size: raw.len(),
@@ -177,6 +189,7 @@ fn drain_one(decoder: &mut dyn Decoder) -> Option<DecodedFrame> {
                 color_space: video.color_space,
                 picture_type: video.picture_type,
                 key: frame.flags.contains(FrameFlags::KEY),
+                film_grain,
             })
         }
         Err(Error::Again) | Err(Error::Eof) => None,
@@ -647,6 +660,114 @@ fn av1_film_grain_applied() {
         assert_ne!(
             with_grain, no_grain,
             "film grain did not change the reference output"
+        );
+    }
+}
+
+/// Film grain side data: with `apply_grain=0` the adapter must attach the
+/// parsed AV1 grain parameters and emit un-grained pixels, while the default
+/// (`apply_grain=1`) output stays bit-identical to the explicit setting.
+#[test]
+fn av1_film_grain_side_data_when_not_applied() {
+    let ivf_path = test_dir().join("test_grain_side_data.ivf");
+
+    if !generate_aom_ivf(&ivf_path, 176, 144, 5, "film-grain-test=1") {
+        eprintln!("SKIP: ffmpeg with libaom-av1 not available");
+        return;
+    }
+
+    let applied = decode_ivf(&ivf_path);
+    let applied_explicit = decode_ivf_with_options(&ivf_path, &[("apply_grain", "1")]);
+    let exported = decode_ivf_with_options(&ivf_path, &[("apply_grain", "0")]);
+
+    assert!(!applied.is_empty(), "decoder produced no frames");
+
+    // The default must be exactly the old behaviour: grain applied, no side
+    // data, and the same checksums as an explicit apply_grain=1.
+    assert_eq!(applied.len(), applied_explicit.len());
+    for (i, (default, explicit)) in applied.iter().zip(&applied_explicit).enumerate() {
+        assert_eq!(default.size, explicit.size, "frame {i}: size changed");
+        assert_eq!(
+            default.crc, explicit.crc,
+            "frame {i}: default output changed"
+        );
+        assert!(
+            default.film_grain.is_none(),
+            "frame {i}: grain side data attached while grain was applied"
+        );
+    }
+
+    assert_eq!(applied.len(), exported.len(), "frame count changed");
+    let mut with_side_data = 0;
+    let mut differing = 0;
+    for (i, (grain, plain)) in applied.iter().zip(&exported).enumerate() {
+        match &plain.film_grain {
+            Some(fg) => {
+                with_side_data += 1;
+                assert_eq!(fg.width, 176, "frame {i}: wrong side-data width");
+                assert_eq!(fg.height, 144, "frame {i}: wrong side-data height");
+                assert_eq!(fg.subsampling_x, 1, "frame {i}: wrong subsampling_x");
+                assert_eq!(fg.subsampling_y, 1, "frame {i}: wrong subsampling_y");
+                assert!(
+                    fg.aom.scaling_shift >= 8,
+                    "frame {i}: scaling_shift {} out of AV1 range",
+                    fg.aom.scaling_shift
+                );
+                if grain.crc != plain.crc {
+                    differing += 1;
+                }
+            }
+            None => assert_eq!(
+                grain.crc, plain.crc,
+                "frame {i}: pixels differ but no grain side data was attached"
+            ),
+        }
+    }
+    assert!(with_side_data > 0, "no frame carried film grain side data");
+    assert!(
+        differing > 0,
+        "un-grained output is identical to the grain-applied output"
+    );
+
+    // Cross-check the un-grained pixels against FFmpeg's libdav1d with grain
+    // exported instead of applied.
+    if let Some(no_grain) = run_ffmpeg_framecrc_with(
+        &ivf_path,
+        &["-c:v", "libdav1d", "-export_side_data", "film_grain"],
+    ) {
+        assert_bitexact(&exported, &no_grain, "grain exported");
+    } else {
+        eprintln!("SKIP: ffmpeg with libdav1d not available for cross-validation");
+    }
+}
+
+/// Exporting grain must not change the frame geometry: super-resolution is
+/// still applied by rav1d before the picture is handed over.
+#[test]
+fn av1_superres_with_grain_export_keeps_upscaled_size() {
+    let ivf_path = test_dir().join("test_superres_grain_export.ivf");
+
+    if !generate_aomenc_ivf(
+        &ivf_path,
+        176,
+        144,
+        5,
+        &[
+            "--superres-mode=1",
+            "--superres-denominator=12",
+            "--film-grain-test=1",
+        ],
+    ) {
+        eprintln!("SKIP: aomenc not available");
+        return;
+    }
+
+    let exported = decode_ivf_with_options(&ivf_path, &[("apply_grain", "0")]);
+    assert!(!exported.is_empty(), "decoder produced no frames");
+    for (i, frame) in exported.iter().enumerate() {
+        assert_eq!(
+            frame.size, 38016,
+            "frame {i}: superres was not upscaled when grain was exported"
         );
     }
 }

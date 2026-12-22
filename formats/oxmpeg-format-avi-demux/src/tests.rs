@@ -101,8 +101,18 @@ fn strf_video(width: u32, height: u32, fourcc: &[u8; 4]) -> Vec<u8> {
 }
 
 fn strf_audio(channels: u16, sample_rate: u32, bits: u16, block_align: u16) -> Vec<u8> {
+    strf_audio_tag(1, channels, sample_rate, bits, block_align)
+}
+
+fn strf_audio_tag(
+    tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+    block_align: u16,
+) -> Vec<u8> {
     let mut p = Vec::new();
-    p.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    p.extend_from_slice(&tag.to_le_bytes()); // WAVE_FORMAT_*
     p.extend_from_slice(&channels.to_le_bytes());
     p.extend_from_slice(&sample_rate.to_le_bytes());
     p.extend_from_slice(&(sample_rate * u32::from(channels) * u32::from(bits) / 8).to_le_bytes());
@@ -114,9 +124,20 @@ fn strf_audio(channels: u16, sample_rate: u32, bits: u16, block_align: u16) -> V
 
 /// Build an AVI with one video stream and optional PCM audio stream.
 fn build_avi(frames: &[&[u8]], audio: Option<&[u8]>, info_tags: &[([u8; 4], &[u8])]) -> Vec<u8> {
+    build_avi_with_video_strl(frames, audio, info_tags, &[])
+}
+
+/// Same as [`build_avi`], with extra chunks appended to the video `strl`.
+fn build_avi_with_video_strl(
+    frames: &[&[u8]],
+    audio: Option<&[u8]>,
+    info_tags: &[([u8; 4], &[u8])],
+    extra_strl: &[u8],
+) -> Vec<u8> {
     let mut hdrl = avih(160, 120, frames.len() as u32);
     let mut strl = strh_video(1, 25, frames.len() as u32);
     strl.extend_from_slice(&strf_video(160, 120, b"H264"));
+    strl.extend_from_slice(extra_strl);
     hdrl.extend_from_slice(&list(b"strl", &strl));
 
     let mut idx_entries = Vec::new();
@@ -153,6 +174,45 @@ fn build_avi(frames: &[&[u8]], audio: Option<&[u8]>, info_tags: &[([u8; 4], &[u8
         }
         body.extend_from_slice(&list(b"INFO", &info));
     }
+    body.extend_from_slice(&list(b"hdrl", &hdrl));
+    body.extend_from_slice(&list(b"movi", &movi));
+    body.extend_from_slice(&chunk(b"idx1", &idx_entries));
+
+    let mut avi = Vec::new();
+    avi.extend_from_slice(b"RIFF");
+    avi.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    avi.extend_from_slice(b"AVI ");
+    avi.extend_from_slice(&body);
+    avi
+}
+
+/// Build an AVI with a single audio stream: `strh` sample size, WAVEFORMATEX
+/// codec tag and block align, and the given `movi` chunks in order.
+fn build_audio_avi(
+    sample_size: u32,
+    wave_tag: u16,
+    block_align: u16,
+    audio_chunks: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut hdrl = avih(0, 0, 0);
+    let mut strl = strh_audio(sample_size);
+    strl.extend_from_slice(&strf_audio_tag(wave_tag, 1, 44100, 0, block_align));
+    hdrl.extend_from_slice(&list(b"strl", &strl));
+
+    let mut idx_entries = Vec::new();
+    let mut movi = Vec::new();
+    let mut pos = 0u32;
+    for data in audio_chunks {
+        let c = chunk(b"00wb", data);
+        idx_entries.extend_from_slice(b"00wb");
+        idx_entries.extend_from_slice(&0x10u32.to_le_bytes());
+        idx_entries.extend_from_slice(&pos.to_le_bytes());
+        idx_entries.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        pos += c.len() as u32;
+        movi.extend_from_slice(&c);
+    }
+
+    let mut body = Vec::new();
     body.extend_from_slice(&list(b"hdrl", &hdrl));
     body.extend_from_slice(&list(b"movi", &movi));
     body.extend_from_slice(&chunk(b"idx1", &idx_entries));
@@ -276,6 +336,61 @@ fn parses_synthetic_video_avi() {
     assert_eq!(dts, vec![0, 1, 2]);
 }
 
+/// Payload of a `vprp` chunk: header fields followed by one field entry.
+fn vprp_payload(aspect_num: u16, aspect_den: u16, active_w: u32, active_h: u32) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&0u32.to_le_bytes()); // video format
+    p.extend_from_slice(&0u32.to_le_bytes()); // video standard
+    p.extend_from_slice(&25u32.to_le_bytes()); // frame rate
+    p.extend_from_slice(&active_w.to_le_bytes()); // frame width
+    p.extend_from_slice(&active_h.to_le_bytes()); // frame height
+    p.extend_from_slice(&aspect_den.to_le_bytes());
+    p.extend_from_slice(&aspect_num.to_le_bytes());
+    p.extend_from_slice(&active_w.to_le_bytes()); // active width
+    p.extend_from_slice(&active_h.to_le_bytes()); // active height
+    p.extend_from_slice(&1u32.to_le_bytes()); // fields per frame
+    p.resize(68, 0); // one 8-word field entry
+    p
+}
+
+#[test]
+fn parses_vprp_sample_aspect_ratio() {
+    let vprp = chunk(b"vprp", &vprp_payload(16, 9, 160, 120));
+    let data = build_avi_with_video_strl(&[b"frame"], None, &[], &vprp);
+    let dir = TempDir::new("vprp");
+    let path = dir.path("clip.avi");
+    std::fs::write(&path, &data).unwrap();
+
+    let input = InputContext::open(&path).unwrap();
+    // 16/9 active aspect over a 160x120 frame is 4/3.
+    assert_eq!(
+        input.stream(0).unwrap().sample_aspect_ratio,
+        Rational::new(4, 3)
+    );
+    drop(input);
+
+    // A vprp with a zero active size is ignored, like FFmpeg.
+    let vprp = chunk(b"vprp", &vprp_payload(16, 9, 0, 0));
+    let data = build_avi_with_video_strl(&[b"frame"], None, &[], &vprp);
+    std::fs::write(&path, &data).unwrap();
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(
+        input.stream(0).unwrap().sample_aspect_ratio,
+        Rational::new(0, 1)
+    );
+    drop(input);
+
+    // A truncated vprp (<= 9 words) is skipped without reading past it.
+    let vprp = chunk(b"vprp", &[0u8; 20]);
+    let data = build_avi_with_video_strl(&[b"frame"], None, &[], &vprp);
+    std::fs::write(&path, &data).unwrap();
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(
+        input.stream(0).unwrap().sample_aspect_ratio,
+        Rational::new(0, 1)
+    );
+}
+
 #[test]
 fn parses_synthetic_audio_video_avi() {
     let samples = [0u8, 1, 2, 3, 4, 5, 6, 7];
@@ -315,6 +430,99 @@ fn parses_synthetic_audio_video_avi() {
     assert_eq!(packets[1].1, 1);
     assert_eq!(packets[2].0, 1);
     assert_eq!(packets[2].2, samples.to_vec());
+}
+
+// ---------------------------------------------------------------------------
+// Audio chunk grouping
+// ---------------------------------------------------------------------------
+
+/// A synthetic MPEG-1 Layer III frame at 128 kbit/s / 44100 Hz: 417 bytes
+/// without the padding bit, 418 with it. The payload never looks like a
+/// frame header.
+fn mp3_frame(padded: bool) -> Vec<u8> {
+    let (header, len): (u32, usize) = if padded {
+        (0xFFFB_9200, 418)
+    } else {
+        (0xFFFB_9000, 417)
+    };
+    let mut frame = Vec::with_capacity(len);
+    frame.extend_from_slice(&header.to_be_bytes());
+    frame.extend(std::iter::repeat_n(0x11u8, len - 4));
+    frame
+}
+
+/// Demux `data` and return the payload of every packet.
+fn packet_payloads(data: &[u8], test_name: &str) -> Vec<Vec<u8>> {
+    let dir = TempDir::new(test_name);
+    let path = dir.path("clip.avi");
+    std::fs::write(&path, data).unwrap();
+    open_and_read(&path)
+        .into_iter()
+        .map(|(_, payload)| payload)
+        .collect()
+}
+
+#[test]
+fn groups_mp3_chunks_split_across_frames() {
+    let frames = [mp3_frame(false), mp3_frame(true)];
+    // Split every frame over three chunks, so no chunk is a whole frame.
+    let mut chunks = Vec::new();
+    for frame in &frames {
+        chunks.push(frame[..100].to_vec());
+        chunks.push(frame[100..300].to_vec());
+        chunks.push(frame[300..].to_vec());
+    }
+    let data = build_audio_avi(0, 0x0055, 0, &chunks);
+    assert_eq!(packet_payloads(&data, "mp3-split"), frames.to_vec());
+}
+
+#[test]
+fn groups_mp3_chunks_with_several_frames() {
+    let f1 = mp3_frame(false);
+    let f2 = mp3_frame(true);
+    let f3 = mp3_frame(false);
+    let mut big = Vec::new();
+    big.extend_from_slice(&f1);
+    big.extend_from_slice(&f2);
+    big.extend_from_slice(&f3[..50]);
+    let chunks = vec![big, f3[50..].to_vec()];
+    let data = build_audio_avi(0, 0x0055, 0, &chunks);
+    assert_eq!(packet_payloads(&data, "mp3-multi"), vec![f1, f2, f3]);
+}
+
+#[test]
+fn mp3_garbage_prefix_is_kept_with_the_next_frame() {
+    // ff_combine_frame() returns everything up to the end of the frame,
+    // including bytes that did not parse as a header.
+    let frame = mp3_frame(false);
+    let mut chunk = vec![0u8; 50];
+    chunk.extend_from_slice(&frame);
+    let data = build_audio_avi(0, 0x0055, 0, &[chunk]);
+    let mut expected = vec![0u8; 50];
+    expected.extend_from_slice(&frame);
+    assert_eq!(packet_payloads(&data, "mp3-garbage"), vec![expected]);
+}
+
+#[test]
+fn groups_audio_chunks_by_sample_size() {
+    // dwSampleSize 64: chunks are regrouped into exact 64-byte blocks.
+    let chunks = vec![vec![1u8; 40], vec![2u8; 40], vec![3u8; 40], vec![4u8; 10]];
+    let data = build_audio_avi(64, 1, 64, &chunks);
+    let packets = packet_payloads(&data, "block-align");
+    assert_eq!(
+        packets.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![64, 64, 2]
+    );
+    assert_eq!(packets.concat(), chunks.concat());
+}
+
+#[test]
+fn small_sample_size_keeps_one_chunk_per_packet() {
+    // dwSampleSize below 32 reads whole chunks, like FFmpeg (the 1024x
+    // multiplier in avi_read_packet()).
+    let chunks = vec![vec![7u8; 100], vec![8u8; 100]];
+    let data = build_audio_avi(2, 1, 2, &chunks);
+    assert_eq!(packet_payloads(&data, "small-sample-size"), chunks);
 }
 
 #[test]

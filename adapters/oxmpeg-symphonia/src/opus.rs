@@ -258,7 +258,14 @@ impl Decoder for OpusDecoderWrapper {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
-        if let Some(pkt) = self.pending_packets.pop_front() {
+        loop {
+            let Some(pkt) = self.pending_packets.pop_front() else {
+                return if self.drained {
+                    Err(Error::Eof)
+                } else {
+                    Err(Error::Again)
+                };
+            };
             let data = pkt.data.data();
 
             let samples_per_channel = match &mut self.inner {
@@ -320,11 +327,14 @@ impl Decoder for OpusDecoderWrapper {
                 frame = trim_frame(frame, trim_start, trim_end)?;
             }
 
-            Ok(frame)
-        } else if self.drained {
-            Err(Error::Eof)
-        } else {
-            Err(Error::Again)
+            // A frame that is entirely codec delay (the pre-skip outlasting the
+            // frame, e.g. 2.5 ms frames under a 312-sample pre-skip) carries no
+            // output samples: continue with the next packet instead of
+            // returning an empty frame.
+            if matches!(&frame.data, FrameData::Audio(audio) if audio.nb_samples == 0) {
+                continue;
+            }
+            return Ok(frame);
         }
     }
 
@@ -697,5 +707,35 @@ mod tests {
         let energy_silent: f32 = (0..960).map(|i| pcm[i * 2 + 1].abs()).sum();
         assert!(energy_left > 1.0, "mapped channel should carry audio");
         assert_eq!(energy_silent, 0.0, "unmapped channel must be silent");
+    }
+
+    /// 2.5 ms frames under a pre-skip longer than one frame: a fully trimmed
+    /// frame carries no output samples and must not be returned as an empty
+    /// frame - decoding continues with the next queued packet.
+    #[test]
+    fn fully_trimmed_frames_are_skipped() {
+        let mut encoder = rusty_opus::OpusEncoder::new(48_000, 1, rusty_opus::Application::Audio)
+            .expect("test encoder");
+        let input = vec![0.1f32; 120]; // 2.5 ms at 48 kHz
+        let mut packet = vec![0u8; 4000];
+        let len = encoder.encode(&input, 120, &mut packet).expect("encode");
+
+        let mut head = without_pre_skip(opus_head(1, 0, &[]));
+        head[10..12].copy_from_slice(&120u16.to_le_bytes()); // one frame of pre-skip
+        let mut decoder = OpusDecoderWrapper::new(params_with_head(head)).expect("decoder");
+
+        for _ in 0..2 {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&packet[..len]);
+            decoder.send_packet(Some(&pkt)).expect("send");
+        }
+        // The first packet is entirely pre-skip, so the first returned frame
+        // is the second packet's full 120 samples.
+        let frame = decoder.receive_frame().expect("decode");
+        let FrameData::Audio(audio) = frame.data else {
+            panic!("expected an audio frame");
+        };
+        assert_eq!(audio.nb_samples, 120);
+        assert_eq!(decoder.receive_frame().unwrap_err(), Error::Again);
     }
 }

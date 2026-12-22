@@ -77,6 +77,11 @@ pub struct EncoderParams {
     /// profile (H.264 A.2.1), so they raise the signalled profile to Main and
     /// contribute to the VUI reorder depth.
     pub bframes: u32,
+    /// `log2_max_pic_order_cnt_lsb_minus4` signalled in the SPS. A pyramid
+    /// codes reference B pictures between two anchors, so consecutive
+    /// reference POCs can jump further than the default 4-bit LSB range
+    /// allows without a false wrap; it widens the range for those streams.
+    pub log2_max_poc_lsb_minus4: u32,
 }
 
 impl EncoderParams {
@@ -160,6 +165,7 @@ impl EncoderParams {
             interlaced,
             paff: false,
             bframes: 0,
+            log2_max_poc_lsb_minus4: 0,
         })
     }
 
@@ -261,7 +267,7 @@ impl EncoderParams {
         }
         bw.put_ue(0); // log2_max_frame_num_minus4
         bw.put_ue(0); // pic_order_cnt_type
-        bw.put_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        bw.put_ue(self.log2_max_poc_lsb_minus4); // log2_max_pic_order_cnt_lsb_minus4
         bw.put_ue(self.num_ref_frames); // max_num_ref_frames
         bw.put_bit(false); // gaps_in_frame_num_value_allowed_flag
         bw.put_ue(self.mb_width - 1); // pic_width_in_mbs_minus1

@@ -1,26 +1,29 @@
 #![forbid(unsafe_code)]
-//! Raw subtitle muxers: SubRip (SRT), WebVTT and ASS/SSA.
+//! Raw subtitle muxers: SubRip (SRT), WebVTT, ASS/SSA and MicroDVD.
 //!
 //! Translated from FFmpeg's `libavformat/srtenc.c`, `libavformat/webvttenc.c`
-//! and `libavformat/assenc.c`. Each muxer takes text subtitle packets (a text
-//! payload plus pts/duration) and writes the plain text format.
+//! and `libavformat/assenc.c`. The MicroDVD writer is the inverse of FFmpeg's
+//! decode-only `libavcodec/microdvddec.c`, since FFmpeg has no MicroDVD
+//! encoder. Each muxer takes text subtitle packets (a text payload plus
+//! pts/duration) and writes the plain text format.
 //!
 //! Packet timestamps arrive in the stream time base. FFmpeg's muxing core
 //! rescales them after `write_header()` calls `avpriv_set_pts_info()`, so the
 //! muxers here do the same rescale themselves: milliseconds for SubRip and
-//! WebVTT, centiseconds for ASS.
+//! WebVTT, centiseconds for ASS, and frame numbers (from the stream frame
+//! rate, the `subfps` option or the 23.976 default) for MicroDVD.
 //!
-//! Every muxer registers itself through `inventory`. The oxmpeg CLI has no
-//! subtitle output path yet, so it does not link this crate; callers reach
-//! the muxers directly through
-//! [`OutputContext`](oxmpeg_format::context::OutputContext) with the format
-//! names `srt`, `webvtt` or `ass`.
+//! Every muxer registers itself through `inventory`; callers reach them
+//! through [`OutputContext`](oxmpeg_format::context::OutputContext) with the
+//! format names `srt`, `webvtt`, `ass` or `microdvd`.
 
 mod ass;
+mod microdvd;
 mod srt;
 mod webvtt;
 
 pub use ass::AssMuxer;
+pub use microdvd::{DEFAULT_FRAME_RATE, MicroDvdMuxer};
 pub use srt::SrtMuxer;
 pub use webvtt::WebVttMuxer;
 

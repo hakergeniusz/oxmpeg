@@ -1,4 +1,4 @@
-//! Ogg muxer for Vorbis, Opus and FLAC audio.
+//! Ogg muxer for Vorbis, Opus, FLAC and Speex audio.
 //!
 //! Mirrors FFmpeg's `libavformat/oggenc.c`: each logical bitstream gets its
 //! own serial number and page sequence, headers are written first (the first
@@ -44,6 +44,7 @@ pub(crate) enum OggAudioCodec {
     Vorbis,
     Opus,
     Flac,
+    Speex,
 }
 
 /// Per-stream muxer state. Mirrors FFmpeg's `OGGStreamContext`.
@@ -70,6 +71,9 @@ pub(crate) struct StreamState {
     /// oggenc, so the padding packet the encoder emits to flush its lookahead
     /// does not stretch the reported stream duration.
     pub(crate) stream_duration: Option<i64>,
+    /// Samples per Speex packet (`frame_size * frames_per_packet` from the
+    /// Speex identification header), used when a packet carries no duration.
+    pub(crate) speex_packet_size: i64,
 }
 
 impl StreamState {
@@ -95,6 +99,7 @@ impl StreamState {
             last_pts: 0,
             have_pts: false,
             stream_duration,
+            speex_packet_size: 0,
         }
     }
 
@@ -120,6 +125,13 @@ impl StreamState {
                 let d = flac_frame_duration(data);
                 if d > 0 {
                     return d;
+                }
+            }
+            OggAudioCodec::Speex => {
+                // Speex packets have no self-delimiting duration field; the
+                // identification header gives the fixed packet size.
+                if self.speex_packet_size > 0 {
+                    return self.speex_packet_size;
                 }
             }
         }
@@ -299,7 +311,9 @@ impl Muxer for OggMuxer {
         let mut prepared: Vec<(StreamState, Vec<Vec<u8>>)> = Vec::with_capacity(streams.len());
         for (i, stream) in streams.iter().enumerate() {
             let params = &stream.codec_params;
-            let (codec, headers, granule_rate, parser, pre_skip) = match params.codec_id {
+            let (codec, headers, granule_rate, parser, pre_skip, packet_size) = match params
+                .codec_id
+            {
                 CodecId::Vorbis => {
                     let mut headers = vorbis_headers(&params.extradata)?;
                     if !self.chapters.is_empty() {
@@ -321,7 +335,7 @@ impl Muxer for OggMuxer {
                             None
                         }
                     };
-                    (OggAudioCodec::Vorbis, headers, rate, parser, 0)
+                    (OggAudioCodec::Vorbis, headers, rate, parser, 0, 0)
                 }
                 CodecId::Opus => {
                     let channels = params.channel_layout.nb_channels.max(1) as u8;
@@ -347,12 +361,23 @@ impl Muxer for OggMuxer {
                         Rational::new(1, sample_rate as i32),
                         Rational::new(1, 48_000),
                     );
-                    (OggAudioCodec::Opus, headers, 48_000, None, pre_skip)
+                    (OggAudioCodec::Opus, headers, 48_000, None, pre_skip, 0)
                 }
                 CodecId::Flac => {
                     let (headers, rate) =
                         flac_headers(&params.extradata, &stream.metadata, &self.chapters)?;
-                    (OggAudioCodec::Flac, headers, rate, None, 0)
+                    (OggAudioCodec::Flac, headers, rate, None, 0, 0)
+                }
+                CodecId::Speex => {
+                    let channels = params.channel_layout.nb_channels.max(1) as u8;
+                    let (headers, rate, packet_size) = speex_headers(
+                        &params.extradata,
+                        params.sample_rate,
+                        channels,
+                        params.bit_rate,
+                        &stream.metadata,
+                    )?;
+                    (OggAudioCodec::Speex, headers, rate, None, 0, packet_size)
                 }
                 _ => {
                     warn!(codec_id = ?params.codec_id, "unsupported codec for Ogg muxing");
@@ -360,18 +385,17 @@ impl Muxer for OggMuxer {
                 }
             };
 
-            prepared.push((
-                StreamState::new(
-                    codec,
-                    stream.time_base,
-                    granule_rate,
-                    base_serial.wrapping_add(i as u32),
-                    parser,
-                    pre_skip,
-                    (stream.duration > 0).then_some(stream.duration),
-                ),
-                headers,
-            ));
+            let mut state = StreamState::new(
+                codec,
+                stream.time_base,
+                granule_rate,
+                base_serial.wrapping_add(i as u32),
+                parser,
+                pre_skip,
+                (stream.duration > 0).then_some(stream.duration),
+            );
+            state.speex_packet_size = packet_size;
+            prepared.push((state, headers));
         }
 
         for (state, headers) in prepared {
@@ -639,6 +663,99 @@ pub(crate) fn opus_headers(
     Ok(vec![head, comments])
 }
 
+/// Size of the Ogg Speex identification header (`SpeexHeader`).
+const SPEEX_HEADER_SIZE: usize = 80;
+
+/// Build the two Ogg Speex header packets: the 80-byte identification header
+/// and a Vorbis-comment metadata packet.
+///
+/// Mirrors `ogg_build_speex_headers()` in FFmpeg's oggenc.c. `extradata` is the
+/// `SpeexHeader` (as the Ogg Speex demuxer stores it); when missing, one is
+/// synthesized from the stream parameters. The `extra_headers` field is forced
+/// to zero because this muxer writes no extra headers. Returns the packets,
+/// the granule clock (the Speex sample rate) and the samples per packet.
+pub(crate) fn speex_headers(
+    extradata: &[u8],
+    sample_rate: u32,
+    channels: u8,
+    bit_rate: i64,
+    metadata: &Metadata,
+) -> Result<(Vec<Vec<u8>>, u32, i64)> {
+    let mut head: Vec<u8> =
+        if extradata.len() >= SPEEX_HEADER_SIZE && extradata.starts_with(b"Speex   ") {
+            extradata[..SPEEX_HEADER_SIZE].to_vec()
+        } else if extradata.is_empty() {
+            let rate = if sample_rate > 0 { sample_rate } else { 8000 };
+            let mode = match rate {
+                8000 => 0u32,
+                16000 => 1,
+                _ => 2,
+            };
+            let frame_size = 160u32 << mode;
+            let mut h = Vec::with_capacity(SPEEX_HEADER_SIZE);
+            h.extend_from_slice(b"Speex   ");
+            let mut version = [0u8; 20];
+            version[..5].copy_from_slice(b"1.2.1");
+            h.extend_from_slice(&version);
+            for v in [
+                1i32,
+                SPEEX_HEADER_SIZE as i32,
+                rate as i32,
+                mode as i32,
+                4, // bitstream version
+                i32::from(channels.max(1)),
+                bit_rate.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                frame_size as i32,
+                0, // vbr
+                1, // frames per packet
+                0, // extra headers
+                0,
+                0,
+            ] {
+                h.extend_from_slice(&v.to_le_bytes());
+            }
+            h
+        } else {
+            return Err(Error::InvalidData);
+        };
+
+    let rd32 = |buf: &[u8], off: usize| -> i32 {
+        i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let rate = rd32(&head, 36);
+    let rate = if rate > 0 {
+        rate as u32
+    } else if sample_rate > 0 {
+        sample_rate
+    } else {
+        8000
+    };
+    let frame_size = rd32(&head, 56).max(0) as i64;
+    let frames_per_packet = rd32(&head, 64).max(0) as i64;
+    let packet_size = frame_size.saturating_mul(frames_per_packet);
+    // FFmpeg: AV_WL32(&header[0][68], 0);  // set extra_headers to 0
+    head[68..72].copy_from_slice(&0u32.to_le_bytes());
+
+    let mut tags = Vec::new();
+    if extradata.len() > SPEEX_HEADER_SIZE {
+        // Extradata that already carries the comment packet (head + tags).
+        tags.extend_from_slice(&extradata[SPEEX_HEADER_SIZE..]);
+    } else {
+        let vendor = b"oxmpeg";
+        tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        tags.extend_from_slice(vendor);
+        let entries: Vec<(&str, &str)> = metadata.iter().collect();
+        tags.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (key, value) in entries {
+            let entry = format!("{key}={value}");
+            tags.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+            tags.extend_from_slice(entry.as_bytes());
+        }
+    }
+
+    Ok((vec![head, tags], rate, packet_size))
+}
+
 /// Build the Ogg FLAC header packets (RFC 5334 mapping).
 ///
 /// `extradata` is the 34-byte STREAMINFO the FLAC demuxer exposes, optionally
@@ -757,6 +874,29 @@ impl MuxerFactory for OggMuxerFactory {
             flags: OutputFormatFlags::GLOBALHEADER,
             audio_codec: CodecId::Vorbis,
             video_codec: CodecId::Theora,
+            subtitle_codec: CodecId::None,
+        };
+        &DESC
+    }
+
+    fn create(&self) -> Result<Box<dyn Muxer>> {
+        Ok(Box::new(OggMuxer::new()))
+    }
+}
+
+/// `spx`: the Ogg Speex muxer alias (`ff_spx_muxer` in FFmpeg's oggenc.c).
+pub(crate) struct OggSpeexMuxerFactory;
+
+impl MuxerFactory for OggSpeexMuxerFactory {
+    fn descriptor(&self) -> &OutputFormatDescriptor {
+        static DESC: OutputFormatDescriptor = OutputFormatDescriptor {
+            name: "spx",
+            long_name: "Ogg Speex",
+            extensions: "spx",
+            mime_types: "audio/ogg",
+            flags: OutputFormatFlags::GLOBALHEADER,
+            audio_codec: CodecId::Speex,
+            video_codec: CodecId::None,
             subtitle_codec: CodecId::None,
         };
         &DESC
