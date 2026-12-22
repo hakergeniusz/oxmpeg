@@ -595,3 +595,17 @@ which use the old flipped frame layout, are rejected.
 (one past the per-plane array in C, i.e. undefined behaviour) is clamped to the
 block end; a loop filter limit above 127 (C `av_assert0` aborts) is clamped to
 127; an invalid Huffman code returns `InvalidData` instead of reading garbage.
+
+### Ogg Theora stream parameters
+
+**FFmpeg**: `oggparsetheora.c` sets codec id, dimensions, time base and
+extradata from the identification header; the pixel format is left unset and
+filled in later by `avformat_find_stream_info()` probing a decoded frame.
+
+**Oxmpeg**: the Ogg mapping also parses the identification header's 2-bit
+pixel format field (PF, Theora 3.2.0+) into the stream parameters, because
+Oxmpeg has no stream-info probe and the CLI needs a pixel format to negotiate
+filters. The decoder still parses the authoritative value from extradata.
+
+**Impact**: `codecpar.pixel_format` is set at demux time instead of after
+probing; decoded frames are unaffected.
