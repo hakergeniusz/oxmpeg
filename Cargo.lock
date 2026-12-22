@@ -3315,6 +3315,7 @@ dependencies = [
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-pgs",
  "oxmpeg-codec-png",
+ "oxmpeg-codec-theora",
  "oxmpeg-codec-vp8",
  "oxmpeg-codec-vp9",
  "oxmpeg-codec-wavpack",
