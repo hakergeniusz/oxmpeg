@@ -13,7 +13,7 @@ use oxmpeg_core::timestamp::NOPTS_VALUE;
 use tracing::debug;
 
 use crate::demuxer::{
-    Chapter, Demuxer, ProbeData, Program, SeekFlags, Stream, compute_chapters_end,
+    Chapter, Demuxer, ProbeData, Program, ProgramEvent, SeekFlags, Stream, compute_chapters_end,
 };
 use crate::io::{BufferedIo, Interrupt};
 use crate::muxer::{Muxer, apply_filters};
@@ -244,6 +244,16 @@ impl InputContext {
         self.demuxer.read_packet(&mut self.io).map_err(|e| {
             e.with_context_if_failure(format!("{}: failed to read packet", self.format_name))
         })
+    }
+
+    /// EPG events announced by the container, in the order they were seen.
+    ///
+    /// The demuxer fills this while reading: MPEG-TS parses EIT sections from
+    /// PID 0x12, so events discovered after the header (for example during
+    /// [`Self::read_packet`]) appear on later calls. Containers without an
+    /// EPG return an empty slice.
+    pub fn program_events(&self) -> &[ProgramEvent] {
+        self.demuxer.program_events()
     }
 
     /// Whether any stream still lacks parameters that a registered codec
