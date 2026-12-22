@@ -203,6 +203,26 @@ fn build_sample_index(tables: &SampleTables) -> Vec<SampleEntry> {
     samples
 }
 
+/// Use the `cslg` summary as a decode-timeline baseline hint: move DTS back by
+/// the composition-to-decode shift and add the same amount to every
+/// composition offset. Composition times (`dts + cts_offset`) are unchanged,
+/// but the offsets become non-negative and DTS starts at `-shift`, matching
+/// FFmpeg's `dts_shift` handling of negative `ctts` values in
+/// `mov_build_index()` (mov.c). Only a positive shift is applied; a missing or
+/// zero-shift `cslg` leaves the sample table untouched.
+fn apply_cslg_shift(samples: &mut [SampleEntry], cslg: Option<&boxes::Cslg>) {
+    let Some(cslg) = cslg else { return };
+    let shift = cslg.composition_to_dts_shift;
+    if shift <= 0 {
+        return;
+    }
+    let shift_i32 = i32::try_from(shift).unwrap_or(i32::MAX);
+    for sample in samples {
+        sample.dts = sample.dts.saturating_sub(shift);
+        sample.cts_offset = sample.cts_offset.saturating_add(shift_i32);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Track parsing state (temporary, used during read_header)
 // ---------------------------------------------------------------------------
@@ -227,6 +247,8 @@ struct TrackParseState {
     chunk_offsets: Vec<u64>,
     sync_samples: Vec<u32>,
     ctts: Vec<(u32, i32)>,
+    /// Composition-to-decode summary from cslg, when present.
+    cslg: Option<boxes::Cslg>,
     /// Per-sample dependency bytes from sdtp, in sample order.
     sdtp: Vec<u8>,
     /// Edit list entries from `edts/elst`, if present.
@@ -258,6 +280,7 @@ impl TrackParseState {
             chunk_offsets: Vec::new(),
             sync_samples: Vec::new(),
             ctts: Vec::new(),
+            cslg: None,
             sdtp: Vec::new(),
             elst: Vec::new(),
             language: None,
@@ -439,6 +462,7 @@ impl Demuxer for Mp4Demuxer {
             let stsd = &tps.stsd_entries[primary_stsd_index];
 
             let mut samples = build_sample_index(&tps.sample_tables());
+            apply_cslg_shift(&mut samples, tps.cslg.as_ref());
             samples.extend_from_slice(&tps.frag_samples);
 
             let nb_frames = samples.len() as i64;
@@ -1288,6 +1312,9 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
             }
             b"ctts" => {
                 tps.ctts = boxes::parse_ctts(io)?;
+            }
+            b"cslg" => {
+                tps.cslg = boxes::parse_cslg(io, payload_size)?;
             }
             b"sdtp" => {
                 // Payload minus the 4-byte version/flags header is one byte
@@ -2537,9 +2564,12 @@ mod tests {
         }
 
         assert_eq!(read_pkts.len(), 4);
-        // Verify DTS is monotonically increasing
+        // The cslg shift (1, from the -1 ctts entry) moves the decode
+        // baseline back: DTS starts at -1 and stays monotonic, while the
+        // composition offsets are raised by 1 and PTS is unchanged. This
+        // mirrors FFmpeg's dts_shift handling of negative ctts.
         for (i, pkt) in read_pkts.iter().enumerate() {
-            assert_eq!(pkt.dts, i as i64, "dts mismatch at {i}");
+            assert_eq!(pkt.dts, i as i64 - 1, "dts mismatch at {i}");
         }
         // Verify PTS matches what we wrote
         assert_eq!(read_pkts[0].pts, 1); // I: pts=1, dts=0

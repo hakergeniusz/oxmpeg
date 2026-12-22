@@ -713,6 +713,9 @@ fn write_stbl(track: &TrackState) -> Vec<u8> {
     content.extend_from_slice(&write_stts(track));
     if track.has_cts {
         content.extend_from_slice(&write_ctts(track));
+        if let Some(cslg) = write_cslg(track) {
+            content.extend_from_slice(&cslg);
+        }
     }
     content.extend_from_slice(&write_stsc(track));
     content.extend_from_slice(&write_stsz(track));
@@ -784,6 +787,64 @@ fn write_ctts(track: &TrackState) -> Vec<u8> {
         0
     };
     full_box(b"ctts", version, 0, &c)
+}
+
+/// cslg - composition to decode timeline summary (ISO 14496-12 8.6.1.4).
+///
+/// Written only for tracks with out-of-order composition (B frames), i.e. a
+/// non-zero `ctts` offset somewhere. The five signed fields summarize the
+/// sample table:
+/// - least/greatest decode-to-display delta: min/max `pts - dts`;
+/// - compositionToDTSShift: `max(0, -least)`, the amount the decode baseline
+///   is moved back so every composition offset becomes non-negative;
+/// - composition start/end: bounds of the presented timeline (end includes the
+///   duration of the last presented sample).
+///
+/// Version 0 carries 32-bit fields, version 1 64-bit fields when a value does
+/// not fit.
+fn write_cslg(track: &TrackState) -> Option<Vec<u8>> {
+    if !track.has_cts || track.cts_offsets.is_empty() {
+        return None;
+    }
+
+    let mut least = i64::MAX;
+    let mut greatest = i64::MIN;
+    let mut start = i64::MAX;
+    let mut end = i64::MIN;
+    let mut dts = 0i64;
+    for (i, &cts_offset) in track.cts_offsets.iter().enumerate() {
+        let cts = i64::from(cts_offset);
+        least = least.min(cts);
+        greatest = greatest.max(cts);
+        let pts = dts + cts;
+        start = start.min(pts);
+        let duration = i64::from(track.sample_durations.get(i).copied().unwrap_or(0));
+        end = end.max(pts + duration);
+        dts += duration;
+    }
+    let shift = if least < 0 { -least } else { 0 };
+    let cslg = crate::boxes::Cslg {
+        composition_to_dts_shift: shift,
+        least_decode_to_display_delta: least,
+        greatest_decode_to_display_delta: greatest,
+        composition_start_time: start,
+        composition_end_time: end,
+    };
+
+    // Version 0 fields are 32-bit; fall back to version 1 for long tracks
+    // whose absolute composition times overflow i32.
+    let fields = cslg.fields();
+    let fits_v0 = fields.iter().all(|&v| i32::try_from(v).is_ok());
+    let version = if fits_v0 { 0 } else { 1 };
+    let mut c = Vec::with_capacity(5 * if fits_v0 { 4 } else { 8 });
+    for &v in &fields {
+        if fits_v0 {
+            c.extend_from_slice(&(v as i32).to_be_bytes());
+        } else {
+            c.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    Some(full_box(b"cslg", version, 0, &c))
 }
 
 /// A chunk: contiguous samples sharing a single file offset, as produced by
