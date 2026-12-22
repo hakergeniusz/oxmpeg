@@ -958,6 +958,50 @@ pub fn parse_stsz(io: &mut BufferedIo) -> Result<(u32, Vec<u32>)> {
     Ok((0, sizes))
 }
 
+/// stz2 — compact sample sizes (ISO 14496-12 §8.7.3.2).
+///
+/// Same result shape as [`parse_stsz`]: stz2 has no fixed-size field, so the
+/// first element is always 0 and the second holds one size per sample.
+/// `field_size` is 4, 8 or 16 bits; 4-bit sizes are packed two per byte,
+/// high nibble first, with the low nibble of the final byte padded with 0.
+pub fn parse_stz2(io: &mut BufferedIo) -> Result<(u32, Vec<u32>)> {
+    let (_version, _flags) = read_full_box_header(io)?;
+    // 24 bits reserved, then 8-bit field_size.
+    let field_size = io.read_u32be()? & 0xFF;
+    let sample_count = io.read_u32be()? as usize;
+
+    if field_size != 4 && field_size != 8 && field_size != 16 {
+        return Err(Error::InvalidData);
+    }
+
+    let mut sizes = Vec::with_capacity(sample_count);
+    match field_size {
+        4 => {
+            let mut i = 0;
+            while i < sample_count {
+                let byte = io.read_u8()?;
+                sizes.push((byte >> 4) as u32);
+                i += 1;
+                if i < sample_count {
+                    sizes.push((byte & 0x0F) as u32);
+                    i += 1;
+                }
+            }
+        }
+        8 => {
+            for _ in 0..sample_count {
+                sizes.push(io.read_u8()? as u32);
+            }
+        }
+        _ => {
+            for _ in 0..sample_count {
+                sizes.push(io.read_u16be()? as u32);
+            }
+        }
+    }
+    Ok((0, sizes))
+}
+
 /// stco — chunk offsets (32-bit).
 pub fn parse_stco(io: &mut BufferedIo) -> Result<Vec<u64>> {
     let (_version, _flags) = read_full_box_header(io)?;

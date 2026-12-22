@@ -1277,6 +1277,12 @@ fn parse_stbl(io: &mut BufferedIo, end_pos: u64, tps: &mut TrackParseState) -> R
                 tps.fixed_sample_size = fixed;
                 tps.sample_sizes = per_sample;
             }
+            b"stz2" => {
+                // Compact sample sizes: same per-sample table as stsz.
+                let (fixed, per_sample) = boxes::parse_stz2(io)?;
+                tps.fixed_sample_size = fixed;
+                tps.sample_sizes = per_sample;
+            }
             b"stco" => {
                 tps.chunk_offsets = boxes::parse_stco(io)?;
             }
@@ -2045,6 +2051,23 @@ mod tests {
         height: u32,
         packets: &[(Vec<u8>, i64, i64, i64, bool)], // (data, pts, dts, duration, is_key)
     ) {
+        mux_test_mp4_with_options(
+            path,
+            width,
+            height,
+            packets,
+            crate::muxer::Mp4MuxerOptions::default(),
+        );
+    }
+
+    /// Same as [`mux_test_mp4`] but with explicit muxer options.
+    fn mux_test_mp4_with_options(
+        path: &str,
+        width: u32,
+        height: u32,
+        packets: &[(Vec<u8>, i64, i64, i64, bool)], // (data, pts, dts, duration, is_key)
+        options: crate::muxer::Mp4MuxerOptions,
+    ) {
         let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
         params.width = width;
         params.height = height;
@@ -2052,7 +2075,7 @@ mod tests {
         params.extradata = test_avcc();
         let stream = Stream::new(0, params);
 
-        let mut muxer = Mp4Muxer::new();
+        let mut muxer = Mp4Muxer::with_options(options);
         let file_io = FileIo::create(path).expect("create file");
         let mut io = BufferedIo::new(Box::new(file_io));
         muxer.write_header(&mut io, &[stream]).unwrap();
@@ -2603,5 +2626,63 @@ mod tests {
         assert_eq!(count, 3);
 
         std::fs::remove_file(path).ok();
+    }
+
+    /// stz2 (compact sample sizes) parses into the same packets as the stsz
+    /// equivalent of the same stream.
+    #[test]
+    fn test_demux_stz2_matches_stsz() {
+        let stsz_path = "/tmp/oxmpeg_test_mp4_stz2_stsz.mp4";
+        let stz2_path = "/tmp/oxmpeg_test_mp4_stz2_compact.mp4";
+        let packets: Vec<(Vec<u8>, i64, i64, i64, bool)> = vec![
+            (vec![1u8; 64], 0, 0, 1, true),
+            (vec![2u8; 32], 1, 1, 1, false),
+            (vec![3u8; 100], 2, 2, 1, false),
+        ];
+        mux_test_mp4(stsz_path, 320, 240, &packets);
+        mux_test_mp4_with_options(
+            stz2_path,
+            320,
+            240,
+            &packets,
+            crate::muxer::Mp4MuxerOptions {
+                compact_sample_sizes: true,
+                ..Default::default()
+            },
+        );
+
+        // The compact file really is 8-bit stz2 (sizes 32..100), not stsz.
+        let data = std::fs::read(stz2_path).unwrap();
+        let pos = data
+            .windows(4)
+            .position(|w| w == b"stz2")
+            .expect("stz2 box");
+        assert_eq!(data[pos + 11], 8, "expected an 8-bit stz2 field");
+        assert!(!data.windows(4).any(|w| w == b"stsz"));
+
+        let read_packets = |path: &str| -> Vec<(Vec<u8>, i64, i64, i64, bool)> {
+            let mut demuxer = Mp4Demuxer::new();
+            let file_io = FileIo::open(path).expect("open file");
+            let mut io = BufferedIo::new(Box::new(file_io));
+            demuxer.read_header(&mut io).unwrap();
+            let mut out = Vec::new();
+            while let Ok(pkt) = demuxer.read_packet(&mut io) {
+                out.push((
+                    pkt.data.data().to_vec(),
+                    pkt.pts,
+                    pkt.dts,
+                    pkt.duration,
+                    pkt.flags.contains(PacketFlags::KEY),
+                ));
+            }
+            out
+        };
+
+        let from_stsz = read_packets(stsz_path);
+        let from_stz2 = read_packets(stz2_path);
+        assert_eq!(from_stz2, from_stsz, "stz2 packets differ from stsz");
+
+        std::fs::remove_file(stsz_path).ok();
+        std::fs::remove_file(stz2_path).ok();
     }
 }

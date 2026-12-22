@@ -319,6 +319,11 @@ pub struct FragmentOptions {
 pub struct Mp4MuxerOptions {
     /// Place moov before mdat for progressive playback (equivalent to `-movflags +faststart`).
     pub faststart: bool,
+    /// Write the compact `stz2` sample-size box instead of `stsz` when every
+    /// sample size fits a 4/8/16-bit field (equivalent to the oxmpeg
+    /// `-movflags +compact_sample_sizes` extension; FFmpeg has no such flag).
+    /// Off by default so the output stays byte-identical to FFmpeg's.
+    pub compact_sample_sizes: bool,
     /// Write fragmented MP4 (`None` = regular two-pass MP4).
     pub fragment: Option<FragmentOptions>,
 }
@@ -334,6 +339,8 @@ pub struct Mp4Muxer {
     movie_timescale: u32,
     /// Enable moov-before-mdat relocation.
     faststart: bool,
+    /// Write stz2 instead of stsz when the sizes fit a compact field.
+    compact_sample_sizes: bool,
     /// Chapters to write into moov/udta/chpl.
     chapters: Vec<Chapter>,
     /// Container-level metadata (`-metadata key=value` without a stream
@@ -369,6 +376,7 @@ impl Mp4Muxer {
             mdat_largesize_pos: 0,
             movie_timescale: 1000,
             faststart: false,
+            compact_sample_sizes: false,
             chapters: Vec::new(),
             metadata: Metadata::new(),
             fragment: None,
@@ -388,6 +396,7 @@ impl Mp4Muxer {
             mdat_largesize_pos: 0,
             movie_timescale: 1000,
             faststart: options.faststart,
+            compact_sample_sizes: options.compact_sample_sizes,
             chapters: Vec::new(),
             metadata: Metadata::new(),
             fragment: options.fragment,
@@ -767,6 +776,7 @@ impl Muxer for Mp4Muxer {
                 self.movie_timescale,
                 &self.chapters,
                 &self.metadata,
+                self.compact_sample_sizes,
             );
             io.write_bytes(&moov)?;
             io.flush()?;
@@ -789,6 +799,7 @@ impl Muxer for Mp4Muxer {
                 for flag in value.split('+').filter(|flag| !flag.is_empty()) {
                     match flag {
                         "faststart" => self.faststart = true,
+                        "compact_sample_sizes" => self.compact_sample_sizes = true,
                         "frag_keyframe" => self.frag_options().frag_keyframe = true,
                         "frag_every_frame" => self.frag_options().frag_every_frame = true,
                         "default_base_moof" => self.frag_options().default_base_moof = true,
@@ -1114,6 +1125,7 @@ impl Mp4Muxer {
             self.movie_timescale,
             &self.chapters,
             &self.metadata,
+            self.compact_sample_sizes,
         );
         let mut moov_size = trial_moov.len() as u64;
 
@@ -1128,6 +1140,7 @@ impl Mp4Muxer {
                 self.movie_timescale,
                 &self.chapters,
                 &self.metadata,
+                self.compact_sample_sizes,
             );
             let new_size = moov.len() as u64;
 
@@ -3786,7 +3799,7 @@ mod tests {
             chapter_track: false,
         };
 
-        let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new());
+        let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new(), false);
 
         // Parse moov → mvhd, check it uses version 1
         let inner = parse_top_level_boxes(&moov[8..]); // skip moov header
@@ -4576,6 +4589,161 @@ mod tests {
             "video track must not get an edit list"
         );
         std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// Mux one video track with the given packet sizes using `options`.
+    fn mux_sized_packets(path: &str, sizes: &[usize], options: Mp4MuxerOptions) {
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::with_options(options);
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for (i, &size) in sizes.iter().enumerate() {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&vec![i as u8; size]);
+            pkt.stream_index = 0;
+            pkt.pts = i as i64;
+            pkt.dts = i as i64;
+            pkt.duration = 1;
+            if i == 0 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+    }
+
+    /// The sample-size box of a muxed file: (box type, field size in bits).
+    fn sample_size_box(data: &[u8]) -> Option<(&'static str, u8)> {
+        if let Some(pos) = data.windows(4).position(|w| w == b"stz2") {
+            // size(4) type(4) version/flags(4) reserved(24) + field_size(8)
+            Some(("stz2", data[pos + 11]))
+        } else if data.windows(4).any(|w| w == b"stsz") {
+            Some(("stsz", 32))
+        } else {
+            None
+        }
+    }
+
+    /// The 4/8/16-bit field is picked from the largest sample size, and a
+    /// size that needs 32 bits falls back to stsz. Every variant survives a
+    /// mux -> demux roundtrip.
+    #[test]
+    fn test_stz2_field_size_selection() {
+        let cases: [(&[usize], u8); 4] = [
+            (&[5, 12, 7], 4),
+            (&[64, 200, 100], 8),
+            (&[300, 4000, 1], 16),
+            (&[70000, 1, 2], 32),
+        ];
+        for (i, (sizes, expected_field)) in cases.iter().enumerate() {
+            let path = format!("/tmp/oxmpeg_test_stz2_field_{i}.mp4");
+            mux_sized_packets(
+                &path,
+                sizes,
+                Mp4MuxerOptions {
+                    compact_sample_sizes: true,
+                    ..Default::default()
+                },
+            );
+
+            let data = std::fs::read(&path).unwrap();
+            let (box_type, field_size) = sample_size_box(&data).unwrap();
+            if *expected_field == 32 {
+                assert_eq!(box_type, "stsz", "case {i}: 32-bit sizes keep stsz");
+            } else {
+                assert_eq!(box_type, "stz2", "case {i}");
+                assert_eq!(field_size, *expected_field, "case {i}: field size");
+            }
+
+            let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+            let file_io = FileIo::open(&path).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            demuxer.read_header(&mut io).unwrap();
+            let mut got = Vec::new();
+            while let Ok(pkt) = demuxer.read_packet(&mut io) {
+                got.push(pkt.data.size());
+            }
+            assert_eq!(got.as_slice(), *sizes, "case {i}: demuxed sizes");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    /// Without the option (and with it explicitly off) the sample sizes stay
+    /// in stsz, and both outputs are byte-identical.
+    #[test]
+    fn test_stz2_default_keeps_stsz() {
+        let default_path = "/tmp/oxmpeg_test_stz2_default.mp4";
+        let explicit_path = "/tmp/oxmpeg_test_stz2_explicit_off.mp4";
+        let sizes = [64, 32, 100];
+        mux_sized_packets(default_path, &sizes, Mp4MuxerOptions::default());
+        mux_sized_packets(
+            explicit_path,
+            &sizes,
+            Mp4MuxerOptions {
+                compact_sample_sizes: false,
+                ..Default::default()
+            },
+        );
+
+        let default_data = std::fs::read(default_path).unwrap();
+        let explicit_data = std::fs::read(explicit_path).unwrap();
+        assert_eq!(default_data, explicit_data, "default output changed");
+        assert_eq!(sample_size_box(&default_data), Some(("stsz", 32)));
+
+        std::fs::remove_file(default_path).ok();
+        std::fs::remove_file(explicit_path).ok();
+    }
+
+    /// ffprobe accepts the stz2 variant.
+    #[test]
+    fn test_stz2_ffprobe_validates() {
+        let path = "/tmp/oxmpeg_test_stz2_ffprobe.mp4";
+        mux_sized_packets(
+            path,
+            &[64, 200, 100],
+            Mp4MuxerOptions {
+                compact_sample_sizes: true,
+                ..Default::default()
+            },
+        );
+
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_format",
+                "-show_streams",
+                "-of",
+                "json",
+                path,
+            ])
+            .output();
+        let data = std::fs::read(path).unwrap();
+        std::fs::remove_file(path).ok();
+
+        match output {
+            Ok(result) => {
+                assert!(
+                    result.status.success(),
+                    "ffprobe failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(stdout.contains("\"codec_type\": \"video\""));
+            }
+            Err(_) => {
+                // ffprobe not available - skip silently
+            }
+        }
+        assert_eq!(sample_size_box(&data), Some(("stz2", 8)));
     }
 
     /// Parse top-level MP4 boxes from raw data (handles extended size).
