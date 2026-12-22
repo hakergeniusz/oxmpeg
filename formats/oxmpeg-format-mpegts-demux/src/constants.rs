@@ -89,6 +89,10 @@ pub mod stream_type {
     /// interpreted when the program registration descriptor is "HDMV"/"HDPR".
     pub const BLURAY_SUBTITLE_PGS: u8 = 0x90;
     pub const BLURAY_SUBTITLE_TEXT: u8 = 0x92;
+    /// ANSI/SCTE 35 splice info section (`STREAM_TYPE_SCTE_DATA_SCTE_35` in
+    /// `mpegts.h`). Shares the value 0x86 with the ATSC caption service
+    /// descriptor tag, but is a stream type, not a caption stream.
+    pub const SCTE_35: u8 = 0x86;
     /// HLS sample-encryption types (`HLS_SAMPLE_ENC_types` in `mpegts.c`).
     pub const HLS_SE_VIDEO_H264: u8 = 0xdb;
     pub const HLS_SE_AUDIO_AAC: u8 = 0xcf;
@@ -133,4 +137,7 @@ pub mod descriptor {
     /// ATSC AC-3 audio descriptor (A/65). Shares the value with the ATSC
     /// AC-3 stream type but lives in the descriptor namespace.
     pub const ATSC_AC3: u8 = 0x81;
+    /// ATSC A/65 caption service descriptor. FFmpeg's `mpegts.c` does not
+    /// interpret it; the `descriptors` module parses it.
+    pub const CAPTION_SERVICE: u8 = 0x86;
 }
