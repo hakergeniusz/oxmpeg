@@ -121,6 +121,36 @@ fn sine_roundtrip_snr() {
     }
 }
 
+/// Identical channels are the M/S best case: the difference channel is
+/// silent, so the frame must use joint stereo with the M/S mode extension and
+/// still decode faithfully.
+#[test]
+fn joint_stereo_uses_ms_for_correlated_channels() {
+    let channels = 2usize;
+    let rate = 44_100u32;
+    let frames = 4usize;
+    let mono = fixture(1, frames * FRAME, rate, 0, 7);
+    let mut input = Vec::with_capacity(mono.len() * 2);
+    for s in &mono {
+        input.push(*s);
+        input.push(*s);
+    }
+    let packets = encode(&input, channels, rate, 128_000);
+    for p in &packets {
+        let h = u32::from_be_bytes(p.data.data()[..4].try_into().unwrap());
+        assert_eq!((h >> 6) & 3, 1, "joint stereo mode");
+        assert_eq!(((h >> 4) & 3) & 2, 2, "M/S mode extension");
+    }
+
+    let dir = Scratch::new("ms");
+    let path = dir.path("ms.mp3");
+    std::fs::write(&path, concat(&packets)).unwrap();
+    let src = interleaved_to_channels(&input, channels);
+    let dec = decode_oxmpeg(&path);
+    let (_, snr) = best_snr(&src, &dec, 4000);
+    assert!(snr > 30.0, "M/S stereo SNR {snr:.1} dB");
+}
+
 #[test]
 fn silence_decodes_to_silence() {
     let channels = 2usize;
