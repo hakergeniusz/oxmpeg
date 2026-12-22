@@ -795,6 +795,10 @@ fn stream_type_to_codec(
     let av1_reg = u32::from_le_bytes(*b"AV01");
     let opus_reg = u32::from_le_bytes(*b"Opus");
     let ac3_reg = u32::from_le_bytes(*b"AC-3");
+    // `mpegts_set_stream_info()` consults HDMV_types[] only when the
+    // *program* registration descriptor is "HDMV" or "HDPR".
+    let is_hdmv = prog_reg_desc == u32::from_le_bytes(*b"HDMV")
+        || prog_reg_desc == u32::from_le_bytes(*b"HDPR");
     match stream_type {
         stream_type::VIDEO_MPEG1 | stream_type::VIDEO_MPEG2 => {
             (CodecId::Mpeg2video, MediaType::Video)
@@ -816,6 +820,8 @@ fn stream_type_to_codec(
         stream_type::PRIVATE_DATA if reg_desc == av1_reg => (CodecId::Av1, MediaType::Video),
         stream_type::PRIVATE_DATA if reg_desc == opus_reg => (CodecId::Opus, MediaType::Audio),
         stream_type::PRIVATE_DATA if reg_desc == ac3_reg => (CodecId::Ac3, MediaType::Audio),
+        stream_type::BLURAY_SUBTITLE_PGS if is_hdmv => (CodecId::SubPgs, MediaType::Subtitle),
+        stream_type::BLURAY_SUBTITLE_TEXT if is_hdmv => (CodecId::SubHdmvText, MediaType::Subtitle),
         _ => (CodecId::None, MediaType::Data),
     }
 }
@@ -1195,6 +1201,28 @@ mod tests {
         section(constants::PMT_TID, 1, &body)
     }
 
+    /// PMT with a program-level registration descriptor.
+    fn pmt_with_registration(entries: &[(u8, u16)], registration: &[u8; 4]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(0xe000u16 | 0x100).to_be_bytes()); // PCR PID
+        let desc = [
+            constants::descriptor::REGISTRATION,
+            4,
+            registration[0],
+            registration[1],
+            registration[2],
+            registration[3],
+        ];
+        body.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+        body.extend_from_slice(&desc);
+        for &(st, pid) in entries {
+            body.push(st);
+            body.extend_from_slice(&(0xe000u16 | pid).to_be_bytes());
+            body.extend_from_slice(&0xf000u16.to_be_bytes()); // ES_info_length
+        }
+        section(constants::PMT_TID, 1, &body)
+    }
+
     fn pes(stream_id: u8, pts: i64, payload: &[u8]) -> Vec<u8> {
         let mut p = vec![0, 0, 1, stream_id];
         let total = 8 + payload.len();
@@ -1444,6 +1472,60 @@ mod tests {
             stream_type_to_codec(stream_type::AUDIO_AAC, 0, 0).0,
             CodecId::Aac
         );
+    }
+
+    #[test]
+    fn maps_hdmv_subtitle_stream_types() {
+        // HDMV_types[] is only consulted when the *program* registration
+        // descriptor is "HDMV" or "HDPR" (mpegts_set_stream_info()).
+        assert_eq!(
+            stream_type_to_codec(
+                stream_type::BLURAY_SUBTITLE_PGS,
+                u32::from_le_bytes(*b"HDMV"),
+                0
+            ),
+            (CodecId::SubPgs, MediaType::Subtitle)
+        );
+        assert_eq!(
+            stream_type_to_codec(
+                stream_type::BLURAY_SUBTITLE_TEXT,
+                u32::from_le_bytes(*b"HDPR"),
+                0
+            ),
+            (CodecId::SubHdmvText, MediaType::Subtitle)
+        );
+        // Without the HDMV registration the types stay unknown.
+        assert_eq!(
+            stream_type_to_codec(stream_type::BLURAY_SUBTITLE_PGS, 0, 0),
+            (CodecId::None, MediaType::Data)
+        );
+    }
+
+    #[test]
+    fn parses_pmt_with_hdmv_pgs_subtitle() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&ts_with_section(constants::PAT_PID, &pat(0x1000)));
+        data.extend_from_slice(&ts_with_section(
+            0x1000,
+            &pmt_with_registration(
+                &[
+                    (stream_type::BLURAY_SUBTITLE_PGS, 0x120),
+                    (stream_type::BLURAY_SUBTITLE_TEXT, 0x121),
+                ],
+                b"HDMV",
+            ),
+        ));
+        let mut io = mem_io(data);
+        let mut demuxer = MpegTsDemuxer::new();
+        let header = demuxer.read_header(&mut io).unwrap();
+        assert_eq!(header.streams.len(), 2);
+        let pgs = &header.streams[0].codec_params;
+        assert_eq!(pgs.codec_id, CodecId::SubPgs);
+        assert_eq!(pgs.media_type, MediaType::Subtitle);
+        assert_eq!(pgs.codec_tag, u32::from(stream_type::BLURAY_SUBTITLE_PGS));
+        let text = &header.streams[1].codec_params;
+        assert_eq!(text.codec_id, CodecId::SubHdmvText);
+        assert_eq!(text.media_type, MediaType::Subtitle);
     }
 
     #[test]

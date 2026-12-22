@@ -78,6 +78,10 @@ pub mod stream_type {
     /// ATSC A/52 (`MISC_types` in `mpegts.c`).
     pub const ATSC_AUDIO_AC3: u8 = 0x81;
     pub const ATSC_AUDIO_EAC3: u8 = 0x87;
+    /// HDMV (Blu-ray) subtitle types (`HDMV_types` in `mpegts.c`); only
+    /// interpreted when the program registration descriptor is "HDMV"/"HDPR".
+    pub const BLURAY_SUBTITLE_PGS: u8 = 0x90;
+    pub const BLURAY_SUBTITLE_TEXT: u8 = 0x92;
     /// HLS sample-encryption types (`HLS_SAMPLE_ENC_types` in `mpegts.c`).
     pub const HLS_SE_VIDEO_H264: u8 = 0xdb;
     pub const HLS_SE_AUDIO_AAC: u8 = 0xcf;

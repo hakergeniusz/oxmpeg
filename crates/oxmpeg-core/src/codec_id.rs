@@ -83,7 +83,8 @@ pub enum CodecId {
     SubPgs = 0x17006, // AV_CODEC_ID_HDMV_PGS_SUBTITLE
     SubSrt = 0x17008,
     SubWebvtt = 0x17012,
-    SubTtml = 0x17018, // AV_CODEC_ID_TTML
+    SubHdmvText = 0x17017, // AV_CODEC_ID_HDMV_TEXT_SUBTITLE
+    SubTtml = 0x17018,     // AV_CODEC_ID_TTML
 
     // Dummy codec for streams carrying only metadata (ffmetadata demuxer).
     Ffmetadata = 0x21000, // AV_CODEC_ID_FFMETADATA
@@ -163,6 +164,7 @@ impl CodecId {
             CodecId::SubPgs => "hdmv_pgs_subtitle",
             CodecId::SubSrt => "srt",
             CodecId::SubWebvtt => "webvtt",
+            CodecId::SubHdmvText => "hdmv_text_subtitle",
             CodecId::SubTtml => "ttml",
             CodecId::Ffmetadata => "ffmetadata",
         }
@@ -244,6 +246,7 @@ impl CodecId {
             "hdmv_pgs_subtitle" | "pgs" => Self::SubPgs,
             "srt" | "subrip" => Self::SubSrt,
             "webvtt" => Self::SubWebvtt,
+            "hdmv_text_subtitle" | "hdmv_text" => Self::SubHdmvText,
             "ttml" => Self::SubTtml,
             "ffmetadata" => Self::Ffmetadata,
             _ => return None,
@@ -330,6 +333,7 @@ mod tests {
             CodecId::SubPgs,
             CodecId::SubSrt,
             CodecId::SubWebvtt,
+            CodecId::SubHdmvText,
             CodecId::SubTtml,
             CodecId::Ffmetadata,
         ];
@@ -376,6 +380,18 @@ mod tests {
         // that starts at AV_CODEC_ID_FIRST_SUBTITLE = 0x17000.
         assert_eq!(CodecId::SubPgs as u32, 0x17006);
         assert_eq!(CodecId::SubPgs.name(), "hdmv_pgs_subtitle");
+    }
+
+    #[test]
+    fn hdmv_text_matches_ffmpeg_avcodec_id() {
+        // AV_CODEC_ID_HDMV_TEXT_SUBTITLE sits directly before
+        // AV_CODEC_ID_TTML (0x17018) in codec_id.h.
+        assert_eq!(CodecId::SubHdmvText as u32, 0x17017);
+        assert_eq!(CodecId::SubHdmvText.name(), "hdmv_text_subtitle");
+        assert_eq!(
+            CodecId::from_name("hdmv_text_subtitle"),
+            Some(CodecId::SubHdmvText)
+        );
     }
 
     #[test]

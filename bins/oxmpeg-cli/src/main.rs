@@ -5012,6 +5012,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::SubPgs
         | CodecId::SubSrt
         | CodecId::SubWebvtt
+        | CodecId::SubHdmvText
         | CodecId::SubTtml => MediaType::Subtitle,
         CodecId::Ffmetadata => MediaType::Data,
     }
@@ -5113,6 +5114,7 @@ mod media_type_tests {
             (CodecId::SubPgs, MediaType::Subtitle),
             (CodecId::SubSrt, MediaType::Subtitle),
             (CodecId::SubWebvtt, MediaType::Subtitle),
+            (CodecId::SubHdmvText, MediaType::Subtitle),
             (CodecId::SubTtml, MediaType::Subtitle),
         ];
         for (id, expected) in cases {
@@ -5139,6 +5141,7 @@ mod media_type_tests {
             CodecId::SubPgs,
             CodecId::SubSrt,
             CodecId::SubWebvtt,
+            CodecId::SubHdmvText,
             CodecId::SubTtml,
         ];
         for id in subtitle {
