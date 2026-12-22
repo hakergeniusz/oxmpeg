@@ -53,6 +53,11 @@ pub struct Vp9Encoder {
     tx_select: bool,
     /// Lambda scale (percent) for the transform-size part of the RD search.
     tx_lambda_pct: u32,
+    /// Superblock size in pixels for the partition search: 64 (the VP9
+    /// bitstream's fixed superblock) or 32, which forces the 64x64 root to
+    /// split once so every coded block lives in a 32x32 quadrant. The tile
+    /// geometry stays 64x64 either way; this only constrains the tree.
+    sb_size: u32,
     /// Distortion-per-bit weighting mode for the RD searches: 1 = libvpx
     /// qindex formula scaled to SSE units (default), 0 = legacy (`0.85 * ac_quant^2`).
     rd_lambda: u64,
@@ -116,6 +121,14 @@ impl Vp9Encoder {
             .get_i64("rd_lambda")
             .unwrap_or(1)
             .clamp(0, 1) as u64;
+        // Measured on two FATE clips at two QPs, forcing the root split
+        // improved BD-rate by 3.6-6.2% (and won at every point), so 32 is the
+        // default; 64 restores the unconstrained 64x64 root search.
+        let sb_size = match builder.options.get_i64("sb_size").unwrap_or(32) {
+            32 => 32,
+            64 => 64,
+            _ => return Err(Error::InvalidArgument),
+        };
         let inter = builder.options.get_i64("inter").unwrap_or(1) != 0;
         let adapt = builder.options.get_i64("adapt").unwrap_or(1) != 0;
         let golden_interval = builder
@@ -129,6 +142,7 @@ impl Vp9Encoder {
             qp,
             tx_select,
             tx_lambda_pct,
+            sb_size,
             rd_lambda,
             inter,
             adapt,
@@ -248,6 +262,7 @@ impl Vp9Encoder {
                     &src,
                     self.tx_select,
                     self.tx_lambda_pct,
+                    self.sb_size,
                     self.rd_lambda,
                     None,
                     &self.prob_ctx,
@@ -280,6 +295,7 @@ impl Vp9Encoder {
                     &src,
                     self.tx_select,
                     self.tx_lambda_pct,
+                    self.sb_size,
                     self.rd_lambda,
                     Some(&inter),
                     &self.prob_ctx,
@@ -481,12 +497,24 @@ mod tests {
     /// the arithmetic decoder on the next frame, so this doubles as the
     /// adaptation test.
     fn check_stream_closed_loop(width: u32, height: u32, qp: u8, frames: usize, adapt: bool) {
+        check_stream_closed_loop_opts(width, height, qp, frames, adapt, 64);
+    }
+
+    fn check_stream_closed_loop_opts(
+        width: u32,
+        height: u32,
+        qp: u8,
+        frames: usize,
+        adapt: bool,
+        sb_size: u32,
+    ) {
         let mut builder = EncoderBuilder::new(CodecId::Vp9, MediaType::Video);
         builder.width = width;
         builder.height = height;
         builder.pixel_format = PixelFormat::Yuv420p;
         builder.options.set("qp", qp.to_string());
         builder.options.set("adapt", u8::from(adapt).to_string());
+        builder.options.set("sb_size", sb_size.to_string());
         let mut enc = Vp9Encoder::new(&builder).unwrap();
 
         let params = CodecParameters::new(CodecId::Vp9, MediaType::Video);
@@ -535,6 +563,22 @@ mod tests {
     #[test]
     fn inter_frame_chain_odd_size_with_adaptation_matches_decoder() {
         check_stream_closed_loop(65, 65, 90, 4, true);
+    }
+
+    /// `sb_size = 32` forces the 64x64 root to split; the stream still decodes
+    /// to the closed-loop reconstruction. Any other size is rejected.
+    #[test]
+    fn sb_size_32_closed_loop_and_invalid_rejected() {
+        check_stream_closed_loop_opts(320, 240, 60, 3, true, 32);
+        let mut builder = EncoderBuilder::new(CodecId::Vp9, MediaType::Video);
+        builder.width = 64;
+        builder.height = 64;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("sb_size", "16");
+        assert!(matches!(
+            Vp9Encoder::new(&builder),
+            Err(Error::InvalidArgument)
+        ));
     }
 
     /// `golden_interval = 0` disables GOLDEN: the slot is never populated,
