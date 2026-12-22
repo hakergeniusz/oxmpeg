@@ -350,9 +350,11 @@ pub struct CliOptions {
     pub help: bool,
     pub hide_banner: bool,
     pub stats: bool,
-    /// ffprobe-style probe output: `-show_format` / `-show_streams`.
+    /// ffprobe-style probe output: `-show_format` / `-show_streams` /
+    /// `-show_programs`.
     pub show_format: bool,
     pub show_streams: bool,
+    pub show_programs: bool,
     /// `-of` / `-print_format`: `json` or `default` (INI).
     pub output_format: Option<String>,
     pub shortest: bool,
@@ -463,6 +465,7 @@ impl CliOptions {
             stats: false,
             show_format: false,
             show_streams: false,
+            show_programs: false,
             output_format: None,
             shortest: false,
             copy_video: false,
@@ -1075,6 +1078,10 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
             "-show_streams" => {
                 opts.record(OptionScope::Global, arg, "1");
                 opts.show_streams = true;
+            }
+            "-show_programs" => {
+                opts.record(OptionScope::Global, arg, "1");
+                opts.show_programs = true;
             }
             "-of" | "-print_format" => {
                 let value = take_value!(arg);
@@ -2006,7 +2013,8 @@ fn main() {
 
     // No output file = probe mode (like ffprobe / ffmpeg -i with no output)
     if opts.output.is_none() {
-        // `-show_format` / `-show_streams` / `-of` switch to ffprobe-style
+        // `-show_format` / `-show_streams` / `-show_programs` / `-of` switch
+        // to ffprobe-style
         // section output, which takes a single input like ffprobe.
         if probe_sections_requested(&opts) {
             let input = &opts.inputs[0];
@@ -2102,6 +2110,7 @@ fn print_usage() {
     println!("  -v, -loglevel <level>  set logging level (quiet, error, warn, info, debug, trace)");
     println!("  -show_format           probe: print the format section");
     println!("  -show_streams          probe: print every stream section");
+    println!("  -show_programs         probe: print every EPG program event");
     println!("  -of, -print_format <fmt>  probe output format: json or default (INI)");
     println!("  -h, -help, --help      show this help");
     println!();
@@ -2296,10 +2305,10 @@ fn cmd_probe(
     Ok(())
 }
 
-/// Whether `-show_format`, `-show_streams` or `-of` asked for ffprobe-style
-/// section output instead of the human-readable probe.
+/// Whether `-show_format`, `-show_streams`, `-show_programs` or `-of` asked
+/// for ffprobe-style section output instead of the human-readable probe.
 fn probe_sections_requested(opts: &CliOptions) -> bool {
-    opts.show_format || opts.show_streams || opts.output_format.is_some()
+    opts.show_format || opts.show_streams || opts.show_programs || opts.output_format.is_some()
 }
 
 /// `-show_format -show_streams [-of json|default]`: print the requested
@@ -2316,7 +2325,13 @@ fn cmd_probe_sections(
         .unwrap_or_default();
     let mut ctx = open_input(path, opts.input_format_for(0), &subfps_options, interrupt)?;
     ctx.find_stream_info()?;
-    let report = probe::build_report(&ctx, path, opts.show_format, opts.show_streams);
+    let report = probe::build_report(
+        &ctx,
+        path,
+        opts.show_format,
+        opts.show_streams,
+        opts.show_programs,
+    );
     let text = match opts.output_format.as_deref() {
         Some("json") => probe::render_json(&report),
         _ => probe::render_default(&report),

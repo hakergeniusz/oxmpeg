@@ -3341,6 +3341,10 @@ fn probe_output_flags_parse() {
     // -print_format is ffprobe's long alias; default is the INI writer.
     let opts = ok(&["-i", "in.wav", "-print_format", "default"]);
     assert_eq!(opts.output_format.as_deref(), Some("default"));
+    assert!(!opts.show_format && !opts.show_streams && !opts.show_programs);
+
+    let opts = ok(&["-i", "in.ts", "-show_programs"]);
+    assert!(opts.show_programs);
     assert!(!opts.show_format && !opts.show_streams);
 
     let e = err(&["-i", "in.wav", "-of", "xml"]);
@@ -3397,6 +3401,167 @@ fn probe_default_output_prints_ini_sections() {
     assert!(text.starts_with("[STREAM]\n"), "{text}");
     assert!(text.contains("\n[FORMAT]\n"), "{text}");
     assert!(text.contains("\nformat_name=wav\n"), "{text}");
+}
+
+// End-to-end: MPEG-TS EIT program events through -show_programs.
+// ---------------------------------------------------------------------------
+
+/// CRC-32/MPEG-2, the checksum MPEG-TS PSI sections end with.
+fn psi_crc(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// One PSI section: table id, length, table id extension, version 0 /
+/// current_next, section 0 of 0, the body and the trailing CRC.
+fn psi_section(tid: u8, id: u16, body: &[u8]) -> Vec<u8> {
+    let mut s = vec![tid];
+    let len = 5 + body.len() + 4;
+    s.push(0xb0 | ((len >> 8) as u8 & 0x0f));
+    s.push(len as u8);
+    s.extend_from_slice(&id.to_be_bytes());
+    s.extend_from_slice(&[0xc1, 0x00, 0x00]);
+    s.extend_from_slice(body);
+    let crc = psi_crc(&s);
+    s.extend_from_slice(&crc.to_be_bytes());
+    s
+}
+
+/// A PAT declaring program 1 on `pmt_pid`.
+fn pat_section(pmt_pid: u16) -> Vec<u8> {
+    let mut body = 1u16.to_be_bytes().to_vec();
+    body.extend_from_slice(&(0xe000 | pmt_pid).to_be_bytes());
+    psi_section(0x00, 1, &body)
+}
+
+/// One EIT event entry: event id, MJD + BCD start, BCD duration, running
+/// status and descriptor bytes.
+fn eit_event(event_id: u16, mjd: u16, hms: [u8; 3], dur: [u8; 3], desc: &[u8]) -> Vec<u8> {
+    let mut e = Vec::new();
+    e.extend_from_slice(&event_id.to_be_bytes());
+    e.extend_from_slice(&mjd.to_be_bytes());
+    e.extend_from_slice(&hms);
+    e.extend_from_slice(&dur);
+    e.push(4 << 5 | ((desc.len() >> 8) as u8 & 0x0f)); // running
+    e.push(desc.len() as u8);
+    e.extend_from_slice(desc);
+    e
+}
+
+/// A short event descriptor (DVB tag 0x4D): language, name, text.
+fn short_event_desc(name: &str, text: &str) -> Vec<u8> {
+    let mut payload = b"eng".to_vec();
+    payload.push(name.len() as u8);
+    payload.extend_from_slice(name.as_bytes());
+    payload.push(text.len() as u8);
+    payload.extend_from_slice(text.as_bytes());
+    let mut d = vec![0x4d, payload.len() as u8];
+    d.extend_from_slice(&payload);
+    d
+}
+
+/// One EIT section (present/following, actual TS) for `service_id`.
+fn eit_section(service_id: u16, events: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = 1u16.to_be_bytes().to_vec(); // transport_stream_id
+    body.extend_from_slice(&1u16.to_be_bytes()); // original_network_id
+    body.push(0); // segment_last_section_number
+    body.push(0x4e); // last_table_id
+    for event in events {
+        body.extend_from_slice(event);
+    }
+    psi_section(0x4e, service_id, &body)
+}
+
+/// One 188-byte TS packet carrying `payload`.
+fn ts_packet(pid: u16, cc: u8, payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() <= 184);
+    let mut pkt = vec![0xffu8; 188]; // adaptation stuffing
+    pkt[0] = 0x47;
+    pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1f); // payload unit start
+    pkt[2] = pid as u8;
+    pkt[3] = 0x10 | (cc & 0x0f); // payload only
+    pkt[4..4 + payload.len()].copy_from_slice(payload);
+    pkt
+}
+
+/// One TS packet carrying a complete PSI section.
+fn ts_section(pid: u16, cc: u8, sec: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0u8]; // pointer_field
+    payload.extend_from_slice(sec);
+    ts_packet(pid, cc, &payload)
+}
+
+/// A transport stream of PAT, optional EIT and padding, long enough for the
+/// mpegts probe (which wants more than six aligned sync bytes).
+fn eit_transport_stream(eit: Option<&[u8]>) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&ts_section(0x0000, 0, &pat_section(0x1000)));
+    if let Some(eit) = eit {
+        data.extend_from_slice(&ts_section(0x0012, 0, eit));
+    }
+    while data.len() < 7 * 188 {
+        data.extend_from_slice(&ts_packet(0x1fff, 0, &[]));
+    }
+    data
+}
+
+fn probe_programs_json(data: &[u8], name: &str) -> serde_json::Value {
+    let dir = std::env::temp_dir().join(format!("oxmpeg-cli-programs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, data).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oxmpeg-cli"))
+        .args([
+            "-hide_banner",
+            "-i",
+            path.to_str().unwrap(),
+            "-show_programs",
+            "-of",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = serde_json::from_slice(&out.stdout).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    json
+}
+
+#[test]
+fn probe_show_programs_prints_eit_events() {
+    let desc = short_event_desc("Evening News", "The evening bulletin.");
+    // 2026-12-22 20:15:00 UTC, one hour.
+    let event = eit_event(100, 61396, [0x20, 0x15, 0x00], [0x01, 0x00, 0x00], &desc);
+    let json = probe_programs_json(
+        &eit_transport_stream(Some(&eit_section(1, &[event]))),
+        "eit.ts",
+    );
+
+    let programs = json["programs"].as_array().unwrap();
+    assert_eq!(programs.len(), 1);
+    assert_eq!(programs[0]["service_id"], 1);
+    assert_eq!(programs[0]["start"], 1_797_970_500i64);
+    assert_eq!(programs[0]["duration"], 3600);
+    assert_eq!(programs[0]["title"], "Evening News");
+    assert_eq!(programs[0]["description"], "The evening bulletin.");
+
+    // A transport stream without EIT prints no programs section at all.
+    let json = probe_programs_json(&eit_transport_stream(None), "no-eit.ts");
+    assert!(json.get("programs").is_none(), "{json}");
 }
 
 // End-to-end: MicroDVD and SCC text subtitle demuxers through the CLI binary.

@@ -1,5 +1,5 @@
 //! ffprobe-style machine-readable probe output (`-show_format`,
-//! `-show_streams`, `-of json|default`).
+//! `-show_streams`, `-show_programs`, `-of json|default`).
 //!
 //! Field names and JSON value types follow ffprobe's `ShowFormat` /
 //! `ShowStream` writers (fftools/ffprobe.c): fields ffprobe prints through its
@@ -17,7 +17,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_format::context::InputContext;
-use oxmpeg_format::demuxer::Stream;
+use oxmpeg_format::demuxer::{ProgramEvent, Stream};
 use oxmpeg_format::registry as format_registry;
 use serde_json::{Map, Value};
 
@@ -33,16 +33,21 @@ pub enum ProbeValue {
     Object(Vec<(String, ProbeValue)>),
 }
 
-/// One `[STREAM]` or `[FORMAT]` section as ordered key/value pairs.
+/// One `[PROGRAM]`, `[STREAM]` or `[FORMAT]` section as ordered key/value
+/// pairs.
 pub type ProbeSection = Vec<(String, ProbeValue)>;
 
-/// Everything requested by `-show_format` / `-show_streams`.
+/// Everything requested by `-show_format` / `-show_streams` /
+/// `-show_programs`.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ProbeReport {
     /// `None` when `-show_streams` was not given.
     pub streams: Option<Vec<ProbeSection>>,
     /// `None` when `-show_format` was not given.
     pub format: Option<ProbeSection>,
+    /// One section per EPG event, `None` when `-show_programs` was not given
+    /// or the input announced no events.
+    pub programs: Option<Vec<ProbeSection>>,
 }
 
 /// Collect the requested sections from an opened input.
@@ -51,11 +56,44 @@ pub fn build_report(
     path: &str,
     show_format: bool,
     show_streams: bool,
+    show_programs: bool,
 ) -> ProbeReport {
     ProbeReport {
         streams: show_streams.then(|| ctx.streams.iter().map(|s| stream_section(ctx, s)).collect()),
         format: show_format.then(|| format_section(ctx, path)),
+        programs: show_programs
+            .then(|| {
+                ctx.program_events()
+                    .iter()
+                    .map(program_event_section)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|programs| !programs.is_empty()),
     }
+}
+
+/// One EPG event as a `[PROGRAM]` section.
+///
+/// Fields the container left undefined are omitted (ffprobe's NOPTS fields
+/// are absent too), so an event without a title only carries the fields it
+/// actually announced.
+fn program_event_section(event: &ProgramEvent) -> ProbeSection {
+    let mut section = ProbeSection::new();
+    section.push((
+        "service_id".into(),
+        ProbeValue::Int(i64::from(event.service_id)),
+    ));
+    if let Some(start) = event.start_time {
+        section.push(("start".into(), ProbeValue::Int(start)));
+    }
+    section.push(("duration".into(), ProbeValue::Int(event.duration)));
+    if let Some(title) = &event.title {
+        section.push(("title".into(), ProbeValue::Str(title.clone())));
+    }
+    if let Some(description) = &event.description {
+        section.push(("description".into(), ProbeValue::Str(description.clone())));
+    }
+    section
 }
 
 fn stream_section(ctx: &InputContext, stream: &Stream) -> ProbeSection {
@@ -328,6 +366,13 @@ fn fourcc_string(tag: u32) -> String {
 /// ffprobe's `-of json` output.
 pub fn render_json(report: &ProbeReport) -> String {
     let mut root = Map::new();
+    // ffprobe's section order: programs, streams, format.
+    if let Some(programs) = &report.programs {
+        root.insert(
+            "programs".into(),
+            Value::Array(programs.iter().map(section_to_json).collect()),
+        );
+    }
     if let Some(streams) = &report.streams {
         root.insert(
             "streams".into(),
@@ -368,6 +413,13 @@ fn value_to_json(value: &ProbeValue) -> Value {
 /// ffprobe's `-of default` (INI) output.
 pub fn render_default(report: &ProbeReport) -> String {
     let mut out = String::new();
+    if let Some(programs) = &report.programs {
+        for section in programs {
+            out.push_str("[PROGRAM]\n");
+            write_ini_pairs(&mut out, section);
+            out.push_str("[/PROGRAM]\n");
+        }
+    }
     if let Some(streams) = &report.streams {
         for section in streams {
             out.push_str("[STREAM]\n");
@@ -430,7 +482,7 @@ mod tests {
     fn probe(path: &Path) -> Value {
         let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
         ctx.find_stream_info().unwrap();
-        let report = build_report(&ctx, path.to_str().unwrap(), true, true);
+        let report = build_report(&ctx, path.to_str().unwrap(), true, true, false);
         serde_json::from_str(&render_json(&report)).unwrap()
     }
 
@@ -505,7 +557,7 @@ mod tests {
         let path = wav_fixture();
         let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
         ctx.find_stream_info().unwrap();
-        let report = build_report(&ctx, path.to_str().unwrap(), true, true);
+        let report = build_report(&ctx, path.to_str().unwrap(), true, true, false);
         let text = render_default(&report);
 
         assert!(text.starts_with("[STREAM]\n"));
@@ -523,12 +575,24 @@ mod tests {
         let mut ctx = InputContext::open(path.to_str().unwrap()).unwrap();
         ctx.find_stream_info().unwrap();
 
-        let streams_only = render_json(&build_report(&ctx, path.to_str().unwrap(), false, true));
+        let streams_only = render_json(&build_report(
+            &ctx,
+            path.to_str().unwrap(),
+            false,
+            true,
+            false,
+        ));
         let parsed: Value = serde_json::from_str(&streams_only).unwrap();
         assert!(parsed.get("streams").is_some());
         assert!(parsed.get("format").is_none());
 
-        let format_only = render_json(&build_report(&ctx, path.to_str().unwrap(), true, false));
+        let format_only = render_json(&build_report(
+            &ctx,
+            path.to_str().unwrap(),
+            true,
+            false,
+            false,
+        ));
         let parsed: Value = serde_json::from_str(&format_only).unwrap();
         assert!(parsed.get("format").is_some());
         assert!(parsed.get("streams").is_none());
@@ -546,6 +610,7 @@ mod tests {
                 )]),
             )]]),
             format: None,
+            programs: None,
         };
         let parsed: Value = serde_json::from_str(&render_json(&report)).unwrap();
         assert_eq!(parsed["streams"][0]["tags"]["title"], "a\"b\\c\nd\te\u{1}");
