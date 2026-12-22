@@ -519,6 +519,30 @@ impl OutputContext {
         Self::create_with_io_and_chapters(muxer, io, streams, &[], &[], chapters, &[])
     }
 
+    /// Create an output file with global metadata and chapters applied before
+    /// the header is written (FFmpeg's `AVFormatContext->metadata` and
+    /// `->chapters` are both read by `avformat_write_header()`).
+    ///
+    /// Used by the CLI to import metadata from another input
+    /// (`-map_metadata`) and by metadata-only muxers such as `ffmetadata`,
+    /// which write both in the trailer.
+    pub fn create_with_metadata_and_chapters(
+        path: &str,
+        format_name: &str,
+        streams: &[Stream],
+        metadata: &[(String, String)],
+        chapters: &[Chapter],
+    ) -> Result<Self> {
+        Self::create_with_options_metadata_and_chapters(
+            path,
+            format_name,
+            streams,
+            &[],
+            metadata,
+            chapters,
+        )
+    }
+
     /// Create an output file with programs already available to the muxer.
     ///
     /// FFmpeg's `avformat_write_header()` reads `AVFormatContext->programs`,

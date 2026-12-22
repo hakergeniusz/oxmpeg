@@ -79,6 +79,7 @@ use oxmpeg_format_aiff as _;
 use oxmpeg_format_au as _;
 use oxmpeg_format_avi_demux as _;
 use oxmpeg_format_caf as _;
+use oxmpeg_format_ffmetadata as _;
 use oxmpeg_format_flac as _;
 use oxmpeg_format_flv_demux as _;
 use oxmpeg_format_flv_mux as _;
@@ -270,6 +271,23 @@ pub fn parse_metadata_target(spec: &str) -> Result<Option<MetadataTarget>, Strin
     }
 }
 
+/// Metadata kind of a `-map_metadata` entry, matching FFmpeg's global (`g`),
+/// stream (`s`) and chapter (`c`) metadata specifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataSpec {
+    Global,
+    Stream,
+    Chapter,
+}
+
+/// One `-map_metadata` entry (FFmpeg's metadata_map option): read metadata of
+/// `spec` from input file `file`. A negative index disables automatic copying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataMap {
+    pub spec: MetadataSpec,
+    pub file: i32,
+}
+
 /// One filter in a comma-separated `-vf` / `-af` chain, with named options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterSpec {
@@ -391,6 +409,8 @@ pub struct CliOptions {
     pub metadata: Vec<(String, String)>,
     /// Per-stream metadata: `-metadata:s[:stream_specifier] key=value`.
     pub stream_metadata: Vec<StreamMetadataEntry>,
+    /// `-map_metadata` entries, applied in order (the last one wins).
+    pub metadata_map: Vec<MetadataMap>,
     pub movflags: Vec<String>,
     /// `-bsf`: bitstream filter chain applied to every output stream.
     pub bsf: Option<String>,
@@ -462,6 +482,7 @@ impl CliOptions {
             maps: Vec::new(),
             metadata: Vec::new(),
             stream_metadata: Vec::new(),
+            metadata_map: Vec::new(),
             movflags: Vec::new(),
             bsf: None,
             bsf_video: None,
@@ -929,6 +950,20 @@ pub fn parse_args_from(args: &[String]) -> CliOptions {
                     }
                 }
             }
+            // -map_metadata[:metadata_spec_out] infile[:metadata_spec_in].
+            // This CLI applies global metadata, so only the global specifier
+            // ('g', or none) is accepted.
+            "-map_metadata" | "-map_metadata:g" | "-map_metadata:s" | "-map_metadata:c" => {
+                let value = take_value!(arg);
+                opts.record(scope_at(args, i, input_index), arg, &value);
+                match parse_metadata_map(&value, arg) {
+                    Ok(map) => opts.metadata_map.push(map),
+                    Err(e) => {
+                        opts.fail(e);
+                        return opts;
+                    }
+                }
+            }
             "-movflags" => {
                 let value = take_value!(arg);
                 opts.record(scope_at(args, i, input_index), arg, &value);
@@ -1322,6 +1357,42 @@ pub fn parse_map_spec(spec: &str) -> Result<MapTarget, String> {
         }
         _ => Err(format!("unsupported stream specifier: '{spec}'")),
     }
+}
+
+/// Parse a `-map_metadata` value: `[-]infile[:metadata_spec_in]` where the
+/// specifier is `g` (global), `s` (stream) or `c` (chapter). The option key may
+/// carry the output specifier (`-map_metadata:g`); this CLI only applies
+/// global metadata, so any non-global specifier on either side is rejected.
+pub fn parse_metadata_map(value: &str, option: &str) -> Result<MetadataMap, String> {
+    let key_spec = match option {
+        "-map_metadata:s" => MetadataSpec::Stream,
+        "-map_metadata:c" => MetadataSpec::Chapter,
+        _ => MetadataSpec::Global,
+    };
+    let (file_part, in_spec) = match value.split_once(':') {
+        Some((file, spec)) => (file, Some(spec)),
+        None => (value, None),
+    };
+    let spec = match in_spec {
+        None | Some("") => key_spec,
+        Some("g") => MetadataSpec::Global,
+        Some("s") => MetadataSpec::Stream,
+        Some("c") => MetadataSpec::Chapter,
+        Some(other) => {
+            return Err(format!(
+                "Invalid metadata specifier '{other}' in -map_metadata: '{value}'"
+            ));
+        }
+    };
+    if spec != MetadataSpec::Global {
+        return Err(format!(
+            "Only global metadata mapping is supported (-map_metadata:g): '{option} {value}'"
+        ));
+    }
+    let file: i32 = file_part
+        .parse()
+        .map_err(|_| format!("Invalid input file index in -map_metadata: '{value}'"))?;
+    Ok(MetadataMap { spec, file })
 }
 
 /// Parse a comma-separated `-vf` / `-af` chain into filter instances with
@@ -2016,6 +2087,7 @@ fn print_usage() {
     println!("  -vn / -an / -sn        disable video / audio / subtitle streams");
     println!("  -metadata key=value    set output file metadata");
     println!("  -metadata:s[:t[:i]] key=value  set stream metadata (t=v,a,s,d,t; i=index)");
+    println!("  -map_metadata N        copy global metadata from input file N (-1 to disable)");
     println!("  -movflags +flag        container flags (e.g. +faststart, +frag_keyframe)");
     println!(
         "  -bsf:v <chain>         bitstream filters for video (e.g. extract_extradata=remove=1)"
@@ -3068,6 +3140,76 @@ fn attach_bitstream_filters(
     Ok(())
 }
 
+/// Global metadata to apply to the output, in FFmpeg's order: the mapped
+/// input's tags first, then explicit `-metadata` overrides.
+///
+/// `-map_metadata <infile>` selects one input; a negative index disables the
+/// copy. `default_input` is the input copied when no `-map_metadata` was given
+/// (`Some(0)` for metadata-only outputs such as ffmetadata, `None` for the
+/// normal transcode path, which historically copies no input tags).
+fn mapped_metadata(
+    opts: &CliOptions,
+    inputs: &[InputContext],
+    default_input: Option<usize>,
+) -> oxmpeg_core::Result<Vec<(String, String)>> {
+    let mut metadata = oxmpeg_core::metadata::Metadata::new();
+    let source = match opts.metadata_map.last() {
+        Some(map) if map.file < 0 => None,
+        Some(map) => {
+            let file = map.file as usize;
+            if file >= inputs.len() {
+                return Err(Error::Other(format!(
+                    "Invalid input file index {} while processing metadata maps",
+                    map.file
+                )));
+            }
+            Some(file)
+        }
+        None => default_input,
+    };
+    if let Some(file) = source {
+        for (key, value) in inputs[file].metadata.iter() {
+            metadata.set(key, value);
+        }
+    }
+    // -metadata entries override the copied tags (FFmpeg applies them after
+    // the AV_DICT_DONT_OVERWRITE copy).
+    for (key, value) in &opts.metadata {
+        metadata.set(key, value);
+    }
+    Ok(metadata
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect())
+}
+
+/// Run a metadata-only muxer (`AVFMT_NOSTREAMS`, e.g. ffmetadata): no streams,
+/// no packets. Global metadata comes from `-map_metadata` (default: the first
+/// input) and chapters from the first input that has them.
+fn cmd_mux_metadata_only(
+    opts: &CliOptions,
+    inputs: &[InputContext],
+    output_path: &str,
+    format_name: &str,
+) -> oxmpeg_core::Result<()> {
+    let metadata = mapped_metadata(opts, inputs, Some(0))?;
+    let chapters: &[Chapter] = inputs
+        .iter()
+        .find(|input| !input.chapters.is_empty())
+        .map(|input| input.chapters.as_slice())
+        .unwrap_or(&[]);
+    let output = OutputContext::create_with_metadata_and_chapters(
+        output_path,
+        format_name,
+        &[],
+        &metadata,
+        chapters,
+    )?;
+    output.finish()?;
+    eprintln!("Output: {output_path}");
+    Ok(())
+}
+
 fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Result<()> {
     let output_path = opts.output.as_deref().unwrap();
 
@@ -3148,6 +3290,19 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
             ))
         })?
     };
+
+    // Metadata-only muxers such as ffmetadata have no streams at all
+    // (AVFMT_NOSTREAMS): FFmpeg's default mapping selects nothing for them and
+    // only global metadata and chapters reach the muxer. Do the same here
+    // instead of trying to open encoders for streams the format cannot carry.
+    if format_registry::find_muxer_by_name(&format_name).is_some_and(|factory| {
+        factory
+            .descriptor()
+            .flags
+            .contains(oxmpeg_format::muxer::OutputFormatFlags::NOSTREAMS)
+    }) {
+        return cmd_mux_metadata_only(opts, &inputs, output_path, &format_name);
+    }
 
     // -filter_complex: resolve the graph to the single path this CLI can run
     // and use it in place of -vf/-af (FFmpeg's init_complex_filtergraph() +
@@ -3279,6 +3434,10 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         .find(|i| !i.chapters.is_empty())
         .map(|i| i.chapters.as_slice())
         .unwrap_or(&[]);
+    // -map_metadata selects the input whose global metadata is copied; explicit
+    // -metadata entries override the copied tags. With no mapping only the
+    // -metadata entries apply, as before.
+    let metadata = mapped_metadata(opts, &inputs, None)?;
     // Muxer options (-movflags ...) are applied before the header is written,
     // like FFmpeg's av_dict_set() on the output context.
     let muxer_options: Vec<(String, String)> = if opts.movflags.is_empty() {
@@ -3291,7 +3450,7 @@ fn cmd_transcode(opts: &CliOptions, interrupt: &Interrupt) -> oxmpeg_core::Resul
         &format_name,
         &output_streams,
         &muxer_options,
-        &opts.metadata,
+        &metadata,
         chapters,
     )?;
     attach_bitstream_filters(&mut output, opts, &output_streams)?;
@@ -3464,7 +3623,7 @@ fn cmd_subtitle_images(
             }
             // -ss / -t: skip packets outside the requested window, like the
             // container path in run_pipeline().
-            if let Some(ref w) = window
+            if let Some(w) = &window
                 && let Some(us) = packet_time_us(&packet, &input.streams[idx])
             {
                 if us < w.start_us {
@@ -4757,6 +4916,7 @@ fn media_type_for_codec(id: CodecId) -> MediaType {
         | CodecId::SubSrt
         | CodecId::SubWebvtt
         | CodecId::SubTtml => MediaType::Subtitle,
+        CodecId::Ffmetadata => MediaType::Data,
     }
 }
 
