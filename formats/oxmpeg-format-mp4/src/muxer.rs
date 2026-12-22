@@ -208,6 +208,91 @@ impl TrackState {
     }
 }
 
+/// Length of the NAL unit length field of an avcC sample entry
+/// (`lengthSizeMinusOne + 1`, ISO/IEC 14496-15 5.3.3.1.1), defaulting to 4
+/// when the extradata is not an avcC record.
+fn avcc_length_size(extradata: &[u8]) -> usize {
+    if extradata.len() >= 5 && extradata[0] == 1 {
+        (extradata[4] & 0x03) as usize + 1
+    } else {
+        4
+    }
+}
+
+/// Whether `data` starts with an Annex B start code (`00 00 01` or
+/// `00 00 00 01`).
+fn starts_with_start_code(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
+}
+
+/// Whether `data` is exactly a sequence of length-prefixed NAL units, the
+/// framing an avcC sample entry announces. Used to leave already-conforming
+/// samples alone: a 1-byte NAL (an access unit delimiter, say) prefixed with
+/// a 4-byte length is byte-identical to an Annex B start code.
+fn parses_as_nalff(data: &[u8], length_size: usize) -> bool {
+    let mut pos = 0;
+    let mut count = 0;
+    while pos + length_size <= data.len() {
+        let mut len = 0usize;
+        for &byte in &data[pos..pos + length_size] {
+            len = (len << 8) | byte as usize;
+        }
+        pos += length_size;
+        if len == 0 || pos + len > data.len() {
+            return false;
+        }
+        // NAL header sanity: forbidden_zero_bit clear, a real unit type.
+        if data[pos] & 0x80 != 0 || data[pos] & 0x1f == 0 {
+            return false;
+        }
+        pos += len;
+        count += 1;
+    }
+    pos == data.len() && count > 0
+}
+
+/// Append `nal` with a `length_size`-byte big-endian length prefix, trimming
+/// the trailing zero bytes that Annex B framing leaves before a start code.
+fn push_length_prefixed(out: &mut Vec<u8>, nal: &[u8], length_size: usize) {
+    let mut end = nal.len();
+    while end > 0 && nal[end - 1] == 0 {
+        end -= 1;
+    }
+    let nal = &nal[..end];
+    if nal.is_empty() {
+        return;
+    }
+    let len = (nal.len() as u32).to_be_bytes();
+    out.extend_from_slice(&len[4 - length_size..]);
+    out.extend_from_slice(nal);
+}
+
+/// Re-frame one Annex B access unit as length-prefixed NAL units, the
+/// conversion FFmpeg's mov muxer performs in `mov_write_packet()` via
+/// `ff_nal_parse_units()` (`libavformat/nal.c`): trailing zero bytes of each
+/// NAL unit are dropped and each unit is prefixed with its length.
+fn annexb_to_nalff(data: &[u8], length_size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0;
+    // Start of the NAL unit after the last start code seen.
+    let mut nal_start: Option<usize> = None;
+    while pos + 2 < data.len() {
+        if data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 1 {
+            if let Some(start) = nal_start {
+                push_length_prefixed(&mut out, &data[start..pos], length_size);
+            }
+            pos += 3;
+            nal_start = Some(pos);
+        } else {
+            pos += 1;
+        }
+    }
+    if let Some(start) = nal_start {
+        push_length_prefixed(&mut out, &data[start..], length_size);
+    }
+    out
+}
+
 /// Fragmentation knobs, the subset of FFmpeg's `movflags` that changes the
 /// file layout. Enabling fragmentation switches the muxer to the streaming
 /// layout of `movflags +frag_keyframe+empty_moov`: `ftyp` + `moov` with
@@ -549,7 +634,8 @@ impl Muxer for Mp4Muxer {
         }
 
         let offset = io.tell()?;
-        let data = packet.data.data();
+        let converted = self.h264_sample(track_idx, packet.data.data());
+        let data = converted.as_deref().unwrap_or(packet.data.data());
         io.write_bytes(data)?;
 
         let track = &mut self.tracks[track_idx];
@@ -725,6 +811,20 @@ impl Muxer for Mp4Muxer {
 }
 
 impl Mp4Muxer {
+    /// The sample bytes to write for `track_idx`: H.264 Annex B access units
+    /// are re-framed to the length-prefixed form the avcC sample entry
+    /// announces, like FFmpeg's mov muxer. `None` means the sample is
+    /// already in the right framing.
+    fn h264_sample(&self, track_idx: usize, data: &[u8]) -> Option<Vec<u8>> {
+        let track = &self.tracks[track_idx];
+        if track.codec_id != CodecId::H264 || track.media_type != MediaType::Video {
+            return None;
+        }
+        let length_size = avcc_length_size(&track.extradata);
+        (starts_with_start_code(data) && !parses_as_nalff(data, length_size))
+            .then(|| annexb_to_nalff(data, length_size))
+    }
+
     /// Write one already-converted tx3g sample and record it in the
     /// track's sample tables.
     fn write_subtitle_sample(
@@ -842,7 +942,9 @@ impl Mp4Muxer {
         // FFmpeg defaults to frag_keyframe when fragmenting without a trigger.
         let frag_keyframe =
             options.frag_keyframe || (!options.frag_every_frame && options.frag_size == 0);
-        let data_len = packet.data.data().len() as u64;
+        let converted = self.h264_sample(track_idx, packet.data.data());
+        let data = converted.as_deref().unwrap_or(packet.data.data());
+        let data_len = data.len() as u64;
         let is_key = packet.flags.contains(PacketFlags::KEY);
         let is_video = self.tracks[track_idx].media_type == MediaType::Video;
         let track_pending = !self.tracks[track_idx].frag_samples.is_empty();
@@ -876,7 +978,7 @@ impl Mp4Muxer {
         let track = &mut self.tracks[track_idx];
         track.start_dts.get_or_insert(dts);
         track.frag_samples.push(FragSample {
-            data: packet.data.data().to_vec(),
+            data: data.to_vec(),
             dts,
             duration,
             cts,
@@ -2537,6 +2639,70 @@ mod tests {
             .collect();
         assert_eq!(types, vec!["ftyp", "mdat", "moov"]);
         assert!(!data.windows(4).any(|w| w == b"sidx"));
+    }
+
+    /// The H.264 encoder emits Annex B access units while the avcC sample
+    /// entry announces length-prefixed NAL units. The muxer re-frames them,
+    /// like FFmpeg's mov muxer, so a decoder that trusts the avcC framing can
+    /// read the samples back.
+    #[test]
+    fn test_h264_annexb_samples_are_reframed_as_nalff() {
+        let stream = Stream::new(0, test_h264_params());
+        let mut muxer = Mp4Muxer::new();
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut io = BufferedIo::new(Box::new(SharedSeekableWriter {
+            data: sink.clone(),
+            pos: 0,
+        }));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        let annexb = [
+            0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E, // SPS
+            0, 0, 0, 1, 0x68, 0xCE, // PPS
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, // IDR with a trailing zero
+        ];
+        muxer
+            .write_packet(&mut io, &test_packet(0, 0, 0, 1, true, &annexb))
+            .unwrap();
+        // A sample already in NALFF form (a 1-byte AUD) is left alone: its
+        // bytes are indistinguishable from an Annex B start code.
+        let nalff = [0, 0, 0, 1, 0x09];
+        muxer
+            .write_packet(&mut io, &test_packet(0, 1, 1, 1, false, &nalff))
+            .unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        let data = sink.lock().unwrap().clone();
+
+        let (_, packets) = demux_bytes(&data, "annexb_reframe");
+        assert_eq!(packets.len(), 2);
+        assert_eq!(
+            packets[0].data.data(),
+            &[
+                0, 0, 0, 4, 0x67, 0x42, 0xC0, 0x1E, // SPS, trailing zero trimmed
+                0, 0, 0, 2, 0x68, 0xCE, // PPS
+                0, 0, 0, 3, 0x65, 0x88, 0x84, // IDR
+            ]
+        );
+        assert_eq!(packets[1].data.data(), nalff);
+    }
+
+    /// The fragmented path buffers samples before writing them, so it must
+    /// re-frame them at buffering time as well.
+    #[test]
+    fn test_h264_fragmented_annexb_samples_are_reframed() {
+        let stream = Stream::new(0, test_h264_params());
+        let packets = vec![test_packet(0, 0, 0, 1, true, &[0, 0, 0, 1, 0x65, 0x88])];
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+        let (_, demuxed) = demux_bytes(&data, "annexb_frag_reframe");
+        assert_eq!(demuxed.len(), 1);
+        assert_eq!(demuxed[0].data.data(), &[0, 0, 0, 2, 0x65, 0x88]);
     }
 
     // ------------------------------------------------------------------
