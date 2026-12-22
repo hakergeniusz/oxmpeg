@@ -118,6 +118,8 @@ use oxmpeg_codec_hevc_ps as _;
 use oxmpeg_codec_hevc_refs as _;
 #[cfg(feature = "pcm")]
 use oxmpeg_codec_pcm as _;
+#[cfg(feature = "tiff")]
+use oxmpeg_codec_tiff as _;
 #[cfg(feature = "vp8")]
 use oxmpeg_codec_vp8 as _;
 #[cfg(feature = "aac-encoder")]
@@ -168,6 +170,8 @@ use oxmpeg_codec_webp as _;
 use oxmpeg_ffv1_oxideav as _;
 #[cfg(feature = "au")]
 use oxmpeg_format_au as _;
+#[cfg(feature = "tiff")]
+use oxmpeg_format_tiff as _;
 #[cfg(feature = "voc")]
 use oxmpeg_format_voc as _;
 #[cfg(feature = "mpeg4-oxideav")]

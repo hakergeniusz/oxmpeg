@@ -118,6 +118,8 @@ oxmpeg-codec-hevc = { workspace = true }
 oxmpeg-format-hevc = { workspace = true }
 oxmpeg-codec-png = { workspace = true }
 oxmpeg-format-png = { workspace = true }
+oxmpeg-codec-tiff = { workspace = true }
+oxmpeg-format-tiff = { workspace = true }
 oxmpeg-codec-dvdsub = { workspace = true }
 oxmpeg-codec-pgs = { workspace = true }
 oxmpeg-format-sup-demux = { workspace = true }

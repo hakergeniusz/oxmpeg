@@ -118,6 +118,8 @@ members = [
     "codecs/oxmpeg-codec-vc1",
     "codecs/oxmpeg-codec-png",
     "formats/oxmpeg-format-png",
+    "codecs/oxmpeg-codec-tiff",
+    "formats/oxmpeg-format-tiff",
     "codecs/oxmpeg-codec-dvdsub",
     "codecs/oxmpeg-codec-gif",
     "formats/oxmpeg-format-gif",
@@ -299,6 +301,8 @@ oxmpeg-codec-png = { path = "codecs/oxmpeg-codec-png", version = "0.4.0" }
 oxmpeg-codec-dvdsub = { path = "codecs/oxmpeg-codec-dvdsub", version = "0.4.0" }
 oxmpeg-codec-dvbsub = { path = "codecs/oxmpeg-codec-dvbsub", version = "0.4.0" }
 oxmpeg-format-png = { path = "formats/oxmpeg-format-png", version = "0.4.0" }
+oxmpeg-codec-tiff = { path = "codecs/oxmpeg-codec-tiff", version = "0.4.0" }
+oxmpeg-format-tiff = { path = "formats/oxmpeg-format-tiff", version = "0.4.0" }
 oxmpeg-codec-pgs = { path = "codecs/oxmpeg-codec-pgs", version = "0.4.0" }
 oxmpeg-format-sup-demux = { path = "formats/oxmpeg-format-sup-demux", version = "0.4.0" }
 oxmpeg-limits = { path = "crates/oxmpeg-limits", version = "0.4.0" }
