@@ -7,6 +7,7 @@ use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::sample_format::SampleFormat;
@@ -19,7 +20,7 @@ use crate::demux::{
     W64_GUID_DATA, W64_GUID_FACT, W64_GUID_FMT, W64_GUID_RIFF, W64_GUID_WAVE, WavDemuxerFactory,
 };
 use crate::w64::W64Muxer;
-use crate::{DISP_KEY, INST_KEY, Rf64Mode, WavMuxer, encode_hex};
+use crate::{BEXT_RAW_KEY, DISP_KEY, INST_KEY, Rf64Mode, WavMuxer, encode_hex};
 
 fn temp_path(name: &str) -> PathBuf {
     temp_path_ext(name, "wav")
@@ -1158,6 +1159,57 @@ fn inst_chunk_round_trips_through_demux_and_mux() {
 }
 
 #[test]
+fn bext_roundtrip_is_byte_identical() {
+    use crate::test_util::{bext_payload, find_bext_chunk, riff_wav_with_chunk_pad};
+
+    let payload = bext_payload();
+    // An odd payload exercises the RIFF pad byte.
+    assert!(!payload.len().is_multiple_of(2));
+    let pcm = test_pcm();
+    // A non-zero pad byte proves the chunk is copied verbatim.
+    let src = riff_wav_with_chunk_pad(b"bext", &payload, &pcm, 0xAB);
+
+    let in_path = temp_path("bext-in");
+    std::fs::write(&in_path, &src).unwrap();
+    let (header, demuxed) = demux_file(&in_path);
+    assert_eq!(demuxed, pcm);
+    assert_eq!(header.metadata.get("description"), Some("Broadcast test"));
+    assert_eq!(header.metadata.get("time_reference"), Some("123456789"));
+
+    let out_path = temp_path("bext-out");
+    let mut muxer = WavMuxer::new();
+    for (key, value) in header.metadata.iter() {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    mux_to_file(&mut muxer, &out_path, &demuxed);
+
+    let out = std::fs::read(&out_path).unwrap();
+    let src_chunk = find_bext_chunk(&src).unwrap();
+    let out_chunk = find_bext_chunk(&out).unwrap();
+    assert_eq!(out_chunk, src_chunk);
+    assert_eq!(*out_chunk.last().unwrap(), 0xAB);
+
+    // The re-emitted file still yields the same metadata and PCM.
+    let (header2, pcm2) = demux_file(&out_path);
+    assert_eq!(pcm2, pcm);
+    for key in [
+        "description",
+        "originator",
+        "originator_reference",
+        "origination_date",
+        "origination_time",
+        "time_reference",
+        "umid",
+        "coding_history",
+    ] {
+        assert_eq!(header2.metadata.get(key), header.metadata.get(key), "{key}");
+    }
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
 fn no_inst_output_is_byte_identical() {
     let pcm = test_pcm();
     let first_path = temp_path("no-inst-first");
@@ -1191,4 +1243,45 @@ fn inst_metadata_must_be_hex() {
     assert!(muxer.set_metadata(INST_KEY, "00FF").is_ok());
     assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
     assert!(muxer.set_metadata("title", "not hex").is_ok());
+}
+
+#[test]
+fn mux_without_bext_metadata_writes_no_bext() {
+    use crate::test_util::find_bext_chunk;
+
+    let pcm = test_pcm();
+    let plain_path = temp_path("plain-cmp");
+    mux_to_file(&mut WavMuxer::new(), &plain_path, &pcm);
+
+    let meta_path = temp_path("meta-only");
+    let mut muxer = WavMuxer::new();
+    muxer.set_metadata("title", "Example").unwrap();
+    mux_to_file(&mut muxer, &meta_path, &pcm);
+
+    let plain = std::fs::read(&plain_path).unwrap();
+    let with_meta = std::fs::read(&meta_path).unwrap();
+    assert!(find_bext_chunk(&with_meta).is_none());
+    // Metadata that is not a raw bext leaves the output untouched.
+    assert_eq!(plain, with_meta);
+
+    let _ = std::fs::remove_file(&plain_path);
+    let _ = std::fs::remove_file(&meta_path);
+}
+
+#[test]
+fn malformed_bext_raw_is_rejected() {
+    let path = temp_path("bad-bext");
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+
+    for value in ["zz", "00", "bext00000001"] {
+        let stream = Stream::new(0, test_params());
+        let mut muxer = WavMuxer::new();
+        muxer.set_metadata(BEXT_RAW_KEY, value).unwrap();
+        assert_eq!(
+            muxer.write_header(&mut io, &[stream]).unwrap_err(),
+            Error::InvalidData,
+            "{value}"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
 }
