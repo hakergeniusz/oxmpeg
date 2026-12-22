@@ -19,7 +19,7 @@ use oxmpeg_format::registry::{
     DemuxerFactory, MuxerFactory, find_muxer_by_name, guess_muxer_by_extension, muxers,
 };
 
-use crate::crc::page_crc;
+use crate::crc::{ogg_crc_reference, page_crc};
 use crate::demuxer::OggDemuxerFactory;
 use crate::muxer::{OggMuxer, OggMuxerFactory, opus_headers, vorbis_headers};
 use crate::page::{PAGE_FLAG_BOS, PAGE_FLAG_CONT, PAGE_FLAG_EOS};
@@ -253,7 +253,17 @@ fn parse_pages(data: &[u8]) -> Vec<ParsedPage> {
 
         let mut raw = data[at..at + 27 + nsegs + body_len].to_vec();
         raw[22..26].fill(0);
+        // FFmpeg interprets the four CRC bytes big-endian, while the Ogg
+        // specification stores the standard CRC little-endian. Both must
+        // hold; the second check uses a bit-by-bit implementation written
+        // from the specification rather than this crate's table.
         assert_eq!(page_crc(&raw), crc, "CRC mismatch on page {sequence}");
+        let stored_le = u32::from_le_bytes(data[at + 22..at + 26].try_into().unwrap());
+        assert_eq!(
+            ogg_crc_reference(&raw),
+            stored_le,
+            "spec CRC mismatch on page {sequence}"
+        );
 
         pages.push(ParsedPage {
             flags,
