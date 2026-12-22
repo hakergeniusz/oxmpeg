@@ -2987,6 +2987,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct TrafSummary {
         track_id: u32,
+        tfhd_flags: u32,
         base_data_offset: Option<u64>,
         default_duration: u32,
         default_size: u32,
@@ -3009,6 +3010,7 @@ mod tests {
                 b"tfhd" => {
                     let flags =
                         u32::from_be_bytes(data[body..body + 4].try_into().unwrap()) & 0x00FF_FFFF;
+                    t.tfhd_flags = flags;
                     t.track_id = u32::from_be_bytes(data[body + 4..body + 8].try_into().unwrap());
                     let mut off = body + 8;
                     if flags & 0x000001 != 0 {
@@ -3208,6 +3210,71 @@ mod tests {
                 assert_eq!(*size, payloads[i].len());
             }
         }
+    }
+
+    /// tfhd defaults are written only when the trun does not carry the value
+    /// for every sample: a per-sample table shadows its default, while
+    /// first_sample_flags still leaves the default for the remaining samples.
+    #[test]
+    fn test_fragment_tfhd_defaults_elided_when_trun_covers_them() {
+        let stream = Stream::new(0, test_h264_params());
+        let payloads = [vec![0x40; 40], vec![0x41; 41], vec![0x42; 42]];
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| test_packet(0, i as i64, i as i64, 1, i == 0, p))
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let frags = fragmented_structure(&data);
+        let traf = &frags[0].trafs[0];
+        // Constant durations keep the duration default...
+        assert_eq!(traf.tfhd_flags & 0x000008, 0x000008);
+        // ...varying sizes are fully covered by the trun size table...
+        assert_eq!(traf.tfhd_flags & 0x000010, 0);
+        // ...and a differing first sample still falls back to the flags
+        // default after its first_sample_flags entry.
+        assert_eq!(traf.tfhd_flags & 0x000020, 0x000020);
+        assert_eq!(traf.first_sample_flags, Some(0x0200_0000));
+        assert_eq!(traf.sample_sizes, vec![40, 41, 42]);
+
+        // The values a demuxer reconstructs are unchanged.
+        let (_, out) = demux_bytes(&data, "defaults_elided");
+        assert_eq!(out.len(), payloads.len());
+        for (i, pkt) in out.iter().enumerate() {
+            assert_eq!(pkt.data.data(), payloads[i].as_slice());
+            assert_eq!(pkt.flags.contains(PacketFlags::KEY), i == 0);
+        }
+    }
+
+    /// A fragment holding one video sample uses that sample's flags as the
+    /// tfhd default instead of writing a first_sample_flags entry that only
+    /// restates it.
+    #[test]
+    fn test_single_sample_fragment_uses_its_flags_as_default() {
+        let stream = Stream::new(0, test_h264_params());
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_every_frame: true,
+                ..Default::default()
+            },
+            &[test_packet(0, 0, 0, 1, true, &[0x50; 32])],
+        );
+
+        let frags = fragmented_structure(&data);
+        let traf = &frags[0].trafs[0];
+        assert_eq!(traf.default_flags, 0x0200_0000);
+        assert_eq!(traf.first_sample_flags, None);
+        assert_eq!(traf.sample_flags, vec![0x0200_0000]);
     }
 
     /// Audio-only `frag_size`: a fragment may be exactly `frag_size` bytes but
