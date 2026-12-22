@@ -320,7 +320,20 @@ The project is licensed under `LGPL-2.1-or-later`; see [COPYING.LGPLv2.1](COPYIN
 
 ## Credits
 
-- FFmpeg contributors: the original C implementations and FATE reference behavior.
-- Original oxmpeg contributors: the workspace design and initial Rust translation.
-- OxiMedia / COOLJAPAN OU (Team Kitasan): allocation guard helpers in `crates/oxmpeg-limits`.
-- All development in this fork: OpenCode.
+- **FFmpeg contributors**: the reference implementation. Most codec, format and
+  filter code here is a Rust translation of FFmpeg's C sources, and the FATE
+  vectors define bit-exact parity.
+- **[sharifhsn/wedeo](https://github.com/sharifhsn/wedeo)**: the upstream
+  project this fork started from (originally published as "Wedeo"). The
+  workspace layout, core traits, registry pattern and verification harness came
+  from it. This fork is [hakergeniusz/oxmpeg](https://github.com/hakergeniusz/oxmpeg).
+- **OxiMedia / COOLJAPAN OU (Team Kitasan)**: allocation guard helpers in
+  `crates/oxmpeg-limits` (Apache-2.0).
+- **Third-party Rust crates**: Symphonia (MPL-2.0), rav1d and rav1e
+  (BSD-2-Clause), rusty_h264 (BSD-2-Clause), rusty-opus and vorbis-enc
+  (BSD-3-Clause), the oxideav codecs (MIT), rubato (MIT), dcv-color-primitives
+  (MIT-0), bitflags and inventory (MIT OR Apache-2.0), tracing (MIT).
+  [CREDITS.md](CREDITS.md) lists every dependency with its license and
+  integration point.
+
+Development in this fork is AI-assisted, primarily with OpenCode.
