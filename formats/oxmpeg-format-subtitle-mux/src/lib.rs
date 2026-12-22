@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
-//! Raw subtitle muxers: SubRip (SRT), WebVTT and ASS/SSA.
+//! Raw subtitle muxers: SubRip (SRT), WebVTT, ASS/SSA and TTML.
 //!
-//! Translated from FFmpeg's `libavformat/srtenc.c`, `libavformat/webvttenc.c`
-//! and `libavformat/assenc.c`. Each muxer takes text subtitle packets (a text
-//! payload plus pts/duration) and writes the plain text format.
+//! Translated from FFmpeg's `libavformat/srtenc.c`, `libavformat/webvttenc.c`,
+//! `libavformat/assenc.c` and `libavformat/ttmlenc.c`. Each muxer takes text
+//! subtitle packets (a text payload plus pts/duration) and writes the plain
+//! text format. The TTML muxer additionally escapes the payload as XML and
+//! turns line breaks into `<br/>`.
 //!
 //! Packet timestamps arrive in the stream time base. FFmpeg's muxing core
 //! rescales them after `write_header()` calls `avpriv_set_pts_info()`, so the
@@ -14,14 +16,16 @@
 //! subtitle output path yet, so it does not link this crate; callers reach
 //! the muxers directly through
 //! [`OutputContext`](oxmpeg_format::context::OutputContext) with the format
-//! names `srt`, `webvtt` or `ass`.
+//! names `srt`, `webvtt`, `ass` or `ttml`.
 
 mod ass;
 mod srt;
+mod ttml;
 mod webvtt;
 
 pub use ass::AssMuxer;
 pub use srt::SrtMuxer;
+pub use ttml::TtmlMuxer;
 pub use webvtt::WebVttMuxer;
 
 use oxmpeg_core::rational::{Rational, rescale_q};
