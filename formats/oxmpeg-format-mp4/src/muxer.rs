@@ -4438,6 +4438,131 @@ mod tests {
         &data[pos + 4..pos - 4 + size]
     }
 
+    /// stss lists exactly the sync samples, 1-indexed in decode order, and is
+    /// omitted when every sample is a sync sample: mov_write_stss_tag() is
+    /// only called when `has_keyframes < entry`, because an absent stss means
+    /// all samples are sync (ISO/IEC 14496-12 8.6.6).
+    #[test]
+    fn test_stss_sync_samples_and_omission() {
+        // Mux `count` packets in decode order (I B B P I ...) with the given
+        // 0-based keyframe positions and return the MP4 bytes.
+        let mux = |path: &str, keys: &[usize], count: usize| -> Vec<u8> {
+            let stream = Stream::new(0, test_h264_params());
+            let mut muxer = Mp4Muxer::new();
+            let file_io = FileIo::create(path).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            muxer.write_header(&mut io, &[stream]).unwrap();
+            // Composition order 0 2 3 1 4 proves B-frame reordering without
+            // changing which samples are keyframes.
+            let pts_order = [0i64, 2, 3, 1, 4];
+            for i in 0..count {
+                let mut pkt = Packet::new();
+                pkt.data = Buffer::from_slice(&[0xABu8; 16]);
+                pkt.stream_index = 0;
+                pkt.pts = pts_order.get(i).copied().unwrap_or(i as i64);
+                pkt.dts = i as i64;
+                pkt.duration = 1;
+                if keys.contains(&i) {
+                    pkt.flags = PacketFlags::KEY;
+                }
+                muxer.write_packet(&mut io, &pkt).unwrap();
+            }
+            muxer.write_trailer(&mut io).unwrap();
+            drop(io);
+            let data = std::fs::read(path).unwrap();
+            std::fs::remove_file(path).ok();
+            data
+        };
+
+        let entries = |data: &[u8]| -> Vec<u32> {
+            let payload = find_box_payload(data, b"stss");
+            assert_eq!(&payload[..4], &[0, 0, 0, 0], "stss version 0, flags 0");
+            let count = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+            let entries: Vec<u32> = payload[8..]
+                .chunks_exact(4)
+                .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(count, entries.len(), "stss entry_count");
+            entries
+        };
+
+        // B-frame stream with keyframes at decode positions 1 and 5.
+        let with_b = mux("/tmp/oxmpeg_test_stss_b.mp4", &[0, 4], 5);
+        assert_eq!(entries(&with_b), vec![1, 5]);
+
+        // All-key stream: no stss at all.
+        let all_key = mux("/tmp/oxmpeg_test_stss_allkey.mp4", &[0, 1, 2, 3, 4], 5);
+        assert!(
+            !all_key.windows(4).any(|w| w == b"stss"),
+            "all-key track must omit stss"
+        );
+
+        // Our demuxer turns stss back into packet KEY flags, and treats an
+        // absent stss as "every sample is sync".
+        let (_, b_packets) = demux_bytes(&with_b, "stss_b");
+        assert_eq!(
+            b_packets
+                .iter()
+                .map(|p| p.flags.contains(PacketFlags::KEY))
+                .collect::<Vec<_>>(),
+            vec![true, false, false, false, true]
+        );
+        let (_, all_packets) = demux_bytes(&all_key, "stss_allkey");
+        assert!(
+            all_packets
+                .iter()
+                .all(|p| p.flags.contains(PacketFlags::KEY))
+        );
+
+        // FFmpeg's demuxer reads the same stss: packet K flags match. (Frame
+        // key_frame flags come from the decoder and need a decodable stream;
+        // the packet flags are the direct stss mapping.) `noparse` disables the
+        // H.264 parser so the flags come from stss alone and not from the
+        // synthetic payloads.
+        for (data, expected, name) in [
+            (
+                &with_b,
+                vec![true, false, false, false, true],
+                "oxmpeg_test_stss_probe_b.mp4",
+            ),
+            (
+                &all_key,
+                vec![true, true, true, true, true],
+                "oxmpeg_test_stss_probe_allkey.mp4",
+            ),
+        ] {
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, data).unwrap();
+            let output = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-fflags",
+                    "noparse",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "packet=flags",
+                    "-of",
+                    "csv=p=0",
+                    path.to_str().unwrap(),
+                ])
+                .output();
+            std::fs::remove_file(&path).ok();
+            let Ok(result) = output else { continue }; // ffprobe not installed
+            assert!(
+                result.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let flags: Vec<bool> = String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .map(|line| line.starts_with('K'))
+                .collect();
+            assert_eq!(flags, expected, "ffprobe packet flags for {name}");
+        }
+    }
+
     /// sdtp carries FFmpeg's sample dependency types (mov_write_sdtp_tag):
     /// sync samples are independent, disposable packets (B frames) are
     /// marked as not depended on, and the box is omitted when nothing is
