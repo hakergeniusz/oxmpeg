@@ -3905,8 +3905,11 @@ version = "0.4.0"
 dependencies = [
  "inventory",
  "oxmpeg-codec",
+ "oxmpeg-codec-flac-native",
  "oxmpeg-core",
+ "oxmpeg-encoder-flac",
  "oxmpeg-format",
+ "oxmpeg-format-wav",
  "tracing",
 ]
 
