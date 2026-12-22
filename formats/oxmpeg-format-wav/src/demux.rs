@@ -27,7 +27,7 @@ use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::debug;
 
-use crate::{DISP_KEY, INST_KEY, encode_hex};
+use crate::{DISP_KEY, INST_KEY, RIFF_INFO_CONV, encode_hex};
 
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_ADPCM: u16 = 0x0002;
@@ -73,6 +73,8 @@ enum ChunkKind {
     Fact,
     Disp,
     Inst,
+    /// RIFF `LIST` chunk, whose `INFO` sub-chunks carry metadata.
+    List,
     Other,
 }
 
@@ -381,6 +383,67 @@ fn field_u32(data: &[u8], offset: usize, big_endian: bool) -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
+// RIFF INFO metadata (libavformat/riffdec.c, libavformat/wavdec.c)
+// ---------------------------------------------------------------------------
+
+/// `ff_read_riff_info()`: read `INFO` sub-chunks for the next `size` bytes
+/// into `metadata`. Keys stay native here; [`riff_info_to_generic`] applies
+/// FFmpeg's `ff_riff_info_conv` afterwards, like wav_read_header().
+///
+/// The function is deliberately lenient: wavdec.c ignores the return value,
+/// so a truncated or bogus sub-chunk just ends the metadata scan.
+fn read_riff_info(io: &mut BufferedIo, size: u64, metadata: &mut Metadata) -> Result<()> {
+    let end = io.tell()?.saturating_add(size);
+    loop {
+        let cur = io.tell()?;
+        // tag + size
+        if cur.saturating_add(8) > end {
+            break;
+        }
+        let tag = match read_tag(io) {
+            Ok(tag) => tag,
+            Err(_) => break,
+        };
+        let chunk_size = match io.read_u32le() {
+            Ok(size) => size,
+            Err(_) => break,
+        };
+        let pos = io.tell()?;
+        if u64::from(chunk_size) > end.saturating_sub(pos) {
+            break;
+        }
+        // chunk_size += chunk_size & 1
+        let padded = u64::from(chunk_size) + u64::from(chunk_size & 1);
+        let mut value = io.read_up_to(padded as usize)?;
+        value.truncate(chunk_size as usize);
+        // if (!chunk_code) ... continue;
+        if tag == [0; 4] {
+            continue;
+        }
+        let key = String::from_utf8_lossy(&tag).into_owned();
+        // av_dict_set() stores a C string: stop at the first NUL.
+        let value = value.split(|b| *b == 0).next().unwrap_or(&value);
+        metadata.set(key, String::from_utf8_lossy(value).into_owned());
+    }
+    Ok(())
+}
+
+/// `ff_metadata_conv_ctx(s, NULL, ff_riff_info_conv)`: rename native INFO
+/// tags to their generic metadata keys ("INAM" -> "title", ...). Tags not in
+/// the conversion table are kept as-is.
+fn riff_info_to_generic(metadata: &Metadata) -> Metadata {
+    let mut out = Metadata::new();
+    for (key, value) in metadata.iter() {
+        let key = RIFF_INFO_CONV
+            .iter()
+            .find(|(native, _)| native.eq_ignore_ascii_case(key))
+            .map_or(key, |(_, generic)| *generic);
+        out.set(key, value);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Demuxer state
 // ---------------------------------------------------------------------------
 
@@ -666,6 +729,8 @@ impl Demuxer for WavDemuxer {
                     b"fact" => ChunkKind::Fact,
                     b"DISP" => ChunkKind::Disp,
                     b"inst" => ChunkKind::Inst,
+                    // wavdec.c accepts both cases of the LIST tag.
+                    b"LIST" | b"list" => ChunkKind::List,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -785,6 +850,18 @@ impl Demuxer for WavDemuxer {
                 {
                     metadata.set(DISP_KEY, encode_hex(&data));
                 }
+            } else if kind == ChunkKind::List {
+                // wavdec.c: LIST 'INFO' carries metadata. The list type and
+                // the INFO sub-chunk fields are read little-endian even for
+                // RIFX, exactly like avio_rl32()/ff_read_riff_info().
+                if payload_size < 4 {
+                    return Err(Error::InvalidData);
+                }
+                let list_type = io.read_u32le()?;
+                if list_type == u32::from_le_bytes(*b"INFO") {
+                    // wavdec.c ignores the ff_read_riff_info() return value.
+                    read_riff_info(io, payload_size - 4, &mut metadata)?;
+                }
             }
 
             // Seek/skip to the next chunk (chunks are word/8-byte aligned).
@@ -891,7 +968,7 @@ impl Demuxer for WavDemuxer {
         let duration = stream.duration;
         Ok(DemuxerHeader {
             streams: vec![stream],
-            metadata,
+            metadata: riff_info_to_generic(&metadata),
             duration,
             start_time: 0,
             chapters: Vec::new(),
@@ -1130,6 +1207,94 @@ mod tests {
             .iter()
             .flat_map(|p| p.data.data().to_vec())
             .collect()
+    }
+
+    /// A RIFF/WAVE file with `extra` chunks between fmt and data.
+    fn make_riff(pcm: &[u8], fmt: &[u8], extra: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        body.extend_from_slice(fmt);
+        body.extend_from_slice(extra);
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        body.extend_from_slice(pcm);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// One INFO sub-chunk as written by `ff_riff_write_info_tag()`.
+    fn info_tag(tag: &[u8; 4], value: &[u8]) -> Vec<u8> {
+        let len = value.len() + 1;
+        let mut out = Vec::new();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        out.extend_from_slice(value);
+        out.push(0);
+        if len & 1 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn list_info_chunks_populate_metadata() {
+        let pcm = test_pcm();
+
+        let mut info = Vec::from(*b"INFO");
+        // Odd payload ("Hi" + NUL = 3) exercises the pad byte.
+        info.extend(info_tag(b"INAM", b"Hi"));
+        info.extend(info_tag(b"IART", b"Someone"));
+        // Unknown tags are kept under their native key.
+        info.extend(info_tag(b"IXXX", b"kept"));
+        // ITRK converts to "track" like IPRT.
+        info.extend(info_tag(b"ITRK", b"3"));
+
+        let mut extra = Vec::new();
+        extra.extend_from_slice(b"LIST");
+        extra.extend_from_slice(&(info.len() as u32).to_le_bytes());
+        extra.extend_from_slice(&info);
+
+        // A non-INFO LIST (cue labels) must not leak into metadata.
+        let adtl = {
+            let mut payload = Vec::from(*b"adtl");
+            payload.extend(info_tag(b"labl", b"label"));
+            payload
+        };
+        extra.extend_from_slice(b"LIST");
+        extra.extend_from_slice(&(adtl.len() as u32).to_le_bytes());
+        extra.extend_from_slice(&adtl);
+
+        let bytes = make_riff(&pcm, &pcm_fmt(2, 48000, 16, 0), &extra);
+        let (header, packets) = demux_bytes(&bytes);
+        assert_eq!(collect_pcm(&packets), pcm);
+        // wavdec.c applies ff_riff_info_conv on read.
+        assert_eq!(header.metadata.get("title"), Some("Hi"));
+        assert_eq!(header.metadata.get("artist"), Some("Someone"));
+        assert_eq!(header.metadata.get("track"), Some("3"));
+        assert_eq!(header.metadata.get("IXXX"), Some("kept"));
+        assert_eq!(header.metadata.get("labl"), None);
+        assert_eq!(header.metadata.len(), 4);
+    }
+
+    #[test]
+    fn lowercase_list_info_is_read() {
+        let pcm = test_pcm();
+        let mut info = Vec::from(*b"INFO");
+        info.extend(info_tag(b"INAM", b"lower"));
+        let mut extra = Vec::new();
+        extra.extend_from_slice(b"list");
+        extra.extend_from_slice(&(info.len() as u32).to_le_bytes());
+        extra.extend_from_slice(&info);
+
+        let bytes = make_riff(&pcm, &pcm_fmt(2, 48000, 16, 0), &extra);
+        let (header, _) = demux_bytes(&bytes);
+        assert_eq!(header.metadata.get("title"), Some("lower"));
     }
 
     /// Build a Sony Wave64 file with fmt and data GUID chunks.

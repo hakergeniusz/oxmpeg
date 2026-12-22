@@ -8,6 +8,7 @@ use oxmpeg_core::buffer::Buffer;
 use oxmpeg_core::channel_layout::ChannelLayout;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::metadata::Metadata;
 use oxmpeg_core::packet::Packet;
 use oxmpeg_core::sample_format::SampleFormat;
 use oxmpeg_format::demuxer::{DemuxerHeader, Stream};
@@ -1191,4 +1192,180 @@ fn inst_metadata_must_be_hex() {
     assert!(muxer.set_metadata(INST_KEY, "00FF").is_ok());
     assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
     assert!(muxer.set_metadata("title", "not hex").is_ok());
+}
+
+// --- LIST INFO metadata ----------------------------------------------------
+
+/// Metadata covering every INFO tag this task cares about. "track" goes
+/// through `ff_riff_info_conv` to IPRT (the first table entry mapping it),
+/// "encoder" to ISFT, exactly like FFmpeg's `ff_riff_write_info()`.
+fn test_metadata() -> Metadata {
+    let mut metadata = Metadata::new();
+    for (key, value) in [
+        ("title", "Oxmpeg Title"),
+        ("artist", "Oxmpeg Artist"),
+        ("comment", "A comment"),
+        ("encoder", "oxmpeg-test"),
+        ("date", "2026-12-22"),
+        ("album", "Test Album"),
+        ("track", "7"),
+        ("genre", "Test Genre"),
+    ] {
+        metadata.set(key, value);
+    }
+    metadata
+}
+
+/// One `ff_riff_write_info_tag()` sub-chunk: NUL terminated, padded to even.
+fn info_tag(tag: &[u8; 4], value: &str) -> Vec<u8> {
+    let len = value.len() + 1;
+    let mut out = Vec::new();
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
+    out.push(0);
+    if len & 1 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+fn mux_metadata(metadata: &Metadata, path: &Path, pcm: &[u8]) {
+    let mut muxer = WavMuxer::new();
+    for (key, value) in metadata.iter() {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    mux_to_file(&mut muxer, path, pcm);
+}
+
+#[test]
+fn list_info_metadata_round_trips() {
+    let path = temp_path("list-info");
+    let pcm = test_pcm();
+    let metadata = test_metadata();
+    mux_metadata(&metadata, &path, &pcm);
+
+    let bytes = std::fs::read(&path).unwrap();
+    // LIST INFO sits between fmt and data, like wavenc.c.
+    let list = bytes.windows(4).position(|w| w == b"LIST").expect("LIST");
+    let data = bytes.windows(4).position(|w| w == b"data").expect("data");
+    assert!(
+        12 < list && list < data,
+        "LIST position {list} vs data {data}"
+    );
+    assert_eq!(&bytes[list + 8..list + 12], b"INFO");
+
+    // riff_tags order with the ff_riff_info_conv mapping applied. IPRT is
+    // what FFmpeg writes for "track"; odd value lengths exercise the pad.
+    let mut expected = Vec::from(*b"INFO");
+    expected.extend(info_tag(b"IART", "Oxmpeg Artist"));
+    expected.extend(info_tag(b"ICMT", "A comment"));
+    expected.extend(info_tag(b"ICRD", "2026-12-22"));
+    expected.extend(info_tag(b"IGNR", "Test Genre"));
+    expected.extend(info_tag(b"INAM", "Oxmpeg Title"));
+    expected.extend(info_tag(b"IPRD", "Test Album"));
+    expected.extend(info_tag(b"IPRT", "7"));
+    expected.extend(info_tag(b"ISFT", "oxmpeg-test"));
+    let size = u32_at(&bytes, list + 4) as usize;
+    assert_eq!(&bytes[list + 8..list + 8 + size], expected.as_slice());
+
+    // The trailer's RIFF size covers the LIST chunk too.
+    assert_eq!(u32_at(&bytes, 4) as u64, bytes.len() as u64 - 8);
+
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(demuxed, pcm);
+    // wavdec.c converts the native tags back to generic keys.
+    for (key, value) in metadata.iter() {
+        assert_eq!(header.metadata.get(key), Some(value), "{key}");
+    }
+    assert_eq!(header.metadata.len(), metadata.len());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn native_info_keys_are_written_as_is() {
+    // ITRK is a real RIFF INFO tag even though ff_riff_info_conv maps
+    // "track" to IPRT first; a caller passing the native key gets it.
+    let path = temp_path("list-info-native");
+    let pcm = test_pcm();
+    let mut metadata = Metadata::new();
+    metadata.set("INAM", "Native Title");
+    metadata.set("ITRK", "9");
+    mux_metadata(&metadata, &path, &pcm);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.windows(4).any(|w| w == b"INAM"));
+    assert!(bytes.windows(4).any(|w| w == b"ITRK"));
+    assert!(!bytes.windows(4).any(|w| w == b"IPRT"));
+
+    let (header, _) = demux_file(&path);
+    assert_eq!(header.metadata.get("title"), Some("Native Title"));
+    assert_eq!(header.metadata.get("track"), Some("9"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn no_metadata_output_stays_byte_identical() {
+    let path = temp_path("no-metadata");
+    let pcm = test_pcm();
+    mux_to_file(&mut WavMuxer::new(), &path, &pcm);
+    let bytes = std::fs::read(&path).unwrap();
+
+    // The canonical 44-byte header, with no LIST chunk in between.
+    let mut expected = Vec::new();
+    expected.extend_from_slice(b"RIFF");
+    expected.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    expected.extend_from_slice(b"WAVE");
+    expected.extend_from_slice(b"fmt ");
+    expected.extend_from_slice(&16u32.to_le_bytes());
+    expected.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    expected.extend_from_slice(&2u16.to_le_bytes()); // channels
+    expected.extend_from_slice(&48000u32.to_le_bytes());
+    expected.extend_from_slice(&192000u32.to_le_bytes());
+    expected.extend_from_slice(&4u16.to_le_bytes()); // block align
+    expected.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    expected.extend_from_slice(b"data");
+    expected.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    expected.extend_from_slice(&pcm);
+    assert_eq!(bytes, expected);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn ffprobe_reads_list_info_tags() {
+    let Some(ffprobe) = find_program("ffprobe") else {
+        eprintln!("skipping: ffprobe not found");
+        return;
+    };
+    let path = temp_path("list-info-ffprobe");
+    let pcm = test_pcm();
+    let metadata = test_metadata();
+    mux_metadata(&metadata, &path, &pcm);
+
+    let output = std::process::Command::new(&ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format_tags",
+            "-of",
+            "default=nw=1",
+            path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ffprobe");
+    assert!(
+        output.status.success(),
+        "ffprobe rejected the file: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for (key, value) in metadata.iter() {
+        assert!(
+            stdout.contains(&format!("{key}={value}")),
+            "{key} missing from ffprobe output: {stdout}"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
 }
