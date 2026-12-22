@@ -192,6 +192,24 @@ fn write_avi(path: &str, streams: &[Stream], packets: &[Packet]) {
     out.finish().unwrap();
 }
 
+/// Offsets of the top-level `LIST movi` and `idx1` chunk headers.
+fn movi_and_idx1_offsets(bytes: &[u8]) -> (Option<usize>, Option<usize>) {
+    let mut movi = None;
+    let mut idx1 = None;
+    let mut pos = 12; // past 'RIFF' + size + 'AVI '
+    while pos + 8 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if tag == b"LIST" && bytes.get(pos + 8..pos + 12) == Some(b"movi") {
+            movi = Some(pos);
+        } else if tag == b"idx1" {
+            idx1 = Some(pos);
+        }
+        pos += 8 + size + (size & 1);
+    }
+    (movi, idx1)
+}
+
 #[test]
 fn muxer_is_registered() {
     let factory = find_muxer_by_name("avi").expect("avi muxer not registered");
@@ -292,6 +310,81 @@ fn av_mux_is_read_by_our_demuxer_and_ffmpeg() {
         ours, theirs,
         "same packets per stream (FFmpeg may reorder across streams)"
     );
+}
+
+#[test]
+fn movi_alignment_is_opt_in_and_ffmpeg_reads_it() {
+    let tmp = TempDir::new("avi_mux_align");
+    let streams = [rawvideo_stream(), pcm_stream()];
+    let packets = av_packets();
+
+    let plain_path = tmp.path("oxmpeg_avi_align_plain.avi");
+    write_avi(&plain_path, &streams, &packets);
+
+    let aligned_path = tmp.path("oxmpeg_avi_align_2048.avi");
+    let options = vec![("movi_alignment".to_string(), "2048".to_string())];
+    let mut out =
+        OutputContext::create_with_options(&aligned_path, "avi", &streams, &options, &[]).unwrap();
+    for packet in &packets {
+        out.write_packet(packet).unwrap();
+    }
+    out.finish().unwrap();
+
+    // The aligned file puts the movi payload and the index on 2048-byte
+    // boundaries (DVD/optical sector size).
+    let aligned = std::fs::read(&aligned_path).unwrap();
+    let (movi, idx1) = movi_and_idx1_offsets(&aligned);
+    let (movi, idx1) = (movi.unwrap(), idx1.unwrap());
+    assert_eq!(movi % 2048, 0, "movi LIST at {movi} is not aligned");
+    assert_eq!(idx1 % 2048, 0, "idx1 at {idx1} is not aligned");
+
+    // Both our demuxer and ffprobe still read it.
+    let (_, demuxed) = demux_all(Path::new(&aligned_path));
+    assert_eq!(concat_by_stream(&packets), concat_by_stream(&demuxed));
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "default=noprint_wrappers=1",
+            &aligned_path,
+        ])
+        .output()
+        .expect("failed to run ffprobe");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let text = String::from_utf8_lossy(&probe.stdout);
+    assert!(text.contains("codec_type=video"), "{text}");
+    assert!(text.contains("codec_type=audio"), "{text}");
+
+    // FFmpeg's own AVI muxer does not align movi/idx1 (measured with the
+    // ffmpeg on this machine). That is why `movi_alignment` defaults to 0:
+    // the default output matches FFmpeg, and the padding is opt-in.
+    let ffmpeg_path = tmp.path("ffmpeg_avi.avi");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            &plain_path,
+            "-c",
+            "copy",
+            &ffmpeg_path,
+        ])
+        .status()
+        .expect("failed to run ffmpeg");
+    assert!(status.success());
+    let ffmpeg_out = std::fs::read(&ffmpeg_path).unwrap();
+    let (ff_movi, ff_idx1) = movi_and_idx1_offsets(&ffmpeg_out);
+    let (ff_movi, ff_idx1) = (ff_movi.unwrap(), ff_idx1.unwrap());
+    assert_ne!(ff_movi % 2048, 0, "FFmpeg's AVI muxer does not align movi");
+    assert_ne!(ff_idx1 % 2048, 0, "FFmpeg's AVI muxer does not align idx1");
 }
 
 #[test]

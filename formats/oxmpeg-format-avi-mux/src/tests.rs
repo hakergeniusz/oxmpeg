@@ -141,6 +141,23 @@ fn mux_to_vec(streams: &[Stream], packets: &[Packet]) -> Vec<u8> {
     mux_to_vec_with(streams, packets, true)
 }
 
+/// Mux with muxer options applied before the header is written.
+fn mux_to_vec_options(streams: &[Stream], packets: &[Packet], options: &[(&str, &str)]) -> Vec<u8> {
+    let (io, shared) = MemoryIo::new(true);
+    let mut io = BufferedIo::new(Box::new(io));
+    let mut muxer = AviMuxer::new();
+    for (key, value) in options {
+        muxer.set_option(key, value).unwrap();
+    }
+    muxer.write_header(&mut io, streams).unwrap();
+    for packet in packets {
+        muxer.write_packet(&mut io, packet).unwrap();
+    }
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+    shared.lock().unwrap().clone()
+}
+
 fn packet(stream_index: usize, payload: &[u8], key: bool, dts: i64) -> Packet {
     let mut packet = Packet::from_slice(payload);
     packet.stream_index = stream_index;
@@ -464,6 +481,113 @@ fn odd_sized_chunks_are_padded() {
     // the pad byte is zero
     assert_eq!(bytes[movi[0].payload + 3], 0);
     assert_eq!(idx1.size, 2 * 16);
+}
+
+// ---------------------------------------------------------------------------
+// movi alignment (movi_alignment option)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn movi_alignment_pads_movi_and_idx1() {
+    let streams = [
+        video_stream(
+            CodecId::Mpeg4,
+            u32::from_le_bytes(*b"FMP4"),
+            16,
+            16,
+            Rational::new(1, 25),
+        ),
+        pcm_stream(),
+    ];
+    // Odd and even payloads exercise the per-chunk pad byte too.
+    let packets = [
+        packet(0, &[1, 2, 3, 4, 5], true, 0),
+        packet(1, &[0u8; 16], false, 0),
+        packet(0, &[6, 7, 8], true, 1),
+        packet(1, &[0u8; 8], false, 16),
+    ];
+
+    for alignment in [512usize, 2048, 4096] {
+        let value = alignment.to_string();
+        let bytes = mux_to_vec_options(&streams, &packets, &[("movi_alignment", value.as_str())]);
+        assert_eq!(le_u32(&bytes, 4) as usize, bytes.len() - 8, "RIFF size");
+        let top = walk(&bytes, 12, bytes.len());
+        let movi_list = top
+            .iter()
+            .find(|c| c.tag == *b"LIST" && &bytes[c.payload..c.payload + 4] == b"movi")
+            .unwrap();
+        assert_eq!(
+            movi_list.start % alignment,
+            0,
+            "movi LIST at {} is not {alignment}-aligned",
+            movi_list.start
+        );
+        let idx1 = find(&top, b"idx1").unwrap();
+        assert_eq!(
+            idx1.start % alignment,
+            0,
+            "idx1 at {} is not {alignment}-aligned",
+            idx1.start
+        );
+
+        // A JUNK filler directly precedes movi and another one precedes idx1.
+        let header_junk = find_all(&top, b"JUNK")
+            .into_iter()
+            .find(|c| c.payload + c.size as usize == movi_list.start)
+            .expect("alignment JUNK directly before movi");
+        assert!(header_junk.size > 0);
+        let trailer_junk = top
+            .iter()
+            .find(|c| c.end() == idx1.start)
+            .expect("a chunk directly before idx1");
+        assert_eq!(trailer_junk.tag, *b"JUNK", "idx1 is preceded by JUNK");
+
+        // Alignment does not disturb the payload chunks or the index.
+        let movi = walk(&bytes, movi_list.payload + 4, movi_list.end());
+        assert_eq!(movi.len(), packets.len());
+        assert_eq!(idx1.size, packets.len() as u32 * 16);
+    }
+}
+
+#[test]
+fn movi_alignment_defaults_to_ffmpeg_behavior() {
+    let streams = [video_stream(
+        CodecId::Mpeg4,
+        0,
+        16,
+        16,
+        Rational::new(1, 25),
+    )];
+    let packets = [packet(0, &[1, 2, 3], true, 0), packet(0, &[4, 5], true, 1)];
+
+    let plain = mux_to_vec(&streams, &packets);
+    let explicit = mux_to_vec_options(&streams, &packets, &[("movi_alignment", "0")]);
+    assert_eq!(plain, explicit, "the default is no alignment");
+
+    // Only FFmpeg's 1016-byte "padding for easier tag editing" JUNK is
+    // written; no alignment filler.
+    let top = walk(&plain, 12, plain.len());
+    let junks = find_all(&top, b"JUNK");
+    assert_eq!(junks.len(), 1);
+    assert_eq!(junks[0].size, 1016);
+}
+
+#[test]
+fn movi_alignment_option_is_validated() {
+    let mut muxer = AviMuxer::new();
+    assert_eq!(muxer.movi_alignment, 0);
+    muxer.set_option("movi_alignment", "2048").unwrap();
+    assert_eq!(muxer.movi_alignment, 2048);
+    // JUNK chunks are even-sized, so odd boundaries are rejected.
+    assert_eq!(
+        muxer.set_option("movi_alignment", "3").err(),
+        Some(Error::InvalidArgument)
+    );
+    assert_eq!(
+        muxer.set_option("movi_alignment", "x").err(),
+        Some(Error::InvalidArgument)
+    );
+    assert_eq!(muxer.movi_alignment, 2048, "a rejected value is not stored");
 }
 
 #[test]
@@ -815,6 +939,16 @@ fn mux_to_vec_opendml(
     max_riff_size: u64,
     reserve_index_space: Option<u32>,
 ) -> Vec<u8> {
+    mux_to_vec_opendml_options(streams, packets, max_riff_size, reserve_index_space, &[])
+}
+
+fn mux_to_vec_opendml_options(
+    streams: &[Stream],
+    packets: &[Packet],
+    max_riff_size: u64,
+    reserve_index_space: Option<u32>,
+    options: &[(&str, &str)],
+) -> Vec<u8> {
     let (io, shared) = MemoryIo::new(true);
     let mut io = BufferedIo::new(Box::new(io));
     let mut muxer = AviMuxer::new();
@@ -823,6 +957,9 @@ fn mux_to_vec_opendml(
         muxer
             .set_option("reserve_index_space", &reserve.to_string())
             .unwrap();
+    }
+    for (key, value) in options {
+        muxer.set_option(key, value).unwrap();
     }
     muxer.write_header(&mut io, streams).unwrap();
     for packet in packets {
@@ -1002,6 +1139,44 @@ fn opendml_multi_riff_structure() {
                 assert_eq!(*size, len);
             }
         }
+    }
+}
+
+#[test]
+fn opendml_movi_alignment_applies_to_first_riff() {
+    let streams = [
+        video_stream(
+            CodecId::Mpeg4,
+            u32::from_le_bytes(*b"FMP4"),
+            16,
+            16,
+            Rational::new(1, 25),
+        ),
+        pcm_stream(),
+    ];
+    let mut packets = Vec::new();
+    for i in 0..12 {
+        packets.push(packet(0, &[i as u8; 30], true, i));
+        packets.push(packet(1, &[0u8; 20], false, i));
+    }
+    let bytes =
+        mux_to_vec_opendml_options(&streams, &packets, 100, None, &[("movi_alignment", "2048")]);
+    let riffs = riffs(&bytes);
+    assert!(riffs.len() > 2);
+
+    // The movi list and the idx1 of the first RIFF are sector aligned.
+    let movi = movi_list(&bytes, &riffs[0]);
+    assert_eq!(movi.start % 2048, 0, "first movi LIST");
+    let first_top = walk(&bytes, riffs[0].payload + 4, riffs[0].end);
+    let idx1 = find(&first_top, b"idx1").expect("first RIFF keeps idx1");
+    assert_eq!(idx1.start % 2048, 0, "first idx1");
+    assert!(movi.end() <= idx1.start, "padding sits outside movi");
+
+    // The alignment filler does not leak into the AVIX RIFFs.
+    for riff in &riffs[1..] {
+        assert_eq!(riff.tag, *b"AVIX");
+        let m = movi_list(&bytes, riff);
+        assert_eq!(&bytes[m.payload..m.payload + 4], b"movi");
     }
 }
 
