@@ -3,7 +3,9 @@
 //
 // WebM is a subset of the Matroska container format. Video, audio and
 // subtitle tracks (SubRip, ASS/SSA, WebVTT, VobSub, DVB) are exposed as
-// streams; other track kinds are skipped.
+// streams; other track kinds are skipped. Matroska attachments (fonts,
+// cover art) become attachment streams whose file bytes live in
+// CodecPrivate/extradata.
 //
 // Format reference: https://www.matroska.org/technical/elements.html
 // EBML spec: https://matroska-org.github.io/libebml/specs.html
@@ -135,7 +137,18 @@ const TAG_ATTACHMENT_UID: u32 = 0x63C6;
 
 // Other top-level elements to skip
 const CUES: u32 = 0x1C53_BB6B;
+
+// Attachments (fonts, cover art): matroska.h MATROSKA_ID_*
 const ATTACHMENTS: u32 = 0x1941_A469;
+const ATTACHED_FILE: u32 = 0x61A7;
+const FILE_DESCRIPTION: u32 = 0x467E;
+const FILE_NAME: u32 = 0x466E;
+const FILE_MIME_TYPE: u32 = 0x4660;
+const FILE_DATA: u32 = 0x465C;
+
+/// Upper bound for one attachment's FileData. Fonts and cover art are a few
+/// hundred kilobytes; the cap keeps a corrupt size from allocating up front.
+const MAX_ATTACHMENT_SIZE: u64 = 64 * 1024 * 1024;
 
 // Cues (the seek index written by most muxers)
 const CUE_POINT: u32 = 0xBB;
@@ -661,6 +674,26 @@ impl MatroskaTags {
 }
 
 // ---------------------------------------------------------------------------
+// Attachment info parsed from the Attachments element
+// ---------------------------------------------------------------------------
+
+/// One `AttachedFile`, mirroring FFmpeg's `MatroskaAttachment`
+/// (libavformat/matroskadec.h). Exposed as an attachment stream: the file
+/// bytes become CodecPrivate/extradata, the name, mime type and description
+/// become stream metadata.
+#[derive(Debug, Clone, Default)]
+struct MatroskaAttachment {
+    /// FileName: original name, exposed as stream metadata.
+    filename: String,
+    /// FileMimeType: exposed as stream metadata.
+    mime: String,
+    /// FileDescription: exposed as the stream title.
+    description: String,
+    /// FileData: the raw attached bytes.
+    data: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
 // WebM demuxer state
 // ---------------------------------------------------------------------------
 
@@ -697,6 +730,8 @@ pub struct WebmDemuxer {
     tags_seen: bool,
     /// Tag groups parsed from the Tags element.
     tags: Vec<MatroskaTags>,
+    /// Attachments parsed from the Attachments element.
+    attachments: Vec<MatroskaAttachment>,
     /// Cluster seek index, built lazily on the first seek: (timestamp in
     /// timecode units, absolute byte position of the Cluster element),
     /// sorted by timestamp. Comes from the Cues element when present,
@@ -820,6 +855,7 @@ impl WebmDemuxer {
             metadata: Metadata::new(),
             tags_seen: false,
             tags: Vec::new(),
+            attachments: Vec::new(),
             cluster_index: Vec::new(),
             index_built: false,
             skip_before: None,
@@ -1051,6 +1087,23 @@ impl WebmDemuxer {
         }
 
         Ok(())
+    }
+
+    /// Time base shared by every output stream: TimecodeScale is in
+    /// nanoseconds per timestamp unit, so `time_base = scale / 1e9`,
+    /// reduced. With the default 1_000_000 ns/unit this is 1/1000.
+    fn stream_time_base(&self) -> Result<Rational> {
+        let tb_num = self.timecode_scale_ns as i64;
+        let tb_den = 1_000_000_000i64;
+        let g = gcd(tb_num, tb_den);
+        let reduced_num = tb_num / g;
+        let reduced_den = tb_den / g;
+        // Guard against values that don't fit in i32 (would require a
+        // TimecodeScale > ~2.1 billion which is extremely unusual).
+        if reduced_num > i32::MAX as i64 || reduced_den > i32::MAX as i64 {
+            return Err(Error::InvalidData);
+        }
+        Ok(Rational::new(reduced_num as i32, reduced_den as i32))
     }
 
     /// Parse the Info element to extract TimecodeScale.
@@ -1586,6 +1639,66 @@ impl WebmDemuxer {
         for chapter in chapters {
             mkv_metadata_conv(&mut chapter.metadata);
         }
+    }
+
+    /// Parse the Attachments master element and append each AttachedFile.
+    /// Reference: matroska_read_header() -> matroska_parse_attachments().
+    fn parse_attachments(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        if size == SIZE_UNKNOWN {
+            return Err(Error::InvalidData);
+        }
+        let end = io.tell()? + size;
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            if child_id == ATTACHED_FILE {
+                if child_size == SIZE_UNKNOWN {
+                    return Err(Error::InvalidData);
+                }
+                self.parse_attached_file(io, child_size)?;
+            } else {
+                skip_element(io, child_size)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Parse one AttachedFile into `self.attachments`.
+    fn parse_attached_file(&mut self, io: &mut BufferedIo, size: u64) -> Result<()> {
+        let end = io.tell()? + size;
+        let mut attachment = MatroskaAttachment::default();
+
+        while io.tell()? < end {
+            let child_id = read_element_id(io)?;
+            let child_size = read_vint_size(io)?;
+            match child_id {
+                FILE_NAME => attachment.filename = read_string(io, child_size)?,
+                FILE_MIME_TYPE => attachment.mime = read_string(io, child_size)?,
+                FILE_DESCRIPTION => attachment.description = read_string(io, child_size)?,
+                FILE_DATA => {
+                    if child_size == SIZE_UNKNOWN || child_size > MAX_ATTACHMENT_SIZE {
+                        return Err(Error::InvalidData);
+                    }
+                    let expected = child_size as usize;
+                    attachment.data = io.read_up_to(expected)?;
+                    if attachment.data.len() != expected {
+                        return Err(Error::Eof);
+                    }
+                }
+                _ => skip_element(io, child_size)?,
+            }
+        }
+
+        trace!(
+            filename = %attachment.filename,
+            mime = %attachment.mime,
+            size = attachment.data.len(),
+            "Matroska attachment"
+        );
+        self.attachments.push(attachment);
+        Ok(())
     }
 
     /// `avpriv_new_chapter()`: reject a chapter whose end precedes its start,
@@ -2133,6 +2246,7 @@ impl Demuxer for WebmDemuxer {
         self.skip_before = None;
         self.pending_packets.clear();
         self.ready_packets.clear();
+        self.attachments.clear();
         self.seek_keyframe_stream = None;
         if seg_size != SIZE_UNKNOWN {
             self.segment_end = Some(seg_data_start + seg_size);
@@ -2189,7 +2303,13 @@ impl Demuxer for WebmDemuxer {
                     }
                     self.parse_tags(io, child_size)?;
                 }
-                CUES | ATTACHMENTS => {
+                ATTACHMENTS => {
+                    if child_size == SIZE_UNKNOWN {
+                        return Err(Error::InvalidData);
+                    }
+                    self.parse_attachments(io, child_size)?;
+                }
+                CUES => {
                     trace!(
                         id = child_id,
                         size = child_size,
@@ -2214,7 +2334,7 @@ impl Demuxer for WebmDemuxer {
             }
         }
 
-        if self.tracks.is_empty() {
+        if self.tracks.is_empty() && self.attachments.is_empty() {
             warn!("no supported tracks found");
             return Err(Error::InvalidData);
         }
@@ -2249,6 +2369,24 @@ impl Demuxer for WebmDemuxer {
                         _ => {}
                     }
                 }
+            }
+            io.seek(resume)?;
+        }
+
+        // Attachments sit after the clusters in files written by some muxers
+        // (including Oxmpeg, which writes them in the trailer). Follow the
+        // SeekHead entry for them like the Chapters lookup above.
+        if self.attachments.is_empty()
+            && io.is_seekable()
+            && let Some(&(_, position)) =
+                self.seek_entries.iter().find(|(id, _)| *id == ATTACHMENTS)
+        {
+            let resume = io.tell()?;
+            io.seek(seg_data_start + position)?;
+            let id = read_element_id(io)?;
+            let size = read_vint_size(io)?;
+            if id == ATTACHMENTS && size != SIZE_UNKNOWN {
+                self.parse_attachments(io, size)?;
             }
             io.seek(resume)?;
         }
@@ -2307,27 +2445,28 @@ impl Demuxer for WebmDemuxer {
             }
 
             let mut stream = Stream::new(track.stream_index, params);
-
-            // Time base: TimecodeScale is in nanoseconds per timestamp unit.
-            // With default 1_000_000 ns/unit, timestamps are in milliseconds,
-            // so time_base = 1/1000.
-            //
-            // General formula: time_base = timecode_scale_ns / 1_000_000_000
-            // We reduce to avoid overflow. For the common case (1_000_000):
-            //   time_base = Rational(1, 1000)
-            let tb_num = self.timecode_scale_ns as i64;
-            let tb_den = 1_000_000_000i64;
-            let g = gcd(tb_num, tb_den);
-            let reduced_num = tb_num / g;
-            let reduced_den = tb_den / g;
-            // Guard against values that don't fit in i32 (would require a
-            // TimecodeScale > ~2.1 billion which is extremely unusual).
-            if reduced_num > i32::MAX as i64 || reduced_den > i32::MAX as i64 {
-                return Err(Error::InvalidData);
-            }
-            stream.time_base = Rational::new(reduced_num as i32, reduced_den as i32);
+            stream.time_base = self.stream_time_base()?;
             stream.metadata = track.metadata.clone();
+            streams.push(stream);
+        }
 
+        // Attachments become streams after every track, like FFmpeg's
+        // matroska_read_header(): the file bytes live in CodecPrivate, which
+        // becomes extradata (no packets are emitted for them).
+        for attachment in &self.attachments {
+            let mut params = CodecParameters::new(CodecId::None, MediaType::Attachment);
+            params.extradata = attachment.data.clone();
+            let mut stream = Stream::new(streams.len(), params);
+            stream.time_base = self.stream_time_base()?;
+            if !attachment.filename.is_empty() {
+                stream.metadata.set("filename", attachment.filename.clone());
+            }
+            if !attachment.mime.is_empty() {
+                stream.metadata.set("mimetype", attachment.mime.clone());
+            }
+            if !attachment.description.is_empty() {
+                stream.metadata.set("title", attachment.description.clone());
+            }
             streams.push(stream);
         }
 
@@ -3124,6 +3263,45 @@ mod tests {
         assert_eq!(video.codec_id, CodecId::Hevc);
         assert_eq!((video.width, video.height), (1280, 720));
         assert_eq!(video.extradata, hvcc.to_vec());
+    }
+
+    #[test]
+    fn attachments_are_exposed_as_attachment_streams() {
+        let mut file = Vec::new();
+        file.extend_from_slice(&element(&[0x46, 0x7E], b"My Font"));
+        file.extend_from_slice(&element(&[0x46, 0x6E], b"font.ttf"));
+        file.extend_from_slice(&element(&[0x46, 0x60], b"font/ttf"));
+        file.extend_from_slice(&element(&[0x46, 0x5C], b"OTTO font bytes"));
+        // FileUID is not exposed: it is skipped.
+        file.extend_from_slice(&element(&[0x46, 0xAE], &[0u8; 8]));
+        let attachments = element(&[0x61, 0xA7], &file);
+
+        let mut out = element(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &element(&[0x42, 0x82], b"matroska"),
+        );
+        out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xFF]);
+        out.extend_from_slice(&element(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &video_entry(1, "V_VP9", &[], 320, 240),
+        ));
+        // Attachments are written after the clusters by Oxmpeg; here they sit
+        // between Tracks and the end of the segment.
+        out.extend_from_slice(&element(&[0x19, 0x41, 0xA4, 0x69], &attachments));
+
+        let header = read_header(out);
+        assert_eq!(header.streams.len(), 2);
+        let attachment = &header.streams[1];
+        assert_eq!(attachment.codec_params.media_type, MediaType::Attachment);
+        assert_eq!(attachment.codec_params.codec_id, CodecId::None);
+        assert_eq!(
+            attachment.codec_params.extradata,
+            b"OTTO font bytes".to_vec()
+        );
+        assert_eq!(attachment.metadata.get("filename"), Some("font.ttf"));
+        assert_eq!(attachment.metadata.get("mimetype"), Some("font/ttf"));
+        assert_eq!(attachment.metadata.get("title"), Some("My Font"));
+        assert_eq!(attachment.time_base, header.streams[0].time_base);
     }
 
     #[test]
