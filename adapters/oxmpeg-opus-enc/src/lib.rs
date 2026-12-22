@@ -10,7 +10,8 @@
 //! wrapper with mapping family 1, i.e. Vorbis channel order (RFC 7845
 //! §5.1.1), reordering the native-order input first. The encoder delay it
 //! declares (pre-skip) is the codec lookahead in 48 kHz samples: 120 for
-//! CELT-only (restricted low delay), 312 for SILK/hybrid modes.
+//! CELT-only coding (restricted low delay, or 2.5/5 ms frames, which SILK
+//! cannot code), 312 for SILK/hybrid modes.
 //!
 //! Below libopus's rate-dependent stereo threshold the single-stream encoder
 //! codes mono even for stereo input (opus_encoder.c `stream_channels`): the
@@ -120,7 +121,14 @@ fn valid_frame_size(rate: usize, frame_size: usize) -> bool {
 
 /// Encoder lookahead in 48 kHz samples, i.e. the RFC 7845 pre-skip: the CELT
 /// overlap is Fs/400 and SILK/hybrid coding adds Fs/250.
-fn pre_skip_for(application: Application) -> u16 {
+///
+/// SILK cannot code frames shorter than 10 ms, so anything shorter is always
+/// CELT-only and carries just the Fs/400 overlap. Declaring the SILK delay
+/// there would trim 192 samples of real audio off the start of the stream.
+fn pre_skip_for(application: Application, frame_size: usize, rate: usize) -> u16 {
+    if frame_size < rate / 100 {
+        return 120;
+    }
     match application {
         Application::RestrictedLowDelay => 120,
         _ => 312,
@@ -385,7 +393,6 @@ impl RustyOpusEncoder {
             )));
         }
         let application = parse_application(&b.options)?;
-        let pre_skip = pre_skip_for(application);
         let frame_size = match b.options.get("frame_size") {
             Some("auto") => auto_frame_size(channels, sample_rate as usize),
             Some(value) => value.parse::<usize>().map_err(|_| {
@@ -400,6 +407,7 @@ impl RustyOpusEncoder {
                 "opus: invalid frame size {frame_size} at {sample_rate} Hz"
             )));
         }
+        let pre_skip = pre_skip_for(application, frame_size, sample_rate as usize);
         let bitrate = if b.bit_rate > 0 {
             b.bit_rate
         } else {
@@ -590,8 +598,11 @@ impl WEncoder for RustyOpusEncoder {
                     let fed = self.samples_in as usize + self.input.len() / self.enc_channels;
                     let target =
                         (fed + self.pre_skip as usize).div_ceil(self.frame_size) * self.frame_size;
+                    // `input` holds encoder-order samples, which is one channel
+                    // per sample after a stereo->mono downmix: pad at
+                    // `enc_channels`, not at the input channel count.
                     self.input
-                        .resize(self.input.len() + (target - fed) * self.channels, 0.0);
+                        .resize(self.input.len() + (target - fed) * self.enc_channels, 0.0);
                     self.encode_ready()?;
                 }
                 Ok(())
@@ -745,6 +756,40 @@ mod tests {
         let enc = RustyOpusEncoder::new(&b).unwrap();
         let head = enc.extradata().unwrap();
         assert_eq!(u16::from_le_bytes([head[10], head[11]]), 312);
+    }
+
+    /// SILK cannot code frames shorter than 10 ms, so 2.5/5 ms frames are CELT-only
+    /// and declare just the 120-sample CELT lookahead even for the applications
+    /// that would otherwise use SILK. 10/20 ms keep the 312 pre-skip.
+    #[test]
+    fn short_frames_declare_celt_pre_skip() {
+        let pre_skip = |opts: &[(&str, &str)]| {
+            let b = opts.iter().fold(builder(), |b, (k, v)| b.option(k, v));
+            let head = RustyOpusEncoder::new(&b).unwrap().extradata().unwrap();
+            u16::from_le_bytes([head[10], head[11]])
+        };
+        for app in ["audio", "voip"] {
+            assert_eq!(
+                pre_skip(&[("application", app), ("frame_size", "120")]),
+                120
+            );
+            assert_eq!(
+                pre_skip(&[("application", app), ("frame_size", "240")]),
+                120
+            );
+            assert_eq!(
+                pre_skip(&[("application", app), ("frame_size", "480")]),
+                312
+            );
+            assert_eq!(
+                pre_skip(&[("application", app), ("frame_size", "960")]),
+                312
+            );
+        }
+        assert_eq!(
+            pre_skip(&[("application", "lowdelay"), ("frame_size", "960")]),
+            120
+        );
     }
 
     /// 64 kbps CBR mono 20 ms packets must stay inside the RFC 6716 limit.
