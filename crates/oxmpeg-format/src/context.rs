@@ -181,6 +181,9 @@ impl InputContext {
         let mut demuxer = factory
             .create()
             .map_err(|e| e.with_context(format!("failed to create {format_name} demuxer")))?;
+        // Demuxers that follow references to other resources (HLS, concat)
+        // resolve relative paths against the URL the input was opened from.
+        demuxer.set_input_url(path);
         for (key, value) in options {
             demuxer.set_option(key, value)?;
         }
