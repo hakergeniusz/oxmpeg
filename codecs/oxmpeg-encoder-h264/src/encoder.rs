@@ -58,12 +58,14 @@ const CHROMA_WEIGHT_DENOM: u32 = 5;
 /// QP the PPS `pic_init_qp_minus26 = 0` makes the slice QP base.
 const SLICE_QP_BASE: i32 = 26;
 
-/// frame_num and pic_order_cnt modulus: the SPS signals
-/// `log2_max_frame_num_minus4 = 0` and `log2_max_pic_order_cnt_lsb_minus4 = 0`.
+/// frame_num modulus: the SPS signals `log2_max_frame_num_minus4 = 0`.
 const MAX_FRAME_NUM: u32 = 16;
 
-/// pic_order_cnt_lsb modulus: the SPS signals `log2_max_pic_order_cnt_lsb_minus4 = 0`.
-const MAX_POC_LSB: u32 = 16;
+/// POC LSB width in bits: 4 by default (`log2_max_pic_order_cnt_lsb_minus4
+/// = 0`), 8 for hierarchical B pictures, whose reference POC jumps would
+/// otherwise exceed half the LSB range and be mistaken for a wrap.
+const POC_LSB_BITS: u32 = 4;
+const POC_LSB_BITS_PYRAMID: u32 = 8;
 
 /// A refined P_8x8 picture must reconstruct at least this percentage better
 /// (after deblocking) than the plain P_8x8 choice to be kept.
@@ -93,6 +95,19 @@ enum PicKind {
     B,
 }
 
+/// One picture popped from the scheduler: the frame, its type and display
+/// index, and (for B pictures of a pyramid) the level and whether it is a
+/// reference for the pictures below it.
+struct ScheduledPic {
+    frame: Frame,
+    kind: PicKind,
+    display: u32,
+    /// Pyramid level, 1 = the parent coded first; 0 for anchors.
+    level: u32,
+    /// Whether this B picture is a reference of the pyramid.
+    b_ref: bool,
+}
+
 /// How B pictures use weighted prediction (PPS `weighted_bipred_idc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BWeight {
@@ -119,6 +134,9 @@ struct RefPic {
     /// Exact picture order count, the identity the deblocking filter and
     /// list construction use.
     poc: i32,
+    /// `frame_num` the picture was coded with: its `PicNum`, which list
+    /// modification commands address (H.264 8.2.4.1).
+    pic_num: u32,
 }
 
 impl Picture {
@@ -241,16 +259,26 @@ pub struct H264Encoder {
     frame_num: u32,
     /// Number of B pictures between reference pictures (0 disables B).
     bframes: u32,
-    /// QP offset applied to B pictures, which are not references.
+    /// QP offset applied to B pictures. Flat B pictures get it once; with
+    /// `b_pyramid` every pyramid level adds another offset.
     b_qp_offset: i32,
+    /// Hierarchical B pictures (`b_pyramid`): the middle B of each anchor
+    /// interval is coded first and is a reference for the B pictures
+    /// around it, each level one `b_qp_offset` coarser.
+    b_pyramid: bool,
+    /// Width of `pic_order_cnt_lsb` in bits (SPS
+    /// `log2_max_pic_order_cnt_lsb_minus4 + 4`).
+    poc_lsb_bits: u32,
     /// Input pictures buffered in display order, with their display index.
     buffer: VecDeque<(Frame, u32)>,
     /// Display index of the next input picture.
     next_display: u32,
     /// Display index of the next reference (anchor) picture to code.
     next_anchor: u32,
-    /// Display indices of the B pictures queued after the current anchor.
-    b_queue: VecDeque<u32>,
+    /// Display indices of the B pictures queued after the current anchor, in
+    /// coding order: display index, pyramid level, and whether the picture is
+    /// a reference of the pyramid.
+    b_queue: VecDeque<(u32, u32, bool)>,
     /// Display index of the most recent IDR picture, where POC restarts.
     idr_display_base: u32,
     /// Reference pictures kept for prediction, most recent first (the DPB).
@@ -396,8 +424,27 @@ impl H264Encoder {
         if !(-12..=12).contains(&b_qp_offset) {
             return Err(Error::InvalidArgument);
         }
+        // Hierarchical B needs at least two B pictures per anchor interval
+        // (a parent and a child); interlaced B is a separate milestone.
+        let b_pyramid = builder.options.get_bool("b_pyramid").unwrap_or(false);
+        if b_pyramid && (paff || mbaff) {
+            return Err(Error::InvalidArgument);
+        }
+        if b_pyramid && !direct_spatial {
+            // Temporal direct scales the colocated picture's motion by
+            // reference distances, which a pyramid rearranges; only spatial
+            // direct is verified with hierarchical B.
+            return Err(Error::InvalidArgument);
+        }
         // Forced I_PCM codes every picture as an IDR: no B reordering.
         let bframes = if force_pcm { 0 } else { bframes };
+        let b_pyramid = b_pyramid && bframes >= 2;
+        if b_pyramid && bframes > 2 {
+            // Direct mode takes its colocated picture from list 1, which in a
+            // three-B hierarchy is itself a reference B; only the two-B
+            // hierarchy is wired to the colocated snapshot.
+            return Err(Error::InvalidArgument);
+        }
         if bframes == 0 {
             b_qp_offset = 0;
         }
@@ -612,7 +659,15 @@ impl H264Encoder {
         params.bframes = bframes;
         // The DPB holds every reference the stream may keep: the configured
         // count, and at least the two anchors a B picture predicts from.
-        let ref_capacity = refs_max.max(if bframes > 0 { 2 } else { 1 });
+        // A pyramid also keeps its reference B pictures, one per level, so
+        // the past anchor survives until the next interval's parent.
+        let ref_capacity = refs_max.max(if b_pyramid {
+            bframes + 1
+        } else if bframes > 0 {
+            2
+        } else {
+            1
+        });
         params.num_ref_frames = ref_capacity;
         // Implicit weighted bi-prediction derives its weights from the POC
         // distances, explicit weighting codes them in a per-slice table, so
@@ -627,6 +682,15 @@ impl H264Encoder {
             0
         };
         params.weighted_pred_flag = p_weight;
+        // A pyramid's reference B pictures sit between two anchors, so the
+        // POC LSB range must be wide enough that the jump between
+        // consecutive reference POCs is never half a range (H.264 8.2.1.1).
+        let poc_lsb_bits = if b_pyramid {
+            POC_LSB_BITS_PYRAMID
+        } else {
+            POC_LSB_BITS
+        };
+        params.log2_max_poc_lsb_minus4 = poc_lsb_bits - 4;
         let sps_rbsp = params.sps_rbsp();
         let pps_rbsp = params.pps_rbsp();
         Ok(Self {
@@ -680,6 +744,8 @@ impl H264Encoder {
             frame_num: 0,
             bframes,
             b_qp_offset: b_qp_offset as i32,
+            b_pyramid,
+            poc_lsb_bits,
             buffer: VecDeque::new(),
             next_display: 0,
             next_anchor: 0,
@@ -734,7 +800,7 @@ impl H264Encoder {
         bw.put_bits(0, 4); // frame_num: must be 0 for an IDR picture
         self.put_field_pic_flag(bw);
         bw.put_ue(self.idr_pic_id); // idr_pic_id
-        bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
+        bw.put_bits(poc_lsb, self.poc_lsb_bits); // pic_order_cnt_lsb
         // dec_ref_pic_marking(), IdrPicFlag = 1
         bw.put_bit(false); // no_output_of_prior_pics_flag
         bw.put_bit(false); // long_term_reference_flag
@@ -775,7 +841,7 @@ impl H264Encoder {
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(0, 4); // frame_num: the IDR pair frame_num
         self.put_field_pic_flag(bw);
-        bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
+        bw.put_bits(poc_lsb, self.poc_lsb_bits); // pic_order_cnt_lsb
         // dec_ref_pic_marking(), IdrPicFlag = 0: sliding window
         bw.put_bit(false); // adaptive_ref_pic_marking_mode_flag
         // No cabac_init_idc: it is signalled only for non-I slices
@@ -828,15 +894,17 @@ impl H264Encoder {
         }
     }
 
-    /// Slice header for a non-IDR P slice: `num_refs` active list-0 references
-    /// and no list modification (the default order is the DPB order, most
-    /// recent first) (H.264 7.3.3).
+    /// Slice header for a non-IDR P slice: `num_refs` active list-0
+    /// references and, unless the DPB order already names it first, a list
+    /// modification that reorders `list0_mod` (a `PicNum`) to the front
+    /// (H.264 7.3.3).
     fn slice_header_p(
         &self,
         bw: &mut BitWriter,
         filter: bool,
         poc_lsb: u32,
         num_refs: usize,
+        list0_mod: Option<u32>,
         weights: Option<&PWeights>,
     ) {
         bw.put_ue(0); // first_mb_in_slice
@@ -844,14 +912,22 @@ impl H264Encoder {
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(self.frame_num, 4); // frame_num
         self.put_field_pic_flag(bw);
-        bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
+        bw.put_bits(poc_lsb, self.poc_lsb_bits); // pic_order_cnt_lsb
         if num_refs > 1 {
             bw.put_bit(true); // num_ref_idx_active_override_flag
             bw.put_ue(num_refs as u32 - 1); // num_ref_idx_l0_active_minus1
         } else {
             bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default (1)
         }
-        bw.put_bit(false); // ref_pic_list_modification_flag_l0
+        if let Some(pic_num) = list0_mod {
+            bw.put_bit(true); // ref_pic_list_modification_flag_l0
+            let (idc, diff) = self.short_term_modification(pic_num);
+            bw.put_ue(idc); // modification_of_pic_nums_idc
+            bw.put_ue(diff); // abs_diff_pic_num_minus1
+            bw.put_ue(3); // end of modification list
+        } else {
+            bw.put_bit(false); // ref_pic_list_modification_flag_l0
+        }
         if self.p_weight {
             // pred_weight_table() (H.264 7.3.3.2). Entries equal to the
             // default (1 << denom, 0) are signalled with their flag clear;
@@ -877,24 +953,27 @@ impl H264Encoder {
         self.put_deblocking_header(bw, filter);
     }
 
-    /// Slice header for a non-reference B slice (H.264 7.3.3): spatial direct
-    /// prediction, the PPS default of one reference per list and no list
-    /// modification. `nal_ref_idc` is 0, so there is no `dec_ref_pic_marking`.
-    /// With `weighted_bipred_idc = 1` the explicit `pred_weight_table` of both
-    /// lists follows (`weights` is list 0 then list 1).
+    /// Slice header for a B slice (H.264 7.3.3): spatial direct prediction
+    /// by default, the PPS default of one reference per list and no list
+    /// modification (the initial POC order of both lists is exactly the
+    /// nearest past / future reference). A reference B of a pyramid carries
+    /// `dec_ref_pic_marking`. With `weighted_bipred_idc = 1` the explicit
+    /// `pred_weight_table` of both lists follows (`weights` is list 0 then
+    /// list 1).
     fn slice_header_b(
         &self,
         bw: &mut BitWriter,
         filter: bool,
         poc_lsb: u32,
         weights: Option<&[PWeights; 2]>,
+        is_ref: bool,
     ) {
         bw.put_ue(0); // first_mb_in_slice
         bw.put_ue(1); // slice_type: B
         bw.put_ue(0); // pic_parameter_set_id
         bw.put_bits(self.frame_num, 4); // frame_num
         self.put_field_pic_flag(bw);
-        bw.put_bits(poc_lsb, 4); // pic_order_cnt_lsb
+        bw.put_bits(poc_lsb, self.poc_lsb_bits); // pic_order_cnt_lsb
         bw.put_bit(self.direct_spatial); // direct_spatial_mv_pred_flag
         bw.put_bit(false); // num_ref_idx_active_override_flag: PPS default (1, 1)
         bw.put_bit(false); // ref_pic_list_modification_flag_l0
@@ -912,11 +991,32 @@ impl H264Encoder {
                 chroma_denom,
             );
         }
+        if is_ref {
+            // dec_ref_pic_marking(), IdrPicFlag = 0: sliding window
+            bw.put_bit(false); // adaptive_ref_pic_marking_mode_flag
+        }
         if self.cabac {
             bw.put_ue(0); // cabac_init_idc: P/B init table 0
         }
         bw.put_se(i32::from(self.qp) - SLICE_QP_BASE); // slice_qp_delta
         self.put_deblocking_header(bw, filter);
+    }
+
+    /// `(modification_of_pic_nums_idc, abs_diff_pic_num_minus1)` that moves a
+    /// short-term reference to the front of a list. Idc 0 subtracts from the
+    /// running `PicNum`, idc 1 adds, both modulo `MaxPicNum` (H.264
+    /// 7.4.3.1); the shorter code is chosen.
+    fn short_term_modification(&self, pic_num: u32) -> (u32, u32) {
+        let max = i64::from(MAX_FRAME_NUM);
+        let cur = i64::from(self.frame_num % MAX_FRAME_NUM);
+        let target = i64::from(pic_num % MAX_FRAME_NUM);
+        let down = (cur - target - 1).rem_euclid(max);
+        let up = (target - cur - 1).rem_euclid(max);
+        if up < down {
+            (1, up as u32)
+        } else {
+            (0, down as u32)
+        }
     }
 
     /// Number of list-0 references a P slice activates: the configured count
@@ -1193,15 +1293,52 @@ impl H264Encoder {
             pool,
             pocs,
             list.len(),
+            None,
             Some(list),
             &order,
         );
         (rbsp, info, col, max_ref, field_inter)
     }
 
-    /// One coding pass over a P picture, returning the slice RBSP, whether
-    /// P_8x8 was used and the per-MB deblock info.
-    #[allow(clippy::too_many_arguments)]
+    /// References a P picture codes against, in list order, and the list
+    /// modification needed to name them.
+    ///
+    /// Without a pyramid the DPB order is the default list order, so the
+    /// configured count is used as is. With a pyramid the DPB also holds
+    /// reference B pictures, and the default list starts with the most
+    /// recently coded one (its `PicNum` is the largest), while the nearest
+    /// reference in display order is the better predictor: the encoder
+    /// codes against that one only and reorders list 0 to name it.
+    fn p_reference_set(&self) -> (Vec<&PaddedPlanes>, Vec<i32>, usize, Option<u32>) {
+        if self.b_pyramid && !self.dpb.is_empty() {
+            // Every DPB entry is in the past of a P picture, so the nearest
+            // reference is the one with the largest picture order count.
+            let idx = self
+                .dpb
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, r)| r.poc)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let target = self.dpb[idx].pic_num;
+            let default_first = self.dpb.iter().map(|r| r.pic_num).max().unwrap_or(target);
+            let modification = (target != default_first).then_some(target);
+            return (
+                vec![&self.dpb[idx].planes],
+                vec![self.dpb[idx].poc],
+                1,
+                modification,
+            );
+        }
+        let num_refs = self.p_ref_count();
+        (
+            self.dpb.iter().take(num_refs).map(|r| &r.planes).collect(),
+            self.dpb.iter().take(num_refs).map(|r| r.poc).collect(),
+            num_refs,
+            None,
+        )
+    }
+
     fn p_slice_pass(
         &self,
         picture: &mut Picture,
@@ -1219,9 +1356,7 @@ impl H264Encoder {
         u8,
         u32,
     ) {
-        let num_refs = self.p_ref_count();
-        let refs: Vec<&PaddedPlanes> = self.dpb.iter().take(num_refs).map(|r| &r.planes).collect();
-        let pocs: Vec<i32> = self.dpb.iter().take(num_refs).map(|r| r.poc).collect();
+        let (refs, pocs, num_refs, list0_mod) = self.p_reference_set();
         let order = mb_coding_order(
             self.params.mb_width as usize,
             self.params.mb_height as usize,
@@ -1237,6 +1372,7 @@ impl H264Encoder {
             &refs,
             &pocs,
             num_refs,
+            list0_mod,
             None,
             &order,
         )
@@ -1259,6 +1395,7 @@ impl H264Encoder {
         refs: &[&PaddedPlanes],
         pocs: &[i32],
         num_refs: usize,
+        list0_mod: Option<u32>,
         paff_list: Option<&[(usize, u8)]>,
         order: &[(usize, usize)],
     ) -> (
@@ -1287,6 +1424,7 @@ impl H264Encoder {
             refs,
             pocs,
             num_refs,
+            list0_mod,
             paff_list,
             order,
             weights.as_ref(),
@@ -1307,6 +1445,7 @@ impl H264Encoder {
             refs,
             pocs,
             num_refs,
+            list0_mod,
             paff_list,
             order,
             None,
@@ -1338,6 +1477,7 @@ impl H264Encoder {
         refs: &[&PaddedPlanes],
         pocs: &[i32],
         num_refs: usize,
+        list0_mod: Option<u32>,
         paff_list: Option<&[(usize, u8)]>,
         order: &[(usize, usize)],
         weights: Option<&PWeights>,
@@ -1354,7 +1494,14 @@ impl H264Encoder {
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_p(&mut bw, filter, poc_lsb, num_refs, p_weights.as_ref());
+        self.slice_header_p(
+            &mut bw,
+            filter,
+            poc_lsb,
+            num_refs,
+            list0_mod,
+            p_weights.as_ref(),
+        );
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
@@ -1553,12 +1700,8 @@ impl H264Encoder {
     /// (H.264 8.4.2.3.2) through the explicit syntax: list 0 gets `w0` and
     /// list 1 its complement, both with zero offset, exactly what
     /// `weighted_avg_inplace` and FFmpeg's implicit path compute.
-    fn implicit_b_tables(&self, poc: i32) -> [PWeights; 2] {
-        let w0 = i32::from(MbCoder::implicit_bi_weight(
-            poc,
-            self.dpb[1].poc,
-            self.dpb[0].poc,
-        ));
+    fn implicit_b_tables(&self, poc: i32, past_poc: i32, future_poc: i32) -> [PWeights; 2] {
+        let w0 = i32::from(MbCoder::implicit_bi_weight(poc, past_poc, future_poc));
         [
             Self::single_ref_table(w0, 0),
             Self::single_ref_table(64 - w0, 0),
@@ -1578,30 +1721,54 @@ impl H264Encoder {
     /// are coded and the lowest rate-distortion cost wins. A frame-level
     /// weight fit can be wrong under motion, so it is never trusted without
     /// this measurement.
+    ///
+    /// DPB positions of the nearest reference before and after a B picture,
+    /// chosen by picture order count. Flat B pictures sit between the two
+    /// most recent anchors; a pyramidal B can have a coded reference B
+    /// between an anchor and itself, which is then its nearest neighbour.
+    fn b_neighbours(&self, poc: i32) -> (usize, usize) {
+        if !self.b_pyramid {
+            return (1, 0);
+        }
+        let past = self
+            .dpb
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.poc < poc)
+            .max_by_key(|(_, r)| r.poc)
+            .map(|(i, _)| i)
+            .expect("a B picture has a past reference");
+        let future = self
+            .dpb
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.poc > poc)
+            .min_by_key(|(_, r)| r.poc)
+            .map(|(i, _)| i)
+            .expect("a B picture has a future reference");
+        (past, future)
+    }
+
     fn b_slice_rbsp(
         &self,
         picture: &mut Picture,
         filter: bool,
         poc_lsb: u32,
         poc: i32,
+        is_ref: bool,
     ) -> (Vec<u8>, Vec<MbDeblockInfo>) {
+        let (past_idx, future_idx) = self.b_neighbours(poc);
+        let past_poc = self.dpb[past_idx].poc;
+        let future_poc = self.dpb[future_idx].poc;
         let mut candidates: Vec<[PWeights; 2]> = Vec::new();
         if self.b_weight == BWeight::Explicit {
-            let future = &self
-                .dpb
-                .front()
-                .expect("a B picture is only coded after its future reference")
-                .planes;
-            let past = &self
-                .dpb
-                .get(1)
-                .expect("a B picture is only coded between two references")
-                .planes;
+            let future = &self.dpb[future_idx].planes;
+            let past = &self.dpb[past_idx].planes;
             let fitted = self.estimate_b_weights(&picture.source, past, future);
             if fitted.iter().any(|w| !w.is_identity()) {
                 candidates.push(fitted);
             }
-            let implicit = self.implicit_b_tables(poc);
+            let implicit = self.implicit_b_tables(poc, past_poc, future_poc);
             if implicit.iter().any(|w| !w.is_identity()) {
                 candidates.push(implicit);
             }
@@ -1609,12 +1776,23 @@ impl H264Encoder {
         let recon_start = picture.recon.clone();
         // The plain pass always has to run: with weighted_bipred_idc = 1 its
         // slice header still carries the (default) weight table.
-        let mut best = self.b_slice_pass_once(picture, filter, poc_lsb, poc, None);
+        let mut best = self.b_slice_pass_once(
+            picture, filter, poc_lsb, poc, None, past_idx, future_idx, is_ref,
+        );
         let mut best_recon = picture.recon.clone();
         let mut best_cost = self.picture_rd_cost(&best.0, &best_recon, &picture.source);
         for tables in &candidates {
             picture.recon = recon_start.clone();
-            let pass = self.b_slice_pass_once(picture, filter, poc_lsb, poc, Some(tables));
+            let pass = self.b_slice_pass_once(
+                picture,
+                filter,
+                poc_lsb,
+                poc,
+                Some(tables),
+                past_idx,
+                future_idx,
+                is_ref,
+            );
             let cost = self.picture_rd_cost(&pass.0, &picture.recon, &picture.source);
             if cost < best_cost {
                 best = pass;
@@ -1627,8 +1805,9 @@ impl H264Encoder {
     }
 
     /// One coding pass over a B picture with explicit weight tables
-    /// (`None` signals default weights). The picture is not a reference, so it
-    /// is not stored for later pictures.
+    /// (`None` signals default weights). A reference B of a pyramid is kept
+    /// for the pictures below it; a leaf B is not stored.
+    #[allow(clippy::too_many_arguments)]
     fn b_slice_pass_once(
         &self,
         picture: &mut Picture,
@@ -1636,29 +1815,27 @@ impl H264Encoder {
         poc_lsb: u32,
         poc: i32,
         weights: Option<&[PWeights; 2]>,
+        past_idx: usize,
+        future_idx: usize,
+        is_ref: bool,
     ) -> (Vec<u8>, Vec<MbDeblockInfo>) {
-        let future = &self
-            .dpb
-            .front()
-            .expect("a B picture is only coded after its future reference")
-            .planes;
-        let past = &self
-            .dpb
-            .get(1)
-            .expect("a B picture is only coded between two references")
-            .planes;
+        let future = &self.dpb[future_idx].planes;
+        let past = &self.dpb[past_idx].planes;
         let col = self
             .colocated
             .as_ref()
             .expect("a B picture is only coded after a P anchor");
         // Deblock reference identities: list 0 points at the past anchor,
         // list 1 at the future one.
-        let ref_ids = [&[self.dpb[1].poc][..], &[self.dpb[0].poc][..]];
+        let ref_ids = [
+            &[self.dpb[past_idx].poc][..],
+            &[self.dpb[future_idx].poc][..],
+        ];
 
         let mut bw = BitWriter::with_capacity(
             16 + (self.params.mb_width * self.params.mb_height) as usize * 384,
         );
-        self.slice_header_b(&mut bw, filter, poc_lsb, weights);
+        self.slice_header_b(&mut bw, filter, poc_lsb, weights, is_ref);
         let pcm = self.pcm_mode();
         let mut coder = MbCoder::new(
             self.params.mb_width as usize,
@@ -1676,14 +1853,17 @@ impl H264Encoder {
             self.b16mix,
             self.b8dir,
         );
-        coder.set_direct(self.direct_spatial, [poc, self.dpb[0].poc, self.dpb[1].poc]);
+        coder.set_direct(
+            self.direct_spatial,
+            [poc, self.dpb[future_idx].poc, self.dpb[past_idx].poc],
+        );
         if self.b_weight == BWeight::Implicit {
-            // L0 points at the past anchor (dpb[1]), L1 at the future one
-            // (dpb[0]); implicit weights derive from their POC distances.
+            // L0 points at the past reference, L1 at the future one;
+            // implicit weights derive from their POC distances.
             coder.set_bi_weight(MbCoder::implicit_bi_weight(
                 poc,
-                self.dpb[1].poc,
-                self.dpb[0].poc,
+                self.dpb[past_idx].poc,
+                self.dpb[future_idx].poc,
             ));
         }
         if let Some(tables) = weights {
@@ -1945,7 +2125,7 @@ impl H264Encoder {
     /// `pic_order_cnt_lsb` of a picture at `display`, counted from the last
     /// IDR in display order (POC type 0, two per display frame).
     fn poc_lsb(&self, display: u32) -> u32 {
-        (2 * (display - self.idr_display_base)) % MAX_POC_LSB
+        (2 * (display - self.idr_display_base)) % (1 << self.poc_lsb_bits)
     }
 
     /// Whether a reference picture at `display` starts a new IDR period.
@@ -1953,24 +2133,51 @@ impl H264Encoder {
         self.force_pcm || self.dpb.is_empty() || (self.gop > 0 && display.is_multiple_of(self.gop))
     }
 
+    /// Position of a B picture in the pyramid bisection of the anchor
+    /// interval `[lo, hi]`: its level (the middle picture of the interval is
+    /// level 1, coded first) and whether it is a reference for the pictures
+    /// below it (an internal node of the bisection, not a leaf).
+    fn pyramid_position(display: u32, lo: u32, hi: u32) -> (u32, bool) {
+        let (mut lo, mut hi) = (lo, hi);
+        let mut level = 0;
+        loop {
+            level += 1;
+            let mid = lo + (hi - lo) / 2;
+            if mid == display {
+                return (level, mid - lo > 1 || hi - mid > 1);
+            }
+            if display < mid {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+    }
+
     /// Pops the next picture in decoding order, if enough lookahead is
     /// buffered: reference pictures are coded first, then the B pictures
     /// between the previous reference and them.
-    fn next_scheduled(&mut self) -> Option<(Frame, PicKind, u32)> {
+    fn next_scheduled(&mut self) -> Option<ScheduledPic> {
         // Two-pass holds the whole input until the analysis pass has planned
         // the allocation; the analysis itself schedules normally.
         if self.two_pass && !self.pass1_done && !self.in_pass1 {
             return None;
         }
         // B pictures queued after the current anchor.
-        if let Some(&d) = self.b_queue.front()
+        if let Some(&(d, level, b_ref)) = self.b_queue.front()
             && let Some(pos) = self.buffer.iter().position(|(_, i)| *i == d)
         {
             self.b_queue.pop_front();
             return self
                 .buffer
                 .remove(pos)
-                .map(|(frame, index)| (frame, PicKind::B, index));
+                .map(|(frame, display)| ScheduledPic {
+                    frame,
+                    kind: PicKind::B,
+                    display,
+                    level,
+                    b_ref,
+                });
         }
         // The next reference picture.
         if let Some(pos) = self.buffer.iter().position(|(_, i)| *i == self.next_anchor) {
@@ -1981,7 +2188,13 @@ impl H264Encoder {
                 // code them as a P chain before it.
                 if let Some(front) = self.buffer.front().map(|(_, i)| *i).filter(|i| *i < d) {
                     let (frame, _) = self.buffer.pop_front().unwrap();
-                    return Some((frame, PicKind::P, front));
+                    return Some(ScheduledPic {
+                        frame,
+                        kind: PicKind::P,
+                        display: front,
+                        level: 0,
+                        b_ref: false,
+                    });
                 }
             }
             let (frame, _) = self.buffer.remove(pos).unwrap();
@@ -1994,19 +2207,45 @@ impl H264Encoder {
             if kind == PicKind::I {
                 // The B pictures before the IDR were coded as a P chain.
                 self.b_queue.clear();
+            } else if self.b_pyramid {
+                // Parents before children: sort the interval's B pictures
+                // by pyramid level, then display order.
+                let lo = d - self.bframes - 1;
+                let mut queue: Vec<(u32, u32, bool)> = (1..=self.bframes)
+                    .map(|k| {
+                        let (level, b_ref) = Self::pyramid_position(d - k, lo, d);
+                        (level, d - k, b_ref)
+                    })
+                    .collect();
+                queue.sort_unstable();
+                for (level, display, b_ref) in queue {
+                    self.b_queue.push_back((display, level, b_ref));
+                }
             } else {
                 for k in (1..=self.bframes).rev() {
-                    self.b_queue.push_back(d - k);
+                    self.b_queue.push_back((d - k, 1, false));
                 }
             }
-            return Some((frame, kind, d));
+            return Some(ScheduledPic {
+                frame,
+                kind,
+                display: d,
+                level: 0,
+                b_ref: false,
+            });
         }
         // Draining: code whatever remains in display order.
         if self.draining {
             return self
                 .buffer
                 .pop_front()
-                .map(|(frame, index)| (frame, PicKind::P, index));
+                .map(|(frame, display)| ScheduledPic {
+                    frame,
+                    kind: PicKind::P,
+                    display,
+                    level: 0,
+                    b_ref: false,
+                });
         }
         None
     }
@@ -2056,8 +2295,9 @@ impl H264Encoder {
         self.reset_coding_state();
         self.buffer = frames.iter().cloned().collect();
         self.in_pass1 = true;
-        while let Some((frame, kind, display)) = self.next_scheduled() {
-            let packet = self.code_picture(&frame, kind, display)?;
+        while let Some(pic) = self.next_scheduled() {
+            let display = pic.display;
+            let packet = self.code_picture(pic)?;
             let index = display.saturating_sub(self.plan_base) as usize;
             if let Some(slot) = bits.get_mut(index) {
                 *slot = (packet.data.size() * 8) as u64;
@@ -2087,10 +2327,17 @@ impl H264Encoder {
         Ok(())
     }
 
-    /// Codes one picture of the given kind at display index `display`.
-    fn code_picture(&mut self, frame: &Frame, kind: PicKind, display: u32) -> Result<Packet> {
+    /// Codes one scheduled picture.
+    fn code_picture(&mut self, pic: ScheduledPic) -> Result<Packet> {
+        let ScheduledPic {
+            frame,
+            kind,
+            display,
+            level: b_level,
+            b_ref,
+        } = pic;
         if self.paff {
-            return self.code_paff_pair(frame, kind, display);
+            return self.code_paff_pair(&frame, kind, display);
         }
         let rc_kind = match kind {
             PicKind::I => PictureKind::I,
@@ -2129,10 +2376,13 @@ impl H264Encoder {
             );
             self.qp = crf.qp_for_picture(complexity);
         }
-        // B pictures are not references: a coarser QP spends fewer bits
-        // without propagating the error.
+        // B pictures are mostly not references: a coarser QP spends fewer
+        // bits without propagating the error. In a pyramid each level is
+        // one more `b_qp_offset` coarser than the level above it, and the
+        // reference B pictures at the top of the tree stay closest to the
+        // anchor quality.
         let mut picture_qp = if kind == PicKind::B {
-            (i32::from(self.qp) + self.b_qp_offset).clamp(0, 51) as u8
+            (i32::from(self.qp) + self.b_qp_offset * b_level as i32).clamp(0, 51) as u8
         } else {
             self.qp
         };
@@ -2186,7 +2436,16 @@ impl H264Encoder {
                 self.frame_num = (self.frame_num + 1) % MAX_FRAME_NUM;
                 (rbsp, info)
             }
-            PicKind::B => self.b_slice_rbsp(&mut picture, filter, poc_lsb, poc),
+            PicKind::B => {
+                let coded = self.b_slice_rbsp(&mut picture, filter, poc_lsb, poc, b_ref);
+                if b_ref {
+                    // A reference B takes the next frame_num, like any
+                    // reference picture; the following non-reference B
+                    // reuses it (H.264 7.4.3).
+                    self.frame_num = (self.frame_num + 1) % MAX_FRAME_NUM;
+                }
+                coded
+            }
         };
         // In-loop deblocking: the reference for later pictures is the
         // filtered reconstruction, exactly what a decoder stores. The
@@ -2213,7 +2472,9 @@ impl H264Encoder {
         let nal_ref_idc = match kind {
             PicKind::I => 3,
             PicKind::P => 2,
-            PicKind::B => 0,
+            // A pyramidal B that others predict from is a reference; the
+            // rest of the B pictures are disposable.
+            PicKind::B => u8::from(b_ref),
         };
         data.extend_from_slice(&nal_to_annexb(
             nal_ref_idc,
@@ -2225,13 +2486,14 @@ impl H264Encoder {
             &slice_rbsp,
         ));
 
-        if kind != PicKind::B {
+        if kind != PicKind::B || b_ref {
             // Sliding-window marking: the DPB keeps the most recent
             // `ref_capacity` references and drops the oldest, exactly the
             // decoder's behaviour for `adaptive_ref_pic_marking_mode_flag = 0`.
             self.dpb.push_front(RefPic {
                 planes: picture.recon,
                 poc,
+                pic_num: stats_frame_num,
             });
             self.dpb.truncate(self.ref_capacity as usize);
         }
@@ -2354,7 +2616,10 @@ impl H264Encoder {
         let mut first_field_planes: Option<PaddedPlanes> = None;
         let mut max_ref = 0u8;
         let mut field_inter = 0u32;
-        for (bottom, lsb) in [(false, poc_lsb), (true, (poc_lsb + 1) % MAX_POC_LSB)] {
+        for (bottom, lsb) in [
+            (false, poc_lsb),
+            (true, (poc_lsb + 1) % (1 << self.poc_lsb_bits)),
+        ] {
             self.current_field = Some(bottom);
             let (rbsp, info, nal_ref_idc, nal_type) = if is_idr {
                 // First field IDR, second field non-IDR I (see
@@ -2426,6 +2691,7 @@ impl H264Encoder {
         self.dpb.push_front(RefPic {
             planes: picture.recon,
             poc,
+            pic_num: pair_frame_num,
         });
         self.dpb.truncate(self.ref_capacity as usize);
         // The coded size includes parameter sets on IDR pictures, as in
@@ -2551,8 +2817,8 @@ impl Encoder for H264Encoder {
         if self.two_pass && self.draining && !self.pass1_done {
             self.run_pass1()?;
         }
-        if let Some((frame, kind, display)) = self.next_scheduled() {
-            return self.code_picture(&frame, kind, display);
+        if let Some(pic) = self.next_scheduled() {
+            return self.code_picture(pic);
         }
         if self.draining {
             if let Some(stats_out) = &mut self.stats_out {
@@ -4339,6 +4605,58 @@ mod tests {
             let mean = psnr_sum / frames.len() as f64;
             println!("{options:?}: mean PSNR {mean:.2} dB");
             assert!(mean > 34.0, "{options:?}: mean PSNR {mean:.2} dB");
+        }
+    }
+
+    /// Hierarchical B pictures (`b_pyramid`): the middle B of an anchor
+    /// interval becomes a reference for the B pictures around it and each
+    /// level is one more `b_qp_offset` coarser, yet every picture must
+    /// reconstruct exactly what the decoder reconstructs. The default
+    /// configuration must stay byte-identical.
+    #[test]
+    fn b_pyramid_reconstruction_matches_decoder() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames: Vec<Frame> = (0..16u32).map(|t| gen_frame(W, H, t)).collect();
+        fn stream(packets: &[Packet]) -> Vec<u8> {
+            packets
+                .iter()
+                .flat_map(|p| p.data.data().to_vec())
+                .collect()
+        }
+        let (flat, _, _) = encode_and_collect(&frames, W, H, &[("qp", "26"), ("bframes", "2")]);
+        let (explicit_off, _, _) = encode_and_collect(
+            &frames,
+            W,
+            H,
+            &[("qp", "26"), ("bframes", "2"), ("b_pyramid", "0")],
+        );
+        assert_eq!(
+            stream(&flat),
+            stream(&explicit_off),
+            "b_pyramid=0 must keep the default stream"
+        );
+        let flat_stream = stream(&flat);
+        for options in [
+            vec![("qp", "26"), ("bframes", "2"), ("b_pyramid", "1")],
+            vec![
+                ("qp", "26"),
+                ("bframes", "2"),
+                ("b_pyramid", "1"),
+                ("entropy", "cabac"),
+            ],
+        ] {
+            let (packets, recons, _) = encode_and_collect(&frames, W, H, &options);
+            assert_ne!(
+                stream(&packets),
+                flat_stream,
+                "{options:?}: the pyramid must change the stream"
+            );
+            let decoded = decode_packets(&packets);
+            assert_eq!(decoded.len(), recons.len(), "{options:?}");
+            for (t, (frame, (_, recon))) in decoded.iter().zip(&recons).enumerate() {
+                assert_reference_matches(frame, recon, t, W, H);
+            }
         }
     }
 
