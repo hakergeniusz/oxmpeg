@@ -769,20 +769,22 @@ fn write_stts(track: &TrackState) -> Vec<u8> {
 }
 
 /// ctts — composition time offsets (run-length encoded).
+///
+/// Like FFmpeg's `mov_write_ctts_tag()`: version 1 (signed offsets) is used
+/// only when a negative composition offset needs it; otherwise version 0
+/// stores the offsets as uint32 and is the more compatible form.
 fn write_ctts(track: &TrackState) -> Vec<u8> {
     let entries = rle_encode_i32(&track.cts_offsets);
+    // A negative offset only fits the signed version 1 representation.
+    let version = u8::from(entries.iter().any(|&(_, offset)| offset < 0));
     let mut c = Vec::with_capacity(4 + entries.len() * 8);
     c.extend_from_slice(&(entries.len() as u32).to_be_bytes());
     for &(count, offset) in &entries {
         c.extend_from_slice(&count.to_be_bytes());
-        c.extend_from_slice(&(offset as u32).to_be_bytes());
+        // Version 0 reads the field as uint32 and version 1 as int32; the
+        // two's complement bytes are identical either way.
+        c.extend_from_slice(&offset.to_be_bytes());
     }
-    // version 1 allows negative offsets
-    let version = if track.cts_offsets.iter().any(|&o| o < 0) {
-        1
-    } else {
-        0
-    };
     full_box(b"ctts", version, 0, &c)
 }
 

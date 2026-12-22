@@ -4221,6 +4221,121 @@ mod tests {
         std::fs::remove_file(tmp_path).ok();
     }
 
+    /// ctts version selection, positive side: when every composition offset is
+    /// non-negative the box is written as version 0 with uint32 offsets
+    /// (mov_write_ctts_tag() without FF_MOV_FLAG_NEGATIVE_CTS_OFFSETS). The
+    /// demuxer must recover the original PTS from it.
+    #[test]
+    fn test_ctts_version0_for_nonnegative_offsets() {
+        let tmp_path = "/tmp/oxmpeg_test_ctts_v0.mp4";
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 160;
+        params.height = 120;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        // PTS >= DTS everywhere: composition offsets 0, 1, 1, 1, 1.
+        let pts_dts = [(0, 0), (2, 1), (3, 2), (4, 3), (5, 4)];
+        for (pts, dts) in pts_dts {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0xABu8; 32]);
+            pkt.stream_index = 0;
+            pkt.pts = pts;
+            pkt.dts = dts;
+            pkt.duration = 1;
+            if pts == 0 || pts == 5 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).unwrap();
+        let payload = find_box_payload(&data, b"ctts");
+        assert_eq!(
+            payload[0], 0,
+            "non-negative offsets must use ctts version 0"
+        );
+        assert_eq!(&payload[1..4], &[0, 0, 0], "ctts flags");
+        // Run-length encoded: one zero offset, then four offsets of one.
+        assert_eq!(&payload[4..8], &2u32.to_be_bytes(), "entry count");
+        assert_eq!(&payload[8..16], &[0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(&payload[16..24], &[0, 0, 0, 4, 0, 0, 0, 1]);
+
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+        let mut out = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            out.push((pkt.pts, pkt.dts));
+        }
+        assert_eq!(out, pts_dts.to_vec());
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// ctts version selection, negative side: B frames with PTS < DTS need
+    /// version 1 (int32 offsets), the only representation a negative offset
+    /// fits. The demuxer must read it back and preserve the reordered PTS.
+    #[test]
+    fn test_ctts_version1_for_negative_offsets() {
+        let tmp_path = "/tmp/oxmpeg_test_ctts_v1.mp4";
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 160;
+        params.height = 120;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        // IBBP pattern: composition offsets 0, 1, 1, -2, 0.
+        let pts_dts = [(0, 0), (2, 1), (3, 2), (1, 3), (4, 4)];
+        for (pts, dts) in pts_dts {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0xABu8; 32]);
+            pkt.stream_index = 0;
+            pkt.pts = pts;
+            pkt.dts = dts;
+            pkt.duration = 1;
+            if pts == 0 || pts == 4 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).unwrap();
+        let payload = find_box_payload(&data, b"ctts");
+        assert_eq!(payload[0], 1, "negative offsets must use ctts version 1");
+        assert_eq!(&payload[4..8], &4u32.to_be_bytes(), "entry count");
+        assert_eq!(&payload[8..16], &[0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(&payload[16..24], &[0, 0, 0, 2, 0, 0, 0, 1]);
+        // -2 as a two's complement int32.
+        assert_eq!(&payload[24..32], &[0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFE]);
+        assert_eq!(&payload[32..40], &[0, 0, 0, 1, 0, 0, 0, 0]);
+
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+        let mut out = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            out.push((pkt.pts, pkt.dts));
+        }
+        assert_eq!(out, pts_dts.to_vec());
+        std::fs::remove_file(tmp_path).ok();
+    }
+
     /// Locate a box by 4CC anywhere in `data`, returning its payload
     /// (after the 8-byte header). Panics when absent.
     fn find_box_payload<'a>(data: &'a [u8], box_type: &[u8; 4]) -> &'a [u8] {
