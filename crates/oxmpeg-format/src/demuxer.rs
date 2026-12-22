@@ -221,6 +221,37 @@ pub struct Program {
     pub metadata: Metadata,
 }
 
+/// One event announced by a container's electronic program guide (EPG), for
+/// example a DVB EIT event describing a broadcast episode of a service.
+///
+/// Times are reported in seconds: `start_time` as Unix epoch seconds and
+/// `duration` as a length in seconds. Containers that cannot express a field
+/// leave it `None` (or zero for `duration`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgramEvent {
+    /// Service (program) the event airs on.
+    pub service_id: u16,
+    /// Event id, unique per service.
+    pub event_id: u16,
+    /// Start time in Unix epoch seconds, `None` when the container left it
+    /// undefined.
+    pub start_time: Option<i64>,
+    /// Duration in seconds, `0` when undefined.
+    pub duration: i64,
+    /// Running status as signalled by the container (DVB: 0 undefined,
+    /// 1 not running, 2 starts in a few seconds, 3 pausing, 4 running).
+    pub running_status: u8,
+    /// Short event title (DVB short event descriptor, name field).
+    pub title: Option<String>,
+    /// Short event description (DVB short event descriptor, text field).
+    pub description: Option<String>,
+    /// Extended event description (DVB extended event descriptor).
+    pub extended_description: Option<String>,
+    /// Primary content genre, packed as `(level1 << 4) | level2` from the
+    /// first entry of the DVB content descriptor.
+    pub content_genre: Option<u8>,
+}
+
 /// Result of reading a demuxer header.
 pub struct DemuxerHeader {
     pub streams: Vec<Stream>,
@@ -267,6 +298,16 @@ pub trait Demuxer: Send {
     /// on byte positions (ffplay's `seek_by_bytes` auto-detection).
     fn supports_byte_seek(&self) -> bool {
         false
+    }
+
+    /// EPG events announced by the container, in the order they were seen.
+    ///
+    /// The list is live: demuxers that parse EPG tables while reading packets
+    /// (MPEG-TS from EIT sections on PID 0x12) append to it, so callers see
+    /// later events after further [`read_packet`](Demuxer::read_packet) calls.
+    /// Containers without an EPG return an empty slice.
+    fn program_events(&self) -> &[ProgramEvent] {
+        &[]
     }
 
     /// Finish and free demuxer-private state (FFmpeg's `read_close`).
