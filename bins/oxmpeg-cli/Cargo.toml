@@ -87,6 +87,8 @@ oxmpeg-filter-colorspace = { workspace = true }
 oxmpeg-filter-scale = { workspace = true }
 oxmpeg-format-ivf-mux = { workspace = true }
 oxmpeg-format-flv-demux = { workspace = true }
+oxmpeg-format-asf-demux = { workspace = true }
+oxmpeg-format-asf-mux = { workspace = true }
 oxmpeg-format-flv-mux = { workspace = true }
 oxmpeg-format-avi-demux = { workspace = true }
 oxmpeg-format-mxf = { workspace = true }

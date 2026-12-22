@@ -1,0 +1,22 @@
+[package]
+name = "oxmpeg-format-asf-demux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ASF (Advanced Systems Format, WMV/WMA) demuxer, translated from FFmpeg's asfdec_f.c"
+repository.workspace = true
+publish = false
+
+[dependencies]
+oxmpeg-core = { workspace = true }
+oxmpeg-format = { workspace = true }
+oxmpeg-codec = { workspace = true }
+inventory = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+adler2 = "2.0.1"
+
+[lints]
+workspace = true
