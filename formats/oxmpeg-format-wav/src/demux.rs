@@ -110,8 +110,10 @@ fn float_codec_id(bits_per_sample: u32, big_endian: bool) -> Option<CodecId> {
 }
 
 /// `ff_wav_codec_get_id(tag, bps)` for the audio codecs the WAV demuxer maps.
-fn wav_codec_get_id(tag: u16, bits_per_sample: u32, big_endian: bool) -> Option<CodecId> {
-    match tag {
+/// Tags are compared as 32-bit values like FFmpeg's `ff_codec_get_id()`:
+/// a tag above 0xFFFF never matches the 16-bit table entries.
+fn wav_codec_get_id(tag: u32, bits_per_sample: u32, big_endian: bool) -> Option<CodecId> {
+    match u16::try_from(tag).ok()? {
         WAVE_FORMAT_PCM => pcm_codec_id(bits_per_sample, big_endian),
         WAVE_FORMAT_IEEE_FLOAT => float_codec_id(bits_per_sample, big_endian),
         WAVE_FORMAT_ALAW => Some(CodecId::PcmAlaw),
@@ -397,8 +399,9 @@ struct WavDemuxer {
     sample_rate: u32,
     /// Bit rate from the fmt chunk, for seeking.
     bit_rate: i64,
-    /// WAVE format tag from the fmt chunk (or the SubFormat GUID code).
-    format_tag: u16,
+    /// WAVE format tag from the fmt chunk (or the SubFormat GUID code),
+    /// kept as a 32-bit codec tag like FFmpeg's CodecParameters.
+    format_tag: u32,
     /// Decoded samples per ADPCM block (`get_audio_frame_duration()`), used to
     /// give packets the same pts/duration FFmpeg's demuxer computes. 0 for
     /// codecs without block-based sample counts.
@@ -451,7 +454,13 @@ impl WavDemuxer {
             u32::from(field_u16(data, 14, be).ok_or(Error::InvalidData)?)
         };
 
-        let mut effective_tag = format_tag;
+        // ff_get_wav_header(): a WAVEFORMATEXTENSIBLE tag leaves codec_tag at
+        // 0 until parse_waveformatex() reads the SubFormat GUID.
+        let mut effective_tag = if format_tag == WAVE_FORMAT_EXTENSIBLE {
+            0
+        } else {
+            u32::from(format_tag)
+        };
         let mut extra = Vec::new();
         if fmt_size >= 18 {
             let cb_size = u32::from(field_u16(data, 16, be).ok_or(Error::InvalidData)?);
@@ -464,8 +473,16 @@ impl WavDemuxer {
                     *bits_per_sample = valid_bits;
                 }
                 *channel_mask = field_u32(data, 20, be).ok_or(Error::InvalidData)?;
-                // SubFormat GUID: the first 4 bytes hold the WAVE format code.
-                effective_tag = field_u32(data, 24, be).ok_or(Error::InvalidData)? as u16;
+                // SubFormat GUID: parse_waveformatex() takes AV_RB16 of the
+                // first bytes for RIFX and AV_RL32 for RIFF. For a standard
+                // little-endian format-code GUID the RIFX case therefore
+                // yields 0x0100, not 0x0001 - reproduced as-is.
+                let sub = data.get(24..28).ok_or(Error::InvalidData)?;
+                effective_tag = if be {
+                    u32::from(u16::from_be_bytes([sub[0], sub[1]]))
+                } else {
+                    u32::from_le_bytes([sub[0], sub[1], sub[2], sub[3]])
+                };
                 cb_size -= 22;
                 // Whatever follows the 40-byte WAVEFORMATEXTENSIBLE is
                 // codec-private extradata.
@@ -848,7 +865,7 @@ impl Demuxer for WavDemuxer {
             default_channel_layout(channels)
         };
         params.bits_per_coded_sample = bits_per_sample;
-        params.codec_tag = u32::from(self.format_tag);
+        params.codec_tag = self.format_tag;
         params.bit_rate = self.bit_rate;
         params.block_align = self.block_align;
         params.extradata = extradata;
@@ -1312,6 +1329,107 @@ mod tests {
         out
     }
 
+    /// Big-endian `fmt ` payload for RIFX: same fields as [`pcm_fmt`], stored
+    /// big-endian. `tag` is the WAVE format code.
+    fn pcm_fmt_be(tag: u16, channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
+        let block_align = channels * bits / 8;
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&tag.to_be_bytes());
+        fmt.extend_from_slice(&channels.to_be_bytes());
+        fmt.extend_from_slice(&sample_rate.to_be_bytes());
+        fmt.extend_from_slice(&(sample_rate * u32::from(block_align)).to_be_bytes());
+        fmt.extend_from_slice(&block_align.to_be_bytes());
+        fmt.extend_from_slice(&bits.to_be_bytes());
+        fmt
+    }
+
+    /// Build a RIFX (big-endian RIFF) file: chunk sizes and fmt fields are
+    /// big-endian, the payload is copied verbatim.
+    fn make_rifx(fmt: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&(fmt.len() as u32).to_be_bytes());
+        body.extend_from_slice(fmt);
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        body.extend_from_slice(data);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFX");
+        out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn rifx_demux_maps_big_endian_pcm() {
+        let pcm = test_pcm();
+        let bytes = make_rifx(&pcm_fmt_be(WAVE_FORMAT_PCM, 2, 48000, 16), &pcm);
+        let (header, packets) = demux_bytes(&bytes);
+        let params = &header.streams[0].codec_params;
+        assert_eq!(params.codec_id, CodecId::PcmS16be);
+        assert_eq!(params.sample_rate, 48000);
+        assert_eq!(params.block_align, 4);
+        assert_eq!(header.streams[0].duration, 1024);
+        // Packet payloads are the file's big-endian data, bit for bit.
+        assert_eq!(collect_pcm(&packets), pcm);
+    }
+
+    #[test]
+    fn rifx_waveformatex_cb_size_is_big_endian() {
+        // fmt size 18: cbSize is read big-endian like the rest of the header.
+        let pcm = test_pcm();
+        let mut fmt = pcm_fmt_be(WAVE_FORMAT_PCM, 2, 48000, 16);
+        fmt.extend_from_slice(&0u16.to_be_bytes());
+        let (header, packets) = demux_bytes(&make_rifx(&fmt, &pcm));
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmS16be);
+        assert_eq!(collect_pcm(&packets), pcm);
+    }
+
+    #[test]
+    fn rifx_u8_has_no_big_endian_variant() {
+        // FFmpeg has no PCM_U8BE: RIFX 8-bit PCM stays AV_CODEC_ID_PCM_U8.
+        let pcm = test_pcm();
+        let bytes = make_rifx(&pcm_fmt_be(WAVE_FORMAT_PCM, 1, 8000, 8), &pcm);
+        let (header, packets) = demux_bytes(&bytes);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmU8);
+        assert_eq!(collect_pcm(&packets), pcm);
+    }
+
+    #[test]
+    fn rifx_float_maps_to_big_endian() {
+        let pcm = vec![0u8; 128];
+        let bytes = make_rifx(&pcm_fmt_be(WAVE_FORMAT_IEEE_FLOAT, 1, 8000, 32), &pcm);
+        let (header, _) = demux_bytes(&bytes);
+        assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmF32be);
+    }
+
+    #[test]
+    fn rifx_fact_chunk_is_big_endian() {
+        let pcm = test_pcm();
+        let fmt = pcm_fmt_be(WAVE_FORMAT_PCM, 2, 48000, 16);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&(fmt.len() as u32).to_be_bytes());
+        body.extend_from_slice(&fmt);
+        body.extend_from_slice(b"fact");
+        body.extend_from_slice(&4u32.to_be_bytes());
+        body.extend_from_slice(&1024u32.to_be_bytes());
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(pcm.len() as u32).to_be_bytes());
+        body.extend_from_slice(&pcm);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFX");
+        bytes.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(&body);
+
+        let (header, packets) = demux_bytes(&bytes);
+        assert_eq!(header.streams[0].duration, 1024);
+        assert_eq!(collect_pcm(&packets), pcm);
+    }
+
     fn adpcm_ima_fmt(
         channels: u16,
         sample_rate: u32,
@@ -1423,6 +1541,14 @@ mod tests {
         let mut buf = vec![0u8; 64];
         buf[0..4].copy_from_slice(b"RIFF");
         buf[8..12].copy_from_slice(b"WAVE");
+        let probe = ProbeData {
+            filename: "test.wav",
+            buf: &buf,
+        };
+        assert_eq!(factory.probe(&probe), PROBE_SCORE_MAX - 1);
+
+        // RIFX probes exactly like RIFF (wav_probe checks both magics).
+        buf[0..4].copy_from_slice(b"RIFX");
         let probe = ProbeData {
             filename: "test.wav",
             buf: &buf,
