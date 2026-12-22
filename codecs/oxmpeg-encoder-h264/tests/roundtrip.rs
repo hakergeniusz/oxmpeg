@@ -2043,6 +2043,49 @@ fn b_slice_decodes_identically_with_ffmpeg() {
     }
 }
 
+/// B pictures run the adaptive deblocking search too: with `bframes=2` and
+/// `deblock_auto` the offsets it picks are signalled in the slice headers,
+/// and FFmpeg must reconstruct the stream bit-identically to oxmpeg's own
+/// decoder. `deblock_auto=0` keeps the fixed offsets, so the two streams
+/// differ exactly when the search is active.
+#[test]
+fn b_slice_deblock_auto_decodes_identically_with_ffmpeg() {
+    let frames = moving_clip(48, 32, 9);
+    let mut enc = H264Encoder::new(&builder_with(
+        48,
+        32,
+        &[("qp", "40"), ("bframes", "2"), ("deblock_auto", "1")],
+    ))
+    .unwrap();
+    let stream = encode_frames_reordered(&mut enc, &frames).concat();
+    assert!(count_b_pictures(&stream) > 0);
+    let mut fixed = H264Encoder::new(&builder_with(
+        48,
+        32,
+        &[("qp", "40"), ("bframes", "2"), ("deblock_auto", "0")],
+    ))
+    .unwrap();
+    let fixed_stream = encode_frames_reordered(&mut fixed, &frames).concat();
+    assert_ne!(
+        stream, fixed_stream,
+        "deblock_auto must pick non-zero offsets on this clip"
+    );
+
+    let decoded = decode(&stream);
+    assert_eq!(decoded.len(), frames.len());
+    let Some(ffmpeg) = ffmpeg_decode_frames(&stream, 48, 32, frames.len(), "b-deblock-auto") else {
+        return;
+    };
+    let mut ours = Vec::new();
+    for frame in &decoded {
+        ours.extend_from_slice(&frame_to_yuv(frame));
+    }
+    assert_eq!(
+        ours, ffmpeg,
+        "decoders disagree for B slices with deblock_auto"
+    );
+}
+
 /// B pictures must not lose PSNR against the IP-only chain at equal QP, and
 /// they should use fewer bits on moving content.
 #[test]
