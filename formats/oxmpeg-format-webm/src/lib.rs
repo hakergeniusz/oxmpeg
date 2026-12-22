@@ -232,9 +232,9 @@ fn read_vint_size(io: &mut BufferedIo) -> Result<u64> {
     Ok(value)
 }
 
-/// Read a VINT used for track number in SimpleBlock (uses size encoding,
-/// i.e. leading bits are masked off).
-fn read_vint_track_number(data: &[u8]) -> Result<(u64, usize)> {
+/// Read an EBML VINT with the marker bit stripped (used for track numbers
+/// in SimpleBlock and for lace sizes).
+fn read_ebml_num(data: &[u8]) -> Result<(u64, usize)> {
     if data.is_empty() {
         return Err(Error::InvalidData);
     }
@@ -255,6 +255,107 @@ fn read_vint_track_number(data: &[u8]) -> Result<(u64, usize)> {
     }
 
     Ok((value, width))
+}
+
+/// Maximum laces in one block: the lace count is stored as one byte holding
+/// `laces - 1`.
+const MAX_LACES: usize = 256;
+
+/// Split a block body into lace (frame) slices.
+///
+/// `data` starts at the lace count byte for laced blocks (i.e. after the
+/// track number, timecode delta and flags byte), or at the frame itself for
+/// unlaced ones. `lacing` is the two-bit lacing type from the flags byte:
+/// 0 none, 1 Xiph, 2 fixed-size, 3 EBML. Mirrors FFmpeg's
+/// `matroska_parse_laces()`.
+fn split_laces(data: &[u8], lacing: u8) -> Result<Vec<&[u8]>> {
+    if lacing == 0 {
+        return Ok(vec![data]);
+    }
+
+    let Some((&count, mut rest)) = data.split_first() else {
+        return Err(Error::InvalidData);
+    };
+    let laces = count as usize + 1;
+    let mut sizes = [0usize; MAX_LACES];
+
+    match lacing {
+        1 => {
+            // Xiph lacing: each of the first laces-1 sizes is a run of 255
+            // bytes terminated by a byte below 255; the last lace takes the
+            // remainder.
+            let mut total = 0usize;
+            for size in &mut sizes[..laces - 1] {
+                loop {
+                    // The size bytes themselves count against the remaining
+                    // payload, matching FFmpeg's `size <= total` guard.
+                    if rest.len() <= total {
+                        return Err(Error::InvalidData);
+                    }
+                    let (&byte, tail) = rest.split_first().ok_or(Error::InvalidData)?;
+                    rest = tail;
+                    total += byte as usize;
+                    *size += byte as usize;
+                    if byte != 0xff {
+                        break;
+                    }
+                }
+            }
+            if rest.len() < total {
+                return Err(Error::InvalidData);
+            }
+            sizes[laces - 1] = rest.len() - total;
+        }
+        2 => {
+            // Fixed-size lacing: every lace has the same size.
+            if rest.len() % laces != 0 {
+                return Err(Error::InvalidData);
+            }
+            sizes[..laces].fill(rest.len() / laces);
+        }
+        3 => {
+            // EBML lacing: the first size is an unsigned VINT, the next ones
+            // are signed VINT deltas from the previous size, and the last
+            // lace takes the remainder.
+            let (first, len) = read_ebml_num(rest)?;
+            rest = &rest[len..];
+            if first > i32::MAX as u64 {
+                return Err(Error::InvalidData);
+            }
+            sizes[0] = first as usize;
+            let mut total = first;
+            for n in 1..laces - 1 {
+                let (raw, len) = read_ebml_num(rest)?;
+                rest = &rest[len..];
+                // Signed VINT: the value is biased by half its range.
+                let delta = raw as i64 - ((1i64 << (7 * len - 1)) - 1);
+                let next = sizes[n - 1] as i64 + delta;
+                // A negative or oversized size can never fit the block;
+                // FFmpeg rejects it through the final `size < total` check.
+                if !(0..=i64::from(i32::MAX)).contains(&next) {
+                    return Err(Error::InvalidData);
+                }
+                sizes[n] = next as usize;
+                total += sizes[n] as u64;
+            }
+            if (rest.len() as u64) < total {
+                return Err(Error::InvalidData);
+            }
+            sizes[laces - 1] = rest.len() - total as usize;
+        }
+        _ => return Err(Error::InvalidData),
+    }
+
+    let mut frames = Vec::with_capacity(laces);
+    for &size in &sizes[..laces] {
+        if rest.len() < size {
+            return Err(Error::InvalidData);
+        }
+        let (frame, tail) = rest.split_at(size);
+        frames.push(frame);
+        rest = tail;
+    }
+    Ok(frames)
 }
 
 // ---------------------------------------------------------------------------
@@ -610,6 +711,10 @@ pub struct WebmDemuxer {
     /// Packets held back after a seek until the alignment keyframe (see
     /// `seek_keyframe_stream`) has been seen, then flushed in file order.
     pending_packets: VecDeque<Packet>,
+    /// Packets from a laced block that are ready to be returned, in block
+    /// order. One block yields several packets but `read_packet` returns
+    /// one at a time, so the rest wait here.
+    ready_packets: VecDeque<Packet>,
     /// While aligning after a seek: the stream index of the reference
     /// video track. Non-keyframe packets of this stream at/after the seek
     /// target are dropped and packets of other streams are held in
@@ -719,27 +824,29 @@ impl WebmDemuxer {
             index_built: false,
             skip_before: None,
             pending_packets: VecDeque::new(),
+            ready_packets: VecDeque::new(),
             seek_keyframe_stream: None,
         }
     }
 
-    /// Build a packet from a Matroska Block/SimpleBlock payload.
+    /// Build packets from a Matroska Block/SimpleBlock payload.
     ///
     /// Params: raw block `data` (track VINT, 16-bit timecode delta, flags
-    /// byte, frame), byte `pos`, optional `block_duration` in timestamp
+    /// byte, laces), byte `pos`, optional `block_duration` in timestamp
     /// units, and `discard_padding_ns` (positive trims the end, negative
     /// trims the start).
-    /// Returns: `Ok(Some(packet))` for a wanted track, `Ok(None)` when the
-    /// block belongs to a track that is not exposed.
+    /// Returns: one packet per lace for a wanted track (a single packet when
+    /// the block is not laced), or an empty vector when the block belongs to
+    /// a track that is not exposed.
     fn emit_block(
         &mut self,
         data: &[u8],
         pos: u64,
         block_duration: Option<u64>,
         discard_padding_ns: i64,
-    ) -> Result<Option<Packet>> {
+    ) -> Result<Vec<Packet>> {
         // Parse track number (VINT with size encoding).
-        let (track_number, vint_len) = read_vint_track_number(data)?;
+        let (track_number, vint_len) = read_ebml_num(data)?;
 
         if data.len() < vint_len + 3 {
             return Err(Error::InvalidData);
@@ -748,120 +855,139 @@ impl WebmDemuxer {
         // Timecode delta: signed 16-bit big-endian.
         let timecode_delta = i16::from_be_bytes([data[vint_len], data[vint_len + 1]]);
 
-        // Flags byte.
+        // Flags byte: bit 7 keyframe, bits 2-1 lacing, bit 0 invisible.
         let flags_byte = data[vint_len + 2];
         let keyframe = flags_byte & 0x80 != 0;
         let lacing = (flags_byte >> 1) & 0x03;
 
-        if lacing != 0 {
-            // We don't implement lacing — VP9 video should never use it.
-            return Err(Error::InvalidData);
-        }
+        // Split the block body into laces; a plain block is one lace.
+        let frames = split_laces(&data[vint_len + 3..], lacing)?;
 
-        // Frame data starts after track_number + 2 bytes timecode + 1 byte flags.
-        let header_len = vint_len + 3;
-        let mut frame_data = data[header_len..].to_vec();
-        // Matroska AV1 stores sequence-header OBUs in CodecPrivate.
-        // Prepend them to the first frame so rav1d can decode it.
-        if let Some(track) = self.tracks.iter_mut().find(|t| t.number == track_number)
-            && track.codec_id == CodecId::Av1
-            && !track.codec_private.is_empty()
-            && !track.av1_config_sent
-        {
-            let mut with_config = if track.codec_private.first() == Some(&0x81) {
-                // AV1CodecConfigurationRecord: 4-byte header
-                // followed by concatenated config OBUs. A truncated record
-                // has no config OBUs to prepend.
-                track.codec_private.get(4..).unwrap_or_default().to_vec()
-            } else {
-                track.codec_private.clone()
-            };
-            with_config.extend_from_slice(&frame_data);
-            frame_data = with_config;
-            track.av1_config_sent = true;
-        }
-
-        // Look up the track — skip tracks that are not exposed as streams.
-        let stream_index = match self.find_stream_index(track_number) {
-            Some(idx) => idx,
-            None => {
-                trace!(track_number, "skipping block for unexposed track");
-                return Ok(None);
-            }
+        // Look up the track - skip tracks that are not exposed as streams.
+        let Some(stream_index) = self.find_stream_index(track_number) else {
+            trace!(track_number, "skipping block for unexposed track");
+            return Ok(Vec::new());
         };
 
-        // Compute PTS.
+        // Every lace shares the block timestamp: Matroska timestamps the
+        // block, not its individual frames.
         let pts = self.cluster_timecode + timecode_delta as i64;
 
-        let mut pkt = Packet::new();
-        let mut pkt_data = frame_data.as_slice();
-        // D_WEBVTT blocks are `<id>\n<settings>\n<text>`; FFmpeg's
-        // matroska_parse_webvtt() splits them back into packet side data
-        // and a text-only payload (matroskadec.c).
-        if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
-            && track.codec_id == CodecId::SubWebvtt
-        {
-            let (text, id, settings) = split_webvtt_block(&frame_data).ok_or(Error::InvalidData)?;
-            if !id.is_empty() {
-                pkt.side_data.push(PacketSideData {
-                    data_type: PacketSideDataType::WebvttIdentifier,
-                    data: id.to_vec(),
-                });
-            }
-            if !settings.is_empty() {
-                pkt.side_data.push(PacketSideData {
-                    data_type: PacketSideDataType::WebvttSettings,
-                    data: settings.to_vec(),
-                });
-            }
-            pkt_data = text;
-        }
-        pkt.data = Buffer::from_slice(pkt_data);
-        pkt.pts = pts;
-        pkt.dts = pts;
-        pkt.stream_index = stream_index;
-        pkt.pos = pos as i64;
+        let laces = frames.len();
 
-        if keyframe {
-            pkt.flags = PacketFlags::KEY;
-        }
-
-        // Duration: an explicit BlockDuration wins over DefaultDuration.
-        if let Some(duration) = block_duration {
-            pkt.duration = duration as i64;
+        // Block duration in timestamp units: an explicit BlockDuration is the
+        // duration of the whole block, while DefaultDuration is per frame and
+        // therefore counts once per lace (FFmpeg: `default_duration * laces`).
+        // It is split across the laces below.
+        let duration = if let Some(duration) = block_duration {
+            duration as i64
         } else if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
             && track.default_duration_ns > 0
             && self.timecode_scale_ns > 0
         {
             // Convert nanoseconds to timestamp units.
-            pkt.duration = (track.default_duration_ns / self.timecode_scale_ns) as i64;
-        }
-
-        // Matroska DiscardPadding is in nanoseconds and trims decoded
-        // samples at the end (or the start when negative), matching
-        // FFmpeg's AV_PKT_DATA_SKIP_SAMPLES mapping.
-        if discard_padding_ns != 0
-            && let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
-            && track.sample_rate > 0
-        {
-            let samples = ns_to_samples(discard_padding_ns, track.sample_rate);
-            if samples >= 0 {
-                pkt.trim_end = samples.min(i64::from(u32::MAX)) as u32;
+            (track.default_duration_ns / self.timecode_scale_ns) as i64 * laces as i64
+        } else {
+            0
+        };
+        let mut packets = Vec::with_capacity(laces);
+        for (n, frame) in frames.iter().enumerate() {
+            // Matroska AV1 stores sequence-header OBUs in CodecPrivate.
+            // Prepend them to the first frame so rav1d can decode it.
+            let frame_data: Vec<u8>;
+            let frame: &[u8] = if n == 0
+                && let Some(track) = self.tracks.iter_mut().find(|t| t.number == track_number)
+                && track.codec_id == CodecId::Av1
+                && !track.codec_private.is_empty()
+                && !track.av1_config_sent
+            {
+                let mut with_config = if track.codec_private.first() == Some(&0x81) {
+                    // AV1CodecConfigurationRecord: 4-byte header
+                    // followed by concatenated config OBUs. A truncated record
+                    // has no config OBUs to prepend.
+                    track.codec_private.get(4..).unwrap_or_default().to_vec()
+                } else {
+                    track.codec_private.clone()
+                };
+                with_config.extend_from_slice(frame);
+                track.av1_config_sent = true;
+                frame_data = with_config;
+                &frame_data
             } else {
-                pkt.trim_start = (-samples).min(i64::from(u32::MAX)) as u32;
+                frame
+            };
+
+            let mut pkt = Packet::new();
+            let mut pkt_data = frame;
+            // D_WEBVTT blocks are `<id>\n<settings>\n<text>`; FFmpeg's
+            // matroska_parse_webvtt() splits them back into packet side data
+            // and a text-only payload (matroskadec.c).
+            if let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
+                && track.codec_id == CodecId::SubWebvtt
+            {
+                let (text, id, settings) = split_webvtt_block(frame).ok_or(Error::InvalidData)?;
+                if !id.is_empty() {
+                    pkt.side_data.push(PacketSideData {
+                        data_type: PacketSideDataType::WebvttIdentifier,
+                        data: id.to_vec(),
+                    });
+                }
+                if !settings.is_empty() {
+                    pkt.side_data.push(PacketSideData {
+                        data_type: PacketSideDataType::WebvttSettings,
+                        data: settings.to_vec(),
+                    });
+                }
+                pkt_data = text;
             }
+            pkt.data = Buffer::from_slice(pkt_data);
+            pkt.pts = pts;
+            pkt.dts = pts;
+            pkt.stream_index = stream_index;
+            pkt.pos = pos as i64;
+
+            if keyframe {
+                pkt.flags = PacketFlags::KEY;
+            }
+
+            // Split the block duration evenly across the laces, using
+            // FFmpeg's `d*(n+1)/laces - d*n/laces` so the parts sum exactly.
+            let total = i128::from(duration);
+            let laces_i = laces as i128;
+            let n_i = n as i128;
+            pkt.duration = ((total * (n_i + 1) / laces_i) - (total * n_i / laces_i)) as i64;
+
+            // Matroska DiscardPadding is in nanoseconds and trims decoded
+            // samples at the end (or the start when negative), matching
+            // FFmpeg's AV_PKT_DATA_SKIP_SAMPLES mapping. FFmpeg attaches it
+            // to every lace of the block, so do the same.
+            if discard_padding_ns != 0
+                && let Some(track) = self.tracks.iter().find(|t| t.number == track_number)
+                && track.sample_rate > 0
+            {
+                let samples = ns_to_samples(discard_padding_ns, track.sample_rate);
+                if samples >= 0 {
+                    pkt.trim_end = samples.min(i64::from(u32::MAX)) as u32;
+                } else {
+                    pkt.trim_start = (-samples).min(i64::from(u32::MAX)) as u32;
+                }
+            }
+
+            trace!(
+                stream_index,
+                track_number,
+                pts,
+                keyframe,
+                lace = n,
+                laces,
+                size = frame.len(),
+                "block"
+            );
+
+            packets.push(pkt);
         }
 
-        trace!(
-            stream_index,
-            track_number,
-            pts,
-            keyframe,
-            size = frame_data.len(),
-            "block"
-        );
-
-        Ok(Some(pkt))
+        Ok(packets)
     }
 
     /// Find the output stream index for a given Matroska track number.
@@ -1593,6 +1719,17 @@ impl WebmDemuxer {
         self.pending_packets.pop_front()
     }
 
+    /// Run every packet of one block through seek alignment and queue the
+    /// ones ready for delivery, in block order. Returns the first one.
+    fn deliver_block(&mut self, packets: Vec<Packet>) -> Option<Packet> {
+        for pkt in packets {
+            if let Some(pkt) = self.handle_seek_packet(pkt) {
+                self.ready_packets.push_back(pkt);
+            }
+        }
+        self.ready_packets.pop_front()
+    }
+
     /// Pop a held packet at EOF, abandoning keyframe alignment: the
     /// alignment keyframe never arrived, but the held packets are at/after
     /// the seek target and still belong to the caller.
@@ -1995,6 +2132,7 @@ impl Demuxer for WebmDemuxer {
         self.index_built = false;
         self.skip_before = None;
         self.pending_packets.clear();
+        self.ready_packets.clear();
         self.seek_keyframe_stream = None;
         if seg_size != SIZE_UNKNOWN {
             self.segment_end = Some(seg_data_start + seg_size);
@@ -2229,6 +2367,10 @@ impl Demuxer for WebmDemuxer {
             {
                 return Ok(pkt);
             }
+            // Then the remaining packets of a laced block already parsed.
+            if let Some(pkt) = self.ready_packets.pop_front() {
+                return Ok(pkt);
+            }
             let pos = io.tell()?;
 
             // Check if we've left the current cluster.
@@ -2285,9 +2427,8 @@ impl Demuxer for WebmDemuxer {
                         return Err(Error::InvalidData);
                     }
 
-                    if let Some(pkt) = self.emit_block(&data, pos, None, 0)?
-                        && let Some(pkt) = self.handle_seek_packet(pkt)
-                    {
+                    let packets = self.emit_block(&data, pos, None, 0)?;
+                    if let Some(pkt) = self.deliver_block(packets) {
                         return Ok(pkt);
                     }
                     continue;
@@ -2339,12 +2480,12 @@ impl Demuxer for WebmDemuxer {
                             _ => skip_element(io, child_size)?,
                         }
                     }
-                    if let Some(block) = block
-                        && let Some(pkt) =
-                            self.emit_block(&block, pos, block_duration, discard_padding_ns)?
-                        && let Some(pkt) = self.handle_seek_packet(pkt)
-                    {
-                        return Ok(pkt);
+                    if let Some(block) = block {
+                        let packets =
+                            self.emit_block(&block, pos, block_duration, discard_padding_ns)?;
+                        if let Some(pkt) = self.deliver_block(packets) {
+                            return Ok(pkt);
+                        }
                     }
                     continue;
                 }
@@ -2443,6 +2584,7 @@ impl Demuxer for WebmDemuxer {
         }
         self.skip_before = Some(target);
         self.pending_packets.clear();
+        self.ready_packets.clear();
         self.seek_keyframe_stream = self
             .tracks
             .iter()
@@ -3087,6 +3229,140 @@ mod tests {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Lacing tests
+    // -----------------------------------------------------------------------
+
+    /// Block body with a lacing type set in the flags byte.
+    fn laced_block_payload(
+        track: u64,
+        delta: i16,
+        keyframe: bool,
+        lacing: u8,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut data = vec![0x80 | track as u8];
+        data.extend_from_slice(&delta.to_be_bytes());
+        data.push((if keyframe { 0x80 } else { 0x00 }) | (lacing << 1));
+        data.extend_from_slice(body);
+        data
+    }
+
+    fn laced_simple_block(track: u64, delta: i16, lacing: u8, body: &[u8]) -> Vec<u8> {
+        element(
+            &[0xA3],
+            &laced_block_payload(track, delta, false, lacing, body),
+        )
+    }
+
+    /// Xiph-laced body: lace count byte, 255-terminated sizes, frames.
+    fn xiph_body(frames: &[&[u8]]) -> Vec<u8> {
+        let mut body = vec![frames.len() as u8 - 1];
+        for frame in &frames[..frames.len() - 1] {
+            let mut left = frame.len();
+            while left >= 255 {
+                body.push(255);
+                left -= 255;
+            }
+            body.push(left as u8);
+        }
+        for frame in frames {
+            body.extend_from_slice(frame);
+        }
+        body
+    }
+
+    /// Fixed-size-laced body: lace count byte then equal-size frames.
+    fn fixed_body(frames: &[&[u8]]) -> Vec<u8> {
+        let mut body = vec![frames.len() as u8 - 1];
+        for frame in frames {
+            body.extend_from_slice(frame);
+        }
+        body
+    }
+
+    /// Signed EBML VINT (value biased by half the range), as used for the
+    /// size deltas of EBML lacing.
+    fn sint_vint(value: i64) -> Vec<u8> {
+        for n in 1..=8u32 {
+            let bias = (1i64 << (7 * n - 1)) - 1;
+            let raw = value + bias;
+            if (0..(1i64 << (7 * n))).contains(&raw) {
+                let encoded = (1u64 << (7 * n)) | raw as u64;
+                return encoded.to_be_bytes()[(8 - n as usize)..].to_vec();
+            }
+        }
+        unreachable!("value fits in an 8-byte signed VINT")
+    }
+
+    /// EBML-laced body: lace count byte, first size, signed size deltas,
+    /// frames.
+    fn ebml_body(frames: &[&[u8]]) -> Vec<u8> {
+        let mut body = vec![frames.len() as u8 - 1];
+        body.extend_from_slice(&vint_size(frames[0].len() as u64));
+        for i in 1..frames.len() - 1 {
+            body.extend_from_slice(&sint_vint(
+                frames[i].len() as i64 - frames[i - 1].len() as i64,
+            ));
+        }
+        for frame in frames {
+            body.extend_from_slice(frame);
+        }
+        body
+    }
+
+    /// A one-track Matroska file with a single block in a cluster at t=0.
+    fn audio_file_with_block(block: Vec<u8>) -> Vec<u8> {
+        let mut bytes = matroska_file(&[audio_entry(2, "A_OPUS", &[], 48_000.0, 2, 0)]);
+        bytes.extend_from_slice(&cluster(0, &[block]));
+        bytes
+    }
+
+    fn demux_packets(bytes: Vec<u8>) -> Vec<Packet> {
+        let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+        let mut packets = Vec::new();
+        loop {
+            match demuxer.read_packet(&mut io) {
+                Ok(pkt) => packets.push(pkt),
+                Err(Error::Eof) => break,
+                Err(e) => panic!("read_packet failed: {e}"),
+            }
+        }
+        packets
+    }
+
+    #[test]
+    fn xiph_laced_block_yields_one_packet_per_frame() {
+        // 260 bytes exercise the 255-run encoding of a Xiph lace size.
+        let frames: [&[u8]; 3] = [&[1, 2, 3], &[4; 260], &[5, 6, 7]];
+        let bytes = audio_file_with_block(laced_simple_block(2, 0, 1, &xiph_body(&frames)));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 3);
+        for pkt in &packets {
+            assert_eq!(pkt.stream_index, 0);
+            // Every lace keeps the block timestamp.
+            assert_eq!(pkt.pts, 0);
+            assert_eq!(pkt.dts, 0);
+        }
+        let sizes: Vec<usize> = packets.iter().map(|p| p.data.data().len()).collect();
+        assert_eq!(sizes, [3, 260, 3]);
+        assert_eq!(packets[0].data.data(), frames[0]);
+        assert_eq!(packets[1].data.data(), frames[1]);
+        assert_eq!(packets[2].data.data(), frames[2]);
+    }
+
+    #[test]
+    fn fixed_size_laced_block_yields_equal_frames() {
+        let frames: [&[u8]; 3] = [&[1, 2, 3], &[4, 5, 6], &[7, 8, 9]];
+        let bytes = audio_file_with_block(laced_simple_block(2, 0, 2, &fixed_body(&frames)));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 3);
+        for (pkt, frame) in packets.iter().zip(frames) {
+            assert_eq!(pkt.data.data(), frame);
+            assert_eq!(pkt.pts, 0);
+        }
+    }
+
     #[test]
     fn split_webvtt_block_matches_ffmpeg_rules() {
         assert_eq!(
@@ -3107,6 +3383,60 @@ mod tests {
         assert_eq!(split_webvtt_block(b"id\rx\nsettings\ntext"), None);
         assert_eq!(split_webvtt_block(b"id\nsettings"), None);
         assert_eq!(split_webvtt_block(b""), None);
+    }
+
+    #[test]
+    fn ebml_laced_block_yields_one_packet_per_frame() {
+        // Size deltas +300 (2-byte signed VINT) and -5 (1-byte).
+        let big = [7u8; 305];
+        let frames: [&[u8]; 4] = [&[1, 2, 3, 4, 5], &big, &[9; 300], &[8; 10]];
+        let bytes = audio_file_with_block(laced_simple_block(2, 0, 3, &ebml_body(&frames)));
+        let packets = demux_packets(bytes);
+        assert_eq!(packets.len(), 4);
+        let sizes: Vec<usize> = packets.iter().map(|p| p.data.data().len()).collect();
+        assert_eq!(sizes, [5, 305, 300, 10]);
+        for (pkt, frame) in packets.iter().zip(frames) {
+            assert_eq!(pkt.data.data(), frame);
+        }
+    }
+
+    #[test]
+    fn laced_block_duration_is_split_across_frames() {
+        let frames: [&[u8]; 3] = [b"a", b"bb", b"ccc"];
+        let block = laced_block_payload(2, 0, false, 1, &xiph_body(&frames));
+        let mut group = element(&[0xA1], &block);
+        group.extend_from_slice(&uint_element(&[0x9B], 100));
+        let bytes = audio_file_with_block(element(&[0xA0], &group));
+        let durations: Vec<i64> = demux_packets(bytes).iter().map(|p| p.duration).collect();
+        // 100 = 33 + 33 + 34, like FFmpeg's d*(n+1)/laces - d*n/laces.
+        assert_eq!(durations, [33, 33, 34]);
+    }
+
+    #[test]
+    fn invalid_lacing_is_rejected() {
+        // (lacing type, lace body): each one is malformed in its own way.
+        let cases: [(u8, Vec<u8>); 4] = [
+            // Xiph: the size bytes claim more data than the block holds.
+            (1, vec![1, 5, 0, 0, 0]),
+            // Fixed-size: payload is not divisible by the lace count.
+            (2, vec![2, 0, 0, 0, 0]),
+            // EBML: first lace size exceeds the remaining payload.
+            (3, vec![0, 0x8A, 0, 0, 0, 0]),
+            // EBML: delta pushes the size past the payload.
+            (3, vec![2, 0x8A, 0xC2]),
+        ];
+        for (lacing, body) in cases {
+            let bytes = audio_file_with_block(laced_simple_block(2, 0, lacing, &body));
+            let (mut demuxer, mut io) = open_seek_demuxer(bytes);
+            match demuxer.read_packet(&mut io) {
+                Err(Error::InvalidData) => {}
+                Err(e) => panic!("lacing {lacing} body {body:02x?}: expected InvalidData, got {e}"),
+                Ok(pkt) => panic!(
+                    "lacing {lacing} body {body:02x?}: expected InvalidData, got a {} byte packet",
+                    pkt.data.data().len()
+                ),
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
