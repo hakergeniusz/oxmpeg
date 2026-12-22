@@ -724,15 +724,56 @@ const CHAPTER_TEXT_MEDIA_INFO: [u8; 44] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
 ];
 
-/// `text` sample entry of the chapter track, matching the stub header in
-/// FFmpeg's `mov_create_chapter_track()` (font table included).
-const CHAPTER_TEXT_SAMPLE_ENTRY: [u8; 79] = [
-    0x00, 0x00, 0x00, 0x4f, 0x74, 0x65, 0x78, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x0d, 0x66, 0x74, 0x61, 0x62, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x14, 0x62,
-    0x74, 0x72, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9a, 0x00, 0x00, 0x00, 0x9a,
+/// TextSampleEntry fields of the chapter track's `text` sample entry, from
+/// the stub header in FFmpeg's `mov_create_chapter_track()`: display flags
+/// through the `ftab` font table.
+const CHAPTER_TEXT_CONFIG: [u8; 43] = [
+    0x00, 0x00, 0x00, 0x01, // displayFlags
+    0x00, 0x00, // horizontal + vertical justification
+    0x00, 0x00, 0x00, 0x00, // bgColourRed/Green/Blue/Alpha
+    // BoxRecord
+    0x00, 0x00, 0x00, 0x00, // defTextBoxTop/Left
+    0x00, 0x00, 0x00, 0x00, // defTextBoxBottom/Right
+    // StyleRecord
+    0x00, 0x00, 0x00, 0x00, // startChar + endChar
+    0x00, 0x01, // fontID
+    0x00, 0x00, // fontStyleFlags + fontSize
+    0x00, 0x00, 0x00, 0x00, // fgColourRed/Green/Blue/Alpha
+    // FontTableBox
+    0x00, 0x00, 0x00, 0x0d, b'f', b't', b'a', b'b', 0x00, 0x01, // entry count
+    0x00, 0x01, // font ID
+    0x00, // font name length
 ];
+
+/// `text` sample entry of the chapter track. The stub configuration comes
+/// from FFmpeg's `mov_create_chapter_track()`, and the trailing `btrt` box is
+/// computed from the chapter samples like `mov_write_btrt_tag()` (which is
+/// enabled by default in MP4 mode).
+fn write_chapter_text_entry(track: &TrackState) -> Vec<u8> {
+    let mut c = Vec::with_capacity(8 + CHAPTER_TEXT_CONFIG.len() + 20);
+    c.extend_from_slice(&[0u8; 6]); // reserved
+    c.extend_from_slice(&1u16.to_be_bytes()); // data-reference index
+    c.extend_from_slice(&CHAPTER_TEXT_CONFIG);
+
+    // calculate_mpeg4_bit_rates(): the average bitrate of the samples,
+    // reused as the maximum (the text track has no declared bit rate).
+    let total_size: u64 = track.sample_sizes.iter().map(|&s| u64::from(s)).sum();
+    let avg_bitrate = total_size
+        .wrapping_mul(8)
+        .wrapping_mul(u64::from(track.timescale))
+        .checked_div(track.duration_ts)
+        .unwrap_or(0);
+    if avg_bitrate > 0 {
+        let avg_bitrate = u32::try_from(avg_bitrate).unwrap_or(u32::MAX);
+        let mut btrt = Vec::with_capacity(12);
+        btrt.extend_from_slice(&0u32.to_be_bytes()); // buffer size
+        btrt.extend_from_slice(&avg_bitrate.to_be_bytes()); // max bitrate
+        btrt.extend_from_slice(&avg_bitrate.to_be_bytes()); // avg bitrate
+        c.extend_from_slice(&mp4_box(b"btrt", &btrt));
+    }
+
+    mp4_box(b"text", &c)
+}
 
 /// `gmhd` of a QuickTime chapter text track (`mov_write_gmhd_tag()` in
 /// movenc.c): generic media info plus text media info.
@@ -812,7 +853,7 @@ fn write_stbl(track: &TrackState) -> Vec<u8> {
 
 fn write_stsd(track: &TrackState) -> Vec<u8> {
     let entry = if track.chapter_track {
-        CHAPTER_TEXT_SAMPLE_ENTRY.to_vec()
+        write_chapter_text_entry(track)
     } else {
         match track.codec_id {
             CodecId::H264 => write_avc1_entry(track),
@@ -1954,5 +1995,99 @@ mod tests {
         let chapters: Vec<Chapter> = (0..300).map(|i| titled(i, i * 1000, "x")).collect();
         let chpl = write_chpl(&chapters);
         assert_eq!(chpl[16], 255);
+    }
+
+    /// Chapter text track with the sample table a muxed file would have.
+    fn chapter_track_state(sample_sizes: Vec<u32>, duration_ts: u64) -> TrackState {
+        TrackState {
+            stream_index: usize::MAX,
+            codec_id: CodecId::SubText,
+            media_type: MediaType::Subtitle,
+            timescale: 1_000,
+            width: 0,
+            height: 0,
+            color_range: oxmpeg_core::frame::ColorRange::Unspecified,
+            color_space: ColorSpace::Unspecified,
+            color_primaries: ColorPrimaries::Unspecified,
+            color_trc: ColorTransferCharacteristic::Unspecified,
+            sample_rate: 0,
+            channels: 0,
+            bits_per_sample: 0,
+            bit_rate: 0,
+            extradata: Vec::new(),
+            language: None,
+            title: None,
+            sample_count: sample_sizes.len() as u32,
+            sample_sizes,
+            sample_durations: Vec::new(),
+            chunk_offsets: Vec::new(),
+            sync_samples: Vec::new(),
+            cts_offsets: Vec::new(),
+            has_cts: false,
+            sample_disposable: Vec::new(),
+            duration_ts,
+            edit_trim_start: 0,
+            edit_trim_end: 0,
+            tx3g_config: None,
+            tx3g_fonts: Vec::new(),
+            tx3g_default_font_id: 1,
+            tx3g_default_flags: 0,
+            tx3g_default_fontsize: 0x12,
+            tx3g_default_color: 0xFFFF_FFFF,
+            tx3g_bg_color: 0,
+            ass_styles: Vec::new(),
+            subtitle_last_is_end: false,
+            frag_samples: Vec::new(),
+            frag_infos: Vec::new(),
+            start_dts: None,
+            chapter_track: true,
+        }
+    }
+
+    /// The chapter track's `text` sample entry must match FFmpeg byte for byte.
+    /// Reference: FFmpeg 9.1 remuxing an MP4 with two chapters (titles "Intro"
+    /// and "Second part", spans 1.5 s and 2.5 s at timescale 1000) via
+    /// `ffmpeg -i in.mkv -c copy out.mp4`. The trailing `btrt` box is computed
+    /// from the samples: 44 bytes * 8 * 1000 / 4000 = 88.
+    #[test]
+    fn chapter_text_entry_matches_ffmpeg_layout() {
+        let track = chapter_track_state(vec![19, 25], 4_000);
+        let entry = write_chapter_text_entry(&track);
+        #[rustfmt::skip]
+        let expected: [u8; 79] = [
+            0x00, 0x00, 0x00, 0x4f, b't', b'e', b'x', b't', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x0d, b'f', b't', b'a', b'b', 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x14, b'b',
+            b't', b'r', b't', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x58, 0x00, 0x00, 0x00, 0x58,
+        ];
+        assert_eq!(entry, expected);
+    }
+
+    /// Like FFmpeg's mov_write_btrt_tag(), the box is skipped when there is
+    /// nothing to compute a bitrate from.
+    #[test]
+    fn chapter_text_entry_skips_empty_btrt() {
+        let entry = write_chapter_text_entry(&chapter_track_state(Vec::new(), 0));
+        assert_eq!(entry.len(), 59);
+        assert!(!entry.windows(4).any(|w| w == b"btrt"));
+        assert_eq!(&entry[0..4], &59u32.to_be_bytes());
+        assert_eq!(&entry[4..8], b"text");
+    }
+
+    /// `gmhd` of the chapter track must match FFmpeg's mov_write_gmhd_tag()
+    /// output: `gmin` (24 bytes) plus the verbatim text media info (44 bytes).
+    #[test]
+    fn chapter_gmhd_matches_ffmpeg_layout() {
+        let gmhd = write_chapter_gmhd();
+        #[rustfmt::skip]
+        let expected: [u8; 76] = [
+            0x00, 0x00, 0x00, 0x4c, b'g', b'm', b'h', b'd', 0x00, 0x00, 0x00, 0x18, b'g', b'm', b'i', b'n',
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x2c, b't', b'e', b'x', b't', 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(gmhd, expected);
     }
 }
