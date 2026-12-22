@@ -1293,3 +1293,44 @@ fn inst_metadata_must_be_hex() {
     assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
     assert!(muxer.set_metadata("title", "not hex").is_ok());
 }
+
+#[test]
+fn pad_chunk_round_trips_as_if_absent() {
+    // A 'PAD ' alignment filler chunk in the source is skipped on demux, and
+    // the WAV muxer never writes one (FFmpeg's muxer has no pad_size option),
+    // so the remux is byte-identical to the mux of the same PCM without PAD.
+    let pcm = test_pcm();
+    let plain = temp_path("pad-plain");
+    mux_to_file(&mut WavMuxer::new(), &plain, &pcm);
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    assert!(!plain_bytes.windows(4).any(|w| w == b"PAD "));
+
+    // Compute the data chunk offset from the RIFF header instead of hardcoding
+    // 36. A RIFF WAV file has: 4 bytes "RIFF" + 4 bytes size + 4 bytes "WAVE"
+    // + 4 bytes "fmt " + 4 bytes fmt chunk size + fmt_size bytes of fmt data.
+    // The data chunk starts at offset 20 + fmt_chunk_size.
+    let fmt_chunk_size = u32_at(&plain_bytes, 16) as usize;
+    let data_offset = 20 + fmt_chunk_size;
+
+    // Insert a 4-byte 'PAD ' chunk between the fmt chunk and data.
+    let mut with_pad = plain_bytes[..data_offset].to_vec();
+    with_pad.extend_from_slice(b"PAD ");
+    with_pad.extend_from_slice(&4u32.to_le_bytes());
+    with_pad.extend_from_slice(&[0u8; 4]);
+    with_pad.extend_from_slice(&plain_bytes[data_offset..]);
+    let riff_size = u32_at(&with_pad, 4) + 12;
+    with_pad[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+    let padded = temp_path("pad-source");
+    std::fs::write(&padded, &with_pad).unwrap();
+    let (_, padded_pcm) = demux_file(&padded);
+    assert_eq!(padded_pcm, pcm);
+
+    let remuxed = temp_path("pad-remux");
+    mux_to_file(&mut WavMuxer::new(), &remuxed, &padded_pcm);
+    assert_eq!(std::fs::read(&remuxed).unwrap(), plain_bytes);
+
+    for path in [&plain, &padded, &remuxed] {
+        let _ = std::fs::remove_file(path);
+    }
+}

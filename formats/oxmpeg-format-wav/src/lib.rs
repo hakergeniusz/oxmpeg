@@ -321,7 +321,10 @@ impl Muxer for WavMuxer {
             write_chunk(io, b"inst", inst)?;
         }
 
-        // data chunk header
+        // data chunk header. No 'PAD ' filler chunk is ever written: 'PAD '
+        // is an alignment filler with no metadata, FFmpeg's WAV muxer has no
+        // pad_size option (wavenc.c only offers write_bext, write_peak and
+        // rf64), and wav_read_header() skips it as an unknown chunk.
         io.write_bytes(b"data")?;
         self.data_size_pos = io.tell()?;
         if big_endian {
