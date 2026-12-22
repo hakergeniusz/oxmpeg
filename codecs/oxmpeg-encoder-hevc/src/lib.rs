@@ -1,7 +1,9 @@
 //! HEVC / H.265 encoder for oxmpeg: IDR intra, P and B pictures.
 //!
-//! Pictures are single-slice 16x16-CTU pictures, producing Annex B output
-//! with in-band VPS/SPS/PPS. The first picture is an IDR_W_RADL intra
+//! Pictures are 16x16-CTU pictures, producing Annex B output with in-band
+//! VPS/SPS/PPS. By default each picture is one slice; the `slices` option
+//! splits it into independent slice segments along CTB rows (see below).
+//! The first picture is an IDR_W_RADL intra
 //! picture; later anchors are P pictures and, with the `bframes` option set,
 //! the pictures between two anchors are B pictures coded in a pyramid (the
 //! second B predicts from the first), with L0/L1 reference lists derived
@@ -57,6 +59,15 @@
 //!   own motion search, AMVP derivation and `ref_idx` RD cost; 1 is the
 //!   single-reference encoder, 2 the historical default. The VPS DPB size is
 //!   derived from it.
+//! - `slices` (1..=CTB rows, default 1): number of slice segments per
+//!   picture, each covering a contiguous group of CTB rows. The segments are
+//!   independent (the PPS keeps `dependent_slice_segments_enabled_flag` 0):
+//!   every segment is its own NAL unit with a full slice header, its own
+//!   CABAC engine and freshly initialised context models, and prediction
+//!   does not cross a segment boundary (neighbour availability follows
+//!   `CtbAddrRs - SliceAddrRs`, H.265 6.4.1). No tiles or WPP are used, so
+//!   no entry-point offsets are signalled. More than one segment per CTB row
+//!   is impossible; the value is clamped to the picture height in CTBs.
 //! - `bitrate` / `target_bitrate` (bits/s; `EncoderBuilder::bit_rate` wins
 //!   when set): enable bitrate-based rate control (see `rate_control`): each
 //!   picture's QP moves by `clamp(3*log2(ema_bits/target_bits), -6, 6)`
