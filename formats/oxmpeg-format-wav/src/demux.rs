@@ -27,7 +27,7 @@ use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::debug;
 
-use crate::{DISP_KEY, INST_KEY, encode_hex};
+use crate::{BEXT_RAW_KEY, DISP_KEY, INST_KEY, encode_hex};
 
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_ADPCM: u16 = 0x0002;
@@ -39,6 +39,12 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 /// Maximum number of fmt-chunk bytes we parse. WAVEFORMATEXTENSIBLE needs 40.
 const FMT_PARSE_BYTES: u64 = 64;
+
+/// Fixed BEXT header size before the coding history (EBU Tech 3285).
+const BEXT_FIXED_SIZE: u64 = 602;
+
+/// FFmpeg caps the BEXT coding history at 1 MiB (wavdec.c).
+const BEXT_MAX_CODING_HISTORY: u64 = 1 << 20;
 
 // Sony Wave64 GUIDs (libavformat/w64.c). A Wave64 file is a RIFF-like
 // structure whose chunk ids are 16-byte GUIDs and whose sizes are 64-bit
@@ -73,6 +79,7 @@ enum ChunkKind {
     Fact,
     Disp,
     Inst,
+    Bext,
     Other,
 }
 
@@ -383,6 +390,101 @@ fn field_u32(data: &[u8], offset: usize, big_endian: bool) -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
+// Broadcast Wave Extension (libavformat/wavdec.c: wav_parse_bext_tag)
+// ---------------------------------------------------------------------------
+
+/// Read a fixed-length, NUL-padded BEXT string field.
+///
+/// Mirrors `wav_parse_bext_string()`: the value ends at the first NUL, and
+/// empty fields are not stored. FFmpeg keeps raw bytes; our metadata values
+/// are UTF-8, so invalid sequences are replaced. The exact bytes survive in
+/// [`BEXT_RAW_KEY`] regardless.
+fn bext_string(data: &[u8], offset: usize, len: usize) -> Option<String> {
+    let bytes = data.get(offset..offset.checked_add(len)?)?;
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+}
+
+fn set_bext_string(metadata: &mut Metadata, data: &[u8], key: &str, offset: usize, len: usize) {
+    if let Some(value) = bext_string(data, offset, len) {
+        metadata.set(key, value);
+    }
+}
+
+/// Parse the `bext` chunk payload into metadata.
+///
+/// Fixed layout (EBU Tech 3285): description 256, originator 32,
+/// originator_reference 32, origination_date 10, origination_time 8,
+/// time_reference 8 (u64 LE sample count), version 2, UMID 64, loudness 10,
+/// reserved 180, coding history up to the end of the chunk.
+fn parse_bext(data: &[u8], metadata: &mut Metadata) {
+    set_bext_string(metadata, data, "description", 0, 256);
+    set_bext_string(metadata, data, "originator", 256, 32);
+    set_bext_string(metadata, data, "originator_reference", 288, 32);
+    set_bext_string(metadata, data, "origination_date", 320, 10);
+    set_bext_string(metadata, data, "origination_time", 330, 8);
+
+    if let Some(bytes) = data.get(338..346) {
+        let time_reference = u64::from_le_bytes(bytes.try_into().expect("8 bytes"));
+        metadata.set("time_reference", time_reference.to_string());
+    }
+
+    // Version >= 1 carries a UMID; version 2 adds loudness fields, which are
+    // left to the raw chunk (FFmpeg skips them too).
+    let version = data
+        .get(346..348)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .unwrap_or(0);
+    if version >= 1
+        && let Some(umid) = data.get(348..412)
+    {
+        let mut parts = [0u64; 8];
+        let mut mask = 0u64;
+        for (i, part) in parts.iter_mut().enumerate() {
+            *part = u64::from_be_bytes(umid[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+            mask |= *part;
+        }
+        if mask != 0 {
+            // SMPTE 330M-2004 Annex C: a basic UMID has only the first four
+            // parts, an extended one all eight.
+            let basic = parts[4] == 0 && parts[5] == 0 && parts[6] == 0 && parts[7] == 0;
+            let hex: String = parts
+                .iter()
+                .take(if basic { 4 } else { 8 })
+                .map(|p| format!("{p:016X}"))
+                .collect();
+            metadata.set("umid", format!("0x{hex}"));
+        }
+    }
+
+    if data.len() > BEXT_FIXED_SIZE as usize {
+        let history = &data[BEXT_FIXED_SIZE as usize..];
+        let end = history
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(history.len());
+        metadata.set("coding_history", String::from_utf8_lossy(&history[..end]));
+    }
+
+    // FFmpeg then runs wav_metadata_conv over the dictionary. Keep the raw
+    // BEXT field names above (they are the BWF contract) and add the same
+    // aliases for consumers that expect FFmpeg's generic tag names.
+    for (from, to) in [
+        ("description", "comment"),
+        ("originator", "encoded_by"),
+        ("origination_date", "date"),
+        ("origination_time", "creation_time"),
+    ] {
+        if let Some(value) = metadata.get(from).map(str::to_owned) {
+            metadata.set(to, value);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Demuxer state
 // ---------------------------------------------------------------------------
 
@@ -683,6 +785,7 @@ impl Demuxer for WavDemuxer {
                     b"fact" => ChunkKind::Fact,
                     b"DISP" => ChunkKind::Disp,
                     b"inst" => ChunkKind::Inst,
+                    b"bext" => ChunkKind::Bext,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -802,6 +905,24 @@ impl Demuxer for WavDemuxer {
                 {
                     metadata.set(DISP_KEY, encode_hex(&data));
                 }
+            } else if kind == ChunkKind::Bext {
+                // Broadcast Wave Extension. The fixed header is 602 bytes,
+                // the rest is the coding history (capped at 1 MiB by FFmpeg).
+                if payload_size > BEXT_FIXED_SIZE + BEXT_MAX_CODING_HISTORY {
+                    return Err(Error::InvalidData);
+                }
+                let blob = io.read_bytes((payload_size + padding) as usize)?;
+                let payload = &blob[..payload_size as usize];
+                if payload_size >= BEXT_FIXED_SIZE {
+                    parse_bext(payload, &mut metadata);
+                }
+                // Keep the chunk (id, little-endian size, payload and pad
+                // byte) so the muxer can re-emit it losslessly.
+                let mut raw = Vec::with_capacity(8 + blob.len());
+                raw.extend_from_slice(b"bext");
+                raw.extend_from_slice(&(payload_size as u32).to_le_bytes());
+                raw.extend_from_slice(&blob);
+                metadata.set(BEXT_RAW_KEY, encode_hex(&raw));
             }
 
             // Seek/skip to the next chunk (chunks are word/8-byte aligned).
@@ -1551,6 +1672,43 @@ mod tests {
         let wav = make_wav(&adpcm_ima_fmt(1, 8000, 256, 505), Some(100), &data);
         let (header, _) = demux_bytes(&wav);
         assert_eq!(header.streams[0].duration, 0);
+    }
+
+    #[test]
+    fn bext_chunk_is_parsed_into_metadata() {
+        use crate::test_util::{bext_payload, find_bext_chunk, riff_wav_with_chunk};
+
+        let payload = bext_payload();
+        let pcm = test_pcm();
+        let bytes = riff_wav_with_chunk(b"bext", &payload, &pcm);
+        let (header, packets) = demux_bytes(&bytes);
+        let m = &header.metadata;
+
+        // BEXT field names.
+        assert_eq!(m.get("description"), Some("Broadcast test"));
+        assert_eq!(m.get("originator"), Some("OxmpegHQ"));
+        assert_eq!(m.get("originator_reference"), Some("ref-123"));
+        assert_eq!(m.get("origination_date"), Some("2026-12-22"));
+        assert_eq!(m.get("origination_time"), Some("10:20:30"));
+        assert_eq!(m.get("time_reference"), Some("123456789"));
+        assert_eq!(
+            m.get("umid"),
+            Some("0x060A2B3401010101131415161718191A00000000000000000000000000000000")
+        );
+        assert_eq!(
+            m.get("coding_history"),
+            Some("A=PCM,F=48000,W=16,M=stereo\r\n")
+        );
+        // FFmpeg's wav_metadata_conv aliases.
+        assert_eq!(m.get("comment"), Some("Broadcast test"));
+        assert_eq!(m.get("encoded_by"), Some("OxmpegHQ"));
+        assert_eq!(m.get("date"), Some("2026-12-22"));
+        assert_eq!(m.get("creation_time"), Some("10:20:30"));
+
+        // The raw chunk is kept byte for byte for the muxer.
+        let raw = crate::decode_hex(m.get(BEXT_RAW_KEY).unwrap()).unwrap();
+        assert_eq!(Some(raw.as_slice()), find_bext_chunk(&bytes));
+        assert_eq!(collect_pcm(&packets), pcm);
     }
 
     #[test]
