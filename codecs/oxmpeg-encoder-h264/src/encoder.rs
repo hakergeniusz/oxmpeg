@@ -712,6 +712,9 @@ impl H264Encoder {
             1
         });
         params.num_ref_frames = ref_capacity;
+        // The level must fit both the picture size and the DPB this stream
+        // keeps (H.264 A.3.1): refs can raise it above the geometry's level.
+        params.refresh_level();
         // Implicit weighted bi-prediction derives its weights from the POC
         // distances, explicit weighting codes them in a per-slice table, so
         // the PPS only has to signal the mode.
