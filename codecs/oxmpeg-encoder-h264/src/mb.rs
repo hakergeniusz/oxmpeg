@@ -1057,6 +1057,12 @@ pub struct MbCoder {
     /// `None` outside PAFF field pictures, where the frame/MBAFF-field
     /// index domains apply.
     paff_ref_list: Option<Vec<(usize, u8)>>,
+    /// Macroblock rows the encoder forces to intra coding even in P pictures
+    /// (intra refresh): one flag per macroblock in raster order. Inter
+    /// candidates are not tried for a forced macroblock, so the band is
+    /// guaranteed to be intra; the intra modes still compete by
+    /// rate-distortion among themselves.
+    forced_intra: Option<Vec<bool>>,
 }
 
 /// How MBAFF macroblock pairs choose between frame and field decoding.
@@ -1167,6 +1173,7 @@ impl MbCoder {
             field_inter_mbs: 0,
             direct8_ok: true,
             paff_ref_list: None,
+            forced_intra: None,
         }
     }
 
@@ -1197,6 +1204,22 @@ impl MbCoder {
     /// MBAFF field index domain.
     pub fn set_paff_ref_list(&mut self, list: Vec<(usize, u8)>) {
         self.paff_ref_list = Some(list);
+    }
+
+    /// Forces the macroblocks selected by `mask` (raster order) to intra
+    /// coding: intra refresh codes a moving band of macroblock rows as intra
+    /// in P pictures so the picture is progressively refreshed without IDR
+    /// bitrate spikes.
+    pub fn set_forced_intra(&mut self, mask: Vec<bool>) {
+        debug_assert_eq!(mask.len(), self.is_intra.len());
+        self.forced_intra = Some(mask);
+    }
+
+    /// Whether the macroblock at `(mb_x, mb_y)` is forced to intra coding.
+    fn is_forced_intra(&self, mb_x: usize, mb_y: usize) -> bool {
+        self.forced_intra
+            .as_ref()
+            .is_some_and(|mask| mask[mb_y * self.mb_width + mb_x])
     }
 
     /// Starts a macroblock pair: fixes its field/frame decision and the mode
@@ -2886,6 +2909,9 @@ impl MbCoder {
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
+        // Intra refresh: a forced macroblock only competes among the intra
+        // modes, so the refresh band is guaranteed to be intra.
+        let forced = self.is_forced_intra(mb_x, mb_y);
         let skip_mv = mvpred::predict_mv_skip_full(
             n.mv_a, n.mv_b, n.mv_c, n.ref_a, n.ref_b, n.ref_c, n.a_avail, n.b_avail, n.c_avail,
         );
@@ -2895,7 +2921,7 @@ impl MbCoder {
         let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
         let skip_ssd =
             self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity, 0);
-        let mut best_cost = if self.skip_allowed {
+        let mut best_cost = if self.skip_allowed && !forced {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
             f64::MAX
@@ -2904,23 +2930,26 @@ impl MbCoder {
         let mut best_ssd = skip_ssd;
 
         // P_L0_16x16 trial.
-        let state = self.save_state(bw, recon, mb_x, mb_y);
-        let start = bw.bits_written();
-        let inter_ssd = self.write_p16x16(bw, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
-        let inter_bits = bw.bits_written() - start;
-        self.restore_state(bw, recon, mb_x, mb_y, state);
-        let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
-        if inter_cost < best_cost {
-            best_cost = inter_cost;
-            best_mode = 1;
-            best_ssd = inter_ssd;
+        if !forced {
+            let state = self.save_state(bw, recon, mb_x, mb_y);
+            let start = bw.bits_written();
+            let inter_ssd =
+                self.write_p16x16(bw, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
+            let inter_bits = bw.bits_written() - start;
+            self.restore_state(bw, recon, mb_x, mb_y, state);
+            let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
+            if inter_cost < best_cost {
+                best_cost = inter_cost;
+                best_mode = 1;
+                best_ssd = inter_ssd;
+            }
         }
 
         // P_16x8 / P_8x16 trials: two 16x8 or 8x16 partitions, each with its
         // own MV and directional median predictor (H.264 8.4.1.3.2).
         let mut p16_parts = [SubPart::EMPTY; 2];
         let mut p16_split = true;
-        if self.p16x8 && !self.is_field(mb_x, mb_y) {
+        if !forced && self.p16x8 && !self.is_field(mb_x, mb_y) {
             for split in [true, false] {
                 let (cost, ssd, parts) =
                     self.try_p16(bw, source, recon, refs, mb_x, mb_y, best_mv, split);
@@ -2953,7 +2982,8 @@ impl MbCoder {
         // P_8x8 decision that already wins with plain 8x8 partitions, so a
         // marginal split cannot drag the picture below the 16x16 coding.
         let mut p8_plans = [PartitionPlan::EMPTY; 4];
-        if self.p8x8
+        if !forced
+            && self.p8x8
             && !self.is_field(mb_x, mb_y)
             && let (p8_cost, p8_ssd, plans) =
                 self.try_p8x8(bw, source, recon, refs, mb_x, mb_y, best_mv, false)
@@ -5868,6 +5898,9 @@ impl MbCoder {
         }
         self.sync_mv_field(mb_x, mb_y);
         cabac.set_cur_field(self.is_field(mb_x, mb_y));
+        // Intra refresh: a forced macroblock only competes among the intra
+        // modes, so the refresh band is guaranteed to be intra.
+        let forced = self.is_forced_intra(mb_x, mb_y);
         let n = self
             .mv_ctx
             .get_neighbors_slice(mb_x as u32, mb_y as u32, 0, 0, 4, None, 0);
@@ -5879,7 +5912,7 @@ impl MbCoder {
         let (skip_pool, skip_parity) = self.skip_ref_parts(mb_x, mb_y);
         let skip_ssd =
             self.predicted_ssd(source, refs[skip_pool], mb_x, mb_y, skip_mv, skip_parity, 0);
-        let mut best_cost = if self.skip_allowed {
+        let mut best_cost = if self.skip_allowed && !forced {
             1.0 + skip_ssd as f64 / self.lambda2
         } else {
             f64::MAX
@@ -5889,19 +5922,21 @@ impl MbCoder {
         let mut best_mode = 0u8;
 
         // P_L0_16x16 trial.
-        let checkpoint = cabac.checkpoint(mb_x, mb_y);
-        let start = cabac.bits_written();
-        let state = self.save_samples(recon, mb_x, mb_y);
-        let inter_ssd =
-            self.write_p16x16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
-        let inter_bits = cabac.bits_written() - start;
-        self.restore_samples(recon, mb_x, mb_y, state);
-        cabac.rollback(checkpoint);
-        let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
-        if inter_cost < best_cost {
-            best_cost = inter_cost;
-            best_mode = 1;
-            best_ssd = inter_ssd;
+        if !forced {
+            let checkpoint = cabac.checkpoint(mb_x, mb_y);
+            let start = cabac.bits_written();
+            let state = self.save_samples(recon, mb_x, mb_y);
+            let inter_ssd =
+                self.write_p16x16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, p16_ref);
+            let inter_bits = cabac.bits_written() - start;
+            self.restore_samples(recon, mb_x, mb_y, state);
+            cabac.rollback(checkpoint);
+            let inter_cost = inter_bits as f64 + inter_ssd as f64 / self.lambda2;
+            if inter_cost < best_cost {
+                best_cost = inter_cost;
+                best_mode = 1;
+                best_ssd = inter_ssd;
+            }
         }
 
         // I_16x16 trial.
@@ -5924,7 +5959,7 @@ impl MbCoder {
         // sub-partitions. Its reconstruction must also beat the incumbent to
         // win, so a marginal rate win cannot lower PSNR.
         let mut p8_plans = [PartitionPlan::EMPTY; 4];
-        if self.p8x8 && !self.is_field(mb_x, mb_y) {
+        if !forced && self.p8x8 && !self.is_field(mb_x, mb_y) {
             let checkpoint = cabac.checkpoint(mb_x, mb_y);
             let start = cabac.bits_written();
             let state = self.save_samples(recon, mb_x, mb_y);
@@ -5997,7 +6032,7 @@ impl MbCoder {
         // P_16x8 / P_8x16 trials.
         let mut p16_parts = [SubPart::EMPTY; 2];
         let mut p16_split = true;
-        if self.p16x8 && !self.is_field(mb_x, mb_y) {
+        if !forced && self.p16x8 && !self.is_field(mb_x, mb_y) {
             for split in [true, false] {
                 let (cost, _, parts) =
                     self.try_p16_cabac(cabac, source, recon, refs, mb_x, mb_y, best_mv, split);

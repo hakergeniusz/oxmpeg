@@ -29,13 +29,14 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketFlags};
 use oxmpeg_core::pixel_format::PixelFormat;
 
-use crate::bitwriter::BitWriter;
+use crate::bitwriter::{BitWriter, ue_len};
 use crate::cabac_syntax::CabacSlice;
 use crate::mb::{
     ColocatedPic, IntraModes, MbCoder, PWeights, PairFieldMode, PcmMode, pair_is_field,
 };
 use crate::nal::{
-    NAL_TYPE_IDR, NAL_TYPE_NON_IDR, NAL_TYPE_PPS, NAL_TYPE_SPS, nal_to_annexb, nal_to_raw,
+    NAL_TYPE_IDR, NAL_TYPE_NON_IDR, NAL_TYPE_PPS, NAL_TYPE_SEI, NAL_TYPE_SPS, nal_to_annexb,
+    nal_to_raw,
 };
 use crate::params::EncoderParams;
 use crate::picture::PaddedPlanes;
@@ -179,6 +180,17 @@ pub struct H264Encoder {
     idr_pic_id: u32,
     /// Distance between IDR pictures; 0 keeps a single IDR at the start.
     gop: u32,
+    /// Intra refresh (x264 `--intra-refresh`): instead of periodic IDRs, every
+    /// reference picture codes one band of macroblock rows as intra, so the
+    /// whole picture is refreshed over a cycle without IDR bitrate spikes.
+    intra_refresh: bool,
+    /// Number of reference pictures a full intra-refresh cycle covers
+    /// (`intra_refresh_period`): the band height is `mb_height / period`
+    /// rounded up, capped at one row per picture.
+    intra_refresh_period: u32,
+    /// Band the next P picture refreshes; advances once per reference picture
+    /// and wraps every cycle.
+    refresh_band: u32,
     /// Code slices with CABAC (Main profile) instead of CAVLC.
     cabac: bool,
     /// Whether P macroblocks may use 8x8 partitions (P_8x8).
@@ -378,6 +390,33 @@ impl H264Encoder {
             Some(_) => return Err(Error::InvalidArgument),
             None => 0,
         };
+        // Intra refresh replaces periodic IDRs with a rolling intra band
+        // (x264 --intra-refresh). Its cycle length defaults to the GOP
+        // distance, which then only sets the refresh period.
+        let intra_refresh = builder.options.get_bool("intra_refresh").unwrap_or(false);
+        let intra_refresh_period = match builder.options.get_i64("intra_refresh_period") {
+            Some(period) if period >= 1 => {
+                u32::try_from(period).map_err(|_| Error::InvalidArgument)?
+            }
+            Some(_) => return Err(Error::InvalidArgument),
+            None => {
+                if gop > 0 {
+                    gop
+                } else {
+                    30
+                }
+            }
+        };
+        if intra_refresh && (mbaff || paff) {
+            // Refresh bands are macroblock rows of a frame picture.
+            return Err(Error::InvalidArgument
+                .with_context("intra_refresh is not supported with interlaced coding"));
+        }
+        if intra_refresh && force_pcm {
+            // I_PCM codes every picture as an IDR already.
+            return Err(Error::InvalidArgument
+                .with_context("intra_refresh is not supported with intra=pcm"));
+        }
         let bframes = match builder.options.get_i64("bframes") {
             Some(b) if (0..=3).contains(&b) => {
                 u32::try_from(b).map_err(|_| Error::InvalidArgument)?
@@ -653,6 +692,9 @@ impl H264Encoder {
             cabac,
             idr_pic_id: 0,
             gop,
+            intra_refresh,
+            intra_refresh_period,
+            refresh_band: 0,
             p8x8,
             p16x8,
             p8x8_sub,
@@ -1373,6 +1415,11 @@ impl H264Encoder {
             self.b8dir,
         );
         coder.set_ref_count(num_refs);
+        if let Some(mask) = self.intra_refresh_mask() {
+            // Intra refresh: this picture's band is coded intra, the rest
+            // keeps predicting from the DPB.
+            coder.set_forced_intra(mask);
+        }
         if let Some(weights) = &p_weights {
             coder.set_p_weights(weights.clone());
         }
@@ -1950,7 +1997,66 @@ impl H264Encoder {
 
     /// Whether a reference picture at `display` starts a new IDR period.
     fn is_idr_at(&self, display: u32) -> bool {
-        self.force_pcm || self.dpb.is_empty() || (self.gop > 0 && display.is_multiple_of(self.gop))
+        self.force_pcm
+            || self.dpb.is_empty()
+            || (self.gop > 0 && !self.intra_refresh && display.is_multiple_of(self.gop))
+    }
+
+    /// Number of intra-refresh bands: at most one macroblock row per band, so
+    /// a period longer than the picture height still refreshes one row per
+    /// picture.
+    fn refresh_bands(&self) -> u32 {
+        self.intra_refresh_period.min(self.params.mb_height).max(1)
+    }
+
+    /// Macroblock mask (raster order) of the band the current P picture
+    /// refreshes, or `None` when intra refresh is off. Every macroblock of
+    /// the band is forced to intra coding.
+    fn intra_refresh_mask(&self) -> Option<Vec<bool>> {
+        if !self.intra_refresh {
+            return None;
+        }
+        let bands = self.refresh_bands();
+        let rows = self.params.mb_height.div_ceil(bands);
+        let band = self.refresh_band % bands;
+        let start = band * rows;
+        let end = ((band + 1) * rows).min(self.params.mb_height);
+        let width = self.params.mb_width as usize;
+        let mut mask = vec![false; width * self.params.mb_height as usize];
+        for y in start..end {
+            mask[y as usize * width..(y as usize + 1) * width].fill(true);
+        }
+        Some(mask)
+    }
+
+    /// Advances the refresh band after a coded reference picture.
+    fn advance_refresh_band(&mut self) {
+        if self.intra_refresh {
+            self.refresh_band = (self.refresh_band + 1) % self.refresh_bands();
+        }
+    }
+
+    /// Recovery point SEI message RBSP (H.264 D.2.6): a decoder may start
+    /// decoding here and every sample is correct after `recovery_frame_cnt`
+    /// output frames. `exact_match_flag` stays 0: the refreshed picture is
+    /// only a hint for gradual decoder refresh, not a guaranteed match.
+    ///
+    /// The payload carries its own `bit_equal_to_one` stop bit (D.3.1)
+    /// inside `payloadSize`, followed by the SEI RBSP trailing bits: FFmpeg's
+    /// decoder derives the NAL bit length from that final trailing byte and
+    /// reports the message truncated without it.
+    fn recovery_point_rbsp(recovery_frame_cnt: u32) -> Vec<u8> {
+        let payload_size = (ue_len(recovery_frame_cnt) + 4).div_ceil(8);
+        let mut bw = BitWriter::with_capacity(3);
+        bw.put_bits(6, 8); // payloadType: recovery point
+        bw.put_bits(payload_size, 8); // payloadSize
+        bw.put_ue(recovery_frame_cnt); // recovery_frame_cnt
+        bw.put_bit(false); // exact_match_flag
+        bw.put_bit(false); // broken_link_flag
+        bw.put_bits(0, 2); // changing_slice_group_idc
+        bw.rbsp_trailing_bits(); // bit_equal_to_one + zero padding of the payload
+        bw.put_bits(0x80, 8); // sei_rbsp() trailing bits
+        bw.into_bytes()
     }
 
     /// Pops the next picture in decoding order, if enough lookahead is
@@ -2029,6 +2135,7 @@ impl H264Encoder {
         self.b_queue.clear();
         self.next_anchor = 0;
         self.idr_display_base = 0;
+        self.refresh_band = 0;
         // The adaptive deblocking offsets are coder state: a second pass must
         // start from the configured pair, exactly like a stats-file pass.
         self.deblock_alpha = self.deblock_alpha_init;
@@ -2162,6 +2269,17 @@ impl H264Encoder {
             data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_SPS, &self.sps_rbsp));
             data.extend_from_slice(&nal_to_annexb(3, NAL_TYPE_PPS, &self.pps_rbsp));
         }
+        if self.intra_refresh && !is_idr && kind == PicKind::P && self.refresh_band == 0 {
+            // A new refresh cycle starts here: a decoder joining at this
+            // picture recovers once the remaining bands have been coded, one
+            // per reference picture (with its B pictures in between).
+            let recovery = (self.refresh_bands() - 1) * (self.bframes + 1);
+            data.extend_from_slice(&nal_to_annexb(
+                0,
+                NAL_TYPE_SEI,
+                &Self::recovery_point_rbsp(recovery),
+            ));
+        }
         let filter = self.deblock_enabled();
         // frame_num the slice header will carry, for the stats record.
         let stats_frame_num = if is_idr { 0 } else { self.frame_num };
@@ -2188,6 +2306,9 @@ impl H264Encoder {
             }
             PicKind::B => self.b_slice_rbsp(&mut picture, filter, poc_lsb, poc),
         };
+        if kind == PicKind::P {
+            self.advance_refresh_band();
+        }
         // In-loop deblocking: the reference for later pictures is the
         // filtered reconstruction, exactly what a decoder stores. The
         // picture's own intra prediction already ran on the unfiltered
@@ -2569,6 +2690,7 @@ impl Encoder for H264Encoder {
         self.buffer.clear();
         self.b_queue.clear();
         self.dpb.clear();
+        self.refresh_band = 0;
         self.colocated = None;
         self.next_anchor = self.next_display;
         self.draining = false;
@@ -4640,5 +4762,164 @@ mod tests {
             let uses_old_ref = options.contains(&("bframes", "2")) || max_ref > 0;
             assert!(uses_old_ref, "{options:?}: no older reference was selected");
         }
+    }
+
+    /// NAL unit types of an Annex B packet, in order.
+    fn nal_types(annexb: &[u8]) -> Vec<u8> {
+        let mut types = Vec::new();
+        let mut i = 0;
+        while let Some(pos) = annexb[i..].windows(4).position(|w| w == [0, 0, 0, 1]) {
+            let at = i + pos + 4;
+            if at < annexb.len() {
+                types.push(annexb[at] & 0x1F);
+            }
+            i = at;
+        }
+        types
+    }
+
+    /// The refresh mask covers every macroblock row exactly once per cycle,
+    /// stretches the band when the period is shorter than the row count and
+    /// caps at one row per picture when it is longer.
+    #[test]
+    fn intra_refresh_mask_cycles_every_row() {
+        // 32x32 is 2x2 macroblocks.
+        let builder = |options: &[(&str, &str)]| {
+            let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+            builder.width = 32;
+            builder.height = 32;
+            builder.pixel_format = PixelFormat::Yuv420p;
+            for (key, value) in options {
+                builder.options.set(*key, *value);
+            }
+            builder
+        };
+        let mut enc = H264Encoder::new(&builder(&[
+            ("intra_refresh", "1"),
+            ("intra_refresh_period", "3"),
+        ]))
+        .unwrap();
+        // A period longer than the row count still refreshes one row per
+        // picture: two bands over two rows.
+        assert_eq!(enc.refresh_bands(), 2);
+        assert_eq!(
+            enc.intra_refresh_mask().unwrap(),
+            vec![true, true, false, false]
+        );
+        enc.advance_refresh_band();
+        assert_eq!(
+            enc.intra_refresh_mask().unwrap(),
+            vec![false, false, true, true]
+        );
+        enc.advance_refresh_band();
+        assert_eq!(enc.refresh_band, 0, "the cycle wraps");
+        // A short period widens the band so the cycle still covers all rows.
+        let enc = H264Encoder::new(&builder(&[
+            ("intra_refresh", "1"),
+            ("intra_refresh_period", "1"),
+        ]))
+        .unwrap();
+        assert_eq!(enc.refresh_bands(), 1);
+        assert_eq!(enc.intra_refresh_mask().unwrap(), vec![true; 4]);
+        // Refresh off: no mask at all.
+        let enc = H264Encoder::new(&builder(&[])).unwrap();
+        assert!(enc.intra_refresh_mask().is_none());
+    }
+
+    /// Intra refresh replaces periodic IDRs with a rolling intra band: after
+    /// the first IDR no picture is a keyframe, a recovery point SEI marks the
+    /// start of every cycle, and the decoder reconstructs the encoder's
+    /// references bit-exactly in both entropies.
+    #[test]
+    fn intra_refresh_codes_bands_without_periodic_idr() {
+        const W: u32 = 64;
+        const H: u32 = 48;
+        let frames: Vec<Frame> = (0..8u32).map(|t| gen_frame(W, H, t)).collect();
+        for entropy in ["cavlc", "cabac"] {
+            // 64x48 is 4x3 macroblocks; period 3 -> one row per band and
+            // gop = 4 would normally repeat the IDR at picture 4.
+            let options = [
+                ("qp", "26"),
+                ("gop", "4"),
+                ("intra_refresh", "1"),
+                ("intra_refresh_period", "3"),
+                ("entropy", entropy),
+            ];
+            let (packets, recons, _) = encode_and_collect(&frames, W, H, &options);
+            assert_eq!(packets.len(), frames.len());
+            assert!(packets[0].flags.contains(PacketFlags::KEY));
+            for (index, packet) in packets.iter().enumerate().skip(1) {
+                assert!(
+                    !packet.flags.contains(PacketFlags::KEY),
+                    "{entropy}: picture {index} is still an IDR"
+                );
+            }
+            // The first P picture starts a cycle (band 0), the next one does
+            // not; with three bands picture 4 starts the second cycle.
+            let seilikes = |index: usize| nal_types(packets[index].data.data()).contains(&6);
+            assert!(
+                seilikes(1),
+                "{entropy}: no recovery point SEI at cycle start"
+            );
+            assert!(!seilikes(2), "{entropy}: SEI outside a cycle start");
+            assert!(seilikes(4), "{entropy}: second cycle has no SEI");
+            let decoded = decode_packets(&packets);
+            assert_eq!(decoded.len(), recons.len(), "{entropy}");
+            for (t, (frame, (_, recon))) in decoded.iter().zip(&recons).enumerate() {
+                assert_reference_matches(frame, recon, t, W, H);
+            }
+        }
+        // B pictures between refreshed anchors: the band applies to the
+        // reference pictures only, and the stream still reconstructs exactly.
+        let options = [
+            ("qp", "26"),
+            ("intra_refresh", "1"),
+            ("intra_refresh_period", "3"),
+            ("bframes", "2"),
+        ];
+        let (packets, recons, _) = encode_and_collect(&frames, W, H, &options);
+        let decoded = decode_packets(&packets);
+        assert_eq!(decoded.len(), recons.len(), "bframes");
+        for (t, (frame, (_, recon))) in decoded.iter().zip(&recons).enumerate() {
+            assert_reference_matches(frame, recon, t, W, H);
+        }
+    }
+
+    /// The recovery point SEI payload is byte-exact: payloadType 6,
+    /// payloadSize 1 for a small frame count, and the Exp-Golomb fields
+    /// followed by the RBSP stop bit.
+    #[test]
+    fn recovery_point_sei_payload_is_well_formed() {
+        assert_eq!(
+            H264Encoder::recovery_point_rbsp(0),
+            vec![0x06, 0x01, 0x84, 0x80]
+        );
+        assert_eq!(
+            H264Encoder::recovery_point_rbsp(1),
+            vec![0x06, 0x01, 0x41, 0x80]
+        );
+        // ue(3) plus four flag bits is 9 bits: two payload bytes.
+        assert_eq!(
+            H264Encoder::recovery_point_rbsp(3),
+            vec![0x06, 0x02, 0x20, 0x40, 0x80]
+        );
+    }
+
+    #[test]
+    fn intra_refresh_option_is_validated() {
+        let mut builder = EncoderBuilder::new(CodecId::H264, MediaType::Video);
+        builder.width = 64;
+        builder.height = 48;
+        builder.pixel_format = PixelFormat::Yuv420p;
+        builder.options.set("intra_refresh", "1");
+        builder.options.set("intra_refresh_period", "0");
+        assert!(H264Encoder::new(&builder).is_err());
+        builder.options.set("intra_refresh_period", "3");
+        assert!(H264Encoder::new(&builder).is_ok());
+        builder.options.set("interlaced", "mbaff");
+        assert!(H264Encoder::new(&builder).is_err());
+        builder.options.set("interlaced", "none");
+        builder.options.set("intra", "pcm");
+        assert!(H264Encoder::new(&builder).is_err());
     }
 }
