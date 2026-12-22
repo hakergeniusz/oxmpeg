@@ -76,8 +76,9 @@ pub trait Muxer: Send {
     /// `AVFormatContext->url`).
     ///
     /// Multi-file muxers derive the location of their child files from it
-    /// (the HLS muxer writes segments next to the playlist). Additive
-    /// default: a no-op, so single-file muxers ignore it.
+    /// (the HLS muxer writes segments next to the playlist, and the DASH
+    /// muxer writes segments next to the MPD). Additive default: a no-op, so
+    /// single-file muxers ignore it.
     fn set_output_url(&mut self, _url: &str) -> Result<()> {
         Ok(())
     }

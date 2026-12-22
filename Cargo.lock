@@ -2527,6 +2527,7 @@ dependencies = [
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-avi-mux",
  "oxmpeg-format-caf",
+ "oxmpeg-format-dash",
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
  "oxmpeg-format-flv-mux",
@@ -2735,6 +2736,7 @@ dependencies = [
  "oxmpeg-format-au",
  "oxmpeg-format-avi-demux",
  "oxmpeg-format-caf",
+ "oxmpeg-format-dash",
  "oxmpeg-format-ffmetadata",
  "oxmpeg-format-flac",
  "oxmpeg-format-flv-demux",
@@ -3598,6 +3600,19 @@ dependencies = [
  "oxmpeg-codec",
  "oxmpeg-core",
  "oxmpeg-format",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-format-dash"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-mpegts-mux",
+ "quick-xml",
  "tracing",
 ]
 
