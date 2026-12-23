@@ -144,6 +144,8 @@ fn plane_data(plane: &FramePlane) -> &[u8] {
 /// straight-alpha overlay / opaque main case: the destination rectangle is
 /// clipped against both frames, and the overlay alpha is averaged over the
 /// chroma subsampling grid.
+// The twelve arguments mirror `blend_plane_8_8bits`'s parameter list one to
+// one (vf_overlay.c); packing them into a struct would diverge from the port.
 #[allow(clippy::too_many_arguments)]
 fn blend_plane(
     dst: &mut [u8],
@@ -362,7 +364,9 @@ impl Overlay {
                 .ok_or(Error::InvalidData)?;
             dst_plane.buffer.make_writable();
             let dst_linesize = dst_plane.linesize;
-            let dst = &mut dst_plane.buffer.data_mut()[dst_plane.offset..];
+            // Clamped like `plane_data`: a truncated plane must not panic.
+            let data_len = dst_plane.buffer.data().len();
+            let dst = &mut dst_plane.buffer.data_mut()[dst_plane.offset.min(data_len)..];
 
             blend_plane(
                 dst,
@@ -384,8 +388,19 @@ impl Overlay {
         Ok(main)
     }
 
+    /// ff_framesync_configure() (framesync.c:141): `repeatlast=0` and
+    /// `eof_action=pass` describe the same secondary-EOF policy, so either
+    /// option forces both.
+    fn normalize_eof_policy(&mut self) {
+        if !self.repeatlast || self.eof_action == EofAction::Pass {
+            self.repeatlast = false;
+            self.eof_action = EofAction::Pass;
+        }
+    }
+
     /// Pair queued main and overlay frames (framesync dualinput).
     fn drain_pairs(&mut self) -> Result<Vec<Frame>> {
+        self.normalize_eof_policy();
         let mut out = Vec::new();
         while let Some(main) = self.main_queue.pop_front() {
             let overlay = match self.overlay_queue.pop_front() {
@@ -462,6 +477,18 @@ impl oxmpeg_filter::Filter for Overlay {
             self.overlay_queue.push_back(frame);
         }
         self.drain_pairs()
+    }
+
+    fn flush(&mut self) -> Result<Vec<Frame>> {
+        // Pair whatever is still matchable, then emit the remainder the way
+        // framesync does at end of stream: a main frame without an overlay
+        // partner passes through unblended (vf_overlay.c do_blend():
+        // `if (!second) return ff_filter_frame(..., mainpic)`), and an
+        // overlay frame without a main partner is dropped.
+        let mut out = self.drain_pairs()?;
+        out.extend(self.main_queue.drain(..));
+        self.overlay_queue.clear();
+        Ok(out)
     }
 }
 
@@ -809,6 +836,90 @@ mod tests {
         let out = filter.filter_frames(&mut inputs).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(get(&out[0], 0, 0, 0), get(&main, 0, 0, 0));
+    }
+
+    /// Drive a filter built through the registry, so the option parsing path
+    /// is covered end to end.
+    fn run_paired_then_unpaired(options: &[(&str, &str)]) -> (u8, u8) {
+        use oxmpeg_filter::registry::create_filter_with_options;
+
+        let mut filter = create_filter_with_options("overlay", options).unwrap();
+        filter.activate().unwrap();
+        let overlay = yuva420p_frame(4, 4, 200, 255);
+        let mut inputs = vec![Some(yuv420p_frame(4, 4, 100, 100)), Some(overlay)];
+        let paired = filter.filter_frames(&mut inputs).unwrap();
+        assert_eq!(paired.len(), 1);
+
+        // No overlay frame this round: with the pass policy the main frame
+        // must go out unblended even though a last overlay frame exists.
+        let main = yuv420p_frame(4, 4, 100, 100);
+        let mut inputs = vec![Some(main), None];
+        let unpaired = filter.filter_frames(&mut inputs).unwrap();
+        assert_eq!(unpaired.len(), 1);
+        (get(&paired[0], 0, 0, 0), get(&unpaired[0], 0, 0, 0))
+    }
+
+    #[test]
+    fn eof_action_pass_overrides_repeatlast() {
+        // ff_framesync_configure() (framesync.c:141): eof_action=pass forces
+        // repeatlast=0, so the frame after the last overlay is not blended
+        // with it again.
+        let (paired, unpaired) = run_paired_then_unpaired(&[("eof_action", "pass")]);
+        assert_eq!(paired, 200);
+        assert_eq!(
+            unpaired, 100,
+            "eof_action=pass must not repeat the last overlay"
+        );
+    }
+
+    #[test]
+    fn repeatlast_zero_stops_repeating_the_last_overlay_frame() {
+        let (paired, unpaired) = run_paired_then_unpaired(&[("repeatlast", "0")]);
+        assert_eq!(paired, 200);
+        assert_eq!(
+            unpaired, 100,
+            "repeatlast=0 must not repeat the last overlay"
+        );
+    }
+
+    #[test]
+    fn flush_emits_main_frames_that_never_paired_unblended() {
+        // The main frames are held until the first overlay frame arrives; at
+        // EOF none can come, so flush() passes them through unblended like
+        // do_blend() with a NULL second frame (vf_overlay.c:858).
+        let mut filter = Overlay::new();
+        filter.activate().unwrap();
+        let main = yuv420p_frame(4, 4, 100, 100);
+        let mut inputs = vec![Some(main.clone()), None];
+        assert!(filter.filter_frames(&mut inputs).unwrap().is_empty());
+        let mut inputs = vec![Some(yuv420p_frame(4, 4, 100, 100)), None];
+        assert!(filter.filter_frames(&mut inputs).unwrap().is_empty());
+
+        let out = filter.flush().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(get(&out[0], 0, 0, 0), get(&main, 0, 0, 0));
+        assert_eq!(out[0].pts, main.pts);
+        // Flushing again produces nothing.
+        assert!(filter.flush().unwrap().is_empty());
+    }
+
+    #[test]
+    fn flush_drops_surplus_overlay_frames() {
+        // An overlay frame without a main partner is never emitted; at EOF
+        // it is dropped (framesync never produces output from a secondary
+        // frame alone) and repeated flushes stay empty.
+        let mut filter = Overlay::new();
+        filter.activate().unwrap();
+        let mut inputs = vec![
+            Some(yuv420p_frame(4, 4, 100, 100)),
+            Some(yuva420p_frame(4, 4, 200, 255)),
+        ];
+        assert_eq!(filter.filter_frames(&mut inputs).unwrap().len(), 1);
+        let mut inputs = vec![None, Some(yuva420p_frame(4, 4, 200, 255))];
+        assert!(filter.filter_frames(&mut inputs).unwrap().is_empty());
+
+        assert!(filter.flush().unwrap().is_empty());
+        assert!(filter.flush().unwrap().is_empty());
     }
 
     #[test]

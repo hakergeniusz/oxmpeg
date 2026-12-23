@@ -2106,6 +2106,17 @@ pub fn resolve_filter_complex(
         .first()
         .ok_or_else(|| fail(format!("Filter '{}' has no input pads", first.name)))?;
 
+    // FFmpeg link_inputs() (libavfilter/graphparser.c): more input link
+    // labels than the filter has pads is a parse error, not a silent drop of
+    // the surplus label.
+    if secondary_label.is_some() && first_desc.inputs.len() < 2 {
+        return Err(fail(format!(
+            "More input link labels specified for filter '{}' than it has inputs: 2 > {}",
+            first.name,
+            first_desc.inputs.len()
+        )));
+    }
+
     let (source_file, source_stream) =
         bind_stream(source_label.as_deref(), input_pad.media_type, inputs, &[])?;
 
@@ -3297,17 +3308,6 @@ pub struct GraphGeometry {
     pub sink: Option<(u32, u32)>,
 }
 
-/// Build a linear graph: buffer -> filter -> ... -> buffersink.
-///
-/// Mirrors FFmpeg's `configure_filtergraph()` (fftools/ffmpeg_filter.c):
-/// the buffer source is created with the decoded stream's format and
-/// geometry (`configure_input_video_filter` / `configure_input_audio_filter`)
-/// and `Graph::config()` negotiates formats and inserts converters
-/// (`avfilter_graph_config`).
-///
-/// `time_base` is used for the links inside the chain; `sink_time_base` for
-/// the final link, so an audio sink can request a different sample rate
-/// (FFmpeg audio links always have `time_base = 1/sample_rate`).
 /// Secondary source of a multi-input filter graph.
 ///
 /// The stream feeding input pad 1 of the first two-input filter (the
@@ -3319,6 +3319,17 @@ pub struct SecondarySource {
     pub size: Option<(u32, u32)>,
 }
 
+/// Build a linear graph: buffer -> filter -> ... -> buffersink.
+///
+/// Mirrors FFmpeg's `configure_filtergraph()` (fftools/ffmpeg_filter.c):
+/// the buffer source is created with the decoded stream's format and
+/// geometry (`configure_input_video_filter` / `configure_input_audio_filter`)
+/// and `Graph::config()` negotiates formats and inserts converters
+/// (`avfilter_graph_config`).
+///
+/// `time_base` is used for the links inside the chain; `sink_time_base` for
+/// the final link, so an audio sink can request a different sample rate
+/// (FFmpeg audio links always have `time_base = 1/sample_rate`).
 pub fn build_graph(
     specs: &[FilterSpec],
     time_base: Rational,
@@ -5388,6 +5399,10 @@ fn run_pipeline(
     const DECODE_BATCH: u32 = 64;
     let started = Instant::now();
 
+    // A packet read while advancing a same-file secondary input (see the
+    // loop below): it belongs to the shared demuxer and goes through the
+    // main processing path on the next round instead of being dropped.
+    let mut held_packet: Option<Packet> = None;
     // Demux -> decode -> (filter) -> encode -> mux
     loop {
         // Ctrl-C also stops a loop that is still draining buffered packets.
@@ -5399,34 +5414,51 @@ fn run_pipeline(
         if sink.shortest.pipeline_finished(&pipeline_out_streams) {
             break;
         }
-        let read = inputs[pipeline.file].read_packet();
-        bench.stage(BenchStage::Demux);
-        let mut packet = match read {
-            Ok(pkt) => pkt,
-            Err(Error::Eof) => break,
-            Err(e) => return Err(e),
+        let mut packet = match held_packet.take() {
+            Some(pkt) => pkt,
+            None => {
+                let read = inputs[pipeline.file].read_packet();
+                bench.stage(BenchStage::Demux);
+                match read {
+                    Ok(pkt) => pkt,
+                    Err(Error::Eof) => break,
+                    Err(e) => return Err(e),
+                }
+            }
         };
 
-        // Secondary input of a multi-input graph (e.g. overlay): read one
-        // packet per main packet, decode it and queue the frames on `src2`.
-        // The overlay filter buffers them until main frames pair up, so the
-        // two inputs do not need identical frame rates.
+        // Secondary input of a multi-input graph (e.g. overlay): advance the
+        // secondary demuxer until one packet of its stream is decoded and
+        // its frames queued on `src2`. Skipping the packets of other streams
+        // inside the loop keeps an interleaved secondary file from starving
+        // the overlay decoder at a fraction of the main packet rate. A
+        // packet of a selected main stream read from the same file is held
+        // for the next round instead of being dropped.
         if let Some(mut secondary) = pipeline.secondary.take() {
-            if !secondary.eof {
+            while !secondary.eof {
                 match inputs[secondary.file].read_packet() {
-                    Ok(packet) => {
-                        if packet.stream_index == secondary.stream_idx {
-                            secondary
-                                .decoder
-                                .send_packet(Some(&packet))
-                                .map_err(|e| decoder_error(e, None, secondary.stream_idx))?;
-                            secondary.eof = drain_secondary_frames(
-                                secondary.decoder.as_mut(),
-                                pipeline.video_graph.as_mut(),
-                                secondary.stream_idx,
-                            )?;
-                        }
+                    Ok(pkt) if pkt.stream_index == secondary.stream_idx => {
+                        secondary
+                            .decoder
+                            .send_packet(Some(&pkt))
+                            .map_err(|e| decoder_error(e, None, secondary.stream_idx))?;
+                        secondary.eof = drain_secondary_frames(
+                            secondary.decoder.as_mut(),
+                            pipeline.video_graph.as_mut(),
+                            secondary.stream_idx,
+                        )?;
+                        break;
                     }
+                    Ok(pkt)
+                        if secondary.file == pipeline.file
+                            && (Some(pkt.stream_index) == video_stream_idx
+                                || Some(pkt.stream_index) == audio_stream_idx
+                                || Some(pkt.stream_index) == subtitle_stream_idx) =>
+                    {
+                        held_packet = Some(pkt);
+                        break;
+                    }
+                    Ok(_) => {}
                     Err(Error::Eof) => {
                         secondary.eof = true;
                         secondary.decoder.send_packet(None)?;
@@ -5665,6 +5697,21 @@ fn run_pipeline(
         }
     }
 
+    // Drain the secondary decoder before the graph is closed: frames still
+    // buffered there belong to the last overlay positions the graph can
+    // still pair with at flush time.
+    if let Some(mut secondary) = pipeline.secondary.take() {
+        if !secondary.eof {
+            let sent = secondary.decoder.send_packet(None);
+            bench.stage(BenchStage::Decode);
+            sent.map_err(|e| decoder_error(e, None, secondary.stream_idx))?;
+        }
+        drain_secondary_frames(
+            secondary.decoder.as_mut(),
+            pipeline.video_graph.as_mut(),
+            secondary.stream_idx,
+        )?;
+    }
     // Drain filters, decoders and encoders.
     if let Some(graph) = pipeline.video_graph.as_mut() {
         graph.close()?;
@@ -6571,5 +6618,160 @@ mod shortest_tests {
         let released = ready(&mut state);
         assert!(!released.is_empty(), "the cap must release old packets");
         assert!(state.streams[0].fifo.len() <= 11);
+    }
+}
+
+#[cfg(test)]
+mod filter_graph_tests {
+    use super::*;
+    use oxmpeg_core::frame::{FrameData, FramePlane, VideoFrameData};
+
+    fn solid_frame(w: u32, h: u32, format: PixelFormat, luma: u8, alpha: Option<u8>) -> Frame {
+        let planes: Vec<FramePlane> = (0..if alpha.is_some() { 4 } else { 3 })
+            .map(|plane| {
+                let (linesize, rows) = match plane {
+                    0 => (w as usize, h as usize),
+                    1 | 2 => (w as usize / 2, h as usize / 2),
+                    _ => (w as usize, h as usize),
+                };
+                let data = vec![
+                    match plane {
+                        0 => luma,
+                        3 => alpha.unwrap_or(255),
+                        _ => 128,
+                    };
+                    linesize * rows
+                ];
+                FramePlane {
+                    buffer: Buffer::from_slice(&data),
+                    offset: 0,
+                    linesize,
+                }
+            })
+            .collect();
+        let mut frame = Frame::new_video(w, h, format);
+        frame.data = FrameData::Video(VideoFrameData {
+            planes,
+            width: w,
+            height: h,
+            format,
+            picture_type: oxmpeg_core::frame::PictureType::None,
+            color_range: ColorRange::Unspecified,
+            color_space: ColorSpace::Unspecified,
+            color_primaries: oxmpeg_core::ColorPrimaries::Unspecified,
+            color_trc: oxmpeg_core::ColorTransferCharacteristic::Unspecified,
+            chroma_location: oxmpeg_core::ChromaLocation::Unspecified,
+            sample_aspect_ratio: Rational::new(1, 1),
+            crop_top: 0,
+            crop_bottom: 0,
+            crop_left: 0,
+            crop_right: 0,
+        });
+        frame
+    }
+
+    fn overlay_graph() -> Graph {
+        let specs = vec![FilterSpec {
+            name: "overlay".to_string(),
+            args: vec![
+                ("x".to_string(), "5".to_string()),
+                ("y".to_string(), "3".to_string()),
+            ],
+        }];
+        build_graph_with_secondary(
+            &specs,
+            Rational::new(1, 25),
+            Rational::new(1, 25),
+            true,
+            FilterFormat::Pixel(PixelFormat::Yuv420p),
+            GraphGeometry {
+                source: Some((16, 16)),
+                sink: Some((16, 16)),
+            },
+            SecondarySource {
+                format: FilterFormat::Pixel(PixelFormat::Yuva420p),
+                size: Some((8, 8)),
+            },
+        )
+        .unwrap()
+        .expect("overlay graph was built")
+    }
+
+    /// `build_graph_with_secondary` wires the second buffer source into input
+    /// pad 1 of the first two-input filter, and frames pushed at both
+    /// sources pair and blend through the graph sink.
+    #[test]
+    fn secondary_source_feeds_the_second_input_pad() {
+        let mut graph = overlay_graph();
+
+        let pair = graph
+            .node_id_by_name("f0")
+            .expect("overlay node missing from the graph");
+        assert_eq!(
+            graph.nodes()[pair].filter.descriptor().name,
+            "overlay",
+            "the first filter with two input pads must be the overlay"
+        );
+        let wiring: Vec<(String, usize)> = graph.nodes()[pair]
+            .input_links
+            .iter()
+            .map(|&id| {
+                let link = &graph.links()[id];
+                (
+                    graph.nodes()[link.src_node].instance_name.clone(),
+                    link.dst_pad,
+                )
+            })
+            .collect();
+        assert!(
+            wiring.contains(&("src".to_string(), 0)),
+            "main source must feed pad 0: {wiring:?}"
+        );
+        assert!(
+            wiring.contains(&("src2".to_string(), 1)),
+            "secondary source must feed pad 1: {wiring:?}"
+        );
+
+        // Frames pushed at both sources pair up: three blended frames, the
+        // third main frame blended with the repeated last overlay frame
+        // (repeatlast, the default), all reaching the graph sink.
+        let src = graph.node_id_by_name("src").unwrap();
+        let src2 = graph.node_id_by_name("src2").unwrap();
+        for n in 0..3i64 {
+            let mut frame = solid_frame(16, 16, PixelFormat::Yuv420p, 100, None);
+            frame.pts = n;
+            graph.push(src, frame).unwrap();
+        }
+        for _ in 0..2 {
+            graph
+                .push(
+                    src2,
+                    solid_frame(8, 8, PixelFormat::Yuva420p, 200, Some(255)),
+                )
+                .unwrap();
+        }
+        graph.run().unwrap();
+        let out = graph.drain();
+        assert_eq!(
+            out.iter().map(|frame| frame.pts).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "all three main frames pair: the last repeats the final overlay"
+        );
+        graph.close().unwrap();
+        assert!(
+            graph.drain().is_empty(),
+            "repeatlast pairs everything before flush"
+        );
+        for frame in out {
+            // overlay=5:3 aligns to (4, 2) for 4:2:0: opaque overlay luma
+            // 200 inside the region, main luma 100 outside.
+            let video = frame.video().unwrap();
+            let luma = &video.planes[0];
+            let at = |row: usize, col: usize| {
+                luma.buffer.data()[luma.offset + row * luma.linesize + col]
+            };
+            assert_eq!(at(2, 4), 200);
+            assert_eq!(at(0, 0), 100);
+        }
     }
 }
