@@ -17,7 +17,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 oxmpeg-codec = { workspace = true }
-quick-xml = "0.41"
+quick-xml = "0.42"
 
 [lints]
 workspace = true
