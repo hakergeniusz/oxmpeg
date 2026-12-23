@@ -188,6 +188,21 @@ as a tie-breaker when probe scores are equal.
 **Oxmpeg**: Same scores. The symphonia WAV demuxer replicates FFmpeg's exact
 probe scoring including the ACT demuxer conflict avoidance.
 
+## WAV / RIFF Containers
+
+### RIFX muxing
+
+**FFmpeg**: The WAV demuxer accepts RIFX (big-endian RIFF), but the WAV muxer
+rejects big-endian PCM codecs ("Codec pcm_s16be not supported in WAVE
+format"), so FFmpeg cannot produce RIFX.
+
+**Oxmpeg**: The WAV muxer writes RIFX when the stream codec is a big-endian
+PCM variant (`pcm_s16be`, `pcm_s24be`, `pcm_s32be`, `pcm_f32be`,
+`pcm_f64be`): big-endian magic, chunk sizes and fmt fields. RIFX cannot be
+combined with the RF64 options because the ds64 extension is defined for
+RIFF only. RIFF output for little-endian codecs is unchanged and remains
+byte-identical to FFmpeg.
+
 ## Timestamp Handling
 
 ### Negative timestamps

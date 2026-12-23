@@ -17,7 +17,7 @@ use crate::tables::{
     SCALEFACTOR_CODES, SWB_SIZES_128_44100, SWB_SIZES_1024_44100,
 };
 use crate::tns::{Tns, encode_tns_info};
-use crate::twoloop::codebook_trellis_rate;
+use crate::twoloop::{codebook_trellis_rate, init_nextband_map};
 
 /// Window sequence: only long windows (2-bit field value 0).
 pub const ONLY_LONG_SEQUENCE: u8 = 0;
@@ -708,29 +708,6 @@ pub fn encode_cpe(
 /// `exp10f(-3.0f*(0.5f + 0.5f * cosf(FFMIN(b,15.5f) / 15.5f)))`.
 fn bval2bmax(b: f32) -> f32 {
     0.001f32 + 0.0035f32 * (b * b * b) / (15.5f32 * 15.5f32 * 15.5f32)
-}
-
-/// `ff_init_nextband_map`: chain of non-zero, non-special bands in encoding
-/// order (only group starts), used by the scalefactor-delta checks below.
-fn init_nextband_map(sce: &SingleChannelElement) -> [u8; 128] {
-    let mut nextband = [0u8; 128];
-    for (g, v) in nextband.iter_mut().enumerate() {
-        *v = g as u8;
-    }
-    let mut prevband = 0u8;
-    let mut w = 0;
-    while w < sce.num_windows {
-        for g in 0..sce.num_swb {
-            let idx = w * 16 + g;
-            if sce.zeroes[idx] == 0 && sce.band_type[idx] < RESERVED_BT {
-                nextband[prevband as usize] = idx as u8;
-                prevband = idx as u8;
-            }
-        }
-        w += sce.group_len[w] as usize;
-    }
-    nextband[prevband as usize] = prevband; // terminate
-    nextband
 }
 
 /// `ff_sfdelta_can_replace`: whether band `band` can take `new_sf` without

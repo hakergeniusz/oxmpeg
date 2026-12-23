@@ -329,6 +329,11 @@ pub struct FragmentOptions {
 pub struct Mp4MuxerOptions {
     /// Place moov before mdat for progressive playback (equivalent to `-movflags +faststart`).
     pub faststart: bool,
+    /// Write the compact `stz2` sample-size box instead of `stsz` when every
+    /// sample size fits a 4/8/16-bit field (equivalent to the oxmpeg
+    /// `-movflags +compact_sample_sizes` extension; FFmpeg has no such flag).
+    /// Off by default so the output stays byte-identical to FFmpeg's.
+    pub compact_sample_sizes: bool,
     /// Write fragmented MP4 (`None` = regular two-pass MP4).
     pub fragment: Option<FragmentOptions>,
 }
@@ -344,6 +349,8 @@ pub struct Mp4Muxer {
     movie_timescale: u32,
     /// Enable moov-before-mdat relocation.
     faststart: bool,
+    /// Write stz2 instead of stsz when the sizes fit a compact field.
+    compact_sample_sizes: bool,
     /// Chapters to write into moov/udta/chpl.
     chapters: Vec<Chapter>,
     /// Container-level metadata (`-metadata key=value` without a stream
@@ -383,6 +390,7 @@ impl Mp4Muxer {
             mdat_largesize_pos: 0,
             movie_timescale: 1000,
             faststart: false,
+            compact_sample_sizes: false,
             chapters: Vec::new(),
             metadata: Metadata::new(),
             fragment: None,
@@ -403,6 +411,7 @@ impl Mp4Muxer {
             mdat_largesize_pos: 0,
             movie_timescale: 1000,
             faststart: options.faststart,
+            compact_sample_sizes: options.compact_sample_sizes,
             chapters: Vec::new(),
             metadata: Metadata::new(),
             fragment: options.fragment,
@@ -715,9 +724,12 @@ impl Muxer for Mp4Muxer {
             self.write_pending_moov(io)?;
             io.flush()?;
             // Insert the segment index now that every fragment's size and
-            // duration is known (`mov_write_trailer`'s global_sidx pass).
+            // duration is known (`mov_write_trailer`'s global_sidx pass),
+            // then the random access index at the very end.
             if let Some(header_pos) = self.sidx_header_pos {
                 self.write_sidx(io, header_pos)?;
+                let mfra = atoms::write_mfra(&self.tracks);
+                io.write_bytes(&mfra)?;
             }
             io.flush()?;
             return Ok(());
@@ -779,6 +791,7 @@ impl Muxer for Mp4Muxer {
                 self.movie_timescale,
                 &self.chapters,
                 &self.metadata,
+                self.compact_sample_sizes,
             );
             io.write_bytes(&moov)?;
             io.flush()?;
@@ -801,6 +814,7 @@ impl Muxer for Mp4Muxer {
                 for flag in value.split('+').filter(|flag| !flag.is_empty()) {
                     match flag {
                         "faststart" => self.faststart = true,
+                        "compact_sample_sizes" => self.compact_sample_sizes = true,
                         "frag_keyframe" => self.frag_options().frag_keyframe = true,
                         "frag_every_frame" => self.frag_options().frag_every_frame = true,
                         "default_base_moof" => self.frag_options().default_base_moof = true,
@@ -1119,7 +1133,12 @@ impl Mp4Muxer {
     /// The index size is only known once every fragment is written, so the
     /// fragments are shifted forward by that size and the index is written
     /// into the gap (`mov_write_sidx_tags()` plus `shift_data()` in movenc.c,
-    /// the global_sidx second pass). Only called for seekable output.
+    /// the global_sidx second pass). Only called for seekable output: a
+    /// non-seekable sink cannot shift the fragments to make room.
+    ///
+    /// The recorded fragment offsets are moved with the data so the `mfra`
+    /// written afterwards points at the final `moof` positions, and the I/O
+    /// position is restored to the end of the file for the trailer boxes.
     fn write_sidx(&mut self, io: &mut BufferedIo, header_pos: u64) -> Result<()> {
         let boxes = atoms::write_sidx_boxes(&self.tracks, header_pos);
         if boxes.is_empty() {
@@ -1132,6 +1151,15 @@ impl Mp4Muxer {
         for b in &boxes {
             io.write_bytes(b)?;
         }
+        // The fragments live `total` bytes further into the file now; the
+        // offsets collected while writing them must follow the shift before
+        // they are written into tfra entries.
+        for track in &mut self.tracks {
+            for info in &mut track.frag_infos {
+                info.moof_offset += total;
+            }
+        }
+        io.seek(data_end + total)?;
         Ok(())
     }
 
@@ -1154,6 +1182,7 @@ impl Mp4Muxer {
             self.movie_timescale,
             &self.chapters,
             &self.metadata,
+            self.compact_sample_sizes,
         );
         let mut moov_size = trial_moov.len() as u64;
 
@@ -1168,6 +1197,7 @@ impl Mp4Muxer {
                 self.movie_timescale,
                 &self.chapters,
                 &self.metadata,
+                self.compact_sample_sizes,
             );
             let new_size = moov.len() as u64;
 
@@ -2148,6 +2178,8 @@ mod tests {
         // Read back and verify box structure
         let data = std::fs::read(tmp_path).expect("read file");
         std::fs::remove_file(tmp_path).ok();
+        // No composition reordering: cslg is not meaningful and is omitted.
+        assert!(!data.windows(4).any(|w| w == b"cslg"));
 
         // Parse top-level boxes
         let boxes = parse_top_level_boxes(&data);
@@ -2477,6 +2509,10 @@ mod tests {
         let boxes = parse_top_level_boxes(&data);
         let types: Vec<&str> = boxes.iter().map(|(t, _, _)| t.as_str()).collect();
         assert_eq!(types, vec!["ftyp", "moov", "moof", "mdat", "moof", "mdat"]);
+        assert!(
+            !data.windows(4).any(|w| w == b"mfra"),
+            "a non-seekable sink cannot carry a trailing mfra index"
+        );
         for name in [
             b"mvex", b"trex", b"mfhd", b"traf", b"tfhd", b"tfdt", b"trun",
         ] {
@@ -2566,7 +2602,9 @@ mod tests {
         let types: Vec<&str> = boxes.iter().map(|(t, _, _)| t.as_str()).collect();
         assert_eq!(
             types,
-            vec!["ftyp", "moov", "sidx", "moof", "mdat", "moof", "mdat"],
+            vec![
+                "ftyp", "moov", "sidx", "moof", "mdat", "moof", "mdat", "mfra"
+            ],
             "sidx must sit right after moov and before the first moof"
         );
 
@@ -2661,6 +2699,121 @@ mod tests {
         }
     }
 
+    /// Seekable fragmented output ends with `mfra`: one `tfra` per track whose
+    /// entries name each fragment's earliest presentation time and the offset
+    /// of its `moof`, plus `mfro` carrying the total box size.
+    #[test]
+    fn test_fragmented_seekable_mfra_matches_fragments() {
+        let stream = Stream::new(0, test_h264_params());
+        // Six video samples, keyframes at 0 and 3: two fragments of three.
+        let payloads: Vec<Vec<u8>> = (0..6).map(|i| vec![0xA0 + i as u8; 80 + i * 9]).collect();
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| test_packet(0, i as i64, i as i64, 1, i == 0 || i == 3, p))
+            .collect();
+        let data = mux_fragmented_seekable(
+            &[stream],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let boxes = parse_top_level_boxes(&data);
+        assert_eq!(
+            boxes.last().unwrap().0,
+            "mfra",
+            "mfra must be the trailing box"
+        );
+        let (_, mfra_start, mfra_size) = *boxes.last().unwrap();
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), 2);
+
+        let mfra = summarize_mfra(&data, mfra_start);
+        assert_eq!(mfra.size, mfra_size);
+        assert_eq!(
+            mfra.mfro_size as usize, mfra_size,
+            "mfro stores the total mfra size"
+        );
+        assert_eq!(mfra.tracks.len(), 1, "one tfra per track");
+        let (track_id, entries) = &mfra.tracks[0];
+        assert_eq!(*track_id, 1);
+        assert_eq!(entries.len(), frags.len());
+        for (i, (time, offset, traf, trun, sample)) in entries.iter().enumerate() {
+            assert_eq!(
+                *time,
+                frags[i].trafs[0].tfdt.unwrap(),
+                "fragment {i}: tfra time is the moof's tfdt"
+            );
+            assert_eq!(
+                *offset, frags[i].moof_start as u64,
+                "fragment {i}: tfra offset points at the moof"
+            );
+            assert_eq!(
+                &data[*offset as usize + 4..*offset as usize + 8],
+                b"moof",
+                "fragment {i}: indexed box is a moof"
+            );
+            assert_eq!((*traf, *trun, *sample), (1, 1, 1));
+        }
+    }
+
+    /// Every track gets its own `tfra`, with that track's presentation times
+    /// and fragment offsets even though all tracks share the moofs.
+    #[test]
+    fn test_fragmented_seekable_mfra_per_track() {
+        let video = Stream::new(0, test_h264_params());
+        let audio = Stream::new(1, test_aac_params());
+        let packets = vec![
+            test_packet(0, 0, 0, 1, true, &[0x10; 40]),
+            test_packet(1, 0, 0, 1024, true, &[0x20; 30]),
+            test_packet(0, 1, 1, 1, false, &[0x11; 41]),
+            test_packet(1, 1024, 1024, 1024, true, &[0x21; 31]),
+            test_packet(0, 2, 2, 1, false, &[0x12; 42]),
+            // The video keyframe cuts the first fragment.
+            test_packet(0, 3, 3, 1, true, &[0x13; 43]),
+            test_packet(1, 2048, 2048, 1024, true, &[0x22; 32]),
+            test_packet(0, 4, 4, 1, false, &[0x14; 44]),
+        ];
+        let data = mux_fragmented_seekable(
+            &[video, audio],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let boxes = parse_top_level_boxes(&data);
+        let (_, mfra_start, _) = *boxes.last().unwrap();
+        let mfra = summarize_mfra(&data, mfra_start);
+        assert_eq!(mfra.tracks.len(), 2, "one tfra per track");
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), 2);
+        for (track_idx, (track_id, entries)) in mfra.tracks.iter().enumerate() {
+            assert_eq!(*track_id, track_idx as u32 + 1);
+            assert_eq!(entries.len(), frags.len());
+            for (i, (time, offset, ..)) in entries.iter().enumerate() {
+                assert_eq!(
+                    *offset, frags[i].moof_start as u64,
+                    "track {track_id} fragment {i}: shared moof offset"
+                );
+                let traf = frags[i]
+                    .trafs
+                    .iter()
+                    .find(|t| t.track_id == *track_id)
+                    .expect("track must have a traf in every indexed fragment");
+                assert_eq!(
+                    *time,
+                    traf.tfdt.unwrap(),
+                    "track {track_id} fragment {i}: tfra time is the traf's tfdt"
+                );
+            }
+        }
+    }
+
     /// Regular two-pass output is untouched by the segment index: no sidx,
     /// same top-level layout as before.
     #[test]
@@ -2684,6 +2837,10 @@ mod tests {
             .collect();
         assert_eq!(types, vec!["ftyp", "mdat", "moov"]);
         assert!(!data.windows(4).any(|w| w == b"sidx"));
+        assert!(
+            !data.windows(4).any(|w| w == b"mfra"),
+            "non-fragmented output has no fragment index"
+        );
     }
 
     /// The H.264 encoder emits Annex B access units while the avcC sample
@@ -2888,6 +3045,77 @@ mod tests {
             earliest_presentation_time,
             first_offset,
             entries,
+        }
+    }
+
+    /// One decoded `tfra` entry: time, moof offset, traf, trun, sample.
+    type TfraEntry = (u64, u64, u8, u8, u8);
+    /// One track's `tfra` payload: track ID and its entries.
+    type TfraTrack = (u32, Vec<TfraEntry>);
+
+    /// Decoded contents of one `mfra` box.
+    #[derive(Debug)]
+    struct MfraSummary {
+        /// Total box size announced by its header.
+        size: usize,
+        /// Total size stored in `mfro`.
+        mfro_size: u32,
+        /// Per track: track ID and (time, moof offset, traf, trun, sample).
+        tracks: Vec<TfraTrack>,
+    }
+
+    fn summarize_mfra(data: &[u8], start: usize) -> MfraSummary {
+        let size = u32::from_be_bytes(data[start..start + 4].try_into().unwrap()) as usize;
+        assert_eq!(&data[start + 4..start + 8], b"mfra");
+        let end = start + size;
+        let mut off = start + 8;
+        let mut mfro_size = None;
+        let mut tracks = Vec::new();
+        while off + 8 <= end {
+            let box_size = u32::from_be_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            let typ = &data[off + 4..off + 8];
+            match typ {
+                b"tfra" => {
+                    assert_eq!(data[off + 8], 1, "tfra version");
+                    let flags =
+                        u32::from_be_bytes(data[off + 8..off + 12].try_into().unwrap()) & 0xFF_FFFF;
+                    assert_eq!(flags, 0, "tfra flags");
+                    let track_id = u32::from_be_bytes(data[off + 12..off + 16].try_into().unwrap());
+                    let field_length =
+                        u32::from_be_bytes(data[off + 16..off + 20].try_into().unwrap());
+                    assert_eq!(field_length, 0, "traf/trun/sample numbers are 1 byte");
+                    let count = u32::from_be_bytes(data[off + 20..off + 24].try_into().unwrap());
+                    let mut e = off + 24;
+                    let mut entries = Vec::new();
+                    for _ in 0..count {
+                        let time = u64::from_be_bytes(data[e..e + 8].try_into().unwrap());
+                        let offset = u64::from_be_bytes(data[e + 8..e + 16].try_into().unwrap());
+                        entries.push((time, offset, data[e + 16], data[e + 17], data[e + 18]));
+                        e += 19;
+                    }
+                    assert_eq!(e, off + box_size, "tfra size must match its entries");
+                    tracks.push((track_id, entries));
+                }
+                b"mfro" => {
+                    assert_eq!(box_size, 16);
+                    assert_eq!(
+                        u32::from_be_bytes(data[off + 8..off + 12].try_into().unwrap()),
+                        0,
+                        "mfro version + flags"
+                    );
+                    mfro_size = Some(u32::from_be_bytes(
+                        data[off + 12..off + 16].try_into().unwrap(),
+                    ));
+                }
+                other => panic!("unexpected box in mfra: {other:?}"),
+            }
+            off += box_size;
+        }
+        assert_eq!(off, end, "mfra size must match its children");
+        MfraSummary {
+            size,
+            mfro_size: mfro_size.expect("mfra must end with mfro"),
+            tracks,
         }
     }
 
@@ -4067,7 +4295,7 @@ mod tests {
             chapter_track: false,
         };
 
-        let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new());
+        let moov = atoms::write_moov(&[track], 1000, &[], &Metadata::new(), false);
 
         // Parse moov → mvhd, check it uses version 1
         let inner = parse_top_level_boxes(&moov[8..]); // skip moov header
@@ -4490,6 +4718,10 @@ mod tests {
         );
 
         // Roundtrip all packets through the demuxer with correct PTS offsets.
+        // The cslg shift (2, from the -2 ctts entry) moves the decode baseline
+        // back by 2 and raises the composition offsets by the same amount, so
+        // DTS is 2 lower than written while PTS is unchanged (FFmpeg's
+        // dts_shift handling of negative ctts).
         let mut demuxer = crate::demuxer::Mp4Demuxer::new();
         let file_io = FileIo::open(tmp_path).unwrap();
         let mut io = BufferedIo::new(Box::new(file_io));
@@ -4498,7 +4730,71 @@ mod tests {
         while let Ok(pkt) = demuxer.read_packet(&mut io) {
             out.push((pkt.pts, pkt.dts));
         }
-        assert_eq!(out, pts_dts.to_vec());
+        let expected: Vec<(i64, i64)> = pts_dts.iter().map(|&(pts, dts)| (pts, dts - 2)).collect();
+        assert_eq!(out, expected);
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// cslg summarizes the composition offsets of a B-frame track: the shift
+    /// is the negated least offset, start/end bound the composition timeline,
+    /// and the demuxer uses the shift as a DTS baseline. ffprobe must accept
+    /// the file with the extra box.
+    #[test]
+    fn test_cslg_for_b_frames() {
+        let tmp_path = "/tmp/oxmpeg_test_cslg.mp4";
+        let stream = Stream::new(0, test_h264_params());
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        // Decode order I B B P I with composition reordering.
+        let pts_dts = [(0, 0), (2, 1), (3, 2), (1, 3), (4, 4)];
+        for (i, &(pts, dts)) in pts_dts.iter().enumerate() {
+            let pkt = test_packet(0, dts, pts, 1, i == 0, &[0xAB; 48]);
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).unwrap();
+        let payload = find_box_payload(&data, b"cslg");
+        assert_eq!(payload[0], 0, "short tracks use cslg version 0");
+        let field = |i: usize| -> i64 {
+            i32::from_be_bytes(payload[4 + 4 * i..8 + 4 * i].try_into().unwrap()).into()
+        };
+        let least = pts_dts.iter().map(|(p, d)| p - d).min().unwrap();
+        let greatest = pts_dts.iter().map(|(p, d)| p - d).max().unwrap();
+        assert_eq!(
+            field(0),
+            -least,
+            "shift makes composition offsets non-negative"
+        );
+        assert_eq!(field(1), least, "least decode-to-display delta");
+        assert_eq!(field(2), greatest, "greatest decode-to-display delta");
+        assert_eq!(field(3), 0, "composition start");
+        assert_eq!(field(4), 5, "composition end (last PTS + duration)");
+
+        // Demuxer hint: DTS moves back by the shift, PTS is unchanged.
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+        let mut out = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            out.push((pkt.pts, pkt.dts));
+        }
+        let expected: Vec<(i64, i64)> = pts_dts.iter().map(|&(p, d)| (p, d + least)).collect();
+        assert_eq!(out, expected);
+
+        // Optional stbl box: ffprobe must simply skip it.
+        let output = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json", tmp_path])
+            .output();
+        // ffprobe not available - skip silently.
+        if let Ok(result) = output {
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "ffprobe failed: {stderr}");
+        }
         std::fs::remove_file(tmp_path).ok();
     }
 
@@ -4613,7 +4909,11 @@ mod tests {
         while let Ok(pkt) = demuxer.read_packet(&mut io) {
             out.push((pkt.pts, pkt.dts));
         }
-        assert_eq!(out, pts_dts.to_vec());
+        // The cslg-driven dts_shift moves the decode baseline back by the
+        // composition-to-decode shift (2, from the -2 ctts entry), exactly
+        // like FFmpeg's dts_shift for negative ctts; PTS is preserved.
+        let shifted: Vec<(i64, i64)> = pts_dts.iter().map(|&(pts, dts)| (pts, dts - 2)).collect();
+        assert_eq!(out, shifted);
         std::fs::remove_file(tmp_path).ok();
     }
 
@@ -5110,6 +5410,161 @@ mod tests {
             "video track must not get an edit list"
         );
         std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// Mux one video track with the given packet sizes using `options`.
+    fn mux_sized_packets(path: &str, sizes: &[usize], options: Mp4MuxerOptions) {
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 320;
+        params.height = 240;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::with_options(options);
+        let file_io = FileIo::create(path).expect("create file");
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        for (i, &size) in sizes.iter().enumerate() {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&vec![i as u8; size]);
+            pkt.stream_index = 0;
+            pkt.pts = i as i64;
+            pkt.dts = i as i64;
+            pkt.duration = 1;
+            if i == 0 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+    }
+
+    /// The sample-size box of a muxed file: (box type, field size in bits).
+    fn sample_size_box(data: &[u8]) -> Option<(&'static str, u8)> {
+        if let Some(pos) = data.windows(4).position(|w| w == b"stz2") {
+            // size(4) type(4) version/flags(4) reserved(24) + field_size(8)
+            Some(("stz2", data[pos + 11]))
+        } else if data.windows(4).any(|w| w == b"stsz") {
+            Some(("stsz", 32))
+        } else {
+            None
+        }
+    }
+
+    /// The 4/8/16-bit field is picked from the largest sample size, and a
+    /// size that needs 32 bits falls back to stsz. Every variant survives a
+    /// mux -> demux roundtrip.
+    #[test]
+    fn test_stz2_field_size_selection() {
+        let cases: [(&[usize], u8); 4] = [
+            (&[5, 12, 7], 4),
+            (&[64, 200, 100], 8),
+            (&[300, 4000, 1], 16),
+            (&[70000, 1, 2], 32),
+        ];
+        for (i, (sizes, expected_field)) in cases.iter().enumerate() {
+            let path = format!("/tmp/oxmpeg_test_stz2_field_{i}.mp4");
+            mux_sized_packets(
+                &path,
+                sizes,
+                Mp4MuxerOptions {
+                    compact_sample_sizes: true,
+                    ..Default::default()
+                },
+            );
+
+            let data = std::fs::read(&path).unwrap();
+            let (box_type, field_size) = sample_size_box(&data).unwrap();
+            if *expected_field == 32 {
+                assert_eq!(box_type, "stsz", "case {i}: 32-bit sizes keep stsz");
+            } else {
+                assert_eq!(box_type, "stz2", "case {i}");
+                assert_eq!(field_size, *expected_field, "case {i}: field size");
+            }
+
+            let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+            let file_io = FileIo::open(&path).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            demuxer.read_header(&mut io).unwrap();
+            let mut got = Vec::new();
+            while let Ok(pkt) = demuxer.read_packet(&mut io) {
+                got.push(pkt.data.size());
+            }
+            assert_eq!(got.as_slice(), *sizes, "case {i}: demuxed sizes");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    /// Without the option (and with it explicitly off) the sample sizes stay
+    /// in stsz, and both outputs are byte-identical.
+    #[test]
+    fn test_stz2_default_keeps_stsz() {
+        let default_path = "/tmp/oxmpeg_test_stz2_default.mp4";
+        let explicit_path = "/tmp/oxmpeg_test_stz2_explicit_off.mp4";
+        let sizes = [64, 32, 100];
+        mux_sized_packets(default_path, &sizes, Mp4MuxerOptions::default());
+        mux_sized_packets(
+            explicit_path,
+            &sizes,
+            Mp4MuxerOptions {
+                compact_sample_sizes: false,
+                ..Default::default()
+            },
+        );
+
+        let default_data = std::fs::read(default_path).unwrap();
+        let explicit_data = std::fs::read(explicit_path).unwrap();
+        assert_eq!(default_data, explicit_data, "default output changed");
+        assert_eq!(sample_size_box(&default_data), Some(("stsz", 32)));
+
+        std::fs::remove_file(default_path).ok();
+        std::fs::remove_file(explicit_path).ok();
+    }
+
+    /// ffprobe accepts the stz2 variant.
+    #[test]
+    fn test_stz2_ffprobe_validates() {
+        let path = "/tmp/oxmpeg_test_stz2_ffprobe.mp4";
+        mux_sized_packets(
+            path,
+            &[64, 200, 100],
+            Mp4MuxerOptions {
+                compact_sample_sizes: true,
+                ..Default::default()
+            },
+        );
+
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_format",
+                "-show_streams",
+                "-of",
+                "json",
+                path,
+            ])
+            .output();
+        let data = std::fs::read(path).unwrap();
+        std::fs::remove_file(path).ok();
+
+        match output {
+            Ok(result) => {
+                assert!(
+                    result.status.success(),
+                    "ffprobe failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(stdout.contains("\"codec_type\": \"video\""));
+            }
+            Err(_) => {
+                // ffprobe not available - skip silently
+            }
+        }
+        assert_eq!(sample_size_box(&data), Some(("stz2", 8)));
     }
 
     /// Parse top-level MP4 boxes from raw data (handles extended size).
