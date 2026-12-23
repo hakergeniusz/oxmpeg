@@ -578,8 +578,9 @@ impl StreamCfg {
                 // FFmpeg calls ff_isom_write_hvcc/vpcc/av1c here. Oxmpeg
                 // rebuilds hvcC from either an existing record or Annex B
                 // parameter sets; VP9/AV1 pass extradata through unchanged.
+                // ps_array_completeness = 0 matches FFmpeg's behavior.
                 if self.codec_id == CodecId::Hevc {
-                    out.extend_from_slice(&build_hvcc(&self.extradata)?);
+                    out.extend_from_slice(&build_hvcc(&self.extradata, false)?);
                 } else {
                     out.extend_from_slice(&self.extradata);
                 }
@@ -1590,7 +1591,7 @@ mod tests {
         assert_eq!(payload[21] & 0x03, 3, "lengthSizeMinusOne");
         assert_eq!(payload[22], 3, "VPS, SPS and PPS arrays");
         // Self-consistency with the shared hvcC builder.
-        assert_eq!(payload, &build_hvcc(annex_b).unwrap()[..]);
+        assert_eq!(payload, &build_hvcc(annex_b, false).unwrap()[..]);
         assert!(payload.windows(57).any(|w| w == &annex_b[41..98]));
 
         // The Annex B frame is rewritten as a 4-byte length-prefixed NAL.

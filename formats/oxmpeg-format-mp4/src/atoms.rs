@@ -1081,7 +1081,7 @@ fn write_hvc1_entry(track: &TrackState) -> Vec<u8> {
 
     // hvcC box: extradata may already be hvcC, or Annex B VPS/SPS/PPS.
     if !track.extradata.is_empty()
-        && let Ok(record) = hvcc::build_hvcc(&track.extradata)
+        && let Ok(record) = hvcc::build_hvcc(&track.extradata, false)
     {
         c.extend_from_slice(&mp4_box(b"hvcC", &record));
     }

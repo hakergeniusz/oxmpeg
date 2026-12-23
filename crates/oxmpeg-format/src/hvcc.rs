@@ -15,7 +15,12 @@ const HVCC_MIN_SIZE: usize = 23;
 /// If `data` is already an hvcC record (`configurationVersion == 1`), it is
 /// returned unchanged, matching FFmpeg's pass-through behaviour. Otherwise the
 /// Annex B NAL units (VPS/SPS/PPS) are parsed into a configuration record.
-pub fn build_hvcc(data: &[u8]) -> Result<Vec<u8>> {
+///
+/// The `ps_array_completeness` parameter controls the array_completeness field
+/// in the hvcC record: `false` (0) means the array is not complete (matching
+/// FFmpeg's `ps_array_completeness = 0`), `true` (1) means complete (hvc1
+/// sample entry). Set to `false` for byte-exact parity with FFmpeg.
+pub fn build_hvcc(data: &[u8], ps_array_completeness: bool) -> Result<Vec<u8>> {
     if data.len() >= HVCC_MIN_SIZE && data[0] == 1 {
         return Ok(data.to_vec());
     }
@@ -58,8 +63,9 @@ pub fn build_hvcc(data: &[u8]) -> Result<Vec<u8>> {
         if nals.is_empty() {
             continue;
         }
-        // array_completeness=1 (hvc1), reserved=0, NAL_unit_type.
-        out.push(0x80 | nal_type);
+        // array_completeness set per ps_array_completeness parameter;
+        // false (0) for FFmpeg byte-exact parity, true (1) for hvc1 sample entry.
+        out.push((u8::from(ps_array_completeness) << 7) | (nal_type & 0x3f));
         out.extend_from_slice(&(nals.len() as u16).to_be_bytes());
         for nal in nals {
             out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
@@ -294,7 +300,7 @@ mod tests {
     fn hvcc_passthrough() {
         let mut data = vec![1u8; HVCC_MIN_SIZE];
         data[0] = 1;
-        assert_eq!(build_hvcc(&data).unwrap(), data);
+        assert_eq!(build_hvcc(&data, false).unwrap(), data);
     }
 
     #[test]
@@ -384,7 +390,7 @@ mod tests {
             annex_b.extend_from_slice(&[0, 0, 0, 1]);
             annex_b.extend_from_slice(nal);
         }
-        let hvcc = build_hvcc(&annex_b).unwrap();
+        let hvcc = build_hvcc(&annex_b, false).unwrap();
         assert_eq!(hvcc[0], 1);
         assert!(hvcc.len() >= HVCC_MIN_SIZE);
         assert_eq!(hvcc[1] & 0x1f, 1); // profile_idc = Main
