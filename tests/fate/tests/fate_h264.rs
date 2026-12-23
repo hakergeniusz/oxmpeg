@@ -670,6 +670,42 @@ fn fate_h264_demuxer_multi_slice() {
     );
 }
 
+/// Multi-slice deblocking parity with `disable_deblocking_filter_idc = 2`.
+///
+/// `crew_cif_timecode-2.h264` is 300 frames of 352x288 High profile, coded as
+/// four slices per frame, and every slice header signals idc 2. H.264 8.7
+/// then forbids filtering the MB edges that cross a slice boundary while the
+/// edges inside each slice keep filtering; FFmpeg implements this in
+/// `fill_filter_caches()` by zeroing the neighbour type when `slice_table`
+/// holds a different slice. Filtering a boundary edge (idc treated as 0) or
+/// skipping internal edges changes the decoded pixels, so the per-frame
+/// Adler-32 comparison below catches either direction.
+#[test]
+fn fate_h264_multi_slice_deblock_idc2_bitexact() {
+    let Some(dir) = fate_suite_dir() else {
+        return;
+    };
+    let path = dir.join("h264").join("crew_cif_timecode-2.h264");
+    if !path.exists() {
+        eprintln!("SKIP: {} not found", path.display());
+        return;
+    }
+
+    let oxmpeg = match oxmpeg_fate::run_oxmpeg_framecrc(&path) {
+        Ok(lines) => lines,
+        Err(e) => panic!("oxmpeg-framecrc failed: {e}"),
+    };
+    let Some(ffmpeg) = oxmpeg_fate::run_ffmpeg_framecrc_video(&path) else {
+        eprintln!("SKIP: ffmpeg not available for cross-validation");
+        return;
+    };
+
+    match oxmpeg_fate::compare_framecrc_lines(&oxmpeg, &ffmpeg) {
+        Ok(()) => eprintln!("PASS: crew_cif_timecode-2.h264 BITEXACT (idc=2 multi-slice)"),
+        Err(e) => panic!("crew_cif_timecode-2.h264 NOT BITEXACT:\n{e}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FRext typed-pixel support (High 10 / High 4:2:2)
 // ---------------------------------------------------------------------------
