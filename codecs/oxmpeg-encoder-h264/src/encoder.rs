@@ -232,8 +232,12 @@ pub struct H264Encoder {
     /// Whether P_8x8 partitions may be split into 8x4, 4x8 or 4x4
     /// sub-partitions by rate-distortion comparison.
     p8x8_sub: bool,
-    /// Worker threads for the independent retry codings of one P picture
-    /// (`threads` option, 0 / unset = one per available CPU).
+    /// Worker threads for the independent retry codings of one P picture.
+    /// (`threads` option, 0 / unset = one per available CPU, auto).
+    ///
+    /// The default is `std::thread::available_parallelism()`. Set `threads=1`
+    /// to reproduce the old serial behaviour where only the MAIN pass runs
+    /// and no lazy retries are parallelised.
     threads: usize,
     /// Whether B pictures use spatial direct prediction (the default) or
     /// temporal direct (`direct_spatial_mv_pred_flag = 0`).
@@ -1213,6 +1217,9 @@ impl H264Encoder {
     /// One P-picture coding pass on a private copy: the picture is coded from
     /// `recon_start` with the given partition options, and both the pass
     /// output and its reconstruction are returned.
+    ///
+    /// FFmpeg C translation has many arguments; clippy flags this but the
+    /// signature must match the C counterpart for bit-parity.
     #[allow(clippy::too_many_arguments)]
     fn p_slice_pass_copy(
         &self,
@@ -1246,7 +1253,7 @@ impl H264Encoder {
         let mut out = Vec::with_capacity(jobs.len());
         let mut jobs = jobs.into_iter();
         loop {
-            let batch: Vec<_> = jobs.by_ref().take(self.threads.max(1)).collect();
+            let batch: Vec<_> = jobs.by_ref().take(self.threads).collect();
             if batch.is_empty() {
                 break;
             }
@@ -1275,7 +1282,10 @@ impl H264Encoder {
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().expect("H.264 encoder pass panicked"))
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|e| std::panic::resume_unwind(Box::new(e)))
+                    })
                     .collect()
             });
             out.extend(done);
@@ -1534,6 +1544,12 @@ impl H264Encoder {
         )
     }
 
+    /// One coding pass over a P picture, returning the slice RBSP, whether
+    /// P_8x8 was used and the per-MB deblock info.
+    ///
+    /// FFmpeg C translation has many arguments; clippy flags this but the
+    /// signature must match the C counterpart for bit-parity.
+    #[allow(clippy::too_many_arguments)]
     fn p_slice_pass(
         &self,
         picture: &mut Picture,
@@ -1578,6 +1594,9 @@ impl H264Encoder {
     /// rate-distortion cost `bits + ssd / lambda^2` wins. The weight estimate
     /// is a frame-level fit and can be wrong under motion, so it is never
     /// trusted without this measurement.
+    ///
+    /// FFmpeg C translation has many arguments; clippy flags this but the
+    /// signature must match the C counterpart for bit-parity.
     #[allow(clippy::too_many_arguments)]
     fn p_slice_pass_inner(
         &self,
@@ -1660,6 +1679,9 @@ impl H264Encoder {
     /// One coding pass over a P picture with an explicit weight table
     /// (`None` signals default weights), returning the slice RBSP, whether
     /// P_8x8 was used and the per-MB deblock info.
+    ///
+    /// FFmpeg C translation has many arguments; clippy flags this but the
+    /// signature must match the C counterpart for bit-parity.
     #[allow(clippy::too_many_arguments)]
     fn p_slice_pass_once(
         &self,
