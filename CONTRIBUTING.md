@@ -174,6 +174,10 @@ agent as a documented allowlist, not by weakening the checks:
 Any other red check is real: reproduce it locally with the pinned binaries
 before asking for a merge.
 
+PRs also need a code review with no major findings: CodeRabbit, or - when
+CodeRabbit does not review - the fallback review subagent described in
+[AGENTS.md](AGENTS.md), which counts exactly the same.
+
 ## License
 
 By contributing, you agree that your contributions will be licensed under
