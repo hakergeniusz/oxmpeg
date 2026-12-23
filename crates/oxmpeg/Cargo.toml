@@ -149,6 +149,7 @@ full = [
     "vp8-encoder",
     "vp9",
     "vp9-encoder",
+    "dep:oxmpeg-codec-theora",
     "mjpeg",
     "mjpeg-encoder",
     "webp",
@@ -278,6 +279,7 @@ oxmpeg-h265-oxideav = { workspace = true, optional = true }
 oxmpeg-codec-vp8 = { workspace = true, optional = true }
 oxmpeg-encoder-vp8 = { workspace = true, optional = true }
 oxmpeg-codec-vp9 = { workspace = true, optional = true }
+oxmpeg-codec-theora = { workspace = true, optional = true }
 oxmpeg-encoder-vp9 = { workspace = true, optional = true }
 oxmpeg-codec-mjpeg = { workspace = true, optional = true }
 oxmpeg-encoder-mjpeg = { workspace = true, optional = true }

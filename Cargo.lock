@@ -2488,6 +2488,7 @@ dependencies = [
  "oxmpeg-codec-pcm",
  "oxmpeg-codec-png",
  "oxmpeg-codec-speex",
+ "oxmpeg-codec-theora",
  "oxmpeg-codec-tiff",
  "oxmpeg-codec-tta",
  "oxmpeg-codec-vc1",
@@ -3021,6 +3022,18 @@ dependencies = [
 
 [[package]]
 name = "oxmpeg-codec-speex"
+version = "0.4.0"
+dependencies = [
+ "inventory",
+ "oxmpeg-codec",
+ "oxmpeg-core",
+ "oxmpeg-format",
+ "oxmpeg-format-ogg",
+ "tracing",
+]
+
+[[package]]
+name = "oxmpeg-codec-theora"
 version = "0.4.0"
 dependencies = [
  "inventory",
