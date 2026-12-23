@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
-use oxmpeg_core::packet::{Packet, PacketSideData, PacketSideDataType};
+use oxmpeg_core::packet::{Packet, PacketSideDataType};
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::demuxer::Stream;
 use oxmpeg_format::io::BufferedIo;
@@ -18,7 +18,7 @@ use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
 use tracing::warn;
 
-use crate::{MS_TIME_BASE, rescale_duration, rescale_ts};
+use crate::{MS_TIME_BASE, read_i32, rescale_duration, rescale_ts, side_data};
 
 /// WebVTT muxer, a port of FFmpeg's webvtt muxer.
 #[derive(Debug)]
@@ -42,10 +42,16 @@ impl WebVttMuxer {
         }
     }
 
-    /// Add a `STYLE` block unless the same block is already queued.
+    /// Queue each `STYLE` block in `style` unless it is already queued.
+    ///
+    /// `webvtt_style` metadata carries every block joined by a blank line
+    /// (the demuxer's encoding) and a WebVTT `STYLE` block cannot contain
+    /// one, so a blank line separates blocks.
     fn add_style(&mut self, style: &str) {
-        if !style.is_empty() && !self.styles.iter().any(|s| s == style) {
-            self.styles.push(style.to_string());
+        for block in style.split("\n\n").map(str::trim) {
+            if !block.is_empty() && !self.styles.iter().any(|s| s == block) {
+                self.styles.push(block.to_string());
+            }
         }
     }
 }
@@ -71,11 +77,6 @@ fn write_time(out: &mut String, mut millisec: i64) {
     out.push_str(&format!("{min:02}:{sec:02}.{millisec:03}"));
 }
 
-/// First side data entry of `kind`, mirroring `av_packet_get_side_data()`.
-fn side_data(packet: &Packet, kind: PacketSideDataType) -> Option<&PacketSideData> {
-    packet.side_data.iter().find(|sd| sd.data_type == kind)
-}
-
 /// FFmpeg prints side data with `%.*s`, which stops at the first NUL.
 fn c_string(data: &[u8]) -> &[u8] {
     match data.iter().position(|&b| b == 0) {
@@ -84,15 +85,11 @@ fn c_string(data: &[u8]) -> &[u8] {
     }
 }
 
-/// Read one little-endian `int` from a position side data blob.
-fn read_i32(data: &[u8], offset: usize) -> i32 {
-    let mut bytes = [0u8; 4];
-    bytes.copy_from_slice(&data[offset..offset + 4]);
-    i32::from_le_bytes(bytes)
-}
-
 /// `value` as a rounded percentage of `total`, clamped to `0..=100`.
 fn percent(value: i64, total: u32) -> i64 {
+    if total == 0 {
+        return 0;
+    }
     let total = i64::from(total);
     let value = value.clamp(0, total);
     (value * 100 + total / 2) / total
@@ -117,7 +114,7 @@ fn position_settings(packet: &Packet, canvas: (u32, u32)) -> Option<String> {
     let x1 = i64::from(read_i32(&position.data, 0));
     let y1 = i64::from(read_i32(&position.data, 4));
     let x2 = i64::from(read_i32(&position.data, 8));
-    let y2 = i64::from(read_i32(&position.data, 12));
+    // Offset 12 (the rectangle bottom) has no cue-setting equivalent.
 
     let horizontal = match (x1 >= 0, x2 >= 0) {
         (true, true) => {
@@ -135,13 +132,10 @@ fn position_settings(packet: &Packet, canvas: (u32, u32)) -> Option<String> {
         (false, true) => Some(("end", x2)),
         (false, false) => None,
     };
-    let line = if y1 >= 0 {
-        Some(y1)
-    } else if y2 >= 0 {
-        Some(y2)
-    } else {
-        None
-    };
+    // Only the rectangle top maps to `line` (whose default align is start).
+    // The bottom would place the cue below the rectangle, so it is not used
+    // as a fallback.
+    let line = (y1 >= 0).then_some(y1);
 
     let mut settings = Vec::new();
     if let Some((align, _)) = horizontal {
@@ -182,10 +176,13 @@ fn escape_cue_text(data: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-/// Parse a `WIDTHxHEIGHT` canvas option.
+/// Parse a `WIDTHxHEIGHT` canvas option. A zero dimension is rejected: it
+/// would silently disable the position-derived cue settings.
 fn parse_canvas(value: &str) -> Option<(u32, u32)> {
     let (width, height) = value.split_once(['x', 'X'])?;
-    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+    let width: u32 = width.trim().parse().ok()?;
+    let height: u32 = height.trim().parse().ok()?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 impl Muxer for WebVttMuxer {
@@ -193,12 +190,19 @@ impl Muxer for WebVttMuxer {
         // avpriv_set_pts_info(s, 64, 1, 1000)
         if let Some(stream) = streams.first() {
             self.time_base = stream.time_base;
-            if self.canvas == (0, 0) {
-                self.canvas = (stream.codec_params.width, stream.codec_params.height);
-            }
             if let Some(style) = stream.metadata.get("webvtt_style") {
                 self.add_style(style);
             }
+        }
+        if self.canvas == (0, 0) {
+            // Subtitle streams rarely carry dimensions, so take the canvas
+            // from the first stream that has both (normally the video
+            // stream the position rectangle refers to).
+            self.canvas = streams
+                .iter()
+                .map(|stream| (stream.codec_params.width, stream.codec_params.height))
+                .find(|&(width, height)| width != 0 && height != 0)
+                .unwrap_or((0, 0));
         }
         io.write_bytes(b"WEBVTT\n")?;
         for style in &self.styles {
@@ -301,6 +305,7 @@ inventory::submit!(&WebVttMuxerFactory as &dyn MuxerFactory);
 
 #[cfg(test)]
 mod tests {
+    use oxmpeg_core::packet::PacketSideData;
     use oxmpeg_core::rational::Rational;
 
     use crate::test_support::{mux, subtitle_packet, subtitle_stream};
@@ -384,7 +389,7 @@ mod tests {
 
     #[test]
     fn position_side_data_becomes_cue_settings() {
-        // Centered horizontally, near the bottom.
+        // Left edge, near the bottom: align:start anchors position at x1.
         let out = mux(
             &mut WebVttMuxer::new(),
             &[canvas_stream(1000, 1000)],
@@ -418,6 +423,35 @@ mod tests {
         let out = mux(
             &mut WebVttMuxer::new(),
             &[canvas_stream(1000, 500)],
+            &[position_packet([250, 125, -1, -1])],
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\n00:00.000 --> 00:01.000 align:start line:25% position:25%\npos\n"
+        );
+    }
+
+    #[test]
+    fn rectangle_bottom_does_not_become_the_line_top() {
+        // y2 alone would put the cue below the rectangle, so no line is set.
+        let out = mux(
+            &mut WebVttMuxer::new(),
+            &[canvas_stream(1000, 1000)],
+            &[position_packet([100, -1, 500, 700])],
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "WEBVTT\n\n00:00.000 --> 00:01.000 align:start position:10%\npos\n"
+        );
+    }
+
+    #[test]
+    fn canvas_comes_from_the_first_sized_stream() {
+        // The subtitle stream is first and has no dimensions; the canvas must
+        // still come from the following stream.
+        let out = mux(
+            &mut WebVttMuxer::new(),
+            &[stream(), canvas_stream(1000, 500)],
             &[position_packet([250, 125, -1, -1])],
         );
         assert_eq!(
@@ -488,6 +522,17 @@ mod tests {
             "WEBVTT\n\n00:00.000 --> 00:01.000 align:start line:25% position:25%\npos\n"
         );
         assert!(parse_canvas("nope").is_none());
+        assert!(parse_canvas("0x100").is_none());
+        assert!(parse_canvas("100x0").is_none());
+        assert_eq!(parse_canvas("200x100"), Some((200, 100)));
+    }
+
+    #[test]
+    fn percent_is_clamped_and_safe_for_a_zero_total() {
+        assert_eq!(percent(-5, 10), 0);
+        assert_eq!(percent(5, 10), 50);
+        assert_eq!(percent(50, 10), 100);
+        assert_eq!(percent(5, 0), 0);
     }
 
     #[test]

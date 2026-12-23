@@ -42,6 +42,7 @@ impl WebVttDemuxer {
 
     /// Parse a decoded WebVTT document (`webvtt_read_header()`).
     fn parse(&mut self, text: &str) {
+        self.styles.clear();
         let mut events = Vec::new();
         // The X-TIMESTAMP-MAP option (and its 90 kHz time base) is not
         // exposed; with the default timestamp_map=0 the offset is zero.
@@ -60,7 +61,9 @@ impl WebVttDemuxer {
             {
                 continue;
             }
-            if cue.starts_with("STYLE") {
+            // The keyword is the whole first line: a cue identifier like
+            // "STYLE1" is not a STYLE block.
+            if cue.lines().next() == Some("STYLE") {
                 // Keep the CSS after the "STYLE" keyword line.
                 if let Some(style) = cue.split_once('\n').map(|(_, rest)| rest.trim())
                     && !style.is_empty()
@@ -357,6 +360,25 @@ mod tests {
             streams[0].metadata.get("webvtt_style"),
             Some("::cue { color: red }")
         );
+    }
+
+    #[test]
+    fn cue_identifier_starting_with_style_is_not_a_style_block() {
+        let data = b"WEBVTT\n\nSTYLE1\n00:01.000 --> 00:02.000\nx\n";
+        let (streams, packets) = demux(data);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].data.data(), b"x");
+        assert_eq!(packets[0].side_data[0].data, b"STYLE1");
+        assert!(streams[0].metadata.get("webvtt_style").is_none());
+    }
+
+    #[test]
+    fn reparsing_does_not_accumulate_styles() {
+        let mut dmx = WebVttDemuxer::new();
+        dmx.parse("WEBVTT\n\nSTYLE\n::cue { color: red }\n\n00:01.000 --> 00:02.000\nx\n");
+        assert_eq!(dmx.styles, ["::cue { color: red }"]);
+        dmx.parse("WEBVTT\n\n00:03.000 --> 00:04.000\ny\n");
+        assert!(dmx.styles.is_empty());
     }
 
     #[test]

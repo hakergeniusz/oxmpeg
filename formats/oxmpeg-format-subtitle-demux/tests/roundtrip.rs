@@ -7,7 +7,10 @@
 use std::io::SeekFrom;
 use std::sync::{Arc, Mutex};
 
+use oxmpeg_codec::decoder::CodecParameters;
+use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
+use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::{Packet, PacketSideDataType};
 use oxmpeg_format::demuxer::{Demuxer, Stream};
 use oxmpeg_format::io::{BufferedIo, IoContext};
@@ -222,6 +225,39 @@ fn webvtt_style_blocks_survive_remux() {
     assert_eq!(cues(&packets2), cues(&packets));
 }
 
+/// Two STYLE blocks: the demuxer joins them into one metadata string, so the
+/// muxer must split them back into separate blocks. A single joined block
+/// would contain a blank line, which terminates it on re-demux and makes the
+/// second half swallow the following cues.
+const WEBVTT_TWO_STYLES: &[u8] = b"WEBVTT\n\nSTYLE\n::cue { color: red }\n\n\
+STYLE\n::cue(b) { font-weight: bold }\n\n\
+00:00:01.000 --> 00:00:02.000\nHello\n\n\
+00:00:03.000 --> 00:00:04.000\nWorld\n";
+
+#[test]
+fn webvtt_multiple_style_blocks_survive_remux() {
+    let (streams, packets) = demux(&mut WebVttDemuxer::new(), WEBVTT_TWO_STYLES);
+    assert_eq!(
+        streams[0].metadata.get("webvtt_style"),
+        Some("::cue { color: red }\n\n::cue(b) { font-weight: bold }")
+    );
+    assert_eq!(packets.len(), 2);
+
+    let muxed = mux(&mut WebVttMuxer::new(), &streams, &packets);
+    assert_eq!(
+        String::from_utf8_lossy(&muxed),
+        "WEBVTT\n\nSTYLE\n::cue { color: red }\n\nSTYLE\n::cue(b) { font-weight: bold }\n\
+         \n00:01.000 --> 00:02.000\nHello\n\n00:03.000 --> 00:04.000\nWorld\n"
+    );
+
+    let (streams2, packets2) = demux(&mut WebVttDemuxer::new(), &muxed);
+    assert_eq!(
+        streams2[0].metadata.get("webvtt_style"),
+        Some("::cue { color: red }\n\n::cue(b) { font-weight: bold }")
+    );
+    assert_eq!(cues(&packets2), cues(&packets));
+}
+
 /// SubRip with FFmpeg's `X1:.. X2:.. Y1:.. Y2:..` position trailer.
 const SRT_POSITION: &[u8] =
     b"1\n00:00:01,000 --> 00:00:03,000  X1:100 X2:500 Y1:600 Y2:700\nBoxed\n";
@@ -255,6 +291,25 @@ fn srt_positions_become_webvtt_cue_settings() {
     assert_eq!(
         packets2[0].side_data[0].data,
         b"align:start line:60% position:10%"
+    );
+}
+
+#[test]
+fn srt_positions_use_a_canvas_from_a_later_stream() {
+    let (mut streams, packets) = demux(&mut SrtDemuxer::new(), SRT_POSITION);
+    assert_eq!(streams[0].codec_params.width, 0);
+
+    // Subtitle streams rarely carry dimensions, so the canvas has to come
+    // from the first stream that has one (normally the video stream).
+    let mut video = Stream::new(1, CodecParameters::new(CodecId::H264, MediaType::Video));
+    video.codec_params.width = 1000;
+    video.codec_params.height = 1000;
+    streams.push(video);
+
+    let muxed = mux(&mut WebVttMuxer::new(), &streams, &packets);
+    assert_eq!(
+        String::from_utf8_lossy(&muxed),
+        "WEBVTT\n\n00:01.000 --> 00:03.000 align:start line:60% position:10%\nBoxed\n"
     );
 }
 
