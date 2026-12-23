@@ -2759,6 +2759,172 @@ fn x264_crf_mode_roundtrips_and_matches_ffmpeg() {
     assert_eq!(ours, ffmpeg, "decoders differ on the x264-CRF stream");
 }
 
+// ---------------------------------------------------------------------------
+// QP range and per-MB QP bounds
+// ---------------------------------------------------------------------------
+
+/// Every slice header of an Annex B stream, parsed with the decoder's own
+/// header parser.
+fn slice_headers(annexb: &[u8]) -> Vec<oxmpeg_codec_h264::slice::SliceHeader> {
+    use oxmpeg_codec_h264::nal::NalUnitType;
+    let mut sps_list: [Option<oxmpeg_codec_h264::sps::Sps>; 32] = std::array::from_fn(|_| None);
+    let mut pps_list: [Option<oxmpeg_codec_h264::pps::Pps>; 256] = std::array::from_fn(|_| None);
+    let mut headers = Vec::new();
+    for nalu in oxmpeg_codec_h264::nal::split_annex_b(annexb) {
+        match nalu.nal_type {
+            NalUnitType::Sps => {
+                let sps = oxmpeg_codec_h264::sps::parse_sps(&nalu.data).unwrap();
+                let id = sps.sps_id as usize;
+                sps_list[id] = Some(sps);
+            }
+            NalUnitType::Pps => {
+                let pps = oxmpeg_codec_h264::pps::parse_pps(&nalu.data, &sps_list).unwrap();
+                let id = pps.pps_id as usize;
+                pps_list[id] = Some(pps);
+            }
+            NalUnitType::Slice | NalUnitType::Idr => {
+                let hdr = oxmpeg_codec_h264::slice::parse_slice_header(
+                    &nalu.data,
+                    nalu.nal_type,
+                    nalu.nal_ref_idc,
+                    &sps_list,
+                    &pps_list,
+                )
+                .unwrap();
+                headers.push(hdr);
+            }
+            _ => {}
+        }
+    }
+    headers
+}
+
+/// `slice_qp_delta` (H.264 7.4.3) is bounded to `-(26 + QpBdOffsetY/2)..=25`;
+/// 8-bit video gives -26..=25. Every QP the encoder accepts must map into
+/// that range, with `slice_qp` recovering the requested QP exactly.
+#[test]
+fn slice_qp_delta_is_in_spec_range_for_every_qp() {
+    let frame = yuv420_frame(
+        16,
+        16,
+        |x, y| ((x * 9 + y * 5) % 256) as u8,
+        |x, y| (128 + x as i32 - y as i32).clamp(0, 255) as u8,
+        |_, _| 128,
+    );
+    for entropy in ["cavlc", "cabac"] {
+        for qp in 0..=51u8 {
+            let qp_s = qp.to_string();
+            let mut enc = H264Encoder::new(&builder_with(
+                16,
+                16,
+                &[("qp", qp_s.as_str()), ("entropy", entropy)],
+            ))
+            .unwrap();
+            let data = encode(&mut enc, &frame);
+            let headers = slice_headers(&data);
+            assert_eq!(headers.len(), 1, "{entropy} QP {qp}");
+            let h = &headers[0];
+            assert!(
+                (-26..=25).contains(&h.slice_qp_delta),
+                "{entropy} QP {qp}: slice_qp_delta {}",
+                h.slice_qp_delta
+            );
+            assert_eq!(h.slice_qp_delta, i32::from(qp) - 26, "{entropy} QP {qp}");
+            assert_eq!(h.slice_qp, i32::from(qp), "{entropy} QP {qp}");
+        }
+    }
+}
+
+/// `b_qp_offset` is applied on top of the picture QP and the result is
+/// clamped to 0..=51. At the ends of the range no slice may leave the range
+/// or write an out-of-range `slice_qp_delta`, and the B picture must carry
+/// the clamped QP.
+#[test]
+fn b_qp_offset_clamps_picture_qp_at_the_ends() {
+    let frames = moving_clip(32, 24, 5);
+    // (base QP, offset, expected clamped B QP)
+    for (qp, offset, want_b) in [(5u8, -12i32, 0i32), (45, 12, 51)] {
+        let qp_s = qp.to_string();
+        let off_s = offset.to_string();
+        let mut enc = H264Encoder::new(&builder_with(
+            32,
+            24,
+            &[
+                ("qp", qp_s.as_str()),
+                ("bframes", "1"),
+                ("b_qp_offset", off_s.as_str()),
+            ],
+        ))
+        .unwrap();
+        let stream = encode_frames_reordered(&mut enc, &frames).concat();
+        assert!(count_b_pictures(&stream) > 0, "QP {qp} offset {offset}");
+        let headers = slice_headers(&stream);
+        assert_eq!(headers.len(), frames.len());
+        for h in &headers {
+            assert!((0..=51).contains(&h.slice_qp), "slice_qp {}", h.slice_qp);
+            assert!((-26..=25).contains(&h.slice_qp_delta));
+        }
+        assert!(
+            headers.iter().any(|h| h.slice_qp == want_b),
+            "QP {qp} offset {offset}: no B slice at clamped QP {want_b}"
+        );
+        assert_eq!(decode(&stream).len(), frames.len());
+    }
+}
+
+/// QP 0 and 51 are the ends of the H.264 QP range: an intra picture at each
+/// end must decode in oxmpeg's decoder and in FFmpeg to identical samples.
+#[test]
+fn qp_extremes_decode_identically_with_ffmpeg() {
+    let frame = yuv420_frame(
+        48,
+        32,
+        |x, y| ((x * 7 + y * 5) % 251) as u8,
+        |x, y| (128 + x as i32 - y as i32).clamp(0, 255) as u8,
+        |x, y| ((x + y * 3) % 256) as u8,
+    );
+    for entropy in ["cavlc", "cabac"] {
+        for qp in ["0", "51"] {
+            let mut enc =
+                H264Encoder::new(&builder_with(48, 32, &[("qp", qp), ("entropy", entropy)]))
+                    .unwrap();
+            let data = encode(&mut enc, &frame);
+            let frames = decode(&data);
+            assert_eq!(frames.len(), 1, "{entropy} QP {qp}");
+            if let Some(raw) = ffmpeg_decode(&data, 48, 32, "qp-extremes") {
+                assert_eq!(
+                    raw,
+                    frame_to_yuv(&frames[0]),
+                    "{entropy} QP {qp}: decoders differ"
+                );
+            }
+        }
+    }
+}
+
+/// The same extreme QPs on an inter sequence (P and B pictures), where the
+/// per-MB paths (skip, residual, QP delta syntax) are exercised.
+#[test]
+fn inter_qp_extremes_decode_identically_with_ffmpeg() {
+    let frames = moving_clip(48, 32, 4);
+    for qp in ["0", "51"] {
+        let mut enc =
+            H264Encoder::new(&builder_with(48, 32, &[("qp", qp), ("bframes", "1")])).unwrap();
+        let stream = encode_frames_reordered(&mut enc, &frames).concat();
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), frames.len(), "QP {qp}");
+        let Some(raw) = ffmpeg_decode_frames(&stream, 48, 32, frames.len(), "inter-qp-extremes")
+        else {
+            return;
+        };
+        let mut ours = Vec::new();
+        for frame in &decoded {
+            ours.extend_from_slice(&frame_to_yuv(frame));
+        }
+        assert_eq!(raw, ours, "QP {qp}: decoders differ");
+    }
+}
+
 /// Rolling intra refresh (`intra_refresh`): every P picture forces one band
 /// of macroblock rows to intra instead of coding a periodic IDR. 176x144 is
 /// 11x9 macroblocks, so a period of 3 refreshes three rows per picture. Both
