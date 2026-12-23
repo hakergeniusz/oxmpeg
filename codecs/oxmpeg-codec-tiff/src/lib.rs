@@ -9,18 +9,19 @@
 //! Baseline coverage:
 //! - both byte orders (`II` little-endian, `MM` big-endian), first IFD only
 //! - strip-based images (RowsPerStrip, one or many strips)
-//! - compression: none (1), LZW (5), Deflate (8 and Adobe 32946), PackBits
+//! - compression: none (1), CCITT RLE (2), Group 3 (3), Group 4 (4),
+//!   LZW (5), Deflate (8 and Adobe 32946), PackBits (32773)
 //! - photometric interpretation: white-is-zero (0), black-is-zero (1),
-//!   RGB (2), palette (3)
+//!   RGB (2), palette (3), separated/CMYK (5), YCbCr (6)
 //! - 8 and 16 bits per sample, plus sub-byte palette depths (1/2/4)
 //! - PlanarConfiguration 1 (interleaved), predictor 2, FillOrder 1 and 2
 //! - output pixel formats follow FFmpeg's mapping exactly: `monoblack`,
-//!   `pal8`, `gray8`, `gray16le/be`, `ya8`, `ya16le/be`, `rgb24`, `rgba`,
-//!   `rgb48le/be`, `rgba64le/be`
+//!   `pal8`, `gray8`, `gray16le/be`, `ya8`, `ya16le/be`, `rgb24`, `rgb0`,
+//!   `rgba`, `rgb48le/be`, `rgba64le/be`, and the planar YUV formats
+//!   `yuv444p`, `yuv422p`, `yuv411p`, `yuv440p`, `yuv420p`, `yuv410p`
 //!
-//! Known gaps: tiled images, PlanarConfiguration 2, YCbCr/CMYK/Lab
-//! photometrics, CCITT fax, JPEG and LZMA compression, DNG, and additional
-//! IFDs (pages/sub-images).
+//! Known gaps: tiled images, PlanarConfiguration 2, Lab photometrics, JPEG
+//! and LZMA compression, DNG, and additional IFDs (pages/sub-images).
 
 use std::collections::VecDeque;
 
@@ -35,6 +36,7 @@ use oxmpeg_core::packet::Packet;
 use oxmpeg_core::pixel_format::PixelFormat;
 
 mod decode;
+mod faxcompr;
 mod ifd;
 mod lzw;
 #[cfg(test)]

@@ -2,9 +2,10 @@
 //! `tiff_decode_tag`, `tiff_unpack_strip`, `init_image`).
 //!
 //! Baseline coverage: both byte orders, the first IFD, strip-based images,
-//! compression none/LZW/Deflate/PackBits, photometric white-is-zero,
-//! black-is-zero, RGB and palette, 8/16 bits per sample, interleaved planes,
-//! predictor 2 and both fill orders.
+//! compression none/CCITT RLE/G3/G4/LZW/Deflate/PackBits, photometric
+//! white-is-zero, black-is-zero, RGB, palette, separated and YCbCr,
+//! 8/16 bits per sample, interleaved planes, predictor 2 and both fill
+//! orders.
 
 use std::io::Read;
 
@@ -44,14 +45,23 @@ const TAG_YCBCR_SUBSAMPLING: u16 = 0x212;
 // Photometric interpretations.
 const PHOTOMETRIC_WHITE_IS_ZERO: i32 = 0;
 const PHOTOMETRIC_BLACK_IS_ZERO: i32 = 1;
+const PHOTOMETRIC_SEPARATED: i32 = 5;
+const PHOTOMETRIC_YCBCR: i32 = 6;
 const PHOTOMETRIC_NONE: i32 = -1;
 
 // Compression schemes.
 const COMPR_NONE: u32 = 1;
+const COMPR_CCITT_RLE: u32 = 2;
+const COMPR_G3: u32 = 3;
+const COMPR_G4: u32 = 4;
 const COMPR_LZW: u32 = 5;
 const COMPR_DEFLATE: u32 = 8;
 const COMPR_ADOBE_DEFLATE: u32 = 32946;
 const COMPR_PACKBITS: u32 = 32773;
+
+// Tags carrying fax decoding options.
+const TAG_T4_OPTIONS: u16 = 0x124;
+const TAG_T6_OPTIONS: u16 = 0x125;
 
 /// Decoder state for one TIFF image, mirroring FFmpeg's `TiffContext`.
 pub(crate) struct TiffContext {
@@ -78,6 +88,7 @@ pub(crate) struct TiffContext {
     stripoff: u32,
     strippos: usize,
     subsampling: [i32; 2],
+    fax_opts: u32,
     is_tiled: bool,
     tile_width: u32,
     tile_length: u32,
@@ -111,6 +122,7 @@ impl TiffContext {
             stripoff: 0,
             strippos: 0,
             subsampling: [1, 1],
+            fax_opts: 0,
             is_tiled: false,
             tile_width: 0,
             tile_length: 0,
@@ -238,11 +250,12 @@ impl TiffContext {
                 self.compr = value;
                 self.predictor = 0;
                 match value {
-                    COMPR_NONE | COMPR_PACKBITS | COMPR_LZW => {}
+                    COMPR_NONE | COMPR_PACKBITS | COMPR_LZW | COMPR_CCITT_RLE => {}
+                    COMPR_G3 | COMPR_G4 => self.fax_opts = 0,
                     COMPR_DEFLATE | COMPR_ADOBE_DEFLATE => {}
-                    // Known schemes this baseline implementation does not
-                    // handle: CCITT RLE/G3/G4, JPEG, LZMA.
-                    2 | 3 | 4 | 6 | 7 | 0x886D => {
+                    // Known schemes this implementation does not handle:
+                    // JPEG.
+                    6 | 7 | 0x886D => {
                         return Err(Error::PatchwelcomeNotImplemented.with_context(format!(
                             "tiff: compression {value} is not implemented"
                         )));
@@ -340,11 +353,11 @@ impl TiffContext {
                 self.palette_is_set = true;
             }
             TAG_PHOTOMETRIC => match value {
-                0..=3 => self.photometric = value as i32,
-                // Separated (CMYK), YCbCr, alpha mask, CIE/ICC/ITU Lab, log L,
-                // log Luv, CFA, linear raw: accepted by FFmpeg but out of
-                // this baseline's scope.
-                4..=10 | 32803 | 32844 | 32845 | 34892 => {
+                0..=3 | 5 | 6 => self.photometric = value as i32,
+                // Alpha mask, CIE/ICC/ITU Lab, log L, log Luv: accepted by
+                // FFmpeg's tag parser but rejected as unsupported by the
+                // decoder; CFA and linear raw belong to DNG support.
+                4 | 8..=10 | 32803 | 32844 | 32845 | 34892 => {
                     return Err(Error::PatchwelcomeNotImplemented.with_context(format!(
                         "tiff: photometric interpretation {value} is not implemented"
                     )));
@@ -376,6 +389,8 @@ impl TiffContext {
                     self.subsampling[i] = v as i32;
                 }
             }
+            TAG_T4_OPTIONS if self.compr == COMPR_G3 => self.fax_opts = value,
+            TAG_T6_OPTIONS if self.compr == COMPR_G4 => self.fax_opts = value,
             _ => {}
         }
         Ok(())
@@ -399,7 +414,8 @@ impl TiffContext {
     }
 
     /// FFmpeg `init_image`: pick the output pixel format from the component
-    /// layout.
+    /// layout (`planar * 10000 + bpp * 10 + bppcount` there; planar layouts
+    /// are still rejected earlier).
     pub fn init_image(&self) -> Result<ImageSpec> {
         if self.bpp > 128 || self.bppcount >= 10 {
             return Err(invalid(format!(
@@ -448,8 +464,31 @@ impl TiffContext {
                     PixelFormat::Ya16be
                 }
             }
-            (24, 3) => PixelFormat::Rgb24,
-            (32, 4) => PixelFormat::Rgba,
+            (24, 3) => {
+                if self.photometric == PHOTOMETRIC_YCBCR {
+                    self.yuv_format()?
+                } else {
+                    PixelFormat::Rgb24
+                }
+            }
+            (32, 4) => {
+                // Separated (CMYK) data is expanded to RGB0 in place;
+                // oxmpeg's RGB0 is `Rgbx`, byte-identical to FFmpeg's.
+                if self.photometric == PHOTOMETRIC_SEPARATED {
+                    PixelFormat::Rgbx
+                } else {
+                    PixelFormat::Rgba
+                }
+            }
+            (40, 5) => {
+                if self.photometric == PHOTOMETRIC_SEPARATED {
+                    PixelFormat::Rgba
+                } else {
+                    return Err(Error::PatchwelcomeNotImplemented.with_context(
+                        "tiff: bpp=40 without PHOTOMETRIC_SEPARATED is unsupported",
+                    ));
+                }
+            }
             (48, 3) => {
                 if self.le {
                     PixelFormat::Rgb48le
@@ -471,16 +510,68 @@ impl TiffContext {
                 )));
             }
         };
-        let linesize = self.linesize(format)?;
+        // FFmpeg checks the chosen format's descriptor: YCbCr data must land
+        // in a planar, non-RGB format with at least three components.
+        if self.photometric == PHOTOMETRIC_YCBCR && !is_planar_yuv(format) {
+            return Err(invalid("Unsupported YCbCr variant"));
+        }
         Ok(ImageSpec {
             pixel_format: format,
-            linesize,
             create_gray_palette,
         })
     }
 
-    /// Row size in bytes for the output format. For sub-byte palette images
-    /// the row is widened to the FFmpeg in-place bit expansion size
+    /// Planar YUV format for YCbCr data, from the subsampling tag
+    /// (FFmpeg `init_image` case 243).
+    fn yuv_format(&self) -> Result<PixelFormat> {
+        let format = match (self.subsampling[0], self.subsampling[1]) {
+            (1, 1) => PixelFormat::Yuv444p,
+            (2, 1) => PixelFormat::Yuv422p,
+            (4, 1) => PixelFormat::Yuv411p,
+            (1, 2) => PixelFormat::Yuv440p,
+            (2, 2) => PixelFormat::Yuv420p,
+            (4, 4) => PixelFormat::Yuv410p,
+            _ => {
+                return Err(Error::PatchwelcomeNotImplemented
+                    .with_context("tiff: Unsupported YCbCr subsampling"));
+            }
+        };
+        Ok(format)
+    }
+
+    /// Per-plane line size and height for the output format: one plane for
+    /// packed formats, three for planar YUV.
+    fn plane_specs(&self, format: PixelFormat) -> Result<Vec<PlaneSpec>> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if is_planar_yuv(format) {
+            let sh = self.subsampling[0].max(1) as usize;
+            let sv = self.subsampling[1].max(1) as usize;
+            let cw = w.div_ceil(sh);
+            let ch = h.div_ceil(sv);
+            return Ok(vec![
+                PlaneSpec {
+                    linesize: w,
+                    height: h,
+                },
+                PlaneSpec {
+                    linesize: cw,
+                    height: ch,
+                },
+                PlaneSpec {
+                    linesize: cw,
+                    height: ch,
+                },
+            ]);
+        }
+        Ok(vec![PlaneSpec {
+            linesize: self.linesize(format)?,
+            height: h,
+        }])
+    }
+
+    /// Row size in bytes for a packed output format. For sub-byte palette
+    /// images the row is widened to the FFmpeg in-place bit expansion size
     /// (`packed * 8 / bpp`) so expansion never writes past the plane; FFmpeg
     /// relies on linesize padding for the same writes.
     fn linesize(&self, format: PixelFormat) -> Result<usize> {
@@ -500,7 +591,7 @@ impl TiffContext {
             PixelFormat::Gray16le | PixelFormat::Gray16be => w * 2,
             PixelFormat::Ya16le | PixelFormat::Ya16be => w * 4,
             PixelFormat::Rgb24 => w * 3,
-            PixelFormat::Rgba => w * 4,
+            PixelFormat::Rgba | PixelFormat::Rgbx => w * 4,
             PixelFormat::Rgb48le | PixelFormat::Rgb48be => w * 6,
             PixelFormat::Rgba64le | PixelFormat::Rgba64be => w * 8,
             other => {
@@ -535,16 +626,38 @@ impl TiffContext {
         }
 
         let spec = self.init_image()?;
-        let stride = spec.linesize;
-        let plane_len = (stride as u64)
-            .checked_mul(u64::from(self.height))
-            .filter(|&n| n <= (1u64 << 31))
-            .ok_or_else(|| invalid("image too large"))? as usize;
-        let mut plane = Vec::new();
-        plane
-            .try_reserve_exact(plane_len)
-            .map_err(|_| invalid("image too large"))?;
-        plane.resize(plane_len, 0);
+        let specs = self.plane_specs(spec.pixel_format)?;
+        let is_yuv = is_planar_yuv(spec.pixel_format);
+        let mut planes: Vec<Vec<u8>> = Vec::with_capacity(specs.len());
+        for s in &specs {
+            let len = (s.linesize as u64)
+                .checked_mul(s.height as u64)
+                .filter(|&n| n <= (1u64 << 31))
+                .ok_or_else(|| invalid("image too large"))? as usize;
+            let mut plane = Vec::new();
+            plane
+                .try_reserve_exact(len)
+                .map_err(|_| invalid("image too large"))?;
+            plane.resize(len, 0);
+            planes.push(plane);
+        }
+        // Five-component separated (CMYKA) data is unpacked into a temporary
+        // 5-byte-per-pixel buffer and converted to RGBA afterwards
+        // (FFmpeg's `five_planes`).
+        let five =
+            self.photometric == PHOTOMETRIC_SEPARATED && spec.pixel_format == PixelFormat::Rgba;
+        let stride = if five {
+            specs[0].linesize * 5 / 4
+        } else {
+            specs[0].linesize
+        };
+        let mut five_plane: Vec<u8> = Vec::new();
+        if five {
+            let len = stride
+                .checked_mul(self.height as usize)
+                .ok_or_else(|| invalid("image too large"))?;
+            five_plane.resize(len, 0);
+        }
 
         let pal8 = spec.pixel_format == PixelFormat::Pal8;
         if self.rps == 0 || !self.rps.is_multiple_of(self.subsampling[1] as u32) {
@@ -577,14 +690,30 @@ impl TiffContext {
             }
             remaining -= ssize;
             let lines = (self.rps).min(self.height - i) as usize;
-            match self.unpack_strip(
-                &mut plane,
-                stride,
-                &data[soff..soff + ssize],
-                i as usize,
-                lines,
-                pal8,
-            ) {
+            let result = if is_yuv {
+                self.unpack_yuv_strip(
+                    &mut planes,
+                    &specs,
+                    &data[soff..soff + ssize],
+                    i as usize,
+                    lines,
+                )
+            } else {
+                let dst = if five {
+                    &mut five_plane[..]
+                } else {
+                    &mut planes[0][..]
+                };
+                self.unpack_strip(
+                    dst,
+                    stride,
+                    &data[soff..soff + ssize],
+                    i as usize,
+                    lines,
+                    pal8,
+                )
+            };
+            match result {
                 Ok(()) => {}
                 Err(err) => {
                     // FFmpeg (without AV_EF_EXPLODE) keeps the partially
@@ -602,7 +731,16 @@ impl TiffContext {
         let decoded_height = i.min(self.height) as usize;
 
         if self.predictor == 2 {
-            self.apply_predictor(&mut plane, stride, decoded_height, spec.pixel_format);
+            if is_yuv {
+                return Err(Error::PatchwelcomeNotImplemented
+                    .with_context("tiff: predictor 2 with YUV is unsupported"));
+            }
+            let dst = if five {
+                &mut five_plane[..]
+            } else {
+                &mut planes[0][..]
+            };
+            self.apply_predictor(dst, stride, decoded_height, spec.pixel_format);
         }
         if self.photometric == PHOTOMETRIC_WHITE_IS_ZERO {
             let c: u8 = if pal8 {
@@ -610,10 +748,27 @@ impl TiffContext {
             } else {
                 255
             };
+            let dst = if five {
+                &mut five_plane[..]
+            } else {
+                &mut planes[0][..]
+            };
             for row in 0..self.height as usize {
-                for b in &mut plane[row * stride..(row + 1) * stride] {
+                for b in &mut dst[row * stride..(row + 1) * stride] {
                     *b = c.wrapping_sub(*b);
                 }
+            }
+        }
+        if self.photometric == PHOTOMETRIC_SEPARATED {
+            match spec.pixel_format {
+                // FFmpeg expands CMYK(A) to RGB(0)/RGBA in the output plane.
+                PixelFormat::Rgbx => self.cmyk_to_rgb0(&mut planes[0], specs[0].linesize),
+                PixelFormat::Rgba => {
+                    self.cmyk_to_rgba(&mut planes[0], specs[0].linesize, &five_plane, stride)
+                }
+                // FFmpeg only converts the big-endian 16-bit variant.
+                PixelFormat::Rgba64be => self.cmyk_to_rgba64be(&mut planes[0], specs[0].linesize),
+                _ => {}
             }
         }
 
@@ -627,11 +782,13 @@ impl TiffContext {
             if self.sar.num != 0 || self.sar.den != 0 {
                 video.sample_aspect_ratio = self.sar;
             }
-            video.planes.push(FramePlane {
-                buffer: Buffer::from_slice(&plane),
-                offset: 0,
-                linesize: stride,
-            });
+            for (p, s) in planes.iter().zip(specs.iter()) {
+                video.planes.push(FramePlane {
+                    buffer: Buffer::from_slice(p),
+                    offset: 0,
+                    linesize: s.linesize,
+                });
+            }
             if pal8 {
                 let mut pal = vec![0u8; 256 * 4];
                 if self.palette_is_set {
@@ -698,7 +855,290 @@ impl TiffContext {
             COMPR_DEFLATE | COMPR_ADOBE_DEFLATE => self.unpack_zlib(args),
             COMPR_LZW => self.unpack_lzw(args),
             COMPR_PACKBITS => self.unpack_packbits(args),
+            COMPR_CCITT_RLE | COMPR_G3 | COMPR_G4 => self.unpack_fax(args),
             _ => self.unpack_raw(args),
+        }
+    }
+
+    /// FFmpeg `tiff_unpack_fax`: CCITT RLE/G3/G4 into the 1-bit plane.
+    fn unpack_fax(&mut self, args: StripArgs<'_, '_>) -> Result<()> {
+        let StripArgs {
+            plane,
+            stride,
+            src,
+            strip_start,
+            lines,
+            width,
+            pal8,
+        } = args;
+        let reversed;
+        let src = if self.fill_order != 0 {
+            reversed = src.iter().map(|b| b.reverse_bits()).collect::<Vec<_>>();
+            &reversed[..]
+        } else {
+            src
+        };
+        let start = strip_start * stride;
+        let end = (start + stride * lines).min(plane.len());
+        crate::faxcompr::ccitt_unpack(
+            &mut plane[start..end],
+            self.width as usize,
+            lines,
+            stride,
+            src,
+            self.compr,
+            self.fax_opts,
+        )?;
+        if self.bpp < 8 && pal8 {
+            for line in 0..lines {
+                let dst = self.row_mut(plane, stride, strip_start + line);
+                let packed = dst.to_vec();
+                self.horizontal_fill(self.bpp, dst, Some(&packed), 1, width, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Inflate a Deflate-compressed strip (FFmpeg `tiff_uncompress`): at most
+    /// `cap` bytes, de-inverting the source first when the fill order is 2.
+    fn inflate(&self, src: &[u8], cap: usize) -> Result<Vec<u8>> {
+        let reversed;
+        let src = if self.fill_order != 0 {
+            reversed = src.iter().map(|b| b.reverse_bits()).collect::<Vec<_>>();
+            &reversed[..]
+        } else {
+            src
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut decoder = ZlibDecoder::new(src);
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = decoder
+                .read(&mut buf)
+                .map_err(|e| invalid(format!("zlib inflate failed: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            if out.len() + n > cap {
+                return Err(invalid("deflated strip is larger than expected"));
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok(out)
+    }
+
+    /// Decode one strip of YCbCr data (FFmpeg `tiff_unpack_strip` with
+    /// `is_yuv`): each decoded line is a block row of luma samples followed by
+    /// one U and one V sample per block, spread by `unpack_yuv`.
+    fn unpack_yuv_strip(
+        &mut self,
+        planes: &mut [Vec<u8>],
+        specs: &[PlaneSpec],
+        src: &[u8],
+        strip_start: usize,
+        lines: usize,
+    ) -> Result<()> {
+        if src.is_empty() {
+            return Err(invalid("empty strip"));
+        }
+        let sub0 = self.subsampling[0].max(1) as usize;
+        let sub1 = self.subsampling[1].max(1) as usize;
+        if matches!(self.compr, COMPR_CCITT_RLE | COMPR_G3 | COMPR_G4) {
+            return Err(invalid("fax compression is invalid with YUV output"));
+        }
+        let blocks = (self.width as usize - 1) / sub0 + 1;
+        let width = blocks * sub0 * sub1 + 2 * blocks;
+        let rows = lines.div_ceil(sub1);
+        let linesizes: Vec<usize> = specs.iter().map(|s| s.linesize).collect();
+        let mut line = vec![0u8; width];
+        match self.compr {
+            COMPR_DEFLATE | COMPR_ADOBE_DEFLATE => {
+                let cap = width
+                    .checked_mul(lines)
+                    .ok_or_else(|| invalid("strip too large"))?;
+                let out = self.inflate(src, cap)?;
+                if out.len() < width * rows {
+                    return Err(invalid(format!(
+                        "deflated {} bytes, but {} are needed",
+                        out.len(),
+                        width * rows
+                    )));
+                }
+                for r in 0..rows {
+                    line.copy_from_slice(&out[r * width..(r + 1) * width]);
+                    self.unpack_yuv(planes, &linesizes, &line, strip_start + r * sub1);
+                }
+            }
+            COMPR_LZW => {
+                let reversed;
+                let src = if self.fill_order != 0 {
+                    reversed = src.iter().map(|b| b.reverse_bits()).collect::<Vec<_>>();
+                    &reversed[..]
+                } else {
+                    src
+                };
+                if src.len() > 1 && src[0] == 0 && src[1] & 1 == 1 {
+                    warn!("tiff: old style LZW is unsupported");
+                }
+                let mut lzw = LzwDecoder::new(src);
+                for r in 0..rows {
+                    let pixels = lzw.decode(&mut line);
+                    if pixels < width {
+                        return Err(invalid(format!(
+                            "LZW decoded only {pixels} bytes of {width}"
+                        )));
+                    }
+                    self.unpack_yuv(planes, &linesizes, &line, strip_start + r * sub1);
+                }
+            }
+            COMPR_PACKBITS => {
+                let mut pos = 0usize;
+                for r in 0..rows {
+                    let mut pixels = 0usize;
+                    while pixels < width {
+                        if src.len() - pos < 2 {
+                            return Err(invalid("packbits read went out of bounds"));
+                        }
+                        let raw = src[pos];
+                        pos += 1;
+                        let code = if self.fill_order != 0 {
+                            raw.reverse_bits() as i8
+                        } else {
+                            raw as i8
+                        };
+                        if code >= 0 {
+                            let code = code as usize + 1;
+                            if pixels + code > width || src.len() - pos < code {
+                                return Err(invalid("packbits copy went out of bounds"));
+                            }
+                            line[pixels..pixels + code].copy_from_slice(&src[pos..pos + code]);
+                            pos += code;
+                            pixels += code;
+                        } else if code != -128 {
+                            let code = (-(code as i32)) as usize + 1;
+                            if pixels + code > width {
+                                return Err(invalid("packbits run went out of bounds"));
+                            }
+                            let c = src[pos];
+                            pos += 1;
+                            line[pixels..pixels + code].fill(c);
+                            pixels += code;
+                        }
+                    }
+                    if self.fill_order != 0 {
+                        for b in line.iter_mut() {
+                            *b = b.reverse_bits();
+                        }
+                    }
+                    self.unpack_yuv(planes, &linesizes, &line, strip_start + r * sub1);
+                }
+            }
+            _ => {
+                let mut pos = 0usize;
+                for r in 0..rows {
+                    if src.len() - pos < width {
+                        return Err(invalid("truncated strip"));
+                    }
+                    if self.fill_order == 0 {
+                        line.copy_from_slice(&src[pos..pos + width]);
+                    } else {
+                        for i in 0..width {
+                            line[i] = src[pos + i].reverse_bits();
+                        }
+                    }
+                    pos += width;
+                    self.unpack_yuv(planes, &linesizes, &line, strip_start + r * sub1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// FFmpeg `unpack_yuv`: spread one block row of YCbCr samples into the
+    /// luma and chroma planes.
+    fn unpack_yuv(&self, planes: &mut [Vec<u8>], linesizes: &[usize], src: &[u8], lnum: usize) {
+        let sub0 = self.subsampling[0].max(1) as usize;
+        let sub1 = self.subsampling[1].max(1) as usize;
+        let blocks = (self.width as usize - 1) / sub0 + 1;
+        let clamp = !(self.width as usize).is_multiple_of(sub0)
+            || !(self.height as usize).is_multiple_of(sub1);
+        let chroma_row = lnum / sub1;
+        let mut pos = 0usize;
+        for i in 0..blocks {
+            for j in 0..sub1 {
+                for k in 0..sub0 {
+                    let (y, x) = if clamp {
+                        (
+                            (lnum + j).min(self.height as usize - 1),
+                            (i * sub0 + k).min(self.width as usize - 1),
+                        )
+                    } else {
+                        (lnum + j, i * sub0 + k)
+                    };
+                    planes[0][y * linesizes[0] + x] = src[pos];
+                    pos += 1;
+                }
+            }
+            planes[1][chroma_row * linesizes[1] + i] = src[pos];
+            pos += 1;
+            planes[2][chroma_row * linesizes[2] + i] = src[pos];
+            pos += 1;
+        }
+    }
+
+    /// FFmpeg's CMYK -> RGB0 expansion for 8-bit four-component separated
+    /// data, done in place.
+    fn cmyk_to_rgb0(&self, plane: &mut [u8], stride: usize) {
+        let w = self.width as usize;
+        for row in 0..self.height as usize {
+            let line = &mut plane[row * stride..][..w * 4];
+            for px in line.chunks_exact_mut(4) {
+                let k = 255 - i32::from(px[3]);
+                let r = (255 - i32::from(px[0])) * k;
+                let g = (255 - i32::from(px[1])) * k;
+                let b = (255 - i32::from(px[2])) * k;
+                px[0] = ((r * 257) >> 16) as u8;
+                px[1] = ((g * 257) >> 16) as u8;
+                px[2] = ((b * 257) >> 16) as u8;
+                px[3] = 255;
+            }
+        }
+    }
+
+    /// FFmpeg's CMYKA -> RGBA expansion for 8-bit five-component data.
+    fn cmyk_to_rgba(&self, dst: &mut [u8], stride: usize, src: &[u8], src_stride: usize) {
+        let w = self.width as usize;
+        for row in 0..self.height as usize {
+            let s = &src[row * src_stride..];
+            let d = &mut dst[row * stride..][..w * 4];
+            for j in 0..w {
+                let k = 255 - i32::from(s[5 * j + 3]);
+                let r = (255 - i32::from(s[5 * j])) * k;
+                let g = (255 - i32::from(s[5 * j + 1])) * k;
+                let b = (255 - i32::from(s[5 * j + 2])) * k;
+                d[4 * j] = ((r * 257) >> 16) as u8;
+                d[4 * j + 1] = ((g * 257) >> 16) as u8;
+                d[4 * j + 2] = ((b * 257) >> 16) as u8;
+                d[4 * j + 3] = s[5 * j + 4];
+            }
+        }
+    }
+
+    /// FFmpeg's CMYK -> RGBA expansion for 16-bit big-endian separated data.
+    fn cmyk_to_rgba64be(&self, plane: &mut [u8], stride: usize) {
+        let w = self.width as usize;
+        for row in 0..self.height as usize {
+            let line = &mut plane[row * stride..][..w * 8];
+            for px in line.chunks_exact_mut(8) {
+                let k = 65535 - u64::from(u16::from_be_bytes([px[6], px[7]]));
+                let r = (65535 - u64::from(u16::from_be_bytes([px[0], px[1]]))) * k;
+                let g = (65535 - u64::from(u16::from_be_bytes([px[2], px[3]]))) * k;
+                let b = (65535 - u64::from(u16::from_be_bytes([px[4], px[5]]))) * k;
+                px[0..2].copy_from_slice(&(((r * 65537) >> 32) as u16).to_be_bytes());
+                px[2..4].copy_from_slice(&(((g * 65537) >> 32) as u16).to_be_bytes());
+                px[4..6].copy_from_slice(&(((b * 65537) >> 32) as u16).to_be_bytes());
+                px[6..8].copy_from_slice(&65535u16.to_be_bytes());
+            }
         }
     }
 
@@ -751,28 +1191,7 @@ impl TiffContext {
         let cap = width
             .checked_mul(lines)
             .ok_or_else(|| invalid("strip too large"))?;
-        let reversed;
-        let src = if self.fill_order != 0 {
-            reversed = src.iter().map(|b| b.reverse_bits()).collect::<Vec<_>>();
-            &reversed[..]
-        } else {
-            src
-        };
-        let mut out: Vec<u8> = Vec::new();
-        let mut decoder = ZlibDecoder::new(src);
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            let n = decoder
-                .read(&mut buf)
-                .map_err(|e| invalid(format!("zlib inflate failed: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            if out.len() + n > cap {
-                return Err(invalid("deflated strip is larger than expected"));
-            }
-            out.extend_from_slice(&buf[..n]);
-        }
+        let out = self.inflate(src, cap)?;
         if out.len() < cap {
             return Err(invalid(format!(
                 "deflated {} bytes, but {} are needed",
@@ -1020,6 +1439,25 @@ struct StripArgs<'a, 'p> {
     pal8: bool,
 }
 
+/// One output plane: bytes per row and number of rows.
+struct PlaneSpec {
+    linesize: usize,
+    height: usize,
+}
+
+/// True for the planar YUV formats the decoder produces for YCbCr data.
+fn is_planar_yuv(format: PixelFormat) -> bool {
+    matches!(
+        format,
+        PixelFormat::Yuv444p
+            | PixelFormat::Yuv422p
+            | PixelFormat::Yuv411p
+            | PixelFormat::Yuv440p
+            | PixelFormat::Yuv420p
+            | PixelFormat::Yuv410p
+    )
+}
+
 /// Decode one complete TIFF file into a frame, mirroring FFmpeg's
 /// `tiff_decode_frame`: parse the header and first IFD, then unpack the
 /// strips.
@@ -1032,7 +1470,6 @@ pub fn decode_tiff(data: &[u8]) -> Result<Frame> {
 /// Output format decision from `init_image`.
 pub(crate) struct ImageSpec {
     pub pixel_format: PixelFormat,
-    pub linesize: usize,
     pub create_gray_palette: bool,
 }
 
