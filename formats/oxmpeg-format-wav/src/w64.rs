@@ -17,8 +17,8 @@ use oxmpeg_format::io::BufferedIo;
 use oxmpeg_format::muxer::{Muxer, OutputFormatDescriptor, OutputFormatFlags};
 use oxmpeg_format::registry::MuxerFactory;
 
+use crate::codec_id_to_wav_format;
 use crate::demux::{W64_GUID_DATA, W64_GUID_FACT, W64_GUID_FMT, W64_GUID_RIFF, W64_GUID_WAVE};
-use crate::{WavFmt, codec_id_to_wav_format};
 
 /// Size of a Wave64 chunk header: 16-byte GUID plus 64-bit size.
 const W64_CHUNK_HEADER: u64 = 24;
@@ -112,20 +112,9 @@ impl Muxer for W64Muxer {
             return Err(Error::InvalidArgument);
         }
 
-        let nb_channels = params.channel_layout.nb_channels as u16;
-        let block_align = nb_channels * (bits_per_sample / 8);
-        let byte_rate = params.sample_rate * u32::from(block_align);
-        let fmt = WavFmt {
-            format_tag,
-            channels: nb_channels,
-            sample_rate: params.sample_rate,
-            byte_rate,
-            block_align,
-            bits_per_sample,
-            big_endian: false,
-            // Wave64 keeps its historical 16-byte fmt payload.
-            extension: None,
-        };
+        // w64_write_header() shares ff_put_wav_header() with the RIFF path, so
+        // non-PCM streams get WAVEFORMATEX/EXTENSIBLE here too.
+        let fmt = crate::build_wav_fmt(params, format_tag, bits_per_sample, false);
         self.codec_tag = format_tag;
         // wav_write_header() pins the stream time base to 1/sample_rate;
         // accept whatever the caller set when it is valid.
