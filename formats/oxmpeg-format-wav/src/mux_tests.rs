@@ -623,6 +623,44 @@ fn rifx_rejects_rf64_option() {
 }
 
 #[test]
+fn rifx_stays_waveformatex_for_multichannel_and_deep_pcm() {
+    // RIFX keeps WAVEFORMATEX even for streams that are
+    // WAVEFORMATEXTENSIBLE in RIFF. parse_waveformatex() reads the SubFormat
+    // GUID's first two bytes big-endian for RIFX, so a standard little-endian
+    // GUID comes back as codec tag 0x0100 and CodecId::None.
+    let cases = [
+        (CodecId::PcmS24be, 24, ChannelLayout::stereo(), 48000),
+        (CodecId::PcmS16be, 16, ChannelLayout::surround_5_1(), 48000),
+        (CodecId::PcmS16be, 16, ChannelLayout::stereo(), 96000),
+    ];
+    for (codec_id, bits, layout, sample_rate) in cases {
+        let block_align = layout.nb_channels as usize * bits as usize / 8;
+        let pcm: Vec<u8> = (0..block_align * 8).map(|i| (i % 251) as u8).collect();
+        let mut params = CodecParameters::new(codec_id, MediaType::Audio);
+        params.sample_rate = sample_rate;
+        params.block_align = block_align as u32;
+        params.channel_layout = layout.clone();
+        params.bits_per_coded_sample = bits;
+
+        let path = temp_path("rifx-ext");
+        mux_to_file_params(&mut WavMuxer::new(), &path, params, &pcm);
+        let bytes = std::fs::read(&path).unwrap();
+        let (header, demuxed) = demux_file(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let case = format!("{codec_id:?} {bits}-bit {sample_rate} Hz");
+        assert_eq!(&bytes[0..4], b"RIFX", "{case}");
+        // 16 bytes of WAVEFORMATEX, not the 40-byte WAVEFORMATEXTENSIBLE.
+        assert_eq!(u32_at_be(&bytes, 16), 16, "{case}");
+        assert_eq!(u16_at_be(&bytes, 20), 1, "{case}: WAVE_FORMAT_PCM");
+        let demuxed_params = &header.streams[0].codec_params;
+        assert_eq!(demuxed_params.codec_id, codec_id, "{case}");
+        assert_eq!(demuxed_params.channel_layout, layout, "{case}");
+        assert_eq!(demuxed, pcm, "{case}: pcm round trip");
+    }
+}
+
+#[test]
 fn w64_rejects_big_endian_codec() {
     // Wave64 stays little-endian, like FFmpeg's w64 muxer.
     let path = temp_path_ext("w64-be", "w64");

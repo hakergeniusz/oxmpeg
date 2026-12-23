@@ -878,14 +878,15 @@ impl Demuxer for WavDemuxer {
                 layout
             } else {
                 // riffdec.c: "ignore WAVEFORMATEXTENSIBLE layout if different
-                // from channel count".
+                // from channel count", keeping the count as an unspecified
+                // layout.
                 warn!(
                     channel_mask,
                     channels,
                     mask_channels = layout.nb_channels,
                     "WAV: channel mask does not match channel count, ignoring it"
                 );
-                default_channel_layout(channels)
+                ChannelLayout::unspec(channels as i32)
             }
         } else {
             default_channel_layout(channels)
@@ -1242,9 +1243,11 @@ mod tests {
     #[test]
     fn extensible_mask_mismatch_falls_back_to_channel_count() {
         // The mask says 5.1 but the header claims two channels: riffdec.c
-        // ignores the WAVEFORMATEXTENSIBLE layout and keeps the count.
+        // ignores the WAVEFORMATEXTENSIBLE layout and keeps the count as an
+        // unspecified layout.
         let layout = demux_layout(0x3F, 2);
-        assert_eq!(layout, ChannelLayout::stereo());
+        assert_eq!(layout.order, ChannelOrder::Unspec);
+        assert_eq!(layout.nb_channels, 2);
 
         // Reserved mask bits carry no channel we know: only two of the three
         // bits map, so the 3-channel count wins and the layout is unspecified.

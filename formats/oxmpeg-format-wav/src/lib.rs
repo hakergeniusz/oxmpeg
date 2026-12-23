@@ -298,12 +298,16 @@ impl Muxer for WavMuxer {
         let byte_rate = sample_rate * block_align as u32;
         // ff_put_wav_header(): WAVEFORMATEXTENSIBLE for a native layout other
         // than mono/stereo, for sample rates above 48 kHz, and for PCM wider
-        // than 16 bits (IEEE float keeps its own tag).
-        let extensible = (layout.order == ChannelOrder::Native
-            && *layout != ChannelLayout::mono()
-            && *layout != ChannelLayout::stereo())
-            || sample_rate > 48000
-            || (bits_per_sample > 16 && format_tag != WAVE_FORMAT_IEEE_FLOAT);
+        // than 16 bits (IEEE float keeps its own tag). RIFX always keeps
+        // WAVEFORMATEX: parse_waveformatex() reads the SubFormat GUID's first
+        // two bytes big-endian for RIFX, so a standard little-endian GUID
+        // would demux as codec tag 0x0100 (CodecId::None).
+        let extensible = !big_endian
+            && ((layout.order == ChannelOrder::Native
+                && *layout != ChannelLayout::mono()
+                && *layout != ChannelLayout::stereo())
+                || sample_rate > 48000
+                || (bits_per_sample > 16 && format_tag != WAVE_FORMAT_IEEE_FLOAT));
         let fmt = WavFmt {
             format_tag,
             channels: nb_channels,
