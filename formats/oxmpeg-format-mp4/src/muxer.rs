@@ -5869,6 +5869,7 @@ mod tests {
             "tmcd track reference written"
         );
 
+        // ffprobe is optional (not installed in CI); check it when present.
         let probe = std::process::Command::new("ffprobe")
             .args([
                 "-v",
@@ -5879,18 +5880,19 @@ mod tests {
                 "csv=p=0",
                 tmp_path,
             ])
-            .output()
-            .expect("run ffprobe");
-        assert!(
-            probe.status.success(),
-            "ffprobe failed: {}",
-            String::from_utf8_lossy(&probe.stderr)
-        );
-        let tags = String::from_utf8_lossy(&probe.stdout);
-        assert!(
-            tags.lines().any(|line| line.trim() == "tmcd"),
-            "ffprobe should report the tmcd track, got: {tags}"
-        );
+            .output();
+        if let Ok(probe) = probe {
+            assert!(
+                probe.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            let tags = String::from_utf8_lossy(&probe.stdout);
+            assert!(
+                tags.lines().any(|line| line.trim() == "tmcd"),
+                "ffprobe should report the tmcd track, got: {tags}"
+            );
+        }
 
         let mut demuxer = crate::demuxer::Mp4Demuxer::new();
         let file_io = FileIo::open(tmp_path).unwrap();
