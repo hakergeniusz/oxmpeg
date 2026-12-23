@@ -9,13 +9,24 @@
 mod common;
 
 use common::{
-    FRAME, Scratch, best_snr, concat, decode_ffmpeg, encode_opts, fixture, interleaved_to_channels,
-    snr_at, split_frames,
+    FRAME, Scratch, best_snr, concat, decode_ffmpeg, encode_opts, find_program, fixture,
+    interleaved_to_channels, snr_at, split_frames,
 };
 use oxmpeg_encoder_mp2::MpaOptions;
 
 fn options(psy: bool, joint_stereo: bool) -> MpaOptions {
     MpaOptions { psy, joint_stereo }
+}
+
+/// The SNR gates below need the reference ffmpeg decoder.  The per-crate CI
+/// shard has no ffmpeg installed (the workspace Test job does), so skip there
+/// instead of failing.
+fn have_ffmpeg() -> bool {
+    let found = find_program("ffmpeg").is_some();
+    if !found {
+        eprintln!("ffmpeg not found; skipping SNR comparison");
+    }
+    found
 }
 
 /// Encoder + decoder delay for a configuration, measured on a broadband noise
@@ -67,6 +78,9 @@ fn duplicated(input: &[i16]) -> Vec<i16> {
 
 #[test]
 fn stereo_psy_improves_snr() {
+    if !have_ffmpeg() {
+        return;
+    }
     let (channels, rate, bitrate) = (2, 44_100u32, 128_000i64);
     let input = fixture(channels, 10 * FRAME, rate, 1, 0x1234_5678);
     let base = measure_input(
@@ -91,6 +105,9 @@ fn stereo_psy_improves_snr() {
 
 #[test]
 fn mono_psy_improves_snr() {
+    if !have_ffmpeg() {
+        return;
+    }
     let (channels, rate, bitrate) = (1, 44_100u32, 128_000i64);
     let input = fixture(channels, 10 * FRAME, rate, 1, 0x1234_5678);
     let base = measure_input(
@@ -115,6 +132,9 @@ fn mono_psy_improves_snr() {
 
 #[test]
 fn joint_stereo_improves_correlated_stereo() {
+    if !have_ffmpeg() {
+        return;
+    }
     let (rate, bitrate) = (44_100u32, 128_000i64);
     let input = duplicated(&fixture(1, 10 * FRAME, rate, 1, 0x1234_5678));
     let base = measure_input(&input, 2, rate, bitrate, options(false, false), "m4j-base");
