@@ -19,7 +19,7 @@ use crate::demux::{
     W64_GUID_DATA, W64_GUID_FACT, W64_GUID_FMT, W64_GUID_RIFF, W64_GUID_WAVE, WavDemuxerFactory,
 };
 use crate::w64::W64Muxer;
-use crate::{DISP_KEY, Rf64Mode, WavMuxer, encode_hex};
+use crate::{DISP_KEY, INST_KEY, Rf64Mode, WavMuxer, encode_hex};
 
 fn temp_path(name: &str) -> PathBuf {
     temp_path_ext(name, "wav")
@@ -44,13 +44,24 @@ fn test_params() -> CodecParameters {
     params
 }
 
+/// Same stream layout, but big-endian samples: the muxer must pick RIFX.
+fn test_params_be() -> CodecParameters {
+    let mut params = test_params();
+    params.codec_id = CodecId::PcmS16be;
+    params
+}
+
 /// 8192 bytes of stereo s16le: 2048 samples.
 fn test_pcm() -> Vec<u8> {
     (0..8192u32).map(|i| (i % 253) as u8).collect()
 }
 
 fn mux_to_file<M: Muxer>(muxer: &mut M, path: &Path, pcm: &[u8]) {
-    let stream = Stream::new(0, test_params());
+    mux_to_file_params(muxer, path, test_params(), pcm);
+}
+
+fn mux_to_file_params<M: Muxer>(muxer: &mut M, path: &Path, params: CodecParameters, pcm: &[u8]) {
+    let stream = Stream::new(0, params);
     let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
     muxer.write_header(&mut io, &[stream]).unwrap();
     let mut pkt = Packet::new();
@@ -529,6 +540,96 @@ fn rf64_modes_match_ffmpeg() {
         let _ = std::fs::remove_file(&theirs);
     }
     let _ = std::fs::remove_file(&src);
+}
+
+// --- RIFX (big-endian RIFF) ------------------------------------------------
+
+fn u16_at_be(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+fn u32_at_be(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+#[test]
+fn rifx_header_layout_and_round_trip() {
+    let path = temp_path("rifx");
+    let pcm = test_pcm();
+    mux_to_file_params(&mut WavMuxer::new(), &path, test_params_be(), &pcm);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFX");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[12..16], b"fmt ");
+    // Every integer in the header is big-endian, including the sizes.
+    assert_eq!(u32_at_be(&bytes, 4) as u64, bytes.len() as u64 - 8);
+    assert_eq!(u32_at_be(&bytes, 16), 16); // fmt chunk size
+    assert_eq!(u16_at_be(&bytes, 20), 1); // WAVE_FORMAT_PCM
+    assert_eq!(u16_at_be(&bytes, 22), 2); // channels
+    assert_eq!(u32_at_be(&bytes, 24), 48000); // sample rate
+    assert_eq!(u32_at_be(&bytes, 28), 192000); // byte rate
+    assert_eq!(u16_at_be(&bytes, 32), 4); // block align
+    assert_eq!(u16_at_be(&bytes, 34), 16); // bits per sample
+    assert_eq!(&bytes[36..40], b"data");
+    assert_eq!(u32_at_be(&bytes, 40) as usize, pcm.len());
+
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmS16be);
+    assert_eq!(demuxed, pcm);
+
+    // The RIFX file must be accepted by FFmpeg and decode as big-endian PCM.
+    // The decoder is forced because newer FFmpeg no longer maps RIFX streams
+    // to pcm_s16be (FFmpeg 6.1 does); the flag is a no-op on older releases.
+    if let Some(ffmpeg) = find_program("ffmpeg") {
+        let output = std::process::Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-c:a",
+                "pcm_s16be",
+                "-i",
+                path.to_str().unwrap(),
+                "-f",
+                "s16le",
+                "-",
+            ])
+            .output()
+            .expect("run ffmpeg");
+        assert!(
+            output.status.success(),
+            "ffmpeg rejected the RIFX file: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut expected = pcm.clone();
+        for pair in expected.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        assert_eq!(output.stdout, expected, "ffmpeg decode of RIFX differs");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rifx_rejects_rf64_option() {
+    // RIFX has no ds64 64-bit size extension; combining them is an error.
+    let path = temp_path("rifx-rf64");
+    let mut muxer = WavMuxer::new();
+    muxer.set_option("rf64", "always").unwrap();
+    let stream = Stream::new(0, test_params_be());
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+    assert!(muxer.write_header(&mut io, &[stream]).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn w64_rejects_big_endian_codec() {
+    // Wave64 stays little-endian, like FFmpeg's w64 muxer.
+    let path = temp_path_ext("w64-be", "w64");
+    let stream = Stream::new(0, test_params_be());
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+    assert!(W64Muxer::new().write_header(&mut io, &[stream]).is_err());
+    let _ = std::fs::remove_file(&path);
 }
 
 // --- Wave64 ---------------------------------------------------------------
@@ -1098,4 +1199,97 @@ fn rf64_auto_promotes_with_small_threshold() {
 
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&always);
+}
+
+// ---------------------------------------------------------------------------
+// inst (instrument / MIDI mapping)
+// ---------------------------------------------------------------------------
+
+/// The 7-byte `inst` payload: baseNote, detune, gain, lowNote, highNote,
+/// lowVelocity, highVelocity.
+fn inst_payload() -> Vec<u8> {
+    vec![60, 0, 0, 0, 127, 1, 127]
+}
+
+#[test]
+fn inst_chunk_round_trips_through_demux_and_mux() {
+    let pcm = test_pcm();
+    let inst = inst_payload();
+    let input = wav_file(&[
+        riff_chunk(b"fmt ", &pcm_fmt_payload()),
+        riff_chunk(b"inst", &inst),
+        riff_chunk(b"data", &pcm),
+    ]);
+    let in_path = temp_path("inst-in");
+    std::fs::write(&in_path, &input).unwrap();
+
+    let (header, demuxed) = demux_file(&in_path);
+    assert_eq!(demuxed, pcm);
+    let hex = header
+        .metadata
+        .get(INST_KEY)
+        .expect("inst chunk captured")
+        .to_string();
+    assert_eq!(hex, encode_hex(&inst));
+
+    let out_path = temp_path("inst-out");
+    let mut muxer = WavMuxer::new();
+    muxer.set_metadata(INST_KEY, &hex).unwrap();
+    mux_to_file(&mut muxer, &out_path, &pcm);
+
+    let output = std::fs::read(&out_path).unwrap();
+    let (offset, payload) = find_chunk(&output, b"inst").expect("inst chunk re-emitted");
+    let (input_offset, _) = find_chunk(&input, b"inst").unwrap();
+    // The whole chunk (id, size, payload and padding) is identical.
+    let chunk_len = 8 + inst.len() + (inst.len() & 1);
+    assert_eq!(
+        &output[offset..offset + chunk_len],
+        &input[input_offset..input_offset + chunk_len]
+    );
+    assert_eq!(payload, inst.as_slice());
+
+    // Audio preserved and the instrument data still parses after a second demux.
+    assert_eq!(find_chunk(&output, b"data").unwrap().1, pcm.as_slice());
+    let (reheader, redemuxed) = demux_file(&out_path);
+    assert_eq!(redemuxed, pcm);
+    assert_eq!(reheader.metadata.get(INST_KEY), Some(hex.as_str()));
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn no_inst_output_is_byte_identical() {
+    let pcm = test_pcm();
+    let first_path = temp_path("no-inst-first");
+    mux_to_file(&mut WavMuxer::new(), &first_path, &pcm);
+    let first = std::fs::read(&first_path).unwrap();
+
+    let (header, demuxed) = demux_file(&first_path);
+    assert_eq!(demuxed, pcm);
+    assert!(header.metadata.get(INST_KEY).is_none());
+
+    let second_path = temp_path("no-inst-second");
+    let mut muxer = WavMuxer::new();
+    for (key, value) in header.metadata.iter() {
+        muxer.set_metadata(key, value).unwrap();
+    }
+    mux_to_file(&mut muxer, &second_path, &pcm);
+    assert_eq!(first, std::fs::read(&second_path).unwrap());
+    assert!(find_chunk(&first, b"inst").is_none());
+
+    let _ = std::fs::remove_file(&first_path);
+    let _ = std::fs::remove_file(&second_path);
+}
+
+#[test]
+fn inst_metadata_must_be_hex() {
+    let mut muxer = WavMuxer::new();
+    assert!(muxer.set_metadata(INST_KEY, "abc").is_err()); // odd length
+    assert!(muxer.set_metadata(INST_KEY, "zz").is_err()); // not hex
+    assert!(muxer.inst.is_none());
+    // Uppercase hex is accepted and unknown keys are ignored.
+    assert!(muxer.set_metadata(INST_KEY, "00FF").is_ok());
+    assert_eq!(muxer.inst.as_deref(), Some([0x00u8, 0xFF].as_slice()));
+    assert!(muxer.set_metadata("title", "not hex").is_ok());
 }
