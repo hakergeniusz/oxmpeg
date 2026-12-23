@@ -190,6 +190,25 @@ impl Mpeg12Encoder {
         &self.recon
     }
 
+    /// Whether a frame's pixel format and dimensions fit the configured
+    /// encoder layout. The macroblock geometry assumes exactly the
+    /// configured size and 4:2:0/4:2:2 chroma siting.
+    fn frame_matches_config(&self, frame: &Frame) -> bool {
+        let Some(video) = frame.video() else {
+            return false;
+        };
+        if video.width as usize != self.cfg.width || video.height as usize != self.cfg.height {
+            return false;
+        }
+        let is_420 = matches!(video.format, PixelFormat::Yuv420p | PixelFormat::Yuvj420p);
+        let is_422 = matches!(video.format, PixelFormat::Yuv422p | PixelFormat::Yuvj422p);
+        match self.cfg.chroma_format {
+            1 => is_420,
+            2 => is_422,
+            _ => false,
+        }
+    }
+
     /// Update the quantiser after coding a frame with the simple CBR
     /// feedback controller used when no fixed `qscale` was requested.
     fn update_rate_control(&mut self, frame_bits: usize) {
@@ -348,6 +367,7 @@ impl Mpeg12Encoder {
             self.qscale,
             &MPEG1_DEFAULT_INTRA_MATRIX,
             &MPEG1_DEFAULT_NON_INTRA_MATRIX,
+            self.cfg.intra_dc_precision,
         );
         let dc_init = 128i32 << self.cfg.intra_dc_precision;
         for mb_y in 0..self.cfg.mb_height {
@@ -656,7 +676,7 @@ impl Encoder for Mpeg12Encoder {
     fn send_frame(&mut self, frame: Option<&Frame>) -> Result<()> {
         match frame {
             Some(f) => {
-                if !f.is_video() {
+                if !f.is_video() || !self.frame_matches_config(f) {
                     return Err(Error::InvalidArgument);
                 }
                 self.pending.push_back(f.clone());
