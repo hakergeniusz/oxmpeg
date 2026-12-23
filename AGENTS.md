@@ -188,6 +188,18 @@ Reference assets: check out the FATE samples and JVT vectors locally
 - CodeRabbit gate: merge only after CodeRabbit review completes with no
   major/blocking findings. Minor stylistic nits do not block. If no review
   arrives, report it, never merge silently.
+- CodeRabbit fallback (owner-approved): when CodeRabbit produces no review for
+  a PR (rate limit, skip, unavailable), a fallback review MUST run before
+  merge. A local review subagent (default model
+  `nvidia/thinkingmachines/inkling-2-small`) reviews the PR diff for
+  major/blocking findings and posts them as a PR comment, each with a
+  disposition: `REAL`, `FALSE-POSITIVE` or `OBSOLETE`. The merge gate treats
+  it exactly like a CodeRabbit review: no majors = pass; majors must be
+  dispositioned before merge.
+  The reviewer prompt must contain: the diff (`gh pr diff <n> --repo
+  hakergeniusz/oxmpeg`), the repo rules (`AGENTS.md`, `CONTRIBUTING.md`), the
+  footer requirements for anything it writes, and the prohibition on merging
+  or pushing.
 - Known-cause exception: merging with red required checks is allowed only when
   every failure is proven known, unrelated and not caused by the PR, quoting
   the exact failing lines. Any failure in the PR's own area blocks the merge.

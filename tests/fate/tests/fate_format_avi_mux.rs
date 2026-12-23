@@ -192,6 +192,24 @@ fn write_avi(path: &str, streams: &[Stream], packets: &[Packet]) {
     out.finish().unwrap();
 }
 
+/// Offsets of the top-level `LIST movi` and `idx1` chunk headers.
+fn movi_and_idx1_offsets(bytes: &[u8]) -> (Option<usize>, Option<usize>) {
+    let mut movi = None;
+    let mut idx1 = None;
+    let mut pos = 12; // past 'RIFF' + size + 'AVI '
+    while pos + 8 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if tag == b"LIST" && bytes.get(pos + 8..pos + 12) == Some(b"movi") {
+            movi = Some(pos);
+        } else if tag == b"idx1" {
+            idx1 = Some(pos);
+        }
+        pos += 8 + size + (size & 1);
+    }
+    (movi, idx1)
+}
+
 #[test]
 fn muxer_is_registered() {
     let factory = find_muxer_by_name("avi").expect("avi muxer not registered");
@@ -295,6 +313,142 @@ fn av_mux_is_read_by_our_demuxer_and_ffmpeg() {
 }
 
 #[test]
+fn vprp_matches_ffmpeg_for_yuv420p() {
+    let tmp = TempDir::new("avi_mux_vprp");
+    let path = tmp.path("oxmpeg_vprp.avi");
+    let raw = tmp.path("frame.yuv");
+    let reference = tmp.path("ffmpeg_vprp.avi");
+
+    // One 16x16 yuv420p frame: luma plus two 8x8 chroma planes.
+    let frame: Vec<u8> = (0..16 * 16 + 2 * 8 * 8).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&raw, &frame).unwrap();
+
+    let mut params = CodecParameters::new(CodecId::Rawvideo, MediaType::Video);
+    params.width = 16;
+    params.height = 16;
+    params.pixel_format = PixelFormat::Yuv420p;
+    params.bits_per_coded_sample = 12;
+    params.codec_tag = u32::from_le_bytes(*b"I420");
+    let mut stream = Stream::new(0, params);
+    stream.time_base = Rational::new(1, 25);
+    stream.sample_aspect_ratio = Rational::new(4, 3);
+    write_avi(&path, &[stream], &[packet(0, &frame, 0)]);
+
+    // Same frame through FFmpeg's AVI muxer with an explicit 4:3 aspect.
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "16x16", "-r",
+            "25", "-i", &raw, "-c:v", "rawvideo", "-aspect", "4:3", &reference,
+        ])
+        .status()
+        .expect("failed to run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to write the reference AVI");
+
+    let ours = vprp_payload(Path::new(&path));
+    let theirs = vprp_payload(Path::new(&reference));
+    assert_eq!(
+        ours, theirs,
+        "vprp payload differs\nours:   {ours:02x?}\nffmpeg: {theirs:02x?}"
+    );
+
+    // Both the oxmpeg and the FFmpeg file read back as 4:3.
+    for file in [&path, &reference] {
+        let (streams, _) = demux_all(Path::new(file));
+        assert_eq!(
+            streams[0].sample_aspect_ratio,
+            Rational::new(4, 3),
+            "sample aspect ratio of {file}"
+        );
+    }
+}
+
+/// First `vprp` chunk payload in a RIFF file.
+fn vprp_payload(path: &Path) -> Vec<u8> {
+    let bytes = std::fs::read(path).unwrap();
+    let pos = bytes
+        .windows(4)
+        .position(|w| w == b"vprp")
+        .unwrap_or_else(|| panic!("no vprp chunk in {}", path.display()));
+    let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+    bytes[pos + 8..pos + 8 + size].to_vec()
+}
+
+#[test]
+fn movi_alignment_is_opt_in_and_ffmpeg_reads_it() {
+    let tmp = TempDir::new("avi_mux_align");
+    let streams = [rawvideo_stream(), pcm_stream()];
+    let packets = av_packets();
+
+    let plain_path = tmp.path("oxmpeg_avi_align_plain.avi");
+    write_avi(&plain_path, &streams, &packets);
+
+    let aligned_path = tmp.path("oxmpeg_avi_align_2048.avi");
+    let options = vec![("movi_alignment".to_string(), "2048".to_string())];
+    let mut out =
+        OutputContext::create_with_options(&aligned_path, "avi", &streams, &options, &[]).unwrap();
+    for packet in &packets {
+        out.write_packet(packet).unwrap();
+    }
+    out.finish().unwrap();
+
+    // The aligned file puts the movi payload and the index on 2048-byte
+    // boundaries (DVD/optical sector size).
+    let aligned = std::fs::read(&aligned_path).unwrap();
+    let (movi, idx1) = movi_and_idx1_offsets(&aligned);
+    let (movi, idx1) = (movi.unwrap(), idx1.unwrap());
+    assert_eq!(movi % 2048, 0, "movi LIST at {movi} is not aligned");
+    assert_eq!(idx1 % 2048, 0, "idx1 at {idx1} is not aligned");
+
+    // Both our demuxer and ffprobe still read it.
+    let (_, demuxed) = demux_all(Path::new(&aligned_path));
+    assert_eq!(concat_by_stream(&packets), concat_by_stream(&demuxed));
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "default=noprint_wrappers=1",
+            &aligned_path,
+        ])
+        .output()
+        .expect("failed to run ffprobe");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let text = String::from_utf8_lossy(&probe.stdout);
+    assert!(text.contains("codec_type=video"), "{text}");
+    assert!(text.contains("codec_type=audio"), "{text}");
+
+    // FFmpeg's own AVI muxer does not align movi/idx1 (measured with the
+    // ffmpeg on this machine). That is why `movi_alignment` defaults to 0:
+    // the default output matches FFmpeg, and the padding is opt-in.
+    let ffmpeg_path = tmp.path("ffmpeg_avi.avi");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            &plain_path,
+            "-c",
+            "copy",
+            &ffmpeg_path,
+        ])
+        .status()
+        .expect("failed to run ffmpeg");
+    assert!(status.success());
+    let ffmpeg_out = std::fs::read(&ffmpeg_path).unwrap();
+    let (ff_movi, ff_idx1) = movi_and_idx1_offsets(&ffmpeg_out);
+    let (ff_movi, ff_idx1) = (ff_movi.unwrap(), ff_idx1.unwrap());
+    assert_ne!(ff_movi % 2048, 0, "FFmpeg's AVI muxer does not align movi");
+    assert_ne!(ff_idx1 % 2048, 0, "FFmpeg's AVI muxer does not align idx1");
+}
+
+#[test]
 fn remux_roundtrip_preserves_streams() {
     let tmp = TempDir::new("avi_mux_remux");
     let path = tmp.path("oxmpeg_fate_avi_mux_first.avi");
@@ -337,6 +491,84 @@ fn remux_roundtrip_preserves_streams() {
 }
 
 #[test]
+fn metadata_roundtrips_through_mux_and_demux() {
+    let tmp = TempDir::new("avi_mux_metadata");
+    let path = tmp.path("metadata.avi");
+
+    let mut streams = [mpeg4_stream(), pcm_stream()];
+    streams[0].metadata.set("title", "Camera");
+
+    let packets: Vec<Packet> = (0..2u8)
+        .flat_map(|i| {
+            let video = vec![i, i + 1, i + 2, i + 3];
+            let audio: Vec<u8> = (0..512).map(|j| (j as u8).wrapping_mul(i + 1)).collect();
+            [
+                packet(0, &video, i64::from(i)),
+                packet(1, &audio, i64::from(i) * 128),
+            ]
+        })
+        .collect();
+
+    let metadata: Vec<(String, String)> = [
+        ("title", "Hello"),
+        ("artist", "Someone"),
+        ("comment", "A comment"),
+        ("date", "2026-12-22"),
+    ]
+    .iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    let mut out =
+        OutputContext::create_with_options(&path, "avi", &streams, &[], &metadata).unwrap();
+    for p in &packets {
+        out.write_packet(p).unwrap();
+    }
+    out.finish().unwrap();
+
+    // The demuxer converts the on-disk fourccs back to the standard keys
+    // (avidec.c's metadata conversions), so the metadata survives the cycle.
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(input.metadata.get("title"), Some("Hello"));
+    assert_eq!(input.metadata.get("artist"), Some("Someone"));
+    assert_eq!(input.metadata.get("comment"), Some("A comment"));
+    assert_eq!(input.metadata.get("date"), Some("2026-12-22"));
+    assert_eq!(input.streams[0].metadata.get("title"), Some("Camera"));
+
+    // ffprobe reads the same tags: INAM/IART/ICMT/ICRD from LIST INFO and the
+    // `strn` stream name.
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "default=noprint_wrappers=1",
+            &path,
+        ])
+        .output()
+        .expect("failed to run ffprobe");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let text = String::from_utf8_lossy(&probe.stdout);
+    for expected in [
+        "TAG:title=Hello",
+        "TAG:artist=Someone",
+        "TAG:comment=A comment",
+        "TAG:date=2026-12-22",
+        "TAG:title=Camera",
+    ] {
+        assert!(
+            text.contains(expected),
+            "ffprobe output missing {expected}:\n{text}"
+        );
+    }
+}
+
+#[test]
 fn remux_fate_sample_roundtrips() {
     let Some(sample) = fate_sample("h264/ref_10.avi") else {
         eprintln!("FATE sample h264/ref_10.avi not available, skipping");
@@ -364,6 +596,105 @@ fn remux_fate_sample_roundtrips() {
             .status()
             .expect("failed to run ffprobe")
             .success()
+    );
+}
+
+/// Every `strh` payload in a RIFF/AVI file, in file order.
+fn strh_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
+    fn walk(bytes: &[u8], start: usize, end: usize, out: &mut Vec<Vec<u8>>) {
+        let mut pos = start;
+        while pos + 8 <= end {
+            let tag = &bytes[pos..pos + 4];
+            let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let payload = pos + 8;
+            if tag == b"LIST" {
+                walk(bytes, payload + 4, payload + size, out);
+            } else if tag == b"strh" {
+                out.push(bytes[payload..payload + size].to_vec());
+            }
+            pos = payload + size + (size & 1);
+        }
+    }
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"AVI ");
+    let top_end = 8 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let mut out = Vec::new();
+    walk(bytes, 12, top_end, &mut out);
+    out
+}
+
+fn strh_u32(payload: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap())
+}
+
+/// `strh` fields for a video+audio AVI must match FFmpeg's byte for byte:
+/// `dwQuality` is -1 for every stream and `dwSampleSize` is `block_align` for
+/// audio (0 for video), the two fields this test was written for, plus the
+/// trailer-patched `dwLength`/`dwSuggestedBufferSize`.
+#[test]
+fn strh_matches_ffmpeg_for_av() {
+    if !common::require_interop_ffmpeg("ffmpeg") {
+        eprintln!("ffmpeg not available, skipping");
+        return;
+    }
+    let tmp = TempDir::new("avi_strh_compare");
+    let reference = tmp.path("oxmpeg_strh_reference.avi");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=32x24:rate=25:duration=0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=0.2",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "pcm_s16le",
+            "-ac",
+            "2",
+            "-bitexact",
+            &reference,
+        ])
+        .status()
+        .expect("failed to run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to write the reference AVI");
+
+    let (streams, packets) = demux_all(Path::new(&reference));
+    assert_eq!(streams.len(), 2);
+    let ours = tmp.path("oxmpeg_strh_remux.avi");
+    write_avi(&ours, &streams, &packets);
+
+    let reference_bytes = std::fs::read(&reference).unwrap();
+    let our_bytes = std::fs::read(&ours).unwrap();
+    let reference_strh = strh_payloads(&reference_bytes);
+    let our_strh = strh_payloads(&our_bytes);
+    assert_eq!(reference_strh.len(), 2, "one strh per stream");
+    assert_eq!(our_strh.len(), 2, "one strh per stream");
+    for (index, (theirs, ours)) in reference_strh.iter().zip(&our_strh).enumerate() {
+        assert_eq!(
+            theirs, ours,
+            "strh #{index} differs from FFmpeg's (field offsets: \
+             dwInitialFrames=16, dwScale=20, dwRate=24, dwLength=32, \
+             dwSuggestedBufferSize=36, dwQuality=40, dwSampleSize=44)"
+        );
+    }
+
+    // Spell out the fields this test targets, so a future regression points
+    // at the meaning and not just a byte offset.
+    for (index, payload) in our_strh.iter().enumerate() {
+        assert_eq!(strh_u32(payload, 40), u32::MAX, "strh #{index} dwQuality");
+    }
+    assert_eq!(strh_u32(&our_strh[0], 44), 0, "video dwSampleSize");
+    assert_eq!(
+        strh_u32(&our_strh[1], 44),
+        streams[1].codec_params.block_align,
+        "audio dwSampleSize is block_align"
     );
 }
 

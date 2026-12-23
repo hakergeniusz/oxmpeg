@@ -37,6 +37,22 @@ enum PageResult {
     Skip,
 }
 
+/// Rewind to just after the capture pattern of a rejected page, matching
+/// FFmpeg's `avio_seek(bc, start_pos, SEEK_SET)` in `ogg_read_page()`.
+///
+/// A seekable source seeks. A non-seekable one (a pipe, webradio) cannot, so
+/// the already-read page tail is pushed back into the read buffer - what
+/// FFmpeg gets from `ffio_ensure_seekback()` plus an in-buffer seek. Without
+/// this, a rejected page larger than the read buffer could not be re-scanned.
+fn resync(io: &mut BufferedIo, sync_pos: i64, page_tail: &[u8]) -> Result<()> {
+    if io.is_seekable() {
+        io.seek((sync_pos + 4) as u64)?;
+    } else {
+        io.prepend(page_tail);
+    }
+    Ok(())
+}
+
 /// Result of `ogg_packet`.
 struct PacketResult {
     idx: usize,
@@ -174,16 +190,20 @@ impl OggDemuxer {
         page.extend_from_slice(&segments[..nsegs]);
         page.extend_from_slice(&payload);
 
-        if page_crc(&page) != crc {
+        let computed = page_crc(&page);
+        // Put the stored CRC back so the rebuilt page is byte-identical to
+        // the input; the rewind below re-feeds it on non-seekable sources.
+        page[22..26].copy_from_slice(&crc.to_be_bytes());
+        if computed != crc {
             debug!(page_pos, "CRC mismatch");
-            io.seek((sync_pos + 4) as u64)?;
+            resync(io, sync_pos, &page[4..])?;
             return Ok(PageResult::Skip);
         }
         // Checking the version after the checksum lets the demuxer be more
         // tolerant, exactly like FFmpeg.
         if version != 0 {
             debug!(page_pos, "Invalid Ogg version");
-            io.seek((sync_pos + 4) as u64)?;
+            resync(io, sync_pos, &page[4..])?;
             return Ok(PageResult::Skip);
         }
 

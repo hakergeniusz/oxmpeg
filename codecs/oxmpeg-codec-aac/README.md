@@ -15,15 +15,15 @@ Native, pure-Rust AAC-LC decoder for oxmpeg, ported from FFmpeg's
 - Mono and stereo output (one or two channels), planar f32 (`fltp`).
 - ADTS framing (parsed in-band, like `aac_decode_frame_int`) or raw access
   units with an AudioSpecificConfig in `CodecParameters::extradata`.
-- Elements: SCE, CPE, LFE, PCE, DSE, FIL.
+- Elements: SCE, CPE, CCE (coupling channel, with dependent and independent
+  coupling into SCE/CPE targets), LFE, PCE, DSE, FIL.
 - Tools: section data, scalefactor Huffman, spectral codebooks 1-11
   (including escape sequences), pulse, TNS, mid/side stereo, intensity
   stereo, long/short window sequences with the sine and Kaiser-Bessel
   windows.
 
 Out of scope for this track (rejected explicitly, never silently mis-decoded):
-LTP, AAC Main prediction, coupling (CCE), more than two output channels, and
-the 960/768/480/512 frame-length families.
+LTP, AAC Main prediction, and the 960/768/480/512 frame-length families.
 
 ## Port plan / module map
 
@@ -37,7 +37,7 @@ the 960/768/480/512 frame-length families.
 | `spectral.rs` | `aacdec_proc_template.c` (`decode_spectrum_and_dequant`) + `aacdec_float.c` (`VMUL*`) |
 | `tns.rs` | `aacdec.c` (`ff_aac_decode_tns`), `aacdec_dsp_template.c` (`apply_tns`), `lpc_functions.h` |
 | `imdct.rs` | `aacdec_dsp_template.c` (`imdct_and_windowing`), `libavutil/tx_template.c` (MDCT scale/phase) |
-| `decoder.rs` | `aacdec.c` (`decode_frame_ga`, `decode_cpe`, `ff_aac_decode_ics`, `decode_pce`, `parse_adts_frame_header`, `decode_extension_payload`) |
+| `decoder.rs` | `aacdec.c` (`decode_frame_ga`, `decode_cpe`, `decode_cce`, `ff_aac_decode_ics`, `decode_pce`, `parse_adts_frame_header`, `decode_extension_payload`, `spectral_to_sample`, `apply_channel_coupling`) |
 | `sbr.rs` | `aacsbr.c`, `aacsbr_template.c` (float paths), `sbrdsp.c`, `sbr.h` |
 | `ps.rs` | `aacps.c`, `aacps_common.c`, `aacpsdata.c`, `aacpsdsp_template.c` (float paths), `aacps_tablegen.h` |
 | `sbr_tables.rs` | `aacsbrdata.h`, `sbrdsp_template.c`, `aac/aacdec_tab.c` (SBR QMF windows, noise and Huffman tables) via `tools/gen_sbr_tables.py` |
@@ -59,6 +59,7 @@ Measured against an FFmpeg 8.0 build from the pinned source tree
 |---|---|---|
 | mono, 44.1 kHz, 96 kbit/s | 1.788e-07 | 139.18 dB |
 | stereo, 44.1 kHz, 192 kbit/s | 1.788e-07 | 139.41 dB |
+| CCE coupling, synthetic stream (20 frames) | 1.788e-07 | 138.00 dB |
 | HE-AAC, 22.05 kHz core + SBR (Nero sample) | - | 135.2 dB (lowband 137.0, highband 120.7) |
 | PS, synthetic valid payloads vs FFmpeg `aacps` | 8.3e-07 | 145.3 dB |
 
@@ -67,6 +68,14 @@ this IMDCT accumulates in f64.  The HE-AAC figure comes from
 `tests/he_aac.rs`, which self-skips unless the sample and its reference
 decode exist locally; after the QMF window-sign fix (`812594b`) the measured
 SNR is 135.2 dB overall (lowband 137.0, highband 120.7).
+
+Coupling is also checked against FFmpeg on the full synthetic streams
+(138.79 dB / 138.33 dB) and on the FATE samples that carry CCE elements:
+`al07_96` (5.1, 96 kHz, dependent coupling at both points, per-band and
+single gains, signed gains) 138.59 dB and `al15_44` (6 channels, 44.1 kHz,
+AFTER_IMDCT coupling, two targets with per-channel gain lists) 138.84 dB.
+`am05_44` decodes its coupling elements but is AAC Main with prediction,
+which this track rejects.
 
 ## Tests
 

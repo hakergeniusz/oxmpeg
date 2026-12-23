@@ -1,0 +1,607 @@
+//! Unit and conformance tests for the ASF demuxer.
+//!
+//! The synthetic tests build a minimal ASF file byte by byte (Header Object
+//! with File and Stream Properties, Data Object with three packets, Simple
+//! Index Object) so they run without external samples.  The conformance tests
+//! generate WMA/WMV files with the local `ffmpeg` when it has the encoders and
+//! compare every packet (stream, pts, dts, size, Adler-32) against
+//! `ffmpeg -c copy -f framecrc -`, the same bitexact comparison the AVI FATE
+//! tests use.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::guid::{
+    ASF_AUDIO_STREAM, ASF_DATA_HEADER, ASF_EXTENDED_CONTENT_HEADER, ASF_FILE_HEADER, ASF_HEADER,
+    ASF_SIMPLE_INDEX_HEADER, ASF_STREAM_HEADER,
+};
+use adler2::Adler32;
+use oxmpeg_core::codec_id::CodecId;
+use oxmpeg_core::error::Error;
+use oxmpeg_core::media_type::MediaType;
+use oxmpeg_core::packet::Packet;
+use oxmpeg_core::rational::Rational;
+use oxmpeg_format::context::InputContext;
+use oxmpeg_format::demuxer::{PROBE_SCORE_MAX, ProbeData, SeekFlags};
+use oxmpeg_format::registry::{demuxers, find_demuxer_by_name};
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn temp_path(name: &str) -> PathBuf {
+    let dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(dir).join(format!(
+        "oxmpeg_asf_{}_{}_{}",
+        std::process::id(),
+        name,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ))
+}
+
+fn object(g: Guid, body: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(24 + body.len());
+    o.extend_from_slice(&g);
+    o.extend_from_slice(&((body.len() + 24) as u64).to_le_bytes());
+    o.extend_from_slice(body);
+    o
+}
+
+fn wav_header(tag: u16, channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
+    let block_align = channels * bits.div_ceil(8);
+    let byte_rate = sample_rate * u32::from(block_align);
+    let mut w = Vec::new();
+    w.extend_from_slice(&tag.to_le_bytes());
+    w.extend_from_slice(&channels.to_le_bytes());
+    w.extend_from_slice(&sample_rate.to_le_bytes());
+    w.extend_from_slice(&byte_rate.to_le_bytes());
+    w.extend_from_slice(&block_align.to_le_bytes());
+    w.extend_from_slice(&bits.to_le_bytes());
+    w.extend_from_slice(&0u16.to_le_bytes()); // cbSize
+    w
+}
+
+/// Payload of one ASF data packet, with the replicated-data field carrying
+/// the media object size and timestamp (what FFmpeg's muxer writes for a
+/// single-payload packet).
+fn asf_packet(timestamp: u32, payload: &[u8], packet_len: usize, key: bool) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.push(0x00); // flags: no ECC, single payload, default length, no padding
+    p.push(0x01); // property: replicated-data length field is a byte
+    p.extend_from_slice(&timestamp.to_le_bytes()); // packet timestamp
+    p.extend_from_slice(&0u16.to_le_bytes()); // duration
+    p.push(if key { 0x81 } else { 0x01 }); // stream number 1 (+ key flag)
+    p.push(8); // replicated-data size
+    p.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // media object size
+    p.extend_from_slice(&timestamp.to_le_bytes()); // media object timestamp
+    p.extend_from_slice(payload);
+    p.resize(packet_len, 0); // padding
+    p
+}
+
+/// A minimal WMA-in-ASF file: one WMAv2 audio stream, three 32-byte packets
+/// at 0/100/200 ms, followed by a Simple Index Object.
+fn make_wma_asf() -> (Vec<u8>, Vec<Vec<u8>>) {
+    let payloads: Vec<Vec<u8>> = (0..3).map(|i| vec![0xA0 + i as u8; 32]).collect();
+    let packet_len = 18 + 32;
+
+    // File Properties Object.
+    let mut fp = Vec::new();
+    fp.extend_from_slice(&[0u8; 16]); // file id
+    fp.extend_from_slice(&0u64.to_le_bytes()); // file size (unknown)
+    fp.extend_from_slice(&0u64.to_le_bytes()); // creation time
+    fp.extend_from_slice(&3u64.to_le_bytes()); // number of packets
+    fp.extend_from_slice(&3_000_000u64.to_le_bytes()); // play time: 300 ms in 100ns
+    fp.extend_from_slice(&0u64.to_le_bytes()); // send time
+    fp.extend_from_slice(&0u32.to_le_bytes()); // preroll
+    fp.extend_from_slice(&0u32.to_le_bytes()); // ignore
+    fp.extend_from_slice(&0x02u32.to_le_bytes()); // flags: seekable
+    fp.extend_from_slice(&(packet_len as u32).to_le_bytes()); // min packet size
+    fp.extend_from_slice(&(packet_len as u32).to_le_bytes()); // max packet size
+    fp.extend_from_slice(&64_000u32.to_le_bytes()); // max bitrate
+
+    // Stream Properties Object for a WMAv2 stream.
+    let wav = wav_header(0x0161, 1, 8000, 16);
+    let mut sp = Vec::new();
+    sp.extend_from_slice(&ASF_AUDIO_STREAM);
+    sp.extend_from_slice(&[0u8; 16]); // error correction type
+    sp.extend_from_slice(&0u64.to_le_bytes()); // time offset
+    sp.extend_from_slice(&(wav.len() as u32).to_le_bytes()); // type-specific size
+    sp.extend_from_slice(&0u32.to_le_bytes()); // error correction data size
+    sp.extend_from_slice(&1u16.to_le_bytes()); // stream id
+    sp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    sp.extend_from_slice(&wav);
+
+    // Extended Content Description Object with a title.
+    let title = "Synthetic ASF";
+    let title_utf16: Vec<u8> = title
+        .encode_utf16()
+        .flat_map(|c| c.to_le_bytes())
+        .chain([0, 0])
+        .collect();
+    let mut ecd = Vec::new();
+    ecd.extend_from_slice(&1u16.to_le_bytes()); // descriptor count
+    let name: Vec<u8> = "WM/AlbumTitle"
+        .encode_utf16()
+        .flat_map(|c| c.to_le_bytes())
+        .collect();
+    ecd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    ecd.extend_from_slice(&name);
+    ecd.extend_from_slice(&0u16.to_le_bytes()); // value type: Unicode
+    ecd.extend_from_slice(&(title_utf16.len() as u16).to_le_bytes());
+    ecd.extend_from_slice(&title_utf16);
+
+    let header_body = [
+        object(ASF_FILE_HEADER, &fp),
+        object(ASF_STREAM_HEADER, &sp),
+        object(ASF_EXTENDED_CONTENT_HEADER, &ecd),
+    ]
+    .concat();
+    // Header Object body: object count, reserved bytes, then the objects.
+    let mut header_obj_body = Vec::new();
+    header_obj_body.extend_from_slice(&3u32.to_le_bytes());
+    header_obj_body.extend_from_slice(&[0x01, 0x02]);
+    header_obj_body.extend_from_slice(&header_body);
+    let header_obj = object(ASF_HEADER, &header_obj_body);
+
+    // Data Object.
+    let mut data_body = Vec::new();
+    data_body.extend_from_slice(&[0u8; 16]); // file id
+    data_body.extend_from_slice(&3u64.to_le_bytes()); // total data packets
+    data_body.extend_from_slice(&0x0101u16.to_le_bytes()); // reserved
+    for (i, payload) in payloads.iter().enumerate() {
+        data_body.extend_from_slice(&asf_packet(100 * i as u32, payload, packet_len, true));
+    }
+    let data_obj = object(ASF_DATA_HEADER, &data_body);
+
+    // Simple Index Object: itime = 10000 so entry i has pts i.
+    let mut idx = Vec::new();
+    idx.extend_from_slice(&[0u8; 16]); // file id
+    idx.extend_from_slice(&10_000u64.to_le_bytes()); // index time
+    idx.extend_from_slice(&1u32.to_le_bytes()); // index type + reserved
+    idx.extend_from_slice(&3u32.to_le_bytes()); // entry count
+    for i in 0..3u32 {
+        idx.extend_from_slice(&i.to_le_bytes()); // packet number
+        idx.extend_from_slice(&1u16.to_le_bytes()); // packet count
+    }
+    let index_obj = object(ASF_SIMPLE_INDEX_HEADER, &idx);
+
+    let mut file = header_obj;
+    file.extend_from_slice(&data_obj);
+    file.extend_from_slice(&index_obj);
+    (file, payloads)
+}
+
+fn write_temp(name: &str, bytes: &[u8]) -> PathBuf {
+    let path = temp_path(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn read_all_packets(input: &mut InputContext) -> Vec<Packet> {
+    let mut packets = Vec::new();
+    loop {
+        match input.read_packet() {
+            Ok(p) => packets.push(p),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("read_packet failed: {e}"),
+        }
+    }
+    packets
+}
+
+// ---------------------------------------------------------------------------
+// Registration and probe
+// ---------------------------------------------------------------------------
+
+#[test]
+fn registered_as_asf() {
+    assert!(find_demuxer_by_name("asf").is_some());
+    assert!(demuxers().any(|d| d.descriptor().name == "asf"));
+}
+
+#[test]
+fn probe_matches_asf_header_guid() {
+    let factory = find_demuxer_by_name("asf").unwrap();
+    let data = ProbeData {
+        filename: "x.wma",
+        buf: &ASF_HEADER,
+    };
+    assert_eq!(factory.probe(&data), PROBE_SCORE_MAX);
+
+    let mut wrong = ASF_HEADER;
+    wrong[0] ^= 0xff;
+    let data = ProbeData {
+        filename: "x.wma",
+        buf: &wrong,
+    };
+    assert_eq!(factory.probe(&data), 0);
+
+    let data = ProbeData {
+        filename: "x.wma",
+        buf: &ASF_HEADER[..8],
+    };
+    assert_eq!(factory.probe(&data), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic file: header fields, packets, seeking
+// ---------------------------------------------------------------------------
+
+#[test]
+fn demuxes_synthetic_wma_file() {
+    let (file, payloads) = make_wma_asf();
+    let path = write_temp("synthetic.wma", &file);
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(input.format_name(), "asf");
+    assert_eq!(input.nb_streams(), 1);
+    let st = input.stream(0).unwrap();
+    assert_eq!(st.codec_params.codec_id, CodecId::Wmav2);
+    assert_eq!(st.codec_params.media_type, MediaType::Audio);
+    assert_eq!(st.codec_params.sample_rate, 8000);
+    assert_eq!(st.codec_params.channel_layout.nb_channels, 1);
+    assert_eq!(st.time_base, Rational::new(1, 1000));
+    assert_eq!(st.duration, 300);
+    assert_eq!(input.duration, 300_000);
+    // WM/AlbumTitle is converted to the generic "album" key.
+    assert_eq!(input.metadata.get("WM/AlbumTitle"), Some("Synthetic ASF"));
+    assert_eq!(input.metadata.get("album"), Some("Synthetic ASF"));
+
+    let packets = read_all_packets(&mut input);
+    assert_eq!(packets.len(), 3);
+    for (i, (pkt, payload)) in packets.iter().zip(payloads.iter()).enumerate() {
+        assert_eq!(pkt.stream_index, 0);
+        assert_eq!(pkt.data.data(), payload.as_slice());
+        assert_eq!(pkt.dts, 100 * i as i64);
+        assert_eq!(pkt.pts, 100 * i as i64);
+        assert!(pkt.flags.contains(oxmpeg_core::packet::PacketFlags::KEY));
+    }
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn seeks_with_simple_index() {
+    let (file, _) = make_wma_asf();
+    let path = write_temp("seek.wma", &file);
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+
+    // Index entry i has pts i; a backward seek to 1 lands on entry 1, i.e.
+    // the second packet (dts 100).
+    input.seek(0, 1, SeekFlags::BACKWARD).expect("index seek");
+    let pkt = input.read_packet().unwrap();
+    assert_eq!(pkt.dts, 100);
+    assert_eq!(pkt.data.data()[0], 0xA1);
+
+    // Seeking to 0 rewinds to the start of the data object.
+    input.seek(0, 0, SeekFlags::BACKWARD).unwrap();
+    let pkt = input.read_packet().unwrap();
+    assert_eq!(pkt.dts, 0);
+
+    // A byte seek is advertised and works.
+    assert!(input.byte_seek_size().is_some_and(|size| size > 0));
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn rejects_truncated_header() {
+    let (mut file, _) = make_wma_asf();
+    file.truncate(40);
+    let path = write_temp("truncated.wma", &file);
+    // Probe needs 16 bytes of the ASF GUID, which are present; the header
+    // parse then hits EOF.
+    let res = InputContext::open(path.to_str().unwrap());
+    assert!(res.is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+// ---------------------------------------------------------------------------
+// Conformance against ffmpeg-generated WMA/WMV files
+// ---------------------------------------------------------------------------
+
+fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn has_encoder(name: &str) -> bool {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(name))
+        .unwrap_or(false)
+}
+
+/// Generate a file with ffmpeg; returns false when the encoder is missing.
+fn generate(path: &Path, args: &[&str]) -> bool {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-y"])
+        .args(args)
+        .arg(path)
+        .output();
+    match out {
+        Ok(o) => o.status.success(),
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Pkt {
+    stream: usize,
+    pts: Option<i64>,
+    dts: Option<i64>,
+    size: usize,
+    crc: u32,
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    // FFmpeg's av_adler32_update(0, ...): s1 = s2 = 0.
+    let mut hasher = Adler32::from_checksum(0);
+    hasher.write_slice(data);
+    hasher.checksum()
+}
+
+fn oxmpeg_packets(path: &Path) -> Vec<Pkt> {
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+    read_all_packets(&mut input)
+        .into_iter()
+        .map(|p| Pkt {
+            stream: p.stream_index,
+            pts: (p.pts != i64::MIN).then_some(p.pts),
+            dts: (p.dts != i64::MIN).then_some(p.dts),
+            size: p.data.size(),
+            crc: adler32(p.data.data()),
+        })
+        .collect()
+}
+
+fn ffmpeg_packets(path: &Path) -> Vec<Pkt> {
+    let output = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-bitexact",
+            "-i",
+            path.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-f",
+            "framecrc",
+            "-",
+        ])
+        .output()
+        .expect("failed to run ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| {
+            // stream, dts, pts, duration, size, crc
+            let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+            assert!(fields.len() >= 6, "malformed framecrc line: {line}");
+            let opt = |v: &str| -> Option<i64> {
+                if v == "NOPTS" {
+                    None
+                } else {
+                    Some(v.parse().unwrap())
+                }
+            };
+            Pkt {
+                stream: fields[0].parse().unwrap(),
+                dts: opt(fields[1]),
+                pts: opt(fields[2]),
+                size: fields[4].parse().unwrap(),
+                crc: u32::from_str_radix(fields[5].trim_start_matches("0x"), 16).unwrap(),
+            }
+        })
+        .collect()
+}
+
+fn compare_with_ffmpeg(name: &str, generate_args: &[&str]) {
+    if !ffmpeg_available() {
+        eprintln!("SKIP: ffmpeg not available");
+        return;
+    }
+    let path = temp_path(name);
+    if !generate(&path, generate_args) {
+        eprintln!("SKIP: ffmpeg could not generate {name}");
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let expected = ffmpeg_packets(&path);
+    let actual = oxmpeg_packets(&path);
+    assert!(
+        !expected.is_empty(),
+        "ffmpeg produced no packets for {name}"
+    );
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "packet count mismatch for {name}"
+    );
+    for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(a, e, "packet {i} differs for {name}");
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn wma_matches_ffmpeg_packets() {
+    if !has_encoder("wmav2") {
+        eprintln!("SKIP: ffmpeg has no wmav2 encoder");
+        return;
+    }
+    compare_with_ffmpeg(
+        "gen.wma",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "wmav2",
+            "-b:a",
+            "64k",
+        ],
+    );
+}
+
+#[test]
+fn wma1_matches_ffmpeg_packets() {
+    if !has_encoder("wmav1") {
+        eprintln!("SKIP: ffmpeg has no wmav1 encoder");
+        return;
+    }
+    compare_with_ffmpeg(
+        "gen1.wma",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "wmav1",
+        ],
+    );
+}
+
+#[test]
+fn wmv_matches_ffmpeg_packets() {
+    if !has_encoder("wmv2") {
+        eprintln!("SKIP: ffmpeg has no wmv2 encoder");
+        return;
+    }
+    compare_with_ffmpeg(
+        "gen.wmv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=10",
+            "-c:v",
+            "wmv2",
+            "-g",
+            "5",
+        ],
+    );
+}
+
+#[test]
+fn wmv1_matches_ffmpeg_packets() {
+    if !has_encoder("wmv1") {
+        eprintln!("SKIP: ffmpeg has no wmv1 encoder");
+        return;
+    }
+    compare_with_ffmpeg(
+        "gen1.wmv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=10",
+            "-c:v",
+            "wmv1",
+            "-g",
+            "5",
+        ],
+    );
+}
+
+#[test]
+fn muxed_audio_video_matches_ffmpeg_packets() {
+    if !has_encoder("wmv2") || !has_encoder("wmav2") {
+        eprintln!("SKIP: ffmpeg has no wmv2/wmav2 encoder");
+        return;
+    }
+    compare_with_ffmpeg(
+        "gen_av.wmv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=160x120:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:v",
+            "wmv2",
+            "-g",
+            "5",
+            "-c:a",
+            "wmav2",
+            "-b:a",
+            "64k",
+        ],
+    );
+}
+
+/// Seek into a generated WMV through the Simple Index Object and check that
+/// playback continues from a keyframe at or before the target.
+#[test]
+fn seeks_generated_wmv_with_simple_index() {
+    if !has_encoder("wmv2") {
+        eprintln!("SKIP: ffmpeg has no wmv2 encoder");
+        return;
+    }
+    let path = temp_path("seek_gen.wmv");
+    if !generate(
+        &path,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=160x120:rate=10",
+            "-c:v",
+            "wmv2",
+            "-g",
+            "5",
+        ],
+    ) {
+        eprintln!("SKIP: ffmpeg could not generate the seek sample");
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let mut input = InputContext::open(path.to_str().unwrap()).unwrap();
+    let target = 1000; // 1 s in the 1/1000 stream time base
+    input
+        .seek(0, target, SeekFlags::BACKWARD)
+        .expect("seek with simple index");
+    let first = input.read_packet().unwrap();
+    assert!(
+        first.flags.contains(oxmpeg_core::packet::PacketFlags::KEY),
+        "seek must land on a keyframe"
+    );
+    assert!(
+        first.pts <= target,
+        "seek went past the target: {}",
+        first.pts
+    );
+    let mut last_dts = first.dts;
+    loop {
+        match input.read_packet() {
+            Ok(p) => {
+                assert!(p.dts >= last_dts, "dts not monotonic after seek");
+                last_dts = p.dts;
+            }
+            Err(Error::Eof) => break,
+            Err(e) => panic!("read_packet after seek failed: {e}"),
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}

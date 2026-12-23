@@ -48,6 +48,14 @@ fn find_protocol(url: &str) -> Option<&'static dyn Protocol> {
         .find(|proto| proto.name() == scheme)
 }
 
+/// Name of the registered protocol for a URL's scheme, if any.
+///
+/// Mirrors FFmpeg's `avio_find_protocol_name()`: `"tcp://host"` has the
+/// protocol `"tcp"`, while a plain path like `"in.wav"` has none.
+pub fn find_protocol_name(url: &str) -> Option<&'static str> {
+    find_protocol(url).map(|proto| proto.name())
+}
+
 /// Open a URL using the registered protocol handlers.
 ///
 /// `-` is the conventional stdin/stdout name and is normalized to `pipe:` like
@@ -81,6 +89,14 @@ mod tests {
         assert_eq!(find_protocol("pipe:").map(|p| p.name()), Some("pipe"));
         assert!(find_protocol("in.wav").is_none());
         assert!(find_protocol("-").is_none());
+    }
+
+    #[test]
+    fn protocol_name_is_the_url_scheme() {
+        assert_eq!(find_protocol_name("pipe:0"), Some("pipe"));
+        assert_eq!(find_protocol_name("tcp://127.0.0.1:1234"), Some("tcp"));
+        assert_eq!(find_protocol_name("in.wav"), None);
+        assert_eq!(find_protocol_name("/tmp/in.wav"), None);
     }
 
     #[test]

@@ -3621,4 +3621,164 @@ mod tests {
         assert_eq!(pic_row.u, pic_frame.u, "U plane mismatch in MBAFF");
         assert_eq!(pic_row.v, pic_frame.v, "V plane mismatch in MBAFF");
     }
+
+    // --- Slice-boundary deblocking (H.264 8.7, FFmpeg fill_filter_caches) ---
+
+    /// Build a plane of vertical bands: each `(start, end, value)` paints
+    /// columns `[start, end)` on every row.
+    fn striped_y(w: usize, h: usize, bands: &[(usize, usize, u8)]) -> Vec<u8> {
+        let mut v = vec![0u8; w * h];
+        for row in 0..h {
+            for &(start, end, value) in bands {
+                for col in start..end {
+                    v[row * w + col] = value;
+                }
+            }
+        }
+        v
+    }
+
+    /// True if filtering changed any pixel of column `x`.
+    fn col_changed(after: &[u8], before: &[u8], stride: usize, x: usize) -> bool {
+        (0..before.len() / stride).any(|row| after[row * stride + x] != before[row * stride + x])
+    }
+
+    /// True if filtering changed any pixel of row `y`.
+    fn row_changed(after: &[u8], before: &[u8], stride: usize, y: usize) -> bool {
+        after[y * stride..(y + 1) * stride] != before[y * stride..(y + 1) * stride]
+    }
+
+    fn intra_mb(qp: u8) -> MbDeblockInfo {
+        MbDeblockInfo {
+            is_intra: true,
+            qp,
+            non_zero_count: [0; 48],
+            ..Default::default()
+        }
+    }
+
+    /// `disable_deblocking_filter_idc == 2`: MB edges between different
+    /// slices are not filtered (H.264 8.7, FFmpeg fill_filter_caches zeroes
+    /// the neighbor type when slice_table differs), internal edges still are.
+    #[test]
+    fn deblock_idc2_skips_slice_boundary_mb_edge() {
+        // Vertical bands: MB0 internal edge at x=4, MB boundary at x=16,
+        // MB1 internal edge at x=20.
+        let y = striped_y(
+            32,
+            16,
+            &[(0, 4, 100), (4, 16, 180), (16, 20, 200), (20, 32, 120)],
+        );
+        let mb_info = vec![intra_mb(51), intra_mb(51)];
+        let st = vec![0u16, 1u16]; // two slices
+        let idc0 = SliceDeblockParams::default();
+        let idc2 = SliceDeblockParams {
+            disable_deblocking_filter_idc: 2,
+            ..Default::default()
+        };
+
+        let mut pic_all = make_pic_2x1(&y);
+        deblock_frame(&mut pic_all, &mb_info, &st, &[idc0.clone(), idc0], false);
+        let mut pic_off = make_pic_2x1(&y);
+        deblock_frame(&mut pic_off, &mb_info, &st, &[idc2.clone(), idc2], false);
+
+        // idc=0 filters across the slice boundary (FFmpeg keeps the neighbor
+        // cache when slice_table is valid); p0 of the boundary is column 15.
+        assert!(
+            col_changed(&pic_all.y, &y, 32, 15),
+            "idc=0 must filter the MB boundary"
+        );
+        // idc=2 must leave every boundary column untouched. Columns 15-17 are
+        // only written by the boundary edge filter (MB0's edge at x=12 writes
+        // 9-14, MB1's edge at x=20 writes 18-21).
+        for x in 15..=17 {
+            assert!(
+                !col_changed(&pic_off.y, &y, 32, x),
+                "idc=2 must not filter across the slice boundary (col {x})"
+            );
+        }
+        // Internal edges of both slices stay filtered.
+        assert!(col_changed(&pic_off.y, &y, 32, 4), "MB0 internal edge");
+        assert!(col_changed(&pic_off.y, &y, 32, 20), "MB1 internal edge");
+    }
+
+    /// Same rule for a horizontal slice boundary (top MB in slice 0, bottom
+    /// MB in slice 1).
+    #[test]
+    fn deblock_idc2_skips_horizontal_slice_boundary() {
+        // Horizontal bands: MB0 internal edge at y=4, MB boundary at y=16,
+        // MB1 internal edge at y=20.
+        let mut y = vec![0u8; 16 * 32];
+        for row in 0..32 {
+            let value = match row {
+                0..4 => 100,
+                4..16 => 180,
+                16..20 => 200,
+                _ => 120,
+            };
+            y[row * 16..(row + 1) * 16].fill(value);
+        }
+        let mb_info = vec![intra_mb(51), intra_mb(51)];
+        let st = vec![0u16, 1u16];
+        let idc2 = SliceDeblockParams {
+            disable_deblocking_filter_idc: 2,
+            ..Default::default()
+        };
+
+        let mut pic_all = make_pic_1x2(&y);
+        deblock_frame(
+            &mut pic_all,
+            &mb_info,
+            &st,
+            &[SliceDeblockParams::default(), SliceDeblockParams::default()],
+            false,
+        );
+        let mut pic_off = make_pic_1x2(&y);
+        deblock_frame(&mut pic_off, &mb_info, &st, &[idc2.clone(), idc2], false);
+
+        assert!(row_changed(&pic_all.y, &y, 16, 15), "idc=0 must filter");
+        // Rows 15-17 are only written by the boundary edge filter (MB0's edge
+        // at y=12 writes 9-14, MB1's edge at y=20 writes 18-21).
+        for row in 15..=17 {
+            assert!(
+                !row_changed(&pic_off.y, &y, 16, row),
+                "idc=2 must not filter across the slice boundary (row {row})"
+            );
+        }
+        assert!(row_changed(&pic_off.y, &y, 16, 4), "MB0 internal edge");
+        assert!(row_changed(&pic_off.y, &y, 16, 20), "MB1 internal edge");
+    }
+
+    /// `disable_deblocking_filter_idc == 1` disables filtering only for the
+    /// MBs of that slice; the boundary edge is owned by the MB on the other
+    /// side and is still filtered when that slice has filtering enabled
+    /// (FFmpeg `loop_filter` skips only the idc=1 slice's own MBs).
+    #[test]
+    fn deblock_idc1_skips_only_own_mb() {
+        let y = striped_y(
+            32,
+            16,
+            &[(0, 4, 100), (4, 16, 180), (16, 20, 200), (20, 32, 120)],
+        );
+        let mb_info = vec![intra_mb(51), intra_mb(51)];
+        let st = vec![0u16, 1u16];
+        let idc1 = SliceDeblockParams {
+            disable_deblocking_filter_idc: 1,
+            ..Default::default()
+        };
+        let idc0 = SliceDeblockParams::default();
+
+        let mut pic = make_pic_2x1(&y);
+        deblock_frame(&mut pic, &mb_info, &st, &[idc1, idc0], false);
+
+        // MB0 (slice 0, idc=1) is not filtered at all.
+        assert!(!col_changed(&pic.y, &y, 32, 4), "idc=1 MB0 must be skipped");
+        // The boundary is filtered by MB1 (slice 1, idc=0): p0 is column 15.
+        assert!(
+            col_changed(&pic.y, &y, 32, 15),
+            "boundary edge is owned by the idc=0 MB and must be filtered"
+        );
+        // MB1 internal edges are filtered.
+        assert!(col_changed(&pic.y, &y, 32, 20), "MB1 internal edge");
+    }
 }

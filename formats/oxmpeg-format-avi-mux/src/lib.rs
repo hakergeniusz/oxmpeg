@@ -13,9 +13,15 @@
 //       'JUNK' -> 'odml' 'dmlh' placeholder
 //     LIST 'INFO' <metadata>            (optional)
 //     'JUNK' <padding>                  (1016 bytes by default)
+//     'JUNK' <alignment>                (optional, `movi_alignment`)
 //     LIST 'movi'
 //       '##dc' <compressed video> / '##wb' <audio>
+//     'JUNK' <alignment>                (optional, `movi_alignment`)
 //     'idx1' <index>
+//
+// `movi_alignment` pads the movi LIST and the idx1 index to a byte boundary
+// (2048 for DVD/optical authoring). It defaults to 0, which is FFmpeg's
+// behavior: plain FFmpeg writes no alignment JUNK.
 //
 // The hdrl/movi/idx1 list sizes and the avih/strh frame counters are patched
 // through the seekable BufferedIo, exactly like FFmpeg's `ff_end_tag()` and
@@ -160,6 +166,8 @@ struct AviMuxer {
     reserve_index_space: u32,
     write_channel_mask: bool,
     flipped_raw_rgb: bool,
+    /// Byte boundary for the movi LIST and idx1 padding (0 disables it).
+    movi_alignment: u32,
     io_seekable: bool,
     header_written: bool,
 }
@@ -181,6 +189,7 @@ impl AviMuxer {
             // FFmpeg's defaults: write_channel_mask = 1, flipped_raw_rgb = 0.
             write_channel_mask: true,
             flipped_raw_rgb: false,
+            movi_alignment: 0,
             io_seekable: false,
             header_written: false,
         }
@@ -349,6 +358,33 @@ impl AviMuxer {
         Ok(())
     }
 
+    /// Pad with a `JUNK` chunk so the next chunk starts at a
+    /// `movi_alignment`-byte boundary. FFmpeg has no such option; it is meant
+    /// for DVD/optical authoring, where the movi payload and the index should
+    /// start on a sector boundary. Disabled when `movi_alignment` is 0.
+    fn write_alignment_padding(&self, io: &mut BufferedIo) -> Result<()> {
+        let alignment = u64::from(self.movi_alignment);
+        if alignment == 0 {
+            return Ok(());
+        }
+        let pos = io.tell()?;
+        // The JUNK header is 8 bytes; `end_tag` keeps its payload even.
+        let padding = (alignment - (pos + 8) % alignment) % alignment;
+        if padding == 0 {
+            return Ok(());
+        }
+        let start = start_tag(io, b"JUNK")?;
+        // Chunked so a large alignment does not allocate the whole filler.
+        let zeros = [0u8; 1024];
+        let mut remaining = padding;
+        while remaining > 0 {
+            let n = remaining.min(zeros.len() as u64) as usize;
+            io.write_bytes(&zeros[..n])?;
+            remaining -= n as u64;
+        }
+        end_tag(io, start)
+    }
+
     /// `write_skip_frames()`: pad gaps in the DTS sequence of a stream with
     /// empty chunks so the AVI frame counter stays in sync with the DTS.
     fn write_skip_frames(
@@ -397,6 +433,7 @@ impl AviMuxer {
             end_tag(io, self.movi_list)?;
 
             if self.riff_id == 1 {
+                self.write_alignment_padding(io)?;
                 self.write_idx1(io)?;
             }
 
@@ -522,6 +559,56 @@ fn end_tag(io: &mut BufferedIo, start: u64) -> Result<()> {
     pos = (pos + 1) & !1;
     io.seek(pos)?;
     Ok(())
+}
+
+/// Write the `vprp` video properties header (avienc.c:512-563).
+///
+/// `au_scale`/`au_byterate` are the values written to strh; FFmpeg derives the
+/// frame rate from `st->time_base`, which the AVI muxer has just set to
+/// `au_scale/au_byterate`.
+fn write_vprp(
+    io: &mut BufferedIo,
+    par: &CodecParameters,
+    stream: &Stream,
+    au_scale: i64,
+    au_byterate: i64,
+) -> Result<()> {
+    let vprp = start_tag(io, b"vprp")?;
+
+    // dar = sample_aspect_ratio * (width / height), reduced to 16-bit parts.
+    let mut dar = stream.sample_aspect_ratio * Rational::new(par.width as i32, par.height as i32);
+    dar.reduce(0xFFFF);
+    // Field order is not modeled, so every frame is progressive.
+    let fields: u32 = 1;
+
+    io.write_u32le(0)?; // video format = unknown
+    io.write_u32le(0)?; // video standard = unknown
+    // TODO: should be avg_frame_rate, as in FFmpeg.
+    let frame_rate = if au_scale > 0 {
+        (2 * au_byterate + au_scale - 1) / (2 * au_scale)
+    } else {
+        0
+    };
+    io.write_u32le(frame_rate as u32)?;
+    io.write_u32le(par.width)?; // frame width in pixels
+    io.write_u32le(par.height)?; // frame height in pixels
+    io.write_u16le(dar.den as u16)?; // aspect denominator
+    io.write_u16le(dar.num as u16)?; // aspect numerator
+    io.write_u32le(par.width)?; // frame width
+    io.write_u32le(par.height)?; // frame height
+    io.write_u32le(fields)?; // fields per frame
+    for _ in 0..fields {
+        io.write_u32le(par.height / fields)?; // compressed bitmap height
+        io.write_u32le(par.width)?; // compressed bitmap width
+        io.write_u32le(par.height / fields)?; // valid bitmap height
+        io.write_u32le(par.width)?; // valid bitmap width
+        io.write_u32le(0)?; // valid bitmap X offset
+        io.write_u32le(0)?; // valid bitmap Y offset
+        io.write_u32le(0)?; // valid X offset in T
+        io.write_u32le(0)?; // valid Y start line
+    }
+
+    end_tag(io, vprp)
 }
 
 /// `ff_riff_write_info_tag()`.
@@ -724,6 +811,16 @@ impl Muxer for AviMuxer {
 
             let indx_start = self.write_odml_master(io, i)?;
             self.streams[i].indx_start = indx_start;
+
+            // Video properties header, only for video streams with a known
+            // sample aspect ratio.
+            if par.media_type == MediaType::Video
+                && stream.sample_aspect_ratio.num > 0
+                && stream.sample_aspect_ratio.den > 0
+            {
+                write_vprp(io, par, stream, au_scale, au_byterate)?;
+            }
+
             end_tag(io, list2)?;
         }
 
@@ -746,6 +843,9 @@ impl Muxer for AviMuxer {
             io.write_bytes(&vec![0u8; padding.next_multiple_of(4) as usize])?;
             end_tag(io, list2)?;
         }
+
+        // Optional sector alignment of the movi payload (movi_alignment).
+        self.write_alignment_padding(io)?;
 
         self.movi_list = start_tag(io, b"LIST")?;
         io.write_bytes(b"movi")?;
@@ -778,6 +878,7 @@ impl Muxer for AviMuxer {
 
         if self.riff_id == 1 {
             end_tag(io, self.movi_list)?;
+            self.write_alignment_padding(io)?;
             self.write_idx1(io)?;
             end_tag(io, self.riff_start)?;
         } else {
@@ -832,6 +933,15 @@ impl Muxer for AviMuxer {
             }
             "write_channel_mask" => self.write_channel_mask = parse_bool(value)?,
             "flipped_raw_rgb" => self.flipped_raw_rgb = parse_bool(value)?,
+            "movi_alignment" => {
+                let alignment: u32 = value.parse().map_err(|_| Error::InvalidArgument)?;
+                // JUNK chunks are even-sized, so only even boundaries are
+                // reachable; 0 disables the padding.
+                if alignment & 1 != 0 {
+                    return Err(Error::InvalidArgument);
+                }
+                self.movi_alignment = alignment;
+            }
             _ => {}
         }
         if let Some(option) = self.options.iter_mut().find(|(k, _)| k == key) {
