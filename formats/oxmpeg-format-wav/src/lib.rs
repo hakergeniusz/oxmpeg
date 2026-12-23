@@ -172,25 +172,43 @@ impl WavFmt {
     }
 }
 
-/// Whether `layout` is FFmpeg's native mono or stereo layout, the layouts
-/// `ff_put_wav_header()` compares against before choosing
-/// WAVEFORMATEXTENSIBLE.
-fn is_native_mono_or_stereo(layout: &ChannelLayout) -> bool {
+/// `ff_put_wav_header()`'s layout clause for WAVEFORMATEXTENSIBLE: only a
+/// NATIVE layout that is neither mono nor stereo forces the extension.
+fn native_layout_needs_extension(layout: &ChannelLayout) -> bool {
     layout.order == ChannelOrder::Native
-        && ((layout.nb_channels == 1 && layout.channels == [Channel::FrontCenter])
+        && !((layout.nb_channels == 1 && layout.channels == [Channel::FrontCenter])
             || (layout.nb_channels == 2
                 && layout.channels == [Channel::FrontLeft, Channel::FrontRight]))
 }
 
 /// The WAVEFORMATEXTENSIBLE `dwChannelMask` for a native layout: one bit per
-/// channel, using FFmpeg's AVChannel bit positions.
-fn layout_channel_mask(layout: &ChannelLayout) -> u32 {
+/// channel, using FFmpeg's AVChannel bit positions. The mask is 64-bit like
+/// `AVChannelLayout.u.mask`; only its low 32 bits are ever written.
+fn layout_channel_mask(layout: &ChannelLayout) -> u64 {
     if layout.order != ChannelOrder::Native {
         return 0;
     }
-    layout.channels.iter().fold(0u32, |mask, channel| {
-        mask | 1u32 << (*channel as i32 as u32)
+    layout.channels.iter().fold(0u64, |mask, channel| {
+        // Channel positions past bit 63 (and malformed negative values)
+        // contribute no bit instead of panicking on an overflowing shift.
+        let bit = 1u64.checked_shl(*channel as i32 as u32).unwrap_or(0);
+        mask | bit
     })
+}
+
+/// riffenc.c's `bytespersec` switch: only these PCM codecs use
+/// `sample_rate * blkalign`; every other codec (alaw, mulaw, big-endian PCM)
+/// falls back to `bit_rate / 8`.
+fn byte_rate_follows_sample_rate(codec_id: CodecId) -> bool {
+    matches!(
+        codec_id,
+        CodecId::PcmU8
+            | CodecId::PcmS16le
+            | CodecId::PcmS24le
+            | CodecId::PcmS32le
+            | CodecId::PcmF32le
+            | CodecId::PcmF64le
+    )
 }
 
 /// Build the `fmt ` payload like `ff_put_wav_header()` (riffenc.c): PCM keeps
@@ -213,7 +231,13 @@ fn build_wav_fmt(
         channels * (bits_per_sample / 8)
     };
     let sample_rate = params.sample_rate;
-    let byte_rate = sample_rate * u32::from(block_align);
+    // riffenc.c trusts the codec's bit rate for alaw/mulaw and the
+    // big-endian PCM variants it has no constant for.
+    let byte_rate = if byte_rate_follows_sample_rate(params.codec_id) {
+        sample_rate * u32::from(block_align)
+    } else {
+        (params.bit_rate / 8) as u32
+    };
     let base = WavFmt {
         format_tag: codec_tag,
         channels,
@@ -230,7 +254,7 @@ fn build_wav_fmt(
     }
 
     // ff_put_wav_header()'s `waveformatextensible` condition.
-    let extensible = !is_native_mono_or_stereo(&params.channel_layout)
+    let extensible = native_layout_needs_extension(&params.channel_layout)
         || sample_rate > 48000
         || (bits_per_sample > 16 && codec_tag != WAVE_FORMAT_IEEE_FLOAT);
 
@@ -243,18 +267,24 @@ fn build_wav_fmt(
     }
 
     let mask = layout_channel_mask(&params.channel_layout);
-    let mask = if mask < 0x40000 { mask } else { 0 };
+    // ff_put_wav_header() zeroes masks at or above 0x40000 at normal
+    // strictness; the 64-bit mask is only ever written as 32 bits.
+    let mask = if mask < 0x40000 { mask as u32 } else { 0 };
     let mut extension = Vec::with_capacity(22);
     if big_endian {
         // RIFX: the demuxer reads every WAVEFORMATEXTENSIBLE field
-        // big-endian, so the extension follows the rest of the header. The
-        // SubFormat GUID keeps its byte-string tail; only Data1..Data3 swap.
+        // big-endian, so the extension follows the rest of the header.
         extension.extend_from_slice(&bits_per_sample.to_be_bytes()); // wValidBitsPerSample
         extension.extend_from_slice(&mask.to_be_bytes()); // dwChannelMask
-        extension.extend_from_slice(&u32::from(codec_tag).to_be_bytes());
+        // SubFormat GUID. parse_waveformatex() matches the 12-byte base GUID
+        // tail byte for byte and reads the codec tag with AV_RB16() in RIFX,
+        // so the tag sits big-endian in the first two bytes and the standard
+        // tail follows at offset 4.
+        extension.extend_from_slice(&codec_tag.to_be_bytes());
         extension.extend_from_slice(&0u16.to_be_bytes());
-        extension.extend_from_slice(&0x0010u16.to_be_bytes());
-        extension.extend_from_slice(&[0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
+        extension.extend_from_slice(&[
+            0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+        ]);
     } else {
         extension.extend_from_slice(&bits_per_sample.to_le_bytes()); // wValidBitsPerSample
         // dwChannelMask, zeroed for masks FFmpeg does not write at normal
@@ -430,11 +460,21 @@ impl Muxer for WavMuxer {
 
         // wav_write_header() writes a fact chunk for every non-PCM stream on
         // a seekable output; the sample count is patched by the trailer.
+        // RIFX stores the chunk size and the count big-endian, like every
+        // other integer in the file.
         self.fact_pos = if self.codec_tag != WAVE_FORMAT_PCM && io.is_seekable() {
             io.write_bytes(b"fact")?;
-            io.write_u32le(4)?;
+            if self.big_endian {
+                io.write_u32be(4)?;
+            } else {
+                io.write_u32le(4)?;
+            }
             let pos = io.tell()?;
-            io.write_u32le(0)?;
+            if self.big_endian {
+                io.write_u32be(0)?;
+            } else {
+                io.write_u32le(0)?;
+            }
             Some(pos)
         } else {
             None
@@ -502,11 +542,16 @@ impl Muxer for WavMuxer {
 
         if let Some(fact_pos) = self.fact_pos {
             io.seek(fact_pos)?;
-            if rf64 || (self.rf64 == Rf64Mode::Auto && samples > u64::from(u32::MAX)) {
+            let count = if rf64 || (self.rf64 == Rf64Mode::Auto && samples > u64::from(u32::MAX)) {
                 rf64 = true;
-                io.write_u32le(u32::MAX)?;
+                u32::MAX
             } else {
-                io.write_u32le(samples as u32)?;
+                samples as u32
+            };
+            if self.big_endian {
+                io.write_u32be(count)?;
+            } else {
+                io.write_u32le(count)?;
             }
         }
 
