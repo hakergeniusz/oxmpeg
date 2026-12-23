@@ -2683,7 +2683,7 @@ fn select_streams(
         let channel_source = map_channel_source(channel_maps, file)?;
 
         if !file_maps.is_empty() {
-            for target in file_maps.iter().copied() {
+            for target in file_maps.iter() {
                 match target {
                     MapTarget::Video { index, .. } => {
                         if opts.video_disabled {
