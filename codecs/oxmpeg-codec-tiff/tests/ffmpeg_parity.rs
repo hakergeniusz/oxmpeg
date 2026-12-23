@@ -20,8 +20,8 @@ use oxmpeg_codec_tiff::decode_tiff;
 use oxmpeg_core::frame::{Frame, FrameData, VideoFrameData};
 use oxmpeg_core::pixel_format::PixelFormat;
 
-const WIDTH: u32 = 64;
-const HEIGHT: u32 = 48;
+const WIDTH: u32 = 63;
+const HEIGHT: u32 = 45;
 
 fn tmp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join("oxmpeg-tiff-parity").join(name);
@@ -102,10 +102,10 @@ fn ffmpeg_pix_fmt(format: PixelFormat) -> &'static str {
 }
 
 /// Per-plane (bytes per rawvideo row, rows) written by FFmpeg for `format`
-/// at WIDTH x HEIGHT; rawvideo packs the planes back to back.
-fn ffmpeg_plane_layout(format: PixelFormat) -> Vec<(usize, usize)> {
-    let w = WIDTH as usize;
-    let h = HEIGHT as usize;
+/// at `width` x `height`; rawvideo packs the planes back to back.
+fn ffmpeg_plane_layout(format: PixelFormat, width: u32, height: u32) -> Vec<(usize, usize)> {
+    let w = width as usize;
+    let h = height as usize;
     match format {
         PixelFormat::Yuv444p => vec![(w, h), (w, h), (w, h)],
         PixelFormat::Yuv422p => vec![(w, h), (w.div_ceil(2), h), (w.div_ceil(2), h)],
@@ -121,13 +121,13 @@ fn ffmpeg_plane_layout(format: PixelFormat) -> Vec<(usize, usize)> {
             (w.div_ceil(4), h.div_ceil(4)),
             (w.div_ceil(4), h.div_ceil(4)),
         ],
-        _ => vec![(ffmpeg_row_bytes(format), h)],
+        _ => vec![(ffmpeg_row_bytes(format, width), h)],
     }
 }
 
-/// Bytes per rawvideo row written by FFmpeg for a packed `format` at WIDTH.
-fn ffmpeg_row_bytes(format: PixelFormat) -> usize {
-    let w = WIDTH as usize;
+/// Bytes per rawvideo row written by FFmpeg for a packed `format`.
+fn ffmpeg_row_bytes(format: PixelFormat, width: u32) -> usize {
+    let w = width as usize;
     match format {
         PixelFormat::MonoBlack => w.div_ceil(8),
         PixelFormat::Pal8 | PixelFormat::Gray8 => w,
@@ -142,7 +142,7 @@ fn ffmpeg_row_bytes(format: PixelFormat) -> usize {
 }
 
 fn check_frames_equal(our: &VideoFrameData, theirs: &[u8], case: &str) {
-    let layout = ffmpeg_plane_layout(our.format);
+    let layout = ffmpeg_plane_layout(our.format, our.width, our.height);
     // rawvideo for PAL8 appends the 256-entry palette after the index plane.
     let palette_len = if our.format == PixelFormat::Pal8 {
         256 * 4
@@ -463,9 +463,15 @@ fn decodes_ffmpeg_fax_tiffs_bit_exactly() {
     ]);
     assert!(ok, "failed to render the monochrome TIFF");
     let mut checked = 0;
-    for (label, algo) in [("g3-1d", "g3"), ("g3-2d", "g3:2d"), ("g4", "g4")] {
+    let variants: [(&str, &[&str]); 4] = [
+        ("g3-1d", &["-c", "g3"]),
+        ("g3-2d", &["-c", "g3:2d"]),
+        ("g4", &["-c", "g4"]),
+        ("g4-lsb2msb", &["-c", "g4", "-f", "lsb2msb"]),
+    ];
+    for (label, args) in variants {
         let out = Command::new("tiffcp")
-            .args(["-c", algo])
+            .args(args)
             .arg(&mono)
             .arg(&fax)
             .output()
@@ -483,5 +489,5 @@ fn decodes_ffmpeg_fax_tiffs_bit_exactly() {
         check_frames_equal(v, &theirs, label);
         checked += 1;
     }
-    assert_eq!(checked, 3);
+    assert_eq!(checked, 4);
 }
