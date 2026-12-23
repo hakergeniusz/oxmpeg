@@ -1440,11 +1440,12 @@ mod tests {
     /// Parse the loop filter level the encoder signalled for one packet.
     fn signalled_filter_level(data: &[u8], width: u32, height: u32) -> u8 {
         use oxmpeg_codec_vp8::header::{decode_frame_header, initial_probabilities};
-        use oxmpeg_codec_vp8::types::LfDelta;
+        use oxmpeg_codec_vp8::types::{LfDelta, Segmentation};
         decode_frame_header(
             data,
             &initial_probabilities(),
             &LfDelta::default(),
+            &Segmentation::default(),
             width,
             height,
         )

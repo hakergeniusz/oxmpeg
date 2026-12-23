@@ -290,9 +290,15 @@ mod tests {
             let mut c = BoolEncoder::new();
             write_header(&mut c, 32, level);
             let frame = assemble_frame(64, 48, &c.finish(), &[0u8; 8]);
-            let parsed =
-                decode_frame_header(&frame, &initial_probabilities(), &LfDelta::default(), 0, 0)
-                    .expect("header parses");
+            let parsed = decode_frame_header(
+                &frame,
+                &initial_probabilities(),
+                &LfDelta::default(),
+                &Segmentation::default(),
+                0,
+                0,
+            )
+            .expect("header parses");
             assert_eq!(parsed.info.filter_level, level);
             assert!(!parsed.info.filter_simple);
 
@@ -303,6 +309,7 @@ mod tests {
                 &frame,
                 &initial_probabilities(),
                 &LfDelta::default(),
+                &Segmentation::default(),
                 64,
                 48,
             )
