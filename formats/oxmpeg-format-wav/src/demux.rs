@@ -27,7 +27,7 @@ use oxmpeg_format::io::{BufferedIo, read_tag};
 use oxmpeg_format::registry::DemuxerFactory;
 use tracing::debug;
 
-use crate::{DISP_KEY, encode_hex};
+use crate::{DISP_KEY, INST_KEY, encode_hex};
 
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_ADPCM: u16 = 0x0002;
@@ -60,6 +60,11 @@ pub(crate) const W64_GUID_DATA: [u8; 16] = [
     b'd', b'a', b't', b'a', 0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
 ];
 
+/// Largest `inst` chunk we buffer. The chunk is 7 bytes (baseNote, detune,
+/// gain, lowNote, highNote, lowVelocity, highVelocity), so this only guards
+/// against a malformed size field.
+const MAX_INST_CHUNK: u64 = 1 << 20;
+
 /// Chunk kinds the demuxer reacts to, shared by RIFF and Wave64.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChunkKind {
@@ -67,6 +72,7 @@ enum ChunkKind {
     Data,
     Fact,
     Disp,
+    Inst,
     Other,
 }
 
@@ -609,8 +615,9 @@ impl Demuxer for WavDemuxer {
         let mut got_fmt = false;
         let mut data_size: u64 = ds64_data_size;
         let mut got_data = false;
-        // Container metadata: chunks such as `DISP` can sit before or after the
-        // audio payload in RF64 files, so they are collected here.
+        // Container metadata: chunks such as `DISP` or `inst` can sit before
+        // or after the audio payload in RF64 files, so they are collected
+        // here.
         let mut metadata = Metadata::new();
 
         loop {
@@ -658,6 +665,7 @@ impl Demuxer for WavDemuxer {
                     b"data" => ChunkKind::Data,
                     b"fact" => ChunkKind::Fact,
                     b"DISP" => ChunkKind::Disp,
+                    b"inst" => ChunkKind::Inst,
                     _ => ChunkKind::Other,
                 };
                 (
@@ -742,6 +750,16 @@ impl Demuxer for WavDemuxer {
                 // after data.
                 if !(rf64 && io.is_seekable() && (!bw64 || raw_size != 0)) {
                     break;
+                }
+            } else if kind == ChunkKind::Inst {
+                // FFmpeg's wav_read_header() skips `inst` as an unknown chunk;
+                // oxmpeg keeps the first one verbatim (hex in metadata) so the
+                // muxer can restore the instrument definition.
+                if metadata.get(INST_KEY).is_none()
+                    && payload_size <= MAX_INST_CHUNK
+                    && let Ok(data) = io.read_bytes(payload_size as usize)
+                {
+                    metadata.set(INST_KEY, encode_hex(&data));
                 }
             } else if kind == ChunkKind::Fact && sample_count == 0 {
                 if self.w64 {

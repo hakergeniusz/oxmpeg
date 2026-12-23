@@ -27,6 +27,12 @@ const WAVE_FORMAT_MULAW: u16 = 0x0007;
 /// byte for byte.
 pub(crate) const DISP_KEY: &str = "DISP";
 
+/// Metadata key carrying the raw payload of an `inst` instrument chunk as
+/// lowercase hex. FFmpeg's WAV demuxer ignores `inst` entirely, so oxmpeg
+/// keeps the bytes verbatim and re-emits them on mux: the instrument
+/// definition survives a demux/mux round trip byte for byte.
+pub(crate) const INST_KEY: &str = "inst";
+
 /// Lowercase hex encoding, used to carry binary chunk payloads through the
 /// string-typed [`oxmpeg_core::metadata::Metadata`] container.
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
@@ -148,6 +154,9 @@ struct WavMuxer {
     /// with real data instead of faking `data_size`.
     #[cfg(test)]
     rf64_threshold: u64,
+    /// Raw payload of an `inst` instrument chunk, re-emitted verbatim
+    /// before the data chunk when set.
+    inst: Option<Vec<u8>>,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -166,6 +175,7 @@ impl WavMuxer {
             disp: None,
             #[cfg(test)]
             rf64_threshold: u64::from(u32::MAX),
+            inst: None,
             options: Vec::new(),
         }
     }
@@ -256,6 +266,14 @@ impl Muxer for WavMuxer {
         // chunks and never overlaps the RF64 auto-mode rewrite region.
         if let Some(disp) = &self.disp {
             write_chunk(io, b"DISP", disp)?;
+        }
+
+        // Instrument chunk (MIDI note/velocity mapping), captured from the
+        // input and kept verbatim. FFmpeg's WAV muxer has no equivalent, so
+        // this is an oxmpeg-only passthrough; it goes before data like other
+        // header chunks and never overlaps the RF64 auto-mode rewrite region.
+        if let Some(inst) = &self.inst {
+            write_chunk(io, b"inst", inst)?;
         }
 
         // data chunk header
@@ -374,6 +392,11 @@ impl Muxer for WavMuxer {
             // The demuxer stores the raw chunk payload as hex; anything else
             // is rejected rather than silently muxing garbage.
             self.disp = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
+        }
+        if key.eq_ignore_ascii_case(INST_KEY) {
+            // The demuxer stores the raw chunk payload as hex; anything else
+            // is rejected rather than silently muxing garbage.
+            self.inst = Some(decode_hex(value).ok_or(Error::InvalidArgument)?);
         }
         Ok(())
     }
