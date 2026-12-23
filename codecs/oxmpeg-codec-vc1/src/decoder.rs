@@ -7,14 +7,15 @@
 //! `Yuv420p` frames (bitplanes, MB/block VLC, DC/AC prediction, 8x8
 //! integer transform, overlap smoothing, and the in-loop deblocking
 //! filter when entry/sequence `loop_filter` is set) and queued for
-//! `receive_frame()`. Everything else - P/B pictures, interlaced or
-//! field pictures, sliced pictures, intrax8 (`x8_type`), the Simple/Main
-//! non-fasttx simple-IDCT path and range mapping - is
-//! clean-unsupported: no frame is queued and
-//! no pixels are fabricated, so `receive_frame()` returns
-//! `Error::Again` for those pictures. P pictures decode through
-//! `inter::decode_p_frame` with the previous picture as reference.
-//! This mirrors FFmpeg's
+//! `receive_frame()`. Advanced sliced pictures (a FRAME segment plus
+//! SLICE segments in one access unit, each decoding an MB-row range and
+//! optionally re-parsing the picture header) are decoded range by range.
+//! Everything else - B pictures, interlaced or field pictures, intrax8
+//! (`x8_type`), the Simple/Main non-fasttx simple-IDCT path and range
+//! mapping - is clean-unsupported: no frame is queued and no pixels are
+//! fabricated, so `receive_frame()` returns `Error::Again` for those
+//! pictures. P pictures decode through `inter::decode_p_frame` with the
+//! previous picture as reference. This mirrors FFmpeg's
 //! `vc1_decode_frame()` split in `vc1dec.c` / `vc1.c`, where header
 //! parsing precedes MB decoding (`vc1_decode_i_blocks{,_adv}`).
 
@@ -38,9 +39,10 @@ use crate::headers::{
     parse_entry_point, parse_extradata, parse_frame_header_adv, parse_frame_header_simple_main,
     parse_sequence_header, parse_wmv3_extradata,
 };
-use crate::inter::{IntensityState, RefFrame, decode_p_frame, ref_from_frame};
+use crate::inter::{IntensityState, PPicture, RefFrame, decode_p_frame, ref_from_frame};
+use crate::intra::IntraPicture;
 use crate::startcode::{
-    CODE_ENTRYPOINT, CODE_FIELD, CODE_FRAME, CODE_SEQHDR, CODE_SLICE, split_markers,
+    CODE_ENTRYPOINT, CODE_FIELD, CODE_FRAME, CODE_SEQHDR, CODE_SLICE, Segment, split_markers,
     unescape_buffer,
 };
 
@@ -336,24 +338,202 @@ impl Vc1Decoder {
         Ok(())
     }
 
+    /// MB row range of slice `i` in an AU: rows from the previous slice's
+    /// `mby_start` (0 for the frame segment) to this slice's, wrapping
+    /// modulo the picture height as `vc1_decode_frame` does.
+    pub(crate) fn slice_range(starts: &[usize], i: usize, mb_h: usize) -> (usize, usize) {
+        let mb_h = mb_h.max(1);
+        let start = if i == 0 { 0 } else { starts[i - 1] % mb_h };
+        let end = if i == starts.len() {
+            mb_h
+        } else {
+            (starts[i] % mb_h).min(mb_h)
+        };
+        (start, end)
+    }
+
+    /// Decode one Advanced access unit: a FRAME segment plus its SLICE
+    /// segments (`vc1_decode_frame` in `vc1dec.c`, software path). Each
+    /// slice decodes the MB rows from the previous slice's `mby_start` up
+    /// to its own, re-parsing the picture header when the slice sets
+    /// `pic_header_flag`.
+    fn decode_au(&mut self, segs: &[Segment], data: &[u8]) -> Result<()> {
+        let (ctx, w, h) = self.frame_context()?;
+        let seq = self.seq.clone().ok_or(Error::InvalidData)?;
+        let raw = unescape_buffer(&data[segs[0].start..segs[0].end]);
+        let mut br = BitReader::new(&raw);
+        let mut fh =
+            parse_frame_header_adv(&mut br, &ctx, false, false, 0, FrameCodingMode::Progressive)?;
+        self.update_ic_and_rnd(&mut fh, ctx.profile == Profile::Advanced);
+        self.last_frame_header = Some(fh.clone());
+        let mb_h = (h as usize).div_ceil(16);
+        // Unescaped slice payloads: `mby_start` (9 bits), then MB data
+        // with an optional re-parsed picture header.
+        let mut slices: Vec<(usize, Vec<u8>)> = Vec::with_capacity(segs.len() - 1);
+        for seg in &segs[1..] {
+            let raw = unescape_buffer(&data[seg.start..seg.end]);
+            let mut sbr = BitReader::new(&raw);
+            let mby = sbr.read_bits(9)? as usize;
+            slices.push((mby, raw));
+        }
+        let starts: Vec<usize> = slices.iter().map(|s| s.0).collect();
+        match fh.picture_type {
+            PictureType::I | PictureType::Bi => {
+                if !self.intra_supported(&fh, &ctx) {
+                    return Ok(());
+                }
+                if !slices.is_empty() && ctx.loop_filter {
+                    // The intra loop filter runs as a whole-picture
+                    // post-pass here; FFmpeg's per-MB trailing filter
+                    // touches slice-boundary rows that are not decoded
+                    // yet, so a loop-filtered sliced picture is not
+                    // bit-exact (measured on SA10091 AU0: 6 rows off).
+                    // Stay clean-unsupported until the per-MB port
+                    // lands (M4); no pixels are fabricated.
+                    self.unsupported_pictures += 1;
+                    return Ok(());
+                }
+                let mut pic = IntraPicture::new(&fh, &ctx, w, h)?;
+                for i in 0..=slices.len() {
+                    if i > 0 && slices[i - 1].0 >= mb_h {
+                        // "Slice starts beyond picture boundary": skip.
+                        continue;
+                    }
+                    let (start, end) = Self::slice_range(&starts, i, mb_h);
+                    if end <= start {
+                        continue;
+                    }
+                    if i == 0 {
+                        pic.decode_rows(&mut br, start, end)?;
+                    } else {
+                        let mut sbr = BitReader::new(&slices[i - 1].1);
+                        let _ = sbr.read_bits(9)?;
+                        if sbr.read_flag()? {
+                            let hdr = parse_frame_header_adv(
+                                &mut sbr,
+                                &ctx,
+                                false,
+                                true,
+                                0,
+                                FrameCodingMode::Progressive,
+                            )?;
+                            if hdr.picture_type != fh.picture_type {
+                                return Err(Error::InvalidData);
+                            }
+                            pic.update_header(&hdr)?;
+                        }
+                        pic.decode_rows(&mut sbr, start, end)?;
+                    }
+                }
+                let mut frame = pic.finish(&fh, &ctx, &seq, w, h)?;
+                frame.pts = self.cur_pts;
+                frame.pkt_dts = self.cur_dts;
+                frame.best_effort_timestamp = self.cur_pts;
+                frame.duration = self.cur_duration;
+                frame.time_base = self.time_base;
+                self.store_intra_reference(&frame, w, h)?;
+                self.frames.push_back(frame);
+            }
+            PictureType::P => {
+                if fh.p_frame_skipped {
+                    if let Some(r) = &self.last_ref {
+                        self.frames.push_back(crate::inter::tight_from_ref(r, w, h));
+                    }
+                    return Ok(());
+                }
+                if !self.p_supported(&fh, &ctx) {
+                    return Ok(());
+                }
+                let mb_w = (w as usize).div_ceil(16);
+                let mb_h2 = (h as usize).div_ceil(16);
+                let reference = match &self.last_ref {
+                    Some(r) if r.mb_w == mb_w && r.mb_h == mb_h2 => r,
+                    _ => {
+                        self.unsupported_pictures += 1;
+                        return Ok(());
+                    }
+                };
+                let rnd = fh.rnd.unwrap_or(false);
+                let mut pic = PPicture::new(&fh, &ctx, &seq, reference, w, h, rnd, &mut self.ic)?;
+                for i in 0..=slices.len() {
+                    if i > 0 && slices[i - 1].0 >= mb_h {
+                        continue;
+                    }
+                    let (start, end) = Self::slice_range(&starts, i, mb_h);
+                    if end <= start {
+                        continue;
+                    }
+                    if i == 0 {
+                        pic.decode_rows(&mut br, start, end)?;
+                    } else {
+                        let mut sbr = BitReader::new(&slices[i - 1].1);
+                        let _ = sbr.read_bits(9)?;
+                        if sbr.read_flag()? {
+                            let hdr = parse_frame_header_adv(
+                                &mut sbr,
+                                &ctx,
+                                false,
+                                true,
+                                0,
+                                FrameCodingMode::Progressive,
+                            )?;
+                            if hdr.picture_type != fh.picture_type {
+                                return Err(Error::InvalidData);
+                            }
+                            pic.update_header(&hdr, &mut self.ic)?;
+                        }
+                        pic.decode_rows(&mut sbr, start, end)?;
+                    }
+                }
+                let out = pic.finish(&fh, &seq, w, h);
+                self.last_ref = Some(out.padded);
+                self.frames.push_back(out.frame);
+            }
+            _ => self.unsupported_pictures += 1,
+        }
+        Ok(())
+    }
+
     fn parse_packet(&mut self, data: &[u8]) -> Result<()> {
         self.packets_parsed += 1;
         if data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 1 {
             // Advanced profile, start-code delimited (vc1dec.c scan loop).
             let segs = split_markers(data);
-            for (seg_idx, seg) in segs.iter().enumerate() {
-                let raw = unescape_buffer(&data[seg.start..seg.end]);
-                let mut br = BitReader::new(&raw);
+            let mut i = 0;
+            while i < segs.len() {
+                let seg = segs[i];
                 match seg.code {
                     CODE_SEQHDR => {
+                        let raw = unescape_buffer(&data[seg.start..seg.end]);
+                        let mut br = BitReader::new(&raw);
                         self.seq = Some(parse_sequence_header(&mut br)?);
+                        i += 1;
                     }
                     CODE_ENTRYPOINT => {
+                        let raw = unescape_buffer(&data[seg.start..seg.end]);
+                        let mut br = BitReader::new(&raw);
                         let seq = self.seq.clone().ok_or(Error::InvalidData)?;
                         self.entry = Some(parse_entry_point(&mut br, &seq)?);
+                        i += 1;
                     }
-                    CODE_FRAME | CODE_FIELD => {
-                        let (ctx, w, h) = self.frame_context()?;
+                    CODE_FRAME => {
+                        // A FRAME segment starts an AU; following SLICE
+                        // segments carry the rest of its MB rows.
+                        let mut j = i + 1;
+                        while j < segs.len() && segs[j].code == CODE_SLICE {
+                            j += 1;
+                        }
+                        self.decode_au(&segs[i..j], data)?;
+                        i = j;
+                    }
+                    CODE_FIELD => {
+                        // Interlaced/field pictures stay clean-unsupported
+                        // (vc1dec.c parses the second field with
+                        // second_field=1); the header is still parsed so
+                        // header errors are unchanged.
+                        let raw = unescape_buffer(&data[seg.start..seg.end]);
+                        let mut br = BitReader::new(&raw);
+                        let (ctx, _, _) = self.frame_context()?;
                         let fh = parse_frame_header_adv(
                             &mut br,
                             &ctx,
@@ -362,38 +542,11 @@ impl Vc1Decoder {
                             0,
                             FrameCodingMode::Progressive,
                         )?;
-                        let mut fh = fh;
-                        self.update_ic_and_rnd(&mut fh, ctx.profile == Profile::Advanced);
-                        self.last_frame_header = Some(fh.clone());
-                        // Sliced Advanced pictures (FRAME followed by
-                        // SLICE segments in the same AU) are not decoded
-                        // yet: FFmpeg collects the slices and decodes
-                        // per MB-row range, re-parsing the picture
-                        // header at pic_header_flag slices (vc1dec.c).
-                        // Skip cleanly instead of decoding the FRAME
-                        // segment as if it held the whole picture.
-                        // CODE_FIELD segments carry the second field of
-                        // an interlaced picture; parsing it as a
-                        // progressive frame header misreads the field
-                        // bits (vc1dec.c parses it with second_field=1).
-                        // Field pictures stay clean-unsupported like the
-                        // first field; the header above is still parsed
-                        // so header errors are unchanged.
-                        let skip_decode = seg.code == CODE_FIELD
-                            || segs.get(seg_idx + 1).is_some_and(|s| s.code == CODE_SLICE);
-                        if skip_decode {
-                            self.unsupported_pictures += 1;
-                        } else {
-                            match fh.picture_type {
-                                PictureType::I | PictureType::Bi => {
-                                    self.decode_intra(&mut br, &fh, &ctx, w, h)?
-                                }
-                                PictureType::P => self.decode_p(&mut br, &fh, &ctx, w, h)?,
-                                _ => self.unsupported_pictures += 1,
-                            }
-                        }
+                        self.last_frame_header = Some(fh);
+                        self.unsupported_pictures += 1;
+                        i += 1;
                     }
-                    _ => {}
+                    _ => i += 1,
                 }
             }
             Ok(())
