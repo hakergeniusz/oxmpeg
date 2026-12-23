@@ -230,15 +230,29 @@ pub fn filter_level_for_mb(header: &HeaderInfo, mb: &MacroblockState) -> FilterS
     // wrap negative per-MB deltas into large filter strengths instead.
     filter_level = crate::header::av_clip_uintp2(filter_level, 6) as i32;
 
-    let mut interior_limit = filter_level;
-    if header.filter_sharpness != 0 {
-        interior_limit >>= (header.filter_sharpness as i32 + 3) >> 2;
-        interior_limit = interior_limit.min(9 - header.filter_sharpness as i32);
+    frame_filter_strength(filter_level as u8, header.filter_sharpness, mb)
+}
+
+/// Loop filter strength for one macroblock from an already resolved frame
+/// level and sharpness (no segmentation and no per-MB loop-filter deltas).
+///
+/// `filter_level_for_mb` reduces to this after applying the header's
+/// segmentation and delta adjustments; encoders that only signal a frame
+/// level can call it directly.
+pub fn frame_filter_strength(
+    filter_level: u8,
+    sharpness: u8,
+    mb: &MacroblockState,
+) -> FilterStrength {
+    let mut interior_limit = filter_level as i32;
+    if sharpness != 0 {
+        interior_limit >>= (sharpness as i32 + 3) >> 2;
+        interior_limit = interior_limit.min(9 - sharpness as i32);
     }
     interior_limit = interior_limit.max(1);
 
     FilterStrength {
-        filter_level: filter_level as u8,
+        filter_level,
         inner_limit: interior_limit as u8,
         inner_filter: !mb.skip || mb.mode == MODE_I4x4 || mb.mode == MVMODE_SPLIT,
     }
