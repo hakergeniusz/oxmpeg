@@ -16,10 +16,18 @@ use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::packet::Packet;
 
-fn fate_path(name: &str) -> PathBuf {
+fn fate_path_in(dir: &str, name: &str) -> PathBuf {
     PathBuf::from(std::env::var("FATE_SUITE").unwrap_or_else(|_| "./fate-suite".into()))
-        .join("hevc")
+        .join(dir)
         .join(name)
+}
+
+fn fate_path(name: &str) -> PathBuf {
+    fate_path_in("hevc", name)
+}
+
+fn fate_conformance_path(name: &str) -> PathBuf {
+    fate_path_in("hevc-conformance", name)
 }
 
 fn codec_params(extradata: Vec<u8>) -> oxmpeg_codec::decoder::CodecParameters {
@@ -68,6 +76,24 @@ fn framecrc_adler32(data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
+/// FFmpeg framecrc checksum over a decoded 8-bit 4:2:0 frame's visible pixels.
+fn video_framecrc(video: &oxmpeg_core::frame::VideoFrameData) -> u32 {
+    let w = video.width as usize;
+    let h = video.height as usize;
+    let mut raw = Vec::new();
+    for (plane, pw, ph) in [
+        (&video.planes[0], w, h),
+        (&video.planes[1], w / 2, h / 2),
+        (&video.planes[2], w / 2, h / 2),
+    ] {
+        for y in 0..ph {
+            let start = plane.offset + y * plane.linesize;
+            raw.extend_from_slice(&plane.buffer.data()[start..start + pw]);
+        }
+    }
+    framecrc_adler32(&raw)
+}
+
 /// Bitexec parity on a real FATE HEVC vector (16x16, 8-bit 4:2:0). FFmpeg's
 /// `ffmpeg -bitexact -i frame-packing-persistence.hevc -f framecrc -` reports
 /// `0x29e05000` for each of its eight frames.
@@ -98,21 +124,8 @@ fn hevc_bitexact_frame_packing_persistence() {
         match decoder.receive_frame() {
             Ok(frame) => {
                 if let Some(video) = frame.video() {
-                    let w = video.width as usize;
-                    let h = video.height as usize;
-                    let mut raw = Vec::new();
-                    for (plane, pw, ph) in [
-                        (&video.planes[0], w, h),
-                        (&video.planes[1], w / 2, h / 2),
-                        (&video.planes[2], w / 2, h / 2),
-                    ] {
-                        for y in 0..ph {
-                            let start = plane.offset + y * plane.linesize;
-                            raw.extend_from_slice(&plane.buffer.data()[start..start + pw]);
-                        }
-                    }
                     assert_eq!(
-                        framecrc_adler32(&raw),
+                        video_framecrc(video),
                         0x29e0_5000,
                         "frame {frames} does not match FFmpeg framecrc"
                     );
@@ -343,4 +356,52 @@ fn hevc_decoder_decodes_fate_vectors() {
         checked += 1;
     }
     oxmpeg_fate::skip_if_no_samples!(checked, "HEVC decode");
+}
+
+/// Scaling-list parity on a vector whose SPS carries fully explicit scaling
+/// matrices (`SLIST_A_Sony_4.bit`, 832x480 8-bit 4:2:0, PPS scaling absent).
+/// FFmpeg's framecrc for the first two frames is 0xbd0eb43e and 0x4c3a98b5:
+/// frame 0 is intra (matrices 0-2) and frame 1 inter (matrices 3-5). Ignoring
+/// the lists changes both checksums, so this pins dequant matrix selection,
+/// DC handling and the diagonal-scan positions.
+#[test]
+fn hevc_scaling_lists_bitexact() {
+    let data = match std::fs::read(fate_conformance_path("SLIST_A_Sony_4.bit")) {
+        Ok(d) => d,
+        Err(_) => return, // sample not installed in this shard
+    };
+    let mut decoder = match DecoderBuilder::new(codec_params(data.clone())).open() {
+        Ok(d) => d,
+        Err(e) => panic!("failed to open HEVC decoder: {e}"),
+    };
+    let expected = [0xbd0e_b43e, 0x4c3a_98b5];
+    let mut frames = 0usize;
+    'outer: for nal in oxmpeg_codec_hevc_ps::annex_b_split(&data) {
+        let mut nal_data = Vec::with_capacity(nal.len() + 3);
+        nal_data.extend_from_slice(&[0, 0, 1]);
+        nal_data.extend_from_slice(nal);
+        let mut packet = Packet::from_slice(&nal_data);
+        packet.pts = 0;
+        let _ = decoder.send_packet(Some(&packet));
+        loop {
+            match decoder.receive_frame() {
+                Ok(frame) => {
+                    if let Some(video) = frame.video() {
+                        assert_eq!(
+                            video_framecrc(video),
+                            expected[frames],
+                            "frame {frames} disagrees with FFmpeg framecrc"
+                        );
+                        frames += 1;
+                        if frames == expected.len() {
+                            break 'outer;
+                        }
+                    }
+                }
+                Err(oxmpeg_core::Error::Again) | Err(oxmpeg_core::Error::Eof) => break,
+                Err(_) => break 'outer,
+            }
+        }
+    }
+    assert_eq!(frames, 2, "expected two bitexact frames");
 }
