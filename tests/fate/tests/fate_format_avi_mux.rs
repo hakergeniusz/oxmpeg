@@ -398,6 +398,84 @@ fn remux_roundtrip_preserves_streams() {
 }
 
 #[test]
+fn metadata_roundtrips_through_mux_and_demux() {
+    let tmp = TempDir::new("avi_mux_metadata");
+    let path = tmp.path("metadata.avi");
+
+    let mut streams = [mpeg4_stream(), pcm_stream()];
+    streams[0].metadata.set("title", "Camera");
+
+    let packets: Vec<Packet> = (0..2u8)
+        .flat_map(|i| {
+            let video = vec![i, i + 1, i + 2, i + 3];
+            let audio: Vec<u8> = (0..512).map(|j| (j as u8).wrapping_mul(i + 1)).collect();
+            [
+                packet(0, &video, i64::from(i)),
+                packet(1, &audio, i64::from(i) * 128),
+            ]
+        })
+        .collect();
+
+    let metadata: Vec<(String, String)> = [
+        ("title", "Hello"),
+        ("artist", "Someone"),
+        ("comment", "A comment"),
+        ("date", "2026-12-22"),
+    ]
+    .iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    let mut out =
+        OutputContext::create_with_options(&path, "avi", &streams, &[], &metadata).unwrap();
+    for p in &packets {
+        out.write_packet(p).unwrap();
+    }
+    out.finish().unwrap();
+
+    // The demuxer converts the on-disk fourccs back to the standard keys
+    // (avidec.c's metadata conversions), so the metadata survives the cycle.
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(input.metadata.get("title"), Some("Hello"));
+    assert_eq!(input.metadata.get("artist"), Some("Someone"));
+    assert_eq!(input.metadata.get("comment"), Some("A comment"));
+    assert_eq!(input.metadata.get("date"), Some("2026-12-22"));
+    assert_eq!(input.streams[0].metadata.get("title"), Some("Camera"));
+
+    // ffprobe reads the same tags: INAM/IART/ICMT/ICRD from LIST INFO and the
+    // `strn` stream name.
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "default=noprint_wrappers=1",
+            &path,
+        ])
+        .output()
+        .expect("failed to run ffprobe");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let text = String::from_utf8_lossy(&probe.stdout);
+    for expected in [
+        "TAG:title=Hello",
+        "TAG:artist=Someone",
+        "TAG:comment=A comment",
+        "TAG:date=2026-12-22",
+        "TAG:title=Camera",
+    ] {
+        assert!(
+            text.contains(expected),
+            "ffprobe output missing {expected}:\n{text}"
+        );
+    }
+}
+
+#[test]
 fn remux_fate_sample_roundtrips() {
     let Some(sample) = fate_sample("h264/ref_10.avi") else {
         eprintln!("FATE sample h264/ref_10.avi not available, skipping");
