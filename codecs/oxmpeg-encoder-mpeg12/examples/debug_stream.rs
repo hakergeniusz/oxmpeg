@@ -12,6 +12,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_encoder_mpeg12::Mpeg12Encoder;
+use oxmpeg_encoder_mpeg12::picture::{BORDER, YuvPicture};
 
 fn build_frame(width: usize, height: usize, y: &[u8], u: u8, v: u8) -> Frame {
     let (cw, ch) = (width / 2, height / 2);
@@ -58,6 +59,36 @@ fn decode(w: usize, h: usize, packet: &oxmpeg_core::packet::Packet) -> Vec<u8> {
     all
 }
 
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut sse = 0f64;
+    for (x, y) in a.iter().zip(b.iter()) {
+        let d = f64::from(*x) - f64::from(*y);
+        sse += d * d;
+    }
+    if sse == 0.0 {
+        return f64::INFINITY;
+    }
+    10.0 * (255.0 * 255.0 * a.len() as f64 / sse).log10()
+}
+
+/// Visible samples of a reconstruction, plane by plane, in decoder order.
+fn recon_bytes(pic: &YuvPicture, w: usize, h: usize) -> Vec<u8> {
+    let ch = if pic.chroma_y_shift { h / 2 } else { h };
+    let mut out = Vec::new();
+    for (data, stride, pw, ph) in [
+        (&pic.y, pic.stride, w, h),
+        (&pic.u, pic.uv_stride, w / 2, ch),
+        (&pic.v, pic.uv_stride, w / 2, ch),
+    ] {
+        for row in 0..ph {
+            let s = BORDER * stride + BORDER + row * stride;
+            out.extend_from_slice(&data[s..s + pw]);
+        }
+    }
+    out
+}
+
 fn run_case(name: &str, w: usize, h: usize, y: Vec<u8>, u: u8, v: u8, q: i32) {
     let frame = build_frame(w, h, &y, u, v);
     let mut b = EncoderBuilder::new(CodecId::Mpeg2video, MediaType::Video);
@@ -71,19 +102,18 @@ fn run_case(name: &str, w: usize, h: usize, y: Vec<u8>, u: u8, v: u8, q: i32) {
     enc.send_frame(Some(&frame)).unwrap();
     let pkt = enc.receive_packet().unwrap();
     let dec = decode(w, h, &pkt);
-    let recon = enc.reconstructed();
-    let recon_y = plane(
-        &recon.y,
-        oxmpeg_encoder_mpeg12::picture::BORDER * recon.stride
-            + oxmpeg_encoder_mpeg12::picture::BORDER,
-        recon.stride,
-        w,
-        h,
+    let recon = recon_bytes(enc.reconstructed(), w, h);
+    assert_eq!(
+        dec, recon,
+        "{name} q={q}: decoder output != encoder reconstruction"
     );
-    println!("== {name} q={q} bytes={}", pkt.data.data().len());
+    println!(
+        "== {name} q={q} bytes={} psnr_y={:.2}",
+        pkt.data.data().len(),
+        psnr(&y, &dec[..w * h])
+    );
     println!("src  {:?}", &y[..8]);
     println!("dec  {:?}", &dec[..8]);
-    println!("rec  {:?}", &recon_y[..8]);
     println!("src8 {:?}", &y[8..16]);
     println!("dec8 {:?}", &dec[8..16]);
     println!("u src {} dec {}", u, dec[w * h]);

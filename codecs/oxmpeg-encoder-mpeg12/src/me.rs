@@ -58,6 +58,9 @@ pub fn interp(plane: &[u8], stride: usize, x: isize, y: isize, fx: usize, fy: us
 /// displaced by the half-pel vector `(mx, my)` and starting at `(x, y)`.
 ///
 /// This is the encoder-side twin of the decoder's `mc_plane`.
+// The ten parameters are the block geometry itself (source, stride, origin,
+// vector, destination, stride, size); bundling them would not make the call
+// sites clearer.
 #[allow(clippy::too_many_arguments)]
 pub fn mc_block(
     src: &[u8],

@@ -203,10 +203,12 @@ impl QuantCtx {
         let mut q_intra = [0i32; 64];
         let mut q_inter = [0i32; 64];
         for j in 0..64 {
-            q_intra[j] =
-                ((2u64 << QMAT_SHIFT) / (qscale2 as u64 * u64::from(intra_matrix[j]))) as i32;
-            q_inter[j] =
-                ((2u64 << QMAT_SHIFT) / (qscale2 as u64 * u64::from(inter_matrix[j]))) as i32;
+            // Quantiser matrix entries are 1..=255 in the MPEG-2 syntax; a
+            // zero entry is invalid and would divide by zero, so clamp it.
+            let im = u64::from(intra_matrix[j]).max(1);
+            let nm = u64::from(inter_matrix[j]).max(1);
+            q_intra[j] = ((2u64 << QMAT_SHIFT) / (qscale2 as u64 * im)) as i32;
+            q_inter[j] = ((2u64 << QMAT_SHIFT) / (qscale2 as u64 * nm)) as i32;
         }
         Self {
             q_intra,
@@ -275,14 +277,18 @@ impl QuantCtx {
         out
     }
 
-    /// Inverse quantisation of one inter block (all 64 coefficients).
+    /// Inverse quantisation of one inter block (all 64 coefficients) as the
+    /// MPEG-2 decoder does it (`mpeg2_decode_block_non_intra`): each level is
+    /// oddified (`2 * |level| + 1`) before scaling, then mismatch controlled.
+    /// FFmpeg's encoder reconstruction (`dct_unquantize_mpeg2_inter_c`) uses
+    /// the same formula, so the reference picture matches every decoder.
     pub fn dequant_inter(&self, q: &[i16; 64], matrix: &[u16; 64]) -> [i16; 64] {
         let mut out = *q;
         let qscale2 = self.qscale << 1;
         for j in 0..64 {
             let level = i32::from(q[j]);
             if level != 0 {
-                let mag = (level.abs() * qscale2 * i32::from(matrix[j])) >> 4;
+                let mag = (((level.abs() << 1) + 1) * qscale2 * i32::from(matrix[j])) >> 5;
                 out[j] = if level < 0 { -mag } else { mag } as i16;
             }
         }
@@ -430,10 +436,36 @@ mod tests {
     }
 
     #[test]
+    fn dequant_inter_matches_mpeg2_oddification() {
+        // Both mpeg2_decode_block_non_intra() and the encoder's
+        // dct_unquantize_mpeg2_inter_c() use ((2*|level| + 1) * qscale2 *
+        // matrix) >> 5; the plain |level| * qscale2 * matrix >> 4 formula is
+        // a half-step too small and desynchronises the reference picture.
+        let q = QuantCtx::new(4, &[16; 64], &[16; 64], 0);
+        let mut levels = [0i16; 64];
+        levels[0] = 1;
+        levels[1] = -1;
+        let out = q.dequant_inter(&levels, &[16; 64]);
+        // (3 * 8 * 16) >> 5 = 12.
+        assert_eq!(out[0], 12);
+        assert_eq!(out[1], -12);
+    }
+
+    #[test]
     fn quant_inter_zero_block() {
         let q = QuantCtx::new(4, &[16; 64], &[16; 64], 0);
         let (quant, last) = q.quant_inter(&[0i16; 64]);
         assert_eq!(last, -1);
         assert!(quant.iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn zero_matrix_entries_do_not_divide_by_zero() {
+        // A zero entry is invalid syntax; the constructor clamps it to 1
+        // instead of panicking on division by zero.
+        let q = QuantCtx::new(4, &[0; 64], &[0; 64], 0);
+        // qscale2 = 8, entry 1: 2^22 / 8.
+        assert_eq!(q.q_intra[0], (2u64 << QMAT_SHIFT) as i32 / 8);
+        assert_eq!(q.q_inter[0], (2u64 << QMAT_SHIFT) as i32 / 8);
     }
 }

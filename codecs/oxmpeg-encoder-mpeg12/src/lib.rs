@@ -5,9 +5,9 @@
 //! entropy coding) and the encode loop from `libavcodec/mpegvideo_enc.c`
 //! (all LGPL-2.1-or-later).
 //!
-//! Scope (M1): MPEG-2 elementary streams, `yuv420p`/`yuv422p`, frame
-//! pictures, progressive sequence, I pictures, fixed quantiser or a simple
-//! CBR feedback controller. See [`encoder`] for the full list.
+//! Scope: MPEG-2 elementary streams, `yuv420p`/`yuv422p`, frame pictures,
+//! progressive sequence, I and P pictures, fixed quantiser or a simple CBR
+//! feedback controller. See [`encoder`] for the full list.
 
 mod bitwriter;
 pub mod dct;

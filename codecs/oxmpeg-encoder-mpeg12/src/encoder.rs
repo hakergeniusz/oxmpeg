@@ -81,7 +81,9 @@ impl EncoderConfig {
     fn from_builder(b: &EncoderBuilder) -> Result<Self> {
         let width = b.width as usize;
         let height = b.height as usize;
-        if width < 16 || height < 16 {
+        // The sequence header codes 12 bits plus a 2-bit extension for each
+        // dimension, so 16383 is the largest representable size.
+        if !(16..=16383).contains(&width) || !(16..=16383).contains(&height) {
             return Err(Error::InvalidArgument);
         }
         let (chroma_format, chroma_y_shift) = match b.pixel_format {
@@ -100,7 +102,7 @@ impl EncoderConfig {
             .map(|v| v.max(1) as usize)
             .unwrap_or(12);
         let intra_dc_precision = parse_opt(&b.options, &["intra_dc_precision", "dc"])
-            .map(|v| (v as u8).min(3))
+            .map(|v| v.clamp(0, 3) as u8)
             .unwrap_or(0);
         Ok(Self {
             width,
@@ -432,7 +434,11 @@ impl Mpeg12Encoder {
                 (
                     if bi.is_multiple_of(2) { 1 } else { 2 },
                     mb_x * 8,
-                    mb_y * 8 + (bi / 2) * 8,
+                    // 4:2:2 chroma has the luma height, so a chroma
+                    // macroblock spans 16 rows starting at mb_y * 16 and its
+                    // two blocks are stacked (decoder.rs places them the
+                    // same way).
+                    mb_y * 16 + (bi / 2) * 8,
                 )
             }
         }
@@ -502,7 +508,14 @@ impl Mpeg12Encoder {
             (8, 16)
         };
         let cx = mb_x * 8;
-        let cy = mb_y * 8;
+        // 4:2:0 chroma is half-height (mb_y * 8); 4:2:2 chroma has the luma
+        // height, so its macroblock starts at mb_y * 16 like the decoder's
+        // uvsrc_y.
+        let cy = if self.cfg.chroma_y_shift {
+            mb_y * 8
+        } else {
+            mb_y * 16
+        };
         let off_c = self.cur.plane_index(1, cx, cy);
         mc_block(
             &self.recon.u,
@@ -714,6 +727,10 @@ impl Encoder for Mpeg12Encoder {
     fn flush(&mut self) {
         self.pending.clear();
         self.draining = false;
+        // Force the next picture to be an I picture: the reference buffers
+        // still hold the pre-flush pictures, and a P picture would predict
+        // from a stale reference.
+        self.frame_count = 0;
     }
 }
 
@@ -741,3 +758,69 @@ impl EncoderFactory for Mpeg12EncoderFactory {
 }
 
 inventory::submit!(&Mpeg12EncoderFactory as &dyn EncoderFactory);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn builder(width: u32, height: u32) -> EncoderBuilder {
+        let mut b = EncoderBuilder::new(CodecId::Mpeg2video, MediaType::Video);
+        b.width = width;
+        b.height = height;
+        b.pixel_format = PixelFormat::Yuv420p;
+        b.time_base = Rational::new(1, 25);
+        b
+    }
+
+    #[test]
+    fn cbr_rate_control_tracks_the_target() {
+        let mut b = builder(64, 48);
+        b.bit_rate = 100_000; // 4000 bits per frame at 25 fps
+        let mut enc = Mpeg12Encoder::new(&b).unwrap();
+        assert_eq!(enc.qscale, 4);
+        // Over target: raise.
+        enc.update_rate_control(10_000);
+        assert_eq!(enc.qscale, 5);
+        // Under target: lower.
+        enc.update_rate_control(100);
+        assert_eq!(enc.qscale, 4);
+        // Within +-10%: unchanged.
+        enc.update_rate_control(4000);
+        assert_eq!(enc.qscale, 4);
+        // Clamped at both ends.
+        for _ in 0..40 {
+            enc.update_rate_control(1 << 20);
+        }
+        assert_eq!(enc.qscale, 31);
+        for _ in 0..40 {
+            enc.update_rate_control(0);
+        }
+        assert_eq!(enc.qscale, 2);
+    }
+
+    #[test]
+    fn fixed_qscale_disables_rate_control() {
+        let mut b = builder(64, 48);
+        b.bit_rate = 100_000;
+        b.options.set("qscale", "6");
+        let mut enc = Mpeg12Encoder::new(&b).unwrap();
+        enc.update_rate_control(1_000_000);
+        assert_eq!(enc.qscale, 6);
+    }
+
+    #[test]
+    fn rejects_dimensions_the_sequence_header_cannot_code() {
+        // 14-bit fields: 16383 is the maximum, 16384 must be rejected.
+        assert!(Mpeg12Encoder::new(&builder(16384, 16)).is_err());
+        assert!(Mpeg12Encoder::new(&builder(16, 16384)).is_err());
+        assert!(Mpeg12Encoder::new(&builder(16383, 16)).is_ok());
+    }
+
+    #[test]
+    fn negative_dc_precision_clamps_to_zero() {
+        let mut b = builder(64, 48);
+        b.options.set("intra_dc_precision", "-1");
+        let enc = Mpeg12Encoder::new(&b).unwrap();
+        assert_eq!(enc.cfg.intra_dc_precision, 0);
+    }
+}
