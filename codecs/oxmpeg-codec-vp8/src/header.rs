@@ -22,6 +22,12 @@ pub struct HeaderInfo {
     pub invisible: bool,
     pub width: u32,
     pub height: u32,
+    /// Horizontal upscale hint from the keyframe header (RFC 6386 9.1):
+    /// 0 = none, 1 = 5/4, 2 = 5/3, 3 = 2x. Always 0 for interframes, which
+    /// carry no dimension information.
+    pub hscale: u8,
+    /// Vertical upscale hint; see [`HeaderInfo::hscale`].
+    pub vscale: u8,
     pub mb_width: usize,
     pub mb_height: usize,
     pub colorspace: bool,
@@ -42,6 +48,39 @@ pub struct HeaderInfo {
     pub sign_bias: [i8; 4],
     pub num_coeff_partitions: usize,
     pub header_size: usize,
+}
+
+impl HeaderInfo {
+    /// Width after applying the keyframe upscale hint.
+    ///
+    /// The hint is advisory (RFC 6386 9.1: "Upscaling does not affect the
+    /// reconstruction buffer" and "any reasonable method of upsampling may be
+    /// used"). Neither FFmpeg nor libvpx upsamples by default, so the decoded
+    /// frames stay at [`HeaderInfo::width`] x [`HeaderInfo::height`]; these
+    /// helpers only report the intended display size. The 5/3 ratio does not
+    /// generally land on an integer, and the spec does not define rounding,
+    /// so the result truncates.
+    pub fn display_width(&self) -> u32 {
+        scale_dim(self.width, self.hscale)
+    }
+
+    /// Height after applying the keyframe upscale hint; see
+    /// [`HeaderInfo::display_width`].
+    pub fn display_height(&self) -> u32 {
+        scale_dim(self.height, self.vscale)
+    }
+}
+
+/// Apply a VP8 scale factor (0 = none, 1 = 5/4, 2 = 5/3, 3 = 2x) to one
+/// dimension.
+fn scale_dim(v: u32, scale: u8) -> u32 {
+    match scale {
+        0 => v,
+        1 => v * 5 / 4,
+        2 => v * 5 / 3,
+        3 => v * 2,
+        _ => v,
+    }
 }
 
 /// Result of header parsing: header state, the header range decoder
@@ -111,6 +150,10 @@ pub fn decode_frame_header<'a>(
 
     let mut width = width;
     let mut height = height;
+    // Upscale hints only exist in the keyframe dimension field; interframes
+    // inherit the previous frame's dimensions and have no scale bits.
+    let mut hscale = 0u8;
+    let mut vscale = 0u8;
     let mut colorspace = false;
     let mut fullrange = false;
     let mut segmentation = Segmentation::default();
@@ -130,10 +173,12 @@ pub fn decode_frame_header<'a>(
         }
         width = (u16::from_le_bytes([buf[3], buf[4]]) & 0x3fff) as u32;
         height = (u16::from_le_bytes([buf[5], buf[6]]) & 0x3fff) as u32;
-        // hscale = buf[4] >> 6; vscale = buf[6] >> 6; upscaling unsupported.
-        if buf[4] >> 6 != 0 || buf[6] >> 6 != 0 {
-            return Err(Error::PatchwelcomeNotImplemented);
-        }
+        // Upscale hints (RFC 6386 9.1). Like FFmpeg's vp8_decode_frame_header,
+        // which only calls avpriv_request_sample() here, they are parsed but
+        // not applied: they do not affect reconstruction and no reference
+        // decoder upsamples the output by default.
+        hscale = buf[4] >> 6;
+        vscale = buf[6] >> 6;
         buf = &buf[7..];
         buf_size -= 7;
         update_golden = FrameType::Current as i32;
@@ -349,6 +394,8 @@ pub fn decode_frame_header<'a>(
             invisible,
             width,
             height,
+            hscale,
+            vscale,
             mb_width,
             mb_height,
             colorspace,
@@ -406,6 +453,19 @@ mod tests {
         );
         assert_eq!(p.mvc, MV_DEFAULT_PROB);
         assert_eq!(p.pred16x16, PRED16X16_PROB_INTER);
+    }
+
+    #[test]
+    fn scale_dim_matches_spec_ratios() {
+        // RFC 6386 9.1: 0 = none, 1 = 5/4, 2 = 5/3, 3 = 2x.
+        assert_eq!(super::scale_dim(64, 0), 64);
+        assert_eq!(super::scale_dim(64, 1), 80);
+        // 64 * 5 / 3 = 106.67; the spec leaves rounding undefined.
+        assert_eq!(super::scale_dim(64, 2), 106);
+        assert_eq!(super::scale_dim(64, 3), 128);
+        assert_eq!(super::scale_dim(48, 1), 60);
+        assert_eq!(super::scale_dim(48, 2), 80);
+        assert_eq!(super::scale_dim(48, 3), 96);
     }
 
     #[test]

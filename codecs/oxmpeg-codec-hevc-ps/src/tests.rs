@@ -111,6 +111,11 @@ fn make_vps() -> Vec<u8> {
 /// Build an SPS. `vui` selects a minimal VUI block; `scaling` selects a
 /// default (all-copy) scaling list block.
 fn make_sps(vui: bool, scaling: bool, rps: bool) -> Vec<u8> {
+    make_sps_dims(64, 64, vui, scaling, rps)
+}
+
+/// Build an SPS with an explicit luma picture size in samples.
+fn make_sps_dims(width: u32, height: u32, vui: bool, scaling: bool, rps: bool) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.bits(0, 4); // sps_video_parameter_set_id
     w.bits(0, 3); // sps_max_sub_layers_minus1
@@ -118,8 +123,8 @@ fn make_sps(vui: bool, scaling: bool, rps: bool) -> Vec<u8> {
     write_ptl(&mut w);
     w.ue(0); // sps_seq_parameter_set_id
     w.ue(1); // chroma_format_idc = 4:2:0
-    w.ue(64); // pic_width_in_luma_samples
-    w.ue(64); // pic_height_in_luma_samples
+    w.ue(width); // pic_width_in_luma_samples
+    w.ue(height); // pic_height_in_luma_samples
     w.flag(false); // conformance_window_flag
     w.ue(0); // bit_depth_luma_minus8
     w.ue(0); // bit_depth_chroma_minus8
@@ -184,7 +189,22 @@ fn make_sps(vui: bool, scaling: bool, rps: bool) -> Vec<u8> {
     w.finish()
 }
 
-fn make_pps(scaling: bool) -> Vec<u8> {
+/// Tile syntax for [`make_pps_with`].
+struct TileConfig {
+    num_columns_minus1: u32,
+    num_rows_minus1: u32,
+    uniform_spacing: bool,
+    /// `column_width_minus1` values for the non-last columns (non-uniform only).
+    column_width_minus1: Vec<u32>,
+    /// `row_height_minus1` values for the non-last rows (non-uniform only).
+    row_height_minus1: Vec<u32>,
+}
+
+fn make_pps() -> Vec<u8> {
+    make_pps_with(None, false)
+}
+
+fn make_pps_with(tiles: Option<&TileConfig>, scaling: bool) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.ue(0); // pps_pic_parameter_set_id
     w.ue(0); // pps_seq_parameter_set_id
@@ -205,8 +225,22 @@ fn make_pps(scaling: bool) -> Vec<u8> {
     w.flag(false); // weighted_pred_flag
     w.flag(false); // weighted_bipred_flag
     w.flag(false); // transquant_bypass_enabled_flag
-    w.flag(false); // tiles_enabled_flag
+    w.flag(tiles.is_some()); // tiles_enabled_flag
     w.flag(false); // entropy_coding_sync_enabled_flag
+    if let Some(t) = tiles {
+        w.ue(t.num_columns_minus1);
+        w.ue(t.num_rows_minus1);
+        w.flag(t.uniform_spacing);
+        if !t.uniform_spacing {
+            for &cw in &t.column_width_minus1 {
+                w.ue(cw);
+            }
+            for &rh in &t.row_height_minus1 {
+                w.ue(rh);
+            }
+        }
+        w.flag(true); // loop_filter_across_tiles_enabled_flag
+    }
     w.flag(true); // pps_loop_filter_across_slices_enabled_flag
     w.flag(true); // deblocking_filter_control_present_flag
     w.flag(true); // pps_deblocking_filter_override_enabled_flag
@@ -327,7 +361,7 @@ fn sps_with_short_term_rps() {
 #[test]
 fn pps_roundtrip_and_tile_tables() {
     let sps = parse_sps(&make_sps(false, false, false), 0).unwrap();
-    let pps = parse_pps(&make_pps(false), &sps).unwrap();
+    let pps = parse_pps(&make_pps(), &sps).unwrap();
     assert_eq!(pps.pps_id, 0);
     assert_eq!(pps.sps_id, 0);
     assert_eq!(pps.num_ref_idx_l0_default_active, 1);
@@ -342,9 +376,72 @@ fn pps_roundtrip_and_tile_tables() {
 }
 
 #[test]
+fn pps_tile_scan_mapping() {
+    // 320x256 with 64x64 CTBs -> 5x4 CTBs. 2 tile columns, 3 tile rows,
+    // uniform spacing: column_width = [2, 3], row_height = [1, 1, 2].
+    let sps = parse_sps(&make_sps_dims(320, 256, false, false, false), 0).unwrap();
+    assert_eq!((sps.ctb_width, sps.ctb_height), (5, 4));
+    let cfg = TileConfig {
+        num_columns_minus1: 1,
+        num_rows_minus1: 2,
+        uniform_spacing: true,
+        column_width_minus1: Vec::new(),
+        row_height_minus1: Vec::new(),
+    };
+    let pps = parse_pps(&make_pps_with(Some(&cfg), false), &sps).unwrap();
+    assert_eq!(pps.column_width, vec![2, 3]);
+    assert_eq!(pps.row_height, vec![1, 1, 2]);
+    assert_eq!(pps.tile.col_bd, vec![0, 2, 5]);
+    assert_eq!(pps.tile.row_bd, vec![0, 1, 2, 4]);
+    // FFmpeg setup_pps(): val = sum_{i<tx} row_height[ty]*column_width[i]
+    //                    + sum_{i<ty} ctb_width*row_height[i]
+    //                    + (tb_y - row_bd[ty])*column_width[tx] + tb_x - col_bd[tx]
+    let rs_to_ts = vec![
+        0, 1, 2, 3, 4, // row 0
+        5, 6, 7, 8, 9, // row 1
+        10, 11, 14, 15, 16, // row 2
+        12, 13, 17, 18, 19, // row 3
+    ];
+    assert_eq!(pps.tile.ctb_addr_rs_to_ts, rs_to_ts);
+    let mut ts_to_rs = vec![0; rs_to_ts.len()];
+    for (rs, &ts) in rs_to_ts.iter().enumerate() {
+        ts_to_rs[ts as usize] = rs as i32;
+    }
+    assert_eq!(pps.tile.ctb_addr_ts_to_rs, ts_to_rs);
+    // tile ids in tile-grid order (row-major over tiles), indexed by ts.
+    assert_eq!(
+        pps.tile.tile_id,
+        vec![0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5]
+    );
+
+    // Non-uniform spacing: first column 1 CTB wide, first row 3 CTBs high.
+    let cfg = TileConfig {
+        num_columns_minus1: 1,
+        num_rows_minus1: 1,
+        uniform_spacing: false,
+        column_width_minus1: vec![0],
+        row_height_minus1: vec![2],
+    };
+    let pps = parse_pps(&make_pps_with(Some(&cfg), false), &sps).unwrap();
+    assert_eq!(pps.column_width, vec![1, 4]);
+    assert_eq!(pps.row_height, vec![3, 1]);
+    assert_eq!(pps.tile.col_bd, vec![0, 1, 5]);
+    assert_eq!(pps.tile.row_bd, vec![0, 3, 4]);
+    assert_eq!(
+        pps.tile.ctb_addr_rs_to_ts,
+        vec![
+            0, 3, 4, 5, 6, //
+            1, 7, 8, 9, 10, //
+            2, 11, 12, 13, 14, //
+            15, 16, 17, 18, 19,
+        ]
+    );
+}
+
+#[test]
 fn slice_header_roundtrip() {
     let sps = parse_sps(&make_sps(false, false, false), 0).unwrap();
-    let pps = parse_pps(&make_pps(false), &sps).unwrap();
+    let pps = parse_pps(&make_pps(), &sps).unwrap();
     let vps = parse_vps(&make_vps()).unwrap();
     let ctx = SliceContext {
         nal_unit_type: NalUnitType::IdrNLp,
@@ -372,7 +469,7 @@ fn slice_header_roundtrip() {
 fn nal_and_annex_b_pipeline() {
     let vps_rbsp = make_vps();
     let sps_rbsp = make_sps(false, false, true);
-    let pps_rbsp = make_pps(false);
+    let pps_rbsp = make_pps();
     let mut stream = Vec::new();
     for (t, payload) in [
         (32u8, vps_rbsp.as_slice()),
@@ -679,7 +776,7 @@ fn scaling_list_444_copies_chroma_matrices_to_32x32() {
 #[test]
 fn pps_with_scaling_list_data() {
     let sps = parse_sps(&make_sps(false, false, false), 0).unwrap();
-    let pps = parse_pps(&make_pps(true), &sps).unwrap();
+    let pps = parse_pps(&make_pps_with(None, true), &sps).unwrap();
     assert!(pps.scaling_list_data_present_flag);
     // The PPS block starts from the defaults: all lists copied verbatim.
     assert_eq!(pps.scaling_list.sl[0][0][..16], [16u8; 16]);

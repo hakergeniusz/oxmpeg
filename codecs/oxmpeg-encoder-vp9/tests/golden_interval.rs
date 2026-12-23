@@ -164,7 +164,11 @@ fn golden_interval_nonzero_uses_golden() {
 /// The default RD lambda is the libvpx qindex model, which intentionally
 /// changes the default output compared to the legacy `0.85 * ac_quant(qp)^2`
 /// weight, so the default pin tracks the new stream. `rd_lambda = 0` selects
-/// the legacy weight and must stay byte-identical to the pre-change pin.
+/// the legacy weight.
+///
+/// The default `sb_size` is 32 (the 64x64 root is forced to split), chosen on
+/// measured BD-rate gains of 3.6-6.2% over an unconstrained 64x64 root on two
+/// FATE clips at two QPs. Both pins below were re-recorded for that change.
 #[test]
 fn default_config_bitstream_unchanged() {
     let frames = [
@@ -176,7 +180,7 @@ fn default_config_bitstream_unchanged() {
     let stream: Vec<u8> = packets.concat();
     assert_eq!(
         adler32(&stream),
-        0xdeff_b4b1,
+        0x0df7_bb52,
         "default-config bitstream changed (adler32 {:#010x}, {} bytes)",
         adler32(&stream),
         stream.len()
@@ -185,7 +189,7 @@ fn default_config_bitstream_unchanged() {
     let legacy: Vec<u8> = encode_frames(&frames, &[("rd_lambda", "0")]).concat();
     assert_eq!(
         adler32(&legacy),
-        0x390a_ec46,
+        0x319b_e7ee,
         "legacy (rd_lambda=0) bitstream changed (adler32 {:#010x}, {} bytes)",
         adler32(&legacy),
         legacy.len()

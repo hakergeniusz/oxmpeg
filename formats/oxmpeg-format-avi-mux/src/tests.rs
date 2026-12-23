@@ -386,6 +386,64 @@ fn strh_fields_and_counters() {
 }
 
 #[test]
+fn vprp_video_properties_header() {
+    let mut video = video_stream(
+        CodecId::Rawvideo,
+        u32::from_le_bytes(*b"I420"),
+        16,
+        16,
+        Rational::new(1, 25),
+    );
+    video.sample_aspect_ratio = Rational::new(4, 3);
+    let streams = [video, pcm_stream()];
+    let packets = [packet(0, &[0u8; 384], true, 0)];
+    let bytes = mux_to_vec(&streams, &packets);
+    let (hdrl, _, _) = parse_top(&bytes);
+    let strls = find_all(&hdrl, b"LIST");
+
+    // Video stream: vprp after strf, strn and the odml JUNK placeholder.
+    let video_inner = walk(&bytes, strls[0].payload + 4, strls[0].end());
+    let vprp = find(&video_inner, b"vprp").expect("video vprp");
+    assert_eq!(vprp.size, 68, "9 header words + 8 words per field");
+    let p = vprp.payload;
+    assert_eq!(le_u32(&bytes, p), 0, "video format unknown");
+    assert_eq!(le_u32(&bytes, p + 4), 0, "video standard unknown");
+    assert_eq!(le_u32(&bytes, p + 8), 25, "frame rate");
+    assert_eq!(le_u32(&bytes, p + 12), 16, "frame width");
+    assert_eq!(le_u32(&bytes, p + 16), 16, "frame height");
+    assert_eq!(le_u16(&bytes, p + 20), 3, "aspect denominator");
+    assert_eq!(le_u16(&bytes, p + 22), 4, "aspect numerator");
+    assert_eq!(le_u32(&bytes, p + 24), 16, "active width");
+    assert_eq!(le_u32(&bytes, p + 28), 16, "active height");
+    assert_eq!(le_u32(&bytes, p + 32), 1, "fields per frame");
+    assert_eq!(le_u32(&bytes, p + 36), 16, "compressed height");
+    assert_eq!(le_u32(&bytes, p + 40), 16, "compressed width");
+    assert_eq!(le_u32(&bytes, p + 44), 16, "valid height");
+    assert_eq!(le_u32(&bytes, p + 48), 16, "valid width");
+    for offset in [52, 56, 60, 64] {
+        assert_eq!(le_u32(&bytes, p + offset), 0, "offset at {offset}");
+    }
+
+    // Audio streams never get a vprp.
+    let audio_inner = walk(&bytes, strls[1].payload + 4, strls[1].end());
+    assert!(find(&audio_inner, b"vprp").is_none());
+
+    // Without a sample aspect ratio the chunk is omitted, like FFmpeg.
+    let streams = [video_stream(
+        CodecId::Rawvideo,
+        u32::from_le_bytes(*b"I420"),
+        16,
+        16,
+        Rational::new(1, 25),
+    )];
+    let bytes = mux_to_vec(&streams, &[packet(0, &[0u8; 384], true, 0)]);
+    let (hdrl, _, _) = parse_top(&bytes);
+    let strl = find(&hdrl, b"LIST").unwrap();
+    let inner = walk(&bytes, strl.payload + 4, strl.end());
+    assert!(find(&inner, b"vprp").is_none());
+}
+
+#[test]
 fn idx1_entries_follow_movi_order() {
     let streams = [
         video_stream(

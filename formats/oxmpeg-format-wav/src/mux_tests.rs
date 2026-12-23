@@ -553,11 +553,11 @@ fn w64_fact_chunk_counts_samples_for_non_pcm() {
     drop(io);
 
     let bytes = std::fs::read(&path).unwrap();
-    // fmt (40..80), fact (80..112), data (112..).
-    assert_eq!(&bytes[80..96], &W64_GUID_FACT);
-    assert_eq!(u64_at(&bytes, 96), 24 + 8);
-    assert_eq!(u64_at(&bytes, 104), 100); // sample count
-    assert_eq!(&bytes[112..128], &W64_GUID_DATA);
+    // fmt (40..88, 18-byte WAVEFORMATEX padded to 48), fact (88..120), data (120..).
+    assert_eq!(&bytes[88..104], &W64_GUID_FACT);
+    assert_eq!(u64_at(&bytes, 104), 24 + 8);
+    assert_eq!(u64_at(&bytes, 112), 100); // sample count
+    assert_eq!(&bytes[120..136], &W64_GUID_DATA);
 
     let (header, demuxed) = demux_file(&path);
     assert_eq!(header.streams[0].duration, 100);
@@ -690,4 +690,250 @@ fn w64_output_context_round_trip() {
     assert_eq!(header.streams[0].codec_params.channel_layout.nb_channels, 2);
     assert_eq!(demuxed, pcm);
     let _ = std::fs::remove_file(&path);
+}
+
+// --- Wave64 / RF64 mode matrix ---------------------------------------------
+
+/// (codec, sample format, bits per sample, block align, FFmpeg raw demuxer,
+/// FFmpeg encoder) for the Wave64 byte-identity matrix.
+const PCM_CASES: &[(CodecId, SampleFormat, u32, u32, &str, &str)] = &[
+    (
+        CodecId::PcmS16le,
+        SampleFormat::S16,
+        16,
+        4,
+        "s16le",
+        "pcm_s16le",
+    ),
+    (
+        CodecId::PcmF32le,
+        SampleFormat::Flt,
+        32,
+        8,
+        "f32le",
+        "pcm_f32le",
+    ),
+];
+
+/// Stereo 48 kHz codec parameters for one matrix case.
+fn pcm_params(
+    codec_id: CodecId,
+    sample_format: SampleFormat,
+    bits: u32,
+    block_align: u32,
+) -> CodecParameters {
+    let mut params = CodecParameters::new(codec_id, MediaType::Audio);
+    params.sample_rate = 48000;
+    params.sample_format = sample_format;
+    params.channel_layout = ChannelLayout::stereo();
+    params.bits_per_coded_sample = bits;
+    params.block_align = block_align;
+    params
+}
+
+/// Mux a single packet carrying explicit pts/duration, which is what the
+/// Wave64 `fact` chunk and the RF64 `ds64` sample count are derived from.
+fn mux_packet_to_file<M: Muxer>(
+    muxer: &mut M,
+    path: &Path,
+    params: CodecParameters,
+    pcm: &[u8],
+    pts: i64,
+    duration: i64,
+) {
+    let mut stream = Stream::new(0, params);
+    stream.time_base = oxmpeg_core::rational::Rational::new(1, 48000);
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+    muxer.write_header(&mut io, &[stream]).unwrap();
+    let mut pkt = Packet::new();
+    pkt.data = Buffer::from_slice(pcm);
+    pkt.pts = pts;
+    pkt.duration = duration;
+    muxer.write_packet(&mut io, &pkt).unwrap();
+    muxer.write_trailer(&mut io).unwrap();
+    io.flush().unwrap();
+}
+
+/// Encode one matrix case with FFmpeg's `w64` muxer from the raw PCM.
+fn ffmpeg_w64(ffmpeg: &str, raw: &Path, out: &Path, raw_fmt: &str, ff_codec: &str) {
+    let status = std::process::Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            raw_fmt,
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+            raw.to_str().unwrap(),
+            "-c:a",
+            ff_codec,
+            out.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed for {raw_fmt}");
+}
+
+/// PCM s16 and IEEE float f32 through the Wave64 muxer are byte-identical to
+/// FFmpeg's `w64` muxer, and the result demuxes back to the same PCM.
+#[test]
+fn w64_pcm_matrix_matches_ffmpeg() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    let pcm = test_pcm();
+    for &(codec_id, sample_format, bits, block_align, raw_fmt, ff_codec) in PCM_CASES {
+        let frames = (pcm.len() / block_align as usize) as i64;
+        let params = pcm_params(codec_id, sample_format, bits, block_align);
+
+        let ours = temp_path_ext(&format!("w64-matrix-{raw_fmt}"), "w64");
+        mux_packet_to_file(&mut W64Muxer::new(), &ours, params, &pcm, 0, frames);
+
+        let raw = temp_path_ext(&format!("w64-matrix-{raw_fmt}"), "pcm");
+        std::fs::write(&raw, &pcm).unwrap();
+        let theirs = temp_path_ext(&format!("w64-matrix-{raw_fmt}-ff"), "w64");
+        ffmpeg_w64(&ffmpeg, &raw, &theirs, raw_fmt, ff_codec);
+        assert_eq!(
+            std::fs::read(&ours).unwrap(),
+            std::fs::read(&theirs).unwrap(),
+            "{raw_fmt}: Wave64 output differs from ffmpeg"
+        );
+
+        let (header, demuxed) = demux_file(&ours);
+        assert_eq!(header.streams[0].codec_params.codec_id, codec_id);
+        assert_eq!(header.streams[0].codec_params.sample_rate, 48000);
+        assert_eq!(demuxed, pcm, "{raw_fmt}: demux roundtrip differs");
+
+        for path in [&ours, &raw, &theirs] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// On a non-seekable output (a pipe) FFmpeg leaves the size placeholders as
+/// written by the header: -1 for the RIFF size, INT64_MAX for the chunk GUID
+/// sizes. The whole stream must match byte for byte.
+#[test]
+fn w64_non_seekable_matches_ffmpeg() {
+    let Some(ffmpeg) = find_program("ffmpeg") else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    let pcm = test_pcm();
+    for &(codec_id, sample_format, bits, block_align, raw_fmt, ff_codec) in PCM_CASES {
+        let raw = temp_path_ext(&format!("w64-pipe-{raw_fmt}"), "pcm");
+        std::fs::write(&raw, &pcm).unwrap();
+        let output = std::process::Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                raw_fmt,
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                raw.to_str().unwrap(),
+                "-c:a",
+                ff_codec,
+                "-f",
+                "w64",
+                "-",
+            ])
+            .output()
+            .expect("run ffmpeg");
+        assert!(output.status.success(), "ffmpeg failed to write Wave64");
+        // ffmpeg's stdout is a pipe: the RIFF and data sizes stay unpatched.
+        assert_eq!(u64_at(&output.stdout, 16), u64::MAX);
+        let fmt_payload = if codec_id == CodecId::PcmS16le {
+            16u64
+        } else {
+            18
+        };
+        let fmt_end = 40 + (24 + fmt_payload).next_multiple_of(8);
+        // The fmt size is patched while the header is still buffered.
+        assert_eq!(u64_at(&output.stdout, 56), fmt_end - 40);
+        let data = output
+            .stdout
+            .windows(16)
+            .position(|w| w == W64_GUID_DATA)
+            .unwrap();
+        assert_eq!(data as u64, fmt_end);
+        assert_eq!(u64_at(&output.stdout, data + 16), i64::MAX as u64);
+
+        let path = temp_path_ext(&format!("w64-pipe-{raw_fmt}"), "w64");
+        let io = FileIo::create(path.to_str().unwrap()).unwrap();
+        let mut io = BufferedIo::new(Box::new(NonSeekableIo(io)));
+        let mut muxer = W64Muxer::new();
+        muxer
+            .write_header(
+                &mut io,
+                &[Stream::new(
+                    0,
+                    pcm_params(codec_id, sample_format, bits, block_align),
+                )],
+            )
+            .unwrap();
+        let mut pkt = Packet::new();
+        pkt.data = Buffer::from_slice(&pcm);
+        muxer.write_packet(&mut io, &pkt).unwrap();
+        muxer.write_trailer(&mut io).unwrap();
+        io.flush().unwrap();
+        drop(io);
+
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            output.stdout,
+            "{raw_fmt}: non-seekable output differs"
+        );
+        for path in [&raw, &path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// RF64 auto mode promotes a file that crosses the size limit: with a small
+/// test threshold the whole rewrite runs on real data, producing a valid
+/// RF64 file that demuxes, with the same layout as `rf64=always`.
+#[test]
+fn rf64_auto_promotes_with_small_threshold() {
+    let pcm = test_pcm();
+    let path = temp_path("rf64-auto-threshold");
+    let mut muxer = WavMuxer::new();
+    muxer.set_option("rf64", "auto").unwrap();
+    muxer.rf64_threshold = 64; // unit-test seam: promote after 64 bytes
+    mux_to_file(&mut muxer, &path, &pcm);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"RF64");
+    assert_eq!(u32_at(&bytes, 4), u32::MAX);
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[12..16], b"ds64");
+    assert_eq!(u32_at(&bytes, 16), 28);
+    assert_eq!(u64_at(&bytes, 20), bytes.len() as u64 - 8); // riff size
+    assert_eq!(u64_at(&bytes, 28), pcm.len() as u64); // data size
+    assert_eq!(u64_at(&bytes, 36), pcm.len() as u64 / 4); // sample count
+    assert_eq!(u32_at(&bytes, 44), 0); // table entries
+    assert_eq!(&bytes[48..52], b"fmt ");
+    assert_eq!(&bytes[72..76], b"data");
+    assert_eq!(u32_at(&bytes, 76), u32::MAX);
+
+    let (_, demuxed) = demux_file(&path);
+    assert_eq!(demuxed, pcm);
+
+    // The promoted layout is exactly the rf64=always one.
+    let always = temp_path("rf64-always-threshold");
+    let mut m = WavMuxer::new();
+    m.set_option("rf64", "always").unwrap();
+    mux_to_file(&mut m, &always, &pcm);
+    assert_eq!(bytes, std::fs::read(&always).unwrap());
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&always);
 }

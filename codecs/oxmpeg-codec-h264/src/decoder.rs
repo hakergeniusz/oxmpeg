@@ -1633,9 +1633,23 @@ impl H264Decoder {
                             self.ref_list_l1.len(),
                         );
 
-                        // Pre-compute implicit weights for weighted_bipred_idc=2
+                        // Pre-compute implicit weights for weighted_bipred_idc=2.
+                        // MBAFF field tables need each reference's field POCs
+                        // (FFmpeg ref_list[16 + 2*i + p].poc = parent field POC).
                         if pps.weighted_bipred_idc == 2 {
-                            fdc.compute_implicit_weights();
+                            let field_poc = |list: &[RefListEntry]| -> Vec<[i32; 2]> {
+                                list.iter()
+                                    .map(|e| {
+                                        self.dpb
+                                            .get(e.dpb_idx)
+                                            .map(|d| d.field_poc)
+                                            .unwrap_or([0, 0])
+                                    })
+                                    .collect()
+                            };
+                            let l0 = field_poc(&self.ref_list_l0);
+                            let l1 = field_poc(&self.ref_list_l1);
+                            fdc.compute_implicit_weights(&l0, &l1);
                         }
 
                         // Field-aware temporal direct inputs (FFmpeg

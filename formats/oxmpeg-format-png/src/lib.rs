@@ -16,12 +16,14 @@
 //! single-packet path. Unlike FFmpeg, an acTL without any fcTL falls
 //! back to the still image instead of failing to open.
 
+use std::borrow::Cow;
+
 use oxmpeg_codec::decoder::CodecParameters;
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::error::{Error, Result};
 use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::metadata::Metadata;
-use oxmpeg_core::packet::Packet;
+use oxmpeg_core::packet::{Packet, PacketSideData, PacketSideDataType};
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_format::demuxer::{
@@ -171,6 +173,24 @@ fn scan_chunks(data: &[u8]) -> Result<Vec<ChunkRef>> {
         pos = crc_end;
     }
     Ok(chunks)
+}
+
+/// Latin-1 (ISO 8859-1) bytes to UTF-8, matching the png decoder's
+/// iso88591_to_utf8 treatment of tEXt keywords and text.
+fn latin1_to_utf8(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+/// Parse a tEXt chunk into (keyword, text); malformed chunks are ignored.
+fn decode_text_chunk(chunk: &[u8]) -> Option<(String, String)> {
+    let nul = chunk.iter().position(|&b| b == 0)?;
+    if nul == 0 {
+        return None;
+    }
+    Some((
+        latin1_to_utf8(&chunk[..nul]),
+        latin1_to_utf8(&chunk[nul + 1..]),
+    ))
 }
 
 /// APNG output pixel format, mirroring the APNG branch of FFmpeg's png
@@ -380,6 +400,9 @@ struct PngDemuxer {
     /// APNG frame packets; empty for a still PNG.
     frames: Vec<ApngFrameInfo>,
     next_frame: usize,
+    /// Chunk metadata carried on the packet(s): raw eXIf bytes as Exif side
+    /// data. Attached to the single still packet or the first APNG frame.
+    side_data: Vec<PacketSideData>,
 }
 
 impl PngDemuxer {
@@ -389,6 +412,7 @@ impl PngDemuxer {
             delivered: false,
             frames: Vec::new(),
             next_frame: 0,
+            side_data: Vec::new(),
         }
     }
 }
@@ -423,12 +447,32 @@ impl Demuxer for PngDemuxer {
         self.frames.clear();
         self.next_frame = 0;
         let chunks = if all.len() >= SIGNATURE.len() && all[..SIGNATURE.len()] == SIGNATURE {
-            scan_chunks(&all).ok().filter(|c| is_apng(&all, c))
+            scan_chunks(&all).ok()
         } else {
             None
         };
-        if let Some(chunks) = chunks {
-            let info = parse_apng(&all, &chunks)?;
+        // Raw eXIf bytes ride as packet side data (the workspace's raw
+        // metadata channel, as in the webp demuxer); tEXt keywords go to
+        // header metadata because `Metadata` holds strings only.
+        self.side_data.clear();
+        let mut metadata = Metadata::new();
+        if let Some(chunks) = &chunks {
+            if let Some(exif) = chunks.iter().find(|c| &c.kind == b"eXIf") {
+                self.side_data.push(PacketSideData {
+                    data_type: PacketSideDataType::Exif,
+                    data: all[exif.data_start..exif.data_start + exif.len].to_vec(),
+                });
+            }
+            for text in chunks.iter().filter(|c| &c.kind == b"tEXt") {
+                if let Some((key, value)) =
+                    decode_text_chunk(&all[text.data_start..text.data_start + text.len])
+                {
+                    metadata.set(key, value);
+                }
+            }
+        }
+        if let Some(chunks) = chunks.as_ref().filter(|c| is_apng(&all, c.as_slice())) {
+            let info = parse_apng(&all, chunks)?;
             debug!(
                 width = info.width,
                 height = info.height,
@@ -451,7 +495,7 @@ impl Demuxer for PngDemuxer {
             self.frames = info.frames;
             return Ok(DemuxerHeader {
                 streams: vec![stream],
-                metadata: Metadata::new(),
+                metadata,
                 duration: info.duration * 10,
                 start_time: 0,
                 chapters: Vec::new(),
@@ -474,7 +518,7 @@ impl Demuxer for PngDemuxer {
         stream.nb_frames = 1;
         Ok(DemuxerHeader {
             streams: vec![stream],
-            metadata: Metadata::new(),
+            metadata,
             duration: 0,
             start_time: 0,
             chapters: Vec::new(),
@@ -487,6 +531,7 @@ impl Demuxer for PngDemuxer {
             let Some(info) = self.frames.get(self.next_frame).copied() else {
                 return Err(Error::Eof);
             };
+            let first = self.next_frame == 0;
             self.next_frame += 1;
             let bytes = self
                 .data
@@ -501,6 +546,9 @@ impl Demuxer for PngDemuxer {
             if info.key {
                 pkt.flags |= oxmpeg_core::packet::PacketFlags::KEY;
             }
+            if first {
+                pkt.side_data = self.side_data.clone();
+            }
             return Ok(pkt);
         }
         if self.delivered || self.data.is_empty() {
@@ -512,6 +560,7 @@ impl Demuxer for PngDemuxer {
         pkt.dts = 0;
         pkt.duration = 1;
         pkt.flags |= oxmpeg_core::packet::PacketFlags::KEY;
+        pkt.side_data = self.side_data.clone();
         Ok(pkt)
     }
 
@@ -572,6 +621,64 @@ inventory::submit!(&PngDemuxerFactory as &dyn DemuxerFactory);
 // Muxer
 // ---------------------------------------------------------------------------
 
+/// IEEE CRC-32 as used by PNG chunks (bitwise: chunk payloads here are
+/// metadata-sized, so a table buys nothing).
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                0xedb8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    let start = out.len() - 4 - payload.len();
+    out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
+}
+
+/// Packet bytes with an Exif side-data chunk applied.
+///
+/// The muxer takes whole PNG files from the encoder, so the normal path is
+/// borrowed and untouched. When the packet carries `Exif` side data but its
+/// bytes have no eXIf chunk yet (e.g. a side-data producer without a file
+/// parser), the chunk is spliced in right after IHDR; an existing eXIf chunk
+/// is kept as-is so demux -> mux stays byte-identical.
+fn png_with_exif(packet: &Packet) -> Cow<'_, [u8]> {
+    let data = packet.data.data();
+    let Some(exif) = packet
+        .side_data
+        .iter()
+        .find(|sd| sd.data_type == PacketSideDataType::Exif)
+    else {
+        return Cow::Borrowed(data);
+    };
+    let Ok(chunks) = scan_chunks(data) else {
+        return Cow::Borrowed(data);
+    };
+    if chunks.iter().any(|c| &c.kind == b"eXIf") {
+        return Cow::Borrowed(data);
+    }
+    let Some(ihdr) = chunks.first().filter(|c| &c.kind == b"IHDR") else {
+        return Cow::Borrowed(data);
+    };
+    let insert_at = ihdr.data_start + ihdr.len + 4;
+    let mut out = Vec::with_capacity(data.len() + exif.data.len() + 12);
+    out.extend_from_slice(&data[..insert_at]);
+    write_chunk(&mut out, b"eXIf", &exif.data);
+    out.extend_from_slice(&data[insert_at..]);
+    Cow::Owned(out)
+}
+
 struct PngMuxer {
     written: bool,
 }
@@ -595,7 +702,7 @@ impl Muxer for PngMuxer {
                 .with_context("png: muxer writes a single image; got a second packet"));
         }
         self.written = true;
-        io.write_bytes(packet.data.data())?;
+        io.write_bytes(&png_with_exif(packet))?;
         Ok(())
     }
 

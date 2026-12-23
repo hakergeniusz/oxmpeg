@@ -61,21 +61,28 @@ struct WavFmt {
 }
 
 impl WavFmt {
-    /// The 16-byte WAVEFORMATEX payload shared by RIFF and Wave64.
-    fn write_payload(&self, io: &mut BufferedIo) -> Result<()> {
-        io.write_u16le(self.format_tag)?;
-        io.write_u16le(self.channels)?;
-        io.write_u32le(self.sample_rate)?;
-        io.write_u32le(self.byte_rate)?;
-        io.write_u16le(self.block_align)?;
-        io.write_u16le(self.bits_per_sample)?;
-        Ok(())
+    /// The WAVEFORMATEX payload shared by RIFF and Wave64. FFmpeg's
+    /// `ff_put_wav_header()` appends a zero `cbSize` for every non-PCM codec
+    /// (a plain PCMWAVEFORMAT has no cbSize field).
+    fn payload(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(18);
+        out.extend_from_slice(&self.format_tag.to_le_bytes());
+        out.extend_from_slice(&self.channels.to_le_bytes());
+        out.extend_from_slice(&self.sample_rate.to_le_bytes());
+        out.extend_from_slice(&self.byte_rate.to_le_bytes());
+        out.extend_from_slice(&self.block_align.to_le_bytes());
+        out.extend_from_slice(&self.bits_per_sample.to_le_bytes());
+        if self.format_tag != WAVE_FORMAT_PCM {
+            out.extend_from_slice(&0u16.to_le_bytes()); // cbSize
+        }
+        out
     }
 
     fn write_chunk(&self, io: &mut BufferedIo) -> Result<()> {
+        let payload = self.payload();
         io.write_bytes(b"fmt ")?;
-        io.write_u32le(16)?; // fmt chunk size (PCM = 16 bytes)
-        self.write_payload(io)
+        io.write_u32le(payload.len() as u32)?;
+        io.write_bytes(&payload)
     }
 }
 
@@ -98,6 +105,11 @@ struct WavMuxer {
     rf64: Rf64Mode,
     /// Format fields, kept for the RF64 auto-mode header rewrite.
     fmt: Option<WavFmt>,
+    /// RF64 auto-mode promotion limit. Production uses the 32-bit size limit
+    /// of the RIFF fields; unit tests lower it to exercise the rewrite path
+    /// with real data instead of faking `data_size`.
+    #[cfg(test)]
+    rf64_threshold: u64,
     /// Applied options, for introspection.
     options: Vec<(String, String)>,
 }
@@ -113,6 +125,8 @@ impl WavMuxer {
             ds64_pos: 0,
             rf64: Rf64Mode::Never,
             fmt: None,
+            #[cfg(test)]
+            rf64_threshold: u64::from(u32::MAX),
             options: Vec::new(),
         }
     }
@@ -219,7 +233,12 @@ impl Muxer for WavMuxer {
         let file_size = io.tell()?;
         let riff_size = file_size.saturating_sub(8);
         // Same trigger as wavenc.c: the size fields no longer fit in 32 bits.
-        let needs_rf64 = riff_size > u64::from(u32::MAX) || self.data_size > u64::from(u32::MAX);
+        // Unit tests lower the limit to reach the rewrite with real data.
+        #[cfg(test)]
+        let limit = self.rf64_threshold;
+        #[cfg(not(test))]
+        let limit = u64::from(u32::MAX);
+        let needs_rf64 = riff_size > limit || self.data_size > limit;
         let samples = match &self.fmt {
             Some(fmt) if fmt.block_align > 0 => self.data_size / u64::from(fmt.block_align),
             _ => 0,

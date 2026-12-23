@@ -1,13 +1,16 @@
 //! The `Encoder` implementation and its registry factory.
 //!
 //! Keyframes are intra 16x16 with DC prediction for luma and chroma.
-//! Interframes (P-frames) predict each macroblock from the LAST reference with
-//! a 16x16 MV partition, signalled as ZEROMV, NEARMV or NEWMV, where the MV
-//! comes from a full-pel + half-pel SAD search. Residuals are coded with the
-//! default token probabilities and there is no loop filter. The macroblock
-//! loop mirrors the decoder's `decode_frame` and reconstructs in a closed
-//! loop with the decoder's own prediction and IDCT functions, so the
-//! encoder's reference is exactly what a decoder builds.
+//! Interframes (P-frames) predict each macroblock from LAST, GOLDEN or ALTREF
+//! with a 16x16 MV partition, signalled through the reference tree as
+//! ZEROMV, NEARMV or NEWMV, where the MV comes from a full-pel + half-pel SAD
+//! search on every distinct reference. GOLDEN and ALTREF are refreshed
+//! periodically and on scene changes, mirroring the decoder's slot
+//! bookkeeping. Residuals are coded with the default token probabilities and
+//! there is no loop filter. The macroblock loop mirrors the decoder's
+//! `decode_frame` and reconstructs in a closed loop with the decoder's own
+//! prediction and IDCT functions, so the encoder's reference is exactly what
+//! a decoder builds.
 
 use std::collections::VecDeque;
 
@@ -48,9 +51,52 @@ use crate::transform::{fdct4x4, fwht4x4};
 /// Default quantiser index when the `qp` option is absent.
 const DEFAULT_QP: u8 = 32;
 
+/// Refresh GOLDEN every this many P-frames (also refreshed on a scene change).
+const GOLDEN_PERIOD: u64 = 8;
+/// Refresh ALTREF every this many P-frames, offset from GOLDEN so the two
+/// slots never hold the same frame.
+const ALTREF_PERIOD: u64 = 8;
+/// Phase of the ALTREF refresh inside `ALTREF_PERIOD`.
+const ALTREF_OFFSET: u64 = 4;
+
+/// Mean absolute luma difference (source vs LAST) that counts as a scene
+/// change and refreshes GOLDEN.
+const SCENE_CHANGE_MAD: f64 = 18.0;
+
 /// Largest magnitude of one MV delta component the MV tree can express:
 /// the coded bits give a value up to 1023, plus the implicit +8.
 const MAX_MV_DELTA: i32 = 1023;
+
+/// One reference slot: a reconstructed frame plus a generation id, so slots
+/// that still hold the same frame are searched once.
+#[derive(Clone)]
+struct RefFrame {
+    id: u64,
+    buf: FrameBuffer,
+}
+
+/// The decoder's reference slots (`Current` is unused by the encoder).
+#[derive(Default)]
+struct RefSlots {
+    slots: [Option<RefFrame>; 4],
+}
+
+impl RefSlots {
+    fn get(&self, frame_type: FrameType) -> Option<&RefFrame> {
+        self.slots[frame_type.index()].as_ref()
+    }
+
+    fn set(&mut self, frame_type: FrameType, frame: &FrameBuffer, id: u64) {
+        self.slots[frame_type.index()] = Some(RefFrame {
+            id,
+            buf: frame.clone(),
+        });
+    }
+
+    fn clear(&mut self) {
+        self.slots = Default::default();
+    }
+}
 
 /// Whether one MV delta component is representable by the MV tree.
 fn mv_delta_representable(v: i32) -> bool {
@@ -154,10 +200,12 @@ impl MvCoding {
 /// Native VP8 encoder.
 ///
 /// The first frame (and any frame whose size changes) is a keyframe: intra
-/// 16x16 DC prediction. Later frames are interferrames predicted from LAST.
-/// A single coefficient partition, no loop filter, no segmentation, default
-/// token probabilities and a quantised 4x4 DCT + luma WHT residual. Input is
-/// YUV 4:2:0.
+/// 16x16 DC prediction. Later frames are interferrames predicted from LAST,
+/// GOLDEN or ALTREF per macroblock (a 16x16 MV partition, signalled through
+/// the reference and MV-mode trees), with a full-pel + half-pel SAD search on
+/// every distinct reference. GOLDEN and ALTREF are refreshed periodically and
+/// on scene changes. Residuals use the default token probabilities and there
+/// is no loop filter. Input is YUV 4:2:0.
 pub struct Vp8Encoder {
     /// Frame width from the builder; 0 means "take it from the input frame".
     width: u32,
@@ -167,8 +215,16 @@ pub struct Vp8Encoder {
     qp: u8,
     pending: VecDeque<Frame>,
     draining: bool,
-    /// Reconstruction of the previous frame: the LAST reference for P-frames.
-    last_ref: Option<FrameBuffer>,
+    /// Reference slots, mirroring the decoder's bookkeeping.
+    refs: RefSlots,
+    /// Generation id for the next reference frame.
+    next_ref_id: u64,
+    /// P-frames since the last keyframe (drives the refresh cadence).
+    inter_index: u64,
+    /// Whether GOLDEN/ALTREF search and refresh is enabled (`multi_ref` option).
+    multi_ref: bool,
+    /// Macroblock count per reference type, for tests and tuning.
+    ref_use: [u64; 4],
 }
 
 impl Vp8Encoder {
@@ -187,13 +243,18 @@ impl Vp8Encoder {
         if qp > 127 {
             return Err(Error::InvalidArgument);
         }
+        let multi_ref = builder.options.get_i64("multi_ref").is_none_or(|v| v != 0);
         Ok(Self {
             width: builder.width,
             height: builder.height,
             qp,
             pending: VecDeque::new(),
             draining: false,
-            last_ref: None,
+            refs: RefSlots::default(),
+            next_ref_id: 0,
+            inter_index: 0,
+            multi_ref,
+            ref_use: [0; 4],
         })
     }
 
@@ -221,7 +282,7 @@ impl Vp8Encoder {
 
     /// Encode one frame, returning the frame bytes and the closed-loop
     /// reconstruction. The first frame after creation (or after a size
-    /// change) is a keyframe, every later one a P-frame on LAST.
+    /// change) is a keyframe, every later one a P-frame.
     fn encode_frame(&mut self, frame: &Frame) -> Result<(Vec<u8>, FrameBuffer)> {
         let (width, height) = self.geometry(frame)?;
         let video = frame.video().ok_or(Error::InvalidArgument)?;
@@ -250,13 +311,22 @@ impl Vp8Encoder {
         let mut top_nnz = vec![[0u8; 9]; mb_w];
 
         let inter = self
-            .last_ref
-            .as_ref()
-            .filter(|r| r.width == w && r.height == h);
+            .refs
+            .get(FrameType::Previous)
+            .is_some_and(|r| r.buf.width == w && r.buf.height == h);
 
-        let data = if let Some(reference) = inter {
+        let data = if inter {
             recon.is_keyframe = false;
-            write_inter_header(&mut header, self.qp);
+            let (refresh_golden, refresh_altref) = self.plan_refresh(&src_y);
+            // All references are past frames, so no MV sign flips are needed.
+            let sign_bias = [0i8; 4];
+            write_inter_header(
+                &mut header,
+                self.qp,
+                refresh_golden,
+                refresh_altref,
+                sign_bias,
+            );
             let mut mb_grid = vec![MbState::default(); mb_w * mb_h];
             for mb_y in 0..mb_h {
                 let mut left_nnz = [0u8; 9];
@@ -271,7 +341,8 @@ impl Vp8Encoder {
                         &src_v,
                         &qmat,
                         &probs,
-                        reference,
+                        &self.refs,
+                        &sign_bias,
                         &mut header,
                         &mut coeff,
                         &mut recon,
@@ -281,6 +352,22 @@ impl Vp8Encoder {
                     );
                 }
             }
+
+            // Reference bookkeeping, mirroring `vp78_decode_frame`: LAST
+            // always becomes this frame; GOLDEN/ALTREF only when refreshed.
+            for mb in &mb_grid {
+                self.ref_use[mb.ref_frame.index()] += 1;
+            }
+            let id = self.next_ref_id;
+            self.next_ref_id += 1;
+            self.refs.set(FrameType::Previous, &recon, id);
+            if refresh_golden {
+                self.refs.set(FrameType::Golden, &recon, id);
+            }
+            if refresh_altref {
+                self.refs.set(FrameType::AltRef, &recon, id);
+            }
+            self.inter_index += 1;
             assemble_inter_frame(&header.finish(), &coeff.finish())
         } else {
             recon.is_keyframe = true;
@@ -304,11 +391,38 @@ impl Vp8Encoder {
                     );
                 }
             }
+            // A keyframe refreshes every reference (the header sets
+            // update_golden/update_altref to Current), exactly like the
+            // decoder's bookkeeping.
+            let id = self.next_ref_id;
+            self.next_ref_id += 1;
+            for frame_type in [FrameType::Previous, FrameType::Golden, FrameType::AltRef] {
+                self.refs.set(frame_type, &recon, id);
+            }
+            self.inter_index = 0;
             assemble_frame(width, height, &header.finish(), &coeff.finish())
         };
 
-        self.last_ref = Some(recon.clone());
         Ok((data, recon))
+    }
+
+    /// Choose which reference slots this P-frame refreshes. GOLDEN and ALTREF
+    /// are refreshed on a fixed cadence with different phases, so at any time
+    /// the encoder holds references of different ages; GOLDEN is also
+    /// refreshed on a scene change. Nothing is refreshed when the `multi_ref`
+    /// option is off.
+    fn plan_refresh(&self, src_y: &PlaneView<'_>) -> (bool, bool) {
+        if !self.multi_ref {
+            return (false, false);
+        }
+        let scene_change = self
+            .refs
+            .get(FrameType::Previous)
+            .is_some_and(|r| luma_mad(src_y, &r.buf) > SCENE_CHANGE_MAD);
+        let golden = scene_change || self.inter_index % GOLDEN_PERIOD == GOLDEN_PERIOD - 1;
+        let altref =
+            !golden && (self.inter_index + ALTREF_OFFSET) % ALTREF_PERIOD == ALTREF_PERIOD - 1;
+        (golden, altref)
     }
 
     /// Code one keyframe macroblock: predict intra 16x16 DC, transform,
@@ -357,8 +471,9 @@ impl Vp8Encoder {
         }
     }
 
-    /// Code one inter macroblock: pick an MV, predict from LAST with a 16x16
-    /// partition, signal the mode, then code the residual like a keyframe.
+    /// Code one inter macroblock: pick a reference and an MV, predict with a
+    /// 16x16 partition, signal reference and mode, then code the residual like
+    /// a keyframe.
     #[allow(clippy::too_many_arguments)]
     fn encode_inter_mb(
         &self,
@@ -371,7 +486,8 @@ impl Vp8Encoder {
         src_v: &PlaneView<'_>,
         qmat: &QMat,
         probs: &Probabilities,
-        reference: &FrameBuffer,
+        refs: &RefSlots,
+        sign_bias: &[i8; 4],
         header: &mut BoolEncoder,
         coeff: &mut BoolEncoder,
         recon: &mut FrameBuffer,
@@ -397,12 +513,15 @@ impl Vp8Encoder {
             dummy
         };
 
-        // --- MV predictors, exactly as `vp8_decode_mvs` derives them.
-        let sign_bias = [0i8; 4];
-        let (near_mv, cnt) = mv_predictors(&sign_bias, FrameType::Previous, &left, &top, &topleft);
+        // --- MV predictors, exactly as `vp8_decode_mvs` derives them. The
+        // search seeds use LAST; the chosen reference's predictors are
+        // recomputed below because they depend on the sign bias.
+        let (search_near, _) = mv_predictors(sign_bias, FrameType::Previous, &left, &top, &topleft);
         let bounds = mv_bounds(mb_w, mb_h, mb_x, mb_y);
 
-        // --- Motion search on the luma block.
+        // --- Reference selection and motion search: every distinct available
+        // reference is searched on the luma block, LAST first so ties keep the
+        // cheap mode.
         let mut source = [0u8; 256];
         for y in 0..16 {
             for x in 0..16 {
@@ -410,10 +529,49 @@ impl Vp8Encoder {
             }
         }
         let zero = Mv::new(0, 0);
-        let near1 = clamp_mv(&bounds, near_mv[1]);
-        let near2 = clamp_mv(&bounds, near_mv[2]);
-        let best = me::search(&source, reference, mb_x, mb_y, &[zero, near1, near2]);
-        let coding = choose_mv_coding(best, &near_mv, &cnt, &bounds);
+        let near1 = clamp_mv(&bounds, search_near[1]);
+        let near2 = clamp_mv(&bounds, search_near[2]);
+        // GOLDEN/ALTREF cost one more mode bit than LAST; require that much
+        // SAD improvement before paying it.
+        let ref_penalty = (qmat.luma_qmul[1] as u32) / 2;
+        let mut seen = [u64::MAX; 3];
+        let mut seen_n = 0usize;
+        let mut best: Option<(FrameType, Mv, u32)> = None;
+        let candidates: &[FrameType] = if self.multi_ref {
+            &[FrameType::Previous, FrameType::Golden, FrameType::AltRef]
+        } else {
+            &[FrameType::Previous]
+        };
+        for &frame_type in candidates {
+            let Some(slot) = refs.get(frame_type) else {
+                continue;
+            };
+            if slot.buf.width != recon.width || slot.buf.height != recon.height {
+                continue;
+            }
+            if seen[..seen_n].contains(&slot.id) {
+                continue;
+            }
+            seen[seen_n] = slot.id;
+            seen_n += 1;
+            let (mv, sad) = me::search(&source, &slot.buf, mb_x, mb_y, &[zero, near1, near2]);
+            let cost = sad
+                + if frame_type == FrameType::Previous {
+                    0
+                } else {
+                    ref_penalty
+                };
+            if best.is_none_or(|(_, _, best_cost)| cost < best_cost) {
+                best = Some((frame_type, mv, cost));
+            }
+        }
+        let (ref_frame, best_mv, _) = best.unwrap_or((FrameType::Previous, zero, 0));
+        let reference = &refs
+            .get(ref_frame)
+            .expect("selected reference is present")
+            .buf;
+        let (near_mv, cnt) = mv_predictors(sign_bias, ref_frame, &left, &top, &topleft);
+        let coding = choose_mv_coding(best_mv, &near_mv, &cnt, &bounds);
         let mv = coding.mv(&near_mv, &bounds);
 
         // --- Inter prediction into `recon` (mirrors `predict_inter`'s
@@ -451,10 +609,21 @@ impl Vp8Encoder {
 
         let residual = self.transform_mb(mb_x, mb_y, src_y, src_u, src_v, qmat, recon);
 
-        // --- Header bits: skip flag, inter MB, LAST reference, MV mode.
+        // --- Header bits: skip flag, inter MB, reference tree, MV mode.
         header.put(residual.skip, probs.mbskip);
         header.put(true, probs.intra);
-        header.put(false, probs.last);
+        match ref_frame {
+            FrameType::Previous => header.put(false, probs.last),
+            FrameType::Golden => {
+                header.put(true, probs.last);
+                header.put(false, probs.golden);
+            }
+            FrameType::AltRef => {
+                header.put(true, probs.last);
+                header.put(true, probs.golden);
+            }
+            FrameType::Current => unreachable!("inter MB must use an inter reference"),
+        }
         write_mv_mode(
             header,
             probs,
@@ -477,7 +646,7 @@ impl Vp8Encoder {
         mb_grid[mb_xy] = MbState {
             skip: residual.skip,
             mode: coding.mode(),
-            ref_frame: FrameType::Previous,
+            ref_frame,
             partitioning: SPLITMVMODE_NONE,
             mv,
             bmv,
@@ -769,6 +938,24 @@ impl Vp8Encoder {
     }
 }
 
+/// Mean absolute luma difference between the source and a reference frame,
+/// sampled every other pixel. Used only for scene-change detection.
+fn luma_mad(src: &PlaneView<'_>, reference: &FrameBuffer) -> f64 {
+    let (w, h) = (reference.width, reference.height);
+    let base = reference.base_y();
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let a = i32::from(src.get(x, y));
+            let b = i32::from(reference.y[base + y * reference.stride_y + x]);
+            sum += (a - b).unsigned_abs() as u64;
+            count += 1;
+        }
+    }
+    sum as f64 / count.max(1) as f64
+}
+
 /// Clear the neighbour non-zero contexts on the decoder's skip path:
 /// indices 0..8 always, index 8 (the separate luma DC predictor) when the MB
 /// would have had a DC block - i.e. not I4x4 and not SPLIT. Both the keyframe
@@ -956,7 +1143,8 @@ impl Encoder for Vp8Encoder {
     fn flush(&mut self) {
         self.pending.clear();
         self.draining = false;
-        self.last_ref = None;
+        self.refs.clear();
+        self.inter_index = 0;
     }
 }
 
@@ -1071,11 +1259,18 @@ mod tests {
     }
 
     fn encoder(width: u32, height: u32, qp: u8) -> Vp8Encoder {
+        encoder_opts(width, height, qp, true)
+    }
+
+    fn encoder_opts(width: u32, height: u32, qp: u8, multi_ref: bool) -> Vp8Encoder {
         let mut builder = EncoderBuilder::new(CodecId::Vp8, MediaType::Video);
         builder.width = width;
         builder.height = height;
         builder.pixel_format = PixelFormat::Yuv420p;
         builder.options.set("qp", qp.to_string());
+        builder
+            .options
+            .set("multi_ref", u8::from(multi_ref).to_string());
         Vp8Encoder::new(&builder).unwrap()
     }
 
@@ -1275,6 +1470,101 @@ mod tests {
         }
         let mse = sum / (w * h) as f64;
         10.0 * (255.0 * 255.0 / mse).log10()
+    }
+
+    /// Frame with a flat textured background and a bright 24x24 square at
+    /// `pos` (or no square). The square is big enough to cover whole MBs.
+    fn square_frame(width: u32, height: u32, pos: Option<(usize, usize)>) -> Frame {
+        let mut frame = Frame::new_video(width, height, PixelFormat::Yuv420p);
+        let video = frame.video_mut().unwrap();
+        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+        for (w, h, seed) in [(width, height, 0usize), (cw, ch, 7), (cw, ch, 13)] {
+            let mut data = Vec::with_capacity((w * h) as usize);
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let mut v = ((x * 3 + y * 5 + seed) % 60) as i32 + 40;
+                    if let Some((px, py)) = pos
+                        && x >= px
+                        && x < px + 24
+                        && y >= py
+                        && y < py + 24
+                    {
+                        v = 220;
+                    }
+                    data.push(v as u8);
+                }
+            }
+            video.planes.push(FramePlane {
+                buffer: Buffer::from_slice(&data),
+                offset: 0,
+                linesize: w as usize,
+            });
+        }
+        frame
+    }
+
+    /// GOLDEN and ALTREF must actually be selected, and every frame of the
+    /// chain must stay decoder-identical while macroblocks reference them.
+    ///
+    /// The square sits at (40, 8) for the keyframe, moves to (8, 24) for
+    /// frames 1..=4 (ALTREF is refreshed after frame 4), returns to (40, 8)
+    /// at frame 5 where GOLDEN still holds the keyframe, and goes back to
+    /// (8, 24) at frame 6 where ALTREF is the exact match.
+    #[test]
+    fn multi_ref_selects_golden_and_altref() {
+        let (w, h) = (64u32, 48u32);
+        let positions = [
+            Some((40usize, 8usize)),
+            Some((8, 24)),
+            Some((8, 24)),
+            Some((8, 24)),
+            Some((8, 24)),
+            Some((40, 8)),
+            Some((8, 24)),
+            Some((8, 24)),
+        ];
+        let mut enc = encoder(w, h, 32);
+        let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
+        let mut dec = Vp8Decoder::new(params).unwrap();
+        for (t, pos) in positions.iter().enumerate() {
+            let frame = square_frame(w, h, *pos);
+            let (data, recon) = enc.encode_frame(&frame).unwrap();
+            if t > 0 {
+                assert_eq!(data[0] & 1, 1, "frame {t} must be an interframe");
+            }
+            assert_matches_decoder(&mut dec, &data, &recon, &format!("frame {t}"));
+        }
+        assert!(
+            enc.ref_use[FrameType::Golden.index()] > 0,
+            "GOLDEN was never selected: {:?}",
+            enc.ref_use
+        );
+        assert!(
+            enc.ref_use[FrameType::AltRef.index()] > 0,
+            "ALTREF was never selected: {:?}",
+            enc.ref_use
+        );
+    }
+
+    /// With the `multi_ref` option off, P-frames stay LAST-only (the A/B
+    /// baseline) and still decode exactly.
+    #[test]
+    fn multi_ref_off_keeps_last_only() {
+        let (w, h) = (64u32, 48u32);
+        let mut enc = encoder_opts(w, h, 32, false);
+        let params = CodecParameters::new(CodecId::Vp8, MediaType::Video);
+        let mut dec = Vp8Decoder::new(params).unwrap();
+        for t in 0..12 {
+            let frame = motion_frame(w, h, t);
+            let (data, recon) = enc.encode_frame(&frame).unwrap();
+            if t > 0 {
+                assert_eq!(data[0] & 1, 1, "frame {t} must be an interframe");
+            }
+            assert_matches_decoder(&mut dec, &data, &recon, &format!("frame {t}"));
+        }
+        assert_eq!(enc.ref_use[FrameType::Golden.index()], 0);
+        assert_eq!(enc.ref_use[FrameType::AltRef.index()], 0);
+        assert!(enc.ref_use[FrameType::Previous.index()] > 0);
     }
 
     /// P-frames must beat all-keyframes at a matched byte budget: for the

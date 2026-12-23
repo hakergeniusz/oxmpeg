@@ -104,6 +104,8 @@
 use oxmpeg_aac_oxideav as _;
 #[cfg(feature = "aac")]
 use oxmpeg_codec_aac as _;
+#[cfg(feature = "bmp")]
+use oxmpeg_codec_bmp as _;
 #[cfg(feature = "h264")]
 use oxmpeg_codec_h264 as _;
 #[cfg(feature = "hevc")]
@@ -118,6 +120,8 @@ use oxmpeg_codec_hevc_ps as _;
 use oxmpeg_codec_hevc_refs as _;
 #[cfg(feature = "pcm")]
 use oxmpeg_codec_pcm as _;
+#[cfg(feature = "speex")]
+use oxmpeg_codec_speex as _;
 #[cfg(feature = "tiff")]
 use oxmpeg_codec_tiff as _;
 #[cfg(feature = "vp8")]
@@ -164,6 +168,8 @@ use oxmpeg_codec_png as _;
 use oxmpeg_codec_vc1 as _;
 #[cfg(feature = "vp9")]
 use oxmpeg_codec_vp9 as _;
+#[cfg(feature = "wavpack")]
+use oxmpeg_codec_wavpack as _;
 #[cfg(feature = "webp")]
 use oxmpeg_codec_webp as _;
 #[cfg(feature = "ffv1-oxideav")]
@@ -174,6 +180,8 @@ use oxmpeg_format_au as _;
 use oxmpeg_format_tiff as _;
 #[cfg(feature = "voc")]
 use oxmpeg_format_voc as _;
+#[cfg(feature = "wavpack")]
+use oxmpeg_format_wv as _;
 #[cfg(feature = "mpeg4-oxideav")]
 use oxmpeg_mpeg4_oxideav as _;
 #[cfg(feature = "opus-enc")]
@@ -220,10 +228,16 @@ use oxmpeg_format_adts as _;
 use oxmpeg_format_adts_mux as _;
 #[cfg(feature = "aiff")]
 use oxmpeg_format_aiff as _;
+#[cfg(feature = "asf-demux")]
+use oxmpeg_format_asf_demux as _;
+#[cfg(feature = "asf-mux")]
+use oxmpeg_format_asf_mux as _;
 #[cfg(feature = "avi-demux")]
 use oxmpeg_format_avi_demux as _;
 #[cfg(feature = "avi-mux")]
 use oxmpeg_format_avi_mux as _;
+#[cfg(feature = "bmp")]
+use oxmpeg_format_bmp as _;
 #[cfg(feature = "caf")]
 use oxmpeg_format_caf as _;
 #[cfg(feature = "flac")]
@@ -315,8 +329,9 @@ use oxmpeg_vkvideo as _;
 
 pub use oxmpeg_core::{
     Buffer, ChannelLayout, ChromaLocation, CodecId, ColorPrimaries, ColorTransferCharacteristic,
-    Error, Frame, FrameSideData, FrameSideDataType, MediaType, Metadata, NOPTS_VALUE, Packet,
-    PixelFormat, Rational, Result, SampleFormat, TIME_BASE, TIME_BASE_Q,
+    Error, FilmGrainAomParams, FilmGrainParams, Frame, FrameSideData, FrameSideDataType, MediaType,
+    Metadata, NOPTS_VALUE, Packet, PixelFormat, Rational, Result, SampleFormat, TIME_BASE,
+    TIME_BASE_Q,
 };
 
 // Submodule types that users commonly need.

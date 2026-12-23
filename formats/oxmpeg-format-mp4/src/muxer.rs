@@ -157,6 +157,14 @@ impl TrackState {
         self.edit_trim_start > 0 || self.edit_trim_end > 0
     }
 
+    /// Whether the initial moov of a fragmented file needs an edit list for
+    /// this track: encoder priming to trim or a nonzero start offset to
+    /// express as an empty edit. The fragmented edit list has no duration,
+    /// so padding trims alone do not need one.
+    pub fn fragmented_edit_needed(&self) -> bool {
+        self.edit_trim_start > 0 || self.start_dts.is_some_and(|dts| dts != 0)
+    }
+
     /// Synthetic QuickTime chapter text track (`mov_create_chapter_track()`
     /// in FFmpeg's movenc.c). The samples are written in the trailer, after
     /// every media sample, so the track starts empty.
@@ -295,9 +303,11 @@ fn annexb_to_nalff(data: &[u8], length_size: usize) -> Vec<u8> {
 
 /// Fragmentation knobs, the subset of FFmpeg's `movflags` that changes the
 /// file layout. Enabling fragmentation switches the muxer to the streaming
-/// layout of `movflags +frag_keyframe+empty_moov`: `ftyp` + `moov` with
-/// `mvex` first, then one `moof`+`mdat` per fragment, so no box size ever has
-/// to be patched and the output can go to a non-seekable pipe.
+/// layout of `movflags +frag_keyframe+empty_moov+delay_moov`: `ftyp` first,
+/// then a `moov` with `mvex` (written right before the first fragment so its
+/// edit list can describe the first packets), then one `moof`+`mdat` per
+/// fragment, so no box size ever has to be patched and the output can go to a
+/// non-seekable pipe.
 #[derive(Clone, Copy, Default)]
 pub struct FragmentOptions {
     /// Start a new fragment at every video keyframe.
@@ -353,6 +363,10 @@ pub struct Mp4Muxer {
     /// Whether `write_header` has run: layout-changing options are rejected
     /// once the header (and its moov placement) is already on the wire.
     header_written: bool,
+    /// Whether the moov of a fragmented file has been written. It goes out
+    /// lazily, right before the first fragment, so the edit list can use the
+    /// first packets' timestamps and priming (FFmpeg's `delay_moov`).
+    moov_written: bool,
 }
 
 impl Default for Mp4Muxer {
@@ -378,6 +392,7 @@ impl Mp4Muxer {
             pending_frag_bytes: 0,
             sidx_header_pos: None,
             header_written: false,
+            moov_written: false,
         }
     }
 
@@ -395,6 +410,7 @@ impl Mp4Muxer {
             pending_frag_bytes: 0,
             sidx_header_pos: None,
             header_written: false,
+            moov_written: false,
         }
     }
 
@@ -423,6 +439,7 @@ impl Mp4Muxer {
             .iter()
             .map(|c| rescale_q(c.start, c.time_base, target))
             .collect();
+        let first_start = starts.first().copied().unwrap_or(0);
 
         for (i, chapter) in chapters.iter().enumerate() {
             let start = starts[i];
@@ -452,7 +469,10 @@ impl Mp4Muxer {
             track.sample_sizes.push(sample.len() as u32);
             track.chunk_offsets.push(offset);
             track.sample_durations.push(duration);
-            track.duration_ts += duration as u64;
+            // FFmpeg's track_duration is the last sample end minus the first
+            // sample start (`pkt->dts - start_dts + pkt->duration`), not the
+            // sum of the durations, so gaps between chapters count.
+            track.duration_ts = (end - first_start).max(0) as u64;
             track.sync_samples.push(track.sample_count);
             track.cts_offsets.push(0);
         }
@@ -581,24 +601,11 @@ impl Muxer for Mp4Muxer {
         io.write_bytes(&ftyp)?;
 
         if self.fragment.is_some() {
-            // Streaming layout: ftyp + moov (with mvex) now, moof+mdat per
-            // fragment later. faststart does not apply (movenc.c ignores it
-            // for fragmented output too).
-            let moov = atoms::write_moov_fragmented(
-                &self.tracks,
-                self.movie_timescale,
-                &self.chapters,
-                &self.metadata,
-            );
-            io.write_bytes(&moov)?;
-            // Seekable output gets a segment index before the first fragment.
-            // Its size is only known once every fragment is written, so it is
-            // inserted by the trailer, which shifts the fragments forward
-            // (movenc.c's global_sidx second pass). A non-seekable sink keeps
-            // the plain streaming layout: no shifting there.
-            if io.is_seekable() {
-                self.sidx_header_pos = Some(io.tell()?);
-            }
+            // Streaming layout: ftyp now, then the moov (with mvex) right
+            // before the first fragment and moof+mdat per fragment after it.
+            // The moov is delayed so the edit list can use the first
+            // packets' timestamps and priming (FFmpeg's delay_moov). faststart
+            // does not apply (movenc.c ignores it for fragmented output too).
             io.flush()?;
             self.header_written = true;
             return Ok(());
@@ -701,6 +708,8 @@ impl Muxer for Mp4Muxer {
         if self.fragment.is_some() {
             // Flush the last fragment; no mdat size or moov patching here.
             self.flush_fragment(io)?;
+            // A fragmented file without any packet still needs its moov.
+            self.write_pending_moov(io)?;
             io.flush()?;
             // Insert the segment index now that every fragment's size and
             // duration is known (`mov_write_trailer`'s global_sidx pass).
@@ -929,15 +938,6 @@ impl Mp4Muxer {
         packet: &Packet,
         track_idx: usize,
     ) -> Result<()> {
-        // Fragmented output writes the moov before the packets arrive; the
-        // packet-level edit-list trims of the regular path cannot be recorded
-        // retroactively, so reject them instead of discarding them silently.
-        if packet.trim_start > 0 || packet.trim_end > 0 {
-            return Err(Error::Other(
-                "fragmented MP4 output does not support AAC packet trims (edit list)".into(),
-            ));
-        }
-
         let options = self.fragment.unwrap_or_default();
         // FFmpeg defaults to frag_keyframe when fragmenting without a trigger.
         let frag_keyframe =
@@ -977,6 +977,14 @@ impl Mp4Muxer {
 
         let track = &mut self.tracks[track_idx];
         track.start_dts.get_or_insert(dts);
+        // Encoder priming becomes the initial moov's edit list. The moov is
+        // written before the first fragment, so only trims of samples
+        // buffered by then can be recorded; the padding trim has no place in
+        // a fragmented edit list (its real edit is open ended).
+        if track.media_type == MediaType::Audio {
+            track.edit_trim_start += u64::from(packet.trim_start);
+            track.edit_trim_end += u64::from(packet.trim_end);
+        }
         track.frag_samples.push(FragSample {
             data: data.to_vec(),
             dts,
@@ -988,12 +996,41 @@ impl Mp4Muxer {
         Ok(())
     }
 
+    /// Write the initial moov of a fragmented file if it is still pending.
+    /// It goes out right before the first fragment so its edit list can
+    /// describe the first packets (FFmpeg's `delay_moov` writes the moov at
+    /// the first `mov_flush_fragment()`).
+    fn write_pending_moov(&mut self, io: &mut BufferedIo) -> Result<()> {
+        if self.moov_written {
+            return Ok(());
+        }
+        let moov = atoms::write_moov_fragmented(
+            &self.tracks,
+            self.movie_timescale,
+            &self.chapters,
+            &self.metadata,
+        );
+        io.write_bytes(&moov)?;
+        self.moov_written = true;
+        // Seekable output gets a segment index before the first fragment.
+        // Its size is only known once every fragment is written, so it is
+        // inserted by the trailer, which shifts the fragments forward
+        // (movenc.c's global_sidx second pass). A non-seekable sink keeps
+        // the plain streaming layout: no shifting there.
+        if io.is_seekable() && self.sidx_header_pos.is_none() {
+            self.sidx_header_pos = Some(io.tell()?);
+        }
+        Ok(())
+    }
+
     /// Write the buffered samples as one `moof`+`mdat` pair and reset the
     /// buffers (`mov_flush_fragment()` in movenc.c).
     fn flush_fragment(&mut self, io: &mut BufferedIo) -> Result<()> {
         if self.tracks.iter().all(|t| t.frag_samples.is_empty()) {
             return Ok(());
         }
+        // The initial moov precedes the first fragment.
+        self.write_pending_moov(io)?;
         let options = self.fragment.unwrap_or_default();
         let moof_start = io.tell()?;
 
@@ -2445,6 +2482,10 @@ mod tests {
                 String::from_utf8_lossy(name)
             );
         }
+        assert!(
+            !data.windows(4).any(|w| w == b"edts"),
+            "an unedited video track must not get an edit list"
+        );
 
         // Demux it back: same packets, same PTS/DTS.
         let path = std::env::temp_dir().join("oxmpeg_test_mp4_frag_roundtrip.mp4");
@@ -2950,6 +2991,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct TrafSummary {
         track_id: u32,
+        tfhd_flags: u32,
         base_data_offset: Option<u64>,
         default_duration: u32,
         default_size: u32,
@@ -2972,6 +3014,7 @@ mod tests {
                 b"tfhd" => {
                     let flags =
                         u32::from_be_bytes(data[body..body + 4].try_into().unwrap()) & 0x00FF_FFFF;
+                    t.tfhd_flags = flags;
                     t.track_id = u32::from_be_bytes(data[body + 4..body + 8].try_into().unwrap());
                     let mut off = body + 8;
                     if flags & 0x000001 != 0 {
@@ -3171,6 +3214,71 @@ mod tests {
                 assert_eq!(*size, payloads[i].len());
             }
         }
+    }
+
+    /// tfhd defaults are written only when the trun does not carry the value
+    /// for every sample: a per-sample table shadows its default, while
+    /// first_sample_flags still leaves the default for the remaining samples.
+    #[test]
+    fn test_fragment_tfhd_defaults_elided_when_trun_covers_them() {
+        let stream = Stream::new(0, test_h264_params());
+        let payloads = [vec![0x40; 40], vec![0x41; 41], vec![0x42; 42]];
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| test_packet(0, i as i64, i as i64, 1, i == 0, p))
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let frags = fragmented_structure(&data);
+        let traf = &frags[0].trafs[0];
+        // Constant durations keep the duration default...
+        assert_eq!(traf.tfhd_flags & 0x000008, 0x000008);
+        // ...varying sizes are fully covered by the trun size table...
+        assert_eq!(traf.tfhd_flags & 0x000010, 0);
+        // ...and a differing first sample still falls back to the flags
+        // default after its first_sample_flags entry.
+        assert_eq!(traf.tfhd_flags & 0x000020, 0x000020);
+        assert_eq!(traf.first_sample_flags, Some(0x0200_0000));
+        assert_eq!(traf.sample_sizes, vec![40, 41, 42]);
+
+        // The values a demuxer reconstructs are unchanged.
+        let (_, out) = demux_bytes(&data, "defaults_elided");
+        assert_eq!(out.len(), payloads.len());
+        for (i, pkt) in out.iter().enumerate() {
+            assert_eq!(pkt.data.data(), payloads[i].as_slice());
+            assert_eq!(pkt.flags.contains(PacketFlags::KEY), i == 0);
+        }
+    }
+
+    /// A fragment holding one video sample uses that sample's flags as the
+    /// tfhd default instead of writing a first_sample_flags entry that only
+    /// restates it.
+    #[test]
+    fn test_single_sample_fragment_uses_its_flags_as_default() {
+        let stream = Stream::new(0, test_h264_params());
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_every_frame: true,
+                ..Default::default()
+            },
+            &[test_packet(0, 0, 0, 1, true, &[0x50; 32])],
+        );
+
+        let frags = fragmented_structure(&data);
+        let traf = &frags[0].trafs[0];
+        assert_eq!(traf.default_flags, 0x0200_0000);
+        assert_eq!(traf.first_sample_flags, None);
+        assert_eq!(traf.sample_flags, vec![0x0200_0000]);
     }
 
     /// Audio-only `frag_size`: a fragment may be exactly `frag_size` bytes but
@@ -3553,6 +3661,175 @@ mod tests {
             assert_eq!(pkt.dts, i as i64 * 1024);
             assert_eq!(pkt.data.data(), a_payloads[i].as_slice());
         }
+    }
+
+    /// Decode every `elst` of the initial moov, in trak order:
+    /// `(version, [(segment duration, media time)])` per edited track.
+    fn moov_elst_entries(data: &[u8]) -> Vec<(u8, Vec<(u64, i64)>)> {
+        let mut out = Vec::new();
+        let boxes = parse_top_level_boxes(data);
+        let Some((_, moov_start, moov_size)) = boxes.iter().find(|(name, _, _)| name == "moov")
+        else {
+            return out;
+        };
+        for (trak, trak_start, trak_size) in child_boxes(data, *moov_start, *moov_size) {
+            if &trak != b"trak" {
+                continue;
+            }
+            for (edts, edts_start, edts_size) in child_boxes(data, trak_start, trak_size) {
+                if &edts != b"edts" {
+                    continue;
+                }
+                for (elst, elst_start, _) in child_boxes(data, edts_start, edts_size) {
+                    if &elst != b"elst" {
+                        continue;
+                    }
+                    let p = elst_start + 8;
+                    let version = data[p];
+                    let count = u32::from_be_bytes(data[p + 4..p + 8].try_into().unwrap());
+                    let mut q = p + 8;
+                    let mut entries = Vec::new();
+                    for _ in 0..count {
+                        let entry = if version == 1 {
+                            let duration = u64::from_be_bytes(data[q..q + 8].try_into().unwrap());
+                            let media_time =
+                                i64::from_be_bytes(data[q + 8..q + 16].try_into().unwrap());
+                            q += 16;
+                            (duration, media_time)
+                        } else {
+                            let duration =
+                                u32::from_be_bytes(data[q..q + 4].try_into().unwrap()) as u64;
+                            let media_time =
+                                i32::from_be_bytes(data[q + 4..q + 8].try_into().unwrap()) as i64;
+                            q += 8;
+                            (duration, media_time)
+                        };
+                        q += 4; // media rate
+                        entries.push(entry);
+                    }
+                    out.push((version, entries));
+                }
+            }
+        }
+        out
+    }
+
+    /// Encoder priming on the first packet becomes the initial moov's
+    /// open-ended edit, exactly like FFmpeg's `-movflags +delay_moov`, and
+    /// both demuxers expose the priming (first pts -1024, AAC skip 1024).
+    /// Fragment/sample counts are untouched.
+    #[test]
+    fn test_fragmented_edit_list_priming() {
+        let stream = Stream::new(0, test_aac_params());
+        let packets: Vec<Packet> = (0..5)
+            .map(|i| {
+                let mut pkt = test_packet(0, i * 1024, i * 1024, 1024, true, &[0x20 + i as u8; 80]);
+                if i == 0 {
+                    pkt.trim_start = 1024; // encoder priming
+                }
+                pkt
+            })
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_every_frame: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        // Layout is unchanged: ftyp, moov, then one moof+mdat per packet.
+        let types: Vec<String> = parse_top_level_boxes(&data)
+            .iter()
+            .map(|(t, _, _)| t.clone())
+            .collect();
+        assert_eq!(types[0..3], ["ftyp", "moov", "moof"]);
+        assert_eq!(types.len(), 2 + 5 * 2);
+
+        // One edit, open ended, at the priming (track timescale).
+        assert_eq!(moov_elst_entries(&data), vec![(0, vec![(0, 1024)])]);
+
+        // Every fragment still carries exactly one sample.
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), 5);
+        for frag in &frags {
+            let samples: usize = frag.trafs.iter().map(|t| t.sample_sizes.len()).sum();
+            assert_eq!(samples, 1);
+        }
+
+        // Our demuxer resolves the same timeline FFmpeg does.
+        let (header, demuxed) = demux_bytes(&data, "frag_elst_priming");
+        assert_eq!(header.streams.len(), 1);
+        assert_eq!(demuxed.len(), 5);
+        assert_eq!((demuxed[0].pts, demuxed[0].dts), (-1024, -1024));
+        assert_eq!(demuxed[0].trim_start, 1024);
+        assert_eq!(demuxed[1].pts, 0);
+
+        // And FFmpeg's demuxer sees the same first timestamp.
+        if let Some(probe) = ffprobe_packets(&data, "frag_elst_priming") {
+            assert_eq!(probe.len(), 5);
+            assert_eq!((probe[0].1, probe[0].2), (-1024, -1024));
+        }
+    }
+
+    /// A positive start offset becomes a leading empty edit plus the
+    /// open-ended real edit; demuxing puts the delay back on the timestamps.
+    #[test]
+    fn test_fragmented_edit_list_start_delay() {
+        let stream = Stream::new(0, test_aac_params());
+        let packets: Vec<Packet> = (0..3)
+            .map(|i| {
+                let ts = 44_100 + i * 1024;
+                test_packet(0, ts, ts, 1024, true, &[0x30 + i as u8; 80])
+            })
+            .collect();
+
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_every_frame: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        // 44100 in track timescale is 1000 in the 1000-unit movie timescale:
+        // an empty edit of 1000, then the real edit at media time 0.
+        assert_eq!(
+            moov_elst_entries(&data),
+            vec![(0, vec![(1000, -1), (0, 0)])]
+        );
+
+        let (_, demuxed) = demux_bytes(&data, "frag_elst_delay");
+        assert_eq!(demuxed.len(), 3);
+        assert_eq!(demuxed[0].pts, 44_100);
+
+        if let Some(probe) = ffprobe_packets(&data, "frag_elst_delay") {
+            assert_eq!(probe.len(), 3);
+            assert_eq!(probe[0].1, 44_100);
+        }
+    }
+
+    /// A fragmented file with no packets still gets its initial moov.
+    #[test]
+    fn test_fragmented_empty_file_writes_moov() {
+        let stream = Stream::new(0, test_aac_params());
+        let data = mux_fragmented(
+            &[stream],
+            FragmentOptions {
+                frag_every_frame: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        let types: Vec<String> = parse_top_level_boxes(&data)
+            .iter()
+            .map(|(t, _, _)| t.clone())
+            .collect();
+        assert_eq!(types, ["ftyp", "moov"]);
+        assert!(data.windows(4).any(|w| w == b"mvex"));
     }
 
     /// Non-seekable I/O for testing the seekable guard.
@@ -4221,6 +4498,121 @@ mod tests {
         std::fs::remove_file(tmp_path).ok();
     }
 
+    /// ctts version selection, positive side: when every composition offset is
+    /// non-negative the box is written as version 0 with uint32 offsets
+    /// (mov_write_ctts_tag() without FF_MOV_FLAG_NEGATIVE_CTS_OFFSETS). The
+    /// demuxer must recover the original PTS from it.
+    #[test]
+    fn test_ctts_version0_for_nonnegative_offsets() {
+        let tmp_path = "/tmp/oxmpeg_test_ctts_v0.mp4";
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 160;
+        params.height = 120;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        // PTS >= DTS everywhere: composition offsets 0, 1, 1, 1, 1.
+        let pts_dts = [(0, 0), (2, 1), (3, 2), (4, 3), (5, 4)];
+        for (pts, dts) in pts_dts {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0xABu8; 32]);
+            pkt.stream_index = 0;
+            pkt.pts = pts;
+            pkt.dts = dts;
+            pkt.duration = 1;
+            if pts == 0 || pts == 5 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).unwrap();
+        let payload = find_box_payload(&data, b"ctts");
+        assert_eq!(
+            payload[0], 0,
+            "non-negative offsets must use ctts version 0"
+        );
+        assert_eq!(&payload[1..4], &[0, 0, 0], "ctts flags");
+        // Run-length encoded: one zero offset, then four offsets of one.
+        assert_eq!(&payload[4..8], &2u32.to_be_bytes(), "entry count");
+        assert_eq!(&payload[8..16], &[0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(&payload[16..24], &[0, 0, 0, 4, 0, 0, 0, 1]);
+
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+        let mut out = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            out.push((pkt.pts, pkt.dts));
+        }
+        assert_eq!(out, pts_dts.to_vec());
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// ctts version selection, negative side: B frames with PTS < DTS need
+    /// version 1 (int32 offsets), the only representation a negative offset
+    /// fits. The demuxer must read it back and preserve the reordered PTS.
+    #[test]
+    fn test_ctts_version1_for_negative_offsets() {
+        let tmp_path = "/tmp/oxmpeg_test_ctts_v1.mp4";
+        let mut params = CodecParameters::new(CodecId::H264, MediaType::Video);
+        params.width = 160;
+        params.height = 120;
+        params.time_base = Rational::new(1, 25);
+        params.extradata = test_avcc();
+        let stream = Stream::new(0, params);
+
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        // IBBP pattern: composition offsets 0, 1, 1, -2, 0.
+        let pts_dts = [(0, 0), (2, 1), (3, 2), (1, 3), (4, 4)];
+        for (pts, dts) in pts_dts {
+            let mut pkt = Packet::new();
+            pkt.data = Buffer::from_slice(&[0xABu8; 32]);
+            pkt.stream_index = 0;
+            pkt.pts = pts;
+            pkt.dts = dts;
+            pkt.duration = 1;
+            if pts == 0 || pts == 4 {
+                pkt.flags = PacketFlags::KEY;
+            }
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).unwrap();
+        let payload = find_box_payload(&data, b"ctts");
+        assert_eq!(payload[0], 1, "negative offsets must use ctts version 1");
+        assert_eq!(&payload[4..8], &4u32.to_be_bytes(), "entry count");
+        assert_eq!(&payload[8..16], &[0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(&payload[16..24], &[0, 0, 0, 2, 0, 0, 0, 1]);
+        // -2 as a two's complement int32.
+        assert_eq!(&payload[24..32], &[0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFE]);
+        assert_eq!(&payload[32..40], &[0, 0, 0, 1, 0, 0, 0, 0]);
+
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+        let mut out = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            out.push((pkt.pts, pkt.dts));
+        }
+        assert_eq!(out, pts_dts.to_vec());
+        std::fs::remove_file(tmp_path).ok();
+    }
+
     /// Locate a box by 4CC anywhere in `data`, returning its payload
     /// (after the 8-byte header). Panics when absent.
     fn find_box_payload<'a>(data: &'a [u8], box_type: &[u8; 4]) -> &'a [u8] {
@@ -4230,6 +4622,131 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {} box", String::from_utf8_lossy(box_type)));
         let size = u32::from_be_bytes(data[pos - 4..pos].try_into().unwrap()) as usize;
         &data[pos + 4..pos - 4 + size]
+    }
+
+    /// stss lists exactly the sync samples, 1-indexed in decode order, and is
+    /// omitted when every sample is a sync sample: mov_write_stss_tag() is
+    /// only called when `has_keyframes < entry`, because an absent stss means
+    /// all samples are sync (ISO/IEC 14496-12 8.6.6).
+    #[test]
+    fn test_stss_sync_samples_and_omission() {
+        // Mux `count` packets in decode order (I B B P I ...) with the given
+        // 0-based keyframe positions and return the MP4 bytes.
+        let mux = |path: &str, keys: &[usize], count: usize| -> Vec<u8> {
+            let stream = Stream::new(0, test_h264_params());
+            let mut muxer = Mp4Muxer::new();
+            let file_io = FileIo::create(path).unwrap();
+            let mut io = BufferedIo::new(Box::new(file_io));
+            muxer.write_header(&mut io, &[stream]).unwrap();
+            // Composition order 0 2 3 1 4 proves B-frame reordering without
+            // changing which samples are keyframes.
+            let pts_order = [0i64, 2, 3, 1, 4];
+            for i in 0..count {
+                let mut pkt = Packet::new();
+                pkt.data = Buffer::from_slice(&[0xABu8; 16]);
+                pkt.stream_index = 0;
+                pkt.pts = pts_order.get(i).copied().unwrap_or(i as i64);
+                pkt.dts = i as i64;
+                pkt.duration = 1;
+                if keys.contains(&i) {
+                    pkt.flags = PacketFlags::KEY;
+                }
+                muxer.write_packet(&mut io, &pkt).unwrap();
+            }
+            muxer.write_trailer(&mut io).unwrap();
+            drop(io);
+            let data = std::fs::read(path).unwrap();
+            std::fs::remove_file(path).ok();
+            data
+        };
+
+        let entries = |data: &[u8]| -> Vec<u32> {
+            let payload = find_box_payload(data, b"stss");
+            assert_eq!(&payload[..4], &[0, 0, 0, 0], "stss version 0, flags 0");
+            let count = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+            let entries: Vec<u32> = payload[8..]
+                .chunks_exact(4)
+                .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(count, entries.len(), "stss entry_count");
+            entries
+        };
+
+        // B-frame stream with keyframes at decode positions 1 and 5.
+        let with_b = mux("/tmp/oxmpeg_test_stss_b.mp4", &[0, 4], 5);
+        assert_eq!(entries(&with_b), vec![1, 5]);
+
+        // All-key stream: no stss at all.
+        let all_key = mux("/tmp/oxmpeg_test_stss_allkey.mp4", &[0, 1, 2, 3, 4], 5);
+        assert!(
+            !all_key.windows(4).any(|w| w == b"stss"),
+            "all-key track must omit stss"
+        );
+
+        // Our demuxer turns stss back into packet KEY flags, and treats an
+        // absent stss as "every sample is sync".
+        let (_, b_packets) = demux_bytes(&with_b, "stss_b");
+        assert_eq!(
+            b_packets
+                .iter()
+                .map(|p| p.flags.contains(PacketFlags::KEY))
+                .collect::<Vec<_>>(),
+            vec![true, false, false, false, true]
+        );
+        let (_, all_packets) = demux_bytes(&all_key, "stss_allkey");
+        assert!(
+            all_packets
+                .iter()
+                .all(|p| p.flags.contains(PacketFlags::KEY))
+        );
+
+        // FFmpeg's demuxer reads the same stss: packet K flags match. (Frame
+        // key_frame flags come from the decoder and need a decodable stream;
+        // the packet flags are the direct stss mapping.) `noparse` disables the
+        // H.264 parser so the flags come from stss alone and not from the
+        // synthetic payloads.
+        for (data, expected, name) in [
+            (
+                &with_b,
+                vec![true, false, false, false, true],
+                "oxmpeg_test_stss_probe_b.mp4",
+            ),
+            (
+                &all_key,
+                vec![true, true, true, true, true],
+                "oxmpeg_test_stss_probe_allkey.mp4",
+            ),
+        ] {
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, data).unwrap();
+            let output = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-fflags",
+                    "noparse",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "packet=flags",
+                    "-of",
+                    "csv=p=0",
+                    path.to_str().unwrap(),
+                ])
+                .output();
+            std::fs::remove_file(&path).ok();
+            let Ok(result) = output else { continue }; // ffprobe not installed
+            assert!(
+                result.status.success(),
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let flags: Vec<bool> = String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .map(|line| line.starts_with('K'))
+                .collect();
+            assert_eq!(flags, expected, "ffprobe packet flags for {name}");
+        }
     }
 
     /// sdtp carries FFmpeg's sample dependency types (mov_write_sdtp_tag):
@@ -4401,6 +4918,19 @@ mod tests {
         let types: Vec<&str> = top.iter().map(|(t, _, _)| t.as_str()).collect();
         assert_eq!(types, vec!["ftyp", "moov", "mdat"]);
         assert!(data.windows(4).any(|w| w == b"chpl"));
+        // The chapter track is a QuickTime `text` sample entry whose btrt is
+        // computed from the samples: 2 * 19 bytes * 8 * 1000 / 1000 = 304.
+        assert!(data.windows(8).any(|w| w == b"\x00\x00\x00\x4ftext"));
+        assert!(
+            data.windows(20)
+                .any(|w| w
+                    == b"\x00\x00\x00\x14btrt\x00\x00\x00\x00\x00\x00\x01\x30\x00\x00\x01\x30")
+        );
+        // Samples are len16 + title + encd, the tx3g-style chapter payload.
+        assert!(
+            data.windows(19)
+                .any(|w| w == b"\x00\x05Intro\x00\x00\x00\x0cencd\x00\x00\x01\x00")
+        );
 
         // And the relocated file still demuxes the chapters.
         let mut demuxer = crate::demuxer::Mp4Demuxer::new();

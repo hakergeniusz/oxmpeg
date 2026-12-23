@@ -58,11 +58,31 @@ impl W64Muxer {
     }
 
     /// FFmpeg's `start_guid()`: write the GUID and a placeholder size.
+    /// The placeholder is `INT64_MAX`, not `UINT64_MAX` (the RIFF size field
+    /// above uses -1): on a non-seekable output it is never patched, so the
+    /// exact value is part of the byte stream.
     fn start_guid(io: &mut BufferedIo, guid: &[u8; 16]) -> Result<u64> {
         let pos = io.tell()?;
         io.write_bytes(guid)?;
-        io.write_u64le(u64::MAX)?;
+        io.write_u64le(i64::MAX as u64)?;
         Ok(pos)
+    }
+
+    /// Write a GUID chunk whose payload is known up front. The size field is
+    /// final immediately, so no backward seek is needed: FFmpeg's `end_guid()`
+    /// patches exactly this value, and on a non-seekable output its patch only
+    /// succeeds while the chunk is still buffered. Writing it directly keeps
+    /// seekable and non-seekable output byte-identical.
+    fn write_guid_chunk(io: &mut BufferedIo, guid: &[u8; 16], payload: &[u8]) -> Result<()> {
+        let size = W64_CHUNK_HEADER + payload.len() as u64;
+        let padded = size.next_multiple_of(8);
+        io.write_bytes(guid)?;
+        io.write_u64le(padded)?;
+        io.write_bytes(payload)?;
+        for _ in size..padded {
+            io.write_u8(0)?;
+        }
+        Ok(())
     }
 
     /// FFmpeg's `end_guid()`: pad to 8 bytes, then patch the size field with
@@ -116,9 +136,7 @@ impl Muxer for W64Muxer {
         io.write_u64le(u64::MAX)?; // RIFF size, patched by the trailer
         io.write_bytes(&W64_GUID_WAVE)?;
 
-        let fmt_start = Self::start_guid(io, &W64_GUID_FMT)?;
-        fmt.write_payload(io)?;
-        Self::end_guid(io, fmt_start)?;
+        Self::write_guid_chunk(io, &W64_GUID_FMT, &fmt.payload())?;
 
         // FFmpeg writes a fact chunk for every non-PCM stream, so the sample
         // count survives even when the data chunk is cut short.

@@ -74,6 +74,7 @@ members = [
     "filters/oxmpeg-filter-crop",
     "filters/oxmpeg-filter-fade",
     "filters/oxmpeg-filter-hflip",
+    "filters/oxmpeg-filter-hue",
     "filters/oxmpeg-filter-vflip",
     "filters/oxmpeg-filter-pad",
     "filters/oxmpeg-filter-transpose",
@@ -83,12 +84,15 @@ members = [
     "filters/oxmpeg-filter-colorspace",
     "formats/oxmpeg-format-ivf-mux",
     "formats/oxmpeg-format-flv-demux",
+    "formats/oxmpeg-format-asf-demux",
+    "formats/oxmpeg-format-asf-mux",
     "formats/oxmpeg-format-flv-mux",
     "formats/oxmpeg-format-avi-demux",
     "formats/oxmpeg-format-avi-mux",
     "formats/oxmpeg-format-mpegts-demux",
     "formats/oxmpeg-format-mpegts-mux",
     "formats/oxmpeg-format-hls",
+    "formats/oxmpeg-format-dash",
     "formats/oxmpeg-format-matroska-mux",
     "formats/oxmpeg-format-ogg",
     "formats/oxmpeg-format-flac",
@@ -98,6 +102,8 @@ members = [
     "codecs/oxmpeg-bsf-vp9-superframe",
     "codecs/oxmpeg-bsf-vp9-superframe-split",
     "codecs/oxmpeg-codec-flac-native",
+    "codecs/oxmpeg-codec-wavpack",
+    "formats/oxmpeg-format-wv",
     "codecs/oxmpeg-codec-vorbis",
     "codecs/oxmpeg-codec-tta",
     "codecs/oxmpeg-codec-aac",
@@ -120,6 +126,8 @@ members = [
     "formats/oxmpeg-format-png",
     "codecs/oxmpeg-codec-tiff",
     "formats/oxmpeg-format-tiff",
+    "codecs/oxmpeg-codec-bmp",
+    "formats/oxmpeg-format-bmp",
     "codecs/oxmpeg-codec-dvdsub",
     "codecs/oxmpeg-codec-gif",
     "formats/oxmpeg-format-gif",
@@ -258,6 +266,7 @@ oxmpeg-filter-format = { path = "filters/oxmpeg-filter-format", version = "0.4.0
 oxmpeg-filter-crop = { path = "filters/oxmpeg-filter-crop", version = "0.4.0" }
 oxmpeg-filter-fade = { path = "filters/oxmpeg-filter-fade", version = "0.4.0" }
 oxmpeg-filter-hflip = { path = "filters/oxmpeg-filter-hflip", version = "0.4.0" }
+oxmpeg-filter-hue = { path = "filters/oxmpeg-filter-hue", version = "0.4.0" }
 oxmpeg-filter-vflip = { path = "filters/oxmpeg-filter-vflip", version = "0.4.0" }
 oxmpeg-filter-pad = { path = "filters/oxmpeg-filter-pad", version = "0.4.0" }
 oxmpeg-filter-transpose = { path = "filters/oxmpeg-filter-transpose", version = "0.4.0" }
@@ -267,14 +276,18 @@ oxmpeg-filter-scale = { path = "filters/oxmpeg-filter-scale", version = "0.4.0" 
 oxmpeg-filter-colorspace = { path = "filters/oxmpeg-filter-colorspace", version = "0.4.0" }
 oxmpeg-format-ivf-mux = { path = "formats/oxmpeg-format-ivf-mux", version = "0.4.0" }
 oxmpeg-format-flv-demux = { path = "formats/oxmpeg-format-flv-demux", version = "0.4.0" }
+oxmpeg-format-asf-demux = { path = "formats/oxmpeg-format-asf-demux", version = "0.4.0" }
+oxmpeg-format-asf-mux = { path = "formats/oxmpeg-format-asf-mux", version = "0.4.0" }
 oxmpeg-format-flv-mux = { path = "formats/oxmpeg-format-flv-mux", version = "0.4.0" }
 oxmpeg-format-avi-demux = { path = "formats/oxmpeg-format-avi-demux", version = "0.4.0" }
 oxmpeg-format-avi-mux = { path = "formats/oxmpeg-format-avi-mux", version = "0.4.0" }
 oxmpeg-format-mjpeg-demux = { path = "formats/oxmpeg-format-mjpeg-demux", version = "0.4.0" }
 oxmpeg-format-mjpeg-mux = { path = "formats/oxmpeg-format-mjpeg-mux", version = "0.4.0" }
 oxmpeg-format-mpegts-demux = { path = "formats/oxmpeg-format-mpegts-demux", version = "0.4.0" }
+oxmpeg-format-mpegps = { path = "formats/oxmpeg-format-mpegps", version = "0.4.0" }
 oxmpeg-format-mpegts-mux = { path = "formats/oxmpeg-format-mpegts-mux", version = "0.4.0" }
 oxmpeg-format-hls = { path = "formats/oxmpeg-format-hls", version = "0.4.0" }
+oxmpeg-format-dash = { path = "formats/oxmpeg-format-dash", version = "0.4.0" }
 oxmpeg-format-matroska-mux = { path = "formats/oxmpeg-format-matroska-mux", version = "0.4.0" }
 oxmpeg-format-ogg = { path = "formats/oxmpeg-format-ogg", version = "0.4.0" }
 oxmpeg-bsf-h264-mp4toannexb = { path = "codecs/oxmpeg-bsf-h264-mp4toannexb", version = "0.4.0" }
@@ -285,6 +298,8 @@ oxmpeg-bsf-vp9-superframe = { path = "codecs/oxmpeg-bsf-vp9-superframe", version
 oxmpeg-bsf-vp9-superframe-split = { path = "codecs/oxmpeg-bsf-vp9-superframe-split", version = "0.4.0" }
 oxmpeg-codec-flac-native = { path = "codecs/oxmpeg-codec-flac-native", version = "0.4.0" }
 oxmpeg-codec-vorbis = { path = "codecs/oxmpeg-codec-vorbis", version = "0.4.0" }
+oxmpeg-codec-wavpack = { path = "codecs/oxmpeg-codec-wavpack", version = "0.4.0" }
+oxmpeg-format-wv = { path = "formats/oxmpeg-format-wv", version = "0.4.0" }
 oxmpeg-codec-aac = { path = "codecs/oxmpeg-codec-aac", version = "0.4.0" }
 oxmpeg-codec-mpegvideo = { path = "codecs/oxmpeg-codec-mpegvideo", version = "0.4.0" }
 oxmpeg-codec-mpeg12 = { path = "codecs/oxmpeg-codec-mpeg12", version = "0.4.0" }
@@ -298,11 +313,13 @@ oxmpeg-codec-hevc-dsp = { path = "codecs/oxmpeg-codec-hevc-dsp", version = "0.4.
 oxmpeg-codec-hevc-refs = { path = "codecs/oxmpeg-codec-hevc-refs", version = "0.4.0" }
 oxmpeg-codec-hevc = { path = "codecs/oxmpeg-codec-hevc", version = "0.4.0" }
 oxmpeg-codec-png = { path = "codecs/oxmpeg-codec-png", version = "0.4.0" }
+oxmpeg-codec-bmp = { path = "codecs/oxmpeg-codec-bmp", version = "0.4.0" }
 oxmpeg-codec-dvdsub = { path = "codecs/oxmpeg-codec-dvdsub", version = "0.4.0" }
 oxmpeg-codec-dvbsub = { path = "codecs/oxmpeg-codec-dvbsub", version = "0.4.0" }
 oxmpeg-format-png = { path = "formats/oxmpeg-format-png", version = "0.4.0" }
 oxmpeg-codec-tiff = { path = "codecs/oxmpeg-codec-tiff", version = "0.4.0" }
 oxmpeg-format-tiff = { path = "formats/oxmpeg-format-tiff", version = "0.4.0" }
+oxmpeg-format-bmp = { path = "formats/oxmpeg-format-bmp", version = "0.4.0" }
 oxmpeg-codec-pgs = { path = "codecs/oxmpeg-codec-pgs", version = "0.4.0" }
 oxmpeg-format-sup-demux = { path = "formats/oxmpeg-format-sup-demux", version = "0.4.0" }
 oxmpeg-limits = { path = "crates/oxmpeg-limits", version = "0.4.0" }

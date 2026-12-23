@@ -31,6 +31,7 @@ oxmpeg-encoder-hevc = { workspace = true }
 oxmpeg-encoder-vp9 = { workspace = true }
 oxmpeg-encoder-mjpeg = { workspace = true }
 oxmpeg-format-wav = { workspace = true }
+oxmpeg-format-wv = { workspace = true }
 oxmpeg-format-aiff = { workspace = true }
 oxmpeg-format-caf = { workspace = true }
 oxmpeg-format-au = { workspace = true }
@@ -77,6 +78,7 @@ oxmpeg-filter-format = { workspace = true }
 oxmpeg-filter-crop = { workspace = true }
 oxmpeg-filter-fade = { workspace = true }
 oxmpeg-filter-hflip = { workspace = true }
+oxmpeg-filter-hue = { workspace = true }
 oxmpeg-filter-vflip = { workspace = true }
 oxmpeg-filter-pad = { workspace = true }
 oxmpeg-filter-transpose = { workspace = true }
@@ -86,14 +88,18 @@ oxmpeg-filter-colorspace = { workspace = true }
 oxmpeg-filter-scale = { workspace = true }
 oxmpeg-format-ivf-mux = { workspace = true }
 oxmpeg-format-flv-demux = { workspace = true }
+oxmpeg-format-asf-demux = { workspace = true }
+oxmpeg-format-asf-mux = { workspace = true }
 oxmpeg-format-flv-mux = { workspace = true }
 oxmpeg-format-avi-demux = { workspace = true }
 oxmpeg-format-mxf = { workspace = true }
 oxmpeg-format-mjpeg-demux = { workspace = true }
 oxmpeg-format-mjpeg-mux = { workspace = true }
 oxmpeg-format-mpegts-demux = { workspace = true }
+oxmpeg-format-mpegps = { workspace = true }
 oxmpeg-format-mpegts-mux = { workspace = true }
 oxmpeg-format-hls = { workspace = true }
+oxmpeg-format-dash = { workspace = true }
 oxmpeg-format-matroska-mux = { workspace = true }
 oxmpeg-format-ogg = { workspace = true }
 oxmpeg-format-flac = { workspace = true }
@@ -103,6 +109,7 @@ oxmpeg-bsf-aac-adtstoasc = { workspace = true }
 oxmpeg-bsf-extract-extradata = { workspace = true }
 oxmpeg-codec-flac-native = { workspace = true }
 oxmpeg-codec-speex = { workspace = true }
+oxmpeg-codec-wavpack = { workspace = true }
 oxmpeg-codec-mpegvideo = { workspace = true }
 oxmpeg-codec-mpeg12 = { workspace = true }
 oxmpeg-codec-mjpeg = { workspace = true }
@@ -120,6 +127,8 @@ oxmpeg-codec-png = { workspace = true }
 oxmpeg-format-png = { workspace = true }
 oxmpeg-codec-tiff = { workspace = true }
 oxmpeg-format-tiff = { workspace = true }
+oxmpeg-codec-bmp = { workspace = true }
+oxmpeg-format-bmp = { workspace = true }
 oxmpeg-codec-dvdsub = { workspace = true }
 oxmpeg-codec-pgs = { workspace = true }
 oxmpeg-format-sup-demux = { workspace = true }
