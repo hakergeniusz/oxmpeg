@@ -1260,6 +1260,59 @@ mod tests {
         let (header, _) = demux_bytes(&bytes);
         assert_eq!(header.metadata.get("title"), Some("lower"));
     }
+    
+    /// RIFX (big-endian WAV) LIST INFO: the list type and INFO sub-chunk fields
+    /// are read little-endian even for RIFX, matching FFmpeg's
+    /// `avio_rl32()/ff_read_riff_info()` behavior.
+    #[test]
+    fn rifx_list_info_is_read() {
+        let pcm = test_pcm();
+        // Build INFO sub-chunks
+        let mut info = Vec::from(*b"INFO");
+        info.extend(info_tag(b"INAM", b"RIFX Title"));
+        info.extend(info_tag(b"IART", b"RIFX Artist"));
+
+        // Build LIST chunk: for RIFX, the chunk size is stored big-endian,
+        // but the LIST type and INFO sub-chunk fields are read little-endian
+        // (matching FFmpeg's avio_rl32()/ff_read_riff_info() behavior).
+        // The LIST chunk payload starts with the "INFO" type tag (4 bytes),
+        // followed by INFO sub-chunks. The chunk size field = payload size
+        // (including the "INFO" type tag).
+        let mut extra = Vec::new();
+        extra.extend_from_slice(b"LIST");
+        let list_payload_size = info.len() as u32;
+        extra.extend_from_slice(&list_payload_size.to_be_bytes());
+        extra.extend_from_slice(&info);
+
+        // Build RIFX file: RIFX header + LIST + fmt + data
+        // Chunk layout: each chunk = 4-byte tag + 4-byte size + payload
+        // For RIFX, all chunk sizes are big-endian, but LIST type and INFO
+        // sub-chunk fields are read little-endian (matching FFmpeg's
+        // avio_rl32()/ff_read_riff_info() behavior).
+        let fmt = pcm_fmt(2, 48000, 16, 0);
+        let data_size = pcm.len() as u32;
+        // total_size = bytes from after the total_size field to end of file:
+        //   "WAVE" (4) + LIST chunk (8 header + payload) + fmt chunk (8 header + data) + data chunk (8 header + data)
+        let total_size: u32 = 4u32 + extra.len() as u32 + 8 + fmt.len() as u32 + 8 + data_size;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFX"); // RIFX magic
+        bytes.extend_from_slice(&total_size.to_be_bytes()); // total chunk size big-endian
+        bytes.extend_from_slice(b"WAVE"); // WAVE tag
+        bytes.extend_from_slice(&extra); // LIST chunk (LIST tag + big-endian size + payload)
+        // fmt chunk: "fmt " tag + big-endian size + fmt data
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&(fmt.len() as u32).to_be_bytes()); // big-endian fmt size
+        bytes.extend_from_slice(&fmt); // fmt data
+        // data chunk: "data" tag + big-endian size + pcm data
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_size.to_be_bytes()); // big-endian data size
+        bytes.extend_from_slice(&pcm); // pcm data
+        let (header, _) = demux_bytes(&bytes);
+        // The LIST type and INFO fields are read little-endian even for RIFX
+        // (matching FFmpeg's avio_rl32()/ff_read_riff_info() behavior).
+        assert_eq!(header.metadata.get("title"), Some("RIFX Title"));
+        assert_eq!(header.metadata.get("artist"), Some("RIFX Artist"));
+    }
 
     /// Build a Sony Wave64 file with fmt and data GUID chunks.
     fn make_w64(pcm: &[u8], fmt: &[u8]) -> Vec<u8> {

@@ -28,6 +28,15 @@ impl Metadata {
         }
     }
 
+    /// Push a metadata key-value pair without checking for existing keys.
+    /// This allows duplicate keys, matching FFmpeg's `AV_DICT_MULTIKEY | AV_DICT_DEDUP`
+    /// behavior. A file carrying both IPRT and ITRK will keep both values.
+    pub fn push_entry(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        let value = value.into();
+        self.entries.push((key, value));
+    }
+
     /// Get the value for a key (case-insensitive).
     pub fn get(&self, key: &str) -> Option<&str> {
         self.entries
