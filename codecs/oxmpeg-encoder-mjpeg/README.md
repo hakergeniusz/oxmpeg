@@ -12,6 +12,7 @@ entropy-coded MCUs and EOI. Reference: FFmpeg `libavcodec/mjpegenc.c`,
 Scope (M1):
 - Pixel formats: `yuv420p`, `yuv422p`, `yuv444p` (and their full-range `yuvj*`
 counterparts, coded as-is) plus `gray8`. Odd dimensions are handled by edge replication
+into the final MCU.
 
 ## Status
 
