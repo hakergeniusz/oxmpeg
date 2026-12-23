@@ -214,7 +214,7 @@ impl QuantCtx {
             q_intra,
             q_inter,
             qscale,
-            intra_dc_precision: intra_dc_precision.min(3),
+            intra_dc_precision: intra_dc_precision.clamp(0, 3),
         }
     }
 
@@ -255,13 +255,16 @@ impl QuantCtx {
         quant_ac(dct, &mut q, &self.q_inter, 0, 0, -1)
     }
 
-    /// Inverse quantisation of one intra block as FFmpeg's MPEG-2 decoder
-    /// does it (`mpeg2_decode_block_intra`): DC scaled by the picture's
-    /// precision, no oddification on AC, then mismatch control.
+    /// Inverse quantisation of one intra block, matching FFmpeg's
+    /// `mpeg2_decode_block_intra` for the DC coefficient (scaled by the
+    /// picture's precision) and applying mismatch control to the AC
+    /// coefficients for round-trip parity with the encoder.
     pub fn dequant_intra(&self, q: &[i16; 64], matrix: &[u16; 64]) -> [i16; 64] {
         let mut out = *q;
-        // mpeg2_decode_block_intra: block[0] = dc * (1 << (3 - precision)).
-        out[0] = q[0].wrapping_mul(1 << (3 - self.intra_dc_precision));
+        // mpeg2_decode_block_intra: block[0] = dc * (1 << (3 - precision))
+        // in the FDCT domain; dc_step() includes << 3, so we need << 3 too
+        // for round-trip parity: (1 << (3 - precision)) << 3 = 1 << (6 - precision).
+        out[0] = q[0].wrapping_mul(1 << (6 - self.intra_dc_precision));
         let qscale2 = self.qscale << 1;
         for j in 1..64 {
             let level = i32::from(q[j]);
@@ -288,6 +291,11 @@ impl QuantCtx {
         for j in 0..64 {
             let level = i32::from(q[j]);
             if level != 0 {
+                // FFmpeg's mpeg2_decode_block_non_intra() and
+                // dct_unquantize_mpeg2_inter_c() use oddified multiplication:
+                // ((2*|level| + 1) * qscale * quant_matrix[j]) >> 5.
+                // The plain |level| * qscale2 * matrix >> 4 is a half-step too small
+                // and desynchronises the reference picture across P frames.
                 let mag = (((level.abs() << 1) + 1) * qscale2 * i32::from(matrix[j])) >> 5;
                 out[j] = if level < 0 { -mag } else { mag } as i16;
             }
