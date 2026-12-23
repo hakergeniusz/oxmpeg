@@ -720,7 +720,7 @@ Two changes landed together against `5af2515`:
    intra mode (`intra_pred_mode_c` for chroma), transform-skip intra 4x4
    rotation (`dsp_template.c`), and the coefficient decode paths use the
    `cabac_bypass_bits` bulk helper (`decode_coeff_abs_level_remaining`,
-   `decode_coeff_sign_flag`) instead of per-bin bypass reads — the bulk path
+   `decode_coeff_sign_flag`) instead of per-bin bypass reads - the bulk path
    leaves a different `low` behind and is not optional (see cabac.c).
 
 Sweep with the pinned reference (`<ffmpeg-src>/ffmpeg_g`,
@@ -732,7 +732,7 @@ Sweep with the pinned reference (`<ffmpeg-src>/ffmpeg_g`,
   `WPP_HIGH_TP_444_8BIT_RExt_Apple_2.bit`; no previously-passing vector was
   lost).
 - `QMATRIX_A_RExt_Sony_1.bit` remains failing overall (frame 6 onwards
-  diverges; bins inside residual coding still desync — see the 2026-12-05
+  diverges; bins inside residual coding still desync - see the 2026-12-05
   bin-level note above; the CCLM work fixed frames 0-5 of it).
 - A previously tried odd-pointer CABAC init branch is **not** included: it
   made parity worse (`frame-packing-persistence.hevc`,

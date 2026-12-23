@@ -1,7 +1,7 @@
 # Oxmpeg vs FFmpeg: Behavioral Divergences
 
 This document tracks known differences between oxmpeg and FFmpeg's behavior.
-These are not bugs — they are architectural choices or consequences of using
+These are not bugs - they are architectural choices or consequences of using
 symphonia as the audio backend instead of reimplementing FFmpeg's code.
 
 ## Channel Detection
@@ -126,7 +126,7 @@ tail trimmed.
 instruction scheduling.
 
 **Oxmpeg**: Symphonia's Vorbis decoder is pure Rust. Produces ~140 dB SNR
-vs FFmpeg — only the last bit of IEEE 754 mantissa differs. Functionally
+vs FFmpeg - only the last bit of IEEE 754 mantissa differs. Functionally
 bitexact.
 
 ### Lossy codec output format
@@ -143,13 +143,13 @@ into a single packed plane. This matches FFmpeg's behavior after
 
 ### Demuxer I/O ownership
 
-**FFmpeg**: The demuxer borrows the I/O context (`AVIOContext`) — it never
+**FFmpeg**: The demuxer borrows the I/O context (`AVIOContext`) - it never
 owns it. The `AVFormatContext` manages the I/O lifecycle.
 
 **Oxmpeg**: Symphonia's `FormatReader` owns its I/O source. We transfer
 ownership via `BufferedIo::take_inner()`, replacing the inner `IoContext`
 with a dead stub. After `read_header()`, the `BufferedIo` parameter to
-`read_packet()` and `seek()` is ignored — all I/O goes through symphonia's
+`read_packet()` and `seek()` is ignored - all I/O goes through symphonia's
 internal reader.
 
 ### Write buffering
@@ -231,7 +231,7 @@ but FFmpeg relies on wrapping (compiled with `-fwrapv`).
 
 **Oxmpeg**: Same formula in `get_se_golomb`. In Rust debug mode, the `+ 1`
 would panic on i32 overflow. In release mode it wraps. This is unreachable
-in practice — H.264 syntax elements constrain ue to ~100,000 max.
+in practice - H.264 syntax elements constrain ue to ~100,000 max.
 
 **Impact**: None for valid bitstreams. Debug-mode decode of a deliberately
 corrupted stream could panic instead of producing garbage.
@@ -255,7 +255,7 @@ acceleration). Produces identical coefficient values to FFmpeg for all tested
 content.
 
 **Impact**: None for single-slice files (bitexact verified). Multi-slice files
-may still have a subtle desync — under investigation.
+may still have a subtle desync - under investigation.
 
 ### Dequantization approach
 
@@ -263,7 +263,7 @@ may still have a subtle desync — under investigation.
 `dequant4_coeff[list][qp][pos] = init[qp%6][class(pos)] * scalingMatrix[pos] << (qp/6 + 2)`.
 This embeds a 64x normalization factor that is compensated by the IDCT's `>>6`.
 The dequantized coefficient stored as `int16_t` overflows for typical QP values.
-FFmpeg's C template code (`h264idct_template.c`) has this overflow — verified
+FFmpeg's C template code (`h264idct_template.c`) has this overflow - verified
 by compiling a standalone C test that reproduces wrong pixel values from the
 overflow. FFmpeg works in practice because the dequant normalization is fused
 inline in `decode_residual` as `(level * qmul + 32) >> 6`, producing smaller
@@ -338,7 +338,7 @@ rather than the literal spec text. Verified via full spec compliance audit.
 
 ### Output reordering uses FFmpeg's delayed_pics algorithm
 
-**Spec (C.4)**: DPB bumping process — output the picture with smallest
+**Spec (C.4)**: DPB bumping process - output the picture with smallest
 PicOrderCnt when the DPB is full.
 
 **Oxmpeg/FFmpeg**: Uses a separate `delayed_pics` buffer with dynamically
@@ -475,7 +475,6 @@ during the forward header scan.
 the first essence partition; index-less files fail to seek instead of
 seeking approximately.
 
-DIV_EOF_9
 ## PGS bitmap subtitle decoder
 
 **FFmpeg**: `libavcodec/pgssubdec.c` emits an `AVSubtitle` with up to two
