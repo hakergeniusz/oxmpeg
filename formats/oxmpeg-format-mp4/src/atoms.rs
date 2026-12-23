@@ -1712,6 +1712,54 @@ fn write_trun(samples: &[FragSample], layout: &TrunLayout, data_offset: u64) -> 
     full_box(b"trun", layout.version, flags, &c)
 }
 
+/// Track fragment random access (`mov_write_tfra_tag()` in movenc.c).
+///
+/// Version 1 carries 64-bit times and offsets. `field_length` is zero, so the
+/// traf, trun and sample numbers are one byte each; every fragment written by
+/// this muxer has exactly one traf, one trun and starts at its first sample.
+fn write_tfra(track_id: u32, infos: &[FragInfo]) -> Vec<u8> {
+    let mut c = Vec::with_capacity(12 + 19 * infos.len());
+    c.extend_from_slice(&track_id.to_be_bytes());
+    c.extend_from_slice(&0u32.to_be_bytes()); // traf/trun/sample num lengths
+    c.extend_from_slice(&(infos.len() as u32).to_be_bytes());
+    for info in infos {
+        // Earliest presentation time of the fragment, the same value the
+        // sidx carries; negative times were trimmed by an edit list.
+        c.extend_from_slice(&(info.time.max(0) as u64).to_be_bytes());
+        c.extend_from_slice(&info.moof_offset.to_be_bytes());
+        c.push(1); // traf number
+        c.push(1); // trun number
+        c.push(1); // sample number
+    }
+    full_box(b"tfra", 1, 0, &c)
+}
+
+/// Movie fragment random access offset (`mov_write_mfro_tag()`).
+fn write_mfro(mfra_size: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(8);
+    c.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    c.extend_from_slice(&mfra_size.to_be_bytes());
+    mp4_box(b"mfro", &c)
+}
+
+/// Build the `mfra` movie fragment random access box for fragmented output
+/// (`mov_write_mfra_tag()` in movenc.c).
+///
+/// One `tfra` per track with fragments maps each fragment's earliest
+/// presentation time to its `moof` offset, and `mfro` stores the total size of
+/// the box so a reader can find it from the end of the file.
+pub fn write_mfra(tracks: &[TrackState]) -> Vec<u8> {
+    let mut content = Vec::new();
+    for (i, track) in tracks.iter().enumerate() {
+        if !track.frag_infos.is_empty() {
+            content.extend_from_slice(&write_tfra(i as u32 + 1, &track.frag_infos));
+        }
+    }
+    let mfra_size = (8 + content.len() + 16) as u32;
+    content.extend_from_slice(&write_mfro(mfra_size));
+    mp4_box(b"mfra", &content)
+}
+
 // ---------------------------------------------------------------------------
 // Run-length encoding helpers
 // ---------------------------------------------------------------------------

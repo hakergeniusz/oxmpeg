@@ -712,9 +712,12 @@ impl Muxer for Mp4Muxer {
             self.write_pending_moov(io)?;
             io.flush()?;
             // Insert the segment index now that every fragment's size and
-            // duration is known (`mov_write_trailer`'s global_sidx pass).
+            // duration is known (`mov_write_trailer`'s global_sidx pass),
+            // then the random access index at the very end.
             if let Some(header_pos) = self.sidx_header_pos {
                 self.write_sidx(io, header_pos)?;
+                let mfra = atoms::write_mfra(&self.tracks);
+                io.write_bytes(&mfra)?;
             }
             io.flush()?;
             return Ok(());
@@ -1116,7 +1119,12 @@ impl Mp4Muxer {
     /// The index size is only known once every fragment is written, so the
     /// fragments are shifted forward by that size and the index is written
     /// into the gap (`mov_write_sidx_tags()` plus `shift_data()` in movenc.c,
-    /// the global_sidx second pass). Only called for seekable output.
+    /// the global_sidx second pass). Only called for seekable output: a
+    /// non-seekable sink cannot shift the fragments to make room.
+    ///
+    /// The recorded fragment offsets are moved with the data so the `mfra`
+    /// written afterwards points at the final `moof` positions, and the I/O
+    /// position is restored to the end of the file for the trailer boxes.
     fn write_sidx(&mut self, io: &mut BufferedIo, header_pos: u64) -> Result<()> {
         let boxes = atoms::write_sidx_boxes(&self.tracks, header_pos);
         if boxes.is_empty() {
@@ -1129,6 +1137,15 @@ impl Mp4Muxer {
         for b in &boxes {
             io.write_bytes(b)?;
         }
+        // The fragments live `total` bytes further into the file now; the
+        // offsets collected while writing them must follow the shift before
+        // they are written into tfra entries.
+        for track in &mut self.tracks {
+            for info in &mut track.frag_infos {
+                info.moof_offset += total;
+            }
+        }
+        io.seek(data_end + total)?;
         Ok(())
     }
 
@@ -2473,6 +2490,10 @@ mod tests {
         let boxes = parse_top_level_boxes(&data);
         let types: Vec<&str> = boxes.iter().map(|(t, _, _)| t.as_str()).collect();
         assert_eq!(types, vec!["ftyp", "moov", "moof", "mdat", "moof", "mdat"]);
+        assert!(
+            !data.windows(4).any(|w| w == b"mfra"),
+            "a non-seekable sink cannot carry a trailing mfra index"
+        );
         for name in [
             b"mvex", b"trex", b"mfhd", b"traf", b"tfhd", b"tfdt", b"trun",
         ] {
@@ -2562,7 +2583,9 @@ mod tests {
         let types: Vec<&str> = boxes.iter().map(|(t, _, _)| t.as_str()).collect();
         assert_eq!(
             types,
-            vec!["ftyp", "moov", "sidx", "moof", "mdat", "moof", "mdat"],
+            vec![
+                "ftyp", "moov", "sidx", "moof", "mdat", "moof", "mdat", "mfra"
+            ],
             "sidx must sit right after moov and before the first moof"
         );
 
@@ -2657,6 +2680,121 @@ mod tests {
         }
     }
 
+    /// Seekable fragmented output ends with `mfra`: one `tfra` per track whose
+    /// entries name each fragment's earliest presentation time and the offset
+    /// of its `moof`, plus `mfro` carrying the total box size.
+    #[test]
+    fn test_fragmented_seekable_mfra_matches_fragments() {
+        let stream = Stream::new(0, test_h264_params());
+        // Six video samples, keyframes at 0 and 3: two fragments of three.
+        let payloads: Vec<Vec<u8>> = (0..6).map(|i| vec![0xA0 + i as u8; 80 + i * 9]).collect();
+        let packets: Vec<Packet> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| test_packet(0, i as i64, i as i64, 1, i == 0 || i == 3, p))
+            .collect();
+        let data = mux_fragmented_seekable(
+            &[stream],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let boxes = parse_top_level_boxes(&data);
+        assert_eq!(
+            boxes.last().unwrap().0,
+            "mfra",
+            "mfra must be the trailing box"
+        );
+        let (_, mfra_start, mfra_size) = *boxes.last().unwrap();
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), 2);
+
+        let mfra = summarize_mfra(&data, mfra_start);
+        assert_eq!(mfra.size, mfra_size);
+        assert_eq!(
+            mfra.mfro_size as usize, mfra_size,
+            "mfro stores the total mfra size"
+        );
+        assert_eq!(mfra.tracks.len(), 1, "one tfra per track");
+        let (track_id, entries) = &mfra.tracks[0];
+        assert_eq!(*track_id, 1);
+        assert_eq!(entries.len(), frags.len());
+        for (i, (time, offset, traf, trun, sample)) in entries.iter().enumerate() {
+            assert_eq!(
+                *time,
+                frags[i].trafs[0].tfdt.unwrap(),
+                "fragment {i}: tfra time is the moof's tfdt"
+            );
+            assert_eq!(
+                *offset, frags[i].moof_start as u64,
+                "fragment {i}: tfra offset points at the moof"
+            );
+            assert_eq!(
+                &data[*offset as usize + 4..*offset as usize + 8],
+                b"moof",
+                "fragment {i}: indexed box is a moof"
+            );
+            assert_eq!((*traf, *trun, *sample), (1, 1, 1));
+        }
+    }
+
+    /// Every track gets its own `tfra`, with that track's presentation times
+    /// and fragment offsets even though all tracks share the moofs.
+    #[test]
+    fn test_fragmented_seekable_mfra_per_track() {
+        let video = Stream::new(0, test_h264_params());
+        let audio = Stream::new(1, test_aac_params());
+        let packets = vec![
+            test_packet(0, 0, 0, 1, true, &[0x10; 40]),
+            test_packet(1, 0, 0, 1024, true, &[0x20; 30]),
+            test_packet(0, 1, 1, 1, false, &[0x11; 41]),
+            test_packet(1, 1024, 1024, 1024, true, &[0x21; 31]),
+            test_packet(0, 2, 2, 1, false, &[0x12; 42]),
+            // The video keyframe cuts the first fragment.
+            test_packet(0, 3, 3, 1, true, &[0x13; 43]),
+            test_packet(1, 2048, 2048, 1024, true, &[0x22; 32]),
+            test_packet(0, 4, 4, 1, false, &[0x14; 44]),
+        ];
+        let data = mux_fragmented_seekable(
+            &[video, audio],
+            FragmentOptions {
+                frag_keyframe: true,
+                ..Default::default()
+            },
+            &packets,
+        );
+
+        let boxes = parse_top_level_boxes(&data);
+        let (_, mfra_start, _) = *boxes.last().unwrap();
+        let mfra = summarize_mfra(&data, mfra_start);
+        assert_eq!(mfra.tracks.len(), 2, "one tfra per track");
+        let frags = fragmented_structure(&data);
+        assert_eq!(frags.len(), 2);
+        for (track_idx, (track_id, entries)) in mfra.tracks.iter().enumerate() {
+            assert_eq!(*track_id, track_idx as u32 + 1);
+            assert_eq!(entries.len(), frags.len());
+            for (i, (time, offset, ..)) in entries.iter().enumerate() {
+                assert_eq!(
+                    *offset, frags[i].moof_start as u64,
+                    "track {track_id} fragment {i}: shared moof offset"
+                );
+                let traf = frags[i]
+                    .trafs
+                    .iter()
+                    .find(|t| t.track_id == *track_id)
+                    .expect("track must have a traf in every indexed fragment");
+                assert_eq!(
+                    *time,
+                    traf.tfdt.unwrap(),
+                    "track {track_id} fragment {i}: tfra time is the traf's tfdt"
+                );
+            }
+        }
+    }
+
     /// Regular two-pass output is untouched by the segment index: no sidx,
     /// same top-level layout as before.
     #[test]
@@ -2680,6 +2818,10 @@ mod tests {
             .collect();
         assert_eq!(types, vec!["ftyp", "mdat", "moov"]);
         assert!(!data.windows(4).any(|w| w == b"sidx"));
+        assert!(
+            !data.windows(4).any(|w| w == b"mfra"),
+            "non-fragmented output has no fragment index"
+        );
     }
 
     /// The H.264 encoder emits Annex B access units while the avcC sample
@@ -2884,6 +3026,77 @@ mod tests {
             earliest_presentation_time,
             first_offset,
             entries,
+        }
+    }
+
+    /// One decoded `tfra` entry: time, moof offset, traf, trun, sample.
+    type TfraEntry = (u64, u64, u8, u8, u8);
+    /// One track's `tfra` payload: track ID and its entries.
+    type TfraTrack = (u32, Vec<TfraEntry>);
+
+    /// Decoded contents of one `mfra` box.
+    #[derive(Debug)]
+    struct MfraSummary {
+        /// Total box size announced by its header.
+        size: usize,
+        /// Total size stored in `mfro`.
+        mfro_size: u32,
+        /// Per track: track ID and (time, moof offset, traf, trun, sample).
+        tracks: Vec<TfraTrack>,
+    }
+
+    fn summarize_mfra(data: &[u8], start: usize) -> MfraSummary {
+        let size = u32::from_be_bytes(data[start..start + 4].try_into().unwrap()) as usize;
+        assert_eq!(&data[start + 4..start + 8], b"mfra");
+        let end = start + size;
+        let mut off = start + 8;
+        let mut mfro_size = None;
+        let mut tracks = Vec::new();
+        while off + 8 <= end {
+            let box_size = u32::from_be_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            let typ = &data[off + 4..off + 8];
+            match typ {
+                b"tfra" => {
+                    assert_eq!(data[off + 8], 1, "tfra version");
+                    let flags =
+                        u32::from_be_bytes(data[off + 8..off + 12].try_into().unwrap()) & 0xFF_FFFF;
+                    assert_eq!(flags, 0, "tfra flags");
+                    let track_id = u32::from_be_bytes(data[off + 12..off + 16].try_into().unwrap());
+                    let field_length =
+                        u32::from_be_bytes(data[off + 16..off + 20].try_into().unwrap());
+                    assert_eq!(field_length, 0, "traf/trun/sample numbers are 1 byte");
+                    let count = u32::from_be_bytes(data[off + 20..off + 24].try_into().unwrap());
+                    let mut e = off + 24;
+                    let mut entries = Vec::new();
+                    for _ in 0..count {
+                        let time = u64::from_be_bytes(data[e..e + 8].try_into().unwrap());
+                        let offset = u64::from_be_bytes(data[e + 8..e + 16].try_into().unwrap());
+                        entries.push((time, offset, data[e + 16], data[e + 17], data[e + 18]));
+                        e += 19;
+                    }
+                    assert_eq!(e, off + box_size, "tfra size must match its entries");
+                    tracks.push((track_id, entries));
+                }
+                b"mfro" => {
+                    assert_eq!(box_size, 16);
+                    assert_eq!(
+                        u32::from_be_bytes(data[off + 8..off + 12].try_into().unwrap()),
+                        0,
+                        "mfro version + flags"
+                    );
+                    mfro_size = Some(u32::from_be_bytes(
+                        data[off + 12..off + 16].try_into().unwrap(),
+                    ));
+                }
+                other => panic!("unexpected box in mfra: {other:?}"),
+            }
+            off += box_size;
+        }
+        assert_eq!(off, end, "mfra size must match its children");
+        MfraSummary {
+            size,
+            mfro_size: mfro_size.expect("mfra must end with mfro"),
+            tracks,
         }
     }
 
