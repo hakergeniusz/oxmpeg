@@ -143,7 +143,7 @@ use oxmpeg_codec::descriptor::CodecProperties;
 use oxmpeg_codec::encoder::{CodecFlags, Encoder, EncoderBuilder};
 use oxmpeg_codec::registry as codec_registry;
 use oxmpeg_core::buffer::Buffer;
-use oxmpeg_core::channel_layout::ChannelLayout;
+use oxmpeg_core::channel_layout::{Channel, ChannelLayout, ChannelOrder};
 use oxmpeg_core::codec_id::CodecId;
 use oxmpeg_core::color_primaries::ColorPrimaries;
 use oxmpeg_core::color_trc::ColorTransferCharacteristic;
@@ -2976,12 +2976,56 @@ pub fn audio_channel_groups(
     Ok(groups)
 }
 
-/// FFmpeg's `av_get_default_channel_layout()` for the counts we can name,
-/// unspecified otherwise.
+/// FFmpeg's `av_channel_layout_default()` (formerly
+/// `av_get_default_channel_layout()`): the first named layout with the
+/// requested channel count in `channel_layout_map`
+/// (libavutil/channel_layout.c), unspecified otherwise.
 fn default_channel_layout(channels: usize) -> ChannelLayout {
+    fn native(channels: &[Channel]) -> ChannelLayout {
+        ChannelLayout {
+            order: ChannelOrder::Native,
+            nb_channels: i32::try_from(channels.len()).unwrap_or(i32::MAX),
+            channels: channels.to_vec(),
+        }
+    }
     match channels {
         1 => ChannelLayout::mono(),
         2 => ChannelLayout::stereo(),
+        // 2.1
+        3 => native(&[
+            Channel::FrontLeft,
+            Channel::FrontRight,
+            Channel::LowFrequency,
+        ]),
+        // 4.0
+        4 => native(&[
+            Channel::FrontLeft,
+            Channel::FrontRight,
+            Channel::FrontCenter,
+            Channel::BackCenter,
+        ]),
+        // 5.0
+        5 => native(&[
+            Channel::FrontLeft,
+            Channel::FrontRight,
+            Channel::FrontCenter,
+            Channel::BackLeft,
+            Channel::BackRight,
+        ]),
+        // 5.1
+        6 => ChannelLayout::surround_5_1(),
+        // 6.1
+        7 => native(&[
+            Channel::FrontLeft,
+            Channel::FrontRight,
+            Channel::FrontCenter,
+            Channel::LowFrequency,
+            Channel::BackCenter,
+            Channel::SideLeft,
+            Channel::SideRight,
+        ]),
+        // 7.1
+        8 => ChannelLayout::surround_7_1(),
         n => ChannelLayout::unspec(i32::try_from(n).unwrap_or(i32::MAX)),
     }
 }
@@ -3013,6 +3057,13 @@ pub fn map_audio_channels(frame: &Frame, map: &[i32]) -> oxmpeg_core::Result<Fra
     if bytes == 0 {
         return Err(Error::InvalidArgument);
     }
+    // Silence in the source sample format: unsigned 8-bit is biased by 128
+    // (FFmpeg's swresample fills U8 silence with 0x80), every other format
+    // represents silence as all-zero bytes.
+    let silence: u8 = match audio.format {
+        SampleFormat::U8 | SampleFormat::U8p => 0x80,
+        _ => 0,
+    };
     let nb_samples = audio.nb_samples as usize;
     let out_channels = map.len();
 
@@ -3020,7 +3071,7 @@ pub fn map_audio_channels(frame: &Frame, map: &[i32]) -> oxmpeg_core::Result<Fra
         map.iter()
             .map(|&channel| {
                 let data = if channel < 0 {
-                    vec![0u8; nb_samples * bytes]
+                    vec![silence; nb_samples * bytes]
                 } else {
                     let plane = audio
                         .planes
@@ -3042,7 +3093,7 @@ pub fn map_audio_channels(frame: &Frame, map: &[i32]) -> oxmpeg_core::Result<Fra
         for sample in 0..nb_samples {
             for &channel in map {
                 if channel < 0 {
-                    data.extend(std::iter::repeat_n(0u8, bytes));
+                    data.extend(std::iter::repeat_n(silence, bytes));
                 } else {
                     let offset = (sample * src_channels + channel as usize) * bytes;
                     data.extend_from_slice(&src[offset..offset + bytes]);
@@ -6803,5 +6854,168 @@ mod shortest_tests {
         let released = ready(&mut state);
         assert!(!released.is_empty(), "the cap must release old packets");
         assert!(state.streams[0].fifo.len() <= 11);
+    }
+}
+
+#[cfg(test)]
+mod map_channel_tests {
+    use super::*;
+
+    fn audio_frame(
+        nb_samples: u32,
+        format: SampleFormat,
+        layout: ChannelLayout,
+        planes: &[&[u8]],
+    ) -> Frame {
+        let mut frame = Frame::new_audio(nb_samples, format, 48000, layout);
+        if let Some(audio) = frame.audio_mut() {
+            audio.planes = planes
+                .iter()
+                .map(|data| FramePlane {
+                    buffer: Buffer::from_slice(data),
+                    offset: 0,
+                    linesize: data.len(),
+                })
+                .collect();
+        }
+        frame
+    }
+
+    fn plane_bytes(frame: &Frame, index: usize) -> Vec<u8> {
+        let audio = frame.audio().expect("audio frame");
+        let plane = &audio.planes[index];
+        plane
+            .buffer
+            .data()
+            .get(plane.offset..plane.offset + plane.linesize)
+            .expect("plane in buffer")
+            .to_vec()
+    }
+
+    /// Regression: muted channels used to be filled with 0x00, but unsigned
+    /// 8-bit silence is 0x80 (the format's midpoint, which is what FFmpeg's
+    /// swresample writes for a pan-mapped mute).
+    #[test]
+    fn u8_muted_channel_is_midpoint_silence() {
+        let frame = audio_frame(
+            4,
+            SampleFormat::U8,
+            ChannelLayout::stereo(),
+            &[&[1, 2, 3, 4, 5, 6, 7, 8]],
+        );
+        let mapped = map_audio_channels(&frame, &[0, -1]).unwrap();
+        assert_eq!(
+            plane_bytes(&mapped, 0),
+            [1, 0x80, 3, 0x80, 5, 0x80, 7, 0x80]
+        );
+    }
+
+    #[test]
+    fn u8p_muted_channel_is_midpoint_silence() {
+        let frame = audio_frame(
+            3,
+            SampleFormat::U8p,
+            ChannelLayout::stereo(),
+            &[&[10, 20, 30], &[40, 50, 60]],
+        );
+        let mapped = map_audio_channels(&frame, &[1, -1]).unwrap();
+        assert_eq!(plane_bytes(&mapped, 0), [40, 50, 60]);
+        assert_eq!(plane_bytes(&mapped, 1), [0x80, 0x80, 0x80]);
+    }
+
+    /// Signed formats keep all-zero silence.
+    #[test]
+    fn s16_muted_channel_stays_zero() {
+        let frame = audio_frame(
+            2,
+            SampleFormat::S16,
+            ChannelLayout::stereo(),
+            &[&[1, 0, 2, 0, 3, 0, 4, 0]],
+        );
+        let mapped = map_audio_channels(&frame, &[-1]).unwrap();
+        assert_eq!(plane_bytes(&mapped, 0), [0; 4]);
+    }
+
+    /// FFmpeg's `av_channel_layout_default()` walks `channel_layout_map` in
+    /// order and picks the first layout with the requested channel count
+    /// (libavutil/channel_layout.c, FFmpeg 9.1), so 3 channels is 2.1, 4 is
+    /// 4.0, 5 is 5.0, 6 is 5.1, 7 is 6.1 and 8 is 7.1.
+    #[test]
+    fn default_layout_matches_ffmpeg_channel_map() {
+        let cases: &[(usize, &[Channel])] = &[
+            (1, &[Channel::FrontCenter]),
+            (2, &[Channel::FrontLeft, Channel::FrontRight]),
+            (
+                3,
+                &[
+                    Channel::FrontLeft,
+                    Channel::FrontRight,
+                    Channel::LowFrequency,
+                ],
+            ),
+            (
+                4,
+                &[
+                    Channel::FrontLeft,
+                    Channel::FrontRight,
+                    Channel::FrontCenter,
+                    Channel::BackCenter,
+                ],
+            ),
+            (
+                5,
+                &[
+                    Channel::FrontLeft,
+                    Channel::FrontRight,
+                    Channel::FrontCenter,
+                    Channel::BackLeft,
+                    Channel::BackRight,
+                ],
+            ),
+            (
+                6,
+                &[
+                    Channel::FrontLeft,
+                    Channel::FrontRight,
+                    Channel::FrontCenter,
+                    Channel::LowFrequency,
+                    Channel::BackLeft,
+                    Channel::BackRight,
+                ],
+            ),
+            (
+                7,
+                &[
+                    Channel::FrontLeft,
+                    Channel::FrontRight,
+                    Channel::FrontCenter,
+                    Channel::LowFrequency,
+                    Channel::BackCenter,
+                    Channel::SideLeft,
+                    Channel::SideRight,
+                ],
+            ),
+            (
+                8,
+                &[
+                    Channel::FrontLeft,
+                    Channel::FrontRight,
+                    Channel::FrontCenter,
+                    Channel::LowFrequency,
+                    Channel::BackLeft,
+                    Channel::BackRight,
+                    Channel::SideLeft,
+                    Channel::SideRight,
+                ],
+            ),
+        ];
+        for &(n, channels) in cases {
+            let layout = default_channel_layout(n);
+            assert_eq!(layout.nb_channels, n as i32, "{n} channels");
+            assert_eq!(layout.channels, channels, "{n} channels");
+        }
+        let unspecified = default_channel_layout(9);
+        assert_eq!(unspecified.order, ChannelOrder::Unspec);
+        assert_eq!(unspecified.nb_channels, 9);
     }
 }
