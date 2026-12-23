@@ -135,6 +135,7 @@ oxmpeg-format-sup-demux = { workspace = true }
 oxmpeg-format-rawvideo = { workspace = true }
 oxmpeg-codec-gif = { workspace = true }
 oxmpeg-format-gif = { workspace = true }
+oxmpeg-format-concat = { workspace = true }
 
 [lints]
 workspace = true

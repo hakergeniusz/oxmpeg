@@ -134,6 +134,7 @@ members = [
     "formats/oxmpeg-format-gif",
     "codecs/oxmpeg-codec-pgs",
     "formats/oxmpeg-format-sup-demux",
+    "formats/oxmpeg-format-concat",
     "codecs/oxmpeg-codec-dvbsub",
     "codecs/oxmpeg-codec-speex",
 ]
@@ -186,6 +187,7 @@ oxmpeg-format-aiff = { path = "formats/oxmpeg-format-aiff", version = "0.4.0" }
 oxmpeg-format-au = { path = "formats/oxmpeg-format-au", version = "0.4.0" }
 oxmpeg-format-voc = { path = "formats/oxmpeg-format-voc", version = "0.4.0" }
 oxmpeg-format-caf = { path = "formats/oxmpeg-format-caf", version = "0.4.0" }
+oxmpeg-format-concat = { path = "formats/oxmpeg-format-concat", version = "0.4.0" }
 oxmpeg-codec-h264 = { path = "codecs/oxmpeg-codec-h264", version = "0.4.0" }
 oxmpeg-encoder-h264 = { path = "codecs/oxmpeg-encoder-h264", version = "0.4.0" }
 oxmpeg-encoder-hevc = { path = "codecs/oxmpeg-encoder-hevc", version = "0.4.0" }
