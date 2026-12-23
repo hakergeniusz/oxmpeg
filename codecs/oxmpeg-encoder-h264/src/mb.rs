@@ -8115,7 +8115,7 @@ impl MbCoder {
                 &coded.levels,
                 coded.luma_cbp,
                 &coded.chroma,
-                true,
+                false,
             )
         };
         cabac.update_mb(mb_x, mb_y, false, false, false, false, 0, stored_cbp);
