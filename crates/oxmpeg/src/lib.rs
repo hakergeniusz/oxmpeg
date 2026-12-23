@@ -134,6 +134,8 @@ use oxmpeg_encoder_h264 as _;
 use oxmpeg_encoder_hevc as _;
 #[cfg(feature = "mp2-encoder")]
 use oxmpeg_encoder_mp2 as _;
+#[cfg(feature = "concat")]
+use oxmpeg_format_concat as _;
 #[cfg(feature = "h264-rusty")]
 use oxmpeg_h264_rusty as _;
 #[cfg(feature = "h265-oxideav")]
@@ -164,6 +166,8 @@ use oxmpeg_codec_mpeg12 as _;
 use oxmpeg_codec_mpegvideo as _;
 #[cfg(feature = "png")]
 use oxmpeg_codec_png as _;
+#[cfg(feature = "full")]
+use oxmpeg_codec_theora as _;
 #[cfg(feature = "vc1")]
 use oxmpeg_codec_vc1 as _;
 #[cfg(feature = "vp9")]
