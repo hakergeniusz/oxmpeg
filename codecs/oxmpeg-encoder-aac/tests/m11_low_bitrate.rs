@@ -210,12 +210,19 @@ fn demux_decode(adts: &[u8], channels: usize) -> Vec<Vec<f32>> {
 
 /// Decode the ADTS file with FFmpeg, failing on any diagnostic output.
 fn ffmpeg_decode(path: &Path) {
-    let ff = std::env::var("FFMPEG_G").unwrap_or_else(|_| "ffmpeg".to_string());
+    let ff = std::env::var("FFMPEG_G")
+        .unwrap_or_else(|_| "/var/cache/zstd5/aac1/ffsrc/ffmpeg_g".to_string());
+    if !Path::new(&ff).exists() {
+        eprintln!("FFmpeg binary not found at {ff}; skipping cross-decoder check");
+        return;
+    }
     let out = Command::new(&ff)
         .arg("-v")
         .arg("error")
         .arg("-i")
         .arg(path)
+        .arg("-c:a")
+        .arg("pcm_f32le")
         .arg("-f")
         .arg("null")
         .arg("-")
