@@ -12,112 +12,124 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  lint:
-    name: Lint
+  plan:
+    # The display name is kept because branch protection requires this check.
+    # It now also decides which of the heavier jobs below have real work.
+    name: Discover work-unit crates
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.plan.outputs.code }}
+      suites: ${{ steps.plan.outputs.suites }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: false
-      # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
-      # boot without the Ubuntu archive in apt's sources, so nasm and
-      # libasound2-dev cannot be located. Re-add the archive when the packages
-      # are unknown, then retry update/install.
-      - name: Install native dependencies
+      - name: Compute change plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          packages="nasm libasound2-dev"
-          sudo apt-get update || true
-          missing=0
-          for pkg in $packages; do
-            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
-          done
-          if [ "$missing" -eq 1 ]; then
-            . /etc/os-release
-            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
-          EOF
+          set -euo pipefail
+          if [ "$EVENT" = "pull_request" ]; then
+            # Diff against the base commit from the event payload. Fetching
+            # that one commit shallowly avoids a full-history clone.
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            git diff --name-only FETCH_HEAD HEAD > "$RUNNER_TEMP/changed-files.txt"
+            python3 scripts/ci_plan.py --files-from "$RUNNER_TEMP/changed-files.txt" --github-output
+          else
+            # Pushes to main and manual runs exercise everything.
+            python3 scripts/ci_plan.py --all --github-output
           fi
-          # A single broken third-party source (e.g. packages.microsoft.com
-          # returning 403) makes apt-get update exit non-zero even when the
-          # Ubuntu archive is fine, so an update failure must not skip the
-          # install. Retry both, with apt's own acquire retries enabled.
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=3 update || true
-            if sudo apt-get install -y $packages; then
-              exit 0
-            fi
-            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
-            sleep $((attempt * 10))
-          done
-          exit 1
+      - name: Summarize plan
+        run: |
+          {
+            echo '## CI change plan'
+            echo
+            echo '| flag | value |'
+            echo '|---|---|'
+            echo "| code changed | ${{ steps.plan.outputs.code }} |"
+            echo "| H.264 suites relevant | ${{ steps.plan.outputs.suites }} |"
+            echo "| crate-check shards | ${{ steps.plan.outputs.shard_count }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  lint:
+    name: Lint
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Required check: the job always runs so the check reports a result.
+    # Heavy steps are gated on the plan, so docs-only changes stay cheap.
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - uses: ./.github/actions/native-deps
+        if: needs.plan.outputs.code == 'true'
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.plan.outputs.code == 'true'
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        if: needs.plan.outputs.code == 'true'
+        with:
+          shared-key: workspace
+          # Only main writes caches: PR runs would otherwise churn the 10 GB
+          # cache budget and evict the baseline every other run.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
+        if: needs.plan.outputs.code == 'true'
         run: cargo clippy --all-targets -- -D warnings
       - name: Format check
+        if: needs.plan.outputs.code == 'true'
         run: cargo fmt --all --check
+      - name: Skipped (no code changes)
+        if: needs.plan.outputs.code != 'true'
+        run: echo "No code changes; lint skipped."
 
   test:
     name: Test
+    needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: false
-      # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
-      # boot without the Ubuntu archive in apt's sources, so nasm and
-      # libasound2-dev cannot be located. Re-add the archive when the packages
-      # are unknown, then retry update/install.
-      - name: Install native dependencies
-        run: |
-          packages="nasm libasound2-dev"
-          sudo apt-get update || true
-          missing=0
-          for pkg in $packages; do
-            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
-          done
-          if [ "$missing" -eq 1 ]; then
-            . /etc/os-release
-            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
-          EOF
-          fi
-          # A single broken third-party source (e.g. packages.microsoft.com
-          # returning 403) makes apt-get update exit non-zero even when the
-          # Ubuntu archive is fine, so an update failure must not skip the
-          # install. Retry both, with apt's own acquire retries enabled.
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=3 update || true
-            if sudo apt-get install -y $packages; then
-              exit 0
-            fi
-            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
-            sleep $((attempt * 10))
-          done
-          exit 1
+      - uses: ./.github/actions/native-deps
+        if: needs.plan.outputs.code == 'true'
       # The fate interop tests compare against FFmpeg 9.1's muxer and decoder
       # behaviour (edit lists, MPEG-TS program probing, Vorbis and HEVC
       # rounding). Ubuntu 26.04 only packages FFmpeg 8.0.1, so install a
       # static 9.1 build and put it before apt's binaries on PATH.
+      - name: Cache FFmpeg 9.1
+        if: needs.plan.outputs.code == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/ffmpeg
+          key: ffmpeg-n9.1-36-g6a99270c64-linux64-gpl
       - name: Install FFmpeg 9.1 for interop tests
+        if: needs.plan.outputs.code == 'true'
         run: |
           set -euo pipefail
-          url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-15-12-47/ffmpeg-n9.1-36-g6a99270c64-linux64-gpl-9.1.tar.xz"
-          tarball="$RUNNER_TEMP/ffmpeg-9.1.tar.xz"
-          curl -fsSL --retry 3 --retry-delay 5 "$url" -o "$tarball"
-          echo "17e5b60099628f77abf8960c383f68614004693212834ecea03da6f20309af6a  $tarball" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/ffmpeg"
-          tar -xJf "$tarball" --strip-components=1 -C "$RUNNER_TEMP/ffmpeg"
+          if [ ! -x "$RUNNER_TEMP/ffmpeg/bin/ffmpeg" ]; then
+            url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-15-12-47/ffmpeg-n9.1-36-g6a99270c64-linux64-gpl-9.1.tar.xz"
+            tarball="$RUNNER_TEMP/ffmpeg-9.1.tar.xz"
+            curl -fsSL --retry 3 --retry-delay 5 "$url" -o "$tarball"
+            echo "17e5b60099628f77abf8960c383f68614004693212834ecea03da6f20309af6a  $tarball" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/ffmpeg"
+            tar -xJf "$tarball" --strip-components=1 -C "$RUNNER_TEMP/ffmpeg"
+          fi
           version=$("$RUNNER_TEMP/ffmpeg/bin/ffmpeg" -version | sed -n '1p')
           case "$version" in
             "ffmpeg version n9.1"*) ;;
@@ -125,165 +137,135 @@ jobs:
           esac
           echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.plan.outputs.code == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: needs.plan.outputs.code == 'true'
+        with:
+          shared-key: workspace
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
+        if: needs.plan.outputs.code == 'true'
       - name: Unit & integration tests
+        if: needs.plan.outputs.code == 'true'
         run: cargo nextest run --profile ci
+      # nextest does not run doc tests; the grouped crate-check shards below
+      # are too coarse to cover them, so run them once for the workspace.
+      - name: Doc tests
+        if: needs.plan.outputs.code == 'true'
+        run: cargo test --workspace --doc
       - name: Upload test results
-        if: always()
+        if: always() && needs.plan.outputs.code == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: test-results
           path: target/nextest/ci/junit.xml
-
-  discover:
-    name: Discover work-unit crates
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.list.outputs.matrix }}
-      count: ${{ steps.list.outputs.count }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: false
-      - name: List work-unit crates
-        id: list
-        run: |
-          set -euo pipefail
-          python3 scripts/list_crates.py --kind work-unit --format json > /tmp/work-unit-crates.json
-          COUNT="$(python3 -c 'import json; print(len(json.load(open("/tmp/work-unit-crates.json"))))')"
-          if [ "$COUNT" -eq 0 ]; then
-            echo "No work-unit crates discovered; refusing to run an empty shard matrix." >&2
-            exit 1
-          fi
-          {
-            echo 'matrix<<JSON_EOF'
-            python3 -c 'import json; print(json.dumps({"include": json.load(open("/tmp/work-unit-crates.json"))}))'
-            echo 'JSON_EOF'
-          } >> "$GITHUB_OUTPUT"
-          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
-          echo "Discovered $COUNT work-unit crates for sharded checks." >> "$GITHUB_STEP_SUMMARY"
+      - name: Skipped (no code changes)
+        if: needs.plan.outputs.code != 'true'
+        run: echo "No code changes; tests skipped."
 
   crate-check:
-    name: Check ${{ matrix.name }} (${{ matrix.path }})
-    needs: discover
+    # Grouped shards replace the old one-job-per-crate matrix (106 jobs).
+    # The same crates are still checked in isolation, but at most 6 jobs are
+    # scheduled and only for crates affected by the change set.
+    name: Check ${{ matrix.name }}
+    needs: plan
+    if: needs.plan.outputs.shard_count != '0'
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+      # Hard cap on fan-out; the planner never emits more than 6 shards.
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: false
       # Install unconditionally: the rav1d adapter needs nasm. A shard builds
-      # one crate at a time, but workspace deps can still pull it in.
-      - name: Install native dependencies
-        run: |
-          packages="nasm libasound2-dev"
-          sudo apt-get update || true
-          missing=0
-          for pkg in $packages; do
-            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
-          done
-          if [ "$missing" -eq 1 ]; then
-            . /etc/os-release
-            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
-          EOF
-          fi
-          # A single broken third-party source (e.g. packages.microsoft.com
-          # returning 403) makes apt-get update exit non-zero even when the
-          # Ubuntu archive is fine, so an update failure must not skip the
-          # install. Retry both, with apt's own acquire retries enabled.
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=3 update || true
-            if sudo apt-get install -y $packages; then
-              exit 0
-            fi
-            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
-            sleep $((attempt * 10))
-          done
-          exit 1
+      # a subset of crates, but workspace deps can still pull it in.
+      - uses: ./.github/actions/native-deps
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: crate-${{ matrix.name }}
+          shared-key: shards
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
-        run: cargo clippy -p "${{ matrix.name }}" --all-targets -- -D warnings
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          for crate in $CRATES; do
+            cargo clippy -p "$crate" --all-targets -- -D warnings
+          done
       - name: Unit tests
-        run: cargo test -p "${{ matrix.name }}"
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          for crate in $CRATES; do
+            cargo test -p "$crate"
+          done
+
+  deny:
+    name: Deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # cargo-deny-action runs in a Docker container pulled from Docker Hub at
+      # job time, which kept failing with "429 Too Many Requests" from
+      # auth.docker.io. taiki-e/install-action downloads the pinned cargo-deny
+      # release binary (checksum-verified) from GitHub instead, so this job no
+      # longer touches Docker Hub at all.
+      - uses: taiki-e/install-action@cargo-deny
+      - name: cargo deny
+        run: cargo deny check
 
   fate-regression:
     name: FATE Regression
+    needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Required check: the job always runs so the check reports a result.
+    # The suite only runs when H.264-relevant paths change; the nightly
+    # workflow (nightly.yml) sweeps it unconditionally every day.
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: false
-      # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
-      # boot without the Ubuntu archive in apt's sources, so nasm,
-      # libasound2-dev and ffmpeg cannot be located. Re-add the archive when the
-      # packages are unknown, then retry update/install.
-      - name: Install native dependencies
-        run: |
-          packages="nasm libasound2-dev ffmpeg"
-          sudo apt-get update || true
-          missing=0
-          for pkg in $packages; do
-            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
-          done
-          if [ "$missing" -eq 1 ]; then
-            . /etc/os-release
-            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
-          EOF
-          fi
-          # A single broken third-party source (e.g. packages.microsoft.com
-          # returning 403) makes apt-get update exit non-zero even when the
-          # Ubuntu archive is fine, so an update failure must not skip the
-          # install. Retry both, with apt's own acquire retries enabled.
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=3 update || true
-            if sudo apt-get install -y $packages; then
-              exit 0
-            fi
-            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
-            sleep $((attempt * 10))
-          done
-          exit 1
+      - uses: ./.github/actions/native-deps
+        if: needs.plan.outputs.suites == 'true'
+        with:
+          packages: nasm libasound2-dev ffmpeg
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.plan.outputs.suites == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: needs.plan.outputs.suites == 'true'
         with:
           key: fate-regression
-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cache FATE H.264 samples
+        if: needs.plan.outputs.suites == 'true'
         uses: actions/cache@v6
         id: fate-cache
         with:
           path: fate-suite/h264-conformance
           key: fate-h264-conformance-v1
-
       - name: Fetch FATE H.264 samples
-        if: steps.fate-cache.outputs.cache-hit != 'true'
+        if: needs.plan.outputs.suites == 'true' && steps.fate-cache.outputs.cache-hit != 'true'
         timeout-minutes: 30
         run: |
           mkdir -p fate-suite
           rsync -a rsync://fate-suite.ffmpeg.org/fate-suite/h264-conformance fate-suite/
-
       - name: Build oxmpeg-framecrc
+        if: needs.plan.outputs.suites == 'true'
         run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
-
       # Regression check: compare against committed baselines.
       # Exits 0 if no previously-passing test regressed.
       # New failures on tests not in the baseline are allowed.
       - name: Check for regressions
         id: regression
+        if: needs.plan.outputs.suites == 'true'
         run: |
           set -o pipefail
           python3 scripts/suite_runner.py \
@@ -302,9 +284,8 @@ jobs:
               sys.exit("FATE regression check tested no vectors (samples missing or FFmpeg unavailable)")
           print(f"FATE regression: {tested} vectors tested")
           PY
-
       - name: Post summary
-        if: always()
+        if: always() && needs.plan.outputs.suites == 'true'
         run: |
           echo '## FATE Regression Check' >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
@@ -314,67 +295,31 @@ jobs:
             echo "No results: the regression step produced no output (outcome: ${{ steps.regression.outcome }}). Check the failing step above." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-  deny:
-    name: Deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      # cargo-deny-action runs in a Docker container pulled from Docker Hub at
-      # job time, which kept failing with "429 Too Many Requests" from
-      # auth.docker.io. taiki-e/install-action downloads the pinned cargo-deny
-      # release binary (checksum-verified) from GitHub instead, so this job no
-      # longer touches Docker Hub at all.
-      - uses: taiki-e/install-action@cargo-deny
-      - name: cargo deny
-        run: cargo deny check
+      - name: Skipped (no H.264 changes)
+        if: needs.plan.outputs.suites != 'true'
+        run: echo "No H.264-relevant changes; FATE regression runs in the nightly workflow."
 
   jvt-regression:
     name: JVT Regression
+    needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Required check: same gating scheme as FATE Regression above.
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: false
-      # Some ubuntu-latest (26.04) runner instances, notably AWS-hosted ones,
-      # boot without the Ubuntu archive in apt's sources, so nasm and
-      # libasound2-dev cannot be located. Re-add the archive when the packages
-      # are unknown, then retry update/install.
-      - name: Install native dependencies
-        run: |
-          packages="nasm libasound2-dev"
-          sudo apt-get update || true
-          missing=0
-          for pkg in $packages; do
-            apt-cache show "$pkg" >/dev/null 2>&1 || missing=1
-          done
-          if [ "$missing" -eq 1 ]; then
-            . /etc/os-release
-            sudo tee /etc/apt/sources.list.d/ubuntu-archive.list >/dev/null <<EOF
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME} main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-updates main restricted universe multiverse
-          deb http://archive.ubuntu.com/ubuntu/ ${VERSION_CODENAME}-security main restricted universe multiverse
-          EOF
-          fi
-          # A single broken third-party source (e.g. packages.microsoft.com
-          # returning 403) makes apt-get update exit non-zero even when the
-          # Ubuntu archive is fine, so an update failure must not skip the
-          # install. Retry both, with apt's own acquire retries enabled.
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=3 update || true
-            if sudo apt-get install -y $packages; then
-              exit 0
-            fi
-            echo "apt attempt ${attempt} failed; retrying in $((attempt * 10))s" >&2
-            sleep $((attempt * 10))
-          done
-          exit 1
+      - uses: ./.github/actions/native-deps
+        if: needs.plan.outputs.suites == 'true'
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.plan.outputs.suites == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: needs.plan.outputs.suites == 'true'
         with:
           key: jvt-regression
-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cache JVT vectors
+        if: needs.plan.outputs.suites == 'true'
         uses: actions/cache@v6
         with:
           path: jvt-vectors
@@ -384,16 +329,16 @@ jobs:
           key: jvt-vectors-v2-${{ hashFiles('test_suites/h264/*.json') }}
           restore-keys: |
             jvt-vectors-v2-
-
       - name: Build oxmpeg-framecrc
+        if: needs.plan.outputs.suites == 'true'
         run: cargo build --release --bin oxmpeg-framecrc -p oxmpeg-fate
-
       # No continue-on-error: a failed download used to leave the regression
       # gate green with every vector skipped. The ITU mirror is often slow and
       # intermittently resets connections from GitHub runners, so retry the
       # whole fetch: fetch_jvt.py skips vectors that already extracted, so a
       # retry only re-downloads what is still missing.
       - name: Download JVT vectors
+        if: needs.plan.outputs.suites == 'true'
         timeout-minutes: 30
         run: |
           for attempt in 1 2 3; do
@@ -404,10 +349,10 @@ jobs:
             sleep $((attempt * 15))
           done
           exit 1
-
       # Regression check: compare against committed baselines.
       - name: Check for regressions
         id: regression
+        if: needs.plan.outputs.suites == 'true'
         run: |
           set -o pipefail
           python3 scripts/suite_runner.py \
@@ -427,9 +372,8 @@ jobs:
               sys.exit("JVT regression check tested no vectors (vectors missing?)")
           print(f"JVT regression: {tested} vectors tested")
           PY
-
       - name: Post summary
-        if: always()
+        if: always() && needs.plan.outputs.suites == 'true'
         run: |
           echo '## JVT Regression Check' >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
@@ -439,3 +383,6 @@ jobs:
             echo "No results: the regression step produced no output (outcome: ${{ steps.regression.outcome }}). Check the failing step above." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Skipped (no H.264 changes)
+        if: needs.plan.outputs.suites != 'true'
+        run: echo "No H.264-relevant changes; JVT regression runs in the nightly workflow."
