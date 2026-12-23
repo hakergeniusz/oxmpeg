@@ -60,6 +60,32 @@ fn noise_fixture() -> Vec<f32> {
     out
 }
 
+/// Read an interleaved s16 WAV fixture as planar f32 channels.
+fn read_wav(path: &std::path::Path) -> Vec<Vec<f32>> {
+    let data = std::fs::read(path).unwrap();
+    assert_eq!(&data[0..4], b"RIFF");
+    assert_eq!(&data[8..12], b"WAVE");
+    let channels = u16::from_le_bytes(data[22..24].try_into().unwrap()) as usize;
+    let mut pos = 12usize;
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if id == b"data" {
+            let body = &data[pos + 8..data.len().min(pos + 8 + size)];
+            let mut out = vec![Vec::new(); channels];
+            for chunk in body.chunks_exact(2 * channels) {
+                for (c, out) in out.iter_mut().enumerate() {
+                    let v = i16::from_le_bytes([chunk[2 * c], chunk[2 * c + 1]]);
+                    out.push(v as f32 / 32768.0);
+                }
+            }
+            return out;
+        }
+        pos += 8 + size + size % 2;
+    }
+    panic!("no data chunk in {}", path.display());
+}
+
 fn audio_frame(channels: &[&[f32]], layout: ChannelLayout) -> Frame {
     let mut frame = Frame::new_audio(
         channels[0].len() as u32,
@@ -284,35 +310,49 @@ fn m10_pns_stereo_gate() {
     let coherent = [mono.clone(), mono.clone()];
     let coherent_ref = to_i16(&coherent);
     let (off, _) = measure(&coherent, &coherent_ref, false, None);
-    let (ungated, ungated_bands) = measure(&coherent, &coherent_ref, true, None);
-    let (gated, gated_bands) = measure(&coherent, &coherent_ref, true, Some(0.5));
+    let (_, ungated_bands) = measure(&coherent, &coherent_ref, true, None);
+    // The gate blocks every band on a perfectly coherent fixture (identical
+    // channels correlate at 1.0), at the old 0.5 threshold and at the
+    // current default (0.9).
+    for threshold in [0.5f32, 0.9] {
+        let (gated, gated_bands) = measure(&coherent, &coherent_ref, true, Some(threshold));
+        assert!(
+            gated <= off * 1.001,
+            "gated stereo PNS regressed stddev at {threshold}: {gated:.2} vs PNS off {off:.2}"
+        );
+        assert_eq!(
+            gated_bands, 0,
+            "the correlation gate left PNS bands on a perfectly coherent fixture"
+        );
+    }
+    // Ungated PNS is no longer a lower bound on this fixture: with the I/S
+    // reservation the ungated high-band selections now beat the gate here
+    // (measured 1693.17 vs 1722.49).  This fixture is noise-dominated and
+    // its PNS bands sit in inaudible high bands, so it cannot separate the
+    // two; the real stereo mix below is the discriminating case.
     assert!(
         ungated_bands > 0,
         "ungated PNS never selected on the coherent fixture; A/B is meaningless"
     );
-    assert!(
-        gated <= off * 1.001,
-        "gated stereo PNS regressed stddev: {gated:.2} vs PNS off {off:.2}"
+
+    // Real stereo music: with the I/S reservation, ungated PNS is
+    // destructive on an ordinary stereo mix, while the gate keeps PNS at
+    // the PNS-off level.
+    let music = read_wav(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/audiogen_stereo_44100.wav"),
     );
-    // Identical channels correlate at 1.0 in every non-silent band, so the
-    // gate must block every substitution on this fixture (measured: 0 bands
-    // gated vs 42 ungated at the tuned psy demand scale, with the gated
-    // packets bit-identical to PNS-off).
-    assert_eq!(
-        gated_bands, 0,
-        "the correlation gate left PNS bands on a perfectly coherent fixture"
-    );
-    // With the tuned psy demand scale (3.0) the ungated selections on this
-    // fixture are all twoloop-zeroed high bands (at or above 8.3 kHz) whose
-    // synthesized noise no longer moves the CMP metric (ungated == off ==
-    // 1722.49 measured), so the gate can only match ungated here, not beat
-    // it.  On the stereo audiogen at the same bitrate ungated PNS still
-    // regresses (3507.24 vs 2993.46 off) and the gate restores 2986.81.
-    // At the reference demand scale (2.5) this fixture regressed ungated
-    // (1683.49 vs 1378.00 off) and the strict inequality held.
+    let music_ref = to_i16(&music);
+    let (music_off, _) = measure(&music, &music_ref, false, None);
+    let (music_ungated, _) = measure(&music, &music_ref, true, None);
+    let (music_gated, _) = measure(&music, &music_ref, true, Some(0.9));
     assert!(
-        gated <= ungated,
-        "the correlation gate regressed on ungated PNS: {gated:.2} vs {ungated:.2}"
+        music_gated * 1.3 <= music_ungated,
+        "the gate failed to protect a real stereo mix: gated {music_gated:.2} vs ungated {music_ungated:.2}"
+    );
+    assert!(
+        music_gated <= music_off * 1.01,
+        "gated PNS regressed on a real stereo mix: {music_gated:.2} vs PNS off {music_off:.2}"
     );
 
     // Uncorrelated stereo noise: independent L/R sources, exactly what the
