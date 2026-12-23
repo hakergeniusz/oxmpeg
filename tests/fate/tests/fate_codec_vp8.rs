@@ -413,6 +413,10 @@ fn vp8_upscale_hints_do_not_change_decoded_frames() {
     }
 }
 
+/// One framecrc parity case: the sample name and the
+/// `(frame index, adler32, frame size)` tuples that must match FFmpeg.
+type Vp8FramecrcCase<'a> = (&'a str, &'a [(usize, &'a str, usize)]);
+
 /// Regression guard for two inter-frame bugs fixed together in the
 /// conformance vectors:
 ///   * segmentation feature data (base quantiser, filter level, absolute
@@ -426,8 +430,7 @@ fn vp8_upscale_hints_do_not_change_decoded_frames() {
 /// `ffmpeg -bitexact -i <sample> -f framecrc -`.
 #[test]
 fn vp8_fate_conformance_framecrc_parity() {
-    // (sample, [(frame index, adler32, frame size)])
-    let cases: &[(&str, &[(usize, &str, usize)])] = &[
+    let cases: &[Vp8FramecrcCase] = &[
         (
             "vp8-test-vectors-r1/vp80-00-comprehensive-005.ivf",
             &[(1, "0x561729d7", 38016)],
