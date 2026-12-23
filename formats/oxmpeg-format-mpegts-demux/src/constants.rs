@@ -85,6 +85,10 @@ pub mod stream_type {
     /// ATSC A/52 (`MISC_types` in `mpegts.c`).
     pub const ATSC_AUDIO_AC3: u8 = 0x81;
     pub const ATSC_AUDIO_EAC3: u8 = 0x87;
+    /// HDMV (Blu-ray) subtitle types (`HDMV_types` in `mpegts.c`); only
+    /// interpreted when the program registration descriptor is "HDMV"/"HDPR".
+    pub const BLURAY_SUBTITLE_PGS: u8 = 0x90;
+    pub const BLURAY_SUBTITLE_TEXT: u8 = 0x92;
     /// HLS sample-encryption types (`HLS_SAMPLE_ENC_types` in `mpegts.c`).
     pub const HLS_SE_VIDEO_H264: u8 = 0xdb;
     pub const HLS_SE_AUDIO_AAC: u8 = 0xcf;
@@ -115,7 +119,9 @@ pub mod descriptor {
     pub const REGISTRATION: u8 = 0x05;
     pub const ISO_639_LANGUAGE: u8 = 0x0a;
     pub const SERVICE: u8 = 0x48;
+    /// DVB AC-3 descriptor (ETSI EN 300 468).
     pub const AC3: u8 = 0x6a;
+    /// DVB enhanced AC-3 descriptor (ETSI EN 300 468).
     pub const ENHANCED_AC3: u8 = 0x7a;
     pub const DTS: u8 = 0x7b;
     /// `short_event_descriptor`: event name and short text.
@@ -124,4 +130,7 @@ pub mod descriptor {
     pub const EXTENDED_EVENT: u8 = 0x4e;
     /// `content_descriptor`: genre nibbles.
     pub const CONTENT: u8 = 0x54;
+    /// ATSC AC-3 audio descriptor (A/65). Shares the value with the ATSC
+    /// AC-3 stream type but lives in the descriptor namespace.
+    pub const ATSC_AC3: u8 = 0x81;
 }

@@ -145,13 +145,24 @@ pub(crate) fn track_movie_duration(track: &TrackState, movie_timescale: u32) -> 
 }
 
 /// Build the complete moov box for all tracks (and chapters/metadata, if any).
+///
+/// `compact_sample_sizes` selects the compact `stz2` sample-size box for every
+/// track whose sizes fit a 4/8/16-bit field; `false` always writes `stsz`.
 pub fn write_moov(
     tracks: &[TrackState],
     movie_timescale: u32,
     chapters: &[Chapter],
     metadata: &Metadata,
+    compact_sample_sizes: bool,
 ) -> Vec<u8> {
-    write_moov_inner(tracks, movie_timescale, chapters, metadata, false)
+    write_moov_inner(
+        tracks,
+        movie_timescale,
+        chapters,
+        metadata,
+        false,
+        compact_sample_sizes,
+    )
 }
 
 /// Build the initial moov of a fragmented file: the regular moov plus an
@@ -164,7 +175,7 @@ pub fn write_moov_fragmented(
     chapters: &[Chapter],
     metadata: &Metadata,
 ) -> Vec<u8> {
-    write_moov_inner(tracks, movie_timescale, chapters, metadata, true)
+    write_moov_inner(tracks, movie_timescale, chapters, metadata, true, false)
 }
 
 fn write_moov_inner(
@@ -173,6 +184,7 @@ fn write_moov_inner(
     chapters: &[Chapter],
     metadata: &Metadata,
     fragmented: bool,
+    compact_sample_sizes: bool,
 ) -> Vec<u8> {
     // Compute movie duration (max of all track durations, scaled to movie timescale).
     // A fragmented moov precedes every sample (FFmpeg's empty moov): its
@@ -213,6 +225,7 @@ fn write_moov_inner(
             movie_timescale,
             chapter_track_id,
             fragmented,
+            compact_sample_sizes,
         );
         moov_content.extend_from_slice(&trak);
     }
@@ -451,6 +464,7 @@ fn write_trak(
     movie_timescale: u32,
     chapter_track_id: Option<u32>,
     fragmented: bool,
+    compact_sample_sizes: bool,
 ) -> Vec<u8> {
     let mut content = Vec::new();
     content.extend_from_slice(&write_tkhd(track, track_id, duration_movie));
@@ -472,7 +486,12 @@ fn write_trak(
     {
         content.extend_from_slice(&write_tref_chap(chapter_id));
     }
-    content.extend_from_slice(&write_mdia(track, movie_timescale, fragmented));
+    content.extend_from_slice(&write_mdia(
+        track,
+        movie_timescale,
+        fragmented,
+        compact_sample_sizes,
+    ));
     // FFmpeg's mov_write_track_udta_tag(): the stream title goes into a
     // track-level `udta`/`name` atom (not the iTunes ilst).
     if let Some(title) = &track.title
@@ -622,11 +641,16 @@ fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8>
 // Media boxes
 // ---------------------------------------------------------------------------
 
-fn write_mdia(track: &TrackState, _movie_timescale: u32, fragmented: bool) -> Vec<u8> {
+fn write_mdia(
+    track: &TrackState,
+    _movie_timescale: u32,
+    fragmented: bool,
+    compact_sample_sizes: bool,
+) -> Vec<u8> {
     let mut content = Vec::new();
     content.extend_from_slice(&write_mdhd(track, fragmented));
     content.extend_from_slice(&write_hdlr(track));
-    content.extend_from_slice(&write_minf(track));
+    content.extend_from_slice(&write_minf(track, compact_sample_sizes));
     mp4_box(b"mdia", &content)
 }
 
@@ -709,7 +733,7 @@ fn write_hdlr(track: &TrackState) -> Vec<u8> {
 // Media information boxes
 // ---------------------------------------------------------------------------
 
-fn write_minf(track: &TrackState) -> Vec<u8> {
+fn write_minf(track: &TrackState, compact_sample_sizes: bool) -> Vec<u8> {
     let mut content = Vec::new();
     if track.chapter_track {
         content.extend_from_slice(&write_chapter_gmhd());
@@ -722,7 +746,7 @@ fn write_minf(track: &TrackState) -> Vec<u8> {
         }
     }
     content.extend_from_slice(&write_dinf());
-    content.extend_from_slice(&write_stbl(track));
+    content.extend_from_slice(&write_stbl(track, compact_sample_sizes));
     mp4_box(b"minf", &content)
 }
 
@@ -836,15 +860,25 @@ fn write_dinf() -> Vec<u8> {
 // Sample table boxes
 // ---------------------------------------------------------------------------
 
-fn write_stbl(track: &TrackState) -> Vec<u8> {
+fn write_stbl(track: &TrackState, compact_sample_sizes: bool) -> Vec<u8> {
     let mut content = Vec::new();
     content.extend_from_slice(&write_stsd(track));
     content.extend_from_slice(&write_stts(track));
     if track.has_cts {
         content.extend_from_slice(&write_ctts(track));
+        if let Some(cslg) = write_cslg(track) {
+            content.extend_from_slice(&cslg);
+        }
     }
     content.extend_from_slice(&write_stsc(track));
-    content.extend_from_slice(&write_stsz(track));
+    // Compact sizes only when requested and every size fits a stz2 field;
+    // otherwise fall back to stsz so the default output stays unchanged.
+    let sample_sizes = if compact_sample_sizes {
+        write_stz2(track).unwrap_or_else(|| write_stsz(track))
+    } else {
+        write_stsz(track)
+    };
+    content.extend_from_slice(&sample_sizes);
     content.extend_from_slice(&write_chunk_offsets(track));
     if track.media_type == MediaType::Video && !track.sync_samples.is_empty() {
         // Only write stss if not all samples are sync (otherwise it's implied)
@@ -915,6 +949,64 @@ fn write_ctts(track: &TrackState) -> Vec<u8> {
         c.extend_from_slice(&offset.to_be_bytes());
     }
     full_box(b"ctts", version, 0, &c)
+}
+
+/// cslg - composition to decode timeline summary (ISO 14496-12 8.6.1.4).
+///
+/// Written only for tracks with out-of-order composition (B frames), i.e. a
+/// non-zero `ctts` offset somewhere. The five signed fields summarize the
+/// sample table:
+/// - least/greatest decode-to-display delta: min/max `pts - dts`;
+/// - compositionToDTSShift: `max(0, -least)`, the amount the decode baseline
+///   is moved back so every composition offset becomes non-negative;
+/// - composition start/end: bounds of the presented timeline (end includes the
+///   duration of the last presented sample).
+///
+/// Version 0 carries 32-bit fields, version 1 64-bit fields when a value does
+/// not fit.
+fn write_cslg(track: &TrackState) -> Option<Vec<u8>> {
+    if !track.has_cts || track.cts_offsets.is_empty() {
+        return None;
+    }
+
+    let mut least = i64::MAX;
+    let mut greatest = i64::MIN;
+    let mut start = i64::MAX;
+    let mut end = i64::MIN;
+    let mut dts = 0i64;
+    for (i, &cts_offset) in track.cts_offsets.iter().enumerate() {
+        let cts = i64::from(cts_offset);
+        least = least.min(cts);
+        greatest = greatest.max(cts);
+        let pts = dts + cts;
+        start = start.min(pts);
+        let duration = i64::from(track.sample_durations.get(i).copied().unwrap_or(0));
+        end = end.max(pts + duration);
+        dts += duration;
+    }
+    let shift = if least < 0 { -least } else { 0 };
+    let cslg = crate::boxes::Cslg {
+        composition_to_dts_shift: shift,
+        least_decode_to_display_delta: least,
+        greatest_decode_to_display_delta: greatest,
+        composition_start_time: start,
+        composition_end_time: end,
+    };
+
+    // Version 0 fields are 32-bit; fall back to version 1 for long tracks
+    // whose absolute composition times overflow i32.
+    let fields = cslg.fields();
+    let fits_v0 = fields.iter().all(|&v| i32::try_from(v).is_ok());
+    let version = if fits_v0 { 0 } else { 1 };
+    let mut c = Vec::with_capacity(5 * if fits_v0 { 4 } else { 8 });
+    for &v in &fields {
+        if fits_v0 {
+            c.extend_from_slice(&(v as i32).to_be_bytes());
+        } else {
+            c.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+    Some(full_box(b"cslg", version, 0, &c))
 }
 
 /// A chunk: contiguous samples sharing a single file offset, as produced by
@@ -990,6 +1082,57 @@ fn write_stsz(track: &TrackState) -> Vec<u8> {
         c.extend_from_slice(&size.to_be_bytes());
     }
     full_box(b"stsz", 0, 0, &c)
+}
+
+/// stz2 — compact sample sizes (ISO 14496-12 §8.7.3.2).
+///
+/// Picks the smallest field (4, 8 or 16 bits) that holds every sample size.
+/// Returns None when a size needs 32 bits or the table is inconsistent, so the
+/// caller falls back to stsz. 4-bit sizes pack two per byte, high nibble first,
+/// with the final low nibble padded with 0.
+fn write_stz2(track: &TrackState) -> Option<Vec<u8>> {
+    if track.sample_sizes.is_empty() || track.sample_sizes.len() != track.sample_count as usize {
+        return None;
+    }
+    let max = track.sample_sizes.iter().copied().max()?;
+    let field_size: u8 = if max <= 0xF {
+        4
+    } else if max <= 0xFF {
+        8
+    } else if max <= 0xFFFF {
+        16
+    } else {
+        return None;
+    };
+
+    let payload_len = match field_size {
+        4 => track.sample_sizes.len().div_ceil(2),
+        8 => track.sample_sizes.len(),
+        _ => track.sample_sizes.len() * 2,
+    };
+    let mut c = Vec::with_capacity(8 + payload_len);
+    // 24 bits reserved, then 8-bit field_size (all reserved bits are 0).
+    c.extend_from_slice(&(field_size as u32).to_be_bytes());
+    c.extend_from_slice(&track.sample_count.to_be_bytes());
+    match field_size {
+        4 => {
+            for pair in track.sample_sizes.chunks(2) {
+                let lo = pair.get(1).copied().unwrap_or(0);
+                c.push(((pair[0] as u8) << 4) | lo as u8);
+            }
+        }
+        8 => {
+            for &size in &track.sample_sizes {
+                c.push(size as u8);
+            }
+        }
+        _ => {
+            for &size in &track.sample_sizes {
+                c.extend_from_slice(&(size as u16).to_be_bytes());
+            }
+        }
+    }
+    Some(full_box(b"stz2", 0, 0, &c))
 }
 
 /// stco or co64 — chunk offsets (one per chunk, after FFmpeg-style grouping).
@@ -1720,6 +1863,54 @@ fn write_trun(samples: &[FragSample], layout: &TrunLayout, data_offset: u64) -> 
         }
     }
     full_box(b"trun", layout.version, flags, &c)
+}
+
+/// Track fragment random access (`mov_write_tfra_tag()` in movenc.c).
+///
+/// Version 1 carries 64-bit times and offsets. `field_length` is zero, so the
+/// traf, trun and sample numbers are one byte each; every fragment written by
+/// this muxer has exactly one traf, one trun and starts at its first sample.
+fn write_tfra(track_id: u32, infos: &[FragInfo]) -> Vec<u8> {
+    let mut c = Vec::with_capacity(12 + 19 * infos.len());
+    c.extend_from_slice(&track_id.to_be_bytes());
+    c.extend_from_slice(&0u32.to_be_bytes()); // traf/trun/sample num lengths
+    c.extend_from_slice(&(infos.len() as u32).to_be_bytes());
+    for info in infos {
+        // Earliest presentation time of the fragment, the same value the
+        // sidx carries; negative times were trimmed by an edit list.
+        c.extend_from_slice(&(info.time.max(0) as u64).to_be_bytes());
+        c.extend_from_slice(&info.moof_offset.to_be_bytes());
+        c.push(1); // traf number
+        c.push(1); // trun number
+        c.push(1); // sample number
+    }
+    full_box(b"tfra", 1, 0, &c)
+}
+
+/// Movie fragment random access offset (`mov_write_mfro_tag()`).
+fn write_mfro(mfra_size: u32) -> Vec<u8> {
+    let mut c = Vec::with_capacity(8);
+    c.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    c.extend_from_slice(&mfra_size.to_be_bytes());
+    mp4_box(b"mfro", &c)
+}
+
+/// Build the `mfra` movie fragment random access box for fragmented output
+/// (`mov_write_mfra_tag()` in movenc.c).
+///
+/// One `tfra` per track with fragments maps each fragment's earliest
+/// presentation time to its `moof` offset, and `mfro` stores the total size of
+/// the box so a reader can find it from the end of the file.
+pub fn write_mfra(tracks: &[TrackState]) -> Vec<u8> {
+    let mut content = Vec::new();
+    for (i, track) in tracks.iter().enumerate() {
+        if !track.frag_infos.is_empty() {
+            content.extend_from_slice(&write_tfra(i as u32 + 1, &track.frag_infos));
+        }
+    }
+    let mfra_size = (8 + content.len() + 16) as u32;
+    content.extend_from_slice(&write_mfro(mfra_size));
+    mp4_box(b"mfra", &content)
 }
 
 // ---------------------------------------------------------------------------

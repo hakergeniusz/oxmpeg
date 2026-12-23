@@ -188,6 +188,21 @@ as a tie-breaker when probe scores are equal.
 **Oxmpeg**: Same scores. The symphonia WAV demuxer replicates FFmpeg's exact
 probe scoring including the ACT demuxer conflict avoidance.
 
+## WAV / RIFF Containers
+
+### RIFX muxing
+
+**FFmpeg**: The WAV demuxer accepts RIFX (big-endian RIFF), but the WAV muxer
+rejects big-endian PCM codecs ("Codec pcm_s16be not supported in WAVE
+format"), so FFmpeg cannot produce RIFX.
+
+**Oxmpeg**: The WAV muxer writes RIFX when the stream codec is a big-endian
+PCM variant (`pcm_s16be`, `pcm_s24be`, `pcm_s32be`, `pcm_f32be`,
+`pcm_f64be`): big-endian magic, chunk sizes and fmt fields. RIFX cannot be
+combined with the RF64 options because the ds64 extension is defined for
+RIFF only. RIFF output for little-endian codecs is unchanged and remains
+byte-identical to FFmpeg.
+
 ## Timestamp Handling
 
 ### Negative timestamps
@@ -576,3 +591,21 @@ pipe the placeholder sizes stay and the broadcast flag is set. The
 **FFmpeg**: Uses the `creation_time` metadata tag when present.
 
 **Oxmpeg**: Always writes the Unix epoch as the creation time.
+
+## Theora decoder (keyframe milestone)
+
+**FFmpeg**: `libavcodec/vp3.c` decodes VP3/VP4/Theora, including inter frames,
+and outputs the coded frame with crop metadata (`frame->crop_*` set from the
+identification header's visible area and offsets).
+
+**Oxmpeg**: `oxmpeg-codec-theora` ports the Theora keyframe (intra) path from
+`vp3.c`/`vp3dsp.c`. Inter frames are detected and skipped as unsupported
+instead of being decoded incorrectly. The output frame is cropped to the
+visible area, so `Frame` dimensions are the visible dimensions rather than the
+coded (macroblock-aligned) ones. Pre-alpha3 bitstreams (`version < 0x030200`),
+which use the old flipped frame layout, are rejected.
+
+**Safety divergences**: a zero run that would touch `num_coded_frags[64]`
+(one past the per-plane array in C, i.e. undefined behaviour) is clamped to the
+block end; a loop filter limit above 127 (C `av_assert0` aborts) is clamped to
+127; an invalid Huffman code returns `InvalidData` instead of reading garbage.
