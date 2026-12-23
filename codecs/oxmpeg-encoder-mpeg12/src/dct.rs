@@ -1,6 +1,6 @@
 //! Forward DCT and quantisation for one 8x8 block.
 //!
-//! The transform is FFmpeg's `ff_jpeg_fdct_islow_8`
+//! The transform is a port of FFmpeg's `ff_jpeg_fdct_islow_8`
 //! (libavcodec/jfdctint_template.c, derived from the Independent JPEG
 //! Group's slow integer DCT). Its output is the true DCT-II scaled by 8,
 //! which is exactly what the MPEG-2 quantiser formulas in
@@ -8,11 +8,12 @@
 //! coefficient is divided by `dc_scale << 3` and the AC coefficients by
 //! `qscale2 * quant_matrix` with `QMAT_SHIFT` fractional bits.
 //!
-//! Quantisation reproduces FFmpeg's integer arithmetic (including the
-//! intra AC rounding bias of 3/8 and the truncating inter quantiser)
-//! so coefficient decisions match the C encoder.
+//! Quantisation follows FFmpeg's integer arithmetic (including the
+//! intra AC rounding bias of 3/8 and the truncating inter quantiser).
+//! The FDCT is validated against a float DCT-II reference, not
+//! bit-exactly against the C encoder.
 
-use oxmpeg_codec_mpegvideo::tables::ZIGZAG_DIRECT;
+use oxmpeg_codec_mpegvideo::tables::{MPEG12_DC_SCALE_TABLE, ZIGZAG_DIRECT};
 
 /// Fractional bits of the precomputed quantiser multipliers
 /// (FFmpeg `QMAT_SHIFT`).
@@ -183,12 +184,20 @@ pub struct QuantCtx {
     /// 2^22 / (qscale2 * inter_matrix[j]) in raster order.
     pub q_inter: [i32; 64],
     pub qscale: i32,
+    /// `intra_dc_precision` from the picture coding extension (0..=3).
+    pub intra_dc_precision: u8,
 }
 
 impl QuantCtx {
-    /// Build the multiplier tables for `qscale` (1..=31) and the given
-    /// quantiser matrices (raster order).
-    pub fn new(qscale: i32, intra_matrix: &[u16; 64], inter_matrix: &[u16; 64]) -> Self {
+    /// Build the multiplier tables for `qscale` (1..=31), the given
+    /// quantiser matrices (raster order) and the picture's
+    /// `intra_dc_precision` (0..=3).
+    pub fn new(
+        qscale: i32,
+        intra_matrix: &[u16; 64],
+        inter_matrix: &[u16; 64],
+        intra_dc_precision: u8,
+    ) -> Self {
         let qscale = qscale.clamp(1, 31);
         let qscale2 = qscale << 1; // MPEG-2 linear q_scale_type
         let mut q_intra = [0i32; 64];
@@ -203,20 +212,30 @@ impl QuantCtx {
             q_intra,
             q_inter,
             qscale,
+            intra_dc_precision: intra_dc_precision.min(3),
         }
     }
 
-    /// Intra DC quantiser: `(dc + 32) >> 6` for 8-bit, precision 0
-    /// (`dc_scale == 8`).
-    pub fn quant_dc_intra(dc: i32) -> i32 {
-        (dc + 32) >> 6
+    /// Intra DC quantiser step in the FDCT output domain:
+    /// `dc_scale << 3` with `dc_scale` from `ff_mpeg12_dc_scale_table`
+    /// (`8 >> intra_dc_precision`, independent of `qscale` for MPEG-1/2).
+    fn dc_step(&self) -> i32 {
+        i32::from(MPEG12_DC_SCALE_TABLE[self.intra_dc_precision as usize][self.qscale as usize])
+            << 3
+    }
+
+    /// Intra DC quantiser: `(dc + q/2) / q` with `q = dc_scale << 3`
+    /// (FFmpeg `dct_quantize_c`; `block[0]` is assumed positive).
+    pub fn quant_dc_intra(&self, dc: i32) -> i32 {
+        let q = self.dc_step();
+        (dc + (q >> 1)) / q
     }
 
     /// Quantise one intra block (DC included) and return the last non-zero
     /// index in *scan* order (always >= 0: the DC coefficient counts).
     pub fn quant_intra(&self, dct: &[i16; 64]) -> ([i16; 64], i32) {
         let mut q = [0i16; 64];
-        q[0] = Self::quant_dc_intra(i32::from(dct[0])) as i16;
+        q[0] = self.quant_dc_intra(i32::from(dct[0])) as i16;
         quant_ac(
             dct,
             &mut q,
@@ -234,12 +253,13 @@ impl QuantCtx {
         quant_ac(dct, &mut q, &self.q_inter, 0, 0, -1)
     }
 
-    /// Inverse quantisation of one block exactly as FFmpeg's MPEG-2
-    /// decoder dequantises it (`dct_unquantize_mpeg2_intra/inter`,
-    /// non-bitexact path: no oddification, no mismatch control).
+    /// Inverse quantisation of one intra block as FFmpeg's MPEG-2 decoder
+    /// does it (`mpeg2_decode_block_intra`): DC scaled by the picture's
+    /// precision, no oddification on AC, then mismatch control.
     pub fn dequant_intra(&self, q: &[i16; 64], matrix: &[u16; 64]) -> [i16; 64] {
         let mut out = *q;
-        out[0] = q[0].wrapping_mul(8); // dc_scale for intra_dc_precision 0
+        // mpeg2_decode_block_intra: block[0] = dc * (1 << (3 - precision)).
+        out[0] = q[0].wrapping_mul(1 << (3 - self.intra_dc_precision));
         let qscale2 = self.qscale << 1;
         for j in 1..64 {
             let level = i32::from(q[j]);
@@ -364,16 +384,32 @@ mod tests {
     }
 
     #[test]
-    fn dc_quant_roundtrips_mean() {
-        for mean in [0i32, 1, 64, 128, 200, 255] {
-            let q = QuantCtx::quant_dc_intra(mean * 64);
-            assert_eq!(q, mean, "mean {mean}");
+    fn dc_quant_roundtrips_mean_at_every_precision() {
+        for precision in 0..=3u8 {
+            let q = QuantCtx::new(4, &[16; 64], &[16; 64], precision);
+            // FDCT-domain DC quantiser step: dc_scale << 3 = (8 >> p) << 3.
+            let step: i32 = 64 >> precision;
+            for mean in [0i32, 1, 64, 128, 200, 255] {
+                let mut block = [mean as i16; 64];
+                fdct(&mut block);
+                let dc = i32::from(block[0]);
+                let level = q.quant_dc_intra(dc);
+                let mut qblock = [0i16; 64];
+                qblock[0] = level as i16;
+                let deq = q.dequant_intra(&qblock, &[16; 64]);
+                // dequant_intra returns the true DCT domain; the FDCT output
+                // is the same coefficients scaled by 8.
+                let recon = i32::from(deq[0]) * 8;
+                let expected = ((dc + step / 2) / step) * step;
+                assert_eq!(recon, expected, "precision {precision} mean {mean}");
+                assert!((recon - dc).abs() <= step / 2);
+            }
         }
     }
 
     #[test]
     fn quantise_dequantise_is_close() {
-        let q = QuantCtx::new(4, &[16; 64], &[16; 64]);
+        let q = QuantCtx::new(4, &[16; 64], &[16; 64], 0);
         let mut block = [0i16; 64];
         for (i, b) in block.iter_mut().enumerate() {
             *b = ((i * 53 + 7) % 200) as i16 - 100;
@@ -395,7 +431,7 @@ mod tests {
 
     #[test]
     fn quant_inter_zero_block() {
-        let q = QuantCtx::new(4, &[16; 64], &[16; 64]);
+        let q = QuantCtx::new(4, &[16; 64], &[16; 64], 0);
         let (quant, last) = q.quant_inter(&[0i16; 64]);
         assert_eq!(last, -1);
         assert!(quant.iter().all(|&c| c == 0));

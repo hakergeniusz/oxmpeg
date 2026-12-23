@@ -52,7 +52,9 @@ impl YuvPicture {
     }
 
     /// Copy an input frame's planes into a padded picture, replicating the
-    /// edges outwards. The frame must be `yuv420p`, `yuv422p` or `yuv444p`.
+    /// edges outwards. The frame must be `yuv420p`/`yuvj420p` or
+    /// `yuv422p`/`yuvj422p`: the macroblock layout has no 4:4:4 chroma
+    /// siting, so `yuv444p` is rejected rather than misread as 4:2:2.
     pub fn from_frame(frame: &Frame, width: usize, height: usize) -> Option<Self> {
         let video = frame.video()?;
         if video.planes.len() < 3 {
@@ -61,7 +63,6 @@ impl YuvPicture {
         let chroma_y_shift = match video.format {
             PixelFormat::Yuv420p | PixelFormat::Yuvj420p => true,
             PixelFormat::Yuv422p | PixelFormat::Yuvj422p => false,
-            PixelFormat::Yuv444p | PixelFormat::Yuvj444p => false,
             _ => return None,
         };
         let stride = width + 2 * BORDER;

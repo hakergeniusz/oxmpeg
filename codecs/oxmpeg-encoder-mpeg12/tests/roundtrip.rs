@@ -15,6 +15,7 @@ use oxmpeg_core::media_type::MediaType;
 use oxmpeg_core::pixel_format::PixelFormat;
 use oxmpeg_core::rational::Rational;
 use oxmpeg_encoder_mpeg12::Mpeg12Encoder;
+use oxmpeg_encoder_mpeg12::picture::{BORDER, YuvPicture};
 
 fn build_frame(width: usize, height: usize, idx: usize, format: PixelFormat) -> Frame {
     let chroma_y_shift = matches!(format, PixelFormat::Yuv420p);
@@ -61,12 +62,26 @@ fn build_frame(width: usize, height: usize, idx: usize, format: PixelFormat) -> 
 }
 
 fn encoder(width: u32, height: u32, format: PixelFormat, qscale: i32) -> Mpeg12Encoder {
+    encoder_with(width, height, format, qscale, 0, 12)
+}
+
+fn encoder_with(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    qscale: i32,
+    intra_dc_precision: u8,
+    gop_size: usize,
+) -> Mpeg12Encoder {
     let mut b = EncoderBuilder::new(CodecId::Mpeg2video, MediaType::Video);
     b.width = width;
     b.height = height;
     b.pixel_format = format;
     b.time_base = Rational::new(1, 25);
     b.options.set("qscale", qscale.to_string());
+    b.options
+        .set("intra_dc_precision", intra_dc_precision.to_string());
+    b.options.set("gop_size", gop_size.to_string());
     Mpeg12Encoder::new(&b).expect("encoder")
 }
 
@@ -120,8 +135,26 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
 }
 
 fn roundtrip(format: PixelFormat, width: usize, height: usize, qscale: i32, min_psnr: f64) {
+    roundtrip_ex(format, width, height, qscale, 0, min_psnr);
+}
+
+fn roundtrip_ex(
+    format: PixelFormat,
+    width: usize,
+    height: usize,
+    qscale: i32,
+    intra_dc_precision: u8,
+    min_psnr: f64,
+) {
     let frames = 6;
-    let mut enc = encoder(width as u32, height as u32, format, qscale);
+    let mut enc = encoder_with(
+        width as u32,
+        height as u32,
+        format,
+        qscale,
+        intra_dc_precision,
+        12,
+    );
     let mut dec = decoder(width as u32, height as u32, format);
     let mut sources = Vec::new();
     let mut decoded = Vec::new();
@@ -161,6 +194,91 @@ fn roundtrip_i422_q4() {
 #[test]
 fn roundtrip_i420_q8() {
     roundtrip(PixelFormat::Yuv420p, 64, 48, 8, 25.0);
+}
+
+#[test]
+fn roundtrip_all_dc_precisions() {
+    // With a hardcoded precision-0 DC quantiser, every precision > 0 shifts
+    // the decoded DC and P predictions drift, so this floor fails loudly.
+    for precision in 0..=3 {
+        roundtrip_ex(PixelFormat::Yuv420p, 64, 48, 4, precision, 30.0);
+    }
+}
+
+fn picture_bytes(pic: &YuvPicture) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (plane, stride, w, h) in [
+        (&pic.y, pic.stride, pic.width, pic.height),
+        (&pic.u, pic.uv_stride, pic.cw, pic.ch),
+        (&pic.v, pic.uv_stride, pic.cw, pic.ch),
+    ] {
+        for row in 0..h {
+            let start = BORDER * stride + BORDER + row * stride;
+            out.extend_from_slice(&plane[start..start + w]);
+        }
+    }
+    out
+}
+
+#[test]
+fn intra_reconstruction_matches_decoder_at_every_dc_precision() {
+    // All-intra stream: the encoder's reference reconstruction must equal
+    // the decoder's output bit-exactly for every DC precision.
+    let (width, height) = (64usize, 48usize);
+    for precision in 0..=3u8 {
+        let mut enc = encoder_with(
+            width as u32,
+            height as u32,
+            PixelFormat::Yuv420p,
+            4,
+            precision,
+            1,
+        );
+        let mut dec = decoder(width as u32, height as u32, PixelFormat::Yuv420p);
+        let mut recon = Vec::new();
+        let mut decoded = Vec::new();
+        for idx in 0..3 {
+            let frame = build_frame(width, height, idx, PixelFormat::Yuv420p);
+            enc.send_frame(Some(&frame)).expect("send");
+            let packet = enc.receive_packet().expect("receive");
+            dec.send_packet(Some(&packet)).expect("dec send");
+            while let Ok(out) = dec.receive_frame() {
+                decoded.push(plane_bytes(&out));
+            }
+            recon.push(picture_bytes(enc.reconstructed()));
+        }
+        dec.send_packet(None).expect("dec drain");
+        while let Ok(out) = dec.receive_frame() {
+            decoded.push(plane_bytes(&out));
+        }
+        assert_eq!(recon.len(), decoded.len(), "precision {precision}");
+        for (idx, (r, d)) in recon.iter().zip(decoded.iter()).enumerate() {
+            assert_eq!(r, d, "precision {precision} frame {idx}");
+        }
+    }
+}
+
+#[test]
+fn rejects_mismatched_frame_format_and_dimensions() {
+    let mut enc = encoder(64, 48, PixelFormat::Yuv420p, 4);
+    // Wrong dimensions.
+    let frame = build_frame(32, 32, 0, PixelFormat::Yuv420p);
+    assert!(matches!(
+        enc.send_frame(Some(&frame)),
+        Err(Error::InvalidArgument)
+    ));
+    // 4:4:4 is not part of the macroblock layout.
+    let frame = build_frame(64, 48, 0, PixelFormat::Yuv444p);
+    assert!(matches!(
+        enc.send_frame(Some(&frame)),
+        Err(Error::InvalidArgument)
+    ));
+    // Configured 4:2:0 but the frame is 4:2:2.
+    let frame = build_frame(64, 48, 0, PixelFormat::Yuv422p);
+    assert!(matches!(
+        enc.send_frame(Some(&frame)),
+        Err(Error::InvalidArgument)
+    ));
 }
 
 #[test]
