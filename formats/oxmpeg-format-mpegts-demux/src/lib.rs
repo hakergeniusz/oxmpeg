@@ -908,13 +908,15 @@ fn pmt_program_info(section: &[u8]) -> Option<(u16, u32)> {
     Some((pcr_pid, prog_reg_desc))
 }
 
+/// One entry of a PMT elementary stream loop: `(stream_type, ES PID, ES
+/// registration descriptor, language, descriptor-derived codec)`.
+type PmtEsEntry = (u8, u16, u32, Option<String>, Option<(CodecId, MediaType)>);
+
 /// The elementary stream loop of one PMT section, as `(stream_type, ES PID,
 /// ES registration descriptor, language)`. Every PMT section repeats the
 /// PCR PID and program descriptor fields; they are skipped here because only
 /// section 0 carries meaningful values (`pmt_program_info`).
-fn pmt_es_entries(
-    section: &[u8],
-) -> Vec<(u8, u16, u32, Option<String>, Option<(CodecId, MediaType)>)> {
+fn pmt_es_entries(section: &[u8]) -> Vec<PmtEsEntry> {
     let Some(end) = section.len().checked_sub(4) else {
         return Vec::new();
     };
