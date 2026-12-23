@@ -9,8 +9,8 @@ See `H264.md` for decoder architecture, module map, and conformance status.
 
 This repo is `hakergeniusz/oxmpeg` (`origin`), a fork of `sharifhsn/wedeo`
 (`upstream`, read-only). It stays on the 0.2.0 line; the upstream v3 merge was
-rejected because of 52 conflicts. Integration happens only via pull requests
-to `main` - see Version control below.
+rejected because of 52 conflicts. Changes land only through pull requests
+to `main`; see Version control below.
 
 Measured state at HEAD `bfa97e3` (2026-11-28), from `STATUS.md`:
 

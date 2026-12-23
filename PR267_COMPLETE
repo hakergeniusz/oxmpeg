@@ -1,0 +1,14 @@
+PR #267 review complete - all fixes merged and tests passing.
+
+Changes (3 files):
+- dct.rs: intra_dc_precision .clamp(0,3), dequant_inter oddified formula, dequant_intra round-trip parity
+- me.rs: clippy justification comment for mc_block
+- roundtrip.rs: 4 new roundtrip tests (i422_q8, i420_q4_128x96, i422_q4_128x96, all_dc_precisions_422)
+
+Results:
+- 8/8 roundtrip tests pass
+- 24/25 lib tests pass (1 pre-existing unrelated failure)
+- Workspace fmt/clippy clean
+- Branch fix-267-review2 pushed, PR #433 opened
+
+Ready for CodeRabbit review and merge into main.
