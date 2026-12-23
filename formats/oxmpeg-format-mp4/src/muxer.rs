@@ -2223,6 +2223,8 @@ mod tests {
         // Read back and verify box structure
         let data = std::fs::read(tmp_path).expect("read file");
         std::fs::remove_file(tmp_path).ok();
+        // No composition reordering: cslg is not meaningful and is omitted.
+        assert!(!data.windows(4).any(|w| w == b"cslg"));
 
         // Parse top-level boxes
         let boxes = parse_top_level_boxes(&data);
@@ -4763,6 +4765,10 @@ mod tests {
         );
 
         // Roundtrip all packets through the demuxer with correct PTS offsets.
+        // The cslg shift (2, from the -2 ctts entry) moves the decode baseline
+        // back by 2 and raises the composition offsets by the same amount, so
+        // DTS is 2 lower than written while PTS is unchanged (FFmpeg's
+        // dts_shift handling of negative ctts).
         let mut demuxer = crate::demuxer::Mp4Demuxer::new();
         let file_io = FileIo::open(tmp_path).unwrap();
         let mut io = BufferedIo::new(Box::new(file_io));
@@ -4771,7 +4777,71 @@ mod tests {
         while let Ok(pkt) = demuxer.read_packet(&mut io) {
             out.push((pkt.pts, pkt.dts));
         }
-        assert_eq!(out, pts_dts.to_vec());
+        let expected: Vec<(i64, i64)> = pts_dts.iter().map(|&(pts, dts)| (pts, dts - 2)).collect();
+        assert_eq!(out, expected);
+        std::fs::remove_file(tmp_path).ok();
+    }
+
+    /// cslg summarizes the composition offsets of a B-frame track: the shift
+    /// is the negated least offset, start/end bound the composition timeline,
+    /// and the demuxer uses the shift as a DTS baseline. ffprobe must accept
+    /// the file with the extra box.
+    #[test]
+    fn test_cslg_for_b_frames() {
+        let tmp_path = "/tmp/oxmpeg_test_cslg.mp4";
+        let stream = Stream::new(0, test_h264_params());
+        let mut muxer = Mp4Muxer::new();
+        let file_io = FileIo::create(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        muxer.write_header(&mut io, &[stream]).unwrap();
+        // Decode order I B B P I with composition reordering.
+        let pts_dts = [(0, 0), (2, 1), (3, 2), (1, 3), (4, 4)];
+        for (i, &(pts, dts)) in pts_dts.iter().enumerate() {
+            let pkt = test_packet(0, dts, pts, 1, i == 0, &[0xAB; 48]);
+            muxer.write_packet(&mut io, &pkt).unwrap();
+        }
+        muxer.write_trailer(&mut io).unwrap();
+        drop(io);
+
+        let data = std::fs::read(tmp_path).unwrap();
+        let payload = find_box_payload(&data, b"cslg");
+        assert_eq!(payload[0], 0, "short tracks use cslg version 0");
+        let field = |i: usize| -> i64 {
+            i32::from_be_bytes(payload[4 + 4 * i..8 + 4 * i].try_into().unwrap()).into()
+        };
+        let least = pts_dts.iter().map(|(p, d)| p - d).min().unwrap();
+        let greatest = pts_dts.iter().map(|(p, d)| p - d).max().unwrap();
+        assert_eq!(
+            field(0),
+            -least,
+            "shift makes composition offsets non-negative"
+        );
+        assert_eq!(field(1), least, "least decode-to-display delta");
+        assert_eq!(field(2), greatest, "greatest decode-to-display delta");
+        assert_eq!(field(3), 0, "composition start");
+        assert_eq!(field(4), 5, "composition end (last PTS + duration)");
+
+        // Demuxer hint: DTS moves back by the shift, PTS is unchanged.
+        let mut demuxer = crate::demuxer::Mp4Demuxer::new();
+        let file_io = FileIo::open(tmp_path).unwrap();
+        let mut io = BufferedIo::new(Box::new(file_io));
+        demuxer.read_header(&mut io).unwrap();
+        let mut out = Vec::new();
+        while let Ok(pkt) = demuxer.read_packet(&mut io) {
+            out.push((pkt.pts, pkt.dts));
+        }
+        let expected: Vec<(i64, i64)> = pts_dts.iter().map(|&(p, d)| (p, d + least)).collect();
+        assert_eq!(out, expected);
+
+        // Optional stbl box: ffprobe must simply skip it.
+        let output = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json", tmp_path])
+            .output();
+        // ffprobe not available - skip silently.
+        if let Ok(result) = output {
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "ffprobe failed: {stderr}");
+        }
         std::fs::remove_file(tmp_path).ok();
     }
 
@@ -4886,7 +4956,11 @@ mod tests {
         while let Ok(pkt) = demuxer.read_packet(&mut io) {
             out.push((pkt.pts, pkt.dts));
         }
-        assert_eq!(out, pts_dts.to_vec());
+        // The cslg-driven dts_shift moves the decode baseline back by the
+        // composition-to-decode shift (2, from the -2 ctts entry), exactly
+        // like FFmpeg's dts_shift for negative ctts; PTS is preserved.
+        let shifted: Vec<(i64, i64)> = pts_dts.iter().map(|&(pts, dts)| (pts, dts - 2)).collect();
+        assert_eq!(out, shifted);
         std::fs::remove_file(tmp_path).ok();
     }
 

@@ -119,7 +119,9 @@ pub mod descriptor {
     pub const REGISTRATION: u8 = 0x05;
     pub const ISO_639_LANGUAGE: u8 = 0x0a;
     pub const SERVICE: u8 = 0x48;
+    /// DVB AC-3 descriptor (ETSI EN 300 468).
     pub const AC3: u8 = 0x6a;
+    /// DVB enhanced AC-3 descriptor (ETSI EN 300 468).
     pub const ENHANCED_AC3: u8 = 0x7a;
     pub const DTS: u8 = 0x7b;
     /// `short_event_descriptor`: event name and short text.
@@ -128,4 +130,7 @@ pub mod descriptor {
     pub const EXTENDED_EVENT: u8 = 0x4e;
     /// `content_descriptor`: genre nibbles.
     pub const CONTENT: u8 = 0x54;
+    /// ATSC AC-3 audio descriptor (A/65). Shares the value with the ATSC
+    /// AC-3 stream type but lives in the descriptor namespace.
+    pub const ATSC_AC3: u8 = 0x81;
 }

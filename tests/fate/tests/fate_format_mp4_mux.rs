@@ -206,6 +206,10 @@ fn h264_roundtrip_and_b_frame_ctts() {
     let data = std::fs::read(&path).unwrap();
     assert!(has_box(&data, b"ctts"), "B-frames must produce a ctts box");
     assert!(
+        has_box(&data, b"cslg"),
+        "B-frames must produce a cslg summary"
+    );
+    assert!(
         has_box(&data, b"stss"),
         "keyframes must produce an stss box"
     );
@@ -228,7 +232,11 @@ fn h264_roundtrip_and_b_frame_ctts() {
         payload_idx += 1;
     }
     assert_eq!(payload_idx, 5);
-    assert_eq!(got, pts_dts.to_vec());
+    // cslg reports a shift of 2 (the negated least ctts offset), which the
+    // demuxer applies to the decode baseline: DTS is 2 lower than written and
+    // PTS is unchanged, as in FFmpeg's dts_shift handling of negative ctts.
+    let expected: Vec<(i64, i64)> = pts_dts.iter().map(|&(pts, dts)| (pts, dts - 2)).collect();
+    assert_eq!(got, expected);
     std::fs::remove_file(&path).ok();
 }
 
