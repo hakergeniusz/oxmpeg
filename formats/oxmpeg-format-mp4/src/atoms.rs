@@ -2373,4 +2373,70 @@ mod tests {
         ];
         assert_eq!(gmhd, expected);
     }
+
+    /// The `mp4v` sample entry must place the codec-specific `esds` box
+    /// before `colr`, matching FFmpeg's `mov_write_video_tag()` (esds at
+    /// movenc.c:3069, colr at movenc.c:3141). With color info set, both boxes
+    /// are present, so their relative order is checkable.
+    #[test]
+    fn mp4v_entry_writes_esds_before_colr() {
+        let track = TrackState {
+            stream_index: 0,
+            codec_id: CodecId::Mpeg4,
+            media_type: MediaType::Video,
+            timescale: 1_000,
+            width: 320,
+            height: 240,
+            color_range: ColorRange::Mpeg,
+            color_space: ColorSpace::Bt709,
+            color_primaries: ColorPrimaries::Bt709,
+            color_trc: ColorTransferCharacteristic::Bt709,
+            sample_rate: 0,
+            channels: 0,
+            bits_per_sample: 0,
+            bit_rate: 100_000,
+            extradata: vec![0x00, 0x00, 0x00, 0x01, 0x20],
+            language: None,
+            title: None,
+            sample_count: 1,
+            sample_sizes: vec![40],
+            sample_durations: vec![25],
+            chunk_offsets: vec![0],
+            sync_samples: vec![1],
+            cts_offsets: vec![0],
+            has_cts: false,
+            sample_disposable: Vec::new(),
+            duration_ts: 1_000,
+            edit_trim_start: 0,
+            edit_trim_end: 0,
+            tx3g_config: None,
+            tx3g_fonts: Vec::new(),
+            tx3g_default_font_id: 1,
+            tx3g_default_flags: 0,
+            tx3g_default_fontsize: 0x12,
+            tx3g_default_color: 0xFFFF_FFFF,
+            tx3g_bg_color: 0,
+            ass_styles: Vec::new(),
+            subtitle_last_is_end: false,
+            frag_samples: Vec::new(),
+            frag_infos: Vec::new(),
+            start_dts: None,
+            chapter_track: false,
+        };
+
+        let entry = write_mp4v_entry(&track);
+        assert_eq!(&entry[4..8], b"mp4v");
+        let esds_pos = entry
+            .windows(4)
+            .position(|w| w == b"esds")
+            .expect("esds box present");
+        let colr_pos = entry
+            .windows(4)
+            .position(|w| w == b"colr")
+            .expect("colr box present");
+        assert!(
+            esds_pos < colr_pos,
+            "esds must precede colr in the mp4v entry"
+        );
+    }
 }
