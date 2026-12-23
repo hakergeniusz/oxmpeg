@@ -123,8 +123,17 @@ fn strf_audio_tag(
 }
 
 /// Build an AVI with one video stream and optional PCM audio stream.
-fn build_avi(frames: &[&[u8]], audio: Option<&[u8]>, info_tags: &[([u8; 4], &[u8])]) -> Vec<u8> {
-    build_avi_with_video_strl(frames, audio, info_tags, &[])
+fn build_avi(
+    frames: &[&[u8]],
+    audio: Option<&[u8]>,
+    info_tags: &[([u8; 4], &[u8])],
+    strn: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut extra = Vec::new();
+    if let Some(name) = strn {
+        extra.extend_from_slice(&chunk(b"strn", name));
+    }
+    build_avi_with_video_strl(frames, audio, info_tags, &extra)
 }
 
 /// Same as [`build_avi`], with extra chunks appended to the video `strl`.
@@ -298,7 +307,7 @@ fn probe_detects_avi_headers() {
 
 #[test]
 fn parses_synthetic_video_avi() {
-    let data = build_avi(&[b"frame-one", b"two", b"three!"], None, &[]);
+    let data = build_avi(&[b"frame-one", b"two", b"three!"], None, &[], None);
     let dir = TempDir::new("video");
     let path = dir.path("clip.avi");
     std::fs::write(&path, &data).unwrap();
@@ -394,7 +403,7 @@ fn parses_vprp_sample_aspect_ratio() {
 #[test]
 fn parses_synthetic_audio_video_avi() {
     let samples = [0u8, 1, 2, 3, 4, 5, 6, 7];
-    let data = build_avi(&[b"v1", b"v2"], Some(&samples), &[]);
+    let data = build_avi(&[b"v1", b"v2"], Some(&samples), &[], None);
     let dir = TempDir::new("audio-video");
     let path = dir.path("clip.avi");
     std::fs::write(&path, &data).unwrap();
@@ -531,14 +540,33 @@ fn parses_info_metadata() {
         (*b"INAM", b"Oxmpeg Test Clip\0"),
         (*b"ISFT", b"oxmpeg-unit-test\0"),
     ];
-    let data = build_avi(&[b"frame"], None, &info);
+    let data = build_avi(&[b"frame"], None, &info, None);
     let dir = TempDir::new("info");
     let path = dir.path("clip.avi");
     std::fs::write(&path, &data).unwrap();
 
+    // avidec.c converts the fourcc keys: INAM -> title, and ISFT -> software
+    // (avi_metadata_conv runs before ff_riff_info_conv, so ISFT never reaches
+    // the encoder mapping).
     let input = InputContext::open(&path).unwrap();
-    assert_eq!(input.metadata.get("INAM"), Some("Oxmpeg Test Clip"));
-    assert_eq!(input.metadata.get("ISFT"), Some("oxmpeg-unit-test"));
+    assert_eq!(input.metadata.get("title"), Some("Oxmpeg Test Clip"));
+    assert_eq!(input.metadata.get("software"), Some("oxmpeg-unit-test"));
+}
+
+#[test]
+fn parses_strn_stream_name() {
+    let data = build_avi(&[b"frame"], None, &[], Some(b"Camera\0"));
+    let dir = TempDir::new("strn");
+    let path = dir.path("clip.avi");
+    std::fs::write(&path, &data).unwrap();
+
+    // avidec.c: strn is stored on the stream and converted to `title`.
+    let input = InputContext::open(&path).unwrap();
+    assert_eq!(
+        input.stream(0).unwrap().metadata.get("title"),
+        Some("Camera")
+    );
+    assert!(input.metadata.is_empty());
 }
 
 #[test]

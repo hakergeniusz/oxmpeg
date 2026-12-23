@@ -1,4 +1,4 @@
-//! Demux -> mux -> demux roundtrip tests for the three text subtitle formats.
+//! Demux -> mux -> demux roundtrip tests for the text subtitle formats.
 //!
 //! Each test feeds a text document through the demuxer, writes the packets
 //! back with the matching muxer, demuxes the result again and checks that the
@@ -12,8 +12,10 @@ use oxmpeg_core::packet::Packet;
 use oxmpeg_format::demuxer::{Demuxer, Stream};
 use oxmpeg_format::io::{BufferedIo, IoContext};
 use oxmpeg_format::muxer::Muxer;
-use oxmpeg_format_subtitle_demux::{AssDemuxer, MicroDvdDemuxer, SrtDemuxer, WebVttDemuxer};
-use oxmpeg_format_subtitle_mux::{AssMuxer, MicroDvdMuxer, SrtMuxer, WebVttMuxer};
+use oxmpeg_format_subtitle_demux::{
+    AssDemuxer, MicroDvdDemuxer, SrtDemuxer, TtmlDemuxer, WebVttDemuxer,
+};
+use oxmpeg_format_subtitle_mux::{AssMuxer, MicroDvdMuxer, SrtMuxer, TtmlMuxer, WebVttMuxer};
 
 /// In-memory I/O for both directions.
 struct MemIo {
@@ -163,6 +165,34 @@ fn webvtt_demux_mux_demux_roundtrip() {
     assert_eq!(packets2[0].side_data.len(), 2);
     assert_eq!(packets2[0].side_data[0].data, b"cue-1");
     assert_eq!(packets2[0].side_data[1].data, b"align:start position:10%");
+}
+
+const TTML: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+<p begin="00:00:01.000" end="00:00:03.000">Hello &amp; welcome</p>
+<p begin="00:00:04.500" end="00:00:06.000">Second<br/>line</p>
+</div></body></tt>
+"#;
+
+#[test]
+fn ttml_demux_mux_demux_roundtrip() {
+    let (streams, packets) = demux(&mut TtmlDemuxer::new(), TTML);
+    assert_eq!(
+        cues(&packets),
+        vec![
+            (1000, 2000, b"Hello & welcome".to_vec()),
+            (4500, 1500, b"Second\nline".to_vec()),
+        ]
+    );
+
+    let muxed = mux(&mut TtmlMuxer::new(), &streams, &packets);
+    let text = std::str::from_utf8(&muxed).expect("TTML output is UTF-8");
+    assert!(text.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<tt\n"));
+    assert!(text.ends_with("</tt>\n"));
+
+    let (streams2, packets2) = demux(&mut TtmlDemuxer::new(), &muxed);
+    assert_eq!(streams2[0].time_base, streams[0].time_base);
+    assert_eq!(cues(&packets2), cues(&packets));
 }
 
 const ASS: &[u8] = b"[Script Info]\nTitle: Roundtrip\nScriptType: v4.00+\n\n\

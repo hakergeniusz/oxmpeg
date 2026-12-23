@@ -1,16 +1,19 @@
 //! HEVC / H.265 encoder for oxmpeg: IDR intra, P and B pictures.
 //!
-//! Pictures are 16x16-CTU pictures, producing Annex B output with in-band
-//! VPS/SPS/PPS. By default each picture is one slice; the `slices` option
-//! splits it into independent slice segments along CTB rows (see below).
-//! The first picture is an IDR_W_RADL intra
+//! Pictures are CTB pictures (32x32 CTBs by default, 16 or 64 selectable),
+//! producing Annex B output with in-band VPS/SPS/PPS. By default each picture
+//! is one slice; the `slices` option splits it into independent slice segments
+//! along CTB rows (see below). The first picture is an IDR_W_RADL intra
 //! picture; later anchors are P pictures and, with the `bframes` option set,
 //! the pictures between two anchors are B pictures coded in a pyramid (the
 //! second B predicts from the first), with L0/L1 reference lists derived
 //! exactly like the decoder's `slice_rpl` and display-order output via the
-//! SPS reorder fields. Each CTB is one unsplit 16x16 coding unit coded as
+//! SPS reorder fields. Each CTB is coded by a recursive coding quadtree
+//! (H.265 7.3.8.4) that decides by rate-distortion cost at every depth
+//! between coding the whole CU and splitting it into four, down to the 8x8
+//! minimum coding block (`max_cu_depth` caps the search). A CU is coded as
 //! 2Nx2N intra, merge/skip or AMVP inter (L0, L1 or bi-predicted). The
-//! residual quadtree splits the 16x16 luma transform block into 8x8 blocks
+//! residual quadtree splits the CU's luma transform block into smaller TUs
 //! when that is rate-distortion cheaper, and with `tu_depth = 2` an 8x8 block
 //! can split again into 4x4 TUs; the 4x4 chroma of such a node is carried and
 //! coded once at its last 4x4 child, exactly like the decoder's
@@ -42,6 +45,15 @@
 //!
 //! - `qp` (0..=51, default 26): picture quantization parameter. With a
 //!   target bitrate (below) this is the base QP rate control adjusts around.
+//! - `ctu_size` (16, 32 or 64, default 32): coding tree block size in luma
+//!   samples. Measured luma BD-rate against 16 on three FATE-derived clips
+//!   at QPs 22/26/30/34: 32 is 3.97 % better at ~1.4x encode time, 64 is
+//!   3.24 % better at ~1.5x (64 always splits once: the intra/DSP kernels
+//!   top out at 32x32). `ctu_size = 16` reproduces the historical encoder
+//!   output bit for bit.
+//! - `max_cu_depth` (0..=log2(ctu_size)-3, default the full depth): deepest
+//!   coding-tree split the rate-distortion search may try below a CTB
+//!   (0 = one CU per CTB). At the default 32 CTB the full depth is 2.
 //! - `bframes` (0..=3, default 0): B pictures between two anchors. Nonzero
 //!   turns on IBBP coding with a B pyramid, two active reference entries per
 //!   list, temporal MVP and display reordering; 0 keeps the low-delay P
