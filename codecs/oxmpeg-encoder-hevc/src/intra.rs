@@ -114,7 +114,7 @@ pub fn predict_tu(
         y0 as i32,
         luma_size,
         luma_size,
-        crate::params::CTB_LOG2,
+        geo.log2_ctb_size,
         flags,
     );
     let up_left = na.cand_up_left;
@@ -218,10 +218,12 @@ pub fn sse(src: &[u8], src_stride: usize, recon: &[u16], size: usize) -> u64 {
 
 /// Luma intra prediction mode candidates (8.4.2.3) for the PU at
 /// `(x0, y0)`, mirroring `oxmpeg-codec-hevc`'s `luma_intra_pred_mode`.
+#[allow(clippy::too_many_arguments)] // mirrors the decoder's mode-derivation inputs
 pub fn mpm_candidates(
     tab_ipm: &[u8],
     min_pu_width: usize,
     log2_min_pu: u32,
+    log2_ctb: u32,
     x0: usize,
     y0: usize,
     ctb_up: bool,
@@ -235,7 +237,7 @@ pub fn mpm_candidates(
     let tab = |x: usize, y: usize| -> u8 { tab_ipm[y * min_pu_width + x] };
     let mut cand_up = if ctb_up { tab(x_pu, y_pu - 1) } else { DC };
     let cand_left = if ctb_left { tab(x_pu - 1, y_pu) } else { DC };
-    let y_ctb = y0 & !15;
+    let y_ctb = y0 & !((1usize << log2_ctb) - 1);
     if y0.saturating_sub(1) < y_ctb {
         cand_up = DC;
     }
@@ -334,6 +336,9 @@ mod tests {
     #[test]
     fn mpm_candidates_at_picture_origin_are_planar_dc_26() {
         let tab = vec![1u8; 4 * 4];
-        assert_eq!(mpm_candidates(&tab, 4, 3, 0, 0, false, false), [0, 1, 26]);
+        assert_eq!(
+            mpm_candidates(&tab, 4, 3, 4, 0, 0, false, false),
+            [0, 1, 26]
+        );
     }
 }

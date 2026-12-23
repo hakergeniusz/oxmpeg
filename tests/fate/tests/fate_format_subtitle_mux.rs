@@ -220,6 +220,7 @@ fn muxers_are_registered() {
         ("webvtt", "vtt", CodecId::SubWebvtt),
         ("ass", "ass", CodecId::SubSsa),
         ("ass", "ssa", CodecId::SubSsa),
+        ("ttml", "ttml", CodecId::SubTtml),
     ] {
         let factory = find_muxer_by_name(name).unwrap_or_else(|| panic!("{name} muxer"));
         assert_eq!(factory.descriptor().subtitle_codec, codec);
@@ -267,6 +268,48 @@ fn webvtt_muxer_matches_ffmpeg() {
     let tmp = TempDir::new("subtitle_vtt_ffmpeg");
     if let Some(reference) = ffmpeg_remux(&tmp, "in.vtt", VTT_INPUT.as_bytes(), "webvtt") {
         assert_eq!(ours, reference, "WebVTT output differs from live ffmpeg");
+    }
+}
+
+/// TTML has no demuxer in FFmpeg (only the muxer, `ttmlenc.c`), so instead of
+/// a golden byte comparison this checks the document structure, the escaped
+/// text and well-formedness with `xmllint` when it is installed.
+#[test]
+fn ttml_muxer_writes_well_formed_document() {
+    let packets = [
+        packet(b"Hello & <world>\nsecond line", 1000, 2000),
+        packet(b"Late cue", 3_723_004, 2_002),
+    ];
+    let ours = mux(
+        "ttml",
+        subtitle_stream(CodecId::SubTtml, Rational::new(1, 1000), &[]),
+        &packets,
+    );
+    let text = String::from_utf8(ours).expect("TTML output is UTF-8");
+    assert!(
+        text.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<tt\n"),
+        "{text}"
+    );
+    assert!(text.contains("begin=\"00:00:01.000\""), "{text}");
+    assert!(
+        text.contains("end=\"00:00:03.000\">Hello &amp; &lt;world&gt;<br/>second line</p>"),
+        "{text}"
+    );
+    assert!(text.contains("begin=\"01:02:03.004\""), "{text}");
+    assert!(text.ends_with("    </div>\n  </body>\n</tt>\n"), "{text}");
+
+    let tmp = TempDir::new("subtitle_ttml_xml");
+    let path = tmp.path("out.ttml");
+    std::fs::write(&path, &text).unwrap();
+    if Command::new("xmllint").arg("--version").output().is_ok() {
+        let status = Command::new("xmllint")
+            .arg("--noout")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "xmllint rejected:\n{text}");
+    } else {
+        eprintln!("SKIP: xmllint not available");
     }
 }
 
