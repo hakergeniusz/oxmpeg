@@ -13,9 +13,15 @@
 //       'JUNK' -> 'odml' 'dmlh' placeholder
 //     LIST 'INFO' <metadata>            (optional)
 //     'JUNK' <padding>                  (1016 bytes by default)
+//     'JUNK' <alignment>                (optional, `movi_alignment`)
 //     LIST 'movi'
 //       '##dc' <compressed video> / '##wb' <audio>
+//     'JUNK' <alignment>                (optional, `movi_alignment`)
 //     'idx1' <index>
+//
+// `movi_alignment` pads the movi LIST and the idx1 index to a byte boundary
+// (2048 for DVD/optical authoring). It defaults to 0, which is FFmpeg's
+// behavior: plain FFmpeg writes no alignment JUNK.
 //
 // The hdrl/movi/idx1 list sizes and the avih/strh frame counters are patched
 // through the seekable BufferedIo, exactly like FFmpeg's `ff_end_tag()` and
@@ -160,6 +166,8 @@ struct AviMuxer {
     reserve_index_space: u32,
     write_channel_mask: bool,
     flipped_raw_rgb: bool,
+    /// Byte boundary for the movi LIST and idx1 padding (0 disables it).
+    movi_alignment: u32,
     io_seekable: bool,
     header_written: bool,
 }
@@ -181,6 +189,7 @@ impl AviMuxer {
             // FFmpeg's defaults: write_channel_mask = 1, flipped_raw_rgb = 0.
             write_channel_mask: true,
             flipped_raw_rgb: false,
+            movi_alignment: 0,
             io_seekable: false,
             header_written: false,
         }
@@ -349,6 +358,33 @@ impl AviMuxer {
         Ok(())
     }
 
+    /// Pad with a `JUNK` chunk so the next chunk starts at a
+    /// `movi_alignment`-byte boundary. FFmpeg has no such option; it is meant
+    /// for DVD/optical authoring, where the movi payload and the index should
+    /// start on a sector boundary. Disabled when `movi_alignment` is 0.
+    fn write_alignment_padding(&self, io: &mut BufferedIo) -> Result<()> {
+        let alignment = u64::from(self.movi_alignment);
+        if alignment == 0 {
+            return Ok(());
+        }
+        let pos = io.tell()?;
+        // The JUNK header is 8 bytes; `end_tag` keeps its payload even.
+        let padding = (alignment - (pos + 8) % alignment) % alignment;
+        if padding == 0 {
+            return Ok(());
+        }
+        let start = start_tag(io, b"JUNK")?;
+        // Chunked so a large alignment does not allocate the whole filler.
+        let zeros = [0u8; 1024];
+        let mut remaining = padding;
+        while remaining > 0 {
+            let n = remaining.min(zeros.len() as u64) as usize;
+            io.write_bytes(&zeros[..n])?;
+            remaining -= n as u64;
+        }
+        end_tag(io, start)
+    }
+
     /// `write_skip_frames()`: pad gaps in the DTS sequence of a stream with
     /// empty chunks so the AVI frame counter stays in sync with the DTS.
     fn write_skip_frames(
@@ -397,6 +433,7 @@ impl AviMuxer {
             end_tag(io, self.movi_list)?;
 
             if self.riff_id == 1 {
+                self.write_alignment_padding(io)?;
                 self.write_idx1(io)?;
             }
 
@@ -807,6 +844,9 @@ impl Muxer for AviMuxer {
             end_tag(io, list2)?;
         }
 
+        // Optional sector alignment of the movi payload (movi_alignment).
+        self.write_alignment_padding(io)?;
+
         self.movi_list = start_tag(io, b"LIST")?;
         io.write_bytes(b"movi")?;
 
@@ -838,6 +878,7 @@ impl Muxer for AviMuxer {
 
         if self.riff_id == 1 {
             end_tag(io, self.movi_list)?;
+            self.write_alignment_padding(io)?;
             self.write_idx1(io)?;
             end_tag(io, self.riff_start)?;
         } else {
@@ -892,6 +933,15 @@ impl Muxer for AviMuxer {
             }
             "write_channel_mask" => self.write_channel_mask = parse_bool(value)?,
             "flipped_raw_rgb" => self.flipped_raw_rgb = parse_bool(value)?,
+            "movi_alignment" => {
+                let alignment: u32 = value.parse().map_err(|_| Error::InvalidArgument)?;
+                // JUNK chunks are even-sized, so only even boundaries are
+                // reachable; 0 disables the padding.
+                if alignment & 1 != 0 {
+                    return Err(Error::InvalidArgument);
+                }
+                self.movi_alignment = alignment;
+            }
             _ => {}
         }
         if let Some(option) = self.options.iter_mut().find(|(k, _)| k == key) {

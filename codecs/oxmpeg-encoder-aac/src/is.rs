@@ -149,6 +149,11 @@ pub fn search_for_intensity_stereo(
                 && sce0.zeroes[idx] == 0
                 && sce1.band_type[idx] != NOISE_BT
                 && sce1.zeroes[idx] == 0
+                // PNS reservation: a band that is a PNS candidate is coded as
+                // noise (or kept as plain spectrum); folding it to one
+                // channel with I/S is the wrong model for a noise-like image.
+                && sce0.can_pns[idx] == 0
+                && sce1.can_pns[idx] == 0
                 && sfdelta_can_remove_band(sce1, &nextband1, prev_sf1, idx)
             {
                 let size = sce0.swb_sizes[g] as usize;
