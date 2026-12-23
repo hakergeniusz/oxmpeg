@@ -1,10 +1,13 @@
 # Oxmpeg measured status
 
-Verified 2026-12-12. Counts are bit-exact framecrc matches against FFmpeg,
+Verified 2026-12-23 with FFmpeg n9.1 (`ffmpeg-src-latest/ffmpeg_g`) as the
+reference. Counts are bit-exact framecrc matches against FFmpeg,
 except the JVT rows, which are MD5 matches against the ITU reference YUV, and
 rows stating an SNR. The HEVC sweep uses the reference flags
-`-reinit_filter 0 -noautorotate -an`. Research appendices keep their original
-dates and commits; the numbers below are the current ones.
+`-reinit_filter 0 -noautorotate -an`. VP9 was not re-run (the
+`vp9-test-vectors` corpus is not on this machine), so its row is the previous
+measurement. Research appendices keep their original dates and commits; the
+numbers below are the current ones.
 
 Release: **v0.3.0** (tag `v0.3.0` -> `099b389` peeled); workspace version
 0.3.0. Docs audit 2026-12-15 at `23af9fb` cross-checked release ancestry,
@@ -25,7 +28,7 @@ are marked "re-measure pending".
 | JVT-AVC_V1 | 135/135 | [H264.md](H264.md) |
 | JVT-FR-EXT (FRext) | 69/69 | [H264_HIGHDEPTH_GAPS.md](H264_HIGHDEPTH_GAPS.md), [PAFF_RESEARCH.md](PAFF_RESEARCH.md) |
 | H.264 encoder (native) | I/P/B, sub-partitions, CAVLC+CABAC, in-loop deblock, rate control incl. two-pass, SATD ME, RD, PAFF I field pairs and P field references (`15b92b9`, `88c732c`), CRF/VBV rate control (`6d22ba9`, PR #26), Main-profile and field-aware VUI signalling for PAFF (`84f277a`, PR #71) | `codecs/oxmpeg-encoder-h264` |
-| HEVC, native port | **222/227** (97.8%) | Sweep with reference flags `-reinit_filter 0 -noautorotate -an`; the 5 remaining are 3 vectors the reference itself cannot decode plus 2 damaged-stream vectors with thread-dependent reference output. Inter MC and SAO CTB filtering perf landed (PR #17): -46.9% MC and -16.5% SAO instructions on 8 samples, 389.7G -> 175.02G cumulative (~-55%), sweep unchanged at 222/227; [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
+| HEVC, native port | **221/227** (97.4%) | Sweep 2026-12-23 against FFmpeg n9.1 with reference flags `-reinit_filter 0 -noautorotate -an`; the 6 remaining are 3 vectors the reference itself cannot decode, 1 truncated damaged stream with thread-dependent reference output, and 2 12-bit 4:4:4 vectors where FFmpeg's output changed after the pinned 8.0.git reference (Oxmpeg still matches the pinned values - see [HEVC_GAPS.md](HEVC_GAPS.md)). Inter MC and SAO CTB filtering perf landed (PR #17): -46.9% MC and -16.5% SAO instructions on 8 samples, 389.7G -> 175.02G cumulative (~-55%); [HEVC_GAPS.md](HEVC_GAPS.md), [HEVC_MERGE_TRIAGE.md](HEVC_MERGE_TRIAGE.md) |
 | HEVC encoder (native) | Intra/P/B, deblock, SAO, rate control, weighted prediction, non-CTB sizes via conf_win cropping, hierarchical B QP allocation and anchor prioritisation (`1cd3812`; landed after the 2026-12-15 audit base) | `codecs/oxmpeg-encoder-hevc` |
 | VP9 encoder (native) | Through M6 probability adaptation and golden reference (PR #55); measured BD-rate -4.80% (adaptation) and -1.17% (GOLDEN g4) on ba1_176 | `codecs/oxmpeg-encoder-vp9` |
 | AAC encoder (native) | AAC-LC encoder; stereo PNS gated on inter-channel coherence (PR #14, audiogen CMP stddev 3507.24 ungated -> 2986.81 gated, 2993.46 PNS off) | `codecs/oxmpeg-encoder-aac` |
@@ -209,6 +212,10 @@ noted, `git cherry main <branch>` (`+` = no patch-equivalent in main).
   `TSUNEQBD_A_MAIN10_Technicolor_2.bit`).
   `DSLICE_B_HHI_5.bit` has timed out occasionally under load but decodes
   normally when run directly on both decoders, so it is an environmental flake.
+  Re-run 2026-12-23 against FFmpeg n9.1: **221/227**. `tile_row_order_damaged.hevc`
+  now matches; the difference from 222/227 is `12bit-444-qp74/75`, where Oxmpeg
+  still emits the pinned-reference CRCs (`0xe49d741e`/`0xd93c96fd`) while n9.1
+  emits `0x676fd247`/`0x7305dde0` (HEVC_GAPS.md records the same version drift).
 - Older docs recording 3/227, 8/227, 211/226, 220/226, 222/226, 42/69, 44/69,
   87/135, 197/283, 199/283, 200/283, 208/283 or "PAFF not implemented" describe
   earlier measurements or states; use the linked gap docs for the measured
