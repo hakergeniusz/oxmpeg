@@ -134,6 +134,7 @@ impl InputContext {
     ) -> Result<Self> {
         let source = open_url(path, ProtocolFlags::READ)?;
         let mut io = BufferedIo::new(source);
+        io.set_name(path);
         if let Some(interrupt) = interrupt {
             io.set_interrupt(interrupt);
         }

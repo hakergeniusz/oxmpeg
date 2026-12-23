@@ -44,13 +44,24 @@ fn test_params() -> CodecParameters {
     params
 }
 
+/// Same stream layout, but big-endian samples: the muxer must pick RIFX.
+fn test_params_be() -> CodecParameters {
+    let mut params = test_params();
+    params.codec_id = CodecId::PcmS16be;
+    params
+}
+
 /// 8192 bytes of stereo s16le: 2048 samples.
 fn test_pcm() -> Vec<u8> {
     (0..8192u32).map(|i| (i % 253) as u8).collect()
 }
 
 fn mux_to_file<M: Muxer>(muxer: &mut M, path: &Path, pcm: &[u8]) {
-    let stream = Stream::new(0, test_params());
+    mux_to_file_params(muxer, path, test_params(), pcm);
+}
+
+fn mux_to_file_params<M: Muxer>(muxer: &mut M, path: &Path, params: CodecParameters, pcm: &[u8]) {
+    let stream = Stream::new(0, params);
     let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
     muxer.write_header(&mut io, &[stream]).unwrap();
     let mut pkt = Packet::new();
@@ -529,6 +540,96 @@ fn rf64_modes_match_ffmpeg() {
         let _ = std::fs::remove_file(&theirs);
     }
     let _ = std::fs::remove_file(&src);
+}
+
+// --- RIFX (big-endian RIFF) ------------------------------------------------
+
+fn u16_at_be(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap())
+}
+
+fn u32_at_be(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+#[test]
+fn rifx_header_layout_and_round_trip() {
+    let path = temp_path("rifx");
+    let pcm = test_pcm();
+    mux_to_file_params(&mut WavMuxer::new(), &path, test_params_be(), &pcm);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFX");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(&bytes[12..16], b"fmt ");
+    // Every integer in the header is big-endian, including the sizes.
+    assert_eq!(u32_at_be(&bytes, 4) as u64, bytes.len() as u64 - 8);
+    assert_eq!(u32_at_be(&bytes, 16), 16); // fmt chunk size
+    assert_eq!(u16_at_be(&bytes, 20), 1); // WAVE_FORMAT_PCM
+    assert_eq!(u16_at_be(&bytes, 22), 2); // channels
+    assert_eq!(u32_at_be(&bytes, 24), 48000); // sample rate
+    assert_eq!(u32_at_be(&bytes, 28), 192000); // byte rate
+    assert_eq!(u16_at_be(&bytes, 32), 4); // block align
+    assert_eq!(u16_at_be(&bytes, 34), 16); // bits per sample
+    assert_eq!(&bytes[36..40], b"data");
+    assert_eq!(u32_at_be(&bytes, 40) as usize, pcm.len());
+
+    let (header, demuxed) = demux_file(&path);
+    assert_eq!(header.streams[0].codec_params.codec_id, CodecId::PcmS16be);
+    assert_eq!(demuxed, pcm);
+
+    // The RIFX file must be accepted by FFmpeg and decode as big-endian PCM.
+    // The decoder is forced because newer FFmpeg no longer maps RIFX streams
+    // to pcm_s16be (FFmpeg 6.1 does); the flag is a no-op on older releases.
+    if let Some(ffmpeg) = find_program("ffmpeg") {
+        let output = std::process::Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-c:a",
+                "pcm_s16be",
+                "-i",
+                path.to_str().unwrap(),
+                "-f",
+                "s16le",
+                "-",
+            ])
+            .output()
+            .expect("run ffmpeg");
+        assert!(
+            output.status.success(),
+            "ffmpeg rejected the RIFX file: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut expected = pcm.clone();
+        for pair in expected.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        assert_eq!(output.stdout, expected, "ffmpeg decode of RIFX differs");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rifx_rejects_rf64_option() {
+    // RIFX has no ds64 64-bit size extension; combining them is an error.
+    let path = temp_path("rifx-rf64");
+    let mut muxer = WavMuxer::new();
+    muxer.set_option("rf64", "always").unwrap();
+    let stream = Stream::new(0, test_params_be());
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+    assert!(muxer.write_header(&mut io, &[stream]).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn w64_rejects_big_endian_codec() {
+    // Wave64 stays little-endian, like FFmpeg's w64 muxer.
+    let path = temp_path_ext("w64-be", "w64");
+    let stream = Stream::new(0, test_params_be());
+    let mut io = BufferedIo::new(Box::new(FileIo::create(path.to_str().unwrap()).unwrap()));
+    assert!(W64Muxer::new().write_header(&mut io, &[stream]).is_err());
+    let _ = std::fs::remove_file(&path);
 }
 
 // --- Wave64 ---------------------------------------------------------------

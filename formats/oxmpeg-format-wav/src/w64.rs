@@ -105,8 +105,12 @@ impl Muxer for W64Muxer {
     fn write_header(&mut self, io: &mut BufferedIo, streams: &[Stream]) -> Result<()> {
         let stream = streams.first().ok_or(Error::StreamNotFound)?;
         let params = &stream.codec_params;
-        let (format_tag, bits_per_sample) =
+        let (format_tag, bits_per_sample, big_endian) =
             codec_id_to_wav_format(params.codec_id).ok_or(Error::InvalidArgument)?;
+        // Wave64 is little-endian only, like FFmpeg's w64 muxer.
+        if big_endian {
+            return Err(Error::InvalidArgument);
+        }
 
         let nb_channels = params.channel_layout.nb_channels as u16;
         let block_align = nb_channels * (bits_per_sample / 8);
@@ -118,6 +122,7 @@ impl Muxer for W64Muxer {
             byte_rate,
             block_align,
             bits_per_sample,
+            big_endian: false,
         };
         self.codec_tag = format_tag;
         // wav_write_header() pins the stream time base to 1/sample_rate;
