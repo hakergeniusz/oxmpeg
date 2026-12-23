@@ -608,6 +608,58 @@ fn movi_alignment_pads_movi_and_idx1() {
 }
 
 #[test]
+fn movi_alignment_pads_when_only_the_junk_header_is_needed() {
+    let streams = [video_stream(
+        CodecId::Mpeg4,
+        u32::from_le_bytes(*b"FMP4"),
+        16,
+        16,
+        Rational::new(1, 25),
+    )];
+    let packets = [packet(0, &[1, 2, 3], true, 0), packet(0, &[4, 5], true, 1)];
+
+    // The header bytes do not depend on `movi_alignment`, so the movi LIST
+    // offset of the unaligned output is exactly where the alignment JUNK
+    // starts. With alignment = that offset + 8 the 8-byte JUNK header alone
+    // reaches the boundary: `(pos + 8) % alignment == 0`, payload 0.
+    let plain = mux_to_vec(&streams, &packets);
+    let plain_top = walk(&plain, 12, plain.len());
+    let plain_movi = plain_top
+        .iter()
+        .find(|c| c.tag == *b"LIST" && &plain[c.payload..c.payload + 4] == b"movi")
+        .unwrap();
+    let alignment = plain_movi.start + 8;
+    assert_eq!(alignment % 2, 0, "JUNK chunks are even-sized");
+    let value = alignment.to_string();
+
+    let bytes = mux_to_vec_options(&streams, &packets, &[("movi_alignment", value.as_str())]);
+    let top = walk(&bytes, 12, bytes.len());
+    let movi = top
+        .iter()
+        .find(|c| c.tag == *b"LIST" && &bytes[c.payload..c.payload + 4] == b"movi")
+        .unwrap();
+    assert_eq!(
+        movi.start % alignment,
+        0,
+        "movi LIST at {} is not {alignment}-aligned",
+        movi.start
+    );
+    // The zero-payload JUNK that reaches the boundary is still written.
+    let junk = find_all(&top, b"JUNK")
+        .into_iter()
+        .find(|c| c.payload + c.size as usize == movi.start)
+        .expect("alignment JUNK directly before movi");
+    assert_eq!(junk.size, 0);
+    let idx1 = find(&top, b"idx1").unwrap();
+    assert_eq!(
+        idx1.start % alignment,
+        0,
+        "idx1 at {} is not {alignment}-aligned",
+        idx1.start
+    );
+}
+
+#[test]
 fn movi_alignment_defaults_to_ffmpeg_behavior() {
     let streams = [video_stream(
         CodecId::Mpeg4,

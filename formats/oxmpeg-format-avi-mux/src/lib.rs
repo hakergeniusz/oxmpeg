@@ -368,11 +368,16 @@ impl AviMuxer {
             return Ok(());
         }
         let pos = io.tell()?;
-        // The JUNK header is 8 bytes; `end_tag` keeps its payload even.
-        let padding = (alignment - (pos + 8) % alignment) % alignment;
-        if padding == 0 {
+        // Every chunk written so far is even-sized and `movi_alignment` is
+        // validated even, so `padding` below is even and `end_tag` adds no
+        // extra pad byte.
+        debug_assert_eq!(pos & 1, 0, "chunk positions are even");
+        if pos % alignment == 0 {
             return Ok(());
         }
+        // The JUNK header itself is 8 bytes, so only the remainder after it
+        // is written as payload.
+        let padding = (alignment - (pos + 8) % alignment) % alignment;
         let start = start_tag(io, b"JUNK")?;
         // Chunked so a large alignment does not allocate the whole filler.
         let zeros = [0u8; 1024];
